@@ -116,7 +116,38 @@ pub(crate) fn limits_of_worker(
         uses_system_ca: (options.has("--use-system-ca")).then(|| options.flag("--use-system-ca")),
         refuses_addons: !options.flag("--addons"),
         freezes_intrinsics: options.flag("--frozen-intrinsics"),
+        tls_versions: Some(node_options::tls_versions(
+            &|flag| options.flag(flag),
+            &|flag| with_options_of_worker(Some(b""), exec_argv, |options| options.flag(flag)),
+        )),
     })
+}
+
+/// Not from `process.execArgv`: programs change it before they start a child process.
+fn tls_versions_of_thread(heap: &JsHeap<'_>) -> [u16; 2] {
+    use bun_core::Global::{Bun__Node__TLSMaxVersion, Bun__Node__TLSMinVersion};
+    // SAFETY: only the VM is taken from it.
+    let vm = unsafe { heap.global() }.bun_vm();
+    vm.tls_versions_of_worker().unwrap_or_else(|| {
+        [&Bun__Node__TLSMinVersion, &Bun__Node__TLSMaxVersion]
+            .map(|version| version.load(core::sync::atomic::Ordering::Relaxed))
+    })
+}
+
+pub(crate) fn default_tls_min_version<'a>(heap: &JsHeap<'a>) -> &'a [u8] {
+    match tls_versions_of_thread(heap)[0] {
+        bun_boringssl_sys::TLS1_VERSION => b"TLSv1",
+        bun_boringssl_sys::TLS1_1_VERSION => b"TLSv1.1",
+        bun_boringssl_sys::TLS1_3_VERSION => b"TLSv1.3",
+        _ => b"TLSv1.2",
+    }
+}
+
+pub(crate) fn default_tls_max_version<'a>(heap: &JsHeap<'a>) -> &'a [u8] {
+    match tls_versions_of_thread(heap)[1] {
+        bun_boringssl_sys::TLS1_2_VERSION => b"TLSv1.2",
+        _ => b"TLSv1.3",
+    }
 }
 
 #[optimize(size)]
@@ -238,7 +269,16 @@ pub(crate) fn preset_words() -> Vec<BunString> {
 }
 
 pub(crate) fn is_configured_by_environment() -> bool {
-    VirtualMachine::get().standalone_module_graph.is_none() && bun_core::env_var::is_trusted()
+    VirtualMachine::get().standalone_module_graph.is_none()
+        && bun_core::env_var::is_trusted_by_node()
+}
+
+pub(crate) fn trusts_working_directory() -> bool {
+    bun_core::env_var::is_trusted()
+}
+
+pub(crate) fn can_keep_code_in_files() -> bool {
+    bun_core::env_var::can_keep_code_in_files()
 }
 
 #[optimize(size)]

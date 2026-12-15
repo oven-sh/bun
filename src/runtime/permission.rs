@@ -135,28 +135,6 @@ pub(crate) fn has_grant_flag(args: &bun_clap::Args<bun_clap::Help>) -> bool {
         })
 }
 
-/// For a word of `BUN_OPTIONS` or `--compile-exec-argv`, without its leading dashes.
-pub(crate) fn is_flag_among_quotes(word: &[u8]) -> bool {
-    let mut names = word
-        .split(|byte| byte.is_ascii_whitespace() || matches!(byte, b'"' | b'\''))
-        .filter(|name| !name.is_empty());
-    match (names.next(), names.next()) {
-        (Some(first), Some(second)) => {
-            first == b"permission"
-                || (second == b"--permission" && !bun_core::strings::contains_char(first, b'='))
-        }
-        _ => false,
-    }
-}
-
-#[optimize(size)]
-pub(crate) fn refuse_flag_among_quotes<'a>(mut words: impl Iterator<Item = &'a [u8]>) {
-    if words.any(is_flag_among_quotes) {
-        bun_core::Output::err_generic("--permission can't be quoted or precede a quoted word", ());
-        bun_core::Global::exit(1);
-    }
-}
-
 /// It is readable without a flag.
 #[optimize(size)]
 pub(crate) fn grant_entry_point(path: &[u8]) {

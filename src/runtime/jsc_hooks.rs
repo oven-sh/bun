@@ -668,6 +668,24 @@ fn import_preload<'a>(
     let url = path_and_query_of_file_url(preload_slice);
     let key;
 
+    if vm.standalone_module_graph.is_some()
+        && !crate::cli::run_compiled::runs_compiled_code()
+        && !bun_core::env_var::is_trusted()
+        && !bun_paths::is_absolute(stripped)
+        && !preload_slice.starts_with(b"data:")
+        && !preload_slice.starts_with(b"node:")
+    {
+        vm.log.add_error_fmt(
+            None,
+            bun_ast::Loc::EMPTY,
+            format_args!(
+                "the path of the preload {} must be absolute under setuid, setgid and file capabilities, or with BUN_UNTRUSTED_CALLER set",
+                bun_core::fmt::format_json_string_latin1(preload_slice),
+            ),
+        );
+        return Err(bun_jsc::CrateError::ModuleNotFound);
+    }
+
     // node: builtin specifiers bypass the file resolver — JSModuleLoader
     // resolves them internally, so `bun --import node:*` works like Node's.
     let module_name = if stripped.starts_with(b"node:") {
@@ -801,6 +819,7 @@ fn auto_tick(vm: &VirtualMachine) {
     // the `has_pending_immediate` read below is correct.
     let did_run_immediates = el.immediate_task_count() > 0;
     el.tick_immediate_tasks();
+    let _ = vm.global().handle_rejected_promises();
     let has_yielded_tasks = el.promote_yield_tasks();
 
     // ── pending unref ───────────────────────────────────────────────────
@@ -880,6 +899,7 @@ fn auto_tick(vm: &VirtualMachine) {
 
     // ── addons' uv_check_t (libuv runs them right after its poll) ────────
     state.uv_loop.after_poll(vm);
+    let _ = vm.global().handle_rejected_promises();
     state.timer.drain_timers(vm);
 
     vm.on_after_event_loop();
@@ -916,6 +936,7 @@ fn auto_tick_active(vm: &VirtualMachine) {
     let loop_ = el.uws_loop();
 
     el.tick_immediate_tasks();
+    let _ = vm.global().handle_rejected_promises();
     let has_yielded_tasks = el.promote_yield_tasks();
 
     let pending_unref = vm.take_pending_unref();
@@ -966,6 +987,7 @@ fn auto_tick_active(vm: &VirtualMachine) {
     }
 
     state.uv_loop.after_poll(vm);
+    let _ = vm.global().handle_rejected_promises();
     state.timer.drain_timers(vm);
 
     vm.on_after_event_loop();
@@ -1099,6 +1121,7 @@ pub(crate) fn with_node_fs<R>(
             sync_error_buf: bun_paths::Path::new(),
             // `vm` gates the embedded-file lookups inside `node:fs`.
             vm: vm.standalone_module_graph.is_some().then_some(vm),
+            takes_real_paths: false,
         }))
     })
 }
@@ -1400,8 +1423,8 @@ static __BUN_RUNTIME_HOOKS: RuntimeHooks = RuntimeHooks {
 // WebWorker / Debugger runtime hooks
 // ════════════════════════════════════════════════════════════════════════════
 
-/// Scan a Worker's `execArgv` for the flags that mean something there. Like the
-/// CLI parser, the scan stops at the first positional.
+/// Scan a Worker's `execArgv` for the flags that mean something there. The scan goes on
+/// behind a word that is no flag: it may be a value, and a restriction that is missed does not apply.
 #[optimize(size)]
 fn parse_worker_exec_argv_flags(
     exec_argv: &[bun_core::SharedString],
@@ -1426,22 +1449,14 @@ fn parse_worker_exec_argv_flags(
     }
     for arg in exec_argv {
         let owned = arg.to_owned_slice_z();
-        let bytes = owned.as_bytes();
-        if bytes.first() != Some(&b'-') {
-            break;
-        }
-        if bytes == b"--" {
-            break;
-        }
-        let bytes = &*crate::cli::node_options::normalize(bytes);
-        if bytes == b"--no-addons" {
+        // Node.js ignores the value of a flag that takes none.
+        let flag = crate::cli::node_options::without_value(owned.as_bytes());
+        let flag = &*crate::cli::node_options::normalize(flag);
+        if flag == b"--no-addons" {
             flags.allow_addons = false;
-        } else if bytes == b"--no-ffi-cc" {
+        } else if flag == b"--no-ffi-cc" {
             flags.allow_ffi_cc = false;
-        } else if matches!(
-            bytes.strip_prefix(b"--disallow-code-generation-from-strings".as_slice()),
-            Some([] | [b'=', ..])
-        ) {
+        } else if flag == b"--disallow-code-generation-from-strings" {
             flags.invalid.get_or_insert(owned);
         }
     }
@@ -4790,6 +4805,9 @@ pub(crate) fn resolve_embedded_file(input_path: &[u8], extname: &[u8]) -> Option
     // `.bun-{uid}-{wyhash(contents)}.{ext}`: the hash dedupes; the uid keeps
     // users on a shared `/tmp` from colliding.
     let content_hash = bun_wyhash::hash(file_contents);
+    if !bun_core::env_var::can_keep_code_in_files() {
+        return write_to_memory(content_hash, file_contents);
+    }
     let uid = extract_owner_uid();
     let mut canonical_name_buf = [0u8; 64];
     let canonical_name = bun_core::fmt::buf_print_z(
@@ -4844,6 +4862,35 @@ pub(crate) fn resolve_embedded_file(input_path: &[u8], extname: &[u8]) -> Option
     Some(in_tmpdir(final_name))
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cold]
+fn write_to_memory(content_hash: u64, contents: &[u8]) -> Option<bun_paths::Path> {
+    static WRITTEN: bun_threading::Guarded<Vec<(u64, bun_sys::File)>> =
+        bun_threading::Guarded::new(Vec::new());
+    let mut written = WRITTEN.lock();
+    let index = match written.iter().position(|(hash, _)| *hash == content_hash) {
+        Some(index) => index,
+        None => {
+            let fd = bun_sys::memfd_create(c"bun-library".into(), bun_sys::MemfdFlags::Executable);
+            let file = bun_sys::File::from_fd(fd.ok()?);
+            file.write_all(contents).ok()?;
+            written.push((content_hash, file));
+            written.len() - 1
+        }
+    };
+    let path = format!("/proc/self/fd/{}", written[index].1.handle().native());
+    Some(bun_paths::Path::from(path.as_bytes()))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn write_to_memory(_content_hash: u64, _contents: &[u8]) -> Option<bun_paths::Path> {
+    bun_core::warn!(
+        "An executable can't load an embedded library under setgid, or with BUN_UNTRUSTED_CALLER set, because the caller could change the file. Load it from an absolute path."
+    );
+    bun_core::Output::flush();
+    None
+}
+
 /// euid, not uid: `open(2)` sets the new file's owner to euid, so a
 /// `getuid()` check would never match in a setuid binary.
 #[cfg(unix)]
@@ -4879,7 +4926,7 @@ fn write_next_to_libraries(addon_path: &[u8]) -> Option<Vec<u8>> {
     let graph = bun_standalone_graph::Graph::get_ref()?;
     let addon = graph.find_library(addon_path)?;
     let mut files: Vec<(&[u8], &[u8])> = graph.preserved_shared_libraries().collect();
-    if files.is_empty() {
+    if files.is_empty() || !bun_core::env_var::can_keep_code_in_files() {
         return None;
     }
     let mut hash = bun_wyhash::hash(addon.contents());

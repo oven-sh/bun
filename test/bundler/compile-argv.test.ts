@@ -470,13 +470,12 @@ describe("bundler", () => {
     ),
   });
 
-  const quoted = { stdout: "", stderr: "error: --permission can't be quoted or precede a quoted word", exitCode: 1 };
   for (const [name, ...execArgv] of [
     ["Plain", "--permission"],
     ["Quoted", "--smol", "'--permission'"],
     ["BeforeQuoted", "--permission", "'--allow-fs-read=/a b'"],
   ]) {
-    const result = name === "Plain" ? { stdout: "program false" } : quoted;
+    const result = { stdout: "program false" };
     itBundled(`compile/PermissionRefusesBunBeBun${name}`, {
       compile: { execArgv },
       backend: "cli",

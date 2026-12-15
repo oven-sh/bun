@@ -234,6 +234,7 @@ struct nq_hset {
     unsigned max_bytes;
     unsigned n_pairs;
     size_t total_bytes;
+    size_t bytes_over_limits;
 };
 
 #define NQ_HSI_CTX_PACK(pairs, bytes) \
@@ -282,12 +283,6 @@ static int nq_hsi_process_header(void *hset, struct lsxpack_header *hdr) {
     struct nq_hset *h = hset;
     if (!hdr)
         return 0;
-    /* Dropped per Node's DefaultApplication semantics. */
-    if (h->max_pairs && h->n_pairs >= h->max_pairs)
-        return 0;
-    if (h->max_bytes
-            && h->total_bytes + hdr->name_len + hdr->val_len > h->max_bytes)
-        return 0;
     const char *name = lsxpack_header_get_name(hdr);
     const char *val = lsxpack_header_get_value(hdr);
     /* RFC 9114 4.1.2 makes such a field invalid. */
@@ -296,9 +291,18 @@ static int nq_hsi_process_header(void *hset, struct lsxpack_header *hdr) {
     /* nghttp3 drops a regular field with CR or LF before Node counts it, and fails the session for a pseudo-header. */
     if (nq_field_has_byte(hdr, '\r') || nq_field_has_byte(hdr, '\n'))
         return hdr->name_len && name[0] == ':' ? -1 : 0;
-    h->n_pairs++;
-    h->total_bytes += (size_t) hdr->name_len + hdr->val_len;
-    size_t need = h->pairs_len + (size_t) hdr->name_len + 1
+    /* Node drops these after nghttp3 has checked them. */
+    int over_limit = (h->max_pairs && h->n_pairs >= h->max_pairs) || (h->max_bytes
+            && h->total_bytes + hdr->name_len + hdr->val_len > h->max_bytes);
+    if (over_limit) {
+        h->bytes_over_limits += (size_t) hdr->name_len + hdr->val_len + 32;
+        if (h->bytes_over_limits > 4 * (size_t) (h->max_bytes > UINT16_MAX ? h->max_bytes : UINT16_MAX))
+            return -1;
+    } else {
+        h->n_pairs++;
+        h->total_bytes += (size_t) hdr->name_len + hdr->val_len;
+    }
+    size_t need = h->pairs_len + (size_t) hdr->name_len + 2
                 + (size_t) hdr->val_len + 1;
     if (need > h->pairs_cap) {
         size_t want = h->pairs_cap ? h->pairs_cap * 2 : US_NQ_HSET_MIN_BUF;
@@ -311,6 +315,7 @@ static int nq_hsi_process_header(void *hset, struct lsxpack_header *hdr) {
     if (hdr->name_len)
         memcpy(h->pairs + h->pairs_len, name, hdr->name_len);
     h->pairs_len += hdr->name_len;
+    h->pairs[h->pairs_len++] = over_limit ? '-' : '+';
     h->pairs[h->pairs_len++] = 0;
     if (hdr->val_len)
         memcpy(h->pairs + h->pairs_len, val, hdr->val_len);

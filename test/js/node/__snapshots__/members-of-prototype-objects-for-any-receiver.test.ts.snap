@@ -8200,9 +8200,11 @@ node:v8.DefaultSerializer.prototype _writeHostObject("a", 1)
 
 exports[`members of the prototype objects of node:wasi 1`] = `
 "node:wasi.WASI.prototype fstatSync()
-  throws TypeError: undefined is not an object <- every receiver
+  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
+  throws TypeError: null is not an object <- null
 node:wasi.WASI.prototype fstatSync("a", 1)
-  throws TypeError: undefined is not an object <- every receiver
+  throws TypeError: undefined is not an object <- every object, a number, a string, undefined
+  throws TypeError: null is not an object <- null
 node:wasi.WASI.prototype shortPause()
   undefined <- every object, a number, a string
   throws TypeError: undefined is not an object <- undefined

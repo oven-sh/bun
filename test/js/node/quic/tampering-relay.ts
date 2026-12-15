@@ -9,6 +9,7 @@ export async function tamperingRelay(serverPort: number) {
   const cids: Record<string, Buffer> = {};
   const ports: Record<string, number> = { server: serverPort };
   let version = "";
+  let sent = 0;
   const socket = await Bun.udpSocket({
     hostname: "127.0.0.1",
     socket: {
@@ -22,6 +23,8 @@ export async function tamperingRelay(serverPort: number) {
         }
         socket.send(packet, ports[to], "127.0.0.1");
       },
+      // One side closes its port before the other.
+      error() {},
     },
   });
   return {
@@ -30,8 +33,8 @@ export async function tamperingRelay(serverPort: number) {
       const [label, , secret] = String(line).trim().split(" ");
       secrets[label] = Buffer.from(secret, "hex");
     },
-    /** `bytes` and a FIN on stream 0, in a 1-RTT packet sealed with TLS_AES_128_GCM_SHA256 (RFC 9001 section 5). */
-    sendStream0(to: "client" | "server", bytes: Uint8Array) {
+    /** `bytes` and a FIN on stream `id` (below 64), in a 1-RTT packet sealed with TLS_AES_128_GCM_SHA256 (RFC 9001 section 5). */
+    sendStream(to: "client" | "server", id: number, bytes: Uint8Array) {
       const secret = secrets[to === "client" ? "SERVER_TRAFFIC_SECRET_0" : "CLIENT_TRAFFIC_SECRET_0"];
       const expand = (name: string, length: number, label = Buffer.from(`tls13 ${version} ${name}`)) =>
         createHmac("sha256", secret)
@@ -39,20 +42,51 @@ export async function tamperingRelay(serverPort: number) {
           .digest()
           .subarray(0, length);
       // Past every packet number the real sender has used.
-      const packetNumber = [0, 0, 4, 0];
+      const packetNumber = [0, 0, 4, sent++];
       const header = Buffer.from([0x43, ...cids[to], ...packetNumber]);
       const nonce = expand("iv", 12);
       packetNumber.forEach((byte, i) => (nonce[8 + i] ^= byte));
       const aead = createCipheriv("aes-128-gcm", expand("key", 16), nonce).setAAD(header);
-      const sealed = Buffer.concat([aead.update(Buffer.from([0x09, 0, ...bytes])), aead.final(), aead.getAuthTag()]);
+      const sealed = Buffer.concat([aead.update(Buffer.from([0x09, id, ...bytes])), aead.final(), aead.getAuthTag()]);
       const mask = createCipheriv("aes-128-ecb", expand("hp", 16), null).update(sealed.subarray(0, 16));
       // Two lsquic peers negotiate loss bits, which leaves two more bits unprotected.
       header[0] ^= mask[0] & 0x07;
       for (let i = 0; i < 4; i++) header[header.length - 4 + i] ^= mask[1 + i];
       socket.send(Buffer.concat([header, sealed]), ports[to], "127.0.0.1");
     },
+    sendStream0(to: "client" | "server", bytes: Uint8Array) {
+      this.sendStream(to, 0, bytes);
+    },
     [Symbol.dispose]: () => socket.close(),
   };
+}
+
+/** The fields of a request, in this order: `:method`, `:scheme`, `:path`, `:authority`. */
+export const requestFields = Object.entries({
+  ":method": "POST",
+  ":scheme": "https",
+  ":path": "/",
+  ":authority": "a",
+});
+
+/** `count` times `strict-transport-security` of the static table: one byte each, and 101 against a limit. */
+export const padding = (count: number) => Array<string[]>(count).fill([]);
+
+/** A HEADERS frame of short literal fields, or a DATA frame of "abc". */
+export type Frame = string[][] | "data";
+
+export function encodeFrames(parts: Frame[]) {
+  return Buffer.from(
+    parts.flatMap(frame => {
+      if (frame === "data") return frames.wholeData;
+      const lines = frame.flatMap(([name, value]) => {
+        if (name === undefined) return [0xc0 | 58];
+        const length = name.length < 7 ? [0x20 | name.length] : [0x27, name.length - 7];
+        return [...length, ...Buffer.from(name), value.length, ...Buffer.from(value)];
+      });
+      return [0x01, 0x40 | ((lines.length + 2) >> 8), (lines.length + 2) & 0xff, 0, 0, ...lines];
+    }),
+  );
 }
 
 /** HTTP/3 frames. The field lines use QPACK's static table. */

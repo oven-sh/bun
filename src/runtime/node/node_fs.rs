@@ -1130,6 +1130,10 @@ mod _async_tasks {
         fn destination_view(&self) -> Option<JSValue> {
             None
         }
+        /// JS thread. The Buffer that `readdir` was given as its path.
+        fn path_buffer(&self) -> Option<JSValue> {
+            None
+        }
         /// JS thread, for a result that [`FsReturn::continues_on_js_thread`]. The operation is dispatched again after it.
         #[inline]
         fn continue_on_js_thread(
@@ -1196,7 +1200,6 @@ mod _async_tasks {
         args::RmDir<'static> => |args| [Some(&args.path), None],
         args::Mkdir<'static> => |args| [Some(&args.path), None],
         args::MkdirTemp<'static> => |args| [Some(&args.prefix), None],
-        args::Readdir<'static> => |args| [Some(&args.path), None],
         args::Open<'static> => |args| [Some(&args.path), None],
         args::Exists<'static> => |args| [args.path.as_ref(), None],
         args::Access<'static> => |args| [Some(&args.path), None],
@@ -1258,6 +1261,20 @@ mod _async_tasks {
     unsafe impl ThreadIsolatedArg for args::WriteFile<'static> {}
     // SAFETY: see above.
     unsafe impl ThreadIsolatedArg for args::AppendFile<'static> {}
+    // SAFETY: see above; `path_buffer` is rooted.
+    unsafe impl ThreadIsolatedArg for args::Readdir<'static> {}
+    impl FsArgument for args::Readdir<'static> {
+        #[inline]
+        fn from_js(ctx: &JSGlobalObject, arguments: &mut ArgumentsSlice) -> JsResult<Self> {
+            args::Readdir::from_js(ctx, arguments)
+        }
+        fn path_buffer(&self) -> Option<JSValue> {
+            self.path_buffer.as_ref().map(|it| it.value())
+        }
+        fn paths(&self) -> [Option<&PathLike<'static>>; 2] {
+            [Some(&self.path), None]
+        }
+    }
     impl FsArgument for args::ReadFile<'static> {
         const HAVE_ABORT_SIGNAL: bool = true;
         #[inline]
@@ -1505,11 +1522,7 @@ mod _async_tasks {
             global: &JSGlobalObject,
             args: &impl FsArgument,
         ) -> JsResult<JSValue> {
-            let root = match args.paths()[0] {
-                Some(PathLike::Buffer(buffer)) => Some(buffer.value),
-                _ => None,
-            };
-            self.to_js(global, root)
+            self.to_js(global, args.path_buffer())
         }
     }
     impl FsReturn for StatOrNotFound {
@@ -1698,6 +1711,7 @@ mod _async_tasks {
             let mut node_fs = NodeFS {
                 sync_error_buf: POOL_PATH_BUF.take(),
                 vm: None,
+                takes_real_paths: false,
             };
             this.result = NodeFS::dispatch::<R, A, F>(&mut node_fs, &this.args, Flavor::Async);
             // The buffer never shrinks, so one that grew for a path too long to open is not kept.
@@ -3556,6 +3570,8 @@ pub(crate) mod args {
 
     pub(crate) struct Readdir<'a> {
         pub path: PathLike<'a>,
+        /// What `path` is a copy of, where it becomes the `parentPath` of the entries.
+        pub(crate) path_buffer: Option<bun_jsc::ProtectedJSValue>,
         pub(crate) encoding: Encoding,
         pub(crate) with_file_types: bool,
         pub(crate) recursive: bool,
@@ -3581,7 +3597,7 @@ pub(crate) mod args {
 
         pub(crate) fn dirent_buffers(&self) -> Option<ret::DirentBuffers> {
             let names = self.encoding == Encoding::Buffer;
-            let root = matches!(self.path, PathLike::Buffer(_));
+            let root = self.path_buffer.is_some();
             (self.with_file_types && (names || root)).then_some(ret::DirentBuffers { names, root })
         }
     }
@@ -3590,6 +3606,7 @@ pub(crate) mod args {
             ctx: &JSGlobalObject,
             arguments: &mut ArgumentsSlice,
         ) -> JsResult<Self> {
+            let path_value = arguments.next();
             let path = PathLike::from_js_required(ctx, arguments, "path")?;
             let mut encoding = Encoding::Utf8;
             let mut with_file_types = false;
@@ -3626,6 +3643,9 @@ pub(crate) mod args {
             }
             Ok(Readdir {
                 path,
+                path_buffer: path_value
+                    .filter(|it| with_file_types && it.js_type().is_array_buffer_like())
+                    .map(JSValue::protected),
                 encoding,
                 with_file_types,
                 recursive,
@@ -4392,7 +4412,7 @@ pub(crate) mod args {
         ) -> JsResult<Self> {
             // `Drop` on `path` covers every
             // `?`-propagated JsError below.
-            let mut path = PathOrFileDescriptor::from_js(ctx, arguments)?
+            let path = PathOrFileDescriptor::from_js(ctx, arguments)?
                 .ok_or_else(|| throw_invalid_path_type(ctx, arguments, "path"))?;
             let mut encoding = Encoding::Buffer;
             let mut flag = FileSystemFlags::R;
@@ -4425,13 +4445,6 @@ pub(crate) mod args {
                             buffer,
                             arguments.will_be_async(),
                         )?);
-                        // Errors name the path after the function has run.
-                        if buffer.is_callable()
-                            && let PathOrFileDescriptor::Path(path @ PathLike::Buffer(_)) =
-                                &mut path
-                        {
-                            *path = path.owned_copy();
-                        }
                     }
                     if let Some(flag_) = arg.get_truthy(ctx, "flag")? {
                         flag = FileSystemFlags::from_js(ctx, flag_)?.unwrap_or(flag);
@@ -5135,6 +5148,8 @@ pub(crate) struct NodeFS {
     /// Scratch for a temporary file path that might appear in a returned error message.
     pub(crate) sync_error_buf: Path,
     pub(crate) vm: Option<&'static VirtualMachine>,
+    /// For `node:wasi`. Only the synchronous calls that it makes look at this.
+    pub(crate) takes_real_paths: bool,
 }
 
 impl Default for NodeFS {
@@ -5142,8 +5157,20 @@ impl Default for NodeFS {
         Self {
             sync_error_buf: Path::new(),
             vm: None,
+            takes_real_paths: false,
         }
     }
+}
+
+/// The call of `sys`, or its twin that follows no symlink.
+macro_rules! sys_or_real_path {
+    ($is_real:expr, $call:ident($($arg:expr),* $(,)?)) => {
+        match $is_real {
+            #[cfg(unix)]
+            true => sys::beneath::real_path::$call($($arg),*),
+            _ => sys::$call($($arg),*),
+        }
+    };
 }
 
 /// Encode a path returned by the OS (`mkdtemp`/`readlink`/`realpath`) using the
@@ -5955,7 +5982,7 @@ impl NodeFS {
         let mut to_buf = Path::new();
         let from = args.old_path.slice_z(&mut self.sync_error_buf);
         let to = args.new_path.slice_z(&mut to_buf);
-        sys::link(from, to)
+        sys_or_real_path!(self.takes_real_paths, link(from, to))
             .map_err(|err| err.with_path_dest(args.old_path.slice(), args.new_path.slice()))
     }
 
@@ -5970,7 +5997,7 @@ impl NodeFS {
             }
         }
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        if sys::SUPPORTS_STATX_ON_LINUX.load(Ordering::Relaxed) {
+        if !self.takes_real_paths && sys::SUPPORTS_STATX_ON_LINUX.load(Ordering::Relaxed) {
             return match sys::lstatx(path, sys::STATX_MASK_FOR_STATS) {
                 Ok(result) => Ok(StatOrNotFound::Stats(Box::new(Stats::init(
                     &result,
@@ -5979,7 +6006,7 @@ impl NodeFS {
                 Err(err) => stat_failure(err, path.as_bytes(), args),
             };
         }
-        match sys::lstat(path) {
+        match sys_or_real_path!(self.takes_real_paths, lstat(path)) {
             Ok(result) => Ok(StatOrNotFound::Stats(Box::new(Stats::init(
                 &PosixStat::init(&result),
                 args.stats_kind,
@@ -6027,7 +6054,7 @@ impl NodeFS {
             return Err(error);
         }
         let path = args.path.slice_z(&mut self.sync_error_buf);
-        match sys::mkdir(path, args.mode) {
+        match sys_or_real_path!(self.takes_real_paths, mkdir(path, args.mode)) {
             Ok(_) => Ok(StringOrUndefined::None),
             Err(err) => Err(err.with_path(args.path.slice())),
         }
@@ -6232,7 +6259,10 @@ impl NodeFS {
         } else {
             named.slice_z(&mut self.sync_error_buf)
         };
-        match sys::open(path, args.flags.as_int(), args.mode) {
+        match sys_or_real_path!(
+            self.takes_real_paths,
+            open(path, args.flags.as_int(), args.mode)
+        ) {
             Err(err) if err.get_errno() == E::ENOENT && compiled_program_graph().is_some() => {
                 open_embedded_path(args.flags.as_int(), path.as_bytes())
                     .unwrap_or_else(|| Err(err.with_path(args.path.slice())))
@@ -6461,15 +6491,9 @@ impl NodeFS {
             );
         }
         let maybe = match args.tag() {
-            ret::ReaddirTag::Buffers => {
-                Self::readdir_inner::<Box<[u8]>>(&mut self.sync_error_buf, args, args.recursive)
-            }
-            ret::ReaddirTag::WithFileTypes => {
-                Self::readdir_inner::<Dirent>(&mut self.sync_error_buf, args, args.recursive)
-            }
-            ret::ReaddirTag::Files => {
-                Self::readdir_inner::<BunString>(&mut self.sync_error_buf, args, args.recursive)
-            }
+            ret::ReaddirTag::Buffers => self.readdir_inner::<Box<[u8]>>(args, args.recursive),
+            ret::ReaddirTag::WithFileTypes => self.readdir_inner::<Dirent>(args, args.recursive),
+            ret::ReaddirTag::Files => self.readdir_inner::<BunString>(args, args.recursive),
         };
         match maybe {
             Err(err) => Err(sys::Error {
@@ -6892,11 +6916,11 @@ impl NodeFS {
     }
 
     fn readdir_inner<T: ReaddirEntry>(
-        buf: &mut Path,
+        &mut self,
         args: &args::Readdir,
         recursive: bool,
     ) -> Maybe<ret::Readdir> {
-        let path = args.path.slice_z(buf);
+        let path = args.path.slice_z(&mut self.sync_error_buf);
 
         if let Some(graph) = standalone_module_graph() {
             if graph.owns_directory(path.as_bytes()) {
@@ -6914,7 +6938,7 @@ impl NodeFS {
         #[cfg(not(windows))]
         let flags = sys::O::DIRECTORY | sys::O::RDONLY;
         #[cfg(not(windows))]
-        let open_res = sys::open(path, flags, 0);
+        let open_res = sys_or_real_path!(self.takes_real_paths, open(path, flags, 0));
         #[cfg(windows)]
         let open_res = sys::open_dir_at_windows_a(
             FD::cwd(),
@@ -7606,7 +7630,8 @@ impl NodeFS {
         let mut outbuf = bun_paths::path_buffer_pool::get();
         let inbuf = &mut self.sync_error_buf;
         let path = args.path.slice_z(inbuf);
-        let link_len = match sys::readlink(path, &mut outbuf[..]) {
+        let read = sys_or_real_path!(self.takes_real_paths, readlink(path, &mut outbuf[..]));
+        let link_len = match read {
             // An executable holds files and folders, no links.
             Err(err)
                 if err.get_errno() == E::ENOENT
@@ -7789,7 +7814,8 @@ impl NodeFS {
             return refused(E::ENOTEMPTY);
         }
         let from = args.old_path.slice_z(&mut self.sync_error_buf);
-        sys::rename(from, to).map_err(|err| err.with_path_dest(old, new))
+        sys_or_real_path!(self.takes_real_paths, rename(from, to))
+            .map_err(|err| err.with_path_dest(old, new))
     }
 
     pub(crate) fn rmdir(&mut self, args: &args::RmDir, flavor: Flavor) -> Maybe<ret::Rmdir> {
@@ -7826,8 +7852,13 @@ impl NodeFS {
             }
             return Ok(());
         }
-        sys::posix::rmdir(args.path.slice_z(&mut self.sync_error_buf))
-            .map_err(|err| err.with_path(args.path.slice()))
+        let path = args.path.slice_z(&mut self.sync_error_buf);
+        #[cfg(unix)]
+        if self.takes_real_paths {
+            return sys::beneath::real_path::rmdir(path)
+                .map_err(|err| err.with_path(args.path.slice()));
+        }
+        sys::posix::rmdir(path).map_err(|err| err.with_path(args.path.slice()))
     }
 
     pub(crate) fn rm(&mut self, args: &args::Rm, flavor: Flavor) -> Maybe<ret::Rm> {
@@ -8041,9 +8072,12 @@ impl NodeFS {
             );
         }
         #[cfg(not(windows))]
-        match sys::symlink(
-            args.target_path.slice_z(&mut self.sync_error_buf),
-            args.new_path.slice_z(&mut to_buf),
+        match sys_or_real_path!(
+            self.takes_real_paths,
+            symlink(
+                args.target_path.slice_z(&mut self.sync_error_buf),
+                args.new_path.slice_z(&mut to_buf),
+            )
         ) {
             Ok(result) => Ok(result),
             Err(err) => Err(err.with_path_dest(args.target_path.slice(), args.new_path.slice())),
@@ -8116,7 +8150,8 @@ impl NodeFS {
         if let Some(error) = change_in_executable(args.path.slice(), sys::Tag::unlink) {
             return Err(error);
         }
-        sys::unlink(args.path.slice_z(&mut self.sync_error_buf))
+        let path = args.path.slice_z(&mut self.sync_error_buf);
+        sys_or_real_path!(self.takes_real_paths, unlink(path))
             .map_err(|err| err.with_path(args.path.slice()))
     }
 
@@ -8125,7 +8160,7 @@ impl NodeFS {
             return Err(error);
         }
         let path = args.path.slice_z(&mut self.sync_error_buf);
-        match sys::utimens(path, args.atime, args.mtime) {
+        match sys_or_real_path!(self.takes_real_paths, utimens(path, args.atime, args.mtime)) {
             // `err.syscall` must be node's operation name, not `utimensat(2)`.
             Err(err) => Err(err.with_path_and_syscall(args.path.slice(), sys::Tag::utime)),
             Ok(_) => Ok(()),

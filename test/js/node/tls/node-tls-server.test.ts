@@ -915,6 +915,88 @@ it("writing to the socket from inside SNICallback or ALPNCallback delivers the d
   }
 });
 
+describe.each(["tls", "https", "h2", "allowHTTP1"])("%s: the socket ahead of the handshake", kind => {
+  // More than the kernel takes in one send.
+  const PAGE = Buffer.alloc(8 << 20, "x");
+  // The preface, empty SETTINGS, and HEADERS for GET https://x/.
+  const H2 = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0\0\0\x06\x01\x05\0\0\0\x01\x82\x87\x84\x01\x01x";
+  const refused = { events: ["tlsClientError"], received: "" };
+  const served = { events: ["secureConnection", "request"], received: expect.stringContaining("secret") };
+  const ignore = () => {};
+
+  async function visit(onConnection: (socket: net.Socket) => unknown, options: tls.TlsOptions = {}) {
+    const events: string[] = [];
+    const respond = (_req: unknown, res: { end(data: string): unknown }) => (events.push("request"), res.end("secret"));
+    options = { ...COMMON_CERT, ...options };
+    const server: Server =
+      kind === "tls"
+        ? createServer(options, socket => socket.on("error", ignore).once("data", data => respond(data, socket)))
+        : kind === "https"
+          ? https.createServer(options, respond)
+          : http2.createSecureServer({ ...options, allowHTTP1: kind === "allowHTTP1" }, respond);
+    const decided = new Promise(resolve => {
+      for (const event of ["secureConnection", "tlsClientError"]) server.on(event, () => resolve(events.push(event)));
+    });
+    server.on("connection", socket => onConnection(socket.on("error", ignore)));
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const client = connect({
+      port: (server.address() as AddressInfo).port,
+      host: "127.0.0.1",
+      servername: "localhost",
+      ALPNProtocols: [kind === "h2" ? "h2" : "http/1.1"],
+      rejectUnauthorized: false,
+    });
+    try {
+      // Over TLS 1.3 it leaves with the client's last flight of the handshake.
+      client.write(kind === "h2" ? H2 : "GET / HTTP/1.1\r\nHost: x\r\n\r\n", "latin1");
+      let received = "";
+      await new Promise(resolve => {
+        client.on("error", ignore).on("close", resolve);
+        client.on("data", chunk => (received += chunk).includes("secret") && resolve(undefined));
+      });
+      await decided;
+      return { events, received };
+    } finally {
+      client.destroy();
+      server.close();
+    }
+  }
+
+  it.each<[string, (socket: net.Socket) => unknown]>([
+    ["write(data)", socket => socket.write("denied")],
+    ["end()", socket => socket.end()],
+    ["end(data)", socket => socket.end("denied")],
+    ["end(page)", socket => socket.end(PAGE)],
+    ["resetAndDestroy()", socket => socket.resetAndDestroy()],
+    ["write(data, destroy)", socket => socket.write("denied", () => socket.destroy())],
+    [
+      "write(data, write(page, destroy))",
+      socket => socket.write("denied", () => socket.write(PAGE, () => socket.destroy())),
+    ],
+    [
+      "write(data, setImmediate(destroy))",
+      socket => socket.write("denied", () => setImmediate(() => socket.destroy())),
+    ],
+  ])("never becomes secure after %s in 'connection'", async (_, turnAway) => {
+    expect(await visit(turnAway, { maxVersion: "TLSv1.3" })).toEqual(refused);
+    expect(await visit(turnAway, { maxVersion: "TLSv1.2" })).toEqual(refused);
+  });
+
+  it.each<[string, (socket: net.Socket) => unknown]>([
+    ["writes nothing", socket => socket.setNoDelay()],
+    ["writes an empty chunk", socket => socket.write("")],
+  ])("is served if 'connection' %s", async (_, onConnection) => {
+    expect(await visit(onConnection)).toEqual(served);
+  });
+
+  it("is served if SNICallback writes to `this` a tick later, beside a 'connection' listener", async () => {
+    function SNICallback(this: TLSSocket, _name: string, callback: (error: null) => void) {
+      process.nextTick(() => (this.write("hello"), callback(null)));
+    }
+    expect(await visit(ignore, { SNICallback })).toEqual(served);
+  });
+});
+
 describe("a write to the socket of 'connection' that the kernel does not take whole", () => {
   const page = crypto.randomBytes(32 << 20);
   const ignore = () => {};
@@ -957,6 +1039,41 @@ describe("a write to the socket of 'connection' that the kernel does not take wh
     ]);
   });
 
+  it.each<[string, (socket: net.Socket) => unknown, string]>([
+    ["write(page)", socket => socket.write(page), "secret"],
+    ["end(page)", socket => socket.end(page), ""],
+    ["write(page, destroy)", socket => socket.write(page, () => socket.destroy()), ""],
+  ])("a client that starts its handshake behind the bytes of %s", async (_, onConnection, expected) => {
+    using peer = await accept(
+      https.createServer(COMMON_CERT, (_req, res) => res.end("secret")),
+      onConnection,
+    );
+    // Behind destroy(), the kernel of Windows does not send what it still holds.
+    await skip(peer.client, page.length).catch(error => expected && Promise.reject(error));
+    const secure = connect({ socket: peer.client, rejectUnauthorized: false }).on("error", ignore);
+    let received = "";
+    secure.on("data", chunk => (received += chunk)).write("GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    await new Promise(resolve => secure.on("close", resolve));
+    expect(received.slice(-6)).toBe(expected);
+  });
+
+  /** A TLS 1.3 client over `client` that sends its ClientHello and keeps what it writes after that. */
+  function helloFrom(client: net.Socket) {
+    const kept: Buffer[] = [];
+    let hasSentHello = false;
+    const wire = new Duplex({
+      read() {},
+      write(chunk, _encoding, callback) {
+        if (hasSentHello) kept.push(chunk);
+        else client.write(chunk);
+        hasSentHello = true;
+        callback();
+      },
+    });
+    const secure = connect({ socket: wire, minVersion: "TLSv1.3", rejectUnauthorized: false }).on("error", ignore);
+    return { wire, secure, kept };
+  }
+
   it.each<[string, () => Server]>([
     ["tls", () => createServer(COMMON_CERT)],
     ["https", () => https.createServer(COMMON_CERT)],
@@ -968,6 +1085,29 @@ describe("a write to the socket of 'connection' that the kernel does not take wh
     await skip(peer.client, page.length);
     peer.client.end("pong");
     expect(Buffer.concat(await peer.socket.toArray()).toString()).toBe("pingpong");
+  });
+
+  it.each<[string, (socket: net.Socket) => unknown, "resume" | "resetAndDestroy"]>([
+    ["end(page)", socket => socket.end(page), "resume"],
+    ["end(page), and resets,", socket => socket.end(page), "resetAndDestroy"],
+    ["write(page, destroy), and resets,", socket => socket.write(page, () => socket.destroy()), "resetAndDestroy"],
+  ])("a client that sends its last flight behind %s is not let in", async (_, turnAway, next) => {
+    let wasLetIn = false;
+    using peer = await accept(createServer(COMMON_CERT, socket => ((wasLetIn = true), socket.destroy())));
+    const { wire, secure, kept } = helloFrom(peer.client);
+    peer.client.on("data", chunk => wire.push(chunk));
+    await once(secure, "secureConnect");
+    await new Promise(resolve => secure.write("request", resolve));
+    peer.client.removeAllListeners("data").pause();
+    const closed = new Promise(resolve => peer.socket.on("close", resolve));
+    // Winsock takes a send of any size whole until its buffers are full.
+    for (let i = 0; isWindows && i < 1024 && !peer.socket.writableLength; i++)
+      peer.socket.write(page.subarray(0, 1 << 20));
+    turnAway(peer.socket);
+    expect(peer.socket.writableLength).toBeGreaterThan(0);
+    peer.client.write(Buffer.concat(kept), () => peer.client[next]());
+    await closed;
+    expect(wasLetIn).toBe(false);
   });
 
   // Winsock takes the page in one send.
@@ -986,7 +1126,7 @@ describe("a write to the socket of 'connection' that the kernel does not take wh
     const server = createServer(COMMON_CERT, socket => socket.on("error", ignore));
     using peer = await accept(server);
     const secure = connect({ socket: peer.client, rejectUnauthorized: false }).on("error", ignore);
-    await Promise.all([once(server, "secureConnection"), once(secure, "secureConnect")]);
+    await once(server, "secureConnection");
     const error: any = await new Promise(resolve => peer.socket.write(page, resolve));
     secure.destroy();
     expect(error?.code).toBe("ENOBUFS");
@@ -1005,8 +1145,8 @@ describe.each<[string, (options: tls.TlsOptions) => Server]>([
       .removeAllListeners("connection")
       .on("connection", socket => listener(socket, () => own.call(server, socket)));
   }
-  async function start(prepare: (server: Server) => unknown) {
-    const server = create(COMMON_CERT);
+  async function start(prepare: (server: Server) => unknown, options: tls.TlsOptions = {}) {
+    const server = create({ ...COMMON_CERT, ...options });
     const { promise: outcome, resolve } = Promise.withResolvers();
     server.on("secureConnection", socket => resolve((socket.on("error", ignore), "secureConnection")));
     server.on("tlsClientError", (error: NodeJS.ErrnoException) => resolve(error.code));
@@ -1015,8 +1155,42 @@ describe.each<[string, (options: tls.TlsOptions) => Server]>([
     const { port } = server.address() as AddressInfo;
     const client = connect({ port, host: "127.0.0.1", rejectUnauthorized: false }).on("error", ignore);
     client.on("close", () => resolve("closed"));
-    return { outcome, [Symbol.dispose]: () => void (client.destroy(), server.close()) };
+    return { server, port, client, outcome, [Symbol.dispose]: () => void (client.destroy(), server.close()) };
   }
+
+  it.each<[string, (server: Server, keep: (socket: net.Socket) => void) => unknown]>([
+    ["a replaced listener", replaceListener],
+    ["a once() listener", (server, keep) => server.removeAllListeners("connection").once("connection", keep)],
+    [
+      "an own emit()",
+      (server, keep) => {
+        const { emit } = server;
+        server.emit = (event: string, ...args: any[]) =>
+          event === "connection" ? (keep(args[0]), true) : emit.call(server, event, ...args);
+      },
+    ],
+  ])("by %s gets no handshake, and is counted until it closes", async (_, withhold) => {
+    const kept = Promise.withResolvers<net.Socket & { server?: Server }>();
+    using t = await start(server => withhold(server, kept.resolve));
+    const socket = await kept.promise;
+    await Promise.race([once(socket, "readable"), t.outcome]);
+    expect([socket.read()?.[0], socket.server === t.server]).toEqual([22, true]);
+
+    t.server.maxConnections = 1;
+    net.connect(t.port, "127.0.0.1").on("error", ignore);
+    await once(t.server, "drop");
+
+    const closed = new Promise(resolve => t.server.close(() => resolve(socket.destroyed)));
+    socket.on("error", ignore).resume();
+    t.client.destroy();
+    expect([await t.outcome, await closed]).toEqual(["closed", true]);
+  });
+
+  it.each([["denied"], [undefined]])("is closed behind end(%p)", async data => {
+    using t = await start(server => replaceListener(server, socket => socket.on("error", ignore).resume().end(data!)));
+    expect(await t.outcome).toBeOneOf(["closed", "ECONNRESET"]);
+    await new Promise(resolve => t.server.close(resolve));
+  });
 
   it("gets its handshake once it is forwarded", async () => {
     using t = await start(server => replaceListener(server, (_, forward) => setImmediate(forward)));
@@ -1030,6 +1204,28 @@ describe.each<[string, (options: tls.TlsOptions) => Server]>([
           socket.on("error", ignore).once(event, bytes => decide(socket.pause(), bytes ?? socket.read(), forward)),
         );
     }
+
+    it("gets no handshake if it is destroyed then", async () => {
+      using t = await start(sniff(socket => socket.destroy()));
+      expect(await t.outcome).toBe("closed");
+    });
+
+    it("gets no handshake while a later client gets one", async () => {
+      const kept = Promise.withResolvers<net.Socket>();
+      let clients = 0;
+      using t = await start(
+        sniff((socket, bytes, forward) => (socket.unshift(bytes), clients++ ? forward() : kept.resolve(socket))),
+      );
+      const socket = await Promise.race([kept.promise, t.outcome]);
+      expect(socket).toBeInstanceOf(net.Socket);
+      const later = connect({ port: t.port, host: "127.0.0.1", rejectUnauthorized: false }).on("error", ignore);
+      try {
+        expect((await once(t.server, "secureConnection"))[0].remotePort).toBe(later.localPort);
+      } finally {
+        later.destroy();
+        (socket as net.Socket).destroy();
+      }
+    });
 
     it("shows its ClientHello, and gets its handshake once that is put back", async () => {
       let recordType: number | undefined;
@@ -1061,6 +1257,76 @@ describe.each<[string, (options: tls.TlsOptions) => Server]>([
   it("gets its handshake if the listener waits for the first bytes", async () => {
     using t = await start(server => replaceListener(server, (socket, forward) => socket.once("readable", forward)));
     expect(await t.outcome).toBe("secureConnection");
+  });
+
+  it.each(["end", "destroySoon"] as const)("gets no handshake behind %s() right after it is forwarded", async close => {
+    const server = create(COMMON_CERT);
+    replaceListener(server, (socket, forward) => socket.once("readable", () => (forward(), socket[close]())));
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const { port } = server.address() as AddressInfo;
+    const client = connect({ port, host: "127.0.0.1", rejectUnauthorized: false });
+    try {
+      const outcome = await new Promise(resolve => {
+        client.on("secureConnect", () => resolve("secureConnect"));
+        client.on("error", ignore).on("close", () => resolve("closed"));
+      });
+      expect(outcome).toBe("closed");
+    } finally {
+      client.destroy();
+      server.close();
+    }
+  });
+
+  it("does not finish its handshake behind destroy() once it is forwarded", async () => {
+    const server = create(COMMON_CERT);
+    let secured = false;
+    server.on("secureConnection", socket => ((secured = true), socket.on("error", ignore)));
+    replaceListener(server, (socket, forward) => socket.once("readable", forward));
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const tcp = net.connect({ port: (server.address() as AddressInfo).port, host: "127.0.0.1", noDelay: true });
+    const [socket] = await once(server, "connection");
+    const wire = new Duplex({
+      read() {},
+      write(chunk, _, callback) {
+        tcp.write(chunk);
+        // The client's last flight is on its way, and the server has not read it.
+        if (tcp.bytesRead > 0) socket.destroy();
+        callback();
+      },
+    });
+    tcp.on("error", ignore).on("data", chunk => wire.push(chunk));
+    const client = connect({ socket: wire, rejectUnauthorized: false }).on("error", ignore);
+    try {
+      await once(socket, "close");
+      expect(secured).toBe(false);
+    } finally {
+      client.destroy();
+      tcp.destroy();
+      server.close();
+    }
+  });
+
+  it("is asked for its certificate once it is forwarded", async () => {
+    using t = await start(server => replaceListener(server, (_, forward) => setImmediate(forward)), {
+      requestCert: true,
+    });
+    expect(await t.outcome).toBe("ERR_SSL_PEER_DID_NOT_RETURN_A_CERTIFICATE");
+  });
+
+  it("has a handshakeTimeout once it is forwarded", async () => {
+    const server = create({ ...COMMON_CERT, handshakeTimeout: 1 });
+    replaceListener(server, (socket, forward) => socket.once("readable", forward));
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const client = net.connect((server.address() as AddressInfo).port, "127.0.0.1").on("error", ignore);
+    try {
+      client.write("\x16");
+      const [error, socket] = await once(server, "tlsClientError");
+      socket.destroy();
+      expect(error.code).toBe("ERR_TLS_HANDSHAKE_TIMEOUT");
+    } finally {
+      client.destroy();
+      server.close();
+    }
   });
 
   describe.each<[string, (fn: () => void) => unknown]>([
@@ -6759,6 +7025,206 @@ describe("a send that the kernel rejects", () => {
     expect(error.code).toBe("ECONNRESET");
     // The connection is over for the server too.
     await new Promise(resolve => server.close(resolve));
+  });
+});
+
+describe("the TLS flags of the command line", () => {
+  async function print(flags: string[], script: string) {
+    await using proc = Bun.spawn({ cmd: [bunExe(), ...flags, "-p", script], env: bunEnv, stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr, exitCode };
+  }
+  const inWorker = (execArgv: string[] | undefined) =>
+    `await new Promise(resolve => new (require("worker_threads").Worker)(
+       'process.execArgv.length = 0; require("worker_threads").parentPort.postMessage(require("tls").DEFAULT_MIN_VERSION)',
+       { eval: true, execArgv: ${JSON.stringify(execArgv)} },
+     ).once("message", resolve))`;
+
+  it.concurrent.each([
+    [["--tls_min_v1.3"], `tls.DEFAULT_MIN_VERSION`, "TLSv1.3"],
+    [["--tls-min_v1.3"], `tls.DEFAULT_MIN_VERSION`, "TLSv1.3"],
+    [["--tls_max_v1.2"], `tls.DEFAULT_MAX_VERSION`, "TLSv1.2"],
+    [["--tls-min-v1.3"], `process.execArgv.length = 0; require("tls").DEFAULT_MIN_VERSION`, "TLSv1.3"],
+    [["--tls-max-v1.2"], `process.execArgv = []; require("tls").DEFAULT_MAX_VERSION`, "TLSv1.2"],
+    [[], `process.execArgv.push("--tls-min-v1.0"); require("tls").DEFAULT_MIN_VERSION`, "TLSv1.2"],
+    [["--tls-min-v1.3"], inWorker(undefined), "TLSv1.3"],
+    [["--tls-min-v1.3"], inWorker(["--tls_min_v1.3"]), "TLSv1.3"],
+    [["--tls-min-v1.0"], inWorker([]), "TLSv1.2"],
+    [["--tls-cipher-list=AES128-SHA"], `tls.DEFAULT_CIPHERS.split(":").slice(3).join()`, "AES128-SHA"],
+    [
+      ["--tls-cipher-list", "TLS_AES_128_GCM_SHA256:AES128-SHA"],
+      `tls.DEFAULT_CIPHERS.split(":").slice(3).join()`,
+      "AES128-SHA",
+    ],
+  ])("%j, %s", async (flags, script, expected) => {
+    expect(await print(flags, script)).toEqual({ stdout: expected + "\n", stderr: "", exitCode: 0 });
+  });
+
+  it.concurrent("refuse each other in any spelling", async () => {
+    expect(await print(["--tls_min_v1.3", "--tls_max_v1.2"], "1")).toMatchObject({ stdout: "", exitCode: 1 });
+  });
+
+  const withDefaultContext = `await new Promise(resolve => (new WebSocket("wss://127.0.0.1:1").onclose = () => resolve("closed")))`;
+  it.concurrent.each(["x", "!aNULL", ":", "TLS_AES_128_GCM_SHA256:!aNULL", "HIGH:@SECLEVEL=2", "@SECLEVEL=0"])(
+    "refuse the cipher list %j",
+    async list => {
+      expect(await print(["--tls-cipher-list=" + list], withDefaultContext)).toEqual({
+        stdout: "",
+        stderr: `error: Invalid value for --tls-cipher-list: "${list}". It must select a cipher that Bun supports, without a @SECLEVEL above 1\n`,
+        exitCode: 1,
+      });
+    },
+  );
+
+  it.concurrent.each([
+    "HIGH:!aNULL",
+    "x:AES128-SHA",
+    "TLS_AES_128_GCM_SHA256",
+    "DEFAULT@SECLEVEL=0",
+    "HIGH:@SECLEVEL=1",
+  ])("take the cipher list %j", async list => {
+    expect(await print(["--tls-cipher-list=" + list], withDefaultContext)).toEqual({
+      stdout: "closed\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  it.concurrent.each([
+    ["--tls_min_v1.3", `tls.DEFAULT_MIN_VERSION`, "TLSv1.3"],
+    ["--tls-max-v1.2", `tls.DEFAULT_MAX_VERSION`, "TLSv1.2"],
+    ["--tls-cipher-list=AES128-SHA", `tls.DEFAULT_CIPHERS.split(":").slice(3).join()`, "AES128-SHA"],
+  ])("%s reaches the workers of bun test --parallel", async (flag, value, expected) => {
+    const file = `
+      import tls from "node:tls";
+      test("limit", () => {
+        expect(process.ppid).not.toBe(${process.pid});
+        expect(${value}).toBe("${expected}");
+      });`;
+    using dir = tempDir("tls-flags-parallel", { "a.test.js": file, "b.test.js": file });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "test", flag, "--parallel=2"],
+      cwd: String(dir),
+      env: bunEnv,
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    expect(stderr).toContain(" 2 pass");
+    expect(exitCode).toBe(0);
+  });
+
+  it.concurrent("do not load the CA store before the program starts", async () => {
+    using server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      tls: COMMON_CERT,
+      fetch: () => new Response("trusted"),
+    });
+    using dir = tempDir("tls-late-ca", { "early.pem": COMMON_CERT.cert });
+    const script = `fs.renameSync("early.pem", "late.pem"); await (await fetch("${server.url}")).text()`;
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "--tls-cipher-list=HIGH", "-p", script],
+      cwd: String(dir),
+      env: { ...bunEnv, NODE_EXTRA_CA_CERTS: join(String(dir), "late.pem") },
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "trusted\n", stderr: "", exitCode: 0 });
+  });
+
+  const ciphers = "ECDHE-RSA-AES128-GCM-SHA256";
+  describe.each([
+    ["fetch", (port: number) => `fetch("https://127.0.0.1:${port}", { tls: { rejectUnauthorized: false } })`],
+    ["WebSocket", (port: number) => `new WebSocket("wss://127.0.0.1:${port}", { tls: { rejectUnauthorized: false } })`],
+    [
+      "Bun.connect",
+      (port: number) =>
+        `Bun.connect({ hostname: "127.0.0.1", port: ${port}, tls: { rejectUnauthorized: false }, socket: { data() {} } })`,
+    ],
+    ["tls.connect", (port: number) => `tls.connect({ host: "127.0.0.1", port: ${port}, rejectUnauthorized: false })`],
+    [
+      "the https: proxy of fetch",
+      (port: number) =>
+        `fetch("https://example.test", { proxy: "https://127.0.0.1:${port}", tls: { rejectUnauthorized: false } })`,
+    ],
+    [
+      "the https: proxy of WebSocket",
+      (port: number) =>
+        `new WebSocket("wss://example.test", { proxy: "https://127.0.0.1:${port}", tls: { rejectUnauthorized: false } })`,
+    ],
+    [
+      "fetch through a tunnel",
+      (port: number) =>
+        `const proxy = net.createServer(socket => socket.once("data", () => {
+           socket.write("HTTP/1.1 200 OK\\r\\n\\r\\n");
+           socket.pipe(net.connect(${port}, "127.0.0.1")).pipe(socket);
+         })).listen(0, "127.0.0.1", () =>
+           fetch("https://example.test", { proxy: "http://127.0.0.1:" + proxy.address().port, tls: { rejectUnauthorized: false } }))`,
+    ],
+    [
+      "a dispatcher of node",
+      (port: number) =>
+        `fetch("https://127.0.0.1:${port}", { dispatcher: new (require("undici").Agent)({ connect: { rejectUnauthorized: false } }) })`,
+    ],
+    [
+      "the https: proxy of a dispatcher of node",
+      (port: number) =>
+        `process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
+         fetch("https://example.test", { dispatcher: new (require("undici").ProxyAgent)("https://127.0.0.1:${port}") })`,
+    ],
+    [
+      "fetch in a Worker",
+      (port: number, flags: readonly string[]) =>
+        `new worker_threads.Worker(
+           'process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0"; fetch("https://127.0.0.1:${port}")',
+           { eval: true, execArgv: ${JSON.stringify(flags)} },
+         )`,
+    ],
+  ])("reach %s", (client, connectTo) => {
+    it.concurrent.each([
+      [[], { maxVersion: "TLSv1.2" }, "TLSv1.2"],
+      [["--tls-min-v1.3"], { maxVersion: "TLSv1.2" }, "refused"],
+      [["--tls-min-v1.3"], {}, "TLSv1.3"],
+      [["--tls-max-v1.2"], {}, "TLSv1.2"],
+      [["--tls-min-v1.0"], {}, "TLSv1.3"],
+      [["--tls-cipher-list=ECDHE-RSA-AES256-GCM-SHA384"], { maxVersion: "TLSv1.2", ciphers }, "refused"],
+      [
+        ["--tls-cipher-list=HIGH:!TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"],
+        { maxVersion: "TLSv1.2", ciphers },
+        "refused",
+      ],
+      [["--tls-cipher-list=" + ciphers], { maxVersion: "TLSv1.2", ciphers }, "TLSv1.2"],
+    ] as const)("%j against %j", async (flags, options, expected) => {
+      const { promise, resolve, reject } = Promise.withResolvers<string | null>();
+      await using server = createServer({ ...COMMON_CERT, ...options }, socket => {
+        resolve(socket.getProtocol());
+        socket.destroy();
+      });
+      server.on("tlsClientError", () => resolve("refused")).on("error", reject);
+      await once(server.listen(0, "127.0.0.1"), "listening");
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          // A Worker has versions of its own, and the ciphers of its process.
+          ...flags.filter(flag => !client.endsWith("Worker") || flag.startsWith("--tls-cipher-list")),
+          "-e",
+          connectTo((server.address() as AddressInfo).port, flags),
+        ],
+        argv0: client.endsWith("of node") ? "node" : undefined,
+        env: bunEnv,
+        stdout: "ignore",
+        stderr: "pipe",
+      });
+      const stderr = proc.stderr.text();
+      // A client that is refused can exit before the server reports it.
+      let hasConnected = false;
+      server.once("connection", () => (hasConnected = true));
+      proc.exited.then(async exitCode => {
+        if (!hasConnected) reject(new Error(`exited with ${exitCode} before it connected: ${await stderr}`));
+      });
+      expect(await promise).toBe(expected);
+    });
   });
 });
 

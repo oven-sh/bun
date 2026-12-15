@@ -3,7 +3,7 @@
 #![warn(unused_must_use)]
 use core::ffi::c_void;
 
-use bun_core::{CStrRef, ZStr};
+use bun_core::CStrRef;
 
 // ──────────────────────────────────────────────────────────────────────────
 // Thin re-exports from uws_sys / runtime
@@ -87,16 +87,6 @@ extern "C" fn BUN__warn__extra_ca_load_failed(filename: CStrRef<'_>, error_msg: 
 }
 
 pub use bun_uws_sys::LIBUS_SOCKET_DESCRIPTOR;
-
-mod c {
-    unsafe extern "C" {
-        pub(crate) safe fn us_get_default_ciphers() -> bun_core::CStrRef<'static>;
-    }
-}
-
-pub fn get_default_ciphers() -> &'static ZStr {
-    ZStr::from_cstr(c::us_get_default_ciphers().to_cstr())
-}
 
 // ═══════════════════════════════════════════════════════════════════════════
 // ssl_wrapper

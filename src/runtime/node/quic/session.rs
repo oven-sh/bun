@@ -1518,6 +1518,10 @@ impl QuicSession {
         }
     }
 
+    pub(super) fn is_connect_protocol_enabled(&self) -> bool {
+        (self.endpoint_ref()).is_some_and(|endpoint| endpoint.server_connect_protocol.get())
+    }
+
     fn peer_verification_refused(&self) -> bool {
         !self.is_server()
             && self.reject_unverified_peer.get()

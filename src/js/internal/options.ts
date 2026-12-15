@@ -52,6 +52,11 @@ function withoutPreloadsOfMainThread(preloads: string[]): string[] {
   );
 }
 
+/** Where code without a file imports from. Under setuid, the working directory is the caller's. */
+function directoryOfImports(): string {
+  return $bindgen("node_options_binding.bind.ts", "trustsWorkingDirectory")() ? process.cwd() : "/";
+}
+
 function getCLIOptionsInfo() {
   const options = new Map<string, { envVarSettings: number; type: number; defaultIsTrue: boolean }>();
   for (const { name, kind, isAllowedInEnvironment, defaultIsTrue } of optionTable()) {
@@ -101,6 +106,7 @@ function getOptionsAsFlagsFromBinding() {
 
 export default {
   types,
+  directoryOfImports,
   getCLIOptionsInfo,
   getOptionNames,
   getOptionValue,

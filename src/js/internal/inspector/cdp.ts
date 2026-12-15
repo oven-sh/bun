@@ -370,7 +370,13 @@ function toSloppyEvaluation(expression: string): string {
   }), ${JSON.stringify(expression)})`;
 }
 
+// DevTools sends what is being typed with `throwOnSideEffect`, which JSC does not have. Only a read of a path is run.
 const READS_A_PATH = /^\s*(?!debugger\b)[A-Za-z_$][\w$]*(?:\??\.#?[A-Za-z_$][\w$]*|\[\d+\])*\s*$/;
+function expressionOf({ expression, throwOnSideEffect }: AnyObject) {
+  return throwOnSideEffect === true && !READS_A_PATH.test(expression)
+    ? 'throw new EvalError("Possible side-effect in debug-evaluate")'
+    : expression;
+}
 
 // JSC names a collection by its class alone and puts the element count in a
 // separate `size` field; V8 folds the count into the description and has no
@@ -609,7 +615,6 @@ function connectToThread(
     // The main thread does not wait for its workers.
     thread === MAIN_THREAD ? undefined : enabled => threads.setIsWaitedFor.$call(connection, enabled),
   );
-  adapter.emulateThrowOnSideEffect();
   function close() {
     adapter.handleClientDisconnect();
     threads.disconnect.$call(connection);
@@ -731,7 +736,6 @@ class InspectorCDPAdapter {
   #targetSessions: Map<string, ThreadSession> = new SafeMap();
   #lastTargetSessionId = 0;
   #autoAttach = false;
-  #emulatesThrowOnSideEffect = false;
   #agentClient: number | undefined;
   #profilerEnabled = false;
   #streamOffsets: Map<string, number> = new SafeMap();
@@ -798,16 +802,6 @@ class InspectorCDPAdapter {
     this.#workerSessions.delete(sessionId);
     session.close();
     this.#emitToClient("NodeWorker.detachedFromWorker", { sessionId });
-  }
-
-  emulateThrowOnSideEffect(): void {
-    this.#emulatesThrowOnSideEffect = true;
-  }
-
-  #expressionOf({ expression, throwOnSideEffect }: AnyObject) {
-    return throwOnSideEffect === true && this.#emulatesThrowOnSideEffect && !READS_A_PATH.test(expression)
-      ? 'throw new EvalError("Possible side-effect in debug-evaluate")'
-      : expression;
   }
 
   /** Returns undefined if it has answered. */
@@ -1645,7 +1639,7 @@ class InspectorCDPAdapter {
         const contextId = this.#contextIdOf(id, params.contextId, params.uniqueContextId);
         if (contextId === undefined) return;
         const jscParams = {
-          expression: this.#expressionOf(params),
+          expression: expressionOf(params),
           bunEvaluation: evaluationIn(contextId),
           objectGroup: params.objectGroup,
           includeCommandLineAPI: params.includeCommandLineAPI,
@@ -1914,7 +1908,7 @@ class InspectorCDPAdapter {
       }
 
       case "Debugger.evaluateOnCallFrame": {
-        const expression = this.#expressionOf(params);
+        const expression = expressionOf(params);
         this.#sendToBackend(
           "Debugger.evaluateOnCallFrame",
           {

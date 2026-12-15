@@ -3,6 +3,7 @@ import { spawn } from "child_process";
 import { EventEmitter, once } from "events";
 import { bunEnv, bunExe, tls as certs, isLinux } from "harness";
 import http from "http";
+import http2 from "http2";
 import net from "net";
 import { Duplex } from "stream";
 import tls from "tls";
@@ -291,6 +292,121 @@ test.skipIf(!isLinux).each<[string, (fn: () => void) => void]>([
     expect(await Promise.all(clients.map(write))).toEqual(Array(8).fill("written"));
   } finally {
     closeAll(server, [...raws, ...clients]);
+  }
+});
+
+// A TCP connection. What is written to `wire` goes to `raw`, until hold().
+async function heldConnection(options: Partial<net.TcpNetConnectOpts> = {}) {
+  const server = net.createServer({ noDelay: true });
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  const { port } = server.address() as net.AddressInfo;
+  const raw = net.connect({ ...options, port, host: "127.0.0.1" });
+  const [[peer]] = await Promise.all([once(server, "connection"), once(raw, "connect")]);
+  let held: Buffer[] | undefined;
+  const wire = new Duplex({
+    read() {},
+    write(chunk, _, callback) {
+      if (held) held.push(chunk);
+      else peer.write(chunk);
+      callback();
+      this.emit("wrote");
+    },
+  });
+  peer.on("error", () => {}).on("data", chunk => wire.push(chunk));
+  return {
+    raw,
+    wire,
+    hold: () => void (held = []),
+    async destroyThenFlushAndReset() {
+      await new Promise(setImmediate);
+      raw.destroy();
+      peer.write(Buffer.concat(held!));
+      peer.resetAndDestroy();
+      await once(raw, "close");
+    },
+    [Symbol.dispose]: () => closeAll(server, [raw, peer]),
+  };
+}
+const serverOver = (socket, options = {}) =>
+  new tls.TLSSocket(socket, { isServer: true, ...certs, ...options }).on("error", () => {});
+const clientOver = (socket, options = {}) =>
+  tls.connect({ socket, servername: "localhost", rejectUnauthorized: false, ...options }).on("error", () => {});
+
+test("a ClientHello behind the wrapped socket's destroy() reaches no callback", async () => {
+  using connection = await heldConnection();
+  const names: string[] = [];
+  serverOver(connection.raw, { SNICallback: name => names.push(name) });
+  connection.hold();
+  const wrote = once(connection.wire, "wrote");
+  clientOver(connection.wire);
+  await wrote;
+  await connection.destroyThenFlushAndReset();
+  expect(names).toEqual([]);
+});
+
+test("a handshake does not finish behind the wrapped socket's destroy()", async () => {
+  using connection = await heldConnection();
+  const events: string[] = [];
+  serverOver(connection.raw).on("secure", () => events.push("secure"));
+  connection.wire.once("wrote", connection.hold);
+  const client = clientOver(connection.wire);
+  await once(client, "secureConnect");
+  await new Promise(resolve => client.write("request", resolve));
+  await connection.destroyThenFlushAndReset();
+  expect(events).toEqual([]);
+});
+
+test.each([
+  ["server", serverOver, clientOver, {}],
+  ["client", clientOver, serverOver, {}],
+  ["client over onread", clientOver, serverOver, { onread: { buffer: Buffer.alloc(64), callback: () => true } }],
+])("a %s gets no data behind the wrapped socket's destroy()", async (_, wrapOver, peerOver, options) => {
+  using connection = await heldConnection(options);
+  const chunks: string[] = [];
+  const wrap = wrapOver(connection.raw).on("data", chunk => chunks.push(`${chunk}`));
+  const peer = peerOver(connection.wire);
+  peer.write("first");
+  await once(wrap, "data");
+  connection.hold();
+  await new Promise(resolve => peer.write("second", resolve));
+  await connection.destroyThenFlushAndReset();
+  expect(chunks).toEqual(["first"]);
+});
+
+test("the wrapped socket's destroy() in a 'data' listener leaves neither data nor 'end'", async () => {
+  using connection = await heldConnection();
+  const events: string[] = [];
+  const wrap = serverOver(connection.raw);
+  const client = clientOver(connection.wire);
+  await once(wrap, "secure");
+  wrap.on("data", chunk => events.push(`${chunk}`)).on("end", () => events.push("end"));
+  wrap.once("data", () => {
+    connection.raw.destroy();
+    client.end("second");
+  });
+  client.write("first");
+  await once(connection.raw, "close");
+  expect(events).toEqual(["first"]);
+});
+
+test("an HTTP/2 request behind the wrapped socket's destroy() is not served", async () => {
+  using connection = await heldConnection();
+  const paths: string[] = [];
+  const server = http2.createSecureServer(certs, request => paths.push(request.url));
+  server.emit("connection", connection.raw);
+  const client = clientOver(connection.wire, { ALPNProtocols: ["h2"] });
+  const session = http2.connect("https://localhost", { createConnection: () => client }).on("error", () => {});
+  try {
+    session.request({ ":path": "/first" }).on("error", () => {});
+    await once(server, "request");
+    connection.hold();
+    const wrote = once(connection.wire, "wrote");
+    session.request({ ":path": "/second" }).on("error", () => {});
+    await wrote;
+    await connection.destroyThenFlushAndReset();
+    expect(paths).toEqual(["/first"]);
+  } finally {
+    session.destroy();
   }
 });
 

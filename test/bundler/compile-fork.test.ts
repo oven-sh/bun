@@ -42,7 +42,7 @@ const program = {
 
 // `fork()` of a file started the program itself again.
 describe.concurrent.each(unsupported ? [[]] : [[], ["--aot"]])("fork() in an executable %p", (...flags: string[]) => {
-  async function run(files: Record<string, string>, args: string[]) {
+  async function run(files: Record<string, string>, args: string[], env: Record<string, string> = {}) {
     using source = tempDir("compile-fork", program);
     using elsewhere = tempDir("compile-fork-elsewhere", files);
     const executable = join(String(elsewhere), isWindows ? "app.exe" : "app");
@@ -58,7 +58,7 @@ describe.concurrent.each(unsupported ? [[]] : [[], ["--aot"]])("fork() in an exe
     await using proc = Bun.spawn({
       cmd: [executable, ...args],
       cwd: String(elsewhere),
-      env: bunEnv,
+      env: { ...bunEnv, ...env },
       stdout: "pipe",
       stderr: "pipe",
     });
@@ -112,6 +112,19 @@ describe.concurrent.each(unsupported ? [[]] : [[], ["--aot"]])("fork() in an exe
       ]);
       expect(stderr).toBe("");
       expect(exitCode).toBe(0);
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(isWindows)(
+    "starts only the entry point if the executable does not trust its caller",
+    async () => {
+      expect(await run({}, ["./held.ts", "own"], { BUN_UNTRUSTED_CALLER: "unknown" })).toEqual({
+        lines: [`./held.ts ends with 1`, `the program again: one two`, expect.stringMatching(/ ends with 3$/)],
+        stderr:
+          "error: fork() starts only the entry point of an executable under setuid, setgid and file capabilities, or with BUN_UNTRUSTED_CALLER set\n",
+        exitCode: 0,
+      });
     },
     TIMEOUT,
   );

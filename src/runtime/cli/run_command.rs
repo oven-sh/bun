@@ -1521,6 +1521,7 @@ impl Run<'_> {
         } else if ctx.runtime_options.inspects_on_signal
             && !crate::cli::run_compiled::runs_compiled_code()
             && bun_core::env_var::is_trusted()
+            && bun_core::env_var::is_trusted_by_node()
         {
             unsafe extern "C" {
                 safe fn Bun__installInspectorSignalHandler();

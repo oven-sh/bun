@@ -675,7 +675,7 @@ function resolveRequireWithSyncHooks(args: unknown[]): string {
       }
       const key = resolveRequireWithoutHooks(
         specifier,
-        parentFilename ?? process.cwd() + "/[require]",
+        parentFilename ?? require("internal/options").directoryOfImports() + "/[require]",
         false,
         isRequireResolve,
         paths,

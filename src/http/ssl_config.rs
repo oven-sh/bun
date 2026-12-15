@@ -169,6 +169,18 @@ impl core::ops::DerefMut for Builder {
 }
 
 impl Builder {
+    /// Sets the bounds that were not given. 0 leaves one to `openssl.cpp`, which has the same floor.
+    pub fn fill_versions(&mut self, [min, max]: [u16; 2]) {
+        if min != 0 && self.ssl_min_version == 0 {
+            self.ssl_min_version = i32::from(min.max(bun_boringssl_sys::TLS1_2_VERSION));
+            self.requires_custom_request_ctx = true;
+        }
+        if max != 0 && self.ssl_max_version == 0 {
+            self.ssl_max_version = i32::from(max);
+            self.requires_custom_request_ctx = true;
+        }
+    }
+
     /// No `ciphers` means `default_ciphers`, and neither `ca` nor `caFile` means `default_ca`, as in Node's `configSecureContext`.
     pub fn build(
         self,

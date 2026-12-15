@@ -1000,16 +1000,6 @@ impl String {
         }
     }
 }
-impl crate::OptionsEnvArg for String {
-    #[inline]
-    fn from_slice(s: &[u8]) -> Self {
-        String::clone_utf8(s)
-    }
-    #[inline]
-    fn from_buf(buf: Vec<u8>) -> Self {
-        String::clone_utf8(&buf)
-    }
-}
 
 impl Default for String {
     #[inline]

@@ -41,6 +41,163 @@ fn slice_to_owned(input: &[&[u8]]) -> Vec<Box<[u8]>> {
     input.iter().map(|s| Box::<[u8]>::from(*s)).collect()
 }
 
+#[cold]
+fn require_absolute_path(flag: &[u8], path: Option<&[u8]>, is_needed: bool) {
+    if path.map_or(is_needed, |path| !bun_paths::is_absolute(path)) {
+        Output::err_generic(
+            "the path of {} must be absolute under setuid, setgid and file capabilities, or with BUN_UNTRUSTED_CALLER set",
+            (BStr::new(flag),),
+        );
+        Global::exit(1);
+    }
+}
+
+#[cold]
+fn refuse_flag_for_caller(flag: &[u8]) -> ! {
+    Output::err_generic(
+        "{} can't be used under setuid, setgid and file capabilities, or with BUN_UNTRUSTED_CALLER set",
+        (BStr::new(flag),),
+    );
+    Global::exit(1);
+}
+
+/// `refuse_paths_of_caller` for what is read from the table of Node's options.
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn refuse_node_paths_of_caller() {
+    let options = node_options::process();
+    for flag in [
+        "--allow-fs-read",
+        "--allow-fs-write",
+        "--env-file-if-exists",
+        "--experimental-loader",
+        "--localstorage-file",
+    ] {
+        for path in options.list(flag) {
+            let names_no_file = match flag {
+                "--allow-fs-read" | "--allow-fs-write" => path == b"*",
+                "--localstorage-file" => path == b":memory:",
+                // As in pre_execution.ts, `.ext:loader` is no module.
+                "--experimental-loader" => {
+                    path.starts_with(b"file:///")
+                        || path.starts_with(b"data:")
+                        || (strings::contains_char(path, b':')
+                            && !strings::contains_char(path, b'/')
+                            && !strings::contains_char(path, b'\\'))
+                }
+                _ => false,
+            };
+            if !names_no_file {
+                require_absolute_path(flag.as_bytes(), Some(path), false);
+            }
+        }
+    }
+    let require = |flag: &'static str, is_needed| {
+        require_absolute_path(flag.as_bytes(), options.text(flag), is_needed)
+    };
+    require(
+        "--diagnostic-dir",
+        options.has("--heapsnapshot-signal") || options.has("--heapsnapshot-near-heap-limit"),
+    );
+    let writes_report = [
+        "--report-on-fatalerror",
+        "--report-on-process-timeout",
+        "--report-on-signal",
+        "--report-uncaught-exception",
+    ]
+    .into_iter()
+    .any(|flag| options.flag(flag));
+    require(
+        "--report-dir",
+        match options.text("--report-filename") {
+            Some(b"stdout" | b"stderr") => false,
+            Some(name) => !bun_paths::is_absolute(name),
+            None => writes_report,
+        },
+    );
+    // They run the files that they find in the working directory.
+    for flag in ["--bench", "--test"] {
+        if options.flag(flag) {
+            refuse_flag_for_caller(flag.as_bytes());
+        }
+    }
+}
+
+/// A relative path, and the default name of a profile or a trace, leads into the folder of the caller, who can put a
+/// symlink there.
+#[cold]
+fn refuse_paths_of_caller(args: &clap::Args<clap::Help>, built_in: &[u8]) {
+    let require = require_absolute_path;
+    let require_option =
+        |flag: &'static [u8], is_needed| require(flag, args.option(flag), is_needed);
+    let is_absolute = |flag: &'static [u8]| args.option(flag).is_some_and(bun_paths::is_absolute);
+    for list in args.options(b"--env-file") {
+        for path in strings::tokenize_any(strings::trim(list, b" "), b",") {
+            require(b"--env-file", Some(path), false);
+        }
+    }
+    require_option(b"--tsconfig-override", false);
+    require_option(b"--redirect-warnings", false);
+    require_option(b"--experimental-package-map", false);
+    require_option(b"--diagnostic-dir", false);
+    let has_folder = is_absolute(b"--diagnostic-dir");
+    let writes_cpu_profile = args.flag(b"--cpu-prof") || args.flag(b"--cpu-prof-md");
+    require_option(
+        b"--cpu-prof-dir",
+        writes_cpu_profile && !has_folder && !is_absolute(b"--cpu-prof-name"),
+    );
+    let writes_heap_profile = args.flag(b"--heap-prof") || args.flag(b"--heap-prof-md");
+    require_option(
+        b"--heap-prof-dir",
+        writes_heap_profile && !has_folder && !is_absolute(b"--heap-prof-name"),
+    );
+    bun_removable_features::call_removable!(
+        NodeOptions,
+        ReturnDefault,
+        refuse_node_paths_of_caller
+    );
+
+    // JavaScript reads the rest from all of `process.execArgv`, with `-` for `_` in a name. `args` ends at the first word
+    // that is not a flag.
+    let mut words = startup_options::exec_argv_of_executable(built_in);
+    for word in words.iter_mut().filter(|word| word.starts_with(b"--")) {
+        let name = node_options::normalize(node_options::without_value(word));
+        word[..name.len()].copy_from_slice(&name);
+    }
+    let (mut writes_trace, mut trace) = (false, None);
+    let mut rest = words.iter().map(Vec::as_slice);
+    while let Some(word) = rest.next() {
+        writes_trace |=
+            word == b"--trace-events-enabled" || word.starts_with(b"--trace-event-categories");
+        // As in pre_execution.ts, the word behind one of these is its value, also if it looks like a flag.
+        match word {
+            b"--trace-event-file-pattern" => trace = rest.next().or(trace),
+            b"--trace-event-categories" | b"--stack-trace-limit" => _ = rest.next(),
+            _ => trace = word.strip_prefix(b"--trace-event-file-pattern=").or(trace),
+        }
+    }
+    require(b"--trace-event-file-pattern", trace, writes_trace);
+    // net.ts skips no word.
+    let key_log =
+        (0..words.len())
+            .rev()
+            .find_map(|at| match words[at].strip_prefix(b"--tls-keylog")? {
+                [] => words.get(at + 1).map(Vec::as_slice),
+                rest => rest.strip_prefix(b"="),
+            });
+    require(b"--tls-keylog", key_log, false);
+    // `fork()` hands the words to any `execPath`, and the caller can reach its inspector.
+    for word in &words {
+        if let name
+        @ (b"--inspect" | b"--inspect-wait" | b"--inspect-brk" | b"--inspect-brk-node") =
+            node_options::without_value(word)
+        {
+            refuse_flag_for_caller(name);
+        }
+    }
+}
+
 /// Whether `bun test` takes the argument for a path. One such argument makes paths of all.
 pub(crate) fn reads_as_path_of_tests(argument: &[u8]) -> bool {
     !bun_paths::is_package_path(argument) && !matches!(argument, b"." | b"..")
@@ -392,6 +549,9 @@ const RUNTIME_PARAMS_: &[ParamType] = &[
     parse_param!("--tls-min-v1.3                    Set the default TLS minimum to TLSv1.3"),
     parse_param!("--tls-max-v1.2                    Set the default TLS maximum to TLSv1.2"),
     parse_param!("--tls-max-v1.3                    Set the default TLS maximum to TLSv1.3"),
+    parse_param!(
+        "--tls-cipher-list <STR>           Set the default list of TLS 1.2 ciphers (tls.DEFAULT_CIPHERS)"
+    ),
     parse_param!("--redis-preconnect                Preconnect to $REDIS_URL at startup"),
     parse_param!("--sql-preconnect                  Preconnect to PostgreSQL at startup"),
     parse_param!(
@@ -448,8 +608,6 @@ const RUNTIME_PARAMS_: &[ParamType] = &[
     // node:net reads these two from `process.execArgv`.
     parse_param!("--network-family-autoselection-attempt-timeout <STR>"),
     parse_param!("--tls-keylog <STR>"),
-    // Skipped, with its value.
-    parse_param!("--tls-cipher-list <STR>"),
     // For bun's own use and tests: no help text.
     parse_param!("--debug-aot"),
     parse_param!("--aot-huge-heap"),
@@ -1269,6 +1427,81 @@ fn replace_pid_placeholder(name: &'static [u8]) -> &'static [u8] {
     out.leak()
 }
 
+/// Restrictions of Node.js that Bun does not have. To skip one like other unknown flags is to run without it.
+/// `of_environment` is the start of `unknown` that may be meant for Node.js alone.
+#[cold]
+#[optimize(size)]
+fn reject_missing_restrictions(
+    unknown: &[clap::UnknownLongFlag<'static>],
+    of_environment: &[&[u8]],
+) {
+    const NAMES: [&[u8]; 3] = [b"enable-fips", b"force-fips", b"secure-heap"];
+    for name in NAMES.into_iter().chain(node_options::REMOVED_RESTRICTIONS) {
+        let turns_on = |written: &[u8]| {
+            let written = node_options::normalize(node_options::without_value(written));
+            let positive = written.strip_prefix(b"no-");
+            (positive.unwrap_or(&written) == name).then_some(positive.is_none())
+        };
+        let skipped = (of_environment.iter()).filter_map(|word| turns_on(word.get(2..)?));
+        let settings = unknown.iter().filter_map(|flag| turns_on(flag.name));
+        if settings.skip(skipped.count()).last() != Some(true) {
+            continue;
+        }
+        // It makes an attack harder, and grants or refuses nothing.
+        if name == b"secure-heap" {
+            // `--test` and `--bench` pass the default on to their children.
+            let is_off = bun_removable_features::removable_body!(NodeOptions, ReturnDefault, {
+                matches!(node_options::process().text("--secure-heap"), Some(b"0"))
+            });
+            if !is_off {
+                bun_core::warn!("--secure-heap has no effect in Bun");
+            }
+            continue;
+        }
+        Output::err_generic("Bun does not support --{}", (BStr::new(name),));
+        bun_core::note!("the program would run without this restriction");
+        Global::exit(1);
+    }
+}
+
+/// Every default context is built from the list, and some of them have no way to fail.
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn set_tls_cipher_list(written: &[u8], may_be_for_node: bool) {
+    use bun_boringssl_sys::{SSL_CTX_new, SSL_CTX_set_cipher_list, TLS_method};
+    // BoringSSL configures no suites of TLS 1.3, and has no security level for 0 and 1 to lower.
+    let names: Vec<&[u8]> = strings::split(written, b":")
+        .filter(|name| !name.starts_with(b"TLS_"))
+        .map(|name| {
+            (name.strip_suffix(b"@SECLEVEL=0"))
+                .or_else(|| name.strip_suffix(b"@SECLEVEL=1"))
+                .unwrap_or(name)
+        })
+        .collect();
+    let list = names.join(&b':');
+    let c_list = bun_core::SensitiveCString::new(&list);
+    bun_boringssl::load();
+    // A context of uSockets would load the CA store, which is read only once.
+    // SAFETY: nothing else has the new context.
+    let selects_a_cipher = unsafe {
+        SSL_CTX_new(TLS_method())
+            .is_some_and(|ctx| SSL_CTX_set_cipher_list(&ctx, c_list.as_cstr().into()) == 1)
+    };
+    bun_boringssl_sys::ERR_clear_error();
+    if selects_a_cipher || names.is_empty() {
+        Global::TLS_CIPHER_LIST.get_or_init(|| list.into());
+    } else if may_be_for_node {
+        bun_core::warn!("the --tls-cipher-list of NODE_OPTIONS has no effect in Bun");
+    } else {
+        Output::err_generic(
+            "Invalid value for --tls-cipher-list: \"{}\". It must select a cipher that Bun supports, without a @SECLEVEL above 1",
+            (BStr::new(written),),
+        );
+        Global::exit(1);
+    }
+}
+
 // ─── bunfig loading ──────────────────────────────────────────────────────────
 // their private helpers moved to `bun_bunfig::arguments` so `bun_install` can
 // call them without a tier-6 dependency. Re-export here so existing
@@ -1455,7 +1688,8 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
                 args.clear_flag(&opposite);
             }
         }
-        crate::permission::refuse_flag_among_quotes(unknown_long_flags.iter().map(|it| it.name));
+        let of_environment = if as_node.is_some() { &[] } else { preset_args };
+        reject_missing_restrictions(&unknown_long_flags, of_environment);
         compile_options::reject_unknown_flags(cmd, &unknown_long_flags);
     }
     let has_node_flags = !(unknown_long_flags.is_empty() && preset_args.is_empty());
@@ -2128,6 +2362,12 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
             };
         }
 
+        if !env_var::is_trusted()
+            && let Some(graph) = bun_standalone_graph::Graph::get_ref()
+        {
+            refuse_paths_of_caller(&args, graph.compile_exec_argv);
+        }
+
         if (unknown_long_flags.iter())
             .any(|flag| node_options::overruled_by(flag.name).is_some_and(|it| it == b"inspect"))
         {
@@ -2377,6 +2617,34 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
             );
             Global::exit(1);
         }
+        let [min, max] = node_options::tls_versions(
+            &|flag| args.flag(flag.as_bytes()),
+            &node_options::is_on_command_line,
+        );
+        Global::Bun__Node__TLSMinVersion.store(min, core::sync::atomic::Ordering::Relaxed);
+        Global::Bun__Node__TLSMaxVersion.store(max, core::sync::atomic::Ordering::Relaxed);
+        if let Some(list) = args.option(b"--tls-cipher-list") {
+            let may_be_for_node = cmd != CommandTag::RunAsNodeCommand
+                && !preset_args.is_empty()
+                && !node_options::is_on_command_line("--tls-cipher-list");
+            // Either feature keeps BoringSSL in a trimmed executable.
+            bun_removable_features::call_removable_or!(
+                Tls,
+                ReturnDefault,
+                {
+                    bun_removable_features::call_removable!(
+                        HttpClient,
+                        ReturnDefault,
+                        set_tls_cipher_list,
+                        list,
+                        may_be_for_node
+                    )
+                },
+                set_tls_cipher_list,
+                list,
+                may_be_for_node
+            );
+        }
 
         compile_options::parse_runtime_flags(cmd, &args, ctx);
         if cmd == CommandTag::TestCommand {
@@ -2620,7 +2888,7 @@ fn flags_for_test_workers(args: &clap::Args<clap::Help>, flags: &mut Vec<Box<[u8
             b"--no-deprecation" b"--throw-deprecation" b"--trace-deprecation" b"--pending-deprecation"
             b"--no-warnings" b"--trace-warnings" b"--zero-fill-buffers";
         option: b"--console-depth" b"--max-http-header-size" b"--redirect-warnings" b"--title"
-            b"--unhandled-rejections" b"--user-agent";
+            b"--unhandled-rejections" b"--user-agent" b"--tls-cipher-list";
         options: b"--disable-warning";
     }
 }

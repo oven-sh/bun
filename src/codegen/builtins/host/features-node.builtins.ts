@@ -150,6 +150,7 @@ export default b.declarations(
       "openSync",
       "readFileSync",
       "readdirSync",
+      "realPathBinding",
       "statSync",
       "unlinkSync",
     ),

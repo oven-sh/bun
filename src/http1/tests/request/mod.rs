@@ -407,8 +407,12 @@ fn every_byte() {
         }
 
         let extension = chunked(&with(b"1;", b"a\r\nx\r\n0\r\n\r\n"));
+        let quoted = chunked(&with(b"1;a=\"", b"a\"\r\nx\r\n0\r\n\r\n"));
         for setup in [SERVE, NODE, INSECURE] {
-            assert_eq!(is_ok(setup, &extension), byte > b' ', "{byte}");
+            let is_name = is_token(byte) || matches!(byte, b';' | b'=');
+            assert_eq!(is_ok(setup, &extension), is_name, "{byte}");
+            let is_text = is_content(byte) && byte != b'"';
+            assert_eq!(is_ok(setup, &quoted), is_text, "{byte}");
         }
     }
 }
@@ -623,10 +627,6 @@ fn content_length() {
             &post("content-length: 10\r\n", b"012345678"),
             "(POST / 1.1 [content-length=10] {012345678}..body",
         ),
-        (
-            &post("Content-Length: 1\r\ncontent-length: 1\r\n", b"a"),
-            "(POST / 1.1 [Content-Length=1 content-length=1] {a})",
-        ),
     ]);
     for (value, expected) in [
         ("000000000000000001", "..body"),
@@ -644,6 +644,7 @@ fn content_length() {
         ("1\r\nContent-Length: 2", "!DuplicateContentLength"),
         ("1\r\nContent-Length: 01", "!DuplicateContentLength"),
         ("1\r\nContent-Length:", "!DuplicateContentLength"),
+        ("1\r\ncontent-length: 1", "!DuplicateContentLength"),
     ] {
         let bytes = post(&format!("Content-Length: {value}\r\n"), b"");
         for setup in [SERVE, NODE, INSECURE] {
@@ -674,8 +675,6 @@ fn transfer_encoding() {
     const AFTER_DISPATCH: &str = " coded!InvalidTransferEncoding";
     const CHUNKS: &str = " coded {a})";
     const UNTIL_EOF: &str = r" coded {1\r\na\r\n0\r\n\r\n}..eof";
-    const NO_BODY: &str = ")!InvalidMethod";
-    const ONE_BYTE: &str = " {1})!InvalidMethod";
     const TE: &str = "\r\nTransfer-Encoding:";
     const CL: &str = "\r\nContent-Length: 1";
     const UPGRADE: &str = "\r\nUpgrade: a\r\nConnection: upgrade";
@@ -685,23 +684,27 @@ fn transfer_encoding() {
         (&[TE, "chunked"][..], CHUNKS, CHUNKS, CHUNKS),
         (&[TE, "CHUNKED"], CHUNKS, CHUNKS, CHUNKS),
         (&[TE, ", chunked"], CHUNKS, CHUNKS, CHUNKS),
-        (&[TE, TE, "chunked"], CHUNKS, CHUNKS, CHUNKS),
+        (&[TE, "\tchunked "], CHUNKS, CHUNKS, CHUNKS),
+        (&[TE, "chunked\t"], REJECTED, AFTER_DISPATCH, UNTIL_EOF),
+        (&[TE, "chunked \t "], REJECTED, AFTER_DISPATCH, UNTIL_EOF),
+        (&[TE, TE, "chunked"], REJECTED, REJECTED, REJECTED),
         (&[TE, "chunked,"], REJECTED, REJECTED, UNTIL_EOF),
         (&[TE, "chunked ,,"], REJECTED, REJECTED, UNTIL_EOF),
         (&[TE, "gzip,\tchunked"], REJECTED, CHUNKS, CHUNKS),
         (&[TE, "gzip", TE, "chunked"], REJECTED, CHUNKS, CHUNKS),
         (&[TE, "chunked, chunked"], REJECTED, REJECTED, CHUNKS),
         (&[TE, "chunked", TE, "chunked"], REJECTED, REJECTED, CHUNKS),
-        (&[TE, "chunked", TE], REJECTED, REJECTED, CHUNKS),
+        (&[TE, "chunked", TE], REJECTED, REJECTED, REJECTED),
         (&[TE, "chunked, gzip"], REJECTED, REJECTED, UNTIL_EOF),
         (&[TE, "chunked, a, b"], REJECTED, REJECTED, UNTIL_EOF),
-        (&[TE, "chunked, a", TE], REJECTED, REJECTED, UNTIL_EOF),
+        (&[TE, "chunked, a", TE], REJECTED, REJECTED, REJECTED),
         (&[TE, "gzip"], REJECTED, AFTER_DISPATCH, UNTIL_EOF),
         (&[TE, "chunkedchunked"], REJECTED, AFTER_DISPATCH, UNTIL_EOF),
         (&[TE, ","], REJECTED, AFTER_DISPATCH, UNTIL_EOF),
-        (&[TE], REJECTED, NO_BODY, NO_BODY),
-        (&[TE, CL], REJECTED, ONE_BYTE, ONE_BYTE),
-        (&[CL, TE], REJECTED, REJECTED, ONE_BYTE),
+        (&[TE], REJECTED, REJECTED, REJECTED),
+        (&[TE, " \t"], REJECTED, REJECTED, REJECTED),
+        (&[TE, CL], REJECTED, REJECTED, REJECTED),
+        (&[CL, TE], REJECTED, REJECTED, REJECTED),
         (&[CL, TE, "chunked"], REJECTED, REJECTED, REJECTED),
         (&[TE, "chunked", CL], REJECTED, REJECTED, REJECTED),
         (&[TE, "chunked", UPGRADE], CHUNKS, CHUNKS, CHUNKS),
@@ -755,7 +758,7 @@ fn chunks() {
         (&b"0\r\n\r\n"[..], ")"),
         (b"000\r\n\r\n", ")"),
         (b"0;a=b\r\n\r\n", ")"),
-        (b"1\r\na\r\n02;\r\nbc\r\n0\r\n\r\n", " {abc})"),
+        (b"1\r\na\r\n02;a\r\nbc\r\n0\r\n\r\n", " {abc})"),
         (b"2\r\n\r\n\r\n0\r\n\r\n", r" {\r\n})"),
         (
             b"a\r\n0123456789\r\nA\r\n0123456789\r\n0\r\n\r\n",
@@ -765,6 +768,14 @@ fn chunks() {
             b"10\r\n0123456789abcdef\r\n0\r\n\r\nGET / HTTP/1.1\r\n\r\n",
             " {0123456789abcdef})(GET / 1.1 [])",
         ),
+        (b"0;a;b=;c=\"d \\\" e\";f\r\n\r\n", ")"),
+        (b"1;\r", "!InvalidChunkedEncoding"),
+        (b"1;a;\r", "!InvalidChunkedEncoding"),
+        (b"1;a=b=", "!InvalidChunkedEncoding"),
+        (b"1;a=\"b\r", "!InvalidChunkedEncoding"),
+        (b"1;a=\"b\\\r", "!InvalidChunkedEncoding"),
+        (b"1;a=\"b\"c", "!InvalidChunkedEncoding"),
+        (b"1;a=\"b\";\r", "!InvalidChunkedEncoding"),
         (b"", "..body"),
         (b"1", "..body"),
         (b"1;a", "..body"),

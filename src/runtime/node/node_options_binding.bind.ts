@@ -21,6 +21,11 @@ export const presetWords = b.fn({ returns: b.array(b.string) });
 
 export const isConfiguredByEnvironment = b.fn({ returns: b.bool });
 
+export const trustsWorkingDirectory = b.fn({ returns: b.bool });
+
+/** False if a new file belongs to somebody with fewer privileges than the process. */
+export const canKeepCodeInFiles = b.fn({ returns: b.bool });
+
 export const OptionInfo = b.dictionary({
   name: b.string,
   kind: b.i32,

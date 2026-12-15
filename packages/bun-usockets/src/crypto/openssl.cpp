@@ -22,6 +22,7 @@
 #include <string.h>
 #include <limits.h>
 #include <time.h>
+#include <algorithm>
 #include <atomic>
 #include <string>
 #include <utility>
@@ -167,6 +168,8 @@ static int us_ssl_bio_type = 0;
 /* Defined in Rust (src/uws_sys/SocketKind.rs) so the ordinal tracks the enum. */
 extern const unsigned char BUN_SOCKET_KIND_BUN_SOCKET_TLS;
 extern const unsigned char BUN_SOCKET_KIND_UWS_HTTP_TLS;
+extern uint16_t Bun__Node__TLSMinVersion;
+extern uint16_t Bun__Node__TLSMaxVersion;
 #ifdef _WIN32
 static INIT_ONCE us_ex_idx_once = INIT_ONCE_STATIC_INIT;
 #else
@@ -1430,20 +1433,61 @@ static int us_x509_verify_chain(X509_STORE_CTX *ctx) {
   return verify_callback ? verify_callback(0, ctx) : 0;
 }
 
+/* Under X509_V_FLAG_IGNORE_EXPIRED_TRUST_ANCHORS, only what is within its validity period counts as held. */
+static int us_x509_store_holds(X509_STORE_CTX *ctx, X509 *cert) {
+  us_x509_stack_ptr same_subject{X509_STORE_CTX_get1_certs(ctx, X509_get_subject_name(cert))};
+  for (size_t i = 0; i < sk_X509_num(same_subject.get()); i++) {
+    if (X509_cmp(sk_X509_value(same_subject.get(), i), cert) == 0) return 1;
+  }
+  return 0;
+}
+
 /* A self-issued leaf that may not sign certificates is its own anchor when the store holds that very certificate (#44365). */
-int us_x509_verify_cert(X509_STORE_CTX *ctx, int purpose) {
+static int us_x509_walk_chain(X509_STORE_CTX *ctx, int purpose) {
   X509 *leaf = X509_STORE_CTX_get0_cert(ctx);
   uint32_t flags = X509_get_extension_flags(leaf);
-  if ((flags & EXFLAG_SI) && !(flags & EXFLAG_SS) && X509_check_purpose(leaf, purpose, 0) == 1) {
-    us_x509_stack_ptr same_subject{X509_STORE_CTX_get1_certs(ctx, X509_get_subject_name(leaf))};
-    for (size_t i = 0; i < sk_X509_num(same_subject.get()); i++) {
-      if (X509_cmp(sk_X509_value(same_subject.get(), i), leaf) == 0) {
-        X509_VERIFY_PARAM_set_flags(X509_STORE_CTX_get0_param(ctx), X509_V_FLAG_PARTIAL_CHAIN);
-        break;
-      }
-    }
+  if ((flags & EXFLAG_SI) && !(flags & EXFLAG_SS) && X509_check_purpose(leaf, purpose, 0) == 1 &&
+      us_x509_store_holds(ctx, leaf)) {
+    X509_VERIFY_PARAM_set_flags(X509_STORE_CTX_get0_param(ctx), X509_V_FLAG_PARTIAL_CHAIN);
   }
   return us_x509_verify_chain(ctx);
+}
+
+static int us_x509_is_time_error(int error) {
+  return error == X509_V_ERR_CERT_HAS_EXPIRED || error == X509_V_ERR_CERT_NOT_YET_VALID;
+}
+
+static int us_stop_at_bad_signature(int preverify_ok, X509_STORE_CTX *ctx) {
+  return preverify_ok || X509_STORE_CTX_get_error(ctx) != X509_V_ERR_CERT_SIGNATURE_FAILURE;
+}
+
+/* BoringSSL reports the time error of a trusted certificate that it passed over for any chain that names it, without
+ * checking the chain against it, and a time error further down replaces a bad signature. */
+static int us_x509_error_behind_time_error(X509_STORE_CTX *ctx, int purpose, int time_error) {
+  us_unique_ptr<X509_STORE_CTX, X509_STORE_CTX_free> again{X509_STORE_CTX_new()};
+  if (again == NULL ||
+      !X509_STORE_CTX_init(again.get(), X509_STORE_CTX_get0_store(ctx), X509_STORE_CTX_get0_cert(ctx),
+                           X509_STORE_CTX_get0_untrusted(ctx)) ||
+      !X509_VERIFY_PARAM_set1(X509_STORE_CTX_get0_param(again.get()), X509_STORE_CTX_get0_param(ctx))) {
+    return X509_V_ERR_OUT_OF_MEM;
+  }
+  STACK_OF(X509) *chain = X509_STORE_CTX_get0_chain(ctx);
+  if (!us_x509_store_holds(ctx, sk_X509_value(chain, sk_X509_num(chain) - 1))) {
+    X509_VERIFY_PARAM_clear_flags(X509_STORE_CTX_get0_param(again.get()), X509_V_FLAG_IGNORE_EXPIRED_TRUST_ANCHORS);
+  }
+  X509_STORE_CTX_set_verify_cb(again.get(), us_stop_at_bad_signature);
+  us_x509_walk_chain(again.get(), purpose);
+  int error = X509_STORE_CTX_get_error(again.get());
+  /* UNABLE_TO_GET_ISSUER_CERT: the signatures lead to a certificate of the store, whose own issuer is not there. */
+  if (error == X509_V_OK || error == X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT || us_x509_is_time_error(error)) return time_error;
+  return error;
+}
+
+int us_x509_verify_cert(X509_STORE_CTX *ctx, int purpose) {
+  int ok = us_x509_walk_chain(ctx, purpose);
+  int error = X509_STORE_CTX_get_error(ctx);
+  if (us_x509_is_time_error(error)) X509_STORE_CTX_set_error(ctx, us_x509_error_behind_time_error(ctx, purpose, error));
+  return ok;
 }
 
 /* Verifies the chain, then asks the owner of a client for the name: a wrong name is a verify error like any other. */
@@ -1579,11 +1623,13 @@ SSL_CTX *us_ssl_ctx_build_raw(struct us_bun_socket_context_options_t options,
    * (crypto_context.cc#L1640). It only runs when the configured chain is 1. */
   SSL_CTX_clear_mode(ssl_context.get(), SSL_MODE_NO_AUTO_CHAIN);
   /* Honor explicit minVersion/maxVersion (Node's secureProtocol/min/maxVersion);
-   * default to a TLS1.2 floor when no minimum is requested. */
-  SSL_CTX_set_min_proto_version(ssl_context.get(), options.ssl_min_version ? options.ssl_min_version : TLS1_2_VERSION);
-  if (options.ssl_max_version) {
-    SSL_CTX_set_max_proto_version(ssl_context.get(), options.ssl_max_version);
-  }
+   * default to a TLS1.2 floor when no minimum is requested. Only node:tls, which
+   * always names its versions, lets --tls-min-v1.0 and --tls-min-v1.1 lower it. */
+  SSL_CTX_set_min_proto_version(ssl_context.get(),
+                                options.ssl_min_version ? options.ssl_min_version
+                                                        : std::max<uint16_t>(TLS1_2_VERSION, Bun__Node__TLSMinVersion));
+  SSL_CTX_set_max_proto_version(ssl_context.get(),
+                                options.ssl_max_version ? options.ssl_max_version : Bun__Node__TLSMaxVersion);
 
   if (options.ssl_prefer_low_memory_usage) {
     SSL_CTX_set_mode(ssl_context.get(), SSL_MODE_RELEASE_BUFFERS);
@@ -1736,15 +1782,22 @@ SSL_CTX *us_ssl_ctx_build_raw(struct us_bun_socket_context_options_t options,
         *err = CREATE_BUN_SOCKET_ERROR_INVALID_CRL;
         return NULL;
       }
-      us_unique_ptr<X509_CRL, X509_CRL_free> crl{PEM_read_bio_X509_CRL(crl_bio.get(), NULL, NULL, NULL)};
-      if (!crl) {
+      size_t added = 0;
+      while (us_unique_ptr<X509_CRL, X509_CRL_free> crl{PEM_read_bio_X509_CRL(crl_bio.get(), NULL, NULL, NULL)}) {
+        if (!X509_STORE_add_crl(crl_store, crl.get())) {
+          *err = CREATE_BUN_SOCKET_ERROR_INVALID_CRL;
+          return NULL;
+        }
+        added++;
+      }
+      /* The reader skips a start line with anything before it, such as a byte order mark. */
+      size_t written = 0;
+      for (const char *at = options.crl[i]; (at = strstr(at, "BEGIN X509 CRL")); at++) written++;
+      if (!added || added != written || !ERR_equals(ERR_peek_last_error(), ERR_LIB_PEM, PEM_R_NO_START_LINE)) {
         *err = CREATE_BUN_SOCKET_ERROR_INVALID_CRL;
         return NULL;
       }
-      if (!X509_STORE_add_crl(crl_store, crl.get())) {
-        *err = CREATE_BUN_SOCKET_ERROR_INVALID_CRL;
-        return NULL;
-      }
+      ERR_clear_error();
     }
     X509_STORE_set_flags(crl_store,
                          X509_V_FLAG_CRL_CHECK | X509_V_FLAG_CRL_CHECK_ALL);

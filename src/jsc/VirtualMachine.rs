@@ -2956,6 +2956,8 @@ pub struct WorkerLimits {
     pub refuses_addons: bool,
     /// `--frozen-intrinsics`
     pub freezes_intrinsics: bool,
+    /// `--tls-min-v*` and `--tls-max-v*`, 0 without. `None` if it has the options of the process.
+    pub tls_versions: Option<[u16; 2]>,
 }
 
 #[derive(Copy, Clone, Default)]
@@ -4528,9 +4530,11 @@ impl VirtualMachine {
             .get_tls_reject_unauthorized()
     }
 
-    /// The TLS 1.2 list assigned through `tls.DEFAULT_CIPHERS`, `None` when never assigned.
+    /// The TLS 1.2 list assigned through `tls.DEFAULT_CIPHERS`, or else that of `--tls-cipher-list`.
     pub(crate) fn tls_default_ciphers(&self) -> Option<&[u8]> {
-        self.rare_data.get()?.tls_default_ciphers()
+        (self.rare_data.get())
+            .and_then(|rare| rare.tls_default_ciphers())
+            .or_else(|| bun_core::Global::TLS_CIPHER_LIST.get().map(|list| &**list))
     }
 
     /// Returns the `tls.setDefaultCACertificates()` list, or `None` if it was never called.
@@ -4548,12 +4552,17 @@ impl VirtualMachine {
         self.rare_data.get()?.tls_default_ca()
     }
 
-    /// Fills what `given` leaves out from `NODE_TLS_REJECT_UNAUTHORIZED` (clients only), `tls.DEFAULT_CIPHERS` and `tls.setDefaultCACertificates()`.
+    pub fn tls_versions_of_worker(&self) -> Option<[u16; 2]> {
+        self.worker_ref()?.limits.tls_versions
+    }
+
+    /// Fills what `given` leaves out from the flags of a Worker, `NODE_TLS_REJECT_UNAUTHORIZED` (clients only), `tls.DEFAULT_CIPHERS` and `tls.setDefaultCACertificates()`.
     pub fn tls_config(
         &self,
-        given: bun_http::ssl_config::Builder,
+        mut given: bun_http::ssl_config::Builder,
         role: TlsRole,
     ) -> bun_http::ssl_config::SSLConfig {
+        given.fill_versions(self.tls_versions_of_worker().unwrap_or_default());
         let reject_unauthorized = given
             .reject_unauthorized
             .unwrap_or_else(|| role == TlsRole::Server || self.get_tls_reject_unauthorized());
@@ -4571,9 +4580,11 @@ impl VirtualMachine {
             .map_or(0, |rare| rare.tls_defaults_version.get())
     }
 
-    /// Returns true if `tls.DEFAULT_CIPHERS` or `tls.setDefaultCACertificates()` overrides what a client with no TLS options uses.
+    /// Returns true if a flag, `tls.DEFAULT_CIPHERS` or `tls.setDefaultCACertificates()` overrides what a client with no TLS options uses.
     pub fn tls_client_defaults_set(&self) -> bool {
-        self.tls_default_ciphers().is_some() || self.tls_default_ca().is_some()
+        self.tls_default_ciphers().is_some()
+            || self.tls_default_ca().is_some()
+            || (self.tls_versions_of_worker()).is_some_and(|it| it != [0; 2])
     }
 
     /// Registers a spawned subprocess with the auto-killer.

@@ -403,6 +403,13 @@ fn message(parts: &[&[u8]]) -> Option<Vec<u8>> {
     Some(parts.concat())
 }
 
+/// Earlier versions of Node have these. To skip one like other unknown options is to run without it.
+pub(crate) const REMOVED_RESTRICTIONS: [&[u8]; 3] = [
+    b"experimental-permission",
+    b"experimental-policy",
+    b"policy-integrity",
+];
+
 /// `OptionsParser::Parse`
 pub(crate) fn parse(words: &[&[u8]], source: Source) -> Parsed {
     parse_words(words, source, false)
@@ -537,7 +544,11 @@ fn parse_words(words: &[&[u8]], source: Source, mut runs_node_runner: bool) -> P
                 }
                 continue;
             }
-            if found.is_none() && skips_unknown && name.iter().all(u8::is_ascii_graphic) {
+            if found.is_none()
+                && skips_unknown
+                && name.iter().all(u8::is_ascii_graphic)
+                && !(is_node() && REMOVED_RESTRICTIONS.contains(&&name[2..]))
+            {
                 if attached.is_none() && remaining.front().is_some_and(|next| next[0] != b'-') {
                     remaining.pop_front();
                 }
@@ -1013,9 +1024,6 @@ pub(crate) fn load_as_node() -> CommandLineOfNode {
     }
     check_command_line();
     let of_bun_options = &words[..bun_core::bun_options_argc().min(words.len())];
-    crate::permission::refuse_flag_among_quotes(
-        (of_bun_options.iter()).filter_map(|word| word.strip_prefix(b"--")),
-    );
     let is_known = |word: &[u8]| {
         let name = without_value(word);
         is_v8_flag(word) || find(&normalize(name)).is_some() || of_bun_options.contains(&word)
@@ -1475,6 +1483,36 @@ pub(crate) const TLS_VERSIONS: [&str; 6] = [
     "--tls-max-v1.2",
     "--tls-max-v1.3",
 ];
+
+/// The minimum and the maximum, 0 without a flag. The widest bound wins, and one on the command line takes the
+/// place of the one in `NODE_OPTIONS`.
+#[optimize(size)]
+pub(crate) fn tls_versions(
+    is_on: &dyn Fn(&'static str) -> bool,
+    is_on_command_line: &dyn Fn(&'static str) -> bool,
+) -> [u16; 2] {
+    use bun_boringssl_sys::{TLS1_1_VERSION, TLS1_2_VERSION, TLS1_3_VERSION, TLS1_VERSION};
+    let [min0, min1, min2, min3, max2, max3] = TLS_VERSIONS;
+    let minimums = [
+        (min0, TLS1_VERSION),
+        (min1, TLS1_1_VERSION),
+        (min2, TLS1_2_VERSION),
+        (min3, TLS1_3_VERSION),
+    ];
+    let maximums = [(max3, TLS1_3_VERSION), (max2, TLS1_2_VERSION)];
+    [&minimums[..], &maximums].map(|flags| {
+        let mut given = flags.iter().filter(|it| is_on(it.0));
+        let of_command_line = given.clone().find(|it| is_on_command_line(it.0));
+        (of_command_line.or_else(|| given.next())).map_or(0, |it| it.1)
+    })
+}
+
+#[cold]
+pub(crate) fn is_on_command_line(name: &'static str) -> bool {
+    removable_body!(NodeOptions, ReturnDefault, {
+        Options(&process_settings()[preset().len()..]).flag(name)
+    })
+}
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum Flag {

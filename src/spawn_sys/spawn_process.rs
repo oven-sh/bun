@@ -921,6 +921,15 @@ pub fn spawn_process_posix(
         }
     }
 
+    let caller = envp.and_then(|envp| bun_core::env_var::caller_to_add(envp.unterminated()));
+    let mut envp_with_caller;
+    let envp = match envp {
+        Some(envp) if caller.is_some() => {
+            envp_with_caller = [envp.unterminated(), &[caller]].concat();
+            Some(CStrList::from_unterminated(&mut envp_with_caller))
+        }
+        envp => envp,
+    };
     let argv0 = options.argv0.or_else(|| argv.first());
     let argv0_cstr = argv0.expect("argv[0] is required").to_cstr();
     let spawn_result = posix_spawn::spawn_z(argv0_cstr, Some(&actions), Some(&attr), argv, envp);

@@ -265,10 +265,7 @@ fn label_of(index: usize) -> Vec<u8> {
 
 fn bootstrap_flag_name(flag: &[u8]) -> &[u8] {
     let text = flag.strip_prefix(b"--").unwrap_or(flag);
-    // `append_options_env` leaves a quoted value in the option's word.
-    let name_end = text
-        .iter()
-        .position(|byte| *byte == b'=' || byte.is_ascii_whitespace());
+    let name_end = bun_core::strings::index_of_char_usize(text, b'=');
     &text[..name_end.unwrap_or(text.len())]
 }
 
@@ -358,11 +355,6 @@ fn read_option_words(words: &[&[u8]]) -> ExecArgvOptions {
     };
     for flag in words.iter().filter(needs_library) {
         let label = [&b"--"[..], bootstrap_flag_name(flag)].concat();
-        add_requirement(&mut requirements, RuntimeRequirement::WholeRuntime, label);
-    }
-    let mut names = words.iter().filter_map(|word| word.strip_prefix(b"--"));
-    if names.any(crate::permission::is_flag_among_quotes) {
-        let label = b"--permission".to_vec();
         add_requirement(&mut requirements, RuntimeRequirement::WholeRuntime, label);
     }
     let options = walk_option_words(words);
@@ -481,6 +473,15 @@ pub(crate) fn split_option_words(options: &[u8]) -> Vec<Vec<u8>> {
     let mut words = vec![OptionWord(Vec::new())];
     bun_core::append_options_env(options, &mut words);
     words.into_iter().skip(1).map(|word| word.0).collect()
+}
+
+/// The words of `process.execArgv`: those of `BUN_OPTIONS`, then the built-in ones.
+pub(crate) fn exec_argv_of_executable(built_in: &[u8]) -> Vec<Vec<u8>> {
+    let options =
+        bun_core::env_var::BUN_OPTIONS::get().filter(|_| bun_core::bun_options_argc() > 0);
+    let mut words = split_option_words(options.unwrap_or_default());
+    words.extend(bun_core::strings::tokenize_any(built_in, b" \t\n\r").map(<[u8]>::to_vec));
+    words
 }
 
 pub(crate) fn read_exec_argv(exec_argv: &[u8]) -> ExecArgvOptions {

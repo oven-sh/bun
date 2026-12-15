@@ -620,6 +620,11 @@ function releaseTransport(transport: SocketInstance) {
   // end() of the engine, closes at the FIN of its peer and reports its own errors until then.
   transport.removeAllListeners(kReadError);
 }
+// Runs before the TLS engine gets the bytes. The pause of _destroy() does not always hold them back: _read() lifts it,
+// and the loop reads a paused socket to its end at an error.
+function onCiphertext(wrapped, tlsSocket) {
+  if (wrapped.destroyed) tlsSocket.destroy();
+}
 // The wrapped socket reports nothing and closes with the TLS socket: https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L676-L688
 function closeWithTLSSocket(self, raw) {
   const tlsSocket = raw[kAdoptedTLSRaw];
@@ -1028,7 +1033,7 @@ const SocketHandlers = {
     if (!self || isOfEarlierConnection(self, socket)) return;
     self._unrefTimer();
     // TLS took over the fd; the wrapped socket reads nothing: https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L723-L727
-    if (socket[kAdoptedTLSRaw]) return;
+    if (socket[kAdoptedTLSRaw]) return onCiphertext(self, socket[kAdoptedTLSRaw]);
     if (self[kDestroyOnRead]) {
       $debug("DATA on a socket that must receive nothing - destroying it");
       self.destroy();
@@ -1690,7 +1695,7 @@ const OnreadHandlers = {
     const self = socket.data;
     if (!self || isOfEarlierConnection(self, socket)) return;
     self._unrefTimer();
-    if (socket[kAdoptedTLSRaw]) return;
+    if (socket[kAdoptedTLSRaw]) return onCiphertext(self, socket[kAdoptedTLSRaw]);
     const tail = self[kOnreadTail];
     if (tail !== undefined) {
       self[kOnreadTail] = Buffer.concat([tail, buffer]);

@@ -1,5 +1,5 @@
 use core::ffi::c_void;
-use core::ptr;
+use core::ptr::{self, NonNull};
 
 use crate::{
     ComptimeStringMapExt as _, JSGlobalObject, JSType, JSValue, JsResult, ProtectedJSValue,
@@ -115,6 +115,9 @@ unsafe extern "C" {
     fn JSC__ArrayBuffer__deref(self_: *mut JSCArrayBuffer);
     // safe: by-value `JSValue`; no-op for non-buffer values.
     safe fn JSC__JSValue__unpinArrayBuffer(v: JSValue);
+    // safe: the address is only a key.
+    safe fn Bun__HeldVectors__hold(vector: NonNull<u8>);
+    safe fn Bun__HeldVectors__release(vector: NonNull<u8>);
     // safe: by-value `JSValue`; false for non-buffer values.
     safe fn JSC__JSValue__isNonSharedWasmMemory(v: JSValue) -> bool;
     safe fn JSC__JSValue__canBeFreedWhilePinned(v: JSValue) -> bool;
@@ -424,6 +427,34 @@ impl ArrayBuffer {
 // PinnedArrayBuffer
 // ──────────────────────────────────────────────────────────────────────────
 
+/// Keeps the bytes of a view that has no ArrayBuffer to pin from being freed after a transfer (HeldVectors.h).
+/// It does not root the view. Constructed and dropped on the JS thread.
+pub struct HeldVector(NonNull<u8>);
+
+impl HeldVector {
+    /// `vector` is where the view starts.
+    pub fn new(vector: *const u8) -> Option<Self> {
+        let vector = NonNull::new(vector.cast_mut())?;
+        Bun__HeldVectors__hold(vector);
+        Some(Self(vector))
+    }
+
+    /// `None` if [`JSValue::as_pinned_arraybuffer`], which made `buffer`, pinned it, or if it is detached.
+    #[inline]
+    pub fn unless_pinned(buffer: &ArrayBuffer) -> Option<Self> {
+        match buffer.pinned {
+            true => None,
+            false => Self::new(buffer.ptr),
+        }
+    }
+}
+
+impl Drop for HeldVector {
+    fn drop(&mut self) {
+        Bun__HeldVectors__release(self.0);
+    }
+}
+
 /// A JS ArrayBuffer/view whose backing store is pinned (cannot be detached or
 /// moved) for as long as this value lives; [`root`](Self::root) additionally
 /// GC-roots the cell. `Drop` releases what was taken. Constructed and dropped on the JS
@@ -431,7 +462,8 @@ impl ArrayBuffer {
 pub struct PinnedArrayBuffer {
     buffer: ArrayBuffer,
     rooted: bool,
-    /// Set when [`copy_if_freeable_while_pinned`](Self::copy_if_freeable_while_pinned) or
+    _held: Option<HeldVector>,
+    /// Set when [`snapshot`](Self::snapshot) or
     /// [`write_to_scratch_if_wasm`](Self::write_to_scratch_if_wasm) replaced the JS storage.
     /// Boxed because it is rare and this struct is moved by value on hot paths.
     copy: Option<Box<NativeCopy>>,
@@ -470,6 +502,7 @@ impl PinnedArrayBuffer {
                 .filter(ArrayBuffer::is_detached)?,
         };
         Some(Self {
+            _held: HeldVector::unless_pinned(&buffer),
             buffer,
             rooted: false,
             copy: None,
@@ -514,7 +547,7 @@ impl PinnedArrayBuffer {
     }
 
     /// Copies the bytes, and later reads use the copy. Returns `false` if the copy can't be allocated.
-    pub fn snapshot(&mut self, global: &JSGlobalObject) -> bool {
+    fn snapshot(&mut self, global: &JSGlobalObject) -> bool {
         self.copy_bytes(|len| global.vm().report_extra_memory(len))
     }
 

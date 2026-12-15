@@ -10,6 +10,10 @@ use bun_jsc::{
 };
 use bun_lsquic_sys as lsquic;
 
+use crate::api::h2::connection::Role;
+use crate::api::h2::field_checks::{BlockKind, FieldChecks, Section};
+use bun_http_types::h2::fields::{has_edge_whitespace, is_malformed_name};
+
 use super::endpoint::alloc_exposed_array_buffer;
 use super::session::{
     H3_INTERNAL_ERROR, H3_REQUEST_REJECTED, Initiator, QuicSession, SessionEvent,
@@ -169,6 +173,8 @@ pub(crate) struct QuicStream {
     was_pending: Cell<bool>,
     wrote_to_lsquic: Cell<bool>,
     headers_received: Cell<bool>,
+    trailers_received: Cell<bool>,
+    host_received: Cell<bool>,
     /// The content-length of the request this server stream carries.
     request_length: Cell<Option<u64>>,
     headers_sent: Cell<bool>,
@@ -217,6 +223,8 @@ impl QuicStream {
             was_pending: Cell::new(false),
             wrote_to_lsquic: Cell::new(false),
             headers_received: Cell::new(false),
+            trailers_received: Cell::new(false),
+            host_received: Cell::new(false),
             request_length: Cell::new(None),
             headers_sent: Cell::new(false),
             headers_refused: Cell::new(false),
@@ -1299,30 +1307,57 @@ pub(super) extern "C" fn on_stream_read(qs: &QuicStream, stream: &lsquic::Stream
     // Returns false if a malformed header block reset the stream.
     let claim_header_sets = || -> bool {
         while let Some(hset) = stream.take_header_set() {
-            let pairs = hset.pairs();
-            let field = |name: &[u8]| {
-                let mut fields = pairs.as_chunks::<2>().0.iter();
-                fields.find(|kv| kv[0] == name).map(|kv| kv[1].as_slice())
-            };
-            let has_status = field(b":status").map(|status| matches!(status, [b'1', _, _]));
-            // A :status in a request is malformed: node's nghttp3 resets the
-            // stream (RFC 9114 §4.1.2), and routing it to `oninfo` would leave
-            // the request unanswered until the idle timeout.
             let peer_is_client = qs.session_ref().is_some_and(|s| s.is_server());
-            if peer_is_client && has_status.is_some() {
+            let is_trailer = qs.headers_received.get();
+            let (role, head) = match peer_is_client {
+                true => (Role::Server, Section::Request),
+                false => (Role::Client, Section::Response),
+            };
+            let mut checks = FieldChecks::new(
+                BlockKind {
+                    role,
+                    section: if is_trailer { Section::Trailers } else { head },
+                    connect_protocol_enabled: (qs.session_ref())
+                        .is_some_and(|s| s.is_connect_protocol_enabled()),
+                    strict_whitespace: true,
+                    // The shim has marked what is over the limits.
+                    max_list_size: usize::MAX,
+                    max_fields: usize::MAX,
+                },
+                qs.host_received.get(),
+                qs.trailers_received.replace(is_trailer),
+            );
+            let mut pairs: Vec<Vec<u8>> = Vec::new();
+            let mut fields = hset.pairs().into_iter();
+            while let (Some(mut name), Some(value)) = (fields.next(), fields.next()) {
+                let is_over_limit = name.pop() == Some(b'-');
+                // NGHTTP3_ERR_REMOVE_HTTP_HEADER
+                let is_ignored = !name.starts_with(b":")
+                    && !name.iter().any(u8::is_ascii_uppercase)
+                    && (is_malformed_name(&name) || has_edge_whitespace(&value));
+                // lsquic checks the body against the last one, however it is written.
+                checks.malformed |= name == b"content-length" && is_ignored;
+                // It would count as present and not be delivered.
+                let has_authority = || pairs.iter().step_by(2).any(|it| it == b":authority");
+                checks.malformed |= is_over_limit
+                    && (name.starts_with(b":")
+                        || (name == b"host" && peer_is_client && !is_trailer && !has_authority()));
+                if !is_ignored && checks.accept(&name, &value) && !is_over_limit {
+                    pairs.extend([name, value]);
+                }
+            }
+            checks.finish();
+            qs.host_received.set(checks.saw_host);
+            if checks.malformed {
                 qs.reset_malformed();
                 return false;
             }
             // 1xx interim responses are HINTS (RFC 9114 §4.1).
-            let is_interim = has_status.unwrap_or(false);
-            let kind = if is_interim {
+            let kind = if checks.informational {
                 QUIC_STREAM_HEADERS_KIND_HINTS
             } else if qs.mark_headers_received() {
                 if peer_is_client {
-                    qs.request_length.set(
-                        field(b"content-length")
-                            .and_then(bun_http_types::parse_content_length_strict),
-                    );
+                    qs.request_length.set(checks.content_length);
                 }
                 QUIC_STREAM_HEADERS_KIND_INITIAL
             } else {
@@ -1357,6 +1392,10 @@ pub(super) extern "C" fn on_stream_read(qs: &QuicStream, stream: &lsquic::Stream
         }
         let n = stream.read(buf);
         match n {
+            1.. if qs.trailers_received.get() => {
+                qs.reset_malformed();
+                break;
+            }
             n if n > 0 => {
                 qs.push_inbound(&buf[..n as usize], false);
                 got_any = true;

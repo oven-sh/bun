@@ -402,7 +402,6 @@ class Debugger {
   // /json discovery endpoints are served.
   #nodeInspector = false;
   #executionContextId: number;
-  #openedBySignal = false;
   #cdpPathname?: string;
   #cdpHost?: string;
   #enableNodeCDP = false;
@@ -473,10 +472,6 @@ class Debugger {
     }
 
     this.#url = parseUrl(url);
-    if (isNodeInspector) {
-      this.#openedBySignal = this.#url.hash !== "";
-      this.#url.hash = "";
-    }
     if (enableNodeCDP && !url.includes("/")) {
       const { getOptionValue, getOptionWords } = require("internal/options");
       if (getOptionWords().some(word => word.startsWith("--inspect-port") || word.startsWith("--debug-port"))) {
@@ -668,7 +663,13 @@ class Debugger {
 
   #fetch(request: Request, server: $Node.NativeHTTPServer): Response | undefined {
     const { method, url, headers } = request;
-    const { pathname } = new URL(url);
+    // Without a usable Host, it is only the path.
+    const pathname = URL.parse(url)?.pathname;
+    if (pathname === undefined) {
+      return new Response(null, {
+        status: 400, // Bad Request
+      });
+    }
 
     if (method !== "GET") {
       return new Response(null, {
@@ -698,11 +699,9 @@ class Debugger {
         // vscode-js-debug) to find the WebSocket URL. Served whenever a
         // CDP endpoint exists, as Node does.
         if ((this.#nodeInspector || this.#cdpPathname) && this.#publishesUid(server.requestIP(request)?.address)) {
-          if ((this.#cdpPathname || this.#openedBySignal) && !mayListTarget(headers, this.#url!.hostname)) {
-            return new Response(null, {
-              status: 403, // Forbidden
-            });
-          }
+          // What a page embeds (script, image, frame) comes without an Origin.
+          const site = headers.get("Sec-Fetch-Site");
+          if (site && site !== "none") return new Response(null, { status: 403 });
           return Response.json(this.#nodeInspectorTargets(headers.get("Host")));
         }
         break;
@@ -772,7 +771,6 @@ class Debugger {
         this.#willBreakOnStart,
         this.#executionContextId,
       );
-      if (isCDP) adapter.emulateThrowOnSideEffect();
       if (require("internal/options").getOptionValue("--experimental-worker-inspection")) {
         adapter.reportWorkersAsTargets();
       }
@@ -1074,13 +1072,14 @@ function isHostAllowed(host: string | null, expectedHostname: string): boolean {
   } catch {
     return false;
   }
-  if (hostname === expectedHostname || hostname === "localhost" || hostname === "localhost6") {
+  if (hostname === expectedHostname || hostname === "localhost") {
     return true;
   }
+  // The unspecified addresses may lead to another host first: https://github.com/nodejs/node/blob/v26.12.1/src/inspector_socket.cc#L170-L240
   if (hostname.startsWith("[") && hostname.endsWith("]")) {
-    return true;
+    return !/^\[::(ffff:[\da-f]{1,2}:[\da-f]+)?]$/.test(hostname);
   }
-  return /^\d{1,3}(\.\d{1,3}){3}$/.test(hostname);
+  return /^(?!0\.)\d{1,3}(\.\d{1,3}){3}$/.test(hostname);
 }
 
 function isAddressOfThisMachine(address: string | undefined): boolean {
@@ -1093,25 +1092,6 @@ function isAddressOfThisMachine(address: string | undefined): boolean {
     Object.values(require("node:os").networkInterfaces()).some(entries =>
       entries!.some(entry => entry.address === address),
     )
-  );
-}
-
-// The list of --inspect holds the path of its CDP endpoint.
-// https://github.com/nodejs/node/blob/v26.12.1/src/inspector_socket.cc#L170-L240
-function mayListTarget(headers: Headers, expectedHostname: string): boolean {
-  const site = headers.get("Sec-Fetch-Site");
-  if (site && site !== "none") {
-    return false;
-  }
-  const host = headers.get("Host");
-  if (!host) {
-    return true;
-  }
-  const { hostname } = new URL(`ws://${host}`);
-  return (
-    hostname === expectedHostname ||
-    hostname === "localhost" ||
-    /^(?!0\.)\d{1,3}(\.\d{1,3}){3}$|^\[(?!::])/.test(hostname)
   );
 }
 

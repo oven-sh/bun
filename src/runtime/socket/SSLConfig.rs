@@ -53,9 +53,16 @@ fn zero_transcoded(utf8: &mut bun_core::Utf8Bytes<'_>) {
     }
 }
 
+/// The C string would end at a NUL, and what the lists behind it revoke would be accepted.
+pub(crate) fn whole_crl(bytes: &[u8]) -> SensitiveCString {
+    let parts: Vec<&[u8]> = bun_core::strings::split(bytes, b"\0").collect();
+    SensitiveCString::new(&parts.join(&b'\n'))
+}
+
 fn read_from_blob(
     global: &JSGlobalObject,
     blob: &Blob,
+    is_crl: bool,
 ) -> Result<SensitiveCString, ReadFromBlobError> {
     let store = blob
         .store
@@ -67,10 +74,13 @@ fn read_from_blob(
         _ => return Err(ReadFromBlobError::NotAFile),
     };
     let mut fs = node_fs::NodeFS::default();
-    let read_args = node_fs::args::ReadFile {
+    let mut read_args = node_fs::args::ReadFile {
         path: file.pathlike.clone(),
         ..Default::default()
     };
+    if is_crl {
+        read_args.encoding = crate::node::Encoding::Buffer;
+    }
     let maybe = fs.read_file_with_options(
         &read_args,
         node_fs::Flavor::Sync,
@@ -82,8 +92,13 @@ fn read_from_blob(
             return Err(global.throw_value(err.to_js(global)).into());
         }
     };
-    let node_fs::ret::ReadFileWithOptions::NullTerminated(contents) = result else {
-        unreachable!("ReadFileStringType::NullTerminated always yields the NullTerminated variant");
+    let contents = match result {
+        node_fs::ret::ReadFileWithOptions::NullTerminated(contents) => contents,
+        node_fs::ret::ReadFileWithOptions::Bytes(crl) => {
+            let crl = node_fs::StringOrBytes::Bytes(crl);
+            (!crl.slice().is_empty()).then(|| whole_crl(crl.slice()))
+        }
+        _ => unreachable!("ReadFileStringType::NullTerminated yields no other string"),
     };
     contents.ok_or(ReadFromBlobError::EmptyFile)
 }
@@ -343,7 +358,8 @@ fn handle_file_for_field(
     field: &'static str,
     file: &generated::TLSOptionsFile,
 ) -> JsResult<CStrSlice> {
-    handle_file(global, file).map_err(|error| throw_read_error(global, field, &error))
+    handle_file(global, file, field == "crl")
+        .map_err(|error| throw_read_error(global, field, &error))
 }
 
 fn throw_read_error(
@@ -396,7 +412,7 @@ fn certificates(
         Ok::<_, ReadFromBlobError>(match file {
             SingleFile::String(string) => CertificateText::String(string.to_utf8()),
             SingleFile::Buffer(buffer) => CertificateText::Buffer(buffer.as_array_buffer()),
-            SingleFile::File(blob) => CertificateText::File(read_from_blob(global, blob)?),
+            SingleFile::File(blob) => CertificateText::File(read_from_blob(global, blob, false)?),
         })
     };
     let texts = match file {
@@ -418,6 +434,7 @@ fn certificates(
 fn handle_file(
     global: &JSGlobalObject,
     file: &generated::TLSOptionsFile,
+    is_crl: bool,
 ) -> Result<CStrSlice, ReadFromBlobError> {
     let single = handle_single_file(
         global,
@@ -427,9 +444,10 @@ fn handle_file(
             generated::TLSOptionsFile::Buffer(val) => SingleFile::Buffer(val),
             generated::TLSOptionsFile::File(val) => SingleFile::File(val),
             generated::TLSOptionsFile::Array(list) => {
-                return handle_file_array(global, list);
+                return handle_file_array(global, list, is_crl);
             }
         },
+        is_crl,
     )?;
     Ok(Some(vec![single].into_boxed_slice()))
 }
@@ -437,13 +455,14 @@ fn handle_file(
 fn handle_file_array(
     global: &JSGlobalObject,
     elements: &[generated::TLSOptionsSingleFile],
+    is_crl: bool,
 ) -> Result<CStrSlice, ReadFromBlobError> {
     if elements.is_empty() {
         return Ok(None);
     }
     let mut result = Vec::with_capacity(elements.len());
     for elem in elements {
-        result.push(handle_single_file(global, elem.into())?);
+        result.push(handle_single_file(global, elem.into(), is_crl)?);
     }
     Ok(Some(result.into_boxed_slice()))
 }
@@ -468,13 +487,18 @@ impl<'a> From<&'a generated::TLSOptionsSingleFile> for SingleFile<'a> {
 fn handle_single_file(
     global: &JSGlobalObject,
     file: SingleFile<'_>,
+    is_crl: bool,
 ) -> Result<SensitiveCString, ReadFromBlobError> {
     match file {
+        SingleFile::String(string) if is_crl => Ok(whole_crl(string.to_utf8().slice())),
+        SingleFile::Buffer(buffer) if is_crl => {
+            Ok(whole_crl(buffer.as_array_buffer().byte_slice()))
+        }
         SingleFile::String(string) => Ok(from_string(string)),
         SingleFile::Buffer(jsc_buffer) => {
             let buffer: jsc::ArrayBuffer = jsc_buffer.as_array_buffer();
             Ok(SensitiveCString::new(buffer.byte_slice()))
         }
-        SingleFile::File(blob) => read_from_blob(global, blob),
+        SingleFile::File(blob) => read_from_blob(global, blob, is_crl),
     }
 }

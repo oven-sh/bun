@@ -97,9 +97,7 @@ function open(port?: number, host?: string, wait?: boolean) {
   const hostname = typeof host === "string" && host.length > 0 ? host : "127.0.0.1";
   // Bracket bare IPv6 hosts so they survive URL parsing.
   const hostPart = hostname.includes(":") && !hostname.startsWith("[") ? `[${hostname}]` : hostname;
-  // From startInspectorForSignal() in BunProcess.cpp. The fragment is for internal/debugger.ts, which drops it.
-  const fragment = arguments[3] === true ? "#signal" : "";
-  const requestedUrl = `ws://${hostPart}:${portNumber}/${globalThis.crypto.randomUUID()}${fragment}`;
+  const requestedUrl = `ws://${hostPart}:${portNumber}/${globalThis.crypto.randomUUID()}`;
 
   const disposable = {
     __proto__: null,
@@ -1124,7 +1122,6 @@ class Session extends EventEmitter {
       undefined,
       Bun.isMainThread ? 1 : require("node:worker_threads").threadId + 1,
     );
-    adapter.emulateThrowOnSideEffect();
     inProcessAdapters.add(adapter);
     this.#adapter = adapter;
     return adapter;

@@ -210,7 +210,7 @@ static bool deferShutdownUntilResponseDrains(us_socket_t* socket)
 {
     auto* asyncSocket = reinterpret_cast<uWS::AsyncSocket<SSL>*>(socket);
     auto* httpResponseData = reinterpret_cast<uWS::NodeHttpResponseData<SSL>*>(us_socket_ext(socket));
-    if (asyncSocket->getBufferedAmount() == 0) {
+    if (asyncSocket->hasFullyDrained()) {
         /* No response bytes to wait for: the caller ends the write side. */
         httpResponseData->state |= uWS::HttpResponseData<SSL>::HTTP_NODE_HALF_CLOSED;
         return false;

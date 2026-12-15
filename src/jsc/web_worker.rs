@@ -471,7 +471,9 @@ impl WebWorker {
         let own_node_options = (plan.has_own_node_options)
             .then(|| plan.env.given(b"NODE_OPTIONS"))
             .flatten()
-            .filter(|_| parent.standalone_module_graph.is_none() && bun_core::env_var::is_trusted())
+            .filter(|_| {
+                parent.standalone_module_graph.is_none() && bun_core::env_var::is_trusted_by_node()
+            })
             .filter(|text| {
                 let of_process = || {
                     bun_core::getenv_z(bun_core::env_var::NODE_OPTIONS.key()).unwrap_or_default()
@@ -492,16 +494,21 @@ impl WebWorker {
         let node_options = own_node_options.or_else(|| parent_node_options.map(Box::from));
         let (mut cpu_profiler, mut heap_profiler) = (None, None);
         if own_exec_argv.is_none() && is_node_worker {
+            // Without a folder, the profile would go to the working directory.
+            let can_write_to =
+                |dir: &[u8]| bun_core::env_var::is_trusted() || bun_paths::is_absolute(dir);
             // Under the name that the parent was given, one profile would overwrite the other.
             let parent_cpu_profiler = parent.cpu_profiler_config.take();
-            cpu_profiler = parent_cpu_profiler.clone().map(|config| CPUProfilerConfig {
-                name: Box::default(),
-                ..config
-            });
+            cpu_profiler = (parent_cpu_profiler.clone())
+                .filter(|config| can_write_to(&config.dir))
+                .map(|config| CPUProfilerConfig {
+                    name: Box::default(),
+                    ..config
+                });
             parent.cpu_profiler_config.set(parent_cpu_profiler);
             let parent_heap_profiler = parent.heap_profiler_config.take();
             heap_profiler = (parent_heap_profiler.clone())
-                .filter(|config| config.sampling_interval.is_some())
+                .filter(|config| config.sampling_interval.is_some() && can_write_to(&config.dir))
                 .map(|config| HeapProfilerConfig {
                     name: Box::default(),
                     ..config
@@ -1524,6 +1531,15 @@ fn resolve_entry_point_specifier<'s>(
         } else {
             return Err(Unresolved::Because("Blob URL is missing"));
         }
+    }
+
+    if parent.standalone_module_graph.is_some()
+        && !bun_core::env_var::is_trusted()
+        && !bun_paths::is_absolute(str)
+    {
+        return Err(Unresolved::Because(
+            "An executable with setuid, setgid or file capabilities, or with BUN_UNTRUSTED_CALLER set, does not load code from the working directory",
+        ));
     }
 
     let log = parent.log;

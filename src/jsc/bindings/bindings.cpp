@@ -4189,13 +4189,9 @@ bool JSC__JSValue__asArrayBuffer(
 // an ArrayBuffer just to pin it registers the bytes with the heap a second
 // time and, because ArrayBuffers are only reclaimed by full collections,
 // turns every threadpool fs/zlib/crypto op over a fresh Buffer into full-GC
-// pressure. Such a view cannot be detached without JS first touching
-// `.buffer`. Known gap: if JS does that mid-op, the new ArrayBuffer is
-// unpinned, so `transfer(0)` frees the storage at once and a same-length
-// `transfer()` frees it when the new owner is collected.
-// The caller keeps the returned kind and only calls unpin for `Pinned`; a
-// held view is kept alive by the caller's own root, and nothing here needs
-// undoing for it.
+// pressure. JS can still give such a view an ArrayBuffer and transfer it.
+// The caller keeps the returned kind and only calls unpin for `Pinned`. For
+// `Held` it roots the view and keeps a `HeldVector` (see HeldVectors.h).
 enum class PinKind : uint8_t { None = 0,
     Pinned = 1,
     Held = 2 };
@@ -4340,8 +4336,8 @@ CPP_DECL void JSC__JSValue__arrayBufferExtent(JSC::EncodedJSValue v, uint8_t** o
 //      should dupe `out_ptr[0..out_len]`; no unpin.
 //   2  Pinned an existing ArrayBuffer; caller MUST `unpinArrayBuffer(v)`
 //      when done.
-//   3  Held: a bufferless OversizeTypedArray; nothing to unpin, caller roots
-//      the value for the duration as it already does for 2.
+//   3  Held: a bufferless OversizeTypedArray; nothing to unpin, caller keeps a
+//      `HeldVector` and roots the value for the duration as it already does for 2.
 //
 // `out_ptr`/`out_len` describe the VIEW's byte range (offset+length).
 CPP_DECL int32_t JSC__JSValue__borrowBytesForOffThread(JSC::EncodedJSValue v, const uint8_t** out_ptr, size_t* out_len)
@@ -5065,9 +5061,8 @@ extern "C" [[ZIG_EXPORT(zero_is_throw)]] JSC::EncodedJSValue JSC__JSValue__getDi
     if (auto* name = vm.hasCompiledCode() ? JSC::AOT::PropertyWalk::tryFindName(vm, { byteCast<Latin1Character>(arg1), arg2 }) : nullptr)
         return JSC::JSValue::encode(Bun::getIfPropertyExistsPrototypePollutionMitigationUnsafe(vm, globalObject, object, JSC::PropertyName(name)));
 
-    // Since Identifier might not ref the string, we need to ensure it doesn't get deref'd until this function returns
-    const auto propertyString = String(StringImpl::createWithoutCopying({ byteCast<Latin1Character>(arg1), arg2 }));
-    const auto identifier = JSC::Identifier::fromString(vm, propertyString);
+    // Copies a name that is new: a Proxy's trap can keep it.
+    const auto identifier = JSC::Identifier::fromString(vm, std::span { byteCast<Latin1Character>(arg1), arg2 });
     const auto property = JSC::PropertyName(identifier);
 
     return JSC::JSValue::encode(Bun::getIfPropertyExistsPrototypePollutionMitigationUnsafe(vm, globalObject, object, property));

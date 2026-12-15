@@ -3180,3 +3180,41 @@ test("workers concurrently resolve the same files through a symlinked directory"
   }
   expect(await bunRun(join(String(dir), "entry.cjs"))).toSpawn(String((symlinkCount * fileCount) / 2));
 });
+
+it.concurrent("a null byte in a path of package.json or tsconfig.json names nothing", async () => {
+  using dir = tempDir("resolve-null-byte", {
+    "package.json": JSON.stringify({ imports: { "#imports": "./a\0b/index.js" } }),
+    "tsconfig.json": JSON.stringify({ extends: "./base.json\0b", compilerOptions: { baseUrl: "." } }),
+    "base.json": JSON.stringify({ compilerOptions: { paths: { extends: ["./a/index.js"] } } }),
+    "paths/tsconfig.json": JSON.stringify({ compilerOptions: { paths: { paths: ["../a\0b"] } } }),
+    "paths/index.js": `module.exports = require.resolve("paths");`,
+    "a/index.js": "",
+    "node_modules/main/package.json": JSON.stringify({ main: "./a\0b" }),
+    "node_modules/main/a/index.js": "",
+    "node_modules/main/index.js": "",
+    "node_modules/esm/package.json": JSON.stringify({ module: "./a\0b/index.js" }),
+    "node_modules/esm/a/index.js": "",
+    "node_modules/exports/package.json": JSON.stringify({ exports: "./a\0b/index.js" }),
+    "node_modules/exports/a/index.js": "",
+    "index.js": `for (const name of ["main", "esm", "exports", "#imports", "extends", "./paths"]) {
+      try {
+        require(name);
+        console.log(require("node:path").relative(__dirname, require.resolve(name)).replaceAll("\\\\", "/"));
+      } catch (error) {
+        console.log(error.code);
+      }
+    }
+    Bun.build({ entrypoints: ["./a/index.js"], tsconfig: "./base.json\\0b", throw: false }).then(
+      ({ logs }) => console.log(logs[0].message.split('"')[0].trim()),
+    );`,
+  });
+  await using proc = Bun.spawn({ cmd: [bunExe(), "index.js"], env: bunEnv, cwd: String(dir), stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stdout.trim().split("\n")).toEqual([
+    "node_modules/main/index.js",
+    ...Array(5).fill("MODULE_NOT_FOUND"),
+    "Cannot find tsconfig file",
+  ]);
+  expect(stderr).toBe("");
+  expect(exitCode).toBe(0);
+});

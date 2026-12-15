@@ -1113,6 +1113,14 @@ static UTF8CString toCString(JSC::JSGlobalObject* globalObject, JSC::ThrowScope&
     return Bun::tryUTF8(globalObject, scope, string);
 }
 
+extern "C" bool Bun__canLoadLibrary(const char*);
+
+static void throwIfLibraryOfCaller(JSC::JSGlobalObject* globalObject, JSC::ThrowScope& scope, const UTF8CString& path)
+{
+    if (!Bun__canLoadLibrary(path.legacyCStringPointer())) [[unlikely]]
+        Bun::throwError(globalObject, scope, Bun::ErrorCode::ERR_DLOPEN_FAILED, "The path of a library must be absolute under setuid, setgid and file capabilities, or with BUN_UNTRUSTED_CALLER set"_s);
+}
+
 JSC_DEFINE_HOST_FUNCTION(jsSQLStatementSetCustomSQLite, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
@@ -1127,6 +1135,8 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementSetCustomSQLite, (JSC::JSGlobalObject * l
     auto requestedPath = toCString(lexicalGlobalObject, scope, "path"_s, sqliteStrValue);
     RETURN_IF_EXCEPTION(scope, {});
     Bun::Permission::check(lexicalGlobalObject, Bun::Permission::Scope::Addon);
+    RETURN_IF_EXCEPTION(scope, {});
+    throwIfLibraryOfCaller(lexicalGlobalObject, scope, requestedPath);
     RETURN_IF_EXCEPTION(scope, {});
 
 #if LAZY_LOAD_SQLITE
@@ -1277,6 +1287,8 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementLoadExtensionFunction, (JSC::JSGlobalObje
     }
 
     auto extensionPath = toCString(lexicalGlobalObject, scope, "extension"_s, extension);
+    RETURN_IF_EXCEPTION(scope, {});
+    throwIfLibraryOfCaller(lexicalGlobalObject, scope, extensionPath);
     RETURN_IF_EXCEPTION(scope, {});
     UTF8CString entryPoint;
     if (callFrame->argument(2).isString()) {

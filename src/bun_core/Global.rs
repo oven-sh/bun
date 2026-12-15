@@ -1,7 +1,7 @@
 #![allow(non_upper_case_globals, non_snake_case)]
 
 use core::ffi::{CStr, c_int};
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, Ordering};
 
 use const_format::{concatcp, formatcp};
 
@@ -830,6 +830,16 @@ const USER_AGENT_Z: &str = concatcp!(user_agent, "\0");
 /// A `const char*` to C++: a reference to an array is one pointer wide.
 #[unsafe(no_mangle)]
 static Bun__userAgent: &[u8; USER_AGENT_Z.len()] = USER_AGENT_Z.as_bytes().as_array().unwrap();
+
+/// The protocol versions that `--tls-min-v*` and `--tls-max-v*` ask for, 0 without. `openssl.cpp` reads them. `Relaxed`
+/// is enough: they are written while the arguments are parsed, before there is another thread.
+#[unsafe(no_mangle)]
+pub static Bun__Node__TLSMinVersion: AtomicU16 = AtomicU16::new(0);
+#[unsafe(no_mangle)]
+pub static Bun__Node__TLSMaxVersion: AtomicU16 = AtomicU16::new(0);
+
+/// `--tls-cipher-list` without the suites of TLS 1.3, which BoringSSL does not configure.
+pub static TLS_CIPHER_LIST: crate::Once<Box<[u8]>> = crate::Once::new();
 
 const CA_STORE_FLAGS: [&CStr; 3] = [c"--use-system-ca", c"--use-openssl-ca", c"--use-bundled-ca"];
 

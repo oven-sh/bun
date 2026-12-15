@@ -47,7 +47,16 @@ public:
         // The identifier of the Bun.ModuleGraph context whose script asked for the work, or 0 for
         // the realm's own: the completion of a stopped one is dropped.
         uint32_t graphContext { 0 };
+        // Other realms may wait for what this one's script asked for, and nothing else leads to it from a root.
+        JSC::JSGlobalObject* askingRealm { nullptr };
     };
+
+    template<typename Visitor> void visitRealmsWithImminentWork(Visitor& visitor)
+    {
+        Locker<Lock> holder { m_lock };
+        for (auto& pending : m_pendingTicketsKeepingEventLoopAlive.values())
+            visitor.appendUnbarriered(pending.askingRealm);
+    }
 
     // The only way out of the pending sets. Gives back the event loop ref that onAddPendingWork took.
     static std::optional<PendingWork> takePendingWork(WebCore::JSVMClientData*, JSC::DeferredWorkTimer::Ticket*);

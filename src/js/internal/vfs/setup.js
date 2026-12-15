@@ -621,6 +621,11 @@ function createVfsHandlers() {
 let originalDlopen;
 
 function loadFromCopy(bytes, load) {
+  if (!$bindgen("node_options_binding.bind.ts", "canKeepCodeInFiles")()) {
+    throw $ERR_DLOPEN_FAILED(
+      "A library in a virtual file system can't be loaded under setgid and file capabilities, or with BUN_UNTRUSTED_CALLER set, because the caller could change the copy",
+    );
+  }
   const fs = require("node:fs");
   const directory = fs.mkdtempSync(join(require("node:os").tmpdir(), "bun-vfs-"));
   const remove = () => {

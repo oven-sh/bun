@@ -1990,16 +1990,20 @@ impl<'a> HTTPClient<'a> {
         {
             return false;
         }
-        h3_alt_svc_enabled() && !self.flags.h3_alt_svc_failed
+        h3_alt_svc_enabled()
+            && !self.flags.h3_alt_svc_failed
+            && !self.has_tls_options_unsupported_by_h3()
     }
 
     /// QUIC only runs over TLS 1.3, where a `ciphers` list doesn't apply.
     fn has_tls_options_unsupported_by_h3(&self) -> bool {
-        self.tls_props.as_ref().is_some_and(|tls| {
-            let max = tls.get().ssl_max_version;
-            tls.get().ssl_ciphers.is_some()
-                || (max != 0 && max < i32::from(bun_boringssl_sys::TLS1_3_VERSION))
-        })
+        let tls = self.tls_props.as_ref().map(|tls| tls.get());
+        let max = match tls.map_or(0, |tls| tls.ssl_max_version) {
+            0 => i32::from(Global::Bun__Node__TLSMaxVersion.load(Ordering::Relaxed)),
+            max => max,
+        };
+        tls.is_some_and(|tls| tls.ssl_ciphers.is_some())
+            || (max != 0 && max < i32::from(bun_boringssl_sys::TLS1_3_VERSION))
     }
 
     pub(crate) fn first_call<const IS_SSL: bool>(

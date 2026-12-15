@@ -450,6 +450,7 @@ static void dispatchExitInternal(JSC::JSGlobalObject* globalObject, Process* pro
 }
 
 extern "C" BunString Bun__resolveEmbeddedNodeFile(const BunString*);
+extern "C" bool Bun__canLoadLibrary(const char*);
 #if OS(WINDOWS)
 extern "C" HMODULE Bun__LoadLibraryBunString(BunString*);
 #endif
@@ -668,6 +669,9 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Process_functionDlopen, __attribute__((
         }
         utf8 = *utf8_filename;
     }
+
+    if (!Bun__canLoadLibrary(utf8.legacyCStringPointer())) [[unlikely]]
+        return throwError(globalObject, scope, ErrorCode::ERR_DLOPEN_FAILED, "The path of a library must be absolute under setuid, setgid and file capabilities, or with BUN_UNTRUSTED_CALLER set"_s);
 
     // An init function can call process.dlopen() recursively, so save the outer call's pending registrations and restore them on return.
     auto outerNapiModules = std::exchange(globalObject->m_pendingNapiModules, {});
@@ -1405,11 +1409,8 @@ static NEVER_INLINE void startInspectorForSignal(Zig::GlobalObject* globalObject
     RETURN_IF_EXCEPTION(scope, );
     JSValue open = module.get(globalObject, Identifier::fromString(vm, "open"_s));
     RETURN_IF_EXCEPTION(scope, );
-    MarkedArgumentBuffer args;
-    for (JSValue arg : { jsUndefined(), jsUndefined(), jsUndefined(), jsBoolean(true) })
-        args.append(arg);
     scope.release();
-    JSC::call(globalObject, open, args, "inspector.open is not a function"_s);
+    JSC::call(globalObject, open, JSC::ArgList(), "inspector.open is not a function"_s);
 }
 
 extern "C" bool Bun__onSignalForJS(int signalNumber, Zig::GlobalObject* globalObject)
@@ -2619,6 +2620,8 @@ static void publishExecve(JSGlobalObject* globalObject, JSObject* hook, JSValue 
     RETURN_IF_EXCEPTION(scope, );
     RELEASE_AND_RETURN(scope, readArrayOfStrings(globalObject, env, "env"_s, envStorage));
 }
+
+extern "C" const char* Bun__callerToAdd(const char* const* environment, size_t length);
 #endif
 
 JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Process_functionExecve, __attribute__((minsize)), (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
@@ -2785,6 +2788,10 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Process_functionExecve, __attribute__((
     for (auto& s : envStorage)
         envp.append(const_cast<char*>(s.legacyCStringPointer()));
     envp.append(nullptr);
+    if (const char* caller = Bun__callerToAdd(envp.begin(), envp.size())) [[unlikely]] {
+        envp.last() = const_cast<char*>(caller);
+        envp.append(nullptr);
+    }
 
     // Set stdin, stdout and stderr to be non-close-on-exec so that the new
     // process will inherit them. Record the previous flags so a failed

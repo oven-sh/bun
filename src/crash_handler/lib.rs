@@ -1586,6 +1586,13 @@ mod draft {
         info: &libc::siginfo_t,
         ctx: *mut c_void,
     ) {
+        // The report may fault too. Where the signal is blocked, Linux ends the process and macOS retries the
+        // instruction forever (`threadsignal` in xnu).
+        if cfg!(target_os = "macos") {
+            (bun_core::CRASH_HANDLER_SIGNALS.iter())
+                .for_each(|sig| bun_core::signal::unblock(*sig));
+        }
+
         // SAFETY: fn contract; `si_addr` reads the per-platform sigfault address field.
         let addr: usize = unsafe { info.si_addr() as usize };
         // SAFETY: fn contract.

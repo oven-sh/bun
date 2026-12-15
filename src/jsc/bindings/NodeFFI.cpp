@@ -126,12 +126,16 @@ static void unloadLibrary(void* handle)
     dlclose(handle);
 }
 
+extern "C" bool Bun__canLoadLibrary(const char*);
+
 // A null path is the process itself.
 __attribute__((minsize)) static std::expected<void*, String> loadLibrary(const String& path, [[maybe_unused]] bool isEmbedded)
 {
     UTF8CString utf8 = path.length() < PATH_MAX ? makeUTF8CString(path) : UTF8CString();
     if (path.length() >= PATH_MAX || utf8.length() >= PATH_MAX) [[unlikely]]
         return std::unexpected<String>("File name too long"_s);
+    if (!path.isNull() && !Bun__canLoadLibrary(utf8.legacyCStringPointer())) [[unlikely]]
+        return std::unexpected<String>("The path of a library must be absolute under setuid, setgid and file capabilities, or with BUN_UNTRUSTED_CALLER set"_s);
 #if OS(LINUX)
     if (String error = path.isNull() || isEmbedded ? String() : glibcOnMuslError(path, utf8); !error.isNull()) [[unlikely]]
         return std::unexpected<String>(WTF::move(error));

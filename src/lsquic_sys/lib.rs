@@ -755,7 +755,7 @@ impl Stream {
 
 impl HeaderSet {
     /// h3 permits bytes that are not valid UTF-8, so the JS boundary picks the
-    /// encoding (latin1, as node does for HTTP headers).
+    /// encoding (latin1, as node does for HTTP headers). A name ends in `+`, or in `-` if the field is over a limit.
     pub fn pairs(&self) -> Vec<Vec<u8>> {
         let mut len: usize = 0;
         let p = us_nq_hset_pairs(self, &mut len);

@@ -636,7 +636,7 @@ impl Loader {
         //
         // See https://github.com/oven-sh/bun/issues/9635#issuecomment-2021350123
         // for more details on how this edge case works.
-        if !skip_default_env {
+        if !skip_default_env && bun_core::env_var::is_trusted() {
             self.load_default_files(suffix, dir, &mut value_buffer)?;
         }
 

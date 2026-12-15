@@ -163,6 +163,8 @@ describe.concurrent("Bun.serve http2 protocol", () => {
     ["connection header", [...baseHeaders("/hello"), ["connection", "keep-alive"]]],
     ["te: gzip", [...baseHeaders("/hello"), ["te", "gzip"]]],
     ["transfer-encoding header", [...baseHeaders("/hello"), ["transfer-encoding", "chunked"]]],
+    ["empty host", [...baseHeaders("/hello"), ["host", ""]]],
+    ["user information in host", [...baseHeaders("/hello").filter(([k]) => k !== ":authority"), ["host", "u@b"]]],
     ["host differs from :authority", [...baseHeaders("/hello"), ["host", "elsewhere"]]],
     [
       ":authority with userinfo",
@@ -658,6 +660,33 @@ describe.concurrent("Bun.serve http2 protocol", () => {
     raw.headers(7, baseHeaders("/hello"));
     expect((await raw.body(7)).toString()).toBe("hello");
     raw.close();
+  });
+
+  test("content-length: 0 is answered before END_STREAM, and DATA while the handler is pending → RST_STREAM PROTOCOL_ERROR", async () => {
+    const aborted = Promise.withResolvers<unknown>();
+    await using server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      http2: true,
+      async fetch(req) {
+        if (req.url.endsWith("/pending")) {
+          req.signal.onabort = () => aborted.resolve(req.body);
+          await aborted.promise;
+        }
+        return new Response(String(req.body));
+      },
+    });
+    const raw = await RawH2.connect(server.port!, secure);
+    try {
+      raw.headers(1, [...baseHeaders("/pending", "POST"), ["content-length", "0"]], F.END_HEADERS);
+      raw.headers(3, [...baseHeaders("/", "POST"), ["content-length", "0"]], F.END_HEADERS);
+      expect((await raw.body(3)).toString()).toBe("null");
+      raw.write(frame(T.DATA, F.END_STREAM, 1, Buffer.from("abc")));
+      expect(await raw.rst(1)).toBe(1);
+      expect(await aborted.promise).toBeNull();
+    } finally {
+      raw.close();
+    }
   });
 
   test("POST with a single empty END_STREAM DATA frame has an empty body", async () => {

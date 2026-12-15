@@ -863,6 +863,7 @@ impl JSValue {
     /// or `postMessage(v, [ab])` hands the destination a copy and leaves the
     /// source attached rather than throwing. See `JSC__JSValue__pinArrayBuffer`
     /// in bindings.cpp for why. Release the pin with `ArrayBuffer::unpin`.
+    /// A large view without an ArrayBuffer is not pinned: keep a [`HeldVector`](crate::HeldVector) of it.
     pub fn as_pinned_arraybuffer(self, global: &JSGlobalObject) -> Option<ArrayBuffer> {
         let kind = JSC__JSValue__pinArrayBuffer(self);
         if kind == 0 {

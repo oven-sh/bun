@@ -515,6 +515,9 @@ fn merge_tsconfig_jsx_into(tsconfig: &TSConfigJSON, out: &mut crate::options_imp
 impl<'a> Transpiler<'a> {
     /// Configures JSX, decorators and class fields from the top-level directory's `tsconfig.json`.
     pub fn configure_from_tsconfig(&mut self) {
+        if !bun_core::env_var::is_trusted() {
+            return;
+        }
         // Most of the time, this will already be cached
         let top_level_dir = Fs::FileSystem::get().top_level_dir();
         if let Ok(Some(root_dir)) = self.resolver.read_dir_info(top_level_dir) {
@@ -585,7 +588,9 @@ impl<'a> Transpiler<'a> {
                     _ => return Ok(()),
                 };
 
-                if let Some(tsconfig) = self.resolver.tsconfig_json(dir_info) {
+                if bun_core::env_var::is_trusted()
+                    && let Some(tsconfig) = self.resolver.tsconfig_json(dir_info)
+                {
                     merge_tsconfig_jsx_into(&tsconfig, &mut self.options.jsx);
                 }
 

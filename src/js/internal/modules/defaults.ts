@@ -4,7 +4,7 @@ const { fileURLToPath, pathToFileURL } = require("node:url");
 const { dirname, extname, isAbsolute, join, sep, toNamespacedPath } = require("node:path");
 const { existsSync, readFileSync, realpathSync } = require("node:fs");
 const { validateString } = require("internal/validators");
-const { startedAsNode } = require("internal/options");
+const { directoryOfImports, startedAsNode } = require("internal/options");
 
 const resolveImportWithoutHooks: (
   specifier: string,
@@ -372,7 +372,7 @@ function defaultResolve(specifier: string, context: any = {}, isImportCall = fal
   const parentURL = context.parentURL === undefined ? undefined : `${context.parentURL}`;
   const conditions = conditionsForResolver(context.conditions, getImportConditions());
 
-  let referrer = specifier.startsWith("file:") ? "bun:main" : join(process.cwd(), "[import]");
+  let referrer = specifier.startsWith("file:") ? "bun:main" : join(directoryOfImports(), "[import]");
   if (
     parentURL !== undefined &&
     (parentURL.startsWith("file:")
@@ -390,7 +390,7 @@ function defaultResolve(specifier: string, context: any = {}, isImportCall = fal
         `Failed to resolve module specifier "${specifier}" from "${parentURL}": Invalid relative URL or base scheme is not hierarchical.`,
       );
     }
-    referrer = join(process.cwd(), "[import]");
+    referrer = join(directoryOfImports(), "[import]");
   }
 
   const parsed = isAbsolute(specifier) ? null : URL.parse(specifier);

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 386dfca2c5ce22faeba81a68a9121383952ed7a959e063ef94d0a01fe42a78fc.
+// Written against that file with the SHA-256 bfe7fafbaf4dd778e21695010cde1f8999d477d5698d0fd34f990bcbb59d1112.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -1013,6 +1013,11 @@ function releaseTransport(transport: $Node.Socket) {
   // end() of the engine, closes at the FIN of its peer and reports its own errors until then.
   transport.removeAllListeners(kReadError);
 }
+// Runs before the TLS engine gets the bytes. The pause of _destroy() does not always hold them back: _read() lifts it,
+// and the loop reads a paused socket to its end at an error.
+function onCiphertext(wrapped: $Node.Socket, tlsSocket: $Node.Socket) {
+  if (wrapped.destroyed) tlsSocket.destroy();
+}
 // The wrapped socket reports nothing and closes with the TLS socket: https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L676-L688
 function closeWithTLSSocket(self: $Node.Socket, raw: SocketHandle) {
   const tlsSocket: $Node.Socket | undefined = raw[kAdoptedTLSRaw];
@@ -1434,7 +1439,7 @@ const SocketHandlers = {
     if (!self || isOfEarlierConnection(self, socket)) return;
     self._unrefTimer();
     // TLS took over the fd; the wrapped socket reads nothing: https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L723-L727
-    if (socket[kAdoptedTLSRaw]) return;
+    if (socket[kAdoptedTLSRaw]) return onCiphertext(self, socket[kAdoptedTLSRaw]);
     if (self[kDestroyOnRead]) {
       $debug("DATA on a socket that must receive nothing - destroying it");
       self.destroy();
@@ -2095,7 +2100,7 @@ const OnreadHandlers = {
     const self = socket.data;
     if (!self || isOfEarlierConnection(self, socket)) return;
     self._unrefTimer();
-    if (socket[kAdoptedTLSRaw]) return;
+    if (socket[kAdoptedTLSRaw]) return onCiphertext(self, socket[kAdoptedTLSRaw]);
     const tail = self[kOnreadTail];
     if (tail !== undefined) {
       self[kOnreadTail] = Buffer.concat([tail, buffer]);

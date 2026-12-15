@@ -160,14 +160,14 @@ describe.concurrent("--permission refuses Bun's own APIs", () => {
   test.each([`--smol '--permission'`, `--permission "--allow-fs-read=a b"`])("BUN_OPTIONS=%s", async BUN_OPTIONS => {
     using dir = tempDir("permission", files);
     const results = await Promise.all([
-      run(String(dir), ["-p", "1"], { BUN_OPTIONS }),
-      run(String(dir), ["-p", "1"], { BUN_OPTIONS }, "node"),
+      run(String(dir), ["-p", "process.permission.has('child')"], { BUN_OPTIONS }),
+      run(String(dir), ["-p", "process.permission.has('child')"], { BUN_OPTIONS }, "node"),
       run(String(dir), ["install"], { BUN_OPTIONS }),
     ]);
-    const quoted = { stdout: "", stderr: "error: --permission can't be quoted or precede a quoted word", exitCode: 1 };
+    const enforced = { stdout: "false", stderr: "", exitCode: 0 };
     expect(results).toEqual([
-      quoted,
-      quoted,
+      enforced,
+      enforced,
       { stdout: "", stderr: "error: --permission can't be used with this command", exitCode: 1 },
     ]);
   });

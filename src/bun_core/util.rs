@@ -3604,38 +3604,22 @@ pub fn append_options_env<A: OptionsEnvArg>(env: &[u8], args: &mut Vec<A>) {
                 j += 1;
             }
 
-            let end_of_flag = j;
-            let mut found_equals = false;
-
-            // Check for equals sign
             if j < env.len() && env[j] == b'=' {
-                found_equals = true;
-                j += 1; // Move past the equals sign
-            } else if j < env.len() && env[j].is_ascii_whitespace() {
-                j += 1; // Move past the space
-                while j < env.len() && env[j].is_ascii_whitespace() {
-                    j += 1;
+                j += 1;
+                if j < env.len() && (env[j] == b'\'' || env[j] == b'"') {
+                    let quote_char = env[j];
+                    j += 1; // Move past opening quote
+                    while j < env.len() && env[j] != quote_char {
+                        j += 1;
+                    }
+                    if j < env.len() {
+                        j += 1; // Move past closing quote
+                    }
+                } else {
+                    while j < env.len() && !env[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
                 }
-            }
-
-            // Handle quoted values
-            if j < env.len() && (env[j] == b'\'' || env[j] == b'"') {
-                let quote_char = env[j];
-                j += 1; // Move past opening quote
-                while j < env.len() && env[j] != quote_char {
-                    j += 1;
-                }
-                if j < env.len() {
-                    j += 1; // Move past closing quote
-                }
-            } else if found_equals {
-                // If we had --flag=value (no quotes), find next whitespace
-                while j < env.len() && !env[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-            } else {
-                // No value found after flag (e.g., `--flag1 --flag2`).
-                j = end_of_flag;
             }
 
             // Copy the entire argument including quotes

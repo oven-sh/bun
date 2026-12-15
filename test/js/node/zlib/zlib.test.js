@@ -2407,3 +2407,28 @@ describe.concurrent("the callback of a convenience method", () => {
     expect(await promise).toBe(true);
   });
 });
+
+it.concurrent.skipIf(isWindows)("the data in a view without an ArrayBuffer outlives a transfer", async () => {
+  using dir = tempDir("zlib-held-data", {});
+  const fifos = ["1", "2"].map(name => resolve(String(dir), name));
+  fifos.forEach(fifo => mkfifo(fifo));
+  const script = `
+    // Both threads of the pool read a FIFO until its writer closes. It opens once the reader is there.
+    const fs = require("node:fs"), zlib = require("node:zlib"), size = 2 ** 20;
+    const writers = ${JSON.stringify(fifos)}.map(name => (fs.readFile(name, () => {}), fs.openSync(name, "w")));
+    const view = Buffer.allocUnsafeSlow(size).fill(0x41);
+    const gzip = zlib.createGzip().end(view);
+    view.buffer.transfer(0);
+    const others = Array.from({ length: 16 }, () => new Uint8Array(size).fill(0x53));
+    writers.forEach(fd => fs.closeSync(fd));
+    const output = zlib.gunzipSync(Buffer.concat(await gzip.toArray()));
+    console.log(view.length, others.length, output.equals(Buffer.alloc(size, 0x41)));
+  `;
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "-e", script],
+    env: { ...bunEnv, UV_THREADPOOL_SIZE: "2" },
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "0 16 true\n", stderr: "", exitCode: 0 });
+});

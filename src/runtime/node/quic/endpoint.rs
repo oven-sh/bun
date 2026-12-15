@@ -190,6 +190,7 @@ pub(crate) struct QuicEndpoint {
     sni_contexts: JsCell<Vec<(Vec<u8>, TlsContext)>>,
     server_alpn_wire: JsCell<Vec<u8>>,
     pub(super) server_verify_client: Cell<bool>,
+    pub(super) server_connect_protocol: Cell<bool>,
     server_session_options: bun_jsc::StrongOptional,
     disable_stateless_reset: Cell<bool>,
     stateless_reset_burst: Cell<u32>,
@@ -815,6 +816,7 @@ impl QuicEndpoint {
             sni_contexts: JsCell::new(Vec::new()),
             server_alpn_wire: JsCell::new(Vec::new()),
             server_verify_client: Cell::new(false),
+            server_connect_protocol: Cell::new(false),
             server_session_options: bun_jsc::StrongOptional::empty(),
             disable_stateless_reset: Cell::new(disable_stateless_reset),
             origin_blob: JsCell::new(Vec::new()),
@@ -1433,6 +1435,9 @@ impl QuicEndpoint {
         {
             if let Some(v) = app.get(global, "enableConnectProtocol")? {
                 settings.h3_connect_protocol(v.to_boolean() as c_int);
+                if role == TlsRole::Server {
+                    self.server_connect_protocol.set(v.to_boolean());
+                }
             }
             if let Some(v) = app.get(global, "enableDatagrams")? {
                 // RFC 9297: HTTP/3 datagram support is advertised separately

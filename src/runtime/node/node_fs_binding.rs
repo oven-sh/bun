@@ -474,9 +474,18 @@ impl Binding {
 }
 
 pub(crate) fn binding<'a>(cx: &mut JsScope<'a>) -> JsWrapper<'a, Binding> {
+    new_binding(cx, false)
+}
+
+pub(crate) fn real_path_binding<'a>(cx: &mut JsScope<'a>) -> JsWrapper<'a, Binding> {
+    new_binding(cx, true)
+}
+
+fn new_binding<'a>(cx: &mut JsScope<'a>, takes_real_paths: bool) -> JsWrapper<'a, Binding> {
     let wrapper = Binding {
         node_fs: JsCell::new(NodeFS {
             vm: Some(cx.global().bun_vm()),
+            takes_real_paths,
             ..Default::default()
         }),
     }

@@ -1467,6 +1467,15 @@ void populateESMExports(
             exportValues.append(value);
         });
 
+        // The `get` trap of a Proxy runs in getPropertySlot(), ahead of where a getter does.
+        auto exportUndefinedIfTrapThrew = [&](const Identifier& property) {
+            if (!scope.exception() || exports->type() != ProxyObjectType || !scope.tryClearException())
+                return false;
+            exportNames.append(property);
+            exportValues.append(jsUndefined());
+            return true;
+        };
+
         if (hasESModuleMarker) {
             if (!didFastEnumeration) {
                 JSC::PropertyNameArrayBuilder properties(vm, JSC::PropertyNameMode::Strings, JSC::PrivateSymbolMode::Exclude);
@@ -1483,6 +1492,10 @@ void populateESMExports(
 
                     JSC::PropertySlot slot(exports, PropertySlot::InternalMethodType::Get);
                     auto has = exports->getPropertySlot(globalObject, property, slot);
+                    if (exportUndefinedIfTrapThrew(property)) [[unlikely]] {
+                        needsToAssignDefault = needsToAssignDefault && property != vm.propertyNames->defaultKeyword;
+                        continue;
+                    }
                     RETURN_IF_EXCEPTION(scope, );
                     if (!has) continue;
 
@@ -1526,6 +1539,8 @@ void populateESMExports(
 
                 JSC::PropertySlot slot(exports, PropertySlot::InternalMethodType::Get);
                 auto has = exports->getPropertySlot(globalObject, property, slot);
+                if (exportUndefinedIfTrapThrew(property)) [[unlikely]]
+                    continue;
                 RETURN_IF_EXCEPTION(scope, );
                 if (!has) continue;
 

@@ -9,6 +9,7 @@ use core::mem::{MaybeUninit, take};
 
 use bun_core::strings::eql_case_insensitive_ascii_check_length as eql_ignoring_case;
 
+use chunks::Extension;
 pub use error::RequestError;
 use framing::{Framing, parse_content_length};
 pub use head::{Field, Request, parse_trailers};
@@ -86,6 +87,7 @@ pub struct RequestParser {
     pub parks_next_request: bool,
     has_size_digit: bool,
     body: Body,
+    extension: Extension,
     /// Of the content, or of the chunk with its line end. The size so far in a chunk's first line.
     remaining: u64,
     extension_len: usize,
@@ -103,6 +105,7 @@ impl RequestParser {
             parks_next_request: false,
             has_size_digit: false,
             body: Body::None,
+            extension: Extension::Start,
             remaining: 0,
             extension_len: 0,
             default_max_head_len,

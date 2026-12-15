@@ -407,15 +407,15 @@ JSC_DEFINE_HOST_FUNCTION(scriptRunInThisContext, (JSGlobalObject * globalObject,
     RELEASE_AND_RETURN(scope, JSValue::encode(result));
 }
 
+// In Node these are own properties of a script, so nothing else has them.
 JSC_DEFINE_CUSTOM_GETTER(scriptGetSourceMapURL, (JSGlobalObject * globalObject, JSC::EncodedJSValue thisValueEncoded, PropertyName))
 {
     VM& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSValue thisValue = JSValue::decode(thisValueEncoded);
     auto* script = dynamicDowncast<NodeVMScript>(thisValue);
-    if (!script) [[unlikely]] {
-        return throwThisIsNotAScript(globalObject, scope, thisValue);
-    }
+    if (!script) [[unlikely]]
+        return encodedJSUndefined();
 
     // Populated by the compile in the constructor (a CodeCache hit copies it over too).
     String url = script->source().provider()->sourceMappingURLDirective();
@@ -432,9 +432,8 @@ JSC_DEFINE_CUSTOM_GETTER(scriptGetCachedData, (JSGlobalObject * globalObject, JS
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSValue thisValue = JSValue::decode(thisValueEncoded);
     auto* script = dynamicDowncast<NodeVMScript>(thisValue);
-    if (!script) [[unlikely]] {
-        return throwThisIsNotAScript(globalObject, scope, thisValue);
-    }
+    if (!script) [[unlikely]]
+        return encodedJSUndefined();
 
     scope.assertNoExceptionExceptTermination();
     auto* buffer = script->getBytecodeBuffer();
@@ -449,9 +448,8 @@ JSC_DEFINE_CUSTOM_GETTER(scriptGetCachedDataProduced, (JSGlobalObject * globalOb
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSValue thisValue = JSValue::decode(thisValueEncoded);
     auto* script = dynamicDowncast<NodeVMScript>(thisValue);
-    if (!script) [[unlikely]] {
-        return throwThisIsNotAScript(globalObject, scope, thisValue);
-    }
+    if (!script) [[unlikely]]
+        return encodedJSUndefined();
 
     scope.assertNoExceptionExceptTermination();
     return JSValue::encode(jsBoolean(script->cachedDataProduced()));
@@ -463,9 +461,8 @@ JSC_DEFINE_CUSTOM_GETTER(scriptGetCachedDataRejected, (JSGlobalObject * globalOb
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSValue thisValue = JSValue::decode(thisValueEncoded);
     auto* script = dynamicDowncast<NodeVMScript>(thisValue);
-    if (!script) [[unlikely]] {
-        return throwThisIsNotAScript(globalObject, scope, thisValue);
-    }
+    if (!script) [[unlikely]]
+        return encodedJSUndefined();
 
     switch (script->cachedDataRejected()) {
     case TriState::True:

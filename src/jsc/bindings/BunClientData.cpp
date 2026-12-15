@@ -181,6 +181,14 @@ void JSVMClientData::create(VM* vm, void* bunVM, WorkerKind workerKind)
         })),
         JSC::ConstraintVolatility::GreyedByExecution));
 
+    vm->heap.addMarkingConstraint(makeUnique<JSC::SimpleMarkingConstraint>(
+        "Bdw"_s, "Bun deferred work"_s,
+        MAKE_MARKING_CONSTRAINT_EXECUTOR_PAIR(([clientData](auto& visitor) {
+            JSC::SetRootMarkReasonScope rootScope(visitor, JSC::RootMarkReason::StrongHandles);
+            clientData->deferredWorkTimer.visitRealmsWithImminentWork(visitor);
+        })),
+        JSC::ConstraintVolatility::GreyedByExecution));
+
     vm->m_typedArrayController = adoptRef(new WebCoreTypedArrayController(true));
     clientData->builtinFunctions().exportNames();
 }

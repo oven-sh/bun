@@ -159,6 +159,11 @@ pub(crate) unsafe extern "C" fn main(argc: c_int, argv: *const CStrRef<'static>)
     //    for the entire process.
     unsafe { bun_core::init_argv(argc, argv) };
 
+    #[cfg(unix)]
+    if !bun_core::env_var::is_trusted() {
+        distrust_whoever_started_the_process();
+    }
+
     // Everything below calls into simdutf, including the crash handler.
     if !bun_simdutf_sys::simdutf::has_any_implementation() {
         unsafe extern "C" {
@@ -212,6 +217,55 @@ pub(crate) unsafe extern "C" fn main(argc: c_int, argv: *const CStrRef<'static>)
 
     // 7. CLI dispatch.
     crate::cli::Cli::start()
+}
+
+#[cfg(unix)]
+#[cold]
+#[inline(never)]
+fn distrust_whoever_started_the_process() {
+    // To run the program instead of `bun` or a helper would not end for a program that starts itself this way, as `fork()`
+    // of a file does.
+    if bun_core::env_var::feature_flag::BUN_BE_BUN::get() == Some(true) {
+        exit_before_output(b"error: BUN_BE_BUN can't be used under setuid, setgid and file capabilities, or with BUN_UNTRUSTED_CALLER set\n");
+    }
+    if bun_core::env_var::has_borrowed_privileges() {
+        #[cfg(target_os = "macos")]
+        if bun_core::env_var::BUN_INTERNAL_WEBVIEW_HOST::get().is_some() {
+            exit_before_output(b"error: Bun.WebView doesn't run with setuid or setgid\n");
+        }
+        refuse_channel_of_caller();
+        // SAFETY: the only other thread can be the allocator's scavenger, which reads no variable.
+        unsafe { bun_core::env_var::remove_unsafe_variables() };
+    }
+    // `HOME` picks the folder of this cache, and its entries are code.
+    bun_jsc::runtime_transpiler_cache::IS_DISABLED
+        .store(true, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Anybody can pass a socket and say that it is the channel of `fork()` or `node:cluster`. To run the program without it would
+/// not end for a program that forks itself where it has no channel.
+#[cfg(unix)]
+fn refuse_channel_of_caller() {
+    let Some(fd) = bun_core::env_var::NODE_CHANNEL_FD::get() else {
+        return;
+    };
+    let creator = (bun_core::fmt::parse_int::<i32>(fd, 10).ok())
+        .filter(|fd| *fd >= 0)
+        .and_then(|fd| bun_sys::net::creator_of_stream_pair(bun_sys::Fd::from_native(fd)));
+    // SAFETY: no precondition.
+    let (own, caller) = unsafe { ((libc::geteuid(), libc::getegid()), libc::getuid()) };
+    // That root made the pair says nothing about who has its other end now, so root has to be the caller too.
+    if !creator.is_some_and(|it| it == own || (it.0 == 0 && caller == 0)) {
+        exit_before_output(b"error: a program with setuid, setgid or file capabilities accepts an IPC channel only from a parent with the same effective user and group, unless root starts it as root\n");
+    }
+}
+
+/// `Output` may not be set up yet.
+#[cfg(unix)]
+fn exit_before_output(message: &[u8]) -> ! {
+    let _ = bun_sys::write(bun_sys::Fd::stderr(), message);
+    // SAFETY: no precondition.
+    unsafe { libc::_exit(1) }
 }
 
 /// Linux's `expand_fdtable()` waits for an RCU grace period (tens of ms on a

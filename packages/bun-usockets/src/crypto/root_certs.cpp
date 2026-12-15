@@ -9,7 +9,6 @@
 #include <string_view>
 #include <unordered_set>
 #include <vector>
-#include "./default_ciphers.h"
 
 // System-specific includes for certificate loading
 #include "./root_certs_platform.h"
@@ -499,10 +498,6 @@ extern "C" X509_STORE *us_get_shared_default_ca_store() {
   std::call_once(once, []() { shared = us_get_default_ca_store(); });
   if (shared) X509_STORE_up_ref(shared);
   return shared;
-}
-
-extern "C" const char *us_get_default_ciphers() {
-  return DEFAULT_CIPHER_LIST;
 }
 
 // Platform-specific implementations for loading system certificates

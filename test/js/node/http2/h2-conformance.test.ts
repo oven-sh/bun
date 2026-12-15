@@ -6180,6 +6180,12 @@ describe("received field values (RFC 9113 §8.2.1, §8.3)", () => {
     },
   );
 
+  test.each(["0", "9"])("content-length: %s in the trailers is a stream PROTOCOL_ERROR", async length => {
+    const fields = Object.entries({ ...request, ":method": "POST", "content-length": "0" });
+    const { trailers, reset } = await sendRequest(fields, {}, [["content-length", length]]);
+    expect({ trailers, reset }).toEqual({ trailers: undefined, reset: ErrorCode.PROTOCOL_ERROR });
+  });
+
   test("a :protocol with whitespace at an edge is valid without strictFieldWhitespaceValidation", async () => {
     const settings = { enableConnectProtocol: true };
     const connect = { ...request, ":method": "CONNECT" };
@@ -6506,6 +6512,44 @@ describe("received field values (RFC 9113 §8.2.1, §8.3)", () => {
       ["headers", { ":status": 199 }],
       ["response", { ":status": 999 }],
     ]);
+  });
+});
+
+describe("HEADERS on a stream that the client canceled (RFC 9113 §5.1)", () => {
+  test("are decoded and dropped, while a live response needs its :status", async () => {
+    const raw = await RawH2Server.listen();
+    const client = http2.connect(`http://127.0.0.1:${raw.port}`);
+    client.on("error", () => {});
+    async function request(id: number, response: Buffer) {
+      const req = client.request({ ":path": "/" }).on("error", () => {});
+      await raw.waitFor(f => f.type === FrameType.HEADERS && f.streamId === id);
+      if (id === 1) raw.sendFrame(FrameType.SETTINGS, 0, 0);
+      raw.sendFrame(FrameType.HEADERS, 0x4, id, response);
+      const [headers] = await once(req, "response");
+      return { req, headers };
+    }
+    const resets = () =>
+      raw.frames.filter(f => f.type === FrameType.RST_STREAM).map(f => [f.streamId, f.payload.readUInt32BE(0)]);
+    try {
+      const { req } = await request(1, Buffer.from([0x88]));
+      req.close(http2.constants.NGHTTP2_CANCEL);
+      await raw.waitFor(f => f.type === FrameType.RST_STREAM && f.streamId === 1);
+      // 0x40 adds the field to the dynamic table, where 0xbe finds it.
+      const trailers = Buffer.concat([Buffer.from([0x40]), hpackLiteral("x-late"), hpackLiteral("1")]);
+      raw.sendFrame(FrameType.HEADERS, 0x5, 1, trailers);
+      const { headers } = await request(3, Buffer.from([0x88, 0xbe]));
+      expect(headers["x-late"]).toBe("1");
+
+      await expect(request(5, Buffer.from([0xbe]))).rejects.toMatchObject({ code: "ERR_HTTP2_STREAM_ERROR" });
+      await raw.waitFor(f => f.type === FrameType.RST_STREAM && f.streamId === 5);
+      expect(resets().slice(0, 2)).toEqual([
+        [1, ErrorCode.CANCEL],
+        [5, ErrorCode.PROTOCOL_ERROR],
+      ]);
+    } finally {
+      client.destroy();
+      raw.close();
+    }
   });
 });
 

@@ -1,4 +1,5 @@
 import { dlopen } from "bun:ffi";
+import { estimateShallowMemoryUsageOf } from "bun:jsc";
 import { beforeAll, describe, expect, it, mock, spyOn } from "bun:test";
 import {
   bunEnv,
@@ -6,6 +7,7 @@ import {
   bunRun,
   gc,
   getMaxFD,
+  isASAN,
   isDebug,
   isFreeBSD,
   isGlibc,
@@ -61,7 +63,7 @@ import fs, {
   writevSync,
 } from "node:fs";
 import * as os from "node:os";
-import path, { dirname, relative, resolve } from "node:path";
+import path, { basename, dirname, relative, resolve } from "node:path";
 import { getDefaultHighWaterMark, setDefaultHighWaterMark } from "node:stream";
 import { inspect, promisify } from "node:util";
 
@@ -103,21 +105,19 @@ function tmpdirTestMkdir(): string {
   return tempdir;
 }
 
-it("fs.statSync keeps a Uint8Array path's ArrayBuffer attached while reading options", () => {
+it("fs.statSync reads a Uint8Array path that is transferred while options are read", () => {
   using dir = tempDir("fs-statsync-typed-array-path", { "target.txt": "bun" });
   const encoded = new TextEncoder().encode(join(String(dir), "target.txt"));
   const pathBuffer = Buffer.from(encoded.buffer, encoded.byteOffset, encoded.byteLength);
   const arrayBuffer = pathBuffer.buffer as ArrayBuffer;
   const stats = statSync(pathBuffer, {
     get throwIfNoEntry() {
-      arrayBuffer.transfer();
+      new Uint8Array(arrayBuffer.transfer()).fill(0);
       return true;
     },
   });
-  expect(arrayBuffer.detached).toBe(false);
-  expect(stats!.isFile()).toBe(true);
-  arrayBuffer.transfer();
   expect(arrayBuffer.detached).toBe(true);
+  expect(stats!.isFile()).toBe(true);
 });
 
 it.skipIf(isWindows)("fs.chmodSync applies mode bits above 0o777", () => {
@@ -8420,6 +8420,200 @@ it("sync fs calls read a Buffer path captured at call time when an option getter
   expect(exitCode).toBe(0);
 });
 
+// A FIFO keeps the job waiting while its buffer is given away and other buffers are made.
+describe.concurrent.if(isPosix)("the data in a view without an ArrayBuffer outlives a transfer", () => {
+  async function run(script: string) {
+    using dir = tempDir("fs-held-data", {});
+    mkfifo(join(String(dir), "fifo"), 0o666);
+    const prelude = `
+      const fs = require("fs"), { promisify } = require("util"), { once } = require("events");
+      const { Worker, MessageChannel, receiveMessageOnPort } = require("worker_threads");
+      const fd = fs.openSync("fifo", "r+"), read = promisify(fs.read), write = promisify(fs.write);
+      const others = size => (Bun.gc(true), Array.from({ length: 2 ** 24 / size }, () => new Uint8Array(size).fill(0x53)));
+      async function drain(size) {
+        const bytes = Buffer.from(new ArrayBuffer(size));
+        for (let n = 0; n < size; ) n += (await read(fd, bytes, n, size - n, null)).bytesRead;
+        return bytes;
+      }
+    `;
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", prelude + script],
+      cwd: String(dir),
+      env: bunEnv,
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr, exitCode };
+  }
+  const prints = (stdout: string) => ({ stdout: stdout + "\n", stderr: "", exitCode: 0 });
+
+  const transfers = [
+    ["transfer(0)", `view.buffer.transfer(0)`],
+    ["two transfers", `view.buffer.transfer().transferToFixedLength(1)`],
+    ["structuredClone()", `structuredClone(view.buffer, { transfer: [view.buffer] }).transfer(0)`],
+    [
+      "a Worker that frees it",
+      `const worker = new Worker('require("worker_threads").parentPort.once("message", got => got.transfer(0))', { eval: true });
+      worker.postMessage(view.buffer, [view.buffer]);
+      await once(worker, "exit")`,
+    ],
+    [
+      "a byte stream",
+      `const stream = new ReadableStream({ type: "bytes", start: controller => controller.enqueue(view) });
+      (await stream.getReader().read()).value.buffer.transfer(0)`,
+    ],
+    [
+      "a byte stream that drops it",
+      `await new ReadableStream({ type: "bytes", start: controller => controller.enqueue(view) }).cancel()`,
+    ],
+  ];
+
+  it.each(transfers)("in fs.read(), by %s", async (_, transfer) => {
+    const script = `
+      const view = new Uint8Array(32768), done = read(fd, view, 0, view.length, null);
+      ${transfer};
+      const kept = others(32768);
+      fs.writeSync(fd, Buffer.alloc(512, 0x58));
+      console.log(view.length, (await done).bytesRead, kept.filter(other => other.includes(0x58)).length);
+    `;
+    expect(await run(script)).toEqual(prints("0 512 0"));
+  });
+
+  it.each(transfers)("in fs.write(), by %s", async (_, transfer) => {
+    const script = `
+      const size = 2 ** 20, view = new Uint8Array(size).fill(0x41), done = write(fd, view);
+      ${transfer};
+      const kept = others(size);
+      const [{ bytesWritten }, bytes] = await Promise.all([done, drain(size)]);
+      console.log(view.length, bytesWritten === size, bytes.equals(Buffer.alloc(size, 0x41)), kept.length);
+    `;
+    expect(await run(script)).toEqual(prints("0 true true 16"));
+  });
+
+  it.each(["writeFile", "appendFile"])("in fs.%s()", async name => {
+    const script = `
+      const size = 2 ** 20, view = new Uint8Array(size).fill(0x41), done = promisify(fs.${name})(fd, view);
+      view.buffer.transfer(0);
+      const kept = others(size);
+      const [, bytes] = await Promise.all([done, drain(size)]);
+      console.log(view.length, bytes.equals(Buffer.alloc(size, 0x41)), kept.length);
+    `;
+    expect(await run(script)).toEqual(prints("0 true 16"));
+  });
+
+  it("until the last of its jobs ends", async () => {
+    const script = `
+      const view = new Uint8Array(32768), zero = fs.openSync("/dev/zero", "r");
+      const [first, last] = [read(zero, view, 0, 1, 0), read(fd, view, 0, view.length, null)];
+      view.buffer.transfer(0);
+      await first;
+      const kept = others(32768);
+      fs.writeSync(fd, Buffer.alloc(512, 0x58));
+      console.log((await last).bytesRead, kept.filter(other => other.includes(0x58)).length);
+    `;
+    expect(await run(script)).toEqual(prints("512 0"));
+  });
+
+  it("and the new owner has it, and can keep it when the job has ended", async () => {
+    const script = `
+      const view = new Uint8Array(32768), done = read(fd, view, 0, view.length, null);
+      const moved = new Uint8Array(view.buffer.transfer());
+      fs.writeSync(fd, "text");
+      await done;
+      const kept = others(32768);
+      console.log(view.length, Buffer.from(moved.subarray(0, 4)).toString(), moved.includes(0x53), kept.length);
+    `;
+    expect(await run(script)).toEqual(prints("0 text false 512"));
+  });
+
+  it("and is freed after that", async () => {
+    // Without the free this grows by 1 GB.
+    const script = `
+      const zero = fs.openSync("/dev/zero", "r");
+      async function rss(rounds) {
+        for (let i = 0; i < rounds; i++) {
+          const view = new Uint8Array(2 ** 22).fill(1), done = read(zero, view, 0, 1, 0);
+          view.buffer.transfer(0);
+          await done;
+        }
+        return process.memoryUsage.rss() / 2 ** 20;
+      }
+      const before = await rss(80);
+      console.log((await rss(256)) - before < ${isASAN || isDebug ? 400 : 64});
+    `;
+    expect(await run(script)).toEqual(prints("true"));
+  });
+});
+
+// Over 1000 elements, a view has no ArrayBuffer to pin until `.buffer` is read, so its bytes can go to a new owner.
+describe.concurrent.if(isPosix)("a long path in a view without an ArrayBuffer is read at call time", () => {
+  function moved<T>(path: string, key: string, value: unknown, call: (path: any, hook: any) => T) {
+    const padded = Buffer.from(dirname(path) + Buffer.alloc(1001 - path.length, "/") + "/" + basename(path));
+    const view = new Uint8Array(padded);
+    const move = () => (view.byteLength && new Uint8Array(view.buffer.transfer()).fill(65), value);
+    const result = call(
+      view,
+      key === "toString"
+        ? Object.assign(new String(value), { toString: move })
+        : {
+            get [key]() {
+              return move();
+            },
+          },
+    );
+    expect(view.byteLength).toBe(0);
+    return result;
+  }
+
+  it("by synchronous calls", () => {
+    using dir = tempDir("fs-held-path", { file: "text" });
+    const file = join(String(dir), "file");
+    expect(moved(file, "encoding", "utf8", readFileSync)).toBe("text");
+    expect(moved(file, "bigint", false, statSync)!.size).toBe(4);
+    expect(() => moved(file, "encoding", "utf8", readdirSync)).toThrow(
+      expect.objectContaining({ code: "ENOTDIR", path: expect.stringMatching(/\/file$/) }),
+    );
+    moved(file, "toString", file + "2", renameSync);
+    expect(readdirSync(String(dir))).toEqual(["file2"]);
+    moved(String(dir), "persistent", false, fs.watch).close();
+  });
+
+  it("by asynchronous calls", async () => {
+    using dir = tempDir("fs-held-path", { file: "text" });
+    const file = join(String(dir), "file");
+    expect(await moved(file, "encoding", "utf8", promises.readFile)).toBe("text");
+    expect((await moved(file, "bigint", false, promisify(fs.stat))).size).toBe(4);
+    await moved(file + "2", "createPath", true, (path, options) => Bun.write(path, "other", options));
+    expect(readdirSync(String(dir)).sort()).toEqual(["file", "file2"]);
+    expect(moved("/key", "bucket", "bucket", Bun.S3Client.file).name).toEndWith("/key");
+  });
+});
+
+it.concurrent.each([
+  ["of its own", (size: number) => new Uint8Array(size)],
+  ["of the pool", (size: number) => Buffer.allocUnsafe(size)],
+  ["of shared memory", (size: number) => new Uint8Array(new SharedArrayBuffer(size))],
+])("a path in a view %s is opened as it was checked", async (_, make) => {
+  using dir = tempDir("fs-rewritten-path", { a: "a", ab: "ab", ac: "ac" });
+  function rewritten<T>(byte: number, call: (path: any, options: any) => T) {
+    const path = Buffer.from(join(String(dir), "ab"));
+    const view = make(path.length);
+    view.set(path);
+    const weight = estimateShallowMemoryUsageOf(view);
+    const result = call(view, {
+      get encoding() {
+        view[view.length - 1] = byte;
+        return "utf8";
+      },
+    });
+    // It weighs less once its bytes have moved to an ArrayBuffer.
+    expect(estimateShallowMemoryUsageOf(view)).toBe(weight);
+    return result;
+  }
+  expect([rewritten(0, readFileSync), rewritten(99, readFileSync)]).toEqual(["ab", "ab"]);
+  expect(await Promise.all([rewritten(0, promises.readFile), rewritten(99, promises.readFile)])).toEqual(["ab", "ab"]);
+});
+
 it.if(isPosix)("realpath reports ENAMETOOLONG when cwd plus the path exceeds the system path limit", async () => {
   using dir = tempDir("fs-realpath-too-long", {});
 
@@ -8508,7 +8702,7 @@ it("fs.promises.readdir({ recursive: true }) is done with a buffer path argument
   expect((await promise).sort()).toEqual(["a", join("a", "b.txt")]);
 });
 
-it("fs.promises.writeFile keeps a buffer path argument attached while options are read", async () => {
+it("fs.promises.writeFile writes to a buffer path that is transferred while options are read", async () => {
   using dir = tempDir("fs-writefile-path-pin", {});
   const file = join(String(dir), "out.txt");
   const pathBytes = new TextEncoder().encode(file);
@@ -8519,17 +8713,14 @@ it("fs.promises.writeFile keeps a buffer path argument attached while options ar
 
   let detachedDuringOptions: boolean | undefined;
   await fs.promises.writeFile(pathBuf as any, "hello world", {
-    // Reading the options object re-enters JavaScript after the native call
-    // captured a pointer into the path buffer; the backing store must not be
-    // detachable out from under it.
     get flag() {
-      pathBuf.buffer.transfer();
+      new Uint8Array(pathBuf.buffer.transfer()).fill(0);
       detachedDuringOptions = pathBuf.buffer.detached;
       return "w";
     },
   });
 
-  expect(detachedDuringOptions).toBe(false);
+  expect(detachedDuringOptions).toBe(true);
   expect(readFileSync(file, "utf8")).toBe("hello world");
 });
 

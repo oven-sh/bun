@@ -11567,3 +11567,92 @@ describe("pskCallback", () => {
     });
   });
 });
+
+describe.each([
+  // More than the kernel takes in one send.
+  ["secureConnection", "TLSv1.3", 8 << 20],
+  ["secureConnection", "TLSv1.2", 8 << 20],
+])("a server whose '%s' listener ends the socket behind a pending write, %s", (event, maxVersion, size) => {
+  it.each([
+    ["end(data)", (socket, data) => socket.end(data)],
+    ["end(data, destroy)", (socket, data) => socket.end(data, () => socket.destroy())],
+    ["write(data), destroySoon()", (socket, data) => (socket.write(data), socket.destroySoon())],
+  ])("serves no request after %s", async (_, turnAway) => {
+    let requests = 0;
+    const server = http2.createSecureServer(TLS_CERT, (req, res) => (requests++, res.end("secret")));
+    server.on("sessionError", () => {});
+    server.prependListener(event, socket => {
+      socket.on("error", () => {});
+      turnAway(socket, Buffer.alloc(size));
+    });
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const { port } = server.address();
+    const client = tls.connect({ ...TLS_OPTIONS, port, host: "127.0.0.1", ALPNProtocols: ["h2"], maxVersion });
+    try {
+      // GET, https, / and the authority "x".
+      const headers = new http2utils.HeadersFrame(1, Buffer.from([0x82, 0x87, 0x84, 1, 1, 0x78]), 0, true, true);
+      client.write(Buffer.concat([http2utils.kClientMagic, new http2utils.SettingsFrame().data, headers.data]));
+      await once(client, "secureConnect");
+      const refusal = Buffer.from([0, 0, 4, 3, 0, 0, 0, 0, 1, 0, 0, 0, http2.constants.NGHTTP2_REFUSED_STREAM]);
+      let tail = Buffer.alloc(0);
+      await new Promise(resolve => {
+        client.on("error", () => {}).once("close", resolve);
+        client.on("data", chunk => {
+          tail = Buffer.concat([tail.subarray(-refusal.length), chunk]);
+          if (tail.includes(refusal) || tail.includes("secret")) resolve();
+        });
+      });
+      expect(requests).toBe(0);
+    } finally {
+      client.destroy();
+      server.close();
+    }
+  });
+});
+
+describe("a server whose socket is no longer writable", () => {
+  const preface = Buffer.concat([http2utils.kClientMagic, new http2utils.SettingsFrame().data]);
+  const request = id =>
+    new http2utils.HeadersFrame(id, Buffer.from([0x82, 0x86, 0x84, 1, 1, 0x78]), 0, true, true).data;
+
+  async function visit(server, requests, event = "close") {
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const client = net.connect(server.address().port, "127.0.0.1").on("error", () => {});
+    try {
+      client.write(Buffer.concat([preface, ...Array.from({ length: requests }, (_, i) => request(2 * i + 1))]));
+      await new Promise((resolve, reject) => {
+        const fail = () => reject(new Error(`closed before the session's '${event}'`));
+        client.once("close", fail);
+        server.once("session", session => {
+          client.off("close", fail);
+          session.once(event, resolve).once("close", fail);
+        });
+      });
+    } finally {
+      client.destroy();
+      server.close();
+    }
+  }
+
+  it("serves no request that follows destroy() in the same read", async () => {
+    const served = [];
+    let socket;
+    const server = http2.createServer().on("connection", accepted => (socket = accepted));
+    server.on("stream", stream => {
+      served.push(stream.on("error", () => {}).id);
+      socket.destroy();
+    });
+    await visit(server, 3);
+    expect(served).toEqual([1]);
+  });
+
+  it("ends the session instead of refusing requests without limit", async () => {
+    let served = 0;
+    let destroyed = false;
+    const server = http2.createServer(() => served++);
+    server.on("sessionError", (_, session) => (destroyed = session.destroyed));
+    server.prependListener("connection", socket => socket.on("error", () => {}).end(Buffer.alloc(8 << 20)));
+    await visit(server, 20_000, "error");
+    expect({ served, destroyed }).toEqual({ served: 0, destroyed: true });
+  });
+});

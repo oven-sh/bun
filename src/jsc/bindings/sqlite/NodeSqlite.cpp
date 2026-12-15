@@ -101,6 +101,7 @@ static constexpr bool lazy_sqlite3_has_session = true;
 
 // Defined in JSSQLStatement.cpp so bun:sqlite (which does not depend on this file) owns it.
 extern "C" void Bun__sqliteCheckpointForTermination(sqlite3*);
+extern "C" bool Bun__canLoadLibrary(const char*);
 
 // process.versions.sqlite — the loaded library's version if a library has
 // been loaded. Otherwise probe the library that WOULD be loaded via a
@@ -112,7 +113,7 @@ extern "C" void Bun__sqliteCheckpointForTermination(sqlite3*);
 #if LAZY_LOAD_SQLITE && !OS(WINDOWS)
 static const char* probeSqliteVersion()
 {
-    void* h = dlopen(sqlite3_lib_path, RTLD_LAZY | RTLD_LOCAL);
+    void* h = dlopen(sqliteLibraryToLoad(), RTLD_LAZY | RTLD_LOCAL);
     if (!h) return nullptr;
     auto fn = reinterpret_cast<const char* (*)()>(dlsym(h, "sqlite3_libversion"));
     const char* out = nullptr;
@@ -1183,6 +1184,8 @@ JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncLoadExtension, (JSGlobalObject * globalOb
     RETURN_IF_EXCEPTION(scope, {});
     auto pathUtf8 = tryUTF8(globalObject, scope, path);
     RETURN_IF_EXCEPTION(scope, {});
+    if (!Bun__canLoadLibrary(pathUtf8.legacyCStringPointer())) [[unlikely]]
+        return Bun::throwError(globalObject, scope, ErrorCode::ERR_LOAD_SQLITE_EXTENSION, "The path of a library must be absolute under setuid, setgid and file capabilities, or with BUN_UNTRUSTED_CALLER set"_s);
 
     WTF::UTF8CString entryUtf8;
     const char* entryPtr = nullptr;

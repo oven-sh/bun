@@ -110,7 +110,7 @@ function warnAboutModuleParent() {
 
 function willImportWithDefaultLoaderOfVM(referrer: string) {
   require("internal/shared").emitExperimentalWarning("vm.USE_MAIN_CONTEXT_DEFAULT_LOADER");
-  return referrer || pathToFileURL(join(process.cwd(), "[import]")).href;
+  return referrer || pathToFileURL(join(require("internal/options").directoryOfImports(), "[import]")).href;
 }
 
 const packagesWithInvalidMain = new Set<string>();

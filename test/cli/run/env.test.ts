@@ -1,22 +1,26 @@
-import { beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import fs from "fs";
 import {
+  autoInstallTempDir,
   bunEnv,
   bunExe,
   bunRun,
   bunRunAsScript,
   bunTest,
+  canMakeSetgid,
   isASAN,
   isDebug,
   isLinux,
   isRoot,
   isWindows,
+  makeSetgid,
   tempDir,
   tempDirWithFiles,
 } from "harness";
 import { mkfifo } from "mkfifo";
 import { parseEnv } from "node:util";
 import path from "path";
+import * as aot from "../../aot/supported";
 
 function bunRunWithoutTrim(file: string, env?: Record<string, string>) {
   const result = Bun.spawnSync([bunExe(), file], {
@@ -1525,4 +1529,145 @@ describe("JSC option environment variables", () => {
       expect(exitCode).toBe(1);
     },
   );
+});
+
+describe.skipIf(!canMakeSetgid())("with a group that the caller does not have", () => {
+  const planted = `console.log("planted");`;
+  let dir: ReturnType<typeof tempDir>;
+  beforeAll(() => {
+    dir = tempDir("env-setgid", {
+      "app/main.js": `try { require("planted"); } catch (error) { console.log(error.code, process.env.FROM_FILE); }`,
+      "app/view.jsx": `console.log(<a />);`,
+      "app/node_modules/react/jsx-dev-runtime.js": `exports.jsxDEV = () => "react";`,
+      "app/big.js": "//" + Buffer.alloc(100_000, "x") + `\nconsole.log("big");`,
+      "modules/planted/index.js": planted,
+      "modules/planted/jsx-dev-runtime.js": `exports.jsxDEV = () => "planted";`,
+      "home": {},
+      "empty": {},
+      "tsconfig": {},
+      "cwd/.env": "FROM_FILE=1\nNODE_PATH=../modules",
+      "cwd/bunfig.toml": `preload = ["../modules/planted/index.js"]`,
+      "named.toml": `preload = ["./modules/planted/index.js"]`,
+    });
+    const compilerOptions = {
+      jsx: "react-jsxdev",
+      jsxImportSource: `${dir}/modules/planted`,
+      paths: { "*/main.js": ["../modules/planted/index.js"] },
+    };
+    fs.writeFileSync(`${dir}/tsconfig/tsconfig.json`, JSON.stringify({ compilerOptions }));
+    fs.copyFileSync(bunExe(), `${dir}/bun`, fs.constants.COPYFILE_FICLONE);
+    makeSetgid(`${dir}/bun`);
+  });
+  afterAll(() => dir?.[Symbol.dispose]());
+
+  async function run(cwd: string, args: string[], env: Record<string, string | undefined> = {}, bun = `${dir}/bun`) {
+    await using proc = Bun.spawn({
+      cmd: [bun, ...args],
+      cwd: `${dir}/${cwd}`,
+      env: { ...bunEnv, NODE_ENV: undefined, ...env },
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr, exitCode };
+  }
+  const warning =
+    "warn: Bun ignores bunfig.toml, .env files and variables such as BUN_* and NODE_* under setuid, setgid and file capabilities\n";
+  const printed = (line: string) => ({ stdout: line + "\n", stderr: warning, exitCode: 0 });
+
+  test.concurrent.each([
+    { NODE_PATH: "../modules" },
+    { BUN_OPTIONS: "--preload ../modules/planted/index.js" },
+    { BUN_INSPECT_PRELOAD: "../modules/planted/index.js" },
+  ])("%j loads no code", async env => {
+    expect(await run("empty", ["../app/main.js"], env)).toEqual(printed("MODULE_NOT_FOUND undefined"));
+  });
+
+  test.concurrent.each([
+    ["cwd", ["../app/main.js"], "MODULE_NOT_FOUND undefined"],
+    ["cwd", ["run", "../app/main.js"], "MODULE_NOT_FOUND undefined"],
+    ["tsconfig", ["../app/main.js"], "MODULE_NOT_FOUND undefined"],
+    ["tsconfig", ["../app/view.jsx"], "react"],
+  ])("reads no configuration in the working directory %s: %j", async (cwd, args, expected) => {
+    expect(await run(cwd, args)).toEqual(printed(expected));
+  });
+
+  test.concurrent.each([
+    ["another user", "4294967294:0", false],
+    ["the same user", `${process.getuid?.()}:${process.getgid?.()}`, true],
+    ["nobody", "", true],
+    ["a user without a group", `${process.getuid?.()}`, false],
+    ["the same user and a space", `${process.getuid?.()}:${process.getgid?.()} `, false],
+    ["the same user with a sign", `+${process.getuid?.()}:${process.getgid?.()}`, false],
+    ["the same user with a separator", `0_${process.getuid?.()}:${process.getgid?.()}`, false],
+    ["two empty ids", ":", false],
+    ["a word", "true", false],
+  ])("what started Bun says that it was started by %s", async (_, caller, isTrusted) => {
+    const env = { BUN_UNTRUSTED_CALLER: caller, NODE_PATH: undefined, DATABASE_URL: "given" };
+    const args = ["-p", "process.env.FROM_FILE + process.env.DATABASE_URL"];
+    expect(await run("cwd", args, env, bunExe())).toEqual({
+      stdout: isTrusted ? "planted\n1given\n" : "undefinedgiven\n",
+      stderr: isTrusted
+        ? ""
+        : "warn: Bun ignores bunfig.toml and .env files with BUN_UNTRUSTED_CALLER set, as a program with setuid, setgid or file capabilities does\n",
+      exitCode: 0,
+    });
+  });
+
+  test.concurrent("the files that the command line names are read", async () => {
+    const args = ["--env-file=cwd/.env", "--config=named.toml", "-p", "process.env.FROM_FILE"];
+    expect(await run(".", args)).toEqual(printed("planted\n1"));
+  });
+
+  aot.test(
+    "also for a compiled test run, which is not an executable",
+    async () => {
+      using cwd = tempDir("untrusted-aot-test", {
+        ".env": "FROM_FILE=1",
+        "preload.ts": `console.log("preload");`,
+        "a.test.ts": `import { test } from "bun:test"; test("a", () => console.log(process.env.FROM_FILE));`,
+      });
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "test", "--aot", "--preload", "./preload.ts", "--env-file=.env"],
+        cwd: String(cwd),
+        env: { ...bunEnv, BUN_UNTRUSTED_CALLER: "4294967294:0" },
+        stderr: "ignore",
+      });
+      const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+      expect(stdout).toEndWith("preload\n1\n");
+      expect(exitCode).toBe(0);
+    },
+    120_000,
+  );
+
+  test.concurrent("there is no transpiler cache", async () => {
+    const env = { HOME: `${dir}/home`, XDG_CACHE_HOME: `${dir}/home`, BUN_RUNTIME_TRANSPILER_CACHE_PATH: undefined };
+    expect(await run("empty", ["../app/big.js"], env)).toEqual(printed("big"));
+    expect(fs.readdirSync(`${dir}/home`)).toEqual([]);
+  });
+
+  test.concurrent.each(["install", "add a", "x a", "create a", "info a", "pm ls", "upgrade"])(
+    "bun %s does not run without its configuration",
+    async command => {
+      await using registry = Bun.serve({ port: 0, fetch: () => new Response(null, { status: 404 }) });
+      const env = { npm_config_registry: registry.url.href, GITHUB_API_DOMAIN: "127.0.0.1:1", HOME: `${dir}/empty` };
+      expect(await run("app", command.split(" "), env)).toEqual({
+        stdout: "",
+        stderr:
+          warning +
+          "error: the package manager doesn't run under setuid, setgid and file capabilities, or with BUN_UNTRUSTED_CALLER set\n",
+        exitCode: 1,
+      });
+    },
+  );
+
+  test.concurrent("no package is installed", async () => {
+    using lone = autoInstallTempDir("env-setgid", {
+      "main.js": `try { require("planted"); } catch (error) { console.log(error.code); }`,
+    });
+    let requests = 0;
+    await using registry = Bun.serve({ port: 0, fetch: () => (requests++, new Response(null, { status: 404 })) });
+    const env = { npm_config_registry: registry.url.href, HOME: String(lone) };
+    expect(await run("empty", [`${lone}/main.js`], env)).toEqual(printed("MODULE_NOT_FOUND"));
+    expect(requests).toBe(0);
+  });
 });

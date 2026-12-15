@@ -255,6 +255,9 @@ export const lsquic: Dependency = {
     // lsquic_http1x_if.c includes the header of ls-hpack, a submodule for gQUIC,
     // only for the lsxpack_header.h behind it.
     "patches/lsquic/http1x-lsxpack-include.patch",
+    // As in Node, only a datagram that starts with a short header gets a
+    // stateless reset, not a handshake flight that the peer sends again.
+    "patches/lsquic/reset-short-header-datagram.patch",
   ],
 
   fetchDeps: ["lsqpack", "boringssl"],

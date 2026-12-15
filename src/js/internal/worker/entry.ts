@@ -1,7 +1,7 @@
 // The end of https://github.com/nodejs/node/blob/v26.12.1/lib/internal/main/worker_thread.js
 // and what it calls of lib/internal/process/execution.js.
 const { evaluateModule, evaluateScript, getScript } = require("internal/worker/bootstrap");
-const { getOptionValue } = require("internal/options");
+const { directoryOfImports, getOptionValue } = require("internal/options");
 const { compileAroundGlobalsOfBun, messageInModuleScope, rewordSyntaxError } = require("internal/util/syntax_error");
 const path = require("node:path");
 
@@ -33,7 +33,7 @@ function runModule(key: string, source: string, url?: string) {
 
 function runEval(source: string, blobURL: string) {
   const name = "[worker eval]";
-  const cwd = process.cwd();
+  const cwd = directoryOfImports();
   const inputType = getOptionValue("--input-type");
   const stripsTypes = getOptionValue("--strip-types");
   if (inputType === "module") return runModule(path.join(cwd, "[eval1]"), source);

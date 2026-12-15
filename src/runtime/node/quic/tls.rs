@@ -59,21 +59,6 @@ fn collect_pem(global: &JSGlobalObject, value: JSValue) -> JsResult<Vec<Vec<u8>>
     Ok(out)
 }
 
-/// Returns each CRL of a PEM as its own entry, because `us_ssl_ctx_build_raw` reads one CRL per entry.
-fn split_crls(mut pem: &[u8]) -> Vec<SensitiveCString> {
-    const BEGIN: &[u8] = b"-----BEGIN X509 CRL-----";
-    let mut crls = Vec::new();
-    let mut after_begin = bun_core::strings::index_of(pem, BEGIN).map_or(0, |at| at + 1);
-    while let Some(next) = bun_core::strings::index_of(&pem[after_begin..], BEGIN) {
-        let (crl, rest) = pem.split_at(after_begin + next);
-        crls.push(SensitiveCString::new(crl));
-        pem = rest;
-        after_begin = 1;
-    }
-    crls.push(SensitiveCString::new(pem));
-    crls
-}
-
 fn c_strings(pems: &[Vec<u8>]) -> impl Iterator<Item = SensitiveCString> {
     pems.iter().map(|pem| SensitiveCString::new(pem))
 }
@@ -170,7 +155,7 @@ impl TlsConfig {
         if let Some(v) = tls.get(global, "crl")? {
             config.crl_pem = collect_pem(global, v)?
                 .iter()
-                .flat_map(|pem| split_crls(pem))
+                .map(|pem| crate::socket::ssl_config::whole_crl(pem))
                 .collect();
         }
         if let Some(v) = tls.get(global, "verifyPeerStrict")? {
@@ -398,8 +383,11 @@ impl TlsContext {
             }
             if config.role == TlsRole::Server {
                 if config.verify_client {
-                    // SSL_VERIFY_PEER alone matches Node's TLS 1.3 semantics (see QuicSession::maybe_report_handshake).
-                    ssl::SSL_CTX_set_verify(ctx, ssl::SSL_VERIFY_PEER, None);
+                    ssl::SSL_CTX_set_verify(
+                        ctx,
+                        ssl::SSL_VERIFY_PEER | ssl::SSL_VERIFY_FAIL_IF_NO_PEER_CERT,
+                        None,
+                    );
                 }
                 if !config.alpn.is_empty() {
                     let alpn = Box::new(config.alpn.clone());

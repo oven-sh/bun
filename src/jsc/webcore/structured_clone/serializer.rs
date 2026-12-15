@@ -92,8 +92,25 @@ struct Sparse {
     start: u32,
     /// The epoch that they are from.
     listed_in: Option<u32>,
+    /// Set while they are from before the first element, and the array has not been seen with other sizes.
+    first_sizes: Option<Sizes>,
     /// What it has taken to do without them.
     steps: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Sizes {
+    vector: u32,
+    table: u32,
+}
+
+impl Sizes {
+    fn of(array: JsLocal<'_, JSArray>) -> Self {
+        Self {
+            vector: array.vector_length(),
+            table: array.upcast::<OrdinaryElements>().sparse_element_count(),
+        }
+    }
 }
 
 /// For `known`.
@@ -1684,9 +1701,31 @@ impl<'a> Serializer<'_, 'a> {
             Some(Some(left)) => self.descend(left),
             None => {
                 writer.tagged_u32(with_indices, length);
+                if length > 16 * 16 {
+                    self.list_if_far_apart(array, length)?;
+                }
                 self.descend(Members::Elements(0..length))
             }
         }
+    }
+
+    /// Of the array that was recorded last, before JavaScript can run: a later list could lack an element that is deleted and
+    /// put back. This one outlasts the epoch, which data alone can advance at each element. An error does.
+    #[inline(never)]
+    fn list_if_far_apart(&mut self, array: JsLocal<'a, JSArray>, length: u32) -> Result<()> {
+        let sizes = Sizes::of(array);
+        if sizes.table <= 16 || length.saturating_sub(sizes.vector) / 16 <= sizes.table {
+            return Ok(());
+        }
+        let names = &mut self.lists.names[TEMPORARY];
+        self.lists.sparse.push(Sparse {
+            array: self.world.objects.len() as u32 - 1,
+            start: names.indices.len() as u32,
+            listed_in: Some(self.world.epoch),
+            first_sizes: Some(sizes),
+            steps: 0,
+        });
+        names.add_sparse_indices_of(array.upcast(), SparseIndices::All)
     }
 
     #[inline]
@@ -1756,7 +1795,7 @@ impl<'a> Serializer<'_, 'a> {
         Ok(array.with_elements(heap, write).unwrap_or(left.start))
     }
 
-    /// There is no element before the index that it returns.
+    /// There is no element before the index that it returns, but for new ones that JavaScript has added for as many that it has deleted.
     #[inline(never)]
     fn skip_holes(
         &mut self,
@@ -1777,10 +1816,14 @@ impl<'a> Serializer<'_, 'a> {
                 array: number,
                 start: names.indices.len() as u32,
                 listed_in: None,
+                first_sizes: None,
                 steps: 0,
             }),
         };
         if sparse.listed_in != Some(epoch) {
+            sparse.first_sizes.take_if(|it| *it != Sizes::of(array));
+        }
+        if sparse.listed_in != Some(epoch) && sparse.first_sizes.is_none() {
             let next = array.skip_holes(left.start, left.end);
             let count = array.upcast::<OrdinaryElements>().sparse_element_count();
             sparse.steps += u64::from(count.min(next - left.start));

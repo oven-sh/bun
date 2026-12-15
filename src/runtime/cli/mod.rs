@@ -766,7 +766,6 @@ pub(crate) mod command {
 
     fn is_permission_flag(word: &[u8]) -> bool {
         matches!(word.strip_prefix(b"--permission"), Some([] | [b'=', ..]))
-            || (word.strip_prefix(b"--")).is_some_and(crate::permission::is_flag_among_quotes)
     }
 
     fn has_permission_flag(compile_exec_argv: &[u8]) -> bool {
@@ -1086,7 +1085,7 @@ pub(crate) mod command {
 
         // Decided at startup.
         #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
-        bun_core::env_var::is_trusted();
+        bun_core::env_var::is_trusted_by_node();
 
         // bun build --compile entry point
         if !bun_core::env_var::feature_flag::BUN_BE_BUN::get().unwrap_or(false) {
@@ -1111,6 +1110,20 @@ pub(crate) mod command {
             && let Some(graph) = run_compiled::load_program_file()?
         {
             return boot_standalone(graph, uninit);
+        }
+
+        #[cfg(unix)]
+        if !bun_core::env_var::is_trusted() {
+            if bun_core::env_var::has_borrowed_privileges() {
+                bun_core::warn!(
+                    "Bun ignores bunfig.toml, .env files and variables such as BUN_* and NODE_* under setuid, setgid and file capabilities"
+                );
+            } else {
+                bun_core::warn!(
+                    "Bun ignores bunfig.toml and .env files with BUN_UNTRUSTED_CALLER set, as a program with setuid, setgid or file capabilities does"
+                );
+            }
+            Output::flush();
         }
 
         // Fast path: `bun -v` / `bun --version` / `bun --revision`, the
@@ -1208,6 +1221,25 @@ pub(crate) mod command {
             refuse_permission_flag(tag);
         }
 
+        // Without its configuration, it would use another registry and skip the checks of `[install]`.
+        if !bun_core::env_var::is_trusted()
+            && (tag.is_npm_related()
+                || matches!(
+                    tag,
+                    Tag::CreateCommand
+                        | Tag::InfoCommand
+                        | Tag::InitCommand
+                        | Tag::UpdateInteractiveCommand
+                        | Tag::UpgradeCommand
+                ))
+        {
+            Output::err_generic(
+                "the package manager doesn't run under setuid, setgid and file capabilities, or with BUN_UNTRUSTED_CALLER set",
+                (),
+            );
+            Global::exit(1);
+        }
+
         // NOTE: an earlier shim used to scan all of `argv` here for
         // `--version`/`--help`/`--revision` and short-circuit, because
         // `Arguments::parse` was gated. That shim is removed now that
@@ -1291,9 +1323,24 @@ pub(crate) mod command {
         let is_held = graph.find(&module).is_some()
             || bun_resolver::StandaloneModuleGraph::compiled_entry_point(graph, &module).is_some();
         is_held.then(|| {
+            refuse_entry_point_of_caller(graph, &module);
             arguments.remove(0);
             module
         })
+    }
+
+    /// A channel does not show that `fork()` named the module: a program can pass on the arguments of its caller.
+    fn refuse_entry_point_of_caller(graph: &bun_standalone_graph::Graph, module: &[u8]) {
+        let compiled = bun_resolver::StandaloneModuleGraph::compiled_entry_point(graph, module);
+        if !bun_core::env_var::is_trusted()
+            && compiled.map_or(module, |it| it.module_path) != graph.main_module_path()
+        {
+            Output::err_generic(
+                "fork() starts only the entry point of an executable under setuid, setgid and file capabilities, or with BUN_UNTRUSTED_CALLER set",
+                (),
+            );
+            Global::exit(1);
+        }
     }
 
     /// `bun build --compile` standalone-executable boot. Never taken for a

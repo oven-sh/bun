@@ -321,8 +321,47 @@ describe("the globals of threads", () => {
     expect(await outputOfCommand([...args, "main.js"], { "main.js": store })).toBe(expected);
   });
 
+  const hintInTests = `${hint}. If other test files turn threads on, run the tests that load this code apart from those, without --useJSThreads`;
+
+  test.concurrent("are the product's own in a test run without the file that uses Thread", async () => {
+    const files = {
+      "package.json": `{ "name": "product", "main": "main.js" }`,
+      "main.js": `globalThis.Lock = class { isOwn = true; }; export const lock = new Lock();`,
+      "lock.test.js": `import { lock } from "./main.js"; test("lock", () => console.log(lock.isOwn));`,
+      "thread.test.js": `test("thread", () => console.log(new Thread(() => 1).join()));`,
+    };
+    await slot(async () => {
+      using dir = tempDir("aot-has-threads", files);
+      const { stderr, exitCode } = await spawned([bunExe(), "test", "--aot"], String(dir), env);
+      expect(stderr).toContain(`note: Lock ${hintInTests}`);
+      expect(stderr).toContain(`TypeError: Cannot assign to Lock because ${readOnly}. Lock ${hintInTests}`);
+      expect(exitCode).toBe(1);
+    });
+    expect(await outputOfCommand(["test", "--aot", "lock.test.js"], files)).toBe("true");
+    expect(await outputOfCommand(["test", "--aot", "thread.test.js"], files)).toBe("1");
+  });
+
   test.concurrent.each([
-    ["with threads, only a test", ["--useJSThreads"], refused],
+    ["main.js", `delete globalThis[name]`],
+    ["main.js", `(0, eval)("function " + name + "() {}")`],
+    ["main.js", `require("node:vm").runInThisContext("class " + name + " {}")`],
+    ["main.test.js", `(0, eval)("function " + name + "() {}")`],
+    ["main.test.js", `require("node:vm").runInThisContext("class " + name + " {}")`],
+  ])("suggest a separate test run to %s at %s", async (file, write) => {
+    const files: Files = {
+      "package.json": `{ "name": "product", "main": "main.js" }`,
+      "main.js": `export {};`,
+      "main.test.js": `import "./main.js"; test("thread", () => { ${start} });`,
+    };
+    // Not tryEach(): its globalThis[name] in a test would unlock the globals.
+    files[file] += `
+      for (const name of process.env.NAMES.split(",")) try { ${write}; } catch (error) { console.log(error.message); }`;
+    const lines = (await outputOfCommand(["test", "--aot"], files)).split("\n");
+    expect(lines).toEqual(names.map(name => expect.stringContaining(`. ${name} ${hintInTests}`)));
+  });
+
+  test.concurrent.each([
+    ["with threads, only a test", ["--useJSThreads"], refused.replaceAll(hint, hintInTests)],
     ["without threads, any file", [], replaced],
   ])("in compiled tests %s replaces them", async (_, flags, expected) => {
     const files = {

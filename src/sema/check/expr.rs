@@ -357,13 +357,21 @@ impl<'p, 's> Checker<'p, 's> {
         self.p.expr_types.rewrite(&self.task, (file, e), ty, stored);
     }
 
+    /// The frame that was just left was cut short for lack of stack, so its type is a placeholder.
+    fn is_left_frame_unwound(&self) -> bool {
+        self.unwind_to <= self.stack.len() && self.unwind_work == self.work + 1
+    }
+
     /// See `cached_in_cycles`. `leave` has just returned `Err` for `e`.
     #[cold]
     fn note_cached_in_cycle(&mut self, file: FileId, e: ExprId, ty: TypeId) {
         let Some(serial) = self.left_frame.as_ref().map(|frame| frame.serial) else {
             return;
         };
-        if !self.hir(file).is_js() || !self.is_in_cached_expression(file, e) {
+        if !self.hir(file).is_js()
+            || self.is_left_frame_unwound()
+            || !self.is_in_cached_expression(file, e)
+        {
             return;
         }
         let outermost = self.frames.first().map_or(serial, |frame| frame.serial);
@@ -380,6 +388,7 @@ impl<'p, 's> Checker<'p, 's> {
         let hir = self.hir(file);
         if let Some(serial) = self.left_frame.as_ref().map(|frame| frame.serial)
             && hir.is_js()
+            && !self.is_left_frame_unwound()
             && matches!(hir[p].kind, PropKind::Init | PropKind::Shorthand)
             && hir[p].value.is_some()
             && self.is_in_cached_expression(file, hir[p].value)

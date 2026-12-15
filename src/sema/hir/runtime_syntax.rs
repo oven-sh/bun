@@ -11,7 +11,7 @@ use std::ops::Range;
 impl<S: Storage> FileIn<S> {
     #[inline]
     pub fn has_typescript_semantics(&self) -> bool {
-        !self.is_js
+        !self.is_js()
     }
 
     fn runtime_key(&self, key: PropKey, name_pos: u32) -> PropKey {
@@ -25,12 +25,12 @@ impl<S: Storage> FileIn<S> {
         }
     }
 
-    #[inline]
+    #[inline(never)]
     pub fn runtime_property_key(&self, p: PropId) -> PropKey {
         self.runtime_key(self[p].key, self[p].pos)
     }
 
-    #[inline]
+    #[inline(never)]
     pub fn runtime_member_key(&self, m: MemberId) -> PropKey {
         self.runtime_key(self[m].key, self[m].name_pos)
     }
@@ -358,6 +358,10 @@ pub fn is_marked_as_commonjs(mark: &[u8]) -> bool {
         rest = word.get(passed..).unwrap_or_default();
     }
     false
+}
+
+pub fn may_name_lexical_binding(name: Atom) -> bool {
+    name != known::let_
 }
 
 pub fn is_moved_to_file_start(hir: &File, statement: StmtId) -> bool {

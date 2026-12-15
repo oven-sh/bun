@@ -103,7 +103,7 @@ fn attribute<'t>(content: &'t [u8], target: &[u8]) -> Option<Option<&'t [u8]>> {
     loop {
         let skipped = rest.iter().take_while(|&&it| is_space(it) || it == b'/');
         rest = &rest[skipped.count()..];
-        if rest.is_empty() || rest[0] == b'>' {
+        if matches!(rest.first(), None | Some(b'>')) {
             return None;
         }
         let is_end_of_name = |it: &u8| is_space(*it) || matches!(it, b'=' | b'>' | b'/');
@@ -362,16 +362,17 @@ impl Origin {
             (message.line, message.column) = self.position((message.line, message.column));
         }
         message.end = message.end.map(|it| self.position(it));
-        message.comments_apply_at = message
-            .comments_apply_at
-            .map(|(start, end)| (self.position(start), self.position(end)));
+        for (start, end) in message
+            .extras
+            .iter_mut()
+            .flat_map(|it| &mut it.comments_apply_at)
+        {
+            (*start, *end) = (self.position(*start), self.position(*end));
+        }
         for (start, end, _) in message.details.iter_mut().flat_map(|it| &mut it.labels) {
             (*start, *end) = (self.position(*start), self.position(*end));
         }
-        message.fix.iter_mut().for_each(|it| self.fix(it));
-        for suggestion in &mut message.suggestions {
-            self.fix(&mut suggestion.fix);
-        }
+        message.fixes_mut().for_each(|it| self.fix(it));
     }
 }
 

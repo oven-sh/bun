@@ -1,3 +1,5 @@
+import { itemsOf } from "../../scripts/build/trim/icu-data.ts";
+
 /** The index of the item of the first file. */
 export const firstFile = 3;
 
@@ -30,4 +32,10 @@ export function packageOf(
   let end = 16 + items.length * 4;
   const offsets = new Uint32Array([items.length, end, ...items.map(item => (end += item.length))]);
   return Buffer.concat([Buffer.from("BICU"), words(aligned.length, units), Buffer.from(offsets.buffer), ...items]);
+}
+
+/** The files in the items that --trim has flagged and emptied (src/trim/icu_data.rs). Their names stay. */
+export function removedItemsOf(dataPackage: Buffer): string[] {
+  const isFlagged = (index: number) => dataPackage.readUInt32LE(12 + index * 4) >= 2 ** 30;
+  return itemsOf(dataPackage).flatMap(({ names, size }, index) => (isFlagged(index) && size <= 4 ? names : []));
 }

@@ -1,9 +1,7 @@
 // `#[thread_local]` for the per-node-allocation hot-path TLS
-// (`DATA_STORE_OVERRIDE`, `Expr/Stmt::data::Store::{INSTANCE,
-// MEMORY_ALLOCATOR}`, `store_ast_alloc_heap::ARENA`): bare
+// (`NODE_ARENA`, `DATA_STORE_OVERRIDE`, `Expr/Stmt::data::Store::INSTANCE`): bare
 // `__thread` slot, vs the `thread_local!`
-// macro's `LocalKey` wrapper. All are `Cell<*mut _>` (no
-// destructor, const init).
+// macro's `LocalKey` wrapper. No destructor, const init.
 #![feature(thread_local)]
 //! A [`Source`] borrows for `'a`. A diagnostic owns its bytes, so a [`Log`] may outlive the `Source`.
 
@@ -575,6 +573,16 @@ impl Location {
         to: &mut impl fmt::Write,
         kind: Kind,
     ) -> fmt::Result {
+        self.write_place_to(to, ENABLE_ANSI_COLORS, kind)
+    }
+
+    /// Not generic: every kind of writer would have a copy of its own.
+    fn write_place_to(
+        &self,
+        to: &mut dyn fmt::Write,
+        enable_ansi_colors: bool,
+        kind: Kind,
+    ) -> fmt::Result {
         if self.file.is_empty() {
             return Ok(());
         }
@@ -582,20 +590,20 @@ impl Location {
         write_n_bytes(to, b' ', (kind.string().len() + ": ".len()) - "at ".len())?;
         bun_core::write_pretty!(
             to,
-            ENABLE_ANSI_COLORS,
+            enable_ansi_colors,
             "<d>at <r><cyan>{}<r>",
             bun_core::fmt::EscapeControlChars(bstr::BStr::new(&self.file))
         )?;
         if self.line > 0 && self.column > -1 {
             bun_core::write_pretty!(
                 to,
-                ENABLE_ANSI_COLORS,
+                enable_ansi_colors,
                 "<d>:<r><yellow>{}<r><d>:<r><yellow>{}<r>",
                 self.line,
                 self.column,
             )?;
         } else if self.line > -1 {
-            bun_core::write_pretty!(to, ENABLE_ANSI_COLORS, "<d>:<r><yellow>{}<r>", self.line)?;
+            bun_core::write_pretty!(to, enable_ansi_colors, "<d>:<r><yellow>{}<r>", self.line)?;
         }
         Ok(())
     }
@@ -664,8 +672,8 @@ impl Location {
                 namespace,
                 line: usize2loc(data.line_count).start,
                 column: usize2loc(data.column_count).start,
-                length: if r.len > -1 {
-                    u32::try_from(r.len).expect("int cast") as usize
+                length: if let Ok(len) = u32::try_from(r.len) {
+                    len as usize
                 } else {
                     1
                 },
@@ -697,14 +705,16 @@ impl Default for Data {
 }
 
 impl Data {
-    pub(crate) fn write_format<const ENABLE_ANSI_COLORS: bool>(
+    fn write_format_to(
         &self,
-        to: &mut impl fmt::Write,
+        to: &mut dyn fmt::Write,
+        enable_ansi_colors: bool,
         kind: Kind,
         redact_sensitive_information: bool,
     ) -> fmt::Result {
-        self.write_labeled::<ENABLE_ANSI_COLORS>(
+        self.write_labeled_to(
             to,
+            enable_ansi_colors,
             kind,
             kind.label(),
             redact_sensitive_information,
@@ -719,16 +729,31 @@ impl Data {
         label: Label,
         redact_sensitive_information: bool,
     ) -> fmt::Result {
+        self.write_labeled_to(
+            to,
+            ENABLE_ANSI_COLORS,
+            kind,
+            label,
+            redact_sensitive_information,
+        )
+    }
+
+    /// Not generic: every kind of writer would have a copy of its own.
+    fn write_labeled_to(
+        &self,
+        to: &mut dyn fmt::Write,
+        enable_ansi_colors: bool,
+        kind: Kind,
+        label: Label,
+        redact_sensitive_information: bool,
+    ) -> fmt::Result {
         if self.text.is_empty() {
             return Ok(());
         }
 
-        // Local wrapper around `bun_core::pretty_fmt!` so the const-generic
-        // `ENABLE_ANSI_COLORS` selects the right compile-time template at each call
-        // site (the macro pattern-matches a literal `true`/`false` token).
         macro_rules! pretty_write {
             ($fmt:literal $(, $arg:expr)* $(,)?) => {
-                if ENABLE_ANSI_COLORS {
+                if enable_ansi_colors {
                     write!(to, bun_core::pretty_fmt!($fmt, true) $(, $arg)*)
                 } else {
                     write!(to, bun_core::pretty_fmt!($fmt, false) $(, $arg)*)
@@ -762,7 +787,7 @@ impl Data {
                             bun_core::fmt::fmt_javascript(
                                 &printable(text),
                                 bun_core::fmt::HighlighterOptions {
-                                    enable_colors: ENABLE_ANSI_COLORS,
+                                    enable_colors: enable_ansi_colors,
                                     redact_sensitive_information,
                                     ..Default::default()
                                 },
@@ -789,7 +814,7 @@ impl Data {
                         bun_core::fmt::fmt_javascript(
                             &printable(line_text),
                             bun_core::fmt::HighlighterOptions {
-                                enable_colors: ENABLE_ANSI_COLORS,
+                                enable_colors: enable_ansi_colors,
                                 redact_sensitive_information,
                                 ..Default::default()
                             },
@@ -797,7 +822,7 @@ impl Data {
                     )?;
 
                     write_n_bytes(to, b' ', line_offset_for_second_line)?;
-                    if ENABLE_ANSI_COLORS {
+                    if enable_ansi_colors {
                         to.write_str(message_color)?;
                         to.write_str(color_name)?;
                         // always bold the ^
@@ -813,7 +838,7 @@ impl Data {
             }
         }
 
-        if ENABLE_ANSI_COLORS {
+        if enable_ansi_colors {
             to.write_str(color_name)?;
         }
 
@@ -821,14 +846,14 @@ impl Data {
 
         pretty_write!("<r><d>: <r>")?;
 
-        if ENABLE_ANSI_COLORS {
+        if enable_ansi_colors {
             to.write_str(message_color)?;
         }
 
         pretty_write!("{}<r>", bstr::BStr::new(&*self.text))?;
 
         if let Some(location) = &self.location {
-            location.write_place::<ENABLE_ANSI_COLORS>(to, kind)?;
+            location.write_place_to(to, enable_ansi_colors, kind)?;
         }
 
         Ok(())
@@ -865,7 +890,7 @@ fn width_before(line: &[u8], units: usize) -> usize {
     strings::visible::width::exclude_ansi_colors::utf8(&before) + tabs + past_the_end
 }
 
-fn write_n_bytes(to: &mut impl fmt::Write, b: u8, n: usize) -> fmt::Result {
+fn write_n_bytes(to: &mut dyn fmt::Write, b: u8, n: usize) -> fmt::Result {
     for _ in 0..n {
         to.write_char(b as char)?;
     }
@@ -945,8 +970,13 @@ impl Msg {
         &self,
         to: &mut impl fmt::Write,
     ) -> fmt::Result {
-        self.data.write_format::<ENABLE_ANSI_COLORS>(
+        self.write_format_to(to, ENABLE_ANSI_COLORS)
+    }
+
+    fn write_format_to(&self, to: &mut dyn fmt::Write, enable_ansi_colors: bool) -> fmt::Result {
+        self.data.write_format_to(
             to,
+            enable_ansi_colors,
             self.kind,
             self.redact_sensitive_information,
         )?;
@@ -957,8 +987,9 @@ impl Msg {
 
         for note in self.notes.iter() {
             to.write_str("\n")?;
-            note.write_format::<ENABLE_ANSI_COLORS>(
+            note.write_format_to(
                 to,
+                enable_ansi_colors,
                 Kind::Note,
                 self.redact_sensitive_information,
             )?;
@@ -2657,7 +2688,9 @@ pub use ast_result::{
     Ast, CommonJSNamedExport, CommonJSNamedExports, ConstValuesMap, NamedExports, NamedImports,
     TopLevelSymbolToParts, TsEnumsMap,
 };
-pub use import_record::{Flags as ImportRecordFlags, ImportRecord, Tag as ImportRecordTag};
+pub use import_record::{
+    Flags as ImportRecordFlags, ImportPhase, ImportRecord, Tag as ImportRecordTag,
+};
 pub use loader::{Loader, LoaderHashTable, SideEffects};
 pub use target::Target;
 
@@ -3001,7 +3034,7 @@ impl Drop for StoreResetGuard {
 /// no-op once the slab (or an `ASTMemoryAllocator` override) is installed,
 /// so no `Once` guard is needed (and a process-global `Once` would be wrong
 /// anyway: the backing `INSTANCE` is `#[thread_local]`).
-#[inline]
+#[inline(never)]
 pub fn initialize_store() {
     expr::data::Store::create();
     stmt::data::Store::create();

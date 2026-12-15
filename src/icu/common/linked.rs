@@ -1,35 +1,66 @@
 //! Finds items in the linked package, and expands the text of locales when it is first read.
 
 use crate::common::bytes::U16s;
-use crate::common::cstring::find_last_byte;
+use crate::common::charstr::SmallChars;
+use crate::common::cstring::find_byte;
 use crate::common::memory::{
-    best_effort, check_oom, defer_oom, try_box, try_with_capacity, try_zeroed,
+    Appendable, best_effort, check_oom, defer_oom, try_box, try_with_capacity, try_zeroed,
 };
 use crate::common::slice_ext::SliceExt;
 use crate::common::udata::Data;
 use crate::common::umutex::{Mutex, OnceBox, OnceUnits};
 use crate::common::uresdata::Form;
 use crate::common::utypes::{U_INVALID_FORMAT_ERROR, UErrorCode};
-use crate::sys::package::{abort_for_removed_language, linked};
+use crate::sys::package::{abort_for_removed_item, linked};
 use bun_core::{MutexGuard, cast_slice_mut, slice_as_bytes, slice_as_bytes_mut};
 use bun_icu_format::bundles::Bundles;
-use bun_icu_format::locales::{FileKind, Files, Link};
+use bun_icu_format::locales::{File, FileKind, Files, Link};
 use bun_icu_format::model::Model;
-use bun_icu_format::package::{
-    FILES, FIRST_SCHEMA, FIRST_TREE_COLUMN, MODEL_COLUMN, Package, REMOVED, TOMBSTONED, TREES,
-};
+use bun_icu_format::package::{FILES, FIRST_SCHEMA, MODEL_COLUMN, Package, TREES};
 use bun_icu_format::record::Record;
 use bun_icu_format::schema::{Host, MAX_PARTS, Schema, Target};
 use bun_icu_format::squeezed::{MAX_ITEMS, Squeezed};
 use bun_icu_format::text::item;
 use std::hint::black_box;
 
-fn exists(package: Package, item: usize) -> bool {
-    match package.flags(item) {
-        0 => true,
-        REMOVED => false,
-        _ => abort_for_removed_language(),
+fn abort_if_removed(package: Package, item: usize, path: &[u8]) {
+    if let Some(removal) = package.removal(item) {
+        abort_for_removed_item(removal, path);
     }
+}
+
+/// Splits a name of the main tree. `%%ALIAS` and `%%Parent` in a file, and the host's locale, can be "coll/de".
+/// Perf: a search in 16 bytes can use AVX-512, after which some CPUs run slower for a while.
+pub(crate) fn tree_and_name(name: &[u8]) -> (&[u8], &[u8]) {
+    const LONGEST: usize = "region/".len();
+    match find_byte(name.get(..LONGEST).unwrap_or(name), b'/') {
+        Some(at @ 1..) => (name.slice(..at), name.slice(at + 1..)),
+        _ => (&[], name),
+    }
+}
+
+fn index_of_tree(tree: &[u8]) -> Option<usize> {
+    TREES.iter().position(|&it| it == tree)
+}
+
+enum Found {
+    Text { locale: usize, tree: usize },
+    File(File),
+}
+
+/// Returns the index of the item, and how to read it.
+fn locate(path: &[u8], bundle: Option<(&[u8], &[u8])>) -> Option<(usize, Found)> {
+    let bundles = Bundles(linked());
+    if let Some((tree, name)) = bundle
+        && let Some(tree) = index_of_tree(tree)
+        && let Some(locale) = bundles.find(name)
+    {
+        let found = bundles.locales().get(locale);
+        let text = (bundles.cell(found, tree), Found::Text { locale, tree });
+        return (found.trees >> tree & 1 != 0).then_some(text);
+    }
+    let file = Files::new(bundles.0.from_item(FILES)).find(path)?;
+    Some((file.item, Found::File(file)))
 }
 
 /// `path` is like "coll/de.res", and `bundle` is the tree and the name if it is a bundle. `accept` gets a file with its header.
@@ -38,29 +69,26 @@ pub(crate) fn find(
     bundle: Option<(&[u8], &[u8])>,
     accept: &mut dyn FnMut(&'static [u8]) -> Option<Data>,
 ) -> Result<Option<Data>, UErrorCode> {
-    let (package, bundles) = (linked(), Bundles(linked()));
-    let tree = bundle.and_then(|(tree, _)| TREES.iter().position(|&it| it == tree));
-    if let (Some(tree), Some((_, name))) = (tree, bundle)
-        && let Some(index) = bundles.find(name)
-    {
-        let locale = bundles.locales().get(index);
-        let exists = locale.trees >> tree & 1 != 0 && exists(package, bundles.cell(locale, tree));
-        let text = exists.then(|| Text::new(bundles, index, tree));
-        return Ok(text.transpose()?.map(Data::Text));
-    }
-    let file = Files::new(package.from_item(FILES)).find(path);
-    let Some(file) = file.filter(|file| exists(package, file.item)) else {
+    let Some((item, found)) = locate(path, bundle) else {
         return Ok(None);
     };
+    let (package, bundles) = (linked(), Bundles(linked()));
+    abort_if_removed(package, item, path);
+    let file = match found {
+        Found::Text { locale, tree } => {
+            return Ok(Some(Data::Text(Text::new(bundles, locale, tree)?)));
+        }
+        Found::File(file) => file,
+    };
     let bytes = match file.is_squeezed {
-        true => expand(package, file.item)?,
-        false => package.item(file.item),
+        true => expand(package, item)?,
+        false => package.item(item),
     };
     Ok(match file.kind {
         FileKind::Plain => accept(bytes),
         FileKind::Bundle { root, no_fallback } => Some(Data::Image {
             bytes,
-            keys: bundles.keys(tree.unwrap_or(0)),
+            keys: bundles.keys(bundle.and_then(|it| index_of_tree(it.0)).unwrap_or(0)),
             root,
             no_fallback,
             form: match bundle {
@@ -112,9 +140,9 @@ fn reserve(count: usize) -> Result<&'static mut [u16], UErrorCode> {
 
 /// Returns an item that `ICU_DATA` does not replace.
 pub(crate) fn file(path: &[u8]) -> Option<&'static [u8]> {
-    let package = linked();
-    let file = Files::new(package.from_item(FILES)).find(path)?;
-    exists(package, file.item).then(|| package.item(file.item))
+    let (package, (item, _)) = (linked(), locate(path, None)?);
+    abort_if_removed(package, item, path);
+    Some(package.item(item))
 }
 
 /// Only the linked package is trusted to have sound data in the formats of `bun_icu_format`.
@@ -122,22 +150,12 @@ pub(crate) fn contains(bytes: &[u8]) -> bool {
     linked().contains(bytes)
 }
 
-/// Returns whether opening the bundle for `base_name` in the main tree would end the process.
-pub(crate) fn is_language_removed(base_name: &[u8]) -> bool {
-    let bundles = Bundles(linked());
-    let names = std::iter::successors(Some(base_name), |name| {
-        name.get(..find_last_byte(name, b'_')?)
-    });
-    let found = names
-        .filter_map(|name| bundles.find(name))
-        .map(|index| bundles.locales().get(index))
-        .find(|locale| locale.trees & 1 != 0);
-    found.is_some_and(|locale| {
-        bundles
-            .0
-            .flags(bundles.0.cell(locale.unit, FIRST_TREE_COLUMN))
-            == TOMBSTONED
-    })
+/// Returns whether `--trim` removed the bundle `name` of the main tree. Returns `None` if it is missing.
+pub(crate) fn is_removed(name: &[u8]) -> Option<bool> {
+    let mut path = SmallChars::of(name);
+    path.add_all(b".res");
+    let (item, _) = locate(&path, Some(tree_and_name(name)))?;
+    Some(linked().removal(item).is_some())
 }
 
 /// The bundle of a locale.

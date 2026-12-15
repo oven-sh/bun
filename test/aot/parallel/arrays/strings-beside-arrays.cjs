@@ -1,4 +1,4 @@
-// STATISTIC: StringsAndArraysDistinguished >= 2
+// STATISTIC: ArrayRowsHoisted >= 64
 // Values that are strings or arrays, which loops read under indexes and compare with each other.
 "use strict";
 const given = new Map([["kitten", "kitten"], ["sitting", "sitting"], ["letters", ["s", "i", "t"]], ["numbers", [1, 2, 3, 2]], ["holes", ["s", , "t"]], ["empty", ""], ["none", []], ["wide", "中😀s"], ["number", 7], ["nothing", undefined]]);

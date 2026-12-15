@@ -752,7 +752,7 @@ impl<'p> Checker<'p, '_> {
         let hir = self.hir(file);
         // `bindThisPropertyAssignment`: `this.name = value` in a member of the literal declares `name` among its
         // members.
-        if hir.is_js
+        if hir.is_js()
             && let Some(&(_, Decl::ThisProperty(first))) = self
                 .declarations_of_member(file, Decl::Property(literal_member))
                 .first()
@@ -1014,8 +1014,11 @@ impl<'p> Checker<'p, '_> {
         let mut subject = self.member_container_of_type(containing);
         if !is_private && !self.is_boolean(containing) && !is_enum && self.is_union(containing) {
             for &subtype in self.parts(containing) {
-                let apparent = self.apparent_type(subtype);
-                if self.type_of_property(apparent, name).is_none() {
+                if self.get_property_of_type(subtype, name).is_none()
+                    && (self.members_for_index_infos(subtype))
+                        .and_then(|members| self.applicable_index_info_for_name(&members, name))
+                        .is_none()
+                {
                     let args = [Arg::Bytes(&missing), Arg::Type(subtype)];
                     chain = Some(self.new_diagnostic_chain(None, at, 2339, &args));
                     subject = self.member_container_of_type(subtype);

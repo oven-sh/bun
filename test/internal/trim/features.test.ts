@@ -141,8 +141,9 @@ test("every trim feature has a description that ends with a period, and the size
   ).toEqual([]);
 });
 
+const lineOf = (itemClass: string) => model.icuData.find(line => line.itemClass === itemClass)!;
+
 test("the model of a language, which goes with the class locale, stays as long as the names that are read with it", () => {
-  const lineOf = (itemClass: string) => model.icuData.find(line => line.itemClass === itemClass)!;
   const locale = lineOf("locale");
   for (const names of ["currency", "language-names", "region-names", "zone"].map(lineOf)) {
     expect(locale.features).toEqual(expect.arrayContaining(names.features));
@@ -151,15 +152,35 @@ test("the model of a language, which goes with the class locale, stays as long a
   }
 });
 
+test("what the text of all languages is read with, which goes with the class locale-fallback, stays as long as any", () => {
+  const fallback = lineOf("locale-fallback");
+  expect(fallback).toMatchObject({ byLocale: false, exceptWindows: true });
+  for (const text of ["locale", "zone", "currency", "unit", "language-names", "region-names"].map(lineOf)) {
+    expect(fallback.features).toEqual(expect.arrayContaining(text.features));
+  }
+});
+
+// Nothing else notices a Bun that the linker has left half of a compiler out of.
+test.each([
+  ["JIT", ["elf"]],
+  ["ImageCompiler", ["elf"]],
+  ["AotCompiler", ["elf", "macho", "coff"]],
+  ["Check", ["elf", "macho", "coff"]],
+  ["Lint", ["elf", "macho", "coff"]],
+] as const)("a link without %s fails", (name, formats) => {
+  const { minimumBytes } = model.features.find(feature => feature.name === name)!;
+  for (const format of formats) expect(minimumBytes[format]).toBeGreaterThanOrEqual(3_000_000);
+});
+
 const neverOffered: Record<string, string> = {
   "part of the language: a dependency may use it without the program naming it":
-    "RegExp RegExpUnicodeProperties RegExpFromString Atomics WeakReferences DataView Int8Array Uint8ClampedArray Int16Array Uint16Array Int32Array Uint32Array Float16Array Float32Array Float64Array BigInt64Array BigUint64Array TypedArraySort Uint8ArrayBase64 RareArrayMethods SetMethods MapGetOrInsert PromiseAll PromiseAllSettled PromiseAny PromiseRace JSONRawJSON MathSumPrecise NumberPrecisionMethods LegacyAccessors EscapeUnescape URICoding StringLocaleCase StringNormalize StringPadding StringRepeat StringHTML StringWellFormed StringLastIndexOf",
+    "RegExp RegExpUnicodeProperties RegExpFromString Atomics WeakReferences DataView Int8Array Uint8ClampedArray Int16Array Uint16Array Int32Array Uint32Array Float16Array Float32Array Float64Array BigInt64Array BigUint64Array TypedArraySort Uint8ArrayBase64 RareArrayMethods SetMethods MapGetOrInsert PromiseAll PromiseAllSettled PromiseAny PromiseRace JSONRawJSON MathSumPrecise NumberPrecisionMethods LegacyAccessors EscapeUnescape URICoding StringLocaleCase StringNormalize StringPadding StringRepeat StringHTML StringWellFormed StringLastIndexOf Date JSONParse BuiltinFunctions",
   "Bun's own modules depend on it":
     "Url Events AbortSignal Headers FormData FsStats WebStreams TextDecoderStream Bodies BunFile Buffer NodeBufferModule NodeEvents FileSink TextDecoder TextEncoder Base64Globals StructuredClone NodeFs NodeOs NodePath NodeValidators NodeUtil NodeSmallModules NodeUrl StringDecoder CryptoObject CryptoGlobal PackageFiles NodeHttp HttpParser NetAddresses",
   "too small to be worth a name":
     "Unsafe Ansi EscapeHtml Uuid NodeAssert NodeV8 DeepEquals ParseArgs ConsoleTable ProcessBinding ProcessExecArgv ProcessUsage ProcessInformation ProcessControl ProcessStdout ProcessOutputStreams ProcessStdin ProcessOpenStdin ConsoleConstructor BunUtilities StringWidth NodeRepl NodeFetch Undici",
   "it has no name yet":
-    "NodeWorker Bunfig CliOptions CompressionFunctions BunZstdCompress BunDeflate CompressionStreams CompressionStream DecompressionStream Histogram LegacyEncodings LibdeflateCompressor MessageChannel NodeZlib NodeZlibZip NodeZlibZstd PerformanceTimeline PerformanceMarks PostMessage Tls TlsSockets X509 ZstdCompressor",
+    "NodeWorker Bunfig CliOptions FileResolution CompressionFunctions BunZstdCompress BunDeflate CompressionStreams CompressionStream DecompressionStream Histogram LegacyEncodings LibdeflateCompressor MessageChannel NodeZlib NodeZlibZip NodeZlibZstd PerformanceTimeline PerformanceMarks PostMessage Tls TlsSockets X509 ZstdCompressor",
   "its built-ins still work when the features used with it are removed":
     "ElementsToLocaleString ProcessListeners ProcessListenerRemoval",
   "--aot-record-order alone asks for it": "OrderRecorder",

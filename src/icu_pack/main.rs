@@ -24,7 +24,7 @@ mod zones;
 
 use bun_icu_format::locales::File;
 use bun_icu_format::package::{
-    FIRST_SCHEMA, FIRST_TREE_WITH_KEYS, FIXED_ITEMS, PADDING, TREES, keys_of,
+    FIRST_SCHEMA, FIRST_TREE_WITH_KEYS, FIXED_ITEMS, NUMBER_CODES, PADDING, TREES, keys_of,
 };
 use bun_icu_format::squeezed::MAX_ITEMS;
 use keys::{Keys, Pools};
@@ -96,6 +96,13 @@ fn tree_names() -> impl Iterator<Item = &'static str> {
     (TREES.into_iter()).map(|tree| str::from_utf8(tree).expect("ASCII"))
 }
 
+fn path_in(tree: &str, name: &str) -> String {
+    match tree {
+        "" => name.into(),
+        tree => format!("{tree}/{name}"),
+    }
+}
+
 fn plain(path: String) -> Named {
     let (root, no_fallback) = (File::PLAIN, false);
     Named {
@@ -132,6 +139,7 @@ fn group_of<'a>(bundle: &Bundle<'a>) -> (&'a str, &'a str) {
         ("brkitr", _) if bundle.root.get("exceptions").is_none() => ("brkitr", ""),
         ("", "plurals" | "pluralRanges") => ("", "plurals"),
         ("", "grammaticalFeatures" | "units") => ("", "units"),
+        ("", "icustd" | "icuver" | "keyTypeData" | "timezoneTypes") => ("", "keyTypeData"),
         ("", name) if name == "dayPeriods" || reach::is_cold(name) => ("", name),
         ("", _) | ("zone", "root") => ("", ""),
         other => other,
@@ -160,10 +168,7 @@ fn image_of(keys: &Keys, bundles: &[&Bundle]) -> Named {
     let roots: Vec<_> = bundles.iter().map(|it| &it.root).collect();
     let (bytes, roots) = image::write_image(keys, &roots);
     let files = bundles.iter().zip(roots).map(|(bundle, root)| Entry {
-        path: match bundle.tree {
-            "" => format!("{}.res", bundle.name),
-            tree => format!("{tree}/{}.res", bundle.name),
-        },
+        path: path_in(bundle.tree, bundle.name) + ".res",
         root,
         no_fallback: bundle.no_fallback,
     });
@@ -183,23 +188,26 @@ fn assemble(keys: &Pools, text: &text::Packed, named: &[Named]) -> Vec<u8> {
         )
     };
     let (after, mut before): (Vec<_>, Vec<_>) = named.iter().partition(is_late);
-    // The calendar of `Date` reads the list of zones, which ends the first item, and English, the first unit.
-    before.rotate_left(1);
-    let last = before.last().and_then(|it| it.files.last());
-    assert!(last.is_some_and(|it| it.path == "zoneinfo64.res"));
+    // The calendar of `Date` reads the list of zones, which ends its item, and English, the first unit.
+    let rank = |it: &&Named| {
+        let last = it.files.last().map(|it| &it.path[..]);
+        (["timezoneTypes.res", "zoneinfo64.res"].iter()).position(|&path| last == Some(path))
+    };
+    before.sort_by_key(rank);
+    assert!(before.iter().filter_map(rank).eq([0, 1]));
     let after_cells = FIXED_ITEMS + before.len() + text.cells.len();
     let indexed = (FIXED_ITEMS..)
         .zip(&before)
         .chain((after_cells..).zip(&after));
     // The names tell `--trim` what they belong to.
-    let trees = tree_names().enumerate().skip(FIRST_TREE_WITH_KEYS);
-    let of_trees = trees.flat_map(|(index, tree)| {
-        [(FIRST_SCHEMA + index, "schema"), (keys_of(index), "keys")]
-            .map(|(item, name)| (item, plain(format!("{tree}/{name}"))))
-    });
-    let of_trees: Vec<_> = of_trees.collect();
-    let of_trees = of_trees.iter().map(|it| (it.0, &it.1));
-    let files = package::directory(indexed.map(|it| (it.0, *it.1)).chain(of_trees));
+    let trees = || tree_names().enumerate();
+    let schemas = trees().map(|(index, tree)| (FIRST_SCHEMA + index, path_in(tree, "schema")));
+    let pools = trees().skip(FIRST_TREE_WITH_KEYS);
+    let pools = pools.map(|(index, tree)| (keys_of(index), path_in(tree, "keys")));
+    let fixed = (schemas.chain(pools)).chain([(NUMBER_CODES, "numberCodes".into())]);
+    let fixed: Vec<_> = fixed.map(|(item, path)| (item, plain(path))).collect();
+    let fixed = fixed.iter().map(|it| (it.0, &it.1));
+    let files = package::directory(indexed.map(|it| (it.0, *it.1)).chain(fixed));
     let mut keys = keys.0.values().map(|it| &it.bytes);
     let fixed = (keys.next().into_iter()).chain([&text.locales, &files, &text.number_codes]);
     let fixed = fixed.chain(&text.schemas).chain(keys);

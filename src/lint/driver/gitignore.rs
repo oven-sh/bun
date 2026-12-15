@@ -8,7 +8,7 @@
 
 use crate::{fs, paths};
 use bun_core::strings;
-use bun_lint::ignore::{IgnoreOptions, IgnoreRules, Verdict};
+use bun_lint::ignore::{IgnoreFlavor, IgnoreRules, Verdict};
 use bun_lint::paths::PathKind;
 use bun_sema::util::FxHashSet;
 use std::sync::Arc;
@@ -16,9 +16,9 @@ use std::sync::Arc;
 /// How the lines of an ignore file are parsed and matched.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum IgnoreSyntax {
-    /// See [`PRETTIER_OPTIONS`].
+    /// With the `ignore` package: braces are literal, and `readme.md` also matches `README.md`.
     Prettier,
-    /// See [`OXC_OPTIONS`].
+    /// With the `ignore` crate, like oxlint and oxfmt: `{a,b}` means `a` or `b`.
     #[default]
     Oxc,
 }
@@ -51,18 +51,6 @@ impl Ignores {
 
 pub(crate) type Chain = Option<Arc<Ignores>>;
 
-/// How oxlint and oxfmt parse the lines, with the `ignore` crate: `{a,b}` means `a` or `b`.
-const OXC_OPTIONS: IgnoreOptions = IgnoreOptions {
-    has_braces: true,
-    ignores_case: false,
-};
-
-/// How Prettier parses them, with the `ignore` package: braces are literal, and `readme.md` also matches `README.md`.
-const PRETTIER_OPTIONS: IgnoreOptions = IgnoreOptions {
-    has_braces: false,
-    ignores_case: true,
-};
-
 fn with_rules(
     chain: Chain,
     directory: &[u8],
@@ -86,8 +74,8 @@ fn rules_of(text: &[u8], syntax: IgnoreSyntax) -> IgnoreRules {
     IgnoreRules::from_text(
         text,
         match syntax {
-            IgnoreSyntax::Oxc => OXC_OPTIONS,
-            IgnoreSyntax::Prettier => PRETTIER_OPTIONS,
+            IgnoreSyntax::Oxc => IgnoreFlavor::Crate,
+            IgnoreSyntax::Prettier => IgnoreFlavor::Package { ignores_case: true },
         },
     )
 }
@@ -113,7 +101,7 @@ pub(crate) fn with_lines<'l>(
     with_rules(
         chain,
         directory,
-        IgnoreRules::from_lines(lines, OXC_OPTIONS),
+        IgnoreRules::from_lines(lines, IgnoreFlavor::Crate),
         IgnoreSyntax::Oxc,
         false,
     )
@@ -121,7 +109,7 @@ pub(crate) fn with_lines<'l>(
 
 /// Returns the first of `lines` that oxlint and oxfmt reject.
 pub(crate) fn rejected_line<'l>(lines: impl IntoIterator<Item = &'l [u8]>) -> Option<Box<[u8]>> {
-    let rules = IgnoreRules::from_lines(lines, OXC_OPTIONS);
+    let rules = IgnoreRules::from_lines(lines, IgnoreFlavor::Crate);
     rules.rejected().first().cloned()
 }
 
@@ -442,7 +430,8 @@ pub(crate) fn ignores_argument(text: &[u8], file: &[u8], argument: &[u8]) -> boo
     {
         path = rest.strip_prefix(b"/").unwrap_or(rest);
     }
-    IgnoreRules::from_text(text, OXC_OPTIONS).verdict(path, PathKind::File) == Verdict::Ignored
+    IgnoreRules::from_text(text, IgnoreFlavor::Crate).verdict(path, PathKind::File)
+        == Verdict::Ignored
 }
 
 /// True if `path` is ignored, assuming its parent directory isn't. The nearest file with a matching line decides, and

@@ -185,7 +185,7 @@ impl Body {
         &self.blocks[block as usize]
     }
 
-    pub fn each_block(&self) -> impl Iterator<Item = (Block, &BlockData)> {
+    pub fn each_block(&self) -> impl Iterator<Item = (Block, &BlockData)> + Clone {
         (0..).zip(&self.blocks)
     }
 

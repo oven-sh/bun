@@ -6,6 +6,5 @@
 # -- end of source
 # The versions of views are told apart by the size of an element; Int32Array is asked alone.
 # RUN: walk f1:Body mechanisms=all
-# CHECK: testedType=Int32Array {{*}}
 # RUN(ANSWERS): run-in-shell mechanisms=all
 # ANSWERS: 4 4

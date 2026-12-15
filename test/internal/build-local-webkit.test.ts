@@ -246,7 +246,11 @@ const checkout = {
     endif ()`,
   "Source/WTF/wtf/CMakeLists.txt": `
     set(WTF_SOURCES Assertions.cpp darwin/OSLogPrintStream.mm)
-    set(WTF_PRIVATE_INCLUDE_DIRECTORIES "\${CMAKE_BINARY_DIR}" "\${WTF_DIR}" "\${WTF_DIR}/wtf")
+    set(WTF_PRIVATE_INCLUDE_DIRECTORIES
+        "\${CMAKE_BINARY_DIR}"
+        "$<$<NOT:$<COMPILE_LANGUAGE:Swift>>:\${WTF_DIR}>"
+        "$<$<NOT:$<COMPILE_LANGUAGE:Swift>>:\${WTF_DIR}/wtf>"
+        "$<$<COMPILE_LANGUAGE:Swift>:\${WTF_DIR}/swift>")
     WEBKIT_INCLUDE_CONFIG_FILES_IF_EXISTS()`,
   "Source/WTF/wtf/PlatformJSCOnly.cmake": `
     if (WIN32)
@@ -437,6 +441,8 @@ describe.skipIf(Bun.which(python) === null)("the graph of a checkout", () => {
       "WTF/wtf/linux/MemoryFootprintLinux.cpp",
       "WTF/wtf/bun/RunLoopBun.cpp",
     ]);
+    // The list has $<...> around its directories: those of a compile that is not Swift stay, the one of Swift goes.
+    expect(group("WTF").includes).toEqual(["B/", "WTF/", "WTF/wtf", "B/bmalloc/Headers", "B/bmalloc/Headers/bmalloc"]);
     expect(group("JavaScriptCore").sources).toEqual([
       "B/JavaScriptCore/DerivedSources/unified-sources/UnifiedSource-1.cpp",
       "JSC/jit/Alone.cpp",

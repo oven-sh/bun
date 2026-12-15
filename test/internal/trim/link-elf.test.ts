@@ -6,12 +6,12 @@ import { constants } from "node:os";
 import { join } from "node:path";
 import { openElf } from "../../../scripts/build/trim/elf-file.ts";
 import type { FeatureName } from "../../../scripts/build/trim/features.ts";
-import { classOfIcuItem, itemsOf } from "../../../scripts/build/trim/icu-data.ts";
+import { classOfIcuItem } from "../../../scripts/build/trim/icu-data.ts";
 import { elfImage } from "../../../scripts/build/trim/linked-image.ts";
 import { unnamedSectionPrefix } from "../../../scripts/build/trim/linker-elf.ts";
 import { foldedEntryPointsHeading } from "../../../scripts/build/trim/report.ts";
 import { findHolders, parseRetained } from "../../../scripts/build/trim/why.ts";
-import { firstFile, packageOf } from "../icu-data-package.ts";
+import { firstFile, packageOf, removedItemsOf } from "../icu-data-package.ts";
 import {
   addressInMap,
   archiver,
@@ -1169,10 +1169,9 @@ describeLink("ICU's data package", () => {
     const file = openElf(trimmed, "r")!;
     const image = elfImage(trimmed, file);
     closeSync(file.fd);
-    expect(itemsOf(image.bytes(start, end - start)!).slice(firstFile + 1, firstFile + 3)).toEqual([
-      { names: ["coll/de.res"], size: 0 },
-      { names: ["coll/root.res"], size: 64 },
-    ]);
+    const removed = removedItemsOf(image.bytes(start, end - start)!);
+    expect(removed).toContain("coll/de.res");
+    expect(removed).not.toContain("coll/root.res");
   });
 
   test("a program without it lists none", async () => {

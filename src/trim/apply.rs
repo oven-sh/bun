@@ -197,7 +197,7 @@ fn remove_icu_items(
         let bytes = editor
             .bytes_at_mut(package.range)
             .ok_or(TrimInternalError::RangeOutsideImage)?;
-        let dead = remove_items(bytes, &package.removed_items, &package.tombstoned_items)?;
+        let dead = remove_items(bytes, &package.removed_items)?;
         icu_ranges.extend(to_removable_bytes(package, dead));
     }
     Ok(icu_ranges)
@@ -231,7 +231,7 @@ fn count_cut_bytes(
         let bytes = editor
             .bytes_at_mut(package.range)
             .ok_or(TrimInternalError::RangeOutsideImage)?;
-        let dead = find_dead_range(bytes, &package.removed_items, &package.tombstoned_items)?;
+        let dead = find_dead_range(bytes, &package.removed_items)?;
         icu_ranges.extend(to_removable_bytes(package, dead));
     }
     let mut removable = merge_removable_bytes(&plan.ranges, icu_ranges);
@@ -573,7 +573,9 @@ mod tests {
 
     use super::*;
     use crate::icu_data::tests::package_of;
-    use crate::model::{Decision, PlannedIcuPackage, RefusedEntryPoint};
+    use crate::model::{
+        Decision, IcuRemovalReason, PlannedIcuPackage, RefusedEntryPoint, RemovedIcuItems,
+    };
     use crate::table::TRIMMED_MAGIC;
 
     const EM_X86_64: u16 = 62;
@@ -979,7 +981,6 @@ mod tests {
                 end: u64::MAX,
             },
             removed_items: Vec::new(),
-            tombstoned_items: Vec::new(),
         });
         assert_eq!(
             apply_with(UnrequestedCut::Planned(Box::new(outside))),
@@ -1365,14 +1366,20 @@ mod tests {
         assert_internal(result, &TrimInternalError::RangeOutsideImage);
     }
 
+    fn without_feature(items: Range<u32>) -> RemovedIcuItems {
+        RemovedIcuItems {
+            items,
+            reason: IcuRemovalReason::UnusedFeature(named_feature()),
+        }
+    }
+
     #[test]
     fn icu_package_past_text_is_outside_image() {
         let mut executable = toy_elf(EM_X86_64, TABLE_BYTES);
         let mut plan = create_plan(Vec::new());
         plan.icu_packages = vec![PlannedIcuPackage {
             range: range(TEXT_END, TEXT_END + 64),
-            removed_items: vec![0..1],
-            tombstoned_items: Vec::new(),
+            removed_items: vec![without_feature(0..1)],
         }];
         let result = apply(&mut executable, &plan);
         assert_internal(result, &TrimInternalError::RangeOutsideImage);
@@ -1573,8 +1580,7 @@ mod tests {
         let mut plan = create_plan(vec![last_bytes]);
         plan.icu_packages = vec![PlannedIcuPackage {
             range: range(0x8000, package_end),
-            removed_items: vec![1..2],
-            tombstoned_items: Vec::new(),
+            removed_items: vec![without_feature(1..2)],
         }];
         let result = apply(&mut executable, &plan);
         assert_internal(result, &TrimInternalError::MalformedTable);

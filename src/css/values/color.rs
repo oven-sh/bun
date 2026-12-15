@@ -670,13 +670,10 @@ impl CssColor {
         self.clone()
     }
 
-    pub(crate) fn to_light_dark(&self) -> CssColor {
+    fn light_and_dark(&self) -> (&CssColor, &CssColor) {
         match self {
-            CssColor::LightDark { .. } => self.clone(),
-            _ => CssColor::LightDark {
-                light: Box::new(self.clone()),
-                dark: Box::new(self.clone()),
-            },
+            CssColor::LightDark { light, dark } => (light, dark),
+            _ => (self, self),
         }
     }
 
@@ -795,27 +792,12 @@ impl CssColor {
 
         if matches!(self, CssColor::LightDark { .. }) || matches!(other, CssColor::LightDark { .. })
         {
-            let this_light_dark = self.to_light_dark();
-            let other_light_dark = other.to_light_dark();
-
-            let CssColor::LightDark {
-                light: al,
-                dark: ad,
-            } = this_light_dark
-            else {
-                unreachable!()
-            };
-            let CssColor::LightDark {
-                light: bl,
-                dark: bd,
-            } = other_light_dark
-            else {
-                unreachable!()
-            };
+            let (al, ad) = self.light_and_dark();
+            let (bl, bd) = other.light_and_dark();
 
             return Some(CssColor::LightDark {
-                light: Box::new(al.interpolate::<T>(p1, &bl, p2, method, clip)?),
-                dark: Box::new(ad.interpolate::<T>(p1, &bd, p2, method, clip)?),
+                light: Box::new(al.interpolate::<T>(p1, bl, p2, method, clip)?),
+                dark: Box::new(ad.interpolate::<T>(p1, bd, p2, method, clip)?),
             });
         }
 
@@ -2426,12 +2408,11 @@ pub(crate) fn parse_color_mix<'bump>(
         return Err(input.new_custom_error(css::ParserError::invalid_value));
     }
 
-    let (p1, p2): (f32, f32) = if first_percent.is_none() && second_percent.is_none() {
-        (0.5, 0.5)
-    } else {
-        let p2 = second_percent.unwrap_or_else(|| 1.0 - first_percent.unwrap());
-        let p1 = first_percent.unwrap_or_else(|| 1.0 - second_percent.unwrap());
-        (p1, p2)
+    let (p1, p2): (f32, f32) = match (first_percent, second_percent) {
+        (None, None) => (0.5, 0.5),
+        (Some(p1), None) => (p1, 1.0 - p1),
+        (None, Some(p2)) => (1.0 - p2, p2),
+        (Some(p1), Some(p2)) => (p1, p2),
     };
 
     if (p1 + p2) == 0.0 {

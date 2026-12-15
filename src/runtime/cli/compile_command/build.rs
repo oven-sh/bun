@@ -789,7 +789,7 @@ fn holds_path_below(paths: &std::collections::BTreeSet<Vec<u8>>, folder: &[u8]) 
 /// The files and the folders below `folder` on the disk of the build, by their paths from it. `None`: it cannot be listed, or holds what is neither.
 fn list_below(folder: &[u8]) -> Option<(Vec<Vec<u8>>, Vec<Vec<u8>>)> {
     let directory = File::from_fd(bun_sys::open_dir_for_iteration(Fd::cwd(), folder).ok()?);
-    let mut walker = bun_sys::walker_skippable::walk(directory.fd(), &[], &[]).ok()?;
+    let mut walker = bun_sys::walker_skippable::walk(directory.fd(), &[], &[]);
     walker.resolve_unknown_entry_types = true;
     let (mut files, mut folders) = (Vec::new(), Vec::new());
     while let Some(entry) = walker.next().ok()? {
@@ -815,7 +815,7 @@ fn list_in(folder: &[u8]) -> Option<(Vec<Vec<u8>>, Vec<Vec<u8>>)> {
     let (mut files, mut folders) = (Vec::new(), Vec::new());
     while let Some(entry) = entries.next().ok()? {
         let name = entry.name.slice_u8().to_vec();
-        match entry.kind {
+        match entry.kind() {
             bun_sys::EntryKind::File => files.push(name),
             bun_sys::EntryKind::Directory => folders.push(name),
             _ => return None,

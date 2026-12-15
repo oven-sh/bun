@@ -72,6 +72,7 @@ pub(crate) struct FileContents {
     pub names: NamedLoads,
     pub worker_starts: Vec<WorkerStart>,
     pub urls_with_code: Vec<Atom>,
+    pub folders_of_templates: Vec<Atom>,
     pub texts_behind_object_urls: Vec<(Atom, Option<Atom>)>,
     pub code_by_levels_above_root: Vec<(usize, Atom, Option<Option<Atom>>)>,
     pub worker_constructor: WorkerConstructorUse,
@@ -143,6 +144,22 @@ impl ProgramContents {
 
     pub(crate) fn can_replace_builtin_functions(&self) -> bool {
         !self.replaced_builtins.is_empty()
+    }
+
+    pub(crate) fn can_replace_prototype_functions(&self) -> bool {
+        const LISTED_WHERE_ANY_GLOBAL_MAY_BE_REPLACED: BuiltinId = BuiltinId::Function;
+        [
+            BuiltinId::ObjectGetPrototypeOf,
+            BuiltinId::ObjectSetPrototypeOf,
+            BuiltinId::Process,
+            LISTED_WHERE_ANY_GLOBAL_MAY_BE_REPLACED,
+        ]
+        .iter()
+        .any(|place| {
+            self.replaced_builtins
+                .binary_search(&place.to_wire())
+                .is_ok()
+        })
     }
 
     pub(crate) fn is_followed_worker(&self, file: FileId, at: ExprId) -> bool {
@@ -589,7 +606,7 @@ pub(crate) fn collect_program_contents(input: ContentsInput<'_, '_>) -> ProgramC
         platform,
         in_parallel,
     } = input;
-    let is_test_run = options.load.runs_tests && !options.aot.checks_only;
+    let is_test_run = options.load.runs_tests() && !options.aot.checks_only;
     let run_input = RunInput {
         files,
         options,
@@ -599,9 +616,9 @@ pub(crate) fn collect_program_contents(input: ContentsInput<'_, '_>) -> ProgramC
     let whose_files = is_test_run.then(|| find_whose_files(&run_input));
     let look_input = LookInput {
         files,
-        run: whose_files.as_ref().map(|(whose, alone)| FilesOfRun {
-            whose,
-            rejects_uncompiled_code: alone,
+        run: whose_files.as_ref().map(|found| FilesOfRun {
+            whose: &found.whose,
+            rejects_uncompiled_code: &found.rejects_uncompiled_code,
         }),
     };
     let runs = files.compiled_files().chunks(FILES_LOOKED_AT_IN_A_RUN);

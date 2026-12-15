@@ -1,12 +1,13 @@
 //! The linked package of data.
 
-use bun_icu_format::package::{HEADER_SIZE, Package};
+use bun_icu_format::package::{HEADER_SIZE, Package, Removal};
 
 unsafe extern "C" {
     /// `data/package.S`. The tests fill theirs in.
     static mut bun_icu_package: u8;
 
     safe fn Bun__abortForRemovedLocaleData() -> !;
+    fn Bun__abortForRemovedICUData(feature: u16, item: *const u8, item_length: usize) -> !;
 }
 
 /// Ends with the last item. `--trim` removes the pages after it.
@@ -20,6 +21,12 @@ pub(crate) fn linked() -> Package<'static> {
 }
 
 #[cold]
-pub(crate) fn abort_for_removed_language() -> ! {
-    Bun__abortForRemovedLocaleData()
+pub(crate) fn abort_for_removed_item(removal: Removal, path: &[u8]) -> ! {
+    match removal {
+        Removal::UnwantedLanguage => Bun__abortForRemovedLocaleData(),
+        // SAFETY: the pointer and the length are those of a slice.
+        Removal::UnusedFeature(index) => unsafe {
+            Bun__abortForRemovedICUData(index, path.as_ptr(), path.len())
+        },
+    }
 }

@@ -467,17 +467,18 @@ impl Preprocessor<'_> {
                     node.kind = Kind::Jsx;
                 }
             }
-            // Prettier's `transformIndentedCodeblockAndMarkItsParentList`: `hasIndentedCodeblock` is `checked` here.
+            // Prettier's `transformIndentedCodeblockAndMarkItsParentList`
             Kind::Code
                 if self.syntax == Syntax::Mdx && is_indented_code(self.original, self.tree, id) =>
             {
                 let mut parent = node.parent;
                 while let Some(ancestor) = self.tree.get_mut(parent) {
                     if ancestor.kind == Kind::List {
-                        if ancestor.checked != 0 {
+                        if ancestor.is_aligned {
+                            // So are the lists around it.
                             break;
                         }
-                        ancestor.checked = 1;
+                        ancestor.is_aligned = true;
                     }
                     parent = ancestor.parent;
                 }
@@ -525,7 +526,7 @@ impl Preprocessor<'_> {
             // line break.
             let start = match child.start.checked_sub(1) {
                 Some(before)
-                    if item.checked != 0
+                    if item.checkbox.is_some()
                         && self.syntax != Syntax::WithDirectives
                         && self.original.get(before as usize) == Some(&b'\n') =>
                 {

@@ -82,12 +82,15 @@ public:
     }
 
     /* Called only once per request */
-    void writeMark() {
+    ALWAYS_INLINE void writeMark() {
         if (getHttpResponseData()->state & HttpResponseData<SSL>::HTTP_WROTE_DATE_HEADER) {
             return;
         }
         /* Date is always written */
-        writeHeaderLine("Date", std::string_view(((LoopData *) us_loop_ext(us_socket_group_loop(us_socket_group((us_socket_t *) this))))->date, 29));
+        const std::string_view date = ((LoopData *) us_loop_ext(us_socket_group_loop(us_socket_group((us_socket_t *) this))))->dateHeader();
+        if (!Super::writeAllToCorkBuffer(std::string_view("Date: ", 6), date, std::string_view("\r\n", 2))) [[unlikely]] {
+            writeHeaderLine("Date", date);
+        }
         getHttpResponseData()->state |= HttpResponseData<SSL>::HTTP_WROTE_DATE_HEADER;
     }
 

@@ -25,6 +25,9 @@ static IS_FROM_DESCRIPTOR: AtomicBool = AtomicBool::new(false);
 static GRAPH_DESCRIPTOR: OnceLock<Fd> = OnceLock::new();
 static IS_CHECKED: AtomicBool = AtomicBool::new(false);
 static FILES_OF_CHECK: OnceLock<Vec<Box<[u8]>>> = OnceLock::new();
+static TEST_FILES_FOUND_BEFORE_BUILD: OnceLock<FoundTestFiles> = OnceLock::new();
+/// `Compilation::importers`
+static IMPORTERS: OnceLock<Vec<(Vec<u8>, Vec<u8>)>> = OnceLock::new();
 static CLEARS_TERMINAL: AtomicBool = AtomicBool::new(false);
 static RUNNING_TEST_FILE: Guarded<Vec<u8>> = Guarded::new(Vec::new());
 static REFUSED_CHANGES: Guarded<Vec<Vec<u8>>> = Guarded::new(Vec::new());
@@ -101,10 +104,10 @@ pub(crate) fn set_stand_in(path: &[u8], text: &[u8]) {
     let mut files = FileMap::default();
     if let Some(earlier) = *STAND_IN.lock() {
         for (key, text) in earlier.map.iter() {
-            bun_core::handle_oom(files.map.put(key, text.clone()));
+            files.map.put(key, text.clone());
         }
     }
-    bun_core::handle_oom(files.map.put(&key, Box::from(text)));
+    files.map.put(&key, Box::from(text));
     // It lives as long as the build, which is the last thing the process does.
     *STAND_IN.lock() = Some(Box::leak(Box::new(files)));
 }
@@ -135,9 +138,25 @@ pub(crate) fn files_in_memory() -> Option<&'static FileMap> {
     *STAND_IN.lock()
 }
 
+/// What `bun test` found, before `--changed` and `--shard` choose from it.
+#[derive(Default)]
+pub(crate) struct FoundTestFiles {
+    pub(crate) paths: Vec<Box<[u8]>>,
+    pub(crate) search_count: usize,
+}
+
+pub(crate) fn test_files_found_before_build() -> Option<&'static FoundTestFiles> {
+    TEST_FILES_FOUND_BEFORE_BUILD.get()
+}
+
 #[cold]
 #[inline(never)]
-pub(crate) fn start(ctx: Context<'_>, entry_points: Vec<Box<[u8]>>, test_file_count: usize) -> ! {
+pub(crate) fn start(
+    ctx: Context<'_>,
+    entry_points: Vec<Box<[u8]>>,
+    test_file_count: usize,
+    found_test_files: &FoundTestFiles,
+) -> ! {
     let typed: Vec<&'static [u8]> = bun_core::argv()
         .into_iter()
         .skip(1 + bun_core::bun_options_argc())
@@ -222,16 +241,21 @@ pub(crate) fn start(ctx: Context<'_>, entry_points: Vec<Box<[u8]>>, test_file_co
         Some(_) => &[],
         None => &outcome.names_added_to_builtins,
     };
-    let check_result = (watched.is_some() || !names_added.is_empty())
-        .then(|| write_check_result(watched, names_added));
+    let importers = &outcome.importers[..];
+    let has_result = watched.is_some()
+        || !names_added.is_empty()
+        || !importers.is_empty()
+        || !found_test_files.paths.is_empty();
+    let check_result =
+        has_result.then(|| write_check_result(watched, importers, found_test_files, names_added));
     let handover = match program {
         Some(_) => Handover {
-            flag: GRAPH_FLAG,
+            flag: HandoverFlag::Graph,
             program,
             bytes_after: check_result.as_deref().unwrap_or_default(),
         },
         None => Handover {
-            flag: CHECKED_FLAG,
+            flag: HandoverFlag::Checked,
             program: check_result.as_deref().map(Program::Bytes),
             bytes_after: &[],
         },
@@ -253,14 +277,12 @@ fn log_what_is_handed_over(ctx: &ContextData, test_file_count: usize, handover: 
     {
         return;
     }
-    if handover.flag == GRAPH_FLAG {
-        bun_core::print_errorln!(
-            "AOT test run | one program | test files {}",
-            test_file_count
-        );
-    }
     match handover.flag {
-        GRAPH_FLAG => {
+        HandoverFlag::Graph => {
+            bun_core::print_errorln!(
+                "AOT test run | one program | test files {}",
+                test_file_count
+            );
             let (length, hash) = handover.program.map_or((0, 0), Program::length_and_hash);
             bun_core::print_errorln!(
                 "AOT test run | the program | test files compiled {} | {} bytes | hash {:016x}",
@@ -269,7 +291,7 @@ fn log_what_is_handed_over(ctx: &ContextData, test_file_count: usize, handover: 
                 hash,
             )
         }
-        _ => bun_core::print_errorln!("AOT test run | no program"),
+        HandoverFlag::Checked => bun_core::print_errorln!("AOT test run | no program"),
     }
 }
 
@@ -507,7 +529,12 @@ fn exit_or_wait_for_change(watched: Option<&'static WatchedFiles>) -> ! {
 
 /// The files that the build has read, each with a zero byte behind it, and one more zero byte. Then the names: the holder and the
 /// length of the name, four bytes each, and the name, which may hold any byte.
-fn write_check_result(watched: Option<&WatchedFiles>, names_added: &[(u32, Vec<u8>)]) -> Vec<u8> {
+fn write_check_result(
+    watched: Option<&WatchedFiles>,
+    importers: &[(Vec<u8>, Vec<u8>)],
+    found_test_files: &FoundTestFiles,
+    names_added: &[(u32, Vec<u8>)],
+) -> Vec<u8> {
     let mut paths = watched.map_or_else(Vec::new, |watched| {
         core::mem::take(&mut *watched.paths.lock())
     });
@@ -516,6 +543,20 @@ fn write_check_result(watched: Option<&WatchedFiles>, names_added: &[(u32, Vec<u
     let mut result = Vec::new();
     for path in paths {
         result.extend_from_slice(&path);
+        result.push(0);
+    }
+    result.push(0);
+    for path in importers
+        .iter()
+        .flat_map(|(file, importer)| [file, importer])
+    {
+        result.extend_from_slice(path);
+        result.push(0);
+    }
+    result.push(0);
+    result.extend_from_slice(&(found_test_files.search_count as u32).to_ne_bytes());
+    for path in &found_test_files.paths {
+        result.extend_from_slice(path);
         result.push(0);
     }
     result.push(0);
@@ -562,14 +603,28 @@ impl Program<'_> {
 
 #[derive(Copy, Clone)]
 struct Handover<'a> {
-    flag: &'static [u8],
+    flag: HandoverFlag,
     program: Option<Program<'a>>,
     /// The check result after a graph.
     bytes_after: &'a [u8],
 }
 
-const GRAPH_FLAG: &[u8] = b"--aot-graph-fd=";
-const CHECKED_FLAG: &[u8] = b"--aot-checked=";
+/// The flag that tells the second process what its descriptor holds.
+#[derive(Copy, Clone)]
+enum HandoverFlag {
+    Graph,
+    Checked,
+}
+
+impl HandoverFlag {
+    fn prefix(self) -> &'static [u8] {
+        match self {
+            HandoverFlag::Graph => b"--aot-graph-fd=",
+            HandoverFlag::Checked => b"--aot-checked=",
+        }
+    }
+}
+
 const NO_DESCRIPTOR: &[u8] = b"-";
 
 #[cold]
@@ -669,7 +724,7 @@ fn write_to_unnamed_file(parts: &[&[u8]], first: ProgramFile) -> Maybe<Fd> {
     let mut is_last_try = false;
     loop {
         let (error, kind) = match create_unnamed_file(first) {
-            Ok((file, kind)) => match write_to_empty_file(file.fd(), parts) {
+            Ok((file, kind)) => match write_to_empty_file(file.fd(), kind, parts) {
                 Ok(()) => return Ok(file.into_raw()),
                 Err(error) => (error, kind),
             },
@@ -690,11 +745,12 @@ fn write_to_unnamed_file(parts: &[&[u8]], first: ProgramFile) -> Maybe<Fd> {
 
 /// `parts`, one behind the other.
 #[cfg(unix)]
-fn write_to_empty_file(descriptor: Fd, parts: &[&[u8]]) -> Maybe<()> {
+fn write_to_empty_file(descriptor: Fd, kind: ProgramFile, parts: &[&[u8]]) -> Maybe<()> {
     #[cfg(target_os = "linux")]
-    if copy_into_mapping_of_empty_file(descriptor, parts) {
+    if copy_into_mapping_of_empty_file(descriptor, kind, parts) {
         return Ok(());
     }
+    let _ = kind;
     write_from_position(descriptor, 0, parts)
 }
 
@@ -726,7 +782,7 @@ pub(crate) fn write_program_or_exit(parts: &[&[u8]]) -> WrittenProgram {
 ///
 /// `false`: the file holds nothing that counts, and the caller writes it.
 #[cfg(target_os = "linux")]
-fn copy_into_mapping_of_empty_file(descriptor: Fd, parts: &[&[u8]]) -> bool {
+fn copy_into_mapping_of_empty_file(descriptor: Fd, kind: ProgramFile, parts: &[&[u8]]) -> bool {
     const MIN_BYTES: usize = 16 << 20;
     const MIN_BYTES_OF_THREAD: usize = 4 << 20;
     let length: usize = parts.iter().map(|part| part.len()).sum();
@@ -734,7 +790,11 @@ fn copy_into_mapping_of_empty_file(descriptor: Fd, parts: &[&[u8]]) -> bool {
         return false;
     }
     // A store to a page that there is no room for ends the process. With the room taken first, it is an error of this call.
-    if !bun_sys::linux::fallocate(descriptor.native(), 0, length as i64) {
+    let has_room = match kind == ProgramFile::Memfd && !may_refuse_memory() {
+        true => bun_sys::ftruncate(descriptor, length as i64).is_ok(),
+        false => bun_sys::linux::fallocate(descriptor.native(), 0, length as i64),
+    };
+    if !has_room {
         return false;
     }
     let (access, flags) = (libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED);
@@ -752,8 +812,20 @@ fn copy_into_mapping_of_empty_file(descriptor: Fd, parts: &[&[u8]]) -> bool {
         shares.extend(target.chunks_mut(share).zip(part.chunks(share)));
         room = behind;
     }
-    for_each_on_threads(shares, |(target, source)| target.copy_from_slice(source));
+    let pool = bun_threading::work_pool::WorkPool::get();
+    if pool.has_workers() {
+        let copy = |(): &(), share: &mut (&mut [u8], &[u8]), _| share.0.copy_from_slice(share.1);
+        pool.each_ptr((), copy, &mut shares);
+    } else {
+        for_each_on_threads(shares, |(target, source)| target.copy_from_slice(source));
+    }
     true
+}
+
+#[cfg(target_os = "linux")]
+fn may_refuse_memory() -> bool {
+    let setting = File::read_from(Fd::cwd(), b"/proc/sys/vm/overcommit_memory");
+    !setting.is_ok_and(|text| matches!(text.first(), Some(b'0' | b'1')))
 }
 
 /// `run` for each of `tasks`, on this thread and on as many others as there are further tasks. Where the system has reached a limit
@@ -835,8 +907,11 @@ fn start_second_process(
     let descriptor_text = descriptor_text
         .as_ref()
         .map_or(NO_DESCRIPTOR, String::as_bytes);
-    let arguments =
-        second_process_arguments(typed, own_count, &[handover.flag, descriptor_text].concat());
+    let arguments = second_process_arguments(
+        typed,
+        own_count,
+        &[handover.flag.prefix(), descriptor_text].concat(),
+    );
     let arguments: Vec<&[u8]> = arguments.iter().map(Vec::as_slice).collect();
     if let Some(Err(error)) =
         original_cwd.map(|directory| bun_sys::chdir(&ZBox::from_bytes(directory)))
@@ -937,8 +1012,11 @@ fn start_second_process(
     original_cwd: Option<&[u8]>,
 ) -> ! {
     let Some(Program::Bytes(bytes)) = handover.program else {
-        let arguments =
-            second_process_arguments(typed, own_count, &[handover.flag, NO_DESCRIPTOR].concat());
+        let arguments = second_process_arguments(
+            typed,
+            own_count,
+            &[handover.flag.prefix(), NO_DESCRIPTOR].concat(),
+        );
         Output::flush();
         Global::exit(run_second_process(arguments, original_cwd))
     };
@@ -950,7 +1028,7 @@ fn start_second_process(
     let arguments = second_process_arguments(
         typed,
         own_count,
-        &[handover.flag, descriptor_text.as_bytes()].concat(),
+        &[handover.flag.prefix(), descriptor_text.as_bytes()].concat(),
     );
     Output::flush();
     let exit_code = run_second_process(arguments, original_cwd);
@@ -1163,7 +1241,7 @@ pub(crate) fn graph_flag_of_test_worker() -> Option<Vec<u8>> {
         // After stdio and the channel to the coordinator.
         false => 4,
     };
-    Some([GRAPH_FLAG, number.to_string().as_bytes()].concat())
+    Some([HandoverFlag::Graph.prefix(), number.to_string().as_bytes()].concat())
 }
 
 #[inline]
@@ -1183,7 +1261,9 @@ pub(crate) fn test_files_share_global(ctx: &ContextData) -> bool {
 pub(crate) fn use_check_result(text: &[u8]) {
     IS_CHECKED.store(true, Ordering::Relaxed);
     bun_core::replace_restart_arguments(|argument| {
-        argument.starts_with(CHECKED_FLAG).then_some(&b"--aot"[..])
+        argument
+            .starts_with(HandoverFlag::Checked.prefix())
+            .then_some(&b"--aot"[..])
     });
     if text == NO_DESCRIPTOR {
         return;
@@ -1205,19 +1285,38 @@ fn take_number(bytes: &mut &[u8]) -> Option<u32> {
     Some(u32::from_ne_bytes(*number))
 }
 
-/// `result`: `write_check_result`, or nothing.
-fn remember_check_result(result: &[u8]) {
-    let mut rest = result;
-    let mut files: Vec<Box<[u8]>> = Vec::new();
-    while let Some(end) = bun_core::strings::index_of_char_usize(rest, 0) {
-        let path = &rest[..end];
-        rest = &rest[end + 1..];
+fn take_paths<'a>(bytes: &mut &'a [u8]) -> Vec<&'a [u8]> {
+    let mut paths = Vec::new();
+    while let Some(end) = bun_core::strings::index_of_char_usize(bytes, 0) {
+        let all: &'a [u8] = *bytes;
+        let path = &all[..end];
+        *bytes = &all[end + 1..];
         if path.is_empty() {
             break;
         }
-        files.push(Box::from(path));
+        paths.push(path);
     }
+    paths
+}
+
+/// `result`: `write_check_result`, or nothing.
+fn remember_check_result(result: &[u8]) {
+    let mut rest = result;
+    let files = take_paths(&mut rest).into_iter().map(Box::from).collect();
     let _ = FILES_OF_CHECK.set(files);
+    let importers = take_paths(&mut rest);
+    let (pairs, _) = importers.as_chunks::<2>();
+    let pairs = (pairs.iter()).map(|[file, importer]| (file.to_vec(), importer.to_vec()));
+    let _ = IMPORTERS.set(pairs.collect());
+    if let Some(search_count) = take_number(&mut rest) {
+        let paths: Vec<Box<[u8]>> = take_paths(&mut rest).into_iter().map(Box::from).collect();
+        if !paths.is_empty() {
+            let _ = TEST_FILES_FOUND_BEFORE_BUILD.set(FoundTestFiles {
+                paths,
+                search_count: search_count as usize,
+            });
+        }
+    }
     while let (Some(holder), Some(length)) = (take_number(&mut rest), take_number(&mut rest)) {
         let Some((name, behind)) = rest.split_at_checked(length as usize) else {
             break;
@@ -1440,7 +1539,7 @@ pub(crate) fn write_note_on_refusal(writer: &mut impl bun_io::Write) {
     );
 }
 
-/// `refusals`: "Cannot load '<path>', at <file>:<line>:<column>, while <test file> ran". Each file that asked, once, with the file on disk that makes it the product's.
+/// `refusals`: "Cannot load '<path>', at <file>:<line>:<column>, while <test file> ran". Each file that asked, once, with a file that makes it the product's.
 pub(crate) fn find_why_askers_are_of_product(refusals: &[Vec<u8>]) -> Vec<(Vec<u8>, Vec<u8>)> {
     let top = bun_resolver::fs::FileSystem::get().top_level_dir();
     let top = bun_paths::without_trailing_sep(top);
@@ -1453,17 +1552,12 @@ pub(crate) fn find_why_askers_are_of_product(refusals: &[Vec<u8>]) -> Vec<(Vec<u
         .collect();
     askers.shared_sort();
     askers.dedup();
-    if askers.is_empty() {
-        return Vec::new();
-    }
-    let files = (askers.iter()).map(|asker| bun_paths::Path::from_parts(&[top, asker]).to_vec());
-    let files: Vec<Vec<u8>> = files.collect();
-    let is_compiled = |path: &[u8]| bun_jsc::compiled_program::is_compiled_module(path);
-    let importers = bun_aot::builtins::find_importers_outside_run(top, &files, &is_compiled);
-    (askers.into_iter().zip(importers))
-        .filter_map(|(asker, importer)| {
-            let importer = importer?;
-            let importer = bun_paths::to_portable(bun_paths::strip_prefix(&importer, top)?);
+    let importers = IMPORTERS.get().map_or(&[][..], Vec::as_slice);
+    (askers.into_iter())
+        .filter_map(|asker| {
+            let path = bun_paths::Path::from_parts(&[top, asker]);
+            let (_, importer) = (importers.iter()).find(|(file, _)| **file == *path.as_bytes())?;
+            let importer = bun_paths::to_portable(bun_paths::strip_prefix(importer, top)?);
             Some((asker.to_vec(), importer.into_owned()))
         })
         .collect()
@@ -1619,8 +1713,8 @@ pub(crate) fn print_build_id_and_exit() -> ! {
         );
         Global::exit(1)
     };
-    let _ = Output::writer().write_all(&bun_crash_handler::build_id::write_hexadecimal(&id));
-    let _ = Output::writer().write_all(b"\n");
+    Output::writer().write_all(&bun_crash_handler::build_id::write_hexadecimal(&id));
+    Output::writer().write_all(b"\n");
     Output::flush();
     Global::exit(0)
 }
@@ -1641,7 +1735,7 @@ fn exit_with_decoded_report(report: &[u8]) -> ! {
     use bun_crash_handler::DecodedReport;
     match bun_crash_handler::report_compiled_frames(report) {
         DecodedReport::Frames(frames) => {
-            let _ = Output::writer().write_all(&frames);
+            Output::writer().write_all(&frames);
             Output::flush();
             Global::exit(0)
         }

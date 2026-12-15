@@ -41,9 +41,19 @@ use crate::options::PathOptions;
 pub(crate) enum WorkerNameForm {
     AsWritten,
     FromOwnFolder,
+    WithoutExtension,
     OwnFile,
     Resolved(ResolvedForm),
     EmbeddedFile(u32),
+}
+
+#[derive(Copy, Clone)]
+enum NameWrittenElsewhere {
+    AsWritten(Atom),
+    FromOwnFolder(Atom),
+    WithoutExtension(Atom),
+    Resolved(Atom, ResolvedForm),
+    OwnFile,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -233,6 +243,13 @@ fn is_plain_relative_path(text: &[u8]) -> bool {
         && !begins_with_scheme(text)
 }
 
+fn may_be_path_without_extension(text: &[u8]) -> bool {
+    strings::contains_char(text, b'/')
+        && !text.ends_with(b"/")
+        && !text.iter().any(u8::is_ascii_whitespace)
+        && is_plain_relative_path(text)
+}
+
 pub(super) fn is_url_with_code(text: &[u8]) -> bool {
     let Some(written) = text.strip_prefix(b"data:") else {
         return false;
@@ -268,9 +285,8 @@ impl ContentsScan<'_, '_> {
             Some(Constructor::Worker) => self.add_start_of_worker(expression, call, callee),
             Some(Constructor::Url) if !self.is_worker_argument(expression) => {
                 if let Some((name_node, name)) = self.find_file_named_by_own_url(call) {
-                    let name = ImportSpecifier::Constant(name);
-                    let form = WorkerNameForm::FromOwnFolder;
-                    self.add_name_written_elsewhere(expression, name_node, name, form);
+                    let name = NameWrittenElsewhere::FromOwnFolder(name);
+                    self.add_name_written_elsewhere(expression, name_node, name);
                 }
             }
             Some(Constructor::Url) | None => {}
@@ -413,8 +429,7 @@ impl ContentsScan<'_, '_> {
         &mut self,
         at: ExprId,
         name_node: ExprId,
-        name: ImportSpecifier,
-        form: WorkerNameForm,
+        written: NameWrittenElsewhere,
     ) {
         let request = self.request;
         if is_in_node_modules(request.path)
@@ -425,6 +440,24 @@ impl ContentsScan<'_, '_> {
         {
             return;
         }
+        let (name, form) = match written {
+            NameWrittenElsewhere::AsWritten(name) => {
+                (ImportSpecifier::Constant(name), WorkerNameForm::AsWritten)
+            }
+            NameWrittenElsewhere::FromOwnFolder(name) => (
+                ImportSpecifier::Constant(name),
+                WorkerNameForm::FromOwnFolder,
+            ),
+            NameWrittenElsewhere::WithoutExtension(name) => (
+                ImportSpecifier::Constant(name),
+                WorkerNameForm::WithoutExtension,
+            ),
+            NameWrittenElsewhere::Resolved(name, form) => (
+                ImportSpecifier::Constant(name),
+                WorkerNameForm::Resolved(form),
+            ),
+            NameWrittenElsewhere::OwnFile => (ImportSpecifier::Unknown, WorkerNameForm::OwnFile),
+        };
         self.found.worker_starts.push(WorkerStart {
             at,
             name_node,
@@ -439,8 +472,8 @@ impl ContentsScan<'_, '_> {
         let decisions = &request.analysis.decisions;
         for &(path, name) in decisions.paths_written_from_own_directory() {
             if !is_part_of_longer_text(request, path) {
-                let name = ImportSpecifier::Constant(name);
-                self.add_name_written_elsewhere(path, path, name, WorkerNameForm::FromOwnFolder);
+                let name = NameWrittenElsewhere::FromOwnFolder(name);
+                self.add_name_written_elsewhere(path, path, name);
             }
         }
     }
@@ -464,22 +497,33 @@ impl ContentsScan<'_, '_> {
             return;
         };
         if hir[written].args.len() == 1 && is_relative_path(atoms.bytes(name)) {
-            let form = WorkerNameForm::Resolved(form);
-            self.add_name_written_elsewhere(call, site.specifier_node, site.specifier, form);
+            let name = NameWrittenElsewhere::Resolved(name, form);
+            self.add_name_written_elsewhere(call, site.specifier_node, name);
         }
     }
 
     pub(super) fn look_at_relative_path(&mut self, expression: ExprId, text: Atom) {
         let request = self.request;
         let bytes = request.atoms.bytes(text);
-        if is_relative_path(bytes)
+        let written = match is_relative_path(bytes) && ends_in_name_with_extension(bytes) {
+            true => Some(NameWrittenElsewhere::AsWritten(text)),
+            false => may_be_path_without_extension(bytes)
+                .then_some(NameWrittenElsewhere::WithoutExtension(text)),
+        };
+        if let Some(written) = written
             && !is_module_of_plugin(request.path)
-            && ends_in_name_with_extension(bytes)
             && is_made_of_texts(request, expression)
             && !is_part_of_longer_text(request, expression)
         {
-            let (name, form) = (ImportSpecifier::Constant(text), WorkerNameForm::AsWritten);
-            self.add_name_written_elsewhere(expression, expression, name, form);
+            self.add_name_written_elsewhere(expression, expression, written);
+        }
+    }
+
+    pub(super) fn look_at_folder_of_template(&mut self, begins_with: Atom) {
+        let text = self.request.atoms.bytes(begins_with);
+        let folders = &mut self.found.folders_of_templates;
+        if is_relative_path(text) && text.ends_with(b"/") && !folders.contains(&begins_with) {
+            folders.push(begins_with);
         }
     }
 
@@ -556,10 +600,7 @@ impl ContentsScan<'_, '_> {
         let holder = holder.filter(|&name| self.is_stable_unexported_name(name));
         match holder.map(|name| bound.initialized_binding(name)) {
             Some(Binding::Symbol(symbol)) => self.holders_of_own_file.push(symbol),
-            _ => {
-                let (name, form) = (ImportSpecifier::Unknown, WorkerNameForm::OwnFile);
-                self.add_name_written_elsewhere(value, held, name, form);
-            }
+            _ => self.add_name_written_elsewhere(value, held, NameWrittenElsewhere::OwnFile),
         }
     }
 

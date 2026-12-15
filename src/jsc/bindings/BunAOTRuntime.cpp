@@ -233,6 +233,7 @@ extern "C" void Bun__ThreadPool__exitWithoutAnyThread();
 
 extern "C" JSC::AOT::Wire::ImageVerdict Bun__AOT__useImage(BunAOTBytes image, const BunAOTImageFile* fileOrNull, const uint8_t identity[16])
 {
+    Bun__AOT__setNamesOfHost();
     if (!JSC::AOT::BuiltinBindings::hasHost())
         Bun__AOT__registerHostBindings();
     JSC::AOT::setBufferStructureProvider([](JSC::JSGlobalObject* realm) {
@@ -363,6 +364,11 @@ bool recordAddonLoadedFromDisk(JSC::JSGlobalObject* globalObject, const String& 
     return listsRefusedChanges;
 }
 
+}
+
+extern "C" void Bun__AOT__recordWorkerRunFromSource(JSC::JSGlobalObject* globalObject, const BunString* path)
+{
+    Bun::recordFileRunFromSource(globalObject, path->toWTFString(), "a Worker started from it, and the build didn't find it"_s);
 }
 
 extern "C" void Bun__AOT__setVerbose(bool isVerbose)

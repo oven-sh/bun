@@ -89,7 +89,7 @@ const countMappedBytes = (file: Buffer) => getMappedSegments(file).reduce((sum, 
 // went up by that. Before oven-sh/bun#48478 they measured 68,847,648 and 26,351,648 with it, against 68,430,152 and 25,975,112 with the engine before it.
 // Both restated with oven-sh/WebKit#1036: they measured 69,803,456 and 27,164,096.
 // The first went up by 260,000 with oven-sh/bun#49771: it measured 70,170,933 with zip, against 69,908,867 without.
-// Both went down with ICU's data: by 5,310,000 and 700,000.
+// Both went down with ICU's data: they measured 62,195,275 and 18,593,355 in a local link, against 67,441,579 and 18,793,387 before.
 const mostMappedBytes: Record<string, number> = { "": 65_100_000, "--trim": 26_640_000 };
 // The bytes of the feature ImageCompiler in the trim table: about 22.50 MB when this was set, with about the 250 KB of room it had before.
 // Restated once, where the compiler was merged: it measured 23,647,988.
@@ -105,7 +105,9 @@ const mostMappedBytes: Record<string, number> = { "": 65_100_000, "--trim": 26_6
 // And with oven-sh/WebKit#1147, from 31,064,593.
 // And with oven-sh/WebKit#1160, to 31,101,760 before its last commits.
 // And with oven-sh/WebKit#1161, from 31,160,744.
-const mostBytesOfCompiler = 31_200_000;
+// And with the engine of WebKit fc50d56f0c92 (oven-sh/WebKit#1164), from 31,215,596, against 31,187,091 with the engine before it.
+// And with oven-sh/WebKit#1174, from 31,718,404 in a local link, against 31,015,248 with main: the last commits of #1174 are not in it.
+const mostBytesOfCompiler = 31_800_000;
 
 const importsItsArguments = `
   import { join } from "node:path";

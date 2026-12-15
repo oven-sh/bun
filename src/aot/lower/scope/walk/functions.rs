@@ -1,4 +1,4 @@
-use bun_sema::bind::{CodeUnit, Decl, EvalScope, FnOwner, ScopeId, ScopeKind};
+use bun_sema::bind::{Binding, CodeUnit, Decl, EvalScope, FnOwner, ScopeId, ScopeKind};
 use bun_sema::check::aot::FunctionRef;
 use bun_sema::hir::{ExprId, Flags, FnBody, FnId, FnKind, StmtId};
 use smallvec::SmallVec;
@@ -76,10 +76,24 @@ impl Walker<'_, '_> {
             self.push_expressions([hir[parameter].default], context);
             self.visit_pattern(hir[parameter].pat, PatternRole::Parameter, context);
         }
+        self.record_copy_of_arguments(function, context);
         match hir[function].body {
             FnBody::Block(statements) => self.push_statements(hir.ids(statements), context),
             FnBody::Expr(expression) => self.push_expressions([expression], context),
             FnBody::None => {}
+        }
+    }
+
+    fn record_copy_of_arguments(&mut self, function: FnId, context: Context) {
+        let copies = self.bound.runtime.parameter_var_copies();
+        let start = copies.partition_point(|copy| copy.function < function);
+        let own = copies[start..].iter();
+        for copy in own.take_while(|copy| copy.function == function) {
+            if copy.parameter.is_none() {
+                let arguments = Binding::Arguments(CodeUnit::Function(function));
+                self.record_binding_use(context, arguments, Access::Read);
+                self.record_store(context, BindingRef::Symbol(copy.variable));
+            }
         }
     }
 
@@ -106,10 +120,14 @@ impl Walker<'_, '_> {
         let found = annex_b_functions.binary_search_by_key(&function, |entry| entry.function);
         if let Ok(index) = found {
             let entry = annex_b_functions[index];
-            self.record_store(context, BindingRef::Symbol(entry.var_symbol));
             self.record_symbol_use(context, entry.block_symbol);
-            self.record_symbol_use(context, entry.var_symbol);
-            self.push_initialization(entry.var_symbol, context);
+            if let Some(owner) = entry.arguments_of {
+                self.use_arguments_binding(owner, Access::Store, context);
+            } else {
+                self.record_store(context, BindingRef::Symbol(entry.var_symbol));
+                self.record_symbol_use(context, entry.var_symbol);
+                self.push_initialization(entry.var_symbol, context);
+            }
         }
         self.push_function(function, id);
     }
@@ -205,7 +223,7 @@ impl Walker<'_, '_> {
         context: Context,
     ) {
         let creator = match owner {
-            CodeUnit::File if self.walk.has_wrapper_parameters => {
+            CodeUnit::File if self.walk.wrapper.has_parameters() => {
                 Some(WalkedFunctionId::MODULE_BODY)
             }
             CodeUnit::File | CodeUnit::FieldInitializer(_) => return,
@@ -265,7 +283,7 @@ impl Walker<'_, '_> {
             });
         }
         self.record_eval_function_slots(eval, context, time);
-        if self.walk.has_wrapper_parameters {
+        if self.walk.wrapper.has_parameters() {
             for variable in commonjs::undeclared_wrapper_parameters(bound) {
                 let slot = ScopeSlot::CommonJs(variable);
                 self.record_eval_use(context, BindingRef::Slot(self.file_scope, slot), time);
@@ -345,7 +363,7 @@ impl Walker<'_, '_> {
         let scope = context.lexical_scope;
         let function = match self.bound.code_unit(scope) {
             CodeUnit::Function(function) => function,
-            CodeUnit::File if self.walk.has_wrapper_parameters => {
+            CodeUnit::File if self.walk.wrapper.has_parameters() => {
                 return self.record_eval_arguments_slots(eval, context, time);
             }
             CodeUnit::FieldInitializer(member) => {

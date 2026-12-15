@@ -7,7 +7,7 @@ use bun_archive::tar;
 use bun_ast::{E, Expr, G};
 use bun_core::MutableString;
 use bun_core::fmt as bun_fmt;
-use bun_core::{Environment, Global, Output};
+use bun_core::{Environment, Global, LosslessFrom, Output};
 use bun_core::{ZStr, strings};
 use bun_http as http;
 use bun_install::package_manager::options::PublishTarget;
@@ -52,7 +52,7 @@ impl PackageFiles<'_> {
                 let subpath = path::without_trailing_sep(subpath.as_bytes());
                 let is_at_or_below = |path: &Vec<u8>| {
                     (path.strip_prefix(subpath))
-                        .is_some_and(|below| below.is_empty() || below[0] == b'/')
+                        .is_some_and(|below| matches!(below.first(), None | Some(b'/')))
                 };
                 paths.iter().any(is_at_or_below)
             }
@@ -119,10 +119,42 @@ enum WebLogin {
 
 static WEB_LOGIN: bun_core::Mutex<WebLogin> = bun_core::Mutex::new(WebLogin::Idle);
 
+/// A name that the options allow to publish under.
+pub(crate) struct PackageName(Box<[u8]>);
+
+impl PackageName {
+    /// Applies the `publishConfig` of `package_json`, then rejects a provenance request and a
+    /// restricted package without a scope.
+    pub(crate) fn with_publish_config(
+        manager: &mut PackageManager,
+        package_json: &Expr,
+        arena: &bun_alloc::Arena,
+        name: &[u8],
+    ) -> Result<Self, PackError> {
+        let is_scoped =
+            dependency::is_scoped_package_name(name).map_err(|_| PackError::InvalidPackageName)?;
+        manager
+            .options
+            .apply_publish_config(package_json, arena, name);
+        PublishCommand::refuse_provenance(manager, package_json);
+        if manager.options.publish_config.access == Some(Access::Restricted) && !is_scoped {
+            return Err(PackError::RestrictedUnscopedPackage);
+        }
+        Ok(Self(name.into()))
+    }
+}
+
+impl core::ops::Deref for PackageName {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
 /// What `bun publish` sends. The scripts are `None` when publishing a tarball, which doesn't run
 /// any.
 pub(crate) struct Context {
-    pub(crate) package_name: Box<[u8]>,
+    pub(crate) package_name: PackageName,
     pub(crate) package_version: Box<[u8]>,
     pub(crate) tarball_bytes: Box<[u8]>,
 
@@ -175,7 +207,7 @@ impl Context {
                 .map_err(|_| PackError::OutOfMemory)?;
             let kind = entry.kind();
 
-            let size = usize::try_from(entry.size().max(0)).expect("int cast");
+            let size = usize::lossless_from(entry.size().max(0).unsigned_abs());
 
             unpacked_size += size;
             total_files += usize::from(kind == FileKind::File);
@@ -264,24 +296,13 @@ impl Context {
             return Err(PackError::PrivatePackage);
         }
 
-        let package_name: Box<[u8]> = json
-            .get_string_cloned(&bump, b"name")?
-            .ok_or(PackError::MissingPackageName)?
-            .into();
-        let is_scoped = dependency::is_scoped_package_name(&package_name)
-            .map_err(|_| PackError::InvalidPackageName)?;
-
-        manager
-            .options
-            .apply_publish_config(&json, &bump, &package_name)?;
-        PublishCommand::refuse_provenance(manager, &json);
-
-        if manager.options.publish_config.access == Some(Access::Restricted) && !is_scoped {
-            return Err(PackError::RestrictedUnscopedPackage);
-        }
+        let package_name = json
+            .get_string_cloned(&bump, b"name")
+            .ok_or(PackError::MissingPackageName)?;
+        let package_name = PackageName::with_publish_config(manager, &json, &bump, package_name)?;
 
         let package_version = json
-            .get_string_cloned(&bump, b"version")?
+            .get_string_cloned(&bump, b"version")
             .ok_or(PackError::MissingPackageVersion)?;
         let package_version: Box<[u8]> = pack::published_version(package_version)
             .ok_or(PackError::InvalidPackageVersion)?
@@ -531,11 +552,11 @@ impl PublishCommand {
             // Asked before its scripts run. `pack()` reports a name or version that is not one.
             if let Some(version) = pack::published_version(&version).filter(|_| !name.is_empty()) {
                 let version = dependency::without_build_tag(version);
-                bun_core::handle_oom(manager.options.apply_publish_config(&root, &bump, &name));
+                manager.options.apply_publish_config(&root, &bump, &name);
                 let registry = manager.scope_for_package_name(&name);
                 Self::require_credentials(registry);
                 let exists = Self::check_package_version_exists(manager, &name, version, registry);
-                bun_core::handle_oom(manager.options.set_publish_target(&cli_target));
+                manager.options.set_publish_target(&cli_target);
                 if exists {
                     bun_core::prettyln!(
                         "<d>skipped {}@{}: already on the registry<r>",
@@ -549,12 +570,12 @@ impl PublishCommand {
             bun_core::prettyln!("\n<b><magenta>{}<r>", bun_fmt::escape_control_chars(&name));
             let context = Context::from_workspace(&mut *ctx, manager, &abs_package_json_path);
             let target = manager.options.publish_target(&name);
-            bun_core::handle_oom(manager.options.set_publish_target(&cli_target));
+            manager.options.set_publish_target(&cli_target);
             packed.push((abs_package_json_path, target, context));
         }
 
         for (abs_package_json_path, target, context) in &packed {
-            bun_core::handle_oom(manager.options.set_publish_target(target));
+            manager.options.set_publish_target(target);
             bun_core::prettyln!(
                 "\n<b><magenta>{}<r>",
                 bun_fmt::escape_control_chars(&context.package_name)
@@ -608,10 +629,7 @@ impl PublishCommand {
             (b"npm_package_version", &*context.package_version),
         ];
         for (key, value) in variables {
-            script_env
-                .map
-                .put(key, value)
-                .map_err(|_| crate::Error::Alloc(bun_alloc::AllocError))?;
+            script_env.map.put(key, value);
         }
 
         let scripts: [(&[u8], &Option<Box<[u8]>>); 2] = [
@@ -650,9 +668,7 @@ impl PublishCommand {
     ) -> bool {
         let package_url = Self::package_url(registry, package_name);
 
-        let Ok(mut response_buf) = MutableString::init(1024) else {
-            return false;
-        };
+        let mut response_buf = MutableString::init(1024);
 
         let authorization = registry.authorization(&package_url);
         let mut pairs: Vec<(&[u8], &[u8])> = vec![(b"accept", b"application/json")];
@@ -784,7 +800,7 @@ impl PublishCommand {
         }
 
         let publish_req_body: &'static [u8] =
-            crate::cli::cli_adopt(Self::construct_publish_request_body(manager, ctx)?);
+            crate::cli::cli_adopt(Self::construct_publish_request_body(manager, ctx));
 
         let publish_headers = Self::construct_publish_headers(
             manager,
@@ -793,7 +809,7 @@ impl PublishCommand {
             Some(manager.options.publish_config.otp).filter(|otp| !otp.is_empty()),
         )?;
 
-        let mut response_buf = MutableString::init(1024)?;
+        let mut response_buf = MutableString::init(1024);
         let publish_url = Self::package_url(registry, &ctx.package_name);
 
         let req = manager.registry_request(
@@ -923,7 +939,7 @@ impl PublishCommand {
                 Err(_) => break 'try_web,
             };
 
-            let Some(auth_url_str) = json.get_string_cloned(&bump, b"authUrl")? else {
+            let Some(auth_url_str) = json.get_string_cloned(&bump, b"authUrl") else {
                 break 'try_web;
             };
             // The thread that opens it outlives `bump`.
@@ -934,7 +950,7 @@ impl PublishCommand {
             let auth_url_is_web = (auth_url.is_http() || auth_url.is_https())
                 && shown_auth_url.as_bytes() == auth_url_str;
 
-            let Some(done_url_str) = json.get_string_cloned(&bump, b"doneUrl")? else {
+            let Some(done_url_str) = json.get_string_cloned(&bump, b"doneUrl") else {
                 break 'try_web;
             };
             let done_url = URL::parse(cli_dupe(done_url_str));
@@ -1038,7 +1054,7 @@ impl PublishCommand {
                                 }
                             };
 
-                        let Some(token) = otp_done_json.get_string_cloned(&done_bump, b"token")?
+                        let Some(token) = otp_done_json.get_string_cloned(&done_bump, b"token")
                         else {
                             Output::err("WebLogin", "missing `token` field in response JSON", ());
                             Global::crash();
@@ -1095,7 +1111,7 @@ impl PublishCommand {
 
         // `E::String` erases the lifetime of its bytes, so `cli_dupe` keeps them alive through
         // printing.
-        Expr::set_string(json, &bump, b"version", cli_dupe(version_without_build_tag))?;
+        Expr::set_string(json, &bump, b"version", cli_dupe(version_without_build_tag));
 
         let integrity_fmt = cli_dupe(
             bun_fmt::integrity::<false>(integrity)
@@ -1109,24 +1125,24 @@ impl PublishCommand {
             bstr::BStr::new(version_without_build_tag)
         );
 
-        Expr::set_string(json, &bump, b"_id", cli_dupe(id.as_bytes()))?;
-        Expr::set_string(json, &bump, b"_integrity", integrity_fmt)?;
+        Expr::set_string(json, &bump, b"_id", cli_dupe(id.as_bytes()));
+        Expr::set_string(json, &bump, b"_integrity", integrity_fmt);
         Expr::set_string(
             json,
             &bump,
             b"_nodeVersion",
             Environment::REPORTED_NODEJS_VERSION.as_bytes(),
-        )?;
+        );
         // TODO: npm version
-        Expr::set_string(json, &bump, b"_npmVersion", b"10.8.3")?;
-        Expr::set_string(json, &bump, b"integrity", integrity_fmt)?;
-        Expr::set_string(json, &bump, b"shasum", shasum_fmt)?;
+        Expr::set_string(json, &bump, b"_npmVersion", b"10.8.3");
+        Expr::set_string(json, &bump, b"integrity", integrity_fmt);
+        Expr::set_string(json, &bump, b"shasum", shasum_fmt);
 
         // Like `npm publish` does. A `readme` in package.json takes precedence.
         if let Some(r) = readme {
             if json.get(b"readme").is_none() {
-                Expr::set_string(json, &bump, b"readme", cli_dupe(&r.contents))?;
-                Expr::set_string(json, &bump, b"readmeFilename", cli_dupe(&r.filename))?;
+                Expr::set_string(json, &bump, b"readme", cli_dupe(&r.contents));
+                Expr::set_string(json, &bump, b"readmeFilename", cli_dupe(&r.filename));
             }
         }
 
@@ -1149,9 +1165,9 @@ impl PublishCommand {
                 string_property(b"shasum", shasum_fmt),
                 string_property(b"tarball", cli_dupe(tarball.as_bytes())),
             ]),
-        )?;
+        );
 
-        Self::normalize_bin(json, &bump, package_name, &files)?;
+        Self::normalize_bin(json, &bump, package_name, &files);
 
         let buffer_writer = bun_js_printer::BufferWriter::init();
         let mut writer = bun_js_printer::BufferPrinter::init(buffer_writer);
@@ -1184,7 +1200,7 @@ impl PublishCommand {
         while let Some(entry) = pack::next_dir_entry(&mut iter, b"") {
             let name = entry.name.slice_u8();
             // Symlinks are not packed, so a symlinked README is not the readme either.
-            if entry.kind == bun_sys::EntryKind::File && is_readme_filename(name) {
+            if entry.kind() == bun_sys::EntryKind::File && is_readme_filename(name) {
                 return Some(ReadmeInfo {
                     filename: name.to_vec(),
                     contents: bun_sys::File::read_from(&workspace_dir, name).ok()?,
@@ -1219,13 +1235,15 @@ impl PublishCommand {
         bump: &bun_alloc::Arena,
         package_name: &[u8],
         files: &PackageFiles<'_>,
-    ) -> Result<(), AllocError> {
+    ) {
         let use_directories_bin = pack::non_empty_bin(json).is_none();
-        if let Some(bin_query) = json.as_property(b"bin") {
+        if let Some(root) = json.data.e_object_mut()
+            && let Some(bin_query) = root.as_property(b"bin")
+        {
             let mut bin_props: Vec<G::Property> = Vec::new();
             match &bin_query.expr.data {
                 ExprData::EString(bin_str) => {
-                    Self::push_bin(&mut bin_props, package_name, bin_str.string(bump)?, files);
+                    Self::push_bin(&mut bin_props, package_name, bin_str.string(bump), files);
                 }
                 ExprData::EObject(bin_obj) => {
                     for bin_prop in bin_obj.properties.slice() {
@@ -1235,7 +1253,7 @@ impl PublishCommand {
                         else {
                             continue;
                         };
-                        let key = pack::path_in_package(key.string(bump)?);
+                        let key = pack::path_in_package(key.string(bump));
                         if key.is_empty() {
                             continue;
                         }
@@ -1245,34 +1263,29 @@ impl PublishCommand {
                         else {
                             continue;
                         };
-                        Self::push_bin(&mut bin_props, &key, value.string(bump)?, files);
+                        Self::push_bin(&mut bin_props, &key, value.string(bump), files);
                     }
                 }
                 // It isn't empty either, so "directories" isn't checked.
-                _ => return Ok(()),
+                _ => return,
             }
 
-            json.data
-                .e_object_mut()
-                .expect("infallible: variant checked")
-                .properties
-                .slice_mut()[bin_query.i as usize]
-                .value = Some(object_expr(bin_props));
+            root.properties.slice_mut()[bin_query.i as usize].value = Some(object_expr(bin_props));
         }
 
         // An empty "bin" is `{}` by now. The listing replaces it.
         if !use_directories_bin {
-            return Ok(());
+            return;
         }
         let Some(bin_dir_str) = (json.get(b"directories"))
             .and_then(|directories| directories.get(b"bin"))
             .and_then(|bin| bin.as_string(bump))
         else {
-            return Ok(());
+            return;
         };
         let mut bin_props: Vec<G::Property> = Vec::new();
         let Some(normalized_bin_dir) = pack::bin_subpath(bin_dir_str, pack::BinType::Dir) else {
-            return Ok(());
+            return;
         };
 
         let (workspace_root, abs_workspace_path) = match files {
@@ -1280,7 +1293,7 @@ impl PublishCommand {
             PackageFiles::Tarball(paths) => {
                 for path in paths.iter() {
                     if (path.strip_prefix(normalized_bin_dir.as_bytes()))
-                        .is_some_and(|below| below.len() > 1 && below[0] == b'/')
+                        .is_some_and(|below| matches!(below, [b'/', _, ..]))
                     {
                         bin_props.push(string_property(
                             cli_dupe(bun_paths::basename(path)),
@@ -1293,7 +1306,7 @@ impl PublishCommand {
                         "bin directory '{}' does not exist",
                         bun_fmt::escape_control_chars(normalized_bin_dir.as_bytes()),
                     );
-                    return Ok(());
+                    return;
                 }
                 return json.set(bump, b"bin", object_expr(bin_props));
             }
@@ -1314,7 +1327,7 @@ impl PublishCommand {
                 bun_fmt::escape_control_chars(normalized_bin_dir.as_bytes()),
                 why,
             );
-            return Ok(());
+            return;
         }
 
         let bin_dir = match bun_sys::openat(
@@ -1358,7 +1371,7 @@ impl PublishCommand {
 
                 bin_props.push(string_property(cli_dupe(name.as_bytes()), subpath));
 
-                if entry.kind == bun_sys::EntryKind::Directory {
+                if entry.kind() == bun_sys::EntryKind::Directory {
                     let Ok(subdir) = bun_sys::openat(&dir, name, bun_sys::O::DIRECTORY, 0) else {
                         continue;
                     };
@@ -1420,10 +1433,7 @@ impl PublishCommand {
         http::HeaderBuilder::from_pairs(&pairs)
     }
 
-    fn construct_publish_request_body(
-        manager: &PackageManager,
-        ctx: &Context,
-    ) -> Result<Box<[u8]>, AllocError> {
+    fn construct_publish_request_body(manager: &PackageManager, ctx: &Context) -> Box<[u8]> {
         let tag: &[u8] = if !manager.options.publish_config.tag.is_empty() {
             manager.options.publish_config.tag
         } else {
@@ -1441,8 +1451,8 @@ impl PublishCommand {
         let _ = write!(
             &mut buf,
             "{{\"_id\":\"{}\",\"name\":\"{}\"",
-            bstr::BStr::new(&ctx.package_name),
-            bstr::BStr::new(&ctx.package_name),
+            bstr::BStr::new(&*ctx.package_name),
+            bstr::BStr::new(&*ctx.package_name),
         );
 
         let _ = write!(
@@ -1480,6 +1490,6 @@ impl PublishCommand {
 
         let _ = write!(&mut buf, "\",\"length\":{}}}}}}}", ctx.tarball_bytes.len());
 
-        Ok(buf.into_boxed_slice())
+        buf.into_boxed_slice()
     }
 }

@@ -138,7 +138,7 @@ describe("ranges that can be cut", () => {
   ];
   const smallestRunBytes = 0x100;
   const runsOverLimitIn = (output: string): Section[] =>
-    Array.from({ length: 2100 }, (_, index): Section[] => [
+    Array.from({ length: maxCuttableRanges + 52 }, (_, index): Section[] => [
       [smallestRunBytes + index * 16, [Tools], { output }],
       [16, "retained", { output }],
     ]).flat();
@@ -672,6 +672,25 @@ describe("the items of ICU's data package", () => {
     ["coldUnits.res", "unit"],
     ["grammaticalFeatures.res", "unit"],
     ["zone/de.res", "zone"],
+    ["windowsZones.res", "locale-fallback"],
+    ["zoneinfo64.res", "locale-fallback"],
+    ["root.res", "locale-fallback"],
+    ["schema", "locale-fallback"],
+    ["numberCodes", "locale-fallback"],
+    ["en.res", "locale-fallback"],
+    ["en_US.res", "locale-fallback"],
+    ["res_index.res", "locale-fallback"],
+    ["supplementalData.res", "locale-fallback"],
+    ["coldRegions.res", "locale-fallback"],
+    ["metadata.res", "locale-fallback"],
+    ["langInfo.res", "locale-fallback"],
+    ["numberingSystems.res", "locale-fallback"],
+    ["uemoji.icu", "character-properties"],
+    ["nfkc.nrm", "compatibility-normalization"],
+    ["metaZones.res", "locale-fallback"],
+    ["zone/root.res", "locale-fallback"],
+    ["zone/schema", "locale-fallback"],
+    ["zone/en.res", "locale-fallback"],
     ["dayPeriods.res", "day-periods"],
     ["plurals.res", "plural-rules"],
     ["pluralRanges.res", "plural-rules"],
@@ -684,22 +703,12 @@ describe("the items of ICU's data package", () => {
     expect(classOfIcuItem(name)).toBe(itemClass);
   });
 
-  test.each([
-    "en.res",
-    "en_US.res",
-    "root.res",
-    "res_index.res",
-    "zone/en.res",
-    "zone/root.res",
-    "supplementalData.res",
-    "coldRegions.res",
-    "icuver.res",
-    "zoneinfo64.res",
-    "nfc.nrm",
-    "other/de.res",
-  ])("%s has no class", name => {
-    expect(classOfIcuItem(name)).toBeUndefined();
-  });
+  test.each(["icuver.res", "keyTypeData.res", "timezoneTypes.res", "nfc.nrm", "uts46.nrm", "other/de.res"])(
+    "%s has no class",
+    name => {
+      expect(classOfIcuItem(name)).toBeUndefined();
+    },
+  );
 
   test("the names above cover exactly the item classes", () => {
     expect(new Set(classified.map(([, itemClass]) => itemClass))).toEqual(new Set(icuItemClasses));
@@ -902,19 +911,48 @@ describe("the items of ICU's data package", () => {
       });
     });
 
-    test.each(["elf", "coff"] as const)("the files in an item of Bun's package are removed together: %s", format => {
+    describe.each(["elf", "coff"] as const)("Bun's package: %s", format => {
       const root = join(import.meta.dir, "..", "..", "..");
       const bytes = readFileSync(join(root, "src", "icu", "data", "package.bin"));
-      const linked = linkedOf([entrySymbol], bytes);
-      const { packages, languages } = icuPackagesOf(linked, graphOf(format, bytes.length), loadFeatures(root));
       const items = itemsOf(bytes);
-      const isInRun = (name: string) => {
-        const item = items.findIndex(({ names }) => names.includes(name));
-        return packages[0]!.runs.some(({ firstItem, itemCount }) => item >= firstItem && item < firstItem + itemCount);
-      };
-      const names = ["en.res", "root.res", "zone/en.res", "en_GB.res", "zone/de.res", "curr/en.res", "coll/sv.res"];
-      expect(names.map(isInRun)).toEqual([false, false, false, format === "elf", format === "elf", true, true]);
-      expect(languages.map(({ name }) => name)).toEqual(expect.arrayContaining(["de", "en", "fil", "iw", "zu"]));
+      const find = () =>
+        icuPackagesOf(linkedOf([entrySymbol], bytes), graphOf(format, bytes.length), loadFeatures(root));
+
+      test("the files in an item are removed together", () => {
+        const { packages, languages } = find();
+        const isInRun = (name: string) => {
+          const item = items.findIndex(({ names }) => names.includes(name));
+          expect(item).not.toBe(-1);
+          return packages[0]!.runs.some(
+            ({ firstItem, itemCount }) => item >= firstItem && item < firstItem + itemCount,
+          );
+        };
+        expect(["keyTypeData.res", "timezoneTypes.res", "uts46.nrm"].filter(isInRun)).toEqual([]);
+        const exceptWindows = [
+          "en.res",
+          "root.res",
+          "schema",
+          "numberCodes",
+          "zone/en.res",
+          "en_GB.res",
+          "zone/de.res",
+        ];
+        expect(exceptWindows.filter(isInRun)).toEqual(format === "elf" ? exceptWindows : []);
+        const everywhere = ["curr/en.res", "coll/sv.res", "nfkc.nrm", "uemoji.icu"];
+        expect(everywhere.filter(isInRun)).toEqual(everywhere);
+        expect(languages.map(({ name }) => name)).toEqual(expect.arrayContaining(["de", "en", "fil", "iw", "zu"]));
+      });
+
+      test("the items before an empty one free the room for what --trim leaves of it", () => {
+        const room: Record<string, number> = {};
+        const withoutRoom = find().packages[0]!.runs.flatMap(({ firstItem, itemCount, features }) =>
+          items.slice(firstItem, firstItem + itemCount).filter(({ size }) => {
+            room[features.join()] = (room[features.join()] ?? 0) + size - 4;
+            return room[features.join()]! < 0;
+          }),
+        );
+        expect(withoutRoom).toEqual([]);
+      });
     });
 
     test("an unknown class throws", () => {

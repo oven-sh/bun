@@ -83,6 +83,11 @@ flags!(DefFlags {
     COLD = 8,
     /// Another crate can call the function, or build the type or change a field of it.
     PUBLIC = 9,
+    INLINE_ALWAYS = 10,
+    TRACK_CALLER = 11,
+    TARGET_FEATURE = 12,
+    /// A trait without `dyn` values, or a method that they lack.
+    NO_DYN = 13,
 });
 
 flags!(TyFlags {
@@ -168,7 +173,8 @@ facts! {
         Slice(item: Ty),
         FnDef(def: Def, args: Box<[Arg]>),
         FnPtr(inputs: Box<[Ty]>, output: Ty),
-        Closure(def: Def, captures: Box<[Ty]>),
+        /// With the arguments of the function that it is written in.
+        Closure(def: Def, captures: Box<[Ty]>, args: Box<[Arg]>),
         Dyn(principal: Option<Def>),
         Param(name: Sym),
         /// An associated type that depends on a parameter.
@@ -225,8 +231,16 @@ facts! {
         pub trait_args: Box<[Arg]>,
         pub self_ty: Ty,
         pub is_negative: bool,
-        /// The trait's associated types, and what they are here.
-        pub assoc_tys: Box<[(Def, Ty)]>,
+        pub assoc_tys: Box<[AssocTy]>,
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct AssocTy {
+        /// The trait's item.
+        pub item: Def,
+        /// The item of the impl, or of the trait for a default, whose parameters `ty` names.
+        pub owner: Def,
+        pub ty: Ty,
     }
 
     /// The parameters of an item of any crate that has some, or that is in an impl or a trait.
@@ -238,7 +252,7 @@ facts! {
         /// In the order of the arguments, so those of what is around the item come first.
         pub params: Box<[Sym]>,
         /// A trait and its arguments, of which the first is the type that implements it.
-        /// Supertraits are listed too, `Sized` is not.
+        /// Supertraits are listed too, `Sized` is not. A trait lists those of its associated types.
         pub bounds: Box<[(Def, Box<[Arg]>)]>,
     }
 
@@ -377,8 +391,8 @@ facts! {
         Unknown,
         /// The bits of an integer, `bool`, `char`, float or address.
         Int(bits: u128),
-        /// The first bytes of a string or a byte string, and its length.
-        Bytes(start: Box<[u8]>, len: u64),
+        /// The first bytes of a string or a byte string, its length and a hash of all of it.
+        Bytes(start: Box<[u8]>, len: u64, hash: u64),
         Adt(def: Def, variant: u32, fields: Box<[Value]>),
         /// A tuple or an array.
         List(items: Box<[Value]>),

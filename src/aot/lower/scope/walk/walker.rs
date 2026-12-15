@@ -16,7 +16,7 @@ use super::prepass::{
 };
 use super::{
     Context, DeclarationRead, Initialization, Made, Runs, ScopeWalk, Task, WalkedFunction,
-    WalkedFunctionId, WalkedLoop, Walker,
+    WalkedFunctionId, WalkedLoop, Walker, Wrapper,
 };
 use crate::ir::FunctionKey;
 use crate::lower::commonjs;
@@ -246,7 +246,9 @@ fn spread_looks_to_what_is_handed_on(input: &ScopeInput<'_, '_>, walk: &mut Scop
         }
     }
     for copy in bound.runtime.parameter_var_copies() {
-        taken_by.push((copy.variable, copy.parameter));
+        if copy.parameter.is_some() {
+            taken_by.push((copy.variable, copy.parameter));
+        }
     }
     let taken_by = order_by(&taken_by, is_looked_at.len(), |entry| entry.0.idx());
     let mut looked_at: Vec<SymbolId> = taken_by.iter().map(|entry| entry.0).collect();
@@ -395,15 +397,29 @@ impl<'x, 's> Walker<'x, 's> {
         let decisions = &input.compiled.analysis.decisions;
         let is_commonjs = input.modules.kind(input.file) == ModuleKind::CommonJs;
         let may_run_as_original = input.modules.may_run_as_original(input.file);
-        let keeps_wrapper = may_run_as_original
-            || is_commonjs && commonjs::keeps_wrapper(hir, bound, decisions, input.builtins);
-        let wrapper_slots = match keeps_wrapper {
-            true => {
-                let may_be_reevaluated =
-                    may_run_as_original || input.modules.may_be_reevaluated(input.file);
-                commonjs::WrapperSlots::of(bound, decisions, may_be_reevaluated)
-            }
-            false => commonjs::WrapperSlots::default(),
+        let wrapper = if may_run_as_original
+            || is_commonjs && commonjs::keeps_wrapper(hir, bound, decisions, input.builtins)
+        {
+            let may_be_reevaluated =
+                may_run_as_original || input.modules.may_be_reevaluated(input.file);
+            Wrapper::Kept(commonjs::WrapperSlots::of(
+                bound,
+                decisions,
+                may_be_reevaluated,
+            ))
+        } else if is_commonjs
+            && commonjs::keeps_first_exports(
+                input.file,
+                hir,
+                bound,
+                input.compiled,
+                input.modules,
+                input.builtins,
+            )
+        {
+            Wrapper::GoneButForFirstExports
+        } else {
+            Wrapper::Gone
         };
         let (jsx_uses, metadata_uses) = collect_implicit_uses(bound);
         let (eval_variable_scopes, parameter_eval_variable_scopes) =
@@ -445,21 +461,10 @@ impl<'x, 's> Walker<'x, 's> {
                 is_repeated_scope: vec![false; bound.scopes.len()],
                 eval_variable_scopes,
                 parameter_eval_variable_scopes,
-                has_wrapper_parameters: keeps_wrapper,
-                wrapper_slots,
+                wrapper,
                 has_values_of_each_run: is_commonjs
-                    && (!keeps_wrapper || may_run_as_original)
+                    && (!wrapper.has_parameters() || may_run_as_original)
                     && input.modules.may_be_reevaluated(input.file),
-                keeps_first_exports: is_commonjs
-                    && !keeps_wrapper
-                    && commonjs::keeps_first_exports(
-                        input.file,
-                        hir,
-                        bound,
-                        input.compiled,
-                        input.modules,
-                        input.builtins,
-                    ),
                 ..ScopeWalk::default()
             },
             stack: Vec::new(),

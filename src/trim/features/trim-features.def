@@ -1,4 +1,4 @@
-trim-feature cli : Tools Lint Fmt LintModuleLoading Check Install TestCommand BuildCommand AotCompiler Repl Create Upgrade ImageCompiler
+trim-feature cli : Tools Lint Fmt LintModuleLoading LintJavaScript Check Install TestCommand BuildCommand AotCompiler Repl Create Upgrade ImageCompiler
   about "The whole `bun` command line: the package manager, the test runner, `bun build`, `bun lint`, `bun fmt`, `bun check` and the ahead-of-time compiler. Includes `\"lint\"`, `\"fmt\"`, `\"check\"`, `\"install\"`, `\"aot\"`, `\"repl\"`, `\"create\"`, `\"upgrade\"` and `\"run\"`. An executable only uses it with `BUN_BE_BUN=1`, with `--help` in `BUN_OPTIONS`, or when it calls `Bun.build()` with `check` or `compile.aot`."
   saves 47.4 44.8
 
@@ -229,11 +229,11 @@ trim-feature brotli : BrotliEncoder BrotliDecoder NodeZlibBrotli
 
 trim-feature intl : IntlSegmenter IntlDisplayNames IntlOther IntlCollation IntlUnits IntlDateTimeFormat IntlNumberFormat IntlLocale IntlPluralRules
   about "All of `Intl`, plus `localeCompare()`, `toLocaleString()`, `toLocaleDateString()` and `toLocaleTimeString()`, with their locale data. Includes `\"intl-segmenter\"`. On macOS, Bun uses the system's ICU, so this is only the bindings."
-  saves 7.2 0.0
+  saves 8.2 0.0
 
 trim-feature intl-segmenter : IntlSegmenter
   about "`Intl.Segmenter` and its dictionaries. Included in `\"intl\"`. On macOS, the dictionaries come with the system."
-  saves 1.6 0.0
+  saves 2.3 0.0
 
 trim-feature temporal : Temporal
   about "`Temporal` and `Date.prototype.toTemporalInstant()`."

@@ -25,7 +25,7 @@
 extern "C" void BUN__warn__extra_ca_load_failed(const char* filename, const char* error_msg);
 
 // src/runtime/socket/cert_files.rs: this file keeps to BoringSSL and takes file contents from Rust.
-typedef void (*us_on_cert_file)(void *ctx, const uint8_t *data, size_t len);
+typedef void (*us_on_cert_file)(void *ctx, struct us_iovec_t bytes);
 extern "C" int Bun__readCertificateFile(const char *path, void *ctx, us_on_cert_file on_file);
 extern "C" void Bun__readOpenSSLDefaultCertFile(const char *default_path, void *ctx, us_on_cert_file on_file);
 extern "C" void Bun__readOpenSSLDefaultCertDir(const char *default_path, void *ctx, us_on_cert_file on_file);
@@ -39,8 +39,11 @@ struct us_cert_file_bio {
 
 static void us_x509_crl_stack_free(STACK_OF(X509_CRL) *crls) { sk_X509_CRL_pop_free(crls, X509_CRL_free); }
 
-static void us_cert_file_into_bio(void *ctx, const uint8_t *data, size_t len) {
+static void us_cert_file_into_bio(void *ctx, struct us_iovec_t bytes) {
   us_cert_file_bio *file = static_cast<us_cert_file_bio *>(ctx);
+  const auto [data, len] = bytes;
+  // The BIO of an earlier call borrows the old data.
+  file->bio.reset();
   file->data.reset(static_cast<uint8_t *>(malloc(len ? len : 1)));
   if (file->data == nullptr) return;
   memcpy(file->data.get(), data, len);
@@ -377,9 +380,9 @@ static const std::vector<X509 *> &us_get_openssl_default_cert_dir() {
         !X509_STORE_CTX_init(lookups.in_hashed.get(), lookups.hashed.get(), nullptr, nullptr)) {
       Bun__outOfMemory();
     }
-    Bun__readOpenSSLDefaultCertDir(X509_get_default_cert_dir(), &lookups, [](void *ctx, const uint8_t *data, size_t len) {
+    Bun__readOpenSSLDefaultCertDir(X509_get_default_cert_dir(), &lookups, [](void *ctx, struct us_iovec_t bytes) {
       lookups_t *lookups = static_cast<lookups_t *>(ctx);
-      us_unique_ptr<BIO, BIO_free> in(BIO_new_mem_buf(data, len));
+      us_unique_ptr<BIO, BIO_free> in(BIO_new_mem_buf(bytes.iov_base, bytes.iov_len));
       while (us_unique_ptr<X509, X509_free> cert{PEM_read_bio_X509_AUX(in.get(), nullptr, us_no_password_callback, nullptr)}) {
         const auto *subject = X509_get_subject_name(cert.get());
         us_x509_stack_ptr found(X509_STORE_CTX_get1_certs(lookups->in_loaded.get(), subject));

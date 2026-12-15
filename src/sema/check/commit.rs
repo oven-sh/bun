@@ -1217,7 +1217,7 @@ impl<'s> Checker<'_, 's> {
         let component = files.components.of_file.get(file.idx());
         let component = component.and_then(|&at| files.components.all.get(at as usize));
         let rank = files.rank_of_file(file);
-        let is_closed = files.module(file).is_closed;
+        let is_closed = files.module(file).is_closed();
         let near = component.map_or(&[][..], |component| component.files);
         let is_near = |other: u32| near.iter().any(|&it| files.rank_of_file(it) == other);
         let may_reach = |other: u32| other < rank && (!is_closed || is_near(other));
@@ -1249,7 +1249,7 @@ impl<'s> Checker<'_, 's> {
                 || !self.reports_semantic_errors(it)
         };
         let rank = files.rank_of_file(file);
-        files.module(file).is_closed
+        files.module(file).is_closed()
             && component.is_some_and(|component| {
                 let up_to_file = component.files.iter();
                 let mut up_to_file = up_to_file.take_while(|&&it| files.rank_of_file(it) <= rank);
@@ -1661,7 +1661,7 @@ impl<'s> Checker<'_, 's> {
         if self.hides_from_earlier_files {
             // A library file refers to no module.
             let modules = &p.files.modules;
-            let is_lib = |file: u32| modules.get(file as usize).is_some_and(|it| it.is_lib);
+            let is_lib = |file: u32| modules.get(file as usize).is_some_and(|it| it.is_lib());
             let files = log.node_keys.iter().map(|key| key[1]);
             let files = files.filter(|&file| !is_lib(file)).map(FileId);
             self.files_with_errors.extend(files);
@@ -1697,8 +1697,8 @@ impl<'s> Checker<'_, 's> {
         if !self.unions_awaited.is_empty() {
             p.note_unions_awaited(&mut self.unions_awaited);
         }
-        if !self.cycles_met.is_empty() {
-            p.cycles_met.lock().append(&mut self.cycles_met);
+        if !self.encounters.is_empty() {
+            p.encounters.lock().append(&mut self.encounters);
         }
         if !self.imports_referenced_in_later_files.is_empty() {
             let mut referenced = p.imports_referenced_before.lock();
@@ -1784,13 +1784,26 @@ impl Checker<'_, '_> {
     ///
     /// Returns false if the task can commit no more, and has to end.
     pub fn infer_ahead(&mut self, sym: Sym) -> bool {
-        use crate::bind::Decl;
+        use crate::bind::{Decl, PatParent};
+        use crate::hir::ExprKind;
         self.instantiation_count = 0;
         match *self.files().symbol(sym).decls {
             [Decl::Fn(func)] => _ = self.return_type_of_fn(sym.file, func),
             [Decl::Class(_)] => _ = self.base_types(sym),
             [Decl::Alias(_)] => _ = self.declared_type(sym),
-            [Decl::Var(_), ..] | [_, Decl::Var(_)] => _ = self.type_of_symbol(sym),
+            [Decl::Var(pat), ..] | [_, Decl::Var(pat)] => {
+                self.type_of_symbol(sym);
+                // The type of `const f = () => ..` leaves the return type for later, and that's where the work is.
+                let hir = self.hir(sym.file);
+                if let PatParent::Var(it) = self.bound(sym.file).pat_parent[pat.idx()]
+                    && hir[it].ty.is_none()
+                    && hir[it].init.is_some()
+                    && let ExprKind::Fn(func) = hir[hir[it].init].kind
+                    && hir[func].ret.is_none()
+                {
+                    self.return_type_of_fn(sym.file, func);
+                }
+            }
             _ => {}
         }
         if self.ran_out_of_stack()
@@ -1982,7 +1995,7 @@ impl CyclesEntered {
         let is_reached = files.reached_from(visited.to_vec());
         self.0.retain(|entry| {
             let file = entry.file_that_names_it();
-            file.is_some_and(|file| is_reached[file.idx()] || !files.module(file).is_closed)
+            file.is_some_and(|file| is_reached[file.idx()] || !files.module(file).is_closed())
         });
     }
 }

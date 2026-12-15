@@ -1,8 +1,8 @@
 use crate::builtins::ResolvedBuiltins;
 use crate::builtins::id::BuiltinId;
-use crate::builtins::table::{self, BuiltinKind, MemberLookup, Mutability};
+use crate::builtins::table::{self, BuiltinFlags, BuiltinKind, MemberLookup, Mutability, Origin};
 use bun_sema::atom::{Atom, Interner, known};
-use bun_sema::bind::{Binding, Bound, CommonJsVariable, Parent};
+use bun_sema::bind::{Binding, BindingInitializer, Bound, CommonJsVariable, Parent, SymbolId};
 use bun_sema::fold::Decisions;
 use bun_sema::hir::{
     self, BinOp, Chain, ExprId, ExprKind, Flags, FnBody, FnId, MemberKey, NodeData, PatKind,
@@ -16,6 +16,8 @@ pub struct Quiet<'a, 's> {
     pub decisions: &'a Decisions<'s>,
     pub builtins: &'a ResolvedBuiltins,
     pub allows_reads_of_open_globals: bool,
+    /// The exports of a module in a wrapper, whose body begins with the head.
+    pub exports_parameter: Option<SymbolId>,
     pub runs_nothing: &'a dyn Fn(hir::CallId) -> bool,
 }
 
@@ -48,6 +50,10 @@ pub(super) fn is_global_name(bound: &Bound<'_>, name: ExprId) -> bool {
     bound.binding(name) == Binding::Free && has_fixed_binding(bound, name)
 }
 
+pub(super) fn is_global_undefined(hir: &hir::File<'_>, bound: &Bound<'_>, name: ExprId) -> bool {
+    matches!(hir[name].kind, ExprKind::Ident(known::undefined)) && is_global_name(bound, name)
+}
+
 pub(super) fn plain_member(hir: &hir::File<'_>, expression: ExprId) -> Option<(ExprId, Atom)> {
     let (ExprKind::Dot {
         chain: Chain::No, ..
@@ -64,6 +70,83 @@ pub(super) fn plain_member(hir: &hir::File<'_>, expression: ExprId) -> Option<(E
     }
 }
 
+/// The host calls no function of the file where the file hands it none.
+pub fn is_host_call_with_plain_arguments(
+    hir: &hir::File<'_>,
+    bound: &Bound<'_>,
+    builtins: &ResolvedBuiltins,
+    call: hir::CallId,
+) -> bool {
+    has_plain_arguments_for_host(hir, bound, builtins, call, 4)
+}
+
+fn has_plain_arguments_for_host(
+    hir: &hir::File<'_>,
+    bound: &Bound<'_>,
+    builtins: &ResolvedBuiltins,
+    call: hir::CallId,
+    steps_left: u32,
+) -> bool {
+    let site = hir[call];
+    let callee = builtins.builtin_of_expression(hir.skip_type_assertions(site.callee));
+    let is_function_of_host = callee.is_some_and(|callee| {
+        let entry = table::entry(table::canonical_id(callee));
+        let runs_code_by_name = BuiltinFlags::LOADS_MODULE_BY_NAME
+            | BuiltinFlags::EVALUATES_TEXT
+            | BuiltinFlags::RUNS_UNSEEN_CODE;
+        entry.origin == Origin::Host
+            && matches!(entry.kind, BuiltinKind::Function | BuiltinKind::Method)
+            && !entry.flags.intersects(runs_code_by_name)
+            && entry.mutability != Mutability::ChangesOnItsOwn
+            && !builtins.is_unlocked(callee)
+    });
+    is_function_of_host
+        && site.chain == Chain::No
+        && steps_left > 0
+        && hir
+            .ids(site.args)
+            .all(|argument| is_plain_argument(hir, bound, builtins, argument, steps_left - 1))
+}
+
+fn is_plain_argument(
+    hir: &hir::File<'_>,
+    bound: &Bound<'_>,
+    builtins: &ResolvedBuiltins,
+    expression: ExprId,
+    steps_left: u32,
+) -> bool {
+    let expression = hir.skip_type_assertions(expression);
+    match hir[expression].kind {
+        ExprKind::Null
+        | ExprKind::True
+        | ExprKind::False
+        | ExprKind::Number(_)
+        | ExprKind::String(_) => true,
+        ExprKind::Template { exprs } => exprs.is_empty(),
+        ExprKind::Dot { .. } => {
+            let object = plain_member(hir, expression).map(|(object, _)| object);
+            !bound.import_meta_may_be_modified()
+                && object.is_some_and(|object| matches!(hir[object].kind, ExprKind::ImportMeta))
+        }
+        ExprKind::Ident(_) if steps_left > 0 && has_fixed_binding(bound, expression) => {
+            let Binding::Symbol(symbol) = bound.binding(expression) else {
+                return false;
+            };
+            bound.is_stable_binding(symbol)
+                && match bound.binding_initializer(hir, symbol) {
+                    BindingInitializer::Expression(value) => {
+                        is_plain_argument(hir, bound, builtins, value, steps_left - 1)
+                    }
+                    _ => false,
+                }
+        }
+        ExprKind::Call(call) => {
+            has_plain_arguments_for_host(hir, bound, builtins, call, steps_left)
+        }
+        _ => false,
+    }
+}
+
 impl Quiet<'_, '_> {
     pub fn find_locked_builtin(&self, expression: ExprId) -> Option<BuiltinId> {
         let (hir, bound) = (self.hir, self.bound);
@@ -74,19 +157,25 @@ impl Quiet<'_, '_> {
             }
             _ => {
                 let (object, name) = plain_member(hir, expression)?;
-                let holder = self.find_locked_builtin(object)?;
-                let name = table::find_name(self.atoms.bytes(name))?;
-                let MemberLookup::Found(found) = table::member(holder, name) else {
-                    return None;
-                };
-                found
+                return self.find_locked_member(self.find_locked_builtin(object)?, name);
             }
         };
-        let entry = table::entry(found);
-        let is_fixed_value = entry.mutability == Mutability::AlwaysLocked
+        self.is_fixed_value(found).then_some(found)
+    }
+
+    fn find_locked_member(&self, holder: BuiltinId, name: Atom) -> Option<BuiltinId> {
+        let name = table::find_name(self.atoms.bytes(name))?;
+        let MemberLookup::Found(found) = table::member(holder, name) else {
+            return None;
+        };
+        self.is_fixed_value(found).then_some(found)
+    }
+
+    fn is_fixed_value(&self, builtin: BuiltinId) -> bool {
+        let entry = table::entry(builtin);
+        entry.mutability == Mutability::AlwaysLocked
             && entry.kind != BuiltinKind::Accessor
-            && !self.builtins.is_unlocked(found);
-        is_fixed_value.then_some(found)
+            && !self.builtins.is_unlocked(builtin)
     }
 
     pub fn names_locked_object(&self, expression: ExprId) -> bool {
@@ -109,8 +198,13 @@ impl Quiet<'_, '_> {
 
     fn is_untouched_exports(&self, expression: ExprId) -> bool {
         let expression = self.hir.skip_type_assertions(expression);
+        let names_exports = match self.bound.binding(expression) {
+            Binding::CommonJs(variable) => variable == CommonJsVariable::Exports,
+            Binding::Symbol(symbol) => self.exports_parameter == Some(symbol),
+            Binding::Arguments(_) | Binding::Free => false,
+        };
         let is_exports_variable = matches!(self.hir[expression].kind, ExprKind::Ident(_))
-            && self.bound.binding(expression) == Binding::CommonJs(CommonJsVariable::Exports)
+            && names_exports
             && has_fixed_binding(self.bound, expression);
         is_exports_variable || self.is_this_of_file(expression)
     }
@@ -165,7 +259,13 @@ impl Quiet<'_, '_> {
 
     fn is_quiet_when_called(&self, function: FnId) -> bool {
         let record = self.hir[function];
-        if record.flags.intersects(Flags::ASYNC | Flags::GENERATOR) || !record.params.is_empty() {
+        let has_plain_parameters = record.params.iter().all(|parameter| {
+            let parameter = self.hir[parameter];
+            matches!(self.hir[parameter.pat].kind, PatKind::Ident(_))
+                && parameter.default.is_none()
+                && !parameter.flags.contains(Flags::REST)
+        });
+        if record.flags.intersects(Flags::ASYNC | Flags::GENERATOR) || !has_plain_parameters {
             return false;
         }
         match record.body {
@@ -185,14 +285,24 @@ impl Quiet<'_, '_> {
             return false;
         }
         if (self.runs_nothing)(call) {
-            return hir
-                .ids(site.args)
-                .all(|argument| self.is_quiet_expression(argument));
+            return self.are_quiet_arguments(call);
         }
         match hir[hir.skip_type_assertions(site.callee)].kind {
-            ExprKind::Fn(function) => site.args.is_empty() && self.is_quiet_when_called(function),
+            ExprKind::Fn(function) => {
+                self.is_quiet_when_called(function) && self.are_quiet_arguments(call)
+            }
             _ => false,
         }
+    }
+
+    fn are_quiet_arguments(&self, call: hir::CallId) -> bool {
+        let mut arguments = self.hir.ids(self.hir[call].args);
+        arguments.all(|argument| self.is_quiet_expression(argument))
+    }
+
+    fn is_quiet_construction(&self, call: hir::CallId) -> bool {
+        self.find_locked_builtin(self.hir[call].callee) == Some(BuiltinId::Proxy)
+            && self.are_quiet_arguments(call)
     }
 
     pub fn is_quiet_expression(&self, mut expression: ExprId) -> bool {
@@ -251,18 +361,43 @@ impl Quiet<'_, '_> {
                 .ids(elements)
                 .all(|element| self.is_quiet_expression(element)),
             ExprKind::Call(call) => self.is_quiet_call(call),
+            ExprKind::New(call) => self.is_quiet_construction(call),
             _ => false,
         }
     }
 
     fn is_quiet_declaration(&self, declaration: VarDeclId) -> bool {
         let declaration = self.hir[declaration];
-        matches!(self.hir[declaration.pat].kind, PatKind::Ident(_))
-            && matches!(
-                declaration.kind,
-                VarKind::Var | VarKind::Let | VarKind::Const
-            )
-            && self.is_quiet_expression(declaration.init)
+        matches!(
+            declaration.kind,
+            VarKind::Var | VarKind::Let | VarKind::Const
+        ) && match self.hir[declaration.pat].kind {
+            PatKind::Ident(_) => self.is_quiet_expression(declaration.init),
+            PatKind::Object(properties) => {
+                !declaration.init.is_none()
+                    && self
+                        .find_locked_builtin(declaration.init)
+                        .is_some_and(|holder| self.reads_locked_members(holder, properties))
+            }
+            PatKind::Array(_) | PatKind::Missing => false,
+        }
+    }
+
+    fn reads_locked_members(
+        &self,
+        holder: BuiltinId,
+        properties: hir::Span<hir::PatPropId>,
+    ) -> bool {
+        properties.iter().all(|property| {
+            let property = &self.hir[property];
+            let PropKey::Name(name) = property.key else {
+                return false;
+            };
+            !property.is_rest
+                && property.default.is_none()
+                && matches!(self.hir[property.value].kind, PatKind::Ident(_))
+                && self.find_locked_member(holder, name).is_some()
+        })
     }
 
     pub fn is_quiet_statement(&self, statement: StmtId) -> bool {

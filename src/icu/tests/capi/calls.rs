@@ -163,3 +163,8 @@ pub(crate) fn refuses<T: PartialEq<E> + Debug, E: Debug>(
 extern "C" fn Bun__abortForRemovedLocaleData() -> ! {
     std::process::abort()
 }
+
+#[unsafe(no_mangle)]
+extern "C" fn Bun__abortForRemovedICUData(_: u16, _: *const u8, _: usize) -> ! {
+    std::process::abort()
+}

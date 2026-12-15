@@ -16,6 +16,7 @@ pub(crate) mod hoisted_mocks;
 pub(crate) mod host;
 pub(crate) mod import_functions;
 pub(crate) mod import_meta_glob;
+mod import_phases;
 pub(crate) mod installed_packages;
 pub(crate) mod known_evaluations;
 pub(crate) mod loader_aliases;
@@ -38,6 +39,7 @@ pub mod source_provider;
 pub mod sources;
 pub(crate) mod test_runner_names;
 mod text_for_json_parse;
+pub(crate) mod top_level_constants;
 
 #[cfg(not(test))]
 pub use bun_aot_interface::load::source_provider;

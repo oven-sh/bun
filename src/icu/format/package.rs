@@ -13,11 +13,37 @@ pub const ALIGNMENT: usize = 4;
 /// The size of the last item, so that text can be read in steps that go beyond it.
 pub const PADDING: usize = 16;
 
-/// `--trim` has removed what reads the item. It counts as missing.
-pub const REMOVED: u32 = 1 << 30;
-/// `--trim` has removed the language. Whoever opens the item ends the process.
-pub const TOMBSTONED: u32 = 1 << 31;
-const FLAGS: u32 = REMOVED | TOMBSTONED;
+/// The other bits of an offset are flags.
+pub const SIZE_LIMIT: usize = 1 << 30;
+const UNUSED_FEATURE: u32 = 1 << 30;
+const UNWANTED_LANGUAGE: u32 = 1 << 31;
+const FLAGS: u32 = UNUSED_FEATURE | UNWANTED_LANGUAGE;
+
+/// Why `--trim` has removed an item. Whoever opens it ends the process: ICU takes another item for one that is missing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Removal {
+    UnwantedLanguage,
+    /// Has the index of the feature.
+    UnusedFeature(u16),
+}
+
+impl Removal {
+    /// What is added to the offset of the item.
+    pub const fn flag(self) -> u32 {
+        match self {
+            Self::UnwantedLanguage => UNWANTED_LANGUAGE,
+            Self::UnusedFeature(_) => UNUSED_FEATURE,
+        }
+    }
+
+    /// What is left of the item.
+    pub const fn remains(self) -> Option<[u8; 2]> {
+        match self {
+            Self::UnwantedLanguage => None,
+            Self::UnusedFeature(index) => Some(index.to_le_bytes()),
+        }
+    }
+}
 
 /// The items that are found by their index.
 pub const KEYS: usize = 0;
@@ -101,11 +127,17 @@ impl<'a> Package<'a> {
     }
 
     #[inline]
-    pub fn flags(self, item: usize) -> u32 {
-        self.u32_at(Self::offset_field(item)) & FLAGS
+    pub fn removal(self, item: usize) -> Option<Removal> {
+        match self.u32_at(Self::offset_field(item)) & FLAGS {
+            0 => None,
+            UNUSED_FEATURE => {
+                let index = self.item(item).first_chunk().copied().unwrap_or_default();
+                Some(Removal::UnusedFeature(u16::from_le_bytes(index)))
+            }
+            _ => Some(Removal::UnwantedLanguage),
+        }
     }
 
-    /// An item with flags is empty.
     #[inline]
     pub fn item(self, item: usize) -> &'a [u8] {
         (self.0.get(self.offset(item)..self.offset(item + 1))).unwrap_or_default()

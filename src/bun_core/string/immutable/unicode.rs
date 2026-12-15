@@ -171,15 +171,12 @@ pub fn to_utf8_list_with_type_bun<const SKIP_TRAILING_REPLACEMENT: bool>(
 use crate::strings_impl::EncodeIntoResult;
 
 /// Thin wrapper over the canonical T0 `crate::strings_impl::allocate_latin1_into_utf8_with_list`.
-/// Kept `Result`-typed for source-compat with existing callers (TextEncoder /
-/// encoding.rs / ConsoleObject) — the bun_core impl is infallible per
-/// PORTING.md §Allocators (panic-on-OOM), so this is always `Ok`.
-pub fn allocate_latin1_into_utf8(latin1_: &[u8]) -> Result<Vec<u8>, AllocError> {
-    Ok(crate::strings_impl::allocate_latin1_into_utf8_with_list(
+pub fn allocate_latin1_into_utf8(latin1_: &[u8]) -> Vec<u8> {
+    crate::strings_impl::allocate_latin1_into_utf8_with_list(
         Vec::with_capacity(latin1_.len()),
         0,
         latin1_,
-    ))
+    )
 }
 
 // ─── CANONICAL: UTF-16 codepoint decode ─────────────────────────────────────
@@ -360,12 +357,12 @@ fn convert_utf8_bytes_into_utf16_with_length(
 // This variation matches WebKit behavior.
 // fn convertUTF8BytesIntoUTF16(sequence: *const [4]u8, remaining_len: usize) UTF16Replacement {
 pub(super) fn convert_utf8_bytes_into_utf16(bytes: &[u8]) -> UTF16Replacement {
-    let sequence: [u8; 4] = match bytes.len() {
-        0 => unreachable!(),
-        1 => [bytes[0], 0, 0, 0],
-        2 => [bytes[0], bytes[1], 0, 0],
-        3 => [bytes[0], bytes[1], bytes[2], 0],
-        _ => bytes[..4].try_into().expect("infallible: size matches"),
+    let sequence: [u8; 4] = match *bytes {
+        [] => unreachable!(),
+        [a] => [a, 0, 0, 0],
+        [a, b] => [a, b, 0, 0],
+        [a, b, c] => [a, b, c, 0],
+        [a, b, c, d, ..] => [a, b, c, d],
     };
     debug_assert!(sequence[0] > 127);
     let sequence_length = non_ascii_sequence_length(sequence[0]);
@@ -489,11 +486,7 @@ pub fn copy_latin1_into_ascii(dest: &mut [u8], src: &[u8]) {
         let mut idx = 0usize;
         // using the pointer instead of the length is super important for the codegen
         while idx < end_vector_len {
-            let buf = u64::from_ne_bytes(
-                remain[idx * 8..idx * 8 + 8]
-                    .try_into()
-                    .expect("infallible: size matches"),
-            );
+            let buf = u64::from_ne_bytes(crate::bytes_at(remain, idx * 8));
             // this gets auto-vectorized
             const MASK: u64 = 0x7f7f7f7f7f7f7f7f;
             to[idx * 8..idx * 8 + 8].copy_from_slice(&(buf & MASK).to_ne_bytes());
@@ -1136,7 +1129,7 @@ pub fn element_length_utf8_into_utf16(utf8: &[u8]) -> usize {
 
 pub fn wtf8_sequence(code_point: u32) -> [u8; 4] {
     match code_point {
-        0..=0x7f => [u8::try_from(code_point).expect("int cast"), 0, 0, 0],
+        0..=0x7f => code_point.to_le_bytes(),
         0x80..=0x7ff => [
             (0xc0 | (code_point >> 6)) as u8,
             (0x80 | (code_point & 0x3f)) as u8,

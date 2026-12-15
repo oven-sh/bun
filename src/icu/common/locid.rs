@@ -3,7 +3,7 @@
 use crate::common::arrayvec::ArrayVec;
 use crate::common::charstr::{CharStrings, SmallChars, Span};
 use crate::common::cstring::{find_byte, split_once};
-use crate::common::linked::is_language_removed;
+use crate::common::linked;
 use crate::common::loclikely::ulocimp_add_likely_subtags;
 use crate::common::maps::Map;
 use crate::common::memory::{
@@ -482,15 +482,16 @@ fn replace_aliases(language: &[u8]) -> Result<Option<SmallChars>, UErrorCode> {
 
 static DEFAULT_LOCALE: OnceBox<AtomicRef<Locale>> = OnceBox::new();
 
-static EN_US_POSIX: Locale = Locale(Storage::Constant(&Fields {
+/// What Bun reports where the host's locale cannot be used.
+static EN_US: Locale = Locale(Storage::Constant(&Fields {
     language: EN,
     script: Script::EMPTY,
     region: US,
     full_name: Name::Inline(ArrayVec::from_array(
-        *b"en_US_POSIX\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0",
-        11,
+        *b"en_US\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0",
+        5,
     )),
-    variant_begin: Some(6),
+    variant_begin: None,
     is_bogus: false,
 }));
 
@@ -536,10 +537,21 @@ fn host_locale() -> Result<&'static Locale, UErrorCode> {
     check_not_default(&name).and_then(|()| intern_locale(&name))
 }
 
-/// Sets the host's locale if `id` is `None`, unless `--trim` has removed its language. Does nothing if `id` is ill-formed.
+/// Returns whether `--trim` removed the data that the locale would use.
+fn is_bundle_removed(locale: &Locale) -> bool {
+    let mut name = up_to(locale.get_name(), b'@');
+    while !name.is_empty() {
+        if let Some(is_removed) = linked::is_removed(name) {
+            return is_removed;
+        }
+        name = strings::rsplit_once_char(name, b'_').map_or(&[][..], |(parent, _)| parent);
+    }
+    false
+}
+
+/// Sets the host's locale if `id` is `None`. Does nothing if `id` is ill-formed.
 pub(crate) fn uloc_set_default(id: Option<&[u8]>) {
     if let Ok(new) = id.map_or_else(host_locale, |id| intern_locale(&ulocimp_get_name(id)?))
-        && (id.is_some() || !is_language_removed(split_once(new.get_name(), b'@').0))
         && let Ok(latest) = DEFAULT_LOCALE.get_or_try_init(|| Ok(AtomicRef::new(new)))
     {
         latest.set(new);
@@ -555,9 +567,11 @@ fn default_locale() -> &'static Locale {
 
 #[cold]
 fn init_default_locale() -> &'static Locale {
-    let found = DEFAULT_LOCALE
-        .get_or_try_init(|| Ok(AtomicRef::new(host_locale().unwrap_or(&EN_US_POSIX))));
-    found.map_or(&EN_US_POSIX, AtomicRef::get)
+    let found = DEFAULT_LOCALE.get_or_try_init(|| {
+        let host = host_locale().ok().filter(|host| !is_bundle_removed(host));
+        Ok(AtomicRef::new(host.unwrap_or(&EN_US)))
+    });
+    found.map_or(&EN_US, AtomicRef::get)
 }
 
 pub(crate) fn uloc_get_default() -> &'static CStr {

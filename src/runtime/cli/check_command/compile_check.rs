@@ -54,6 +54,7 @@ pub(super) fn check_arguments(command_line: &CommandLine) {
     }
 }
 
+#[inline(never)]
 pub(super) fn exec(ctx: &mut ContextData, options: &Options) -> ! {
     let cwd = working_directory();
     set_compile_context(ctx, options, &cwd);
@@ -154,7 +155,7 @@ fn report_compile_check(
     if let Some(outcome) = &outcome {
         report::write_lines(&outcome.report_messages, LineFormat::Json, &mut out);
     }
-    let _ = Output::writer().write_all(&out);
+    Output::writer().write_all(&out);
     if log.has_errors() {
         bun_core::pretty_errorln!("{}", BStr::new(&errors_line(log, files_checked)));
     } else if let Some(outcome) = &outcome {
@@ -182,7 +183,7 @@ fn report_compile_check(
         report::write_lines(&outcome.report_messages, LineFormat::Text, &mut lines);
         compile_command::print_report_messages(outcome.report_messages);
         lines.extend_from_slice(&outcome.summary);
-        let _ = Output::error_writer().write_all(&lines);
+        Output::error_writer().write_all(&lines);
     }
     Output::flush();
     Global::exit(u32::from(has_failed));

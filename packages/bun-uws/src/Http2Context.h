@@ -1524,7 +1524,7 @@ inline bool Http2Connection::handleHeaderBlock(uint32_t streamId, uint8_t flags,
 inline void Http2Response::writeMark() {
     if (data.state & Http2ResponseData::HTTP_WROTE_DATE_HEADER) return;
     LoopData *ld = (LoopData *) us_loop_ext(us_socket_group_loop(us_socket_group(conn->s)));
-    writeHeader("date", std::string_view{ld->date, 29});
+    writeHeader("date", ld->dateHeader());
 }
 
 inline Http2Response *Http2Response::writeContinue() {

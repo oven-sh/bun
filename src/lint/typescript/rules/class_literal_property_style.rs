@@ -3,7 +3,7 @@ use bun_lint::utils::ancestor_memo::AncestorMemo;
 use bun_lint::utils::ts_utils::{
     FixOrSuggest, MemberAccessValue, get_fix_or_suggest, get_static_member_access_value, is_assignee,
 };
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 /// Enforce that literals on classes are exposed in a consistent style.
 pub struct ClassLiteralPropertyStyle {
@@ -14,6 +14,8 @@ pub struct ClassLiteralPropertyStyle {
 pub struct State<'a> {
     /// The properties of `this` that a constructor assigns to, each with the class whose body contains the assignment.
     excluded: FxHashSet<(Class<'a>, MemberAccessValue<'a>)>,
+    /// The names of the setters of each class that has been asked about.
+    setters: FxHashMap<Class<'a>, FxHashSet<MemberAccessValue<'a>>>,
     /// The `readonly` properties whose value is a literal.
     properties: Vec<Member<'a>>,
     /// Memoized ancestor lookups: the enclosing function, and the class whose body contains a node.
@@ -97,8 +99,8 @@ impl ClassLiteralPropertyStyle {
             return;
         }
         if let Some(name) = truthy_name(get_static_member_access_value(member)) {
-            let has_setter = class.members().iter().any(|element| name_of_setter(element).as_ref() == Some(&name));
-            if has_setter {
+            let names = || class.members().iter().filter_map(name_of_setter).collect();
+            if cx.state.setters.entry(class).or_insert_with(names).contains(&name) {
                 return;
             }
         }

@@ -22,6 +22,9 @@ export const icuItemClasses = [
   "locale",
   "day-periods",
   "plural-rules",
+  "locale-fallback",
+  "character-properties",
+  "compatibility-normalization",
 ] as const;
 
 export type IcuItemClass = (typeof icuItemClasses)[number];
@@ -37,10 +40,28 @@ function classOfTopLevelItem(file: string): IcuItemClass | undefined {
     case "plurals.res":
     case "pluralRanges.res":
       return "plural-rules";
+    case "root.res":
     case "en.res":
     case "en_US.res":
     case "res_index.res":
+    case "supplementalData.res":
+    case "coldRegions.res":
+    case "metadata.res":
+    case "langInfo.res":
+    case "numberingSystems.res":
+    case "zoneinfo64.res":
+    case "metaZones.res":
+    case "windowsZones.res":
+    case "schema":
+    case "numberCodes":
+      return "locale-fallback";
+    // keyTypeData.res leads here too, and every executable opens that.
+    case "timezoneTypes.res":
       return undefined;
+    case "uemoji.icu":
+      return "character-properties";
+    case "nfkc.nrm":
+      return "compatibility-normalization";
   }
   return languageOfIcuItem(file) === undefined ? undefined : "locale";
 }
@@ -74,7 +95,7 @@ export function classOfIcuItem(name: string): IcuItemClass | undefined {
     case "unit":
       return "unit";
     case "zone":
-      return ["root.res", "en.res"].includes(file) ? undefined : "zone";
+      return ["root.res", "en.res", "schema"].includes(file) ? "locale-fallback" : "zone";
     default:
       return undefined;
   }

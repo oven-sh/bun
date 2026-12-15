@@ -13,12 +13,12 @@ use crate::error::{TrimError, TrimInternalError, UnsupportedReason};
 use crate::model::{EdgeStrength, FeatureEdge, FeatureEdges};
 
 pub use crate::model::{
-    EntryPointNeeds, IcuItemRun, IcuLanguage, IcuPackage, LocaleGroup, ModuleText, RemovableRange,
-    SetIndex, TrimTable,
+    EntryPointNeeds, FunctionGroups, IcuItemRun, IcuLanguage, IcuPackage, LocaleGroup, ModuleText,
+    RemovableRange, SetIndex, TrimTable,
 };
 
 pub const TABLE_MAGIC: [u8; 8] = *b"BUNTRIM\0";
-pub const TABLE_VERSION: u32 = 6;
+pub const TABLE_VERSION: u32 = 7;
 pub const TRIMMED_MAGIC: [u8; 8] = *b"BUNTRMD\0";
 pub const REMOVED_RANGES_HEADER_BYTES: usize = 16;
 pub const MAX_TABLE_BYTES: u64 = 16 << 20;
@@ -61,6 +61,7 @@ pub enum MalformedTable {
     IcuLanguages,
     ModuleTexts,
     EntryPointNeeds,
+    FunctionGroups,
     TrailingBytes,
 }
 
@@ -292,22 +293,53 @@ impl ModuleText {
     }
 }
 
-fn parse_set_members(members: &[u8]) -> Result<FeatureSet, TableError> {
+/// Feature indexes, and behind them the numbers of function groups.
+fn parse_set_members(
+    members: &[u8],
+    group_count: usize,
+) -> Result<(FeatureSet, Vec<u16>), TableError> {
     const MALFORMED: TableError = TableError::Malformed(MalformedTable::FeatureSets);
     let mut set = FeatureSet::EMPTY;
+    let mut groups = Vec::new();
     let mut previous: Option<u16> = None;
     for record in members.as_chunks::<SET_MEMBER_RECORD_BYTES>().0 {
         let index = read_u16(record, 0);
         if previous.is_some_and(|previous| previous >= index) {
             return Err(MALFORMED);
         }
-        set.insert(read_feature(index, MALFORMED)?);
+        match index.checked_sub(Feature::INDEX_LIMIT as u16) {
+            None => set.insert(read_feature(index, MALFORMED)?),
+            Some(group) if usize::from(group) < group_count => groups.push(group),
+            Some(_) => return Err(MALFORMED),
+        }
         previous = Some(index);
     }
-    Ok(set)
+    Ok((set, groups))
 }
 
-fn parse_feature_sets(sections: &Sections<'_>) -> Result<Vec<FeatureSet>, TableError> {
+fn parse_function_groups(sections: &Sections<'_>) -> Result<Vec<Vec<u32>>, TableError> {
+    const MALFORMED: TableError = TableError::Malformed(MalformedTable::FunctionGroups);
+    let mut functions = Tiling::new(sections.group_functions, GROUP_FUNCTION_RECORD_BYTES);
+    let groups = sections
+        .function_groups
+        .as_chunks::<FUNCTION_GROUP_RECORD_BYTES>();
+    let mut parsed = Vec::with_capacity(groups.0.len());
+    for record in groups.0 {
+        let tile = functions.take(read_u32(record, 0), read_u32(record, 4));
+        let tile = tile.filter(|tile| !tile.is_empty()).ok_or(MALFORMED)?;
+        let builtins = tile.as_chunks::<GROUP_FUNCTION_RECORD_BYTES>().0.iter();
+        parsed.push(builtins.map(|builtin| read_u32(builtin, 0)).collect());
+    }
+    if !functions.is_complete() {
+        return Err(MALFORMED);
+    }
+    Ok(parsed)
+}
+
+fn parse_feature_sets(
+    sections: &Sections<'_>,
+    group_count: usize,
+) -> Result<(Vec<FeatureSet>, Vec<Vec<u16>>), TableError> {
     const MALFORMED: TableError = TableError::Malformed(MalformedTable::FeatureSets);
     let set_count = sections.feature_sets.len() / FEATURE_SET_RECORD_BYTES;
     if set_count > MAX_FEATURE_SETS {
@@ -316,6 +348,7 @@ fn parse_feature_sets(sections: &Sections<'_>) -> Result<Vec<FeatureSet>, TableE
     let mut members = Tiling::new(sections.set_members, SET_MEMBER_RECORD_BYTES);
     let mut member_lists: Vec<&[u8]> = Vec::with_capacity(set_count);
     let mut sets = Vec::with_capacity(set_count);
+    let mut groups_in_sets = Vec::with_capacity(set_count);
     for record in sections
         .feature_sets
         .as_chunks::<FEATURE_SET_RECORD_BYTES>()
@@ -327,7 +360,9 @@ fn parse_feature_sets(sections: &Sections<'_>) -> Result<Vec<FeatureSet>, TableE
         if member_list.is_empty() {
             return Err(MALFORMED);
         }
-        sets.push(parse_set_members(member_list)?);
+        let (set, groups) = parse_set_members(member_list, group_count)?;
+        sets.push(set);
+        groups_in_sets.push(groups);
         member_lists.push(member_list);
     }
     member_lists.shared_sort();
@@ -335,7 +370,7 @@ fn parse_feature_sets(sections: &Sections<'_>) -> Result<Vec<FeatureSet>, TableE
     if !members.is_complete() || !are_sets_distinct {
         return Err(MALFORMED);
     }
-    Ok(sets)
+    Ok((sets, groups_in_sets))
 }
 
 fn are_some_of_set(readers: SetIndex, set: SetIndex, sets: &[FeatureSet]) -> bool {
@@ -351,7 +386,8 @@ fn have_distinct_modules(texts: &[ModuleText]) -> bool {
 pub fn parse_trim_table(section: &[u8]) -> Result<TrimTable, TableError> {
     let table = check_header(section)?;
     let sections = parse_sections(table)?;
-    let sets = parse_feature_sets(&sections)?;
+    let builtins = parse_function_groups(&sections)?;
+    let (sets, in_sets) = parse_feature_sets(&sections, builtins.len())?;
     let without_languages = Context {
         sections: &sections,
         base_address: read_u64(table, BASE_ADDRESS_OFFSET),
@@ -381,6 +417,7 @@ pub fn parse_trim_table(section: &[u8]) -> Result<TrimTable, TableError> {
         icu_languages,
         module_texts,
         entry_point_needs,
+        functions: FunctionGroups { builtins, in_sets },
     })
 }
 

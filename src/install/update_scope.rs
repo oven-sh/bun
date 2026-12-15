@@ -2,8 +2,7 @@ use std::cell::OnceCell;
 use std::sync::OnceLock;
 
 use bstr::BStr;
-use bun_collections::bit_set::Range;
-use bun_collections::{DynamicBitSet, HashMap, index_sort};
+use bun_collections::{HashMap, IdSet, index_sort};
 use bun_core::time::nano_timestamp;
 use bun_core::{Global, Output, UnwrapOrOom as _, pretty, strings};
 use bun_semver::string::Builder as StringBuilder;
@@ -17,7 +16,7 @@ use crate::package_manager::{Importer, UpdateTargetWorkspace};
 use crate::package_manager_real::command_line_arguments::UpdateGroups;
 use crate::package_manager_real::install_with_manager::loaded_lockfile_name;
 use crate::resolution::Tag as ResolutionTag;
-use crate::{DependencyID, PackageID, PackageManager, PackageNameHash, invalid_package_id};
+use crate::{DependencyID, PackageID, PackageManager, PackageNameHash};
 
 /// Which workspaces a `bun update` may re-resolve and rewrite; a non-workspace package's rows are in scope when one of those workspaces reaches it.
 pub struct UpdateScope<'a> {
@@ -27,8 +26,8 @@ pub struct UpdateScope<'a> {
     /// `--depth 0`: only the dependencies of the root and of workspaces are in scope.
     direct_only: bool,
     /// Walked by `plan_named` before rows are invalidated; otherwise `reachable()` walks the lockfile it is given.
-    planned: Option<&'a DynamicBitSet>,
-    lazy: OnceCell<DynamicBitSet>,
+    planned: Option<&'a IdSet<PackageID>>,
+    lazy: OnceCell<IdSet<PackageID>>,
 }
 
 impl<'a> UpdateScope<'a> {
@@ -47,7 +46,7 @@ impl<'a> UpdateScope<'a> {
         invoking: Option<PackageNameHash>,
         no_filter: bool,
         direct_only: bool,
-        planned: Option<&'a DynamicBitSet>,
+        planned: Option<&'a IdSet<PackageID>>,
     ) -> UpdateScope<'a> {
         UpdateScope {
             targets,
@@ -82,24 +81,25 @@ impl UpdateScope<'_> {
     }
 
     /// Packages reachable from the in-scope workspaces; every package when `is_whole_workspace()`.
-    pub(crate) fn reachable<'s>(&'s self, lockfile: &Lockfile) -> &'s DynamicBitSet {
+    pub(crate) fn reachable<'s>(&'s self, lockfile: &Lockfile) -> &'s IdSet<PackageID> {
         if let Some(planned) = self.planned {
             return planned;
         }
         self.lazy.get_or_init(|| self.walk(lockfile))
     }
 
-    fn walk(&self, lockfile: &Lockfile) -> DynamicBitSet {
+    fn walk(&self, lockfile: &Lockfile) -> IdSet<PackageID> {
         let pkg_res = lockfile.packages.items_resolution();
         if self.whole_workspace {
-            let mut all = DynamicBitSet::init_empty(pkg_res.len()).unwrap_or_oom();
+            let mut all = IdSet::init_empty(pkg_res.len()).unwrap_or_oom();
             all.set_all(true);
             return all;
         }
         let name_hashes = lockfile.packages.items_name_hash();
         let names = lockfile.packages.items_name();
         let buf = lockfile.buffers.string_bytes.as_slice();
-        let roots: Vec<PackageID> = (0..pkg_res.len())
+        let roots: Vec<PackageID> = pkg_res
+            .ids()
             .filter(|&id| {
                 let tag = pkg_res[id].tag;
                 matches!(tag, ResolutionTag::Root | ResolutionTag::Workspace)
@@ -109,15 +109,14 @@ impl UpdateScope<'_> {
                         names[id].slice(buf),
                     ))
             })
-            .map(|id| id as PackageID)
             .collect();
         // The root's `workspaces` listing is not a dependency edge; a `workspace:` dependency between members is.
         reachable::packages_from(
             lockfile,
             lockfile.buffers.resolutions.as_slice(),
             &roots,
-            false,
-            reachable::Options::all(0),
+            reachable::Skip::WorkspaceEdges,
+            reachable::Options::all(PackageID::ROOT),
         )
     }
 
@@ -131,7 +130,7 @@ impl UpdateScope<'_> {
         }
     }
 
-    fn contains_package(&self, lockfile: &Lockfile, id: usize) -> bool {
+    fn contains_package(&self, lockfile: &Lockfile, id: PackageID) -> bool {
         let tag = lockfile.packages.items_resolution()[id].tag;
         match tag {
             ResolutionTag::Root | ResolutionTag::Workspace => {
@@ -156,8 +155,7 @@ impl UpdateScope<'_> {
         match lockfile
             .packages
             .items_dependencies()
-            .iter()
-            .position(|slice| slice.contains(dep_id))
+            .find_id(|slice| slice.contains(dep_id))
         {
             Some(owner) => self.contains_package(lockfile, owner),
             None => true,
@@ -165,21 +163,14 @@ impl UpdateScope<'_> {
     }
 
     /// One bit per dependency row; rows covered by no package's slice (orphans left by the differ) stay unset.
-    pub fn walkable_rows(&self, lockfile: &Lockfile) -> DynamicBitSet {
-        let mut walk =
-            DynamicBitSet::init_empty(lockfile.buffers.dependencies.len()).unwrap_or_oom();
-        for (id, slice) in lockfile.packages.items_dependencies().iter().enumerate() {
+    pub fn walkable_rows(&self, lockfile: &Lockfile) -> IdSet<DependencyID> {
+        let mut walk = IdSet::init_empty(lockfile.buffers.dependencies.len()).unwrap_or_oom();
+        for (id, slice) in lockfile.packages.items_dependencies().iter_enumerated() {
             if slice.len == 0 {
                 continue;
             }
             if self.contains_package(lockfile, id) {
-                walk.set_range_value(
-                    Range {
-                        start: slice.begin() as usize,
-                        end: slice.end() as usize,
-                    },
-                    true,
-                );
+                walk.set_range_value(slice.at(0)..slice.at(slice.len as usize), true);
             }
         }
         walk
@@ -393,9 +384,9 @@ pub fn expand_positionals(manager: &mut PackageManager, original_cwd: &[u8], gro
             .into_iter()
             .map(|id| {
                 UpdateTargetWorkspace::from(Importer::new(
-                    resolutions[id as usize].tag,
-                    name_hashes[id as usize],
-                    names[id as usize].slice(buf),
+                    resolutions[id].tag,
+                    name_hashes[id],
+                    names[id].slice(buf),
                 ))
             })
             .collect()
@@ -426,7 +417,7 @@ pub fn expand_positionals(manager: &mut PackageManager, original_cwd: &[u8], gro
             decided.insert(StringBuilder::string_hash(name_of_plain_arg(arg)), ());
         }
 
-        for (owner, slice) in lockfile.packages.items_dependencies().iter().enumerate() {
+        for (owner, slice) in lockfile.packages.items_dependencies().iter_enumerated() {
             if slice.len == 0 {
                 continue;
             }
@@ -437,17 +428,17 @@ pub fn expand_positionals(manager: &mut PackageManager, original_cwd: &[u8], gro
             if !owner_is_ws && !include_transitive {
                 continue;
             }
-            for i in slice.begin() as usize..slice.end() as usize {
+            for i in slice.ids() {
                 if !walk.is_set(i) {
                     continue;
                 }
-                let target = resolutions[i];
-                if target == invalid_package_id
-                    || matches!(
-                        pkg_res[target as usize].tag,
-                        ResolutionTag::Root | ResolutionTag::Workspace
-                    )
-                {
+                let Some(target) = resolutions[i].get() else {
+                    continue;
+                };
+                if matches!(
+                    pkg_res[target].tag,
+                    ResolutionTag::Root | ResolutionTag::Workspace
+                ) {
                     continue;
                 }
                 checked += 1;
@@ -455,7 +446,7 @@ pub fn expand_positionals(manager: &mut PackageManager, original_cwd: &[u8], gro
                 if owner_is_ws && !selects(groups, dep.behavior) {
                     continue;
                 }
-                let real = pkg_names[target as usize].slice(buf);
+                let real = pkg_names[target].slice(buf);
                 let alias = dep.name.slice(buf);
                 let mut positive_hit = patterns
                     .iter()
@@ -477,9 +468,7 @@ pub fn expand_positionals(manager: &mut PackageManager, original_cwd: &[u8], gro
                 }
                 if positive_hit
                     && !excluded
-                    && decided
-                        .insert(pkg_name_hashes[target as usize], ())
-                        .is_none()
+                    && decided.insert(pkg_name_hashes[target], ()).is_none()
                 {
                     // The named path matches `npm:` aliases through the real name, so the real name reaches both spellings.
                     names.push(Box::from(real));

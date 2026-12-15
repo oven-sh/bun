@@ -151,7 +151,7 @@ pub fn check(path: &[u8], text: &[u8], options: &FormatOptions, scratch: &mut Sc
     }
     if verdict == Verdict::Reduced {
         lines.clear();
-        crate::range::write_with_line_ending(&scratch.reduced, b"\r\n", &mut lines);
+        crate::range::write_with_line_ending(&scratch.reduced, LineEnding::Crlf, &mut lines);
         std::mem::swap(&mut lines, &mut scratch.reduced);
     }
     scratch.lines = lines;
@@ -250,7 +250,7 @@ fn check_with(
     let verdict = match check_file(&mut parser, &mut formatter, file, imports, scratch) {
         Some(true) => Verdict::Formatted,
         Some(false) if !parser.are_statements_linked() && language != Language::Dts => {
-            scratch.has_skipped = parser.has_skipped;
+            scratch.has_skipped = parser.has_skipped();
             scratch.semicolons = options.semicolons;
             scratch.reduce(text)
         }

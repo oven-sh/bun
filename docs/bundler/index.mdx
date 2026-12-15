@@ -1242,7 +1242,7 @@ A map of global identifiers to be replaced at build time. Keys of this object ar
 
 - The key `a.b` also matches `a["b"]` and `a?.b`. The key `this` matches only a top-level `this`.
 - Bun resolves an identifier or a path as if you had written it in place of the key, so it can refer to an import or a local variable. With minified identifiers, a path such as `a.b` reads the global `a` instead.
-- A path can end in a reserved word, as `ns.default` does. Bun reads one that ends in `.do`, `.in` or `.new`, or has a reserved word in the middle, as a string.
+- Bun reads a path with a reserved word, such as `example.in` or `ns.default`, as a string, unless it starts with `this` or `import.meta`.
 - Bun replaces the target of an assignment only with an identifier or a path, never with a constant.
 
 <Tabs>

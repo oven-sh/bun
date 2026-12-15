@@ -4881,14 +4881,14 @@ describe.concurrent("bundler", () => {
           globalThis.e = { value: "global" };
           app.count++;
           LEVEL += 1;
-          console.log(LEVEL, DEFAULT.level, METHOD(), REQUIRED(), KIND, count, nested({ level: 7 }, 1, 2, 3).join());
+          console.log(LEVEL, NAMED.level, METHOD(), REQUIRED(), KIND, count, nested({ level: 7 }, 1, 2, 3).join());
         `,
-        "/config.js": `export default { level: 1, method() { return this.level } };`,
+        "/config.js": `export const named = { level: 1, method() { return this.level } }; export default named;`,
         "/required.cjs": `module.exports = { level: 5, method() { return this.level } };`,
       },
       define: {
         "LEVEL": "config.level",
-        "DEFAULT": "ns.default",
+        "NAMED": "ns.named",
         "METHOD": "config.method",
         "REQUIRED": "required.method",
         "KIND": "Kind.B",

@@ -8,8 +8,9 @@
 // Each run lasts --seconds, and a longer one finds a slower leak. Under 60, warming up can look like a leak.
 // There is one pass, and more until --hours are over.
 // A program that does not loop over rounds() is about its start, so it is started again and again instead.
-// The output of a run that fails stays in the directory that is printed.
-import { spawn } from "node:child_process";
+// The output of a run that fails stays in the directory that is printed. After a hang it ends with the native stacks,
+// which need `gdb`, the right to attach, and a --bun with symbols.
+import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
@@ -84,6 +85,23 @@ function killGroup(pid) {
 process.on("exit", () => groups.forEach(killGroup));
 for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => process.exit(1));
 
+async function stacksOfGroup(group) {
+  let text = "";
+  for (const pid of fs.readdirSync("/proc").filter(Number)) {
+    const stat = await fs.promises.readFile(`/proc/${pid}/stat`, "latin1").catch(() => "");
+    if (stat.slice(stat.lastIndexOf(")")).split(" ")[3] !== String(group)) continue;
+    text += await new Promise(resolve =>
+      execFile(
+        "gdb",
+        ["-nx", "-batch", "-p", pid, "-ex", "thread apply all -c backtrace 40"],
+        { timeout: 120_000, killSignal: "SIGKILL", maxBuffer: 1e8 },
+        (error, stdout, stderr) => resolve(`\nStacks of ${stat}${stdout}${error?.message ?? stderr}`),
+      ),
+    );
+  }
+  return text;
+}
+
 async function execute([command, ...args], scratch, expectedSeconds = 0) {
   const env = { ...process.env, TMPDIR: scratch, NO_COLOR: "1", BUN_DEBUG_QUIET_LOGS: "1" };
   for (const key in env) if (/_proxy$|^BUN_OPTIONS$|^FORCE_COLOR$/i.test(key)) delete env[key];
@@ -91,18 +109,21 @@ async function execute([command, ...args], scratch, expectedSeconds = 0) {
   await once(child, "spawn");
   groups.add(child.pid);
   let output = "",
-    problem;
+    problem,
+    stacks;
   for (const stream of [child.stdout, child.stderr]) stream.on("data", data => (output = (output + data).slice(-1e6)));
   const deadline = performance.now() + (expectedSeconds + secondsUntilHang) * 1000;
   const watchdog = setInterval(async () => {
     const status = await fs.promises.readFile(`/proc/${child.pid}/status`, "latin1").catch(() => "");
-    if (parseInt(status.split("VmRSS:")[1]) >> 10 > maxMegabytes) problem ??= `over ${maxMegabytes} MB`;
+    if (parseInt(status.split("VmRSS:")[1]) >> 10 > maxMegabytes) problem = `over ${maxMegabytes} MB`;
     if (performance.now() > deadline) problem ??= "hang";
-    if (problem) killGroup(child.pid);
+    if (problem === "hang") stacks ??= stacksOfGroup(child.pid).finally(() => killGroup(child.pid));
+    else if (problem) killGroup(child.pid);
   }, 1000);
   child.on("exit", () => killGroup(child.pid));
   const [code, signal] = await once(child, "close");
   clearInterval(watchdog);
+  if (stacks) output += await stacks;
   groups.delete(child.pid);
   return { output, problem: problem ?? (code === 0 ? undefined : `exit with ${signal ?? code}`) };
 }

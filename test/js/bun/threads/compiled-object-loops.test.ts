@@ -194,11 +194,11 @@ const readsAndSkips = (cost: string) => `
   class Skips { cost(rows, i) { return 1; } }
   const reads = [new Reads(), new Reads(), new Reads(), new Reads()], skips = [new Skips(), new Skips(), new Skips(), new Skips()];`;
 
-test.each(["Error", "URL"])(
+test.concurrent.each(["Error", "URL"])(
   "a loop survives a test for %s that it never makes, of an object that the main thread adds to",
   async name => {
     const program = await compile(
-      "nuked.js",
+      `nuked-${name}.js`,
       `${readsAndSkips(`rows instanceof ${name} ? i : 2`)}
       function total(by, rows) {
         let sum = 0;
@@ -225,10 +225,12 @@ test.each(["Error", "URL"])(
   120_000,
 );
 
-test("a loop does not read another thread's list through a closure that has been through the library", async () => {
-  const program = await compile(
-    "escaped.js",
-    `import { EventEmitter } from "node:events";
+test.concurrent(
+  "a loop does not read another thread's list through a closure that has been through the library",
+  async () => {
+    const program = await compile(
+      "escaped.js",
+      `import { EventEmitter } from "node:events";
     ${readsAndSkips("rows[0][i]")}
     const queue = [[0, 1, 2, 3]], make = (by, rows) => i => by[i | 0].cost(rows, i | 0);
     const withOwn = make(reads, own), withQueue = make(skips, queue);
@@ -246,14 +248,18 @@ test("a loop does not read another thread's list through a closure that has been
     bus.on("job", emitted => { job = emitted; });
     bus.emit("job", new Job());
     ${besideOwnerOfQueue(owners[1], "before + job.run()")}`,
-  );
-  expect(await run({}, program)).toEqual({ stdout: "16\n", stderr: "", exitCode: 0 });
-}, 120_000);
+    );
+    expect(await run({}, program)).toEqual({ stdout: "16\n", stderr: "", exitCode: 0 });
+  },
+  120_000,
+);
 
-test("a loop does not read a list that its own function has made and handed to a thread", async () => {
-  const program = await compile(
-    "handed.js",
-    `${readsAndSkips("rows[0][i]")}
+test.concurrent(
+  "a loop does not read a list that its own function has made and handed to a thread",
+  async () => {
+    const program = await compile(
+      "handed.js",
+      `${readsAndSkips("rows[0][i]")}
     function total(by, rows) {
       let sum = 0;
       for (let i = 0; i < turns; i++) sum += by[i].cost(rows, i);
@@ -274,20 +280,49 @@ test("a loop does not read a list that its own function has made and handed to a
       return before + sum + thread.join();
     }
     console.log(new Thread(main).join());`,
+    );
+    expect(await run({}, program)).toEqual({ stdout: "16\n", stderr: "", exitCode: 0 });
+  },
+  120_000,
+);
+
+describe.concurrent("a loop does not read another thread's list", () => {
+  const sumOf = (rows: string) => `for (let i = 0; i < turns; i++) sum += by[i].cost(${rows}, i);`;
+  test.each([
+    ["from Object.entries()", "({ rows })", `for (const [key, rows] of Object.entries(held)) ${sumOf("rows")}`, "rows"],
+    ["from the entries of a Map", "new Map([[rows, 1]])", `for (const [rows, one] of held) ${sumOf("rows")}`, "rows"],
+    ["from the values of a Map", "new Map([[1, rows]])", `for (const rows of held.values()) ${sumOf("rows")}`, "rows"],
+    ["in a subclass of Map", "new Heir(rows)", sumOf("held"), "rows.rows"],
+    ["that a method has just stored", "new Box(rows)", `held.open(); ${sumOf("held")}`, "rows.opened"],
+  ])(
+    "%s",
+    async (name, wrapped, loop, list) => {
+      const program = await compile(
+        `${Bun.hash(name)}.js`,
+        `${readsAndSkips(`${list}[0][i]`)}
+      class Heir extends Map { constructor(rows) { super(); this.rows = rows; } }
+      class Box { opened = null; constructor(rows) { this.all = [rows]; } open() { this.opened = this.all.findLast(Boolean); } }
+      function total(by, held) { let sum = 0; ${loop} return sum; }
+      const queue = [[0, 1, 2, 3]], withOwn = (rows => ${wrapped})(own), withQueue = (rows => ${wrapped})(queue);
+      const before = total(reads, withOwn) + total(reads, withOwn);
+      ${besideOwnerOfQueue(owners[0], "before + total(skips, withQueue)")}`,
+      );
+      expect(await run({}, program)).toEqual({ stdout: "16\n", stderr: "", exitCode: 0 });
+    },
+    120_000,
   );
-  expect(await run({}, program)).toEqual({ stdout: "16\n", stderr: "", exitCode: 0 });
-}, 120_000);
+});
+
+async function count(statistic: string, text: string) {
+  const source = join(String(dir), `${Bun.hash(text)}.js`);
+  await Bun.write(source, text);
+  const built = await run({}, bunExe(), "compile", source, "--explain=statistics", "--outfile", source + ".exe");
+  expect(built).toMatchObject({ exitCode: 0 });
+  return Number((built.stdout + built.stderr).match(new RegExp(`^${statistic} (\\d+)`, "m"))![1]);
+}
 
 // A race hardly ever shows these reads, so the tests count them.
 describe.concurrent("the way into a loop does not read what the main thread keeps to itself", () => {
-  async function count(statistic: string, text: string) {
-    const source = join(String(dir), `${Bun.hash(text)}.js`);
-    await Bun.write(source, text);
-    const built = await run({}, bunExe(), "compile", source, "--explain=statistics", "--outfile", source + ".exe");
-    expect(built).toMatchObject({ exitCode: 0 });
-    return Number((built.stdout + built.stderr).match(new RegExp(`^${statistic} (\\d+)`, "m"))![1]);
-  }
-
   test("the storage of a list for a push", async () => {
     const program = (rows: string) => `
       const turns = process.argv.length + 2, queue = [turns, 1];

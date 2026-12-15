@@ -23,6 +23,19 @@ describe("bun --useJSThreads", () => {
     expect(await run([bunExe(), "--useJSThreads", fixture, name])).toEqual(passed);
   });
 
+  test.concurrent.each(["response", "Promise.resolve(response)", "new Promise(done => setImmediate(done, response))"])(
+    "a server says why it does not send what error() returns: %s of another thread",
+    async result => {
+      const script = `
+        const response = new Thread(() => new Response(new ReadableStream())).join();
+        using server = Bun.serve({ port: 0, development: false, fetch() { throw "first"; }, error: () => ${result} });
+        console.log((await fetch(server.url)).status);`;
+      const { stdout, stderr } = await run([bunExe(), "--useJSThreads", "-e", script]);
+      expect(stderr).toMatch(/This Response belongs to another thread[^]*error: first/);
+      expect(stdout).toBe("500\n");
+    },
+  );
+
   test.concurrent("expect() and done() on a thread", async () => {
     const { stderr, exitCode } = await run([bunExe(), "test", "--useJSThreads"], {
       "a.test.js": `

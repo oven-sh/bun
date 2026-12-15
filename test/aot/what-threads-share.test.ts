@@ -583,6 +583,22 @@ inBothModes("an error that nothing handles is printed", flags => {
           throw error;
         }
       });`,
+    "while a thread changes an error of the engine in a generator of the main thread": `
+      const local = new ThreadLocal();
+      function visit() {
+        const error = local.value;
+        Object.defineProperty(error, "added", { value: 1 }); // shared
+      }
+      const steps = (function* () { visit(); })();
+      new Thread(nothing => {
+        try {
+          nothing.x;
+        } catch (error) {
+          local.value = error;
+          queueMicrotask(() => void steps.next());
+          throw error;
+        }
+      });`,
   };
   test.each(Object.keys(programs))("%s", async name => {
     expect(await analyze(programs[name], ...flags)).toMatchObject({ missed: [], run: { exitCode: 1 } });

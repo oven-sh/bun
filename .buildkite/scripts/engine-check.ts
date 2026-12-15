@@ -19,19 +19,13 @@ const read = <T>(path: string) => JSON.parse(readFileSync(path, "utf8")) as T;
 const [command, ...args] = process.argv.slice(2);
 
 if (command === "build") {
-  const buildDir = args.includes("--asan=on") ? "build/release-asan" : "build/release";
+  // The one build-bun takes: debug info has its path.
+  const windows = args.includes("--os=windows") ? `-windows-${args.includes("--arch=x64") ? "x64" : "aarch64"}` : "";
+  const buildDir = `build/release${args.includes("--asan=on") ? "-asan" : ""}${windows}`;
   const seconds = (...more: string[]) => {
     rmSync(buildDir, { recursive: true, force: true });
     const start = performance.now();
-    run(
-      "node",
-      "scripts/build.ts",
-      ...args,
-      `--build-dir=${buildDir}`,
-      "--buildkite=off",
-      "--engine-cache=build/engines",
-      ...more,
-    );
+    run("node", "scripts/build.ts", ...args, "--buildkite=off", "--engine-cache=build/engines", ...more);
     return Math.round((performance.now() - start) / 1000);
   };
   const pack = seconds("--target=engine-archive");

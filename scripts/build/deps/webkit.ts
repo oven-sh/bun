@@ -1012,6 +1012,7 @@ function webkitFlags(wk: WebKitBuild): WebKitFlags {
         "/analyze-",
         "/bigobj",
         "/Brepro", // No time stamp in an object.
+        ...(cfg.lto ? ["/clang:-g1"] : []), // Every link would carry the types through LTO.
         "/utf-8",
         "/validate-charset",
         ...(cfg.release ? ["/Ob2"] : ["/Ob0", "/FS"]),
@@ -1048,6 +1049,8 @@ function webkitFlags(wk: WebKitBuild): WebKitFlags {
         // musl: optimized for size (-Os wins over the dep-global -O level), as
         // the Alpine builds have always shipped JSC.
         ...(cfg.abi === "musl" && cfg.release ? ["-Os"] : []),
+        // The defaults of Alpine's clang, which those builds had.
+        ...(cfg.abi === "musl" ? ["-fstack-protector-strong", "-fstack-clash-protection"] : []),
       ];
   // Release: WebKit's <iostream> ban (an #error stub found before the real
   // header — OptionsJSCOnly.cmake), so no TU drags std::ios_base::Init in.

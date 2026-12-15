@@ -95,12 +95,33 @@ fn package_that_may_have_side_effects_is_loaded_whole() {
     let manifests = [
         r#"{ "name": "lib", "version": "1.0.0", "type": "module", "main": "index.js" }"#,
         r#"{ "name": "lib", "version": "1.0.0", "type": "module", "main": "index.js", "sideEffects": true }"#,
-        r#"{ "name": "lib", "version": "1.0.0", "type": "module", "main": "index.js", "sideEffects": ["./x.js"] }"#,
     ];
     for manifest in manifests {
         let manifest = (WITHOUT_SIDE_EFFECTS.0, manifest);
         let loaded = load_package(entry_point, manifest, BARREL);
         assert_eq!(loaded, ALL, "{}", manifest.1);
+    }
+}
+
+#[test]
+fn package_that_lists_files_with_side_effects_loads_those_whole() {
+    let cases: [(&str, &[&str]); 5] = [
+        (r#"["./x.js"]"#, &["b.js", "index.js"]),
+        (r#"["./c.js"]"#, &["b.js", "c.js", "index.js"]),
+        (r#"["./[ac].js"]"#, &ALL),
+        (r#"["./index.js"]"#, &ALL),
+        (r#"["*.js"]"#, &ALL),
+    ];
+    for (listed, expected) in cases {
+        let manifest = format!(
+            r#"{{ "name": "lib", "version": "1.0.0", "type": "module", "main": "index.js", "sideEffects": {listed} }}"#
+        );
+        let loaded = load_package(
+            "import { b } from 'lib'; console.log(b);",
+            (WITHOUT_SIDE_EFFECTS.0, &manifest),
+            BARREL,
+        );
+        assert_eq!(loaded, expected, "{listed}");
     }
 }
 

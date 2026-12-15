@@ -124,7 +124,7 @@ impl ThreadCaches {
 
     /// Frees the buffers of the parser and the binder, which have the capacity of the largest file a thread has loaded.
     /// Call outside a parallel region.
-    pub(crate) fn drop_parser_caches(&self) {
+    pub fn drop_parser_caches(&self) {
         drop(bun_sema_parser::ThreadCaches::take());
         drop(bun_sema::bind::ThreadCaches::take());
         for set in self.idle.lock().iter_mut() {
@@ -6679,6 +6679,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                     let visit = &mut visits.lock()[index];
                     visit.commits_compared = program.last_commit();
                     visit.files_done = files_done.load(Ordering::Acquire);
+                    visit.imports_awaited = Vec::new();
                 }
                 {
                     let final_files = final_files.lock();
@@ -6867,6 +6868,8 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                         seen.retain(|&it| {
                             !final_files.0[it] && component_of(it) != component_of(index)
                         });
+                        drop(final_files);
+                        seen.shrink_to_fit();
                         seen
                     };
                     {

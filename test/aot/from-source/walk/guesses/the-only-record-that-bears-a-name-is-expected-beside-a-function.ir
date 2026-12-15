@@ -11,7 +11,8 @@
 # f2 = run
 # RUN: walk f2 mechanisms=all
 # CHECK-LABEL: code f2:Body
-# CHECK: [[plain]]: {{*}} = GetModuleVariable variable=g2
+# CHECK: = GetModuleVariable variable=g2
+# CHECK-NEXT: [[plain]]: {{*}} = CheckInitialized {{*}}
 # CHECK-NEXT: = ShapeTest [[plain]] layouts=[L4]
 # RUN(ANSWERS): run-in-shell
 # ANSWERS: 11000

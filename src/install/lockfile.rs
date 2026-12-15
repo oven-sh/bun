@@ -40,7 +40,7 @@ use crate::{
     self as Install, DependencyID, ExternalSlice, Features, OptionalPackageID, PackageID,
     PackageManager, PackageNameAndVersionHash, PackageNameHash, TruncatedPackageNameHash,
     dependency, dependency::Dependency, dependency::DependencyExt as _, initialize_store,
-    invalid_dependency_id, npm as Npm,
+    npm as Npm,
 };
 use bun_install_types::NodeLinker::NodeLinker;
 
@@ -996,18 +996,13 @@ impl Lockfile {
 
     /// The workspace (or root, 0) package that owns tree `id`: walk up until a
     /// workspace/root tree is reached and return the package it stands for.
-    pub(crate) fn owning_workspace_of_tree(&self, mut id: tree::Id) -> Option<PackageID> {
-        while id != tree::Id::ROOT && self.buffers.trees.has(id) {
-            let t = &self.buffers.trees[id];
-            let dep_id = t.dependency_id;
-            if self.buffers.dependencies.has(dep_id)
-                && self.buffers.dependencies[dep_id].behavior.is_workspace()
-            {
-                return self.buffers.resolutions[dep_id].get();
-            }
-            id = t.parent;
-        }
-        Some(PackageID::ROOT)
+    pub(crate) fn owning_workspace_of_tree(&self, id: tree::Id) -> Option<PackageID> {
+        tree::ancestors(&self.buffers.trees, Some(id))
+            .filter_map(|(_, tree)| Some(tree.owner?.dependency_id))
+            .find(|&dep_id| self.buffers.dependencies[dep_id].behavior.is_workspace())
+            .map_or(Some(PackageID::ROOT), |dep_id| {
+                self.buffers.resolutions[dep_id].get()
+            })
     }
 
     /// Does the root or a workspace depend on package `id` directly?
@@ -1130,10 +1125,9 @@ impl Lockfile {
     /// Does this tree id belong to a workspace (including workspace root)?
     /// TODO(dylan-conway) fix!
     pub(crate) fn is_workspace_tree_id(&self, id: tree::Id) -> bool {
-        id == tree::Id::ROOT
-            || self.buffers.dependencies[self.buffers.trees[id].dependency_id]
-                .behavior
-                .is_workspace()
+        self.tree_owner(id).is_none_or(|owner| {
+            (self.buffers.dependencies[owner.dependency_id].behavior).is_workspace()
+        })
     }
 
     /// The folder dependencies of a `file:` folder are relative to the project root, not to the
@@ -1148,11 +1142,12 @@ impl Lockfile {
         id == tree::Id::ROOT || self.tree_owner_tag(id) == Some(ResolutionTag::Workspace)
     }
 
+    fn tree_owner(&self, id: tree::Id) -> Option<tree::Owner> {
+        self.buffers.trees.get(id)?.owner
+    }
+
     fn tree_owner_tag(&self, id: tree::Id) -> Option<ResolutionTag> {
-        if id == tree::Id::ROOT {
-            return None;
-        }
-        let dependency_id = self.buffers.trees[id].dependency_id;
+        let dependency_id = self.tree_owner(id)?.dependency_id;
         let package_id = self.buffers.resolutions[dependency_id].get()?;
         Some(self.packages.items_resolution()[package_id].tag)
     }
@@ -1655,13 +1650,11 @@ impl Lockfile {
             linked: Default::default(),
         };
 
-        Tree::default().process_subtree(tree::ROOT_DEP_ID, tree::INVALID_ID, &mut builder)?;
+        Tree::process_subtree(None, tree::Id::ROOT, &mut builder)?;
 
         // This goes breadth-first
         while let Some(item) = builder.queue.read_item() {
-            use tree::BuilderEntryColumns as _;
-            let tree = builder.list.items_tree()[item.tree_id];
-            tree.process_subtree(item.dependency_id, item.hoist_root_id, &mut builder)?;
+            Tree::process_subtree(Some(item.owner), item.hoist_root_id, &mut builder)?;
         }
 
         tree::bind_served_peers(
@@ -3112,23 +3105,20 @@ impl Lockfile {
         ];
         for (i, (side, loaded_package_count, slots)) in sides.into_iter().enumerate() {
             side_starts[i] = sort_buf.len();
-            for (node, slot) in side.buffers.trees.iter().zip(slots) {
+            for ((id, node), slot) in side.buffers.trees.iter_enumerated().zip(slots) {
                 const STYLE: tree::IteratorPathStyle = tree::IteratorPathStyle::PkgPath;
                 let (rel_path, _) = tree::relative_path_and_depth::<STYLE>(
                     side.buffers.trees.as_slice(),
                     side.buffers.hoisted_dependencies.as_slice(),
                     side.buffers.dependencies.as_slice(),
                     side.buffers.string_bytes.as_slice(),
-                    node.id,
+                    id,
                     &mut path_buf,
                     &mut depth_buf,
                 );
                 let tree_path: &[u8] = slot.insert(rel_path.as_bytes().into());
                 for &dep_id in (node.dependencies).get(side.buffers.hoisted_dependencies.as_slice())
                 {
-                    if dep_id == invalid_dependency_id {
-                        continue;
-                    }
                     let Some(pkg_id) = side.buffers.resolutions[dep_id].get() else {
                         continue;
                     };

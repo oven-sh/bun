@@ -1,5 +1,5 @@
 #[cfg(not(windows))]
-use core::ffi::{c_char, c_int, c_uint};
+use core::ffi::{c_char, c_uint};
 
 use bun_core::String as BunString;
 use bun_jsc::bindgen::JsScope;
@@ -542,81 +542,64 @@ mod _impl {
                 }
             }
 
-            // From libuv:
-            // > Calling sysconf(_SC_GETPW_R_SIZE_MAX) would get the suggested size, but it
-            // > is frequently 1024 or 4096, so we can just use that directly. The pwent
-            // > will not usually be large.
-            // Instead of always using an allocation, first try a stack allocation
-            // of 4096, then fallback to heap.
-            let mut stack_string_bytes = [0u8; 4096];
-            let mut heap_bytes: Vec<u8>;
-            let mut string_bytes: &mut [u8] = &mut stack_string_bytes[..];
-            let mut using_heap = false;
-
-            let mut pw: libc::passwd = bun_core::ffi::zeroed();
-            let mut result: *mut libc::passwd = core::ptr::null_mut();
-
-            let ret: c_int = loop {
-                // SAFETY: valid buffers and out-pointer
-                let ret = unsafe {
-                    libc::getpwuid_r(
-                        libc::geteuid(),
-                        &raw mut pw,
-                        string_bytes.as_mut_ptr().cast::<c_char>(),
-                        string_bytes.len(),
-                        &raw mut result,
-                    )
-                };
-
-                if ret == bun_sys::E::EINTR as c_int {
-                    continue;
-                }
-
-                // If the system call wants more memory, double it.
-                if ret == bun_sys::E::ERANGE as c_int {
-                    let len = string_bytes.len();
-                    heap_bytes = vec![0u8; len * 2];
-                    string_bytes = &mut heap_bytes[..];
-                    using_heap = true;
-                    continue;
-                }
-
-                break ret;
-            };
-            let _ = using_heap;
-
-            if ret != 0 {
-                return Err(global.throw_value(
-                    bun_sys::Error::from_code(
-                        // `ret` is a libc errno; a code outside the table is `EUNKNOWN`.
-                        bun_sys::E::from_raw(ret as u16),
-                        bun_sys::Tag::uv_os_homedir,
-                    )
-                    .to_js(global),
-                ));
-            }
-
-            if result.is_null() {
+            let found = find_passwd_entry(|entry| c_text(entry.pw_dir));
+            match found {
+                Ok(Some(home)) => Ok(home),
                 // bionic has no passwd entries for app uids; with HOME also unset
                 // (zygote/run-as), return a usable default rather than throwing.
                 #[cfg(target_os = "android")]
-                {
-                    return Ok(BunString::static_("/data/local/tmp"));
-                }
+                Ok(None) => Ok(BunString::static_("/data/local/tmp")),
                 // in uv__getpwuid_r, null result throws UV_ENOENT.
                 #[cfg(not(target_os = "android"))]
-                return Err(global.throw_value(
+                Ok(None) => Err(global.throw_value(
                     bun_sys::Error::from_code(bun_sys::E::ENOENT, bun_sys::Tag::uv_os_homedir)
                         .to_js(global),
-                ));
+                )),
+                Err(errno) => Err(global.throw_value(
+                    bun_sys::Error::from_code(errno, bun_sys::Tag::uv_os_homedir).to_js(global),
+                )),
             }
+        }
+    }
 
-            return Ok(if !pw.pw_dir.is_null() {
-                // SAFETY: pw_dir is a NUL-terminated C string from getpwuid_r
-                BunString::clone_utf8(unsafe { bun_core::ffi::cstr(pw.pw_dir) }.to_bytes())
-            } else {
-                BunString::EMPTY
-            });
+    /// The entry of the user that this process runs as. What it points to is gone once `read` returns.
+    #[cfg(not(windows))]
+    fn find_passwd_entry<R>(
+        read: impl FnOnce(&libc::passwd) -> R,
+    ) -> Result<Option<R>, bun_sys::E> {
+        // > Calling sysconf(_SC_GETPW_R_SIZE_MAX) would get the suggested size, but it
+        // > is frequently 1024 or 4096, so we can just use that directly. The pwent
+        // > will not usually be large. (libuv)
+        let mut texts = vec![0u8; 4096];
+        loop {
+            let mut entry: libc::passwd = bun_core::ffi::zeroed();
+            let mut found: *mut libc::passwd = core::ptr::null_mut();
+            // SAFETY: the buffer has the length that is passed, and the out-pointers are valid.
+            let result = unsafe {
+                libc::getpwuid_r(
+                    libc::geteuid(),
+                    &raw mut entry,
+                    texts.as_mut_ptr().cast::<c_char>(),
+                    texts.len(),
+                    &raw mut found,
+                )
+            };
+            match result {
+                0 => return Ok((!found.is_null()).then(|| read(&entry))),
+                libc::EINTR => {}
+                libc::ERANGE => texts = vec![0u8; texts.len() * 2],
+                // A code outside the table is `EUNKNOWN`.
+                errno => return Err(bun_sys::E::from_raw(errno as u16)),
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn c_text(text: *const c_char) -> BunString {
+        match text.is_null() {
+            true => BunString::EMPTY,
+            // SAFETY: the texts of a passwd entry end with NUL.
+            false => BunString::clone_utf8(unsafe { bun_core::ffi::cstr(text) }.to_bytes()),
         }
     }
 
@@ -1021,6 +1004,27 @@ mod _impl {
         options: &crate::generated_bindgen::node_os::UserInfoOptions<'_>,
     ) -> JsResult<JSValue> {
         let _ = options; // TODO:
+
+        // What the passwd file says, whatever HOME, USER and SHELL say. A container may run as a user that the file doesn't list.
+        #[cfg(not(windows))]
+        if let Ok(Some((username, home, shell, uid, gid))) = find_passwd_entry(|entry| {
+            (
+                c_text(entry.pw_name),
+                c_text(entry.pw_dir),
+                c_text(entry.pw_shell),
+                entry.pw_uid,
+                entry.pw_gid,
+            )
+        }) {
+            let global_this = cx.global();
+            let result = JSValue::create_empty_object(global_this, 5);
+            result.put(global_this, b"homedir", home.into_js(global_this)?);
+            result.put(global_this, b"username", username.into_js(global_this)?);
+            result.put(global_this, b"shell", shell.into_js(global_this)?);
+            result.put(global_this, b"uid", JSValue::js_number(uid as f64));
+            result.put(global_this, b"gid", JSValue::js_number(gid as f64));
+            return Ok(result);
+        }
 
         let home = homedir(cx)?;
         let global_this = cx.global();

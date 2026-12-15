@@ -111,6 +111,8 @@ feature RuntimeTranspiler "Bun.Transpiler and the transpiler for code loaded at 
 
 feature Macros "macros"
 
+feature FileResolution "finding modules that aren't in the executable"
+
 feature DataFileLoaders "import() and require() of JSON, TOML, YAML, text and other data files that aren't in the executable"
 
 feature Bundler "Bun.build, HTML imports and the development server"

@@ -4304,6 +4304,10 @@ fn get_content_type(headers: Option<&FetchHeaders>, blob: &AnyBlob) -> (MimeType
     let content_type: MimeType = 'brk: {
         if let Some(headers_) = headers {
             needs_content_type = !headers_.fast_has(jsc::HTTPHeaderName::ContentType);
+            // Only the name of a file depends on a type that the headers hold.
+            if !needs_content_type && blob.get_file_name().is_none() {
+                break 'brk bun_http_types::MimeType::OTHER;
+            }
             if let Some(content) = headers_.fast_get(jsc::HTTPHeaderName::ContentType) {
                 break 'brk MimeType::init(content.slice());
             }

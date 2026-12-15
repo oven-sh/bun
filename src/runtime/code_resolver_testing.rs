@@ -634,6 +634,7 @@ pub(crate) fn describe_code_graph(
         fold: &fold,
         atoms,
         libs: Libs::Bundled(BUNDLED),
+        run: None,
         project_origin: FileOrigin::NoFile,
         threads: NonZeroUsize::new(host.threads()).unwrap_or(NonZeroUsize::MIN),
         progress: None,

@@ -686,10 +686,8 @@ pub mod fs {
         pub fn get(&mut self, key: &[u8]) -> Option<&mut EntriesOption> {
             self.inner().get(key)
         }
-        pub(crate) fn get_or_put(&mut self, key: &[u8]) -> crate::CrateResult<bun_alloc::Result> {
-            self.inner()
-                .get_or_put(key)
-                .map_err(|_| crate::Error::Alloc(bun_alloc::AllocError))
+        pub(crate) fn get_or_put(&mut self, key: &[u8]) -> bun_alloc::Result {
+            self.inner().get_or_put(key)
         }
         pub(crate) fn at_index(
             &mut self,
@@ -836,7 +834,7 @@ pub mod fs {
             dir: &[u8],
             err: crate::Error,
         ) -> crate::CrateResult<&'static EntriesOption> {
-            let mut get_or_put_result = self.get_or_put(dir)?;
+            let mut get_or_put_result = self.get_or_put(dir);
             if err == crate::Error::Sys(bun_errno::SystemErrno::ENOENT) {
                 self.mark_not_found(get_or_put_result);
                 return Ok(temp_entries_option_write(EntriesOption::Err(
@@ -893,7 +891,7 @@ pub mod fs {
 
             let mut in_place: Option<*mut DirEntry> = None;
 
-            let mut cache_result = entries_map.get_or_put(dir)?;
+            let mut cache_result = entries_map.get_or_put(dir);
             if cache_result.has_checked_if_exists() {
                 if let Some(cached_result) = entries_map.at_index(cache_result.index) {
                     // erase to raw immediately so the early-return reborrow

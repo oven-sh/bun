@@ -209,7 +209,7 @@ impl ThreadPool {
         let worker = assigned.unwrap_or_else(|| {
             let worker = Worker::new(ctx);
             let ptr = worker.as_non_null();
-            bun_core::handle_oom(self.workers_assignments.lock().put(id, worker));
+            self.workers_assignments.lock().put(id, worker);
             ptr
         });
         TLS_WORKER.set((self.generation, worker));

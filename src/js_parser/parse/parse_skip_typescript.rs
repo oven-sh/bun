@@ -579,7 +579,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         TsIdentKind::Normal => {
                             if GET_METADATA {
                                 let ident = self.lexer.identifier;
-                                let find_result = self.find_symbol(bun_ast::Loc::EMPTY, ident)?;
+                                let find_result = self.find_symbol(bun_ast::Loc::EMPTY, ident);
                                 **result
                                     .as_mut()
                                     .expect("infallible: GET_METADATA implies Some") =
@@ -828,7 +828,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                         if GET_METADATA && !names.is_empty() {
                             let ident = self.lexer.identifier;
-                            names.push(self.find_symbol(bun_ast::Loc::EMPTY, ident)?.r#ref);
+                            names.push(self.find_symbol(bun_ast::Loc::EMPTY, ident).r#ref);
                         }
 
                         self.lexer.next()?;
@@ -1247,7 +1247,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         self.lexer.expect(T::TIdentifier)?;
 
         if opts.scope.is_module() {
-            self.local_type_names.put(name, true)?;
+            self.local_type_names.put(name, true);
         }
 
         let _ = self.skip_type_script_type_parameters(
@@ -1269,7 +1269,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         self.lexer.expect(T::TIdentifier)?;
 
         if opts.scope.is_module() {
-            self.local_type_names.put(name, true)?;
+            self.local_type_names.put(name, true);
         }
 
         let _ = self.skip_type_script_type_parameters(

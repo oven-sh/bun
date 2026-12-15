@@ -39,8 +39,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
 
         let loc = p.lexer.loc();
-        p.push_scope_for_parse_pass(ScopeKind::FunctionArgs, loc)
-            .expect("unreachable");
+        p.push_scope_for_parse_pass(ScopeKind::FunctionArgs, loc);
         let mut is_constructor = false;
 
         // Forbid the names "constructor" and "prototype" in some cases
@@ -210,9 +209,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         b"Invalid method name \"#constructor\"",
                     );
                 }
-                private.ref_ = p
-                    .declare_symbol(declare, key.loc, name)
-                    .expect("unreachable");
+                private.ref_ = p.declare_symbol(declare, key.loc, name);
             }
             _ => {}
         }
@@ -526,7 +523,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 ..Default::default()
                             };
 
-                            p.push_scope_for_parse_pass(ScopeKind::ClassStaticInit, loc)?;
+                            p.push_scope_for_parse_pass(ScopeKind::ClassStaticInit, loc);
                             let mut _parse_opts = ParseStatementOptions::default();
                             let stmts = p.parse_stmts_up_to(T::TCloseBrace, &mut _parse_opts)?;
 
@@ -778,9 +775,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             symbol::Kind::PrivateField
                         };
 
-                        private.ref_ = p
-                            .declare_symbol(declare, key.loc, name)
-                            .expect("unreachable");
+                        private.ref_ = p.declare_symbol(declare, key.loc, name);
                     }
                     _ => {}
                 }

@@ -445,9 +445,9 @@ impl SavedSourceMap {
         mappings: MutableString,
         source_mapping_url: bun_ast::Range,
         support: SourceMapsSupport,
-    ) -> bun_js_printer::Result<()> {
+    ) {
         let Some(incoming) = InternalSourceMap::new(&mappings.list) else {
-            return Ok(());
+            return;
         };
 
         // --hot can re-read a file mid-rewrite (truncate + write) and transpile
@@ -458,7 +458,7 @@ impl SavedSourceMap {
         // worse than installing it.
         let has_mappings = incoming.mapping_count() != 0;
         if !has_mappings && self.map.lock().contains_key(&hash(source.path.text)) {
-            return Ok(());
+            return;
         }
 
         let own_source_map_url = if support.enabled {
@@ -476,7 +476,6 @@ impl SavedSourceMap {
             })),
         };
         self.put_value(source.path.text, value);
-        Ok(())
     }
 
     fn put_value(&self, path: &[u8], value: Value) {

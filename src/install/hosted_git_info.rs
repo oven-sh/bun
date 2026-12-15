@@ -51,7 +51,6 @@
 
 use core::ops::Range;
 
-use bun_alloc::AllocError;
 use bun_core::StringBuilder;
 use bun_core::strings;
 use bun_url::PercentEncoding;
@@ -181,7 +180,7 @@ impl HostedGitInfo {
             sb.count(c);
         }
 
-        sb.allocate().map_err(|_| HostedGitInfoError::OutOfMemory)?;
+        sb.allocate();
 
         // Decode user, project, committish while copying
         let user_part = match user {
@@ -353,7 +352,7 @@ pub fn parse_url(npa_str: &[u8]) -> Result<ParsedUrl<'_>, ParseUrlError> {
 
     // Now that may fail, if the URL is not nicely formatted. In that case, we try to correct the
     // URL and parse it.
-    let corrected = correct_url(&proto_pair)?;
+    let corrected = correct_url(&proto_pair);
     let corrected_url = corrected.to_url();
     if let Some(url) = corrected_url {
         return Ok(ParsedUrl {
@@ -801,9 +800,7 @@ fn normalize_protocol(npa_str: &[u8]) -> UrlProtocolPair<'_> {
 /// Attempt to correct an scp-style URL into a proper URL, parsable with jsc.URL.
 ///
 /// This function assumes that the input is an scp-style URL.
-pub(crate) fn correct_url<'a>(
-    url_proto_pair: &UrlProtocolPair<'a>,
-) -> Result<UrlProtocolPair<'a>, AllocError> {
+pub(crate) fn correct_url<'a>(url_proto_pair: &UrlProtocolPair<'a>) -> UrlProtocolPair<'a> {
     let at_idx = strings::last_index_before_char(url_proto_pair.url_slice(), b'@', b'#');
     let col_idx = strings::last_index_before_char(url_proto_pair.url_slice(), b':', b'#');
 
@@ -813,10 +810,10 @@ pub(crate) fn correct_url<'a>(
         let mut duped: Box<[u8]> = Box::from(url_proto_pair.url_slice());
         duped[colon] = b'/';
 
-        return Ok(UrlProtocolPair {
+        return UrlProtocolPair {
             url: UrlProtocolPairUrl::Managed(duped),
             protocol: UrlProtocol::WellFormed(WellDefinedProtocol::GitPlusSsh),
-        });
+        };
     }
 
     let protocol = if col_idx.is_none() && matches!(url_proto_pair.protocol, UrlProtocol::Unknown) {
@@ -824,10 +821,10 @@ pub(crate) fn correct_url<'a>(
     } else {
         url_proto_pair.protocol
     };
-    Ok(UrlProtocolPair {
+    UrlProtocolPair {
         url: url_proto_pair.url.clone(),
         protocol,
-    })
+    }
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -980,7 +977,7 @@ pub(crate) mod formatters {
                 sb.count(c);
             }
 
-            sb.allocate()?;
+            sb.allocate();
 
             let user_slice = match user {
                 Some(u) => Some(HostedGitInfo::decode_and_append(&mut sb, u)?),
@@ -1140,7 +1137,7 @@ pub(crate) mod formatters {
                 sb.count(committish);
             }
 
-            sb.allocate()?;
+            sb.allocate();
 
             let user_slice = HostedGitInfo::decode_and_append(&mut sb, user_part)?;
             let project_slice = HostedGitInfo::decode_and_append(&mut sb, project)?;

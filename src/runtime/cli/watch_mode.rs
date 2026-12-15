@@ -602,7 +602,7 @@ impl Supervisor {
 
         let inherited_fds = inherited_fds();
         let mut environment = bun_dotenv::env_loader::Loader::init();
-        bun_core::handle_oom(environment.load_process());
+        environment.load_process();
 
         let (sender, events) = channel();
         let watcher = start_watcher(&sender, cwd).unwrap_or_else(|error| {
@@ -692,7 +692,7 @@ impl Supervisor {
         }
         for path in &self.known_files {
             self.watch_file(path);
-            bun_core::handle_oom(self.stamps.put(path, Stamp::of(path)));
+            self.stamps.put(path, Stamp::of(path));
         }
 
         let fail = |error: &[u8]| -> ! {
@@ -835,7 +835,7 @@ impl Supervisor {
         }
         self.watch_file(&path);
         let differs = stamp.update(&path, true);
-        bun_core::handle_oom(self.stamps.put(&path, stamp));
+        self.stamps.put(&path, stamp);
         differs.then_some((path, stamp))
     }
 
@@ -868,7 +868,7 @@ impl Supervisor {
             if !self.stamps.contains(touched) {
                 let mut now = Stamp::default();
                 now.update(touched, false);
-                bun_core::handle_oom(self.stamps.put(touched, now));
+                self.stamps.put(touched, now);
                 // A directory that only has to be watched anew has named what changed in it.
                 if !is_unwatched || !NAMES_CHANGED_FILES {
                     changed = changed.or_else(|| Some((touched.into(), now)));
@@ -928,7 +928,7 @@ impl Supervisor {
                 if (self.watched_paths.iter()).any(|it| it.as_bytes() == directory.as_bytes()) {
                     self.watch_file(&directory);
                     let stamp = Stamp::of(&directory);
-                    bun_core::handle_oom(self.stamps.get_or_put_value(&directory, stamp));
+                    self.stamps.get_or_put_value(&directory, stamp);
                 }
                 continue;
             };
@@ -958,7 +958,7 @@ impl Supervisor {
                     if !NAMES_CHANGED_FILES {
                         self.watch_file(&path);
                         let stamp = Stamp::of(&path);
-                        bun_core::handle_oom(self.stamps.get_or_put_value(&path, stamp));
+                        self.stamps.get_or_put_value(&path, stamp);
                     }
                 } else if NAMES_CHANGED_FILES || name != b"node_modules" {
                     directories.push(path);

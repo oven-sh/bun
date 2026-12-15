@@ -40,19 +40,19 @@ impl GitEnv {
 
     /// `configured` is the output of `CONFIG_QUERY`, or `None` for the environment that runs it.
     pub(crate) fn new(configured: Option<&[u8]>) -> GitEnv {
-        let mut map = bun_core::handle_oom(bun_dotenv::Map::for_git_child());
+        let mut map = bun_dotenv::Map::for_git_child();
         // `bunx` sets these for its own install only. Git runs the user's hooks, which must not
         // inherit them.
         map.remove(b"BUN_INTERNAL_BUNX_INSTALL");
         map.remove(b"BUN_INTERNAL_BUNX_HAS_COPY");
         // Git ignores `refs/replace`, so a commit hash always gives the content that it names.
-        bun_core::handle_oom(map.put(b"GIT_NO_REPLACE_OBJECTS", b"1"));
+        map.put(b"GIT_NO_REPLACE_OBJECTS", b"1");
 
         if let Some(configured) = configured {
             // Prompts are off by default, because the install's own output would hide them.
             if map.get(b"GIT_ASKPASS").is_none() && !strings::contains(configured, b"core.askpass")
             {
-                bun_core::handle_oom(map.put(b"GIT_ASKPASS", b"echo"));
+                map.put(b"GIT_ASKPASS", b"echo");
             }
 
             // `GIT_SSH_COMMAND` overrides `core.sshCommand` and `GIT_SSH`, so it is only set when
@@ -61,10 +61,10 @@ impl GitEnv {
                 && map.get(b"GIT_SSH").is_none()
                 && !strings::contains(configured, b"core.sshcommand")
             {
-                bun_core::handle_oom(map.put(
+                map.put(
                     b"GIT_SSH_COMMAND",
                     b"ssh -oStrictHostKeyChecking=accept-new",
-                ));
+                );
             }
         }
 
@@ -152,13 +152,13 @@ impl RepositoryExt for Repository {
         }
         if let Some(hash) = strings::last_index_of_char(remain, b'#') {
             return Ok(Repository {
-                repo: buf.append(&remain[..hash])?,
-                committish: buf.append(&remain[hash + 1..])?,
+                repo: buf.append(&remain[..hash]),
+                committish: buf.append(&remain[hash + 1..]),
                 ..Default::default()
             });
         }
         Ok(Repository {
-            repo: buf.append(remain)?,
+            repo: buf.append(remain),
             ..Default::default()
         })
     }
@@ -181,13 +181,13 @@ impl RepositoryExt for Repository {
         };
 
         let mut result = Repository {
-            owner: buf.append(owner)?,
-            repo: buf.append(repo)?,
+            owner: buf.append(owner),
+            repo: buf.append(repo),
             ..Default::default()
         };
 
         if let Some(committish) = committish {
-            result.committish = buf.append(committish)?;
+            result.committish = buf.append(committish);
         }
 
         Ok(result)

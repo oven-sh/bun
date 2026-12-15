@@ -438,7 +438,7 @@ fn print_one_text(level: MessageLevel, global: &JSGlobalObject, text: JSValue) -
         } else if let Some(slice) = characters.as_utf8() {
             let _ = writer.write_all(slice);
         } else if !characters.is_empty() {
-            let buf = strings::allocate_latin1_into_utf8(characters.latin1()).unwrap_or_default();
+            let buf = strings::allocate_latin1_into_utf8(characters.latin1());
             let _ = writer.write_all(&buf);
         }
         if is_red {
@@ -3203,27 +3203,47 @@ pub mod formatter {
                 Tag::Integer => self.print_integer::<ENABLE_ANSI_COLORS>(writer_, value),
                 Tag::BigInt => self.print_bigint::<ENABLE_ANSI_COLORS>(writer_, value),
                 Tag::Double => self.print_double::<ENABLE_ANSI_COLORS>(writer_, value),
-                Tag::Undefined => self.print_undefined::<ENABLE_ANSI_COLORS>(writer_),
-                Tag::Null => self.print_null::<ENABLE_ANSI_COLORS>(writer_),
+                Tag::Undefined => {
+                    self.print_undefined::<ENABLE_ANSI_COLORS>(writer_);
+                    Ok(())
+                }
+                Tag::Null => {
+                    self.print_null::<ENABLE_ANSI_COLORS>(writer_);
+                    Ok(())
+                }
                 Tag::CustomFormattedObject => {
                     self.print_custom_formatted_object::<ENABLE_ANSI_COLORS>(writer_)
                 }
-                Tag::Symbol => self.print_symbol::<ENABLE_ANSI_COLORS>(writer_, value),
+                Tag::Symbol => {
+                    self.print_symbol::<ENABLE_ANSI_COLORS>(writer_, value);
+                    Ok(())
+                }
                 Tag::Error => self.print_error::<ENABLE_ANSI_COLORS>(writer_, value),
                 Tag::Class => self.print_class::<ENABLE_ANSI_COLORS>(writer_, value),
                 Tag::Function => self.print_function::<ENABLE_ANSI_COLORS>(writer_, value),
                 Tag::GetterSetter => {
-                    self.print_getter_setter::<ENABLE_ANSI_COLORS, false>(writer_, value)
+                    self.print_getter_setter::<ENABLE_ANSI_COLORS, false>(writer_, value);
+                    Ok(())
                 }
                 Tag::CustomGetterSetter => {
-                    self.print_getter_setter::<ENABLE_ANSI_COLORS, true>(writer_, value)
+                    self.print_getter_setter::<ENABLE_ANSI_COLORS, true>(writer_, value);
+                    Ok(())
                 }
                 Tag::Array => self.print_array::<ENABLE_ANSI_COLORS>(writer_, value, js_type),
                 Tag::Private => self.print_private::<ENABLE_ANSI_COLORS>(writer_, value, js_type),
-                Tag::NativeCode => self.print_native_code(writer_, value),
-                Tag::Promise => self.print_promise::<ENABLE_ANSI_COLORS>(writer_, value),
+                Tag::NativeCode => {
+                    self.print_native_code(writer_, value);
+                    Ok(())
+                }
+                Tag::Promise => {
+                    self.print_promise::<ENABLE_ANSI_COLORS>(writer_, value);
+                    Ok(())
+                }
                 Tag::Boolean => self.print_boolean::<ENABLE_ANSI_COLORS>(writer_, value),
-                Tag::GlobalObject => self.print_global_object::<ENABLE_ANSI_COLORS>(writer_),
+                Tag::GlobalObject => {
+                    self.print_global_object::<ENABLE_ANSI_COLORS>(writer_);
+                    Ok(())
+                }
                 Tag::Map => self.print_map_like::<ENABLE_ANSI_COLORS, false>(writer_, value),
                 Tag::MapIterator | Tag::SetIterator => {
                     self.print_map_iterator_like::<ENABLE_ANSI_COLORS>(writer_, value, format)
@@ -3240,9 +3260,13 @@ pub mod formatter {
                     .print_jsx::<ENABLE_ANSI_COLORS>(writer_, value),
                 Tag::Object => self.print_object::<ENABLE_ANSI_COLORS>(writer_, value, js_type),
                 Tag::TypedArray => {
-                    self.print_typed_array::<ENABLE_ANSI_COLORS>(writer_, value, js_type)
+                    self.print_typed_array::<ENABLE_ANSI_COLORS>(writer_, value, js_type);
+                    Ok(())
                 }
-                Tag::RevokedProxy => self.print_revoked_proxy::<ENABLE_ANSI_COLORS>(writer_),
+                Tag::RevokedProxy => {
+                    self.print_revoked_proxy::<ENABLE_ANSI_COLORS>(writer_);
+                    Ok(())
+                }
                 Tag::Proxy => self.print_proxy::<ENABLE_ANSI_COLORS>(writer_, value),
             };
             if remove_before_recurse {
@@ -3272,10 +3296,7 @@ pub mod formatter {
         }
 
         #[inline(never)]
-        fn print_undefined<const C: bool>(
-            &mut self,
-            writer_: &mut dyn bun_io::Write,
-        ) -> JsResult<()> {
+        fn print_undefined<const C: bool>(&mut self, writer_: &mut dyn bun_io::Write) {
             let mut writer = WrappedWriter {
                 ctx: writer_,
                 failed: false,
@@ -3290,11 +3311,10 @@ pub mod formatter {
             if writer.failed {
                 self.failed = true;
             }
-            Ok(())
         }
 
         #[inline(never)]
-        fn print_null<const C: bool>(&mut self, writer_: &mut dyn bun_io::Write) -> JsResult<()> {
+        fn print_null<const C: bool>(&mut self, writer_: &mut dyn bun_io::Write) {
             let mut writer = WrappedWriter {
                 ctx: writer_,
                 failed: false,
@@ -3309,15 +3329,10 @@ pub mod formatter {
             if writer.failed {
                 self.failed = true;
             }
-            Ok(())
         }
 
         #[inline(never)]
-        fn print_native_code(
-            &mut self,
-            writer_: &mut dyn bun_io::Write,
-            value: JSValue,
-        ) -> JsResult<()> {
+        fn print_native_code(&mut self, writer_: &mut dyn bun_io::Write, value: JSValue) {
             let mut writer = WrappedWriter {
                 ctx: writer_,
                 failed: false,
@@ -3335,14 +3350,10 @@ pub mod formatter {
             if writer.failed {
                 self.failed = true;
             }
-            Ok(())
         }
 
         #[inline(never)]
-        fn print_global_object<const C: bool>(
-            &mut self,
-            writer_: &mut dyn bun_io::Write,
-        ) -> JsResult<()> {
+        fn print_global_object<const C: bool>(&mut self, writer_: &mut dyn bun_io::Write) {
             let mut writer = WrappedWriter {
                 ctx: writer_,
                 failed: false,
@@ -3354,14 +3365,10 @@ pub mod formatter {
             if writer.failed {
                 self.failed = true;
             }
-            Ok(())
         }
 
         #[inline(never)]
-        fn print_revoked_proxy<const C: bool>(
-            &mut self,
-            writer_: &mut dyn bun_io::Write,
-        ) -> JsResult<()> {
+        fn print_revoked_proxy<const C: bool>(&mut self, writer_: &mut dyn bun_io::Write) {
             let mut writer = WrappedWriter {
                 ctx: writer_,
                 failed: false,
@@ -3376,7 +3383,6 @@ pub mod formatter {
             if writer.failed {
                 self.failed = true;
             }
-            Ok(())
         }
 
         #[inline(never)]
@@ -3512,7 +3518,7 @@ pub mod formatter {
                 writer.write_all(slice);
             } else if !str.is_empty() {
                 // slow path
-                let buf = strings::allocate_latin1_into_utf8(str.latin1()).unwrap_or_default();
+                let buf = strings::allocate_latin1_into_utf8(str.latin1());
                 if !buf.is_empty() {
                     writer.write_all(&buf);
                 }
@@ -3703,11 +3709,7 @@ pub mod formatter {
         }
 
         #[inline(never)]
-        fn print_symbol<const C: bool>(
-            &mut self,
-            writer_: &mut dyn bun_io::Write,
-            value: JSValue,
-        ) -> JsResult<()> {
+        fn print_symbol<const C: bool>(&mut self, writer_: &mut dyn bun_io::Write, value: JSValue) {
             let mut writer = WrappedWriter {
                 ctx: writer_,
                 failed: false,
@@ -3734,7 +3736,6 @@ pub mod formatter {
             if writer.failed {
                 self.failed = true;
             }
-            Ok(())
         }
 
         #[inline(never)]
@@ -3891,7 +3892,7 @@ pub mod formatter {
             &mut self,
             writer_: &mut dyn bun_io::Write,
             value: JSValue,
-        ) -> JsResult<()> {
+        ) {
             let mut writer = WrappedWriter {
                 ctx: writer_,
                 failed: false,
@@ -3930,7 +3931,6 @@ pub mod formatter {
             if writer.failed {
                 self.failed = true;
             }
-            Ok(())
         }
 
         #[inline(never)]
@@ -3938,7 +3938,7 @@ pub mod formatter {
             &mut self,
             writer_: &mut dyn bun_io::Write,
             value: JSValue,
-        ) -> JsResult<()> {
+        ) {
             let mut writer = WrappedWriter {
                 ctx: writer_,
                 failed: false,
@@ -3964,7 +3964,6 @@ pub mod formatter {
             if writer.failed {
                 self.failed = true;
             }
-            Ok(())
         }
 
         #[inline(never)]
@@ -4113,7 +4112,8 @@ pub mod formatter {
         ) -> JsResult<()> {
             let len = value.get_length(self.global_this)?;
             if len != 0 && self.depth > self.max_depth {
-                return self.print_depth_exceeded_marker::<C>(writer_, "Array");
+                self.print_depth_exceeded_marker::<C>(writer_, "Array");
+                return Ok(());
             }
             // Cache once: `disable_inspect_custom` does not change inside this
             // function, and `WrappedWriter` holds `&mut self.estimated_line_length`
@@ -4434,7 +4434,8 @@ pub mod formatter {
             }
 
             if self.depth > self.max_depth {
-                return self.print_depth_exceeded_marker::<C>(writer_, map_name);
+                self.print_depth_exceeded_marker::<C>(writer_, map_name);
+                return Ok(());
             }
 
             if self.single_line {
@@ -4488,7 +4489,8 @@ pub mod formatter {
         ) -> JsResult<()> {
             let label: &'static str = tag.into();
             if self.depth > self.max_depth {
-                return self.print_depth_exceeded_marker::<C>(writer_, label);
+                self.print_depth_exceeded_marker::<C>(writer_, label);
+                return Ok(());
             }
             let _ = write!(writer_, "{label} {{ ");
             {
@@ -4556,7 +4558,8 @@ pub mod formatter {
             }
 
             if self.depth > self.max_depth {
-                return self.print_depth_exceeded_marker::<C>(writer_, set_name);
+                self.print_depth_exceeded_marker::<C>(writer_, set_name);
+                return Ok(());
             }
 
             if self.single_line {
@@ -4647,7 +4650,8 @@ pub mod formatter {
             };
 
             if self.depth > self.max_depth {
-                return self.print_depth_exceeded_marker::<C>(writer_, event_tag_name);
+                self.print_depth_exceeded_marker::<C>(writer_, event_tag_name);
+                return Ok(());
             }
             let _ = writeln!(
                 writer_,
@@ -4968,10 +4972,10 @@ pub mod formatter {
                     if let Some(children) = children_prop {
                         let tag = Tag::get(children, self.global_this)?;
 
-                        let print_children =
-                            matches!(tag.tag.tag(), Tag::String | Tag::JSX | Tag::Array);
-
-                        if print_children && !self.single_line {
+                        'children: {
+                            if self.single_line {
+                                break 'children;
+                            }
                             'print_children: {
                                 match tag.tag.tag() {
                                     Tag::String => {
@@ -5071,7 +5075,7 @@ pub mod formatter {
                                         write_indent_n(self.indent, writer.ctx)
                                             .expect("unreachable");
                                     }
-                                    _ => unreachable!(),
+                                    _ => break 'children,
                                 }
 
                                 writer.write_all(b"</");
@@ -5209,7 +5213,7 @@ pub mod formatter {
             &mut self,
             writer_: &mut dyn bun_io::Write,
             name: &str,
-        ) -> JsResult<()> {
+        ) {
             self.add_for_new_line(name.len() + 6);
             let _ = write!(
                 writer_,
@@ -5218,7 +5222,6 @@ pub mod formatter {
                 name,
                 pfmt!("<r>", C)
             );
-            Ok(())
         }
 
         #[inline(never)]
@@ -5274,7 +5277,7 @@ pub mod formatter {
             writer_: &mut dyn bun_io::Write,
             value: JSValue,
             js_type: jsc::JSType,
-        ) -> JsResult<()> {
+        ) {
             let mut writer = WrappedWriter {
                 ctx: writer_,
                 failed: false,
@@ -5298,7 +5301,7 @@ pub mod formatter {
                 if C {
                     writer.write_all(pfmt!("<r>", true).as_bytes());
                 }
-                return Ok(());
+                return;
             }
 
             // `ArrayBuffer.typed_array_type` is `JSType` in the Rust
@@ -5318,7 +5321,7 @@ pub mod formatter {
             );
             if slice.is_empty() {
                 writer.print(format_args!("({}) []", array_buffer.len));
-                return Ok(());
+                return;
             }
 
             writer.print(format_args!("({}) [ ", array_buffer.len));
@@ -5343,7 +5346,6 @@ pub mod formatter {
             if writer.failed {
                 self.failed = true;
             }
-            Ok(())
         }
 
         // associated fn (no `&mut self`) so callers can pass a

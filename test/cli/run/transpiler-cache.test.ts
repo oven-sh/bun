@@ -647,7 +647,7 @@ test("rejects cached module records containing out-of-range string indices", () 
   // Cache entry layout (src/jsc/RuntimeTranspilerCache.rs, Metadata::encode):
   //   0: cache_version u32, 4: module_type u8, 5: output_encoding u8,
   //   then twelve u64 fields; esm_record_byte_offset @ 78,
-  //   esm_record_byte_length @ 86, esm_record_hash @ 94. Payload follows @ 102.
+  //   esm_record_byte_length @ 86, esm_record_hash @ 94. Then two i32; payload follows @ 110.
   // Serialized module record layout (ModuleInfoStringTable + body, see
   // `ModuleInfoDeserialized::serialize` in src/js_printer/lib.rs):
   //   table: [offset_width u8][0;3][count u32][(count+1) offsets][pad to even][bytes]
@@ -656,7 +656,7 @@ test("rejects cached module records containing out-of-range string indices", () 
   const ESM_RECORD_BYTE_OFFSET_AT = 78;
   const ESM_RECORD_BYTE_LENGTH_AT = 86;
   const ESM_RECORD_HASH_AT = 94;
-  const METADATA_SIZE = 102;
+  const METADATA_SIZE = 110;
 
   function corruptModuleRecordStringIndices(file: string): boolean {
     const data = readFileSync(file);
@@ -772,7 +772,7 @@ test("rejects a cached entry whose sourcemap section header is corrupt", () => {
 
   function corruptSourceMapHeader(file: string): boolean {
     const data = readFileSync(file);
-    if (data.length < 102) return false;
+    if (data.length < 110) return false;
     const smOff = Number(data.readBigUInt64LE(SOURCEMAP_BYTE_OFFSET_AT));
     const smLen = Number(data.readBigUInt64LE(SOURCEMAP_BYTE_LENGTH_AT));
     if (smLen < 32 || smOff + smLen > data.length) return false;

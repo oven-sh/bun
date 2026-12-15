@@ -196,7 +196,7 @@ impl All {
         callback: JSValue,
         arguments: JSValue,
         clock: Clock,
-    ) -> JsResult<JSValue> {
+    ) -> JSValue {
         bun_jsc::mark_binding!();
         debug_assert!(!callback.is_empty() && !arguments.is_empty());
         let all = timer_all();
@@ -212,7 +212,7 @@ impl All {
         );
         cx.vm()
             .emit_async_hooks_event(AsyncHooksEvent::ImmediateInit, immediate);
-        Ok(immediate)
+        immediate
     }
 
     #[inline(always)]
@@ -378,7 +378,12 @@ pub(crate) fn set_immediate_export(
     arguments: JSValue,
 ) -> JsResult<JSValue> {
     let context = global.bun_vm().context_of_caller();
-    All::set_immediate(&global.js_thread(context), callback, arguments, Clock::Real)
+    Ok(All::set_immediate(
+        &global.js_thread(context),
+        callback,
+        arguments,
+        Clock::Real,
+    ))
 }
 
 // HOST_EXPORT(Bun__Timer__setNativeImmediate, c)
@@ -394,7 +399,12 @@ pub(crate) fn fake_set_immediate_export(
     arguments: JSValue,
 ) -> JsResult<JSValue> {
     let context = global.bun_vm().context_of_caller();
-    All::set_immediate(&global.js_thread(context), callback, arguments, Clock::Fake)
+    Ok(All::set_immediate(
+        &global.js_thread(context),
+        callback,
+        arguments,
+        Clock::Fake,
+    ))
 }
 
 // HOST_EXPORT(Bun__Timer__sleep, c)

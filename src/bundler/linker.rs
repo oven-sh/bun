@@ -184,7 +184,7 @@ impl Linker {
                                 target,
                                 import_record,
                                 source,
-                            )? {
+                            ) {
                                 return Err(crate::Error::ResolveMessage);
                             }
                             continue;
@@ -204,12 +204,13 @@ impl Linker {
         Ok(())
     }
 
+    #[must_use]
     fn when_module_not_found<const IS_BUN: bool>(
         log: &Log,
         target: BundleTarget,
         import_record: &mut ImportRecord,
         source: &bun_ast::Source,
-    ) -> crate::Result<bool> {
+    ) -> bool {
         if import_record
             .flags
             .contains(ImportRecordFlags::HANDLES_IMPORT_ERRORS)
@@ -218,7 +219,7 @@ impl Linker {
             import_record
                 .flags
                 .insert(ImportRecordFlags::WAS_UNRESOLVED);
-            return Ok(false);
+            return false;
         }
 
         if IS_BUN {
@@ -227,7 +228,7 @@ impl Linker {
                 || import_record.kind == ImportKind::RequireResolve
                 || import_record.kind == ImportKind::Dynamic
             {
-                return Ok(false);
+                return false;
             }
         }
 
@@ -272,7 +273,7 @@ impl Linker {
                 bun_ast::Error::ModuleNotFound,
             );
         }
-        Ok(true)
+        true
     }
 
     pub(crate) fn resolve_result_hash_key(resolve_result: &resolver::Result) -> u64 {
@@ -288,11 +289,12 @@ impl Linker {
         bun_wyhash::hash(hash_key)
     }
 
+    #[must_use]
     pub(crate) fn enqueue_resolve_result(
         resolve_results: &mut ResolveResults,
         resolve_queue: &mut ResolveQueue,
         resolve_result: resolver::Result<'static>,
-    ) -> crate::Result<bool> {
+    ) -> bool {
         let hash_key = Self::resolve_result_hash_key(&resolve_result);
 
         // `found_existing` is whether the key was already present.
@@ -302,6 +304,6 @@ impl Linker {
             resolve_queue.push_back(resolve_result);
         }
 
-        Ok(!found_existing)
+        !found_existing
     }
 }

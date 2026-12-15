@@ -13,7 +13,6 @@ use crate::webcore::body::{self, BodyHiveHandle, BodyMixin, Value as BodyValue};
 use crate::webcore::fetch::request_init::{self, HeadersInit, InitSources};
 use crate::webcore::jsc::{HTTPHeaderName, JSGlobalObject, JSValue, JsError, JsRef, JsResult};
 use crate::webcore::{AbortSignal, Blob, FetchHeaders, ReadableStream, Response};
-use bun_alloc::AllocError;
 use bun_core::fmt as bun_fmt;
 use bun_core::{String as BunString, StringView, WTFString, strings};
 use bun_http_jsc::fetch_enums_jsc::{
@@ -184,9 +183,7 @@ impl Request {
 
     /// Copies the URL and headers out of `req`, which is `None` for HTTP/2 and HTTP/3.
     pub(crate) fn detach_uws_request(&self, req: Option<&bun_uws::Request>) {
-        if self.ensure_url().is_err() {
-            self.url.set(BunString::EMPTY);
-        }
+        self.ensure_url();
 
         // we have to clone the request headers here since they will soon belong to a different request
         if let Some(req) = req {
@@ -391,7 +388,7 @@ impl Request {
 
             formatter.write_indent(writer)?;
             bun_core::write_pretty!(writer, ENABLE_ANSI_COLORS, "<r>url<d>:<r> ")?;
-            self.ensure_url().map_err(|_| core::fmt::Error)?;
+            self.ensure_url();
             bun_core::write_pretty!(writer, ENABLE_ANSI_COLORS, "\"<b>{}<r>\"", self.url.get())?;
             formatter
                 .print_comma::<_, ENABLE_ANSI_COLORS>(writer)
@@ -540,7 +537,7 @@ impl Request {
     }
 
     pub(crate) fn get_url(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
-        self.ensure_url()?;
+        self.ensure_url();
         self.url.get().to_js(cx.global())
     }
 
@@ -631,9 +628,9 @@ impl Request {
             })
     }
 
-    pub(crate) fn ensure_url(&self) -> Result<(), AllocError> {
+    pub(crate) fn ensure_url(&self) {
         if !self.url.get().is_empty() {
-            return Ok(());
+            return;
         }
 
         if let Some(req) = AnyRequestContext::get_request(&self.request_context) {
@@ -679,7 +676,7 @@ impl Request {
                             self.url.set(BunString::clone_utf8(url));
                         }
 
-                        return Ok(());
+                        return;
                     }
 
                     if strings::is_all_ascii(host) && strings::is_all_ascii(&req_url) {
@@ -708,14 +705,13 @@ impl Request {
                         self.url.set(href);
                     }
 
-                    return Ok(());
+                    return;
                 }
             }
 
             debug_assert!(self.size_of_url() == req_url.len());
             self.url.set(BunString::clone_utf8(&req_url));
         }
-        Ok(())
     }
 }
 
@@ -981,7 +977,7 @@ impl Request {
 
     /// A copy with its own headers and body, at `url` if there is one.
     fn cloned(&self, cx: &bun_jsc::JsThread<'_>, url: Option<BunString>) -> JsResult<Request> {
-        let _ = self.ensure_url();
+        self.ensure_url();
         let body = self.clone_body_value_via_cached_stream(cx)?;
         let headers = self.clone_headers();
         Ok(Self::from_members(

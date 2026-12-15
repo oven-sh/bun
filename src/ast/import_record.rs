@@ -120,8 +120,11 @@ bitflags::bitflags! {
         /// Dev server: a stylesheet failed, and `path` got its path in place of the specifier.
         const HAS_PATH_OF_FAILED_STYLESHEET = 1 << 23;
 
+        /// A page's `<link as="worker">`. If the file is bundled in a function, the page doesn't call it.
+        const IS_PRELOADED_WORKER = 1 << 24;
+
         /// "import source x from 'path'"
-        const PHASE_SOURCE = 1 << 24;
+        const PHASE_SOURCE = 1 << 25;
     }
 }
 

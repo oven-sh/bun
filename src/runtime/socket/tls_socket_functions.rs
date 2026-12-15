@@ -197,7 +197,7 @@ impl Members<'_> {
             return Ok(JSValue::UNDEFINED);
         };
         match ssl.peer_certificate() {
-            Some(cert) => X509::to_js_object(cert, cx.global()),
+            Some(cert) => Ok(X509::to_js_object(cert, cx.global())),
             None => Ok(JSValue::UNDEFINED),
         }
     }
@@ -208,7 +208,10 @@ impl Members<'_> {
             return Ok(JSValue::UNDEFINED);
         };
         match ffi::us_ssl_get_certificate(ssl) {
-            Some(cert) => X509::to_js_object(boringssl::OwnedX509::retain(cert), cx.global()),
+            Some(cert) => Ok(X509::to_js_object(
+                boringssl::OwnedX509::retain(cert),
+                cx.global(),
+            )),
             None => Ok(JSValue::UNDEFINED),
         }
     }

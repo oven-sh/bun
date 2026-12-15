@@ -839,7 +839,7 @@ impl Session {
             certificates.push(OwnedX509::retain(next));
         }
         JSValue::create_array_from_iter(global, certificates.into_iter(), |certificate| {
-            crate::api::bun_x509::to_js_object(certificate, global)
+            Ok(crate::api::bun_x509::to_js_object(certificate, global))
         })
     }
 

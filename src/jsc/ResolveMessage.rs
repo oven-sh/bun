@@ -293,11 +293,7 @@ impl ResolveMessage {
         Ok(object)
     }
 
-    pub fn create(
-        global: &JSGlobalObject,
-        msg: &bun_ast::Msg,
-        referrer: &[u8],
-    ) -> JsResult<JSValue> {
+    pub fn create(global: &JSGlobalObject, msg: &bun_ast::Msg, referrer: &[u8]) -> JSValue {
         let resolve_error = ResolveMessage {
             msg: msg.clone(),
             referrer: Box::<[u8]>::from(referrer),
@@ -309,7 +305,7 @@ impl ResolveMessage {
         if bun_core::node_module_flags::pretends_to_be_node() {
             crate::cpp::Bun__captureFramesOfResolveMessage(global, value);
         }
-        Ok(value)
+        value
     }
 
     /// Keeps its own message if `error` has none.
@@ -354,7 +350,7 @@ impl ResolveMessage {
         specifier: &[u8],
         referrer: &[u8],
         import_kind: ImportKind,
-    ) -> JsResult<JSValue> {
+    ) -> JSValue {
         let text = Self::fmt(
             specifier,
             referrer,
@@ -549,7 +545,6 @@ pub(crate) extern "C" fn ResolveMessage__createModuleNotFound(
         referrer.slice(),
         import_kind,
     )
-    .unwrap_or_else(|error| global.take_exception(error))
 }
 
 #[unsafe(no_mangle)]

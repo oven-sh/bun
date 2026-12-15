@@ -120,7 +120,7 @@ pub fn report(path: &[u8]) {
     if let Some(reporter) = &mut *REPORTER.lock()
         && !reporter.reported.contains(path)
     {
-        bun_core::handle_oom(reporter.reported.insert(path));
+        reporter.reported.insert(path);
         let Stamp {
             changed,
             size,

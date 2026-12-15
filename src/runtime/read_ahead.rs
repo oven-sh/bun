@@ -314,7 +314,7 @@ pub(crate) fn load(
         ..Default::default()
     };
     let list = module.mappings.clone();
-    let _ = (vm.source_mappings).put_mappings(
+    (vm.source_mappings).put_mappings(
         &source,
         MutableString { list },
         bun_ast::Range::NONE,

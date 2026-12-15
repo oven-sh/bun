@@ -354,7 +354,7 @@ impl TimeoutObject {
     pub(crate) fn to_primitive(&self) -> JsResult<u64> {
         if !self.id_was_read.replace(true) {
             let ids = &timer_all().ids;
-            ids.with_mut(|ids| ids.put_no_clobber(self.id, self))?;
+            ids.with_mut(|ids| ids.put_no_clobber(self.id, self));
         }
         Ok(self.id)
     }

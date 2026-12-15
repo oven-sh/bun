@@ -1020,13 +1020,13 @@ impl<'a> PackageInstall<'a> {
     ) -> bool {
         let bun_tag_path = path::Path::from_parts(&[self.destination_dir_subpath, BUN_TAG]);
 
-        let Ok(bun_tag_file) = self
+        let Ok(bun_tag) = self
             .node_modules
             .read_small_file(root_node_modules_dir, &bun_tag_path)
         else {
             return false;
         };
-        matches(&bun_tag_file.bytes)
+        matches(&bun_tag)
     }
 
     pub(crate) fn verify(

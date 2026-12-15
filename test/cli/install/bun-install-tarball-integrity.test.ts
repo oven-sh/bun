@@ -1,6 +1,6 @@
 import { file, spawn } from "bun";
 import { afterAll, beforeAll, describe, expect, it, setDefaultTimeout } from "bun:test";
-import { realpath, rm, writeFile } from "fs/promises";
+import { mkdir, realpath, rm, stat, writeFile } from "fs/promises";
 import { bunExe, bunEnv as env, readdirSorted, tempDir } from "harness";
 import { createHash, randomBytes } from "node:crypto";
 import { gzipSync } from "node:zlib";
@@ -643,6 +643,13 @@ describe.concurrent.each(
     tag: tgz.integrity,
     locked: tgz.integrity,
   });
+  /** Puts a directory in the place of the installed `.bun-tag`: it opens like a file, and a read of it fails. */
+  async function makeTagUnreadable(root: string, project: string) {
+    const tag = join(root, project, "node_modules", "pkg", ".bun-tag");
+    await rm(tag);
+    await mkdir(tag);
+    return tag;
+  }
 
   it("keeps the tarballs of two projects that depend on the same path or URL separate", async () => {
     const one = await tarball("one");
@@ -797,6 +804,30 @@ describe.concurrent.each(
       expect(await box.state("app")).toEqual(stateOf("v1", v1));
     },
   );
+
+  it("replaces a copy whose .bun-tag cannot be read when the lockfile does not record its integrity", async () => {
+    const v1 = await tarball("v1");
+    using box = sandbox("tarball-unpinned-unreadable-tag", { app: {} });
+    await writeFile(
+      join(box.root, "app", "bun.lock"),
+      JSON.stringify({
+        lockfileVersion: 1,
+        configVersion: 1,
+        workspaces: { "": { name: "app", dependencies: { pkg: box.spec } } },
+        packages: { pkg: [`pkg@${box.resolution}`, {}] },
+      }),
+    );
+    // An install that cannot record the integrity writes an empty tag. A tag that cannot be read is not an empty one.
+    const unpinned = { installed: 'module.exports = "v1";\n', tag: "", locked: {} };
+    await box.put("app", v1);
+    await box.ok("app", "install", "--frozen-lockfile");
+    expect(await box.state("app")).toEqual(unpinned);
+    const tag = await makeTagUnreadable(box.root, "app");
+
+    await box.ok("app", "install", "--frozen-lockfile");
+    expect((await stat(tag)).isFile()).toBe(true);
+    expect(await box.state("app")).toEqual(unpinned);
+  });
 
   // https://github.com/oven-sh/bun/issues/8260
   it("an install that changes nothing installs nothing", async () => {
@@ -1066,6 +1097,21 @@ describe.concurrent.each(
       expect(await box.state("app")).toEqual(stateOf("real", real));
       expect(await box.cacheEntries()).toEqual([real.cacheEntry]);
       expect(box.requests).toEqual(["/pkg.tgz"]);
+    });
+
+    // An empty `.bun-tag` marks an unverified copy. A tag that cannot be read is not an empty one.
+    it("replaces a copy whose .bun-tag cannot be read", async () => {
+      const real = await tarball("real");
+      using box = noVerifySandbox("no-verify-unreadable-tag", { app: {} });
+
+      await box.put("app", real);
+      await box.ok("app", "install");
+      expect(await box.state("app")).toEqual(stateOf("real", real));
+      const tag = await makeTagUnreadable(box.root, "app");
+
+      await box.ok("app", "install", "--no-verify");
+      expect((await stat(tag)).isFile()).toBe(true);
+      expect(await box.state("app")).toEqual(stateOf("real", real));
     });
 
     // The patched entry is made from the unpatched one, so both have to be looked up under the same base name.

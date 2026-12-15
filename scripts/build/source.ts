@@ -22,6 +22,7 @@ import { computeSourceIdentity, fetchCliPath } from "./fetch-cli.ts";
 import { computeDepFlags, computeTargetLinkFlags } from "./flags.ts";
 import type { Graph } from "./graph.ts";
 import { quote, quoteArgs } from "./shell.ts";
+import { machoPostlinkImplicitInputs } from "./shims.ts";
 import { toolIdentityFile } from "./tools.ts";
 
 /**
@@ -1170,7 +1171,11 @@ function emitDirect(
       assert(o !== undefined, `${name}: exe ${step.output} names unknown source group '${g}'`);
       return o;
     });
-    const exe = link(n, cfg, step.output, exeObjects, { libs: [], flags: computeTargetLinkFlags(cfg) });
+    const exe = link(n, cfg, step.output, exeObjects, {
+      libs: [],
+      flags: computeTargetLinkFlags(cfg),
+      implicitInputs: machoPostlinkImplicitInputs(cfg),
+    });
     n.phony(basename(step.output), [exe]);
   }
 

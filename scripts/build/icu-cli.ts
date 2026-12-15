@@ -109,6 +109,14 @@ async function data(dat: string, keepRawList: string, zstd: string): Promise<voi
   await archive(await compile([`${work}/data.S`]));
 }
 
+const zstdSources = (...dirs: string[]) =>
+  dirs.flatMap(dir =>
+    readdirSync(join(args[0], "lib", dir))
+      .filter(name => name.endsWith(".c"))
+      .sort()
+      .map(name => relative(".", join(args[0], "lib", dir, name))),
+  );
+
 const libraries = ["common", "i18n"];
 rmSync(step === "headers" ? dirname(output) : work, { recursive: true, force: true });
 mkdirSync(work, { recursive: true });
@@ -116,11 +124,7 @@ if (step === "headers") {
   for (const lib of libraries) cpSync(join(args[0], "source", lib, "unicode"), dirname(output), { recursive: true });
 } else if (step === "compressor") {
   const sources = [
-    ...["common", "compress", "dictBuilder"].flatMap(dir =>
-      readdirSync(join(args[0], "lib", dir))
-        .filter(name => name.endsWith(".c"))
-        .map(name => join(args[0], "lib", dir, name)),
-    ),
+    ...zstdSources("common", "compress", "dictBuilder"),
     ...["zstdcli", "util", "timefn", "fileio", "fileio_asyncio", "dibio"].map(name =>
       join(args[0], "programs", `${name}.c`),
     ),
@@ -129,6 +133,8 @@ if (step === "headers") {
     sources.map(path => `-O2 -w -DZSTD_NOBENCH -DZSTD_NODECOMPRESS -DZSTD_NOTRACE "${path}"`),
   );
   await sh(`${CC} ${objects.join(" ")} -o ${output}`);
+} else if (step === "decoder") {
+  await archive(await compile(zstdSources("common", "decompress").map(path => `-DZSTD_DISABLE_ASM=1 "${path}"`)));
 } else if (step === "data") {
   await data(args[0], args[1]!, args[2]!);
 } else if (step === "code") {

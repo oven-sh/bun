@@ -54,6 +54,15 @@ export function builtIcu(cfg: Config): { dir: string; headers: string; header: s
   return { dir, headers, header: join(headers, "uvernum.h"), data: lib("icudata"), code: lib("icu") };
 }
 
+/**
+ * The C decoder, for JSC's programs on Windows. Elsewhere they link Bun's, whose crates have unused references to Bun's
+ * C++: lld-link reports those before it drops them.
+ */
+export function zstdDecoder(cfg: Config): { lib: string; include: string } | undefined {
+  if (!buildsIcu(cfg) || !cfg.windows) return undefined;
+  return { lib: join(builtIcu(cfg).dir, "unzstd.lib"), include: join(zstdDir(cfg), "lib") };
+}
+
 export function icuSteps(cfg: Config): GenStep[] {
   const { settings, icu, dat } = layout(cfg);
   const built = builtIcu(cfg);
@@ -87,12 +96,19 @@ export function icuSteps(cfg: Config): GenStep[] {
     ],
   }).cxx;
   const data = [join(icu, dat), join(settings, "keep-raw.txt"), process.env.BUN_ZSTD || zstd];
+  const CC = [
+    q(cfg.cc),
+    ...groupCompileFlags({ ...cfg, lto: false }, icu, { cflags: cfg.windows ? ["/Brepro"] : [] }).c,
+    "-w",
+  ].join(" ");
+  const zstdHeader = join(zstdDir(cfg), "lib", "zstd.h");
+  const decoder = zstdDecoder(cfg);
   return [
-    step("headers", built.header, [join(icu, dat)], [icu]),
-    step("compressor", zstd, [join(zstdDir(cfg), "lib", "zstd.h")], [zstdDir(cfg)], { CC: q(cfg.hostCc) }),
-    step("data", built.data, data, data, {
-      CC: [q(cfg.cc), ...groupCompileFlags(cfg, icu, { cflags: cfg.windows ? ["/Brepro"] : [] }).c, "-w"].join(" "),
-    }),
+    // The programs wait for this step, and with `decoder` they include zstd.h.
+    step("headers", built.header, [join(icu, dat), ...(decoder ? [zstdHeader] : [])], [icu]),
+    step("compressor", zstd, [zstdHeader], [zstdDir(cfg)], { CC: q(cfg.hostCc) }),
+    ...(decoder ? [step("decoder", decoder.lib, [zstdHeader], [zstdDir(cfg)], { CC })] : []),
+    step("data", built.data, data, data, { CC }),
     step("code", built.code, [join(icu, dat), ...patches], [icu, ...patches], { CC: [q(cfg.cxx), ...flags].join(" ") }),
   ];
 }

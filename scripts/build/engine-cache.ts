@@ -69,7 +69,13 @@ export function emitEngineCache(n: Graph, cfg: Config, part: EnginePart): void {
       .flatMap(inputsOf)
       .filter(isEngines),
   );
-  const generated = unique(edges.flatMap(inputsOf).filter(path => n.producer(path) !== undefined && !isEngines(path)));
+  // Not what a link waits for: macho-postlink decides nothing that is in the archive.
+  const generated = unique(
+    edges
+      .filter(edge => edge.rule !== "link")
+      .flatMap(inputsOf)
+      .filter(path => n.producer(path) !== undefined && !isEngines(path)),
+  );
 
   const script = join(import.meta.dirname, "engine-cli.ts");
   const inBuildDir = (paths: string[]) => paths.map(path => slash(n.rel(path)));

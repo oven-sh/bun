@@ -49,7 +49,7 @@ import {
   type Source,
   type SourceGroup,
 } from "../source.ts";
-import { buildsIcu, builtIcu, icuSteps } from "./icu.ts";
+import { buildsIcu, builtIcu, icuSteps, zstdDecoder } from "./icu.ts";
 
 // ───────────────────────────────────────────────────────────────────────────
 // Prebuilt URL computation
@@ -2198,8 +2198,14 @@ export function jscPrograms(cfg: Config): JSCProgram[] {
     ],
     [],
   );
-  const readingIcuData = (program: JSCProgram) =>
-    buildsIcu(cfg) || linuxIcuRoot(cfg) !== undefined ? readingPrebuiltIcuData(cfg, program) : program;
+  const readingIcuData = (program: JSCProgram): JSCProgram => {
+    const decoder = zstdDecoder(cfg);
+    if (decoder !== undefined) {
+      const cxxflags = [...program.cxxflags, "-DBUN_ICU_ZSTD=1", `-I${wk.q(decoder.include)}`];
+      return { ...program, cxxflags, libs: [...icuLibs(wk).code, decoder.lib] };
+    }
+    return buildsIcu(cfg) || linuxIcuRoot(cfg) !== undefined ? readingPrebuiltIcuData(cfg, program) : program;
+  };
   return [
     readingIcuData(jscShell),
     program("testFFI", ["ffi/tests/testFFI.cpp", ...embedder], []),

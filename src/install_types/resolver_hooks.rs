@@ -32,12 +32,24 @@ pub enum Requirement {
 
 // ─── Identity / sentinel ──────────────────────────────────────────────────
 
-pub type PackageID = u32;
-pub type DependencyID = u32;
+bun_collections::define_id! {
+    /// A row of `Lockfile::packages`.
+    pub struct PackageID;
+}
+bun_collections::define_id! {
+    /// A row of `Buffers::dependencies` and of `Buffers::resolutions`.
+    pub struct DependencyID;
+}
+bun_collections::define_optional_id! {
+    /// What a dependency resolved to.
+    pub struct OptionalPackageID(PackageID);
+}
+impl PackageID {
+    pub const ROOT: Self = Self::new(0);
+}
 pub type PackageNameHash = u64;
 pub type TruncatedPackageNameHash = u32;
-pub const INVALID_PACKAGE_ID: PackageID = PackageID::MAX;
-pub const INVALID_DEPENDENCY_ID: DependencyID = DependencyID::MAX;
+pub const INVALID_DEPENDENCY_ID: DependencyID = DependencyID::new(u32::MAX);
 
 // ─── ExternalSlice ────────────────────────────────────────────────────────
 // An `(off, len)` index pair into a
@@ -116,11 +128,6 @@ impl<T> ExternalSlice<T> {
         self.off == u32::MAX && self.len == u32::MAX
     }
 
-    #[inline]
-    pub fn contains(self, id: u32) -> bool {
-        id >= self.off && (id as u64) < self.len as u64 + self.off as u64
-    }
-
     /// Checks an offset and length that were read from a file. Call it before calling `get`.
     #[inline]
     pub fn is_within(self, in_: &[T]) -> bool {
@@ -167,6 +174,38 @@ impl<T> ExternalSlice<T> {
     }
 }
 
+/// What a table with one row for each [`DependencyID`] holds.
+pub trait DependencyColumn {}
+impl DependencyColumn for Dependency {}
+impl DependencyColumn for OptionalPackageID {}
+
+impl<T: DependencyColumn> ExternalSlice<T> {
+    #[inline]
+    pub fn contains(self, id: DependencyID) -> bool {
+        id.get() >= self.off && (id.get() as u64) < self.len as u64 + self.off as u64
+    }
+
+    #[inline]
+    pub fn ids(self) -> impl DoubleEndedIterator<Item = DependencyID> + ExactSizeIterator + Clone {
+        (self.begin()..self.end()).map(DependencyID::new)
+    }
+
+    /// This slice's rows of another table, with their ids.
+    #[inline]
+    pub fn rows_of<U>(
+        self,
+        table: &bun_collections::IdSlice<DependencyID, U>,
+    ) -> impl Iterator<Item = (DependencyID, &U)> {
+        (self.ids()).zip(&table.raw()[self.begin() as usize..self.end() as usize])
+    }
+
+    /// The id of the row at `index` in this slice.
+    #[inline]
+    pub fn at(self, index: usize) -> DependencyID {
+        DependencyID::new(self.off + index as u32)
+    }
+}
+
 #[repr(C)]
 #[derive(Copy, Clone, Default, Debug)]
 pub struct ExternalStringMap {
@@ -178,7 +217,7 @@ pub type ExternalStringList = ExternalSlice<ExternalString>;
 pub type ExternalPackageNameHashList = ExternalSlice<PackageNameHash>;
 pub type VersionSlice = ExternalSlice<SemverVersion>;
 pub type DependencySlice = ExternalSlice<Dependency>;
-pub type ResolutionSlice = ExternalSlice<PackageID>;
+pub type ResolutionSlice = ExternalSlice<OptionalPackageID>;
 
 // ─── Dependency / Behavior ────────────────────────────────────────────────
 
@@ -1258,7 +1297,7 @@ pub trait AutoInstaller {
     fn lockfile_package_resolutions(&self, id: PackageID) -> ResolutionSlice;
     fn lockfile_package_resolution(&self, id: PackageID) -> Resolution;
     fn lockfile_dependencies_buf(&self) -> &[Dependency];
-    fn lockfile_resolutions_buf(&self) -> &[PackageID];
+    fn lockfile_resolutions_buf(&self) -> &[OptionalPackageID];
     fn lockfile_string_bytes(&self) -> &[u8];
     /// `version_buf` holds the strings `version` was parsed against.
     fn lockfile_resolve(

@@ -1371,11 +1371,11 @@ pub fn compute_initial_reserved_names(
     );
 
     for keyword in Keywords.keys() {
-        names.put_assume_capacity(keyword, 1);
+        _ = names.put_static_key(keyword, 1);
     }
 
     for keyword in StrictModeReservedWords.iter() {
-        names.put_assume_capacity(keyword, 1);
+        _ = names.put_static_key(keyword, 1);
     }
 
     // Node contains code that scans CommonJS modules in an attempt to statically

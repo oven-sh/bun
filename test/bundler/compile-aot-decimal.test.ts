@@ -528,15 +528,17 @@ describe.concurrent("an executable", () => {
     },
   );
 
-  /** By how much the first program is larger than the second, which is only measured. */
-  async function trimmedExcess(source: string, yardstick: string, variables: typeof off) {
+  /** By how much the first program is larger than the second, which is only measured, and what the first has lost. */
+  async function trimBeside(source: string, yardstick: string, variables: typeof off) {
     using dir = tempDir("decimal-executable", { source: { "main.js": source }, yardstick: { "main.js": yardstick } });
     const [cwd, cwdOfYardstick] = [path.join(String(dir), "source"), path.join(String(dir), "yardstick")];
     await Promise.all([cwd, cwdOfYardstick].map(cwd => compile(["--aot", "--trim"], cwd, variables)));
     expect(await spawn([path.join(cwd, executable)], cwd, off)).toEqual({ stdout: "1.5\n", stderr: "", exitCode: 0 });
     const size = (cwd: string) =>
       getMappedSegments(readFileSync(path.join(cwd, executable))).reduce((sum, segment) => sum + segment.length, 0);
-    return size(cwd) - size(cwdOfYardstick);
+    const indices = readRemovedFeatures(path.join(cwd, executable))!;
+    const removed = model.features.filter(feature => indices.includes(feature.index)).map(feature => feature.name);
+    return { excess: size(cwd) - size(cwdOfYardstick), removed };
   }
 
   test.skipIf(!!unsupported || !canTrim).concurrent.each([
@@ -544,7 +546,11 @@ describe.concurrent("an executable", () => {
     ["function", `globalThis.NAME ??= function (text) { "use strict"; this.text = text; };`],
   ])("--aot --trim without the variable removes as much beside a global %s of that name", async (_, definition) => {
     const source = definition + `console.log(new NAME("1.5").text);`;
-    const excess = await trimmedExcess(source.replaceAll("NAME", "Decimal"), source.replaceAll("NAME", "Decimax"), off);
+    const { excess } = await trimBeside(
+      source.replaceAll("NAME", "Decimal"),
+      source.replaceAll("NAME", "Decimax"),
+      off,
+    );
     expect(Math.abs(excess)).toBeLessThan(65_536);
   });
 
@@ -555,7 +561,15 @@ describe.concurrent("an executable", () => {
       `function find() { return this; } const root = find.call(globalThis); console.log("Decimal" in root && String(new root.Decimal("1.5")));`,
     ],
   ])("--aot --trim keeps nothing of Bun for Decimal %s", async (_, source) => {
-    expect(await trimmedExcess(source, `console.log("1.5");`, env)).toBeLessThan(1_000_000);
+    // What any class needs of the engine stays by whole pages, which have 64 KB on arm64.
+    const ownClass = `globalThis.Decimax = class {
+      constructor(value) { this.value = +value; }
+      add(other) { return new Decimax(this.value + other.value); }
+      toFixed({ digits }) { return this.value.toFixed(digits); }
+    };`;
+    const { excess, removed } = await trimBeside(source, ownClass + source.replaceAll("Decimal", "Decimax"), env);
+    expect(removed).toEqual(expect.arrayContaining(["Bundler", "IntlNumberFormat", "Serve", "Sql", "Tls"]));
+    expect(excess).toBeLessThan(1_000_000);
   });
 });
 

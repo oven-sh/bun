@@ -320,6 +320,34 @@ describe("bun:jsc", () => {
     expect(exitCode).toBe(0);
   });
 
+  it.concurrent("profile has the whole of a deep stack in every sample of every call", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `import { noInline, profile } from "bun:jsc";
+         function busy(ms) { for (const end = performance.now() + ms; performance.now() < end; ); return 0; }
+         function recurse(depth, ms) { return (depth ? recurse(depth - 1, ms) : busy(ms)) + 1; }
+         noInline(busy);
+         noInline(recurse);
+         const depths = new Set();
+         for (let calls = 0, ms = 8; calls < 3; ) {
+           if (ms > 1024) throw new Error("too few samples");
+           const names = profile(recurse, 5000, 300, ms).stackTraces.traces.map(trace => trace.frames.map(frame => frame.name));
+           const atBottom = names.filter(trace => trace.includes("busy"));
+           for (const trace of atBottom) depths.add(trace.filter(name => name === "recurse").length);
+           if (atBottom.length) calls++;
+           else ms *= 2;
+         }
+         console.log([...depths].join());`,
+      ],
+      env: bunEnv,
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "301\n", stderr: "", exitCode: 0 });
+  });
+
   it("profile accepts a callable Proxy", async () => {
     // functionRunProfiler used to uncheckedDowncast<JSFunction> the callback after only
     // checking isCallable(), which aborts asserts builds when the callable is a ProxyObject.

@@ -774,7 +774,12 @@ JSC_DEFINE_HOST_FUNCTION(functionRunProfiler, (JSGlobalObject * globalObject, Ca
     }
 
     Ref samplingProfiler = vm.createSamplingProfiler(WTF::Stopwatch::create());
-    samplingProfiler->setTimingInterval(Seconds::fromMicroseconds(sampleValue.isNumber() ? JSC::toUInt32(sampleValue.asNumber()) : 1000));
+    if (sampleValue.isNumber()) {
+        unsigned sampleInterval = JSC::toUInt32(sampleValue.asNumber());
+        samplingProfiler->setTimingInterval(Seconds::fromMicroseconds(sampleInterval));
+    } else {
+        samplingProfiler->setTimingInterval(Seconds::fromMicroseconds(1000));
+    }
 
     // A promise that is collected without having settled takes it along.
     auto shutdownWithLastCopy = Box<WTF::ScopeExit<Function<void()>>>::create([samplingProfiler] { samplingProfiler->shutdown(); });
@@ -827,6 +832,11 @@ JSC_DEFINE_HOST_FUNCTION(functionRunProfiler, (JSGlobalObject * globalObject, Ca
                 RETURN_IF_EXCEPTION(scope, {});
                 RELEASE_AND_RETURN(scope, JSValue::encode(JSPromise::resolvedPromise(globalObject, result)));
             });
+        {
+            // A function that was sampled may lead to the promise.
+            Locker locker { samplingProfiler->getLock() };
+            samplingProfiler->setOwner(resolve);
+        }
         JSNativeStdFunction* reject = JSNativeStdFunction::create(
             vm, globalObject, 0, "reject"_s,
             [samplingProfiler](JSGlobalObject* globalObject, CallFrame* callFrame) {

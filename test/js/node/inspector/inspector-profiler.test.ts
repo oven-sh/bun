@@ -672,7 +672,6 @@ describe("node:inspector", () => {
         }
         noInline(recurse);
         let depth = 0;
-        // There is room for a quarter more after each sample that did not fit.
         for (const end = performance.now() + 3000; depth <= 260 && performance.now() < end; ) {
           const { traces } = profile(recurse, 30_000, 270).stackTraces;
           depth = Math.max(depth, ...traces.map(trace => trace.frames.length));
@@ -694,6 +693,18 @@ describe("node:inspector", () => {
         "a promise that profile() waits for in vain",
         // The second call overwrites what the first one left on the stack, which a collection takes for references.
         `for (const settles of [false, true]) profile(() => (during(), new Promise(resolve => settles && resolve())));`,
+      ],
+      [
+        "a promise that only a function in its samples could resolve",
+        `profile(() => {
+           const { promise, resolve } = Promise.withResolvers();
+           const work = () => (busy(5), resolve);
+           // With the same interval, it shares all its samples but the first.
+           const samplesOfWork = () =>
+             profile(work).stackTraces.traces.filter(trace => trace.frames.some(frame => frame.name === "work"));
+           while (samplesOfWork().length < 2);
+           return promise;
+         });`,
       ],
     ])("the sampler's thread ends with %s", async (_, statements) => {
       const samplers = await run(`

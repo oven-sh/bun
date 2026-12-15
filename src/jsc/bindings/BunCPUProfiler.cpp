@@ -1029,6 +1029,20 @@ WTF::String stopInspectorCPUProfile(JSC::VM& vm, uint32_t id)
     return stopCPUProfile(vm, WebCore::clientData(vm)->inspectorCPUProfiles, id);
 }
 
+void stopCPUProfilesForTestIsolation(JSC::VM& vm)
+{
+    WebCore::clientData(vm)->inspectorCPUProfiles.clear();
+
+    auto wasGivenOwner = [](JSC::SamplingProfiler& samplingProfiler) {
+        WTF::Locker locker { samplingProfiler.getLock() };
+        return samplingProfiler.wasGivenOwner();
+    };
+    for (auto& samplingProfiler : copyToVector(vm.samplingProfilers())) {
+        if (wasGivenOwner(samplingProfiler))
+            samplingProfiler->shutdown();
+    }
+}
+
 } // namespace Bun
 
 extern "C" uint32_t Bun__startCPUProfileOfWorker(JSC::VM* vm, uint32_t intervalMicroseconds, uint32_t sampleLimit)

@@ -25,6 +25,9 @@ uint32_t startInspectorCPUProfile(JSC::VM&, uint32_t intervalMicroseconds);
 // Returns JSON, or a null string if there is no such profile.
 WTF::String stopInspectorCPUProfile(JSC::VM&, uint32_t id);
 
+// Those of inspector sessions, and of the calls of bun:jsc's profile() that wait for a promise.
+void stopCPUProfilesForTestIsolation(JSC::VM&);
+
 // The samples in the order of time. GC has to stay deferred: nothing marks the cells of its stack traces.
 class SampleTimeline {
 public:

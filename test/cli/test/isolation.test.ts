@@ -351,9 +351,26 @@ describe.concurrent("bun test --isolate", () => {
     expect(exitCode).toBe(0);
   });
 
-  test.if(isLinux).each(isolateFlags)(
-    "with %s, a CPU profile that a file leaves running ends before the next file",
-    async isolate => {
+  const startCPUProfile = {
+    "an inspector session": `
+      const session = new Session();
+      session.connect();
+      session.post("Profiler.enable");
+      session.post("Profiler.start");`,
+    "profile() with a promise that the file keeps": `
+      profile(() => {
+        for (const end = performance.now() + 20; performance.now() < end; );
+        return new Promise(resolve => (globalThis.resolve = resolve));
+      });`,
+    // More functions like the one that waits than get an allocation of their own, and a collection that need not sweep.
+    "profile() with a promise that is dead": `
+      const promises = Array.from({ length: 100 }, () => new Promise(() => {}));
+      for (let i = 0; i < promises.length; i++) profile(() => promises[i]);
+      afterAll(() => ((promises.length = 0), fullGC()));`,
+  };
+  test.if(isLinux).each(isolateFlags.flatMap(isolate => Object.entries(startCPUProfile).map(api => [isolate, ...api])))(
+    "with %s, the CPU profile of %s ends before the next file",
+    async (isolate, _, start) => {
       const prelude = `
       import { expect, test } from "bun:test";
       import { readdirSync, readFileSync } from "node:fs";
@@ -366,12 +383,11 @@ describe.concurrent("bun test --isolate", () => {
         }).length;`;
       using dir = tempDir("isolate-cpu-profile", {
         "a-leaker.test.ts": `${prelude}
+        import { fullGC, profile } from "bun:jsc";
+        import { afterAll } from "bun:test";
         import { Session } from "node:inspector";
         test("start", () => {
-          const session = new Session();
-          session.connect();
-          session.post("Profiler.enable");
-          session.post("Profiler.start");
+          ${start}
           for (const end = performance.now() + 3000; !samplers() && performance.now() < end; );
           expect(samplers()).toBe(1);
         });`,

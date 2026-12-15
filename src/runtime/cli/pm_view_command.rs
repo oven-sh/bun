@@ -316,15 +316,14 @@ pub(crate) fn view(
 
     // Like `npm view`, add the package-level fields (`dist-tags`, `time`). The readme is only added
     // on request.
-    json.try_for_each_property(|key, _, value| {
+    json.for_each_property(|key, _, value| {
         if key != b"versions"
             && (key != b"readme" || !fields.is_empty())
             && manifest.get(key).is_none()
         {
             manifest.set(&bump, key, value);
         }
-        Ok::<(), bun_alloc::AllocError>(())
-    })?;
+    });
 
     if let Some(&first) = fields.first() {
         let mut found: StringArrayHashMap<ast::Expr> = StringArrayHashMap::new();

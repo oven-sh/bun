@@ -924,6 +924,12 @@ describe("bundler", async () => {
         },
       });
     }
+    itBundled("phases/deferred-and-disabled-does-not-warn", {
+      backend: "cli",
+      target: "browser",
+      files: { "/entry.js": `import defer * as fs from "node:fs"; console.log(fs.readFile);` },
+      run: { stdout: "undefined" },
+    });
     itBundled("phases/deferred-is-eager", {
       backend: "cli",
       files: {

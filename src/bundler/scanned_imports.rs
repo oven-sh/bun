@@ -43,7 +43,7 @@ pub(crate) fn report_explicit_phase_import(
     let text = format_args!("Bundling {phase} imports is not supported {condition}");
     if needs_its_phase(record) {
         log.add_range_error_fmt(Some(source), record.range, text);
-    } else if !source.path.is_node_module() {
+    } else if !is_turned_off && !source.path.is_node_module() {
         log.add_range_warning_fmt(
             Some(source),
             record.range,

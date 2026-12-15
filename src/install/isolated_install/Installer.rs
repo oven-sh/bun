@@ -524,7 +524,7 @@ impl<'a> Installer<'a> {
             return;
         }
 
-        match self.is_task_blocked(entry_id, &mut ArrayHashMap::default()) {
+        match self.is_task_blocked(entry_id) {
             None => {
                 self.set_step(entry_id, Step::SymlinkDependencyBinaries);
                 self.start_task(entry_id);
@@ -598,12 +598,8 @@ impl<'a> Installer<'a> {
         self.next_waiter[waiter] = self.waiters_head[dep].replace(waiter);
     }
 
-    /// Returns the first unfinished non-cyclic dependency; runs on main and task threads, so `parent_dedupe` must not be shared.
-    fn is_task_blocked(
-        &self,
-        entry_id: StoreEntryId,
-        parent_dedupe: &mut ArrayHashMap<StoreEntryId, ()>,
-    ) -> Option<StoreEntryId> {
+    /// Returns the first unfinished non-cyclic dependency; runs on main and task threads.
+    fn is_task_blocked(&self, entry_id: StoreEntryId) -> Option<StoreEntryId> {
         let entries = &self.store.entries;
         let entry_deps = entries.items_dependencies();
         let entry_steps = entries.items_step();
@@ -615,8 +611,7 @@ impl<'a> Installer<'a> {
                 if self.is_member(dep.entry_id) && !self.is_member(entry_id) {
                     continue;
                 }
-                parent_dedupe.clear_retaining_capacity();
-                if self.store.is_cycle(entry_id, dep.entry_id, parent_dedupe) {
+                if self.store.is_cycle(entry_id, dep.entry_id) {
                     continue;
                 }
                 return Some(dep.entry_id);
@@ -844,8 +839,6 @@ impl<'a> Installer<'a> {
             assert!(entry_steps[completed].load(Ordering::Relaxed) == Step::Done as u32);
         }
 
-        let mut parent_dedupe: ArrayHashMap<StoreEntryId, ()> = ArrayHashMap::default();
-
         let mut waiter = self.waiters_head[completed].take();
         while let Some(entry_id) = waiter {
             waiter = self.next_waiter[entry_id].take();
@@ -853,7 +846,7 @@ impl<'a> Installer<'a> {
                 assert!(entry_steps[entry_id].load(Ordering::Relaxed) == Step::Blocked as u32);
             }
 
-            if let Some(blocked_on) = self.is_task_blocked(entry_id, &mut parent_dedupe) {
+            if let Some(blocked_on) = self.is_task_blocked(entry_id) {
                 self.push_waiter(blocked_on, entry_id);
                 continue;
             }
@@ -1119,11 +1112,7 @@ impl Task {
                         && installer.manager().options.do_.contains(Do::RUN_SCRIPTS)
                         && (scripts.has_any() || !scripts.filled);
 
-                    if is_held
-                        || installer
-                            .is_task_blocked(entry_id, &mut ArrayHashMap::default())
-                            .is_some()
-                    {
+                    if is_held || installer.is_task_blocked(entry_id).is_some() {
                         return Ok(Result::Blocked);
                     }
                 }

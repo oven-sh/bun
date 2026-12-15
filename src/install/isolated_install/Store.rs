@@ -3,7 +3,8 @@ use core::fmt;
 
 use bstr::BStr;
 
-use bun_collections::{ArrayHashMap, IdSlice, MultiArrayList};
+use bun_collections::{IdSet, IdSlice, MultiArrayList};
+use bun_core::UnwrapOrOom as _;
 use bun_semver::String as SemverString;
 use bun_wyhash::Wyhash;
 
@@ -45,38 +46,25 @@ impl Store {
         self.nodes.items_dep_id()[self.entries.items_node_id()[id]].get()
     }
 
-    /// Called from multiple threads. `parent_dedupe` should not be shared between threads.
-    pub(crate) fn is_cycle(
-        &self,
-        id: entry::Id,
-        maybe_parent_id: entry::Id,
-        parent_dedupe: &mut ArrayHashMap<entry::Id, ()>,
-    ) -> bool {
-        use entry::EntryColumns as _;
-        let mut i: usize = 0;
-        let mut len: usize;
-
+    /// Whether `maybe_parent_id` is one of the parents of `id`, of their parents, and so on.
+    pub(crate) fn is_cycle(&self, mut id: entry::Id, maybe_parent_id: entry::Id) -> bool {
         let entry_parents = self.entries.items_parents();
-
-        for &parent_id in entry_parents[id].as_slice() {
-            if parent_id == maybe_parent_id {
-                return true;
-            }
-            parent_dedupe.put(parent_id, ());
-        }
-
-        len = parent_dedupe.len();
-        while i < len {
-            // Capture key before mutating `parent_dedupe`.
-            let key = parent_dedupe.keys()[i];
-            for &parent_id in entry_parents[key].as_slice() {
+        let mut seen = IdSet::init_empty(entry_parents.len()).unwrap_or_oom();
+        let mut queue = Vec::new();
+        for next in 0.. {
+            for &parent_id in &entry_parents[id] {
                 if parent_id == maybe_parent_id {
                     return true;
                 }
-                parent_dedupe.put(parent_id, ());
-                len = parent_dedupe.len();
+                if !seen.is_set(parent_id) {
+                    seen.set(parent_id);
+                    queue.push(parent_id);
+                }
             }
-            i += 1;
+            match queue.get(next) {
+                Some(&queued) => id = queued,
+                None => break,
+            }
         }
 
         false

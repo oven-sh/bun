@@ -26,7 +26,16 @@ describe.concurrent.each([
   ["compiled", [executable]],
 ])("%s", (_, cmd) => {
   describe("the exception of a thread that nobody joins", () => {
-    test.each(["no listener", "no listener, async"])("ends the process: %s", async name => {
+    test.each([
+      "no listener",
+      "no listener, async",
+      "awaited: nobody joins",
+      "awaited: nobody joins, async",
+      "awaited: nobody joins, nested",
+      "awaited: drops asyncJoin()",
+      "awaited: drops asyncJoin(), async",
+      "awaited: drops asyncJoin().then()",
+    ])("ends the process: %s", async name => {
       const { stdout, stderr, exitCode } = await spawn(...cmd, name);
       expect({ stdout, errors: stderr.match(/^error: .*/gm), exitCode }).toEqual({
         stdout: "",
@@ -39,6 +48,8 @@ describe.concurrent.each([
     test.each(
       Object.entries({
         "listener and monitor": ["monitor the error", uncaught],
+        "awaited: a listener hears it": [uncaught, "goes on"],
+        "a Worker drops asyncJoin()": ["worker error from the thread", "worker exit 1"],
         "capture callback": ["captured the error"],
         "undefined": ["uncaughtException undefined on 0"],
         "an object that only the listener gets": ["1,2 2"],
@@ -179,4 +190,11 @@ describe.concurrent.each([
     expect(await within(limit)).toBeOneOf([recovers, { stdout: "", stderr: refusal, exitCode: 1 }]);
     for (let more = 100_000; more <= 1_200_000; more += 100_000) expect(await within(limit + more)).toEqual(recovers);
   });
+});
+
+test.concurrent.each(["--hot", "--watch"])("under %s, timers go on after a rejection from join()", async flag => {
+  const cmd = [bunExe(), flag, "--useJSThreads", fixture, "joins and goes on"];
+  await using proc = Bun.spawn({ cmd, env: bunEnv, stderr: "ignore" });
+  const { value } = await proc.stdout.getReader().read();
+  expect(new TextDecoder().decode(value)).toContain("goes on");
 });

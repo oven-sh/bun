@@ -74,6 +74,12 @@ async function joinAndWait() {
   process.exit(0);
 }
 
+async function startAndWait(start) {
+  start();
+  await Atomics.waitAsync({ isDone: false }, "isDone", false, 20_000).value;
+  console.log("it has waited in vain");
+}
+
 function joinWhatAnotherThreadRejects(make) {
   const counts = { reports: 0, ready: 0 };
   process.on("unhandledRejection", () => Atomics.add(counts, "reports", 1));
@@ -257,6 +263,27 @@ const scenarios = {
   "awaited: joins, and a listener throws"() {
     process.on("unhandledRejection", fail);
     return joinAndWait();
+  },
+  "awaited: nobody joins": () => startAndWait(() => new Thread(fail)),
+  "awaited: nobody joins, async": () => startAndWait(() => new Thread(failLater)),
+  "awaited: nobody joins, nested": () => startAndWait(() => new Thread(() => void new Thread(fail))),
+  "awaited: drops asyncJoin()": () => startAndWait(() => new Thread(fail).asyncJoin()),
+  "awaited: drops asyncJoin(), async": () => startAndWait(() => new Thread(failLater).asyncJoin()),
+  "awaited: drops asyncJoin().then()": () =>
+    startAndWait(() => new Thread(() => Promise.reject(new Error(error.message))).asyncJoin().then(() => {})),
+  async "awaited: a listener hears it"() {
+    await new Promise(resolve => (listen(resolve), new Thread(fail)));
+    await turn();
+    console.log("goes on");
+  },
+  "drops asyncJoin()": () => new Thread(failLater).asyncJoin(),
+  "a Worker drops asyncJoin()": () => startWorker("drops asyncJoin()"),
+  async "joins and goes on"() {
+    new Thread(failLater).join();
+    new Thread(() => (Atomics.wait({ isDone: false }, "isDone", false, 20_000), process.exit(2)));
+    for (let turns = 0; turns < 20; turns++) await Bun.sleep(1);
+    console.log("goes on");
+    process.exit(0);
   },
   "joins in a timer": () => setTimeout(() => void new Thread(failLater).join()),
   "joins before its exit": () => process.once("beforeExit", () => void new Thread(failLater).join()),

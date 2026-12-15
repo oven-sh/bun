@@ -41,6 +41,7 @@ unsafe extern "C" {
     safe fn Bun__JSThreads__excuseError(global: &JSGlobalObject, error: JSValue);
     safe fn Bun__JSThreads__isExcusedError(error: JSValue, failed_thread_id: u64) -> bool;
     safe fn Bun__JSThreads__hasTakenOverRejection(promise: JSValue) -> bool;
+    safe fn Bun__JSThreads__isRejectedForThread(promise: JSValue) -> bool;
     safe fn Bun__JSThreads__currentID(vm: &VM) -> u64;
     safe fn Bun__JSThreads__sleep(vm: &VM, milliseconds: f64);
     safe fn Bun__JSThreads__waitWithLocksSetAside(vm: &VM, wait: extern "C" fn());
@@ -966,8 +967,39 @@ fn on_unhandled_error(vm: &VirtualMachine, global: &JSGlobalObject, error: JSVal
     }
 }
 
-/// One that the root has from `join()` is a Thread's error, so it is fatal at once. The root's own wait
-/// for the end of a top-level `await`, which can be waiting for that Thread.
+/// On the root. As on a Thread, an error that no listener takes meanwhile is fatal at once, or only printed under a watcher.
+fn report_as_thread(vm: &VirtualMachine, report: &dyn Fn()) {
+    if vm.worker_ref().is_none() && isBunTest.load(Ordering::Relaxed) {
+        return report();
+    }
+    let own_errors = vm.unhandled_error_counter.get();
+    let handler = vm.on_unhandled_rejection.replace(on_unhandled_error);
+    report();
+    if vm.script_allowed() {
+        vm.on_unhandled_rejection.set(handler);
+        vm.unhandled_error_counter.set(own_errors);
+    }
+}
+
+/// For its own errors, until the end of a top-level `await`. That can be waiting for the Thread that has failed.
+fn puts_off_exit(vm: &VirtualMachine) -> bool {
+    !vm.is_watcher_enabled()
+        && (vm.pending_internal_promise())
+            .is_some_and(|it| it.status() == crate::js_promise::Status::Pending)
+}
+
+// HOST_EXPORT(Bun__JSThreads__reportUnjoined, c)
+pub fn report_unjoined(global: &JSGlobalObject, exception: JSValue) {
+    let vm = global.bun_vm();
+    let report = || {
+        let _ = vm.uncaught_exception(global, exception, ErrorOrigin::UncaughtException);
+    };
+    if puts_off_exit(vm) {
+        return report_as_thread(vm, &report);
+    }
+    report();
+}
+
 #[inline(never)]
 pub(crate) fn report_rejection(
     global: &JSGlobalObject,
@@ -976,15 +1008,16 @@ pub(crate) fn report_rejection(
     owner: JSValue,
 ) {
     let vm = global.bun_vm();
-    let outlives_errors =
-        vm.worker_ref().is_none() && (isBunTest.load(Ordering::Relaxed) || vm.is_watcher_enabled());
-    let handler =
-        (!vm.is_js_thread() && !outlives_errors && Bun__JSThreads__hasTakenOverRejection(promise))
-            .then(|| vm.on_unhandled_rejection.replace(on_unhandled_error));
-    vm.unhandled_rejection_owned(global, reason, promise, owner);
-    if let Some(handler) = handler.filter(|_| vm.script_allowed()) {
-        vm.on_unhandled_rejection.set(handler);
+    let report = || vm.unhandled_rejection_owned(global, reason, promise, owner);
+    if !vm.is_js_thread()
+        && vm.js_thread_group().is_some()
+        && (Bun__JSThreads__hasTakenOverRejection(promise)
+            || ((vm.worker_ref().is_some() || puts_off_exit(vm))
+                && Bun__JSThreads__isRejectedForThread(promise)))
+    {
+        return report_as_thread(vm, &report);
     }
+    report();
 }
 
 /// Also before a test or a hook ends: it can have joined the Thread with no turn of the event loop.

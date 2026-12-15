@@ -133,7 +133,7 @@ void takeOverRejection(JSC::JSObject* promise)
 {
     JSC::VM& vm = promise->vm();
     // The sharing analysis counts on the root to report the promises that it has made.
-    if (promise->owningVM().isThreadVM())
+    if (promise->owningVM().isThreadVM() || !vm.isThreadVM())
         standInsOfThisThread(vm, promise->realm())->set(vm, promise, JSC::jsBoolean(true));
 }
 
@@ -145,6 +145,14 @@ NEVER_INLINE bool hasTakenOverRejection(JSC::JSObject* promise)
 extern "C" bool Bun__JSThreads__hasTakenOverRejection(JSC::EncodedJSValue promise)
 {
     return hasTakenOverRejection(JSC::asObject(JSC::JSValue::decode(promise)));
+}
+
+// On the root. The promise is the result of a Thread, or has got an error that one has made, as by asyncJoin().then().
+extern "C" bool Bun__JSThreads__isRejectedForThread(JSC::EncodedJSValue value)
+{
+    auto* promise = uncheckedDowncast<JSC::JSPromise>(JSC::JSValue::decode(value));
+    JSC::JSObject* reason = promise->result().getObject();
+    return (reason && reason->owningVM().isThreadVM()) || standInsOfThisThread(promise->vm(), promise->realm())->get(promise).isTrue();
 }
 
 // Each thread has its own connection behind Bun.redis. A pointer, so that a program without it links none of its code.

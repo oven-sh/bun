@@ -193,6 +193,22 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         Some(other)
     }
 
+    /// The file of a page's `record`, if that is a script that is bundled in a function.
+    pub(crate) fn wrapped_script(&self, record: &ImportRecord) -> Option<u32> {
+        if record.kind != ImportKind::Stmt
+            || !record.source_index.is_valid()
+            || record
+                .flags
+                .contains(bun_ast::ImportRecordFlags::IS_PRELOADED_WORKER)
+        {
+            return None;
+        }
+        let script = record.source_index.get();
+        let is_wrapped = self.graph.meta.items_flags()[script as usize].wrap != WrapKind::None
+            && self.graph.ast.items_wrapper_ref()[script as usize].is_valid();
+        is_wrapped.then_some(script)
+    }
+
     /// Calls `each` with every other file that loading `source_index` loads first:
     /// what the import records of its live parts load
     /// (`file_loaded_by_import`) and the files declaring the bindings those
@@ -614,13 +630,15 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                 Vec::with_capacity(parts_col.len());
             for (i, parts) in parts_col.iter().enumerate() {
                 let mut bits = bun_collections::AutoBitSet::init_empty(parts.len())?;
-                // The HTML loader's `ParseTask` builds its synthetic part 1 already
-                // live (so the JS-chunk visitor follows every embedded import record).
                 // `mark_file_live_for_tree_shaking` short-circuits for HTML and never
-                // walks its parts, so seed the bit here to preserve the old
-                // `Part::is_live = true` initializer.
-                if loaders.get(i).is_some_and(|l| *l == Loader::Html) && parts.len() > 1 {
-                    bits.set(1);
+                // walks its parts, so seed the parts of the HTML loader's `ParseTask` here
+                // (so the JS-chunk visitor follows every embedded import record).
+                if loaders.get(i).is_some_and(|l| *l == Loader::Html) {
+                    for (index, part) in parts.as_slice().iter().enumerate() {
+                        if index == 1 || !part.import_record_indices.is_empty() {
+                            bits.set(index);
+                        }
+                    }
                 }
                 parts_live.push(bits);
             }

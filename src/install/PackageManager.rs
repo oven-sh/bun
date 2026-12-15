@@ -1182,12 +1182,10 @@ fn configure_env_for_scripts_run(this: &mut PackageManager) -> Result<(), Error>
         FileSystem::get().top_level_dir(),
     )?;
 
-    let init_cwd_entry = this.env_mut().map.get_or_put_without_value(b"INIT_CWD")?;
-    if !init_cwd_entry.found_existing {
-        *init_cwd_entry.value_ptr = dot_env::HashTableValue {
-            value: Box::<[u8]>::from(without_trailing_sep(FileSystem::get().top_level_dir())),
-        };
-    }
+    this.env_mut().map.put_default(
+        b"INIT_CWD",
+        without_trailing_sep(FileSystem::get().top_level_dir()),
+    )?;
 
     // The resolver-tier
     // `FileSystem` mirrors `bun_paths::fs::FileSystem` for `top_level_dir`.

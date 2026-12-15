@@ -24,7 +24,6 @@ pub(crate) struct WorkspaceMap {
 
 type Map = StringArrayHashMap<Entry>;
 
-#[derive(Default)]
 pub struct Entry {
     pub(crate) name: Box<[u8]>,
     pub(crate) version: Option<Box<[u8]>>,
@@ -103,12 +102,7 @@ impl WorkspaceMap {
 
     /// `key` is the member's directory relative to the workspace root.
     fn insert(&mut self, key: &[u8], value: Entry) -> Result<(), bun_alloc::AllocError> {
-        let entry = self.map.get_or_put(key)?;
-        if !entry.found_existing {
-            *entry.key_ptr = Box::<[u8]>::from(key);
-        }
-        *entry.value_ptr = value;
-        Ok(())
+        self.map.put(key, value)
     }
 }
 

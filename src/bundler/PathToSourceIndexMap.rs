@@ -132,8 +132,8 @@ impl<V> ModuleMap<V> {
         Ok(self
             .namespaces
             .get_or_insert_default()
-            .get_or_put(namespace)?
-            .value_ptr)
+            .entry_ref(namespace)
+            .or_default())
     }
 
     pub(crate) fn entry_ref_keyed<'k>(
@@ -191,8 +191,7 @@ impl<V: Copy + Default> ModuleMap<V> {
     // Takes `&[u8]` (not `impl AsRef<[u8]>`)
     // to avoid E0283 inference ambiguity at `.into()` call sites in bundle_v2.
     pub(crate) fn put(&mut self, text: &[u8], value: V) -> Result<(), bun_alloc::AllocError> {
-        *self.files.get_or_put(text, None)?.value_ptr = value;
-        Ok(())
+        self.files.by_path.put(text, value)
     }
 
     /// Forgets the modules of `text` under every key loader.
@@ -210,13 +209,6 @@ impl<V: Copy + Default> ModuleMap<V> {
         value: V,
     ) -> Result<(), bun_alloc::AllocError> {
         self.put_keyed(path, None, value)
-    }
-
-    pub(crate) fn get_or_put_path(
-        &mut self,
-        path: &impl PathLike,
-    ) -> Result<GetOrPutResult<'_, V>, bun_alloc::AllocError> {
-        self.get_or_put_keyed(path, None)
     }
 
     pub(crate) fn remove_path(&mut self, path: &impl PathLike) -> bool {

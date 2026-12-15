@@ -453,7 +453,7 @@ impl Archiver {
             if in_the_way {
                 let path_to_use = first_sep.map_or(pathname, |sep| &pathname[..=sep]);
 
-                ctx.overwrite_list.get_or_put(path_to_use)?;
+                ctx.overwrite_list.insert(path_to_use, ());
             }
         }
 

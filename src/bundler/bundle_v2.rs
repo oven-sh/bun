@@ -287,14 +287,10 @@ impl<'a> BundleV2<'a> {
             _ => (Target::Browser, Target::ServerComponentsSsr),
         };
         for other in [Some(ta), separate_ssr.then_some(tb)].into_iter().flatten() {
-            let row = self
-                .graph
+            self.graph
                 .path_to_source_index_map(other)
-                .get_or_put_keyed(path, key_loader)
-                .expect("oom");
-            if !row.found_existing {
-                *row.value_ptr = source_index;
-            }
+                .entry_ref_keyed(path, key_loader)
+                .or_insert(source_index);
         }
     }
 
@@ -2406,11 +2402,11 @@ pub mod bv2_impl {
             let mut names: bun_collections::StringHashMap<(Loader, bool)> = Default::default();
             for (source, key_loader) in sources.iter().zip(key_loaders) {
                 let Some(loader) = *key_loader else { continue };
-                let name = names.get_or_put(source.path.pretty).expect("oom");
-                if !name.found_existing {
-                    *name.value_ptr = (loader, false);
-                } else if name.value_ptr.0 != loader {
-                    name.value_ptr.1 = true;
+                let name = names
+                    .entry_ref(source.path.pretty)
+                    .or_insert((loader, false));
+                if name.0 != loader {
+                    name.1 = true;
                 }
             }
             for (source, key_loader) in sources.iter().zip(key_loaders) {
@@ -4986,18 +4982,15 @@ pub mod bv2_impl {
                                     continue;
                                 }
 
-                                let gop = start
-                                    .css_entry_points
-                                    .get_or_put(record.source_index)
-                                    .expect("oom");
+                                let entry = start.css_entry_points.entry(record.source_index);
                                 if target != Target::Browser {
-                                    *gop.value_ptr = CssEntryPointMeta {
+                                    entry.insert(CssEntryPointMeta {
                                         imported_on_server: true,
-                                    };
-                                } else if !gop.found_existing {
-                                    *gop.value_ptr = CssEntryPointMeta {
+                                    });
+                                } else {
+                                    entry.or_insert(CssEntryPointMeta {
                                         imported_on_server: false,
-                                    };
+                                    });
                                 }
                             }
                         }
@@ -5225,16 +5218,10 @@ pub mod bv2_impl {
                     import_record
                         .flags
                         .insert(bun_ast::ImportRecordFlags::AT_ON_RESOLVE_PLUGINS);
-                    {
-                        let at_plugins = self
-                            .records_at_plugins
-                            .get_or_put(source_index)
-                            .expect("oom");
-                        if !at_plugins.found_existing {
-                            *at_plugins.value_ptr = Default::default();
-                        }
-                        at_plugins.value_ptr.pending += 1;
-                    }
+                    self.records_at_plugins
+                        .entry(source_index)
+                        .or_default()
+                        .pending += 1;
 
                     self.dispatch_resolve(jsc_api::JSBundler::MiniImportRecord {
                         kind: import_record.kind,
@@ -6811,15 +6798,14 @@ pub mod bv2_impl {
 
             let page_index = self.graph.input_files.len() as u32;
             {
-                let entry = self
+                let EntryRef::Vacant(entry) = self
                     .graph
                     .path_to_source_index_map(Target::Browser)
-                    .get_or_put_path(&path)
-                    .expect("oom");
-                if entry.found_existing {
+                    .entry_ref_keyed(&path, None)
+                else {
                     return false;
-                }
-                *entry.value_ptr = page_index;
+                };
+                entry.insert(page_index);
             }
             self.graph
                 .input_files
@@ -7611,7 +7597,7 @@ pub mod bv2_impl {
         Some(id)
     }
 
-    #[derive(Clone, Copy, Default)]
+    #[derive(Clone, Copy)]
     pub struct CssEntryPointMeta {
         /// When this is true, a stub file is added to the Server's IncrementalGraph
         pub imported_on_server: bool,

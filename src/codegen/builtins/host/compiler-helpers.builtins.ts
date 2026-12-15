@@ -344,6 +344,21 @@ export default b.declarations(
       uses: { ownGlobals: b.inspected },
       implementation: b.compiled("prelude/test-files", "askRunOfTestFile"),
     },
+    ...helpersIn("prelude/import-phases", {
+      loadModuleSource: { specifier: calledOrChanged, options: calledOrChanged, referrer: calledOrChanged },
+      throwWithoutModuleSource: { key: calledOrChanged },
+      importSourceByName: { specifier: calledOrChanged, options: calledOrChanged, referrer: calledOrChanged },
+    }),
+    importDeferredByName: {
+      args: { specifier: b.any, options: b.any, referrer: b.any },
+      returns: b.any,
+      capability: "js",
+      throws: true,
+      runsOnlyOperandCode: false,
+      runsUnseenCode: true,
+      uses: { specifier: [...calledOrChanged, b.loadedAsModule], options: calledOrChanged, referrer: calledOrChanged },
+      implementation: b.compiled("prelude/import-phases", "importDeferredByName"),
+    },
     ...helpersIn("prelude/decorators", {
       decorateClass: { decorators: calledOrChanged, target: changedOrReturned },
       decorateMethod: { decorators: calledOrChanged, target: calledOrChanged, key: usedAsKey },

@@ -1211,7 +1211,11 @@ impl Checker<'_, '_> {
                 ImportPhase::Defer => return None,
                 ImportPhase::Source if has_named_bindings => 18112,
                 ImportPhase::Source if import.default.is_none() => 18111,
-                ImportPhase::Source if !kind.supports_source_phase_imports() => 18113,
+                ImportPhase::Source
+                    if !self.is_in_compile_build(file) && !kind.supports_source_phase_imports() =>
+                {
+                    18113
+                }
                 // `getEmitSyntaxForModuleSpecifierExpression`
                 ImportPhase::Source
                     if self.files().emit_syntax_of_import(file) == ResolutionMode::Require =>

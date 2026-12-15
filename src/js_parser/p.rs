@@ -1465,29 +1465,21 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         )
     }
 
-    /// The dev server lowers only `import()` to its own loader. The printer would write another phase as the syntax itself, which a browser may not parse.
+    /// The dev server has no loader for `import.defer()`, and a browser may not parse the syntax itself.
     pub(crate) fn reject_phase_import_without_record_in_dev_server(
         &mut self,
         phase: bun_ast::ImportPhase,
         loc: bun_ast::Loc,
     ) {
-        if self.options.output_format != options::Format::InternalBakeDev {
-            return;
+        if self.options.output_format == options::Format::InternalBakeDev
+            && phase == bun_ast::ImportPhase::Defer
+        {
+            self.log().add_range_error(
+                Some(self.source),
+                js_lexer::range_of_identifier(self.source, loc),
+                b"Bundling deferred imports is not supported in the development server",
+            );
         }
-        let text: &[u8] = match phase {
-            bun_ast::ImportPhase::Evaluation => return,
-            bun_ast::ImportPhase::Defer => {
-                b"Bundling deferred imports is not supported in the development server"
-            }
-            bun_ast::ImportPhase::Source => {
-                b"Bundling source phase imports is not supported in the development server"
-            }
-        };
-        self.log().add_range_error(
-            Some(self.source),
-            js_lexer::range_of_identifier(self.source, loc),
-            text,
-        );
     }
 
     pub(crate) fn transpose_require_resolve(

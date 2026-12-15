@@ -426,7 +426,9 @@ import path from "./add.wasm";
 const mod = await import.source(path);
 ```
 
-[`--aot`](/compiler/compatibility) doesn't support `import source`, `import.source()` or `import.defer()` yet.
+With [`--aot`](/compiler/compatibility#webassembly), `import source`, `import.source()` and `import.defer()` don't have to be external. The executable holds what they import.
+
+The development server supports `import source` and `import.source()` of `.wasm` files, and reloads their importers when the file changes. It compiles the file of every `import source` before the page's code runs. So that code can run after `DOMContentLoaded`, as with top-level `await`. The development server doesn't support `import.defer()`. A production build of the same page follows the rules of `bun build` above.
 
 ---
 

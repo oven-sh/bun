@@ -732,6 +732,7 @@ function aborted(signal: AbortSignal, resource: object) {
     throw $ERR_INVALID_ARG_TYPE("resource", "object", resource);
   }
 
+  if (USES_THREADS) require("internal/threads").followSignal(signal);
   if (signal.aborted) {
     return Promise.$resolve();
   }

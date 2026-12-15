@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 0994b1447e653ca415d75f27c310972ebddbfaaac05520441740fbb517b3911c.
+// Written against that file with the SHA-256 568d475334ab37015bfdb4647602651c9d42727757d70be2badcc4627e081ab3.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -2306,6 +2306,7 @@ function Socket(this: $Node.Socket, options?: $Node.SocketOptions): void {
     this[khandlers] = OnreadHandlers;
   }
   if (signal) {
+    if (USES_THREADS) require("internal/threads").followSignal(signal);
     if (signal.aborted) {
       process.nextTick(destroyNT, this, $makeAbortError(undefined, { cause: signal.reason }));
     } else {

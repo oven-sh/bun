@@ -1389,6 +1389,43 @@ const cases = {
     server.close();
   },
 
+  async "a thread hears of an abort that a module has seen since the thread's own check"() {
+    const { EventEmitter, once } = require("node:events");
+    const fs = require("node:fs");
+    const { PassThrough } = require("node:stream");
+    const { aborted, promisify } = require("node:util");
+    const ignore = () => {};
+    const uses = {
+      setTimeout: signal => require("node:timers/promises").setTimeout(1e9, null, { signal }).catch(ignore),
+      once: signal => once(new EventEmitter(), "never", { signal }).catch(ignore),
+      stream: signal => new PassThrough({ signal }).on("error", ignore),
+      socket: signal => new (require("node:net").Socket)({ signal }).on("error", ignore),
+      aborted: signal => aborted(signal, uses),
+      stat: signal => fs.stat("missing", { signal }, ignore),
+      writeFile: signal => fs.promises.writeFile("unwritten", ["a"], { signal }).catch(ignore),
+      question(signal) {
+        const lines = require("node:readline").createInterface({ input: new PassThrough() });
+        promisify(lines.question).call(lines, "", { signal }).catch(ignore);
+      },
+    };
+    const heard = [];
+    for (const [name, use] of Object.entries(uses)) {
+      const controller = new AbortController();
+      await new Thread(signal => {
+        signal.throwIfAborted();
+        new Thread(() => controller.abort()).join();
+        use(signal);
+        signal.addEventListener("abort", () => heard.push(name));
+      }, controller.signal).asyncJoin();
+      // One that has not been told otherwise gets no event.
+      await new Thread(signal => {
+        use(signal);
+        signal.addEventListener("abort", () => heard.push("late " + name));
+      }, controller.signal).asyncJoin();
+    }
+    assert.deepStrictEqual(heard, Object.keys(uses));
+  },
+
   async "readable.map() to what other threads settle"() {
     const { Readable } = require("node:stream");
     const error = new Error("rejected");

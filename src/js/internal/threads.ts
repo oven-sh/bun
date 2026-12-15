@@ -17,6 +17,8 @@ const isOfAnotherThread: (value: unknown, owningThread?: number) => boolean = $n
   1,
 );
 const isOfEndedThread: (marked: object) => boolean = $newCppFunction("InternalThreads.cpp", "jsIsOfEndedThread", 1);
+/** Before reading `aborted` of the program's signal. Otherwise a `true` counts as told to the program, whose next listener gets no event. */
+const followSignal: (signal: unknown) => void = $newCppFunction("InternalThreads.cpp", "jsFollowSignal", 1);
 /** In a task of its event loop. */
 const callOnThreadOf: (object: object, callback: () => void) => void = $newCppFunction(
   "InternalThreads.cpp",
@@ -404,6 +406,7 @@ export default {
   takeOwnership,
   markAsOfThisThread,
   isOfAnotherThread,
+  followSignal,
   callOnThreadOf,
   leavesCallToItsThread,
   leavesCallToHeir,

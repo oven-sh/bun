@@ -138,8 +138,6 @@ use crate::fs::FilenameStoreAppender;
 use crate::node_fallbacks as NodeFallbackModules;
 use crate::package_json::{ESModule, Package, PackageJSON};
 use crate::tsconfig_json::TSConfigJSON;
-use crate::tsconfig_loader::{FollowedExtends, TSConfigLoader};
-use bun_options_types::tsconfig::ConfigOrigin;
 
 pub use crate::data_url::DataURL;
 pub use crate::dir_info as DirInfo;
@@ -761,13 +759,8 @@ impl<'a> Resolver<'a> {
             return MatchStatus::NotFound;
         };
         match self.match_paths_of_dir(dir_info, import_path, kind, out) {
-            Some(it)
-                if !Self::is_catch_all_of_shared_base(&it, it.paths_origin, import_path, out)
-                    || !self.is_installed(import_path, kind, dir_info, WrittenIn::Code) =>
-            {
-                MatchStatus::Success
-            }
-            _ => MatchStatus::NotFound,
+            Some(_) => MatchStatus::Success,
+            None => MatchStatus::NotFound,
         }
     }
 
@@ -1803,14 +1796,14 @@ impl<'a> Resolver<'a> {
                     development: result.jsx.development,
                     ..Default::default()
                 });
-                result.ts_config = own.settings;
+                result.ts_config = own.settings();
             } else if let Some(tsconfig) = (self.enclosing_tsconfig_json(dir))
                 // Unlike in esbuild: with none of its own, it has that of the project that links to it, as in tsc and `bun run`.
                 .filter(|it| !found_at.starts_with(Fs::Path::init(&it.abs_path).source_dir()))
                 .or_else(|| self.enclosing_tsconfig_json(found_in))
             {
                 result.jsx = tsconfig.merge_jsx(core::mem::take(&mut result.jsx));
-                result.ts_config = tsconfig.settings;
+                result.ts_config = tsconfig.settings();
             }
         }
 
@@ -2398,10 +2391,10 @@ impl<'a> Resolver<'a> {
         for dir in [self.real_dir_of_preserved_link(dir_info), Some(dir_info)] {
             if let Some(dir) = dir
                 && let Some(tsconfig) = self.enclosing_tsconfig_json(dir)
-                && let Some(origin) =
-                    self.load_via_tsconfig(&tsconfig, import_path, kind, as_written, out)
+                && (self.load_via_tsconfig(&tsconfig, import_path, kind, as_written, out))
+                    .is_success()
             {
-                if !Self::tsconfig_yields_to_packages(&tsconfig, origin, dir, import_path, out)
+                if !Self::tsconfig_yields_to_packages(&tsconfig, dir, import_path, out)
                     || !self.is_installed(import_path, kind, dir_info, written_in)
                 {
                     self.keep_behind_preserved_link(dir_info, out);
@@ -2424,7 +2417,6 @@ impl<'a> Resolver<'a> {
         (self.load_package(import_path, kind, dir_info, no_install, written_in, out)).is_success()
     }
 
-    /// Where the option that led to `out` is stated.
     fn load_via_tsconfig(
         &mut self,
         tsconfig: &TSConfigJSON,
@@ -2432,13 +2424,13 @@ impl<'a> Resolver<'a> {
         kind: ast::ImportKind,
         as_written: bool,
         out: &mut MatchResult,
-    ) -> Option<ConfigOrigin> {
+    ) -> MatchStatus {
         // Try path substitutions first
         if tsconfig.paths.count() > 0
             && (self.match_tsconfig_paths(tsconfig, import_path, kind, as_written, out))
                 .is_success()
         {
-            return Some(tsconfig.paths_origin);
+            return MatchStatus::Success;
         }
 
         // Try looking up the path relative to the base URL
@@ -2452,34 +2444,18 @@ impl<'a> Resolver<'a> {
             )
             && self.load_as_file_or_directory(abs, kind, out).is_success()
         {
-            return Some(tsconfig.base_url_origin);
+            return MatchStatus::Success;
         }
-        None
-    }
-
-    /// A shared config's `"baseUrl": "."` leads "react" to the "react.json" beside it, which tsc passes over.
-    fn is_catch_all_of_shared_base(
-        tsconfig: &TSConfigJSON,
-        origin: ConfigOrigin,
-        import_path: &[u8],
-        found: &MatchResult,
-    ) -> bool {
-        origin == ConfigOrigin::SharedBase
-            && !is_typescript_path(found.path_pair.primary.text())
-            && !tsconfig.has_paths_key_for(import_path)
+        MatchStatus::NotFound
     }
 
     /// Whether the package that Node.js would load goes before what `tsconfig` has `found`.
     fn tsconfig_yields_to_packages(
         tsconfig: &TSConfigRef,
-        origin: ConfigOrigin,
         dir_info: DirInfoRef,
         import_path: &[u8],
         found: &MatchResult,
     ) -> bool {
-        if Self::is_catch_all_of_shared_base(tsconfig, origin, import_path, found) {
-            return true;
-        }
         // esbuild has no tsconfig.json inside node_modules at all, but Bun programs rely on it there.
         if !dir_info.is_inside_node_modules() {
             return false;
@@ -3629,6 +3605,66 @@ impl<'a> Resolver<'a> {
             };
             self.load_as_file_or_directory(resolved, kind, out)
         }
+    }
+
+    pub(crate) fn parse_tsconfig(
+        &mut self,
+        file: &[u8],
+        dirname_fd: FD,
+    ) -> crate::CrateResult<Option<Box<TSConfigJSON>>> {
+        // Since tsconfig.json is cached permanently, in our DirEntries cache
+        // we must use the global allocator
+        let contents = crate::cache::Fs::read_file_and_close(file, dirname_fd)?;
+        self.parse_tsconfig_contents(file, contents)
+    }
+
+    fn parse_tsconfig_contents(
+        &mut self,
+        file: &[u8],
+        contents: Vec<u8>,
+    ) -> crate::CrateResult<Option<Box<TSConfigJSON>>> {
+        // The file name needs to be persistent because it can have errors
+        // and if those errors need to print the filename
+        // then it will be undefined memory if we parse another tsconfig.json later
+        let key_path = self
+            .fs()
+            .dirname_store
+            .append_slice(file)
+            .expect("unreachable");
+
+        // `TSConfigJSON` owns copies of every field, so the bytes drop with `source`.
+        let source = bun_ast::Source::init_path_string_owned(key_path, contents);
+        let file_dir = source.path.source_dir();
+
+        let mut result = match TSConfigJSON::parse(self.log, &source, &mut self.caches.json)? {
+            Some(r) => r,
+            None => return Ok(None),
+        };
+
+        // `baseUrl` can be longer than a path buffer. Joins against it are checked, so a long one never matches.
+        let in_file_dir = |path: &[u8]| -> Box<[u8]> {
+            let parts = [bun_core::top_level_dir(), file_dir, path];
+            resolve_keeping_sep(&parts).as_bytes().into()
+        };
+        if result.has_base_url() {
+            // this might leak
+            if !bun_paths::is_absolute(&result.base_url) {
+                result.base_url = in_file_dir(&result.base_url);
+            }
+        }
+
+        if result.paths.count() > 0
+            && (result.base_url_for_paths.is_empty()
+                || !bun_paths::is_absolute(&result.base_url_for_paths))
+        {
+            // this might leak
+            result.base_url_for_paths = in_file_dir(&result.base_url);
+        }
+
+        // NOTE: return the `Box` so the caller (`dir_info_uncached`) takes
+        // ownership — intermediate configs in an extends-chain are dropped,
+        // the final one is interned into the DirInfo cache.
+        Ok(Some(result))
     }
 
     /// One of them may not exist.
@@ -5381,9 +5417,8 @@ impl<'a> Resolver<'a> {
             .package_json
             .or_else(|| parent.and_then(|parent_| parent_.package_json_for_module_type));
 
-        let is_auto_installed = package_id.is_some()
-            || parent.is_some_and(|it| it.flags.contains(DirInfo::Flag::IsAutoInstalled));
-        (info.flags).set_present(DirInfo::Flag::IsAutoInstalled, is_auto_installed);
+        // A directory is cached even if its tsconfig.json fails to load.
+        let mut loaded = Ok(());
 
         // Record if this directory has a tsconfig.json or jsconfig.json file
         if self.opts.load_tsconfig_json {
@@ -5413,20 +5448,16 @@ impl<'a> Resolver<'a> {
                 } else {
                     FD::ZERO
                 };
-                let is_of_dependency =
-                    info.is_node_modules() || info.is_inside_node_modules() || is_auto_installed;
+                let is_of_dependency = info.is_node_modules() || info.is_inside_node_modules();
                 // It is for the resolvers that read it. What is wrong with it is not an error of
                 // one that reads another in its place.
                 let is_ignored = is_of_dependency || self.opts.overrides_tsconfig();
                 let _ignored = is_ignored.then(|| self.log.set_for_scope(bun_ast::Log::init()));
-                let follows = match is_of_dependency {
-                    true => FollowedExtends::PlainChain,
-                    false => FollowedExtends::All,
-                };
-                let tsconfig = self.parse_tsconfig(tsconfigpath, fd, follows);
-                // A leaked Box, interned into DirInfo: it outlives the resolver.
-                info.tsconfig_json = tsconfig.map(|it| &*Box::leak(it));
-                info.enclosing_tsconfig_json = info.tsconfig_json;
+                loaded = self.load_tsconfig(tsconfigpath, fd).map(|tsconfig| {
+                    // A leaked Box, interned into DirInfo: it outlives the resolver.
+                    info.tsconfig_json = tsconfig.map(|it| &*Box::leak(it));
+                    info.enclosing_tsconfig_json = info.tsconfig_json;
+                });
             }
         }
 
@@ -5444,36 +5475,131 @@ impl<'a> Resolver<'a> {
         }
 
         // If another thread cached the directory meanwhile, the value with a package ID wins.
-        Ok(self.dir_cache.put(result, info, package_id.is_some())?)
+        let info = self.dir_cache.put(result, info, package_id.is_some())?;
+        loaded.map(|()| info)
     }
 
-    /// `None`: the log says why.
-    fn parse_tsconfig(
+    /// The configuration file at `tsconfigpath`, with what it inherits from those that it extends.
+    fn load_tsconfig(
         &mut self,
-        file: &[u8],
-        dirname_fd: FD,
-        follows: FollowedExtends,
-    ) -> Option<Box<TSConfigJSON>> {
-        let pretty = bun_core::fmt::quote(file);
-        match crate::cache::Fs::read_file_and_close(file, dirname_fd) {
-            Ok(contents) => {
-                let mut loader = TSConfigLoader::new(self.log, &mut self.caches.json);
-                loader.follows = follows;
-                return loader.load(file, &contents);
+        tsconfigpath: &[u8],
+        fd: FD,
+    ) -> crate::CrateResult<Option<Box<TSConfigJSON>>> {
+        let parsed_tsconfig: Option<Box<TSConfigJSON>> = match self.parse_tsconfig(tsconfigpath, fd)
+        {
+            Ok(v) => v,
+            Err(err) => {
+                let pretty = tsconfigpath;
+                if err == crate::Error::Sys(bun_errno::SystemErrno::ENOENT) {
+                    let _ = self.log.add_error_fmt(
+                        None,
+                        bun_ast::Loc::EMPTY,
+                        format_args!("Cannot find tsconfig file {}", bun_core::fmt::quote(pretty)),
+                    );
+                } else if err != crate::Error::ParseErrorAlreadyLogged
+                    && err != crate::Error::Sys(bun_errno::SystemErrno::EISDIR)
+                {
+                    let _ = self.log.add_error_fmt(
+                        None,
+                        bun_ast::Loc::EMPTY,
+                        format_args!(
+                            "Cannot read file {}: {}",
+                            bun_core::fmt::quote(pretty),
+                            bstr::BStr::new(err.name())
+                        ),
+                    );
+                }
+                None
             }
-            Err(crate::Error::Sys(bun_errno::SystemErrno::EISDIR)) => {}
-            Err(crate::Error::Sys(bun_errno::SystemErrno::ENOENT)) => self.log.add_error_fmt(
-                None,
-                bun_ast::Loc::EMPTY,
-                format_args!("Cannot find tsconfig file {pretty}"),
-            ),
-            Err(err) => self.log.add_error_fmt(
-                None,
-                bun_ast::Loc::EMPTY,
-                format_args!("Cannot read file {pretty}: {}", err.name()),
-            ),
+        };
+        self.follow_tsconfig_extends(parsed_tsconfig)
+    }
+
+    fn follow_tsconfig_extends(
+        &mut self,
+        parsed_tsconfig: Option<Box<TSConfigJSON>>,
+    ) -> crate::CrateResult<Option<Box<TSConfigJSON>>> {
+        if let Some(mut current) = parsed_tsconfig {
+            // With `current`, a chain of up to 64 configs.
+            let mut parent_configs: BoundedArray<Box<TSConfigJSON>, 63> = BoundedArray::default();
+            while !current.extends.is_empty() {
+                let extended = resolve_keeping_sep(&[&current.abs_path, b"..", &current.extends]);
+                let parent_config_maybe = match self.parse_tsconfig(&extended, FD::INVALID) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        let _ = self.log.add_debug_fmt(
+                            None,
+                            bun_ast::Loc::EMPTY,
+                            format_args!(
+                                "{} loading tsconfig.json extends {}",
+                                bstr::BStr::new(err.name()),
+                                bun_core::fmt::quote(&extended)
+                            ),
+                        );
+                        break;
+                    }
+                };
+                if let Some(parent_config) = parent_config_maybe {
+                    parent_configs.append(core::mem::replace(&mut current, parent_config))?;
+                } else {
+                    break;
+                }
+            }
+
+            let has_unread_base = current.has_extends;
+            let mut merged_config = current;
+            // starting from the base config (end of the list)
+            // successively apply the inheritable attributes to the next config
+            while let Some(mut parent_config) = parent_configs.pop() {
+                let mc = &mut *merged_config;
+                mc.emit_decorator_metadata =
+                    mc.emit_decorator_metadata || parent_config.emit_decorator_metadata;
+                // An unread base may have "emitDecoratorMetadata", and without that, experimental decorators silently skip injection.
+                if !has_unread_base && let Some(v) = parent_config.experimental_decorators {
+                    mc.experimental_decorators = Some(v);
+                }
+                if let Some(v) = parent_config.use_define_for_class_fields {
+                    mc.use_define_for_class_fields = Some(v);
+                }
+                if !parent_config.base_url.is_empty() {
+                    mc.base_url = core::mem::take(&mut parent_config.base_url);
+                }
+                mc.jsx = parent_config.merge_jsx(mc.jsx.clone());
+                mc.jsx_flags.insert_all(parent_config.jsx_flags);
+
+                if let Some(value) = parent_config.preserve_imports_not_used_as_values {
+                    mc.preserve_imports_not_used_as_values = Some(value);
+                }
+                if let Some(value) = parent_config.preserve_value_imports {
+                    mc.preserve_value_imports = Some(value);
+                }
+                mc.abs_path = core::mem::take(&mut parent_config.abs_path);
+
+                // TypeScript replaces paths across extends (child overrides parent
+                // entirely), so when a more-specific config defines paths, replace
+                // rather than merge. base_url_for_paths is set whenever the paths
+                // key is present in the JSON (even if empty), so it discriminates
+                // "not defined" from "defined as {}" — the latter clears inherited
+                // paths per TypeScript semantics.
+                if !parent_config.base_url_for_paths.is_empty() {
+                    // The previous merged_config.paths is being replaced;
+                    // dropping the map frees the values automatically, so the
+                    // PathsMap from the deeper config doesn't leak.
+                    mc.paths = core::mem::take(&mut parent_config.paths);
+                    mc.base_url_for_paths = core::mem::take(&mut parent_config.base_url_for_paths);
+                } else {
+                    // paths were not moved to merged_config, so they're still owned
+                    // by parent_config. base_url_for_paths.len == 0 implies the map
+                    // is empty (it's only set when the `paths` key is present in the
+                    // JSON), so this is a no-op but documents the ownership.
+                    // (Drop handles parent_config.paths.)
+                }
+                // `destroy` logs what tsconfig-extends-leak.test.ts counts.
+                TSConfigJSON::destroy(parent_config);
+            }
+            return Ok(Some(merged_config));
         }
-        None
+        Ok(None)
     }
 
     /// `opts.tsconfig_override`, which this resolver and its workers read in place of the
@@ -5493,16 +5619,15 @@ impl<'a> Resolver<'a> {
         if let Some(raw) = &self.opts.tsconfig_raw {
             let path =
                 bun_paths::Path::from_parts(&[bun_core::top_level_dir(), b"<tsconfig.json>"]);
-            let mut loader = TSConfigLoader::new(self.log, &mut self.caches.json);
-            loader.follows = FollowedExtends::All;
-            return loader.load(&path, raw);
+            let parsed = self.parse_tsconfig_contents(&path, raw.to_vec()).ok()?;
+            return self.follow_tsconfig_extends(parsed).ok().flatten();
         }
         let mut path = bun_paths::Path::from(self.opts.tsconfig_override.as_deref()?);
         // As for `tsc -p`, and for the type check.
         if bun_sys::directory_exists_at(FD::cwd(), &path).unwrap_or(false) {
             path.resolve_in_place(&[b"tsconfig.json"]);
         }
-        self.parse_tsconfig(&path, FD::INVALID, FollowedExtends::All)
+        self.load_tsconfig(&path, FD::INVALID).ok().flatten()
     }
 
     /// The `compilerOptions` that decide how the TypeScript file at `path` becomes JavaScript, if it is in a package with
@@ -5556,10 +5681,8 @@ impl<'a> Resolver<'a> {
             return None;
         }
         let stated = manifests.into_iter().find_map(|manifest| {
-            let file = manifest.source.path.text;
-            let contents = crate::cache::Fs::read_file_and_close(file, FD::INVALID).ok()?;
-            let parsed = TSConfigLoader::new(self.log, &mut self.caches.json).load(file, &contents);
-            parsed.filter(|it| it.has_compiler_options)
+            let parsed = self.parse_tsconfig(manifest.source.path.text, FD::INVALID);
+            parsed.ok().flatten().filter(|it| it.has_compiler_options)
         });
         Some(Arc::from(stated.unwrap_or_default()))
     }

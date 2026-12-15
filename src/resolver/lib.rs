@@ -26,7 +26,6 @@ mod import_meta_glob;
 pub mod node_fallbacks;
 pub mod package_json;
 pub mod tsconfig_json;
-pub mod tsconfig_loader;
 
 pub use error::Error;
 pub use error::Result as CrateResult;

@@ -2064,7 +2064,6 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
             runtime: jsx_runtime.map_or(prev.runtime, resolve_jsx_runtime),
             development: false,
             side_effects: opts.jsx_side_effects,
-            is_explicit: true,
         });
     }
 

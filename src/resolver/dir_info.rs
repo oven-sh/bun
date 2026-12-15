@@ -160,8 +160,6 @@ bitflags::bitflags! {
         const IsBrowserScope    = 1 << 3;
         /// This directory has files that the "paths" or "baseUrl" of its installed package are for
         const HasPackageSources = 1 << 4;
-        /// This directory is, or is in, a package that auto-install provides
-        const IsAutoInstalled   = 1 << 5;
     }
 }
 impl Flags {

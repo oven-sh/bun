@@ -508,6 +508,13 @@ fn jsx_pragma_from_resolver(
     src.clone()
 }
 
+/// D042: types unified — delegate to the resolver's own
+/// `TSConfigJSON::merge_jsx` (5-field conditional copy keyed on `jsx_flags`).
+#[inline]
+fn merge_tsconfig_jsx_into(tsconfig: &TSConfigJSON, out: &mut crate::options_impl::jsx::Pragma) {
+    *out = tsconfig.merge_jsx(core::mem::take(out));
+}
+
 impl<'a> Transpiler<'a> {
     /// Configures JSX, decorators and class fields from the top-level directory's `tsconfig.json`.
     pub fn configure_from_tsconfig(&mut self) {
@@ -517,12 +524,12 @@ impl<'a> Transpiler<'a> {
             if let Some(tsconfig) = self.resolver.tsconfig_json(root_dir) {
                 // If we don't explicitly pass JSX, try to get it from the root tsconfig
                 if self.options.transform_options.jsx.is_none() {
-                    self.options.jsx = tsconfig.merge_jsx(options::jsx::Pragma {
+                    self.options.jsx = options::jsx::Pragma {
                         side_effects: self.options.jsx.side_effects,
-                        ..Default::default()
-                    });
+                        ..jsx_pragma_from_resolver(&tsconfig.jsx)
+                    };
                 }
-                self.options.ts_config = tsconfig.settings;
+                self.options.ts_config = tsconfig.settings();
             }
         }
     }
@@ -531,8 +538,8 @@ impl<'a> Transpiler<'a> {
     pub(crate) fn configure_virtual_module(&mut self, result: &mut bun_resolver::Result<'_>) {
         result.jsx = self.options.jsx.clone();
         if let Some(Some(tsconfig)) = self.resolver.tsconfig_override() {
-            tsconfig.apply_jsx_to(&mut result.jsx);
-            result.ts_config = tsconfig.settings;
+            merge_tsconfig_jsx_into(&tsconfig, &mut result.jsx);
+            result.ts_config = tsconfig.settings();
         }
         result.jsx.development = self.options.forced_jsx_development();
     }
@@ -591,7 +598,7 @@ impl<'a> Transpiler<'a> {
                 };
 
                 if let Some(tsconfig) = self.resolver.tsconfig_json(dir_info) {
-                    tsconfig.apply_jsx_to(&mut self.options.jsx);
+                    merge_tsconfig_jsx_into(&tsconfig, &mut self.options.jsx);
                 }
 
                 // Copy the listing's basenames out under the `entries` lock,
@@ -718,7 +725,7 @@ impl ParseOptions<'_, '_> {
             development: self.jsx.development,
             ..Default::default()
         });
-        self.ts_config = own.settings;
+        self.ts_config = own.settings();
     }
 }
 

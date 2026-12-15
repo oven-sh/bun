@@ -1482,31 +1482,6 @@ describe.concurrent("auto-install of a package whose tarball ships a node_module
   });
 });
 
-test.concurrent.each([
-  ["./base.json", "", "baseUrl"],
-  ["./base.json", "lib/", "baseUrl"],
-  ["./base", "", "1.0.0"],
-  ["./base", "lib/", "1.0.0"],
-  [["./base.json"], "", "1.0.0"],
-])('an auto-installed package only "extends" an exact path: %j in %j', async (base, folder, version) => {
-  using registry = fixtureRegistry();
-  const files = {
-    "package/package.json": JSON.stringify({ name: "pkg", version: "1.0.0", dependencies: { "no-deps": "1.0.0" } }),
-    "package/index.js": `require("./${folder}log.js");`,
-    [`package/${folder}tsconfig.json`]: JSON.stringify({ extends: base }),
-    [`package/${folder}base.json`]: JSON.stringify({ compilerOptions: { baseUrl: "." } }),
-    [`package/${folder}log.js`]: `console.log(require("no-deps").version);`,
-    [`package/${folder}no-deps.js`]: `exports.version = "baseUrl";`,
-  };
-  using dir = tempDir("autoinstall-tsconfig-extends", {
-    "index.js": `require("pkg");`,
-    "package.json": JSON.stringify({ dependencies: { pkg: "./pkg.tgz" } }),
-    "pkg.tgz": Buffer.from(await new Bun.Archive(files, { compress: "gzip" }).bytes()),
-    "bunfig.toml": registry.bunfig,
-  });
-  expect(await runAutoInstall(String(dir), "index.js")).toEqual({ stdout: `${version}\n`, stderr: "", exitCode: 0 });
-});
-
 test.concurrent("--install=fallback to install missing packages", async () => {
   using registry = fixtureRegistry();
   using dir = tempDir("autoinstall-fallback", {

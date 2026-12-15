@@ -22,8 +22,6 @@ pub struct CodeOptions {
     pub transpiles_by_working_directory: bool,
     pub allows_es_module_mark: bool,
     pub jsx: JsxSettings,
-    /// `Pragma::is_explicit` of `bun_options_types`.
-    pub is_jsx_explicit: bool,
     pub forced_jsx_development: Option<bool>,
     pub mocks_any_file: bool,
     pub follows_paths_to_functions_of_other_files: bool,
@@ -69,7 +67,6 @@ impl CodeOptions {
             transpiles_by_working_directory: false,
             allows_es_module_mark: false,
             jsx: JsxSettings::default(),
-            is_jsx_explicit: false,
             forced_jsx_development: None,
             mocks_any_file: false,
             follows_paths_to_functions_of_other_files: false,

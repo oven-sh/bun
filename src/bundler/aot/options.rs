@@ -252,7 +252,6 @@ fn code_options(input: &OptionsInput<'_, '_, '_>) -> CodeOptions {
     .collect();
 
     code.jsx = jsx_settings(&options.jsx);
-    code.is_jsx_explicit = options.jsx.is_explicit;
     code.forced_jsx_development = Some(options.forced_jsx_development());
     code
 }

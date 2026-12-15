@@ -244,9 +244,9 @@ describe.concurrent("bun run", () => {
               ]);
 
               if (withLogLevel) {
-                expect(stderr.trim()).toContain('Cannot find base config file "!!!bad!!!"');
+                expect(stderr.trim()).toContain("ENOENT loading tsconfig.json extends");
               } else {
-                expect(stderr.trim()).not.toContain('Cannot find base config file "!!!bad!!!"');
+                expect(stderr.trim()).not.toContain("ENOENT loading tsconfig.json extends");
               }
 
               expect(stdout).toBe("hi\n");

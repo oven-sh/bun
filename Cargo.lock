@@ -1620,6 +1620,7 @@ dependencies = [
  "bun_watcher",
  "bun_zstd",
  "const_format",
+ "enumset",
  "libc",
  "scopeguard",
  "strum",

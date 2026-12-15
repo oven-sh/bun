@@ -1,14 +1,15 @@
-use crate::resolve_keeping_sep;
-use crate::tsconfig_loader::{FollowedExtends, TSConfigLoader};
-use bun_ast::E::{JsonValue, ObjectJSON, PropertyJSON};
 use bun_collections::ArrayHashMap;
 use bun_core::strings;
 use bun_js_parser::lexer as js_lexer;
-use bun_options_types::tsconfig::{ConfigOrigin, TSConfig, TSConfigJSX, TSJSX};
+use bun_options_types::tsconfig::TSConfig;
 use bun_parsers::json_parser;
 use bun_paths::portable::{self, from_portable_rooted};
 use bun_sys::converted_spelling;
+use enumset::{EnumSet, EnumSetType};
 
+// D042: `options::jsx::{Pragma, Runtime, ImportSource, RUNTIME_MAP, ...}` is
+// the canonical `bun_options_types::jsx` module. `merge_jsx` uses
+// `JsxFieldSet` (not emptiness) to track was-set.
 pub mod options {
     pub use bun_options_types::jsx;
 }
@@ -122,19 +123,33 @@ impl JsonCache {
 // Both keys and values are owned (`Box`/`Vec`) and freed when the map drops.
 pub(crate) type PathsMap = ArrayHashMap<Box<[u8]>, Vec<Box<[u8]>>>;
 
-#[derive(Default)]
+// Hand-listed Pragma fields actually used below.
+#[derive(EnumSetType, Debug)]
+pub(crate) enum JsxField {
+    Factory,
+    Fragment,
+    ImportSource,
+    Runtime,
+    Development,
+}
+
+pub(crate) type JsxFieldSet = EnumSet<JsxField>;
+
 pub struct TSConfigJSON {
     pub(crate) abs_path: Box<[u8]>,
 
     /// The absolute path of "compilerOptions.baseUrl"
     pub(crate) base_url: Box<[u8]>,
-    pub(crate) base_url_origin: ConfigOrigin,
 
-    /// The directory of the file that has "paths", and empty if none has. This
+    /// This is used if "Paths" is non-nil. It's equal to "BaseURL" except if
+    /// "BaseURL" is missing, in which case it is as if "BaseURL" was ".". This
     /// is to implement the "paths without baseUrl" feature from TypeScript 4.1.
     /// More info: https://github.com/microsoft/TypeScript/issues/31869
     pub(crate) base_url_for_paths: Box<[u8]>,
 
+    pub(crate) extends: Box<[u8]>,
+    /// Also if it is an array or inside node_modules, where `extends` is empty.
+    pub(crate) has_extends: bool,
     /// The verbatim values of "compilerOptions.paths". The keys are patterns to
     /// match and the values are arrays of fallback paths to search. Each key and
     /// each fallback path can optionally have a single "*" wildcard character.
@@ -143,12 +158,17 @@ pub struct TSConfigJSON {
     /// module-style path names and the fallback paths are relative to the
     /// "baseUrl" value in the "tsconfig.json" file.
     pub(crate) paths: PathsMap,
-    pub(crate) paths_origin: ConfigOrigin,
 
-    jsx_settings: TSConfigJSX,
-    /// Without what shared bases say.
-    jsx_of_project: TSConfigJSX,
-    pub settings: TSConfig,
+    pub jsx: options::jsx::Pragma,
+    pub(crate) jsx_flags: JsxFieldSet,
+
+    pub preserve_imports_not_used_as_values: Option<bool>,
+    pub preserve_value_imports: Option<bool>,
+
+    pub emit_decorator_metadata: bool,
+    pub experimental_decorators: Option<bool>,
+    /// `None` = unset (keeps native [[Define]] class-field semantics).
+    pub use_define_for_class_fields: Option<bool>,
     pub(crate) has_compiler_options: bool,
 }
 
@@ -156,6 +176,43 @@ pub(crate) struct PathsWildcardMatch<'a> {
     pub(crate) prefix: &'a [u8],
     pub(crate) suffix: &'a [u8],
     pub(crate) original_paths: &'a [Box<[u8]>],
+}
+
+impl Default for TSConfigJSON {
+    fn default() -> Self {
+        Self {
+            abs_path: Box::default(),
+            base_url: Box::default(),
+            base_url_for_paths: Box::default(),
+            extends: Box::default(),
+            has_extends: false,
+            paths: PathsMap::default(),
+            jsx: options::jsx::Pragma::default(),
+            jsx_flags: JsxFieldSet::empty(),
+            preserve_imports_not_used_as_values: None,
+            preserve_value_imports: None,
+            emit_decorator_metadata: false,
+            experimental_decorators: None,
+            use_define_for_class_fields: None,
+            has_compiler_options: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ImportsNotUsedAsValue {
+    Preserve,
+    Err,
+    Remove,
+    Invalid,
+}
+
+bun_core::comptime_string_map! {
+    pub(crate) static IMPORTS_NOT_USED_AS_VALUE_LIST: ImportsNotUsedAsValue = {
+        b"preserve" => ImportsNotUsedAsValue::Preserve,
+        b"error" => ImportsNotUsedAsValue::Err,
+        b"remove" => ImportsNotUsedAsValue::Remove,
+    };
 }
 
 // Hidden by default, enabled via `BUN_DEBUG_alloc=1`. Tests count `new(TSConfigJSON)` /
@@ -183,10 +240,6 @@ impl TSConfigJSON {
 
     pub(crate) fn has_base_url(&self) -> bool {
         !self.base_url.is_empty()
-    }
-
-    pub(crate) fn is_inside_node_modules(&self) -> bool {
-        crate::fs::Path::init(&self.abs_path).is_node_module()
     }
 
     pub(crate) fn abs_base_url_for_paths(&self) -> &[u8] {
@@ -238,40 +291,104 @@ impl TSConfigJSON {
                 .is_some_and(|it| !it.prefix.is_empty() || !it.suffix.is_empty())
     }
 
-    pub fn apply_jsx_to(&self, options: &mut options::jsx::Pragma) {
-        match options.is_explicit {
-            true => self.jsx_of_project.apply_to(options),
-            false => self.jsx_settings.apply_to(options),
+    pub(crate) fn is_inside_node_modules(&self) -> bool {
+        crate::fs::Path::init(&self.abs_path).is_node_module()
+    }
+
+    pub fn settings(&self) -> TSConfig {
+        TSConfig {
+            emit_decorator_metadata: Some(self.emit_decorator_metadata),
+            experimental_decorators: self.experimental_decorators,
+            preserve_imports_not_used_as_values: self.preserve_imports_not_used_as_values,
+            preserve_value_imports: self.preserve_value_imports,
+            use_define_for_class_fields: self.use_define_for_class_fields,
         }
     }
 
-    pub fn merge_jsx(&self, mut current: options::jsx::Pragma) -> options::jsx::Pragma {
-        self.apply_jsx_to(&mut current);
-        current
+    pub fn merge_jsx(&self, current: options::jsx::Pragma) -> options::jsx::Pragma {
+        let mut out = current;
+
+        if self.jsx_flags.contains(JsxField::Factory) {
+            out.factory = self.jsx.factory.clone();
+        }
+
+        if self.jsx_flags.contains(JsxField::Fragment) {
+            out.fragment = self.jsx.fragment.clone();
+        }
+
+        if self.jsx_flags.contains(JsxField::ImportSource) {
+            out.import_source = self.jsx.import_source.clone();
+        }
+
+        if self.jsx_flags.contains(JsxField::Runtime) {
+            out.runtime = self.jsx.runtime;
+        }
+
+        if self.jsx_flags.contains(JsxField::Development) {
+            out.development = self.jsx.development;
+        }
+
+        out
     }
 
-    fn apply_extended_config(&mut self, mut base: Box<Self>) {
-        use core::mem::take;
-        if base.has_base_url() {
-            self.base_url = take(&mut base.base_url);
-            self.base_url_origin = base.base_url_origin;
+    /// Support ${configDir}, but avoid allocating when possible.
+    ///
+    /// https://github.com/microsoft/TypeScript/issues/57485
+    ///
+    /// https://www.typescriptlang.org/docs/handbook/release-notes/typescript-5-5.html#the-configdir-template-variable-for-configuration-files
+    ///
+    /// https://github.com/oven-sh/bun/issues/11752
+    ///
+    // Note that the way tsc does this is slightly different. They replace
+    // "${configDir}" with "./" and then convert it to an absolute path sometimes.
+    // We convert it to an absolute path during module resolution, so we shouldn't need to do that here.
+    // https://github.com/microsoft/TypeScript/blob/ef802b1e4ddaf8d6e61d6005614dd796520448f8/src/compiler/commandLineParser.ts#L3243-L3245
+    fn str_replacing_templates(input: Box<[u8]>, source: &bun_ast::Source) -> Box<[u8]> {
+        const TEMPLATE: &[u8] = b"${configDir}";
+        let mut remaining: &[u8] = &input;
+        let mut string_builder = bun_core::StringBuilder {
+            len: 0,
+            cap: 0,
+            ptr: None,
+        };
+        let config_dir = source.path.source_dir();
+
+        // There's only one template variable we support, so we can keep this simple for now.
+        while let Some(index) = strings::index_of(remaining, TEMPLATE) {
+            string_builder.count(&remaining[..index]);
+            string_builder.count(config_dir);
+            remaining = &remaining[index + TEMPLATE.len()..];
         }
-        if !base.base_url_for_paths.is_empty() {
-            self.paths = take(&mut base.paths);
-            self.paths_origin = base.paths_origin;
-            self.base_url_for_paths = take(&mut base.base_url_for_paths);
+
+        // If we didn't find any template variables, return the original string without allocating.
+        if remaining.len() == input.len() {
+            return input;
         }
-        (self.jsx_settings).apply_extended_config(take(&mut base.jsx_settings));
-        (self.jsx_of_project).apply_extended_config(take(&mut base.jsx_of_project));
-        self.settings.apply_extended_config(base.settings);
-        Self::destroy(base);
+
+        string_builder.count_z(remaining);
+        string_builder.allocate();
+
+        remaining = &input;
+        while let Some(index) = strings::index_of(remaining, TEMPLATE) {
+            let _ = string_builder.append(&remaining[..index]);
+            let _ = string_builder.append(config_dir);
+            remaining = &remaining[index + TEMPLATE.len()..];
+        }
+
+        // The extra null-byte here is unnecessary. But it's kind of nice in the debugger sometimes.
+        let _ = string_builder.append_z(remaining);
+
+        let len = string_builder.len - 1;
+        let written = string_builder.allocated_slice();
+        Box::from(&written[..len])
     }
 
     #[inline(never)]
-    pub(crate) fn parse(
-        loader: &mut TSConfigLoader<'_>,
+    pub fn parse(
+        log: &bun_ast::Log,
         source: &bun_ast::Source,
-    ) -> Option<Box<TSConfigJSON>> {
+        json_cache: &mut JsonCache,
+    ) -> Result<Option<Box<TSConfigJSON>>, crate::Error> {
         bun_removable_features::removable_definition!(PackageFiles, Self::parse);
         // Unfortunately "tsconfig.json" isn't actually JSON. It's some other
         // format that appears to be defined by the implementation details of the
@@ -282,245 +399,361 @@ impl TSConfigJSON {
         // emulation of what the TypeScript compiler does (e.g. string escape
         // behavior may also be different).
 
-        let ignored = bun_ast::Log::init();
-        let log = match loader.origin {
-            ConfigOrigin::Project => &loader.log,
-            ConfigOrigin::SharedBase => &ignored,
+        let parsed = match json_cache.parse_tsconfig(log, source) {
+            Some(p) => p,
+            None => return Ok(None),
         };
-        let parsed = loader.json_cache.parse_tsconfig(log, source)?;
+        let json: bun_ast::Expr = parsed.root;
 
         bun_analytics::features::tsconfig.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
 
-        let mut result = TSConfigJSON::new(TSConfigJSON {
+        let mut result = TSConfigJSON {
             abs_path: Box::from(source.path.text),
+            paths: PathsMap::default(),
             ..Default::default()
-        });
-        let bun_ast::ExprData::EObjectJSON(json) = &parsed.root.data else {
-            return Some(result);
         };
-
-        if loader.follows != FollowedExtends::None
-            && let Some(extends) = get_property(json, b"extends")
-        {
-            let is_array = extends.value.as_str().is_none();
-            for (extends, loc) in get_strings(source, extends) {
-                if let Some(base) = loader.extends(source, extends, loc, is_array) {
-                    result.apply_extended_config(base);
+        // PERF: avoid re-scanning each JSON object's
+        // property vector once per field — `expr.asProperty(...)` is an O(n)
+        // linear scan, and there are ~11 of them on `compilerOptions` plus 2 on
+        // the top-level object, so a typical tsconfig walks `compilerOptions`
+        // ~11×. Instead, do a single pass over each object's property list,
+        // recording the *first* occurrence of each key we care about (matching
+        // `asProperty`'s "first match wins" semantics via the `Option::is_none`
+        // guards), then handle them below in the original fixed order so any
+        // inter-field ordering (`baseUrl` before `paths`, `jsx` before
+        // `jsxImportSource`) is preserved.
+        let mut extends_value: Option<&bun_ast::E::JsonValue> = None;
+        let mut compiler_opts: Option<&bun_ast::E::JsonValue> = None;
+        if let bun_ast::ExprData::EObjectJSON(obj) = &json.data {
+            for property in obj.get().properties() {
+                match property.key.slice() {
+                    b"extends" if extends_value.is_none() => extends_value = Some(&property.value),
+                    b"compilerOptions" if compiler_opts.is_none() => {
+                        compiler_opts = Some(&property.value)
+                    }
+                    _ => {}
                 }
             }
         }
 
-        if let Some(compiler_options) = get_property(json, b"compilerOptions") {
+        if let Some(extends_value) = extends_value {
+            result.has_extends = true;
+            if !source.path.is_node_module() {
+                if let Some(str) = extends_value.as_str() {
+                    result.extends = converted_spelling(str, from_portable_rooted).into();
+                }
+            }
+        }
+        let mut has_base_url = false;
+
+        // Parse "compilerOptions"
+        if let Some(compiler_opts) = compiler_opts {
             result.has_compiler_options = true;
-            if let Some(compiler_options) = compiler_options.value.as_object() {
-                result.parse_compiler_options(loader, source, compiler_options);
-            }
-        }
+            // Single pass over `compilerOptions`' properties; first occurrence
+            // of each key wins (matching `asProperty`).
+            let mut base_url_v: Option<&bun_ast::E::JsonValue> = None;
+            let mut emit_decorator_metadata_v: Option<&bun_ast::E::JsonValue> = None;
+            let mut experimental_decorators_v: Option<&bun_ast::E::JsonValue> = None;
+            let mut use_define_for_class_fields_v: Option<&bun_ast::E::JsonValue> = None;
+            let mut preserve_value_imports_v: Option<&bun_ast::E::JsonValue> = None;
+            let mut jsx_factory_v: Option<(&bun_ast::E::JsonValue, bun_ast::Loc)> = None;
+            let mut jsx_fragment_factory_v: Option<(&bun_ast::E::JsonValue, bun_ast::Loc)> = None;
+            let mut jsx_v: Option<&bun_ast::E::JsonValue> = None;
+            let mut jsx_import_source_v: Option<&bun_ast::E::JsonValue> = None;
+            let mut imports_not_used_v: Option<(&bun_ast::E::JsonValue, bun_ast::Loc)> = None;
+            let mut module_suffixes_v: Option<(&bun_ast::E::JsonValue, bun_ast::Loc)> = None;
+            let mut paths_v: Option<&bun_ast::E::JsonValue> = None;
 
-        if loader.origin == ConfigOrigin::Project {
-            let stated = get_property(json, b"compilerOptions")
-                .and_then(|it| it.value.as_object()?.get(b"experimentalDecorators"));
-            (loader.innermost_has_decorators)
-                .get_or_insert(matches!(stated, Some(JsonValue::Boolean(true))));
-        }
-
-        Some(result)
-    }
-
-    fn parse_compiler_options(
-        &mut self,
-        loader: &mut TSConfigLoader<'_>,
-        source: &bun_ast::Source,
-        json: &ObjectJSON,
-    ) {
-        let ignored = bun_ast::Log::init();
-        let log = if loader.warns_about_options_in(source) {
-            &loader.log
-        } else {
-            &ignored
-        };
-        let file_dir = source.path.source_dir();
-
-        if let Some(base_url @ (JsonValue::String(_) | JsonValue::Null)) = json.get(b"baseUrl") {
-            // It can be longer than a path buffer. Joins against it are checked, so a long one never matches.
-            self.base_url = (base_url.as_str())
-                .map(|it| absolute_path(file_dir, &substitute_config_dir(it, loader.config_dir)))
-                .unwrap_or_default();
-            self.base_url_origin = loader.origin;
-        }
-
-        // Projects rely on "preserve" keeping their own "jsx" and no other.
-        let preserved = self.jsx_of_project.jsx.unwrap_or(TSJSX::Preserve);
-        let parse_jsx = |jsx: &mut TSConfigJSX, log: &bun_ast::Log| {
-            let get_members = |it: &PropertyJSON| {
-                Self::parse_member_expression_for_jsx(log, source, it.key_loc, it.value.as_str()?)
-                    .map(Into::into)
-            };
-            parse_option(json, b"jsxFactory", &mut jsx.factory, get_members);
-            parse_option(
-                json,
-                b"jsxFragmentFactory",
-                &mut jsx.fragment_factory,
-                get_members,
-            );
-            // https://www.typescriptlang.org/docs/handbook/jsx.html#basic-usages
-            parse_option(json, b"jsx", &mut jsx.jsx, |it| {
-                let name = it.value.as_str()?.to_ascii_lowercase();
-                if matches!(&name[..], b"preserve" | b"react-native") {
-                    return Some(preserved);
-                }
-                let runtime = *options::jsx::RUNTIME_MAP.get(&name[..])?;
-                Some(TSJSX::Transform(runtime, loader.origin))
-            });
-            parse_option(json, b"jsxImportSource", &mut jsx.import_source, |it| {
-                Some(portable::from_portable_specifier(it.value.as_str()?).into())
-            });
-        };
-        parse_jsx(&mut self.jsx_settings, log);
-        if loader.origin == ConfigOrigin::Project {
-            parse_jsx(&mut self.jsx_of_project, &ignored);
-        }
-
-        let settings = &mut self.settings;
-        let get_bool = |it: &PropertyJSON| match it.value {
-            JsonValue::Boolean(value) => Some(value),
-            _ => None,
-        };
-        let option = &mut loader.asks_for_metadata;
-        parse_option(json, b"emitDecoratorMetadata", option, get_bool);
-        // It turns imports of types into real ones, which breaks projects that run without it.
-        if loader.origin == ConfigOrigin::Project {
-            let option = &mut settings.emit_decorator_metadata;
-            parse_option(json, b"emitDecoratorMetadata", option, get_bool);
-        }
-        for (name, option) in [
-            (
-                "experimentalDecorators",
-                &mut settings.experimental_decorators,
-            ),
-            ("preserveValueImports", &mut settings.preserve_value_imports),
-            (
-                "useDefineForClassFields",
-                &mut settings.use_define_for_class_fields,
-            ),
-        ] {
-            parse_option(json, name.as_bytes(), option, get_bool);
-        }
-
-        let option = &mut settings.preserve_imports_not_used_as_values;
-        parse_option(json, b"importsNotUsedAsValues", option, |it| {
-            match it.value.as_str()? {
-                b"remove" => Some(false),
-                b"preserve" | b"error" => Some(true),
-                value => {
-                    log.add_range_warning_fmt(
-                        Some(source),
-                        source.range_of_string(it.key_loc),
-                        format_args!(
-                            "Invalid value \"{}\" for \"importsNotUsedAsValues\"",
-                            bstr::BStr::new(value)
-                        ),
-                    );
-                    None
+            if let Some(obj) = compiler_opts.as_object() {
+                for property in obj.properties() {
+                    let value = &property.value;
+                    let loc = property.key_loc;
+                    match property.key.slice() {
+                        b"baseUrl" if base_url_v.is_none() => base_url_v = Some(value),
+                        b"emitDecoratorMetadata" if emit_decorator_metadata_v.is_none() => {
+                            emit_decorator_metadata_v = Some(value)
+                        }
+                        b"experimentalDecorators" if experimental_decorators_v.is_none() => {
+                            experimental_decorators_v = Some(value)
+                        }
+                        b"useDefineForClassFields" if use_define_for_class_fields_v.is_none() => {
+                            use_define_for_class_fields_v = Some(value)
+                        }
+                        b"preserveValueImports" if preserve_value_imports_v.is_none() => {
+                            preserve_value_imports_v = Some(value)
+                        }
+                        b"jsxFactory" if jsx_factory_v.is_none() => {
+                            jsx_factory_v = Some((value, loc))
+                        }
+                        b"jsxFragmentFactory" if jsx_fragment_factory_v.is_none() => {
+                            jsx_fragment_factory_v = Some((value, loc))
+                        }
+                        b"jsx" if jsx_v.is_none() => jsx_v = Some(value),
+                        b"jsxImportSource" if jsx_import_source_v.is_none() => {
+                            jsx_import_source_v = Some(value)
+                        }
+                        b"importsNotUsedAsValues" if imports_not_used_v.is_none() => {
+                            imports_not_used_v = Some((value, loc))
+                        }
+                        b"moduleSuffixes" if module_suffixes_v.is_none() => {
+                            module_suffixes_v = Some((value, loc))
+                        }
+                        b"paths" if paths_v.is_none() => paths_v = Some(value),
+                        _ => {}
+                    }
                 }
             }
-        });
 
-        // Sometimes, people do "moduleSuffixes": [""]
-        if let Some(it) = get_property(json, b"moduleSuffixes")
-            && get_strings(source, it).any(|(suffix, _)| !suffix.is_empty())
-        {
-            log.add_warning(
-                Some(source),
-                it.key_loc,
-                b"moduleSuffixes is not supported yet",
-            );
-        }
-
-        if let Some(paths @ (JsonValue::Object(_) | JsonValue::Null)) = json.get(b"paths") {
-            self.base_url_for_paths = absolute_path(file_dir, b"");
-            self.paths = PathsMap::default();
-            self.paths_origin = loader.origin;
-            loader.warnings_without_base_url.reset();
-            if let Some(paths) = paths.as_object() {
-                self.parse_paths(loader, log, source, paths);
-            }
-        }
-    }
-
-    /// "paths" maps a pattern to the patterns to try in its place, in order:
-    /// https://www.typescriptlang.org/docs/handbook/module-resolution.html#path-mapping
-    fn parse_paths(
-        &mut self,
-        loader: &TSConfigLoader<'_>,
-        log: &bun_ast::Log,
-        source: &bun_ast::Source,
-        paths: &ObjectJSON,
-    ) {
-        bun_analytics::features::tsconfig_paths.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        let warns_without_base_url = !self.has_base_url() && loader.warns_about_options_in(source);
-
-        for property in paths.properties() {
-            let key = property.key.slice();
-            if !Self::is_valid_tsconfig_path_pattern(key, log, source, property.key_loc) {
-                continue;
-            }
-            if property.value.as_array().is_none() {
-                log.add_range_warning_fmt(
-                    Some(source),
-                    source.range_of_string(property.key_loc),
-                    format_args!(
-                        "Substitutions for pattern \"{}\" should be an array",
-                        bstr::BStr::new(key)
-                    ),
-                );
-                continue;
-            }
-
-            let mut values: Vec<Box<[u8]>> = Vec::new();
-            for (text, loc) in get_strings(source, property) {
-                let value = substitute_config_dir(text, loader.config_dir);
-                if !Self::is_valid_tsconfig_path_pattern(&value, log, source, loc) {
-                    continue;
+            // Parse "baseUrl"
+            if let Some(base_url_prop) = base_url_v {
+                if let Some(base_url) = base_url_prop.as_str() {
+                    let base_url = converted_spelling(base_url, from_portable_rooted);
+                    result.base_url = Self::str_replacing_templates(Box::from(base_url), source);
+                    has_base_url = true;
                 }
-                if warns_without_base_url && !is_valid_tsconfig_path_no_base_url_pattern(&value)
-                    // Nothing is said about the shortest ones, such as "*".
-                    && value.len() > 2
+            }
+
+            // Parse "emitDecoratorMetadata"
+            if let Some(&bun_ast::E::JsonValue::Boolean(val)) = emit_decorator_metadata_v {
+                result.emit_decorator_metadata = val;
+            }
+
+            // Parse "experimentalDecorators"
+            if let Some(&bun_ast::E::JsonValue::Boolean(val)) = experimental_decorators_v {
+                result.experimental_decorators = Some(val);
+            }
+
+            // Parse "useDefineForClassFields"
+            if let Some(&bun_ast::E::JsonValue::Boolean(val)) = use_define_for_class_fields_v {
+                result.use_define_for_class_fields = Some(val);
+            }
+
+            // Parse "preserveValueImports"
+            if let Some(&bun_ast::E::JsonValue::Boolean(val)) = preserve_value_imports_v {
+                result.preserve_value_imports = Some(val);
+            }
+
+            // Parse "jsxFactory"
+            if let Some((jsx_prop, loc)) = jsx_factory_v {
+                if let Some(factory) = jsx_prop
+                    .as_str()
+                    .and_then(|str| Self::parse_member_expression_for_jsx(log, source, loc, str))
                 {
-                    loader.warnings_without_base_url.add_range_warning_fmt(
-                        Some(source),
-                        source.range_of_string(loc),
-                        format_args!(
-                            "Non-relative path \"{}\" is not allowed when \"baseUrl\" is not set (did you forget a leading \"./\"?)",
-                            bstr::BStr::new(text)
-                        ),
-                    );
-                }
-                values.push(value);
-            }
-            if !values.is_empty() {
-                self.paths.put(Box::from(key), values);
-            }
-        }
-    }
-
-    pub(crate) fn remove_paths_that_need_base_url(&mut self) {
-        self.paths.retain(|_, values| {
-            values.retain(|value| is_valid_tsconfig_path_no_base_url_pattern(value));
-            !values.is_empty()
-        });
-    }
-
-    /// If "./src/*" finds nothing from "baseUrl", it is tried from the file that has it.
-    #[optimize(size)]
-    pub(crate) fn add_paths_without_base_url(&mut self) {
-        for values in self.paths.values_mut() {
-            for value in values.clone() {
-                if value.starts_with(b".") {
-                    values.push(absolute_path(&self.base_url_for_paths, &value));
+                    result.jsx.factory = factory.into();
+                    result.jsx_flags.insert(JsxField::Factory);
                 }
             }
+
+            // Parse "jsxFragmentFactory"
+            if let Some((jsx_prop, loc)) = jsx_fragment_factory_v {
+                if let Some(fragment) = jsx_prop
+                    .as_str()
+                    .and_then(|str| Self::parse_member_expression_for_jsx(log, source, loc, str))
+                {
+                    result.jsx.fragment = fragment.into();
+                    result.jsx_flags.insert(JsxField::Fragment);
+                }
+            }
+
+            // https://www.typescriptlang.org/docs/handbook/jsx.html#basic-usages
+            if let Some(jsx_prop) = jsx_v {
+                if let Some(str) = jsx_prop.as_str() {
+                    // PERF: lowercase into a fixed stack buffer instead of
+                    // allocating before the map lookup. `RUNTIME_MAP`'s keys
+                    // are all lowercase ASCII and the longest
+                    // (`b"react-jsxdev"`) is 12 bytes, so a longer value can't
+                    // match (`ascii_lowercase_buf` returns `None` when it
+                    // can't fit).
+                    if let Some((str_lower, len)) = strings::ascii_lowercase_buf::<12>(str) {
+                        // - We don't support "preserve" yet
+                        if let Some(runtime) = options::jsx::RUNTIME_MAP.get(&str_lower[..len]) {
+                            result.jsx.runtime = runtime.runtime;
+                            result.jsx_flags.insert(JsxField::Runtime);
+
+                            if let Some(dev) = runtime.development {
+                                result.jsx.development = dev;
+                                result.jsx_flags.insert(JsxField::Development);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Parse "jsxImportSource"
+            if let Some(jsx_prop) = jsx_import_source_v {
+                if let Some(str) = jsx_prop.as_str() {
+                    result.jsx.package_name =
+                        portable::from_portable_specifier(str).into_owned().into();
+                    result.jsx.set_import_source();
+                    result.jsx_flags.insert(JsxField::ImportSource);
+                }
+            }
+
+            // Parse "importsNotUsedAsValues"
+            if let Some((jsx_prop, loc)) = imports_not_used_v {
+                // This should never allocate since it will be utf8
+                if let Some(str) = jsx_prop.as_str() {
+                    match IMPORTS_NOT_USED_AS_VALUE_LIST
+                        .get(str)
+                        .copied()
+                        .unwrap_or(ImportsNotUsedAsValue::Invalid)
+                    {
+                        ImportsNotUsedAsValue::Preserve | ImportsNotUsedAsValue::Err => {
+                            result.preserve_imports_not_used_as_values = Some(true);
+                        }
+                        ImportsNotUsedAsValue::Remove => {
+                            result.preserve_imports_not_used_as_values = Some(false);
+                        }
+                        _ => {
+                            let _ = log.add_range_warning_fmt(
+                                Some(source),
+                                source.range_of_string(loc),
+                                format_args!(
+                                    "Invalid value \"{}\" for \"importsNotUsedAsValues\"",
+                                    bstr::BStr::new(str)
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+
+            if let Some((prefixes, loc)) = module_suffixes_v {
+                if !source.path.is_node_module() {
+                    'handle_module_prefixes: {
+                        let Some(array) = prefixes.as_array() else {
+                            break 'handle_module_prefixes;
+                        };
+                        for element in array.items() {
+                            if let Some(str) = element.as_str() {
+                                if !str.is_empty() {
+                                    // Only warn when there is actually content
+                                    // Sometimes, people do "moduleSuffixes": [""]
+                                    let _ = log.add_warning(
+                                        Some(source),
+                                        loc,
+                                        b"moduleSuffixes is not supported yet",
+                                    );
+                                    break 'handle_module_prefixes;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Parse "paths"
+            if let Some(paths_prop) = paths_v {
+                if let Some(paths) = paths_prop.as_object() {
+                    bun_analytics::features::tsconfig_paths
+                        .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+
+                    result.base_url_for_paths = if !result.base_url.is_empty() {
+                        result.base_url.clone()
+                    } else {
+                        Box::from(b".".as_slice())
+                    };
+                    result.paths = PathsMap::default();
+                    for property in paths.properties() {
+                        let key = property.key.slice();
+                        let key_loc = property.key_loc;
+
+                        if !Self::is_valid_tsconfig_path_pattern(key, log, source, key_loc) {
+                            continue;
+                        }
+
+                        // The "paths" field is an object which maps a pattern to an
+                        // array of remapping patterns to try, in priority order. See
+                        // the documentation for examples of how this is used:
+                        // https://www.typescriptlang.org/docs/handbook/module-resolution.html#path-mapping.
+                        //
+                        // One particular example:
+                        //
+                        //   {
+                        //     "compilerOptions": {
+                        //       "baseUrl": "projectRoot",
+                        //       "paths": {
+                        //         "*": [
+                        //           "*",
+                        //           "generated/*"
+                        //         ]
+                        //       }
+                        //     }
+                        //   }
+                        //
+                        // Matching "folder1/file2" should first check "projectRoot/folder1/file2"
+                        // and then, if that didn't work, also check "projectRoot/generated/folder1/file2".
+                        match &property.value {
+                            bun_ast::E::JsonValue::Array(e_array) => {
+                                let array = e_array.get().items();
+
+                                if !array.is_empty() {
+                                    let mut values: Vec<Box<[u8]>> =
+                                        Vec::with_capacity(array.len());
+                                    let array_loc =
+                                        json_parser::property_value_loc(&source.contents, key_loc)
+                                            .unwrap_or(key_loc);
+                                    let mut item_cursor =
+                                        json_parser::array_item_loc(&source.contents, array_loc, 0);
+                                    // errdefer allocator.free(values) — handled by Drop.
+                                    for item in array.iter() {
+                                        let this_item_loc = item_cursor.unwrap_or(key_loc);
+                                        item_cursor = item_cursor.and_then(|cur| {
+                                            json_parser::array_next_item_loc(&source.contents, cur)
+                                        });
+                                        if let Some(str_) = item.as_str() {
+                                            let item_loc = this_item_loc;
+                                            let str_ =
+                                                converted_spelling(str_, from_portable_rooted);
+                                            let str = Self::str_replacing_templates(
+                                                Box::from(str_),
+                                                source,
+                                            );
+                                            // errdefer allocator.free(str) — handled by Drop.
+                                            if Self::is_valid_tsconfig_path_pattern(
+                                                &str, log, source, item_loc,
+                                            ) && (has_base_url
+                                                || Self::is_valid_tsconfig_path_no_base_url_pattern(
+                                                    &str, log, source, item_loc,
+                                                ))
+                                            {
+                                                values.push(str);
+                                            }
+                                        }
+                                    }
+                                    if !values.is_empty() {
+                                        // Invalid patterns are filtered out above, so count <= array.len.
+                                        // Shrink the allocation so the slice stored in the map is exactly
+                                        // what was allocated — callers that later free these values
+                                        // (the extends-merge in the resolver) pass the stored slice
+                                        // to the allocator, which requires the original length.
+                                        values.shrink_to_fit();
+                                        result.paths.put(Box::from(key), values);
+                                    }
+                                    // else: Every entry was invalid; nothing to store. `values` drops here.
+                                }
+                            }
+                            _ => {
+                                let _ = log.add_range_warning_fmt(
+                                    Some(source),
+                                    source.range_of_string(key_loc),
+                                    format_args!(
+                                        "Substitutions for pattern \"{}\" should be an array",
+                                        bstr::BStr::new(key)
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
+
+        if cfg!(debug_assertions) && has_base_url {
+            debug_assert!(!result.base_url.is_empty());
+        }
+
+        Ok(Some(TSConfigJSON::new(result)))
     }
 
     pub(crate) fn is_valid_tsconfig_path_pattern(
@@ -587,73 +820,69 @@ impl TSConfigJSON {
 
         Some(strings::tokenize(text, b".").map(Box::from).collect())
     }
-}
 
-fn is_valid_tsconfig_path_no_base_url_pattern(text: &[u8]) -> bool {
-    match *text {
-        [b'.'] | [b'.', b'.'] => true,
-        [b'.', b'.', next, ..] | [b'.', next, ..] => portable::is_sep(next),
-        [b'a'..=b'z' | b'A'..=b'Z', b':', next, ..] | [next, ..] => portable::is_sep(next),
-        [] => false,
+    pub(crate) fn is_valid_tsconfig_path_no_base_url_pattern(
+        text: &[u8],
+        log: &bun_ast::Log,
+        source: &bun_ast::Source,
+        loc: bun_ast::Loc,
+    ) -> bool {
+        let c0: u8;
+        let c1: u8;
+        let c2: u8;
+        let n = text.len();
+
+        match n {
+            0 => {
+                return false;
+            }
+            // Relative "." or ".."
+            1 => {
+                return text[0] == b'.';
+            }
+            // "..", ".\", "./"
+            2 => {
+                return text[0] == b'.' && (text[1] == b'.' || text[1] == b'\\' || text[1] == b'/');
+            }
+            _ => {
+                c0 = text[0];
+                c1 = text[1];
+                c2 = text[2];
+            }
+        }
+
+        // Relative "./" or "../" or ".\\" or "..\\"
+        if c0 == b'.' && (portable::is_sep(c1) || (c1 == b'.' && portable::is_sep(c2))) {
+            return true;
+        }
+
+        // Absolute DOS "c:/" or "c:\\"
+        if c1 == b':' && portable::is_sep(c2) {
+            match c0 {
+                b'a'..=b'z' | b'A'..=b'Z' => {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+
+        // Absolute unix "/"
+        if portable::is_sep(c0) {
+            return true;
+        }
+
+        let r = source.range_of_string(loc);
+        let _ = log.add_range_warning_fmt(
+            Some(source),
+            r,
+            format_args!(
+                "Non-relative path \"{}\" is not allowed when \"baseUrl\" is not set (did you forget a leading \"./\"?)",
+                bstr::BStr::new(text)
+            ),
+        );
+        false
     }
-}
 
-fn get_property<'a>(json: &'a ObjectJSON, name: &[u8]) -> Option<&'a PropertyJSON> {
-    json.properties().iter().find(|it| it.key.slice() == name)
-}
-
-/// The value of `property` if that is a string, or the strings in it if it is an array.
-fn get_strings<'a>(
-    source: &'a bun_ast::Source,
-    property: &'a PropertyJSON,
-) -> impl Iterator<Item = (&'a [u8], bun_ast::Loc)> {
-    let contents: &[u8] = &source.contents;
-    let mut next = json_parser::property_value_loc(contents, property.key_loc);
-    let mut items = core::slice::from_ref(&property.value);
-    if let Some(array) = property.value.as_array() {
-        items = array.items();
-        next = next.and_then(|loc| json_parser::array_item_loc(contents, loc, 0));
-    }
-    items.iter().filter_map(move |item| {
-        let loc = next.unwrap_or(property.key_loc);
-        next = next.and_then(|loc| json_parser::array_next_item_loc(contents, loc));
-        Some((item.as_str()?, loc))
-    })
-}
-
-/// As in tsc, `null` takes back what a base config says.
-fn parse_option<T>(
-    json: &ObjectJSON,
-    name: &[u8],
-    option: &mut Option<T>,
-    parse: impl FnOnce(&PropertyJSON) -> Option<T>,
-) {
-    let Some(property) = get_property(json, name) else {
-        return;
-    };
-    let value = parse(property);
-    if value.is_some() || matches!(property.value, JsonValue::Null) {
-        *option = value;
-    }
-}
-
-/// https://github.com/microsoft/TypeScript/pull/58042
-fn substitute_config_dir(text: &[u8], config_dir: &[u8]) -> Box<[u8]> {
-    let path = converted_spelling(text, from_portable_rooted);
-    let Some(rest) = path.strip_prefix(b"${configDir}") else {
-        return path.into();
-    };
-    let mut path = bun_paths::Path::from(config_dir);
-    path.push_trailing_sep();
-    path.extend_from_slice(bun_paths::without_leading_sep(rest));
-    path.as_bytes().into()
-}
-
-fn absolute_path(file_dir: &[u8], path: &[u8]) -> Box<[u8]> {
-    if bun_paths::is_absolute(path) {
-        return path.into();
-    }
-    resolve_keeping_sep(&[bun_core::top_level_dir(), file_dir, path])
-        .as_bytes()
-        .into()
+    // `Box<TSConfigJSON>` drop handles cleanup: PathsMap has Drop, and Box
+    // frees the allocation. No explicit Drop needed.
 }

@@ -1285,7 +1285,6 @@ pub(crate) mod js_bundler {
                         bun_core::copy_lowercase(&slice.slice()[0..len], &mut str_lower[0..len]);
                     if let Some(runtime) = options::JSX::RUNTIME_MAP.get(&str_lower[0..len]) {
                         this.jsx.runtime = jsx_runtime_to_api(runtime.runtime);
-                        this.jsx.is_explicit = true;
                         if let Some(dev) = runtime.development {
                             this.jsx.development = dev;
                         }
@@ -1302,25 +1301,21 @@ pub(crate) mod js_bundler {
 
                 if let Some(slice) = jsx_value.get_optional_slice(global_this, b"factory")? {
                     this.jsx.factory = Box::<[u8]>::from(slice.slice());
-                    this.jsx.is_explicit = true;
                     drop(slice);
                 }
 
                 if let Some(slice) = jsx_value.get_optional_slice(global_this, b"fragment")? {
                     this.jsx.fragment = Box::<[u8]>::from(slice.slice());
-                    this.jsx.is_explicit = true;
                     drop(slice);
                 }
 
                 if let Some(slice) = jsx_value.get_optional_slice(global_this, b"importSource")? {
                     this.jsx.import_source = Box::<[u8]>::from(slice.slice());
-                    this.jsx.is_explicit = true;
                     drop(slice);
                 }
 
                 if let Some(dev) = jsx_value.get_boolean_loose(global_this, "development")? {
                     this.jsx.development = dev;
-                    this.jsx.is_explicit = true;
                 }
 
                 if let Some(val) = jsx_value.get_boolean_loose(global_this, "sideEffects")? {

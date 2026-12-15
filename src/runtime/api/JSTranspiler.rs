@@ -33,7 +33,6 @@ use bun_jsc::{
 use bun_removable_features::{Feature, call_removable_or};
 use bun_resolver::package_json::{MacroMap, PackageJSON};
 use bun_resolver::tsconfig_json::TSConfigJSON;
-use bun_resolver::tsconfig_loader::TSConfigLoader;
 // `bun_schema::api` → schema lives in `bun_options_types::schema::api`.
 use bun_collections::ArrayHashMapExt;
 use bun_core::scoped::SetForScope;
@@ -280,14 +279,21 @@ impl Config {
                 self.tsconfig_buf = out.to_owned_slice().into();
 
                 // TODO: JSC -> Ast conversion
-                self.tsconfig = VirtualMachine::get().transpiler.with_mut(|t| {
-                    TSConfigLoader::new(&self.log, &mut t.resolver.caches.json)
-                        .load(b"tsconfig.json", &self.tsconfig_buf)
+                let parsed = VirtualMachine::get().transpiler.with_mut(|t| {
+                    TSConfigJSON::parse(
+                        &self.log,
+                        &bun_ast::Source::init_path_string(
+                            b"tsconfig.json",
+                            &self.tsconfig_buf[..],
+                        ),
+                        &mut t.resolver.caches.json,
+                    )
                 });
-                if let Some(tsconfig) = &mut self.tsconfig {
+                if let Ok(Some(mut parsed_tsconfig)) = parsed {
                     // Only `trimUnusedImports` decides what happens to unused imports here.
-                    tsconfig.settings.preserve_imports_not_used_as_values = None;
-                    tsconfig.settings.preserve_value_imports = None;
+                    parsed_tsconfig.preserve_imports_not_used_as_values = None;
+                    parsed_tsconfig.preserve_value_imports = None;
+                    self.tsconfig = Some(parsed_tsconfig);
                 }
             }
         }
@@ -701,7 +707,7 @@ impl TransformTask {
             virtual_source: Some(source),
             data_url_body: None,
             replace_exports: Some(&self.replace_exports),
-            ts_config: tsconfig.map(|ts| ts.settings).unwrap_or_default(),
+            ts_config: tsconfig.map(TSConfigJSON::settings).unwrap_or_default(),
             macro_last_argument: None,
             opened_file: None,
             test_role: bun_ast::runtime::TestRunRole::None,
@@ -1016,7 +1022,7 @@ impl JSTranspiler {
             replace_exports: Some(&config.replace_exports),
             macro_last_argument,
             ts_config: (config.tsconfig.as_deref())
-                .map(|ts| ts.settings)
+                .map(TSConfigJSON::settings)
                 .unwrap_or_default(),
             opened_file: None,
             test_role: bun_ast::runtime::TestRunRole::None,

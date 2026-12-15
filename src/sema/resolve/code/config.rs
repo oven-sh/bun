@@ -3,12 +3,12 @@ use super::search::{is_in_node_modules, join_unrooted};
 use super::*;
 use crate::atom::{Atom, Interner};
 use crate::hir::{JsxPragmas, JsxRuntimePragma};
-use crate::resolve::{MemoKind, basename, parent_directory, resolve_config};
+use crate::resolve::{MemoKind, basename, parent_directory};
 use bun_core::identifier::is_identifier;
 use bun_paths::portable::from_portable_specifier;
 use std::sync::OnceLock;
 
-const MAX_BASE_CONFIGS: usize = 256;
+const MAX_EXTENDED_CONFIGS: usize = 64;
 const CONFIG_FILE_NAMES: [&[u8]; 2] = [b"tsconfig.json", b"jsconfig.json"];
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
@@ -60,7 +60,8 @@ impl JsxSettings {
             }
         };
         let fields = JsxFields {
-            emit: Some((runtime, is_development)),
+            runtime,
+            is_development,
             factory: text(pragmas.factory).and_then(split_members),
             fragment: text(pragmas.fragment_factory).and_then(split_members),
             import_source: text(pragmas.import_source).map(<[u8]>::to_vec),
@@ -75,6 +76,7 @@ pub struct TranspileSettings {
     pub experimental_decorators: bool,
     pub emits_decorator_metadata: bool,
     pub use_define_for_class_fields: Option<bool>,
+    pub bun_run_assigns_class_fields: bool,
 }
 
 pub(in crate::resolve) struct CodeConfig<'h> {
@@ -144,6 +146,7 @@ pub(in crate::resolve) struct ConfigCaches<'h> {
     default_settings: OnceLock<&'h TranspileSettings>,
     aot_package_settings: Memo<&'h [u8], &'h TranspileSettings>,
     is_development: OnceLock<bool>,
+    bun_run_assigns_class_fields: OnceLock<bool>,
 }
 
 impl<'h> ConfigCaches<'h> {
@@ -155,67 +158,44 @@ impl<'h> ConfigCaches<'h> {
             default_settings: OnceLock::new(),
             aot_package_settings: Memo::new(memo_kind),
             is_development: OnceLock::new(),
+            bun_run_assigns_class_fields: OnceLock::new(),
         }
     }
 }
 
 #[derive(Default)]
 struct JsxFields {
-    /// The runtime, and whether it is the one for development.
-    emit: Option<(Option<JsxRuntime>, Option<bool>)>,
+    runtime: Option<JsxRuntime>,
+    is_development: Option<bool>,
     factory: Option<Vec<Vec<u8>>>,
     fragment: Option<Vec<Vec<u8>>>,
     import_source: Option<Vec<u8>>,
 }
 
 impl JsxFields {
-    fn parse(&mut self, options: &Json, loader: &mut ConfigLoader<'_>) {
-        let identifiers = |value: &Json| {
-            let members = split_members(value.as_str()?)?;
+    fn parse(options: &Json) -> JsxFields {
+        let identifiers = |key: &[u8]| {
+            let members = split_members(string_entry(options, key)?)?;
             let are_identifiers = members.iter().all(|it| is_identifier(it));
             are_identifiers.then_some(members)
         };
-        parse_option(options, b"jsxFactory", &mut self.factory, identifiers);
-        parse_option(options, b"jsx", &mut self.emit, |value| {
-            let name = value.as_str()?.to_ascii_lowercase();
-            if matches!(&name[..], b"preserve" | b"react-native") {
-                return Some(loader.jsx_of_project);
-            }
-            let emit = parse_jsx_emit(&name).map(|emit| (Some(emit.0), emit.1))?;
-            if loader.is_plain_chain {
-                loader.jsx_of_project = emit;
-            }
-            Some(emit)
-        });
-        parse_option(
-            options,
-            b"jsxFragmentFactory",
-            &mut self.fragment,
-            identifiers,
-        );
-        parse_option(
-            options,
-            b"jsxImportSource",
-            &mut self.import_source,
-            |value| Some(from_portable_specifier(value.as_str()?).into_owned()),
-        );
+        let emit = string_entry(options, b"jsx").and_then(parse_jsx_emit);
+        JsxFields {
+            runtime: emit.map(|emit| emit.0),
+            is_development: emit.and_then(|emit| emit.1),
+            factory: identifiers(b"jsxFactory"),
+            fragment: identifiers(b"jsxFragmentFactory"),
+            import_source: string_entry(options, b"jsxImportSource")
+                .map(|text| from_portable_specifier(text).into_owned()),
+        }
     }
 
-    fn apply_extended_config(&mut self, base: JsxFields) {
-        overwrite(&mut self.emit, base.emit);
-        overwrite(&mut self.factory, base.factory);
-        overwrite(&mut self.fragment, base.fragment);
-        overwrite(&mut self.import_source, base.import_source);
-    }
-
-    /// Follows `TSConfigJSX::needs_classic_runtime`.
-    fn needs_classic_runtime(&self) -> bool {
-        self.import_source.is_none()
-            && (self.factory.as_ref()).is_some_and(|it| *it != JsxSettings::default().factory)
-    }
-
-    fn is_development(&self) -> Option<bool> {
-        self.emit?.1
+    fn inherit(&mut self, parent: JsxFields) {
+        self.runtime = self.runtime.or(parent.runtime);
+        self.is_development = self.is_development.or(parent.is_development);
+        self.factory = self.factory.take().or(parent.factory);
+        self.fragment = self.fragment.take().or(parent.fragment);
+        self.import_source = self.import_source.take().or(parent.import_source);
     }
 
     fn apply_to(&self, base: &JsxSettings) -> JsxSettings {
@@ -223,8 +203,8 @@ impl JsxFields {
         let fragment = self.fragment.as_ref().unwrap_or(&base.fragment);
         let import_source = self.import_source.as_ref().unwrap_or(&base.import_source);
         JsxSettings {
-            runtime: self.emit.and_then(|emit| emit.0).unwrap_or(base.runtime),
-            is_development: self.is_development().unwrap_or(base.is_development),
+            runtime: self.runtime.unwrap_or(base.runtime),
+            is_development: self.is_development.unwrap_or(base.is_development),
             factory: factory.clone(),
             fragment: fragment.clone(),
             import_source: import_source.clone(),
@@ -232,90 +212,69 @@ impl JsxFields {
     }
 }
 
-/// What `TSConfigJSON` of `bun_resolver` makes of the same files.
 #[derive(Default)]
 struct ParsedConfig {
+    extends: Option<Vec<u8>>,
+    has_extends: bool,
     base_url: Option<Vec<u8>>,
-    /// With the directory of the file that has them.
-    paths: Option<(Paths, Vec<u8>)>,
+    paths: Option<Paths>,
+    paths_directory: Vec<u8>,
     jsx: JsxFields,
-    emits_decorator_metadata: Option<bool>,
+    emits_decorator_metadata: bool,
     experimental_decorators: Option<bool>,
     use_define_for_class_fields: Option<bool>,
     has_compiler_options: bool,
 }
 
 impl ParsedConfig {
-    fn parse_compiler_options(
-        &mut self,
-        options: &Json,
-        file_dir: &[u8],
-        loader: &mut ConfigLoader<'_>,
-    ) {
-        let config_dir = loader.config_dir;
-        self.has_compiler_options = true;
-        parse_option(options, b"baseUrl", &mut self.base_url, |value| {
-            Some(join(
-                file_dir,
-                &replace_config_dir(value.as_str()?, config_dir),
-            ))
-        });
-        parse_option(options, b"paths", &mut self.paths, |value| {
-            let entries = match value {
-                Json::Null => &[],
-                _ => value.as_object()?,
+    fn parse(path: &[u8], json: &Json) -> ParsedConfig {
+        let config_dir = parent_directory(path);
+        let extends = string_entry(json, b"extends")
+            .filter(|text| !text.is_empty() && !is_in_node_modules(config_dir))
+            .map(|text| join(config_dir, text));
+        let has_extends = get_first(json, b"extends").is_some();
+        let Some(options) = get_first(json, b"compilerOptions") else {
+            return ParsedConfig {
+                extends,
+                has_extends,
+                ..ParsedConfig::default()
             };
-            Some((parse_paths(entries, config_dir), file_dir.to_vec()))
-        });
-        self.jsx.parse(options, loader);
-        let option = &mut loader.asks_for_metadata;
-        parse_option(options, b"emitDecoratorMetadata", option, Json::as_bool);
-        if loader.is_plain_chain {
-            let option = &mut self.emits_decorator_metadata;
-            parse_option(options, b"emitDecoratorMetadata", option, Json::as_bool);
-        }
-        for (key, option) in [
-            ("experimentalDecorators", &mut self.experimental_decorators),
-            (
-                "useDefineForClassFields",
-                &mut self.use_define_for_class_fields,
-            ),
-        ] {
-            parse_option(options, key.as_bytes(), option, Json::as_bool);
+        };
+        let written_base_url = string_entry(options, b"baseUrl");
+        let has_base_url = written_base_url.is_some();
+        let base_url = written_base_url
+            .map(|text| replace_config_dir(text, config_dir))
+            .filter(|text| !text.is_empty())
+            .map(|text| join(config_dir, &text));
+        let paths = get_first(options, b"paths").and_then(Json::as_object);
+        ParsedConfig {
+            extends,
+            has_extends,
+            paths: paths.map(|entries| parse_paths(entries, config_dir, has_base_url)),
+            paths_directory: base_url.clone().unwrap_or_else(|| config_dir.to_vec()),
+            base_url,
+            jsx: JsxFields::parse(options),
+            emits_decorator_metadata: bool_entry(options, b"emitDecoratorMetadata") == Some(true),
+            experimental_decorators: bool_entry(options, b"experimentalDecorators"),
+            use_define_for_class_fields: bool_entry(options, b"useDefineForClassFields"),
+            has_compiler_options: true,
         }
     }
 
-    fn apply_extended_config(&mut self, base: ParsedConfig) {
-        overwrite(&mut self.base_url, base.base_url);
-        overwrite(&mut self.paths, base.paths);
-        self.jsx.apply_extended_config(base.jsx);
-        overwrite(
-            &mut self.emits_decorator_metadata,
-            base.emits_decorator_metadata,
-        );
-        overwrite(
-            &mut self.experimental_decorators,
-            base.experimental_decorators,
-        );
-        overwrite(
-            &mut self.use_define_for_class_fields,
-            base.use_define_for_class_fields,
-        );
+    fn inherit(&mut self, parent: ParsedConfig) {
+        self.extends = parent.extends;
+        self.has_extends = parent.has_extends;
+        self.base_url = self.base_url.take().or(parent.base_url);
+        if self.paths.is_none() {
+            self.paths = parent.paths;
+            self.paths_directory = parent.paths_directory;
+        }
+        self.jsx.inherit(parent.jsx);
+        self.emits_decorator_metadata |= parent.emits_decorator_metadata;
+        self.experimental_decorators = parent.experimental_decorators;
+        let use_define = parent.use_define_for_class_fields;
+        self.use_define_for_class_fields = self.use_define_for_class_fields.or(use_define);
     }
-}
-
-struct ConfigLoader<'a> {
-    config_dir: &'a [u8],
-    /// The files that are being parsed, each extending the next.
-    visited: Vec<Vec<u8>>,
-    /// See `ConfigOrigin::Project` of `bun_options_types`.
-    is_plain_chain: bool,
-    /// The latest "jsx" of a plain chain, which "preserve" keeps.
-    jsx_of_project: (Option<JsxRuntime>, Option<bool>),
-    /// See `TSConfigLoader` of `bun_resolver` for these two.
-    asks_for_metadata: Option<bool>,
-    innermost_has_decorators: Option<bool>,
-    bases_left: usize,
 }
 
 impl<'h> Resolver<'h> {
@@ -403,14 +362,11 @@ impl<'h> Resolver<'h> {
             .take_while(|&ancestor| basename(ancestor) != b"node_modules")
             .map(|ancestor| inside(ancestor, b"package.json"))
             .filter(|path| self.is_file(path))
-            .find_map(|path| {
-                self.read_config(&path, 0)
-                    .filter(|it| it.has_compiler_options)
-            });
+            .find_map(|path| self.read_config(&path).filter(|it| it.has_compiler_options));
         let stated = stated.unwrap_or_default();
         let options = self.code_options();
         let is_development = (options.forced_jsx_development)
-            .or_else(|| stated.jsx.is_development())
+            .or(stated.jsx.is_development)
             .unwrap_or(options.jsx.is_development);
         let settings = self.session.keep(TranspileSettings {
             jsx: JsxSettings {
@@ -418,8 +374,9 @@ impl<'h> Resolver<'h> {
                 ..stated.jsx.apply_to(&JsxSettings::default())
             },
             experimental_decorators: stated.experimental_decorators == Some(true),
-            emits_decorator_metadata: stated.emits_decorator_metadata == Some(true),
+            emits_decorator_metadata: stated.emits_decorator_metadata,
             use_define_for_class_fields: stated.use_define_for_class_fields,
+            bun_run_assigns_class_fields: self.bun_run_assigns_class_fields(),
         });
         *by_directory.insert_ref(self.keep(directory), settings)
     }
@@ -462,131 +419,50 @@ impl<'h> Resolver<'h> {
     }
 
     fn load_config(&self, path: &[u8]) -> Option<&'h CodeConfig<'h>> {
-        let mut merged = self.load_merged(path)?;
+        let merged = self.load_merged(path)?;
         let session: &'h Session = self.session;
         let arena = session.arena();
-        let (mut entries, file_dir) = merged.paths.take().unwrap_or_default();
-        let paths_directory = merged.base_url.as_ref().unwrap_or(&file_dir);
-        if merged.base_url.is_none() {
-            entries.retain_mut(|(_, substitutions)| {
-                substitutions.retain(|text| is_relative_or_rooted(text));
-                !substitutions.is_empty()
-            });
-        }
+        let entries = merged.paths.as_deref().unwrap_or_default();
         let paths = entries.iter().map(|(key, substitutions)| {
             let absolute = substitutions
                 .iter()
-                .map(|it| self.keep(&join(paths_directory, it)));
+                .map(|it| self.keep(&join(&merged.paths_directory, it)));
             let absolute: &'h [&'h [u8]] = arena.alloc_slice_fill_iter(absolute);
             (self.keep(key), absolute)
         });
         let config: &'h CodeConfig<'h> = arena.alloc(CodeConfig {
             base_url: merged.base_url.as_deref().map(|it| self.keep(it)),
             paths: arena.alloc_slice_fill_iter(paths),
-            paths_directory: self.keep(paths_directory),
+            paths_directory: self.keep(&merged.paths_directory),
             settings: self.create_settings(&merged),
         });
         Some(config)
     }
 
     fn load_merged(&self, path: &[u8]) -> Option<ParsedConfig> {
-        let directory = parent_directory(path);
-        let is_of_dependency =
-            is_in_node_modules(directory) && !self.is_under_tsconfig_override(directory);
-        self.read_config(
-            path,
-            if is_of_dependency {
-                0
-            } else {
-                MAX_BASE_CONFIGS
-            },
-        )
+        let mut merged = self.read_config(path)?;
+        let mut nearest_decorators = merged.experimental_decorators;
+        let mut config_count = 1;
+        while let Some(parent) = merged.extends.take().and_then(|it| self.read_config(&it)) {
+            if config_count == MAX_EXTENDED_CONFIGS {
+                return None;
+            }
+            config_count += 1;
+            nearest_decorators = nearest_decorators.or(parent.experimental_decorators);
+            merged.inherit(parent);
+        }
+        // See `has_unread_base` of `bun_resolver`.
+        if !merged.has_extends {
+            merged.experimental_decorators = nearest_decorators;
+        }
+        Some(merged)
     }
 
-    fn read_config(&self, path: &[u8], max_bases: usize) -> Option<ParsedConfig> {
-        let mut loader = ConfigLoader {
-            config_dir: parent_directory(path),
-            visited: Vec::new(),
-            is_plain_chain: true,
-            jsx_of_project: (None, None),
-            asks_for_metadata: None,
-            innermost_has_decorators: None,
-            bases_left: max_bases,
-        };
-        let mut config = self.parse_config(path, &mut loader)?;
-        if loader.asks_for_metadata == Some(true)
-            && config.emits_decorator_metadata.is_none()
-            && loader.innermost_has_decorators == Some(false)
-        {
-            config.experimental_decorators = None;
-        }
-        if matches!(config.jsx.emit, Some((Some(JsxRuntime::Classic), _)))
-            && !config.jsx.needs_classic_runtime()
-        {
-            config.jsx.emit = Some(loader.jsx_of_project);
-        }
-        Some(config)
-    }
-
-    #[optimize(size)]
-    fn parse_config(&self, path: &[u8], loader: &mut ConfigLoader<'_>) -> Option<ParsedConfig> {
+    fn read_config(&self, path: &[u8]) -> Option<ParsedConfig> {
         let text = self.host.read(path)?;
         let arena = self.session.arena();
         let json = self.code_host().parse_runtime_tsconfig(arena, &text)?;
-        let mut config = ParsedConfig::default();
-
-        let extends = get_first(&json, b"extends")
-            .map(|it| it.as_array().unwrap_or_else(|| std::slice::from_ref(it)));
-        loader.visited.push(path.to_vec());
-        let was_plain_chain = loader.is_plain_chain;
-        let exact_path = (get_first(&json, b"extends").and_then(Json::as_str))
-            .filter(|_| was_plain_chain && !is_in_node_modules(parent_directory(path)))
-            .map(|name| join(parent_directory(path), name));
-        for name in extends.into_iter().flatten().filter_map(Json::as_str) {
-            if loader.bases_left == 0 || !bun_core::StackCheck::init().is_safe_to_recurse() {
-                break;
-            }
-            loader.bases_left -= 1;
-            let base = self.find_base_config(path, name);
-            loader.is_plain_chain = exact_path.as_ref() == Some(&base);
-            if !loader.visited.contains(&base)
-                && let Some(mut base) = self.parse_config(&base, loader)
-            {
-                if !loader.is_plain_chain && self.code_options().is_jsx_explicit {
-                    base.jsx = JsxFields::default();
-                }
-                config.apply_extended_config(base);
-            }
-        }
-        loader.is_plain_chain = was_plain_chain;
-        loader.visited.pop();
-
-        if let Some(options) = get_first(&json, b"compilerOptions") {
-            config.parse_compiler_options(options, parent_directory(path), loader);
-        }
-        if loader.is_plain_chain {
-            let stated = get_first(&json, b"compilerOptions")
-                .and_then(|it| get_first(it, b"experimentalDecorators")?.as_bool());
-            (loader.innermost_has_decorators).get_or_insert_with(|| stated == Some(true));
-        }
-        Some(config)
-    }
-
-    fn find_base_config(&self, path: &[u8], name: &[u8]) -> Vec<u8> {
-        let specifier = strings::replace_owned(name, b"\\", b"/");
-        if !name.is_empty()
-            && !is_relative_or_rooted(&specifier)
-            && let Some(file) = resolve_config(self.host, self.session, &specifier, path)
-        {
-            return file;
-        }
-        let file = join(parent_directory(path), name);
-        match *specifier {
-            [b'.'] | [b'.', b'.'] => inside(&file, b"tsconfig.json"),
-            [] | [.., b'/'] => inside(&file, b".json"),
-            _ if file.ends_with(b".json") || self.is_file(&file) => file,
-            _ => [&file[..], b".json"].concat(),
-        }
+        Some(ParsedConfig::parse(path, &json))
     }
 
     fn create_settings(&self, config: &ParsedConfig) -> &'h TranspileSettings {
@@ -597,8 +473,9 @@ impl<'h> Resolver<'h> {
                 ..config.jsx.apply_to(&self.code_options().jsx)
             },
             experimental_decorators: config.experimental_decorators == Some(true),
-            emits_decorator_metadata: config.emits_decorator_metadata == Some(true),
+            emits_decorator_metadata: config.emits_decorator_metadata,
             use_define_for_class_fields: config.use_define_for_class_fields,
+            bun_run_assigns_class_fields: self.bun_run_assigns_class_fields(),
         })
     }
 
@@ -609,6 +486,14 @@ impl<'h> Resolver<'h> {
         path.and_then(|path| self.load_merged(&path))
     }
 
+    fn bun_run_assigns_class_fields(&self) -> bool {
+        let caches = self.config_caches();
+        *caches.bun_run_assigns_class_fields.get_or_init(|| {
+            let taken = self.load_config_that_bun_run_takes();
+            taken.and_then(|taken| taken.use_define_for_class_fields) == Some(false)
+        })
+    }
+
     fn is_jsx_development(&self) -> bool {
         *self.config_caches().is_development.get_or_init(|| {
             let options = self.code_options();
@@ -616,28 +501,18 @@ impl<'h> Resolver<'h> {
                 return forced;
             }
             let taken = self.load_config_that_bun_run_takes();
-            let written = taken.and_then(|taken| taken.jsx.is_development());
+            let written = taken.and_then(|taken| taken.jsx.is_development);
             written.unwrap_or(options.jsx.is_development)
         })
     }
 }
 
-fn overwrite<T>(option: &mut Option<T>, value: Option<T>) {
-    if value.is_some() {
-        *option = value;
-    }
+fn string_entry<'j>(json: &'j Json, key: &[u8]) -> Option<&'j [u8]> {
+    get_first(json, key)?.as_str()
 }
 
-fn parse_option<T>(
-    options: &Json,
-    key: &[u8],
-    option: &mut Option<T>,
-    parse: impl FnOnce(&Json) -> Option<T>,
-) {
-    match get_first(options, key) {
-        Some(null @ Json::Null) => *option = parse(null),
-        written => overwrite(option, written.and_then(parse)),
-    }
+fn bool_entry(json: &Json, key: &[u8]) -> Option<bool> {
+    get_first(json, key)?.as_bool()
 }
 
 fn parse_jsx_emit(name: &[u8]) -> Option<(JsxRuntime, Option<bool>)> {
@@ -655,7 +530,7 @@ fn split_members(text: &[u8]) -> Option<Vec<Vec<u8>>> {
     (!members.is_empty()).then_some(members)
 }
 
-fn parse_paths(entries: &[(Vec<u8>, Json)], config_dir: &[u8]) -> Paths {
+fn parse_paths(entries: &[(Vec<u8>, Json)], config_dir: &[u8], has_base_url: bool) -> Paths {
     let mut paths = Paths::new();
     for (key, value) in entries.iter().filter(|entry| is_valid_pattern(&entry.0)) {
         let Some(items) = value.as_array() else {
@@ -665,7 +540,7 @@ fn parse_paths(entries: &[(Vec<u8>, Json)], config_dir: &[u8]) -> Paths {
             .iter()
             .filter_map(Json::as_str)
             .map(|text| replace_config_dir(text, config_dir))
-            .filter(|text| is_valid_pattern(text))
+            .filter(|text| is_valid_pattern(text) && (has_base_url || is_relative_or_rooted(text)))
             .collect();
         if substitutions.is_empty() {
             continue;
@@ -679,10 +554,9 @@ fn parse_paths(entries: &[(Vec<u8>, Json)], config_dir: &[u8]) -> Paths {
 }
 
 fn replace_config_dir(text: &[u8], config_dir: &[u8]) -> Vec<u8> {
-    match text.strip_prefix(b"${configDir}") {
-        Some([b'/' | b'\\', rest @ ..] | rest) => inside(config_dir, rest),
-        None => text.to_vec(),
-    }
+    let directory = inside(config_dir, b"");
+    let text = strings::replace_owned(text, b"${configDir}/", &directory);
+    strings::replace_owned(&text, b"${configDir}", &directory)
 }
 
 fn is_valid_pattern(text: &[u8]) -> bool {
@@ -691,7 +565,7 @@ fn is_valid_pattern(text: &[u8]) -> bool {
 
 fn is_relative_or_rooted(text: &[u8]) -> bool {
     path_is_relative(text)
-        || matches!(text, [b'/' | b'\\', ..])
+        || matches!(text, [b'/' | b'\\', _, _, ..])
         || matches!(text, [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic())
 }
 

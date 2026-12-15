@@ -10,6 +10,8 @@ pub enum Error {
     InvalidResolveDir,
     #[error("ModuleNotFound")]
     ModuleNotFound,
+    #[error("ParseErrorAlreadyLogged")]
+    ParseErrorAlreadyLogged,
     #[error("SecurityScannerConfigured")]
     SecurityScannerConfigured,
     #[error("UnreadableConfig")]
@@ -20,6 +22,8 @@ pub enum Error {
     Alloc(#[from] bun_alloc::AllocError),
     #[error(transparent)]
     Core(#[from] bun_core::Error),
+    #[error(transparent)]
+    Overflow(#[from] bun_core::bounded_array::OverflowError),
 }
 
 impl Error {
@@ -31,11 +35,13 @@ impl Error {
             Self::MissingResolveDir => "MissingResolveDir",
             Self::InvalidResolveDir => "InvalidResolveDir",
             Self::ModuleNotFound => "ModuleNotFound",
+            Self::ParseErrorAlreadyLogged => "ParseErrorAlreadyLogged",
             Self::SecurityScannerConfigured => "SecurityScannerConfigured",
             Self::UnreadableConfig => "UnreadableConfig",
             Self::Sys(e) => <&'static str>::from(e),
             Self::Alloc(_) => "OutOfMemory",
             Self::Core(e) => e.name(),
+            Self::Overflow(_) => "Overflow",
         }
     }
 

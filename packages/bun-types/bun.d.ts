@@ -3931,7 +3931,7 @@ declare module "bun" {
      * });
      * ```
      */
-    tsconfigRaw?: string | (Omit<TSConfig, "extends"> & { extends?: string | string[] });
+    tsconfigRaw?: string | TSConfig;
 
     /**
      * JSX configuration options

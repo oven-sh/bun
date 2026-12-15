@@ -30,6 +30,7 @@ use crate::resolvers::folder_resolver::is_whole_file_system;
 use bstr::BStr;
 use bun_alloc::AllocError;
 use bun_collections::linear_fifo::DynamicBuffer;
+use bun_collections::zig_hash_map::MapEntry;
 use bun_collections::{
     ArrayHashMap, DynamicBitSet, DynamicBitSetList, HashMap, LinearFifo, StringArrayHashMap,
     index_sort,
@@ -191,7 +192,7 @@ fn claim_hidden_hoist(
     Ok(manager.options.hoist
         && (manager.options.hoist_pattern.as_ref())
             .is_none_or(|hoist_pattern| hoist_pattern.is_match(dep_name))
-        && !hidden_hoisted.get_or_put(dep_name)?.found_existing)
+        && hidden_hoisted.insert(dep_name, ()).is_none())
 }
 
 /// Every `(peer edge, package)` pair the isolated store wires, one per peer context of the owner.
@@ -825,12 +826,12 @@ fn build_store(
                         }
                     };
 
-                let dedupe_entry = early_dedupe.get_or_put(EarlyDedupeKey {
+                let dedupe_entry = early_dedupe.entry(EarlyDedupeKey {
                     pkg_id: entry.pkg_id,
                     ctx_hash,
-                })?;
-                if dedupe_entry.found_existing {
-                    let dedupe_node_id = *dedupe_entry.value_ptr;
+                });
+                if let MapEntry::Occupied(existing) = &dedupe_entry {
+                    let dedupe_node_id = *existing.get();
 
                     let dedupe_dep_id = node_dep_ids[dedupe_node_id.get() as usize];
                     if dedupe_dep_id == invalid_dependency_id {
@@ -892,7 +893,7 @@ fn build_store(
                     continue 'next_node;
                 }
 
-                *dedupe_entry.value_ptr = node_id;
+                dedupe_entry.insert(node_id);
             }
         }
 
@@ -1184,10 +1185,7 @@ fn build_store(
         for (i, ids) in list.iter().enumerate().filter(|_| list.len() > SHORT_LIST) {
             let name_hash = dependencies[ids.dep_id as usize].name_hash;
             if peer_name_idx.contains(&name_hash) {
-                let first = first_named.get_or_put((node_id, name_hash))?;
-                if !first.found_existing {
-                    *first.value_ptr = i;
-                }
+                first_named.entry((node_id, name_hash)).or_insert(i);
             }
         }
 
@@ -1233,14 +1231,12 @@ fn build_store(
     'next_entry: while let Some(entry) = entry_queue.read_item() {
         let pkg_id = node_pkg_ids[entry.node_id.get() as usize];
 
-        let dedupe_entry = dedupe.get_or_put(pkg_id)?;
-        if !dedupe_entry.found_existing {
-            *dedupe_entry.value_ptr = Vec::new();
-        } else {
+        let dedupe_entry = dedupe.entry(pkg_id);
+        if let MapEntry::Occupied(existing) = &dedupe_entry {
             let curr_peers = &node_peers[entry.node_id.get() as usize];
             let curr_dep_id = node_dep_ids[entry.node_id.get() as usize];
 
-            for info in dedupe_entry.value_ptr.iter() {
+            for info in existing.get() {
                 if info.dep_id == invalid_dependency_id || curr_dep_id == invalid_dependency_id {
                     if info.dep_id != curr_dep_id {
                         continue;
@@ -1344,7 +1340,7 @@ fn build_store(
             && dependencies[new_entry_dep_id as usize].version.tag() == VersionTag::Workspace;
 
         let new_entry_dependencies: store::entry::Dependencies =
-            if dedupe_entry.found_existing && new_entry_is_workspace {
+            if matches!(dedupe_entry, MapEntry::Occupied(_)) && new_entry_is_workspace {
                 store::entry::Dependencies::default()
             } else {
                 store::entry::Dependencies::init_capacity(
@@ -1397,14 +1393,14 @@ fn build_store(
             } else if !new_entry_nested_folder
                 && (manager.options.public_hoist_pattern.as_ref())
                     .is_some_and(|pattern| pattern.is_match(dep_name))
-                && !public_hoisted.get_or_put(dep_name)?.found_existing
+                && public_hoisted.insert(dep_name, ()).is_none()
             {
                 // transitive dependencies (also direct dependencies of workspaces!)
                 entry_dependencies[0].insert(item, &dependencies_ctx)?;
             }
         }
 
-        dedupe_entry.value_ptr.push(DedupeInfo {
+        dedupe_entry.or_default().push(DedupeInfo {
             entry_id: new_entry_id,
             dep_id: new_entry_dep_id,
             peers: node_peers[entry.node_id.get() as usize].clone(),
@@ -1900,10 +1896,9 @@ pub(crate) fn install_isolated_packages(
                             for &m in &members {
                                 on_stack[m as usize] = false;
                             }
-                            if members.len() == 1 {
+                            if let [m] = members[..] {
                                 // SCCs come in reverse topological order, so the hash of each
                                 // dependency is already final.
-                                let m = members[0];
                                 if entry_hashes[m as usize] != 0 {
                                     let mut sub = hash_entry(0x9E3779B97F4A7C15, m);
                                     let mut poisoned = false;
@@ -2228,7 +2223,7 @@ pub(crate) fn install_isolated_packages(
                 }
                 ResolutionKind::Workspace(_) => {
                     // if injected=true this might be false
-                    if !seen_workspace_ids.get_or_put(pkg_id)?.found_existing {
+                    if seen_workspace_ids.insert(pkg_id, ()).is_none() {
                         installer.set_step(entry_id, Step::SymlinkDependencies);
                         installer.start_task(entry_id);
                         continue;

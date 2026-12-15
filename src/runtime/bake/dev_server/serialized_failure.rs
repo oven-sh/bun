@@ -120,7 +120,7 @@ const _: () = assert!(Packed::new(PackedKind::None, 1).bits() == 1);
 /// PERF: `data` is an owned `Box<[u8]>`, so `Clone` deep-copies between
 /// `bundling_failures` and the `failures_added`/`failures_removed` lists —
 /// profile if this shows up on a hot path.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct SerializedFailure {
     /// Wire-format bytes (length-prefixed; first 4 bytes encode `Owner.Packed`).
     pub(crate) data: Box<[u8]>,

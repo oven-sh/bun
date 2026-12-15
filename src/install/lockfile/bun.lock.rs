@@ -1,10 +1,12 @@
 //! Text lockfile (bun.lock) stringifier and parser.
 
 use core::fmt::Write as _;
+use std::alloc::Global;
 
 use crate::bun_json as JSON;
 use bun_ast::{Expr, expr::Data as ExprData};
-use bun_collections::{DynamicBitSet, HashContext, HashMap, StringHashMap, index_sort};
+use bun_collections::string_hash_map::EntryRef;
+use bun_collections::{DynamicBitSet, HashContext, HashMap, MapEntry, StringHashMap, index_sort};
 use bun_core::strings;
 use bun_core::{self};
 use bun_semver::semver_string::{
@@ -216,7 +218,7 @@ impl Stringifier {
             buf,
         );
 
-        while let Some(node) = iter.next(None) {
+        while let Some(node) = iter.next() {
             for &dep_id in node.dependencies {
                 let pkg_id = resolution_buf[dep_id as usize];
                 if pkg_id == invalid_package_id {
@@ -335,7 +337,7 @@ impl Stringifier {
         // peer dependencies have resolutions, and mark them optional if they don't. This leaves the
         // "workspaces" section alone, because the next install compares it with package.json.
         if load_result.loaded_from_binary_lockfile() || load_result.migrated_from_pnpm() {
-            while let Some(node) = pkgs_iter.next(None) {
+            while let Some(node) = pkgs_iter.next() {
                 for &dep_id in node.dependencies {
                     let dep = &deps_buf[dep_id as usize];
 
@@ -430,7 +432,7 @@ impl Stringifier {
             let mut tree_sort_buf: Vec<(Box<[DependencyID]>, Box<[u8]>, usize)> = Vec::new();
 
             // find trusted and patched dependencies. also overrides
-            while let Some(node) = pkgs_iter.next(None) {
+            while let Some(node) = pkgs_iter.next() {
                 tree_sort_buf.push((
                     Box::<[DependencyID]>::from(node.dependencies),
                     Box::<[u8]>::from(node.relative_path.as_bytes()),
@@ -1539,14 +1541,8 @@ impl<T> PkgMap<T> {
         }
     }
 
-    fn get_or_put(
-        &mut self,
-        name: &[u8],
-    ) -> Result<bun_collections::string_hash_map::GetOrPutResult<'_, T>, bun_alloc::AllocError>
-    where
-        T: Default,
-    {
-        self.map.get_or_put(name)
+    fn entry<'k>(&mut self, name: &'k [u8]) -> EntryRef<'_, 'k, T, Global> {
+        self.map.entry_ref(name)
     }
 
     fn put(&mut self, name: impl AsRef<[u8]>, value: T) {
@@ -1761,26 +1757,24 @@ fn parse_catalog(
             return Err(invalid);
         };
 
-        let entry = catalog.get_or_put_adapted(
+        let MapEntry::Vacant(entry) = catalog.entry_adapted(
             &dep_name,
             &bun_semver::string::ArrayHashContext {
                 arg_buf: string_buf.bytes.as_slice(),
                 existing_buf: string_buf.bytes.as_slice(),
             },
-        )?;
-
-        if entry.found_existing {
+            dep_name,
+        ) else {
             log.add_error(Some(source), row.key_loc, b"Duplicate catalog entry");
             return Err(invalid);
-        }
+        };
 
-        *entry.key_ptr = dep_name;
-        *entry.value_ptr = Dependency {
+        entry.insert(Dependency {
             name: dep_name,
             name_hash: dep_name_hash,
             version,
             ..Default::default()
-        };
+        });
     }
     Ok(())
 }
@@ -2463,12 +2457,11 @@ pub(crate) fn parse_into_binary_lockfile(
 
             if lockfile_version != Version::V0 {
                 if let ResolutionKind::Workspace(workspace) = res.kind() {
-                    let entry = pkg_map.get_or_put(pkg_path)?;
-                    if entry.found_existing {
+                    let EntryRef::Vacant(entry) = pkg_map.entry(pkg_path) else {
                         // this workspace package is already in the package map, because
                         // it was added as a workspaceOnly package earlier
                         continue;
-                    }
+                    };
 
                     let pkgs = &lockfile.packages;
                     let pkg_resolutions = pkgs.items_resolution();
@@ -2505,7 +2498,7 @@ pub(crate) fn parse_into_binary_lockfile(
                             //   "pkg1": "workspace:packages/pkg1",
                             //   "another-pkg1": "workspaces:packages/pkg1",
                             // },
-                            *entry.value_ptr = workspace_pkg_id;
+                            entry.insert(workspace_pkg_id);
                             continue 'next_pkg_key;
                         }
                     }
@@ -2730,21 +2723,21 @@ pub(crate) fn parse_into_binary_lockfile(
                 lockfile.packages.items_bin_mut()[0] = pkg.bin;
             }
 
-            let entry = pkg_map.get_or_put(pkg_path)?;
+            let entry = pkg_map.entry(pkg_path);
             // Each workspace was registered under its name above. A root dependency of the same
             // name replaces it at that key, unless that dependency is a folder.
-            if entry.found_existing
+            if let EntryRef::Occupied(&mut existing) = entry
                 && !(res.tag != ResolutionTag::Folder
                     && (workspace_pkgs_off..workspace_pkgs_off + workspace_pkgs_len)
-                        .contains(&*entry.value_ptr)
-                    && lockfile.packages.items_name()[*entry.value_ptr as usize]
+                        .contains(&existing)
+                    && lockfile.packages.items_name()[existing as usize]
                         .slice(lockfile.buffers.string_bytes.as_slice())
                         == pkg_path)
             {
                 fail!(InvalidPackageKey, key_loc, b"Duplicate package path");
             }
 
-            *entry.value_ptr = pkg_id;
+            entry.insert(pkg_id);
         }
 
         lockfile.buffers.resolutions =

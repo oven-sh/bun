@@ -632,6 +632,11 @@ type FdBacking = i32;
 #[cfg(windows)]
 type FdBacking = u64;
 
+#[cfg(not(windows))]
+pub type AtomicFd = core::sync::atomic::AtomicI32;
+#[cfg(windows)]
+pub type AtomicFd = core::sync::atomic::AtomicU64;
+
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Fd(pub FdBacking);
@@ -1918,10 +1923,10 @@ impl Ordinal {
         debug_assert!(int >= 0);
         Self(int)
     }
+    /// `None` if `int` is zero or negative.
     #[inline]
-    pub const fn from_one_based(int: core::ffi::c_int) -> Self {
-        debug_assert!(int > 0);
-        Self(int - 1)
+    pub const fn try_from_one_based(int: core::ffi::c_int) -> Option<Self> {
+        if int > 0 { Some(Self(int - 1)) } else { None }
     }
     #[inline]
     pub const fn zero_based(self) -> core::ffi::c_int {

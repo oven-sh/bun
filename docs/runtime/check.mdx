@@ -291,6 +291,7 @@ As in `tsc`, a check is also incremental if `tsconfig.json` sets `incremental` o
 | Nothing                                                                  | Nothing                                            |
 | The body of a function that has a return type or returns JSX elements    | That file                                          |
 | An export, or a declaration that it refers to                            | That file, and the files that depend on the export |
+| An import that changes the order in which files load                     | Every file                                         |
 | A global declaration, a module augmentation, an option, or Bun's version | Every file                                         |
 
 Pass `--timing` to see how many files Bun checked. Pass `--force` to check all of them.
@@ -300,6 +301,14 @@ TypeScript's result for some recursive types depends on which file uses them fir
 Bun saves the results in `tsconfig.bun-check.tsbuildinfo`, next to where `tsc` writes `tsconfig.tsbuildinfo`. `outDir` and `tsBuildInfoFile` move both files. If Bun cannot write the file, it reports TS5033, like `tsc`. With `-b` alone, and no `incremental` or `composite`, it goes on without the file. `bun check -b --incremental false` saves nothing. The file contains absolute paths, so add `*.tsbuildinfo` to `.gitignore` and leave it out of packages that you publish.
 
 A check is not incremental if you name files or directories, pass `--runExternalCode` or `--aot`, or use `--check` with another command. Bun ignores `assumeChangesOnlyAffectDirectDependencies`, and reports the errors that this option makes `tsc` miss.
+
+### Reuse results in another checkout
+
+Copy `tsconfig.bun-check.tsbuildinfo` to the same place in another checkout, for example from a CI cache. The checkout can be at any path. The first run there loads every file. It checks the files that the differences affect, and the files that had errors.
+
+Bun checks every file if its version, a compiler option, `--threads`, the working directory within the checkout, or the file system's case sensitivity differs.
+
+Bun trusts the saved results, so a forged file can hide errors. Pass `--force` when you check code that you don't trust.
 
 ## Monorepos
 
@@ -777,7 +786,7 @@ These differences are intentional:
 - **A `tsconfig.json` with nothing but `references` is followed.** `tsc` without `-b` [checks nothing](#a-tsconfigjson-with-nothing-but-references) there.
 - **Paths work next to a `tsconfig.json`.** `tsc src/index.ts` reports TS5112 if there is a `tsconfig.json`. `bun check src/index.ts` [checks the file with it](#some-files-or-directories).
 - **There is no `bun check --watch`.** To check again on every change, use [`bun --watch --check`](#watch-mode).
-- **An error that one file raises in another file is reported.** `tsc` collects the errors of a file right after it checks that file, so it drops an error that a later file raises in an earlier one. `bun check` reports it.
+- **Inference continues through a type that is nested in itself.** For a `string[][]` passed to an `Iterable<Iterable<T>>`, `tsc` infers `string` if something it checked earlier iterated a `string[]`, and `unknown` otherwise. `bun check` checks files in parallel, so in most files it infers `string` either way.
 - **A file that is too long affects no other file.** After TS2563 in one file, `tsc` can drop errors and report false ones in the files it checks next. `bun check` starts each file afresh.
 - **Configuration files that extend each other in a circle** get TS18000 from both tools. `bun check -b` gives each project the options and the TS18000 text it has when you check it alone. In `tsc -b` both depend on which project is read first, and `tsc -b` can hang there.
 - **A project on a network share is checked.** `tsc` reports TS5116 for every network path, so it refuses each file of a project in `\\server\share`. `bun check` checks that project. It may only name paths on `\\server`, and a path on any other server is still TS5116.

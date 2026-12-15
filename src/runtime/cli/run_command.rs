@@ -2233,8 +2233,8 @@ impl RunCommand {
         // `target_name` borrows `ctx.positionals`, but the boot path
         // mutates `ctx` (takes `preloads`/`passthrough`). Dupe up-front to
         // dodge the borrowck split; the string is short and `exec` is cold.
-        let target_name: Box<[u8]> = if !positionals.is_empty() {
-            positionals[0].clone()
+        let target_name: Box<[u8]> = if let Some(first) = positionals.first() {
+            first.clone()
         } else {
             Box::default()
         };
@@ -2244,7 +2244,7 @@ impl RunCommand {
 
         let mut try_fast_run = false;
         let mut skip_script_check = false;
-        if (!target_name.is_empty() && target_name[0] == b'.') || paths::is_absolute(target_name) {
+        if target_name.first() == Some(&b'.') || paths::is_absolute(target_name) {
             try_fast_run = true;
             skip_script_check = true;
         } else if cfg.invocation == Invocation::Bare {
@@ -2321,7 +2321,7 @@ impl RunCommand {
         }
 
         // ── stdin (`bun run -`) ─────────────────────────────────────────────
-        if target_name.len() == 1 && target_name[0] == b'-' {
+        if matches!(target_name, [b'-']) {
             return Self::exec_stdin(ctx);
         }
 
@@ -2710,9 +2710,9 @@ impl RunCommand {
     /// `Arguments::parse` does not populate `entry_points` yet, so we
     /// take the target slice explicitly.
     fn maybe_open_with_bun_js(ctx: &mut ContextData, target: &[u8]) -> bool {
-        if target.is_empty() {
+        let Some(&first) = target.first() else {
             return false;
-        }
+        };
 
         // We OPEN the file (rather than
         // just stat()ing the path), fstat() the fd, then derive the canonical
@@ -2729,7 +2729,7 @@ impl RunCommand {
                 path.resolve_in_place::<u8>(&[]);
             }
             path
-        } else if !target.starts_with(b"..") && target[0] != b'~' {
+        } else if !target.starts_with(b"..") && first != b'~' {
             Path::from(target)
         } else {
             let mut cwd_buf = bun_paths::path_buffer_pool::get();
@@ -3000,10 +3000,7 @@ impl RunCommand {
             if !u.starts_with(b"http://") && !u.starts_with(b"https://") {
                 continue;
             }
-            let Ok(gop) = seen.get_or_put(u) else {
-                continue;
-            };
-            if gop.found_existing {
+            if seen.fetch_put(u, ()).is_some() {
                 continue;
             }
             if remote_urls.try_reserve(1).is_err() {
@@ -3245,7 +3242,7 @@ impl RunCommand {
             if let Some(defaults) = default_completions {
                 results.ensure_unused_capacity(defaults.len())?;
                 for item in defaults {
-                    let _ = results.get_or_put(Box::from(*item));
+                    results.insert(Box::from(*item), ());
                 }
             }
         }
@@ -3275,7 +3272,7 @@ impl RunCommand {
                                 else {
                                     continue;
                                 };
-                                let _ = results.get_or_put(Box::from(appended))?;
+                                results.insert(Box::from(appended), ());
                             }
                         }
                     }
@@ -3311,7 +3308,7 @@ impl RunCommand {
                             else {
                                 continue;
                             };
-                            let _ = results.get_or_put(Box::from(appended))?;
+                            results.insert(Box::from(appended), ());
                         }
                     }
                 }
@@ -3353,20 +3350,19 @@ impl RunCommand {
                         // automatically around `<X>`, so there's no reason to list it as a
                         // completion target. But `prettier`, `prebuild`-with-no-`build`,
                         // `postgres`, etc. are standalone scripts — keep them.
-                        if key.starts_with(b"pre") {
-                            if scripts.contains(&key[b"pre".len()..]) {
+                        if let Some(rest) = key.strip_prefix(b"pre") {
+                            if scripts.contains(rest) {
                                 continue 'loop_;
                             }
-                        } else if key.starts_with(b"post") {
-                            if scripts.contains(&key[b"post".len()..]) {
+                        } else if let Some(rest) = key.strip_prefix(b"post") {
+                            if scripts.contains(rest) {
                                 continue 'loop_;
                             }
                         }
 
-                        // Capacity reserved by `ensure_unused_capacity`
-                        // above; `assume_capacity` skips the grow check and
-                        // avoids a redundant alloc when the key is a duplicate.
-                        let entry_item = results.get_or_put_assume_capacity(Box::from(key));
+                        let entry_item = results.entry(Box::from(key));
+                        let index = entry_item.index();
+                        entry_item.insert(());
 
                         if FILTER == Filter::ScriptAndDescriptions && max_description_len > 0 {
                             let mut description: &[u8] = command;
@@ -3422,7 +3418,7 @@ impl RunCommand {
                                 }
                             }
 
-                            descriptions.insert(entry_item.index, description);
+                            descriptions.insert(index, description);
                         }
                     }
                 }

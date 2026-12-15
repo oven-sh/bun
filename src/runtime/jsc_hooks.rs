@@ -1056,13 +1056,13 @@ mod without_on_load_plugins {
 
         let host = jsc_vm.origin.host;
         let opath = jsc_vm.origin.path;
-        if slice.starts_with(host) {
-            slice = &slice[host.len()..];
+        if let Some(rest) = slice.strip_prefix(host) {
+            slice = rest;
         }
 
         if opath.len() > 1 {
-            if slice.starts_with(opath) {
-                slice = &slice[opath.len()..];
+            if let Some(rest) = slice.strip_prefix(opath) {
+                slice = rest;
             }
         }
 
@@ -2057,7 +2057,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     remove_cjs_module_wrapper: is_main
                         && jsc_vm.module_loader.eval_source.get().is_some(),
                     macro_last_argument: None,
-                    replace_exports: Default::default(),
+                    replace_exports: None,
                 };
                 let own = jsc_vm.log.redirect_to(args.log, || {
                     (jsc_vm.transpiler).with_mut(|t| t.find_aot_package_config(path.text, loader))
@@ -2175,16 +2175,15 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                 }
 
                 // disable_transpiling: return raw source.
-                if disable_transpilying {
-                    let source_code = match args.flags {
-                        FetchFlags::PrintSource => bun_core::String::clone_utf8(&source.contents),
-                        FetchFlags::Transpile => unreachable!(),
-                    };
-                    return Ok(ResolvedSource {
-                        source_code,
-                        source_url: input_specifier.create_if_different(path.text),
-                        ..Default::default()
-                    });
+                match args.flags {
+                    FetchFlags::PrintSource => {
+                        return Ok(ResolvedSource {
+                            source_code: bun_core::String::clone_utf8(&source.contents),
+                            source_url: input_specifier.create_if_different(path.text),
+                            ..Default::default()
+                        });
+                    }
+                    FetchFlags::Transpile => {}
                 }
 
                 if matches!(loader, L::Text)
@@ -3190,8 +3189,8 @@ fn normalize_specifier_for_loader<'a>(
     }
     let host = origin.host;
     let opath = origin.path;
-    if slice.starts_with(host) {
-        slice = &slice[host.len()..];
+    if let Some(rest) = slice.strip_prefix(host) {
+        slice = rest;
     }
     if opath.len() > 1 && slice.starts_with(opath) {
         slice = &slice[opath.len()..];

@@ -66,14 +66,14 @@ impl HotReloadEvent {
 
                     while let Some(index) = it {
                         let dep = &dev.directory_watchers.dependencies[index as usize];
-                        let source_file_path = dep.source_file_path;
+                        let source_file_path = dev.graphs.abs_path(dep.source_file);
                         it = dep.next;
 
                         let resolved = dev
                             .server_transpiler
                             .resolver
                             .resolve(
-                                bun_paths::dirname_or_root(source_file_path.slice()),
+                                bun_paths::dirname_or_root(source_file_path),
                                 &dep.specifier,
                                 // Like an import statement, but it takes a path.
                                 bun_ast::ImportKind::EntryPointBuild,
@@ -86,7 +86,7 @@ impl HotReloadEvent {
                             // cached, anyways.
                             // Note: inlined `append_file` body for disjoint borrow
                             // (`self.dirs.keys()` is held immutably across this loop).
-                            bun_core::handle_oom(self.files.get_or_put(source_file_path.slice()));
+                            self.files.insert(source_file_path, ());
                             dev.directory_watchers.free_dependency_index(index);
                         } else {
                             // rebuild a new linked list for unaffected files
@@ -170,7 +170,7 @@ impl HotReloadEvent {
 
     /// Records a changed file path in the pending hot-reload event (deduplicated).
     pub(crate) fn append_file(&mut self, file_path: &[u8]) {
-        bun_core::handle_oom(self.files.get_or_put(file_path));
+        self.files.insert(file_path, ());
     }
 
     /// Records a changed directory (and, when present, the changed entry
@@ -179,7 +179,7 @@ impl HotReloadEvent {
         if dir_path.is_empty() {
             return;
         }
-        bun_core::handle_oom(self.dirs.get_or_put(dir_path));
+        self.dirs.insert(dir_path, ());
 
         let Some(sub_path) = maybe_sub_path else {
             return;

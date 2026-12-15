@@ -31,3 +31,27 @@ console.log(names.join());
     expect(await run("out.mjs")).toEqual(expected);
   }
 });
+
+test("a function in a block keeps its name with --keep-names", async () => {
+  using dir = tempDir("names-of-functions-in-blocks", {
+    "main.js": `
+if (1) { function f() {} }
+function inFunction() { if (1) { function g() {} } return g.name; }
+console.log(f.name, inFunction());
+`,
+  });
+  const run = async (...args: string[]) => {
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), ...args],
+      cwd: String(dir),
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr, exitCode };
+  };
+  const built = await run("build", "--target=bun", "--keep-names", "--minify-syntax", "main.js", "--outfile=out.js");
+  expect(built.exitCode, built.stderr).toBe(0);
+  expect(await run("out.js")).toEqual({ stdout: "f g\n", stderr: "", exitCode: 0 });
+});

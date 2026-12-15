@@ -1980,13 +1980,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     let last: &mut Decl = &mut local.decls.slice_mut()[last_idx];
                     let Some(replacement) = last.value else { break };
 
-                    // Only a bundle may take away the name that a function or a class gets from its variable.
-                    if (!p.options.bundle || p.options.features.minify_keep_names)
-                        && replacement.is_anonymous_named()
-                    {
-                        break;
-                    }
-
                     // The binding must be an identifier that is only used once.
                     // Ignore destructuring bindings since that's not the simple case.
                     // Destructuring bindings could potentially execute side-effecting
@@ -1995,6 +1988,16 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         break;
                     };
                     let id = ident_ptr.r#ref;
+
+                    // Only a bundle may take away the name that a function or a class gets from its variable.
+                    // A function in a block may move to the `var` that it is hoisted to, which has the same name
+                    // while the variable in the block is renamed.
+                    if (!p.options.bundle || p.options.features.minify_keep_names)
+                        && replacement.is_anonymous_named()
+                        && !p.hoisted_ref_for_sloppy_mode_block_fn.contains_key(&id)
+                    {
+                        break;
+                    }
 
                     let symbol: &Symbol = &p.symbols[id.inner_index() as usize];
 

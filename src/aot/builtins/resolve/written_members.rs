@@ -1969,8 +1969,8 @@ impl Resolver<'_, '_> {
             return false;
         };
         let mut operands = hir.ids(hir[call].args);
-        let object = operands.next();
-        if !object.is_some_and(|it| self.global_object_flows_to(it)) {
+        let is_stub = table::stubs_global(function);
+        if !is_stub && !(operands.next()).is_some_and(|it| self.global_object_flows_to(it)) {
             return false;
         }
         let operands: SmallVec<[ExprId; 4]> = operands
@@ -2000,6 +2000,11 @@ impl Resolver<'_, '_> {
             ) => self.may_be_key(key, name) && may_give_value(descriptor),
             (BuiltinId::ReflectSet, &[key, value]) => {
                 self.may_be_key(key, name) && !self.is_value_of_global(value, name)
+            }
+            (_, &[key, value]) if is_stub => {
+                !self.is_nullish_constant(value)
+                    && self.may_be_key(key, name)
+                    && !self.is_value_of_global(value, name)
             }
             (BuiltinId::ObjectAssign | BuiltinId::ObjectDefineProperties, sources) => {
                 let (walk, _) = keys_of(sources);

@@ -111,7 +111,9 @@ impl Resolver<'_, '_> {
                 let is_plain = bound.is_write_only_access(hir, self.outermost_assertion_of(expr));
                 self.output.thread_globals.stored |=
                     u8::from(is_plain || !self.is_assigned_global(expr, name));
-            } else if !matches!(self.classify_use(expr), MentionUse::Inspected) {
+            } else if !matches!(self.classify_use(expr), MentionUse::Inspected)
+                && !self.reads_member_that_thread_lacks(expr)
+            {
                 self.note_use_of_thread(NodeData::Expr(expr));
             }
         }
@@ -132,6 +134,30 @@ impl Resolver<'_, '_> {
             self.output.uses_of_thread.push(NodeData::Expr(member));
             self.output.mentions_that_observe_threads.push(Some(member));
         }
+    }
+
+    /// `Thread.sleep()` is meant for another runtime, or for the program's own class.
+    #[inline(never)]
+    #[optimize(size)]
+    fn reads_member_that_thread_lacks(&self, thread: ExprId) -> bool {
+        const CHAIN: [BuiltinId; 3] = [
+            BuiltinId::Thread,
+            BuiltinId::FunctionPrototype,
+            BuiltinId::ObjectPrototype,
+        ];
+        let (hir, bound) = (self.input.hir, self.input.bound);
+        let Parent::Expr(access) = bound.parent_of_expr(self.outermost_assertion_of(thread)) else {
+            return false;
+        };
+        let Some((_, MemberKey::Name(name))) = hir.member_key(access) else {
+            return false;
+        };
+        let is_member = |name| {
+            CHAIN
+                .iter()
+                .any(|&it| table::own_member(it, name).is_some())
+        };
+        !self.input.names.get(name).is_some_and(is_member) && !self.may_be_created_by_store(access)
     }
 
     fn find_construction_of(&self, class: ExprId) -> Option<CallId> {
@@ -183,7 +209,7 @@ impl Resolver<'_, '_> {
     /// By a call, or through a variable: `(root => { root.Thread = Own })(globalThis)`.
     fn may_define_global_indirectly(&self, name: Atom) -> bool {
         let mut holders = self.output.mentioned.iter().map(|&id| holder_of(id));
-        if !holders.any(|it| it == BuiltinId::GlobalThis) {
+        if !holders.any(|it| it == BuiltinId::GlobalThis || table::stubs_global(it)) {
             return false;
         }
         let hir = self.input.hir;

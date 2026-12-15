@@ -65,6 +65,9 @@ describe("has threads", () => {
     `globalThis.Thread.current; Object.assign({}, { Thread: Map }); (root => { root.Thread = Map; })({});`,
     `Thread ??= Map; globalThis.Thread &&= Thread; Object.defineProperty(globalThis, "Thread", { enumerable: false });`,
     `globalThis.Lock ??= Map; new Thread(() => {}).join();`,
+    `Thread.prototype.join;`,
+    `new (Thread.bind(null))(() => {}).join();`,
+    `Thread.start ??= function (f) { return new this(f); }; Thread.start(() => {}).join();`,
     `Object.assign(globalThis, { Thread, Lock }); Reflect.set(globalThis, "Thread", Thread);`,
     `(root => { root.Thread = Thread; })(globalThis); const T = Thread; globalThis.Thread ??= T;`,
     `const api = { Thread }; Object.assign(globalThis, { ...api });`,
@@ -101,6 +104,7 @@ describe("has no threads", () => {
     `(root => { root = { Thread: Object }; new root.Thread(() => {}); })(globalThis);`,
     `((root = globalThis) => new root.Thread(() => {}))({ Thread: Object });`,
     `(root => root.Thread && [new root.Thread(), new root.Thread("title")])(globalThis);`,
+    `if (typeof Thread !== "undefined") Thread.sleep(1); globalThis.Thread?.find();`,
     `if (false) new Thread(() => {});`,
     `export {}; function unused() { new Thread(() => {}); }`,
     `import { double } from "pool"; import { Readable } from "node:stream"; await Readable.from([double(1)]).toArray();`,
@@ -253,6 +257,26 @@ test.concurrent.each([
       "threads.test.js": `import { test } from "bun:test"; test("join", () => console.log(new Thread(() => 3).join()));`,
     });
     const { stdout, exitCode } = await spawned([bunExe(), ...words], String(dir), env);
+    expect({ last: stdout.trim().split("\n").at(-1), exitCode }).toEqual({ last: expected, exitCode: 0 });
+  }),
+);
+
+test.concurrent.each([
+  ["class {}", "false"],
+  ["undefined", "true"],
+  ["Thread", "true"],
+])("a test stubs Thread with %s", (value, expected) =>
+  slot(async () => {
+    using dir = tempDir("aot-has-threads", {
+      "stub.test.js": `import { test, vi } from "bun:test";
+        test("stub", () => {
+          vi.stubGlobal("Thread", ${value});
+          if (Thread) new Thread(() => {});
+          vi.unstubAllGlobals();
+          console.log(typeof Thread === "function");
+        });`,
+    });
+    const { stdout, exitCode } = await spawned([bunExe(), "test", "--aot"], String(dir), env);
     expect({ last: stdout.trim().split("\n").at(-1), exitCode }).toEqual({ last: expected, exitCode: 0 });
   }),
 );

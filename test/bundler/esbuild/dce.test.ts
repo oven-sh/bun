@@ -1,5 +1,4 @@
-import { describe, expect, test } from "bun:test";
-import { tempDir } from "harness";
+import { describe, expect } from "bun:test";
 import { type BundlerTestInput, dedent, itBundled, itMinified } from "../expectBundled";
 
 // Tests ported from:
@@ -3949,19 +3948,42 @@ describe("bundler", () => {
       run: [{ stdout: stdout(ignoreDCEAnnotations) }, { file: "/entry.js", stdout: stdout(true) }],
     });
   }
+  const replacementsOfF = [
+    "f = g",
+    "f &&= g",
+    "(f) = g",
+    "\\u0066 = g",
+    "[[f = g]] = [[]]",
+    "[...[f]] = [g]",
+    "({ f = g } = {})",
+    "({ a: { f } } = { a: { f: g } })",
+    "for (f of [g]);",
+    "for ([f] of [[g]]);",
+    "var f = g",
+    "{ var f = g }",
+    "{ function f(x) { g(x) } }",
+    `eval ("f = g")`,
+  ].flatMap(code => [`# ${code};`, `${code}; #`]);
   itBundled("dce/NoSideEffectsCommentOnReplacedFunction", {
     files: {
-      "/entry.js": `require("./var.cjs"); require("./eval.cjs");`,
-      "/var.cjs": `/* @__NO_SIDE_EFFECTS__ */ function f() {} { var f = console.log; } f(1);`,
-      "/eval.cjs": `/* @__NO_SIDE_EFFECTS__ */ function f() {} eval("f = console.log"); f(2);`,
+      "/entry.js": replacementsOfF.map((_, i) => `require("./${i}.cjs");`).join("\n"),
+      ...Object.fromEntries(
+        replacementsOfF.map((code, i) => [
+          `/${i}.cjs`,
+          `var g = console.log; ${code.replace("#", "/* @__NO_SIDE_EFFECTS__ */ function f() {}")} f(${i});`,
+        ]),
+      ),
     },
-    run: { stdout: "1\n2" },
+    format: "cjs",
+    run: { stdout: replacementsOfF.map((_, i) => i).join("\n") },
   });
   for (const bundling of [true, false]) {
     itBundled(`dce/NoSideEffectsCommentOnReassignedFunction${bundling ? "" : "NoBundle"}`, {
       files: {
         "/entry.js": /* js */ `
           /* @__NO_SIDE_EFFECTS__ */ function f() {}
+          /* @__NO_SIDE_EFFECTS__ */ function other() { console.log("REMOVE"); }
+          other();
           replace();
           f(1);
           /* @__PURE__ */ f("REMOVE");
@@ -3974,44 +3996,6 @@ describe("bundler", () => {
       run: { stdout: "1\n2" },
     });
   }
-  itBundled("dce/NoSideEffectsCommentOnReassignedFunctionWithRemappedMacro", {
-    backend: "cli",
-    files: {
-      "/entry.js": /* js */ `
-        /* @__NO_SIDE_EFFECTS__ */ function f() {}
-        import { next } from "pkg";
-        f = console.log;
-        f(next());
-      `,
-      "/counter.js": `let n = 0; export const next = () => ++n;`,
-      "/bunfig.toml": `[macros]\npkg = { next = "./counter.js" }`,
-    },
-    minifySyntax: true,
-    run: { stdout: "1" },
-  });
-  test("a file that reassigns a @__NO_SIDE_EFFECTS__ function warns once", async () => {
-    using dir = tempDir("dce-reassigned", {
-      "entry.js": `/* @__NO_SIDE_EFFECTS__ */ function f() {} f = g; f(import.meta.glob(pattern));`,
-    });
-    const { logs } = await Bun.build({ entrypoints: [`${dir}/entry.js`], minify: true });
-    expect(logs.map(log => log.message)).toEqual([
-      "Expected a glob pattern to be a string literal, but got identifier",
-    ]);
-  });
-  // Such a file is parsed twice.
-  itBundled("dce/NoSideEffectsCommentOnReassignedFunctionWithGlobAlias", {
-    files: {
-      "/entry.js": /* js */ `
-        /* @__NO_SIDE_EFFECTS__ */ function f() {}
-        f = console.log;
-        f(Object.values(import.meta.glob("@/*.js", { eager: true }))[0].default);
-      `,
-      "/pages/a.js": `export default "a"`,
-      "/tsconfig.json": JSON.stringify({ compilerOptions: { paths: { "@/*": ["./pages/*"] } } }),
-    },
-    minifySyntax: true,
-    run: { stdout: "a" },
-  });
   itBundled("dce/NoSideEffectsComment", {
     files: {
       "/entry.ts": /* ts */ `

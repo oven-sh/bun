@@ -5056,19 +5056,6 @@ describe.concurrent("bundler", () => {
     minifySyntax: true,
     onAfterBundle: api => api.expectFile("/out.js").toContain("id(typeof Math)"),
   });
-  itBundled("default/MacroRunsOnceBesideReassignedNoSideEffectsFunction", {
-    backend: "cli",
-    files: {
-      "/entry.js": /* js */ `
-        import { next } from "./macro.js" with { type: "macro" }
-        /* @__NO_SIDE_EFFECTS__ */ function f() {}
-        f = console.log
-        f(next())
-      `,
-      "/macro.js": `let n = 0; export const next = () => ++n`,
-    },
-    run: { stdout: "1" },
-  });
   itBundled("default/DefineDeleteTargetInStrictMode", {
     files: {
       "/entry.js": /* js */ `

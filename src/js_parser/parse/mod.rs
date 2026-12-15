@@ -9,6 +9,7 @@ pub(crate) mod parse_skip_typescript;
 pub(crate) mod parse_stmt;
 pub mod parse_suffix;
 pub(crate) mod parse_typescript;
+pub(crate) mod reassignments;
 
 use bun_collections::VecExt;
 
@@ -165,21 +166,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         match stmt.data {
             js_ast::StmtData::SFunction(mut s) if !self.options.ignore_dce_annotations => {
                 s.func.flags |= Flags::Function::HasNoSideEffectsComment;
-                if self.annotated_functions.is_empty() && !self.options.reassigns_annotated_function
-                {
-                    // "eval" can assign to it, and parsing again would run a macro twice.
-                    let has =
-                        |text: &[u8]| bun_core::strings::contains(self.source.contents(), text);
-                    self.options.reassigns_annotated_function = has(b"eval(")
-                        || has(b"\"macro")
-                        || has(b"'macro")
-                        || (self.options.macro_remap)
-                            .is_some_and(|remap| remap.keys().iter().any(|path| has(path)));
-                }
-                if let Some(name) = s.func.name
-                    && !self.options.reassigns_annotated_function
-                {
-                    self.annotated_functions.push(name.ref_);
+                if let Some(name) = s.func.name {
+                    self.reassignments.has_annotated_function = true;
                     self.symbols[name.ref_.inner_index() as usize]
                         .set_call_can_be_unwrapped_if_unused(true);
                 }

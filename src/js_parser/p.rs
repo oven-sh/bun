@@ -463,8 +463,7 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) symbol_call_uses: Vec<js_ast::SymbolCallUse>,
     /// Sorted by location.
     pub(crate) original_branches: Vec<crate::visit::substitute::OriginalBranch>,
-    /// The function declarations with `@__NO_SIDE_EFFECTS__`.
-    pub(crate) annotated_functions: Vec<Ref>,
+    pub(crate) reassignments: crate::parse::reassignments::Reassignments<'a>,
 
     // These are for handling ES6 imports and exports
     pub(crate) esm_import_keyword: bun_ast::Range,
@@ -2738,6 +2737,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let mut module_scope = core::mem::take(self.current_scope);
         self.hoist_symbols(&mut module_scope, &mut BumpVec::new_in(self.arena));
         *self.current_scope = module_scope;
+        core::mem::take(&mut self.reassignments).unmark_annotated_functions(&mut self.symbols);
 
         let mut generated_symbols_count: u32 = 3;
 
@@ -3045,9 +3045,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                         member_in_scope.ref_,
                                     );
                                 }
-
-                                self.symbols[existing_idx]
-                                    .set_call_can_be_unwrapped_if_unused(false);
 
                                 // "function foo() {} { var foo; }"
                                 if depth == 0
@@ -8464,7 +8461,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             import_symbol_property_uses: Default::default(),
             symbol_call_uses: Vec::new(),
             original_branches: Vec::new(),
-            annotated_functions: Vec::new(),
+            reassignments: Default::default(),
             esm_import_keyword: bun_ast::Range::NONE,
             esm_export_keyword: bun_ast::Range::NONE,
             enclosing_class_keyword: bun_ast::Range::NONE,

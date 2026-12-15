@@ -1181,7 +1181,6 @@ impl<'a> Transpiler<'a> {
                     trivia: self.options.no_bundle_trivia,
                     unused_import_flags: Default::default(),
                     use_define_for_class_fields: true,
-                    reassigns_annotated_function: false,
                     suppress_warnings_about_weird_code: !self.options.warn_about_weird_code
                         || source.path.is_node_module(),
                     features: js_ast::RuntimeFeatures::default(),

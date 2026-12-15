@@ -126,8 +126,6 @@ pub struct Options<'a, 'log> {
     pub jsx: options::JSX::Pragma,
     pub ts: bool,
     pub ignore_dce_annotations: bool,
-    /// The file can assign to a function that is declared with `@__NO_SIDE_EFFECTS__`.
-    pub reassigns_annotated_function: bool,
     /// Keeps every directive in its original position and with its original text, and keeps
     /// `"use asm"`. The string that starts a block is kept the same way. Otherwise a directive
     /// has its string value, an escaped spelling of `"use strict"` is dropped, and the prologue
@@ -205,7 +203,6 @@ impl Options<'_, '_> {
             jsx: self.jsx.clone(),
             ts: self.ts,
             ignore_dce_annotations: self.ignore_dce_annotations,
-            reassigns_annotated_function: false,
             keep_directives: self.keep_directives,
             trivia: self.trivia,
             unused_import_flags: self.unused_import_flags,
@@ -336,7 +333,6 @@ impl Options<'_, '_> {
             ts: loader.is_typescript(),
             jsx,
             ignore_dce_annotations: false,
-            reassigns_annotated_function: false,
             keep_directives: false,
             trivia: Default::default(),
             unused_import_flags: Default::default(),
@@ -905,23 +901,6 @@ fn lower_one_date_time_literal<'a>(
 }
 
 impl<'a, 'log> Parser<'a, 'log> {
-    /// The calls above the assignment to an annotated function are gone by the time it is visited.
-    #[cold]
-    #[inline(never)]
-    #[optimize(size)]
-    fn parse_again_keeping_calls(
-        options: &mut Options<'a, 'log>,
-        host: Option<&'log mut dyn Host>,
-        log: &'log bun_ast::Log,
-        source: &'a bun_ast::Source<'a>,
-        define: &'a Define,
-        bump: &'a Arena,
-    ) -> Result<crate::Result<'a>, Error> {
-        let mut options = core::mem::replace(options, options.clone_for_lazy_export());
-        options.reassigns_annotated_function = true;
-        Self::init(options, log, source, define, bump)?.parse_with(host, None)
-    }
-
     fn _parse<const TS: bool>(
         self,
         host: Option<&'log mut dyn Host>,
@@ -940,7 +919,6 @@ impl<'a, 'log> Parser<'a, 'log> {
 
         let p = &mut P::<TS>::init(bump, source, define, lexer, options);
         p.host = host;
-        let log_at_start = p.log_position();
 
         if p.options.features.hot_module_reloading {
             debug_assert!(!p.options.tree_shaking);
@@ -1318,22 +1296,6 @@ impl<'a, 'log> Parser<'a, 'log> {
         // If there were errors while visiting, also halt here
         if p.log().errors.get() > orig_error_count {
             return Err(crate::Error::SyntaxError);
-        }
-
-        if (p.annotated_functions.iter())
-            .any(|it| p.symbols[it.inner_index() as usize].has_been_assigned_to())
-            && p.infers_pure_calls()
-        {
-            p.restore_log(log_at_start);
-            let (host, log) = (p.host.take(), p.log());
-            return Self::parse_again_keeping_calls(
-                &mut p.options,
-                host,
-                log,
-                source,
-                define,
-                bump,
-            );
         }
 
         // `perf::Ctx` ends the span in its `Drop` impl — bind it for the rest of `_parse`.

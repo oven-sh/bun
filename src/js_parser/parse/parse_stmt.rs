@@ -620,6 +620,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             if !matches!(expr.data, js_ast::ExprData::EIdentifier(_)) {
                                 bad_async_range = None;
                             }
+                            p.note_assignment_to(&expr);
                             init_ = Some(p.s(
                                 S::SExpr {
                                     value: expr,

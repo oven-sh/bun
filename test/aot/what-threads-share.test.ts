@@ -556,6 +556,22 @@ inBothModes("an error that nothing handles is printed", flags => {
       }).join();
       resolve();
       setInterval(() => (reason.added = 1), 1); // shared`,
+    "by a joiner, beside the main thread": `
+      const log = [];
+      const reason = { get message() { return "" + log.push(1); } }; // shared
+      new Thread(() => void new Thread(() => Promise.reject(reason)).join());
+      log.push(2); // shared`,
+    "by the main thread as a joiner, with its own value of a ThreadLocal": `
+      const local = new ThreadLocal(), box = { list: [] }, own = (local.value = []);
+      new Thread(() => setInterval(() =>
+        box.list.push(1), 1)); // shared
+      new Thread(() => Promise.reject({ get message() { box.list = local.value; return ""; } })).join();
+      setInterval(() =>
+        own.push(2), 1); // shared`,
+    "by the main thread, if it made the promise that a thread joins": `
+      const log = [], promise = Promise.reject({ get message() { return "" + log.push(1); } });
+      new Thread(() => void new Thread(() => promise).join()).join();
+      log.push(2);`,
     "with what a thread has added to an error of the engine": `
       new Thread(() => {
         try {

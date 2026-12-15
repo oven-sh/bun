@@ -116,6 +116,7 @@ extern "C" void Bun__JSThreads__setThreadAside(const ScopedLambda<void()>*);
 extern "C" WTF::StackBounds* Bun__StackCheck__bounds();
 extern "C" void Bun__JSThreads__didRequestTermination(void* bunVM);
 extern "C" void Bun__JSThreads__willDestroyVM(void* bunVM);
+extern "C" void Bun__JSThreads__reportUnjoined(JSC::JSGlobalObject*, JSC::EncodedJSValue exception);
 extern "C" void Bun__VmHandle__postTask(const BunVmHandleRef*, WebCore::EventLoopTask*);
 extern "C" void Bun__JSThreads__releaseEmptyPools(void* bunVM);
 extern "C" void Bun__JSThreads__swapStateOfThread();
@@ -343,6 +344,11 @@ class ThreadHost final : public ThreadScheduler::Client {
         return Bun__JSThreads__ownerOfSeat();
     }
 
+    void didJoinRejectedPromise(VM&, JSPromise* promise) final
+    {
+        Bindgen::takeOverRejection(promise);
+    }
+
     bool dropsWorkOf(JSGlobalObject* realm, JSValue asyncContext) final
     {
         return !realm->vm().isThreadVM() && shouldDropCallbackOfStoppedModuleGraph(defaultGlobalObject(realm), asyncContext);
@@ -359,7 +365,7 @@ class ThreadHost final : public ThreadScheduler::Client {
     {
         if (Bun__JSThreads__isExcusedError(JSValue::encode(exception), realm->vm().group()->scheduler().reportedThread()->id()))
             return;
-        Zig::GlobalObject::reportUncaughtExceptionAtEventLoop(defaultGlobalObject(realm->vm()), exception);
+        Bun__JSThreads__reportUnjoined(defaultGlobalObject(realm->vm()), JSValue::encode(exception));
     }
 
     void willDestroyVM(VM& vm) final

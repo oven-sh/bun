@@ -599,6 +599,7 @@ let statusConnectionHeaderWarned = false;
 let statusMessageWarned = false;
 function statusMessageWarn() {
   if (statusMessageWarned === false) {
+    if (USES_THREADS && require("internal/threads").hasWarned("statusMessage")) return;
     process.emitWarning("Status message is not supported by HTTP/2 (RFC7540 8.1.2.4)", "UnsupportedWarning");
     statusMessageWarned = true;
   }
@@ -606,6 +607,7 @@ function statusMessageWarn() {
 
 function connectionHeaderMessageWarn() {
   if (statusConnectionHeaderWarned === false) {
+    if (USES_THREADS && require("internal/threads").hasWarned("connection")) return;
     process.emitWarning(
       "The provided connection header is not valid, " +
         "the value will be dropped from the header and " +

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir } from "harness";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -1238,4 +1238,81 @@ prints(
     "b.cjs": `if (Thread.current !== first) ran("b"); signal("b"); until("all", 4); Bun.sleepSync(20); require("./a.cjs"); throw 1;`,
   },
   { b: 1 },
+);
+
+prints(
+  "a thread waits for a module that has imported its starter only since",
+  {
+    "main.mjs": `
+      globalThis.importParent = resume => {
+        new Thread(() => (until("sibling"), resume()));
+        import("./parent.mjs");
+      };
+      import("./starter.mjs");`,
+    "starter.mjs": `
+      await 0;
+      new Thread(async () => (until("parent"), print((await import("./parent.mjs")).value)));
+      await new Promise(resolve => setImmediate(importParent, resolve));
+      new Thread(() => {});
+      signal("started");
+      until("parent waits");
+      require("./other.cjs");
+      new Thread(() => {});`,
+    "parent.mjs": `
+      import "./starter.mjs";
+      import "./sibling.mjs";
+      signal("parent");
+      for (let turns = 0; turns < 100; turns++) await Bun.sleep(1);
+      export const value = "done";`,
+    "sibling.mjs": `signal("sibling"); until("started"); setImmediate(signal, "parent waits");`,
+    "other.cjs": `exports.a = Math.random();`,
+  },
+  "done",
+);
+
+// With a claim for each turn, the end of the Worker would overflow its stack.
+test("two modules keep resuming each other on new threads", async () => {
+  const loop = `for (let i = 0; i < ${isASAN || isDebug ? 2000 : 200_000}; i++) { start(); await pass(); }`;
+  using dir = tempDir("threads-modules", {
+    "main.mjs": `new Worker("./worker.mjs").addEventListener("close", event => console.log(event.code));`,
+    "worker.mjs": `await Promise.all([import("./a.mjs"), import("./b.mjs")]);`,
+    "a.mjs": `import { end, pass, start } from "./turns.mjs"; await 0; ${loop} end();`,
+    "b.mjs": `import { other, pass, start } from "./turns.mjs"; do await Bun.sleep(1); while (!other); ${loop}`,
+    "turns.mjs": `
+      export let other, box;
+      export function start() {
+        const own = (box = { resume: null });
+        if (other) new Thread(() => (Atomics.wait(own, "resume", null), own.resume()));
+      }
+      export const pass = () => ({
+        then(resume) {
+          const [earlier, own] = [other, box];
+          other = resume;
+          if (earlier) Atomics.store(own, "resume", earlier), Atomics.notify(own, "resume");
+        },
+      });
+      export const end = () => other();`,
+  });
+  expect(await spawn(String(dir), bunExe(), "main.mjs")).toEqual({ stdout: "0", stderr: "", exitCode: 0 });
+}, 120_000);
+
+prints(
+  "starting a thread after a top-level await takes no longer for every earlier load",
+  {
+    "main.mjs": `
+      const path = require.resolve("./starts.cjs");
+      const fastest = [Infinity, Infinity];
+      for (const phase of [0, 1]) {
+        for (let i = 0; i < 200; i++) {
+          await 0;
+          const start = Bun.nanoseconds(), thread = new Thread(() => {});
+          fastest[phase] = Math.min(fastest[phase], Bun.nanoseconds() - start);
+          thread.join();
+        }
+        for (let i = 0; !phase && i < ${isASAN || isDebug ? 100 : 10_000}; i++) require(path), delete require.cache[path];
+      }
+      print(fastest[1] < fastest[0] * 5 + 2000 || fastest);`,
+    "starts.cjs": `new Thread(() => {}).join();`,
+  },
+  true,
 );

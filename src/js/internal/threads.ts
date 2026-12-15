@@ -147,6 +147,17 @@ function exclusively<T>(fn: () => T): T {
   }
 }
 
+const givenWarnings: Record<string, true | null> = { __proto__: null };
+
+/** False for only one of the threads that have found a module's own flag unset. */
+function hasWarned(name: string): boolean {
+  return exclusively(() => {
+    const found = givenWarnings[name] === true;
+    givenWarnings[name] = true;
+    return found;
+  });
+}
+
 /** Whether another thread made and marked `fn`, which then calls it. An event of process.stdout reaches the pipes of every thread. */
 function leavesCallToItsThread(fn: (argument?: any) => void, argument?: unknown): boolean {
   if (!isOfAnotherThread(fn)) return false;
@@ -429,6 +440,7 @@ export default {
   lock,
   unlock,
   exclusively,
+  hasWarned,
   checkOwner,
   checkSecureContext,
   refusalOfSecureContext,

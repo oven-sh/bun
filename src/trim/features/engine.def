@@ -271,11 +271,14 @@ feature Threads "Thread, Lock, Condition and ThreadLocal"
   cxx-function ChainReliance (^|\s)JSC::AOT::ChainReliance::(add|didRead|takePostedChanges|~ChainReliance)\(
   cxx-function PropertyCacheOfThread (^|\s)JSC::LLInt::PropertyCacheOfThread::(get|has|reconcileWeakReferencesAtGCEnd)\(
   cxx-function umaskWithThreads (^|\s)Bun::umaskWithThreads\(
+  cxx-function hasTakenOverRejection (^|\s)Bun::Bindgen::hasTakenOverRejection\(
+  cxx-function report_rejection ^bun_jsc::js_threads::runner::report_rejection$
   cxx-function RetainedStrings (^|\s)JSC::RetainedStrings::removeDeadOwners\(
   cxx-function SharedAtoms (^|\s)WTF::SharedAtoms::(add|find)[<(]
   cxx-function jsCreateSQLChangesTuple (^|\s)WebCore::jsCreateSQLChangesTuple\(
   cxx-function SharedLoaderSettings ^<bun_jsc::js_threads::loader::SharedLoaderSettings>::copy_to$
   cxx-function on_unhandled_error ^bun_jsc::js_threads::runner::on_unhandled_error$
+  cxx-function report_errors_to_test_runner ^bun_jsc::js_threads::runner::report_errors_to_test_runner$
   cxx-function switch_to ^<bun_jsc::js_threads::seats::Seats>::switch_to$
   cxx-function swap_seat ^bun_runtime::jsc_hooks::swap_seat$
   c-function Bun__JSThreads__excuseError Bun__JSThreads__isExcusedError

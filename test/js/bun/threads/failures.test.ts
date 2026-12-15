@@ -26,7 +26,16 @@ describe.concurrent.each([
   ["compiled", [executable]],
 ])("%s", (_, cmd) => {
   describe("the exception of a thread that nobody joins", () => {
-    test.each(["no listener", "no listener, async"])("ends the process: %s", async name => {
+    test.each([
+      "no listener",
+      "no listener, async",
+      "awaited: nobody joins",
+      "awaited: nobody joins, async",
+      "awaited: nobody joins, nested",
+      "awaited: drops asyncJoin()",
+      "awaited: drops asyncJoin(), async",
+      "awaited: drops asyncJoin().then()",
+    ])("ends the process: %s", async name => {
       const { stdout, stderr, exitCode } = await spawn(...cmd, name);
       expect({ stdout, errors: stderr.match(/^error: .*/gm), exitCode }).toEqual({
         stdout: "",
@@ -39,6 +48,8 @@ describe.concurrent.each([
     test.each(
       Object.entries({
         "listener and monitor": ["monitor the error", uncaught],
+        "awaited: a listener hears it": [uncaught, "goes on"],
+        "a Worker drops asyncJoin()": ["worker error from the thread", "worker exit 1"],
         "capture callback": ["captured the error"],
         "undefined": ["uncaughtException undefined on 0"],
         "an object that only the listener gets": ["1,2 2"],
@@ -112,6 +123,51 @@ describe.concurrent.each([
     });
   });
 
+  describe("the rejection of a promise that join() returns", () => {
+    const reported = "unhandledRejection on the joiner";
+    const handledLate = [reported, "later", "rejectionHandled on the joiner"];
+    test.each(
+      Object.entries({
+        "the main thread joins": handledLate,
+        "a thread joins": handledLate,
+        "a joiner returns it": handledLate,
+        "the thread that rejected it is still in its turn": [reported],
+        "joined and handled in time": ["catch the error"],
+        "a Worker joins before its exit": ["worker error from the thread", "worker exit 1"],
+        "a Worker joins in a timer": ["worker error from the thread", "worker exit 1"],
+        "a Worker joins in a top-level await": ["worker error from the thread", "worker exit 1"],
+        "two threads report at once": ["2000"],
+        "two threads report what the main thread made": ["2000"],
+      }),
+    )("%s", async (name, lines) => {
+      expect(await spawn(...cmd, name)).toEqual(prints(...lines));
+    });
+
+    test.each([
+      ["awaited: joins", ""],
+      // An executable only takes this flag when it is built.
+      ...(cmd[0] === executable ? [] : ["strict", "throw"]).map(it => [
+        "awaited: joins",
+        `--unhandled-rejections=${it}`,
+      ]),
+      ["awaited: joins, and a listener throws", ""],
+    ])("ends the process during a top-level await: %s %s", async (name, BUN_OPTIONS) => {
+      const { stderr, exitCode } = await spawnWith({ BUN_OPTIONS }, ...cmd, name);
+      expect({ errors: stderr.match(/^error: .*/gm), exitCode }).toEqual({
+        errors: ["error: from the thread"],
+        exitCode: 1,
+      });
+    });
+
+    test("does not wait for later threads", async () => {
+      const { stderr, exitCode } = await spawn(...cmd, "joined before another thread gets busy");
+      expect({ errors: stderr.match(/^error: .*/gm), exitCode }).toEqual({
+        errors: ["error: from the thread"],
+        exitCode: 1,
+      });
+    });
+  });
+
   test.each([
     "a thread waits where a termination is deferred",
     "callbacks join a thread",
@@ -182,4 +238,11 @@ describe.concurrent.each([
     expect(await within(limit)).toBeOneOf([recovers, { stdout: "", stderr: refusal, exitCode: 1 }]);
     for (let more = 100_000; more <= 1_200_000; more += 100_000) expect(await within(limit + more)).toEqual(recovers);
   });
+});
+
+test.concurrent.each(["--hot", "--watch"])("under %s, timers go on after a rejection from join()", async flag => {
+  const cmd = [bunExe(), flag, "--useJSThreads", fixture, "joins and goes on"];
+  await using proc = Bun.spawn({ cmd, env: bunEnv, stderr: "ignore" });
+  const { value } = await proc.stdout.getReader().read();
+  expect(new TextDecoder().decode(value)).toContain("goes on");
 });

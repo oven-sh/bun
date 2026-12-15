@@ -142,6 +142,27 @@ test.concurrent("waiters of one VM go on in their order, with a timeout or witho
   });
 });
 
+test("Threads that wait for a collection to end do not get ever more VMs", async () => {
+  const source = `
+    for (let i = 0; i < ${isASAN || isDebug ? 30_000 : 500_000}; i++) globalThis.list = { next: globalThis.list };
+    const work = () => { for (const end = performance.now() + 1; performance.now() < end; ); };
+    for (let round = 0; round < 40; round++) {
+      const threads = Array.from({ length: 8 }, () => new Thread(work));
+      Bun.gc(true);
+      await Promise.all(threads.map(thread => thread.asyncJoin()));
+    }`;
+  const env = {
+    WTF_numberOfProcessorCores: "2",
+    BUN_JSC_jsThreadsKeptApart: "512",
+    BUN_JSC_jsThreadTimeSlice: "10",
+    BUN_JSC_logJSThreadScheduler: "1",
+  };
+  const { stderr, exitCode } = await run([bunExe(), "--useJSThreads", "-e", source], env);
+  // Beside 7 empty ones, 8 Threads can still get one each. As many again can be ending the batch before.
+  expect(countIn(stderr, "carriers")).toBeLessThan(24);
+  expect(exitCode).toBe(0);
+}, 60_000);
+
 test.concurrent("Threads that queue up for a Lock do not each get a VM", async () => {
   const source = `
     const lock = new Lock();

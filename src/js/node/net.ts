@@ -4199,6 +4199,7 @@ function toNumber(x) {
 let warnSimultaneousAccepts = true;
 function _setSimultaneousAccepts() {
   if (warnSimultaneousAccepts) {
+    if (USES_THREADS && require("internal/threads").hasWarned("DEP0121")) return;
     process.emitWarning(
       "net._setSimultaneousAccepts() is deprecated and will be removed.",
       "DeprecationWarning",

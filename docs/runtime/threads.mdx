@@ -130,7 +130,7 @@ An SQL query only starts when its own thread awaits it. To return one, make `fn`
 
 ### Errors
 
-An exception that `fn` throws, or rejects with, goes to whoever joins the thread. If nobody does, it's an uncaught exception: `process` emits `"uncaughtException"` on the main thread, and without a listener Bun prints the error and exits with code 1. In a `Worker`, it's an error of that `Worker`.
+An exception that `fn` throws, or rejects with, goes to whoever joins the thread. If nobody does, it's an uncaught exception: `process` emits `"uncaughtException"` on the main thread, and without a listener Bun prints the error and exits with code 1. It doesn't wait for a top-level `await` to end, and neither does the unhandled rejection of an `asyncJoin()`. In a `Worker`, it's an error of that `Worker`.
 
 As with an unhandled rejection, you have until the next turn of the event loop. Once a thread has failed, the thread that started it checks whether anybody has called `join()` or `asyncJoin()`. If the starter has finished, the main thread checks. A later `join()` still throws the exception.
 
@@ -146,6 +146,8 @@ await Promise.all(threads.map(thread => thread.asyncJoin()));
 // Too late if the second thread fails while you await the first.
 for (const thread of threads) await thread.asyncJoin();
 ```
+
+If `fn` is async, `join()` returns its promise and doesn't throw. If that promise has rejected and you don't `await` or handle it, it's an unhandled rejection of the thread that called `join()`. Without a listener, it ends the process or the `Worker` when that thread returns to its event loop.
 
 ### Exiting
 
@@ -366,6 +368,12 @@ For a restricted `RegExp`, `regex.test(text)` and `text.match(regex)` throw on a
 
 A callback passed to `.then()`, or the code after an `await`, runs on the thread that settles the promise. If you `await` a promise that another thread resolves, your function continues on that thread. `AsyncLocalStorage` follows it there.
 
+<Warning>
+  **Don't settle a promise on a thread that then blocks.** The callbacks wait in that thread's queue for as long as it's
+  blocked. If a worker calls `resolve()` and then waits for its next job in `Atomics.wait()` or a `Condition`'s
+  `wait()`, the code that awaits the promise hangs without an error. See [A thread pool](#a-thread-pool).
+</Warning>
+
 In a program with threads, `for await` behaves like `await iterator.next()`. If an async generator calls `enterWith()` after an `await`, the loop keeps its own store, as it does in Node.js. Without threads, the loop continues with the generator's store. For the same reason, `require()` can load some modules with a top-level `for await` that it refuses without threads.
 
 The promises from `asyncJoin()`, `asyncHold()`, `asyncWait()` and `Atomics.waitAsync()` always settle on the thread that asked for them.
@@ -386,6 +394,68 @@ When Bun waits for one of your promises and then needs an object that is kept to
 - `node:stream/iter`, except for its `toReadable()` and `toWritable()`. Its `merge()` can then hang or throw. What `share()` and `broadcast()` return is kept to its thread, where it also reads its source, so code that has moved gets a `ConcurrentAccessError`, and then so do the other consumers. `shareSync()` has no such check: use it on one thread at a time.
 
 When a thread rejects a promise that another thread created, the report of an unhandled rejection can wait for the creator's turn to end. If the creator has ended, it can wait for later threads on the same native thread instead, such as one that keeps computing, or that blocks after it has used promises, callbacks or `bun:ffi`. It never comes if they stay busy or blocked, so add a handler to a promise that outlives its thread.
+
+### A thread pool
+
+This pool hands each result back with `Atomics.waitAsync()`, so the caller continues on its own thread. Its workers block between jobs, so the jobs must be synchronous.
+
+```ts pool.ts icon="/icons/typescript.svg"
+class Pool {
+  #lock = new Lock();
+  #changed = new Condition();
+  #jobs: (() => void)[] = [];
+  #closed = false;
+
+  constructor(size: number) {
+    for (let i = 0; i < size; i++) new Thread(() => this.#work());
+  }
+
+  #work() {
+    for (;;) {
+      const job = this.#lock.hold(() => {
+        while (this.#jobs.length === 0 && !this.#closed) this.#changed.wait(this.#lock);
+        return this.#jobs.shift();
+      });
+      if (!job) return;
+      job();
+    }
+  }
+
+  async run<T>(fn: () => T): Promise<T> {
+    const result = { done: false, failed: false, value: undefined as unknown };
+    const job = () => {
+      try {
+        result.value = fn();
+      } catch (error) {
+        result.value = error;
+        result.failed = true;
+      }
+      Atomics.store(result, "done", true);
+      Atomics.notify(result, "done");
+    };
+    this.#lock.hold(() => {
+      if (this.#closed) throw new Error("The pool is closed");
+      this.#jobs.push(job);
+      this.#changed.notify();
+    });
+    await Atomics.waitAsync(result, "done", false).value;
+    if (result.failed) throw result.value;
+    return result.value as T;
+  }
+
+  // The workers finish the queued jobs and end. Until then they keep the process alive.
+  close() {
+    this.#lock.hold(() => {
+      this.#closed = true;
+      this.#changed.notifyAll();
+    });
+  }
+}
+
+const pool = new Pool(4);
+console.log(await Promise.all([1, 2, 3].map(n => pool.run(() => n * n)))); // [ 1, 4, 9 ]
+pool.close();
+```
 
 ## Modules
 
@@ -428,6 +498,7 @@ Loading has these other limits. To avoid them, load the modules before you start
 - In a compiled program, deleting a package from `require.cache` while an import of it is pending can reject that import with `is not loaded`.
 - If a thread deletes a CommonJS file from `require.cache` while the main thread is importing it, and a `require()` of an ES module imports it too, both can get a module without exports. A named import then throws a `SyntaxError`. The module stays empty until you delete it again.
 - If a thread rewrites a CommonJS file and deletes it from `require.cache` while the main thread is importing it, that import or a nested `require()` can run the old text. The old exports then stay in `require.cache` until you delete the file from it again.
+- If another thread settles a module's top-level `await` while its importer is still evaluating other imports, a thread that the module starts then waits for that importer in `import()`. If the importer awaits the thread, the program hangs without an error.
 - A plugin's `onLoad` callback can run more than once for a module that several loads ask for at once.
 - On a thread, `import()` fetches a module's imports one at a time. If a plugin's asynchronous `onLoad` or `module` callback waits for the callback of a later import to start, the `import()` hangs without an error.
 
@@ -600,7 +671,7 @@ A timer that a `"close"` or `"error"` listener starts while its thread is ending
 
 ## Requests, blobs and signals
 
-Any thread can use a `Blob`, `File`, `Bun.file()`, `TextDecoder`, `URLPattern`, `Bun.Glob`, `Bun.CryptoHasher`, `Bun.Archive` or `Bun.S3Client`, and can read the properties of an `Event`. An `EventTarget`, `WebSocket`, `MessagePort`, `Worker`, `HTMLRewriter` or `Bun.Transpiler` is kept to the thread that created it. Each thread has its own `performance` marks and measures.
+Any thread can use a `Blob`, `File`, `Bun.file()`, `TextDecoder`, `URLPattern`, `Bun.Glob`, `Bun.CryptoHasher`, `Bun.Archive` or `Bun.S3Client`, and can read the properties of an `Event`. An `EventTarget`, `WebSocket`, `MessagePort`, `Worker`, `HTMLRewriter`, `Bun.FileSystemRouter` or `Bun.Transpiler` is kept to the thread that created it. Each thread has its own `performance` marks and measures.
 
 The events of `globalThis` are kept to the main thread. On another thread, its `addEventListener()` and `dispatchEvent()` throw a `ConcurrentAccessError`. So does setting `onerror` or `onmessage`.
 
@@ -739,6 +810,7 @@ While the main thread has fake timers, other threads see the fake `Date`. Their 
 - **FIFOs for a child process.** A child that is still waiting to open a FIFO keeps every descriptor of your process open, including those that another thread closes meanwhile. While threads share a native thread, each child that is given a FIFO takes one more.
 - **Descriptors while a child starts.** On Linux, a child that one thread is starting briefly holds the descriptors that other threads close. Running a file that you have just written can then fail with `ETXTBSY`, and listening on an address that you have just closed can fail too. Retry the call.
 - **Scheduling.** With more than 512 threads at once, or under `ulimit -v` or `ulimit -d`, threads take turns on each native thread. One long native call, such as a regular expression match or `JSON.parse()`, then holds up the others on it. The number is lower when memory, file descriptors or native threads are scarce, and zero once Bun has run out of one of them. Threads that came to share a native thread can keep sharing it after the others have ended. Native threads stay until the process exits. With any number of threads, an operation that pauses every thread waits for such a call. While every core is busy, a thread that wakes up can wait about 2 ms for each busy thread ahead of it on its native thread.
+- **Memory of native threads.** Each native thread keeps the buffers and caches of the APIs that its threads have used, even when it is idle. In a program that uses many APIs on short-lived threads, that can slowly grow to 5 MB or more for each. To keep it low, limit how many threads run at once.
 - **CPU affinity on Linux.** To move one of its native threads to a free core, Bun briefly narrows the affinity of that native thread and then restores it. It doesn't do this under a seccomp filter.
 - **Priority on Linux.** On a thread, `os.setPriority()` without a process ID changes the priority of its native thread. Unrelated threads that run there later get that priority, and so do their child processes. Set the priority on the main thread before you start any thread.
 - **Settings of a native thread.** `Bun.unsafe.gcAggressionLevel()` and `setRandomSeed()` from `bun:jsc` apply to the caller's native thread. Threads that share it or run there later share the level and the sequence of `Math.random()`, and other threads get neither.

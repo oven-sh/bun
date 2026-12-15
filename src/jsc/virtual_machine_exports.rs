@@ -105,7 +105,12 @@ pub fn handle_rejected_promise(
         return;
     }
 
-    jsc_vm.unhandled_rejection_owned(global, result, promise.to_js(), rejection_owner);
+    let promise = promise.to_js();
+    if crate::js_threads::enabled() {
+        crate::js_threads::runner::report_rejection(global, result, promise, rejection_owner);
+    } else {
+        jsc_vm.unhandled_rejection_owned(global, result, promise, rejection_owner);
+    }
     jsc_vm.auto_garbage_collect();
 }
 

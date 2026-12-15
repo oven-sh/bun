@@ -3053,9 +3053,8 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
 
         // Match this import star with an export star from the imported file
         if alias_is_star {
-            if let Some(namespace_ref) = self
-                .lifted_namespaces
-                .held_by(other_id, tracker.import_ref)
+            if let Some(namespace_ref) =
+                self.lifted_namespaces.held_by(other_id, tracker.import_ref)
             {
                 return ImportTrackerIterator {
                     value: ImportTracker {

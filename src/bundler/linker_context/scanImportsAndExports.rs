@@ -145,11 +145,18 @@ pub(crate) fn scan_imports_and_exports(
                         // `ns.a` is a use of the item `a`, not of `ns`. A `require()` that the parser turned into
                         // `import * as ns` is `module.exports`.
                         let holds = ni.is_exported
-                            || (ast.parts[id].as_slice().iter().any(|part| {
-                                part.symbol_uses
-                                    .get(import_ref)
-                                    .is_some_and(|symbol_use| symbol_use.count_estimate() > 0)
-                            }) && !ast.top_level_symbols_to_parts[id]
+                            // The parser counts each use that it records in a part: no count, no part to find.
+                            || (this
+                                .graph
+                                .symbols
+                                .get_const(*import_ref)
+                                .is_some_and(|symbol| symbol.use_count_estimate > 0)
+                                && ast.parts[id].as_slice().iter().any(|part| {
+                                    part.symbol_uses
+                                        .get(import_ref)
+                                        .is_some_and(|symbol_use| symbol_use.count_estimate() > 0)
+                                })
+                                && !ast.top_level_symbols_to_parts[id]
                                 .get(import_ref)
                                 .is_some_and(|declaring| {
                                     declaring.iter().any(|&part| {

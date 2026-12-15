@@ -164,6 +164,14 @@ describe.skipIf(!hasHardenedMalloc || isASAN || isDebug).concurrent("with harden
     expect(await run([kinds(), "kindsThatMix"])).toEqual(printing());
   });
 
+  test("classes of the same size do not share blocks", async () => {
+    expect(await run([kinds(), "classesThatMix"])).toEqual(printing());
+  });
+
+  test("the blocks of a class go from one Thread to another", async () => {
+    expect(await run([kinds(), "classesThatAreNotReused"])).toEqual(printing());
+  });
+
   test("a Worker ends with blocks that its threads have had", async () => {
     expect(await run([kinds(), "reuseInWorkers"])).toEqual(printing([], 0, [], 0, [], 0));
   });

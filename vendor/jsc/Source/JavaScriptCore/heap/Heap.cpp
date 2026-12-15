@@ -1920,7 +1920,8 @@ Heap::AuxiliaryEvacuationResult Heap::evacuateSparseAuxiliaryBlocks(double maxim
     Vector<HeapCell*> evacuatedCells;
     for (Candidate& candidate : candidates) {
         MarkedBlock::Handle& handle = *candidate.handle;
-        Vector<std::pair<HeapCell*, JSObject*>, 32> toMove;
+        // No inline capacity: the scan above reads this frame, and would pin what the last sweep left in the unwritten buffer.
+        Vector<std::pair<HeapCell*, JSObject*>> toMove;
         bool canEvacuate = true;
         forEachLiveCellOfSettledBlock(handle, [&](HeapCell* cell) {
             auto iterator = claims.find(cell);

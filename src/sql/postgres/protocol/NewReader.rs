@@ -68,10 +68,9 @@ impl<'a> NewReader<'a> {
         Err(AnyPostgresError::InvalidMessage)
     }
 
-    pub(crate) fn skip(&self, count: usize) -> Result<(), AnyPostgresError> {
+    pub(crate) fn skip(&self, count: usize) {
         self.wrapped
             .skip(isize::try_from(count).unwrap_or(isize::MAX));
-        Ok(())
     }
 
     pub fn peek(&self) -> &'a [u8] {
@@ -182,7 +181,8 @@ impl<'a> NewReader<'a> {
 
     pub fn skip_message(&self) -> Result<(), AnyPostgresError> {
         let body = self.body_length()?;
-        self.skip(body)
+        self.skip(body);
+        Ok(())
     }
 
     #[inline]

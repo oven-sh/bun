@@ -119,10 +119,10 @@ pub mod js_meta {
                 Self::None => {
                     let mut set =
                         ArrayHashMap::<&'static [u8], (), AutoContext, AstAlloc>::default();
-                    bun_core::handle_oom(set.put(alias, ()));
+                    set.put(alias, ());
                     *self = Self::Partial(set);
                 }
-                Self::Partial(set) => bun_core::handle_oom(set.put(alias, ())),
+                Self::Partial(set) => set.put(alias, ()),
             }
         }
         pub fn merge_partial(&mut self, aliases: &[bun_ast::StoreStr]) {
@@ -370,7 +370,7 @@ pub(crate) fn add_part_to_file(
     top_level_symbols_to_parts: &[bundled_ast::TopLevelSymbolToParts],
     id: u32,
     part: Part,
-) -> Result<u32, bun_alloc::AllocError> {
+) -> u32 {
     let part_id = parts[id as usize].len() as u32;
     parts[id as usize].push(part);
 
@@ -405,7 +405,7 @@ pub(crate) fn add_part_to_file(
         slot.push(part_id);
     });
 
-    Ok(part_id)
+    part_id
 }
 
 /// The columns that say which part declares and which part uses a symbol.
@@ -431,9 +431,9 @@ impl SymbolUseColumns<'_, '_> {
         entry_point_part_index: Index,
         name: &[u8],
         count: u32,
-    ) -> Result<(), bun_alloc::AllocError> {
+    ) {
         if count == 0 {
-            return Ok(());
+            return;
         }
         bun_core::scoped_log!(
             LinkerGraph,
@@ -459,9 +459,9 @@ impl SymbolUseColumns<'_, '_> {
         ref_: Ref,
         use_count: u32,
         source_index_to_import_from: Index,
-    ) -> Result<(), bun_alloc::AllocError> {
+    ) {
         if use_count == 0 {
-            return Ok(());
+            return;
         }
 
         let exports_ref_v = self.exports_ref[source_index as usize];
@@ -471,7 +471,7 @@ impl SymbolUseColumns<'_, '_> {
         {
             let part: &mut Part =
                 &mut self.parts[source_index as usize].as_mut_slice()[part_index as usize];
-            let uses_entry = part.symbol_uses.get_or_put(ref_)?;
+            let uses_entry = part.symbol_uses.get_or_put(ref_);
             if !uses_entry.found_existing {
                 *uses_entry.value_ptr = symbol::Use::unscoped(use_count);
             } else {
@@ -502,7 +502,7 @@ impl SymbolUseColumns<'_, '_> {
                     },
                     ..Default::default()
                 },
-            )?;
+            );
         }
 
         // Pull in all parts that declare this symbol
@@ -518,7 +518,6 @@ impl SymbolUseColumns<'_, '_> {
             source_index: source_index_to_import_from,
             part_index: part_id,
         }));
-        Ok(())
     }
 }
 
@@ -592,7 +591,7 @@ impl<'a> LinkerGraph<'a> {
         entry_point_part_index: Index,
         name: &[u8],
         count: u32,
-    ) -> Result<(), bun_alloc::AllocError> {
+    ) {
         self.symbol_use_columns()
             .generate_runtime_symbol_import_and_use(
                 source_index,
@@ -602,11 +601,7 @@ impl<'a> LinkerGraph<'a> {
             )
     }
 
-    pub(crate) fn add_part_to_file(
-        &mut self,
-        id: u32,
-        part: Part,
-    ) -> Result<u32, bun_alloc::AllocError> {
+    pub(crate) fn add_part_to_file(&mut self, id: u32, part: Part) -> u32 {
         let ast = self.ast.split_mut();
         add_part_to_file(
             ast.parts,
@@ -624,7 +619,7 @@ impl<'a> LinkerGraph<'a> {
         ref_: Ref,
         use_count: u32,
         source_index_to_import_from: Index,
-    ) -> Result<(), bun_alloc::AllocError> {
+    ) {
         self.symbol_use_columns().generate_symbol_import_and_use(
             source_index,
             part_index,
@@ -816,7 +811,7 @@ impl<'a> LinkerGraph<'a> {
                 count += ts_enums.count();
             }
             if count > 0 {
-                self.ts_enums.ensure_total_capacity(count)?;
+                self.ts_enums.ensure_total_capacity(count);
                 for ts_enums in self.ast.items_ts_enums().iter() {
                     debug_assert_eq!(ts_enums.keys().len(), ts_enums.values().len());
                     for (key, value) in ts_enums.keys().iter().zip(ts_enums.values().iter()) {
@@ -837,9 +832,7 @@ impl<'a> LinkerGraph<'a> {
             .enumerate()
         {
             let mut resolved = ResolvedExports::default();
-            resolved
-                .ensure_total_capacity(src.count())
-                .expect("unreachable");
+            resolved.ensure_total_capacity(src.count());
             debug_assert_eq!(src.keys().len(), src.values().len());
             for (key, value) in src.keys().iter().zip(src.values().iter()) {
                 resolved.put_assume_capacity(

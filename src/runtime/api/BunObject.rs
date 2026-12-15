@@ -185,7 +185,7 @@ pub(crate) fn shell_escape<'a>(
     }
 
     let mut outbuf: Vec<u8> = Vec::new();
-    if !bun_shell_parser::escape_bun_str::<true>(input, &mut outbuf)? {
+    if !bun_shell_parser::escape_bun_str::<true>(input, &mut outbuf) {
         return Err(heap.error(format_args!(
             "String has invalid utf-16: {}",
             bstr::BStr::new(input.byte_slice()),
@@ -1501,7 +1501,7 @@ pub(crate) mod environment_variables {
             // process.env.X reads back as "" (Node.js semantics) instead
             // of undefined. isNoProxy treats empty strings the same as
             // absent — no bypass.
-            bun_core::handle_oom(env_map.put(slot.key, b""));
+            env_map.put(slot.key, b"");
             return;
         }
 
@@ -1512,7 +1512,7 @@ pub(crate) mod environment_variables {
         // NOTE: `Map::put` boxes its own copy — the Arc wrapper now
         // only backs `proxy_env_storage` for worker `cloneFrom`; ordering is
         // kept for spec parity.
-        bun_core::handle_oom(env_map.put(slot.key, &stored.bytes));
+        env_map.put(slot.key, &stored.bytes);
     }
 
     fn get_env_value<'a>(

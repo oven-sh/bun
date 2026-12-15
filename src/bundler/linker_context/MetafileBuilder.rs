@@ -241,7 +241,7 @@ pub(crate) fn generate(c: &LinkerContext, chunks: &[Chunk]) -> crate::Result<Box
     let mut entry_of_chunk: StringHashMap<u32> = StringHashMap::default();
     for chunk in chunks.iter() {
         if chunk.entry_point.is_entry_point() && !chunk.unique_key.is_empty() {
-            entry_of_chunk.put(chunk.unique_key, chunk.entry_point.source_index())?;
+            entry_of_chunk.put(chunk.unique_key, chunk.entry_point.source_index());
         }
     }
 
@@ -252,7 +252,7 @@ pub(crate) fn generate(c: &LinkerContext, chunks: &[Chunk]) -> crate::Result<Box
             && seen_sources.is_set(i)
             && !source.path.text.is_empty()
         {
-            let same_path = sources_of_path.get_or_put(source.path.pretty)?.value_ptr;
+            let same_path = sources_of_path.get_or_put(source.path.pretty).value_ptr;
             same_path.push(i as u32);
         }
     }
@@ -455,13 +455,13 @@ pub(crate) fn generate(c: &LinkerContext, chunks: &[Chunk]) -> crate::Result<Box
 
     // If no chunks, there are no chunk references to resolve, so just return the joined string
     if chunks.is_empty() {
-        return Ok(j.done()?);
+        return Ok(j.done());
     }
 
     // Break output into pieces and resolve chunk references to final paths
     let mut output = ChunkOutput {
         intermediate_output: c
-            .break_output_into_pieces(j, u32::try_from(chunks.len()).expect("int cast"))?,
+            .break_output_into_pieces(j, u32::try_from(chunks.len()).expect("int cast")),
         ..Default::default()
     };
 

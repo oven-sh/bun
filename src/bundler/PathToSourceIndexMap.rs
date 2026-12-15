@@ -79,11 +79,7 @@ impl<V: Copy + Default> Table<V> {
         }
     }
 
-    fn get_or_put(
-        &mut self,
-        text: &[u8],
-        key_loader: Option<Loader>,
-    ) -> Result<GetOrPutResult<'_, V>, bun_alloc::AllocError> {
+    fn get_or_put(&mut self, text: &[u8], key_loader: Option<Loader>) -> GetOrPutResult<'_, V> {
         // PERF: bun_collections::StringHashMap is keyed by `Box<[u8]>`, so we dupe here.
         // Revisit once StringHashMap gains a borrowed-key variant.
         self.map(key_loader).get_or_put(text)
@@ -125,15 +121,14 @@ impl<V> Default for ModuleMap<V> {
 }
 
 impl<V> ModuleMap<V> {
-    fn table_mut(&mut self, namespace: &[u8]) -> Result<&mut Table<V>, bun_alloc::AllocError> {
+    fn table_mut(&mut self, namespace: &[u8]) -> &mut Table<V> {
         if is_file_namespace(namespace) {
-            return Ok(&mut self.files);
+            return &mut self.files;
         }
-        Ok(self
-            .namespaces
+        self.namespaces
             .get_or_insert_default()
             .entry_ref(namespace)
-            .or_default())
+            .or_default()
     }
 
     pub(crate) fn entry_ref_keyed<'k>(
@@ -142,7 +137,6 @@ impl<V> ModuleMap<V> {
         key_loader: Option<Loader>,
     ) -> EntryRef<'_, 'k, V, Global> {
         self.table_mut(path.path_namespace())
-            .expect("oom")
             .map(key_loader)
             .entry_ref(path.path_text())
     }
@@ -190,7 +184,7 @@ impl<V: Copy + Default> ModuleMap<V> {
 
     // Takes `&[u8]` (not `impl AsRef<[u8]>`)
     // to avoid E0283 inference ambiguity at `.into()` call sites in bundle_v2.
-    pub(crate) fn put(&mut self, text: &[u8], value: V) -> Result<(), bun_alloc::AllocError> {
+    pub(crate) fn put(&mut self, text: &[u8], value: V) {
         self.files.by_path.put(text, value)
     }
 
@@ -203,11 +197,7 @@ impl<V: Copy + Default> ModuleMap<V> {
         self.get_keyed(path, None)
     }
 
-    pub(crate) fn put_path(
-        &mut self,
-        path: &impl PathLike,
-        value: V,
-    ) -> Result<(), bun_alloc::AllocError> {
+    pub(crate) fn put_path(&mut self, path: &impl PathLike, value: V) {
         self.put_keyed(path, None, value)
     }
 
@@ -227,21 +217,15 @@ impl<V: Copy + Default> ModuleMap<V> {
             .get(path.path_text(), key_loader)
     }
 
-    pub(crate) fn put_keyed(
-        &mut self,
-        path: &impl PathLike,
-        key_loader: Option<Loader>,
-        value: V,
-    ) -> Result<(), bun_alloc::AllocError> {
-        *self.get_or_put_keyed(path, key_loader)?.value_ptr = value;
-        Ok(())
+    pub(crate) fn put_keyed(&mut self, path: &impl PathLike, key_loader: Option<Loader>, value: V) {
+        *self.get_or_put_keyed(path, key_loader).value_ptr = value;
     }
 
     pub(crate) fn get_or_put_keyed(
         &mut self,
         path: &impl PathLike,
         key_loader: Option<Loader>,
-    ) -> Result<GetOrPutResult<'_, V>, bun_alloc::AllocError> {
+    ) -> GetOrPutResult<'_, V> {
         self.get_or_put_key(path.path_namespace(), path.path_text(), key_loader)
     }
 
@@ -251,7 +235,7 @@ impl<V: Copy + Default> ModuleMap<V> {
         namespace: &[u8],
         text: &[u8],
         key_loader: Option<Loader>,
-    ) -> Result<GetOrPutResult<'_, V>, bun_alloc::AllocError> {
-        self.table_mut(namespace)?.get_or_put(text, key_loader)
+    ) -> GetOrPutResult<'_, V> {
+        self.table_mut(namespace).get_or_put(text, key_loader)
     }
 }

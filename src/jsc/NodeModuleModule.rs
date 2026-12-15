@@ -120,7 +120,7 @@ fn on_require_extension_modify(
     str: &[u8],
     loader: ApiLoader,
     value: JSValue,
-) -> Result<(), bun_alloc::AllocError> {
+) {
     let vm = global.bun_vm();
     let is_built_in = DEFAULT_LOADERS.get(str).is_some();
 
@@ -150,13 +150,9 @@ fn on_require_extension_modify(
         });
 
     tell_resolver_the_extensions(vm);
-    Ok(())
 }
 
-fn on_require_extension_modify_non_function(
-    global: &JSGlobalObject,
-    str: &[u8],
-) -> Result<(), bun_alloc::AllocError> {
+fn on_require_extension_modify_non_function(global: &JSGlobalObject, str: &[u8]) {
     let vm = global.bun_vm();
     let is_built_in = DEFAULT_LOADERS.get(str).is_some();
 
@@ -170,7 +166,6 @@ fn on_require_extension_modify_non_function(
     }
 
     tell_resolver_the_extensions(vm);
-    Ok(())
 }
 
 pub(crate) fn forget_require_extensions(vm: &VirtualMachine) {
@@ -211,9 +206,7 @@ extern "C" fn NodeModuleModule__onRequireExtensionModify(
     value: JSValue,
 ) {
     let str_slice = str.to_utf8();
-    if on_require_extension_modify(global, str_slice.slice(), loader, value).is_err() {
-        bun_core::out_of_memory();
-    }
+    on_require_extension_modify(global, str_slice.slice(), loader, value);
 }
 
 #[unsafe(no_mangle)]
@@ -222,7 +215,5 @@ extern "C" fn NodeModuleModule__onRequireExtensionModifyNonFunction(
     str: &BunString,
 ) {
     let str_slice = str.to_utf8();
-    if on_require_extension_modify_non_function(global, str_slice.slice()).is_err() {
-        bun_core::out_of_memory();
-    }
+    on_require_extension_modify_non_function(global, str_slice.slice());
 }

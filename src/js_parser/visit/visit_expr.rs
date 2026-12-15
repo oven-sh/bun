@@ -187,11 +187,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 StrictModeFeature::ReservedWord,
                 js_lexer::range_of_identifier(p.source, expr.loc),
                 name,
-            )
-            .expect("unreachable");
+            );
         }
 
-        let result = p.find_symbol(expr.loc, name).expect("unreachable");
+        let result = p.find_symbol(expr.loc, name);
 
         // Order matters: assigning a fresh `Ref` clears the packed user-bit
         // flags (intentional — the parse-time ref carries no flags), so set
@@ -425,7 +424,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         // for the Automatic + key-after-spread path and discard the result.
                         if let Some(first) = p.options.jsx.factory.first() {
                             let name: &'a [u8] = p.arena.alloc_slice_copy(first);
-                            let _ = p.find_symbol(expr.loc, name).expect("unreachable");
+                            let _ = p.find_symbol(expr.loc, name);
                         }
                         p.jsx_import(JSXImport::CreateElement, expr.loc)
                     };
@@ -945,7 +944,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         match e_.index.data {
             Data::EPrivateIdentifier(mut private) => {
                 let name = p.load_name_from_ref(private.ref_);
-                let result = p.find_symbol(e_.index.loc, name).expect("unreachable");
+                let result = p.find_symbol(e_.index.loc, name);
                 private.ref_ = result.r#ref;
 
                 // Unlike regular identifiers, there are no unbound private identifiers
@@ -1437,8 +1436,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         loc: e_.name_loc,
                         ref_: js_ast::Ref::NONE,
                     },
-                )
-                .expect("oom");
+                );
                 p.note_tracked_namespace_use(id.ref_);
             }
         }
@@ -1623,9 +1621,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         // "[1, ...[2, 3], 4]" => "[1, 2, 3, 4]"
         if p.options.features.minify_syntax && spread_item_count > 0 && !used_as.is_assigned() {
-            if let Ok(items) = e_.inline_spread_of_array_literals(p.arena, spread_item_count) {
-                e_.items = items;
-            }
+            e_.items = e_.inline_spread_of_array_literals(p.arena, spread_item_count);
         }
     }
 
@@ -2199,8 +2195,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
 
             if e_.args.len_u32() >= 1 {
-                p.check_dynamic_specifier(e_.args.slice()[0], e_.target.loc, "require()")
-                    .expect("unreachable");
+                p.check_dynamic_specifier(e_.args.slice()[0], e_.target.loc, "require()");
             }
 
             if p.options.features.allow_runtime {
@@ -2243,8 +2238,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
 
             if e_.args.len_u32() >= 1 {
-                p.check_dynamic_specifier(e_.args.slice()[0], e_.target.loc, "require.resolve()")
-                    .expect("unreachable");
+                p.check_dynamic_specifier(e_.args.slice()[0], e_.target.loc, "require.resolve()");
             }
 
             return;
@@ -2522,8 +2516,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         };
         let entered = p.while_loading.enter_function(expr.loc);
 
-        p.push_scope_for_visit_pass(js_ast::scope::Kind::FunctionArgs, expr.loc)
-            .expect("unreachable");
+        p.push_scope_for_visit_pass(js_ast::scope::Kind::FunctionArgs, expr.loc);
         let dupe: &'a mut [Stmt] = p.arena.alloc_slice_copy(e_.body.stmts.slice());
         let rc_candidate = p.enter_react_compiler_candidate(
             false,
@@ -2543,8 +2536,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 is_unique_formal_parameters: true,
             },
         );
-        p.push_scope_for_visit_pass(js_ast::scope::Kind::FunctionBody, e_.body.loc)
-            .expect("unreachable");
+        p.push_scope_for_visit_pass(js_ast::scope::Kind::FunctionBody, e_.body.loc);
 
         let prev_hook_calls = p.react_refresh.replace_hook_calls(HookCalls::NoneSeen);
 
@@ -2577,8 +2569,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 is_top_level: taken.is_top_level,
             });
         }
-        p.visit_stmts_and_prepend_temp_refs(&mut stmts_list, &mut temp_opts)
-            .expect("unreachable");
+        p.visit_stmts_and_prepend_temp_refs(&mut stmts_list, &mut temp_opts);
         p.react_compiler_pending = None;
         if let Some(result) = p.react_compiler_result.take() {
             e_.args = result.args;

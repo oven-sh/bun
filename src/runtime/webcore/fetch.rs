@@ -459,7 +459,7 @@ fn fetch_impl(
         }
 
         if let Some(req) = request {
-            let _ = req.ensure_url(); // bun.handleOom — aborts on OOM
+            req.ensure_url();
             break 'extract_url req.url.get().clone();
         }
 

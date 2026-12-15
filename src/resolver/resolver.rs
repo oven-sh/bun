@@ -504,7 +504,7 @@ impl<'a> Resolver<'a> {
             opts,
             log,
             extension_order: from.extension_order,
-            timer: Timer::start().unwrap_or_else(|_| panic!("Timer fail")),
+            timer: Timer::start(),
             care_about_bin_folder: from.care_about_bin_folder,
             care_about_scripts: from.care_about_scripts,
             care_about_browser_field: from.care_about_browser_field,
@@ -703,7 +703,7 @@ impl<'a> Resolver<'a> {
             mutex: &RESOLVER_MUTEX,
             caches: CacheSet::init(),
             opts,
-            timer: Timer::start().unwrap_or_else(|_| panic!("Timer fail")),
+            timer: Timer::start(),
             log,
             extension_order: options::ExtOrder::DefaultDefault,
             care_about_browser_field,
@@ -784,7 +784,7 @@ impl<'a> Resolver<'a> {
             .is_success()
     }
 
-    pub(crate) fn flush_debug_logs(&mut self, flush_mode: FlushMode) -> crate::CrateResult<()> {
+    pub(crate) fn flush_debug_logs(&mut self, flush_mode: FlushMode) {
         let log = self.log;
         if let Some(debug) = self.debug_logs.as_mut() {
             // NOTE: only consume `what`/`notes` inside
@@ -831,7 +831,6 @@ impl<'a> Resolver<'a> {
                 }
             }
         }
-        Ok(())
     }
 
     // var tracing_start: i128 — unused; dropped.
@@ -1171,7 +1170,7 @@ impl<'a> Resolver<'a> {
                 // deinit → drop
                 this.debug_logs = None;
             }
-            this.debug_logs = Some(DebugLogs::init().expect("unreachable"));
+            this.debug_logs = Some(DebugLogs::init());
         }
 
         if import_path.is_empty() {
@@ -1227,7 +1226,7 @@ impl<'a> Resolver<'a> {
                             .to_vec(),
                     );
                 }
-                let _ = this.flush_debug_logs(FlushMode::Success);
+                this.flush_debug_logs(FlushMode::Success);
                 return ResultUnion::Success(Result {
                     import_kind: kind,
                     path_pair: res.path_pair,
@@ -1256,7 +1255,7 @@ impl<'a> Resolver<'a> {
             if let Some(debug) = this.debug_logs.as_mut() {
                 debug.add_note(b"Marking this path as implicitly external".to_vec());
             }
-            let _ = this.flush_debug_logs(FlushMode::Success);
+            this.flush_debug_logs(FlushMode::Success);
 
             return ResultUnion::Success(Result {
                 import_kind: kind,
@@ -1283,7 +1282,7 @@ impl<'a> Resolver<'a> {
                     if let Some(debug) = this.debug_logs.as_mut() {
                         debug.add_note(b"Marking malformed \"dataurl\" as external".to_vec());
                     }
-                    let _ = this.flush_debug_logs(FlushMode::Success);
+                    this.flush_debug_logs(FlushMode::Success);
                     return ResultUnion::Success(Result {
                         import_kind: kind,
                         path_pair: PathPair {
@@ -1309,7 +1308,7 @@ impl<'a> Resolver<'a> {
                     if let Some(debug) = this.debug_logs.as_mut() {
                         debug.add_note(b"Putting this path in the \"dataurl\" namespace".to_vec());
                     }
-                    let _ = this.flush_debug_logs(FlushMode::Success);
+                    this.flush_debug_logs(FlushMode::Success);
 
                     return ResultUnion::Success(Result {
                         path_pair: PathPair {
@@ -1324,7 +1323,7 @@ impl<'a> Resolver<'a> {
                 if let Some(debug) = this.debug_logs.as_mut() {
                     debug.add_note(b"Marking this \"dataurl\" as external".to_vec());
                 }
-                let _ = this.flush_debug_logs(FlushMode::Success);
+                this.flush_debug_logs(FlushMode::Success);
 
                 return ResultUnion::Success(Result {
                     path_pair: PathPair {
@@ -1434,7 +1433,7 @@ impl<'a> Resolver<'a> {
         // A path with a null byte cannot exist on the filesystem. Continuing
         // anyways would cause assertion failures.
         if strings::index_of_char(import_path, 0).is_some() {
-            let _ = this.flush_debug_logs(FlushMode::Fail);
+            this.flush_debug_logs(FlushMode::Fail);
             return ResultUnion::NotFound;
         }
 
@@ -1526,7 +1525,7 @@ impl<'a> Resolver<'a> {
                     }
                 }
 
-                let _ = this.flush_debug_logs(FlushMode::Success);
+                this.flush_debug_logs(FlushMode::Success);
                 result.import_kind = kind;
                 if cfg!(debug_assertions) {
                     // `debuglog!` self-gates on `debug_assertions`, the outer `if`
@@ -1556,11 +1555,11 @@ impl<'a> Resolver<'a> {
                 ResultUnion::Success(result)
             }
             ResultUnion::Failure(e) => {
-                let _ = this.flush_debug_logs(FlushMode::Fail);
+                this.flush_debug_logs(FlushMode::Fail);
                 ResultUnion::Failure(e)
             }
             ResultUnion::NotFound => {
-                let _ = this.flush_debug_logs(FlushMode::Fail);
+                this.flush_debug_logs(FlushMode::Fail);
                 ResultUnion::NotFound
             }
         }
@@ -3342,7 +3341,7 @@ impl<'a> Resolver<'a> {
         // the `dir_info_uncached` call, mirroring `dir_info_cached_miss`: the
         // route loaders iterate the `DirEntry.data` map under this lock.
         let mut entries_map = self.rfs().entries.lock();
-        let mut cached_dir_entry_result = entries_map.get_or_put(dir_path)?;
+        let mut cached_dir_entry_result = entries_map.get_or_put(dir_path);
 
         // NOTE: always assigned by either the cached-hit arm or the
         // `needs_iter` block below; null-init so rustc accepts the proof.
@@ -3990,7 +3989,7 @@ impl<'a> Resolver<'a> {
         file: &[u8],
         dirname_fd: FD,
         package_id: Option<Install::PackageID>,
-    ) -> crate::CrateResult<Option<&'static PackageJSON>> {
+    ) -> Option<&'static PackageJSON> {
         use crate::package_json::{IncludeDependencies, IncludeScripts};
         // NOTE: `IncludeDependencies` is a
         // const generic on `PackageJSON::parse`, `IncludeScripts` is runtime (it only
@@ -4017,9 +4016,9 @@ impl<'a> Resolver<'a> {
                 include_scripts,
             )
         };
-        let Some(pkg) = pkg else { return Ok(None) };
+        let pkg = pkg?;
 
-        Ok(Some(intern_package_json(pkg)))
+        Some(intern_package_json(pkg))
     }
 
     fn dir_info_cached(&mut self, path: &[u8]) -> crate::CrateResult<Option<DirInfoRef>> {
@@ -4304,8 +4303,7 @@ impl<'a> Resolver<'a> {
                                 );
                                 break 'open_dir FD::INVALID;
                             }
-                            let cached_dir_entry_result =
-                                entries_map.get_or_put(queue_top_path).expect("unreachable");
+                            let cached_dir_entry_result = entries_map.get_or_put(queue_top_path);
                             // If we don't properly cache not found, then we repeatedly attempt to open the same directories,
                             // which causes a perf trace that looks like this stupidity;
                             //
@@ -4375,8 +4373,7 @@ impl<'a> Resolver<'a> {
                 &safe_path[..end]
             };
 
-            let mut cached_dir_entry_result =
-                entries_map.get_or_put(dir_path).expect("unreachable");
+            let mut cached_dir_entry_result = entries_map.get_or_put(dir_path);
 
             let mut dir_entries_option: *mut Fs::file_system::real_fs::EntriesOption =
                 core::ptr::null_mut();
@@ -5796,8 +5793,6 @@ impl<'a> Resolver<'a> {
                             },
                             package_id,
                         )
-                        .ok()
-                        .flatten()
                     } else {
                         self.parse_package_json::<false>(
                             path,
@@ -5808,8 +5803,6 @@ impl<'a> Resolver<'a> {
                             },
                             None,
                         )
-                        .ok()
-                        .flatten()
                     };
 
                     if let Some(pkg) = info.package_json {
@@ -6032,7 +6025,7 @@ impl<'a> Resolver<'a> {
         // Not under the lock: this takes the resolver's own.
         let found = self.find_aot_package_config(directory);
         let mut all = AOT_PACKAGE_CONFIGS.lock();
-        let _ = all.get_or_insert_default().put(directory, found.clone());
+        all.get_or_insert_default().put(directory, found.clone());
         found
     }
 

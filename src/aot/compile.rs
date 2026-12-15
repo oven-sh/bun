@@ -550,7 +550,7 @@ impl<'a> Build<'a> {
         let mut steps_behind_link = None;
         let output =
             self.load_in_new_sessions(AssetReads::FinishedLater, &mut |build, mut loaded| {
-                let bound = build.bind_modules(&loaded)?;
+                let bound = build.bind_modules(&loaded);
                 if loaded.is_held_only_for_loads_by_unknown_names
                     && bound
                         .projects

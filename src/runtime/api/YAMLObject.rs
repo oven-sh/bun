@@ -194,7 +194,7 @@ impl<'a> Stringifier<'a> {
         let mut prop_names: StringHashMap<usize> = StringHashMap::default();
         // always rename anchors named "root" to avoid collision with
         // root anchor/alias
-        prop_names.put(b"root", 0)?;
+        prop_names.put(b"root", 0);
 
         Ok(Stringifier {
             stack_check: StackCheck::init(),
@@ -1191,7 +1191,7 @@ impl<'a> ParserCtx<'a> {
                     JSValue::create_empty_array(self.global, e_array.items.len_u32() as usize)?;
 
                 args.append(arr);
-                self.seen_objects.put(key, arr)?;
+                self.seen_objects.put(key, arr);
 
                 for (_i, item) in e_array.slice().iter().enumerate() {
                     let i: u32 = u32::try_from(_i).expect("int cast");
@@ -1213,7 +1213,7 @@ impl<'a> ParserCtx<'a> {
                 );
 
                 args.append(obj);
-                self.seen_objects.put(key, obj)?;
+                self.seen_objects.put(key, obj);
 
                 // Those after the first that waits wait too, to be defined in the order they are written in.
                 let mut is_pending = false;

@@ -77,9 +77,7 @@ fn with_program_that_loads_code_from_disk(
     };
     let files = [("main.js", main)];
     with_loaded_build_and_options(&files, &default_settings(), options, |build, loaded| {
-        let Ok(bound) = build.bind_modules(loaded) else {
-            panic!("the modules were not bound");
-        };
+        let bound = build.bind_modules(loaded);
         let files = loaded.project(ProjectId::Application).loaded.files();
         check(
             &bound.projects.application.graph,

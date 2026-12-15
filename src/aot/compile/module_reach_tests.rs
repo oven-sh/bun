@@ -68,9 +68,7 @@ fn describe(files: &[(&str, &str)]) -> Vec<String> {
 fn describe_with_options(files: &[(&str, &str)], aot: AotOptions) -> Vec<String> {
     let settings = default_settings();
     let mut lines = with_loaded_build_and_options(files, &settings, aot, |build, loaded| {
-        let Ok(bound) = build.bind_modules(loaded) else {
-            panic!("the modules were not bound");
-        };
+        let bound = build.bind_modules(loaded);
         describe_project(loaded, &bound.projects.application)
     });
     lines.sort_by_key(|line| {
@@ -889,9 +887,7 @@ export const x = require_x().x;
 
 fn describe_unused_classes(files: &[(&str, &str)]) -> Vec<String> {
     with_loaded_build(files, &default_settings(), |build, loaded| {
-        let Ok(bound) = build.bind_modules(loaded) else {
-            panic!("the modules were not bound");
-        };
+        let bound = build.bind_modules(loaded);
         let files = loaded.project(ProjectId::Application).loaded.files();
         let file = files.by_path.get(b"/project/main.mjs").unwrap();
         let hir = files.hir(file);
@@ -1094,9 +1090,7 @@ fn describe_checks(
     checks_what_is_written: bool,
 ) -> (Vec<String>, Option<(String, String)>) {
     with_loaded_build(files, &default_settings(), |build, loaded| {
-        let Ok(mut bound) = build.bind_modules(loaded) else {
-            panic!("the modules were not bound");
-        };
+        let mut bound = build.bind_modules(loaded);
         let graph = &mut bound.projects.application.graph;
         if checks_what_is_written {
             graph.check_every_written_importer();
@@ -1153,9 +1147,7 @@ fn check_of_a_copy_that_nothing_stores_is_found() {
 
 fn describe_imports(files: &[(&str, &str)]) -> Vec<String> {
     with_loaded_build(files, &default_settings(), |build, loaded| {
-        let Ok(bound) = build.bind_modules(loaded) else {
-            panic!("the modules were not bound");
-        };
+        let bound = build.bind_modules(loaded);
         let graph = &bound.projects.application.graph;
         let files = loaded.project(ProjectId::Application).loaded.files();
         let name_of = |file: FileId| {

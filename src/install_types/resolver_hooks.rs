@@ -30,7 +30,7 @@ pub enum Requirement {
     Required,
 }
 
-// ─── Identity / sentinel ──────────────────────────────────────────────────
+// ─── Identity ─────────────────────────────────────────────────────────────
 
 bun_collections::define_id! {
     /// A row of `Lockfile::packages`.
@@ -49,7 +49,6 @@ impl PackageID {
 }
 pub type PackageNameHash = u64;
 pub type TruncatedPackageNameHash = u32;
-pub const INVALID_DEPENDENCY_ID: DependencyID = DependencyID::new(u32::MAX);
 
 // ─── ExternalSlice ────────────────────────────────────────────────────────
 // An `(off, len)` index pair into a

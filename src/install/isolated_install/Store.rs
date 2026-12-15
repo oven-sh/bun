@@ -1,6 +1,5 @@
 use core::cmp::Ordering;
 use core::fmt;
-use core::marker::PhantomData;
 
 use bstr::BStr;
 
@@ -9,7 +8,7 @@ use bun_semver::String as SemverString;
 use bun_wyhash::Wyhash;
 
 use crate::lockfile::Lockfile;
-use crate::{Dependency, DependencyID, INVALID_DEPENDENCY_ID, PackageID, Resolution};
+use crate::{Dependency, DependencyID, PackageID, Resolution};
 
 pub use super::installer::Installer;
 
@@ -29,66 +28,6 @@ pub struct Store {
     pub(crate) hidden_hoist_keys: Vec<entry::DependenciesItem>,
 }
 
-// ──────────────────────────────────────────────────────────────────────────
-// NewId<T>
-// Rust generic newtypes are nominally distinct, so `NewId<Entry> != NewId<Node>` holds by
-// construction.
-// ──────────────────────────────────────────────────────────────────────────
-#[repr(transparent)]
-pub struct NewId<T>(u32, PhantomData<fn() -> T>);
-
-impl<T> Clone for NewId<T> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-impl<T> Copy for NewId<T> {}
-impl<T> PartialEq for NewId<T> {
-    fn eq(&self, other: &Self) -> bool {
-        self.0 == other.0
-    }
-}
-impl<T> Eq for NewId<T> {}
-impl<T> core::hash::Hash for NewId<T> {
-    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
-        self.0.hash(state);
-    }
-}
-impl<T> fmt::Debug for NewId<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.0 == Self::MAX {
-            f.write_str("invalid")
-        } else {
-            write!(f, "{}", self.0)
-        }
-    }
-}
-
-impl<T> NewId<T> {
-    const MAX: u32 = u32::MAX;
-
-    pub(crate) const ROOT: Self = Self(0, PhantomData);
-    pub(crate) const INVALID: Self = Self(Self::MAX, PhantomData);
-
-    pub(crate) fn from(id: u32) -> Self {
-        debug_assert!(id != Self::MAX);
-        Self(id, PhantomData)
-    }
-
-    pub(crate) fn get(self) -> u32 {
-        debug_assert!(self != Self::INVALID);
-        self.0
-    }
-
-    pub(crate) fn try_get(self) -> Option<u32> {
-        if self == Self::INVALID {
-            None
-        } else {
-            Some(self.0)
-        }
-    }
-}
-
 impl Drop for Store {
     fn drop(&mut self) {
         self.entries.drop_elements();
@@ -97,13 +36,13 @@ impl Drop for Store {
 }
 
 impl Store {
-    /// The dependency that created the entry and the package it resolves to.
-    pub(crate) fn ids(&self, id: entry::Id) -> Ids {
-        let node_id = self.entries.items_node_id()[id.get() as usize].get() as usize;
-        Ids {
-            dep_id: self.nodes.items_dep_id()[node_id],
-            pkg_id: self.nodes.items_pkg_id()[node_id],
-        }
+    pub(crate) fn pkg_id(&self, id: entry::Id) -> PackageID {
+        self.nodes.items_pkg_id()[self.entries.items_node_id()[id]]
+    }
+
+    /// The dependency that created the entry. `None` for the root.
+    pub(crate) fn dep_id(&self, id: entry::Id) -> Option<DependencyID> {
+        self.nodes.items_dep_id()[self.entries.items_node_id()[id]].get()
     }
 
     /// Called from multiple threads. `parent_dedupe` should not be shared between threads.
@@ -119,10 +58,7 @@ impl Store {
 
         let entry_parents = self.entries.items_parents();
 
-        for &parent_id in entry_parents[id.get() as usize].as_slice() {
-            if parent_id == entry::Id::INVALID {
-                continue;
-            }
+        for &parent_id in entry_parents[id].as_slice() {
             if parent_id == maybe_parent_id {
                 return true;
             }
@@ -133,10 +69,7 @@ impl Store {
         while i < len {
             // Capture key before mutating `parent_dedupe`.
             let key = parent_dedupe.keys()[i];
-            for &parent_id in entry_parents[key.get() as usize].as_slice() {
-                if parent_id == entry::Id::INVALID {
-                    continue;
-                }
+            for &parent_id in entry_parents[key].as_slice() {
                 if parent_id == maybe_parent_id {
                     return true;
                 }
@@ -242,7 +175,14 @@ pub mod entry {
     use super::*;
     use crate::lockfile::package::PackageColumns as _;
 
-    pub type Id = NewId<Entry>;
+    bun_collections::define_id! {
+        /// A row of `Store::entries`.
+        pub struct Id;
+    }
+    impl Id {
+        pub(crate) const ROOT: Self = Self::new(0);
+    }
+
     pub type List = MultiArrayList<Entry>;
     pub(crate) type Dependencies = OrderedArraySet<DependenciesItem>;
 
@@ -279,7 +219,7 @@ pub mod entry {
     }
 
     bun_collections::multi_array_columns! {
-        pub trait EntryColumns for Entry {
+        pub trait EntryColumns for Entry, by Id {
             node_id: super::node::Id,
             dependencies: Dependencies,
             parents: Vec<Id>,
@@ -446,8 +386,8 @@ pub mod entry {
         lockfile: &'a Lockfile,
     ) -> StorePathFormatter<'a> {
         StorePathFormatter {
-            pkg_id: store.ids(entry_id).pkg_id,
-            peer_hash: store.entries.items_peer_hash()[entry_id.get() as usize],
+            pkg_id: store.pkg_id(entry_id),
+            peer_hash: store.entries.items_peer_hash()[entry_id],
             lockfile,
         }
     }
@@ -474,7 +414,7 @@ pub mod entry {
     ) -> GlobalStorePathFormatter<'a> {
         GlobalStorePathFormatter {
             inner: fmt_store_path(entry_id, store, lockfile),
-            entry_hash: store.entries.items_entry_hash()[entry_id.get() as usize],
+            entry_hash: store.entries.items_entry_hash()[entry_id],
         }
     }
 
@@ -514,19 +454,6 @@ pub mod entry {
                 return Ordering::Equal;
             }
 
-            // TODO: y r doing
-            if l.entry_id == Id::INVALID {
-                if r.entry_id == Id::INVALID {
-                    return Ordering::Equal;
-                }
-                return Ordering::Less;
-            } else if r.entry_id == Id::INVALID {
-                if l.entry_id == Id::INVALID {
-                    return Ordering::Equal;
-                }
-                return Ordering::Greater;
-            }
-
             let string_buf = self.string_buf;
             let l_dep_name = l_dep.name;
             let r_dep_name = r_dep.name;
@@ -548,7 +475,20 @@ pub use entry::{Entry, fmt_store_key};
 pub mod node {
     use super::*;
 
-    pub type Id = NewId<Node>;
+    bun_collections::define_id! {
+        /// A row of `Store::nodes`.
+        pub struct Id;
+    }
+    impl Id {
+        pub(crate) const ROOT: Self = Self::new(0);
+    }
+    bun_collections::define_optional_id! {
+        pub struct OptionalId(Id);
+    }
+    bun_collections::define_optional_id! {
+        pub struct OptionalDependencyID(DependencyID);
+    }
+
     pub type List = MultiArrayList<Node>;
     pub(crate) type Peers = OrderedArraySet<TransitivePeer>;
     /// Re-exported under a disambiguating name for callers building the
@@ -556,9 +496,10 @@ pub mod node {
     pub use super::Ids as DependencyIds;
 
     pub struct Node {
-        pub dep_id: DependencyID,
+        /// Only the root has neither this nor `parent_id`.
+        pub dep_id: OptionalDependencyID,
         pub pkg_id: PackageID,
-        pub parent_id: Id,
+        pub parent_id: OptionalId,
 
         pub dependencies: Vec<Ids>,
         pub peers: Peers,
@@ -568,27 +509,27 @@ pub mod node {
     }
 
     bun_collections::multi_array_columns! {
-        pub trait NodeColumns for Node {
-            dep_id: DependencyID,
+        pub trait NodeColumns for Node, by Id {
+            dep_id: OptionalDependencyID,
             pkg_id: PackageID,
-            parent_id: Id,
+            parent_id: OptionalId,
             dependencies: Vec<Ids>,
             peers: Peers,
             nodes: Vec<Id>,
         }
     }
 
-    impl Default for Node {
-        fn default() -> Self {
-            Self {
-                dep_id: INVALID_DEPENDENCY_ID,
-                pkg_id: PackageID::ROOT,
-                parent_id: Id::INVALID,
-                dependencies: Vec::new(),
-                peers: Peers::EMPTY,
-                nodes: Vec::new(),
-            }
-        }
+    /// The node `id` and the nodes above it, nearest first.
+    pub(crate) fn ancestors(
+        parent_ids: &IdSlice<Id, OptionalId>,
+        id: Id,
+    ) -> impl Iterator<Item = Id> {
+        let mut next = OptionalId::some(id);
+        core::iter::from_fn(move || {
+            let id = next.get()?;
+            next = parent_ids[id];
+            Some(id)
+        })
     }
 
     #[derive(Copy, Clone)]

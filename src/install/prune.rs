@@ -1965,8 +1965,8 @@ pub(crate) fn unlink_dropped_dependencies(manager: &mut PackageManager, before: 
             let store = handle_oom(build_whole_store(manager, after));
             let node_pkg_ids = store.nodes.items_pkg_id();
             let mut name: Vec<u8> = Vec::new();
-            for (entry_idx, node_id) in store.entries.items_node_id().iter().enumerate() {
-                let pkg_id = node_pkg_ids[node_id.get() as usize];
+            for (entry_id, &node_id) in store.entries.items_node_id().iter_enumerated() {
+                let pkg_id = node_pkg_ids[node_id];
                 if after.packages.items_resolution()[pkg_id].tag != ResolutionTag::Npm {
                     continue;
                 }
@@ -1974,7 +1974,6 @@ pub(crate) fn unlink_dropped_dependencies(manager: &mut PackageManager, before: 
                 if !removed_rows.iter().any(|row| row.0 == package) {
                     continue;
                 }
-                let entry_id = store_entry::Id::from(entry_idx as u32);
                 name.clear();
                 name.push_fmt(format_args!(
                     "{}",
@@ -2347,12 +2346,12 @@ fn push_store_entry_names(
     let entry_nested_folder = store.entries.items_nested_folder();
     names.reserve(store.entries.len());
     let mut name: Vec<u8> = Vec::new();
-    for (entry_idx, node_id) in store.entries.items_node_id().iter().enumerate() {
-        let pkg_id = node_pkg_ids[node_id.get() as usize];
+    for (entry_id, &node_id) in store.entries.items_node_id().iter_enumerated() {
+        let pkg_id = node_pkg_ids[node_id];
         if matches!(
             pkg_res[pkg_id].tag,
             ResolutionTag::Root | ResolutionTag::Workspace
-        ) || entry_nested_folder[entry_idx]
+        ) || entry_nested_folder[entry_id]
             || !wanted.is_set(pkg_id)
         {
             continue;
@@ -2360,7 +2359,7 @@ fn push_store_entry_names(
         name.clear();
         name.push_fmt(format_args!(
             "{}",
-            store_entry::fmt_store_path(store_entry::Id::from(entry_idx as u32), store, lockfile)
+            store_entry::fmt_store_path(entry_id, store, lockfile)
         ));
         names.push(name.as_slice().into());
     }
@@ -3011,7 +3010,7 @@ fn hand_over_names(plan: &Plan, lost_bins: &[usize], layout: Layout, manager: &P
     let Some(store) = &plan.store else {
         return;
     };
-    for (index, entry_deps) in store.entries.items_dependencies().iter().enumerate() {
+    for (entry_id, entry_deps) in store.entries.items_dependencies().iter_enumerated() {
         if lost_bins.is_empty() {
             break;
         }
@@ -3019,10 +3018,10 @@ fn hand_over_names(plan: &Plan, lost_bins: &[usize], layout: Layout, manager: &P
         if entry_deps.slice().is_empty() {
             continue;
         }
-        let importer = store.ids(store_entry::Id::from(index as u32)).pkg_id;
+        let importer = store.pkg_id(entry_id);
         let path: Box<[u8]> = match workspace_node_modules(lockfile, importer) {
             Some(path) => path,
-            None if index == 0 => ROOT_DIR.into(),
+            None if entry_id == store_entry::Id::ROOT => ROOT_DIR.into(),
             None => continue,
         };
         if !lost_a_bin(&path) {
@@ -3032,7 +3031,7 @@ fn hand_over_names(plan: &Plan, lost_bins: &[usize], layout: Layout, manager: &P
         let placed = (entry_deps.slice().iter())
             .map(|dep| {
                 let row = &deps[dep.dep_id];
-                let pkg_id = store.ids(dep.entry_id).pkg_id;
+                let pkg_id = store.pkg_id(dep.entry_id);
                 let is_direct = rows.contains(dep.dep_id) && LinkOrder::declares(row.behavior);
                 let tag = pkg_res[pkg_id].tag;
                 (LinkOrder::new(is_direct, tag, row.name.slice(buf)), pkg_id)
@@ -3060,14 +3059,13 @@ fn hand_over_names(plan: &Plan, lost_bins: &[usize], layout: Layout, manager: &P
         }
     }
     sort_names(&mut taken);
-    let own_names = (store.entries.items_hoisted().iter().enumerate())
+    let own_names = (store.entries.items_hoisted().iter_enumerated())
         .filter(|(_, hoisted)| **hoisted)
-        .map(|(index, _)| store_entry::Id::from(index as u32))
-        .map(|entry_id| (entry_id, store.ids(entry_id).dep_id));
+        .filter_map(|(entry_id, _)| Some((entry_id, store.dep_id(entry_id)?)));
     let other_names = (store.hidden_hoist_keys.iter()).map(|key| (key.entry_id, key.dep_id));
     let mut package = Path::new();
     for (entry_id, dep_id) in own_names.chain(other_names) {
-        let pkg_id = store.ids(entry_id).pkg_id;
+        let pkg_id = store.pkg_id(entry_id);
         let name = deps[dep_id].name.slice(buf);
         if !extracted(pkg_res[pkg_id].tag) || contains(&taken, name) {
             continue;

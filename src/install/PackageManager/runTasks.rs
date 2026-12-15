@@ -26,7 +26,7 @@ use super::{
 };
 use super::{INBOX, THREAD_POOL, directories, enqueue};
 use crate::isolated_install::installer as store_installer;
-use crate::isolated_install::store::{EntryColumns as _, NodeColumns as _};
+use crate::isolated_install::store::EntryColumns as _;
 use crate::lifecycle_script_runner::{InstallCtx, LifecycleScriptSubprocess};
 use crate::network_task::{Authorization, ForTarballError, add_error_or_warning, stored_string};
 use crate::package_manifest_map::Value as ManifestEntry;
@@ -304,8 +304,7 @@ pub(crate) fn run_tasks(
                     if Environment::CI_ASSERT {
                         // .monotonic is okay because we should have already synchronized with the
                         // completed task thread by virtue of popping from the `UnboundedQueue`.
-                        let step = installer.store.entries.items_step()
-                            [task.entry_id.get() as usize]
+                        let step = installer.store.entries.items_step()[task.entry_id]
                             .load(Ordering::Relaxed);
                         assert!(step == store_installer::Step::Done as u32);
                     }
@@ -322,11 +321,10 @@ pub(crate) fn run_tasks(
             let Some(entry_id) = installer.pending_lifecycle_scripts.pop_front() else {
                 break;
             };
-            let node_id = installer.store.entries.items_node_id()[entry_id.get() as usize];
-            let dep_id = installer.store.nodes.items_dep_id()[node_id.get() as usize];
-            let pkg_id = installer.store.nodes.items_pkg_id()[node_id.get() as usize];
-            let optional = !manager.is_package_required(dep_id, pkg_id);
-            let list_val = (installer.tasks[entry_id.get() as usize].scripts.as_deref())
+            let optional = (installer.store.dep_id(entry_id)).is_some_and(|dep_id| {
+                !manager.is_package_required(dep_id, installer.store.pkg_id(entry_id))
+            });
+            let list_val = (installer.tasks[entry_id.index()].scripts.as_deref())
                 .expect("a queued entry has a scripts list")
                 .clone();
             let spawn_res = manager.spawn_package_lifecycle_scripts(
@@ -341,7 +339,7 @@ pub(crate) fn run_tasks(
             if let Err(err) = spawn_res {
                 // Relaxed is enough, because the task was popped from the queue and isn't running
                 // anymore.
-                installer.store.entries.items_step()[entry_id.get() as usize]
+                installer.store.entries.items_step()[entry_id]
                     .store(store_installer::Step::Done as u32, Ordering::Relaxed);
                 installer.on_task_fail(entry_id, &store_installer::TaskError::RunScripts(err));
             }

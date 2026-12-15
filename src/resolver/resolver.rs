@@ -2546,9 +2546,9 @@ impl<'a> Resolver<'a> {
 
             // The walk ended at a package in the global cache, which has no parent directory info.
             // Any `node_modules` seen on the way came in its tarball, so auto-install stays on.
-            if dir_info.package_json.is_some_and(|package_json| {
-                package_json.package_manager_package_id != Install::INVALID_PACKAGE_ID
-            }) {
+            if (dir_info.package_json)
+                .is_some_and(|package_json| package_json.package_manager_package_id.is_some())
+            {
                 any_node_modules_folder = false;
             }
         }
@@ -2660,7 +2660,7 @@ impl<'a> Resolver<'a> {
                 let mut package_json_dir: Option<&[u8]> = None;
 
                 // const initial_pending_tasks = manager.pending_tasks;
-                let mut resolved_package_id: Install::PackageID = 'brk: {
+                let listed_package_id: Option<Install::PackageID> = 'brk: {
                     // A version in the import specifier takes priority over package.json and the
                     // lockfile.
                     let mut listing_dir = esm_ref.version.is_empty().then_some(dir_info);
@@ -2671,23 +2671,20 @@ impl<'a> Resolver<'a> {
                     {
                         // check if this package.json was already added to the lockfile
                         // and try to look up the dependency from there
-                        let resolve_from_lockfile =
-                            package_json.package_manager_package_id != Install::INVALID_PACKAGE_ID;
+                        let id_in_lockfile = package_json.package_manager_package_id.get();
 
-                        let dependencies_list: &[Dependency::Dependency] = if resolve_from_lockfile
-                        {
-                            let dependencies = manager!().lockfile_package_dependencies(
-                                package_json.package_manager_package_id,
-                            );
+                        let dependencies_list: &[Dependency::Dependency] =
+                            if let Some(id) = id_in_lockfile {
+                                let dependencies = manager!().lockfile_package_dependencies(id);
 
-                            // try to find this package name in the dependencies of the enclosing package
-                            string_buf = manager!().lockfile_string_bytes();
-                            dependencies.get(manager!().lockfile_dependencies_buf())
-                        } else {
-                            // If you don't specify a version, default to the one chosen in your package.json
-                            string_buf = &package_json.dependencies.source_buf;
-                            package_json.dependencies.map.values()
-                        };
+                                // try to find this package name in the dependencies of the enclosing package
+                                string_buf = manager!().lockfile_string_bytes();
+                                dependencies.get(manager!().lockfile_dependencies_buf())
+                            } else {
+                                // If you don't specify a version, default to the one chosen in your package.json
+                                string_buf = &package_json.dependencies.source_buf;
+                                package_json.dependencies.map.values()
+                            };
 
                         for (dependency_id, dependency) in dependencies_list.iter().enumerate() {
                             if !strings::eql_long(dependency.name.slice(string_buf), esm.name) {
@@ -2697,25 +2694,24 @@ impl<'a> Resolver<'a> {
                             dependency_version = dependency.version.clone();
                             dependency_behavior = dependency.behavior;
 
-                            if resolve_from_lockfile {
-                                let resolutions = manager!().lockfile_package_resolutions(
-                                    package_json.package_manager_package_id,
-                                );
+                            if let Some(id) = id_in_lockfile {
+                                let resolutions = manager!().lockfile_package_resolutions(id);
 
                                 // found it!
                                 break 'brk resolutions.get(manager!().lockfile_resolutions_buf())
-                                    [dependency_id];
+                                    [dependency_id]
+                                    .get();
                             }
 
                             if !package_json.source.path.is_node_module() {
                                 package_json_dir =
                                     bun_paths::dirname(package_json.source.path.text);
                             }
-                            break 'brk Install::INVALID_PACKAGE_ID;
+                            break 'brk None;
                         }
 
                         let installed = package_json.installed_dependency_versions(esm.name);
-                        for (range, behavior) in installed.filter(|_| !resolve_from_lockfile) {
+                        for (range, behavior) in installed.filter(|_| id_in_lockfile.is_none()) {
                             let buf = [esm.name, range].concat();
                             let (name, range) = buf.split_at(esm.name.len());
                             let version = bun_removable_features::call_removable!(
@@ -2733,7 +2729,7 @@ impl<'a> Resolver<'a> {
                                 dependency_behavior = behavior;
                                 installed_buf = buf;
                                 string_buf = &installed_buf;
-                                break 'brk Install::INVALID_PACKAGE_ID;
+                                break 'brk None;
                             }
                         }
 
@@ -2746,7 +2742,7 @@ impl<'a> Resolver<'a> {
 
                     // If we get here, it means that the lockfile doesn't have this package at all.
                     // we know nothing
-                    break 'brk Install::INVALID_PACKAGE_ID;
+                    break 'brk None;
                 };
 
                 // Now, there are two possible states:
@@ -2766,7 +2762,7 @@ impl<'a> Resolver<'a> {
                 let package_dir_info = 'package_dir_info: {
                     // A workspace, a `file:` folder or a `link:` target is loaded from where it is
                     // on disk, so there is nothing to resolve or download.
-                    if resolved_package_id == Install::INVALID_PACKAGE_ID
+                    if listed_package_id.is_none()
                         && esm_ref.version.is_empty()
                         && let Some(folder) = manager!().project_folder(
                             esm.name,
@@ -2791,35 +2787,31 @@ impl<'a> Resolver<'a> {
                         break 'package_dir_info found;
                     }
 
-                    let resolution: Resolution = 'brk: {
-                        if resolved_package_id == Install::INVALID_PACKAGE_ID {
-                            if dependency_version.tag() == Dependency::version::Tag::Uninitialized {
-                                let sliced_string =
-                                    Semver::SlicedString::init(esm.version, esm.version);
-                                string_buf = esm.version;
-                                dependency_version = match manager!().parse_dependency(
-                                    Semver::String::init(esm.name, esm.name),
-                                    None,
-                                    esm.version,
-                                    &sliced_string,
-                                    Some(this.log),
-                                ) {
-                                    Some(v) => v,
-                                    None => break 'load_module_from_cache,
-                                };
-                            }
-
-                            if let Some(id) = manager!().lockfile_resolve(
-                                esm.name,
-                                &dependency_version,
-                                string_buf,
-                            ) {
-                                resolved_package_id = id;
-                            }
+                    let (resolved_package_id, resolution) = 'brk: {
+                        if let Some(id) = listed_package_id {
+                            break 'brk (id, manager!().lockfile_package_resolution(id));
                         }
 
-                        if resolved_package_id != Install::INVALID_PACKAGE_ID {
-                            break 'brk manager!().lockfile_package_resolution(resolved_package_id);
+                        if dependency_version.tag() == Dependency::version::Tag::Uninitialized {
+                            let sliced_string =
+                                Semver::SlicedString::init(esm.version, esm.version);
+                            string_buf = esm.version;
+                            dependency_version = match manager!().parse_dependency(
+                                Semver::String::init(esm.name, esm.name),
+                                None,
+                                esm.version,
+                                &sliced_string,
+                                Some(this.log),
+                            ) {
+                                Some(v) => v,
+                                None => break 'load_module_from_cache,
+                            };
+                        }
+
+                        if let Some(id) =
+                            manager!().lockfile_resolve(esm.name, &dependency_version, string_buf)
+                        {
+                            break 'brk (id, manager!().lockfile_package_resolution(id));
                         }
 
                         // unsupported or not found dependency, we might need to install it to the cache
@@ -2827,7 +2819,6 @@ impl<'a> Resolver<'a> {
                             package_json_dir,
                             &esm,
                             dependency_behavior,
-                            &mut resolved_package_id,
                             &dependency_version,
                             string_buf,
                         ) {
@@ -3220,10 +3211,9 @@ impl<'a> Resolver<'a> {
         package_json_dir: Option<&[u8]>,
         esm: &crate::package_json::Package<'_>,
         behavior: Dependency::Behavior,
-        input_package_id_: &mut Install::PackageID,
         version: &Dependency::Version,
         version_buf: &[u8],
-    ) -> Option<Resolution> {
+    ) -> Option<(Install::PackageID, Resolution)> {
         if let Some(debug) = self.debug_logs.as_mut() {
             debug.add_note_fmt(format_args!(
                 "Enqueueing pending dependency \"{}@{}\"",
@@ -3232,7 +3222,6 @@ impl<'a> Resolver<'a> {
             ));
         }
 
-        let input_package_id = *input_package_id_;
         // NOTE: see `manager_ptr` note in `load_node_modules` — split the
         // `&mut self` borrow by holding the PackageManager via raw pointer.
         // Init failure is unreachable in practice (`load_node_modules`
@@ -3252,29 +3241,21 @@ impl<'a> Resolver<'a> {
                 .is_none()
         );
 
-        if input_package_id == Install::INVALID_PACKAGE_ID || input_package_id == 0 {
-            // All packages are enqueued to the root
-            // because we download all the npm package dependencies
-            return match pm!().enqueue_dependency_to_root(
-                esm.name,
-                version,
-                version_buf,
-                package_json_dir,
-                behavior,
-            ) {
-                Install::EnqueueResult::Resolution {
-                    package_id,
-                    resolution,
-                } => {
-                    *input_package_id_ = package_id;
-                    Some(resolution)
-                }
-                Install::EnqueueResult::NotFound | Install::EnqueueResult::Failure(_) => None,
-            };
+        // All packages are enqueued to the root
+        // because we download all the npm package dependencies
+        match pm!().enqueue_dependency_to_root(
+            esm.name,
+            version,
+            version_buf,
+            package_json_dir,
+            behavior,
+        ) {
+            Install::EnqueueResult::Resolution {
+                package_id,
+                resolution,
+            } => Some((package_id, resolution)),
+            Install::EnqueueResult::NotFound | Install::EnqueueResult::Failure(_) => None,
         }
-
-        // NOTE: the non-root path is genuinely unimplemented; this is not a stub.
-        unreachable!("TODO: implement enqueueDependencyToResolve for non-root packages")
     }
 
     fn handle_esm_resolution(

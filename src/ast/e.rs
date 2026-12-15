@@ -2300,7 +2300,7 @@ impl Import {
     }
 
     pub fn phase_without_record(&self) -> Option<crate::ImportPhase> {
-        crate::ImportPhase::from_repr((u32::MAX - self.import_record_index) as usize)
+        crate::ImportPhase::from_repr(u8::try_from(u32::MAX - self.import_record_index).ok()?)
     }
 
     pub fn is_import_record_null(&self) -> bool {

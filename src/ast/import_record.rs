@@ -32,14 +32,16 @@ pub struct ImportRecord<'a> {
     pub flags: Flags,
 }
 
+/// The numbers are `JSC::ModulePhase`.
+#[repr(u8)]
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Default, strum::FromRepr)]
 pub enum ImportPhase {
     #[default]
-    Evaluation,
+    Evaluation = 0,
     /// <https://github.com/tc39/proposal-defer-import-eval>
-    Defer,
+    Defer = 1,
     /// <https://github.com/tc39/proposal-source-phase-imports>
-    Source,
+    Source = 2,
 }
 
 #[derive(Copy, Clone)]

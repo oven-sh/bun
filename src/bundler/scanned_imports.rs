@@ -29,8 +29,12 @@ pub(crate) fn report_explicit_phase_import(
         ImportPhase::Defer => "deferred",
         ImportPhase::Source => "source phase",
     };
+    // The printer replaces a statement whose path the `browser` map turns off with an empty object.
+    let is_turned_off = record.kind == ImportKind::Stmt
+        && record.path.is_disabled
+        && !record.flags.contains(ImportRecordFlags::WAS_UNRESOLVED);
     let condition = match format {
-        Format::Esm if record.source_index.is_invalid() => return,
+        Format::Esm if record.source_index.is_invalid() && !is_turned_off => return,
         Format::Esm => "unless they are external",
         Format::Cjs => "with the \"cjs\" output format",
         Format::Iife => "with the \"iife\" output format",

@@ -4857,6 +4857,176 @@ describe("bundler", () => {
       run: { file: "/out/entry.js", stdout: "true 1 true later" },
     });
   }
+
+  // (module (func (export "add") (param i32 i32) (result i32) local.get 0 local.get 1 i32.add))
+  const addWasm = Buffer.from([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x07, 0x01, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f, 0x03, 0x02,
+    0x01, 0x00, 0x07, 0x07, 0x01, 0x03, 0x61, 0x64, 0x64, 0x00, 0x00, 0x0a, 0x09, 0x01, 0x07, 0x00, 0x20, 0x00, 0x20,
+    0x01, 0x6a, 0x0b,
+  ]);
+  const phaseImports = [
+    ["SourcePhaseImportStatement", `import source mod from "./add.wasm"; console.log(mod);`, "source phase imports"],
+    ["SourcePhaseImportCall", `import.source("./add.wasm").then(console.log);`, "source phase imports"],
+    ["DeferredImportCall", `import.defer("./dep.js").then(console.log);`, "deferred imports"],
+  ] as const;
+  for (const format of ["esm", "cjs", "iife"] as const) {
+    const reason = format === "esm" ? "unless they are external" : `with the "${format}" output format`;
+    for (const [name, code, what] of phaseImports) {
+      itBundled(`edgecase/${name}IsNotBundled+${format}`, {
+        files: {
+          "/entry.js": code,
+          "/add.wasm": addWasm,
+          "/dep.js": `export const value = 1;`,
+        },
+        format,
+        bundleErrors: {
+          "/entry.js": [`Bundling ${what} is not supported ${reason}`],
+        },
+      });
+    }
+  }
+  // Only an ES module can keep the import.
+  for (const format of ["cjs", "iife"] as const) {
+    itBundled(`edgecase/SourcePhaseImportExternal+${format}`, {
+      files: {
+        "/entry.js": `import source mod from "./add.wasm"; console.log(mod);`,
+        "/add.wasm": addWasm,
+      },
+      format,
+      external: ["./add.wasm"],
+      bundleErrors: {
+        "/entry.js": [`Bundling source phase imports is not supported with the "${format}" output format`],
+      },
+    });
+    // The rule reads the import record, so it is the same for a call of a string.
+    itBundled(`edgecase/PhaseImportCallExternal+${format}`, {
+      files: {
+        "/entry.js": `import.source("./add.wasm").then(console.log);\nimport.defer("./dep.js").then(console.log);`,
+        "/add.wasm": addWasm,
+        "/dep.js": `export const value = 1;`,
+      },
+      format,
+      external: ["./add.wasm", "./dep.js"],
+      bundleErrors: {
+        "/entry.js": [
+          `Bundling source phase imports is not supported with the "${format}" output format`,
+          `Bundling deferred imports is not supported with the "${format}" output format`,
+        ],
+      },
+    });
+  }
+  // A call whose specifier is not a string at build time has no import record. Every format keeps it as written.
+  const computedPhaseImports = {
+    "/entry.js": /* js */ `
+      const wasm = "./add.wasm";
+      const dep = "./dep.js";
+      import.source(wasm)
+        .then(mod => {
+          console.log(new WebAssembly.Instance(mod).exports.add(1, 2));
+          return import.defer(dep);
+        })
+        .then(ns => console.log(Object.prototype.toString.call(ns), ns.value));
+    `,
+    "/add.wasm": addWasm,
+    "/dep.js": `export const value = 1;`,
+  };
+  for (const format of ["esm", "cjs", "iife"] as const) {
+    itBundled(`edgecase/ComputedPhaseImportCallIsKept+${format}`, {
+      files: computedPhaseImports,
+      format,
+      onAfterBundle(api) {
+        api.expectFile("/out.js").toContain("import.source(wasm)");
+        api.expectFile("/out.js").toContain("import.defer(dep)");
+      },
+      run: { stdout: "3\n[object Deferred Module] 1" },
+    });
+  }
+  // With `minifySyntax` a constant specifier becomes a literal, so the same calls get an import record.
+  itBundled("edgecase/PhaseImportCallOfConstantSpecifierMinifySyntax", {
+    files: computedPhaseImports,
+    minifySyntax: true,
+    bundleErrors: {
+      "/entry.js": [
+        "Bundling source phase imports is not supported unless they are external",
+        "Bundling deferred imports is not supported unless they are external",
+      ],
+    },
+  });
+  // The "browser" map of package.json turns the file off. The statement would print as an empty object.
+  itBundled("edgecase/SourcePhaseImportOfFileTurnedOffByBrowserMap", {
+    files: {
+      "/entry.js": `import source mod from "./add.wasm"; console.log(mod);`,
+      "/add.wasm": addWasm,
+      "/package.json": `{ "name": "app", "browser": { "./add.wasm": false } }`,
+    },
+    target: "browser",
+    bundleErrors: {
+      "/entry.js": ["Bundling source phase imports is not supported unless they are external"],
+    },
+  });
+  itBundled("edgecase/SourcePhaseImportExternal", {
+    files: {
+      "/entry.js": /* js */ `
+        import source mod from "./add.wasm";
+        const dynamic = await import.source("./add.wasm");
+        console.log(dynamic === mod);
+      `,
+      "/add.wasm": addWasm,
+    },
+    backend: "cli",
+    format: "esm",
+    external: ["./add.wasm"],
+    onAfterBundle(api) {
+      api.expectFile("/out.js").toContain(`import source mod from "./add.wasm";`);
+      api.expectFile("/out.js").toContain(`await import.source("./add.wasm")`);
+    },
+  });
+  itBundled("edgecase/SourcePhaseImportPackagesExternal", {
+    files: {
+      "/entry.js": /* js */ `
+        import source mod from "pkg/add.wasm";
+        const dynamic = await import.source("pkg/add.wasm");
+        console.log(dynamic === mod);
+      `,
+    },
+    backend: "cli",
+    format: "esm",
+    packages: "external",
+    onAfterBundle(api) {
+      api.expectFile("/out.js").toContain(`import source mod from "pkg/add.wasm";`);
+      api.expectFile("/out.js").toContain(`await import.source("pkg/add.wasm")`);
+    },
+  });
+  itBundled("edgecase/DeferredImportCallExternal", {
+    files: {
+      "/entry.js": /* js */ `
+        const ns = await import.defer("./dep.js");
+        console.log(ns.value);
+      `,
+      "/dep.js": `export const value = 1;`,
+    },
+    backend: "cli",
+    format: "esm",
+    external: ["./dep.js"],
+    onAfterBundle(api) {
+      api.expectFile("/out.js").toContain(`await import.defer("./dep.js")`);
+    },
+  });
+  // Existing behaviour: the statement form of a deferred import is bundled, and the module runs first.
+  itBundled("edgecase/ImportDeferStatementIsStillBundled", {
+    files: {
+      "/entry.js": /* js */ `
+        import defer * as ns from "./dep.js";
+        console.log("before");
+        console.log(ns.value);
+      `,
+      "/dep.js": /* js */ `
+        console.log("dep evaluated");
+        export const value = 1;
+      `,
+    },
+    run: { stdout: "dep evaluated\nbefore\n1" },
+  });
 });
 
 for (const backend of ["api", "cli"] as const) {

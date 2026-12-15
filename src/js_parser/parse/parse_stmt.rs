@@ -1595,6 +1595,20 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     && (!p.lexer.is_contextual_keyword(b"from")
                         || p.next_token_matches(|p| p.lexer.is_contextual_keyword(b"from")))
                 {
+                    // JavaScriptCore rejects a binding that module code cannot declare.
+                    if p.lexer.identifier == b"await"
+                        || crate::parser::is_eval_or_arguments(p.lexer.identifier)
+                        || js_lexer::is_strict_mode_reserved_word(p.lexer.identifier)
+                    {
+                        p.log().add_range_error_fmt(
+                            Some(p.source),
+                            p.lexer.range(),
+                            format_args!(
+                                "Cannot use \"{}\" as an identifier here",
+                                bstr::BStr::new(p.lexer.identifier)
+                            ),
+                        );
+                    }
                     stmt.default_name = Some(LocRef {
                         loc: p.lexer.loc(),
                         ref_: p.store_name_in_ref(p.lexer.identifier),

@@ -60,6 +60,7 @@ use crate::load::disk_delegation::{
 use crate::load::externals::{contains, is_external};
 use crate::load::import_functions;
 use crate::load::import_meta_glob;
+use crate::load::import_phases::refuse_import_phases;
 use crate::load::is_host_path;
 use crate::load::known_evaluations::{self, CodeBeside};
 use crate::load::loaders::{
@@ -1985,6 +1986,7 @@ impl CodeHost for LoadHost<'_> {
         if is_only_read_as_typescript || self.runs_despite_its_name(path) {
             hir.check_directive = Some(false);
         }
+        let diagnostics = refuse_import_phases(&hir);
         ParsedCode {
             hir,
             host_values: &[],
@@ -1994,6 +1996,7 @@ impl CodeHost for LoadHost<'_> {
                 parse_failure,
                 is_language_assumed,
                 byte_count: text.len(),
+                diagnostics,
                 ..ParsedSource::new(SourceKind::Program, loader)
             })),
         }

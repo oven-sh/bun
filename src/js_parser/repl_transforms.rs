@@ -384,6 +384,30 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
                                 },
                                 stmt.loc,
                             ));
+                        } else if phase == bun_ast::ImportPhase::Source {
+                            // import source X from 'mod' -> var X = await import.source('mod')
+                            let left = self.new_expr(
+                                E::Identifier {
+                                    ref_: default_ref,
+                                    ..Default::default()
+                                },
+                                default_name.loc,
+                            );
+                            let assign = self.new_expr(
+                                E::Binary {
+                                    op: js_ast::OpCode::BinAssign,
+                                    left,
+                                    right: await_expr,
+                                },
+                                stmt.loc,
+                            );
+                            inner_stmts.push(self.s(
+                                S::SExpr {
+                                    value: assign,
+                                    ..Default::default()
+                                },
+                                stmt.loc,
+                            ));
                         } else {
                             let dot_default = self.new_expr(
                                 E::Dot {

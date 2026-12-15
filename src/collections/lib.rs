@@ -19,6 +19,10 @@ pub mod vec_ext;
 // Re-exported here unchanged so existing `bun_collections::BoundedArray` /
 // `bun_collections::bounded_array::*` paths keep resolving.
 pub use bun_core::bounded_array;
+pub mod id;
+#[doc(hidden)]
+pub use bun_sort as __bun_sort;
+pub use id::{Id, IdSet, IdSlice, IdVec};
 pub mod identity_context;
 pub mod linear_fifo;
 

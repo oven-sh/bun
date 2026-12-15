@@ -21,8 +21,8 @@ use bun_ast::{
 };
 use bun_lint::ast::walk::{Visitor, walk_node};
 use bun_lint::ast::{
-    BinOp, Call, Chain, Class, Expr, ExprKind, File, FnBody, FnKind, Func, Ident, Jsx, Key,
-    KeyKind, List, Member, MemberKind, Name, Node, Param, Pat, PatKind, Prop, PropKind, Stmt,
+    BinOp, Call, Chain, Class, Expr, ExprKind, File, FnBody, FnKind, Func, Ident, ImportPhase, Jsx,
+    Key, KeyKind, List, Member, MemberKind, Name, Node, Param, Pat, PatKind, Prop, PropKind, Stmt,
     StmtKind, Template, UnOp, VarDecl, VarKind,
 };
 use bun_lint::semantic::{Declaration, Symbol};
@@ -1105,11 +1105,16 @@ impl<'a> Converter<'a, '_> {
                 let keyword = Span::new(span.start, span.start + "import".len() as u32);
                 self.recorded.push(Recorded::DynamicImport(keyword));
                 let missing = JsExpr::init(E::Missing {}, loc);
+                let phase = match expr.import_call_phase() {
+                    Some(ImportPhase::Defer) => bun_ast::ImportPhase::Defer,
+                    Some(ImportPhase::Source) => bun_ast::ImportPhase::Source,
+                    Some(ImportPhase::Evaluation) | None => bun_ast::ImportPhase::Evaluation,
+                };
                 JsExpr::init(
                     E::Import {
                         expr: args.get(0).map_or(Ok(missing), |it| self.expr(it))?,
                         options: args.get(1).map_or(Ok(missing), |it| self.expr(it))?,
-                        import_record_index: u32::MAX,
+                        import_record_index: E::Import::no_record(phase),
                         namespace_ref: Ref::NONE,
                     },
                     loc,

@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { join } from "node:path";
 
@@ -121,3 +121,57 @@ test.each(owners)(
   },
   120_000,
 );
+
+describe.each(owners)("a list that only %s uses is not read for code that a loop never runs", owner => {
+  const four = (element: string) => `[${Array(4).fill(element)}]`;
+  // What each turn adds. Then a value of `by` with which it reads `rows` or the queue, and one with which it reads neither.
+  const loops: Record<string, [string, string, string]> = {
+    method: ["by[i].cost(rows, i)", four("new Reads()"), four("new Skips()")],
+    variable: ["by[i].costOfQueue(i)", four("new Reads()"), four("new Skips()")],
+    optional: ["by?.cost(rows, i) ?? 1", "new Reads()", "null"],
+    callback: ["(0, by[i])(rows, i)", four("first"), four("one")],
+    result: ["by?.pick(rows)[0][i] ?? 1", "new Reads()", "null"],
+    builtin: ["by?.(rows)[0][i] ?? 1", "Object", "null"],
+    picked: ["typeof by === 'function' ? by(rows)[0][i] : 1", "Object", "{ other: 1 }"],
+    stored: ["by ? ((by.last = rows), by.last[by.last.length - 1][i]) : 1", "{ last: own }", "null"],
+    receiver: [
+      "by.cost(i)",
+      "{ rows: own, cost(i) { return this.rows[0][i]; } }",
+      "{ rows: queue, cost(i) { return 1; } }",
+    ],
+  };
+  let program: string;
+
+  beforeAll(async () => {
+    let main = "";
+    for (const [name, [turn, reads, skips]] of Object.entries(loops)) {
+      main += `import ${name} from "./${name}.js"; if (process.argv[2] === "${name}") ${name}();\n`;
+      const text = `
+        const queue = [[0, 1, 2, 3]], own = [[0, 1, 2, 3]], turns = process.argv.length + 1;
+        function first(rows, i) { return rows[0][i]; }
+        function one() { return 1; }
+        class Reads {
+          cost(rows, i) { return rows[0][i]; }
+          costOfQueue(i) { return queue[0][i]; }
+          pick(rows) { return rows; }
+        }
+        class Skips {
+          cost(rows, i) { return 1; }
+          costOfQueue(i) { return 1; }
+        }
+        function total(by, rows) {
+          let sum = 0;
+          for (let i = 0; i < turns; i++) sum += ${turn};
+          return sum;
+        }
+        const reads = ${reads}, skips = ${skips}, before = total(reads, own) + total(reads, own);
+        export default function () { ${besideOwnerOfQueue(owner, "before + total(skips, queue)")} }`;
+      await Bun.write(join(String(dir), name + ".js"), text);
+    }
+    program = await compile("never-called.js", main);
+  }, 120_000);
+
+  test.each(Object.keys(loops))("%s", async name => {
+    expect(await run({}, program, name)).toEqual({ stdout: "16\n", stderr: "", exitCode: 0 });
+  });
+});

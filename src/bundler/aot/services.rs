@@ -670,6 +670,10 @@ impl SourceProvider for BundlerServices {
                 let root = pair(&wanted.root_directory, &self.context.module_prefix);
                 names.further = resolver.find_further_package_names(&files, root);
             }
+            if !wanted.runs_in_place {
+                let folders = resolver.find_main_files_of_folders(&files);
+                names.further.extend(folders);
+            }
         });
         *self.names_of_packages.lock() = names;
     }

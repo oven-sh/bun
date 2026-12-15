@@ -17,7 +17,7 @@ use bun_sema::bind::{
 use bun_sema::fold::{Constant, Decision, FoldedValue};
 use bun_sema::hir::{
     BinOp, CallId, ClassId, ExprId, ExprKind, Flags, FnBody, FnId, MemberKey, MemberKind, NodeData,
-    PatId, PatKind, PropKey, PropKind, StmtKind,
+    PatId, PatKind, PropKey, PropKind, StmtKind, UnOp,
 };
 use bun_sema::import_sites::{ImportSiteKind, find_values_passed_for};
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
@@ -2087,6 +2087,73 @@ impl Resolver<'_, '_> {
             };
         }
         keeps_value
+    }
+
+    /// `typeof self !== "undefined"` and its like are not folded, since a program can change those globals.
+    fn answer_test_for_global_object(&self, test: ExprId) -> Option<bool> {
+        let hir = self.input.hir;
+        let ExprKind::Binary { op, left, right } = hir[test].kind else {
+            return None;
+        };
+        let text_of = |side: ExprId| {
+            let text = match hir[side].kind {
+                ExprKind::String(text) => text,
+                ExprKind::Unary {
+                    op: UnOp::Typeof,
+                    operand,
+                } => match self.find_holder_behind(operand) {
+                    Some(BuiltinId::GlobalThis) => known::object,
+                    _ if self.is_value_of_global(operand, known::window) => known::undefined,
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            Some(self.input.atoms.bytes(text))
+        };
+        let order = text_of(left)?.cmp(text_of(right)?);
+        match op {
+            BinOp::EqEq | BinOp::EqEqEq => Some(order.is_eq()),
+            BinOp::NotEq | BinOp::NotEqEq => Some(order.is_ne()),
+            BinOp::Lt => Some(order.is_lt()),
+            BinOp::Gt => Some(order.is_gt()),
+            _ => None,
+        }
+    }
+
+    #[optimize(size)]
+    pub(super) fn is_always_global_object(&self, value: ExprId, steps: u32) -> bool {
+        let (hir, bound, decisions) = (self.input.hir, self.input.bound, self.input.decisions);
+        let value = self.skip_stable_variables(value);
+        if self.find_holder_behind(value) == Some(BuiltinId::GlobalThis) {
+            return true;
+        }
+        let holds = |it| steps > 0 && self.is_always_global_object(it, steps - 1);
+        match hir[value].kind {
+            ExprKind::Cond { test, branches } => {
+                let branches = hir.branches(branches);
+                let holds_if_live = |it| decisions.is_dead_expr(it) || holds(it);
+                match self.answer_test_for_global_object(test) {
+                    Some(true) => holds(branches.yes),
+                    Some(false) => holds(branches.no),
+                    None => holds_if_live(branches.yes) && holds_if_live(branches.no),
+                }
+            }
+            ExprKind::Binary {
+                op: BinOp::Or | BinOp::Nullish,
+                left,
+                ..
+            } => holds(left),
+            ExprKind::Ident(_)
+                if let Binding::Symbol(variable) = bound.binding(value)
+                    && bound.stores_to(variable).is_empty() =>
+            {
+                let passed = find_values_passed_for(hir, bound, decisions, value, &|name| {
+                    self.places_that_write(name)
+                });
+                passed.is_some_and(|it| !it.is_empty() && it.into_iter().all(holds))
+            }
+            _ => false,
+        }
     }
 
     pub(super) fn global_object_flows_to(&self, object: ExprId) -> bool {

@@ -1,6 +1,6 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use bun_collections::{DynamicBitSetList, IdSet, IdVec, StringHashMap};
+use bun_collections::{IdSet, IdVec, StringHashMap};
 use bun_core::{Global, Output};
 use bun_sys::{self as sys, Dir, Fd};
 
@@ -236,38 +236,6 @@ pub(crate) fn install_hoisted_packages(
 
     {
         let mut installer: PackageInstaller = 'brk: {
-            let (completed_trees, tree_ids_to_trees_the_id_depends_on) = 'trees: {
-                let trees = this.lockfile.buffers.trees.as_slice();
-                let completed_trees = IdSet::init_empty(trees.len())?;
-                let mut tree_ids_to_trees_the_id_depends_on = DynamicBitSetList::init_empty(
-                    trees.len(),
-                    u32::try_from(trees.len()).expect("int cast"),
-                )?;
-
-                {
-                    // For each tree id, traverse through it's parents and mark all visited tree
-                    // ids as dependents for the current tree parent
-                    let mut deps = IdSet::init_empty(trees.len())?;
-                    for mut curr in trees.ids() {
-                        tree_ids_to_trees_the_id_depends_on
-                            .at_mut(curr.get())
-                            .set(curr.index());
-
-                        while let Some(parent) = trees[curr].parent() {
-                            deps.set(curr);
-                            tree_ids_to_trees_the_id_depends_on
-                                .at_mut(parent.get())
-                                .set_union(deps.raw());
-                            curr = parent;
-                        }
-
-                        deps.set_all(false);
-                    }
-                }
-
-                break 'trees (completed_trees, tree_ids_to_trees_the_id_depends_on);
-            };
-
             let pkg_len = this.lockfile.packages.len();
             let trees_count = this.lockfile.buffers.trees.len();
             let trusted_deps = this.find_trusted_dependencies_from_update_requests();
@@ -284,8 +252,7 @@ pub(crate) fn install_hoisted_packages(
                 root_contents,
                 summary: &mut summary,
                 successfully_installed: IdSet::init_empty(pkg_len)?,
-                tree_ids_to_trees_the_id_depends_on,
-                completed_trees,
+                completed_trees: IdSet::init_empty(trees_count)?,
                 pending_install_count: 0,
                 trees: 'trees: {
                     let mut trees = IdVec::with_capacity(trees_count);

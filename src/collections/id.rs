@@ -530,11 +530,6 @@ impl<I: Id> IdSet<I> {
     }
 
     #[inline(always)]
-    pub fn raw(&self) -> &DynamicBitSet {
-        &self.bits
-    }
-
-    #[inline(always)]
     pub fn bit_length(&self) -> usize {
         self.bits.bit_length()
     }

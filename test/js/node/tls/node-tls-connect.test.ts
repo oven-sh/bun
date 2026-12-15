@@ -7475,6 +7475,8 @@ describe("large writes and reads of a TLS socket over a Duplex", () => {
       async function cpuTimeToReceive(pieceSize: number) {
         const ciphertext = await seal(pair, hold, payload);
         const received = receive(client, payload.length);
+        // A collection takes the CPU time of several runs, and the buffers of a few runs start one: none is due here.
+        Bun.gc(true);
         const before = process.cpuUsage();
         for (let offset = 0; offset < ciphertext.length; offset += pieceSize) {
           clientSide.push(ciphertext.subarray(offset, offset + pieceSize));
@@ -7492,7 +7494,7 @@ describe("large writes and reads of a TLS socket over a Duplex", () => {
         small += await cpuTimeToReceive(64 * 1024);
         large += await cpuTimeToReceive(Infinity);
       }
-      // About 1 when the cost is linear in the chunk, 16 and up when it is quadratic.
+      // About 1 when the cost is linear in the chunk, 9 and up when it is quadratic.
       expect(large / small).toBeLessThan(4);
     },
   );

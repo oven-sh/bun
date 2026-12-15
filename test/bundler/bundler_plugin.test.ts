@@ -1504,6 +1504,16 @@ describe("bundler", () => {
       expect(result).toEqual({ success: true, logs: [], code: `import"pkg";` });
     });
 
+    test.each([
+      ["./b.json", `import"./b.json"with{type:"json"};`],
+      ["./b.js", `import"./b.js";`],
+    ])("the attributes of an external that becomes %s", async (path, code) => {
+      const result = await build({ "entry.js": `import "./a.json" with { type: "json" }` }, build => {
+        build.onResolve({ filter: /\.json$/ }, () => ({ path, external: true }));
+      });
+      expect(result).toEqual({ success: true, logs: [], code });
+    });
+
     test("args.kind in CSS", async () => {
       const kinds: Record<string, string> = {};
       const css = `@import "a"; @import "b" supports(display: grid); .x { composes: y from "c"; background: url(d) }`;

@@ -356,6 +356,13 @@ const refused: Record<
     },
     says: `"job.js" is compiled only because a Worker may start from it, and it can't be compiled: Macros are disabled`,
   },
+  "a source phase import": {
+    files: {
+      "job.js": `import source other from "./other.js";\npostMessage(typeof other);\n`,
+      "other.js": "export const other = 1;\n",
+    },
+    says: `"job.js" is compiled only because a Worker may start from it, and it can't be compiled: --aot does not support an "import source" statement yet`,
+  },
   "a query in a require()": {
     files: {
       "job.js": `const text = require("./other.js?raw");\npostMessage(text);\n`,

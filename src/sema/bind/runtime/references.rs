@@ -29,6 +29,16 @@ pub(super) fn compute_references(input: &mut RuntimeInput<'_, '_>, scopes: &Runt
                 FunctionFlags::HAS_ARGUMENTS_VARIABLE;
         }
     }
+    let copies = input.bound.runtime.declarations.parameter_var_copies.iter();
+    let copying: Vec<FnId> = copies
+        .filter(|copy| copy.parameter.is_none())
+        .map(|copy| copy.function)
+        .collect();
+    for function in copying {
+        input.bound.runtime.function_flags[function.idx()] |= FunctionFlags::HAS_ARGUMENTS_VARIABLE
+            | FunctionFlags::USES_ARGUMENTS
+            | FunctionFlags::HANDS_ARGUMENTS_ON;
+    }
     let bound: &BoundBuilder = &*input.bound;
     let type_only = TypeOnlyCode::new(hir, bound);
     let direct_evals = find_direct_evals(hir, bound, idents, scopes, &type_only);
@@ -120,7 +130,14 @@ pub(super) fn compute_references(input: &mut RuntimeInput<'_, '_>, scopes: &Runt
     bound.runtime.import_meta_may_be_modified = import_meta.is_some_and(|it| it.may_be_modified);
     bound.runtime.writes_import_meta_path = import_meta.is_some_and(|it| it.has_path_written);
     bound.ids.extend(eval_symbol_ids);
-    for unit in uses_arguments {
+    let stored_by_blocks = bound.runtime.declarations.annex_b_functions.iter();
+    let owners: Vec<CodeUnit> = stored_by_blocks.filter_map(|it| it.arguments_of).collect();
+    for &unit in &owners {
+        if let CodeUnit::Function(function) = unit {
+            bound.runtime.function_flags[function.idx()] |= FunctionFlags::HANDS_ARGUMENTS_ON;
+        }
+    }
+    for unit in uses_arguments.into_iter().chain(owners) {
         match unit {
             CodeUnit::File => bound.runtime.file_uses_arguments = true,
             CodeUnit::Function(function) => {
@@ -509,6 +526,15 @@ impl ReferencePass<'_, '_> {
         self.references
             .initialized_bindings
             .dedup_by_key(|entry| entry.0);
+        let exported = self.references.exported_bindings.iter().map(|it| it.1);
+        let roots = self.references.entity_root_bindings.iter().map(|it| it.1);
+        let mut symbols = Vec::new();
+        for binding in exported.chain(roots) {
+            if let Binding::Symbol(symbol) = binding {
+                insert_bit(&mut symbols, symbol.idx());
+            }
+        }
+        self.references.symbols_named_by_exports = symbols;
     }
 }
 

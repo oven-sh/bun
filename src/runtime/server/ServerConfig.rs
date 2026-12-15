@@ -576,7 +576,7 @@ impl ServerConfig {
             bundler_options,
         };
 
-        let o = &vm.transpiler.get().options.transform_options;
+        let o = vm.transpiler.transform_options();
 
         match o.serve_env_behavior {
             DotEnvBehavior::prefix => {
@@ -649,8 +649,7 @@ impl ServerConfig {
         let bake_pages = vm.bake_pages.take();
 
         let mut args = ServerConfig {
-            development: if let Some(hmr) = vm.transpiler.get().options.transform_options.serve_hmr
-            {
+            development: if let Some(hmr) = vm.transpiler.transform_options().serve_hmr {
                 if !hmr {
                     DevelopmentOption::DevelopmentWithoutHmr
                 } else {
@@ -672,7 +671,7 @@ impl ServerConfig {
             args.development = DevelopmentOption::Production;
         }
 
-        if vm.transpiler.get().options.production || process_env_is_production(global)? {
+        if vm.transpiler.is_production() || process_env_is_production(global)? {
             args.development = DevelopmentOption::Production;
         }
 
@@ -688,14 +687,14 @@ impl ServerConfig {
                 }
             }
 
-            if let Some(port) = vm.transpiler.get().options.transform_options.port {
+            if let Some(port) = vm.transpiler.transform_options().port {
                 break 'brk port;
             }
 
             3000
         };
 
-        if let Some(origin) = &vm.transpiler.get().options.transform_options.origin {
+        if let Some(origin) = &vm.transpiler.transform_options().origin {
             args.base_uri = Box::<[u8]>::from(origin.as_ref());
         }
 

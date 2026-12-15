@@ -214,8 +214,9 @@ const dir = String(
       const open = descriptors() - before;
       graph.dispose();
       // Killed, then reaped from the event loop: their pipes are closed by then at the latest.
-      while (descriptors() > before) await new Promise(resolve => setImmediate(resolve));
-      console.log(JSON.stringify({ opened: open >= 16, leftOpen: descriptors() - before }));
+      let left;
+      while ((left = descriptors()) > before) await new Promise(resolve => setImmediate(resolve));
+      console.log(JSON.stringify({ opened: open >= 16, leftOpen: left - before }));
     `,
     // (The host must not have loaded node:http before the graph does.)
     "first-to-load-node-http-tenant.mjs": `

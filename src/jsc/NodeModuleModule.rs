@@ -176,7 +176,7 @@ pub(crate) fn forget_require_extensions(vm: &VirtualMachine) {
 
 fn tell_resolver_the_extensions(vm: &VirtualMachine) {
     let extensions = vm.commonjs_custom_extensions.get().keys().into();
-    (vm.transpiler).with_mut(|t| t.resolver.opts.extra_cjs_extensions = extensions);
+    (vm.transpiler).configure(move |t| t.resolver.opts.extra_cjs_extensions = extensions);
 }
 
 pub fn find_longest_registered_extension<'a>(

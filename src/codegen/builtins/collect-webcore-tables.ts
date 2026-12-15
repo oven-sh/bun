@@ -346,6 +346,12 @@ function tableOf({ text, cppClass }: WebCoreClass, side: "Prototype" | "Construc
   return start === -1 ? null : textBetween(text, start + head.length - 1, "{", "}");
 }
 
+interface SymbolsOfMember {
+  file: string;
+  path: BuiltinPath;
+  symbols: string[];
+}
+
 export interface WebCoreTables {
   declarations: SourcedDeclaration[];
   /** Members that the C++ lists, of which no row says what they answer and the bodies are not all read. */
@@ -386,6 +392,7 @@ export function collectWebCoreTables(
     }
   };
 
+  const declareSymbols: SymbolsOfMember[] = [];
   const context: TypeContext = { classOfInterface };
   for (const webCoreClass of declaredClasses) {
     const { global, file, text } = webCoreClass;
@@ -401,6 +408,7 @@ export function collectWebCoreTables(
       }
       for (const [, name, kind, operands] of table.matchAll(rowPattern)) {
         const path = `${holder}.${name}`;
+        if (kind === "NativeFunction") declareSymbols.push({ file, path, symbols: [operands.split(",")[0].trim()] });
         // A row written by hand wins, and `constructor` is the class's own.
         if (writtenMembers.has(path) || name === "constructor") continue;
         const [symbol, second] = operands.split(",").map(operand => operand.trim());
@@ -442,8 +450,50 @@ export function collectWebCoreTables(
     }
   }
 
+  declareSymbols.push(...findSymbolsOfOtherTables(bunRoot, written));
+  const members = new Set(writtenMembers);
+  for (const { declaration } of tables.declarations)
+    if (declaration.declares === "Member") members.add(declaration.path);
+  for (const { file, path, symbols } of declareSymbols) {
+    if (members.has(path))
+      declare(file, [{ declares: "Extension", path, columns: { symbolsInPropertyTables: symbols } }]);
+  }
+
   checkEveryTableIsRead(bunRoot, classes, written, problems);
   return tables;
+}
+
+/** The tables of the classes that no global constructor leads to: a class of the table names its C++ class, or has its name. */
+function findSymbolsOfOtherTables(bunRoot: string, written: readonly SourcedDeclaration[]): SymbolsOfMember[] {
+  const read = new Set(findWebCoreClasses(bunRoot).map(({ cppClass }) => cppClass));
+  const pathOfOwner = new Map<string, BuiltinPath>();
+  for (const { declaration } of written) {
+    if (declaration.declares !== "Class") continue;
+    pathOfOwner.set(`JS${declaration.path.replaceAll("%", "")}`, declaration.path);
+    const cppClass = declaration.columns.instanceCppClass?.name.split("::").at(-1);
+    if (cppClass !== undefined) pathOfOwner.set(cppClass, declaration.path);
+  }
+  return listSourceFiles(join(bunRoot, bindingsDirectory)).flatMap(path => {
+    const text = readFileSync(path, "utf8");
+    const file = relative(bunRoot, path).split(sep).join("/");
+    const aliases = Array.from(text.matchAll(/^\s*ALIAS\("(\w+)", "(\w+)"\);/gm), ([, alias, name]) => ({
+      alias,
+      name,
+    }));
+    return Array.from(text.matchAll(/static const HashTableValue (\w+)\[\]\s*= \{/g)).flatMap(head => {
+      const [, owner, side] = /^(\w+?)(Prototype|Constructor)(?:TableValues|HashTable)$/.exec(head[1]) ?? [];
+      const classPath = owner === undefined || read.has(owner) ? undefined : pathOfOwner.get(owner);
+      if (classPath === undefined) return [];
+      const holder = side === "Prototype" ? `${classPath}.prototype` : classPath;
+      const table = textBetween(text, head.index + head[0].length - 1, "{", "}") ?? "";
+      return Array.from(table.matchAll(rowPattern)).flatMap(([, name, kind, operands]): SymbolsOfMember[] => {
+        const symbol = operands.split(",")[0].trim();
+        if (kind !== "NativeFunction") return [];
+        const names = [name, ...aliases.flatMap(other => (other.name === name ? [other.alias] : []))];
+        return names.map(member => ({ file, path: `${holder}.${member}`, symbols: [symbol] }));
+      });
+    });
+  });
 }
 
 // ---- No table that nobody reads

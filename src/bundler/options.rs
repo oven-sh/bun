@@ -1384,6 +1384,7 @@ pub struct BundleOptions<'a> {
 // bun_options_types; re-exported here so `options::ForceNodeEnv` call sites in
 // bundle_v2.rs / transpiler.rs are unchanged.
 pub use bun_options_types::ForceNodeEnv;
+pub use bun_options_types::bundle_enums::RequestedNodeEnv;
 
 /// Manual deep clone for `MacroRemap` (= `StringArrayHashMap<StringArrayHashMap<Box<[u8]>>>`).
 /// The inner map's `clone()` is an inherent fallible method (not `impl Clone`),

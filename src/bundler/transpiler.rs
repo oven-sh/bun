@@ -10,12 +10,11 @@ use bun_collections::VecExt;
 use bun_dotenv as dot_env;
 use bun_js_parser as js_ast;
 use bun_js_parser::lower::defer_requires::is_in_known_package;
-use bun_options_types::bundle_enums::RequestedNodeEnv;
 use bun_resolver::fs as Fs;
 use bun_resolver::{self as resolver, Resolver};
 
 use crate::defines::{DefineData, DefineDataExt as _};
-use crate::options;
+use crate::options::{self, RequestedNodeEnv};
 
 /// Keyed by source path hash.
 pub(crate) type ResolveResults = HashMap<u64, ()>;

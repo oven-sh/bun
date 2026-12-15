@@ -10,7 +10,6 @@ use bun_core::env::OperatingSystem;
 use bun_core::strings;
 use bun_core::{Global, Output, fmt as bun_fmt};
 use bun_js_parser::parser::Runtime;
-use bun_options_types::bundle_enums::RequestedNodeEnv;
 use bun_options_types::context::MacroOptions;
 use bun_options_types::schema::api;
 use bun_sys::{self, Fd};
@@ -604,7 +603,7 @@ impl BuildCommand {
         this_transpiler.resolver.env_loader = core::ptr::NonNull::new(this_transpiler.env);
 
         // Allow tsconfig.json overriding, but always set it to false if --production is passed.
-        if ctx.bundler_options.node_env == RequestedNodeEnv::Production
+        if ctx.bundler_options.node_env == options::RequestedNodeEnv::Production
             || this_transpiler.builds_for_production()
             || ctx.bundler_options.library
         {

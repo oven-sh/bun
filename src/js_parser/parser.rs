@@ -211,10 +211,8 @@ pub mod Runtime {
 
         /// Also on for `bun run`, so by itself it must leave code recognizable.
         pub minify_syntax: bool,
-        /// The user asked for `minify_syntax`: code can be restructured. See `P::should_mangle`.
-        pub mangle_syntax: bool,
-        /// A library reads `fn.toString()`. Branches, calls and dead code stay as `bun run` has them.
-        pub keep_function_text: bool,
+        /// Rewrites branches, loops and calls. Opt-in, because some libraries read `fn.toString()`. Needs `minify_syntax`.
+        pub minify_restructure: bool,
         /// `--library` and `--dts`: the output has to type check once the types of its sources are put back.
         pub is_library: bool,
         pub minify_identifiers: bool,
@@ -312,8 +310,7 @@ pub mod Runtime {
                 no_macros: false,
                 commonjs_named_exports: true,
                 minify_syntax: false,
-                mangle_syntax: false,
-                keep_function_text: false,
+                minify_restructure: false,
                 is_library: false,
                 minify_identifiers: false,
                 minify_keep_names: false,

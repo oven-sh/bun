@@ -1410,6 +1410,10 @@ pub(crate) mod js_bundler {
                     if let Some(syntax) = minify.get_boolean_loose(global_this, "identifiers")? {
                         this.minify.identifiers = syntax;
                     }
+                    if let Some(value) = minify.get_boolean_loose(global_this, "restructure")? {
+                        this.minify.restructure = value;
+                        this.minify.syntax |= value;
+                    }
                     if let Some(keep_names) = minify.get_boolean_loose(global_this, "keepNames")? {
                         this.minify.keep_names = keep_names;
                     }
@@ -2024,6 +2028,7 @@ pub(crate) mod js_bundler {
         pub(crate) whitespace: bool,
         pub(crate) identifiers: bool,
         pub(crate) syntax: bool,
+        pub(crate) restructure: bool,
         pub(crate) keep_names: bool,
     }
 

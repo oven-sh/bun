@@ -1257,10 +1257,8 @@ impl<'a> Transpiler<'a> {
                     self.options.vitest_globals || self.options.test_file_imports_vitest;
                 opts.features.own_test_globals = self.options.own_test_globals;
                 opts.features.minify_syntax = self.options.minify_syntax;
-                opts.features.keep_function_text = self.options.keep_function_text;
-                opts.features.mangle_syntax = self.options.mangle_syntax
-                    && self.options.dead_code_elimination
-                    && !opts.features.keep_function_text;
+                opts.features.minify_restructure =
+                    self.options.minify_restructure && self.options.dead_code_elimination;
                 opts.features.minify_identifiers = self.options.minify_identifiers;
                 opts.features.minify_keep_names = self.options.keep_names;
                 opts.features.dead_code_elimination = self.options.dead_code_elimination;
@@ -1959,9 +1957,9 @@ impl<'a> Transpiler<'a> {
             },
             minify_whitespace: self.options.minify_whitespace,
             minify_syntax: self.options.minify_syntax,
+            minify_restructure: self.options.minify_restructure,
             minify_identifiers: self.options.minify_identifiers,
             keep_names: self.options.keep_names,
-            keep_function_text: self.options.keep_function_text,
             import_meta_ref: ast.import_meta_ref,
             print_dce_annotations: self.options.emit_dce_annotations,
             inline_script: self.options.target == bun_ast::Target::Browser,
@@ -2007,9 +2005,9 @@ impl<'a> Transpiler<'a> {
             },
             minify_whitespace: self.options.minify_whitespace,
             minify_syntax: self.options.minify_syntax,
+            minify_restructure: self.options.minify_restructure,
             minify_identifiers: self.options.minify_identifiers,
             keep_names: self.options.keep_names,
-            keep_function_text: self.options.keep_function_text,
             code_coverage: self.options.code_coverage,
             module_type: if is_bun && self.options.transform_only {
                 // this is for when using `bun build --no-bundle`
@@ -2224,18 +2222,7 @@ impl<'a> Transpiler<'a> {
 
         let mut others = no_bundle::OtherOutputs::default();
         if self.options.validate_legal_comments(self.log()).is_ok() {
-            let kept_function_text = self.options.keep_function_text;
             self.process_resolve_queue(self.options.import_path_format, &mut others);
-            if self.options.keep_function_text != kept_function_text && !self.log().has_errors() {
-                self.output_files.clear();
-                self.resolve_results.clear();
-                others = Default::default();
-                crate::function_text::repeat(self.log(), &mut || {
-                    let _ = self.enqueue_entry_points();
-                    self.process_resolve_queue(self.options.import_path_format, &mut others);
-                    Ok(())
-                })?;
-            }
         }
 
         if bun_core::FeatureFlags::TRACING && self.log().level.get().at_least(bun_ast::Level::Info)
@@ -2480,7 +2467,6 @@ impl<'a> Transpiler<'a> {
                 let Some(mut result) = self.parse(parse_opts, None) else {
                     return Ok(None);
                 };
-                self.starts_to_keep_function_text(&result);
 
                 if !self.options.transform_only {
                     let origin = self.options.origin.url();

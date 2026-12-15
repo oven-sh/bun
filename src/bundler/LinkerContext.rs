@@ -1024,9 +1024,9 @@ pub(crate) struct LinkerOptions<'l> {
     pub(crate) tree_shaking: bool,
     pub(crate) minify_whitespace: bool,
     pub(crate) minify_syntax: bool,
+    pub(crate) minify_restructure: bool,
     pub(crate) keep_names: bool,
     hides_plugin_frames: std::sync::OnceLock<bool>,
-    pub(crate) keep_function_text: bool,
     pub(crate) minify_identifiers: bool,
     /// Name the closure that wraps a module after its file, for stack traces and profiles.
     pub(crate) profiler_names: bool,
@@ -1079,9 +1079,9 @@ impl<'l> LinkerOptions<'l> {
             tree_shaking: options.tree_shaking,
             minify_whitespace: options.minify_whitespace,
             minify_syntax: options.minify_syntax,
+            minify_restructure: options.minify_restructure,
             keep_names: options.keep_names,
             hides_plugin_frames: Default::default(),
-            keep_function_text: options.keep_function_text,
             minify_identifiers: options.minify_identifiers,
             // Unlike esbuild, output that has no paths in comments has none in its code either
             profiler_names: !options.minify_identifiers && !options.minify_whitespace,
@@ -1858,9 +1858,8 @@ impl<'a> LinkerContext<'_, 'a> {
             commonjs_module_exports_assigned_deoptimized: ast
                 .flags
                 .contains(AstFlags::COMMONJS_MODULE_EXPORTS_ASSIGNED_DEOPTIMIZED),
-            const_values: (self.options.minify_syntax
+            const_values: (self.options.minify_restructure
                 && flags.needs_late_fold
-                && !self.options.keep_function_text
                 && self.options.output_format != Format::InternalBakeDev)
                 .then_some(&self.graph.const_values),
             keep_names: self.options.keep_names
@@ -1871,7 +1870,6 @@ impl<'a> LinkerContext<'_, 'a> {
                     self.options.output_format == Format::Esm,
                 ),
             hides_plugin_frames: Some(&hides_plugin_frames),
-            keep_function_text: self.options.keep_function_text,
             ts_enums: Some(&self.graph.ts_enums),
             import_member_bindings: Some(&self.graph.import_member_bindings),
             has_dynamic_import_items: ast
@@ -1882,6 +1880,7 @@ impl<'a> LinkerContext<'_, 'a> {
 
             minify_whitespace: self.options.minify_whitespace,
             minify_syntax: self.options.minify_syntax,
+            minify_restructure: self.options.minify_restructure,
             input_module_type: ast.module_type,
             module_type: self.options.output_format,
             import_meta_ref: ast.import_meta_ref,

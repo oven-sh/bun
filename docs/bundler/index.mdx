@@ -826,7 +826,7 @@ Bun reads `data:` URLs, and local files in the same package or project. In code 
 
 Whether to enable minification. Default `false`.
 
-To enable all minification options:
+To minify whitespace, identifiers and syntax:
 
 <Tabs>
   <Tab title="JavaScript">
@@ -867,6 +867,8 @@ To granularly enable certain minifications:
     ```
   </Tab>
 </Tabs>
+
+`restructure: true` (`--minify-restructure`) also rewrites branches, loops and calls. It changes what `fn.toString()` returns, so `minify: true` does not enable it. See [Restructuring](/bundler/minifier#restructuring).
 
 ### external
 
@@ -2081,6 +2083,7 @@ interface BuildConfig {
         whitespace?: boolean;
         syntax?: boolean;
         identifiers?: boolean;
+        restructure?: boolean;
       };
   /**
    * Ignore dead code elimination/tree-shaking annotations such as @__PURE__ and package.json

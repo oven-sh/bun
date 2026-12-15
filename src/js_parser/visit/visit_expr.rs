@@ -494,7 +494,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let needs_escape = |raw: &[u8]| {
             (features.ascii_only && !strings::is_all_ascii(raw))
                 || (features.inline_script
-                    && !(features.keep_function_text && self.is_in_parameter_list())
                     && strings::index_of_closing_tag(raw, b"/script").is_some())
         };
         let mut is_escaped = needs_escape(head.slice());
@@ -1535,9 +1534,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     /// Minifying must not change what gets bundled: "(a, b) ? 'x' : 'y'" is two paths, and "String('x')" is none.
     #[inline(never)]
     fn visit_specifier(&mut self, specifier: &mut Expr) {
-        let mangle_syntax = core::mem::take(&mut self.options.features.mangle_syntax);
+        let restructure = core::mem::take(&mut self.options.features.minify_restructure);
         self.visit_expr(specifier);
-        self.options.features.mangle_syntax = mangle_syntax;
+        self.options.features.minify_restructure = restructure;
     }
 
     fn e_call(p: &mut Self, e: &mut Expr, used_as: UsedAs) {

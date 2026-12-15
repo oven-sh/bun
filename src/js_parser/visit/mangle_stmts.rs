@@ -197,7 +197,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     }
                     if let Some(value) = &mut s.value
                         && let Some(prev) = self.last_expr_stmt(&result)
-                        && (!has_call(*value) || is_list_of_calls(prev.value))
+                        && (!self.should_mangle()
+                            || !has_call(*value)
+                            || is_list_of_calls(prev.value))
                     {
                         self.absorb_last_expr_stmt(&mut result, value);
                     }
@@ -299,7 +301,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     #[inline]
     fn last_expr_stmt(&self, result: &[Stmt]) -> Option<bun_ast::StoreRef<S::SExpr>> {
         match result.last()?.data {
-            StmtData::SExpr(s) if self.options.features.mangle_syntax => Some(s),
+            StmtData::SExpr(s) if self.minifies_for_size() => Some(s),
             _ => None,
         }
     }

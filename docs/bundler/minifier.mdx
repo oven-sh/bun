@@ -21,6 +21,8 @@ The `--minify` flag enables:
 - Syntax minification
 - Identifier minification
 
+It does not enable [restructuring](#restructuring).
+
 ### Production mode
 
 The `--production` flag automatically enables minification:
@@ -127,9 +129,9 @@ if (x || false) y;
 ```
 
 ```js Output
-x&&y;
-x&&y;
-x&&y;
+if(x)y;
+if(x)y;
+if(x)y;
 !1
 !0
 ```
@@ -147,7 +149,7 @@ let x = undefined;
 
 ```js Output
 void 0
-let x;
+let x=void 0;
 ```
 
 ### Undefined equality optimization
@@ -421,7 +423,7 @@ obj["invalid-name"]
 ```js Output
 obj.property
 obj.validName
-obj[123]
+obj["123"]
 obj["invalid-name"]
 ```
 
@@ -505,26 +507,20 @@ x
 
 **Mode:** `--minify-syntax`
 
-Evaluates conditional expressions with constant conditions, and shortens the others.
+Evaluates conditional expressions with constant conditions.
 
 ```ts Input
 true ? a : b
 false ? a : b
 x ? true : false
 x ? false : true
-x ? x : y
-(x, y) => x != null ? x : y
-(x, y) => x != null ? x[y] : undefined
 ```
 
 ```js Output
 a
 b
-!!x
-!x
-x||y
-(x,y)=>x??y
-(x,y)=>x?.[y]
+x ? !0 : !1
+x ? !1 : !0
 ```
 
 ### Unary expression folding
@@ -561,7 +557,7 @@ if (!!x) y;
 ```
 
 ```js Output
-x&&y;
+if(x)y;
 !x
 ```
 
@@ -569,7 +565,7 @@ x&&y;
 
 **Mode:** `--minify-syntax`
 
-Removes branches that are never taken, and turns `if` statements into expressions.
+Optimizes if statements with constant conditions.
 
 ```ts Input
 if (true) x;
@@ -581,46 +577,8 @@ if (x) {} else y;
 ```js Output
 x;
 // removed
-x&&a;
-x||y;
-```
-
-### Control flow optimization
-
-**Mode:** `--minify-syntax`
-
-Merges early exits, shortens loops, and removes the parts of `switch`, `try` and labeled statements that do nothing.
-
-```ts Input
-function f(x) { if (x) return a; return b; }
-function g(x) { if (!x) return; a(); }
-while (true) { if (done()) break; step(); }
-switch ("prod") { case "dev": a(); break; case "prod": b(); }
-try { a(); } catch (error) {} finally {}
-```
-
-```js Output
-function f(x){return x?a:b}
-function g(x){x&&a()}
-for(;!done();)step();
-b();
-try{a()}catch{}
-```
-
-### Call folding
-
-**Mode:** `--minify-syntax`
-
-Folds calls of built-in methods on constants. In a bundle, a call that returns a string stays, because such calls are used to hide a path from the bundler.
-
-```ts Input
-String.fromCharCode(65)
-f(...[a, b])
-```
-
-```js Output
-"A"
-f(a,b)
+if(x)a;
+if(!x)y;
 ```
 
 ### Dead code elimination
@@ -688,7 +646,7 @@ if (condition) {
 ```
 
 ```js Output
-condition&&doSomething();
+if(condition)doSomething();
 ```
 
 ### TypeScript enum inlining
@@ -706,43 +664,6 @@ const x = Color.Red;
 const x=0;
 ```
 
-### Cross-module constant inlining
-
-**Mode:** `--minify-syntax`
-
-When bundling, inlines the short constants (numbers, booleans, `null`, `undefined`, strings of up to 3 characters) at the start of a file without imports, and folds the operators around them.
-
-```ts Input
-// flags.ts
-export const DEBUG = false;
-// index.ts
-import { DEBUG } from "./flags";
-console.log(DEBUG ? "debug" : "release");
-```
-
-```js Output
-console.log("release");
-```
-
-### Empty and identity function inlining
-
-**Mode:** `--minify-syntax`
-
-When bundling, replaces calls to a function declaration that is empty or only returns its argument. A file keeps its calls to `f` if it has `return f(x)` or passes the only parameter of a function to `f`, because some libraries look for those in `fn.toString()`.
-
-```ts Input
-function noop() {}
-function identity(x) {
-  return x;
-}
-noop(first());
-console.log(identity(second()));
-```
-
-```js Output
-first();console.log(second());
-```
-
 ### Pure annotation support
 
 **Mode:** Always active
@@ -758,7 +679,7 @@ const x = /*@__PURE__*/ expensive();
 // removed entirely
 ```
 
-A `/*@__NO_SIDE_EFFECTS__*/` annotation on a function declaration, or on a `const` that holds a function, marks every call to it in the same file as pure. Without `--minify-syntax`, only calls outside of functions are marked.
+A `/*@__NO_SIDE_EFFECTS__*/` annotation on a function declaration, or on a `const` that holds a function, marks every call to it in the same file as pure. Without `--minify-restructure`, only calls outside of functions are marked.
 
 ```ts Input
 /*@__NO_SIDE_EFFECTS__*/
@@ -1004,11 +925,11 @@ new Array(x, y)
 [x,y]
 ```
 
-### Object property inlining
+### Single property object inlining
 
 **Mode:** `--minify-syntax`
 
-Inlines property access on an object literal. When bundling, the object must have a single property.
+Inlines property access for objects with a single property.
 
 ```ts Input
 ({a: 1}).a
@@ -1124,7 +1045,7 @@ console.log(1),console.log(2),console.log(3);
 
 **Mode:** `--minify-syntax`
 
-Merges expressions before return with comma operator. A `return` of a call is only merged with other calls, because some libraries look for it in `fn.toString()`.
+Merges expressions before return with comma operator.
 
 ```ts Input
 console.log(x);
@@ -1267,20 +1188,123 @@ void 0;
 void 0;
 ```
 
+## Restructuring
+
+`--minify-restructure` also rewrites branches, loops and calls, for output that is about 1% smaller. It implies `--minify-syntax`.
+
+```bash
+bun build ./index.ts --minify --minify-restructure --outfile=out.js
+```
+
+```ts
+await Bun.build({
+  entrypoints: ["./index.ts"],
+  outdir: "./out",
+  minify: { whitespace: true, identifiers: true, restructure: true },
+});
+```
+
+<Warning>
+  Restructuring changes what `fn.toString()` returns. Some libraries read that text to decide how to call a function, and can behave differently without reporting an error. For that reason, `--minify`, `minify: true` and `--production` do not enable it.
+</Warning>
+
+### Conditions
+
+Turns `if` statements into expressions, and shortens conditional expressions.
+
+```ts Input
+if (x) a();
+if (x) {} else b();
+x ? true : false
+x ? x : y
+(x, y) => x != null ? x : y
+(x, y) => x != null ? x[y] : undefined
+```
+
+```js Output
+x&&a();
+x||b();
+!!x
+x||y
+(x,y)=>x??y
+(x,y)=>x?.[y]
+```
+
+### Control flow optimization
+
+Merges early exits, shortens loops, and removes the parts of `switch`, `try` and labeled statements that do nothing.
+
+```ts Input
+function f(x) { if (x) return a; return b; }
+function g(x) { if (!x) return; a(); }
+while (true) { if (done()) break; step(); }
+switch ("prod") { case "dev": a(); break; case "prod": b(); }
+try { a(); } catch (error) {} finally {}
+```
+
+```js Output
+function f(x){return x?a:b}
+function g(x){x&&a()}
+for(;!done();)step();
+b();
+try{a()}catch{}
+```
+
+### Call folding
+
+Folds calls of built-in methods on constants. In a bundle, a call that returns a string stays, because such calls are used to hide a path from the bundler.
+
+```ts Input
+String.fromCharCode(65)
+f(...[a, b])
+```
+
+```js Output
+"A"
+f(a,b)
+```
+
+### Cross-module constant inlining
+
+When bundling, inlines the short constants (numbers, booleans, `null`, `undefined`, strings of up to 3 characters) at the start of a file without imports, and folds the operators around them.
+
+```ts Input
+// flags.ts
+export const DEBUG = false;
+// index.ts
+import { DEBUG } from "./flags";
+console.log(DEBUG ? "debug" : "release");
+```
+
+```js Output
+console.log("release");
+```
+
+### Empty and identity function inlining
+
+When bundling, replaces calls to a function declaration that is empty or only returns its argument. A file keeps its calls to `f` if it has `return f(x)` or passes the only parameter of a function to `f`, because some libraries look for those in `fn.toString()`.
+
+```ts Input
+function noop() {}
+function identity(x) {
+  return x;
+}
+noop(first());
+console.log(identity(second()));
+```
+
+```js Output
+first();console.log(second());
+```
+
 ## Assumptions
 
-`--minify-syntax` assumes that:
+`--minify-syntax` and `--minify-restructure` assume that:
 
 - Built-ins such as `String.fromCharCode` and the array iterator are not replaced.
 - Reading a global variable twice gives the same value, and reading a standard one such as `window` does not throw outside of a `try`.
 - Converting a value to a string does not assign to a variable of the code that converts it.
 - No value is `document.all`, which is loosely equal to `null`.
-
-## Libraries that read function source
-
-Elysia decides how to call a handler from its `toString()`. If it is installed, or listed in a `package.json`, above an entry point or in or above the working directory, Bun leaves the branches, calls and dead code in functions as `bun run` has them, and does not inline across files. The output is slightly larger, and `--keep-names` skips the default values of a destructuring pattern in a function, and a function whose only use starts a `return`. HTML entry points do not count.
-
-A build with `--minify-syntax` or `--keep-names` that finds it anywhere else parses its files a second time, with the same result. Importing only its types or `t` does not count, and neither does code that only an HTML file imports. `--no-bundle` and `Bun.Transpiler` also warn, because they cannot see the files that you transpile separately.
 
 ## Keep Names
 
@@ -1305,7 +1329,7 @@ await Bun.build({
 
 `--keep-names` preserves the `.name` property on functions and classes while still minifying the identifiers themselves. It also applies without minification, when Bun renames a function or class because another file in the bundle uses the same name.
 
-Bun sets each changed name with `Object.defineProperty` or `Reflect.defineProperty`. This makes the output larger, and the call runs each time the function or class is created. Bun sets no names in a file where `with` or a direct `eval` could give `Object` or `Reflect` another meaning. In a bundle with `fastify-plugin`, which parses stack traces, it does not restore the name `plugin`.
+Bun sets each changed name with `Object.defineProperty` or `Reflect.defineProperty`. This makes the output larger, and the call runs each time the function or class is created. Bun sets no names in a file where `with` or a direct `eval` could give `Object` or `Reflect` another meaning. Without `--minify-restructure`, it skips the default values of a destructuring pattern in a function, and a function whose only use starts a `return`. In a bundle with `fastify-plugin`, which parses stack traces, it does not restore the name `plugin`.
 
 ## Combined Example
 

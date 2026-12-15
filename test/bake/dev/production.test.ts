@@ -422,13 +422,12 @@ export default function () {
     expect(exitCode).toBe(1);
   });
 
-  test.concurrent("functions stay as they are for a package that reads fn.toString()", async () => {
-    const fileSystemRouterTypes = [{ root: "site/routes", style: "nextjs-pages", serverEntryPoint: "./server.ts" }];
+  test.concurrent("functions are not restructured", async () => {
+    const fileSystemRouterTypes = [{ root: "routes", style: "nextjs-pages", serverEntryPoint: "./server.ts" }];
     using dir = tempDir("bake-production-function-text", {
       "app.ts": `export default { app: { framework: ${JSON.stringify({ fileSystemRouterTypes })} } };`,
       "server.ts": `export const prerender = meta => ({ files: { "/index.html": meta.pageModule.default } });`,
-      "site/routes/index.ts": `import { read } from "elysia"; export default read(() => { if (first) second(); });`,
-      "site/node_modules/elysia/index.js": `export const read = fn => fn.toString();`,
+      "routes/index.ts": `export default String(() => { if (first) second(); });`,
     });
 
     const { stderr, exitCode } = await Bun.$`${bunExe()} build --app ./app.ts`

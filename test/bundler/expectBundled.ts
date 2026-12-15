@@ -277,6 +277,8 @@ export interface BundlerTestInput {
   metafile?: boolean | string;
   minifyIdentifiers?: boolean;
   minifySyntax?: boolean;
+  /** Implies `minifySyntax`. In esbuild it is a part of that. */
+  minifyRestructure?: boolean;
   targetFromAPI?: "TargetWasConfigured";
   /** esbuild's non-bundling modes; not implemented in this harness */
   mode?: "passthrough" | "convertformat";
@@ -551,6 +553,7 @@ function expectBundled(
     metafile,
     minifyIdentifiers,
     minifySyntax,
+    minifyRestructure,
     minifyWhitespace,
     onAfterBundle,
     outdir,
@@ -919,6 +922,7 @@ function expectBundled(
               conditions && conditions.map(x => ["--conditions", x]),
               minifyIdentifiers && `--minify-identifiers`,
               minifySyntax && `--minify-syntax`,
+              minifyRestructure && `--minify-restructure`,
               minifyWhitespace && `--minify-whitespace`,
               drop?.length && drop.map(x => ["--drop=" + x]),
               dropLabels && `--drop-labels=${dropLabels}`,
@@ -966,7 +970,7 @@ function expectBundled(
               `--format=${format}`,
               `--platform=${target === "bun" ? "node" : target}`,
               minifyIdentifiers && `--minify-identifiers`,
-              minifySyntax && `--minify-syntax`,
+              (minifySyntax || minifyRestructure) && `--minify-syntax`,
               minifyWhitespace && `--minify-whitespace`,
               globalName && `--global-name=${globalName}`,
               external && external.map(x => `--external:${x}`),
@@ -1298,6 +1302,7 @@ function expectBundled(
             whitespace: minifyWhitespace,
             identifiers: minifyIdentifiers,
             syntax: minifySyntax,
+            restructure: minifyRestructure,
             keepNames: keepNames,
           },
           naming: {
@@ -2122,6 +2127,12 @@ itBundled.skip = (id: string, opts: BundlerTestInput) => {
   if (!HIDE_SKIP) it.skip(id, () => expectBundled(id, opts) as Promise<BundlerTestRef>);
   return testRef(id, opts);
 };
+
+/** One test with `minifySyntax`, and one with `minifyRestructure`. */
+export function itMinified(id: string, opts: BundlerTestInput) {
+  itBundled(id, { ...opts, minifySyntax: true });
+  itBundled(`${id}Restructured`, { ...opts, minifyRestructure: true });
+}
 
 function formatError(err: ErrorMeta) {
   return `${err.file}${err.line ? ":" + err.line : ""}${err.col ? ":" + err.col : ""}: ${err.error}`;

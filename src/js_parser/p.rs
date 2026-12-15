@@ -5342,12 +5342,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     /// In "try { RegExp.escape('') } catch {}" the error is the point. `bun run` has to agree with `--aot`.
     #[inline]
     pub(crate) fn may_be_feature_test(&self) -> bool {
-        let features = &self.options.features;
         self.fn_or_arrow_data_visit.try_body_count != 0
             && (self.options.bundle
+                || self.options.transform_only
                 || self.should_mangle()
-                || features.remove_unused_parts
-                || features.keep_function_text)
+                || self.options.features.remove_unused_parts)
     }
 
     pub(crate) fn is_declared_without_side_effects(&self, callee: &Expr) -> bool {
@@ -5936,23 +5935,28 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     /// esbuild's `minifySyntax`. The React Compiler reads a function after its visit, and needs its control flow as written.
     #[inline]
     pub(crate) fn should_mangle(&self) -> bool {
+        self.options.features.minify_restructure && !self.react_compiler_may_replace_body
+    }
+
+    /// `bun run` has `minify_syntax` too, but it joins no statements and loses no names.
+    #[inline]
+    pub(crate) fn minifies_for_size(&self) -> bool {
         let features = &self.options.features;
-        features.mangle_syntax
-            && !features.keep_function_text
-            && !self.react_compiler_may_replace_body
+        features.minify_restructure
+            || (features.minify_syntax && self.options.bundle && !features.is_library)
     }
 
     /// An anonymous function or class gets its `name` from the place it is written in.
     pub(crate) fn must_stay_for_its_name(&self, value: &Expr) -> bool {
         let features = &self.options.features;
-        value.is_anonymous_named() && (!features.mangle_syntax || features.minify_keep_names)
+        value.is_anonymous_named() && (!self.minifies_for_size() || features.minify_keep_names)
     }
 
     /// Libraries read `fn.toString()`, so a fold that can start a `return` goes before the name of a function.
     pub(crate) fn may_lose_name_for_text(&self) -> bool {
         let features = &self.options.features;
         !self.fn_or_arrow_data_visit.is_outside_fn_or_arrow
-            && (!features.minify_keep_names || features.keep_function_text)
+            && !(features.minify_keep_names && features.minify_restructure)
     }
 
     pub(crate) fn should_remove_dead_statements(&self) -> bool {

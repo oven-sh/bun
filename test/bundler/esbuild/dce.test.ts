@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { tempDir } from "harness";
-import { type BundlerTestInput, dedent, itBundled } from "../expectBundled";
+import { type BundlerTestInput, dedent, itBundled, itMinified } from "../expectBundled";
 
 // Tests ported from:
 // https://github.com/evanw/esbuild/blob/main/internal/bundler_tests/bundler_dce_test.go
@@ -1469,7 +1469,7 @@ describe("bundler", () => {
     dce: true,
     minifySyntax: true,
   });
-  itBundled("dce/FileWithOnlyDeadExportsIsCommonJS", {
+  itMinified("dce/FileWithOnlyDeadExportsIsCommonJS", {
     files: {
       "/entry.js": /* js */ `
         import a, { open } from "./case"
@@ -1487,11 +1487,10 @@ describe("bundler", () => {
       "/require.js": `switch (PLATFORM) { case "win32": require("./missing") }`,
     },
     define: { PLATFORM: '"linux"' },
-    minifySyntax: true,
     onAfterBundle: api => api.expectFile("/out.js").not.toContain("require_entry"),
     run: { stdout: `[{},"undefined",{},{},{},{}]` },
   });
-  itBundled("dce/MinifiedNullCheckIsRemoved", {
+  itMinified("dce/MinifiedNullCheckIsRemoved", {
     files: {
       "/entry.js": /* js */ `
         let a = console.log()
@@ -1499,7 +1498,6 @@ describe("bundler", () => {
         let REMOVE_2 = a !== null && a !== undefined ? [a] : "REMOVE"
       `,
     },
-    minifySyntax: true,
     dce: true,
   });
   for (const minifySyntax of [false, true]) {
@@ -1562,6 +1560,7 @@ describe("bundler", () => {
         `,
       },
       minifySyntax,
+      minifyRestructure: minifySyntax,
       run: { stdout: "123456789" },
     });
   }
@@ -1598,7 +1597,7 @@ describe("bundler", () => {
         ]
       `,
     },
-    minifySyntax: true,
+    minifyRestructure: true,
     dce: true,
     onAfterBundle(api) {
       const code = api.readFile("/out.js");
@@ -2245,7 +2244,7 @@ describe("bundler", () => {
         import {REMOVE3} from 'c'
       `,
     },
-    minifySyntax: true,
+    minifyRestructure: true,
     dce: true,
     external: ["a", "b", "c"],
     onAfterBundle(api) {
@@ -2410,6 +2409,7 @@ describe("bundler", () => {
       entryPoints: ["/arrow.js", "/pure.js", "/followed.ts"],
       outdir: "/out",
       minifySyntax,
+      minifyRestructure: minifySyntax,
       dce: true,
       runtimeFiles: {
         "/test.js": /* js */ `
@@ -2438,6 +2438,7 @@ describe("bundler", () => {
       entryPoints: scripts.map(([name]) => name),
       outdir: "/out",
       minifySyntax,
+      minifyRestructure: minifySyntax,
       dce: true,
       runtimeFiles: {
         "/test.js": /* js */ `
@@ -2881,7 +2882,7 @@ describe("bundler", () => {
       "/not-identity-return.js",
     ],
     dce: true,
-    minifySyntax: true,
+    minifyRestructure: true,
     dceKeepMarkerCount: {
       "/out/identity-first.js": 4,
     },
@@ -2898,7 +2899,7 @@ describe("bundler", () => {
         "/log.js": `export function devLog() {}`,
       },
       reactCompiler,
-      minifySyntax: true,
+      minifyRestructure: true,
       dce: true,
       run: { stdout: "done" },
     });
@@ -2913,7 +2914,7 @@ describe("bundler", () => {
         console.log(deep, spread, n);
       `,
     },
-    minifySyntax: true,
+    minifyRestructure: true,
     dce: true,
     run: { stdout: "undefined undefined 904" },
   });
@@ -3033,7 +3034,7 @@ describe("bundler", () => {
       "/reassign-array.js",
       "/reassign-object.js",
     ],
-    minifySyntax: true,
+    minifyRestructure: true,
     dce: true,
     dceKeepMarkerCount: {
       "/out/empty-first.js": 4,
@@ -3101,7 +3102,7 @@ describe("bundler", () => {
         "  delete id_REMOVE((foo(), bar())),\n" +
         "]",
     },
-    minifySyntax: true,
+    minifyRestructure: true,
     dce: true,
   });
   for (const minifySyntax of [false, true]) {
@@ -3117,6 +3118,7 @@ describe("bundler", () => {
         `,
       },
       minifySyntax,
+      minifyRestructure: minifySyntax,
       target: "bun",
       run: { stdout: "call\niife\nargument\nread" },
     });
@@ -3136,7 +3138,7 @@ describe("bundler", () => {
       `,
     },
     target: "bun",
-    minifySyntax: true,
+    minifyRestructure: true,
     dce: true,
     run: { stdout: "ReferenceError\nReferenceError\nReferenceError" },
   });
@@ -3175,7 +3177,7 @@ describe("bundler", () => {
         export function setLive(fn) { live = fn }
       `,
     },
-    minifySyntax: true,
+    minifyRestructure: true,
     dce: true,
     run: {
       stdout: "false false true undefined 1\nReferenceError TypeError undefined\n1 1 1 0\ndefault\nvar\neval\nlive",
@@ -3200,7 +3202,7 @@ describe("bundler", () => {
           .replaceAll("#", read),
         "/lib.ts": lib,
       },
-      minifySyntax: true,
+      minifyRestructure: true,
       minifyWhitespace: true,
       onAfterBundle: api =>
         api.expectFile("/out.js").toBe(
@@ -3227,7 +3229,7 @@ describe("bundler", () => {
       "/node_modules/pkg/const.js": `export const loaded = true; console.log("const")`,
       "/node_modules/pkg/pure.js": `export const one_REMOVE = 1; export function id_REMOVE(x) { return x }`,
     },
-    minifySyntax: true,
+    minifyRestructure: true,
     dce: true,
     run: { stdout: "empty\npolyfill\nconst\ntrue 1" },
   });
@@ -3255,14 +3257,14 @@ describe("bundler", () => {
         "/node_modules/pkg/setup2.js": `export const one_REMOVE = 1; console.log("setup2")`,
         "/node_modules/pkg/setup3.js": `export let x; console.log("setup3")`,
       },
-      minifySyntax: true,
+      minifyRestructure: true,
       splitting,
       outdir: "/out",
       dce: !splitting,
       run: { file: "/out/entry.js", stdout: "setup1\nsetup2\nsetup3\n1" },
     });
   }
-  itBundled("dce/CrossModuleInliningLoadsTheSharedChunk", {
+  itMinified("dce/CrossModuleInliningLoadsTheSharedChunk", {
     files: {
       "/a.js": `import { init } from "pkg"; init()`,
       "/b.js": `import { init } from "pkg"; init()`,
@@ -3271,7 +3273,6 @@ describe("bundler", () => {
     },
     entryPoints: ["/a.js", "/b.js"],
     splitting: true,
-    minifySyntax: true,
     run: { file: "/out/a.js", stdout: "pkg" },
   });
   itBundled("dce/CrossModuleInliningWithSplitting", {
@@ -3287,11 +3288,11 @@ describe("bundler", () => {
     },
     entryPoints: ["/a.js", "/b.js"],
     splitting: true,
-    minifySyntax: true,
+    minifyRestructure: true,
     onAfterBundle: api => api.expectFile("/out/b.js").toContain("= 2;"),
     run: { file: "/out/a.js", stdout: `[{"one":1},"1.0","long",[1],{"default":2,"one":1},1]` },
   });
-  itBundled("dce/CrossModuleInliningKeepsHashConstructorComputed", {
+  itMinified("dce/CrossModuleInliningKeepsHashConstructorComputed", {
     files: {
       "/entry.js": /* js */ `
         import { HASH } from "./lib"
@@ -3299,10 +3300,9 @@ describe("bundler", () => {
       `,
       "/lib.js": `export const HASH = "#"`,
     },
-    minifySyntax: true,
     run: { stdout: "#constructor" },
   });
-  itBundled("dce/CrossModuleInliningDoesNotNameAFunction", {
+  itMinified("dce/CrossModuleInliningDoesNotNameAFunction", {
     files: {
       "/entry.js": /* js */ `
         import { ON, identity } from "./lib"
@@ -3311,10 +3311,9 @@ describe("bundler", () => {
       `,
       "/lib.js": `export const ON = true; export function identity(a) { return a }`,
     },
-    minifySyntax: true,
     run: { stdout: `["","",""]` },
   });
-  itBundled("dce/CrossModuleInliningKeepsWhatDirectEvalReads", {
+  itMinified("dce/CrossModuleInliningKeepsWhatDirectEvalReads", {
     files: {
       "/entry.js": /* js */ `
         import { ONE, identity } from "./lib"
@@ -3322,7 +3321,6 @@ describe("bundler", () => {
       `,
       "/lib.js": `export const ONE = 1; export function identity(a) { return a }`,
     },
-    minifySyntax: true,
     run: { stdout: "1 1" },
   });
   itBundled("dce/InlineFunctionCallForInitDecl", {
@@ -3335,7 +3333,7 @@ describe("bundler", () => {
         for (var z = id_REMOVE(123); false; ) ;
       `,
     },
-    minifySyntax: true,
+    minifyRestructure: true,
     dce: true,
   });
   // The harness takes one entry point with `bundling: false`.
@@ -3612,7 +3610,7 @@ describe("bundler", () => {
       "/non-circular-export-entry.js",
     ],
     format: "esm",
-    minifySyntax: true,
+    minifyRestructure: true,
     dce: true,
     dceKeepMarkerCount: {
       "/out/re-exported-entry.js": 2,
@@ -3638,7 +3636,7 @@ describe("bundler", () => {
       "/const-assign.js": [`Cannot assign to "x" because it is a constant`],
     },
   });
-  itBundled("dce/ConstValueInliningInFirstCase", {
+  itMinified("dce/ConstValueInliningInFirstCase", {
     files: {
       "/entry.js": /* js */ `
         import { upper } from "./macro.js" with { type: "macro" }
@@ -3656,11 +3654,10 @@ describe("bundler", () => {
     },
     outfile: "/out/entry.js",
     backend: "cli",
-    minifySyntax: true,
     dce: true,
     run: ["/entry.js", "/out/entry.js"].map(file => ({ file, partialStdout: "A b 1\n1" })),
   });
-  itBundled("dce/ConstValueInliningRespectsScoping", {
+  itMinified("dce/ConstValueInliningRespectsScoping", {
     files: {
       "/entry.cjs": /* js */ `
         function test(fn) {
@@ -3675,7 +3672,6 @@ describe("bundler", () => {
     },
     outfile: "/out.cjs",
     format: "cjs",
-    minifySyntax: true,
     run: ["/entry.cjs", "/out.cjs"].map(file => ({ file, stdout: "ReferenceError\n1\n2\n3" })),
   });
   itTranspiledEach("dce/ConstValueInliningDirectEval", {
@@ -4040,7 +4036,7 @@ describe("bundler", () => {
       );
     },
   });
-  itBundled("dce/PureCallsWithSpread", {
+  itMinified("dce/PureCallsWithSpread", {
     files: {
       // this changes to "[...args]"
       "/entry.js": /* js */ `
@@ -4048,7 +4044,6 @@ describe("bundler", () => {
         /* @__PURE__ */ new REMOVE(...args);
       `,
     },
-    minifySyntax: true,
     dce: true,
     onAfterBundle(api) {
       const code = api.readFile("/out.js");
@@ -4118,7 +4113,7 @@ describe("bundler", () => {
     },
     dce: true,
     entryPoints: ["/entry.js", "/entry-outer.js"],
-    minifySyntax: true,
+    minifyRestructure: true,
 
     runtimeFiles: {
       "/test.js": /* js */ `

@@ -42,13 +42,13 @@ fn bun_run_simplifies_unused_expressions_at_the_places_that_the_lowering_knows()
     let test_of_conditional_with_known_answer = "e_if";
     let expression_statement = "s_expr";
     let test_of_if_with_known_answer = "append_taken_branch";
-    let only_with_mangle_syntax = [
+    let only_with_restructure = [
         "fold_optional_chain",
         "merge_adjacent_stmts",
         "append_side_effects",
         "fold_after_substitution",
     ];
-    callers.retain(|caller| !only_with_mangle_syntax.contains(&caller.as_str()));
+    callers.retain(|caller| !only_with_restructure.contains(&caller.as_str()));
     assert_eq!(
         callers,
         [

@@ -108,8 +108,6 @@ pub struct BundleV2<'a> {
 
     pub(crate) drain_defer_task: DeferredBatchTask,
 
-    pub(crate) plugin_answers: crate::function_text::PluginAnswers,
-
     pub(crate) thread_lock: ThreadLock,
 
     /// If false we can skip TLA validation and propagation.
@@ -2762,7 +2760,6 @@ pub mod bv2_impl {
                 dynamic_import_entry_points: ArrayHashMap::new(),
                 finalizers: Vec::new(),
                 drain_defer_task: DeferredBatchTask::default(),
-                plugin_answers: Default::default(),
                 has_any_top_level_await_modules: false,
                 requested_exports: Vec::new(),
             });
@@ -3817,7 +3814,10 @@ pub mod bv2_impl {
                 return Err(crate::Error::BuildFailed);
             }
 
-            this.scan(&|this| this.enqueue_entry_points_normal(&entry_points))?;
+            this.enqueue_entry_points_normal(&entry_points)?;
+
+            // Like `run_from_js_in_new_thread`: drain the pool, then report entry point errors.
+            this.wait_for_parse();
             this.dump_pool_stats("parse");
 
             *minify_duration = (((bun_core::time::nano_timestamp() as i64)
@@ -3963,7 +3963,10 @@ pub mod bv2_impl {
                 return Err(crate::Error::BuildFailed);
             }
 
-            this.scan(&|this| this.enqueue_entry_points_bake_production(entry_points))?;
+            this.enqueue_entry_points_bake_production(entry_points)?;
+
+            // Drain the pool, then report entry point errors (as `generate_from_cli` does).
+            this.wait_for_parse();
 
             if this.transpiler.log().has_errors() {
                 return Err(crate::Error::BuildFailed);
@@ -4397,11 +4400,8 @@ pub mod bv2_impl {
 
             // TODO: watcher
 
-            use crate::function_text::Answer;
-            let key = this.plugin_answers.key_of_load(&parse_task);
             match load.value {
                 jsc_api::JSBundler::LoadValue::NoMatch => {
-                    this.plugin_answers.record(key, Answer::Declined);
                     let source =
                         &this.graph.input_files.items_source()[source_index.get() as usize];
                     // If it's a file namespace, we should run it through the parser like normal.
@@ -4486,7 +4486,6 @@ pub mod bv2_impl {
                         this.free_list.push(code.source_code);
                         std::borrow::Cow::Borrowed(source_code)
                     };
-                    (this.plugin_answers).record(key, Answer::Loaded(code.loader, source_code));
                     parse_task.loader = Some(code.loader);
                     parse_task.contents_or_fd = parse_task::ContentsOrFd::Contents(source_code);
                     this.graph.pool().schedule(parse_task);
@@ -4643,7 +4642,6 @@ pub mod bv2_impl {
             // `helpCatchMemoryIssues` was a mimalloc TLH probe; bumpalo has no equivalent.
             let _ = FeatureFlags::HELP_CATCH_MEMORY_ISSUES;
 
-            (this.plugin_answers).record_resolve(&resolve.import_record, &resolve.value);
             for msg in resolve.messages {
                 this.log_on_resolve_message(&resolve.import_record, msg);
             }
@@ -4892,7 +4890,10 @@ pub mod bv2_impl {
 
             /* arena: help_catch_memory_issues — no-op (mimalloc TLH check) */
 
-            self.scan(&|this| this.enqueue_entry_points_normal(entry_points))?;
+            self.enqueue_entry_points_normal(entry_points)?;
+
+            // We must wait for all the parse tasks to complete, even if there are errors.
+            self.wait_for_parse();
 
             /* arena: help_catch_memory_issues — no-op (mimalloc TLH check) */
 
@@ -5510,12 +5511,7 @@ pub mod bv2_impl {
 
         fn dispatch_resolve(&mut self, record: jsc_api::JSBundler::MiniImportRecord<'a>) {
             self.graph.plugin_requests += 1;
-            let mut resolve = Box::new(jsc_api::JSBundler::Resolve::init(self, record));
-            if let Some(value) = self.plugin_answers.repeat_resolve(&resolve.import_record) {
-                resolve.value = value;
-                return self.on_resolve_async(resolve);
-            }
-            resolve.dispatch(self);
+            Box::new(jsc_api::JSBundler::Resolve::init(self, record)).dispatch(self);
         }
 
         /// `None`: a `Load` took the task. Otherwise the caller schedules it.
@@ -5534,16 +5530,9 @@ pub mod bv2_impl {
                     bstr::BStr::new(&parse.path.namespace),
                     bstr::BStr::new(&parse.path.text)
                 );
-                let repeated = self.plugin_answers.repeat_load(&parse);
                 let owner = jsc_api::JSBundler::LoadOwner::Bundle(parse);
                 self.graph.plugin_requests += 1;
-                let mut load = Box::new(jsc_api::JSBundler::Load::init(self, owner));
-                if let Some(value) = repeated {
-                    load.value = value;
-                    self.on_load_async(load);
-                } else {
-                    load.dispatch(self);
-                }
+                Box::new(jsc_api::JSBundler::Load::init(self, owner)).dispatch(self);
                 return None;
             }
 
@@ -7193,10 +7182,6 @@ pub mod bv2_impl {
                     // Warning: `input_files` and `ast` arrays may resize in this function call
                     // It is not safe to cache slices from them.
                     let result_source_index = result.source.index.0 as usize;
-                    if result.reads_function_text {
-                        this.graph.input_files.items_flags_mut()[result_source_index]
-                            .insert(crate::Graph::InputFileFlags::READS_FUNCTION_TEXT);
-                    }
                     core::mem::swap(
                         &mut this.graph.input_files.items_source_mut()[result_source_index],
                         &mut result.source,

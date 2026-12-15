@@ -1362,6 +1362,7 @@ pub struct Options<'a> {
     pub minify_whitespace: bool,
     pub minify_identifiers: bool,
     pub minify_syntax: bool,
+    pub minify_restructure: bool,
     pub print_dce_annotations: bool,
     /// For `bun pm diff`: drop the quotes and parentheses that the source did not need.
     pub normalize: bool,
@@ -1387,7 +1388,6 @@ pub struct Options<'a> {
     pub keep_names: bool,
     /// See `searches_for_plugin_frame`.
     pub hides_plugin_frames: Option<&'a dyn Fn() -> bool>,
-    pub keep_function_text: bool,
     /// Borrowed from `LinkerGraph.ts_enums` (one shared map for the whole
     /// bundle); the printer only reads from it.
     pub ts_enums: Option<&'a TsEnumsMap>,
@@ -1452,6 +1452,7 @@ impl<'a> Default for Options<'a> {
             minify_whitespace: false,
             minify_identifiers: false,
             minify_syntax: false,
+            minify_restructure: false,
             print_dce_annotations: true,
             normalize: false,
             inline_script: false,
@@ -1464,7 +1465,6 @@ impl<'a> Default for Options<'a> {
             const_values: None,
             keep_names: false,
             hides_plugin_frames: None,
-            keep_function_text: false,
             ts_enums: None,
             import_member_bindings: None,
             has_dynamic_import_items: false,
@@ -2671,8 +2671,7 @@ pub(crate) mod __gated_printer {
             else {
                 return None;
             };
-            let can_be_inlined = self.options.minify_syntax
-                && !self.options.keep_function_text
+            let can_be_inlined = self.options.minify_restructure
                 && self.options.minify_whitespace
                 && !self.options.print_dce_annotations
                 && call.can_be_unwrapped_if_unused == E::CallUnwrap::IfUnused
@@ -3419,10 +3418,7 @@ pub(crate) mod __gated_printer {
         /// JavaScriptCore takes no hint from parentheses around a function.
         #[inline]
         fn keeps_function_parentheses(&self) -> bool {
-            self.dialect != Dialect::BunJs
-                && !self.options.normalize
-                && !self.options.keep_function_text
-                && !self.is_in_pattern
+            self.options.minify_restructure && self.dialect != Dialect::BunJs && !self.is_in_pattern
         }
 
         /// Whether `value` is printed as the identifier `name`.
@@ -5643,8 +5639,7 @@ pub(crate) mod __gated_printer {
         fn maybe_print_default_binding_value(&mut self, binding: Binding, default: Option<Expr>) {
             if let Some(default) = default {
                 let keep_names = self.options.keep_names;
-                self.options.keep_names &=
-                    !(self.options.keep_function_text && self.is_in_function);
+                self.options.keep_names &= self.options.minify_restructure || !self.is_in_function;
                 self.propagate_name_of_binding(binding, &default);
                 let was_in_pattern = core::mem::replace(&mut self.is_in_pattern, true);
                 self.print_initializer(default);

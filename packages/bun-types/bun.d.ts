@@ -3598,7 +3598,7 @@ declare module "bun" {
     /**
      * Whether to enable minification.
      *
-     * Use `true`/`false` to enable/disable all minification options. Alternatively,
+     * Use `true`/`false` to enable/disable `whitespace`, `syntax` and `identifiers`. Alternatively,
      * you can pass an object for granular control over certain minifications.
      *
      * @default false
@@ -3609,6 +3609,15 @@ declare module "bun" {
           whitespace?: boolean;
           syntax?: boolean;
           identifiers?: boolean;
+          /**
+           * Also rewrite branches, loops and calls, and inline constants across files. Implies `syntax`.
+           *
+           * This changes what `fn.toString()` returns, which can break libraries that
+           * read it, so `minify: true` does not enable it.
+           *
+           * @default false
+           */
+          restructure?: boolean;
           /** Preserve the `.name` of functions and classes that minifying or bundling renames. */
           keepNames?: boolean;
         };

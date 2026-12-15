@@ -151,7 +151,6 @@ pub mod css_module_graph;
 mod css_stubs;
 mod encoded_file;
 pub mod entry_points;
-mod function_text;
 #[path = "OutputFile.rs"]
 pub mod output_file;
 #[path = "ThreadPool.rs"]

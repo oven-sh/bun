@@ -4637,7 +4637,7 @@
         },
         {
           "name": "minify",
-          "description": "Enable all minification flags",
+          "description": "Minify syntax, whitespace and identifiers",
           "hasValue": false,
           "required": false,
           "multiple": false
@@ -4659,6 +4659,13 @@
         {
           "name": "minify-identifiers",
           "description": "Minify identifiers",
+          "hasValue": false,
+          "required": false,
+          "multiple": false
+        },
+        {
+          "name": "minify-restructure",
+          "description": "Also rewrite branches, loops and calls. Changes what fn.toString() returns. Not part of --minify",
           "hasValue": false,
           "required": false,
           "multiple": false

@@ -42,6 +42,7 @@ describe("bundler", () => {
     sourceMap: "external",
     outdir: "out/",
     minifySyntax: true,
+    minifyRestructure: true,
     minifyWhitespace: true,
     minifyIdentifiers: true,
     snapshotSourceMap: {

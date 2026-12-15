@@ -344,7 +344,7 @@
 -	-	-	-	-	ts	let a: any = 1, b: any = 2; function f(...a: any[]): any {} const MARK = f() && a;
 -	-	-	-	-	ts	let a: any = 1, b: any = 2; const MARK = a == b;
 -	-	-	-	-	ts	let a: any = 1, b: any = 2; const MARK = a != b;
--	-	+	-	-	ts	let a: any = 1, b: any = 2; const MARK = a == null;
+-	-	-	-	-	ts	let a: any = 1, b: any = 2; const MARK = a == null;
 -	-	-	-	-	ts	let a: any = 1, b: any = 2; const MARK = a == 1;
 +	+	+	-	-	ts	const MARK = 1 == 1;
 +	+	+	-	-	ts	const MARK = "a" != "b";
@@ -433,10 +433,10 @@
 +	+	+	-	-	ts	function f(...a: any[]): any {} const MARK = (() => {}) || f();
 +	+	+	-	-	ts	function f(...a: any[]): any {} const MARK = [] || f();
 +	+	+	-	-	ts	function f(...a: any[]): any {} const MARK = ({}) && 1;
-+	-	+	folded	-	ts	function f(...a: any[]): any {} const MARK = null?.a;
-+	-	+	folded	-	ts	function f(...a: any[]): any {} const MARK = null?.a.b;
-+	-	+	folded	-	ts	function f(...a: any[]): any {} const MARK = undefined?.[f()];
-+	-	+	folded	-	ts	function f(...a: any[]): any {} const MARK = null?.(f());
++	-	-	folded	-	ts	function f(...a: any[]): any {} const MARK = null?.a;
++	-	-	folded	-	ts	function f(...a: any[]): any {} const MARK = null?.a.b;
++	-	-	folded	-	ts	function f(...a: any[]): any {} const MARK = undefined?.[f()];
++	-	-	folded	-	ts	function f(...a: any[]): any {} const MARK = null?.(f());
 -	-	-	-	-	ts	function f(...a: any[]): any {} const MARK = false || f();
 -	-	-	-	-	ts	function f(...a: any[]): any {} const MARK = true && f();
 -	-	-	-	-	ts	function f(...a: any[]): any {} const MARK = null ?? f();
@@ -505,7 +505,7 @@
 +	+	+	-	-	ts	enum Color { Red, Name = "n" } const MARK = { [Color.Red]: 1, [Color.Name]: 2 };
 -	-	-	-	-	ts	let a: any = 1, b: any = 2; function f(...a: any[]): any {} const o: any = { a: 1 }; const MARK = { a: f() } as any;
 -	-	-	-	-	ts	let a: any = 1, b: any = 2; function f(...a: any[]): any {} const o: any = { a: 1 }; const MARK = { ...o } as any;
--	-	+	-	-	ts	let a: any = 1, b: any = 2; function f(...a: any[]): any {} const o: any = { a: 1 }; const MARK = { ...{} } as any;
+-	-	-	-	-	ts	let a: any = 1, b: any = 2; function f(...a: any[]): any {} const o: any = { a: 1 }; const MARK = { ...{} } as any;
 -	-	-	-	-	ts	let a: any = 1, b: any = 2; function f(...a: any[]): any {} const o: any = { a: 1 }; const MARK = { [a]: 1 } as any;
 -	-	-	-	-	ts	let a: any = 1, b: any = 2; function f(...a: any[]): any {} const o: any = { a: 1 }; const MARK = { [f()]: 1 } as any;
 -	+	+	missed	-	ts	let a: any = 1, b: any = 2; function f(...a: any[]): any {} const o: any = { a: 1 }; const MARK = { [Symbol.iterator]: 1 } as any;
@@ -733,7 +733,7 @@
 -	-	-	-	-	ts	function f(...a: any[]): any {} const o: any = { a: 1 }; const k = "a"; const { MARK } = { set MARK(v: any) {} } as any;
 -	-	-	-	-	ts	function f(...a: any[]): any {} const o: any = { a: 1 }; const k = "a"; const { MARK } = { __proto__: null, MARK: 1 } as any;
 -	-	-	-	-	ts	function f(...a: any[]): any {} const o: any = { a: 1 }; const k = "a"; const { MARK } = { ...o, MARK: 1 };
--	-	+	-	-	ts	function f(...a: any[]): any {} const o: any = { a: 1 }; const k = "a"; const { MARK } = { ["MARK"]: 1 };
+-	-	-	-	-	ts	function f(...a: any[]): any {} const o: any = { a: 1 }; const k = "a"; const { MARK } = { ["MARK"]: 1 };
 -	-	-	-	-	ts	function f(...a: any[]): any {} const o: any = { a: 1 }; const k = "a"; const { 0: MARK } = { 0: 1 };
 -	-	-	-	-	ts	function f(...a: any[]): any {} const o: any = { a: 1 }; const k = "a"; const { MARK } = { 0: 1, MARK: 1 };
 -	-	-	-	-	ts	function f(...a: any[]): any {} const o: any = { a: 1 }; const k = "a"; const { MARK } = { MARK: f() };
@@ -937,7 +937,7 @@
 -	-	-	-	-	ts	let a: any = 1, b: any = 2; function f(...a: any[]): any {} switch (a) { case 1: f("MARK"); }
 -	-	-	-	-	ts	throw "MARK";
 -	-	-	-	-	ts	MARK: for (;;) break MARK;
--	-	+	-	-	ts	MARK: { }
+-	-	-	-	-	ts	MARK: { }
 -	-	-	-	-	ts	let a: any = 1, b: any = 2; a = "MARK";
 -	-	-	-	-	ts	let a: any = 1, b: any = 2; a += "MARK";
 -	-	-	-	-	ts	let a: any = 1, b: any = 2; a ||= "MARK";

@@ -216,7 +216,7 @@ impl LinkerContext<'_, '_> {
             })
         };
         meta_flags.needs_late_fold =
-            imports_constants || (c.options.minify_syntax && imported().any(is_inlined));
+            imports_constants || (c.options.minify_restructure && imported().any(is_inlined));
 
         for (part_index, part) in parts.as_mut_slice().iter_mut().enumerate() {
             // Now that all files have been parsed, determine which property

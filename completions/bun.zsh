@@ -590,10 +590,11 @@ _bun_build_completion() {
         '*: :->file' \
         '--outfile[Write the output to a specific file (default: stdout)]:outfile' \
         '--outdir[Write the output to a directory (required for splitting)]:outdir' \
-        '--minify[Enable all minification flags]' \
+        '--minify[Minify syntax, whitespace and identifiers]' \
         '--minify-whitespace[Remove unneeded whitespace]' \
         '--minify-syntax[Transform code to use less syntax]' \
         '--minify-identifiers[Shorten variable names]' \
+        '--minify-restructure[Also rewrite branches, loops and calls]' \
         '--sourcemap[Generate sourcemaps]: :->sourcemap' \
         '--target[The intended execution environment for the bundle. "browser", "bun" or "node"]: :->target' \
         '--splitting[Whether to enable code splitting (requires --outdir)]' \
@@ -801,7 +802,7 @@ _bun_compile_completion() {
         '--env[Inline environment variables\: inline, disable or a prefix*]:env' \
         '--asset[Embed a file or directory into the executable]:asset:_files' \
         '--external[Exclude a module from the executable]:external' \
-        '--minify[Enable all minification flags]' \
+        '--minify[Minify syntax, whitespace and identifiers]' \
         '--sourcemap[Build with sourcemaps]:sourcemap' \
         '--tsconfig-override[Use this tsconfig.json]:tsconfig-override:_files' \
         '--compile-exec-argv[Prepend arguments to the executable'"'"'s execArgv]:compile-exec-argv' \

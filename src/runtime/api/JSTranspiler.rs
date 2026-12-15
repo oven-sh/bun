@@ -79,6 +79,7 @@ pub(crate) struct Config {
     pub(crate) minify_whitespace: bool,
     pub(crate) minify_identifiers: bool,
     pub(crate) minify_syntax: bool,
+    pub(crate) minify_restructure: bool,
     pub(crate) no_macros: bool,
     pub(crate) repl_mode: bool,
 }
@@ -104,6 +105,7 @@ impl Default for Config {
             minify_whitespace: false,
             minify_identifiers: false,
             minify_syntax: false,
+            minify_restructure: false,
             no_macros: false,
             repl_mode: false,
         }
@@ -377,6 +379,10 @@ impl Config {
                     }
                     if let Some(syntax) = minify.identifiers {
                         self.minify_identifiers = syntax;
+                    }
+                    if let Some(restructure) = minify.restructure {
+                        self.minify_restructure = restructure;
+                        self.minify_syntax |= restructure;
                     }
                 }
             }
@@ -683,14 +689,14 @@ impl TransformTask {
             None => transpiler.options.jsx.clone(),
         };
 
-        let parse_options = || ParseOptions {
+        let parse_options = ParseOptions {
             arena: &arena,
             log,
             macro_remappings: clone_macro_map(&self.macro_map),
             dirname_fd: bun_sys::Fd::INVALID,
             file_descriptor: None,
             loader: self.loader,
-            jsx: jsx.clone(),
+            jsx,
             path: source.path,
             virtual_source: Some(source),
             data_url_body: None,
@@ -709,14 +715,9 @@ impl TransformTask {
             allow_bytecode_cache: false,
         };
 
-        let parse_result = loop {
-            let Some(parsed) = transpiler.parse(parse_options(), None) else {
-                self.err = Some(crate::Error::ParseError);
-                return;
-            };
-            if log.has_any() || !transpiler.starts_to_keep_function_text(&parsed) {
-                break parsed;
-            }
+        let Some(parse_result) = transpiler.parse(parse_options, None) else {
+            self.err = Some(crate::Error::ParseError);
+            return;
         };
 
         if parse_result.empty {
@@ -936,15 +937,11 @@ impl JSTranspiler {
         transpiler.options.dead_code_elimination =
             config.dead_code_elimination && !config.repl_mode;
         transpiler.options.minify_whitespace = config.minify_whitespace;
+        transpiler.options.minify_restructure = config.minify_restructure;
 
         // Keep defaults for these
         if config.minify_syntax {
             transpiler.options.minify_syntax = true;
-            transpiler.options.mangle_syntax = true;
-            transpiler.options.keep_function_text = bun_bundler::options::may_read_function_text(
-                &transpiler.options,
-                &[Box::from(*b".")],
-            );
         }
 
         if config.minify_identifiers {
@@ -1177,15 +1174,10 @@ impl JSTranspiler {
         log.level.set(self.config.log.level.get());
 
         let last_argument = macro_context.as_deref();
-        let parse_result = loop {
-            let Some(parsed) =
-                self.get_parse_result(global, &arena, code, loader, last_argument, &log)?
-            else {
-                return Err(global.throw(format_args!("Failed to parse code")));
-            };
-            if !(self.transpiler).with_mut(|it| it.starts_to_keep_function_text(&parsed)) {
-                break parsed;
-            }
+        let Some(parse_result) =
+            self.get_parse_result(global, &arena, code, loader, last_argument, &log)?
+        else {
+            return Err(global.throw(format_args!("Failed to parse code")));
         };
 
         let mut buffer_writer = self.buffer_writer.take().unwrap_or_else(|| {

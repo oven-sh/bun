@@ -191,7 +191,7 @@ bun build <entry points>
 </ParamField>
 
 <ParamField path="--minify" type="boolean">
-  Enable all minification options
+  Minify syntax, whitespace and identifiers
 </ParamField>
 
 <ParamField path="--minify-syntax" type="boolean">
@@ -204,6 +204,11 @@ bun build <entry points>
 
 <ParamField path="--minify-identifiers" type="boolean">
   Minify variable and function identifiers
+</ParamField>
+
+<ParamField path="--minify-restructure" type="boolean">
+  Also rewrite branches, loops and calls. Changes what <code>fn.toString()</code> returns. Not part of{" "}
+  <code>--minify</code>
 </ParamField>
 
 <ParamField path="--keep-names" type="boolean">

@@ -169,8 +169,6 @@ pub(crate) struct Success<'a> {
     /// The package name from package.json, used for barrel optimization.
     pub(crate) package_name: ast::StoreStr,
 
-    pub(crate) reads_function_text: bool,
-
     /// Set for a "use client" file, which is parsed once more for another graph.
     pub(crate) client_copy_options: Option<Box<TsconfigOptions>>,
 }
@@ -2134,9 +2132,7 @@ pub mod parse_worker {
             options::Format::InternalBakeDev => js_parser::options::Format::InternalBakeDev,
         };
         opts.features.minify_syntax = topts.minify_syntax;
-        opts.features.mangle_syntax = topts.minify_syntax && !topts.is_library;
-        opts.features.keep_function_text =
-            topts.keep_function_text || worker_ctx.transpiler().options.keep_function_text;
+        opts.features.minify_restructure = topts.minify_restructure && !topts.is_library;
         opts.features.is_library = topts.is_library;
         opts.features.minify_identifiers = topts.minify_identifiers;
         opts.features.minify_keep_names = topts.keep_names;
@@ -2365,12 +2361,6 @@ pub mod parse_worker {
         *step = Step::Resolve;
 
         Ok(Success {
-            reads_function_text: crate::function_text::rewrites_functions(
-                &worker_ctx.transpiler().options,
-            ) && crate::function_text::is_reader(
-                &ast,
-                task.package_name.slice(),
-            ),
             ast,
             stylesheet,
             source: source.clone(),

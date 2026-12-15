@@ -243,7 +243,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             self.rename_duplicate_args(args);
         }
 
-        if self.options.features.mangle_syntax
+        if self.options.features.minify_restructure
             && let [arg] = args
             && let BData::BIdentifier(id) = arg.binding.data
         {
@@ -322,9 +322,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     self.react_compiler_in_react_hoc = in_hoc;
                 }
                 // If "let a = Number(macro())" were folded, `visit_decl` would take "a" for a constant.
-                let mangle_syntax = self.options.features.mangle_syntax;
-                if mangle_syntax && !was_const && !self.macro_.refs.is_empty() {
-                    self.options.features.mangle_syntax = false;
+                let restructure = self.options.features.minify_restructure;
+                if restructure && !was_const && !self.macro_.refs.is_empty() {
+                    self.options.features.minify_restructure = false;
                 }
                 self.visit_expr_as(
                     &mut val,
@@ -334,7 +334,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         UsedAs::Initializer
                     },
                 );
-                self.options.features.mangle_syntax = mangle_syntax;
+                self.options.features.minify_restructure = restructure;
                 self.react_compiler_candidate_name = None;
                 self.react_compiler_in_react_hoc = false;
                 decl.value = Some(val);

@@ -183,10 +183,8 @@ bitflags::bitflags! {
         const IS_EXPORT_STAR_TARGET = 1 << 1;
         /// `source.contents` is what an `onLoad` plugin returned, not what is in the file.
         const IS_LOADED_BY_PLUGIN = 1 << 2;
-        /// See `function_text::is_reader`.
-        const READS_FUNCTION_TEXT = 1 << 3;
         /// Every import of it is like `import "./a.css"`.
-        const IS_UNREAD_CSS_STUB = 1 << 4;
+        const IS_UNREAD_CSS_STUB = 1 << 3;
     }
 }
 
@@ -216,15 +214,6 @@ impl<'a> Graph<'a> {
             has_any_secondary_paths: false,
             has_any_key_loaders: false,
         }
-    }
-
-    /// Forgets every file. The workers stay, and with them the arenas that the log points into.
-    #[optimize(size)]
-    pub(crate) fn clear(&mut self) {
-        let unused = ThreadPool::init(Some(self.pool.worker_pool()));
-        let mut old = core::mem::replace(self, Self::new(self.heap, unused));
-        core::mem::swap(&mut self.pool, &mut old.pool);
-        self.defer_epoch = old.defer_epoch;
     }
 }
 

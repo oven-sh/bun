@@ -275,7 +275,7 @@ describe("Bun.Transpiler", () => {
     // of its other uses changed too.
     describe("template literal around an inlined string enum member", () => {
       const pre = 'enum A { B = "a" + "b", C = B + "c" }\n';
-      const decl = 'var A;\n((A) => {\n  A.B = "ab";\n  A.C = "abc";\n})(A ||= {}), ';
+      const decl = 'var A;\n((A) => {\n  A.B = "ab";\n  A.C = "abc";\n})(A ||= {});\n';
 
       it("member as the first part of the literal", () => {
         expect(ts.parsedMin(pre + "console.log(`${A.B}-x`, A.B);", false)).toBe(
@@ -1181,7 +1181,7 @@ describe("Bun.Transpiler", () => {
       // A nested function establishes its own context, so these remain valid.
       exp(
         "function *f() { enum x { y = (function*() { yield 1 })() } }",
-        'function* f() {\n  let x;\n  ((x) => {\n    x[x["y"] = (function* () {\n      yield 1;\n    })()] = "y";\n  })(x ||= {});\n}',
+        'function* f() {\n  let x;\n  ((x) => {\n    x[x["y"] = function* () {\n      yield 1;\n    }()] = "y";\n  })(x ||= {});\n}',
       );
       exp(
         "async function f() { enum x { y = (async () => await 1)() } }",
@@ -1189,7 +1189,7 @@ describe("Bun.Transpiler", () => {
       );
       exp(
         "enum x { y = (function() { return this })() }",
-        'var x;\n((x) => {\n  x[x["y"] = (function() {\n    return this;\n  })()] = "y";\n})(x ||= {})',
+        'var x;\n((x) => {\n  x[x["y"] = function() {\n    return this;\n  }()] = "y";\n})(x ||= {})',
       );
       // The enclosing context is restored after the body: sibling statements
       // keep their yield/await/super permissions.
@@ -2065,7 +2065,7 @@ export default class {
       ts.expectPrinted_("const t2 = { a: 1, b: 1 } satisfies I1;", "const t2 = { a: 1, b: 1 };\n");
       ts.expectPrinted_("const t3 = { } satisfies I1;", "const t3 = {};\n");
       ts.expectPrinted_("const t4: T1 = { a: 'a' } satisfies T1;", 'const t4 = { a: "a" };\n');
-      ts.expectPrinted_("const t5 = (m => m.substring(0)) satisfies T2;", "const t5 = ((m) => m.substring(0));\n");
+      ts.expectPrinted_("const t5 = (m => m.substring(0)) satisfies T2;", "const t5 = (m) => m.substring(0);\n");
       ts.expectPrinted_("const t6 = [1, 2] satisfies [number, number];", "const t6 = [1, 2];\n");
       ts.expectPrinted_("let t7 = { a: 'test' } satisfies A;", 'let t7 = { a: "test" };\n');
       ts.expectPrinted_("let t8 = { a: 'test', b: 'test' } satisfies A;", 'let t8 = { a: "test", b: "test" };\n');
@@ -4754,9 +4754,9 @@ console.log(foo, array);
       expectPrinted("typeof {x: sideEffect()}", "typeof { x: sideEffect() }");
       expectPrinted("typeof class { static x = sideEffect(); }", "typeof class {\n  static x = sideEffect();\n}");
 
-      expectPrinted('typeof [] === "object"', 'typeof [] == "object"');
-      expectPrinted("typeof {foo: 123} === typeof {bar: 123}", "typeof { foo: 123 } == typeof { bar: 123 }");
-      expectPrinted("typeof {foo: 123} !== typeof 123", 'typeof { foo: 123 } != "number"');
+      expectPrinted('typeof [] === "object"', 'typeof [] === "object"');
+      expectPrinted("typeof {foo: 123} === typeof {bar: 123}", "typeof { foo: 123 } === typeof { bar: 123 }");
+      expectPrinted("typeof {foo: 123} !== typeof 123", 'typeof { foo: 123 } !== "number"');
 
       // `!` folds to a boolean only when the operand has no side effects or
       // can be proven removable. Side-effecting operands are left intact.
@@ -4904,26 +4904,20 @@ console.log(foo, array);
       // );
 
       expectPrinted("123", "123");
-      expectPrinted("123 .toString()", '"123"');
-      expectPrinted("123 .toFixed()", "123 .toFixed()");
+      expectPrinted("123 .toString()", "123 .toString()");
       expectPrinted("-123", "-123");
-      expectPrinted("(-123).toString()", '"-123"');
-      expectPrinted("(-123).toFixed()", "(-123).toFixed()");
+      expectPrinted("(-123).toString()", "(-123).toString()");
       expectPrinted("-0", "-0");
-      expectPrinted("(-0).toString()", '"0"');
-      expectPrinted("(-0).toFixed()", "(-0).toFixed()");
+      expectPrinted("(-0).toString()", "(-0).toString()");
       expectPrinted("-0 === 0", "!0");
 
       expectPrinted("NaN", "NaN");
-      expectPrinted("NaN.toString()", '"NaN"');
-      expectPrinted("NaN.toFixed()", "NaN.toFixed()");
+      expectPrinted("NaN.toString()", "NaN.toString()");
       expectPrinted("NaN === NaN", "!1");
 
       expectPrinted("Infinity", "1 / 0");
-      expectPrinted("Infinity.toString()", '"Infinity"');
-      expectPrinted("Infinity.toFixed()", "(1 / 0).toFixed()");
-      expectPrinted("(-Infinity).toString()", '"-Infinity"');
-      expectPrinted("(-Infinity).toFixed()", "(-1 / 0).toFixed()");
+      expectPrinted("Infinity.toString()", "(1 / 0).toString()");
+      expectPrinted("(-Infinity).toString()", "(-1 / 0).toString()");
       expectPrinted("Infinity === Infinity", "!0");
       expectPrinted("Infinity === -Infinity", "!1");
 
@@ -6448,10 +6442,12 @@ describe("printer", () => {
     ["x = (() => 1)", "x = (() => 1)", "x = () => 1"],
     ["x = (function() {})", "x = (function() {})", "x = function() {}"],
     ["x = function() { a() }()", "x = (function() { a(); })()", "x = function() { a(); }()"],
-  ])("gives V8 the hint to compile %s at once", (code, v8, jsc) => {
-    expect(print(code, { target: "browser" })).toBe(v8);
-    expect(print(code, { target: "node" })).toBe(v8);
-    expect(print(code, { target: "bun" })).toBe(jsc);
+  ])("gives V8 the hint to compile %s at once when restructuring", (code, v8, jsc) => {
+    const minify = { restructure: true };
+    expect(print(code, { minify, target: "browser" })).toBe(v8);
+    expect(print(code, { minify, target: "node" })).toBe(v8);
+    expect(print(code, { minify, target: "bun" })).toBe(jsc);
+    expect(print(code, { target: "node" })).toBe(jsc);
   });
 
   it.each([
@@ -6922,7 +6918,7 @@ describe("same-target destructuring with an unstable target", () => {
       "function f(o) {\n  var a = o.a, b = o.b;\n  for (o of N)\n    ;\n  return [a, b];\n}\n",
     );
     expect(minifier.transformSync("var o = M; var a = o.a, b = o.b; o = N; console.log(a, b);")).toBe(
-      "var o=M,a=o.a,b=o.b;o=N,console.log(a,b);",
+      "var o=M,a=o.a,b=o.b;o=N;console.log(a,b);",
     );
   });
 

@@ -3222,7 +3222,19 @@ impl Lockfile {
         let r_pkg_bins = r_pkgs.items_bin();
         let r_pkg_scripts = r_pkgs.items_scripts();
 
-        {
+        // Sides that have equal keys at each index are permuted alike, so sorting keeps the pairs.
+        let is_paired = l_buf.iter().zip(r_buf.iter()).all(|(l_ids, r_ids)| {
+            let (l_pkg_id, r_pkg_id) = (l_ids.pkg_id as usize, r_ids.pkg_id as usize);
+            strings::eql(
+                &l_paths[l_ids.tree_index as usize],
+                &r_paths[r_ids.tree_index as usize],
+            ) && l_pkg_names[l_pkg_id].eql(r_pkg_names[r_pkg_id], l_string_buf, r_string_buf)
+                && l_pkg_resolutions[l_pkg_id]
+                    .order(&r_pkg_resolutions[r_pkg_id], l_string_buf, r_string_buf)
+                    .is_eq()
+        });
+
+        if !is_paired {
             let sorter = EqlSorter {
                 tree_ranks: rank_paths(&l_paths),
                 pkg_names: l_pkg_names,
@@ -3230,9 +3242,7 @@ impl Lockfile {
                 pkg_resolutions: l_pkg_resolutions,
             };
             index_sort::sort_slice_unstable_by(l_buf, |a, b| sorter.order(*a, *b));
-        }
 
-        {
             let sorter = EqlSorter {
                 tree_ranks: rank_paths(&r_paths),
                 pkg_names: r_pkg_names,

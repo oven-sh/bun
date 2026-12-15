@@ -70,3 +70,54 @@ test("a loop over a shared list stores to a field that a class without instances
   );
   expect(await run({}, program)).toEqual({ stdout: "1 1 1\n", stderr: "", exitCode: 0 });
 }, 120_000);
+
+// No two threads use the queue, so nothing locks it. If the main thread has it, nothing in the program counts as shared.
+const owners = ["the main thread", "another thread"];
+
+function besideOwnerOfQueue(owner: string, read: string) {
+  const [elsewhere, here] = owner === owners[0] ? ["read", "write"] : ["write", "read"];
+  return `
+    const end = Date.now() + 500;
+    const read = () => {
+      let sum = 0;
+      do for (let i = 0; i < 10; i++) sum = ${read}; while (Date.now() < end);
+      return sum;
+    };
+    const write = () => {
+      do {
+        for (let i = 0; i < 500; i++) queue.push([i, 1, 2, 3]);
+        while (queue.length) queue.shift();
+      } while (Date.now() < end);
+      return 0;
+    };
+    const thread = new Thread(${elsewhere});
+    console.log(${here}() + thread.join());`;
+}
+
+test.each(owners)(
+  "a loop does not prefetch from a list that only %s uses",
+  async owner => {
+    const program = await compile(
+      "prefetch.js",
+      `const vertex = x => ({ position: { x }, normal: { x }, uv: { x }, color: { x }, tangent: { x } });
+      class Mesh {
+        constructor(x) { this.items = [vertex(x), vertex(x)]; }
+        cost() { const v = this.items[0]; return v.position.x + v.normal.x + v.uv.x + v.color.x + v.tangent.x; }
+      }
+      class Inbox {
+        constructor() { this.items = []; }
+        cost() { return 1; }
+      }
+      function total(list) {
+        let sum = 0;
+        for (let i = 0; i < list.length; i++) sum += list[i].cost();
+        return sum;
+      }
+      const inbox = new Inbox(), queue = inbox.items, list = [];
+      for (let i = 0; i < 20000; i++) list.push(i % 2 ? new Mesh(i) : inbox);
+      ${besideOwnerOfQueue(owner, "total(list)")}`,
+    );
+    expect(await run({}, program)).toEqual({ stdout: "500010000\n", stderr: "", exitCode: 0 });
+  },
+  120_000,
+);

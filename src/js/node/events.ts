@@ -956,7 +956,7 @@ function lazyLoadAsyncResource() {
   }
 }
 
-function missingAsyncResourceError() {
+function noAsyncResourceError() {
   return new TypeError("Cannot read private member #asyncResource from an object whose class did not declare it");
 }
 
@@ -987,22 +987,22 @@ class EventEmitterAsyncResource extends EventEmitter {
   }
 
   get asyncId() {
-    if (!(#asyncResource in this)) throw missingAsyncResourceError();
+    if (!(#asyncResource in this)) throw noAsyncResourceError();
     return this.#asyncResource.asyncId();
   }
 
   get triggerAsyncId() {
-    if (!(#asyncResource in this)) throw missingAsyncResourceError();
+    if (!(#asyncResource in this)) throw noAsyncResourceError();
     return this.#asyncResource.triggerAsyncId();
   }
 
   get asyncResource() {
-    if (!(#asyncResource in this)) throw missingAsyncResourceError();
+    if (!(#asyncResource in this)) throw noAsyncResourceError();
     return this.#asyncResource;
   }
 
   emit(event, ...args) {
-    if (!(#asyncResource in this)) throw missingAsyncResourceError();
+    if (!(#asyncResource in this)) throw noAsyncResourceError();
     const asyncResource = this.#asyncResource;
     // The base EventEmitter picks its emit variant by stamping an own property;
     // that own property is deleted in the constructor above, so pick per-call
@@ -1015,7 +1015,7 @@ class EventEmitterAsyncResource extends EventEmitter {
   }
 
   emitDestroy() {
-    if (!(#asyncResource in this)) throw missingAsyncResourceError();
+    if (!(#asyncResource in this)) throw noAsyncResourceError();
     this.#asyncResource.emitDestroy();
   }
 }

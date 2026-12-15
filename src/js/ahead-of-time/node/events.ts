@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/events.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 ff6a6f8defb335e85339484044ca966d177efba4fa7add2cbd4a0ecad07b09ee.
+// Written against that file with the SHA-256 812c9c64a7b398e9e9b9732db646774b91ef6dc768f2b7f34f4faeedab19fe04.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Reimplementation of https://nodejs.org/api/events.html
@@ -1339,7 +1339,7 @@ function lazyLoadAsyncResource() {
   }
 }
 
-function missingAsyncResourceError() {
+function noAsyncResourceError() {
   return new TypeError("Cannot read private member #asyncResource from an object whose class did not declare it");
 }
 
@@ -1370,22 +1370,22 @@ class EventEmitterAsyncResource extends (EventEmitter as $Node.EventEmitterConst
   }
 
   get asyncId() {
-    if (!(#asyncResource in this)) throw missingAsyncResourceError();
+    if (!(#asyncResource in this)) throw noAsyncResourceError();
     return this.#asyncResource.asyncId();
   }
 
   get triggerAsyncId() {
-    if (!(#asyncResource in this)) throw missingAsyncResourceError();
+    if (!(#asyncResource in this)) throw noAsyncResourceError();
     return this.#asyncResource.triggerAsyncId();
   }
 
   get asyncResource() {
-    if (!(#asyncResource in this)) throw missingAsyncResourceError();
+    if (!(#asyncResource in this)) throw noAsyncResourceError();
     return this.#asyncResource;
   }
 
   emit(event: $Node.EventName, ...args: unknown[]): boolean {
-    if (!(#asyncResource in this)) throw missingAsyncResourceError();
+    if (!(#asyncResource in this)) throw noAsyncResourceError();
     const asyncResource = this.#asyncResource;
     // The base EventEmitter picks its emit variant by stamping an own property;
     // that own property is deleted in the constructor above, so pick per-call
@@ -1405,7 +1405,7 @@ class EventEmitterAsyncResource extends (EventEmitter as $Node.EventEmitterConst
   }
 
   emitDestroy() {
-    if (!(#asyncResource in this)) throw missingAsyncResourceError();
+    if (!(#asyncResource in this)) throw noAsyncResourceError();
     this.#asyncResource.emitDestroy();
   }
 }

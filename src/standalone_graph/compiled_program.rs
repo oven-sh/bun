@@ -876,7 +876,7 @@ fn record_removed_path(key: &[u8]) {
 
 fn is_at_or_below(path: &[u8], ancestor: &[u8]) -> bool {
     let below = path.strip_prefix(ancestor);
-    below.is_some_and(|it| it.is_empty() || it[0] == b'/')
+    below.is_some_and(|it| matches!(it.first(), None | Some(b'/')))
 }
 
 /// A file that nobody asked the build to embed, which the program has written on the disk.

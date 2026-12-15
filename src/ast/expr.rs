@@ -2590,11 +2590,6 @@ impl Data {
     }
 
     // toJS alias deleted — see `bun_js_parser_jsc::expr_jsc::DataJsc` extension trait.
-
-    #[inline]
-    pub fn is_string_value(&self) -> bool {
-        matches!(self, Data::EString(_))
-    }
 }
 
 // ───────────────────────────────────────────────────────────────────────────

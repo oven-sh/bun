@@ -3445,17 +3445,12 @@ mod draft {
         let base_path: &[u8] = &base_path;
         {
             if let Some(sl) = source_location {
-                if sl.file_name.starts_with(base_path) {
+                if let Some(rest) = sl.file_name.strip_prefix(base_path) {
                     tty_config.set_color(out_stream, Color::Dim)?;
                     out_stream.write_all(base_path)?;
                     tty_config.set_color(out_stream, Color::Reset)?;
                     tty_config.set_color(out_stream, Color::Bold)?;
-                    write!(
-                        out_stream,
-                        "{}",
-                        bstr::BStr::new(&sl.file_name[base_path.len()..])
-                    )
-                    .map_err(fmt_err)?;
+                    write!(out_stream, "{}", bstr::BStr::new(rest)).map_err(fmt_err)?;
                 } else {
                     tty_config.set_color(out_stream, Color::Bold)?;
                     write!(out_stream, "{}", bstr::BStr::new(&sl.file_name)).map_err(fmt_err)?;

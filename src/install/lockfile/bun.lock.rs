@@ -216,7 +216,7 @@ impl Stringifier {
             buf,
         );
 
-        while let Some(node) = iter.next(None) {
+        while let Some(node) = iter.next() {
             for &dep_id in node.dependencies {
                 let pkg_id = resolution_buf[dep_id as usize];
                 if pkg_id == invalid_package_id {
@@ -335,7 +335,7 @@ impl Stringifier {
         // peer dependencies have resolutions, and mark them optional if they don't. This leaves the
         // "workspaces" section alone, because the next install compares it with package.json.
         if load_result.loaded_from_binary_lockfile() || load_result.migrated_from_pnpm() {
-            while let Some(node) = pkgs_iter.next(None) {
+            while let Some(node) = pkgs_iter.next() {
                 for &dep_id in node.dependencies {
                     let dep = &deps_buf[dep_id as usize];
 
@@ -430,7 +430,7 @@ impl Stringifier {
             let mut tree_sort_buf: Vec<(Box<[DependencyID]>, Box<[u8]>, usize)> = Vec::new();
 
             // find trusted and patched dependencies. also overrides
-            while let Some(node) = pkgs_iter.next(None) {
+            while let Some(node) = pkgs_iter.next() {
                 tree_sort_buf.push((
                     Box::<[DependencyID]>::from(node.dependencies),
                     Box::<[u8]>::from(node.relative_path.as_bytes()),

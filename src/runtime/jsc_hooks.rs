@@ -4211,13 +4211,14 @@ pub(crate) fn resolve_embedded_file(input_path: &[u8], extname: &[u8]) -> Option
 #[cold]
 fn copy_embedded_library_to_memory(contents: &[u8]) -> Option<bun_paths::Path> {
     // One file for a library, which the loader then loads only once.
-    static COPIES: std::sync::Mutex<Vec<(u64, bun_sys::Fd)>> = std::sync::Mutex::new(Vec::new());
+    static COPIES: bun_threading::Guarded<Vec<(u64, bun_sys::Fd)>> =
+        bun_threading::Guarded::new(Vec::new());
 
     if is_tmpdir_mounted_noexec() || !bun_sys::exists(b"/proc/self/fd") {
         return None;
     }
     let hash = bun_wyhash::hash(contents);
-    let mut copies = COPIES.lock().ok()?;
+    let mut copies = COPIES.lock();
     let known = copies.iter().find(|copy| copy.0 == hash);
     let descriptor = match known.map(|copy| copy.1) {
         Some(descriptor) => descriptor,

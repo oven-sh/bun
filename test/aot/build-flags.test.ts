@@ -1,6 +1,7 @@
 // The flags of `bun build` that change what the program does. Each program is built with `--compile` and with `--compile --aot` under the same
 // flags, and both executables print what is written here. A flag that --aot does not support stops the build with an error.
 import { describe, expect } from "bun:test";
+import { symlinkSync } from "fs";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { join } from "path";
 import { slot, spawned, unsupported } from "./harness/commands";
@@ -377,6 +378,32 @@ describe.concurrent("compile/aot/flags of bun build", () => {
               signal: null,
             });
           }
+        }),
+      600_000,
+    );
+  }
+  for (const [args, prints] of [
+    ["compile", "beside the target\n"],
+    ["build --compile --aot", "beside the target\n"],
+    ["build --compile --aot --preserve-symlinks", "beside the link\n"],
+  ]) {
+    test(
+      `bun ${args}, with --preserve-symlinks in BUN_OPTIONS`,
+      () =>
+        slot(async () => {
+          using dir = tempDir("aot-build-flags-symlinks", {
+            "app/main.js": `import "foo";`,
+            "app/node_modules/bar/index.js": `console.log("beside the link");`,
+            "store/node_modules/foo/index.js": `import "bar";`,
+            "store/node_modules/bar/index.js": `console.log("beside the target");`,
+          });
+          const app = join(String(dir), "app");
+          symlinkSync(join(String(dir), "store/node_modules/foo"), join(app, "node_modules/foo"), "junction");
+          const executable = join(app, isWindows ? "program.exe" : "program");
+          const env = { ...bunEnv, BUN_OPTIONS: "--preserve-symlinks" };
+          const built = await spawned([bunExe(), ...args.split(" "), "main.js", "--outfile", executable], app, env);
+          expect(built).toMatchObject({ exitCode: 0 });
+          expect(await spawned([executable], app, bunEnv)).toMatchObject({ stdout: prints, exitCode: 0 });
         }),
       600_000,
     );

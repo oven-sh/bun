@@ -6,6 +6,7 @@ use super::entry_points::{
     find_package_name, is_script_without_extension,
 };
 use super::{BundlerInputs, CompileProduct, CompileRequest, ExecutableSettings, RequestOrigin};
+use crate::cli::build_command::build_preserves_symlinks;
 pub(super) use crate::cli::build_command::compile_outfile;
 use crate::cli::command::Context;
 use crate::cli::run_compiled;
@@ -545,8 +546,7 @@ fn finish(ctx: &ContextData, this_transpiler: &mut Transpiler<'_>) -> Result<(),
     }
 
     let runs_in_place = (ctx.bundler_options.aot.as_ref()).is_some_and(|aot| aot.runs_in_place);
-    this_transpiler.options.preserve_symlinks =
-        !runs_in_place && ctx.args.preserve_symlinks == Some(true);
+    this_transpiler.options.preserve_symlinks = !runs_in_place && build_preserves_symlinks(ctx);
 
     this_transpiler.sync_resolver_opts();
     this_transpiler.resolver.env_loader = NonNull::new(this_transpiler.env);

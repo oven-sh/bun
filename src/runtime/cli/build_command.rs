@@ -354,11 +354,7 @@ impl BuildCommand {
         this_transpiler.options.deprecated_namespace_object_setters =
             ctx.bundler_options.deprecated_namespace_object_setters;
         this_transpiler.options.ignore_dce_annotations = ctx.bundler_options.ignore_dce_annotations;
-        // In `BUN_OPTIONS`, the flag is for the runtime.
-        this_transpiler.options.preserve_symlinks = ctx.args.preserve_symlinks == Some(true)
-            && (bun_core::argv().iter())
-                .skip(1 + bun_core::bun_options_argc())
-                .any(|arg| arg == b"--preserve-symlinks");
+        this_transpiler.options.preserve_symlinks = build_preserves_symlinks(ctx);
 
         this_transpiler.options.banner =
             std::borrow::Cow::Owned(ctx.bundler_options.banner.clone().into_vec());
@@ -1322,6 +1318,14 @@ pub(crate) fn compile_outfile(outfile: &[u8]) -> &[u8] {
     } else {
         outfile
     }
+}
+
+/// In `BUN_OPTIONS`, the flag is for the runtime.
+pub(crate) fn build_preserves_symlinks(ctx: &bun_options_types::context::ContextData) -> bool {
+    ctx.args.preserve_symlinks == Some(true)
+        && (bun_core::argv().iter())
+            .skip(1 + bun_core::bun_options_argc())
+            .any(|arg| arg == b"--preserve-symlinks")
 }
 
 /// No `.map` file can go next to it. `stat` cannot tell: "/dev/stdout" can lead to a regular file.

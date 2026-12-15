@@ -25,6 +25,7 @@ description: Run a function on another core, with the same globals, modules and 
 - **d3** keeps its timers in one list, so `forceSimulation()` can loop forever. `Delaunay` has one edge stack, so it can return a wrong result.
 - **undici** from npm, which some packages bundle, has one WebAssembly parser. Only the first thread that uses it can make HTTP/1 requests, even with a lock, and the others get a `ConcurrentAccessError`. Use `fetch()`, or [give each thread a copy](#give-each-thread-a-copy-of-a-package) and pass a `new Agent()` of that copy as the `dispatcher`.
 - **ioredis** and **redis** reconnect with a timer, which ends with the thread. If a client's socket is unref'd and its thread ends, the commands of the next thread hang. Create a client on each thread, and close it there. ioredis also passes callbacks through a module-level variable, so give each thread a copy of it, or use `Bun.RedisClient`.
+- **lru-cache**, **@isaacs/ttlcache**, **node-cache** and **proper-lockfile** rely on timers. Even under a lock, entries can stop expiring, and lru-cache with `ttlAutopurge` can return the value of another key. See [Unref'd timers](#unrefd-timers).
 - **pg** writes all messages through module-level buffers, so threads corrupt each other's queries, even with a `Pool` each. Use `Bun.SQL`, or give each thread a copy of the package and `await pool.end()` there. With `allowExitOnIdle` the thread can end without that, and the pool then emits `"error"` for each idle connection.
 - **signal-exit**, which **execa** uses, replaces `process.emit` and can leave the wrong one in place.
 
@@ -130,6 +131,22 @@ An SQL query only starts when its own thread awaits it. To return one, make `fn`
 
 `new Thread()` throws a `RangeError` when the process has no room for another thread. If that only turns out when the thread is about to run, the thread fails with a `RangeError` and its function is not called. A thread that has already started and finds no memory for its stack waits until there is some, with no timeout.
 
+### Unref'd timers
+
+When a thread ends, its unref'd timeouts and intervals are dropped and never fire. A timer belongs to the thread that set it, also when a package sets it inside a call. So one call on a short thread can break an object for every thread. A thread that blocks or keeps computing doesn't run its timers either.
+
+Keeping the thread alive isn't a fix for a shared object. A package's timer runs without your `Lock`, on the main thread too, so it races with the calls of other threads. Turn the timer off and hold the lock for each call, or create and use the object on one thread.
+
+| Timer of             | If it never fires                          | If it fires during another thread's call                         | What to do                                                                                   |
+| -------------------- | ------------------------------------------ | ---------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| **lru-cache**        | Its clock stops, so no entry expires again | With `ttlAutopurge`, `get()` can return the value of another key | Pass `ttlResolution: 0`, and leave `ttlAutopurge` off                                        |
+| **@isaacs/ttlcache** | Entries stop expiring                      | It can throw a `TypeError`                                       | Pass `checkAgeOnGet: true` and a `max`, and call `cancelTimer()` before you release the lock |
+| **node-cache**       | Expired entries stay until they're read    | It can throw a `TypeError`                                       | Pass `checkperiod: 0`. To free expired entries, call `has()` for each of `keys()`            |
+
+**proper-lockfile** refreshes a lock with a timer. If the thread that took the lock ends, the lock goes stale and another process can take it. Take and release it on the main thread, and wait for the work with `asyncJoin()`.
+
+The `timeout` of an unref'd child from `node:child_process` is dropped too, so the child is never killed. Don't unref it, or pass `signal: AbortSignal.timeout(ms)` and listen for `"error"`. That timeout fires even if its thread has ended.
+
 ### Errors
 
 An exception that `fn` throws, or rejects with, goes to whoever joins the thread. If nobody does, it's an uncaught exception: `process` emits `"uncaughtException"` on the main thread, and without a listener Bun prints the error and exits with code 1. It doesn't wait for a top-level `await` to end, and neither does the unhandled rejection of an `asyncJoin()`, or one whose reason is an object that a `Thread` created. Any other unhandled rejection on the main thread is printed, and the exit waits for that `await`. In a `Worker`, the exception is an error of that `Worker`.
@@ -139,6 +156,8 @@ As with an unhandled rejection, you have until the next turn of the event loop. 
 The exception waits for the main thread's event loop. While the main thread is busy, or blocked in `join()` on another thread or in a wait, no listener runs and the process doesn't exit.
 
 If the program stalls meanwhile, Bun prints the error as a warning, and you can still join the thread and catch it. That takes about a second when every thread waits with no timeout, and about five when the main thread is in a timed wait or in its event loop. There's no warning while any `Thread` is running or has a timer, a timed wait or I/O pending.
+
+A thread that has failed still waits for its timers, servers and other work, and so does whoever joins it. If it hasn't ended five seconds later and the error hasn't been reported, Bun prints the error as a warning. That waits while the main thread is computing. To let such a thread end, close what it has opened when `fn` fails.
 
 ```ts
 // In time: every thread is joined before the event loop turns.
@@ -411,7 +430,7 @@ When a thread rejects a promise that another thread created, the report of an un
 
 ### A thread pool
 
-This pool hands each result back with `Atomics.waitAsync()`, so the caller continues on its own thread. Its workers block between jobs, so the jobs must be synchronous.
+This pool hands each result back with `Atomics.waitAsync()`, so the caller continues on its own thread. Its workers block between jobs, so the jobs must be synchronous, and their [timers](#unrefd-timers) don't fire while the pool is open.
 
 ```ts pool.ts icon="/icons/typescript.svg"
 class Pool {
@@ -718,7 +737,7 @@ A pending read of another thread's body keeps the reader and the process alive, 
 
 Threads can pass one `routes` object to `Bun.serve()`. Each server copies the static responses. If another thread has taken one, for example by reading its `.body` or by returning it from a handler, `Bun.serve()` throws a `ConcurrentAccessError`. Unless the program is compiled, it also throws for an HTML import that another thread loaded.
 
-Any thread can call `controller.abort()`, and all threads see `signal.aborted` at once. A listener runs on the thread that added it, and only that thread can remove it. Another thread's abort doesn't stop a `Bun.spawnSync()` that has started: the child runs to its end. Use `Bun.spawn()` or the `timeout` option. `AbortSignal.timeout()` and `AbortSignal.any()` depend on the event loop of the thread that called them. A timeout doesn't keep that thread or the process alive. If the thread has ended, the timeout still fires, and its listeners run on a new thread. While other threads poll such a signal, wait for them with `asyncJoin()`, not `join()`. If another thread has just aborted a signal, a listener that you add before checking `aborted` can still fire, so check first. Check `aborted` on the signal that you listen to: if you pass one that has just been aborted to `new Request()` or `AbortSignal.any()`, the new signal is aborted from the start and fires no event. Add your listener before you pass the signal to a package: once any of your code has read that it's aborted, a new listener on that thread may get no event.
+Any thread can call `controller.abort()`, and all threads see `signal.aborted` at once. A listener runs on the thread that added it, and only that thread can remove it. Another thread's abort doesn't stop a `Bun.spawnSync()` that has started: the child runs to its end. Use `Bun.spawn()` or the `timeout` option. `AbortSignal.timeout()` and `AbortSignal.any()` depend on the event loop of the thread that called them. A timeout doesn't keep that thread or the process alive. If the thread has ended, the timeout still fires, and its listeners run on a new thread. That one does keep the process alive, so slow listeners that each set the next timeout can keep it from ever exiting. While other threads poll such a signal, wait for them with `asyncJoin()`, not `join()`. If another thread has just aborted a signal, a listener that you add before checking `aborted` can still fire, so check first. Check `aborted` on the signal that you listen to: if you pass one that has just been aborted to `new Request()` or `AbortSignal.any()`, the new signal is aborted from the start and fires no event. Add your listener before you pass the signal to a package: once any of your code has read that it's aborted, a new listener on that thread may get no event.
 
 ## URLs, streams and databases
 

@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { join } from "node:path";
+import { isHardened } from "../../../aot/hardened";
 
 const classes = /* js */ `
   function A() { this.a = 1; }
@@ -72,6 +73,31 @@ test.concurrent.each([
       compiled: await run([executable], String(dir), env),
       interpreted: await run([bunExe(), "--useJSThreads", "main.mjs"], String(dir), env),
     }).toEqual({ compiled: expected, interpreted: expected });
+  },
+  120_000,
+);
+
+// A hardened build loads no code from disk.
+test.concurrent.skipIf(isHardened).each([
+  ["from disk", `import { deferred } from "package/defers.mjs";`],
+  ["that is compiled", `import defer * as deferred from "./lib.mjs";`],
+])(
+  "a deferred module %s is evaluated in the order of the locks",
+  async (_, statement) => {
+    using dir = tempDir("threads-compiled-lock-order", {
+      "main.mjs": `${statement}
+        globalThis.read = object => object.value;
+        console.log(new Thread(() => globalThis.read(deferred)).join());`,
+      "lib.mjs": `import "package/lib.mjs"; export const value = 1;`,
+      "node_modules/package/defers.mjs": `import defer * as deferred from "./lib.mjs"; export { deferred };`,
+      "node_modules/package/lib.mjs": `import "./effect.mjs"; export const value = 1;`,
+      "node_modules/package/effect.mjs": `globalThis.effect = {};`,
+    });
+    const executable = join(String(dir), isWindows ? "program.exe" : "program");
+    const flags = ["--aot-allow-code-from-disk", "--external", "package/*", "--outfile", executable];
+    expect(await run([bunExe(), "compile", "main.mjs", ...flags], String(dir))).toMatchObject({ exitCode: 0 });
+    const env = { ...bunEnv, BUN_JSC_validateCellLocks: "1" };
+    expect(await run([executable], String(dir), env)).toEqual({ stdout: "1\n", stderr: "", exitCode: 0 });
   },
   120_000,
 );

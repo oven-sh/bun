@@ -16,6 +16,10 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
+  "aot/addons-without-a-temporary-folder.test.ts": {
+    "default": 60000,
+    "asan": 240000
+  },
   "aot/a-broken-file-beside-a-worker-stops-no-build.test.ts": {
     "default": 60000,
     "asan": 240000

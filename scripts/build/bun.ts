@@ -37,6 +37,7 @@ import {
   versionScriptPaths,
 } from "./flags.ts";
 import type { Graph } from "./graph.ts";
+import { describeTestedBuild } from "./jsc-tests.ts";
 import { emitRust, windowsShimPath, type RustOutputs } from "./rust.ts";
 import { quote, slash } from "./shell.ts";
 import { emitShims, machoPostlinkCommand, machoPostlinkImplicitInputs } from "./shims.ts";
@@ -464,7 +465,7 @@ function emitJscPrograms(
           : prefixes.find(({ files }) => files === undefined || files.test(slash(src)))?.prefix;
       const emit = () =>
         cxx(n, cfg, src, {
-          flags: program.cxxflags,
+          flags: [...program.cxxflags, ...(program.flagsOf?.(src) ?? [])],
           orderOnlyInputs,
           ...(prefix !== undefined && { pch: prefix.pch, pchHeader: prefix.wrapperHeader, pchBases: prefix.bases }),
         });
@@ -487,6 +488,7 @@ function emitJscPrograms(
     if (program.name === "jsc" || program.name === "testaot") testPrograms.push(exe);
   }
   n.phony("engine-test-programs", testPrograms.length > 0 ? testPrograms : deps.get("WebKit")!.outputs);
+  if (cfg.jscTests) describeTestedBuild(n, cfg, deps.get("WebKit")!.objects);
 }
 
 /**

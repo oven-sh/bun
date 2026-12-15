@@ -2,6 +2,7 @@
 
 #include "NativeTests.h"
 #include <JavaScriptCore/AOTBuiltinModules.h>
+#include <JavaScriptCore/AOTCompileOptions.h>
 #include <JavaScriptCore/AOTLoadedProgramTestSupport.h>
 #include <JavaScriptCore/AOTModules.h>
 #include <JavaScriptCore/JSCInlines.h>
@@ -167,19 +168,20 @@ static void recordIsFrozenAtBirthUnderInspector()
     runWithLoadedProgram(recordIsFrozenAtBirthUnderInspectorTest, textWithInternalFile, checkRecordIsFrozenAtBirthUnderInspector, { "admit=Inspector"_s });
 }
 
+// Without the inspector, a hardened build always refuses code from outside.
 static void recordIsNotFrozenAheadOfDoor()
 {
-    runWithLoadedProgram(recordIsNotFrozenAheadOfDoorTest, textWithInternalFile, checkRecordIsNotFrozenAheadOfDoor);
+    runWithLoadedProgram(recordIsNotFrozenAheadOfDoorTest, textWithInternalFile, isHardenedBuild ? checkRecordIsKeptWhereCodeFromOutsideIsRefused : checkRecordIsNotFrozenAheadOfDoor);
 }
 
 static void recordOfInternalFileIsFrozenAtDoor()
 {
-    runWithLoadedProgram(recordOfInternalFileIsFrozenAtDoorTest, textWithInternalFile, checkRecordIsFrozenAtDoor);
+    runWithLoadedProgram(recordOfInternalFileIsFrozenAtDoorTest, textWithInternalFile, isHardenedBuild ? checkRecordIsKeptWhereCodeFromOutsideIsRefused : checkRecordIsFrozenAtDoor);
 }
 
 static void recordThatIsStoredIntoIsNotFrozen()
 {
-    runWithLoadedProgram(recordThatIsStoredIntoIsNotFrozenTest, textWithInternalFileThatIsStoredInto, checkRecordThatIsStoredIntoIsNotFrozen);
+    runWithLoadedProgram(recordThatIsStoredIntoIsNotFrozenTest, textWithInternalFileThatIsStoredInto, isHardenedBuild ? checkRecordIsKeptWhereCodeFromOutsideIsRefused : checkRecordThatIsStoredIntoIsNotFrozen);
 }
 
 static void recordIsKeptWhereCodeFromOutsideIsRefused()

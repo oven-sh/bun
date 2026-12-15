@@ -482,6 +482,7 @@ const configFlags: { [K in keyof Required<PartialConfig>]: ConfigFlagKind<NonNul
   unifiedSources: "boolean",
   archiveDeps: "boolean",
   timeTrace: "boolean",
+  jscTests: "boolean",
   rustCodegenUnits: "number",
   rustIncremental: "boolean",
   rustLto: "boolean",

@@ -21,13 +21,41 @@ const excluded = [
   /^Source\/bmalloc\/mimalloc\/(?!mimalloc\/(include\/|LICENSE$))/,
 ];
 
-/** Whether a path of WebKit's repository is one that vendor/jsc has. */
+/** Whether a path of WebKit's repository is one of the engine's, all of which vendor/jsc has. */
 export function isVendored(path: string): boolean {
   return included.test(path) && !excluded.some(pattern => pattern.test(path));
 }
 
-/** Of paths and their git blob ids, so that a commit of WebKit is hashed without reading its files. */
-export function hashOfBlobs(blobs: Iterable<readonly [path: string, id: string]>): string {
+const tests = [
+  /^JSTests\/(?!test262\/)/,
+  /^LayoutTests\/(jsc-layout-tests\.yaml$|(js|resources|fast\/regex)\/)/,
+  /^LayoutTests\/imported\/w3c\/web-platform-tests\/(wasm|resources)\//,
+  /^PerformanceTests\/(SunSpider\/|ARES-6\/|JetStream\/cdjs\/|JetStream2\/(wasm\/|[^/]+$))/,
+  /^Source\/ThirdParty\/gtest\/(include|src)\//,
+  /^Tools\/(Scripts\/(?!libraries\/|webkitpy\/)|yarr-fuzz\/)/,
+  /^Tools\/TestWebKitAPI\/([^/]+$|(generic|Helpers|Runner|Tests\/(WTF|JavaScriptCore))\/)/,
+];
+
+/** Whether it belongs to the engine's tests. vendor/jsc has only those that differ from upstream WebKit's. */
+export function isTest(path: string): boolean {
+  return tests.some(pattern => pattern.test(path)) && !/\/(\.gitattributes|\.DS_Store)$|\/__pycache__\//.test(path);
+}
+
+/** Where scripts/jsc-test.ts puts all of them together. */
+export const jscTestsPath = "build/jsc-tests";
+
+/** Whether a change to this file of Bun's repository has CI run them. */
+export function affectsJscTests(path: string): boolean {
+  return [
+    /^vendor\/jsc\/(?!.*\.md$)/,
+    /^scripts\/(build\/)?jsc-/,
+    /^scripts\/build\/(engine-|(cmake|compile|flags|source|ci-images\/spec)\.ts$)/,
+    /^scripts\/build\/deps\/(webkit\.ts$|icu\.ts$|fortify-headers\/|mach-exc\/)/,
+  ].some(pattern => pattern.test(path));
+}
+
+/** Of paths and their git blob ids, so that what git already knows is hashed without reading it. */
+function hashOfBlobs(blobs: Iterable<readonly [path: string, id: string]>): string {
   const lines = [...blobs].filter(([path]) => isVendored(path)).map(([path, id]) => `${path}\0${id}\n`);
   return hash("sha256", lines.sort().join("")).slice(0, 40);
 }

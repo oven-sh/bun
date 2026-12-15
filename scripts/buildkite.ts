@@ -424,6 +424,9 @@ interface GithubPullRequestFile {
   status: string;
 }
 
+/** getPullRequestFiles() lists no more than this. */
+export const maxPullRequestFiles = 500;
+
 /**
  * The files of the pull request this Buildkite build is for, and the ones
  * among them that it adds; none when the build is not for a pull request.
@@ -436,7 +439,7 @@ export async function getPullRequestFiles(): Promise<{ allFiles: string[]; newFi
   }
   const perPage = 50;
   const pullRequest = process.env.BUILDKITE_PULL_REQUEST;
-  for (let page = 1; page <= 10; page++) {
+  for (let page = 1; page <= maxPullRequestFiles / perPage; page++) {
     const response = await fetch(
       `https://api.github.com/repos/oven-sh/bun/pulls/${pullRequest}/files?per_page=${perPage}&page=${page}`,
       { headers: { Authorization: `Bearer ${getSecret("GITHUB_TOKEN")}` } },

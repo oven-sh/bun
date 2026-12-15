@@ -503,6 +503,31 @@ pub fn is_scoped_package_name(name: &[u8]) -> Result<bool, PackageNameError> {
     Err(PackageNameError::InvalidPackageName)
 }
 
+#[derive(Clone, Copy)]
+enum FolderNameByte {
+    Plain,
+    Slash,
+    Forbidden,
+    /// Starts a C1 control if the next byte is in `80..=9F`.
+    C1Lead,
+}
+
+static FOLDER_NAME_BYTES: [FolderNameByte; 256] = {
+    let mut table = [FolderNameByte::Plain; 256];
+    let mut byte = 0;
+    while byte < table.len() {
+        table[byte] = match byte as u8 {
+            b'/' => FolderNameByte::Slash,
+            b'\\' | b':' => FolderNameByte::Forbidden,
+            0xC2 => FolderNameByte::C1Lead,
+            byte if byte.is_ascii_control() => FolderNameByte::Forbidden,
+            _ => FolderNameByte::Plain,
+        };
+        byte += 1;
+    }
+    table
+};
+
 /// An untrusted name or alias becomes a directory under `node_modules/` and is printed.
 pub(crate) fn is_safe_install_folder_name(name: &[u8]) -> bool {
     if name.is_empty() || name.len() > 255 + 1 + 255 {
@@ -515,17 +540,20 @@ pub(crate) fn is_safe_install_folder_name(name: &[u8]) -> bool {
         |component: &[u8]| component.len() <= 255 && !matches!(component, b"" | b"." | b"..");
     let mut component_start = 0;
     for (i, &byte) in name.iter().enumerate() {
-        match byte {
-            b'/' => {
+        match FOLDER_NAME_BYTES[usize::from(byte)] {
+            FolderNameByte::Plain => {}
+            FolderNameByte::Slash => {
                 if !is_safe_component(&name[component_start..i]) {
                     return false;
                 }
                 component_start = i + 1;
             }
-            b'\\' | b':' => return false,
-            0xC2 if matches!(name.get(i + 1), Some(0x80..=0x9F)) => return false,
-            _ if byte.is_ascii_control() => return false,
-            _ => {}
+            FolderNameByte::Forbidden => return false,
+            FolderNameByte::C1Lead => {
+                if matches!(name.get(i + 1), Some(0x80..=0x9F)) {
+                    return false;
+                }
+            }
         }
     }
     is_safe_component(&name[component_start..])

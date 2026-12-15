@@ -274,17 +274,14 @@ pub struct FnBody {
 }
 
 impl FnBody {
-    pub fn init_return_expr(
-        bump: &bun_alloc::Arena,
-        expr: ExprNodeIndex,
-    ) -> core::result::Result<FnBody, bun_alloc::AllocError> {
+    pub fn init_return_expr(bump: &bun_alloc::Arena, expr: ExprNodeIndex) -> FnBody {
         let stmts: &mut [Stmt] = bump.alloc_slice_fill_with(1, |_| {
             Stmt::alloc(crate::s::Return { value: Some(expr) }, expr.loc)
         });
-        Ok(FnBody {
+        FnBody {
             stmts: StoreSlice::new_mut(stmts),
             loc: expr.loc,
-        })
+        }
     }
 }
 

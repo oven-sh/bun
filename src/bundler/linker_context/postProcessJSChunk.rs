@@ -587,11 +587,11 @@ pub(crate) fn post_process_js_chunk<'r, 'a>(
             let mut buf = MutableString::init_empty();
             // The printer escapes string literals ASCII-only for the bun target.
             bun_core::handle_oom(js_printer::quote_for_json(directive, &mut buf, is_bun));
-            bun_core::handle_oom(buf.append_slice(if c.options.minify_whitespace {
+            buf.append_slice(if c.options.minify_whitespace {
                 b";".as_slice()
             } else {
                 b";\n".as_slice()
-            }));
+            });
             let quoted = buf.take_slice();
             line_offset.advance(&quoted);
             j.push_owned(quoted.into_boxed_slice());
@@ -877,9 +877,7 @@ pub(crate) fn post_process_js_chunk<'r, 'a>(
         line_offset.advance(b"\n");
     }
 
-    output.intermediate_output = c
-        .break_output_into_pieces(j, chunks.len() as u32)
-        .unwrap_or_else(|_| panic!("Unhandled out of memory error in breakOutputIntoPieces()"));
+    output.intermediate_output = c.break_output_into_pieces(j, chunks.len() as u32);
 
     // TODO: meta contents
 

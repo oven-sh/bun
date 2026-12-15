@@ -245,10 +245,7 @@ pub(crate) fn render<'a>(
     let options = parser_options!(options);
 
     // Create JS callback renderer
-    let mut js_renderer = match JsCallbackRenderer::init(global_this, input, options.heading_ids) {
-        Ok(r) => r,
-        Err(_) => return Err(global_this.throw_out_of_memory()),
-    };
+    let mut js_renderer = JsCallbackRenderer::init(global_this, input, options.heading_ids);
 
     if let Some(callbacks) = callbacks {
         js_renderer.extract_callbacks(callbacks);
@@ -1062,7 +1059,7 @@ impl<'a> JsCallbackRenderer<'a> {
         global_object: &'a JSGlobalObject,
         src_text: &'a [u8],
         heading_ids: bool,
-    ) -> Result<JsCallbackRenderer<'a>, bun_alloc::AllocError> {
+    ) -> JsCallbackRenderer<'a> {
         let mut self_ = JsCallbackRenderer {
             global_object,
             src_text,
@@ -1074,7 +1071,7 @@ impl<'a> JsCallbackRenderer<'a> {
             stack_check: StackCheck::init(),
         };
         self_.push_entry(CallbackStackEntry::default(), true);
-        Ok(self_)
+        self_
     }
 
     fn extract_callbacks(&mut self, callbacks: &RenderCallbacks<'_>) {
@@ -1145,11 +1142,10 @@ impl<'a> JsCallbackRenderer<'a> {
         Some(entry)
     }
 
-    fn append_output(&mut self, data: &[u8]) -> Result<(), bun_alloc::AllocError> {
+    fn append_output(&mut self, data: &[u8]) {
         if let Some(&i) = self.collecting.last() {
             self.stack[i].buffer.extend_from_slice(data);
         }
-        Ok(())
     }
 
     fn pop_and_callback(&mut self, callback: JSValue, meta: Option<JSValue>) -> JsResult<()> {
@@ -1158,7 +1154,7 @@ impl<'a> JsCallbackRenderer<'a> {
         };
         if callback.is_empty() {
             // Empty unless the parser's enter/leave events were unbalanced (#39496).
-            self.append_output(&entry.buffer)?;
+            self.append_output(&entry.buffer);
             return Ok(());
         }
 
@@ -1181,7 +1177,7 @@ impl<'a> JsCallbackRenderer<'a> {
             return Ok(()); // callback returned null/undefined → omit element
         }
         let slice = result.to_utf8(self.global_object)?;
-        self.append_output(slice.slice())?;
+        self.append_output(slice.slice());
         Ok(())
     }
 
@@ -1313,15 +1309,15 @@ impl<'a> JsCallbackRenderer<'a> {
         self.heading_tracker.track_text(text_type, content);
 
         match text_type {
-            md::TextType::NullChar => self.append_output(b"\xEF\xBF\xBD")?,
-            md::TextType::Br => self.append_output(b"\n")?,
-            md::TextType::Softbr => self.append_output(b"\n")?,
+            md::TextType::NullChar => self.append_output(b"\xEF\xBF\xBD"),
+            md::TextType::Br => self.append_output(b"\n"),
+            md::TextType::Softbr => self.append_output(b"\n"),
             md::TextType::Entity => self.decode_and_append_entity(content)?,
             _ => {
                 if !self.callbacks.text.is_empty() {
                     self.call_text_callback(content)?;
                 } else {
-                    self.append_output(content)?;
+                    self.append_output(content);
                 }
             }
         }
@@ -1343,7 +1339,7 @@ impl<'a> JsCallbackRenderer<'a> {
                 .call(self.global_object, JSValue::UNDEFINED, &[text_js])?;
         if !result.is_undefined_or_null() {
             let slice = result.to_utf8(self.global_object)?;
-            self.append_output(slice.slice())?;
+            self.append_output(slice.slice());
         }
         Ok(())
     }
@@ -1363,7 +1359,7 @@ impl<'a> JsCallbackRenderer<'a> {
         if !self.callbacks.text.is_empty() {
             self.call_text_callback(content)
         } else {
-            self.append_output(content)?;
+            self.append_output(content);
             Ok(())
         }
     }

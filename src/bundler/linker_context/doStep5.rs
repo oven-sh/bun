@@ -362,9 +362,7 @@ impl LinkerContext<'_, '_> {
         );
 
         let mut ns_export_symbol_uses = PartSymbolUseMap::default();
-        ns_export_symbol_uses
-            .ensure_total_capacity(export_aliases.len())
-            .expect("OOM");
+        ns_export_symbol_uses.ensure_total_capacity(export_aliases.len());
 
         let initial_flags = *meta_flags;
         let needs_exports_variable = initial_flags.needs_exports_variable;

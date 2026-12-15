@@ -19,7 +19,7 @@ use super::{
     AS_IS, Context, Document, Member, Over, Plugin, Properties, SORTED, sort_by, sort_keys,
 };
 use bun_collections::index_sort::{apply_permutation_in_place, identity};
-use bun_core::{handle_oom, strings};
+use bun_core::strings;
 use bun_semver::range::Op;
 use bun_semver::{SlicedString, Version, query};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -365,7 +365,7 @@ impl Lowest {
 fn min_version(range: &[u8]) -> Option<Lowest> {
     let words = strings::split_any(range, b" \t\n\r\x0B\x0C").filter(|it| !it.is_empty());
     let raw = words.collect::<Vec<_>>().join(&b" "[..]);
-    let group = handle_oom(query::parse(&raw, SlicedString::init(&raw, &raw)));
+    let group = query::parse(&raw, SlicedString::init(&raw, &raw));
     if group.has_skipped() {
         return None;
     }

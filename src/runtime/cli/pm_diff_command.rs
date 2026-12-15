@@ -372,7 +372,7 @@ fn package_json_name(bytes: &[u8]) -> Option<Vec<u8>> {
         &bump,
     )
     .ok()?;
-    let name = json.get_string_cloned(&bump, b"name").ok().flatten()?;
+    let name = json.get_string_cloned(&bump, b"name")?;
     is_npm_name(name).then(|| name.to_vec())
 }
 
@@ -539,7 +539,7 @@ fn materialize(
                 packed: Some(bytes),
             })
         }
-        Spec::Dir(path) => read_dir_tree(path, as_published.then_some(pm)),
+        Spec::Dir(path) => Ok(read_dir_tree(path, as_published.then_some(pm))),
     }
 }
 
@@ -607,10 +607,7 @@ fn read_tarball_into(bytes: &[u8], tree: &mut Tree) -> Result<(), Unreadable> {
 }
 
 /// With `as_published_by`, `workspace:` and `catalog:` versions read as `bun pm pack` publishes them.
-fn read_dir_tree(
-    root: &[u8],
-    as_published_by: Option<&mut PackageManager>,
-) -> Result<Tree, crate::Error> {
+fn read_dir_tree(root: &[u8], as_published_by: Option<&mut PackageManager>) -> Tree {
     let mut tree = Tree {
         label: root.to_vec(),
         files: BTreeMap::new(),
@@ -671,7 +668,7 @@ fn read_dir_tree(
                     &json,
                     &bump,
                     bun_install::package_manager::LogLevel::Silent,
-                )?;
+                );
                 for path in queue.into_paths() {
                     let rel = path.as_bytes();
                     match bun_sys::File::read_from(&root_dir, rel) {
@@ -690,7 +687,7 @@ fn read_dir_tree(
                     None => pkg,
                 };
                 tree.files.insert(b"package.json".to_vec(), pkg);
-                return Ok(tree);
+                return tree;
             }
         }
     }
@@ -766,7 +763,7 @@ fn read_dir_tree(
             }
         }
     }
-    Ok(tree)
+    tree
 }
 
 /// Returns the manifests that `bun pm pack` in `dir` would use to resolve the `workspace:` and
@@ -872,19 +869,10 @@ fn fetch_registry_tree(
         0,
         ManifestFormat::Extended,
     ) {
-        Ok(Some(m)) => m,
-        Ok(None) => {
+        Some(m) => m,
+        None => {
             Status::clear();
             Output::err_generic(
-                "failed to parse the registry manifest for {}",
-                (BStr::new(name),),
-            );
-            Global::exit(1);
-        }
-        Err(err) => {
-            Status::clear();
-            Output::err(
-                err,
                 "failed to parse the registry manifest for {}",
                 (BStr::new(name),),
             );
@@ -1036,7 +1024,7 @@ fn registry_get(
         headers.append(b"npm-auth-type", b"legacy");
     }
 
-    let mut response_buf = MutableString::init(64 * 1024)?;
+    let mut response_buf = MutableString::init(64 * 1024);
     let display_url = url.href;
     let req = pm.registry_request(
         http::Method::GET,
@@ -2822,8 +2810,8 @@ fn package_json_notes(left: &Tree, right: &Tree, notes: &mut Vec<String>, colors
     let old_scripts = old.file.get_object(b"scripts");
     let new_scripts = new.file.get_object(b"scripts");
     for key in SCRIPT_KEYS {
-        let o = old_scripts.and_then(|s| s.get_string_cloned(&bump, key).ok().flatten());
-        let n = new_scripts.and_then(|s| s.get_string_cloned(&bump, key).ok().flatten());
+        let o = old_scripts.and_then(|s| s.get_string_cloned(&bump, key));
+        let n = new_scripts.and_then(|s| s.get_string_cloned(&bump, key));
         match (o, n) {
             (None, Some(n)) => notes.push(note!(
                 colors,

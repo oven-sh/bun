@@ -646,10 +646,10 @@ impl PostgresSQLConnection {
             let reader = protocol::NewReader::new(data, &cursor, &message_start);
             result = self.read_messages(&reader);
             if let Err(AnyPostgresError::ShortRead) = result {
-                bun_core::handle_oom(buffer.write(&data[message_start.get()..]));
+                buffer.write(&data[message_start.get()..]);
             }
         } else {
-            bun_core::handle_oom(buffer.write(data));
+            buffer.write(data);
             let reader = protocol::NewReader::new(buffer.remaining(), &cursor, &message_start);
             result = self.read_messages(&reader);
             buffer.consume(message_start.get());

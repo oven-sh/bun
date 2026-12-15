@@ -1705,7 +1705,7 @@ fn parse_bin(info: &Expr, lockfile: &mut BinaryLockfile) -> Result<Bin, ParseErr
             &mut lockfile.buffers.extern_strings,
         )?
     } else if let Some(bin_dir) = info.get(b"binDir") {
-        Bin::parse_append_from_directories(&bin_dir, &mut sbuf!(lockfile))?
+        Bin::parse_append_from_directories(&bin_dir, &mut sbuf!(lockfile))
     } else {
         Bin::default()
     })
@@ -1727,7 +1727,7 @@ fn parse_catalog(
         }
 
         let dep_name_hash = StringBuilder::string_hash(dep_name_str);
-        let dep_name = string_buf.append_with_hash(dep_name_str, dep_name_hash)?;
+        let dep_name = string_buf.append_with_hash(dep_name_str, dep_name_hash);
 
         let Some(version_str) = row.value.as_str() else {
             log.add_error(
@@ -1738,7 +1738,7 @@ fn parse_catalog(
             return Err(invalid);
         };
 
-        let version = string_buf.append(version_str)?;
+        let version = string_buf.append(version_str);
         let version_sliced = version.sliced(string_buf.bytes.as_slice());
 
         let Some(version) = dependency::parse(
@@ -1903,7 +1903,7 @@ pub(crate) fn parse_into_binary_lockfile(
             lockfile.patched_dependencies.insert(
                 key_hash,
                 PatchedDep {
-                    path: sbuf!(lockfile).append(path_str)?,
+                    path: sbuf!(lockfile).append(path_str),
                     ..Default::default()
                 },
             );
@@ -1936,19 +1936,16 @@ pub(crate) fn parse_into_binary_lockfile(
             }
 
             if let Some(version_str) = row.value.as_str() {
-                let ok = lockfile
-                    .overrides
-                    .put_lockfile_rule(
-                        None,
-                        PackageSelector {
-                            name: name_str,
-                            range: b"",
-                        },
-                        version_str,
-                        &mut sbuf!(lockfile),
-                        log,
-                    )
-                    .map_err(|_| ParseError::OutOfMemory)?;
+                let ok = lockfile.overrides.put_lockfile_rule(
+                    None,
+                    PackageSelector {
+                        name: name_str,
+                        range: b"",
+                    },
+                    version_str,
+                    &mut sbuf!(lockfile),
+                    log,
+                );
                 if !ok {
                     fail!(
                         InvalidOverridesObject,
@@ -1998,16 +1995,13 @@ pub(crate) fn parse_into_binary_lockfile(
                     (Some(group_selector), target)
                 };
 
-                let ok = lockfile
-                    .overrides
-                    .put_lockfile_rule(
-                        rule_parent,
-                        rule_target,
-                        version_str,
-                        &mut sbuf!(lockfile),
-                        log,
-                    )
-                    .map_err(|_| ParseError::OutOfMemory)?;
+                let ok = lockfile.overrides.put_lockfile_rule(
+                    rule_parent,
+                    rule_target,
+                    version_str,
+                    &mut sbuf!(lockfile),
+                    log,
+                );
                 if !ok {
                     fail!(
                         InvalidOverridesObject,
@@ -2065,11 +2059,11 @@ pub(crate) fn parse_into_binary_lockfile(
                 );
             };
 
-            let catalog_name = sbuf!(lockfile).append(catalog_name_str)?;
+            let catalog_name = sbuf!(lockfile).append(catalog_name_str);
 
             let group = lockfile
                 .catalogs
-                .get_or_put_group(lockfile.buffers.string_bytes.as_slice(), catalog_name)?;
+                .get_or_put_group(lockfile.buffers.string_bytes.as_slice(), catalog_name);
 
             parse_catalog(
                 group,
@@ -2127,7 +2121,7 @@ pub(crate) fn parse_into_binary_lockfile(
             );
         };
 
-        let Some(name_hash) = name_expr.as_string_hash_utf8(StringBuilder::string_hash)? else {
+        let Some(name_hash) = name_expr.as_string_hash_utf8(StringBuilder::string_hash) else {
             fail!(
                 InvalidWorkspaceObject,
                 at_value(name_expr.loc),
@@ -2137,7 +2131,7 @@ pub(crate) fn parse_into_binary_lockfile(
 
         let listed_before = lockfile
             .workspace_paths
-            .insert(name_hash, sbuf!(lockfile).append(path)?);
+            .insert(name_hash, sbuf!(lockfile).append(path));
         match listed_before.and_then(|_| lockfile.workspace_paths.get_index(&name_hash)) {
             Some(index) => member_rows[index] = row,
             None => member_rows.push(row),
@@ -2153,7 +2147,7 @@ pub(crate) fn parse_into_binary_lockfile(
                 );
             };
 
-            let version_str = sbuf!(lockfile).append(version)?;
+            let version_str = sbuf!(lockfile).append(version);
 
             let parsed = Semver::Version::parse(
                 version_str.sliced(lockfile.buffers.string_bytes.as_slice()),
@@ -2219,7 +2213,7 @@ pub(crate) fn parse_into_binary_lockfile(
 
         if let Some(name) = maybe_name {
             let name_hash = StringBuilder::string_hash(name);
-            root_pkg.name = sbuf!(lockfile).append_with_hash(name, name_hash)?;
+            root_pkg.name = sbuf!(lockfile).append_with_hash(name, name_hash);
             root_pkg.name_hash = name_hash;
         }
 
@@ -2233,7 +2227,7 @@ pub(crate) fn parse_into_binary_lockfile(
         root_pkg.resolution = Resolution::init(crate::resolution::TaggedValue::Root);
         let root_name_hash = root_pkg.name_hash;
         lockfile.packages.append(root_pkg)?;
-        lockfile.get_or_put_id(0, root_name_hash)?;
+        lockfile.get_or_put_id(0, root_name_hash);
     }
 
     let mut pkg_map: PkgMap<PackageID> = PkgMap::init();
@@ -2248,7 +2242,7 @@ pub(crate) fn parse_into_binary_lockfile(
 
             let mut pkg = Package {
                 resolution: Resolution::init(crate::resolution::TaggedValue::Workspace(
-                    sbuf!(lockfile).append(row.key.slice())?,
+                    sbuf!(lockfile).append(row.key.slice()),
                 )),
                 ..Default::default()
             };
@@ -2259,7 +2253,7 @@ pub(crate) fn parse_into_binary_lockfile(
                 .expect("infallible: is_string checked");
             let name_hash = StringBuilder::string_hash(name);
 
-            pkg.name = sbuf!(lockfile).append_with_hash(name, name_hash)?;
+            pkg.name = sbuf!(lockfile).append_with_hash(name, name_hash);
             pkg.name_hash = name_hash;
 
             let (off, len) = parse_append_dependencies(
@@ -2389,7 +2383,7 @@ pub(crate) fn parse_into_binary_lockfile(
             }
 
             let name_hash = StringBuilder::string_hash(name_str);
-            let name = sbuf!(lockfile).append(name_str)?;
+            let name = sbuf!(lockfile).append(name_str);
 
             let mut res = match Resolution::from_text_lockfile(res_str, &mut sbuf!(lockfile)) {
                 Ok(r) => r,
@@ -2443,7 +2437,7 @@ pub(crate) fn parse_into_binary_lockfile(
                         lockfile.buffers.string_bytes.as_slice(),
                     )?;
 
-                    npm.url = sbuf!(lockfile).append(url)?;
+                    npm.url = sbuf!(lockfile).append(url);
                 } else {
                     npm_url_needs_integrity =
                         !url_is_under_registry(registry_str, configured_registry)
@@ -2451,7 +2445,7 @@ pub(crate) fn parse_into_binary_lockfile(
                                 registry_str,
                                 Npm::Registry::DEFAULT_URL.as_bytes(),
                             );
-                    npm.url = sbuf!(lockfile).append(registry_str)?;
+                    npm.url = sbuf!(lockfile).append(registry_str);
                 }
             }
 
@@ -2689,7 +2683,7 @@ pub(crate) fn parse_into_binary_lockfile(
                         );
                     }
 
-                    let resolved = sbuf!(lockfile).append(bun_tag_str)?;
+                    let resolved = sbuf!(lockfile).append(bun_tag_str);
                     if tag == ResolutionTag::Git {
                         res.git_mut().resolved = resolved;
                     } else {
@@ -3393,7 +3387,7 @@ fn parse_append_dependencies(
                 let name_str = row.key.slice();
 
                 let name_hash = StringBuilder::string_hash(name_str);
-                let name = sbuf!(lockfile).append_external_with_hash(name_str, name_hash)?;
+                let name = sbuf!(lockfile).append_external_with_hash(name_str, name_hash);
 
                 let Some(version_str) = row.value.as_str() else {
                     fail!(
@@ -3403,7 +3397,7 @@ fn parse_append_dependencies(
                     );
                 };
 
-                let version = sbuf!(lockfile).append(version_str)?;
+                let version = sbuf!(lockfile).append(version_str);
                 let version_sliced = version.sliced(lockfile.buffers.string_bytes.as_slice());
 
                 let mut dep = Dependency {
@@ -3477,12 +3471,12 @@ fn parse_append_dependencies(
             let name_hash = StringBuilder::string_hash(name);
 
             let dep = Dependency {
-                name: sbuf!(lockfile).append_with_hash(name, name_hash)?,
+                name: sbuf!(lockfile).append_with_hash(name, name_hash),
                 name_hash,
                 behavior: Behavior::WORKSPACE,
                 version: DependencyVersion {
                     value: DependencyVersionValue::Workspace(
-                        sbuf!(lockfile).append(row.key.slice())?,
+                        sbuf!(lockfile).append(row.key.slice()),
                     ),
                     literal: String::default(),
                 },

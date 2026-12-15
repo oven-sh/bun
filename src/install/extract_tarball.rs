@@ -191,10 +191,10 @@ impl ExtractTarball {
                     tmp = &tmp[0..i];
                 }
                 tmp = bun_paths::basename(tmp);
-                if strings::ends_with(tmp, b".tgz") {
-                    tmp = &tmp[0..tmp.len() - 4];
-                } else if strings::ends_with(tmp, b".tar.gz") {
-                    tmp = &tmp[0..tmp.len() - 7];
+                if let Some(rest) = tmp.strip_suffix(b".tgz") {
+                    tmp = rest;
+                } else if let Some(rest) = tmp.strip_suffix(b".tar.gz") {
+                    tmp = rest;
                 }
                 if !bun_install::dependency::is_safe_install_folder_name(tmp) {
                     tmp = b"package";

@@ -208,8 +208,7 @@ impl ScriptExecutionContext {
     }
 
     fn track_timer(&self, timer: *const EventLoopTimer) {
-        self.timers
-            .with_mut(|timers| bun_core::handle_oom(timers.put(timer, ())));
+        self.timers.with_mut(|timers| timers.put(timer, ()));
         if self.is_stopped() {
             VirtualMachineRef::get().stop_graph_context_again(self.id());
         }

@@ -48,7 +48,7 @@ const MAX_PIPELINE_SIZE: usize = u16::MAX as usize; // about 64KB per connection
 #[derive(bun_ptr::CellRefCounted)]
 pub struct JSMySQLConnection {
     ref_count: Cell<u32>,
-    pub(crate) js_value: JsCell<JsRef>,
+    pub(crate) js_value: JsRef,
     global_object: GlobalRef,
     vm: BackRef<VirtualMachine>,
     poll_ref: bun_io::JsKeepAlive,
@@ -150,7 +150,7 @@ impl TimedConnection for JSMySQLConnection {
     }
 
     fn notify_retiring(&self) {
-        let Some(js_value) = self.js_value.get().try_get() else {
+        let Some(js_value) = self.js_value.try_get() else {
             return;
         };
         if let Some(on_retire) = js::onretire_take_cached(js_value, &self.global_object) {
@@ -298,7 +298,7 @@ impl JSMySQLConnection {
     }
 
     fn ensure_js_value_is_alive(&self) {
-        if let Some(value) = self.js_value.get().try_get() {
+        if let Some(value) = self.js_value.try_get() {
             value.ensure_still_alive();
         }
     }
@@ -306,9 +306,9 @@ impl JSMySQLConnection {
     fn update_reference_type(&self) {
         if self.is_active() {
             bun_core::scoped_log!(MySQLConnection, "connection is active");
-            if self.js_value.get().is_not_empty() && !self.js_value.get().is_strong() {
+            if self.js_value.is_not_empty() && !self.js_value.is_strong() {
                 bun_core::scoped_log!(MySQLConnection, "strong ref until connection is closed");
-                self.js_value.with_mut(|r| r.upgrade(&self.global_object));
+                self.js_value.upgrade(&self.global_object);
             }
             let ctx = self.vm_ctx();
             if self.is_connected() && self.is_idle() {
@@ -318,9 +318,7 @@ impl JSMySQLConnection {
             }
             return;
         }
-        if self.js_value.get().is_not_empty() && self.js_value.get().is_strong() {
-            self.js_value.with_mut(|r| r.downgrade());
-        }
+        self.js_value.downgrade();
         let ctx = self.vm_ctx();
         self.poll_ref.unref(ctx);
     }
@@ -388,7 +386,7 @@ impl JSMySQLConnection {
 
         let this = RefPtr::new(JSMySQLConnection {
             ref_count: Cell::new(1),
-            js_value: JsCell::new(JsRef::empty()),
+            js_value: JsRef::empty(),
             global_object: GlobalRef::from(global_object),
             vm: BackRef::new(VirtualMachine::get()),
             poll_ref: Default::default(),
@@ -487,20 +485,19 @@ impl JSMySQLConnection {
 
     fn check_server_identity_callback(&self) -> Option<JSValue> {
         self.js_value
-            .get()
             .try_get()
             .and_then(js::check_server_identity_get_cached)
     }
 
     fn consume_on_connect_callback(&self, global_object: &JSGlobalObject) -> Option<JSValue> {
-        if let Some(value) = self.js_value.get().try_get() {
+        if let Some(value) = self.js_value.try_get() {
             return js::onconnect_take_cached(value, global_object);
         }
         None
     }
 
     fn consume_on_close_callback(&self, global_object: &JSGlobalObject) -> Option<JSValue> {
-        if let Some(value) = self.js_value.get().try_get() {
+        if let Some(value) = self.js_value.try_get() {
             return js::onclose_take_cached(value, global_object);
         }
         None
@@ -602,7 +599,7 @@ impl JSMySQLConnection {
             return;
         };
         on_connect.ensure_still_alive();
-        let js_value = self.js_value.get().try_get().unwrap_or(JSValue::UNDEFINED);
+        let js_value = self.js_value.get_or_undefined();
         js_value.ensure_still_alive();
         run_callback(&self.global_object, on_connect, &[JSValue::NULL, js_value]);
     }
@@ -736,7 +733,6 @@ impl JSMySQLConnection {
     ) -> Result<(), AnyMySQLErrorT> {
         let Some(transform) = self
             .js_value
-            .get()
             .try_get()
             .and_then(js::column_transform_get_cached)
         else {
@@ -778,7 +774,7 @@ impl JSMySQLConnection {
         let result_mode = request.result_mode.get();
         let shape = match result_mode {
             ResultMode::Objects => {
-                let owner = self.js_value.get().try_get().unwrap_or_default();
+                let owner = self.js_value.try_get().unwrap_or_default();
                 RowShape::Object(statement.structure(owner, &self.global_object))
             }
             ResultMode::Values => RowShape::Values,

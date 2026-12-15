@@ -556,7 +556,7 @@ pub(crate) struct H2FrameParser {
     /// A session is closed from script (`detach_from_js`, when its socket closes). The script of a
     /// `Bun.ModuleGraph` that was disposed is told nothing, so the graph's context closes it.
     abort_handle: bun_jsc::AbortHandleOf<Self>,
-    pub(crate) strong_this: JsCell<JsRef>,
+    pub(crate) strong_this: JsRef,
     global_this: GlobalRef, // JSC_BORROW — read-only after construction
     // allocator field dropped — global mimalloc
     handlers: Handlers,
@@ -1130,7 +1130,7 @@ impl H2FrameParser {
 
     /// Calls `handlers.<event>(ctx, args...)` now.
     fn deliver(&self, event: GetCached, args: &[JSValue]) {
-        let Some(this_value) = self.strong_this.get().try_get() else {
+        let Some(this_value) = self.strong_this.try_get() else {
             return;
         };
         let Some(ctx_value) = js::context_get_cached(this_value) else {
@@ -1213,7 +1213,7 @@ impl H2FrameParser {
 
     /// `onWrite(context, bytes, transportClosed)`. The flag is true once the native socket closed.
     fn call_on_write(&self, bytes: JSValue) -> JSValue {
-        let Some(this_value) = self.strong_this.get().try_get() else {
+        let Some(this_value) = self.strong_this.try_get() else {
             return JSValue::ZERO;
         };
         let Some(ctx_value) = js::context_get_cached(this_value) else {
@@ -2153,7 +2153,7 @@ impl H2FrameParser {
 
     /// Whether `dispatch*(event, ..)` reaches JS: the wrapper, its context and the handler exist.
     fn can_dispatch(&self, event: GetCached) -> bool {
-        self.strong_this.get().try_get().is_some_and(|this_value| {
+        self.strong_this.try_get().is_some_and(|this_value| {
             js::context_get_cached(this_value).is_some() && event(this_value).is_some()
         })
     }
@@ -2166,7 +2166,7 @@ impl H2FrameParser {
 
     /// Calls `streamStart` for a new table entry and keeps the JS stream it returns.
     fn announce_stream(&self, stream: &Stream) {
-        let Some(this_value) = self.strong_this.get().try_get() else {
+        let Some(this_value) = self.strong_this.try_get() else {
             return;
         };
         let Some(ctx_value) = js::context_get_cached(this_value) else {
@@ -4147,7 +4147,7 @@ impl H2FrameParser {
             native_keepalives: Cell::new(0),
             handlers: Handlers::new(global_object),
             global_this: GlobalRef::from(global_object),
-            strong_this: JsCell::new(JsRef::empty()),
+            strong_this: JsRef::empty(),
             native_socket: NativeSocket::default(),
             explicit_settings: Cell::new(0),
             custom_settings: JsCell::new(Vec::new()),
@@ -4394,10 +4394,10 @@ impl H2FrameParser {
             let _ = this.flush();
         }
         this.detach(keep_output);
-        if let Some(this_value) = this.strong_this.get().try_get() {
+        if let Some(this_value) = this.strong_this.try_get() {
             // `global_this` is `GlobalRef` (JSC_BORROW) — Deref gives `&JSGlobalObject`.
             js::context_set_cached(this_value, &this.global_this, JSValue::ZERO);
-            this.strong_this.with_mut(JsRef::downgrade);
+            this.strong_this.downgrade();
         }
     }
 

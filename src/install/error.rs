@@ -200,8 +200,6 @@ pub enum Error {
     NotSameFileSystem,
     #[error("FailedToCopyFile")]
     FailedToCopyFile,
-    #[error("InvalidBinCount")]
-    InvalidBinCount,
     #[error("InvalidBinContent")]
     InvalidBinContent,
 
@@ -355,7 +353,6 @@ impl Error {
             Self::Unexpected => "Unexpected",
             Self::NotSameFileSystem => "NotSameFileSystem",
             Self::FailedToCopyFile => "FailedToCopyFile",
-            Self::InvalidBinCount => "InvalidBinCount",
             Self::InvalidBinContent => "InvalidBinContent",
             Self::Sys(e) => <&'static str>::from(e),
             Self::Alloc(_) => "OutOfMemory",

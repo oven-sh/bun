@@ -1254,10 +1254,10 @@ impl<'a, 'log, U: Unit> Scanner<'a, 'log, U> {
                 self.saw_utf8_bom = true;
             } else if matches!(self.encoding, InputEncoding::Text | InputEncoding::Latin1) {
                 // A JS string is characters, not bytes: nothing to detect.
-            } else if bytes.starts_with(b"\xFE\xFF") {
-                self.transcode_utf16(&bytes[2..], ByteOrder::BigEndian)?;
-            } else if bytes.starts_with(b"\xFF\xFE") {
-                self.transcode_utf16(&bytes[2..], ByteOrder::LittleEndian)?;
+            } else if let [0xFE, 0xFF, rest @ ..] = bytes {
+                self.transcode_utf16(rest, ByteOrder::BigEndian)?;
+            } else if let [0xFF, 0xFE, rest @ ..] = bytes {
+                self.transcode_utf16(rest, ByteOrder::LittleEndian)?;
             } else if bytes.starts_with(b"\x00<") {
                 self.transcode_utf16(bytes, ByteOrder::BigEndian)?;
                 self.needs_utf16_declaration = true;
@@ -3978,7 +3978,7 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
         let empty = self.parse_attributes(name, attlists)?;
         if empty {
             self.sink.end_element();
-        } else if !self.leaf_fast(name, frame)? {
+        } else if !self.leaf_fast(name, frame) {
             self.open.push((name, frame));
         }
         Ok(())
@@ -3989,10 +3989,11 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
     /// that is what followed (and it is consumed), `false` (cursor unmoved)
     /// for the loop to take over.
     #[inline]
-    fn leaf_fast(&mut self, name: &'a [U], frame: u32) -> PResult<bool> {
+    #[must_use]
+    fn leaf_fast(&mut self, name: &'a [U], frame: u32) -> bool {
         let sc = &mut self.scanner;
         if !sc.in_document() || sc.idx.is_none() || sc.frame_id != frame {
-            return Ok(false);
+            return false;
         }
         let src = sc.src;
         let start = sc.pos;
@@ -4009,9 +4010,9 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
             sc.tag_degraded = false;
             let loc = sc.loc(start);
             self.sink.end_leaf(&src[start..stop], loc);
-            return Ok(true);
+            return true;
         }
-        Ok(false)
+        false
     }
 
     /// The checks on an end tag `</end_name` at `pos` for the open element

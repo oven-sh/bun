@@ -482,6 +482,10 @@ pub(crate) static INBOX: Inbox = Inbox {
 };
 
 impl Inbox {
+    pub(crate) fn has_finished_tasks(&self) -> bool {
+        !self.network_tasks.is_empty() || !self.resolve_tasks.is_empty()
+    }
+
     pub(crate) fn decrement_pending_tasks(&self) {
         self.pending_tasks.fetch_sub(1, Ordering::Release);
     }

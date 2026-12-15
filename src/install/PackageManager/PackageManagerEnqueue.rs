@@ -25,6 +25,7 @@ use crate::lockfile::package::Package;
 use crate::lockfile::reachable;
 use crate::lockfile_real as Lockfile;
 use crate::network_task::{ForTarballError, add_error_or_warning, stored_string};
+use crate::package_manager_real::INBOX;
 use crate::package_manager_real::directories::{
     try_get_cache_directory, try_get_temporary_directory, try_global_link_dir,
 };
@@ -1484,7 +1485,11 @@ fn look_ahead(this: &mut PackageManager) {
         if let ManifestState::Requested(task_id) = state {
             this.look_ahead.waiting.entry(task_id).or_insert(wanted);
         }
-        // With a cache on disk this loop can walk the whole graph, so the requests don't wait for it.
+        // With a cache on disk this loop can walk the whole graph, so neither the answers nor the
+        // requests wait for it. `run_tasks` comes back for the rest.
+        if this.network_task_fifo.readable_length() > 0 && INBOX.has_finished_tasks() {
+            return;
+        }
         if this.network_task_fifo.writable_length() == 0 {
             run_tasks::flush_network_queue(this);
             let _ = run_tasks::schedule_tasks(this);

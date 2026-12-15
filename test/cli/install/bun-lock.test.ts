@@ -4786,6 +4786,19 @@ it.each([
   expect(await installOverExpiredManifests(String(dir))).toBe(lock);
 });
 
+it("the requests go on after answers arrive in the middle of a walk over expired manifests", async () => {
+  const manifests: OrderedManifests = { "0": { "1.0.0": {} }, c100: { "1.0.0": {} } };
+  for (let i = 0; i < 100; i++) manifests[`c${i}`] = { "1.0.0": { dependencies: { [`c${i + 1}`]: "^1.0.0" } } };
+  const ordered = await registryWithHolds(manifests);
+  using server = ordered.server;
+  using dir = projectOn(server, { "package.json": { name: "foo", dependencies: { "0": "^1.0.0", c0: "^1.0.0" } } });
+  const lock = await installAndReadLock(String(dir), {}, ["--lockfile-only"]);
+
+  ordered.hold([{ manifest: "0", until: "/c100" }]);
+  await rm(join(String(dir), "bun.lock"));
+  expect(await installAndReadLock(String(dir), { BUN_MANIFEST_CACHE: "1" }, ["--lockfile-only"])).toBe(lock);
+});
+
 it.each([
   { what: "is not needed", dependencies: { x: "^1.0.0" }, junk: {} },
   {

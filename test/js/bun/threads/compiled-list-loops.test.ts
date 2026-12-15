@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { join } from "node:path";
+import { expectCompiledRaceToPrint } from "./schedules";
 
 const fixture = join(import.meta.dir, "compiled-list-loops-fixture.js");
 
@@ -324,3 +325,48 @@ describe("a loop holds a shared list only if nothing in it may lock or leave", (
     if (!holds) expect(await resumesBursts(test, "other")).toBe(true);
   });
 });
+
+test.concurrent.each([
+  ["empties a list", "[]", "for (let i = 0; i < 200; i++) held.push(1); while (held.length) held.shift();"],
+  [
+    "resizes a view",
+    "new Uint8Array(new ArrayBuffer(0, { maxByteLength: 1 << 16 }))",
+    "held.buffer.resize(200); for (let i = 0; i < 9000; i++) held[i % 200] = 1; held.buffer.resize(0);",
+  ],
+])(
+  "loops over entries, rows and iterables find only elements while another thread %s",
+  (_, holder, change) =>
+    expectCompiledRaceToPrint(
+      {
+        "main.mjs": `
+      const word = new Int32Array(new SharedArrayBuffer(8)), held = ${holder}, unknown = JSON.parse("0", () => held);
+      class Cursor {
+        constructor(list) { this.list = list; this.at = 0; }
+        [Symbol.iterator]() { return this; }
+        next() { return { done: this.at >= this.list.length, value: this.list[this.at++] }; }
+      }
+      function values(a) { let bits = 0; for (const v of a) bits |= v; return bits; }
+      function entries(a) { let bits = 0; for (const [i, v] of a.entries()) bits |= v * (i & 1); return bits; }
+      function rows(all) { let bits = 0; for (const row of all) bits |= row[0] * row[99]; return bits; }
+      function sums(all) {
+        let sum = 0.5;
+        for (let j = 0; j < all.length; j++) { const row = all[j]; for (let i = 0; i < row.length; i++) sum += row[i]; }
+        return sum < 0 || sum > 1e6 ? 2 : 0;
+      }
+      function spreads(a) {
+        const [first, ...rest] = new Cursor(a);
+        return first | values(rest) | values([...new Cursor(a)]) | values(new Set(new Cursor(a)));
+      }
+      const writer = new Thread(() => {
+        for (let round = 0; round < 300; round++) { ${change} }
+        Atomics.store(word, 0, 1);
+      });
+      let bits = 1;
+      while (!Atomics.load(word, 0)) bits |= values(unknown) | entries(held) | rows([held, held]) | sums([held, [], held]) | spreads(held);
+      writer.join();
+      console.log(bits);`,
+      },
+      "1\n",
+    ),
+  120_000,
+);

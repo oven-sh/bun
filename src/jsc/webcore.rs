@@ -13,7 +13,9 @@ pub use abort_signal::{
     across_threads::AbortCatchUpTask,
 };
 pub(crate) use abort_signal::{
-    WeakAbortSignal, across_threads::AbortBacklogs, create_common_reason,
+    WeakAbortSignal,
+    across_threads::{AbortBacklogs, FollowedSignals},
+    create_common_reason,
 };
 #[path = "webcore/active_object.rs"]
 mod active_object;

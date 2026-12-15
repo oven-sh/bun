@@ -637,6 +637,39 @@ const cases = {
     assert(count < 100, String(count));
   },
 
+  async "a signal of any() is kept for as long as another thread follows it"() {
+    const shutdown = new AbortController();
+    const ignore = () => {};
+    const withSignal = (job, signal = AbortSignal.any([shutdown.signal])) => new Thread(job, signal).asyncJoin();
+    const listenBriefly = signal => {
+      signal.addEventListener("abort", ignore);
+      signal.removeEventListener("abort", ignore);
+    };
+    const runJobs = async () => {
+      for (let i = 0; i < 150; i++) await withSignal(listenBriefly);
+    };
+    const heard = new Set();
+    const listen = (signal, name) => signal.addEventListener("abort", () => heard.add(name));
+    await withSignal(signal => listen(signal, "listener"));
+    await withSignal(signal => listen(AbortSignal.any([signal]), "any"));
+    await withSignal(signal => {
+      new ReadableStream().pipeTo(new WritableStream(), { signal }).catch(() => heard.add("pipeTo"));
+    });
+    await withSignal(signal =>
+      withSignal(inner => listen(inner, "request"), new Request("http://localhost/", { signal }).signal),
+    );
+    const again = [AbortSignal.any([shutdown.signal])];
+    await withSignal(listenBriefly, again[0]);
+    await runJobs();
+    await withSignal(signal => listen(signal, "again"), again.pop());
+    await runJobs();
+    const count = countSignals();
+    assert(count < 100, String(count));
+    shutdown.abort();
+    for (const end = Date.now() + 20_000; heard.size < 5 && Date.now() < end;) await sleep(1);
+    same([...heard].sort(), ["again", "any", "listener", "pipeTo", "request"]);
+  },
+
   async "a signal stops what another thread does"() {
     const controller = new AbortController();
     const { signal } = controller;

@@ -4,8 +4,8 @@
 //! (listeners, a `fetch()`) is a thread's own, so a thread other than the owner attaches that to a
 //! *stand-in*: a signal of its own, which a task aborts. Of the signal itself it only uses [`State`].
 
-use core::cell::Cell;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::cell::{Cell, RefCell};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::rc::Weak;
 use std::sync::Arc;
 
@@ -26,7 +26,8 @@ use crate::{
 pub(super) struct State {
     /// The JS object has its final `reason`.
     is_published: AtomicBool,
-    has_stand_ins: AtomicBool,
+    /// Only for the owner: as far as it knows, another thread follows it.
+    is_followed_elsewhere: Cell<bool>,
     /// A thread that was told `aborted === false` by a signal that is not its own remembers this until its job ends (`job`). If it adds its
     /// first listener after the abort, it could not know of that, so it gets the event. 0 until there is one. Changed without the
     /// lock: only a thread that has seen it relies on it.
@@ -35,7 +36,71 @@ pub(super) struct State {
 }
 
 #[derive(Default)]
-struct StandIns(Vec<StandInsOfVm>);
+struct StandIns(Vec<StandInsOfVm>, Arc<FollowerCount>);
+
+/// How many stand-ins of a signal are followed. Its owner keeps a signal alive that can abort by itself while someone would notice.
+#[derive(Default)]
+struct FollowerCount(AtomicU32);
+
+impl FollowerCount {
+    const OWNER_WAS_TOLD: u32 = 1 << 31;
+
+    /// True if the owner has to be told.
+    fn add(&self) -> bool {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        self.0.fetch_or(Self::OWNER_WAS_TOLD, Ordering::SeqCst) & Self::OWNER_WAS_TOLD == 0
+    }
+
+    /// The owner is not told, since the sweeper comes here too. It looks when it is told of other signals.
+    fn remove(&self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    /// For the owner. True if there is none, and then the next one tells it again.
+    fn try_reset(&self) -> bool {
+        (self.0)
+            .compare_exchange(Self::OWNER_WAS_TOLD, 0, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+}
+
+/// Those of one VM that have `is_followed_elsewhere`.
+#[derive(Default)]
+pub(crate) struct FollowedSignals(RefCell<Vec<(Weak<AbortSignal>, Arc<FollowerCount>)>>);
+
+/// What a stand-in has.
+pub(super) struct Follower {
+    count: Arc<FollowerCount>,
+    is_counted: Cell<bool>,
+}
+
+#[inline(never)]
+pub(super) fn did_gain_observer(signal: &AbortSignal) {
+    let heap = JsHeap::from_global(VirtualMachine::get().global());
+    if let Some(follower) = signal.links.get().and_then(|it| it.follower.get())
+        && !follower.is_counted.get()
+        && !signal.aborted()
+        && signal.is_followed()
+        && let Some(object) = signal.object(heap)
+        && let Some(original) = EventTarget::original_of(object.base(), heap)
+    {
+        follower.is_counted.set(true);
+        if follower.count.add() {
+            let news = News::Followed(Arc::clone(&follower.count));
+            tell(&Owner::of(original), original, news);
+        }
+    }
+}
+
+#[inline(never)]
+pub(super) fn did_lose_observer(signal: &AbortSignal) {
+    if let Some(follower) = signal.links.get().and_then(|it| it.follower.get())
+        && (signal.aborted() || !signal.is_followed())
+        && follower.is_counted.take()
+    {
+        follower.count.remove();
+    }
+}
 
 struct StandInsOfVm {
     vm: VmHandle,
@@ -89,8 +154,15 @@ impl State {
     }
 
     #[inline]
-    pub(super) fn has_stand_ins(&self) -> bool {
-        self.has_stand_ins.load(Ordering::Relaxed)
+    pub(super) fn is_followed_elsewhere(&self) -> bool {
+        self.is_followed_elsewhere.get()
+    }
+
+    fn new_follower(&self) -> Box<Follower> {
+        let all = self.stand_ins.take().unwrap_or_default();
+        let (count, is_counted) = (Arc::clone(&all.1), Cell::new(false));
+        self.stand_ins.set(Some(all));
+        Box::new(Follower { count, is_counted })
     }
 
     pub(super) fn did_answer(&self, object: JSValue, aborted: bool) {
@@ -283,17 +355,15 @@ impl AbortSignalRef {
         state.with_stand_ins_of(VirtualMachine::get(), |stand_ins| {
             bun_core::handle_oom(stand_ins.by_owner.put(seats::owner(), stand_in.to_js()));
         });
-        let had_stand_ins = state.has_stand_ins.swap(true, Ordering::Relaxed);
+        let _ = stand_in
+            .payload_guard()
+            .links()
+            .follower
+            .set(state.new_follower());
         drop(locker);
         if reason.is_some() {
             let own = stand_in.to_js();
             tell(&Owner::of(own), original.to_js(), News::Aborted(own));
-            return stand_in;
-        }
-        // The owner keeps a signal alive that can abort by itself, once it knows that someone would notice.
-        if !had_stand_ins {
-            let original = original.to_js();
-            tell(&Owner::of(original), original, News::Followed);
         }
         stand_in
     }
@@ -302,7 +372,7 @@ impl AbortSignalRef {
 enum News {
     /// With the signal or its stand-in, whichever belongs to the thread that is told.
     Aborted(JSValue),
-    Followed,
+    Followed(Arc<FollowerCount>),
 }
 
 /// What one task is to do for a thread. That of a pool may never return to its event loop, so this must not keep signals alive for good.
@@ -345,7 +415,7 @@ fn tell(thread: &Owner, signal: JSValue, news: News) {
 fn read_news(signal: &Strong, news: News) -> Option<Weak<AbortSignal>> {
     let value = match news {
         News::Aborted(own) => own,
-        News::Followed => signal.get(),
+        News::Followed(_) => signal.get(),
     };
     let own = value.payload_in_this_vm(js::from_js_of_any_thread)?;
     if own.aborted() {
@@ -356,7 +426,21 @@ fn read_news(signal: &Strong, news: News) -> Option<Weak<AbortSignal>> {
             own.links().is_in_backlog.set(true);
             Some(Weak::clone(&own.this))
         }
-        News::Followed => None,
+        News::Followed(count) => {
+            own.across_threads.is_followed_elsewhere.set(true);
+            let mut followed = VirtualMachine::get().followed_signals.0.borrow_mut();
+            prune(&mut followed, |(signal, count)| {
+                let Some(signal) = signal.upgrade() else {
+                    return false;
+                };
+                let is_followed = !count.try_reset();
+                signal.across_threads.is_followed_elsewhere.set(is_followed);
+                signal.did_lose_observer();
+                is_followed
+            });
+            followed.push((Weak::clone(&own.this), count));
+            None
+        }
     };
     own.did_gain_observer();
     to_abort

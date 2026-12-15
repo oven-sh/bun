@@ -277,7 +277,7 @@ feature Threads "Thread, Lock, Condition and ThreadLocal"
   cxx-function jsFollowSignal (^|\s)Bun::jsFollowSignal\(
   cxx-function jsCallBeforeThreadCloses (^|\s)Bun::jsCallBeforeThreadCloses\(
   cxx-function SharedLoaderSettings ^<bun_jsc::js_threads::loader::SharedLoaderSettings>::copy_to$
-  cxx-function across_threads ^bun_jsc::webcore::abort_signal::across_threads::(did_create_object|run_backlog|tell)$
+  cxx-function across_threads ^bun_jsc::webcore::abort_signal::across_threads::(did_create_object|did_(gain|lose)_observer|run_backlog|tell)$
   cxx-function on_unhandled_error ^bun_jsc::js_threads::runner::on_unhandled_error$
   cxx-function switch_to ^<bun_jsc::js_threads::seats::Seats>::switch_to$
   cxx-function swap_seat ^bun_runtime::jsc_hooks::swap_seat$

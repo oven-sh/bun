@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir } from "harness";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -1217,4 +1217,49 @@ prints(
     "b.cjs": `if (Thread.current !== first) ran("b"); signal("b"); until("all", 4); Bun.sleepSync(20); require("./a.cjs"); throw 1;`,
   },
   { b: 1 },
+);
+
+prints(
+  "a thread imports a module that was still evaluating its imports when one of them started the thread",
+  {
+    "main.mjs": `
+      globalThis.gate = new Promise(resolve => new Thread(() => (until("sibling"), resolve())));
+      import("./parent.mjs");`,
+    "parent.mjs": `
+      import { thread } from "./starter.mjs";
+      import "./sibling.mjs";
+      signal("parent");
+      print(await thread.asyncJoin());`,
+    "starter.mjs": `
+      await gate;
+      export const thread = new Thread(() => (until("parent"), import("./parent.mjs").then(() => "imported")));
+      signal("started");
+      until("parent waits");
+      require("./other.cjs");
+      new Thread(() => {});`,
+    "sibling.mjs": `signal("sibling"); until("started"); setImmediate(signal, "parent waits");`,
+    "other.cjs": `exports.a = Math.random();`,
+  },
+  "imported",
+);
+
+prints(
+  "starting a thread after a top-level await takes no longer for every earlier load",
+  {
+    "main.mjs": `
+      const path = require.resolve("./starts.cjs");
+      const fastest = [Infinity, Infinity];
+      for (const phase of [0, 1]) {
+        for (let i = 0; i < 200; i++) {
+          await 0;
+          const start = Bun.nanoseconds(), thread = new Thread(() => {});
+          fastest[phase] = Math.min(fastest[phase], Bun.nanoseconds() - start);
+          thread.join();
+        }
+        for (let i = 0; !phase && i < ${isASAN || isDebug ? 100 : 10_000}; i++) require(path), delete require.cache[path];
+      }
+      print(fastest[1] < fastest[0] * 5 + 2000 || fastest);`,
+    "starts.cjs": `new Thread(() => {}).join();`,
+  },
+  true,
 );

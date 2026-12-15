@@ -736,8 +736,8 @@ pub mod registry {
         NotFound,
     }
 
-    /// The registry removed a version that the cached manifest has. The request may have been a
-    /// guess, so the cached one stays, in memory and on disk, until somebody needs the answer.
+    /// The cached manifest is out of date. The request may have been a guess, so the cached one
+    /// stays, in memory and on disk, until somebody needs the answer.
     pub struct Offer {
         pub(crate) expired: PackageManifest,
         pub(crate) answer: Unsaved,
@@ -843,10 +843,10 @@ pub mod registry {
                 temp_dir,
             };
             return Ok(match loaded_manifest {
-                Some(expired) if !answer.manifest.has_every_version_of(&expired) => {
+                Some(expired) => {
                     PackageVersionResponse::Offered(Box::new(Offer { expired, answer }))
                 }
-                _ => PackageVersionResponse::Fresh(answer.save()),
+                None => PackageVersionResponse::Fresh(answer.save()),
             });
         }
 
@@ -1821,16 +1821,6 @@ impl PackageManifest {
     /// Published prerelease versions, oldest first, as sorted at serialization time.
     pub fn prerelease_versions(&self) -> &[Semver::Version] {
         self.pkg.prereleases.keys.get(&self.versions)
-    }
-
-    fn has_every_version_of(&self, other: &PackageManifest) -> bool {
-        // Both are sorted, so one pass is enough.
-        let has_all = |ours: &[Semver::Version], theirs: &[Semver::Version]| {
-            let mut ours = ours.iter();
-            (theirs.iter()).all(|&version| ours.any(|ours| ours.eql(version)))
-        };
-        has_all(self.release_versions(), other.release_versions())
-            && has_all(self.prerelease_versions(), other.prerelease_versions())
     }
 
     /// Like `npm view`: an exact dist-tag name wins, and otherwise the best match for the range.

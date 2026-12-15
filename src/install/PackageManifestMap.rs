@@ -130,6 +130,18 @@ impl PackageManifestMap {
         }
     }
 
+    /// What the registry says now, for a reader that only looks.
+    pub(crate) fn newest_in_memory(
+        &self,
+        name: &[u8],
+        name_hash: PackageNameHash,
+    ) -> Option<&npm::PackageManifest> {
+        match self.hash_map.get(&name_hash)? {
+            Value::Expired(_) => None,
+            _ => self.of_any_age_in_memory(name, name_hash),
+        }
+    }
+
     pub(crate) fn of_any_age_in_memory(
         &self,
         name: &[u8],

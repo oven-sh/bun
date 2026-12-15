@@ -4839,6 +4839,29 @@ it.each([
   expect(await installAndReadLock(String(dir), {}, ["--offline"])).toBe(lock);
 });
 
+it("a wrong guess does not move an offline install to a version that is not in the cache", async () => {
+  const x = { "1.0.0": { dependencies: { z: "^2.0.0" } }, "1.1.0": {} };
+  const z = { "1.0.0": {}, "2.0.0": {}, "1.1.0": {} };
+  const manifests: OrderedManifests = { x, y: { "1.0.0": { dependencies: { z: "^1.0.0" } } }, z };
+  const ordered = await registryWithHolds(manifests);
+  using server = ordered.server;
+  using dir = projectOn(server, { "package.json": { name: "foo", dependencies: { y: "^1.0.0" } } });
+  Object.assign(manifests, { x: { "1.0.0": x["1.0.0"] }, z: { "1.0.0": {}, "2.0.0": {} } });
+  const before = await installAndReadLock(String(dir));
+  const dependencies = { x: "^1.0.0", y: "^1.0.0" };
+  await write(join(String(dir), "package.json"), JSON.stringify({ name: "foo", dependencies }));
+  await installAndReadLock(String(dir));
+
+  await write(join(String(dir), "bun.lock"), before);
+  Object.assign(manifests, { x, z });
+  ordered.hold([{ manifest: "x", until: "/z" }]);
+  const lock = await installAndReadLock(String(dir), { BUN_MANIFEST_CACHE: "1" });
+  expect({ ...instancesOf(lock, "x"), ...instancesOf(lock, "z") }).toEqual({ x: "x@1.1.0", z: "z@1.0.0" });
+
+  await rm(join(String(dir), "bun.lock"));
+  expect(await installAndReadLock(String(dir), {}, ["--offline"])).toBe(lock);
+});
+
 it("a guess behind a row outside its override leaves the cached manifest of a removed version alone", async () => {
   const w = { "1.0.0": { dependencies: { z: "^1.0.0" } }, "1.1.0": {} };
   const z = { "1.0.0": {}, "1.1.0": {} };

@@ -186,7 +186,7 @@ pub fn may_capture_naming_global(
 
 const PLUGIN_FRAME: &[u8] = b"plugin";
 
-/// Code that searches the stack with this pattern throws if `plugin` was called
+/// fastify-plugin searches the stack with this pattern. It throws if `plugin` was called
 /// from a file without an extension, such as an executable.
 pub fn searches_for_plugin_frame(source: &[u8]) -> bool {
     bun_core::strings::contains(source, br"(?:.*\.)?plugin\s")

@@ -364,6 +364,12 @@ For a restricted `RegExp`, `regex.test(text)` and `text.match(regex)` throw on a
 
 A callback passed to `.then()`, or the code after an `await`, runs on the thread that settles the promise. If you `await` a promise that another thread resolves, your function continues on that thread. `AsyncLocalStorage` follows it there.
 
+<Warning>
+  **Don't settle a promise on a thread that then blocks.** The callbacks wait in that thread's queue for as long as it's
+  blocked. If a worker calls `resolve()` and then waits for its next job in `Atomics.wait()` or a `Condition`'s
+  `wait()`, the code that awaits the promise hangs without an error. See [A thread pool](#a-thread-pool).
+</Warning>
+
 In a program with threads, `for await` behaves like `await iterator.next()`. If an async generator calls `enterWith()` after an `await`, the loop keeps its own store, as it does in Node.js. Without threads, the loop continues with the generator's store. For the same reason, `require()` can load some modules with a top-level `for await` that it refuses without threads.
 
 The promises from `asyncJoin()`, `asyncHold()`, `asyncWait()` and `Atomics.waitAsync()` always settle on the thread that asked for them.
@@ -384,6 +390,68 @@ When Bun waits for one of your promises and then needs an object that is kept to
 - `node:stream/iter`, except for its `toReadable()` and `toWritable()`. Its `merge()` can then hang or throw. What `share()` and `broadcast()` return is kept to its thread, where it also reads its source, so code that has moved gets a `ConcurrentAccessError`, and then so do the other consumers. `shareSync()` has no such check: use it on one thread at a time.
 
 When a thread rejects a promise that another thread created, the report of an unhandled rejection can wait for the creator's turn to end. If the creator has ended, it can wait for later threads on the same native thread instead, such as one that keeps computing, or that blocks after it has used promises, callbacks or `bun:ffi`. It never comes if they stay busy or blocked, so add a handler to a promise that outlives its thread.
+
+### A thread pool
+
+This pool hands each result back with `Atomics.waitAsync()`, so the caller continues on its own thread. Its workers block between jobs, so the jobs must be synchronous.
+
+```ts pool.ts icon="/icons/typescript.svg"
+class Pool {
+  #lock = new Lock();
+  #changed = new Condition();
+  #jobs: (() => void)[] = [];
+  #closed = false;
+
+  constructor(size: number) {
+    for (let i = 0; i < size; i++) new Thread(() => this.#work());
+  }
+
+  #work() {
+    for (;;) {
+      const job = this.#lock.hold(() => {
+        while (this.#jobs.length === 0 && !this.#closed) this.#changed.wait(this.#lock);
+        return this.#jobs.shift();
+      });
+      if (!job) return;
+      job();
+    }
+  }
+
+  async run<T>(fn: () => T): Promise<T> {
+    const result = { done: false, failed: false, value: undefined as unknown };
+    const job = () => {
+      try {
+        result.value = fn();
+      } catch (error) {
+        result.value = error;
+        result.failed = true;
+      }
+      Atomics.store(result, "done", true);
+      Atomics.notify(result, "done");
+    };
+    this.#lock.hold(() => {
+      if (this.#closed) throw new Error("The pool is closed");
+      this.#jobs.push(job);
+      this.#changed.notify();
+    });
+    await Atomics.waitAsync(result, "done", false).value;
+    if (result.failed) throw result.value;
+    return result.value as T;
+  }
+
+  // The workers finish the queued jobs and end. Until then they keep the process alive.
+  close() {
+    this.#lock.hold(() => {
+      this.#closed = true;
+      this.#changed.notifyAll();
+    });
+  }
+}
+
+const pool = new Pool(4);
+console.log(await Promise.all([1, 2, 3].map(n => pool.run(() => n * n)))); // [ 1, 4, 9 ]
+pool.close();
+```
 
 ## Modules
 
@@ -598,7 +666,7 @@ A timer that a `"close"` or `"error"` listener starts while its thread is ending
 
 ## Requests, blobs and signals
 
-Any thread can use a `Blob`, `File`, `Bun.file()`, `TextDecoder`, `URLPattern`, `Bun.Glob`, `Bun.CryptoHasher`, `Bun.Archive` or `Bun.S3Client`, and can read the properties of an `Event`. An `EventTarget`, `WebSocket`, `MessagePort`, `Worker`, `HTMLRewriter` or `Bun.Transpiler` is kept to the thread that created it. Each thread has its own `performance` marks and measures.
+Any thread can use a `Blob`, `File`, `Bun.file()`, `TextDecoder`, `URLPattern`, `Bun.Glob`, `Bun.CryptoHasher`, `Bun.Archive` or `Bun.S3Client`, and can read the properties of an `Event`. An `EventTarget`, `WebSocket`, `MessagePort`, `Worker`, `HTMLRewriter`, `Bun.FileSystemRouter` or `Bun.Transpiler` is kept to the thread that created it. Each thread has its own `performance` marks and measures.
 
 The events of `globalThis` are kept to the main thread. On another thread, its `addEventListener()` and `dispatchEvent()` throw a `ConcurrentAccessError`. So does setting `onerror` or `onmessage`.
 

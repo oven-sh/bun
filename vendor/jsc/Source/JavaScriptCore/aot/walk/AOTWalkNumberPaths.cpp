@@ -29,6 +29,7 @@ Reference boxNumberIfNeeded(Walker&, Reference, Origin);
 Reference checkIntegerBeforeLoop(Walker&, Reference value, TypeID tested, Origin, StatisticID counted);
 bool isElementIndex(const BodyIndex&, ValueID);
 bool callsArrayPush(Walker&, const BodyValue& call, Reference list);
+bool isSumTakenByBitOperator(const BodyIndex&, const BodyValue& operation);
 
 static constexpr OpcodeSet operatorsOfNumberPaths = allSums | allBitwiseOperators | allRelations | OpcodeSet { Opcode::Mul, Opcode::Negate, Opcode::StrictEq };
 static constexpr OpcodeSet operatorsThatGiveNumbersOnNumberPaths { Opcode::Add, Opcode::Sub, Opcode::Mul, Opcode::Negate, Opcode::Increment, Opcode::Decrement };
@@ -71,6 +72,33 @@ struct NumberPathInBody {
 
 } // anonymous namespace
 
+static bool isBoxOfFraction(Walker& walker, ValueID value, unsigned joinsLeft = 3)
+{
+    const Code& code = walker.code();
+    while (!code.isConstant(value) && code.at(value).opcode == Opcode::Narrowed)
+        value = code.at(value).operand(0);
+    if (code.isConstant(value))
+        return false;
+    const Operation& operation = code.at(value);
+    if (operation.opcode == Opcode::Box) {
+        ValueID number = operation.valueOperand();
+        return !code.isConstant(number) && code.at(number).representation == Representation::Double && walker.types().at(code.at(number).type).primitives & Primitive::FractionalNumber;
+    }
+    if (operation.opcode != Opcode::Parameter || !joinsLeft)
+        return false;
+    const Block& join = code.at(operation.block());
+    EdgeID first = join.firstEdgeIn();
+    EdgeID second = first ? code.at(first).nextInto() : EdgeID();
+    if (second && code.at(second).nextInto())
+        return false;
+    size_t place = join.placeOfParameter(value);
+    auto armBoxesFraction = [&](EdgeID edge) {
+        std::span<const ValueID> arguments = edge ? code.at(edge).arguments() : std::span<const ValueID>();
+        return place < arguments.size() && arguments[place] && isBoxOfFraction(walker, arguments[place], joinsLeft - 1);
+    };
+    return armBoxesFraction(first) || armBoxesFraction(second);
+}
+
 bool isTaggedNumber(Walker& walker, Reference reference)
 {
     if (!reference || !reference.isValue() || walker.representationOf(reference) != Representation::JSValue)
@@ -78,7 +106,7 @@ bool isTaggedNumber(Walker& walker, Reference reference)
     Type type = walker.types().at(walker.typeOf(reference));
     if (!type.isNumber() || type.isInteger() || !(type.primitives & Primitive::Integer) || type.integers.isEmpty())
         return false;
-    return type.integers.minimum <= Range::int32().maximum && type.integers.maximum >= Range::int32().minimum;
+    return type.integers.minimum <= Range::int32().maximum && type.integers.maximum >= Range::int32().minimum && !isBoxOfFraction(walker, reference.id());
 }
 
 static bool isTakenOnlyByOperatorsOfNumberPath(const BodyIndex& index, const BodyBlock& block, ValueID value)
@@ -518,7 +546,9 @@ static bool buildBitsOfUnknownValues(Walker& walker, const BodyValue& firstOpera
 {
     static constexpr size_t mostValuesChecked = 4;
     static constexpr uint32_t fewestMentionsInGenericVersion = 4;
-    if (!allBitwiseOperators.contains(firstOperator.opcode()) || !walker.isInLoop() || walker.canRestartIteration() || !walker.has(Mechanism::TypedOperations) || !walker.has(Mechanism::UnboxedNumbers) || walker.isUnreachable())
+    static constexpr uint32_t minOperatorsInSums = 3;
+    bool startsWithSum = walker.isInLoop() && isSumTakenByBitOperator(walker.currentBodyIndex(), firstOperator);
+    if ((!startsWithSum && !allBitwiseOperators.contains(firstOperator.opcode())) || !walker.isInLoop() || (!startsWithSum && walker.canRestartIteration() && !walker.copyIsWalkedWhereItsGuardFailed()) || !walker.has(Mechanism::TypedOperations) || !walker.has(Mechanism::UnboxedNumbers) || walker.isUnreachable())
         return false;
     const BodyIndex& index = walker.currentBodyIndex();
     TypeArena& types = walker.types();
@@ -551,11 +581,25 @@ static bool buildBitsOfUnknownValues(Walker& walker, const BodyValue& firstOpera
         tests.append(TestOfNumber { operand, TypeTable::number });
         return true;
     };
+    auto isSumOfKnownNumbers = [&](const BodyValue& sum) {
+        bool takesKnownNumbers = true;
+        sum.forEachOperand([&](ValueID operand, uint32_t) {
+            ValueID written = index.stripCasts(operand);
+            bool isWrittenInteger = !index.isParameter(written) && index.opcodeOf(written) == Opcode::Integer;
+            Reference value = isWrittenInteger || operand.index() >= firstOperator.id().index() ? Reference() : walker.referenceOf(operand);
+            takesKnownNumbers &= isWrittenInteger || (value && value.isRecord() && types.at(walker.typeOf(value)).isNumber());
+        });
+        return takesKnownNumbers;
+    };
+    if (startsWithSum && isSumOfKnownNumbers(firstOperator))
+        return false;
     for (uint32_t place = begin; place < limit; ++place) {
         BodyValue operation = index.value(ValueID(firstValue + place));
         if (operation.opcode() == Opcode::Integer)
             continue;
-        if (!allBitwiseOperators.contains(operation.opcode()))
+        if (binarySumsInNumberPaths.contains(operation.opcode()) && isSumOfKnownNumbers(operation))
+            continue;
+        if (!allBitwiseOperators.contains(operation.opcode()) && !isSumTakenByBitOperator(index, operation))
             break;
         size_t checkedBefore = checked.size();
         uint32_t mentionsBefore = mentionsOfChecked;
@@ -574,10 +618,99 @@ static bool buildBitsOfUnknownValues(Walker& walker, const BodyValue& firstOpera
         if (place == begin && checked.isEmpty())
             return false;
     }
-    if (mentionsOfChecked <= tests.size() || (walker.opensGuesses() ? !shouldOpenGuess(walker, checked[0], TypeTable::number, true, numberOfOperators) : mentionsOfChecked < fewestMentionsInGenericVersion))
+    if (tests.isEmpty() || (startsWithSum ? numberOfOperators < minOperatorsInSums : mentionsOfChecked <= tests.size()) || (walker.opensGuesses() ? !shouldOpenGuess(walker, checked[0], TypeTable::number, true, numberOfOperators) : mentionsOfChecked < fewestMentionsInGenericVersion))
         return false;
     walker.count(StatisticID::BitsOfUnknownValuesChecked);
     SetForScope checksBits(walker.checksBitsOfUnknownValues(), true);
+    return walkStretchBehindTestsOfNumbers(walker, tests.span(), block.id(), begin, end, BlockFrequency::Rare);
+}
+
+static bool buildArithmeticOnUnknownValues(Walker& walker, const BodyValue& firstOperator)
+{
+    static constexpr OpcodeSet arithmetic { Opcode::Add, Opcode::Sub, Opcode::Mul, Opcode::Div };
+    static constexpr size_t mostValuesChecked = 12;
+    static constexpr uint32_t maxOperatorsPerStretch = 32;
+    if (!arithmetic.contains(firstOperator.opcode()) || !walker.isInLoop() || walker.canRestartIteration() || !walker.has(Mechanism::TypedOperations) || !walker.has(Mechanism::UnboxedNumbers) || walker.isUnreachable())
+        return false;
+    const BodyIndex& index = walker.currentBodyIndex();
+    TypeArena& types = walker.types();
+    BodyBlock block = index.block(index.blockOf(firstOperator.id()));
+    uint32_t firstValue = block.firstValue().index();
+    uint32_t begin = firstOperator.id().index() - firstValue;
+    uint32_t limit = limitOfStretchOfNumbers(walker, block);
+    uint32_t end = begin;
+    uint32_t numberOfOperators = 0;
+    Vector<Reference, mostValuesChecked> checked;
+    Vector<TestOfNumber, mostValuesChecked> tests;
+    auto isNumberOfStretch = [&](ValueID operand) {
+        return operand.index() >= firstOperator.id().index();
+    };
+    auto isNumberOrBigInt = [&](ValueID operand) {
+        if (isNumberOfStretch(operand))
+            return true;
+        Reference value = walker.referenceOf(operand);
+        TypeID type = value && value.isRecord() ? walker.typeOf(value) : TypeID();
+        return type && !isNeverType(type) && (types.at(type).hasOnlyPrimitives(Primitive::Number | Primitive::BigInt) || checked.contains(value));
+    };
+    auto takesNumber = [&](ValueID operand, bool mayTakeAnything) {
+        if (isNumberOfStretch(operand))
+            return true;
+        Reference value = walker.referenceOf(operand);
+        if (!value || !value.isRecord())
+            return false;
+        TypeID type = walker.typeOf(value);
+        if (types.at(type).isNumber() || checked.contains(value))
+            return true;
+        ValueID written = index.stripCasts(operand);
+        bool isReadOfField = !index.isParameter(written) && index.opcodeOf(written) == Opcode::PropGet;
+        if (walker.hasReadHoleAsNaN() && !isReadOfField)
+            return false;
+        bool isLikelyNumber = isNumberOrBigInt(operand) || (mayTakeAnything && types.isUninformative(type));
+        if (!isLikelyNumber || !value.isValue() || !types.overlap(type, TypeTable::number) || walker.representationOf(value) != Representation::JSValue || checked.size() == mostValuesChecked)
+            return false;
+        checked.append(value);
+        tests.append(TestOfNumber { operand, TypeTable::number });
+        return true;
+    };
+    for (uint32_t place = begin; place < limit; ++place) {
+        BodyValue operation = index.value(ValueID(firstValue + place));
+        Opcode opcode = operation.opcode();
+        if (opcode == Opcode::Integer || opcode == Opcode::Double)
+            continue;
+        if (opcodesThatStateTypes.contains(opcode) && isNumberOfStretch(operation.operand(0)))
+            continue;
+        if (!arithmetic.contains(opcode) || numberOfOperators == maxOperatorsPerStretch)
+            break;
+        size_t checkedBefore = checked.size();
+        bool mayTakeAnything = opcode != Opcode::Add || isNumberOrBigInt(operation.operand(0)) || isNumberOrBigInt(operation.operand(1));
+        if (!takesNumber(operation.operand(0), mayTakeAnything) || !takesNumber(operation.operand(1), mayTakeAnything)) {
+            checked.shrink(checkedBefore);
+            tests.shrink(checkedBefore);
+            break;
+        }
+        if (place == begin && checked.isEmpty())
+            return false;
+        ++numberOfOperators;
+        end = place + 1;
+    }
+    if (end == begin)
+        return false;
+    static constexpr uint32_t operatorsThatPayForBox = 3;
+    Vector<uint32_t, 32> mentions;
+    mentions.fill(0, end - begin);
+    for (uint32_t place = begin; place < end; ++place) {
+        index.value(ValueID(firstValue + place)).forEachOperand([&](ValueID operand, uint32_t) {
+            if (isNumberOfStretch(operand))
+                ++mentions[operand.index() - firstValue - begin];
+        });
+    }
+    uint32_t numberOfBoxes = 0;
+    for (uint32_t place = begin; place < end; ++place) {
+        uint32_t uses = index.useCount(ValueID(firstValue + place));
+        numberOfBoxes += uses == BodyIndex::maxCountedUses || uses > mentions[place - begin];
+    }
+    if (numberOfOperators < operatorsThatPayForBox * numberOfBoxes || !shouldOpenGuess(walker, checked[0], TypeTable::number, true, numberOfOperators))
+        return false;
     return walkStretchBehindTestsOfNumbers(walker, tests.span(), block.id(), begin, end, BlockFrequency::Rare);
 }
 
@@ -589,7 +722,7 @@ bool buildArmsInFrontOfTypedFormsOfItsOpcodes(Walker& walker, const BodyValue& v
         return true;
     if (!walker.opensGuesses())
         return false;
-    return buildNumberPath(walker, value) || (allRelations.contains(value.opcode()) && buildComparisonAfterUndefinedTests(walker, value));
+    return buildNumberPath(walker, value) || buildArithmeticOnUnknownValues(walker, value) || (allRelations.contains(value.opcode()) && buildComparisonAfterUndefinedTests(walker, value));
 }
 
 static bool isPushedOntoArray(Walker& walker, const BodyValue& call, ValueID pushed)

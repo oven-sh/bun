@@ -239,14 +239,25 @@ private:
         if (type.objects == LinkType::Objects::Layout)
             return m_holders.quickGet(type.layout.index());
         auto added = m_holderTypes.add(keyOfType(type), false);
-        if (added.isNewEntry) {
-            bool names = false;
+        if (!added.isNewEntry)
+            return added.iterator->value;
+        bool names = false;
+        if (LinkType ofFamily = typeOfLostFamily(type); ofFamily.layout != type.layout)
+            names = mayBeHolder(ofFamily);
+        else {
             m_flow.forEachLayoutOf(type, [&](LayoutID layout) {
                 names |= m_holders.quickGet(layout.index());
             });
-            added.iterator->value = names;
         }
-        return added.iterator->value;
+        m_holderTypes.set(keyOfType(type), names);
+        return names;
+    }
+
+    LinkType typeOfLostFamily(LinkType type) const
+    {
+        if (type.objects == LinkType::Objects::Lost && type.layout)
+            type.layout = LayoutID(m_flow.unitedLayouts.representativeWithoutShortening(type.layout.index()));
+        return type;
     }
 
     static uint64_t keyOfType(const LinkType& type)
@@ -257,7 +268,7 @@ private:
 
     void dropListsOfHolders(const LinkType& type)
     {
-        if (!m_typesNamedElsewhere.add(keyOfType(type)).isNewEntry)
+        if (!m_typesNamedElsewhere.add(keyOfType(typeOfLostFamily(type))).isNewEntry)
             return;
         m_flow.forEachLayoutOf(type, [&](LayoutID layout) {
             if (!m_holders.quickGet(layout.index()))

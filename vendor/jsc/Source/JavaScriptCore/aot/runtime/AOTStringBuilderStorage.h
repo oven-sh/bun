@@ -69,6 +69,8 @@ public:
     bool tryAppendAsLatin1(const JSString*);
     bool holdsWideText() const { return !m_segments.isEmpty(); }
     bool tryExtendWideText(std::span<const char16_t> units, uint32_t position);
+    bool canExtendWideText() const;
+    void didWriteUnits(const char16_t* end);
 
     Latin1Character* reserve(JSGlobalObject*, size_t length);
     Latin1Character* tryReserve(size_t length);
@@ -194,6 +196,14 @@ struct StackStringBuilder {
     static constexpr size_t capacity = 128;
     static constexpr size_t maxBytesWrittenPastLimit = 16;
     static constexpr uint32_t minLengthAppendedByReference = StringBuilderStorage::minLengthAppendedByReference;
+    static constexpr int32_t maxLengthWidenedByStub = 16;
+
+    // Lies in the buffer once the text has left it. The stubs write UTF-16 units at `end` while the cursor is at `cursor`, or a short Latin-1 text behind it.
+    struct RoomForUnits {
+        char16_t* end;
+        char16_t* limit;
+        Latin1Character* cursor;
+    };
 
     static constexpr size_t maxFurtherStrings = capacity / sizeof(JSString*);
     static constexpr size_t maxLengthOfHeldStrings = StringBuilderStorage::minLengthAdoptedByFinish;
@@ -210,6 +220,14 @@ struct StackStringBuilder {
     Latin1Character* holdOneString(JSString*);
     Latin1Character* tryHoldFurtherString(JSString*, const Latin1Character* cursor);
     Latin1Character* tryAppendWide(const JSString&, Latin1Character* cursor);
+    Latin1Character* tryAppendUnits(std::span<const char16_t>, const Latin1Character* cursor);
+    RoomForUnits& roomForUnits() LIFETIME_BOUND
+    {
+        ASSERT(!isOnStack() && !holdsStrings());
+        return *reinterpret_cast<RoomForUnits*>(buffer);
+    }
+    void takeUnitsFromRoom();
+    void makeRoomForUnits();
     void didChangeLengthOutsideBuffer();
     JSString* joinHeldStrings(JSGlobalObject*);
     JSString* toString(JSGlobalObject*, Instance&, const Latin1Character* cursor);
@@ -226,6 +244,7 @@ struct StackStringBuilder {
     Latin1Character buffer[capacity + maxBytesWrittenPastLimit];
 };
 
+static_assert(sizeof(StackStringBuilder::RoomForUnits) <= StackStringBuilder::capacity);
 static_assert(!(OBJECT_OFFSETOF(StackStringBuilder, buffer) % sizeof(JSString*)) && !(StackStringBuilder::maxBytesWrittenPastLimit % sizeof(JSString*)));
 
 static_assert(std::is_trivially_default_constructible_v<StackStringBuilder> && !(sizeof(StackStringBuilder) % sizeof(void*)));

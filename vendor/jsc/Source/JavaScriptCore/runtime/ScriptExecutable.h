@@ -155,6 +155,7 @@ public:
 private:
     friend class ExecutableBase;
     void prepareForExecutionImpl(VM&, JSFunction*, JSScope*, CodeSpecializationKind, CodeBlock*&);
+    void createCodeBlock(VM&, JSFunction*, JSScope*, CodeSpecializationKind, CodeBlock*&);
 
     NODELETE bool hasClearableCode() const;
 

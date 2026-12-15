@@ -838,6 +838,7 @@ ALWAYS_INLINE void Encoder::encodeBlockUnder(Block* block)
     RELEASE_ASSERT(!label.isSet());
 
     m_block = block;
+    m_callThatLeftFlags = nullptr;
     label = m_jit.label();
     if (place.isRare() && !m_proc.m_rareCodeStart.isSet() && !m_isAmongOtherCode && !m_proc.traits().fallsIntoWhatLiesBehind) {
         m_proc.m_rareCodeStart = label;
@@ -1038,6 +1039,69 @@ static NEVER_INLINE PatchOperation* findCalleeThatDoesMoveOutOfResultItself(cons
     WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
 }
 
+bool Encoder::keepsFlagsUpToTerminator(const Step* call) const
+{
+    const BlockSteps& stepsOfBlock = stepsOf(m_block);
+    WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
+    const Step* const end = m_steps + stepsOfBlock.end;
+    if (call < m_steps + stepsOfBlock.begin || call >= end || stepsOfBlock.beginOfEdgeMoves < stepsOfBlock.endOfEdgeMoves)
+        return false;
+    for (const Step* step = call + 1; step < end; ++step) {
+        switch (step->kind) {
+        case StepKind::Move:
+        case StepKind::Reload:
+        case StepKind::Save:
+            continue;
+        case StepKind::Execute:
+            if (step->operation->opcode() == Trunc)
+                continue;
+            return false;
+        case StepKind::Materialize:
+        case StepKind::Swap:
+        case StepKind::KeepPointer:
+            return false;
+        }
+    }
+    WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
+    return true;
+}
+
+void Encoder::joinTestOfResult(const Step& step, PatchOperation* call)
+{
+    Operation* terminator = m_block->last();
+    if ((terminator->opcode() != Patch && terminator->opcode() != Branch) || !keepsFlagsUpToTerminator(&step))
+        return;
+    if (call->calleeMayTestResult() && terminator->opcode() == Patch) {
+        auto* test = static_cast<PatchOperation*>(terminator);
+        if (!test->branchesOnTruthOfOperand() || test->operands()[0] != call)
+            return;
+        call->setCalleeTestsResult(true);
+        test->setFlagsAreSetByLastCall(true);
+        return;
+    }
+    if (isX86_64() && call->leavesTestOfResultInFlags() && terminator->opcode() == Branch)
+        m_callThatLeftFlags = call;
+}
+
+std::optional<MacroAssembler::RelationalCondition> Encoder::conditionLeftInFlagsByCall(const Step& step, const Operation* predicate) const
+{
+    if (step.operation != m_block->last())
+        return std::nullopt;
+    MacroAssembler::RelationalCondition condition = MacroAssembler::NotEqual;
+    if (isFused(predicate) && (predicate->opcode() == Equal || predicate->opcode() == NotEqual) && inlineChildWithoutCheck(predicate, 1)->isInt(0)) {
+        if (predicate->opcode() == Equal)
+            condition = MacroAssembler::Equal;
+        predicate = inlineChildWithoutCheck(predicate, 0);
+    }
+    if (predicate->type() != Int32)
+        return std::nullopt;
+    if (predicate->opcode() == Trunc)
+        predicate = inlineChildWithoutCheck(predicate, 0);
+    if (predicate != m_callThatLeftFlags)
+        return std::nullopt;
+    return condition;
+}
+
 void Encoder::encodeSteps(uint32_t begin, uint32_t end)
 {
     auto executesStore = [](const Step& candidate) {
@@ -1234,8 +1298,11 @@ ALWAYS_INLINE_INTO_OTHER_FILES void Encoder::encodeExecuteInline(const Step& ste
 
     case Patch: {
         PatchOperation* patch = operation->as<PatchOperation>();
-        if (!patch->onlyKeepsChildrenAlive)
+        if (!patch->onlyKeepsChildrenAlive) {
+            if (patch->calleeMayTestResult() || patch->leavesTestOfResultInFlags())
+                joinTestOfResult(step, patch);
             encodePatch(step, patch);
+        }
         return;
     }
 

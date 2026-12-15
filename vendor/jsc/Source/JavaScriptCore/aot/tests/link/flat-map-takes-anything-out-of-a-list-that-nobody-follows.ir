@@ -8,11 +8,11 @@
 #   [0, 1].flatMap(pick)[0];  [0, 1].flatMap(followed)[0];  [0, 1].flatMap(made)[0];  [0, 1].flatMap(either)[0];
 # What a plain function returns to `new` counts only if it is an object: of `anything` the objects that nobody has seen are left, without the primitives.
 # While the row looked into the lists that have a site and into nothing else, the first read was proven to give undefined or an object, and `typeof v === "number"` behind it was folded away: 900 | 0.
-# The other three say that the first is not empty-handed: the elements of a list in sight are followed, and an object of the program that is no list is stored as it is.
+# The other three say that the first is not empty-handed: the elements of a list in sight are followed and the list itself is not among them, and an object of the program that is no list is stored as it is.
 # Five strangers meet in what `either` answers with, one more than a set takes, so the last of the three stores a lost value: no layout of the program is written below Array, so it is no list.
 # RUN: link accesses mechanisms=all
 # CHECK-NOT: read f0 v18
-# CHECK: read f0 v23 proven=undefined|string|Array
+# CHECK: read f0 v23 proven=undefined|string
 # CHECK-NEXT: read f0 v28 proven=undefined|L2
 # CHECK-NEXT: read f0 v33 proven=undefined|L0|L1|L3|L4|L5
 

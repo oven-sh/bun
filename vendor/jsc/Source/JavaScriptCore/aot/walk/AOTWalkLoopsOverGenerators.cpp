@@ -267,7 +267,6 @@ GeneratorStepCheck checkLeftToStepOf(Walker& walker, Reference generator)
 
 Reference buildStepOfGenerator(Walker& walker, Reference generator, ResumeMode mode, Reference sent, GeneratorStepCheck check, Origin origin)
 {
-    RELEASE_ASSERT(check != GeneratorStepCheck::None);
     if (walker.isUnreachable())
         return { };
     BuilderForGenerators builder(walker, origin);

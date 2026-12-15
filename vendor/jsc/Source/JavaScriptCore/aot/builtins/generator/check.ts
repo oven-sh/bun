@@ -734,6 +734,7 @@ function needsText(role: OperandRole): boolean {
     case "WorkerEntryPath":
     case "DescribedWhenRefused":
     case "ContentsOfContentsAreOnlyStored":
+    case "ArraysAmongContentsAreFlattened":
     case "KeepsWhatCanBeReached":
     case "PrivateFieldsAreCompared":
       return false;

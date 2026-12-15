@@ -38,6 +38,35 @@
 
 namespace WTF {
 
+RefPtr<StringImpl> tryMakeStringImplFromParts(std::span<const StringPart> parts)
+{
+    uint64_t length = 0;
+    bool is8Bit = true;
+    for (const StringPart& part : parts) {
+        length += part.length;
+        is8Bit &= part.is8Bit;
+    }
+    if (length > String::MaxLength) [[unlikely]]
+        return nullptr;
+
+    auto write = [&]<typename CharacterType>(std::span<CharacterType> destination, void (*StringPartWriters::* writer)(void*, std::span<CharacterType>)) -> RefPtr<StringImpl> {
+        RefPtr result = StringImpl::tryCreateUninitialized(static_cast<size_t>(length), destination);
+        if (!result || !destination.data())
+            return result;
+        for (const StringPart& part : parts) {
+            if (part.writers)
+                (part.writers->*writer)(part.adapter, destination);
+            else
+                part.text.getCharacters(destination);
+            destination = destination.subspan(part.length);
+        }
+        return result;
+    };
+    if (is8Bit)
+        return write(std::span<Latin1Character> { }, &StringPartWriters::writeLatin1);
+    return write(std::span<char16_t> { }, &StringPartWriters::writeUTF16);
+}
+
 // Construct a string with UTF-16 data.
 String::String(std::span<const char16_t> characters)
     : m_impl(characters.data() ? RefPtr { StringImpl::create(characters) } : nullptr)

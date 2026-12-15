@@ -1015,6 +1015,8 @@ private:
     static std::optional<CodeGenerator::WideLanes> lanesOfView(TypedArrayType);
     void findLanes();
     bool findTests();
+    std::optional<size_t> findJoinOfChoice(size_t place);
+    bool classifyChoice(ValueID parameter);
     std::optional<int64_t> stepOf(ValueID) const;
     std::optional<int64_t> stepOfResult(const Operation&) const;
     bool isConsecutive(ValueID position) const { return stepOf(position) == 1; }
@@ -1176,18 +1178,74 @@ void WideLoopFinder::findLanes()
         m_found.lanes = m_reduced.isEmpty() && m_found.sums.isEmpty() ? *widest : std::max(*widest, CodeGenerator::WideLanes::Words);
 }
 
+std::optional<size_t> WideLoopFinder::findJoinOfChoice(size_t place)
+{
+    static constexpr OpcodeSet orders { Opcode::Less, Opcode::LessEq, Opcode::Greater, Opcode::GreaterEq };
+    BlockID from = m_loop.turn[place];
+    const Terminator& branch = m_code.at(from).terminator;
+    ValueID test = branch.conditionOperand();
+    if (isInvariant(test) || !orders.contains(at(test).opcode) || at(test).form() != OperatorForm::Integers)
+        return std::nullopt;
+    std::array<const Edge*, 2> ways { &m_code.at(branch.taken()), &m_code.at(branch.notTaken()) };
+    size_t next = place + 1;
+    for (; next < m_loop.turn.size() && next <= place + ways.size(); ++next) {
+        BlockID side = m_loop.turn[next];
+        const Block& block = m_code.at(side);
+        auto way = std::ranges::find(ways, side, [](const Edge* edge) { return edge->to; });
+        if (way == ways.end() || m_generator.onlyPredecessorOf(side) != from || !block.parameters().empty() || block.terminator.kind != TerminatorKind::Jump)
+            break;
+        if (std::ranges::any_of(m_code.valuesOf(side), [&](ValueID value) { return isAccessOfView(at(value)) || isAccessOfList(at(value)); }))
+            return std::nullopt;
+        *way = &m_code.at(block.terminator.next());
+    }
+    if (next == place + 1 || next == m_loop.turn.size())
+        return std::nullopt;
+    BlockID join = m_loop.turn[next];
+    std::span<const ValueID> parameters = m_code.at(join).parameters();
+    if (ways[0]->to != join || ways[1]->to != join || parameters.empty())
+        return std::nullopt;
+    unsigned numberOfEdges = 0;
+    m_code.forEachIncomingEdgeUnsealed(join, [&](const Edge&) {
+        ++numberOfEdges;
+    });
+    if (numberOfEdges != ways.size())
+        return std::nullopt;
+    for (size_t index = 0; index < parameters.size(); ++index)
+        m_found.choices.append({ parameters[index], test, ways[0]->arguments()[index], ways[1]->arguments()[index] });
+    m_tests.append(test);
+    return next;
+}
+
+bool WideLoopFinder::classifyChoice(ValueID parameter)
+{
+    const CodeGenerator::WideChoice* choice = m_found.choiceOf(parameter);
+    if (!choice || m_found.lanes != CodeGenerator::WideLanes::Words || !isInteger(representationOf(parameter)))
+        return false;
+    auto isOrdered = [&](ValueID number) {
+        return isIntegerOperand(number) && m_generator.typeOf(number).integers.isSubsetOf(Range { std::numeric_limits<int32_t>::min(), std::numeric_limits<int32_t>::max() });
+    };
+    const Operation& test = at(choice->test);
+    return isOrdered(test.leftOperand()) && isOrdered(test.rightOperand()) && isIntegerOperand(choice->whenTrue) && isIntegerOperand(choice->whenFalse);
+}
+
 bool WideLoopFinder::findTests()
 {
     for (size_t place = 0; place < m_loop.turn.size(); ++place) {
         const Block& block = m_code.at(m_loop.turn[place]);
         const Terminator& terminator = block.terminator;
-        if (!block.parameters().empty())
+        if (!block.parameters().empty() && !m_found.choiceOf(block.parameters()[0]))
             return false;
         BlockID next = place + 1 < m_loop.turn.size() ? m_loop.turn[place + 1] : m_head;
         if (terminator.kind == TerminatorKind::Jump) {
             if (m_code.at(terminator.next()).to != next)
                 return false;
             continue;
+        }
+        if (terminator.kind == TerminatorKind::Branch) {
+            if (std::optional<size_t> join = findJoinOfChoice(place)) {
+                place = *join - 1;
+                continue;
+            }
         }
         if (terminator.kind != TerminatorKind::Branch || m_code.at(terminator.taken()).to != next || next == m_head)
             return false;
@@ -1469,8 +1527,13 @@ std::optional<CodeGenerator::WideLoop> WideLoopFinder::find()
 {
     if (!findTests() || !findParameters())
         return std::nullopt;
-    for (BlockID block : m_loop.turn)
+    for (BlockID block : m_loop.turn) {
+        for (ValueID parameter : m_code.at(block).parameters()) {
+            if (m_found.choiceOf(parameter))
+                m_values.append(parameter);
+        }
         m_values.append(m_code.valuesOf(block));
+    }
     findLanes();
     Vector<ValueID, 16> ofReductions;
     bool hasStored = false;
@@ -1478,6 +1541,12 @@ std::optional<CodeGenerator::WideLoop> WideLoopFinder::find()
         const Operation& operation = at(value);
         if (operation.opcode == Opcode::LoopHint || operation.opcode == Opcode::GetOwnDoubleIndex || m_tests.contains(value) || isOfSum(value))
             continue;
+        if (operation.opcode == Opcode::Parameter) {
+            if (!classifyChoice(value))
+                return std::nullopt;
+            m_found.computed.append(value);
+            continue;
+        }
         static constexpr OpcodeSet indexOperations { Opcode::Narrowed, Opcode::Increment, Opcode::Decrement, Opcode::Add, Opcode::Sub, Opcode::WidenInteger, Opcode::NarrowInteger };
         if (indexOperations.contains(operation.opcode) && isInteger(operation.representation)) {
             std::optional<int64_t> step = stepOfResult(operation);
@@ -1745,9 +1814,33 @@ LValue CodeGenerator::loadWords(TypedPointer element, TypedArrayType type, unsig
     RELEASE_ASSERT_NOT_REACHED();
 }
 
+LValue CodeGenerator::emitWideChoice(WideLoop& wide, const WideChoice& choice, unsigned group)
+{
+    VectorOutput vectors(m_out);
+    unsigned lanes = lanesOfVector(wide.lanes);
+    auto compute = [&](Opcode opcode, LValue left, LValue right) {
+        return vectors.computeIntegers(opcode, lanes, left, right);
+    };
+    const Operation& test = code().at(choice.test);
+    LValue left = wideInteger(wide, test.leftOperand(), group);
+    LValue right = wideInteger(wide, test.rightOperand(), group);
+    if (test.opcode == Opcode::Less || test.opcode == Opcode::GreaterEq)
+        std::swap(left, right);
+    LValue isGreater = vectors.compareWords(left, right);
+    LValue whenGreater = wideInteger(wide, choice.whenTrue, group);
+    LValue otherwise = wideInteger(wide, choice.whenFalse, group);
+    if (test.opcode == Opcode::LessEq || test.opcode == Opcode::GreaterEq)
+        std::swap(whenGreater, otherwise);
+    return compute(Opcode::BitXor, otherwise, compute(Opcode::BitAnd, isGreater, compute(Opcode::BitXor, whenGreater, otherwise)));
+}
+
 void CodeGenerator::emitWideOperation(WideLoop& wide, size_t place, unsigned group)
 {
     ValueID value = wide.computed[place];
+    if (const WideChoice* choice = wide.choiceOf(value)) {
+        wide.vectors[place] = emitWideChoice(wide, *choice, group);
+        return;
+    }
     const Operation& operation = code().at(value);
     ValueContext context(operation.block(), value, operation, nullptr);
     SetForScope<const OperationContext*> whileEmitting(m_operation, &context);

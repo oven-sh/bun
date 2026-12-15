@@ -601,7 +601,7 @@ static bool isRawIterationNumber(Walker& walker, Reference number)
 
 bool takesBitsOfBoxedPrimitive(Walker&, Opcode, Reference operand);
 
-static bool convertOperandsOfBitOperatorOnce(Walker& walker, Opcode opcode, Origin origin, std::span<Reference> operands, const std::array<bool, 2>& areTakenByOperatorAlone)
+static bool convertOperandsOfBitOperatorOnce(Walker& walker, Opcode opcode, Origin origin, std::span<Reference> operands, const std::array<bool, 2>& areTakenByOperatorAlone, const std::array<bool, 2>& areTakenBySeveralOperators)
 {
     TypeArena& types = walker.types();
     for (Reference operand : operands) {
@@ -618,8 +618,13 @@ static bool convertOperandsOfBitOperatorOnce(Walker& walker, Opcode opcode, Orig
         bool isMasked = opcode == Opcode::BitAnd && isMaskOfLowestBitsOfInt32(types.at(walker.typeOf(operands[1 - operandIndex])));
         if (isMasked && (!walker.isInLoop() || (areTakenByOperatorAlone[operandIndex] && isRawIterationNumber(walker, number))))
             continue;
-        if (opcode != Opcode::BitNot && !type.isNumber() && walker.representationOf(number) == Representation::JSValue && type.hasOnlyPrimitives(Primitive::NumberLike))
+        if (opcode != Opcode::BitNot && !type.isNumber() && walker.representationOf(number) == Representation::JSValue && type.hasOnlyPrimitives(Primitive::NumberLike)) {
+            if (!areTakenBySeveralOperators[operandIndex])
+                continue;
+            operands[operandIndex] = buildOperatorInNumberForms(walker, Opcode::BitOr, number, integerInNumberForms(walker, 0), origin);
+            hasConverted = true;
             continue;
+        }
         hasConverted = true;
         if (takesBitsOfBoxedPrimitive(walker, Opcode::BitOr, number)) {
             operands[operandIndex] = buildOperatorInNumberForms(walker, Opcode::BitOr, number, integerInNumberForms(walker, 0), origin);
@@ -767,9 +772,12 @@ static bool buildBitOperator(Walker& walker, const BodyValue& value, OperandsInN
     std::array<Reference, 2> taken { operands[0].reference, operands[1].reference };
     std::span<Reference> takenByOperator = std::span(taken).first(numberOfOperands);
     std::array<bool, 2> areTakenByOperatorAlone { };
-    for (uint32_t operandIndex = 0; operandIndex < numberOfOperands; ++operandIndex)
+    std::array<bool, 2> areTakenBySeveralOperators { };
+    for (uint32_t operandIndex = 0; operandIndex < numberOfOperands; ++operandIndex) {
         areTakenByOperatorAlone[operandIndex] = walker.currentBodyIndex().onlyUsingValue(operands[operandIndex].written) == value.id();
-    takesOtherOperands |= convertOperandsOfBitOperatorOnce(walker, opcode, origin, takenByOperator, areTakenByOperatorAlone);
+        areTakenBySeveralOperators[operandIndex] = isFieldReadForSeveralBitOperators(walker, operands[operandIndex].written);
+    }
+    takesOtherOperands |= convertOperandsOfBitOperatorOnce(walker, opcode, origin, takenByOperator, areTakenByOperatorAlone, areTakenBySeveralOperators);
     if (!takesOtherOperands)
         return false;
     return buildOnOperandsInNumberOperators(walker, value, takenByOperator);
@@ -915,6 +923,53 @@ static bool buildRelationWithNumberRoundedInFrontOfLoop(Walker& walker, const Bo
     return false;
 }
 
+static std::optional<int64_t> findRemainderOfCounter(Walker& walker, const BodyIndex& index, ValueID value, int64_t divisor, unsigned depth = 0)
+{
+    constexpr unsigned deepestLoop = 3;
+    constexpr int64_t greatestStep = 1 << 16;
+    value = index.stripCasts(value);
+    if (!value || depth > deepestLoop)
+        return std::nullopt;
+    auto remainderOf = [&](int64_t integer) {
+        return (integer % divisor + divisor) % divisor;
+    };
+    auto isSmallInteger = [&](ValueID written) {
+        return written && !index.isParameter(written) && index.opcodeOf(written) == Opcode::Integer && std::abs(index.value(written).as<Opcode::Integer>().integer()) <= std::numeric_limits<int32_t>::max();
+    };
+    if (!index.isParameter(value))
+        return isSmallInteger(value) ? std::optional(remainderOf(index.value(value).as<Opcode::Integer>().integer())) : std::nullopt;
+    BlockID head = index.blockOf(value);
+    LoopID loop = index.loopOf(head);
+    if (!loop || index.loop(loop).head != head || index.hasIrreducibleFlow() || index.isEnteredByHandlerEdge(head))
+        return std::nullopt;
+    uint32_t place = value.index() - index.block(head).firstParameter().index();
+    std::optional<int64_t> remainder;
+    for (const BodyIncomingEdge& edge : walker.incomingEdgesOf(index, head)) {
+        std::span<const ValueID> arguments = edge.target.arguments();
+        ValueID passed = place < arguments.size() ? index.stripCasts(arguments[place]) : ValueID();
+        if (!passed)
+            return std::nullopt;
+        if (index.isInLoop(edge.from, loop)) {
+            if (passed == value)
+                continue;
+            if (index.isParameter(passed) || index.opcodeOf(passed) != Opcode::Add || index.stripCasts(index.value(passed).operand(0)) != value)
+                return std::nullopt;
+            ValueID step = index.stripCasts(index.value(passed).operand(1));
+            if (!isSmallInteger(step))
+                return std::nullopt;
+            int64_t stepped = index.value(step).as<Opcode::Integer>().integer();
+            if (stepped <= 0 || stepped > greatestStep || stepped % divisor)
+                return std::nullopt;
+            continue;
+        }
+        std::optional<int64_t> entering = findRemainderOfCounter(walker, index, passed, divisor, depth + 1);
+        if (!entering || remainder.value_or(*entering) != *entering)
+            return std::nullopt;
+        remainder = entering;
+    }
+    return remainder;
+}
+
 int64_t tightenBoundOfSteppedCounter(Walker& walker, const BodyIndex& index, Opcode relation, ValueID counter, int64_t bound)
 {
     constexpr int64_t greatest = std::numeric_limits<int32_t>::max();
@@ -934,9 +989,14 @@ int64_t tightenBoundOfSteppedCounter(Walker& walker, const BodyIndex& index, Opc
     };
     std::optional<int64_t> start;
     std::optional<int64_t> step;
+    bool startsWhereOtherCounterEnds = false;
     for (const BodyIncomingEdge& edge : walker.incomingEdgesOf(index, head)) {
         std::span<const ValueID> arguments = edge.target.arguments();
         ValueID passed = place < arguments.size() ? index.stripCasts(arguments[place]) : ValueID();
+        if (passed && index.isParameter(passed) && !index.isInLoop(edge.from, loop)) {
+            startsWhereOtherCounterEnds = true;
+            continue;
+        }
         if (!passed || index.isParameter(passed))
             return bound;
         std::optional<int64_t>& known = index.isInLoop(edge.from, loop) ? step : start;
@@ -950,6 +1010,12 @@ int64_t tightenBoundOfSteppedCounter(Walker& walker, const BodyIndex& index, Opc
         known = found;
     }
     int64_t last = bound - (relation == Opcode::Less);
+    if (startsWhereOtherCounterEnds) {
+        std::optional<int64_t> remainder = step && *step >= 2 && *step <= greatest ? findRemainderOfCounter(walker, index, counter, *step) : std::nullopt;
+        if (!remainder)
+            return bound;
+        return last - ((last - *remainder) % *step + *step) % *step + (relation == Opcode::Less);
+    }
     if (!start || !step || *step < 2 || last < *start)
         return bound;
     return *start + (last - *start) / *step * *step + (relation == Opcode::Less);

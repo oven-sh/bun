@@ -3474,11 +3474,15 @@ NEVER_INLINE std::unique_ptr<BytecodePattern> byteCompile(YarrPattern& pattern, 
         if (requiredTexts.isEmpty() && !textsBehindRuns.isEmpty()) {
             dataLogLnIf(Options::verboseRegExpCompilation(), "Searches for ", textsBehindRuns.size(), " texts that every match holds once its attempts have come far");
             (*flatProgram)->setRequiredTextsAskedLate(textsBehindRuns);
+            if (auto& program = (*flatProgram)->programThatStepsBackwardByCharacter)
+                program->setRequiredTextsAskedLate(textsBehindRuns);
         }
     }
     if (!requiredTexts.isEmpty()) {
         dataLogLnIf(Options::verboseRegExpCompilation(), "Searches for ", requiredTexts.size(), " texts that every match holds");
         (*flatProgram)->setRequiredTexts(requiredTexts);
+        if (auto& program = (*flatProgram)->programThatStepsBackwardByCharacter)
+            program->setRequiredTexts(requiredTexts);
     }
     if (textOfEveryMatch && ((*flatProgram)->triesOnlyOnce || textOfEveryMatch->isForFirstAttemptOnly) && !(*flatProgram)->isEnteredOutOfLine && !(*flatProgram)->jitCountsTurns && textOfEveryMatch->greatestDistance == RequiredText::unbounded && !textOfEveryMatch->knowsUnitsInFront) {
         // An attempt that comes to the text at a known place fails there sooner than a search ends.
@@ -3609,7 +3613,9 @@ static void validateFlatProgram(BytecodePattern* bytecode, const FlatProgram& pr
     if (auto droppingResult = matchDroppingFrames(bytecode, input, start, droppingOutput.mutableSpan().data()))
         validateFlatProgramResult(program, input, start, { *droppingResult, droppingOutput.span().data() }, { bytecodeResult, bytecodeOutput.span().data() });
 
-    if (const FlatProgram* second = program.programThatFindsEndsOfRuns.get()) {
+    for (const FlatProgram* second : { program.programThatFindsEndsOfRuns.get(), program.programThatStepsBackwardByCharacter.get() }) {
+        if (!second)
+            continue;
         for (FlatMatchPolicy policy : { FlatMatchPolicy::HandsOverEarly, FlatMatchPolicy::RemembersFromStart }) {
             Vector<unsigned, 32> secondOutput(FillWith { }, bytecode->m_offsetsSize, offsetNoMatch);
             JSRegExpResult secondResult = matchFlatProgramWithSurrogates(*second, input, start, secondOutput.mutableSpan().data(), policy);
@@ -3623,7 +3629,9 @@ static void validateFlatProgram(BytecodePattern* bytecode, const FlatProgram& pr
     if (!countingResult || bytecodeResult == JSRegExpResult::ErrorNoMemory)
         return;
     validateFlatProgramResult(program, input, start, { *countingResult, countingOutput.span().data() }, { bytecodeResult, bytecodeOutput.span().data() });
-    if (remainingTurns != bytecodeRemainingTurns) {
+    // In a lookbehind the JIT and the flat program test whether an alternative has room before it begins, and so begin fewer turns than the bytecode, which finds out term by term.
+    bool hasLookbehind = bytecode->m_source.contains("(?<="_s) || bytecode->m_source.contains("(?<!"_s);
+    if (remainingTurns != bytecodeRemainingTurns && !hasLookbehind) {
         dataLogLn("validateRegExpFlatProgram: turns differ at start ", start, ": flat program ", matchLimit - remainingTurns, " interpreter ", matchLimit - bytecodeRemainingTurns);
         dataLogLn("  pattern: ", bytecode->m_source);
         dataLogLn("  subject: ", input);

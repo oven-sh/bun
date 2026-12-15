@@ -38,6 +38,7 @@
 #include "RegExpObject.h"
 #include "RegExpObjectInlines.h"
 #include <wtf/Range.h>
+#include <wtf/SIMDHelpers.h>
 #include <wtf/text/MakeString.h>
 #include <wtf/text/StringSearch.h>
 
@@ -716,6 +717,79 @@ static NEVER_INLINE JSString* removeLeadingOrTrailingSpaces(VM& vm, JSGlobalObje
     return jsSubstringOfResolved(vm, string, left, right - left);
 }
 
+template<typename CharacterType>
+static ALWAYS_INLINE uint64_t characterMatchBits(const CharacterType* characters, CharacterType character)
+{
+    using LaneType = WTF::SameSizeUnsignedInteger<CharacterType>;
+    auto matches = SIMD::equal(SIMD::load(std::bit_cast<const LaneType*>(characters)), SIMD::splat<LaneType>(character));
+    if constexpr (sizeof(CharacterType) == 1) {
+#if CPU(X86_64)
+        return static_cast<uint16_t>(simde_mm_movemask_epi8(simde_uint8x16_to_m128i(matches)));
+#else
+        return simde_vget_lane_u64(simde_vreinterpret_u64_u8(simde_vshrn_n_u16(simde_vreinterpretq_u16_u8(matches), 4)), 0) & 0x1111111111111111ULL;
+#endif
+    } else {
+#if CPU(X86_64)
+        return static_cast<uint16_t>(simde_mm_movemask_epi8(simde_uint16x8_to_m128i(matches))) & 0x5555;
+#else
+        return simde_vget_lane_u64(simde_vreinterpret_u64_u8(simde_vmovn_u16(matches)), 0) & 0x0101010101010101ULL;
+#endif
+    }
+}
+
+template<typename CharacterType>
+static NEVER_INLINE std::optional<size_t> appendRangesBetweenOccurrences(Vector<Range<int32_t>, 64>& ranges, std::span<const CharacterType> input, CharacterType character)
+{
+    constexpr size_t stride = SIMD::stride<WTF::SameSizeUnsignedInteger<CharacterType>>;
+#if CPU(X86_64)
+    constexpr unsigned bitsPerCharacter = sizeof(CharacterType);
+#else
+    constexpr unsigned bitsPerCharacter = sizeof(CharacterType) * 4;
+#endif
+
+    size_t index = WTF::find(input, character);
+    if (index == notFound)
+        return notFound;
+
+    size_t startIndex = 0;
+    auto appendUntil = [&](size_t end) ALWAYS_INLINE_LAMBDA {
+        return startIndex >= end || ranges.tryConstructAndAppend(startIndex, end);
+    };
+
+    while (input.size() - index >= stride) {
+        uint64_t bits = characterMatchBits(input.data() + index, character);
+        if (!bits) {
+            index = WTF::find(input, character, index + stride);
+            if (index == notFound) {
+                index = input.size();
+                break;
+            }
+            continue;
+        }
+        do {
+            size_t found = index + std::countr_zero(bits) / bitsPerCharacter;
+            if (!appendUntil(found)) [[unlikely]]
+                return std::nullopt;
+            startIndex = found + 1;
+            bits &= bits - 1;
+        } while (bits);
+        index += stride;
+    }
+
+    for (; index < input.size(); ++index) {
+        if (input[index] != character)
+            continue;
+        if (!appendUntil(index)) [[unlikely]]
+            return std::nullopt;
+        startIndex = index + 1;
+    }
+
+    size_t lastFound = startIndex - 1;
+    if (!appendUntil(input.size())) [[unlikely]]
+        return std::nullopt;
+    return lastFound;
+}
+
 static ALWAYS_INLINE JSString* removeAllUsingRegExpSearch(VM& vm, JSGlobalObject* globalObject, JSString* string, StringView source, RegExp* regExp)
 {
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -728,33 +802,22 @@ static ALWAYS_INLINE JSString* removeAllUsingRegExpSearch(VM& vm, JSGlobalObject
 
     auto genericMatches = [&](VM& vm, auto input, auto pattern) ALWAYS_INLINE_LAMBDA -> size_t {
         ASSERT(!pattern.empty());
-        unsigned startIndex = 0;
         if (pattern.size() == 1) {
-            size_t lastFound = notFound;
-            auto patternCharacter = pattern[0];
-            size_t found;
-            while ((found = WTF::find(input, patternCharacter, startIndex)) != notFound) {
-                if (startIndex < found) {
-                    if (!sourceRanges.tryConstructAndAppend(startIndex, found)) [[unlikely]] {
-                        throwOutOfMemoryError(globalObject, scope);
-                        return notFound;
-                    }
-                }
-                lastFound = found;
-                startIndex = found + 1;
-            }
-            if (lastFound == notFound)
-                return lastFound;
-
-            if (startIndex < sourceLen) {
-                if (!sourceRanges.tryConstructAndAppend(startIndex, sourceLen)) [[unlikely]] {
-                    throwOutOfMemoryError(globalObject, scope);
+            using InputCharacterType = typename decltype(input)::value_type;
+            char16_t character = pattern[0];
+            if constexpr (sizeof(InputCharacterType) == 1) {
+                if (!isLatin1(character))
                     return notFound;
-                }
             }
-            return lastFound;
+            auto lastFound = appendRangesBetweenOccurrences(sourceRanges, input, static_cast<InputCharacterType>(character));
+            if (!lastFound) [[unlikely]] {
+                throwOutOfMemoryError(globalObject, scope);
+                return notFound;
+            }
+            return *lastFound;
         }
 
+        unsigned startIndex = 0;
         AdaptiveStringSearcher<typename decltype(pattern)::value_type, typename decltype(input)::value_type> search(vm.adaptiveStringSearcherTables(), pattern);
         size_t found = search.search(input, startIndex);
         if (found == notFound)

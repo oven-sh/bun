@@ -88,6 +88,7 @@ BitVector namesOfInnerLoopCounters(Walker&, BlockID inputHead, const LoopPreview
 BitVector findParametersCheckedForBits(Walker&, BlockID inputHead, const LoopPreview&, std::span<const Reference> entering);
 Vector<HoistedCounterCheck, 2> findHoistedCounterChecks(Walker&, BlockID inputHead, const LoopPreview&, std::span<const Reference> entering, Vector<HoistedSpeculation, 4>& guesses);
 bool isNumberCarriedBesideTextOrBigInt(const Walker&, Reference enters, TypeID carried);
+bool isOperandOfNumberOperatorInLoop(Walker&, BlockID inputHead, uint32_t position);
 TypeID findCarriedNumberType(Walker&, BlockID inputHead, const LoopPreview&, Reference enters, uint32_t position);
 
 struct HoistedVariableCheck {
@@ -115,6 +116,7 @@ struct NumberThatDivisionsBringRound {
     bool hasCarriedDivisor { false };
     Vector<ValueID, 2> remainders;
 };
+bool isTestedForNoRemainder(Walker&, const BodyValue& division);
 std::optional<NumberThatDivisionsBringRound> findNumberThatDivisionsBringRound(Walker&, BlockID inputHead, uint32_t position, std::span<const TypeID> entering, WhatEntersHead);
 bool operatorsOnBitsAloneBringRound(Walker&, BlockID inputHead, uint32_t position, std::span<const TypeID> entering);
 bool isBinarySearch(Walker&, BlockID inputHead);

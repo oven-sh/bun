@@ -68,6 +68,7 @@ public:
     static constexpr bool isMostlyDeleted(uint32_t alive, uint32_t used) { return used >= minUsedToShrink && alive * 4 < used; }
     static constexpr uint32_t maxCapacityEmptiedByClear = 32;
     static constexpr uint32_t minLargeTableEntries = 512;
+    static constexpr size_t minBytesToGiveBack = 4 * MB;
     static constexpr uint32_t maxCapacityWithShortSlots = 254;
     static constexpr uint32_t maxCapacityWithLongSlots = 3 << 22;
     static constexpr uint32_t maxCapacity = 3 << 26;
@@ -82,6 +83,7 @@ public:
     static_assert(2u << keysShiftWithTags == maxCapacityWithTags);
     static constexpr uint32_t maxCountWithGrowthPlan = 64;
     static constexpr unsigned growthPlansPerValueWidth = maxCountWithGrowthPlan / 2;
+    static constexpr unsigned growthPlansPerKeyWidth = 3 * growthPlansPerValueWidth;
     static constexpr unsigned sizeStepShiftOfGrowthPlan = 56;
     static constexpr unsigned hashBits = 24;
     static constexpr unsigned hashMask = (1u << hashBits) - 1;
@@ -160,9 +162,9 @@ public:
     static void reserveForAdditions(JSGlobalObject*, JSObject* owner, uint64_t remaining, uint64_t finished, uint64_t sizeAtEntry);
     static void ensureInitialTableAllocators(VM&);
     JS_EXPORT_PRIVATE static const uint64_t* growthPlans();
-    static const uint64_t* growthPlansOfWideKeys();
-    using GrowthPlans = std::array<uint64_t, 3 * growthPlansPerValueWidth>;
-    static GrowthPlans makeGrowthPlans(Width key);
+    static const uint64_t* growthPlansFor(Width key) { return growthPlans() + (key == Width::Wide ? growthPlansPerKeyWidth : 0); }
+    using GrowthPlans = std::array<uint64_t, 2 * growthPlansPerKeyWidth>;
+    static GrowthPlans makeGrowthPlans();
     static JSSet* tryCreateSetOfStrings(JSGlobalObject*, std::span<const WriteBarrier<Unknown>> values);
     static JSSet* tryCreateSetOfNumbers(JSGlobalObject*, JSArray*);
     static JSSet* tryCreateSetOfIdentities(JSGlobalObject*, std::span<const WriteBarrier<Unknown>> values);
@@ -651,7 +653,7 @@ private:
     template<SlotKind> uint32_t fillWithNumbers(std::span<const EncodedJSValue>);
     template<SlotKind> uint32_t fillWithIdentities(uintptr_t cageBase, std::span<const WriteBarrier<Unknown>>);
     void append(VM&, JSValue key, unsigned hash, JSValue value);
-    void resolveSubstringKey(JSRopeString*) const;
+    ALWAYS_INLINE bool resolveSubstringAndTryAdd(VM&, JSRopeString* key, JSValue);
     template<SlotKind> ALWAYS_INLINE bool addNumber(VM&, JSValue normalizedNumber, JSValue);
     CompactTable* tryCopyWithWidths(JSGlobalObject*, Width key, Width value, std::optional<uint32_t> capacity = std::nullopt) const;
     std::optional<unsigned> hashIfAbsent(JSValue normalizedKey) const;

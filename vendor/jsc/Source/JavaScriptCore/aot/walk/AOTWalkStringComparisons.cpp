@@ -16,7 +16,9 @@
 #include "JSGlobalObjectFunctions.h"
 #include <array>
 #include <cmath>
+#include <limits>
 #include <optional>
+#include <utility>
 
 namespace JSC { namespace AOT { namespace Typed {
 
@@ -395,6 +397,52 @@ static bool compareSubjectWithTextForStringComparisons(Walker& walker, const Bod
     return true;
 }
 
+static Reference compareCharacterWithUnknownForStringComparisons(Walker& walker, Reference left, Reference right, Origin origin)
+{
+    static constexpr int64_t greatestCodeUnit = std::numeric_limits<char16_t>::max();
+    TypeArena& types = walker.types();
+    Reference character = left;
+    Reference other = right;
+    Reference codeUnit = codePointOfCharacterInSight(walker, character);
+    if (!codeUnit) {
+        std::swap(character, other);
+        codeUnit = codePointOfCharacterInSight(walker, character);
+    }
+    if (!codeUnit || !other.isValue() || textKnownForStrings(walker, other) || !isProvenString(walker, walker.typeOf(character)))
+        return { };
+    Type type = types.at(walker.typeOf(codeUnit));
+    if (!type.isInteger() || type.integers.isEmpty() || type.integers.minimum < 0 || type.integers.maximum > greatestCodeUnit)
+        return { };
+    Type typeOfOther = types.at(walker.typeOf(other));
+    if (!typeOfOther.isJavaScriptValue() || !(typeOfOther.primitives & Primitive::AnyString))
+        return { };
+
+    auto compareWithText = [&](Reference text) -> Reference {
+        Reference length = buildLengthOfString(walker, text, origin);
+        Reference isOneCharacter = length ? buildOperatorForStrings(walker, Opcode::StrictEq, length, integerForStrings(walker, 1), origin) : Reference();
+        Reference answer;
+        bool isBuilt = isOneCharacter && buildArmsForStrings(walker, isOneCharacter, BlockFrequency::Normal, [&](std::span<Reference> results) {
+            Reference unit = buildCodeUnitOfString(walker, text, integerForStrings(walker, 0), origin);
+            results[0] = unit ? buildOperatorForStrings(walker, Opcode::StrictEq, unit, codeUnit, origin) : Reference();
+        }, [&](std::span<Reference> results) {
+            results[0] = booleanForStringComparisons(walker, false);
+        }, std::span<Reference>(&answer, 1));
+        return isBuilt ? answer : Reference();
+    };
+    if (isProvenString(walker, walker.typeOf(other)))
+        return compareWithText(other);
+    Reference isString = buildTypeTestForStrings(walker, other, TypeTable::string, origin);
+    if (!isString)
+        return { };
+    Reference answer;
+    bool isBuilt = buildArmsForStrings(walker, isString, BlockFrequency::Normal, [&](std::span<Reference> results) {
+        results[0] = compareWithText(buildProofBehindTestForStrings(walker, other, isString, OperandIndex::TypeTest::value, origin));
+    }, [&](std::span<Reference> results) {
+        results[0] = booleanForStringComparisons(walker, false);
+    }, std::span<Reference>(&answer, 1));
+    return isBuilt ? answer : Reference();
+}
+
 bool buildEqualityOnStrings(Walker& walker, const BodyValue& value, const InputsOfTypedOperation& inputs)
 {
     Opcode opcode = value.opcode();
@@ -413,6 +461,11 @@ bool buildEqualityOnStrings(Walker& walker, const BodyValue& value, const Inputs
             answer = compareCharactersForStringComparisons(walker, left, right, origin);
         if (!answer)
             answer = askLengthForZeroForStringComparisons(walker, value, origin);
+        if (!answer && opcode == Opcode::StrictEq && walker.isInLoop()) {
+            answer = compareCharacterWithUnknownForStringComparisons(walker, left, right, origin);
+            if (walker.isUnreachable() || walker.hasFailed())
+                return true;
+        }
         if (answer) {
             walker.bind(value.id(), answer);
             return true;

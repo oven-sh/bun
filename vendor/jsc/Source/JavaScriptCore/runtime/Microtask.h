@@ -52,6 +52,7 @@ using MicrotaskIdentifier = ObjectIdentifier<MicrotaskIdentifierType>;
     macro(CompiledModuleImport) \
     macro(CompiledModuleImportSettled) \
     macro(CompiledModuleImportStep) \
+    macro(CompiledModuleLoadStep) \
 
 #else
 #define JSC_FOR_EACH_COMPILED_ASYNC_FUNCTION_INTERNAL_MICROTASK(macro)

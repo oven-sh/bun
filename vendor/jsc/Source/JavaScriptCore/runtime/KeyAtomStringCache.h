@@ -38,6 +38,8 @@ public:
     static constexpr auto capacity = 512;
     using Cache = std::array<JSString*, capacity>;
 
+    KeyAtomStringCache() { }
+
     template<typename Buffer, typename Func>
     JSString* make(VM&, Buffer&, NOESCAPE const Func&);
 
@@ -47,7 +49,7 @@ public:
     }
 
 private:
-    Cache m_cache { };
+    Cache m_cache;
 };
 
 } // namespace JSC

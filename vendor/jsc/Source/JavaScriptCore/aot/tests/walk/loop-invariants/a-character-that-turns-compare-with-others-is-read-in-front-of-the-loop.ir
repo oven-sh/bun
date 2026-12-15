@@ -1,0 +1,73 @@
+# for (const key of words.keys()) if (key !== "" && text[at] === key[0]) count++: text[at], which no turn changes, is read once in front of the loop. It was read in every turn that asked for it, as it stands behind a branch.
+# RUN: walk f1 mechanisms=all
+# CHECK-LABEL: code f1:Body
+# CHECK: = GetStringCodeUnit
+# CHECK: isLoopHead=true
+# CHECK: = GetStringCodeUnit
+# CHECK: = StrictEq {{*}}form=Integers
+
+module m0 path="main.ts" displayPath="main.ts" body=f0
+entry module=m0
+function f0 module=m0 kind=Module flags=[IsChecked] thisType={type=anything} results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0():
+    v0 = NewClosure function=f1
+    v1 = Builtin builtin=Map
+    v2 = Construct v1 calleeName="Map"
+    v3 = PropGet v2 key="set"
+    v4 = String string="ab"
+    v5 = Integer integer=1
+    v6 = Call v3, v2, v4, v5 calleeKey="set" calleeName="words.set"
+    v7 = NewArray v4, v5 contents=anything
+    v8 = Call v3, v2, v7, v5 calleeKey="set" calleeName="words.set"
+    v9 = Call v3, v2, v5, v5 calleeKey="set" calleeName="words.set"
+    v10 = Builtin builtin=GlobalThis
+    v11 = PropGet v10 key="at" [isFreeName]
+    v12 = Convert v11 declared={type=number} illTypedCause=Assertion
+    v13 = String string="cab"
+    v14 = Call v0, -, v13, v2, v12 calleeName="count" [isNeverInlined]
+    PropSet v10, v14 key="answer" mode=Strict
+    v16 = Undefined
+    Return v16
+}
+function f1 name="count" module=m0 flags=[IsChecked, HasExplicitName] length=3 thisType={type=anything} parameters=[{type=undefined|null|string flags=[OmitsNull, OmitsUndefined]}, {type=undefined|null|Map<undefined|null|string, number> flags=[OmitsNull, OmitsUndefined]}, {type=number}] results=[{type=number}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0(v0: undefined|null|string, v1: undefined|null|Map<undefined|null|string, number>, v2: number):
+    v3 = Integer
+    v4 = Convert v3 declared={type=number}
+    v5 = PropGet v1 key="keys"
+    v6 = Call v5, v1 calleeKey="keys" calleeName="words.keys"
+    v7 = Convert v6 declared={type=anything flags=[IsExpected]}
+    v8 = IteratorOpen v7
+    Jump -> next b1(v4)
+  b1(v9: number):
+    LoopHint
+    v11 = IteratorResume v8
+    v12 = ResultAt v11
+    v13 = ResultAt v11 index=1
+    Branch v12 -> taken b2(), notTaken b3()
+  b2():
+    v14 = Convert v9 declared={type=number}
+    Return v14
+  b3():
+    Jump -> next b4()
+  b4() handler=b8():
+    v15 = Convert v13 declared={type=undefined|null|string flags=[IsExpected]}
+    v16 = String string=""
+    v17 = StrictEq v15, v16
+    Branch v17 -> taken b7(v9), notTaken b5()
+  b5() handler=b8():
+    v18 = ElemGet v0, v2
+    v19 = Integer
+    v20 = ElemGet v15, v19
+    v21 = StrictEq v18, v20
+    Branch v21 -> taken b6(), notTaken b7(v9)
+  b6() handler=b8():
+    v22 = Increment v9
+    v23 = Convert v22 declared={type=number}
+    Jump -> next b7(v23)
+  b7(v24: number) handler=b8():
+    Jump -> next b1(v24)
+  b8() role=IterationCleanup subject=v8:
+    v25 = CatchException
+    IteratorClose v8 completion=Throw
+    Rethrow v25
+}

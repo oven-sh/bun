@@ -22,11 +22,6 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
 
 namespace JSC { namespace AOT {
 
-struct StaticsLayout {
-    uint32_t distanceFromArrayProfileToLastArray;
-};
-static_assert(sizeof(StaticsLayout) == 4 && isImageRecord<StaticsLayout>);
-
 struct StaticsRun {
     uint32_t firstWord;
     uint32_t numberOfWords;
@@ -309,6 +304,19 @@ struct ImportChecksRequest {
 };
 static_assert(sizeof(ImportChecksRequest) == 4 && sizeof(ImportChecksRequest::Check) == 8);
 
+struct AccessorsOfLiteralRequest {
+    struct Accessor {
+        // The place of the field in the record of its layout, where the slots are known.
+        uint32_t nameOrField;
+        uint32_t isGetter : 1;
+        uint32_t closureNumber : 31;
+    };
+
+    uint32_t count;
+    Accessor accessors[];
+};
+static_assert(sizeof(AccessorsOfLiteralRequest) == 4 && sizeof(AccessorsOfLiteralRequest::Accessor) == 8);
+
 struct PrefetchRequest {
     struct Step {
         uint32_t name;
@@ -561,7 +569,6 @@ static_assert(sizeof(ThrowSiteWord) == 4);
 static_assert(static_cast<unsigned>(ThrowKind::NullishUpdate) < 1u << 3 && numberOfEnumerators<Typed::Representation> <= 1u << 4);
 
 #define FOR_EACH_AOT_OPERATION_PROGRAM_TABLE(v) \
-    v(staticsLayout, StaticsLayout) \
     v(staticsRuns, StaticsRun) \
     v(staticsRoots, StaticsRange) \
     v(staticsNarrowRoots, StaticsRange) \
@@ -571,6 +578,7 @@ static_assert(static_cast<unsigned>(ThrowKind::NullishUpdate) < 1u << 3 && numbe
     v(namedVariables, uint8_t) \
     v(identifiersByHash, uint32_t) \
     v(identifiersOfEngineSymbols, uint32_t) \
+    v(identifiersOfEngineNames, uint32_t) \
     v(keyCellIdentifiers, uint32_t) \
     v(bigIntConstants, uint32_t) \
     v(data, uint64_t) \

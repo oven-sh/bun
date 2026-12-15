@@ -722,7 +722,31 @@ void generateThroughProxy(StubAssembler& jit)
             isDone.append(jit.jump());
             operationAsks.link(&jit);
         }
+        JumpList operationStores;
+        auto loadStoreToTarget = [&] {
+            jit.loadPtr(kept(OBJECT_OFFSETOF(ProxyAccessWords, target)), R0);
+            jit.loadPtr(kept(OBJECT_OFFSETOF(ProxyAccessWords, key)), gprOf(keyCellRegister));
+            jit.load64(kept(OBJECT_OFFSETOF(ProxyAccessWords, storedValue)), gprOf(storedValueByValRegister));
+        };
+        if (isStore) {
+            const GPRReg receiver = gprOf(StubRegister::T9);
+            checkStubOperands(tryReflectSet(), { R0, gprOf(keyCellRegister), gprOf(storedValueByValRegister), receiver });
+            operationStores.append(jit.branchIfNotUndefined(R0));
+            loadStoreToTarget();
+            jit.loadPtr(kept(OBJECT_OFFSETOF(ProxyAccessWords, proxy)), receiver);
+            jit.callStub(tryReflectSet());
+            isDone.append(jit.branchTest64(CCallHelpers::NonZero, R0));
+            jit.move(TrustedImm64(JSValue::ValueUndefined), R0);
+            operationStores.link(&jit);
+        }
         callWithWords(operations.withoutFunction);
+        if (isStore) {
+            // The operation clears the handler where an ordinary store to the target does the rest.
+            isDone.append(jit.branchTestPtr(CCallHelpers::NonZero, kept(OBJECT_OFFSETOF(ProxyAccessWords, handler))));
+            checkStubOperands(putByValCached(PutMode::Sloppy), { R0, gprOf(keyCellRegister), gprOf(storedValueByValRegister) });
+            loadStoreToTarget();
+            jit.callStub(putByValCached(PutMode::Sloppy));
+        }
         isDone.append(jit.jump());
 
         runTimeDoesAll.link(&jit);

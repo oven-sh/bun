@@ -307,18 +307,79 @@ bool StringBuilderStorage::tryAppendAsLatin1(const JSString* string)
 
 bool StringBuilderStorage::tryExtendWideText(std::span<const char16_t> units, uint32_t position)
 {
+    if (!canExtendWideText())
+        return false;
     Segment& last = m_segments.last();
-    size_t numberOfUnits = m_units.size() + units.size();
-    if (last.string || last.offsetInBuffer != position || numberOfUnits > std::min<size_t>(m_units.capacity(), maxUnits))
+    uint32_t lengthOfLatin1 = position - last.offsetInBuffer;
+    size_t added = lengthOfLatin1 + units.size();
+    if (position < last.offsetInBuffer || lengthOfLatin1 > maxCopiedWideLength || m_units.size() + added > std::min<size_t>(m_units.capacity(), maxUnits))
         return false;
     m_position = position;
     if (!canGrowBy(units.size()))
         return false;
-    m_units.append(units);
-    last.length += static_cast<uint32_t>(units.size());
-    m_lengthOutsideBuffer += static_cast<uint32_t>(units.size());
+    size_t start = m_units.size();
+    m_units.grow(start + added);
+    std::span<char16_t> room = m_units.mutableSpan().subspan(start);
+    StringImpl::copyCharacters(room, std::span<const Latin1Character> { m_characters + last.offsetInBuffer, lengthOfLatin1 });
+    StringImpl::copyCharacters(room.subspan(lengthOfLatin1), units);
+    m_position = last.offsetInBuffer;
+    last.length += static_cast<uint32_t>(added);
+    m_lengthOutsideBuffer += static_cast<uint32_t>(added);
     updateLimit();
     return true;
+}
+
+bool StringBuilderStorage::canExtendWideText() const
+{
+    if (m_segments.isEmpty())
+        return false;
+    const Segment& last = m_segments.last();
+    return !last.string && last.offsetInBuffer >= std::max(m_sharedLength, m_positionJoinedIntoFirstSegment);
+}
+
+void StringBuilderStorage::didWriteUnits(const char16_t* end)
+{
+    size_t written = end - m_units.span().data() - m_units.size();
+    if (!written)
+        return;
+    m_units.grow(m_units.size() + written);
+    m_segments.last().length += static_cast<uint32_t>(written);
+    m_lengthOutsideBuffer += static_cast<uint32_t>(written);
+    updateLimit();
+}
+
+Latin1Character* StackStringBuilder::tryAppendUnits(std::span<const char16_t> units, const Latin1Character* cursor)
+{
+    if (isOnStack() || holdsStrings() || !storage->holdsWideText())
+        return nullptr;
+    takeUnitsFromRoom();
+    if (!storage->tryExtendWideText(units, static_cast<uint32_t>(cursor - storage->m_characters)))
+        return nullptr;
+    didChangeLengthOutsideBuffer();
+    makeRoomForUnits();
+    return savedCursor;
+}
+
+void StackStringBuilder::takeUnitsFromRoom()
+{
+    RoomForUnits& room = roomForUnits();
+    if (std::exchange(room.cursor, nullptr))
+        storage->didWriteUnits(room.end);
+}
+
+void StackStringBuilder::makeRoomForUnits()
+{
+    RoomForUnits& room = roomForUnits();
+    room.cursor = nullptr;
+    Vector<char16_t>& units = storage->m_units;
+    uint64_t maxLength = static_cast<uint64_t>(storage->m_lengthOutsideBuffer) + storage->capacity() + units.capacity();
+    size_t maxNumberOfUnits = std::min<size_t>(units.capacity(), StringBuilderStorage::maxUnits);
+    if (!storage->canExtendWideText() || maxLength > JSString::MaxLength || units.size() >= maxNumberOfUnits)
+        return;
+    char16_t* begin = units.mutableSpan().data();
+    room.end = begin + units.size();
+    room.limit = begin + maxNumberOfUnits;
+    room.cursor = storage->m_characters + storage->m_segments.last().offsetInBuffer;
 }
 
 Latin1Character* StackStringBuilder::tryAppendWide(const JSString& string, Latin1Character* cursor)
@@ -328,12 +389,8 @@ Latin1Character* StackStringBuilder::tryAppendWide(const JSString& string, Latin
     std::span<const char16_t> units = unitsOfShortWideString(string);
     if (units.empty())
         return nullptr;
-    if (!isOnStack() && storage->holdsWideText()) {
-        if (!storage->tryExtendWideText(units, static_cast<uint32_t>(cursor - storage->m_characters)))
-            return nullptr;
-        didChangeLengthOutsideBuffer();
-        return cursor;
-    }
+    if (!isOnStack() && storage->holdsWideText())
+        return tryAppendUnits(units, cursor);
     if (units.size() > static_cast<size_t>(limit - cursor) || !tryCopyAsLatin1(units, cursor))
         return nullptr;
     return cursor + units.size();
@@ -428,6 +485,8 @@ ALWAYS_INLINE auto StringBuilderStorage::addUnits(JSGlobalObject* globalObject, 
             return AppendResult::Failed;
     }
     uint32_t start = static_cast<uint32_t>(m_units.size());
+    if (size_t needed = start + length; needed > m_units.capacity())
+        m_units.reserveCapacity(2 * needed);
     m_units.grow(start + length);
     copyUnits(m_units.mutableSpan().subspan(start));
     if (extendsLastSegment)
@@ -875,6 +934,7 @@ StringBuilderStorage* StackStringBuilder::moveToStorage(JSGlobalObject* globalOb
         }
         return acquired;
     }
+    takeUnitsFromRoom();
     size_t position = cursor - storage->m_characters;
     ASSERT(position <= storage->capacity());
     if (position > JSString::MaxLength - storage->m_lengthOutsideBuffer) [[unlikely]] {
@@ -956,6 +1016,7 @@ Latin1Character* StackStringBuilder::didChangeStorage(JSGlobalObject* globalObje
     ASSERT(!changed.wouldOverwriteSharedCharacters() && changed.capacity() >= changed.m_position + maxBytesWrittenPastLimit);
     storage = &changed;
     didChangeLengthOutsideBuffer();
+    makeRoomForUnits();
     return savedCursor;
 }
 
@@ -1048,12 +1109,14 @@ JSC_DEFINE_JIT_OPERATION(operationAOTStringBuilderAppendString, void, (Instance*
 
 JSC_DEFINE_JIT_OPERATION(operationAOTStackStringBuilderAppendCodeUnit, uint8_t*, (Instance* instance, uint8_t* builder, uint8_t* cursor, uint32_t codeUnit))
 {
-    AOT_OPERATION_BEGIN(instance, Entry::operationAOTStackStringBuilderAppendCodeUnit);
     auto& stackBuilder = *reinterpret_cast<StackStringBuilder*>(builder);
+    std::array<char16_t, 1> units { static_cast<char16_t>(codeUnit) };
+    if (Latin1Character* next = stackBuilder.tryAppendUnits(units, byteCast<Latin1Character>(cursor)))
+        return { byteCast<uint8_t>(next), nullptr };
+    AOT_OPERATION_BEGIN(instance, Entry::operationAOTStackStringBuilderAppendCodeUnit);
     StringBuilderStorage* storage = stackBuilder.moveToStorage(globalObject, *instance, byteCast<Latin1Character>(cursor));
     if (!storage) [[unlikely]]
         OPERATION_RETURN(scope, nullptr);
-    std::array<char16_t, 1> units { static_cast<char16_t>(codeUnit) };
     bool appended = storage->append(globalObject, std::span<const char16_t> { units }) == StringBuilderStorage::AppendResult::Appended;
     Latin1Character* next = appended ? stackBuilder.didChangeStorage(globalObject, *storage) : nullptr;
     if (!next) [[unlikely]]

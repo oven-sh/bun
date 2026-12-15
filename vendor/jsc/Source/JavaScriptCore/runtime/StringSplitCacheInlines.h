@@ -43,7 +43,7 @@ inline JSCellButterfly* StringSplitCache::getForString(const String& subject, co
 
 inline JSCellButterfly* StringSplitCache::getForKeys(StringImpl* subjectImpl, StringImpl* separatorImpl)
 {
-    ASSERT(canBeKey(subjectImpl) && canBeKey(separatorImpl));
+    ASSERT((canBeKey(subjectImpl) || canBeRepeatedText(subjectImpl)) && canBeKey(separatorImpl));
     size_t index = subjectImpl->hash() & (m_stringEntries.size() - 1);
     {
         auto& entry = m_stringEntries[index];
@@ -61,7 +61,7 @@ inline JSCellButterfly* StringSplitCache::getForKeys(StringImpl* subjectImpl, St
 inline void StringSplitCache::setForString(const String& subject, const String& separator, JSCellButterfly* butterfly)
 {
     AssertNoGC assertNoGC;
-    ASSERT(canBeKey(subject.impl()));
+    ASSERT(canBeKey(subject.impl()) || canBeRepeatedText(subject.impl()));
     if (!canBeKey(separator.impl()))
         return;
 
@@ -94,7 +94,7 @@ inline void StringSplitCache::setForString(const String& subject, const String& 
 inline JSCellButterfly* StringSplitCache::getForRegExp(const String& subject, RegExp* regExp, MatchResult& lastMatch)
 {
     AssertNoGC assertNoGC;
-    ASSERT(canBeKey(subject.impl()));
+    ASSERT(canBeKey(subject.impl()) || canBeRepeatedText(subject.impl()));
     if (!regExp)
         return nullptr;
 
@@ -120,7 +120,7 @@ inline JSCellButterfly* StringSplitCache::getForRegExp(const String& subject, Re
 inline void StringSplitCache::setForRegExp(const String& subject, RegExp* regExp, JSCellButterfly* butterfly, MatchResult lastMatch)
 {
     AssertNoGC assertNoGC;
-    ASSERT(canBeKey(subject.impl()));
+    ASSERT(canBeKey(subject.impl()) || canBeRepeatedText(subject.impl()));
     if (!regExp)
         return;
 

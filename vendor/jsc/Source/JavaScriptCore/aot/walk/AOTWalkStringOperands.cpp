@@ -10,6 +10,7 @@
 #if ENABLE(AOT)
 
 #include "AOTBuiltinIDs.h"
+#include "AOTBuiltinTable.h"
 #include "AOTBuiltinTypes.h"
 #include "AOTIRProgram.h"
 #include "AOTLinkTables.h"
@@ -359,6 +360,25 @@ static TypeID arrayExpectedOfStringMethod(Walker& walker, const BodyValue& call)
     return result;
 }
 
+static TypeID resultUnlessSpeciesConstructs(const BuiltinTypeContext& context, BuiltinID builtin, BuiltinCallMode mode, const BuiltinOperandTypes& operands)
+{
+    const BuiltinTable& table = context.program.builtins();
+    if (!rowsSpeakOfCallOnReceiver(context, builtin, operands.receiver))
+        return { };
+    Vector<BuiltinOverloadID, 4> reached = overloadsReachedBy(context, builtin, mode, operands);
+    size_t numberReached = reached.size();
+    reached.removeAllMatching([&](BuiltinOverloadID id) {
+        const BuiltinOverload& overload = table.at(id);
+        return !overload.isUndeclared() && table.at(overload.result.type).freshness == BuiltinFreshness::UnlessSpecies;
+    });
+    if (reached.isEmpty() || reached.size() == numberReached)
+        return { };
+    TypeID result = TypeTable::never;
+    for (BuiltinOverloadID id : reached)
+        result = context.types.unionOf(result, resultTypeOfBuiltinCall(context, { id, BuiltinCallForm::Whole, operands }));
+    return result;
+}
+
 TypeID typeExpectedOfResultOfCall(Walker& walker, const BodyValue& call)
 {
     Opcode opcode = call.opcode();
@@ -392,7 +412,9 @@ TypeID typeExpectedOfResultOfCall(Walker& walker, const BodyValue& call)
     }
 
     BuiltinTypeContext context { program, types, nullptr, TypeLevel::Expected };
-    TypeID byRows = resultTypeOfReachableOverloads(context, builtin, mode, operands);
+    TypeID byRows = resultUnlessSpeciesConstructs(context, builtin, mode, operands);
+    if (!byRows)
+        byRows = resultTypeOfReachableOverloads(context, builtin, mode, operands);
     if (byRows && byRows != TypeID(TypeTable::anything) && !isNeverType(byRows))
         return byRows;
 

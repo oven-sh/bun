@@ -28,6 +28,7 @@
 #include <atomic>
 #include <cstring>
 #include <functional>
+#include <span>
 #include <wtf/CheckedArithmetic.h>
 #include <wtf/StdLibExtras.h>
 #include <wtf/text/AtomString.h>
@@ -64,6 +65,7 @@ public:
     unsigned length() const { return 1; }
     bool is8Bit() const { return true; }
     template<typename CharacterType> void writeTo(std::span<CharacterType> destination) const { destination[0] = m_character; }
+    StringView text() const LIFETIME_BOUND { return StringView { std::span<const Latin1Character> { spanReinterpretCast<const Latin1Character>(singleElementSpan(m_character)) } }; }
 
 private:
     char m_character;
@@ -156,6 +158,12 @@ public:
         StringImpl::copyCharacters(destination, spanReinterpretCast<const CharacterTypeForString>(m_characters));
     }
 
+    StringView text() const
+    {
+        using CharacterTypeForString = std::conditional_t<sizeof(CharacterType) == sizeof(Latin1Character), Latin1Character, char16_t>;
+        return spanReinterpretCast<const CharacterTypeForString>(m_characters);
+    }
+
 private:
     std::span<const CharacterType> m_characters;
 };
@@ -212,6 +220,8 @@ public:
         WTF_STRINGTYPEADAPTER_COPIED_WTF_STRING();
     }
 
+    StringView text() const { return { m_string }; }
+
 private:
     SUPPRESS_UNCOUNTED_MEMBER StringImpl* const m_string;
 };
@@ -254,6 +264,8 @@ public:
         StringView { m_string }.getCharacters(destination);
         WTF_STRINGTYPEADAPTER_COPIED_WTF_STRING();
     }
+
+    StringView text() const { return { m_string }; }
 
 private:
     SUPPRESS_UNCOUNTED_MEMBER StringImpl& m_string;
@@ -631,6 +643,39 @@ inline void stringTypeAdapterAccumulator(std::span<ResultType> result, StringTyp
     adapter.writeTo(result);
     stringTypeAdapterAccumulator(result.subspan(adapter.length()), adapters...);
 }
+
+template<typename Adapter> constexpr bool isPaddingAdapter = false;
+template<typename T> constexpr bool isPaddingAdapter<StringTypeAdapter<PaddingSpecification<T>>> = true;
+
+struct StringPartWriters {
+    void (*writeLatin1)(void* adapter, std::span<Latin1Character> destination);
+    void (*writeUTF16)(void* adapter, std::span<char16_t> destination);
+};
+
+template<typename Adapter> inline constexpr StringPartWriters stringPartWriters {
+    [](void* adapter, std::span<Latin1Character> destination) { static_cast<Adapter*>(adapter)->writeTo(destination); },
+    [](void* adapter, std::span<char16_t> destination) { static_cast<Adapter*>(adapter)->writeTo(destination); },
+};
+
+// A part of a long concatenation: its text, or the adapter that writes it. What goes through the parts is compiled once, and not for each list of kinds of adapters.
+struct StringPart {
+    template<typename Adapter> static StringPart from(Adapter& adapter LIFETIME_BOUND)
+    {
+        if constexpr (requires { { adapter.text() } -> std::same_as<StringView>; }) {
+            StringView text = adapter.text();
+            return { text, nullptr, nullptr, text.length(), text.is8Bit() };
+        } else
+            return { { }, std::addressof(adapter), &stringPartWriters<Adapter>, static_cast<unsigned>(adapter.length()), adapter.is8Bit() };
+    }
+
+    StringView text;
+    void* adapter;
+    const StringPartWriters* writers;
+    unsigned length;
+    bool is8Bit;
+};
+
+WTF_EXPORT_PRIVATE RefPtr<StringImpl> tryMakeStringImplFromParts(std::span<const StringPart>);
 
 template<typename Func, StringTypeAdaptable... StringTypes>
 auto handleWithAdapters(NOESCAPE const Func& func, StringTypes&& ...strings) -> decltype(auto)

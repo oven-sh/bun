@@ -454,6 +454,12 @@ void GuessedAccessEmitter::generateSlotStore(const ValueContext& value)
     bool needsStorage = needsStorageFor(slot, storedType);
     Operand inFormOfSlot = comesInFormOfSlot ? held : defersClosure ? Operand(conversions.compress(held.as<Boxed>(), storedType)) : conversions.unbox(held.as<Boxed>(), storedType, Typed::representationOf(slot.representation));
 
+    auto storeInSlot = [&](CellPointer base) {
+        if (defersClosure)
+            m_out.store32(inFormOfSlot.value, slots.addressOf(base, slot, location, extensionWord));
+        else
+            slots.storeSlot(base, slot, location, inFormOfSlot, extensionWord, storedType);
+    };
     auto finish = [&] {
         m_out.jump(done);
         m_out.appendTo(failure);
@@ -482,7 +488,7 @@ void GuessedAccessEmitter::generateSlotStore(const ValueContext& value)
 
         m_out.appendTo(stores);
         slotAccesses.markCellIfMarkerReplacesRawValue(cell, access, storedValue);
-        slots.storeSlot(slotAccesses.baseOfSlot(cell, access, holders), slot, location, inFormOfSlot, extensionWord, storedType);
+        storeInSlot(slotAccesses.baseOfSlot(cell, access, holders));
         barrierAfterStore(value, cell, storedType);
         finish();
         return;
@@ -527,10 +533,7 @@ void GuessedAccessEmitter::generateSlotStore(const ValueContext& value)
     if (!needsStorage)
         slots.storeIfExtensionHolds(base, slot, location, inFormOfSlot, access.extensionWord);
     else {
-        if (defersClosure)
-            m_out.store32(inFormOfSlot.value, slots.addressOf(base, slot, location, extensionWord));
-        else
-            slots.storeSlot(base, slot, location, inFormOfSlot, extensionWord, storedType);
+        storeInSlot(base);
         barrierAfterStore(value, cell, storedType);
     }
     finish();

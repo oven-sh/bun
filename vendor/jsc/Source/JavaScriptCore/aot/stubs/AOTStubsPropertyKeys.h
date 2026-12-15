@@ -223,7 +223,8 @@ constexpr StubKey getByValCachedBehindPlaces(RegistersOfCaller registers = Regis
 enum class BaseOfKeyedRead : uint8_t { IsCell, IsAnyValue };
 constexpr StubKey getByValOfKeyOfPair(BaseOfKeyedRead base) { return StubKey(StubFamily::GetByValOfKeyOfPair).withForm(static_cast<uint8_t>(base)); }
 constexpr StubKey getSuperByVal() { return StubKey(StubFamily::GetSuperByVal); }
-constexpr StubKey reflectSet() { return StubKey(StubFamily::ReflectSet); }
+constexpr StubKey reflectSet() { return StubKey(StubFamily::ReflectSet).withForm(0); }
+constexpr StubKey tryReflectSet() { return StubKey(StubFamily::ReflectSet).withForm(1); }
 constexpr StubKey inByValCached(PresenceQuestion question) { return StubKey(StubFamily::InByValCached).withForm(static_cast<uint8_t>(question)); }
 constexpr StubKey hasOwnByValCachedBoxed() { return StubKey(StubFamily::InByValCached).withForm(static_cast<uint8_t>(PresenceQuestion::HasOwn) + 1); }
 constexpr StubKey deleteByIdCached(PutMode mode)

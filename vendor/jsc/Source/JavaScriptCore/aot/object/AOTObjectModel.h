@@ -30,6 +30,7 @@
 #include <wtf/FastMalloc.h>
 #include <wtf/HashMap.h>
 #include <wtf/Noncopyable.h>
+#include <wtf/text/SymbolImpl.h>
 
 namespace JSC { namespace AOT {
 
@@ -50,7 +51,15 @@ public:
     const RuntimeType& typeAt(uint32_t byteOffset) const { return m_tables.typeAt(byteOffset); }
     const RuntimeType& typeOf(const FieldData& field) const { return typeAt(m_tables.offsetOfTypeOf(field)); }
 
-    const FieldData* field(VM&, const LayoutData&, UniquedStringImpl*);
+    const FieldData* field(VM& vm, const LayoutData& layout, UniquedStringImpl* name)
+    {
+        if (name->isSymbol() && !layout.hasFieldsWithSymbolKeys && !static_cast<SymbolImpl*>(name)->isPrivate())
+            return nullptr;
+        const CachedField& cached = placeOfCachedField(layout.shape, name);
+        if (cached.shape == layout.shape && cached.name == name) [[likely]]
+            return cached.field;
+        return findAndCacheField(vm, layout, name);
+    }
     const FieldData* staticField(const LayoutData& classLayout, uint32_t identifierNumber) { return findByName(classLayout.staticFields(), classLayout.index * 3 + 2, identifierNumber); }
     const MethodData* staticMethod(const LayoutData& classLayout, uint32_t identifierNumber) { return findByName(classLayout.staticMethods(), classLayout.index * 3 + 3, identifierNumber); }
     UniquedStringImpl* nameOf(VM&, const FieldData&);
@@ -87,16 +96,18 @@ private:
     CachedField& placeOfCachedField(uint32_t shape, const UniquedStringImpl* name) { return m_cachedFields[(shape * 0x9e3779b1u ^ static_cast<uint32_t>(std::bit_cast<uintptr_t>(name) >> 4)) & m_maskOfCachedFields]; }
     std::span<CachedField> cachedFields() { return { m_cachedFields, static_cast<size_t>(m_maskOfCachedFields) + 1 }; }
     void growCachedFields();
+    const FieldData* findAndCacheField(VM&, const LayoutData&, UniquedStringImpl*);
     const FieldData* findField(VM&, const LayoutData&, UniquedStringImpl*);
     const FieldData* findFieldWithoutColumn(const LayoutData&, uint32_t identifierNumber);
     static constexpr size_t minRecordsToIndex = 12;
     static bool hasLiteralName(const FieldData&) { return true; }
     static bool hasLiteralName(const MethodData& method) { return !(method.flags & methodHasComputedName); }
-    template<typename Record> static Vector<uint32_t> indexByName(std::span<const Record>);
+    static constexpr size_t maxRecordsToIndex = UINT16_MAX;
+    template<typename Record> static Vector<uint16_t> indexByName(std::span<const Record>);
     template<typename Record> const Record* findInIndex(std::span<const Record>, uint32_t indexKey, uint32_t identifierNumber);
     template<typename Record> const Record* findByName(std::span<const Record> records, uint32_t indexKey, uint32_t identifierNumber)
     {
-        if (records.size() >= minRecordsToIndex) [[unlikely]]
+        if (records.size() >= minRecordsToIndex && records.size() <= maxRecordsToIndex) [[unlikely]]
             return findInIndex(records, indexKey, identifierNumber);
         for (const Record& record : records) {
             if (hasLiteralName(record) && record.name == identifierNumber)
@@ -110,7 +121,7 @@ private:
     CachedField* m_cachedFields { nullptr };
     uint32_t m_maskOfCachedFields { initialCachedFields - 1 };
     uint32_t m_fieldsCachedSinceGrowth { 0 };
-    HashMap<uint32_t, Vector<uint32_t>> m_recordsByName;
+    HashMap<uint32_t, Vector<uint16_t>> m_recordsByName;
 };
 
 class StructureTable {

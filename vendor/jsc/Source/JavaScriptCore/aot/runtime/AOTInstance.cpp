@@ -356,6 +356,7 @@ static void fillRealmWords(Instance& instance, VM& vm, JSGlobalObject* realm)
     words.boundFunctionStructureID = realm->boundFunctionStructure()->id().bits();
     words.hostFunctionStructureID = realm->hostFunctionStructure()->id().bits();
     words.atomListStructureID = realm->vm().cellButterflyOnlyAtomStringsStructure->id().bits();
+    words.constantListStructureID = realm->vm().cellButterflyStructure(CopyOnWriteArrayWithContiguous)->id().bits();
     constexpr bool targetIsJSFunction = false;
     words.boundFunctionExecutable = vm.getBoundFunction(targetIsJSFunction, SourceTaintedOrigin::Untainted);
     words.emptyExtraPropertiesStructure = JSFinalObject::createStructure(vm, realm, jsNull(), extraPropertiesInlineCapacity);
@@ -534,8 +535,6 @@ Instance* Instance::create(JSGlobalObject* realm)
 
     instance->captureCellHeaders();
     fillRealmWords(*instance, vm, realm);
-    if (std::span staticsLayout = instance->tables().staticsLayout(); !staticsLayout.empty())
-        instance->arrays.distanceFromProfileToLastArray = staticsLayout[0].distanceFromArrayProfileToLastArray;
     initializeCollectorWords(vm, *instance);
     initializeStubWords(*instance);
     initializeIterationWords(*instance);
@@ -583,7 +582,7 @@ Instance* Instance::create(JSGlobalObject* realm)
 #if defined(BUN_HARDENED)
     OSAllocator::protect(instance->tableAt<uint8_t>(InstanceLayout::offsetOfWordsWrittenOnce), InstanceLayout::offsetOfTablesAboveInstance - InstanceLayout::offsetOfWordsWrittenOnce, true, false);
     if constexpr (InstanceLayout::offsetOfBoxedCalls < 0)
-        OSAllocator::protect(instance->boxedCalls().data(), InstanceLayout::bytesReservedForBoxedCalls, true, false);
+        OSAllocator::protect(instance->boxedCallRows().data(), InstanceLayout::bytesReservedForBoxedCalls, true, false);
 #endif
     releaseUnusedPagesOfThread();
     return instance;

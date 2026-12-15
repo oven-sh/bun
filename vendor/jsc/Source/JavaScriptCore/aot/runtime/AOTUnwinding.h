@@ -71,8 +71,10 @@ void unwindBeyondCompiledFrames(VM&, CallFrame* frameRecord, CompiledUnwindStatu
 bool isCaughtByCompiledCode(VM&, CompiledFrameIterator);
 Exception* exceptionKeptByCleanup(uint64_t kept, JSValue thrown);
 Exception::StackCaptureAction stackCaptureActionOfThrow(VM&, const Instance&, JSValue thrown, const CallerFrameAndPC* frameRecordOfOperation, const CompiledUnwindResult* runWithoutHandler);
-bool nearestHandlerIgnoresValue(VM&, const Instance&, CallFrame* stubFrame);
+// Also where a `finally` stands in front of the `catch` and throws what it caught again.
+bool noHandlerSeesValue(VM&, const Instance&, CallFrame* stubFrame);
 std::optional<HandlerType> findNearestHandler(VM&, CallFrame* stubFrame);
+std::optional<HandlerType> takeFoundHandler(VM&);
 bool isCaughtAboveCleanup(VM&, const ReturnSiteInRun& siteOfCleanup);
 bool beginsInTopCompiledFrame(VM&, const ReturnAddressTrace&);
 

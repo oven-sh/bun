@@ -82,6 +82,8 @@ struct Function : FunctionRecord {
     std::optional<unsigned> argumentCountParameterIndex() const;
     ALWAYS_INLINE unsigned firstParameterIndex() const { return numberOfEntryParametersBefore(EntryParameter::Parameter); }
     std::optional<unsigned> hiddenRestParameterIndex() const;
+    bool readsNoArgumentValue() const { return !isCoroutine() && !numberOfPositionalParameters() && !hasAny({ FunctionFlags::HasHiddenRest, FunctionFlags::HasRestParameter }); }
+    bool readsNoArgument() const { return !numberOfPositionalParameters() && !hasAny({ FunctionFlags::HasArgumentCount, FunctionFlags::HasHiddenRest, FunctionFlags::HasRestParameter }); }
     ALWAYS_INLINE unsigned numberOfPositionalParameters() const
     {
         unsigned numberOfRestParameters = has(FunctionFlags::HasRestParameter);

@@ -112,6 +112,7 @@ struct EngineNativeFunctionBinding {
     NativeFunction::Ptr function { nullptr };
     unsigned length { 0 };
     ASCIILiteral name { };
+    std::optional<BuiltinBoxedStub> boxedCallStub { };
 };
 
 struct EngineLinkTimeConstantBinding {

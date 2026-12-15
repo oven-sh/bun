@@ -852,8 +852,8 @@ static bool leaveMemberToClassRecord(Walker& walker, const BodyValue& value)
     return capturesOfClassObject.size() == 1 && inFrontOfCasts(capturesOfClassObject[0]) == inFrontOfCasts(capturesOfMember[0]);
 }
 
-static constexpr uint32_t valuesInRowOfAccessors = 32;
-static_assert(valuesInRowOfAccessors <= 8 * sizeof(uint32_t));
+static constexpr uint32_t maxAccessorsLaidTogether = 32;
+static_assert(maxAccessorsLaidTogether <= 8 * sizeof(uint32_t));
 
 static bool createAccessorsOfLiteralInSlots(Walker& walker, Reference object, std::span<const PropertyKeyID> keys, std::span<const Reference> functions, uint32_t getterMask, Origin origin)
 {
@@ -864,7 +864,7 @@ static bool createAccessorsOfLiteralInSlots(Walker& walker, Reference object, st
         Reference setter;
         OptionSet<PropertyDescriptorFlags> flags;
     };
-    Vector<Accessor, valuesInRowOfAccessors> accessors;
+    Vector<Accessor, maxAccessorsLaidTogether> accessors;
     for (uint32_t index = 0; index < keys.size(); ++index) {
         size_t place = accessors.findIf([&](const Accessor& accessor) {
             return accessor.key == keys[index];
@@ -932,9 +932,8 @@ static bool layAccessorsOfLiteralTogether(Walker& walker, const BodyValue& value
     if (!laysAccessorThere(value))
         return false;
 
-    uint32_t row = value.id().index() / valuesInRowOfAccessors;
     auto neighbor = [&](ValueID from, int32_t step) -> ValueID {
-        for (uint32_t index = from.index() + step; index >= block.firstValue().index() && index < block.endOfValues().index() && index / valuesInRowOfAccessors == row; index += step) {
+        for (uint32_t index = from.index() + step; index >= block.firstValue().index() && index < block.endOfValues().index(); index += step) {
             BodyValue other = body.value(ValueID(index));
             if (laysAccessorThere(other))
                 return other.id();
@@ -946,19 +945,22 @@ static bool layAccessorsOfLiteralTogether(Walker& walker, const BodyValue& value
     };
     ValueID next = neighbor(value.id(), 1);
     ValueID earlier = neighbor(value.id(), -1);
-    if (next && next.index() - block.firstValue().index() < walker.endOfStretchBeingWalked()) {
+    uint32_t numberTogether = 1;
+    for (ValueID definition = earlier; numberTogether < maxAccessorsLaidTogether && walker.isAccessorDefinedByNext(definition); definition = neighbor(definition, -1))
+        ++numberTogether;
+    if (next && numberTogether < maxAccessorsLaidTogether && next.index() - block.firstValue().index() < walker.endOfStretchBeingWalked()) {
         walker.noteAccessorDefinedByNext(value.id(), earlier);
         return true;
     }
     walker.noteAccessorDefinedItself(value.id(), earlier);
 
-    Vector<ValueID, valuesInRowOfAccessors> group { value.id() };
-    for (; walker.isAccessorDefinedByNext(earlier); earlier = neighbor(earlier, -1))
+    Vector<ValueID, maxAccessorsLaidTogether> group { value.id() };
+    for (; group.size() < numberTogether; earlier = neighbor(earlier, -1))
         group.append(earlier);
     group.reverse();
 
-    Vector<PropertyKeyID, valuesInRowOfAccessors> keys;
-    Vector<Reference, valuesInRowOfAccessors> functions;
+    Vector<PropertyKeyID, maxAccessorsLaidTogether> keys;
+    Vector<Reference, maxAccessorsLaidTogether> functions;
     uint32_t getterMask = 0;
     for (uint32_t index = 0; index < group.size(); ++index) {
         BodyValue definition = body.value(group[index]);

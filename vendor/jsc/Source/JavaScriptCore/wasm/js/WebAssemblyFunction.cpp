@@ -28,6 +28,7 @@
 
 #if ENABLE(WEBASSEMBLY)
 
+#include "AOTRemovableFeature.h"
 #include "JITOpaqueByproducts.h"
 #include "JSCJSValueInlines.h"
 #include "JSObject.h"
@@ -126,6 +127,7 @@ Wasm::JSToWasmCallee& WebAssemblyFunction::ensureJSToWasmCallee()
 template<typename Visitor>
 void WebAssemblyFunction::visitChildrenImpl(JSCell* cell, Visitor& visitor)
 {
+    JSC_REMOVABLE_DEFINITION(WebAssembly, static_cast<void (*)(JSCell*, Visitor&)>(&WebAssemblyFunction::visitChildren));
     WebAssemblyFunction* thisObject = uncheckedDowncast<WebAssemblyFunction>(cell);
     ASSERT_GC_OBJECT_INHERITS(thisObject, info());
 
@@ -134,8 +136,9 @@ void WebAssemblyFunction::visitChildrenImpl(JSCell* cell, Visitor& visitor)
 
 DEFINE_VISIT_CHILDREN(WebAssemblyFunction);
 
-void WebAssemblyFunction::destroy(JSCell* cell)
+NEVER_INLINE void WebAssemblyFunction::destroy(JSCell* cell)
 {
+    JSC_REMOVABLE_DEFINITION(WebAssembly, &WebAssemblyFunction::destroy);
     static_cast<WebAssemblyFunction*>(cell)->WebAssemblyFunction::~WebAssemblyFunction();
 }
 

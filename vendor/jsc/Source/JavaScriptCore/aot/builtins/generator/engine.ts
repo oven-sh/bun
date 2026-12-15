@@ -2,7 +2,7 @@ import { join, resolve } from "node:path";
 import { loadSchema, type Schema } from "../../ir/generator/load.ts";
 import { buildModel } from "./build-model.ts";
 import { collectRuntimeFunctions, sourceOf } from "./collect-runtime-functions.ts";
-import { collectStaticTables } from "./collect-static-tables.ts";
+import { collectFunctionsThatCodeAdds, collectStaticTables } from "./collect-static-tables.ts";
 import { GeneratorError, Problems, type SourcedDeclaration } from "./declarations.ts";
 import { emitCppAttachments } from "./emit-cpp-attachments.ts";
 import { emitEngineBindings } from "./emit-cpp-bindings.ts";
@@ -49,7 +49,7 @@ export async function collectEngine(
   const functions = collectRuntimeFunctions({ javaScriptCore, declared, frontEndFunctions: [] }, problems);
   problems.throwIfAny();
   return {
-    declarations: [...declared, ...functions],
+    declarations: [...declared, ...collectFunctionsThatCodeAdds(javaScriptCore, declared), ...functions],
     engineFiles: engineFiles(javaScriptCore, declared),
   };
 }

@@ -94,6 +94,7 @@ export default b.declarations(
   b.intrinsic("regExpStringIteratorProtoNext", "Value", { intrinsic: "Builtin", path: "%RegExpStringIterator%.prototype.next" }),
   b.intrinsic("setProtoValues", "Value", { intrinsic: "Builtin", path: "Set.prototype.values" }),
   b.intrinsic("mapProtoEntries", "Value", { intrinsic: "Builtin", path: "Map.prototype.entries" }),
+  b.intrinsic("iteratorHelperProtoNext", "Value", { intrinsic: "Builtin", path: "%IteratorHelper%.prototype.next" }),
   b.intrinsic("generatorProtoNext", "Value", { intrinsic: "Builtin", path: "%Generator%.prototype.next" }),
   b.intrinsic("stringProtoSymbolIterator", "Value", { intrinsic: "Builtin", path: "String.prototype.@@iterator" }),
   b.intrinsic("iteratorProtoSymbolIterator", "Value", { intrinsic: "Builtin", path: "Iterator.prototype.@@iterator" }),
@@ -111,7 +112,7 @@ export default b.declarations(
   b.intrinsic("throwTypeError", "Call", { intrinsic: "Throw", error: "TypeError" }),
   b.intrinsic("ifAbruptCloseIterator", "Call", { intrinsic: "IfAbruptCloseIterator" }),
 
-  symbolKeys("asyncDispose", "asyncIterator", "dispose", "iterator"),
+  symbolKeys("asyncDispose", "asyncIterator", "dispose", "iterator", "species"),
   intrinsics("Member", { intrinsic: "PrivateName" }, ["create", "getOwnPropertyDescriptor"]),
 
   operation(
@@ -225,6 +226,7 @@ export default b.declarations(
     "everyFrom",
     "filterFrom",
     "filterTruthy",
+    "filteredViewOfOtherClass",
     "findFrom",
     "findIndexFrom",
     "findLastFrom",
@@ -264,7 +266,7 @@ export default b.declarations(
   operation("ResumeGenerator", "resumeGenerator"),
   operation("SetNext", "setNext"),
   operation("StepArrayIterator", "stepArrayIterator"),
-  operation("StepMatchIterator", "stepMatchIterator"),
+  operation("StepNativeIterator", "stepNativeIterator"),
   operation("StepMapIterator", "stepMapIterator"),
   operation("StepSetIterator", "stepSetIterator"),
   operation("StepGenerator", "stepGenerator"),

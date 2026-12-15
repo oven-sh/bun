@@ -215,6 +215,10 @@ public:
     Label bindReturnLabel(StubFrameKind);
 
     void returnToCaller();
+    void testOnFlags32(GPRReg);
+    void returnSmallValueToCaller();
+    void returnInt32ToCaller();
+    void returnLargeValueToCaller();
     void boxBooleanAtEveryReturn() { m_boxesBooleanAtEveryReturn = true; }
     void goOnAtEveryReturnIn(std::optional<StubKey> stub) { m_stubBehindEveryReturn = stub; }
 #if CPU(X86_64)

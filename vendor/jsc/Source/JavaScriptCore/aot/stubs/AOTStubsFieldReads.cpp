@@ -154,13 +154,17 @@ void readFieldAndReturn(StubAssembler& jit, const FieldReadRegisters& r, FieldRe
         jit.move(r.value, r.result);
         jit.returnToCaller();
     };
+    auto returnSmallValue = [&] {
+        jit.move(r.value, r.result);
+        jit.returnSmallValueToCaller();
+    };
     auto returnInt32 = [&] {
         boxInt32(jit, r.value, r.result);
-        jit.returnToCaller();
+        jit.returnInt32ToCaller();
     };
     auto returnDouble = [&](PureDouble number) {
         boxDouble(jit, number, r.result);
-        jit.returnToCaller();
+        jit.returnLargeValueToCaller();
     };
     auto returnNumber = [&](PureDouble number) {
         JumpList notInt32;
@@ -190,7 +194,7 @@ void readFieldAndReturn(StubAssembler& jit, const FieldReadRegisters& r, FieldRe
         loadBits(traits.width);
         Jump notCell = jit.branch32(CCallHelpers::Below, r.value, TrustedImm32(minCell32));
         decodeCell32(jit, r.value, r.result);
-        jit.returnToCaller();
+        jit.returnLargeValueToCaller();
 
         if (!traits.hasUndefined && !traits.hasNull) {
             exits.isAbsent.append(notCell);
@@ -199,7 +203,7 @@ void readFieldAndReturn(StubAssembler& jit, const FieldReadRegisters& r, FieldRe
 
         notCell.link(&jit);
         exits.isAbsent.append(jit.branchTest32(CCallHelpers::Zero, r.value));
-        returnValue();
+        returnSmallValue();
     };
     auto readNarrowInteger = [&](const SlotTraits& traits) {
         RELEASE_ASSERT(!traits.hasAbsent && !traits.hasUndefined && !traits.hasNull && traits.width <= sizeof(int32_t));
@@ -238,7 +242,7 @@ void readFieldAndReturn(StubAssembler& jit, const FieldReadRegisters& r, FieldRe
         if (known == SlotRepresentation::Int32) {
             loadBitsInto(r.result, traits.width);
             boxExactInt32(jit, r.result, r.result);
-            jit.returnToCaller();
+            jit.returnInt32ToCaller();
             return;
         }
         loadBits(traits.width);
@@ -296,19 +300,19 @@ void readFieldAndReturn(StubAssembler& jit, const FieldReadRegisters& r, FieldRe
             jit.load8(Address(r.field.address), r.value);
             if (!traits.hasAbsent) {
                 jit.or32(TrustedImm32(JSValue::ValueFalse), r.value, r.result);
-                jit.returnToCaller();
+                jit.returnSmallValueToCaller();
                 return;
             }
             RELEASE_ASSERT(markersAreEncodedValues(traits));
             exits.isAbsent.append(jit.branchTest32(CCallHelpers::Zero, r.value));
-            returnValue();
+            returnSmallValue();
             return;
         case SlotValueKind::DeferredClosure: {
             RELEASE_ASSERT(traits.hasAbsent && traits.absentBits == absentDeferredClosure);
             jit.load32(Address(r.field.address), r.value);
             Jump isNotCreated = jit.branch32(CCallHelpers::Below, r.value, TrustedImm32(minCell32));
             decodeCell32(jit, r.value, r.result);
-            jit.returnToCaller();
+            jit.returnLargeValueToCaller();
 
             isNotCreated.link(&jit);
             exits.isAbsent.append(branchIfBitsEqual(jit, traits.width, r.value, traits.absentBits));
@@ -325,15 +329,15 @@ void readFieldAndReturn(StubAssembler& jit, const FieldReadRegisters& r, FieldRe
 
     returnsUndefined.link(&jit);
     jit.move(TrustedImm64(JSValue::ValueUndefined), r.result);
-    jit.returnToCaller();
+    jit.returnSmallValueToCaller();
 
     returnsNull.link(&jit);
     jit.move(TrustedImm64(JSValue::ValueNull), r.result);
-    jit.returnToCaller();
+    jit.returnSmallValueToCaller();
 
     returnsNaN.link(&jit);
     boxNaN(jit, r.number, r.result);
-    jit.returnToCaller();
+    jit.returnLargeValueToCaller();
 }
 
 void branchOnFieldPresence(StubAssembler& jit, const FieldAddressRegisters& r, GPRReg scratch, JumpList& isPresent, JumpList& isAbsent, JumpList& keyOrderDecides)

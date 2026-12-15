@@ -453,13 +453,18 @@ static void runRandomStepsInWalkStateTests(unsigned seed, uint32_t numberOfObjec
         case 18: {
             Reference base = object();
             FieldReference field = fieldOfWalkStateTests(layout(), random.getUint32(numberOfFields));
-            auto mayBeSameObject = [](Reference other) {
+            auto isNewCell = [](Reference named) {
+                return named.id().index() % 4 == 1;
+            };
+            auto mayBeSameObject = [&](Reference other) {
+                if (isNewCell(base) && isNewCell(other) && base != other)
+                    return false;
                 return !(other.id().index() % 3);
             };
             auto isOfLayoutAlone = [](Reference named, LayoutID asked) {
                 return named.id().index() % 3 && !((named.id().index() + asked.index()) % 2);
             };
-            pair.state.invalidateAliasedSlots(base, field, scopedLambda<bool(Reference)>(mayBeSameObject), scopedLambda<bool(Reference, LayoutID)>(isOfLayoutAlone));
+            pair.state.invalidateAliasedSlots(base, field, isNewCell(base), scopedLambda<bool(Reference)>(mayBeSameObject), scopedLambda<bool(Reference, LayoutID)>(isOfLayoutAlone));
             pair.lists.invalidateAliasedSlots(base, field, mayBeSameObject);
             break;
         }

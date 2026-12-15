@@ -413,6 +413,18 @@ static void testSizeOfTrace()
         AOT_TEST_CHECK(!trace.returnAddresses()[index]);
     }
 
+    constexpr size_t numberOfCallers = 3;
+    Vector<uint64_t> storageWithCallers(FillWith { }, ReturnAddressTrace::allocationSize(count, numberOfCallers) / sizeof(uint64_t) + 1, static_cast<uint64_t>(0));
+    auto& traceWithCallers = *reinterpret_cast<ReturnAddressTrace*>(storageWithCallers.mutableSpan().data());
+    traceWithCallers.numberOfReturnAddresses = count;
+    traceWithCallers.numberOfAwaitingCallers = numberOfCallers;
+    AOT_TEST_CHECK(traceWithCallers.sizeInBytes() == trace.sizeInBytes() + numberOfCallers * sizeof(uint32_t));
+    for (uint32_t& address : traceWithCallers.awaitingCallers())
+        address = 7;
+    traceWithCallers.addFlagsAt(0, Flag::IsConstructCall);
+    AOT_TEST_CHECK(traceWithCallers.awaitingCallers().size() == numberOfCallers && traceWithCallers.awaitingCallers()[0] == 7 && traceWithCallers.awaitingCallers()[numberOfCallers - 1] == 7);
+    AOT_TEST_CHECK(!traceWithCallers.returnAddresses()[count - 1] && traceWithCallers.flagsAt(0) == Flag::IsConstructCall);
+
     uintptr_t codeStart = 0x100000000;
     for (uintptr_t offset : { uintptr_t { 0 }, uintptr_t { codeOffsetUnit }, uintptr_t { 1000 * codeOffsetUnit }, static_cast<uintptr_t>(ReturnAddressTrace::encodableCodeSize - codeOffsetUnit) }) {
         const void* address = std::bit_cast<const void*>(codeStart + offset);

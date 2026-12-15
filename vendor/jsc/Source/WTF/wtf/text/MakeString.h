@@ -26,6 +26,7 @@
 
 #pragma once
 
+#include <array>
 #include <wtf/CheckedArithmetic.h>
 #include <wtf/StdLibExtras.h>
 #include <wtf/text/AtomString.h>
@@ -68,27 +69,34 @@ RefPtr<StringImpl> tryMakeStringImplFromAdaptersInternal(unsigned length, bool a
 }
 
 template<typename... StringTypeAdapters>
-String tryMakeStringFromAdapters(StringTypeAdapters&&... adapters)
+String tryMakeStringFromAdaptersSpecialized(StringTypeAdapters&&... adapters)
 {
     static_assert(String::MaxLength == std::numeric_limits<int32_t>::max());
 
+    CheckedInt32 sum;
+    if constexpr (sizeof...(adapters) >= 2)
+        sum = checkedSum<int32_t>(adapters.length()...);
+    else
+        sum = std::get<0>(std::tie(adapters...)).length();
+
+    if (sum.hasOverflowed())
+        return String();
+
+    bool areAllAdapters8Bit = are8Bit(adapters...);
+    return tryMakeStringImplFromAdaptersInternal(sum, areAllAdapters8Bit, adapters...);
+}
+
+template<typename... StringTypeAdapters>
+String tryMakeStringFromAdapters(StringTypeAdapters&&... adapters)
+{
     if constexpr (makeStringSlowPathRequired<StringTypeAdapters...>) {
         StringBuilder builder;
         builder.appendFromAdapters(std::forward<StringTypeAdapters>(adapters)...);
         return builder.toString();
-    } else {
-        CheckedInt32 sum;
-        if constexpr (sizeof...(adapters) >= 2)
-            sum = checkedSum<int32_t>(adapters.length()...);
-        else
-            sum = std::get<0>(std::tie(adapters...)).length();
-
-        if (sum.hasOverflowed())
-            return String();
-
-        bool areAllAdapters8Bit = are8Bit(adapters...);
-        return tryMakeStringImplFromAdaptersInternal(sum, areAllAdapters8Bit, adapters...);
-    }
+    } else if constexpr (sizeof...(adapters) >= 4 && !(... || isPaddingAdapter<std::remove_cvref_t<StringTypeAdapters>>))
+        return tryMakeStringImplFromParts(std::to_array({ StringPart::from(adapters)... }));
+    else
+        return tryMakeStringFromAdaptersSpecialized(std::forward<StringTypeAdapters>(adapters)...);
 }
 
 template<StringTypeAdaptable... StringTypes>
@@ -101,6 +109,22 @@ template<StringTypeAdaptable... StringTypes>
 String makeString(StringTypes... strings)
 {
     auto result = tryMakeString(strings...);
+    if (!result)
+        CRASH();
+    return result;
+}
+
+// For four parts or more that are put together often: code for their kinds alone.
+template<StringTypeAdaptable... StringTypes>
+String tryMakeStringSpecialized(const StringTypes& ...strings)
+{
+    return tryMakeStringFromAdaptersSpecialized(StringTypeAdapter<StringTypes>(strings)...);
+}
+
+template<StringTypeAdaptable... StringTypes>
+String makeStringSpecialized(const StringTypes& ...strings)
+{
+    auto result = tryMakeStringSpecialized(strings...);
     if (!result)
         CRASH();
     return result;
@@ -178,6 +202,8 @@ struct SerializeUsingMakeString {
 using WTF::makeAtomString;
 using WTF::makeString;
 using WTF::makeStringByInserting;
+using WTF::makeStringSpecialized;
 using WTF::tryMakeAtomString;
 using WTF::tryMakeString;
+using WTF::tryMakeStringSpecialized;
 using WTF::SerializeUsingMakeString;

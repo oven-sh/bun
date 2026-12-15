@@ -391,7 +391,7 @@ bool JSGlobalContextGetIncludesNativeCallStackWhenReportingExceptions(JSGlobalCo
     VM& vm = globalObject->vm();
     JSLockHolder lock(vm);
 
-    return globalObject->inspectorController().includesNativeCallStackWhenReportingExceptions();
+    return globalObject->hasInspectorController() && globalObject->inspectorController().includesNativeCallStackWhenReportingExceptions();
 #else
     UNUSED_PARAM(ctx);
     return false;
@@ -410,7 +410,8 @@ void JSGlobalContextSetIncludesNativeCallStackWhenReportingExceptions(JSGlobalCo
     VM& vm = globalObject->vm();
     JSLockHolder lock(vm);
 
-    globalObject->inspectorController().setIncludesNativeCallStackWhenReportingExceptions(includesNativeCallStack);
+    if (globalObject->hasInspectorController())
+        globalObject->inspectorController().setIncludesNativeCallStackWhenReportingExceptions(includesNativeCallStack);
 #else
     UNUSED_PARAM(ctx);
     UNUSED_PARAM(includesNativeCallStack);
@@ -430,6 +431,8 @@ CFRunLoopRef JSGlobalContextGetDebuggerRunLoop(JSGlobalContextRef ctx)
     VM& vm = globalObject->vm();
     JSLockHolder lock(vm);
 
+    if (!globalObject->hasInspectorController())
+        return nullptr;
     return globalObject->inspectorDebuggable().targetRunLoop();
 #else
     UNUSED_PARAM(ctx);
@@ -449,7 +452,8 @@ void JSGlobalContextSetDebuggerRunLoop(JSGlobalContextRef ctx, CFRunLoopRef runL
     VM& vm = globalObject->vm();
     JSLockHolder lock(vm);
 
-    protect(globalObject->inspectorDebuggable())->setTargetRunLoop(runLoop);
+    if (globalObject->hasInspectorController())
+        protect(globalObject->inspectorDebuggable())->setTargetRunLoop(runLoop);
 #else
     UNUSED_PARAM(ctx);
     UNUSED_PARAM(runLoop);
@@ -469,6 +473,8 @@ Inspector::AugmentableInspectorController* JSGlobalContextGetAugmentableInspecto
     VM& vm = globalObject->vm();
     JSLockHolder lock(vm);
 
+    if (!globalObject->hasInspectorController())
+        return nullptr;
     return &globalObject->inspectorController();
 }
 #endif

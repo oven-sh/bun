@@ -89,6 +89,7 @@ StubSignature signatureOfCallValueWithoutThis(StubKey)
 StubSignature signatureOfCallValueCell(StubKey) { return callConventionSignature({ }); }
 StubSignature signatureOfCallValueCellWithoutThis(StubKey) { return callConventionSignature({ }); }
 StubSignature signatureOfCallValueFunctionOfEngine(StubKey) { return callConventionSignature({ }); }
+StubSignature signatureOfCallValueCellBehindSlimTest(StubKey) { return callConventionSignature({ }); }
 StubSignature signatureOfCallValueLending(StubKey) { return callConventionSignature({ }); }
 StubSignature signatureOfCallValueWithCount(StubKey) { return callConventionSignatureWithCount(); }
 StubSignature signatureOfCallCellWithCount(StubKey) { return callConventionSignatureWithCount(); }
@@ -187,6 +188,21 @@ static void emitFillArgumentRegistersUnlessEveryOneIsPassed(StubAssembler& jit, 
     everyOneIsPassed.link(&jit);
 }
 
+static Jump branchIfWordRefusesCount(StubAssembler& jit, GPRReg word, unsigned count, GPRReg scratch)
+{
+#if CPU(ARM64)
+    constexpr unsigned logOfNegatedNumberTag = 49;
+    static_assert(JSValue::NumberTag == static_cast<int64_t>(0 - (1ull << logOfNegatedNumberTag)));
+    uint64_t sizeOfAcceptedWords = (1ull << 63) - static_cast<uint64_t>(ClosureWord::minWordOfCalleeTaking(count));
+    if (hasOneBitSet(sizeOfAcceptedWords)) {
+        jit.m_assembler.cmp<64>(word, GPRInfo::numberTagRegister, ARM64Assembler::LSL, getLSBSet(sizeOfAcceptedWords) - logOfNegatedNumberTag);
+        return jit.branchOnFlags(static_cast<CCallHelpers::RelationalCondition>(ARM64Assembler::ConditionVC));
+    }
+#endif
+    jit.move(TrustedImm64(ClosureWord::minWordOfCalleeTaking(count)), scratch);
+    return jit.branch64(CCallHelpers::LessThan, word, scratch);
+}
+
 void emitEnterClosure(StubAssembler& jit, const CallRegisters& registers, std::optional<unsigned> count, JumpList& isNotCallable)
 {
     static_assert(ClosureWord::isNotCallableBit > ClosureWord::numberOfParametersShift && ClosureWord::takesNewTargetBit < ClosureWord::numberOfParametersShift && ClosureWord::functionShift + ClosureWord::numberOfFunctionBits <= ClosureWord::numberOfParametersShift);
@@ -198,8 +214,7 @@ void emitEnterClosure(StubAssembler& jit, const CallRegisters& registers, std::o
         return;
     }
 
-    jit.move(TrustedImm64(ClosureWord::minWordOfCalleeTaking(*count)), registers.scratch);
-    Jump notCommonCase = jit.branch64(CCallHelpers::LessThan, registers.word, registers.scratch);
+    Jump notCommonCase = branchIfWordRefusesCount(jit, registers.word, *count, registers.scratch);
     Label enter = jit.label();
     jit.move(TrustedImm32(*count), countGPR);
     toCodeAddress(jit, registers.word, registers.scratch, StackIsTested::No);
@@ -231,8 +246,7 @@ static void emitEnterCodeOfWordAt(StubAssembler& jit, const CallRegisters& regis
 static Jump branchIfSlimClosureWordRefusesCount(StubAssembler& jit, const CallRegisters& registers, unsigned count)
 {
     jit.load64(Address(calleeGPR, offsetOfSlimClosureWord), registers.word);
-    jit.move(TrustedImm64(ClosureWord::minWordOfCalleeTaking(count)), registers.scratch);
-    return jit.branch64(CCallHelpers::LessThan, registers.word, registers.scratch);
+    return branchIfWordRefusesCount(jit, registers.word, count, registers.scratch);
 }
 
 static void emitEnterCodeOfWord(StubAssembler& jit, const CallRegisters& registers, std::optional<unsigned> count)
@@ -262,8 +276,12 @@ static JumpList emitEnterClosureCell(StubAssembler& jit, const CallRegisters& re
         emitEnterCodeOfWordAt(jit, registers, offsetOfSlimClosureWord, count);
         notCommonCase.link(&jit);
         uncommonCase = jit.label();
+        if (jit.callPosition() == CallPosition::Ordinary)
+            jit.bindEntry(callValueCellBehindSlimTest(count));
         isNotSlim = branchIfTopByteRefusesCount(jit, offsetOfSlimClosureWord, ClosureWord::maxNumberOfParameters);
     } else {
+        if (jit.callPosition() == CallPosition::Ordinary)
+            jit.bindEntry(callValueCellBehindSlimTest(count));
         jit.load32(Address(calleeGPR, JSCell::structureIDOffset()), registers.word);
         isNotSlim = jit.branch32(CCallHelpers::NotEqual, registers.word, Address(instanceGPR, AOT_INSTANCE_OFFSET(slimClosureHeaders[0])));
         Jump notCommonCase = branchIfTopByteRefusesCount(jit, offsetOfSlimClosureWord, count);
@@ -466,7 +484,7 @@ static void emitCallValueCopy(StubAssembler& jit)
         notCommonCase.link(&jit);
     }
     Label uncommonCase = jit.label();
-    jit.jumpToStub(callValueCell(count));
+    jit.jumpToStub(!isDelegated && jit.options().hasOneInstance ? callValueCellBehindSlimTest(count) : callValueCell(count));
 
     jit.bindEntryBehindItsHead(entry(callValueWithoutThis(count)));
     isNoCell.append(jit.branchIfNotCell(calleeGPR));
@@ -1406,8 +1424,7 @@ void generateResolveCallValue(StubAssembler& jit)
     isSlim.link(&jit);
     jit.loadPtr(Address(calleeGPR, offsetOfSlimClosureWord), word);
     hasWord.link(&jit);
-    jit.move(TrustedImm64(ClosureWord::minWordOfCalleeTaking(std::min(count, numberOfArgumentGPRs))), scratch);
-    isResolvedAtEachCall.append(jit.branch64(CCallHelpers::LessThan, word, scratch));
+    isResolvedAtEachCall.append(branchIfWordRefusesCount(jit, word, std::min(count, numberOfArgumentGPRs), scratch));
     isResolvedAtEachCall.append(jit.branchPtr(CCallHelpers::Below, CCallHelpers::stackPointerRegister, StubAssembler::trapAwareSoftStackLimitWord()));
     toCodeAddress(jit, word, scratch, StackIsTested::Yes);
     jit.returnToCaller();

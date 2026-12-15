@@ -229,12 +229,18 @@ function formatDirectFunctionBinding({ overload, directEntry }: DirectFunctionEn
   ]);
 }
 
-function formatNativeFunctionBinding(id: string, pointer: string, { length, name }: ModelNativeFunction): string {
+function formatNativeFunctionBinding(
+  id: string,
+  pointer: string,
+  { length, name }: ModelNativeFunction,
+  boxedCallStub: string | null = null,
+): string {
   return formatAggregate([
     ["builtin", id],
     ["function", pointer],
     ["length", formatUnlessZero(length)],
     ["name", name === null ? null : `${JSON.stringify(name)}_s`],
+    ["boxedCallStub", boxedCallStub === null ? null : `BuiltinBoxedStub::${boxedCallStub}`],
   ]);
 }
 
@@ -288,7 +294,12 @@ function emitEngineFunctionDeclarations(entries: readonly NativeFunctionEntry[])
 
 function formatEngineNativeFunction({ builtin, nativeFunction }: NativeFunctionEntry): string {
   const pointer = `JSC_REGISTERED_HOST_FUNCTION(${nativeFunction.symbol})`;
-  return formatNativeFunctionBinding(`Builtins::${builtin.token}`, pointer, nativeFunction);
+  return formatNativeFunctionBinding(
+    `Builtins::${builtin.token}`,
+    pointer,
+    nativeFunction,
+    builtin.attachments.boxedCallStub,
+  );
 }
 
 function emitEngineBindingLists(
@@ -311,6 +322,11 @@ function emitEngineBindingLists(
 export function emitEngineBindings(model: TableModel): string {
   const classes = findClassesWithBindings(model, "Engine");
   const nativeFunctions = findNativeFunctions(model, "Engine");
+  const bound = new Set(nativeFunctions.map(({ builtin }) => builtin));
+  for (const builtin of model.builtins) {
+    if (builtin.attachments.boxedCallStub !== null && !bound.has(builtin))
+      throw new GeneratorError(`${builtin.token} has a stub for boxed calls and no native function of the engine`);
+  }
   const { checkedJSTypes, linkTimeConstants } = model.syntax;
   const body = joinBlocks([
     emitEngineFunctionDeclarations(nativeFunctions),

@@ -391,11 +391,11 @@ static void testHandlersMany()
 
 static void testHandlersTypes()
 {
-    constexpr std::array<HandlerType, 3> types { HandlerType::Catch, HandlerType::Finally, HandlerType::SynthesizedCatch };
-    Vector<SiteHandler> three;
+    constexpr std::array<HandlerType, 4> types { HandlerType::Catch, HandlerType::Finally, HandlerType::SynthesizedCatch, HandlerType::SynthesizedFinally };
+    Vector<SiteHandler> oneOfEach;
     for (uint32_t i = 0; i < types.size(); ++i)
-        three.append(SiteHandler { 2 * i + 1, 40, types[i] });
-    checkEncodedHandlers(three);
+        oneOfEach.append(SiteHandler { 2 * i + 1, 40, types[i] });
+    checkEncodedHandlers(oneOfEach);
 
     Vector<SiteHandler> cycle;
     for (uint32_t k = 0; k < 40; ++k)

@@ -123,6 +123,11 @@ inline void tryCachePutToScopeGlobal(
 }
 
 // The property lookup for get_from_scope's slow paths. scopeObject is what resolve_scope returned.
+inline bool shouldThrowForMissingVariable(JSObject* environment, GetPutInfo getPutInfo)
+{
+    return getPutInfo.resolveMode() == ThrowIfNotFound && (getPutInfo.ecmaMode().isStrict() || environment->inherits<JSScope>());
+}
+
 template<typename CallbackWhenNoException>
 ALWAYS_INLINE typename std::invoke_result<CallbackWhenNoException, bool, PropertySlot&>::type getPropertySlotForGetFromScope(JSGlobalObject* globalObject, JSObject* scopeObject, PropertyName propertyName, CallbackWhenNoException callback)
 {

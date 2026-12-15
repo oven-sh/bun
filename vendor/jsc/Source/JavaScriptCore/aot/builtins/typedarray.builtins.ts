@@ -139,7 +139,10 @@ const copyingTraversal = (result: b.CallbackResultUse, speciesLookup: SpeciesLoo
     ...traversal(typedArray.freshUnlessSpecies, result, b.runs("Species")),
     writes: [elements],
   };
-  if (speciesLookup === "AfterCallbacks") return [intoSpeciesResult];
+  if (speciesLookup === "AfterCallbacks") {
+    const readingClassBehindCallbacks = { ...intoSpeciesResult, this: typedArrayWithDefaultSpecies };
+    return [textOfDefaultSpecies ? { ...readingClassBehindCallbacks, implementation: b.compiled("TypedArrayPrototype", textOfDefaultSpecies) } : readingClassBehindCallbacks, intoSpeciesResult];
+  }
   const withDefaultSpecies = { ...traversal(b.sameClass.fresh, result), this: typedArrayWithDefaultSpecies };
   return [textOfDefaultSpecies ? { ...withDefaultSpecies, implementation: b.compiled("TypedArrayPrototype", textOfDefaultSpecies) } : withDefaultSpecies, intoSpeciesResult];
 };
@@ -180,39 +183,35 @@ const sortingWithComparator = (returns: b.TableType, receiverUses: readonly b.Us
     implementation: b.hostCall,
   }) satisfies b.FunctionField;
 
-const typedArrayOfNumbers = b.union(
-  b.instance("Int8Array"),
-  b.instance("Uint8Array"),
-  b.instance("Uint8ClampedArray"),
-  b.instance("Int16Array"),
-  b.instance("Uint16Array"),
-  b.instance("Int32Array"),
-  b.instance("Uint32Array"),
-  b.instance("Float16Array"),
-  b.instance("Float32Array"),
-  b.instance("Float64Array"),
-);
+const sortingInNativeCode = (returns: b.TableType, receiverUses: readonly b.UseSpec[]) => {
+  const sorting = sortingWithComparator(returns, receiverUses);
+  return {
+    ...sorting,
+    args: { comparator: b.callable, isNative: b.any },
+    uses: { ...sorting.uses, isNative: b.inspected },
+  } satisfies b.FunctionField;
+};
 
-const sortingOfNumbers = {
-  ...sortingWithComparator(self, changesElements),
-  this: typedArrayOfNumbers,
-  implementation: b.compiled("prelude/array-sort", "sortTypedArray"),
-} satisfies b.FunctionField;
+const sortingInCompiledCode = (returns: b.TableType, receiverUses: readonly b.UseSpec[], name: string) =>
+  ({
+    ...sortingWithComparator(returns, receiverUses),
+    args: { comparator: b.callable, isNative: b.notPassed },
+    implementation: b.compiled("prelude/array-sort", name),
+  }) satisfies b.FunctionField;
 
-const sorting = (nativeSymbol: string, returns: b.TableType, receiverUses: readonly b.UseSpec[]) =>
-  [
-    {
-      args: { comparator: b.undefined.optional },
-      returns,
-      capability: "heap",
-      throws: true,
-      uses: { this: receiverUses },
-      usesFeature: "TypedArraySort",
-      nativeSymbols: [nativeSymbol],
-      implementation: b.hostCall,
-    },
-    sortingWithComparator(returns, receiverUses),
-  ] satisfies b.FunctionField[];
+const bigIntElements = b.union(b.instance("BigInt64Array"), b.instance("BigUint64Array"));
+
+const sortingByValue = (nativeSymbol: string, returns: b.TableType, receiverUses: readonly b.UseSpec[]) =>
+  ({
+    args: { comparator: b.undefined.optional },
+    returns,
+    capability: "heap",
+    throws: true,
+    uses: { this: receiverUses },
+    usesFeature: "TypedArraySort",
+    nativeSymbols: [nativeSymbol],
+    implementation: b.hostCall,
+  }) satisfies b.FunctionField;
 
 const copyOfRange = {
   args: range,
@@ -355,7 +354,7 @@ export default b.declarations(
         uses: { this: changesElements, value: [convertedToElement] },
         implementation: b.hostCall,
       },
-      filter: copyingTraversal("Tested", "AfterCallbacks"),
+      filter: copyingTraversal("Tested", "AfterCallbacks", "filterOfView"),
       find: compiledTraversal("find", elementOrUndefined, "Tested"),
       findIndex: compiledTraversal("findIndex", indexOrNotFound, "Tested"),
       findLast: compiledTraversal("findLast", elementOrUndefined, "Tested"),
@@ -424,7 +423,12 @@ export default b.declarations(
           writes: [elements],
         },
       ],
-      sort: [sortingOfNumbers, ...sorting("typedArrayViewProtoFuncSort", self, changesElements)],
+      sort: [
+        { ...sortingInCompiledCode(self, changesElements, "sortBigInts"), this: bigIntElements },
+        sortingInCompiledCode(self, changesElements, "sortTypedArray"),
+        sortingInNativeCode(self, changesElements),
+        sortingByValue("typedArrayViewProtoFuncSort", self, changesElements),
+      ],
       subarray: [
         {
           ...viewOfRange,
@@ -458,7 +462,12 @@ export default b.declarations(
         uses: { this: [readsElements] },
         implementation: b.hostCall,
       },
-      toSorted: sorting("typedArrayViewProtoFuncToSorted", b.sameElementType.fresh, [readsElements]),
+      toSorted: [
+        { ...sortingInCompiledCode(b.sameElementType.fresh, [readsElements], "toSortedBigInts"), this: bigIntElements },
+        sortingInCompiledCode(b.sameElementType.fresh, [readsElements], "toSortedTypedArray"),
+        sortingInNativeCode(b.sameElementType.fresh, [readsElements]),
+        sortingByValue("typedArrayViewProtoFuncToSorted", b.sameElementType.fresh, [readsElements]),
+      ],
       with: {
         ...operandCodeEffects,
         args: { index: relativeIndex, value: b.any },

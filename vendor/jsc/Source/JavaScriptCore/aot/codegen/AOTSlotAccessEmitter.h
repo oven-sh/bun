@@ -72,8 +72,9 @@ public:
     void takeKeyOrderStepOr(CellPointer, const std::optional<KeyOrderStep>&, NOESCAPE const Invocable<void()> auto& otherwise);
     void listCreatedFields(CellPointer, LayoutSetID receivers, std::span<const PropertyKeyID> createdKeys, bool isExpectedToCreate, NOESCAPE const Invocable<void()> auto& listIfMissing);
 
-private:
     std::optional<FieldAccess> fieldCreatedByDefinition(const Operation& definition) const;
+
+private:
     std::optional<uint64_t> wordsAfterComputedKeys(const ValueContext&, const FieldAccess&);
     void listFieldAfterComputedKeys(const ValueContext&, CellPointer, uint32_t slotKey, uint64_t wordsBefore);
 

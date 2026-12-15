@@ -1170,11 +1170,13 @@ static uint32_t operationsInRowsOfStarts(const String& programText)
         for (size_t place = firstStep;; ++place) {
             AOT_TEST_CHECK(place < steps.size());
             ModuleStartStepData step = steps[place];
-            AOT_TEST_CHECK(step.operation() != Operation::Trap && step.operation() <= Operation::CallStartUnlessStopped);
+            AOT_TEST_CHECK(step.operation() != Operation::Trap && step.operation() <= Operation::UpToRequest);
             if (step.operation() == Operation::FinishAndReturn)
                 found |= 1u << static_cast<uint32_t>(Operation::Finish) | 1u << static_cast<uint32_t>(Operation::Return);
             else if (step.operation() == Operation::CallStartUnlessStopped)
                 found |= 1u << static_cast<uint32_t>(Operation::ReturnIfLoadingStops) | 1u << static_cast<uint32_t>(Operation::CallStart);
+            else if (step.operation() == Operation::CallStartsOfRequests || step.operation() == Operation::UpToRequest)
+                found |= 1u << static_cast<uint32_t>(Operation::CallStart);
             else
                 found |= 1u << static_cast<uint32_t>(step.operation());
             if (step.callsStart())

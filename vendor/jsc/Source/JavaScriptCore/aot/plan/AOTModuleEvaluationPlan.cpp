@@ -100,7 +100,8 @@ void ModuleSiteFinder::visit(const BodyBlock& block, const BodyValue& value)
         return;
     }
     if (opcode == Opcode::RequireModule) {
-        add(value, value.as<Opcode::RequireModule>().module(), FoundModuleSiteKind::Required);
+        auto require = value.as<Opcode::RequireModule>();
+        add(value, require.module(), FoundModuleSiteKind::Required, require.referrer());
         return;
     }
     if (opcode == Opcode::RecordRequire) {
@@ -1213,6 +1214,15 @@ ModuleEvaluationPlan planModuleEvaluation(const Program& program, const Facts& f
     plan.modulesWhosePathNoSiteNames.ensureSize(numberOfModules);
     for (uint32_t index = 0; index < numberOfModules; ++index)
         plan.modulesWhosePathNoSiteNames.quickSet(index);
+    // Recording a require() reads no path. The objects of the two modules hold their paths.
+    bool mayReadModuleObjects = planner.somebodyAsksWhoRequiredWhom || planner.factoryOfMockMayRequire;
+    auto notePathsInModuleObjects = [&](const FoundModuleSite& site) {
+        if (!mayReadModuleObjects)
+            return;
+        plan.modulesWhosePathNoSiteNames.quickClear(site.target.index());
+        if (site.referrer)
+            plan.modulesWhosePathNoSiteNames.quickClear(site.referrer.index());
+    };
     for (const FoundModuleSite& site : planner.sites) {
         switch (site.kind) {
         case FoundModuleSiteKind::Bare:
@@ -1221,13 +1231,13 @@ ModuleEvaluationPlan planModuleEvaluation(const Program& program, const Facts& f
                 statistics.count(StatisticID::RequireSitesBound);
             break;
         case FoundModuleSiteKind::Record:
-            if (!planner.canSkipRecordRequire(site.target.index())) {
-                plan.modulesWhosePathNoSiteNames.quickClear(site.target.index());
-                plan.modulesWhosePathNoSiteNames.quickClear(site.referrer.index());
+            if (!planner.canSkipRecordRequire(site.target.index()))
                 statistics.count(StatisticID::RequiresRecorded);
-            }
+            notePathsInModuleObjects(site);
             break;
         case FoundModuleSiteKind::Required:
+            notePathsInModuleObjects(site);
+            break;
         case FoundModuleSiteKind::Named:
             break;
         }

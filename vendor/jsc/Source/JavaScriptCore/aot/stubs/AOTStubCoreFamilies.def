@@ -252,7 +252,9 @@ v(NewIterator, CalledByCode, (Map, Set, Array), FormAxis, 0, 0, AllISAs, NoISA, 
 v(MapNextFrontEnd, FrontEnd, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, MapNextFrontEnd)
 v(SetNextFrontEnd, FrontEnd, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, SetNextFrontEnd)
 v(NextSetElement, CalledByCode, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, AsOperation, NextSetElement)
+v(StepNativeIteratorFrontEnd, FrontEnd, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, StepNativeIteratorFrontEnd)
 AOT_STUB_FRONT_END(MapNext, MapNextFrontEnd)
+AOT_STUB_FRONT_END(StepNativeIterator, StepNativeIteratorFrontEnd)
 AOT_STUB_FRONT_END(SetNext, SetNextFrontEnd)
 
 v(RegExpMatch, CalledByCode, (Array, Boolean, BoxedBoolean, ArrayForStringMatch, IndexForStringSearch, Parts, PartsInFrame, Record), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, RegExpMatch)

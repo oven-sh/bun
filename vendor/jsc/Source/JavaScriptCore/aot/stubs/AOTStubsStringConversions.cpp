@@ -186,7 +186,7 @@ void generateIntegerToString(StubAssembler& jit)
     if (!jit.options().useWideReferences) {
         JumpList isNoIntegerKey;
         jit.loadPtr(Address(instanceGPR, AOT_INSTANCE_OFFSET(realm.integerKeys)), second);
-        isNoIntegerKey.append(jit.branchTestPtr(CCallHelpers::Zero, second));
+        Jump hasNoIntegerKeys = jit.branchTestPtr(CCallHelpers::Zero, second);
         jit.load64(Address(instanceGPR, AOT_INSTANCE_OFFSET(realm.integerKeyMask)), high);
         jit.and64(value, high);
         jit.load64(BaseIndex(second, high, CCallHelpers::TimesEight), second);
@@ -198,6 +198,8 @@ void generateIntegerToString(StubAssembler& jit)
         decodeCell32(jit, second, result);
         jit.returnToCaller();
         isNoIntegerKey.link(&jit);
+        slow.append(jit.branchTest32(CCallHelpers::PositiveOrZero, value));
+        hasNoIntegerKeys.link(&jit);
     }
     jit.zeroExtend32ToWord(value, first);
     jit.load64(Address(instanceGPR, AOT_INSTANCE_OFFSET(numbers.hashSecrets[1])), second);

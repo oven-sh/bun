@@ -1,0 +1,26 @@
+# what an edge hands on has to stand in front of the edge
+# RUN: verify-code
+# CHECK: UseNotDominated: {{*}}the definition of an argument of an edge does not stand in front of the edge on every path
+# -- code
+# code f0:Body {
+#   b0(v0: anything @JSValue, v1: anything @JSValue) entry=0:
+#     v2: boolean @Boolean = TypeTest v0 testedType=undefined
+#     v3: boolean @Boolean = TypeTest v0 testedType=number
+#     Branch v3 -> taken b1(), notTaken b2()
+#   b1():
+#     v4: boolean @JSValue = Box v2
+#     Jump -> next b3(v4)
+#   b2():
+#     Jump -> next b3(v4)
+#   b3(v5: boolean @JSValue):
+#     Return v5
+# }
+# -- end of code
+
+module m0 path="main.js" displayPath="main.js"
+function f0 name="picks" parameters=[{type=anything}, {type=i32}] results=[{type=anything}] {
+  b0(v0: anything, v1: i32):
+    v2 = String string="abcdefgh"
+    Return v0
+}
+entry module=m0

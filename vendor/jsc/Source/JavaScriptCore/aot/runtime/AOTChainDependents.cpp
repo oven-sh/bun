@@ -140,6 +140,59 @@ ChainDependentOwnerID ChainDependents::addOwner(ChainDependentOwner& owner)
     return static_cast<ChainDependentOwnerID>(m_owners.size() - 1);
 }
 
+ChainDependents::DependentSet::~DependentSet()
+{
+    delete tableOrNull();
+    delete onlyDependentOrNull();
+}
+
+size_t ChainDependents::DependentSet::size() const
+{
+    if (const Table* table = tableOrNull())
+        return table->size();
+    return m_bits ? 1 : 0;
+}
+
+bool ChainDependents::DependentSet::add(const ChainDependent& dependent)
+{
+    if (!m_bits) {
+        m_bits = std::bit_cast<uintptr_t>(new ChainDependent(dependent));
+        return true;
+    }
+    if (ChainDependent* only = onlyDependentOrNull()) {
+        if (*only == dependent) {
+            *only = dependent;
+            return false;
+        }
+        auto* table = new Table;
+        table->add(*only);
+        delete only;
+        m_bits = std::bit_cast<uintptr_t>(table) | isTable;
+    }
+    auto result = tableOrNull()->add(dependent);
+    result.iterator->setHashOfUID(dependent.hashOfUID());
+    return result.isNewEntry;
+}
+
+void ChainDependents::DependentSet::forEach(const Invocable<void(const ChainDependent&)> auto& functor) const
+{
+    if (const Table* table = tableOrNull()) {
+        for (const ChainDependent& dependent : *table)
+            functor(dependent);
+    } else if (const ChainDependent* only = onlyDependentOrNull())
+        functor(*only);
+}
+
+void ChainDependents::DependentSet::removeIf(const Invocable<bool(const ChainDependent&)> auto& functor)
+{
+    if (Table* table = tableOrNull())
+        table->removeIf(functor);
+    else if (ChainDependent* only = onlyDependentOrNull(); only && functor(*only)) {
+        delete only;
+        m_bits = 0;
+    }
+}
+
 size_t ChainDependents::ObjectDependents::size() const
 {
     size_t size = onAnyName.size();
@@ -150,12 +203,9 @@ size_t ChainDependents::ObjectDependents::size() const
 
 void ChainDependents::ObjectDependents::forEach(const Invocable<void(const ChainDependent&)> auto& functor) const
 {
-    for (const ChainDependent& dependent : onAnyName)
-        functor(dependent);
-    for (const DependentSet& set : byName.values()) {
-        for (const ChainDependent& dependent : set)
-            functor(dependent);
-    }
+    onAnyName.forEach(functor);
+    for (const DependentSet& set : byName.values())
+        set.forEach(functor);
 }
 
 void ChainDependents::ObjectDependents::removeIf(const Invocable<bool(const ChainDependent&)> auto& functor)
@@ -188,6 +238,8 @@ void ChainDependents::add(std::span<JSObject* const> chainObjects, const ChainDe
         return;
     VM& vm = *m_state.instance.vm;
     const bool readsValuesInPlace = ownerOf(dependent).readsValuesInPlace();
+    if (dependent.uidOrNull)
+        dependent.setHashOfUID(IdentifierRepHash::hash(dependent.uidOrNull));
     for (JSObject* object : chainObjects) {
         ASSERT(object->mayBePrototype());
         if (!readsValuesInPlace)
@@ -201,12 +253,8 @@ void ChainDependents::add(std::span<JSObject* const> chainObjects, const ChainDe
         DependentSet& set = dependent.uidOrNull ? dependents.byName.ensure(dependent.uidOrNull, [] {
             return DependentSet();
         }).iterator->value : dependents.onAnyName;
-        auto result = set.add(dependent);
-        if (dependent.uidOrNull)
-            result.iterator->setHashOfUID(IdentifierRepHash::hash(dependent.uidOrNull));
-        if (!result.isNewEntry)
-            continue;
-        ++m_numberOfDependentsAddedSinceOwnersWereAsked;
+        if (set.add(dependent))
+            ++m_numberOfDependentsAddedSinceOwnersWereAsked;
     }
     m_writtenSinceCollection.recordAll();
 }
@@ -242,10 +290,8 @@ void ChainDependents::dropDependentsOn(JSObject* changed, UniquedStringImpl* uid
     DependentSet onAnyName = std::exchange(all.onAnyName, { });
     if (all.isEmpty())
         m_dependentsByObject.remove(iterator);
-    for (const ChainDependent& dependent : onName)
-        drop(dependent);
-    for (const ChainDependent& dependent : onAnyName)
-        drop(dependent);
+    onName.forEach(drop);
+    onAnyName.forEach(drop);
 }
 
 void ChainDependents::didCreateMembers(const CreatedMembers& created)

@@ -680,10 +680,10 @@ public:
     bool mayHoldPlaceOf(Reference base) const { return mayHold(Kinds::places) && m_held->m_numberOfPlaces && m_held->mayHaveRecordOf(base); }
     bool holdsPlacesThatEffectsReach() const { return mayHold(Kinds::places) && m_held->m_numberOfPlacesReachedByEffects; }
 
-    void invalidateAliasedSlots(Reference object, FieldReference field, NOESCAPE const ScopedLambda<bool(Reference other)>& mayBeSameObject, NOESCAPE const ScopedLambda<bool(Reference, LayoutID)>& isOfLayoutAlone)
+    void invalidateAliasedSlots(Reference object, FieldReference field, bool isNewCell, NOESCAPE const ScopedLambda<bool(Reference other)>& mayBeSameObject, NOESCAPE const ScopedLambda<bool(Reference, LayoutID)>& isOfLayoutAlone)
     {
         if (m_held && m_held->m_numberOfPlaces)
-            heldToWrite().invalidateAliasedSlots(m_program, object, field, mayBeSameObject, isOfLayoutAlone);
+            heldToWrite().invalidateAliasedSlots(m_program, object, field, isNewCell, mayBeSameObject, isOfLayoutAlone);
     }
 
     static constexpr uint32_t irreversibleWritesBit = 1u << 31;
@@ -925,7 +925,7 @@ private:
         void noteElement(Reference object, Reference index, Reference value, bool isUnderConstant);
         void noteElementWithNaNForHole(Reference object, Reference index, Reference value);
         void noteElementsLieOutsideViews(Reference object);
-        void invalidateAliasedSlots(const ProgramOfState&, Reference object, FieldReference, NOESCAPE const ScopedLambda<bool(Reference other)>& mayBeSameObject, NOESCAPE const ScopedLambda<bool(Reference, LayoutID)>& isOfLayoutAlone);
+        void invalidateAliasedSlots(const ProgramOfState&, Reference object, FieldReference, bool isNewCell, NOESCAPE const ScopedLambda<bool(Reference other)>& mayBeSameObject, NOESCAPE const ScopedLambda<bool(Reference, LayoutID)>& isOfLayoutAlone);
         void meetWith(const Held&, RecordsLastMet*);
         void endWhatIsWritten(const ProgramOfState&, const Effects&, NOESCAPE const ScopedLambda<bool(Reference holder)>& mayBeWritten, NOESCAPE const ScopedLambda<bool(LayoutID classOfGuard, PropertyKeyID nameOfGuard)>& mayEndGuard, const MemoryLocation* writtenAlone, const WriterOfOneObject*, const FreshCellWriter*);
 
@@ -1015,7 +1015,7 @@ private:
             return true;
         }
         void endByLists(const WhatEnds&);
-        void invalidateAliasedSlotsByLists(uint32_t own, uint8_t bit, FieldReference, bool storesIntoLayoutAlone, NOESCAPE const ScopedLambda<bool(Reference other)>& mayBeSameObject, NOESCAPE const ScopedLambda<bool(Reference, LayoutID)>& isOfLayoutAlone);
+        void invalidateAliasedSlotsByLists(uint32_t own, uint8_t bit, FieldReference, bool storesIntoLayoutAlone, bool storesIntoNewCell, NOESCAPE const ScopedLambda<bool(Reference other)>& mayBeSameObject, NOESCAPE const ScopedLambda<bool(Reference, LayoutID)>& isOfLayoutAlone);
         void makeLists();
         void dropLists();
         void listPlace(uint32_t place);

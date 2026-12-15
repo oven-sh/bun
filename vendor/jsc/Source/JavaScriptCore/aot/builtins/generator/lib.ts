@@ -407,6 +407,7 @@ export const membersOnlyInspected: UseSpec = { use: "Role", role: "MembersAreOnl
 export const functionsConvertedUnderNamesOnly: UseSpec = { use: "Role", role: "FunctionsAreConvertedUnderNamesOnly" };
 export const onlyBoxedPrimitivesConverted: UseSpec = { use: "Role", role: "OnlyBoxedPrimitivesAreConverted" };
 export const contentsOfContentsOnlyStored: UseSpec = { use: "Role", role: "ContentsOfContentsAreOnlyStored" };
+export const arraysAmongContentsFlattened: UseSpec = { use: "Role", role: "ArraysAmongContentsAreFlattened" };
 export const privateFieldsCompared: UseSpec = { use: "Role", role: "PrivateFieldsAreCompared" };
 export const ownPropertyTraps: readonly UseSpec[] = [{ use: "Runs", protocols: ["OwnKeys"] }];
 export const storedIn = (place: PlaceLike): UseSpec => ({ use: "Retains", in: placeOf(place) });
@@ -547,7 +548,10 @@ export type CallbackOptions = {
 );
 
 function passedSpecOf(options: Partial<PassedOptions>, isConstructed = false) {
-  assert((options.this === undefined) === isConstructed, "a called function is told its `this`, a constructed one is not");
+  assert(
+    (options.this === undefined) === isConstructed,
+    "a called function is told its `this`, a constructed one is not",
+  );
   assert(options.args !== undefined, "a called function is told its arguments");
   return {
     thisValue: isConstructed || options.this === undefined_ ? undefined : placeOf(options.this!),
@@ -742,7 +746,8 @@ export class ConstantField {
 }
 
 export interface PropertyOptions
-  extends EntryColumns, Pick<GetterField, "setter" | "call" | "uses" | "resultIsDeclaredOnly"> {
+  extends EntryColumns,
+    Pick<GetterField, "setter" | "call" | "uses" | "resultIsDeclaredOnly"> {
   createdOnFirstRead?: Pick<SignatureOptions, "capability" | "throws" | "uses" | "reads">;
 }
 
@@ -794,7 +799,12 @@ export const property = (holds: TableType | TypeByPlatform = any, options: Prope
   new PropertyField(holds, options);
 
 export type Field =
-  FunctionField | readonly FunctionField[] | GetterField | readonly GetterField[] | ConstantField | PropertyField;
+  | FunctionField
+  | readonly FunctionField[]
+  | GetterField
+  | readonly GetterField[]
+  | ConstantField
+  | PropertyField;
 
 const entryColumnKeys = [
   "mutability",
@@ -807,6 +817,7 @@ const entryColumnKeys = [
   "canBeListed",
   "length",
   "nativeSymbols",
+  "symbolsInPropertyTables",
   "customGetter",
   "directEntryOfGetter",
   "directEntryOfSetter",
@@ -929,10 +940,12 @@ function signatureOf(
 ): SignatureDeclaration {
   if ("otherwise" in field) return undeclaredSignature(mode, field);
   assertColumns(path, field, known);
-  const parameters = Object.entries(field.args ?? {}).map(([name, type]): ParameterDeclaration => ({
-    name,
-    type: type.parameter,
-  }));
+  const parameters = Object.entries(field.args ?? {}).map(
+    ([name, type]): ParameterDeclaration => ({
+      name,
+      type: type.parameter,
+    }),
+  );
   return {
     ...pick(field, signatureColumnKeys),
     mode,
@@ -940,7 +953,10 @@ function signatureOf(
     parameters,
     ...resultsOf(path, field.returns),
     resultProperties: Object.entries(field.resultProperties ?? {}).map(([name, type]) => ({ name, type: type.spec })),
-    answersWhetherInstance: Object.entries(field.answersWhetherInstance ?? {}).map(([operand, type]) => ({ operand, type: type.spec }))[0],
+    answersWhetherInstance: Object.entries(field.answersWhetherInstance ?? {}).map(([operand, type]) => ({
+      operand,
+      type: type.spec,
+    }))[0],
     capability: field.capability,
     throws: (field.throws ?? false) !== false,
     onlyPropagatesErrors: field.throws === propagated,
@@ -1033,7 +1049,10 @@ export const internalField = (index: number, heap: Heap, holds?: TableType): Slo
 });
 export const stepValueSlot = (heap: Heap): SlotSpec => ({ ...state(heap), holdsStepValues: true });
 export const thrownValue = (slot: SlotSpec): SlotSpec => ({ ...slot, holdsWhatIsThrown: true });
-export const wordOfCell = (followed: Exclude<WordOfCell, "None">, slot: SlotSpec): SlotSpec => ({ ...slot, wordOfCell: followed });
+export const wordOfCell = (followed: Exclude<WordOfCell, "None">, slot: SlotSpec): SlotSpec => ({
+  ...slot,
+  wordOfCell: followed,
+});
 export const exactType = (path: string, ...typeArguments: readonly SlotName[]): TypeNameSpec => ({
   path: path.split("."),
   isView: false,
@@ -1256,10 +1275,11 @@ export function layout(
   name: LayoutName,
   fields: Readonly<Record<string, TableType | OptionalLayoutField>>,
 ): Declaration[] {
-  const declared = Object.entries(fields).map(([field, type]): LayoutFieldDeclaration =>
-    type instanceof OptionalLayoutField
-      ? { name: field, isOptional: true, type: type.type.spec }
-      : { name: field, isOptional: false, type: type.spec },
+  const declared = Object.entries(fields).map(
+    ([field, type]): LayoutFieldDeclaration =>
+      type instanceof OptionalLayoutField
+        ? { name: field, isOptional: true, type: type.type.spec }
+        : { name: field, isOptional: false, type: type.spec },
   );
   return [{ declares: "Layout", name, isTuple: false, fields: declared }];
 }

@@ -920,21 +920,28 @@ static void testCreatedTableBarrier()
     AOT_TEST_CHECK(storageOf(set) == std::bit_cast<uintptr_t>(room));
 }
 
-using GrowthPlans = std::array<uint64_t, 3 * CompactTable::growthPlansPerValueWidth>;
+using GrowthPlans = std::array<uint64_t, 2 * CompactTable::growthPlansPerKeyWidth>;
 
-static uint64_t& growthPlanFor(GrowthPlans& plans, Width valueWidth, uint32_t count)
+static size_t indexOfGrowthPlan(Width keyWidth, Width valueWidth, uint32_t count)
 {
-    return plans[static_cast<unsigned>(valueWidth) / 4 * CompactTable::growthPlansPerValueWidth + count / 2];
+    return (keyWidth == Width::Wide ? CompactTable::growthPlansPerKeyWidth : 0) + static_cast<unsigned>(valueWidth) / 4 * CompactTable::growthPlansPerValueWidth + count / 2;
+}
+
+static uint64_t& growthPlanFor(GrowthPlans& plans, Width keyWidth, Width valueWidth, uint32_t count)
+{
+    return plans[indexOfGrowthPlan(keyWidth, valueWidth, count)];
 }
 
 static GrowthPlans createGrowthPlans(FakeHeap& heap)
 {
     GrowthPlans plans { };
-    for (Width valueWidth : { Width::None, Width::Narrow, Width::Wide }) {
-        for (uint32_t count = 0; count < CompactTable::maxCountWithGrowthPlan; count += 2) {
-            uint32_t capacity = WTF::roundUpToMultipleOf<2>(count + count / 2 + 1);
-            FakeTable table(heap, capacity, Width::Narrow, valueWidth);
-            growthPlanFor(plans, valueWidth, count) = table.capacityAndKinds() | static_cast<uint64_t>(MarkedSpace::sizeClassToIndex(table.size())) << CompactTable::sizeStepShiftOfGrowthPlan;
+    for (Width keyWidth : { Width::Narrow, Width::Wide }) {
+        for (Width valueWidth : { Width::None, Width::Narrow, Width::Wide }) {
+            for (uint32_t count = 0; count < CompactTable::maxCountWithGrowthPlan; count += 2) {
+                uint32_t capacity = WTF::roundUpToMultipleOf<2>(count + count / 2 + 1);
+                FakeTable table(heap, capacity, keyWidth, valueWidth);
+                growthPlanFor(plans, keyWidth, valueWidth, count) = table.capacityAndKinds() | static_cast<uint64_t>(MarkedSpace::sizeClassToIndex(table.size())) << CompactTable::sizeStepShiftOfGrowthPlan;
+            }
         }
     }
     return plans;
@@ -986,13 +993,15 @@ static void testGrowthPlansOfRunTime()
 {
     FakeHeap heap;
     const uint64_t* plans = CompactTable::growthPlans();
-    for (Width valueWidth : { Width::None, Width::Narrow, Width::Wide }) {
-        for (uint32_t count = 2; count < CompactTable::maxCountWithGrowthPlan; count += 2) {
-            uint64_t plan = plans[static_cast<unsigned>(valueWidth) / 4 * CompactTable::growthPlansPerValueWidth + count / 2];
-            uint32_t capacity = static_cast<uint32_t>(plan);
-            AOT_TEST_CHECK(capacity > count);
-            FakeTable table(heap, capacity, Width::Narrow, valueWidth);
-            AOT_TEST_CHECK(plan == (table.capacityAndKinds() | static_cast<uint64_t>(MarkedSpace::sizeClassToIndex(table.size())) << CompactTable::sizeStepShiftOfGrowthPlan));
+    for (Width keyWidth : { Width::Narrow, Width::Wide }) {
+        for (Width valueWidth : { Width::None, Width::Narrow, Width::Wide }) {
+            for (uint32_t count = 2; count < CompactTable::maxCountWithGrowthPlan; count += 2) {
+                uint64_t plan = plans[indexOfGrowthPlan(keyWidth, valueWidth, count)];
+                uint32_t capacity = static_cast<uint32_t>(plan);
+                AOT_TEST_CHECK(capacity > count);
+                FakeTable table(heap, capacity, keyWidth, valueWidth);
+                AOT_TEST_CHECK(plan == (table.capacityAndKinds() | static_cast<uint64_t>(MarkedSpace::sizeClassToIndex(table.size())) << CompactTable::sizeStepShiftOfGrowthPlan));
+            }
         }
     }
 }
@@ -1003,7 +1012,7 @@ static void checkGrownTable(Collections& collections, GrowthPlans& plans, KeyCom
     FullTable full(collections, capacity, Width::Narrow, valueWidth, numberOfOtherKeys);
     if (wasWalked)
         full.table.markAsWalked();
-    uint32_t largerCapacity = static_cast<uint32_t>(growthPlanFor(plans, valueWidth, capacity));
+    uint32_t largerCapacity = static_cast<uint32_t>(growthPlanFor(plans, Width::Narrow, valueWidth, capacity));
     FakeTable expected(heap, largerCapacity, Width::Narrow, valueWidth);
     if (wasWalked)
         expected.markAsWalked();
@@ -1027,6 +1036,56 @@ static void checkGrownTable(Collections& collections, GrowthPlans& plans, KeyCom
     AOT_TEST_CHECK(*reinterpret_cast<uint64_t*>(retired + CompactTable::offsetOfUsed()) == larger.address() && !*reinterpret_cast<uint32_t*>(retired + CompactTable::offsetOfCapacity()));
 }
 
+static void checkGrownTableOfWideKeys(Collections& collections, GrowthPlans& plans, KeyComparison comparison, uint32_t capacity, Width valueWidth, uint64_t addedKey)
+{
+    FakeHeap& heap = collections.heap;
+    FakeTable full(heap, capacity, Width::Wide, valueWidth);
+    uint64_t owner = collections.createOwner(valueWidth == Width::None ? JSSetType : JSMapType, full.address());
+    FakeTable expected(heap, static_cast<uint32_t>(growthPlanFor(plans, Width::Wide, valueWidth, capacity)), Width::Wide, valueWidth);
+    for (uint32_t number = 0; number < capacity; ++number) {
+        std::optional<uint64_t> value = createValue(heap, number, valueWidth);
+        TableEntry entry = [&] {
+            switch (number % 4) {
+            case 1:
+                return createEntryComparedByBits(bitsOf(jsNumber(number + 0.5)), value);
+            case 2:
+                return createStringEntry(heap, makeString("key"_s, number), value);
+            case 3:
+                return createEntryComparedByBits(heap.createCell(FinalObjectType), value);
+            default:
+                return createEntryComparedByBits(bitsOf(jsNumber(number)), value);
+            }
+        }();
+        full.append(entry.key, entry.hash, entry.value.value_or(0));
+        expected.append(entry.key, entry.hash, entry.value.value_or(0));
+    }
+    TableEntry added = createEntryComparedByBits(addedKey, createValue(heap, capacity, valueWidth));
+    expected.append(added.key, added.hash, added.value.value_or(0));
+
+    RoomForTable room(collections, expected.size());
+    StubRun run = runInsertion(collections, insertionStub(comparison, added.value.has_value()), owner, added.key, added.value);
+    AOT_TEST_CHECK(!run.calledOperation && run.result == owner && !room.allocator.hasRoom());
+    AOT_TEST_CHECK(storageOf(owner) == std::bit_cast<uintptr_t>(room.bytes));
+
+    FakeTable larger(heap, static_cast<uint32_t>(expected.capacityAndKinds()), Width::Wide, valueWidth, room.bytes);
+    AOT_TEST_CHECK(equalSpans(larger.copyOfBytes().subspan(sizeof(uint64_t)), expected.copyOfBytes().subspan(sizeof(uint64_t))));
+}
+
+static void testGrownTablesOfWideKeys()
+{
+    for (Width valueWidth : { Width::None, Width::Narrow, Width::Wide }) {
+        for (KeyComparison comparison : comparisonsOfBits) {
+            for (double addedKey : { 1000.0, 1000.25 }) {
+                Collections collections;
+                GrowthPlans plans = createGrowthPlans(collections.heap);
+                collections.runner.instance().allocation.compactTableGrowthPlans = plans.data();
+                for (uint32_t capacity = 2; capacity < CompactTable::maxCountWithGrowthPlan; capacity += 2)
+                    checkGrownTableOfWideKeys(collections, plans, comparison, capacity, valueWidth, bitsOf(jsNumber(addedKey)));
+            }
+        }
+    }
+}
+
 static void testGrownTables()
 {
     for (Width valueWidth : { Width::None, Width::Narrow, Width::Wide }) {
@@ -1048,7 +1107,7 @@ static void checkTableIsNotGrown(Collections& collections, GrowthPlans& plans, F
 {
     Width valueWidth = added.value ? static_cast<Width>(static_cast<uint8_t>(full.table.capacityAndKinds() >> 48)) : Width::None;
     uint32_t capacity = static_cast<uint32_t>(full.table.capacityAndKinds());
-    uint32_t largerCapacity = capacity < CompactTable::maxCountWithGrowthPlan ? static_cast<uint32_t>(growthPlanFor(plans, valueWidth, capacity)) : 2 * capacity;
+    uint32_t largerCapacity = capacity < CompactTable::maxCountWithGrowthPlan ? static_cast<uint32_t>(growthPlanFor(plans, Width::Narrow, valueWidth, capacity)) : 2 * capacity;
     RoomForTable room(collections, FakeTable(collections.heap, largerCapacity, Width::Narrow, valueWidth).size());
     checkTableIsUnchanged(collections, KeyComparison::AnyValue, full.owner, full.table, added);
     AOT_TEST_CHECK(storageOf(full.owner) == full.table.address() && room.allocator.hasRoom() == !takesRoom);
@@ -1082,7 +1141,7 @@ static void testTablesNotGrownByStubs()
         checkTableIsNotGrown(collections, plans, full, stringEntry(createCellOutsideMarkedBlocks(heap)));
 
         checkTableIsUnchanged(collections, KeyComparison::String, full.owner, full.table, stringEntry(object));
-        size_t sizeOfLargerTable = FakeTable(heap, static_cast<uint32_t>(growthPlanFor(plans, Width::Narrow, 8)), Width::Narrow, Width::Narrow).size();
+        size_t sizeOfLargerTable = FakeTable(heap, static_cast<uint32_t>(growthPlanFor(plans, Width::Narrow, Width::Narrow, 8)), Width::Narrow, Width::Narrow).size();
         FakeAllocator allocatorWithoutRoom(sizeOfLargerTable);
         collections.setAllocator(sizeOfLargerTable, &allocatorWithoutRoom);
         checkTableIsUnchanged(collections, KeyComparison::String, full.owner, full.table, stringEntry(object));
@@ -1093,7 +1152,9 @@ static void testTablesNotGrownByStubs()
     }
     {
         FullTable full(collections, 8, Width::Wide, Width::None);
-        checkTableIsNotGrown(collections, plans, full, stringEntry(std::nullopt));
+        RoomForTable room(collections, FakeTable(heap, static_cast<uint32_t>(growthPlanFor(plans, Width::Wide, Width::None, 8)), Width::Wide, Width::None).size());
+        checkTableIsUnchanged(collections, KeyComparison::AnyValue, full.owner, full.table, createEntryComparedByBits(heap.createCell(HeapBigIntType), std::nullopt));
+        AOT_TEST_CHECK(storageOf(full.owner) == full.table.address() && room.allocator.hasRoom());
     }
     {
         FullTable full(collections, CompactTable::maxCountWithGrowthPlan, Width::Narrow, Width::None);
@@ -1113,7 +1174,7 @@ static void testGrownTableBarriers()
     for (bool tableIsBlack : { false, true }) {
         for (bool ownerIsBlack : { false, true }) {
             FullTable full(collections, 4, Width::Narrow, Width::None);
-            RoomForTable room(collections, FakeTable(collections.heap, static_cast<uint32_t>(growthPlanFor(plans, Width::None, 4)), Width::Narrow, Width::None).size());
+            RoomForTable room(collections, FakeTable(collections.heap, static_cast<uint32_t>(growthPlanFor(plans, Width::Narrow, Width::None, 4)), Width::Narrow, Width::None).size());
             if (tableIsBlack)
                 full.table.setCellState(CellState::PossiblyBlack);
             if (ownerIsBlack)
@@ -1299,6 +1360,7 @@ std::span<const NativeTest> stubCollectionTests()
         { "stubs/collections/created-table-barrier"_s, ImageTests::whenExecutable<testCreatedTableBarrier> },
         { "stubs/collections/growth-plans-of-run-time"_s, ImageTests::whenExecutable<testGrowthPlansOfRunTime> },
         { "stubs/collections/grown-tables"_s, ImageTests::whenExecutable<testGrownTables> },
+        { "stubs/collections/grown-tables-of-wide-keys"_s, ImageTests::whenExecutable<testGrownTablesOfWideKeys> },
         { "stubs/collections/tables-not-grown-by-stubs"_s, ImageTests::whenExecutable<testTablesNotGrownByStubs> },
         { "stubs/collections/grown-table-barriers"_s, ImageTests::whenExecutable<testGrownTableBarriers> },
         { "stubs/collections/deleted-entries"_s, ImageTests::whenExecutable<testDeletedEntries> },

@@ -10,8 +10,13 @@
 #include "AOTNativeTest.h"
 #include "AOTRealmTestSupport.h"
 #include "AOTRemovableFeature.h"
+#include "APICast.h"
 #include "DOMAttributeGetterSetter.h"
 #include "JSCInlines.h"
+#include "JSContextRefPrivate.h"
+#include "JSObjectRef.h"
+#include "JSStringRef.h"
+#include "JSValueRef.h"
 #include "Lookup.h"
 #include "ObjectConstructor.h"
 #include "TopExceptionScope.h"
@@ -881,6 +886,33 @@ void testRemovalOfUnusedFeature()
     AOT_TEST_CHECK(callAfterStateChange([&] { return isFeatureRemoved(feature); }));
 }
 
+void testPublicInterfaceWithoutInspector()
+{
+    setRemoval(RemovableFeature::Inspector, FeatureRemoval::Unused);
+    callAfterStateChange([] {
+        Realms realms;
+        JSGlobalContextRef context = toGlobalRef(realms.plain());
+        JSStringRef throwing = JSStringCreateWithUTF8CString("throw 1");
+        JSStringRef incomplete = JSStringCreateWithUTF8CString("throw");
+        JSObjectRef throwingFunction = toRef(realms.object(realms.plain(), "(function () { throw 1; })"_s));
+
+        JSValueRef exception = nullptr;
+        AOT_TEST_CHECK(!JSEvaluateScript(context, throwing, nullptr, nullptr, 1, &exception));
+        AOT_TEST_CHECK(exception && JSValueIsNumber(context, exception));
+        exception = nullptr;
+        AOT_TEST_CHECK(!JSCheckScriptSyntax(context, incomplete, nullptr, 1, &exception));
+        AOT_TEST_CHECK(exception && JSValueIsObject(context, exception));
+        exception = nullptr;
+        AOT_TEST_CHECK(!JSObjectCallAsFunction(context, throwingFunction, nullptr, 0, nullptr, &exception));
+        AOT_TEST_CHECK(exception && JSValueIsNumber(context, exception));
+
+        JSGlobalContextSetIncludesNativeCallStackWhenReportingExceptions(context, true);
+        AOT_TEST_CHECK(!JSGlobalContextGetIncludesNativeCallStackWhenReportingExceptions(context));
+        JSStringRelease(throwing);
+        JSStringRelease(incomplete);
+    });
+}
+
 void testEmbedderFeature()
 {
     auto callFirst = [] { return callRemovable<firstEmbedderFeature, ReturnDefault, functionReturningInt>(1); };
@@ -926,6 +958,7 @@ std::span<const NativeTest> removableFeatureTests()
         { "removable-feature/removed-accessor-of-unrelated-receiver"_s, runInTrimmedExecutable<testRemovedAccessorOfUnrelatedReceiver> },
         { "removable-feature/listed-functions-without-trimming"_s, runWithCleanFeatureState<testListedFunctionsWithoutTrimming> },
         { "removable-feature/removal-of-unused-feature"_s, runWithCleanFeatureState<testRemovalOfUnusedFeature> },
+        { "removable-feature/public-interface-without-inspector"_s, runWithCleanFeatureState<testPublicInterfaceWithoutInspector> },
         { "removable-feature/embedder-feature"_s, runWithCleanFeatureState<testEmbedderFeature> },
         { "removable-feature/one-feature-does-not-remove-another"_s, runWithCleanFeatureState<testOneFeatureDoesNotRemoveAnother> },
     };

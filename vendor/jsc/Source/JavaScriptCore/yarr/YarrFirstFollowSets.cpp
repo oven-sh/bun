@@ -510,6 +510,15 @@ WordCharacterKnowledge CharacterSetWalker::lastCharacterKnowledge(const PatternA
     return lastCharacterKnowledge(alternative, endTermIndex, kind, budget);
 }
 
+static bool isLoopOfGuardedCharacters(const PatternTerm& group)
+{
+    auto& alternatives = group.parentheses.disjunction->m_alternatives;
+    if (group.quantityType == QuantifierType::FixedCount || group.quantityMaxCount == 1 || alternatives.size() != 1 || alternatives[0]->m_terms.size() < 2)
+        return false;
+    const PatternTerm& first = alternatives[0]->m_terms[0];
+    return first.type == PatternTerm::Type::ParentheticalAssertion && first.invert();
+}
+
 class PatternAnnotator {
 public:
     PatternAnnotator(YarrPattern& pattern, StackCheck& stackCheck)
@@ -558,6 +567,8 @@ void PatternAnnotator::annotate(PatternAlternative& alternative, const Continuat
         case PatternTerm::Type::ParenthesesSubpattern: {
             if (term.matchDirection() != Forward)
                 break;
+            if (isLoopOfGuardedCharacters(term))
+                term.m_followSet = followSet();
             Continuation afterGroup { &alternative, i + 1, term.quantityMaxCount > 1 ? &term : nullptr, continuation };
             for (auto& nested : term.parentheses.disjunction->m_alternatives)
                 annotate(*nested, &afterGroup);

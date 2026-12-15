@@ -90,6 +90,7 @@ enum class SinkKindInScan : uint8_t {
     SubjectOfChange,
     OtherOfChange,
     ValueOfMember,
+    KeyOfMember,
     ConvertedToPrimitive,
     SubjectOfInspection,
     GetterInSightOfChange,
@@ -350,6 +351,14 @@ struct ObjectBeingMadeInScan {
     Vector<PropertyKeyID, 4> definedInTurn;
     Vector<PropertyKeyID, 1> keysThatHoldItself;
     uint32_t copyAtAllocation { ThinSummary::noCopy };
+    struct Spread {
+        uint32_t change;
+        uint32_t numberOfKeysBefore;
+    };
+    Vector<Spread, 1> spreads;
+    Vector<PropertyKeyID, 1> keysDefinedInAllocationBlock;
+    // Set at the first spread into a literal: spreads leave this position alone.
+    std::optional<uint32_t> firstLeftOtherThanBySpread;
 };
 
 struct ObjectHandedToBlockInScan {
@@ -372,7 +381,7 @@ struct BlockThatTookObjectInScan {
     uint32_t root { 0 };
 };
 
-enum class WayOfLeavingInScan : uint8_t { IsSeenFromOutside, IsReturned, IsHandedToParent, HasKnownAccessorDefinition, IsTested };
+enum class WayOfLeavingInScan : uint8_t { IsSeenFromOutside, IsReturned, IsHandedToParent, HasKnownAccessorDefinition, IsTested, IsFilledBySpread };
 
 struct AccessorDefinedInScan {
     ValueID site;
@@ -988,11 +997,234 @@ static BitVector namesUnderWhichTextIsEvaluatedInScan(const BuiltinTable& builti
     return names;
 }
 
+class StepsReturnedByGenerator {
+    WTF_MAKE_NONCOPYABLE(StepsReturnedByGenerator);
+public:
+    explicit StepsReturnedByGenerator(const Body& body)
+    {
+        m_edgesInto.grow(body.numberOfBlocks());
+        body.forEachBlock([&](const BodyBlock& block) {
+            uint32_t from = static_cast<uint32_t>(m_blocks.size());
+            m_blocks.append(block);
+            uint32_t target = 0;
+            for (BodyTarget next : block.terminator().targets())
+                m_edgesInto[next.block().index()].append({ from, target++ });
+            if (block.hasHandler())
+                m_edgesInto[block.handler().block().index()].append({ from, Edge::toHandler });
+            m_yields.append(yields(block));
+        });
+        numberBlocksBelowOnlyWaysIn();
+    }
+
+    Vector<ValueID, 2> find(ValueID returned, uint32_t block) const
+    {
+        Finder finder { *this };
+        finder.follow(returned, block, std::nullopt);
+        return WTF::move(finder.steps);
+    }
+
+private:
+    struct Edge {
+        static constexpr uint32_t toHandler = UINT32_MAX;
+
+        uint32_t from { 0 };
+        uint32_t target { 0 };
+    };
+
+    struct Finder {
+        const StepsReturnedByGenerator& body;
+        Vector<ValueID, 2> steps { };
+        HashSet<uint32_t, DefaultHash<uint32_t>, WTF::UnsignedWithZeroKeyHashTraits<uint32_t>> indicesOfSteps { };
+        Vector<ValueID, 4> parametersFollowed { };
+
+        void add(ValueID value)
+        {
+            if (indicesOfSteps.add(value.index()).isNewEntry)
+                steps.append(value);
+        }
+
+        bool finishesDelegateByReturn(ValueID value, const Edge& leavesBy)
+        {
+            ValueID sent = body.returnHandedToDelegateThatFinishes(value, leavesBy);
+            if (!sent)
+                return false;
+            Finder ofSent { body };
+            ofSent.parametersFollowed = parametersFollowed;
+            ofSent.follow(sent, leavesBy.from, std::nullopt);
+            return ofSent.steps.isEmpty();
+        }
+
+        void follow(ValueID value, uint32_t block, std::optional<Edge> leavesBy)
+        {
+            if (!body.m_blocks[block].holds(value)) {
+                leavesBy = body.onlyWayFromDefinition(value, block);
+                if (!leavesBy) {
+                    add(value);
+                    return;
+                }
+                block = leavesBy->from;
+            }
+
+            std::optional<uint32_t> parameter = body.m_blocks[block].indexOfParameter(value);
+            if (!parameter) {
+                if (!leavesBy || !(body.isSentByReturn(value, *leavesBy) || finishesDelegateByReturn(value, *leavesBy)))
+                    add(value);
+                return;
+            }
+            if (parametersFollowed.contains(value))
+                return;
+            const Vector<Edge, 2>& edges = body.m_edgesInto[block];
+            bool isHandedOnByEdgesAlone = !edges.isEmpty() && std::ranges::all_of(edges, [&](const Edge& edge) {
+                return edge.target != Edge::toHandler && body.argumentOf(edge, *parameter);
+            });
+            if (!isHandedOnByEdgesAlone || parametersFollowed.size() >= mostParametersFollowed || body.m_yields[block]) {
+                add(value);
+                return;
+            }
+            parametersFollowed.append(value);
+            for (const Edge& edge : edges)
+                follow(body.argumentOf(edge, *parameter), edge.from, edge);
+        }
+    };
+
+    bool hasOnlyWayIn(uint32_t block) const
+    {
+        const Vector<Edge, 2>& edges = m_edgesInto[block];
+        return edges.size() == 1 && edges[0].target != Edge::toHandler && !m_yields[block];
+    }
+
+    void numberBlocksBelowOnlyWaysIn()
+    {
+        size_t numberOfBlocks = m_blocks.size();
+        m_blocksBelow.grow(numberOfBlocks);
+        for (uint32_t block = 0; block < numberOfBlocks; ++block) {
+            if (hasOnlyWayIn(block))
+                m_blocksBelow[m_edgesInto[block][0].from].append(block);
+        }
+        m_firstNumber.fill(0, numberOfBlocks);
+        m_endNumber.fill(0, numberOfBlocks);
+        uint32_t nextNumber = 1;
+        struct Visit {
+            uint32_t block;
+            size_t next;
+        };
+        Vector<Visit, 16> stack;
+        for (uint32_t root = 0; root < numberOfBlocks; ++root) {
+            if (hasOnlyWayIn(root))
+                continue;
+            m_firstNumber[root] = nextNumber++;
+            stack.append({ root, 0 });
+            while (!stack.isEmpty()) {
+                Visit& visit = stack.last();
+                if (visit.next == m_blocksBelow[visit.block].size()) {
+                    m_endNumber[visit.block] = nextNumber;
+                    stack.removeLast();
+                    continue;
+                }
+                uint32_t below = m_blocksBelow[visit.block][visit.next++];
+                m_firstNumber[below] = nextNumber++;
+                stack.append({ below, 0 });
+            }
+        }
+    }
+
+    std::optional<Edge> onlyWayFromDefinition(ValueID value, uint32_t block) const
+    {
+        auto behind = std::ranges::upper_bound(m_blocks, value.index(), { }, [](const BodyBlock& each) { return each.firstParameter().index(); });
+        if (behind == m_blocks.begin())
+            return std::nullopt;
+        uint32_t definition = static_cast<uint32_t>(behind - m_blocks.begin() - 1);
+        uint32_t number = m_firstNumber[block];
+        if (!m_blocks[definition].holds(value) || number <= m_firstNumber[definition] || number >= m_endNumber[definition])
+            return std::nullopt;
+        const Vector<uint32_t, 2>& below = m_blocksBelow[definition];
+        auto next = std::ranges::upper_bound(below, number, { }, [&](uint32_t each) { return m_firstNumber[each]; });
+        return m_edgesInto[below[next - below.begin() - 1]][0];
+    }
+
+    ValueID returnHandedToDelegateThatFinishes(ValueID value, const Edge& leavesBy) const
+    {
+        const BodyBlock& block = m_blocks[leavesBy.from];
+        BodyTerminator end = block.terminator();
+        if (!end.isConditionalBranch() || leavesBy.target)
+            return { };
+        ValueID resumption;
+        ValueID sent;
+        bool isStep = false;
+        bool isTested = false;
+        for (BodyValue operation : block.values()) {
+            if (operation.opcode() == Opcode::IteratorResume) {
+                auto resume = operation.as<Opcode::IteratorResume>();
+                resumption = resume.resumeMode() == ResumeMode::Return ? operation.id() : ValueID();
+                sent = resume.sentOperand();
+                isStep = isTested = false;
+            } else if (operation.opcode() == Opcode::ResultAt && resumption && operation.as<Opcode::ResultAt>().resultsOperand() == resumption) {
+                isStep |= operation.id() == value && operation.as<Opcode::ResultAt>().index() == static_cast<uint32_t>(IteratorResumeResult::Value);
+                isTested |= operation.id() == end.operand(0) && operation.as<Opcode::ResultAt>().index() == static_cast<uint32_t>(IteratorResumeResult::Done);
+            }
+        }
+        return isStep && isTested ? sent : ValueID();
+    }
+
+    static constexpr size_t mostParametersFollowed = 32;
+
+    static bool yields(const BodyBlock& block)
+    {
+        for (BodyValue value : block.values()) {
+            if (value.opcode() == Opcode::Yield)
+                return true;
+        }
+        return false;
+    }
+
+    ValueID argumentOf(const Edge& edge, uint32_t parameter) const
+    {
+        std::span<const ValueID> arguments = m_blocks[edge.from].terminator().targets()[edge.target].arguments();
+        return parameter < arguments.size() ? arguments[parameter] : ValueID();
+    }
+
+    bool isSentByReturn(ValueID value, const Edge& leavesBy) const
+    {
+        const BodyBlock& block = m_blocks[leavesBy.from];
+        BodyTerminator end = block.terminator();
+        if (end.kind() != TerminatorKind::Switch || leavesBy.target >= end.numberOfCases())
+            return false;
+        ValueID yielded;
+        ValueID resumedBy;
+        for (BodyValue operation : block.values()) {
+            if (operation.opcode() == Opcode::Yield)
+                yielded = operation.id();
+            else if (operation.id() == value) {
+                if (operation.opcode() != Opcode::ResultAt || operation.as<Opcode::ResultAt>().resultsOperand() != yielded || operation.as<Opcode::ResultAt>().index() != static_cast<uint32_t>(YieldResult::Sent))
+                    return false;
+            } else if (operation.id() == end.operand(0)) {
+                if (operation.opcode() == Opcode::ResultAt && operation.as<Opcode::ResultAt>().index() == static_cast<uint32_t>(YieldResult::Mode))
+                    resumedBy = operation.as<Opcode::ResultAt>().resultsOperand();
+            }
+        }
+        if (!yielded || resumedBy != yielded)
+            return false;
+        uint32_t next = 0;
+        for (int64_t testedValue : end.as<TerminatorKind::Switch>().cases()) {
+            if (next++ == leavesBy.target)
+                return testedValue == static_cast<int64_t>(ResumeMode::Return);
+        }
+        return false;
+    }
+
+    Vector<BodyBlock> m_blocks;
+    Vector<Vector<Edge, 2>> m_edgesInto;
+    Vector<bool> m_yields;
+    Vector<Vector<uint32_t, 2>> m_blocksBelow;
+    Vector<uint32_t> m_firstNumber;
+    Vector<uint32_t> m_endNumber;
+};
+
 class ScanOfBody {
     WTF_DEPRECATED_MAKE_FAST_ALLOCATED(ScanOfBody);
     WTF_MAKE_NONCOPYABLE(ScanOfBody);
 public:
-    ScanOfBody(const Program& program, Mechanisms mechanisms, const BitVector& textsThatNameFieldsNeverWritten, const BitVector* namesUnderWhichEventsHang = nullptr, const BitVector* bodiesThatSeveralModulesName = nullptr, const BitVector* namesUnderWhichTextIsEvaluated = nullptr)
+    ScanOfBody(const Program& program, Mechanisms mechanisms, const BitVector& textsThatNameFieldsNeverWritten, const BitVector* namesUnderWhichEventsHang = nullptr, const BitVector* bodiesThatSeveralModulesName = nullptr, const BitVector* namesUnderWhichTextIsEvaluated = nullptr, bool listsClaims = false)
         : m_program(program)
         , m_namesUnderWhichEventsHang(namesUnderWhichEventsHang)
         , m_namesUnderWhichTextIsEvaluated(namesUnderWhichTextIsEvaluated)
@@ -1000,6 +1232,7 @@ public:
         , m_textsThatNameFieldsNeverWritten(textsThatNameFieldsNeverWritten)
         , m_walkFollowsConstants(mechanisms.contains(Mechanism::Folding))
         , m_walkFollowsTests(mechanisms.contains(Mechanism::TypedOperations))
+        , m_listsClaims(listsClaims)
     {
         for (Opcode opcode : allMembersOf<Opcode>) {
             m_declaredEffectsOfEveryValue[static_cast<unsigned>(opcode)] = findDeclaredEffectsOfEveryValue(opcode);
@@ -1286,6 +1519,8 @@ private:
     void addAllocation(const BodyValue&, LayoutID);
     void addDeclared(const BodyValue&);
     LayoutID layoutOfNamespaceGivenBy(const BodyValue&) const;
+    LayoutID layoutOfNamespaceBehindImport(const BodyValue&) const;
+    bool isImportThatGivesNobodyNamespace(const BodyValue&) const;
     void addContents(const BodyValue&, uint32_t operandIndex, std::optional<ContentsSlot>);
     void addResultAt(const BodyValue&);
     void addOperator(const BodyValue&);
@@ -1402,7 +1637,8 @@ private:
     void convertOperandOfEquality(const BodyValue&, uint32_t operandIndex, ListInScan);
     void constructBySpecies(ValueID site, ListInScan, uint32_t block);
     ListInScan openIterator(ValueID site, ListInScan iterable, IteratorKind, uint32_t block);
-    uint32_t stepAsyncIterator(ValueID site, ListInScan iterator, std::optional<ListInScan> sent, uint32_t block);
+    uint32_t stepAsyncIterator(ValueID site, ListInScan iterator, BuiltinName method, std::optional<ListInScan> sent, uint32_t block);
+    void handReturnToDelegate(const BodyValue& resumption, uint32_t step, size_t callOfReturn, std::optional<ListInScan> sent);
     uint32_t stepIterator(ValueID site, ListInScan iterator, BuiltinName method, std::optional<ListInScan> sent, uint32_t block);
     void readIteration(const BodyValue&, const OperandInfo&, ListInScan, uint32_t block);
     void callHasInstance(const BodyValue&, uint32_t operandIndex, ListInScan constructor, uint32_t block);
@@ -1439,7 +1675,10 @@ private:
     void noteAppliedArguments();
     void readChangesMadeByBuiltin(const BodyValue&, const SummaryCall&, uint32_t callIndex, ValueID receiver);
     void readDecoratorsOfMethod(const BodyValue&);
+    uint32_t addCallOfDecorator(ValueID site, ValueID decorator, std::optional<uint32_t> decorated);
+    void addDecoratedAccessor(ValueID site, ListInScan holder, PropertyKeyID key, uint32_t function, bool isSetter);
     Vector<std::pair<PropertyKeyID, ValueID>> m_gettersDefined;
+    Vector<std::pair<PropertyKeyID, ValueID>> m_settersDefined;
     void noteEvaluationOf(ModuleID, ValueID site, uint32_t block);
     bool answersWithResultOfBody(const BodyValue&) const;
     void noteRecordOf(ModuleID);
@@ -1494,7 +1733,7 @@ private:
     void readWhatHostLooksFor(ValueID site);
     void layCallThatHostMakes(VariableID, const HostRead&);
     void readExportsForFacade(const BodyValue& evaluation);
-    void returnFromCoroutine(ListInScan, uint32_t block);
+    void returnFromCoroutine(ListInScan, uint32_t block, ValueID operand, const StepsReturnedByGenerator*);
 
     ObjectBeingMadeInScan& objectBeingMade(uint32_t root);
     void follow(uint32_t root, ObjectBeingMadeKindInScan);
@@ -1520,6 +1759,7 @@ private:
     void leaveFieldsEmptyButFor(LayoutID, std::span<const uint32_t> fieldsHeld);
     void noteCopyAtAllocation(const BodyValue& copy, ValueID target);
     bool deferFieldsToCopy(const ObjectBeingMadeInScan&, LayoutID);
+    bool isTargetOfSpreadInLiteral(const BodyValue& copy, ValueID operand, uint32_t operandIndex) const;
     void listFieldsHeldBy(const ObjectBeingMadeInScan&, const Layout&, Vector<uint32_t>& fieldsHeld);
     bool isListedByAllocation(uint32_t root, PropertyKeyID) const;
     std::span<const FillInScan> fillsOf(uint32_t root, SetsOfFillsInScan::Set) LIFETIME_BOUND;
@@ -1539,6 +1779,7 @@ private:
     void noteBlockTookObject(uint32_t block, uint32_t root);
     void noteEntryParameterHandedToBlock(uint32_t entryParameter, uint32_t block, uint32_t position);
     void handToBlock(ValueID, uint32_t from, uint32_t block, uint32_t position, KindOfEdgeInScan);
+    ListInScan listHandedOver(ValueID argument, uint32_t from, BodyTarget);
     void takeObjectsHandedTo(const BodyBlock&);
     void carryFillsOver(uint32_t from, uint32_t to);
     void listConstructions();
@@ -1621,6 +1862,7 @@ private:
     void defineAccessorsOfPrototype(uint32_t root, ListInScan prototype);
     std::optional<Vector<ValueID, 2>> findLaterStores(uint32_t root, const StoreInScan&) const;
     void followObjectsMadeToBePrototypes();
+    void listClaims();
     void finish();
     void noteHandlerOf(const BodyBlock&);
     uint32_t nodeCaughtBy(BlockID handler);
@@ -1641,6 +1883,8 @@ private:
     void noteStoreThatBecameEdge(const StoreInScan&);
     void listOperandsOfOperatorsLeftApart();
     void tellWaysToReturnApart();
+    bool everyWayToReturnComesThrough(uint32_t block) const;
+    void listDefinitionsOnEveryWayToReturn();
     void finishKnownEffects();
     OriginInScan narrowerOfTwoTests(OriginInScan, TypeID passes);
 
@@ -1656,6 +1900,7 @@ private:
     BitVector m_textsSpelled;
     const bool m_walkFollowsConstants;
     const bool m_walkFollowsTests;
+    const bool m_listsClaims;
     FunctionID m_id;
     const Function* m_function { nullptr };
     SummaryBeingMade m_summary;
@@ -1796,7 +2041,21 @@ private:
         uint32_t prototypeObject { 0 };
     };
     Vector<HeritageInScan, 1> m_heritages;
-    Vector<std::pair<ListInScan, uint32_t>> m_returnsOfCoroutine;
+    struct ReturnOfCoroutineInScan {
+        ListInScan list;
+        ValueID operand;
+        uint32_t block { 0 };
+    };
+    Vector<ReturnOfCoroutineInScan> m_returnsOfCoroutine;
+    struct StepOfReturnHandedOnInScan {
+        static constexpr uint32_t noBlock = UINT32_MAX;
+
+        ValueID resumption;
+        uint32_t step { 0 };
+        uint32_t block { noBlock };
+        uint32_t continuingBlock { noBlock };
+    };
+    Vector<StepOfReturnHandedOnInScan> m_stepsOfReturnsHandedOn;
     Vector<EdgeLeadingBackInScan> m_edgesLeadingBack;
     bool m_listsDefinitions { false };
     struct ValueMadeForVariableInScan {
@@ -1808,6 +2067,7 @@ private:
     };
     Vector<ValueMadeForVariableInScan> m_valuesMadeForVariables;
     bool m_listsFirstStoresOfBody { false };
+    bool m_listsConstantsAlone { false };
     uint32_t m_blockBeingRead { 0 };
     Vector<uint32_t> m_immediateDominators;
     Vector<uint32_t> m_targetsWhoseDominatorStandsAbove;
@@ -2369,6 +2629,8 @@ void ScanOfBody::summarize(FunctionID id)
                 findLoops();
             if (!m_literalArguments.isEmpty())
                 resolveLiteralArguments();
+            if (m_listsClaims) [[unlikely]]
+                listClaims();
             nameKeysOfMembers();
             listReturnStatements();
             if (!m_appliedArguments.isEmpty())
@@ -2447,11 +2709,13 @@ void ScanOfBody::reset()
     m_readsNotYetNeeded.shrink(0);
     m_heritages.shrink(0);
     m_returnsOfCoroutine.shrink(0);
+    m_stepsOfReturnsHandedOn.shrink(0);
     m_returns.shrink(0);
     m_edgesLeadingBack.shrink(0);
     m_listsDefinitions = listsDefinitions();
     m_valuesMadeForVariables.shrink(0);
     m_listsFirstStoresOfBody = listsFirstStoresOfBody();
+    m_listsConstantsAlone = m_listsFirstStoresOfBody && m_program.at(m_function->module).body == m_id && hasExportTableOf(m_program.at(m_function->module).kind);
     m_blockAboveReturns = noDefinition;
     m_someBlockReturns = false;
     m_storesOfBodyOfModule.shrink(0);
@@ -2966,6 +3230,14 @@ void ScanOfBody::addInstanceMadeBy(const BodyValue& value, BuiltinClassID builti
         addEdge(constant(TypeTable::undefined), contentsNode(made, SlotOfContents::mayHaveNamesOfEngine()));
 }
 
+static bool isCopyOfWholeObject(const BodyValue& value)
+{
+    if (value.opcode() != Opcode::CopyObject)
+        return false;
+    auto copy = value.as<Opcode::CopyObject>();
+    return !copy.assigns() && copy.excludedKeys().isEmpty() && copy.excludedOperands().empty();
+}
+
 void ScanOfBody::addNatural(const BodyValue& value, const NaturalType& written)
 {
     if (written.opaque)
@@ -2982,12 +3254,21 @@ void ScanOfBody::addNatural(const BodyValue& value, const NaturalType& written)
         addInstanceMadeBy(value, written.builtinClass);
         return;
     }
-    uint32_t made = constant(written.isFunction && !written.isObject ? TypeTable::function : TypeTable::object);
-    addNode(made);
-    if (value.opcode() == Opcode::CopyObject) {
-        addOperand(value, 0);
+    bool copiesWholeObject = isCopyOfWholeObject(value);
+    uint32_t made = copiesWholeObject ? newJoin() : constant(written.isFunction && !written.isObject ? TypeTable::function : TypeTable::object);
+    if (value.opcode() == Opcode::CopyObject)
         m_objectCopiedInto = made;
+    if (copiesWholeObject) {
+        uint32_t result = newJoin();
+        addEdge(made, result);
+        if (ValueID source = value.operand(0))
+            flowInto(listOf(source), result);
+        addNode(result);
+        return;
     }
+    addNode(made);
+    if (value.opcode() == Opcode::CopyObject)
+        addOperand(value, 0);
 }
 
 bool ScanOfBody::prototypeMaySelectOtherObject(const BodyValue& value, LayoutID layout) const
@@ -3038,6 +3319,50 @@ ALWAYS_INLINE_INTO_OTHER_FILES void ScanOfBody::addDeclared(const BodyValue& val
         return;
     }
     addNode(0);
+}
+
+// The promise of an import() of a library file is for the namespace that an import statement names.
+LayoutID ScanOfBody::layoutOfNamespaceBehindImport(const BodyValue& value) const
+{
+    if (value.opcode() != Opcode::ImportModule || m_program.testsReplaceBuiltins())
+        return { };
+    auto load = value.as<Opcode::ImportModule>();
+    return load.module() && !load.optionsOperand() ? m_program.layoutOfNamespaceThatListsNoName(load.module()) : LayoutID();
+}
+
+// An import() of a library module that an await waits for, where nobody asks what it gives.
+bool ScanOfBody::isImportThatGivesNobodyNamespace(const BodyValue& value) const
+{
+    auto load = value.as<Opcode::ImportModule>();
+    if (!load.module() || load.optionsOperand() || (m_program.at(load.module()).kind != ModuleKind::RuntimeSource && m_program.at(load.module()).kind != ModuleKind::Runtime))
+        return false;
+    ValueID await;
+    bool isGiven = false;
+    auto lookAt = [&](ValueID operand) {
+        isGiven |= operand && (operand == value.id() || operand == await);
+    };
+    m_function->body.forEachBlock([&](const BodyBlock& block) {
+        for (BodyValue user : block.values()) {
+            if (user.opcode() == Opcode::Await && user.operand(0) == value.id() && !await) {
+                await = user.id();
+                user.forEachOperand([&](ValueID operand, uint32_t operandIndex) {
+                    isGiven |= operandIndex && operand == value.id();
+                });
+                continue;
+            }
+            user.forEachOperand([&](ValueID operand, uint32_t) {
+                lookAt(operand);
+            });
+        }
+        lookAt(block.subject());
+        block.terminator().forEachOperand([&](ValueID operand, uint32_t) {
+            lookAt(operand);
+        });
+        block.forEachOutgoingEdge([&](BodyTarget target, bool) {
+            std::ranges::for_each(target.arguments(), lookAt);
+        });
+    });
+    return await && !isGiven;
 }
 
 LayoutID ScanOfBody::layoutOfNamespaceGivenBy(const BodyValue& value) const
@@ -3932,6 +4257,14 @@ void ScanOfBody::noteLeavingOfObjectBeingMade(uint32_t root, WayOfLeavingInScan 
         if (!(m_uses[root] & isFollowedWhileMade))
             return;
     }
+    std::optional<uint32_t>& firstLeftOtherThanBySpread = objectBeingMade(root).firstLeftOtherThanBySpread;
+    if (way == WayOfLeavingInScan::IsFilledBySpread) {
+        if (!firstLeftOtherThanBySpread)
+            firstLeftOtherThanBySpread = m_firstLeft[root] < m_position ? m_firstLeft[root] : hasNotLeft;
+        return;
+    }
+    if (firstLeftOtherThanBySpread)
+        firstLeftOtherThanBySpread = std::min(*firstLeftOtherThanBySpread, m_position);
     if (way == WayOfLeavingInScan::IsHandedToParent || way == WayOfLeavingInScan::HasKnownAccessorDefinition)
         return;
     if (way == WayOfLeavingInScan::IsTested) {
@@ -4119,6 +4452,16 @@ void ScanOfBody::readEntryParameter(uint32_t parameter)
     m_incoming.append(IncomingInScan { entryBlock.index(), parameter, listOfNode(node), { } });
 }
 
+ListInScan ScanOfBody::listHandedOver(ValueID argument, uint32_t from, BodyTarget target)
+{
+    if (m_stepsOfReturnsHandedOn.isEmpty() || m_stepsOfReturnsHandedOn.last().block != from) [[likely]]
+        return listOf(argument);
+    const StepOfReturnHandedOnInScan& handedOn = m_stepsOfReturnsHandedOn.last();
+    BodyValue value = definitionOf(argument.index());
+    bool isStep = value && value.opcode() == Opcode::ResultAt && value.as<Opcode::ResultAt>().resultsOperand() == handedOn.resumption && value.as<Opcode::ResultAt>().index() == static_cast<uint32_t>(IteratorResumeResult::Value);
+    return isStep && handedOn.continuingBlock == target.block().index() ? listOfNode(handedOn.step) : listOf(argument);
+}
+
 ALWAYS_INLINE_INTO_OTHER_FILES void ScanOfBody::readArgumentsOf(uint32_t from, BodyTarget target, KindOfEdgeInScan kind)
 {
     uint32_t to = target.block().index();
@@ -4139,7 +4482,7 @@ ALWAYS_INLINE_INTO_OTHER_FILES void ScanOfBody::readArgumentsOf(uint32_t from, B
         if (argument) {
             noteTakerOfValueMadeForVariable(argument);
             handToBlock(argument, from, to, position, kind);
-            m_incoming.append(IncomingInScan { to, position, listOf(argument), { } });
+            m_incoming.append(IncomingInScan { to, position, listHandedOver(argument, from, target), { } });
         }
         ++position;
     }
@@ -4285,13 +4628,13 @@ ALWAYS_INLINE void ScanOfBody::readOperation(const BodyValue& value, uint32_t bl
         readWhatHostLooksFor(value.id());
 
     if (traits & Row::namesRecords) {
-        bool isFollowedFromHere = (opcode == Opcode::ModuleNamespace && layoutOfNamespaceGivenBy(value)) || (opcode == Opcode::RequireModule && answersWithResultOfBody(value));
+        bool isFollowedFromHere = (opcode == Opcode::ModuleNamespace && layoutOfNamespaceGivenBy(value)) || (opcode == Opcode::ImportModule && (layoutOfNamespaceBehindImport(value) || isImportThatGivesNobodyNamespace(value))) || (opcode == Opcode::RequireModule && answersWithResultOfBody(value));
         bool handsModuleOut = (traits & Row::givesResult) && !isFollowedFromHere;
         bool statesExpectation = opcode == Opcode::Check || (opcode == Opcode::Convert && value.as<Opcode::Convert>().declared().isExpected());
         ReferencesOfScan references { *this, value.id(), block, opcode == Opcode::NewClosure, handsModuleOut, statesExpectation, familyOf(opcode) == OperationFamily::PrivateAccess };
         value.forEachReference(references);
         if (traits & Row::namesModules) {
-            notePathsOfModulesReadInScan(value, m_summary);
+            notePathsOfModulesReadInScan(m_program, value, m_summary);
             if (opcode == Opcode::EvaluateModule && !references.namesUndefinedRecord)
                 readExportsForFacade(value);
             if (ModuleID file = fileWhoseModuleObjectLeavesInScan(m_program, value); file && m_program.at(file).kind == ModuleKind::CommonJs)
@@ -4474,7 +4817,9 @@ ALWAYS_INLINE void ScanOfBody::readOperation(const BodyValue& value, uint32_t bl
             addEdge(constant(TypeTable::undefined), contentsNode(made, SlotOfContents::noLongerAsMade()));
         }
     }
-    if (mayCallUnknownCode && whatIsMadeBy(value).builtinClass)
+    if (LayoutID given = layoutOfNamespaceBehindImport(value))
+        addEdge(nodeFor(SummaryNode::Kind::Allocation, given.index()), contentsNode(classInstanceMadeBy(value, BuiltinClasses::Promise), ContentsSlot::Value));
+    else if (mayCallUnknownCode && whatIsMadeBy(value).builtinClass)
         m_resultLeaves = true;
 
     if (isSuperAccess)
@@ -4529,7 +4874,10 @@ ALWAYS_INLINE void ScanOfBody::readOperation(const BodyValue& value, uint32_t bl
     for (ListInScan source : m_sourcesCopiedIntoResult) {
         addChange(SummaryChange::Kind::CopiesInto, value.id(), m_objectCopiedInto ? listOfNode(*m_objectCopiedInto) : result, { }, source);
         m_summary.changes.last().definesWhatItCopies = opcode == Opcode::CopyObject && !value.as<Opcode::CopyObject>().assigns();
+        m_summary.changes.last().makesObjectItCopiesInto = m_objectCopiedInto && isCopyOfWholeObject(value);
     }
+    if (m_objectCopiedInto && isCopyOfWholeObject(value) && m_sourcesCopiedIntoResult.isEmpty())
+        addEdge(constant(TypeTable::object), *m_objectCopiedInto);
     if (m_prototypeOfResult)
         addChange(SummaryChange::Kind::BecomesPrototype, value.id(), *m_prototypeOfResult, { }, result);
 }
@@ -4930,16 +5278,21 @@ void ScanOfBody::readDefineMethod(const BodyValue& value)
     member.index = definition.index();
     member.key = definition.key();
     m_summary.members.append(member);
-    if (!member.key && definition.computedKeyOperand())
-        m_keysWrittenForMembers.append({ place, definition.computedKeyOperand() });
+    if (ValueID written = member.key ? ValueID() : definition.computedKeyOperand()) {
+        m_keysWrittenForMembers.append({ place, written });
+        BodyValue conversion = definitionBehindCasts(written);
+        ValueID converted = conversion && conversion.opcode() == Opcode::ToPropertyKey ? conversion.operand(0) : ValueID();
+        addSink(SinkKindInScan::KeyOfMember, listOf(converted ? converted : written), place);
+    }
 
     if (ValueID classObject = definition.classObjectOperand())
         noteLeaving(classObject);
     ValueID function = definition.functionOperand();
     if (function)
         noteLeaving(function);
-    if (function && member.key && member.kind == MethodKind::Getter && member.side == ClassSide::Prototype)
-        m_gettersDefined.append({ member.key, function });
+    bool isAccessor = member.kind == MethodKind::Getter || member.kind == MethodKind::Setter;
+    if (function && member.key && isAccessor && member.side == ClassSide::Prototype)
+        (member.kind == MethodKind::Getter ? m_gettersDefined : m_settersDefined).append({ member.key, function });
     addSink(SinkKindInScan::ValueOfMember, function ? listOf(function) : ListInScan(), place);
 }
 
@@ -4988,6 +5341,8 @@ void ScanOfBody::readOperand(const BodyValue& value, ValueID operand, uint32_t o
             m_uses[m_roots[operand.index()]] |= hasSecondName;
         } else if (staysUnseenInHalf(value, operand)) [[unlikely]]
             m_objectsHeldByHalves.append(HeldObject { value.id().index(), m_roots[operand.index()] });
+        else if (isTargetOfSpreadInLiteral(value, operand, operandIndex))
+            noteLeaving(operand, WayOfLeavingInScan::IsFilledBySpread);
         else
             noteLeaving(operand, value.opcode() == Opcode::InstanceOf && !operandIndex && waitsForTest(operand) ? WayOfLeavingInScan::IsTested : WayOfLeavingInScan::IsSeenFromOutside);
     }
@@ -5198,24 +5553,26 @@ void ScanOfBody::constructBySpecies(ValueID site, ListInScan list, uint32_t bloc
 ListInScan ScanOfBody::openIterator(ValueID site, ListInScan iterable, IteratorKind kind, uint32_t block)
 {
     const BuiltinTable& builtins = m_program.builtins();
-    ListInScan iterator = listOfNode(resultOfCall(callMember(site, iterable, builtins.nameOf(WellKnownSymbol::Iterator), { }, block)));
+    uint32_t syncIterator = resultOfCall(callMember(site, iterable, builtins.nameOf(WellKnownSymbol::Iterator), { }, block));
+    ListInScan iterator = listOfNode(syncIterator);
     switch (kind) {
     case IteratorKind::Sync:
         addRead(site, iterator, m_program.keyOf(BuiltinNames::next));
         return iterator;
     case IteratorKind::Async: {
         handToCodeThatRuns(iterator);
-        ListInScan asyncIterator = listOfNode(resultOfCall(callMember(site, iterable, builtins.nameOf(WellKnownSymbol::AsyncIterator), { }, block)));
-        addRead(site, asyncIterator, m_program.keyOf(BuiltinNames::next));
-        return asyncIterator;
+        Vector<uint32_t> atoms { resultOfCall(callMember(site, iterable, builtins.nameOf(WellKnownSymbol::AsyncIterator), { }, block)), syncIterator };
+        ListInScan eitherIterator = internAtoms(atoms);
+        addRead(site, eitherIterator, m_program.keyOf(BuiltinNames::next));
+        return eitherIterator;
     }
     }
     RELEASE_ASSERT_NOT_REACHED();
 }
 
-uint32_t ScanOfBody::stepAsyncIterator(ValueID site, ListInScan iterator, std::optional<ListInScan> sent, uint32_t block)
+uint32_t ScanOfBody::stepAsyncIterator(ValueID site, ListInScan iterator, BuiltinName method, std::optional<ListInScan> sent, uint32_t block)
 {
-    uint32_t call = sent ? callMember(site, iterator, BuiltinNames::next, { *sent }, block) : callMember(site, iterator, BuiltinNames::next, { }, block);
+    uint32_t call = sent ? callMember(site, iterator, method, { *sent }, block) : callMember(site, iterator, method, { }, block);
     size_t numberOfAccesses = m_summary.accesses.size();
     ListInScan result = settle(site, listOfNode(resultOfCall(call)), block);
     if (m_summary.accesses.size() > numberOfAccesses)
@@ -5232,6 +5589,14 @@ uint32_t ScanOfBody::stepIterator(ValueID site, ListInScan iterator, BuiltinName
     return addRead(site, result, m_program.keyOf(BuiltinNames::value));
 }
 
+void ScanOfBody::handReturnToDelegate(const BodyValue& resumption, uint32_t step, size_t callOfReturn, std::optional<ListInScan> sent)
+{
+    m_summary.calls[callOfReturn].handsReturnOn = true;
+    m_stepsOfReturnsHandedOn.append({ resumption.id(), step });
+    if (sent)
+        addList(*sent);
+}
+
 void ScanOfBody::readIteration(const BodyValue& value, const OperandInfo& info, ListInScan list, uint32_t block)
 {
     Opcode opcode = value.opcode();
@@ -5239,12 +5604,12 @@ void ScanOfBody::readIteration(const BodyValue& value, const OperandInfo& info, 
     if (opcode == Opcode::IteratorOpen) {
         if (value.as<Opcode::IteratorOpen>().iteratorKind() == IteratorKind::Sync) {
             const bool stepsMatches = isWrittenMatchAll(m_program, definitionBehindCasts(value.as<Opcode::IteratorOpen>().iterableOperand()));
-            for (IterationHelper helper : { IterationHelper::OpenIterator, IterationHelper::StepIterator, IterationHelper::WayToStepIterator, IterationHelper::StepIteratorInWay, IterationHelper::WayToStepMatches, IterationHelper::StepMatchesInWay, IterationHelper::CloseIterator, IterationHelper::CloseIteratorAfterThrow, IterationHelper::NextOfStepsOverText }) {
+            for (IterationHelper helper : { IterationHelper::OpenIterator, IterationHelper::StepIterator, IterationHelper::StepIteratorForPattern, IterationHelper::WayToStepIterator, IterationHelper::StepIteratorInWay, IterationHelper::WayToStepMatches, IterationHelper::StepMatchesInWay, IterationHelper::CloseIterator, IterationHelper::CloseIteratorAfterThrow, IterationHelper::NextOfStepsOverText }) {
                 if (!functionOfIterationHelper(m_program, helper))
                     continue;
                 if ((helper == IterationHelper::WayToStepMatches || helper == IterationHelper::StepMatchesInWay) && (!stepsMatches || value.as<Opcode::IteratorOpen>().isDestructuring()))
                     continue;
-                if ((helper == IterationHelper::WayToStepIterator || helper == IterationHelper::StepIteratorInWay) && value.as<Opcode::IteratorOpen>().isDestructuring())
+                if ((helper == IterationHelper::StepIteratorForPattern || helper == IterationHelper::WayToStepIterator || helper == IterationHelper::StepIteratorInWay) && value.as<Opcode::IteratorOpen>().isDestructuring())
                     continue;
                 SummaryCall call;
                 call.site = site;
@@ -5256,38 +5621,54 @@ void ScanOfBody::readIteration(const BodyValue& value, const OperandInfo& info, 
                 m_blocksOfCalls.append(block);
             }
         }
-        if (value.as<Opcode::IteratorOpen>().isDestructuring() && functionOfIterationHelper(m_program, IterationHelper::TakeFromIterable)) {
+        if (IterationHelper helper = value.as<Opcode::IteratorOpen>().hasRest() ? IterationHelper::SplitIterable : IterationHelper::TakeFromIterable; value.as<Opcode::IteratorOpen>().isDestructuring() && functionOfIterationHelper(m_program, helper)) {
             SummaryCall call;
             call.site = site;
             call.callee = SummaryCall::Callee::Builtin;
             call.isMadeByProtocol = true;
-            call.builtin = m_program.builtins().canonicalID(builtinOfIterationHelper(IterationHelper::TakeFromIterable));
+            call.builtin = m_program.builtins().canonicalID(builtinOfIterationHelper(helper));
             call.firstArgument = static_cast<uint32_t>(m_summary.arguments.size());
             m_summary.calls.append(call);
             m_blocksOfCalls.append(block);
         }
         auto open = value.as<Opcode::IteratorOpen>();
-        ListInScan iterator = openIterator(site, list, open.iteratorKind(), block);
-        if (open.iteratorKind() == IteratorKind::Async && open.isDelegating()) {
-            handToCodeThatRuns(iterator);
-            iterator = listOfNode(0);
-        }
-        addList(iterator);
+        addList(openIterator(site, list, open.iteratorKind(), block));
         return;
     }
     if (info.kind == OperandKind::IteratorState && !stepsSynchronousIteratorInScan(value)) {
-        if (opcode == Opcode::IteratorResume && value.as<Opcode::IteratorResume>().resumeMode() == ResumeMode::Next) {
-            ValueID operand = value.as<Opcode::IteratorResume>().sentOperand();
-            addNode(stepAsyncIterator(site, list, operand ? std::optional(listOf(operand)) : std::nullopt, block));
-            addNode(0);
+        if (opcode == Opcode::IteratorResume) {
+            auto resume = value.as<Opcode::IteratorResume>();
+            std::optional<ListInScan> sent;
+            if (ValueID operand = resume.sentOperand())
+                sent = listOf(operand);
+            size_t firstCall = m_summary.calls.size();
+            uint32_t step = 0;
+            switch (resume.resumeMode()) {
+            case ResumeMode::Next:
+                step = stepAsyncIterator(site, list, BuiltinNames::next, sent, block);
+                break;
+            case ResumeMode::Throw:
+                step = stepAsyncIterator(site, list, BuiltinNames::throwKeyword, sent, block);
+                settle(site, listOfNode(resultOfCall(callMember(site, list, BuiltinNames::returnKeyword, { }, block))), block);
+                break;
+            case ResumeMode::Return:
+                step = stepAsyncIterator(site, list, BuiltinNames::returnKeyword, sent, block);
+                handReturnToDelegate(value, step, firstCall, sent ? std::optional(settle(site, *sent, block)) : std::nullopt);
+                break;
+            }
+            size_t firstOfSettlement = m_summary.accesses.size();
+            addList(settle(site, listOfNode(step), block));
+            // Only the steps of a synchronous iterator are awaited.
+            addNode(step);
+            if (resume.resumeMode() == ResumeMode::Next && m_summary.accesses.size() > firstOfSettlement)
+                m_summary.accesses[firstOfSettlement].settlesStepOfIteration = true;
+            addNode(constant(TypeTable::undefined));
             return;
         }
         if (opcode == Opcode::IteratorClose) {
-            handToCodeThatRuns(listOfNode(resultOfCall(callMember(site, list, BuiltinNames::returnKeyword, { }, block))));
+            settle(site, listOfNode(resultOfCall(callMember(site, list, BuiltinNames::returnKeyword, { }, block))), block);
             return;
         }
-        if (opcode == Opcode::IteratorResume && value.as<Opcode::IteratorResume>().resumeMode() == ResumeMode::Throw)
-            callMember(site, listOfNode(0), BuiltinNames::throwKeyword, { listOfNode(0) }, block);
         handToCodeThatRuns(list);
         addNode(0);
         return;
@@ -5309,11 +5690,13 @@ void ScanOfBody::readIteration(const BodyValue& value, const OperandInfo& info, 
             addNode(stepIterator(site, list, BuiltinNames::throwKeyword, sent, block));
             callMember(site, list, BuiltinNames::returnKeyword, { }, block);
             break;
-        case ResumeMode::Return:
-            addNode(stepIterator(site, list, BuiltinNames::returnKeyword, sent, block));
-            if (sent)
-                addList(*sent);
+        case ResumeMode::Return: {
+            size_t callOfReturn = m_summary.calls.size();
+            uint32_t step = stepIterator(site, list, BuiltinNames::returnKeyword, sent, block);
+            handReturnToDelegate(value, step, callOfReturn, sent);
+            addNode(step);
             break;
+        }
         }
         addNode(constant(TypeTable::undefined));
         return;
@@ -5403,7 +5786,7 @@ void ScanOfBody::retain(const BodyValue& value, uint32_t operandIndex, const Ope
         }
         else if (m_operandSettled == operandIndex && someResultIsReadOutOf(value, operandIndex))
             return;
-        else if (std::optional<SlotOfContents> slot = slotNamedByRowOf(value); slot && !holderOf(value.opcode()) && m_function->isCoroutine() && !m_function->flags.containsAll({ FunctionFlags::IsGenerator, FunctionFlags::IsAsync }))
+        else if (std::optional<SlotOfContents> slot = slotNamedByRowOf(value); slot && !holderOf(value.opcode()) && m_function->isCoroutine())
             flowInto(list, contentsNode(objectOfCoroutine(), *slot));
         else
             escape(list);
@@ -5831,12 +6214,29 @@ void ScanOfBody::leaveFieldsEmptyButFor(LayoutID id, std::span<const uint32_t> f
     m_summary.fieldsHeldOfLayoutsLeftEmpty.append(fieldsHeld);
 }
 
+// Code that a spread runs, such as a getter of its source, cannot see the literal.
+bool ScanOfBody::isTargetOfSpreadInLiteral(const BodyValue& copy, ValueID operand, uint32_t operandIndex) const
+{
+    if (copy.opcode() != Opcode::CopyDataProperties || operandIndex != OperandIndex::CopyDataProperties::target)
+        return false;
+    uint32_t root = m_roots[operand.index()];
+    if (!(m_uses[root] & isFollowedWhileMade) || m_blocks[root] != m_blockBeingRead || m_blockBeingReadHasHandler)
+        return false;
+    BodyValue made = definitionOf(root);
+    return made && made.opcode() == Opcode::NewObject && m_program.at(made.as<Opcode::NewObject>().layout()).kind == LayoutKind::Record && copy.as<Opcode::CopyDataProperties>().sourceOperand() != operand;
+}
+
 void ScanOfBody::noteCopyAtAllocation(const BodyValue& copy, ValueID target)
 {
     if (copy.opcode() != Opcode::CopyDataProperties)
         return;
     auto operation = copy.as<Opcode::CopyDataProperties>();
     uint32_t root = m_roots[target.index()];
+    if (isTargetOfSpreadInLiteral(copy, target, OperandIndex::CopyDataProperties::target)) {
+        ObjectBeingMadeInScan& object = objectBeingMade(root);
+        if (object.kind == ObjectBeingMadeKindInScan::OfOneLayout && !object.positionOfFinish && !object.hasLeft && !object.isGivenUp)
+            object.spreads.append({ static_cast<uint32_t>(m_summary.changes.size() - 1), static_cast<uint32_t>(object.keysDefinedInAllocationBlock.size()) });
+    }
     if (!operation.excludedKeys().isEmpty() || !operation.excludedOperands().empty() || !(m_uses[root] & isFollowedWhileMade) || m_blocks[root] != m_blockBeingRead || m_firstLeft[root] < copy.id().index())
         return;
     BodyValue made = definitionOf(root);
@@ -5950,8 +6350,11 @@ void ScanOfBody::noteStoreIntoObject(uint32_t root, PropertyKeyID key, SummaryAc
             return;
     }
     if (kind == SummaryAccess::Kind::Define) {
-        if (ObjectBeingMadeInScan& object = objectBeingMade(root); object.kind == ObjectBeingMadeKindInScan::OfOneLayout)
+        if (ObjectBeingMadeInScan& object = objectBeingMade(root); object.kind == ObjectBeingMadeKindInScan::OfOneLayout) {
             object.definedInTurn.append(key);
+            if (m_blocks[root] == m_blockBeingRead && !object.positionOfFinish)
+                object.keysDefinedInAllocationBlock.append(key);
+        }
     }
     noteFill(root, false, key.bits());
 }
@@ -5985,6 +6388,7 @@ void ScanOfBody::giveUp(uint32_t root)
     object.filled.shrink(0);
     object.hasEnded = true;
     object.filledAtEnd.shrink(0);
+    object.firstLeftOtherThanBySpread = std::nullopt;
     m_firstLeft[root] = 0;
 }
 
@@ -6048,6 +6452,8 @@ void ScanOfBody::takeObjectsHandedTo(const BodyBlock& block)
         }
         ObjectBeingMadeInScan& object = objectBeingMade(handed.root);
         m_firstLeft[handed.root] = std::min(m_firstLeft[handed.root], handed.placeInStream);
+        if (object.firstLeftOtherThanBySpread)
+            object.firstLeftOtherThanBySpread = std::min(*object.firstLeftOtherThanBySpread, handed.placeInStream);
         m_lastLeft[handed.root] = std::max(m_lastLeft[handed.root], handed.placeInStream);
         m_uses[handed.root] |= isAccessedBesideNamedStores;
         if (hasParameter)
@@ -6161,6 +6567,12 @@ void ScanOfBody::listConstructions()
             listDefinitionsBehindAllocation(object);
             LayoutID id = layoutOfAllocation(definitionOf(object.root));
             const Layout& layout = m_program.at(id);
+            for (auto& spread : object.spreads) {
+                for (PropertyKeyID key : object.keysDefinedInAllocationBlock.span().subspan(spread.numberOfKeysBefore)) {
+                    if (std::optional<uint32_t> field = layout.findField(key); field && *field < 64)
+                        m_summary.changes[spread.change].fieldsOverwrittenAfterSpread |= 1ull << *field;
+                }
+            }
             bool goesByLiteralAlone = layout.kind == LayoutKind::Record && !object.endsWhereItLeaves;
             if ((object.hasLeft || goesByLiteralAlone) && !deferFieldsToCopy(object, id))
                 m_placesOfObjectsOfOneLayout.append({ id, static_cast<uint32_t>(&object - m_objectsBeingMade.begin()) });
@@ -6614,6 +7026,32 @@ void ScanOfBody::dropExclusionsInJoins()
     }
 }
 
+uint32_t ScanOfBody::addCallOfDecorator(ValueID site, ValueID decorator, std::optional<uint32_t> decorated)
+{
+    uint32_t callIndex = static_cast<uint32_t>(m_summary.calls.size());
+    SummaryCall call;
+    call.site = site;
+    call.callee = SummaryCall::Callee::Value;
+    call.isMadeByProtocol = true;
+    call.firstArgument = static_cast<uint32_t>(m_summary.arguments.size());
+    call.numberOfArguments = 2;
+    if (decorated)
+        addSink(SinkKindInScan::Argument, listOfNode(*decorated), call.firstArgument);
+    m_summary.arguments.append(0);
+    m_summary.arguments.append(0);
+    m_summary.calls.append(call);
+    m_blocksOfCalls.append(m_blocks[site.index()]);
+    addSink(SinkKindInScan::SubjectOfCall, listOf(decorator), callIndex);
+    return resultOfCall(callIndex);
+}
+
+void ScanOfBody::addDecoratedAccessor(ValueID site, ListInScan holder, PropertyKeyID key, uint32_t function, bool isSetter)
+{
+    addChange(SummaryChange::Kind::DefinesByDescriptor, site, holder, key, listOfNode(function));
+    m_summary.changes.last().laysAccessorAsWritten = true;
+    m_summary.changes.last().definesDecoratorSetter = isSetter;
+}
+
 void ScanOfBody::readDecoratorsOfMethod(const BodyValue& value)
 {
     std::span<const ValueID> arguments = value.variadicOperands();
@@ -6631,9 +7069,26 @@ void ScanOfBody::readDecoratorsOfMethod(const BodyValue& value)
     ValueID site = value.id();
     ListInScan holder = listOf(arguments[1]);
     String kindOfElement = m_program.strings.toWTFString(kind.as<Opcode::String>().string());
+    std::span<const ValueID> listed = decorators.variadicOperands();
+    if (kindOfElement == "accessor"_s) {
+        uint32_t getter = newJoin();
+        uint32_t setter = newJoin();
+        for (size_t place = listed.size(); place--;) {
+            if (!listed[place])
+                return;
+            uint32_t answered = addCallOfDecorator(site, listed[place], std::nullopt);
+            addEdge(addRead(site, listOfNode(answered), m_program.keyOf(BuiltinNames::get)), getter);
+            addEdge(addRead(site, listOfNode(answered), m_program.keyOf(BuiltinNames::set)), setter);
+        }
+        addDecoratedAccessor(site, holder, key, getter, false);
+        addDecoratedAccessor(site, holder, key, setter, true);
+        return;
+    }
     bool isMethod = kindOfElement == "method"_s;
-    auto declared = std::ranges::find_if(m_gettersDefined.rbegin(), m_gettersDefined.rend(), [&](const auto& getter) { return getter.first == key; });
-    if (!isMethod && (kindOfElement != "getter"_s || declared == m_gettersDefined.rend())) {
+    bool isSetter = kindOfElement == "setter"_s;
+    const Vector<std::pair<PropertyKeyID, ValueID>>& defined = isSetter ? m_settersDefined : m_gettersDefined;
+    auto declared = std::ranges::find_if(defined.rbegin(), defined.rend(), [&](const auto& accessor) { return accessor.first == key; });
+    if (!isMethod && ((kindOfElement != "getter"_s && !isSetter) || declared == defined.rend())) {
         addChange(SummaryChange::Kind::DefinesByDescriptor, site, holder, key, { });
         m_summary.changes.last().laysAccessorAsWritten = true;
         return;
@@ -6641,25 +7096,12 @@ void ScanOfBody::readDecoratorsOfMethod(const BodyValue& value)
     uint32_t found = newJoin();
     addEdge(isMethod ? addRead(site, holder, key) : oneNodeFor(listOf(declared->second)), found);
     uint32_t outermost = found;
-    std::span<const ValueID> listed = decorators.variadicOperands();
     for (size_t place = listed.size(); place--;) {
         if (!listed[place])
             return;
-        uint32_t callIndex = static_cast<uint32_t>(m_summary.calls.size());
-        SummaryCall call;
-        call.site = site;
-        call.callee = SummaryCall::Callee::Value;
-        call.isMadeByProtocol = true;
-        call.firstArgument = static_cast<uint32_t>(m_summary.arguments.size());
-        call.numberOfArguments = 2;
-        addSink(SinkKindInScan::Argument, listOfNode(found), call.firstArgument);
-        m_summary.arguments.append(0);
-        m_summary.arguments.append(0);
-        m_summary.calls.append(call);
-        m_blocksOfCalls.append(m_blocks[site.index()]);
-        addSink(SinkKindInScan::SubjectOfCall, listOf(listed[place]), callIndex);
+        uint32_t result = addCallOfDecorator(site, listed[place], found);
         uint32_t answered = newJoin();
-        addEdge(resultOfCall(callIndex), answered);
+        addEdge(result, answered);
         if (isMethod) {
             uint32_t store = addAccess(SummaryAccess::Kind::Store, site, holder, key);
             m_summary.accesses[store].isByMethodDecorator = true;
@@ -6668,10 +7110,8 @@ void ScanOfBody::readDecoratorsOfMethod(const BodyValue& value)
         addEdge(answered, found);
         outermost = answered;
     }
-    if (isMethod)
-        return;
-    addChange(SummaryChange::Kind::DefinesByDescriptor, site, holder, key, listOfNode(outermost));
-    m_summary.changes.last().laysAccessorAsWritten = true;
+    if (!isMethod)
+        addDecoratedAccessor(site, holder, key, outermost, isSetter);
 }
 
 void ScanOfBody::readChangesMadeByBuiltin(const BodyValue& value, const SummaryCall& call, uint32_t callIndex, ValueID receiver)
@@ -6997,7 +7437,7 @@ bool isModuleOfBundle(const Program& program, ModuleID id)
     return !path.empty() && path[0] == '#';
 }
 
-static bool isBundleModuleBody(const Program& program, FunctionID id)
+bool isBundleModuleBody(const Program& program, FunctionID id)
 {
     const Function& function = program.at(id);
     return function.kind == FunctionKind::CommonJsModule && program.at(function.module).body != id;
@@ -7008,7 +7448,8 @@ bool ScanOfBody::listsFirstStoresOfBody() const
     if (!m_function->module)
         return false;
     const Module& module = m_program.at(m_function->module);
-    return (module.body == m_id || isBodyOfWrappedModule(m_program, m_id) || isBundleModuleBody(m_program, m_id)) && isEvaluatedAtMostOnceOf(module.kind) && !hasExportTableOf(module.kind)
+    bool isBodyOfFile = module.body == m_id || (isBodyOfWrappedModule(m_program, m_id) && !hasExportTableOf(module.kind));
+    return (isBodyOfFile || isBundleModuleBody(m_program, m_id)) && isEvaluatedAtMostOnceOf(module.kind)
         && !module.flags.containsAny({ ModuleFlags::MayBeReevaluated, ModuleFlags::MayBeEvicted, ModuleFlags::MayBeMocked });
 }
 
@@ -7056,10 +7497,18 @@ void ScanOfBody::listFirstStoresAndUses()
     auto placeInItsBlock = [&](const PlaceInBlockInScan& place) -> uint32_t {
         return 2 * place.position + (place.position != m_endsOfBlocks[place.block]);
     };
+    Vector<uint32_t> nearestOfThoseBlocks(FillWith { }, m_immediateDominators.size(), noDefinition);
+    for (uint32_t block = 0; block < nearestOfThoseBlocks.size(); ++block) {
+        uint32_t dominator = m_immediateDominators[block];
+        if (everyWayComesThrough.quickGet(block))
+            nearestOfThoseBlocks[block] = block;
+        else if (dominator != noDefinition) {
+            RELEASE_ASSERT(dominator < block);
+            nearestOfThoseBlocks[block] = nearestOfThoseBlocks[dominator];
+        }
+    }
     auto placeAmongThoseBlocks = [&](const PlaceInBlockInScan& place) -> uint32_t {
-        uint32_t above = place.block;
-        while (above != noDefinition && !everyWayComesThrough.quickGet(above))
-            above = m_immediateDominators[above];
+        uint32_t above = nearestOfThoseBlocks[place.block];
         if (above == noDefinition)
             return 0;
         return above == place.block ? placeInItsBlock(place) : 2 * m_endsOfBlocks[above];
@@ -7649,12 +8098,14 @@ void ScanOfBody::lookForFirstStoresAndUses(const BodyValue& value)
     ValueID classDefined;
     if (opcode == Opcode::PutModuleVariable) {
         VariableID variable = value.as<Opcode::PutModuleVariable>().variable();
-        if (variable && m_program.at(variable).module == m_function->module) {
-            m_storesOfBodyOfModule.append(PlaceInBlockInScan { variable.index(), m_position, m_blockBeingRead });
+        ModuleID moduleOfVariable = variable ? m_program.at(variable).module : ModuleID();
+        if (moduleOfVariable && (moduleOfVariable == m_function->module || m_program.at(moduleOfVariable).body == m_id)) {
             BodyValue stored = m_program.at(variable).flags.contains(VariableFlags::IsImmutable) ? definitionBehindCasts(value.operand(0)) : BodyValue();
             WrittenUnit unit = unitWrittenInScan(stored);
             if (!unit)
                 unit = unitComputedInBodyOfModule(stored);
+            if (!m_listsConstantsAlone || unit)
+                m_storesOfBodyOfModule.append(PlaceInBlockInScan { variable.index(), m_position, m_blockBeingRead });
             if (unit)
                 m_summary.unitsInVariables.append(SummaryUnitInVariable { variable, unit.bits() });
             if (unit.kind() == WrittenUnit::Kind::Integer)
@@ -7679,9 +8130,9 @@ void ScanOfBody::lookForFirstStoresAndUses(const BodyValue& value)
                 m_readsOfBodyOfModule.append(PlaceInBlockInScan { variable.index(), m_position, m_blockBeingRead });
         }
     } else if (opcode == Opcode::PropGet) {
-        if (prototypeReadFunction(value))
+        if (!m_listsConstantsAlone && prototypeReadFunction(value))
             return;
-    } else if (opcode == Opcode::PropSet) {
+    } else if (opcode == Opcode::PropSet && !m_listsConstantsAlone) {
         auto store = value.as<Opcode::PropSet>();
         ValueID function = prototypeReadFunctionThroughCasts(store.objectOperand());
         BodyValue stored = function && !m_program.isIndexLike(store.key()) ? definitionBehindCasts(store.valueOperand()) : BodyValue();
@@ -7794,7 +8245,7 @@ ALWAYS_INLINE const uint32_t* ScanOfBody::readTerminator(const BodyTerminator& t
         }
     });
     if (kind == TerminatorKind::Return && !terminator.operand(0) && m_function->isCoroutine())
-        m_returnsOfCoroutine.append(std::pair { listOfNode(constant(TypeTable::undefined)), block });
+        m_returnsOfCoroutine.append({ listOfNode(constant(TypeTable::undefined)), ValueID(), block });
     if (kind == TerminatorKind::Return && !terminator.operand(0) && !m_function->isCoroutine()) {
         if (uint32_t result = resultNode(0)) {
             addEdge(constant(TypeTable::undefined), result);
@@ -7817,6 +8268,12 @@ ALWAYS_INLINE const uint32_t* ScanOfBody::readTerminator(const BodyTerminator& t
         ValueID condition = terminator.as<TerminatorKind::Branch>().conditionOperand();
         test = condition ? definitionOf(condition.index()) : BodyValue();
         proof = test ? provesOf(test.opcode()) : Proof::None;
+    }
+    if (!m_stepsOfReturnsHandedOn.isEmpty() && test && test.opcode() == Opcode::ResultAt && test.as<Opcode::ResultAt>().resultsOperand() == m_stepsOfReturnsHandedOn.last().resumption && test.as<Opcode::ResultAt>().index() == static_cast<uint32_t>(IteratorResumeResult::Done)) [[unlikely]] {
+        if (terminator.taken().block() != terminator.notTaken().block()) {
+            m_stepsOfReturnsHandedOn.last().block = block;
+            m_stepsOfReturnsHandedOn.last().continuingBlock = terminator.notTaken().block().index();
+        }
     }
     std::optional<uint32_t> targetWithoutParent = findTargetWithoutParent(test);
     std::optional<uint32_t> onlyTarget;
@@ -8034,7 +8491,7 @@ void ScanOfBody::layCallThatHostMakes(VariableID variable, const HostRead& read)
 void ScanOfBody::returnValue(ValueID operand, uint32_t block)
 {
     if (m_function->isCoroutine()) {
-        m_returnsOfCoroutine.append(std::pair { listOf(operand), block });
+        m_returnsOfCoroutine.append({ listOf(operand), operand, block });
         return;
     }
 
@@ -8179,8 +8636,13 @@ void ScanOfBody::readWhatNobodyAskedFor()
             readByName(read);
     }
     RELEASE_ASSERT(nextHeritage == m_heritages.size());
-    for (auto [list, block] : m_returnsOfCoroutine)
-        returnFromCoroutine(list, block);
+    if (m_returnsOfCoroutine.isEmpty())
+        return;
+    std::optional<StepsReturnedByGenerator> steps;
+    if (m_function->has(FunctionFlags::IsGenerator))
+        steps.emplace(m_function->body);
+    for (const ReturnOfCoroutineInScan& returned : m_returnsOfCoroutine)
+        returnFromCoroutine(returned.list, returned.block, returned.operand, steps ? &*steps : nullptr);
 }
 
 void ScanOfBody::resolveLiteralArguments()
@@ -8203,17 +8665,20 @@ DataID ScanOfBody::findArrayLiteral(ValueID value) const
     return array && !array->elements.isEmpty() ? data : DataID();
 }
 
-void ScanOfBody::returnFromCoroutine(ListInScan list, uint32_t block)
+void ScanOfBody::returnFromCoroutine(ListInScan list, uint32_t block, ValueID operand, const StepsReturnedByGenerator* steps)
 {
     bool isGenerator = m_function->has(FunctionFlags::IsGenerator);
     flowInto(list, contentsNode(objectOfCoroutine(), SlotOfContents::returnedAlone()));
-    if (m_function->flags.containsAll({ FunctionFlags::IsGenerator, FunctionFlags::IsAsync })) {
-        escape(list);
-        return;
-    }
-    if (isGenerator)
-        flowInto(list, contentsNode(objectOfCoroutine(), ContentsSlot::Element));
-    else
+    if (isGenerator) {
+        bool settlesSteps = m_function->has(FunctionFlags::IsAsync);
+        uint32_t element = contentsNode(objectOfCoroutine(), ContentsSlot::Element);
+        if (!operand || !steps) {
+            flowInto(list, element);
+            return;
+        }
+        for (ValueID step : steps->find(operand, block))
+            flowInto(settlesSteps ? settle(ValueID(), listOf(step), block) : listOf(step), element);
+    } else
         flowInto(settle(ValueID(), list, block), contentsNode(objectOfCoroutine(), ContentsSlot::Value));
 }
 
@@ -8371,9 +8836,14 @@ void ScanOfBody::nameKeysOfMembers()
 
 bool ScanOfBody::isStillAlone(uint32_t root, uint32_t position, uint32_t block)
 {
-    if (!(m_uses[root] & isUnderConstruction) || position >= m_firstLeft[root] || wasShownInVariable(root, position + 1))
+    if (!(m_uses[root] & isUnderConstruction))
         return false;
-    if (m_firstLeft[root] == hasNotLeft || m_innermostLoopHeads.isEmpty())
+    uint32_t firstLeft = m_firstLeft[root];
+    if (m_uses[root] & isFollowedWhileMade)
+        firstLeft = objectBeingMade(root).firstLeftOtherThanBySpread.value_or(firstLeft);
+    if (position >= firstLeft || wasShownInVariable(root, position + 1))
+        return false;
+    if (firstLeft == hasNotLeft || m_innermostLoopHeads.isEmpty())
         return true;
     uint32_t head = m_innermostLoopHeads[block];
     return head == noLoop || head <= m_blocks[root];
@@ -9085,6 +9555,9 @@ void ScanOfBody::applySinks()
             addEdge(value, nodeFor(SummaryNode::Kind::Member, member.classLayout.index(), member.index | (member.side == ClassSide::Static ? staticSideBit : 0)));
             break;
         }
+        case SinkKindInScan::KeyOfMember:
+            m_summary.members[sink.target].keyNode = oneNodeFor(sink.value);
+            break;
         case SinkKindInScan::GetterInSightOfChange:
             m_summary.changes[sink.target].getterInSight = oneNodeFor(sink.value);
             break;
@@ -10446,6 +10919,32 @@ static void markRedefinedMembersInScan(auto& members)
     }
 }
 
+static bool isResultThatIsClaimedInScan(const BodyValue& value, const auto& definitionOf)
+{
+    Opcode opcode = value.opcode();
+    if (opcode == Opcode::ResultAt) {
+        auto result = value.as<Opcode::ResultAt>();
+        BodyValue step = definitionOf(result.resultsOperand().index());
+        return step && step.opcode() == Opcode::IteratorResume && result.index() == static_cast<uint32_t>(IteratorResumeResult::Value);
+    }
+    static constexpr OpcodeSet results { Opcode::PropGet, Opcode::ElemGet, Opcode::Await };
+    return results.contains(opcode) || accessClassOf(opcode) == AccessClass::DirectCall || accessClassOf(opcode) == AccessClass::IndirectCall;
+}
+
+void ScanOfBody::listClaims()
+{
+    for (uint32_t index = 0; index < m_lists.size(); ++index) {
+        ListInScan list = m_lists[index];
+        if (!list.count || list.count == isJoinNotYetNeeded || list.count == isReadNotYetNeeded)
+            continue;
+        BodyValue value = definitionOf(index);
+        if (!value || !isResultThatIsClaimedInScan(value, [&](uint32_t definition) { return definitionOf(definition); }))
+            continue;
+        uint32_t claim = addNodeAskedForOnce({ SummaryNode::Kind::Join, m_numberOfJoins++, index + 1 });
+        addSink(SinkKindInScan::Edge, listOf(value.id()), claim);
+    }
+}
+
 void ScanOfBody::finish()
 {
     markRedefinedMembersInScan(m_summary.members);
@@ -10914,7 +11413,7 @@ static void listFunctionsThatCopyMembersInScan(size_t numberOfFunctions, const V
     summaries.setFunctionsThatCopyMembers(WTF::move(functions));
 }
 
-ThinSummaries scanBodies(const Program& program, Diagnostics& diagnostics, const ParallelLoops& loops, Mechanisms mechanisms)
+ThinSummaries scanBodies(const Program& program, Diagnostics& diagnostics, const ParallelLoops& loops, Mechanisms mechanisms, bool listsClaims)
 {
     constexpr size_t functionsPerTask = 32;
     size_t numberOfFunctions = program.functions.size();
@@ -10928,7 +11427,7 @@ ThinSummaries scanBodies(const Program& program, Diagnostics& diagnostics, const
     auto scanOf = [&](unsigned worker) -> ScanOfBody& {
         std::unique_ptr<ScanOfBody>& scan = scans[worker];
         if (!scan)
-            scan = makeUnique<ScanOfBody>(program, mechanisms, textsThatNameFieldsNeverWritten, &namesUnderWhichEventsHang, &bodiesThatSeveralModulesName, &namesUnderWhichTextIsEvaluated);
+            scan = makeUnique<ScanOfBody>(program, mechanisms, textsThatNameFieldsNeverWritten, &namesUnderWhichEventsHang, &bodiesThatSeveralModulesName, &namesUnderWhichTextIsEvaluated, listsClaims);
         return *scan;
     };
     forEachIndexInParallel(loops, static_cast<unsigned>((numberOfFunctions + functionsPerTask - 1) / functionsPerTask), [&](unsigned task, unsigned worker) {

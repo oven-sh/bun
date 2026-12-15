@@ -467,13 +467,13 @@ private:
     static constexpr size_t numberOfInstancesBelowObject = 16;
     static size_t indexOfInstanceBelowObject(const JSCell* newTarget) { return std::bit_cast<uintptr_t>(newTarget) >> 4 & (numberOfInstancesBelowObject - 1); }
     std::array<InstanceBelowObject, numberOfInstancesBelowObject> m_instancesBelowObject { };
-    std::array<ThisBesideCallee, size_t { 1 } << numberOfCalleesWithThisBesideLog2> m_thisBesideCallees { };
-    std::array<JSCell*, size_t { 1 } << numberOfCalleesWithThisBesideLog2> m_calleesConstructedOnce { };
+    const std::span<ThisBesideCallee, size_t { 1 } << numberOfCalleesWithThisBesideLog2> m_thisBesideCallees;
+    const std::span<JSCell*, size_t { 1 } << numberOfCalleesWithThisBesideLog2> m_calleesConstructedOnce;
     bool mayGainLayoutAbove(VM&, JSObject* prototype) const;
     HashMap<uint32_t, Vector<uint64_t, 0, CrashOnOverflow, 16, StorageMalloc>, IntHash<uint32_t>, WTF::UnsignedWithZeroKeyHashTraits<uint32_t>> m_wordsOfObjectsWithoutFields;
     std::array<PrivateFieldPlace, numberOfPrivateFieldPlaces> m_privateFieldPlaces { };
     static constexpr unsigned numberOfLocationsOfPrivateNamesLog2 = 9;
-    std::array<LocationOfPrivateName, size_t { 1 } << numberOfLocationsOfPrivateNamesLog2> m_locationsOfPrivateNames { };
+    const std::span<LocationOfPrivateName, size_t { 1 } << numberOfLocationsOfPrivateNamesLog2> m_locationsOfPrivateNames;
     Vector<InstanceBelowPrototype> m_instancesBelowPrototypes;
     size_t m_numberOfInstancesBelowPrototypes { 0 };
     Vector<Vector<uint64_t>> m_wordsOfInstancesWithoutFields;
@@ -511,7 +511,7 @@ private:
     static size_t indexOfStructureWithBrandOfHeirs(const JSCell* newTarget) { return subclassTemplateIndex(newTarget); }
     std::array<StructureWithBrandOfHeirs, numberOfStructuresWithBrandsOfHeirs> m_structuresWithBrandsOfHeirs { };
     std::array<HeirTemplate, numberOfSubclassTemplates> m_heirTemplates { };
-    Vector<Symbol*> m_brandsOfHeirs;
+    HashMap<uint32_t, Symbol*, IntHash<uint32_t>, WTF::UnsignedWithZeroKeyHashTraits<uint32_t>> m_brandsOfHeirs;
     RefPtr<PrivateSymbolImpl> m_classObjectOfHolderLeftOut;
     BitVector m_endedGuards;
     BitVector m_classesWhoseGuardsHaveBegun;

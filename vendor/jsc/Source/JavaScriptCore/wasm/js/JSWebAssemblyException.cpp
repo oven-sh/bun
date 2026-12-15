@@ -32,6 +32,7 @@
 
 #if ENABLE(WEBASSEMBLY)
 
+#include "AOTRemovableFeature.h"
 #include "AuxiliaryBarrierInlines.h"
 #include "JSBigInt.h"
 #include "JSCJSValueInlines.h"
@@ -65,6 +66,7 @@ void JSWebAssemblyException::finishCreation(VM& vm)
 template<typename Visitor>
 void JSWebAssemblyException::visitChildrenImpl(JSCell* cell, Visitor& visitor)
 {
+    JSC_REMOVABLE_DEFINITION(WebAssembly, static_cast<void (*)(JSCell*, Visitor&)>(&JSWebAssemblyException::visitChildren));
     Base::visitChildren(cell, visitor);
 
     auto* exception = uncheckedDowncast<JSWebAssemblyException>(cell);
@@ -80,8 +82,9 @@ void JSWebAssemblyException::visitChildrenImpl(JSCell* cell, Visitor& visitor)
 
 DEFINE_VISIT_CHILDREN(JSWebAssemblyException);
 
-void JSWebAssemblyException::destroy(JSCell* cell)
+NEVER_INLINE void JSWebAssemblyException::destroy(JSCell* cell)
 {
+    JSC_REMOVABLE_DEFINITION(WebAssembly, &JSWebAssemblyException::destroy);
     static_cast<JSWebAssemblyException*>(cell)->JSWebAssemblyException::~JSWebAssemblyException();
 }
 

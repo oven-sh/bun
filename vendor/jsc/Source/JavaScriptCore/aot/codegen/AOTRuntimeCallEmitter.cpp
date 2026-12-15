@@ -14,6 +14,7 @@
 #include "AOTCompileUnit.h"
 #include "AOTEffectsNet.h"
 #include "AOTExceptionEmitter.h"
+#include "AOTFacts.h"
 #include "AOTHeaps.h"
 #include "AOTInliningAcrossFiles.h"
 #include "AOTPureOperations.h"
@@ -21,9 +22,12 @@
 #include "AOTSavedFrameEmitter.h"
 #include "AOTStaticsEmitter.h"
 #include "AOTStubCatalog.h"
+#include "AOTStubsArithmetic.h"
 #include "AOTStubsCallHost.h"
 #include "AOTStubsOperations.h"
 #include "AOTStubsPropertyKeys.h"
+#include "AOTStubsStrings.h"
+#include "AOTStubsValues.h"
 #include "AOTSweep.h"
 #include "AOTThrowEmitter.h"
 #include "AllowMacroScratchRegisterUsage.h"
@@ -220,8 +224,24 @@ static bool holdsFPR(Machine::RegisterMask registers)
     return registers & allFPRs;
 }
 
+static std::optional<StubKey> readThatTestsResult(StubKey key)
+{
+    switch (key.family()) {
+    case StubFamily::ReadAtSite:
+        return key.withFamily(StubFamily::ReadTruthAtSite);
+    case StubFamily::ReadAtSiteAskingStructureFirst:
+        return key.withFamily(StubFamily::ReadTruthAtSiteAskingStructureFirst);
+    default:
+        return std::nullopt;
+    }
+}
+
 void CallGenerator::generate(CCallHelpers& jit, const Machine::PatchParameters& params) const
 {
+    if (params.value()->flagsAreSetByLastCall()) {
+        emitBranchOnFlags(jit, params);
+        return;
+    }
     AllowMacroScratchRegisterUsage allowScratch(jit);
     StubKey called = key;
     if (preservingCall) {
@@ -262,6 +282,10 @@ void CallGenerator::generate(CCallHelpers& jit, const Machine::PatchParameters& 
     }
     if (resultIsInAnyRegister && (params[0].gpr() != signature.firstResult.gpr() || !namesRegisterOfResult(descriptorOf(called.family()).operandRegisters)))
         called = called.withOperandRegister(params[0].gpr());
+    if (params.value()->calleeTestsResult()) {
+        RELEASE_ASSERT(called == key);
+        called = *readThatTestsResult(key);
+    }
     if (params.value()->leavesMoveOutOfResultToCallee()) [[unlikely]] {
         RELEASE_ASSERT(moves.isEmpty());
         records->stubCalls.enterNextStubInFront(params.value()->registerThatCalleeFillsOutOfResult(), params.value()->registerThatCalleeMovesIntoResult());
@@ -385,6 +409,8 @@ struct StubCallShape {
     bool leavesCallerWithoutFrame { false };
     bool receiverIsInAnyRegister { false };
     bool resultIsInAnyRegister { false };
+    bool leavesTestOfResultInFlags { false };
+    bool calleeMayTestResult { false };
     bool hasEffects { false };
     bool effectsArePure { false };
     uint8_t traitsOfLastCall { 0 };
@@ -480,6 +506,14 @@ static void fillStubCallShape(StubCallShape& shape, const StubCatalog& catalog, 
         RegisterSet lostBesides = catalog.summaryOf(*shape.keyThatKeepsFewerRegisters).clobbered;
         lostBesides.exclude(summary.clobbered);
         shape.registersThatItLosesBesides = Machine::maskOf(lostBesides);
+    }
+    shape.leavesTestOfResultInFlags = returns && isX86_64() && (bodyOf(key) == stringsAreEqual() || key.family() == StubFamily::ToBoolean || key == AOT::equal(true) || leavesTestOfResultInFlags(key));
+    shape.calleeMayTestResult = false;
+    if (returns && !namesSiteOrOperand && !immediate && !shape.receiverIsInAnyRegister && !shape.resultIsInAnyRegister) {
+        if (std::optional<StubKey> tests = readThatTestsResult(key)) {
+            Machine::RegisterMask clobbered = Machine::maskOf(catalog.summaryOf(*tests).clobbered);
+            shape.calleeMayTestResult = !(clobbered & ~(shape.lateClobbered | Machine::maskOf(signature.firstResult)));
+        }
     }
     shape.hasEffects = false;
     shape.patchEffectsOfLastCall = nullptr;
@@ -1063,7 +1097,12 @@ StubCallResult RuntimeCallEmitter::emitCall(const OperationContext* context, con
     if (mayBeShared)
         m_out.recordPurePatch(patchpoint);
 
+    if (returns && isCallOfStub && (shape->leavesTestOfResultInFlags || shape->calleeMayTestResult)) {
+        patchpoint->setLeavesTestOfResultInFlags(shape->leavesTestOfResultInFlags);
+        patchpoint->setCalleeMayTestResult(shape->calleeMayTestResult && !options.immediate && !options.emitterOfStubCall);
+    }
     if (branchesOnFlags) {
+        patchpoint->setBranchesOnTruthOfOperand(key == valueIsTruthy());
         m_out.appendSuccessor(request.targets->notTaken);
         m_out.appendSuccessor(request.targets->taken);
     }
@@ -1081,7 +1120,14 @@ StubCallResult RuntimeCallEmitter::emitCall(const OperationContext* context, con
 
 void RuntimeCallEmitter::beginWatchOfOperation(const ValueContext& context, WatchOfEffects& watch)
 {
+    static constexpr Effects runsNoOtherCode = [] {
+        Effects effects = Effects::unknownCode();
+        effects.mayCallUnknownCode = false;
+        return effects;
+    }();
     const Effects* believed = m_code.effectsBelievedOf(context.id());
+    if (!believed && isProvenToRunNoOtherCode(context))
+        believed = &runsNoOtherCode;
     if (!believed || context.isBranchCondition() || context.returnCall())
         return;
     const Operation& operation = context.value();
@@ -1102,6 +1148,12 @@ void RuntimeCallEmitter::beginWatchOfOperation(const ValueContext& context, Watc
     if (entersCompiledCode == EntersCompiledCode::Yes)
         digestVariablesThatUnitReads(*believed, watch);
     m_watchOfOperation = &watch;
+    if (believed == &runsNoOtherCode) {
+        watch.isHeldToRunNoOtherCode = true;
+        Origin origin = context.origin();
+        uint64_t function = m_code.inlineFrames()[origin.inlineFrame].callee.index();
+        noteOperationHeldToRunNoOtherCode(1ull << 63 | function << 32 | origin.position, watch.rows);
+    }
 }
 
 void RuntimeCallEmitter::beginWatchOfWhatMayRunAgain(const ValueContext& beginning)
@@ -1179,6 +1231,17 @@ static bool someStoreIntoFieldWasCounted(const Code& code, const Operation& undo
     return false;
 }
 
+bool RuntimeCallEmitter::isProvenToRunNoOtherCode(const ValueContext& context) const
+{
+    EffectTraits traits = context->traits();
+    if (!traits.mayCallUnknownCode() || traits.maySuspend() || m_code.unit().role != CodeRole::Body || context.isBranchCondition() || context.returnCall())
+        return false;
+    if (effectRuleOf(context.opcode()) == EffectRule::Call || context.opcode() == Opcode::CallTable)
+        return false;
+    FunctionID function = m_code.unit().function;
+    return !m_facts.effectsOnReturn(function).mayRunOtherCode() && !m_facts.effectsOnThrow(function).mayRunOtherCode();
+}
+
 RuntimeCallEmitter::DeedsInFrontOfQuietCall RuntimeCallEmitter::countDeedOf(const ValueContext& context)
 {
     static constexpr OpcodeSet endsOfWatches { Opcode::CheckIterationRestart, Opcode::CheckInlineeFallback, Opcode::CheckReloadBypass };
@@ -1203,7 +1266,7 @@ RuntimeCallEmitter::DeedsInFrontOfQuietCall RuntimeCallEmitter::countDeedOf(cons
     count->setRunsWithoutFrame(true);
     count->clobber(RegisterSet::macroClobberedGPRs());
     int32_t step = (context.opcode() == Opcode::PutSlot || context.opcode() == Opcode::PutOwnDoubleIndex || context.opcode() == Opcode::PutOwnInt32Index || context.opcode() == Opcode::RestoreArrayStore || context.opcode() == Opcode::RestoreElementWord || context.opcode() == Opcode::PutPropertyOfHeir || context.opcode() == Opcode::PutGlobalBinding || context.opcode() == Opcode::PutKeyedProperty) && context->undoesIterationStore() ? -1 : 1;
-    count->setGenerator([all, loud, step, runsOtherCode = traits.mayRunOtherCode()](CCallHelpers& jit, const Machine::PatchParameters&) {
+    count->setGenerator([all, loud, step, runsOtherCode = traits.mayRunOtherCode() && !isProvenToRunNoOtherCode(context)](CCallHelpers& jit, const Machine::PatchParameters&) {
         AllowMacroScratchRegisterUsage allowScratch(jit);
         jit.add64(CCallHelpers::TrustedImm32(step), CCallHelpers::Address(instanceGPR, all));
         if (runsOtherCode)
@@ -1351,6 +1414,12 @@ void RuntimeCallEmitter::endWatchOfEffects(const OperationContext& context, cons
         stopAtFalseEffects(context, watch.rows, m_out.equal(watch.entriesInFront, entriesBehind), static_cast<uint32_t>(PartOfEffects::RunsOtherCode), builtinNamed);
         parts.append(PartOfEffects::RunsOtherCode);
         build().statistics().count(StatisticID::CallsCheckedForReentry);
+    }
+    if (watch.isHeldToRunNoOtherCode) {
+        constexpr int64_t bitsOfBool = 0xff;
+        LValue didEnterVM = m_out.bitAnd(readWordForEffectsNet(AOT_INSTANCE_OFFSET(vm), OBJECT_OFFSETOF(VM, didEnterVM), behind), m_out.constInt64(bitsOfBool));
+        stopAtFalseEffects(context, watch.rows, m_out.isZero64(didEnterVM), static_cast<uint32_t>(PartOfEffects::RunsOtherCode), builtinNamed);
+        noteOperationHeldToRunNoOtherCode(0, 0);
     }
     if (LValue inFront = watch.deedsInFront ? watch.deedsInFront : watch.loudDeedsInFront) {
         ptrdiff_t offset = watch.deedsInFront ? AOT_INSTANCE_OFFSET(effectsNet.operationsThatDidSomething) : AOT_INSTANCE_OFFSET(effectsNet.operationsThatRanOtherCode);
@@ -1535,6 +1604,27 @@ void RuntimeCallEmitter::noteCallHeldToThrowNothing(uint64_t call, uint32_t rows
         if (call)
             jit.store64(CCallHelpers::TrustedImm64(rows), CCallHelpers::Address(instanceGPR, AOT_INSTANCE_OFFSET(effectsNet.rowsOfCallHeldToThrowNothing)));
         jit.store64(CCallHelpers::TrustedImm64(static_cast<int64_t>(call)), CCallHelpers::Address(instanceGPR, AOT_INSTANCE_OFFSET(effectsNet.callHeldToThrowNothing)));
+    });
+}
+
+void RuntimeCallEmitter::noteOperationHeldToRunNoOtherCode(uint64_t operation, uint32_t rows)
+{
+    Machine::PatchOperation* note = m_out.patchpoint(Machine::Void);
+    note->effects = Machine::Effects::none();
+    note->effects.writesLocalState = true;
+    note->setRunsWithoutFrame(true);
+    note->clobber(RegisterSet::macroClobberedGPRs());
+    note->numGPScratchRegisters = 1;
+    note->setGenerator([operation, rows](CCallHelpers& jit, const Machine::PatchParameters& params) {
+        AllowMacroScratchRegisterUsage allowScratch(jit);
+        if (operation) {
+            GPRReg vm = params.gpScratch(0);
+            jit.load64(CCallHelpers::Address(instanceGPR, AOT_INSTANCE_OFFSET(vm)), vm);
+            jit.store8(CCallHelpers::TrustedImm32(0), CCallHelpers::Address(vm, OBJECT_OFFSETOF(VM, didEnterVM)));
+            jit.store64(CCallHelpers::TrustedImm64(rows), CCallHelpers::Address(instanceGPR, AOT_INSTANCE_OFFSET(effectsNet.rowsOfOperationHeldToRunNoOtherCode)));
+            jit.store64(CCallHelpers::TrustedImm64(0), CCallHelpers::Address(instanceGPR, AOT_INSTANCE_OFFSET(effectsNet.operationThatRanOtherCode)));
+        }
+        jit.store64(CCallHelpers::TrustedImm64(static_cast<int64_t>(operation)), CCallHelpers::Address(instanceGPR, AOT_INSTANCE_OFFSET(effectsNet.operationHeldToRunNoOtherCode)));
     });
 }
 

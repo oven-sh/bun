@@ -2886,7 +2886,10 @@ static void emitStepOfGeneratorInLine(CCallHelpers& jit, StubCalls& stubCalls, S
     callsStub.append(jit.branchTest32(MacroAssembler::Signed, state));
     jit.loadPtr(CCallHelpers::Address(generator, Generator::offsetOfSavedFrame()), frameOfLeafStep);
     jit.load64(CCallHelpers::Address(frameOfLeafStep, SavedFrame::offsetOfAsyncContext()), leafStep);
-    callsStub.append(jit.branch64(MacroAssembler::Below, leafStep, CCallHelpers::Address(instanceGPR, AOT_INSTANCE_OFFSET(numberTag))));
+    MacroAssembler::Jump hasLeafStep = jit.branch64(MacroAssembler::AboveOrEqual, leafStep, CCallHelpers::Address(instanceGPR, AOT_INSTANCE_OFFSET(numberTag)));
+    stubCalls.moveAddressOfStub(jit, resumeSteppedGenerator(), std::nullopt, address);
+    callsStub.append(jit.jump());
+    hasLeafStep.link(&jit);
     jit.zeroExtend32ToWord(leafStep, address);
     jit.add64(CCallHelpers::Address(instanceGPR, AOT_INSTANCE_OFFSET(image.code)), address);
     if (isARM64())

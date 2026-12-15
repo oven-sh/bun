@@ -206,8 +206,8 @@ static size_t numberOfPagesInMemory(CompactTable* table)
 
 static void testATableThatWasReplacedGivesItsPagesBack(LoadedProgram& program)
 {
-    constexpr unsigned count = 200000;
-    constexpr unsigned standsAt = 100000;
+    constexpr unsigned count = 800000;
+    constexpr unsigned standsAt = 400000;
     constexpr unsigned deletedOnEachSide = 3000;
     Collection set(program, Collection::Kind::Set);
     for (unsigned number = 0; number < count; ++number)
@@ -222,6 +222,7 @@ static void testATableThatWasReplacedGivesItsPagesBack(LoadedProgram& program)
     }
 #if OS(LINUX)
     size_t pagesOfTheList = 2 * deletedOnEachSide * sizeof(uint32_t) / pageSize() + 1;
+    AOT_TEST_CHECK(before->cellSize() > 2 * CompactTable::minBytesToGiveBack);
     AOT_TEST_CHECK(numberOfPagesInMemory(before) > 4 * pagesOfTheList);
 #endif
 

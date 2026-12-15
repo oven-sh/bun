@@ -158,11 +158,12 @@ export default b.declarations(
       args: { constructor: b.any, items: b.any },
       returns: b.union(b.undefined, b.instance("Array").holding({ element: b.union(b.iterated("items"), b.undefined) })).fresh,
       uses: { constructor: b.inspected, items: [b.runs("Iterate"), b.contentsStoredIn(b.resultSlot("element"))] },
+      nativeSymbols: ["arrayConstructorPrivateFromFastWithoutMapFn"],
       implementation: b.hostCall,
     },
     typedArrayFromFast: [
       ...typedArrayClasses.map(name => copyOfItems(b.builtin(name), name)),
-      copyOfItems(b.any, "TypedArray"),
+      { ...copyOfItems(b.any, "TypedArray"), nativeSymbols: ["typedArrayViewPrivateFuncTypedArrayFromFast"] },
     ],
     typedArrayLength: {
       args: { view: b.any },

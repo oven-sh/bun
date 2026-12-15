@@ -130,6 +130,23 @@ static constexpr bool admitsUnknownJavaScriptInProgramFacts(UnseenCodeCause caus
     RELEASE_ASSERT_NOT_REACHED_UNDER_CONSTEXPR_CONTEXT();
 }
 
+static constexpr uint8_t answerIsFollowedInProgramFacts = 1;
+
+// createRequire() lets no code in. The function that it returns does.
+static BuiltinID loaderReturnedByInProgramFacts(const BuiltinTable& builtins, BuiltinID canonical)
+{
+    if (builtins.letsInUnseenCodeWhenCalled(canonical) || builtins.unseenCodeOf(canonical))
+        return { };
+    std::span<const BuiltinOverload> overloads = builtins.overloadsOf(canonical);
+    if (overloads.size() != 1 || overloads[0].mode != BuiltinCallMode::Call)
+        return { };
+    const auto& parts = builtins.at(overloads[0].result.type).parts;
+    if (parts.size() != 1 || parts[0].kind != BuiltinTypePartKind::Builtin)
+        return { };
+    BuiltinID returned = builtins.canonicalID(parts[0].builtin);
+    return builtins.letsInUnseenCodeWhenCalled(returned) ? returned : BuiltinID();
+}
+
 static constexpr bool admitsScriptsInProgramFacts(UnseenCodeCause cause)
 {
     return admitsUnknownJavaScriptInProgramFacts(cause);
@@ -163,7 +180,9 @@ static ALWAYS_INLINE bool mayHoldObjectInProgramFacts(const BuiltinTable& builti
             return true;
         const BuiltinType& held = builtins.at(row.result.type);
         bool namesEveryObject = std::ranges::all_of(held.parts, [&](const BuiltinTypePart& part) {
-            return part.kind == BuiltinTypePartKind::Builtin && builtins.at(builtins.canonicalID(part.builtin)).flags.contains(BuiltinFlag::ListsAllMembers);
+            if (part.kind == BuiltinTypePartKind::Builtin)
+                return builtins.at(builtins.canonicalID(part.builtin)).flags.contains(BuiltinFlag::ListsAllMembers);
+            return part.kind == BuiltinTypePartKind::Instance && part.contents.empty() && builtins.at(part.builtinClass).origin == BuiltinOrigin::Engine && !builtins.hasClassBelow(part.builtinClass);
         });
         return held.flags.containsAny({ BuiltinTypeFlag::IsAnything, BuiltinTypeFlag::HasAnyObject, BuiltinTypeFlag::HasAnyFunction, BuiltinTypeFlag::HasPlainData }) || !namesEveryObject;
     });
@@ -262,8 +281,16 @@ struct RowsOfProgramFacts {
     BitVector readUnderKeysOfCalls;
     Vector<BuiltinSpelledInProgramFacts> builtinsKeptOnlyWhenNamed;
     Vector<ModuleSpelledInProgramFacts> modulesOfLibrary;
+    using IndicesByPlaceInFilter = HashMap<unsigned, Vector<uint32_t, 2>, DefaultHash<unsigned>, WTF::UnsignedWithZeroKeyHashTraits<unsigned>>;
+    IndicesByPlaceInFilter builtinsByPlaceInFilter;
+    IndicesByPlaceInFilter modulesByPlaceInFilter;
+    static std::span<const uint32_t> indicesAtPlaceInFilter(const IndicesByPlaceInFilter& indices, unsigned place)
+    {
+        auto found = indices.find(place);
+        return found == indices.end() ? std::span<const uint32_t>() : found->value.span();
+    }
     BitVector filterOfWords;
-    mutable BytesSharedByThreads stringsWithoutWordOfFilter;
+    mutable BytesSharedByThreads stringsThatSpellNothing;
     Vector<const BuiltinCondition*, 8> conditionsOnLightForms;
     BitVector haveLightForms;
 
@@ -388,8 +415,10 @@ RowsOfProgramFacts::RowsOfProgramFacts(const BuiltinTable& builtins, const std::
         std::span<const uint8_t> text = builtins.textOf(entry.name);
         if (text.empty() || (entry.kind == BuiltinKind::Constructor && hangsOnPrototype))
             continue;
+        unsigned place = placeInFilterOfWordsInProgramFacts(text);
+        builtinsByPlaceInFilter.add(place, Vector<uint32_t, 2>()).iterator->value.append(builtinsKeptOnlyWhenNamed.size());
         builtinsKeptOnlyWhenNamed.append(BuiltinSpelledInProgramFacts { text, canonical, hangsOnPrototype });
-        filterOfWords.quickSet(placeInFilterOfWordsInProgramFacts(text));
+        filterOfWords.quickSet(place);
     }
 }
 
@@ -404,8 +433,10 @@ void RowsOfProgramFacts::listSpecifiersOfLibrary(const Program& program)
         });
         if (lastWord.empty() || lastWord.data() + lastWord.size() != specifier.data() + specifier.size())
             return;
+        unsigned place = placeInFilterOfWordsInProgramFacts(lastWord);
+        modulesByPlaceInFilter.add(place, Vector<uint32_t, 2>()).iterator->value.append(modulesOfLibrary.size());
         modulesOfLibrary.append(ModuleSpelledInProgramFacts { specifier, module });
-        filterOfWords.quickSet(placeInFilterOfWordsInProgramFacts(lastWord));
+        filterOfWords.quickSet(place);
     };
     for (uint32_t index = 0; index < program.modules.size(); ++index) {
         const Module& module = program.modules[index];
@@ -421,7 +452,7 @@ void RowsOfProgramFacts::listSpecifiersOfLibrary(const Program& program)
 }
 
 struct FindingOfProgramFacts {
-    enum class Kind : uint8_t { UseOfBuiltin, ReadOfAnyMember, WriteOnBuiltin, PrototypeChangeOfBuiltin, NameReadOffUnknownValue, ReadThatNoRowAnswers, PartOfClassIsUsed, KeysOfBuiltinListed, OptionThatRunsCode, InstanceThatMayAnswerEveryName, UnseenCode, WorkerEntry, WorkerStartWithoutName, WorkerStartFromURL, NamedModule, LoaderHandedToText, CallOfEvent, BuiltinSpelledInText, LightFormIsAskedForMore, CallUnderComputedKey, StandsAboveClass, NamespaceIsGivenByImportCall };
+    enum class Kind : uint8_t { UseOfBuiltin, ReadOfAnyMember, WriteOnBuiltin, PrototypeChangeOfBuiltin, NameReadOffUnknownValue, ReadThatNoRowAnswers, PartOfClassIsUsed, KeysOfBuiltinListed, OptionThatRunsCode, InstanceThatMayAnswerEveryName, UnseenCode, WorkerEntry, WorkerStartWithoutName, WorkerStartFromURL, NamedModule, LoaderHandedToText, ConstructorMayBeCalled, CallOfEvent, BuiltinSpelledInText, LightFormIsAskedForMore, CallUnderComputedKey, StandsAboveClass, NamespaceIsGivenByImportCall };
 
     Kind kind { Kind::UseOfBuiltin };
     uint8_t detail { 0 };
@@ -672,6 +703,7 @@ static constexpr OperandUses usesThatOnlyWriteOnOperandInProgramFacts {
 static constexpr uint8_t writeIsNamedByRowInProgramFacts = 1;
 static constexpr uint8_t writeOnlyDeletesInProgramFacts = 2;
 static constexpr uint8_t writeIsFollowedByLinkInProgramFacts = 4;
+static constexpr uint8_t spelledAsKeyInProgramFacts = 1;
 
 struct BuiltinsHeldByVariablesInProgramFacts {
     Vector<BuiltinID> held;
@@ -718,6 +750,8 @@ private:
     BuiltinID classOfPartAt(ValueID value) const { return value && !m_classOfPartOfValue.isEmpty() ? m_classOfPartOfValue[value.index()] : BuiltinID(); }
     BuiltinID builtinThatLinkLedToAt(ValueID value) const { return value && !m_builtinThatLinkLedToOfValue.isEmpty() ? m_builtinThatLinkLedToOfValue[value.index()] : BuiltinID(); }
     void followAsComeByThroughLink(ValueID, BuiltinID canonicalAbove);
+    BuiltinID constructorOfFunctionWrittenAt(ValueID) const;
+    bool isNameOfMethod(BuiltinName) const;
     const BuiltinCondition* lightFormAt(ValueID value) const { return builtinAt(value) ? m_rows.lightFormOf(m_builtins, m_builtins.canonicalID(builtinAt(value))) : nullptr; }
     ALWAYS_INLINE bool isFollowed(ValueID value) const { return builtinAt(value) || originOfURL(value) || holderOfMethodServed(value) || classOfPartAt(value); }
     void awaitUsesOf(ValueID value)
@@ -780,6 +814,7 @@ private:
     void nameBuiltin(const BodyValue&, BuiltinID);
     void lookAtLoad(const BodyValue&);
     void noteObjectOfModule(RuntimeModuleID, const BodyValue& load);
+    bool givesNobodyNamespace(ValueID import, ModuleID) const;
     void accessMember(const BodyValue&, BuiltinID holder);
     bool mayReadItsReceiver(ValueID function) const;
     bool laysMethodThatMayReadItsHolder(const BodyValue& store, BuiltinID holder, BuiltinID member) const;
@@ -1012,6 +1047,15 @@ void BodyLookOfProgramFacts::noteObjectOfModule(RuntimeModuleID module, const Bo
         noteUse(object, BuiltinUse::Escaped, load);
 }
 
+bool BodyLookOfProgramFacts::givesNobodyNamespace(ValueID import, ModuleID module) const
+{
+    ModuleKind kind = m_program.at(module).kind;
+    if ((kind != ModuleKind::RuntimeSource && kind != ModuleKind::Runtime) || !m_index.hasOneUse(import))
+        return false;
+    ValueID user = m_index.onlyUsingValue(import);
+    return user && m_index.opcodeOf(user) == Opcode::Await && m_index.value(user).operand(0) == import && m_index.isUnused(user);
+}
+
 void BodyLookOfProgramFacts::nameBuiltin(const BodyValue& value, BuiltinID builtin)
 {
     if (!builtin)
@@ -1053,8 +1097,11 @@ void BodyLookOfProgramFacts::lookAtLoad(const BodyValue& value)
     if (!module)
         return;
     note(Finding::Kind::NamedModule, 0, module.index(), witnessAt(value));
+    if (opcode == Opcode::ImportModule && givesNobodyNamespace(value.id(), module))
+        return;
     bool isNamespaceThatLinkFollows = opcode == Opcode::ModuleNamespace && value.as<Opcode::ModuleNamespace>().phase() != ImportPhase::Defer && (m_program.layoutOfWholeNamespace(module) || m_program.layoutOfNamespaceThatListsNoName(module));
-    bool mayGiveNamespace = opcode == Opcode::ImportModule || (opcode == Opcode::ModuleNamespace && !isNamespaceThatLinkFollows) || (opcode == Opcode::RequireModule && m_program.at(module).kind == ModuleKind::SourceText);
+    bool isImportThatLinkFollows = opcode == Opcode::ImportModule && !value.as<Opcode::ImportModule>().optionsOperand() && !m_program.testsReplaceBuiltins() && m_program.layoutOfNamespaceThatListsNoName(module);
+    bool mayGiveNamespace = (opcode == Opcode::ImportModule && !isImportThatLinkFollows) || (opcode == Opcode::ModuleNamespace && !isNamespaceThatLinkFollows) || (opcode == Opcode::RequireModule && m_program.at(module).kind == ModuleKind::SourceText);
     if (mayGiveNamespace && (opcode == Opcode::ImportModule || m_function.role == FunctionRole::Source))
         note(Finding::Kind::NamespaceIsGivenByImportCall, 0, module.index(), witnessAt(value));
     if (opcode == Opcode::RequireModule)
@@ -1856,8 +1903,14 @@ void BodyLookOfProgramFacts::lookAtCall(const BodyValue& call)
     Opcode opcode = call.opcode();
     bool isConstruction = constructionsInProgramFacts.contains(opcode);
     bool spellsOutArguments = callsThatSpellOutArgumentsInProgramFacts.contains(opcode);
-    if (m_rows.areEvents.quickGet(row.index()) || isLoaderOfMachineCodeInProgramFacts(m_builtins, row))
-        note(Finding::Kind::CallOfEvent, 0, row.index(), witnessAt(call));
+    if (m_rows.areEvents.quickGet(row.index()) || isLoaderOfMachineCodeInProgramFacts(m_builtins, row)) {
+        BuiltinID returned = m_isOfProgram && opcode == Opcode::Call ? loaderReturnedByInProgramFacts(m_builtins, row) : BuiltinID();
+        if (returned) {
+            m_builtinOfValue[call.id().index()] = returned;
+            m_mayBeSomethingElse.set(call.id().index());
+        }
+        note(Finding::Kind::CallOfEvent, returned ? answerIsFollowedInProgramFacts : 0, row.index(), witnessAt(call));
+    }
 
     if (m_rows.startWorkers.quickGet(row.index()))
         noteStartOfWorker(call, spellsOutArguments);
@@ -2474,28 +2527,35 @@ void BodyLookOfProgramFacts::noteWhatIsToldOfNumbers(const BodyValue& value)
 }
 void BodyLookOfProgramFacts::noteBuiltinsSpelledIn(StringID id, bool standsInData, const BodyValue& value)
 {
-    if (m_rows.stringsWithoutWordOfFilter.at(id.index()))
+    if (m_rows.stringsThatSpellNothing.at(id.index()))
         return;
     std::span<const uint8_t> text = m_program.string(id);
-    bool holdsWordOfFilter = false;
+    bool spellsNothing = true;
     forEachWordInProgramFacts(text, [&](std::span<const uint8_t> word) {
-        if (!m_rows.filterOfWords.quickGet(placeInFilterOfWordsInProgramFacts(word)))
+        unsigned place = placeInFilterOfWordsInProgramFacts(word);
+        if (!m_rows.filterOfWords.quickGet(place))
             return;
-        holdsWordOfFilter = true;
-        for (const ModuleSpelledInProgramFacts& spelled : m_rows.modulesOfLibrary) {
-            if (standsAsSpecifierInProgramFacts(text, word, spelled.specifier))
-                note(Finding::Kind::NamedModule, 1, spelled.module.index(), witnessAt(value));
+        for (uint32_t index : RowsOfProgramFacts::indicesAtPlaceInFilter(m_rows.modulesByPlaceInFilter, place)) {
+            const ModuleSpelledInProgramFacts& spelled = m_rows.modulesOfLibrary[index];
+            if (!standsAsSpecifierInProgramFacts(text, word, spelled.specifier))
+                continue;
+            spellsNothing = false;
+            note(Finding::Kind::NamedModule, 1, spelled.module.index(), witnessAt(value));
         }
         bool isKeyInList = standsInData && word.size() == text.size();
-        for (const BuiltinSpelledInProgramFacts& spelled : m_rows.builtinsKeptOnlyWhenNamed) {
-            if ((isKeyInList && !spelled.isMethod) || !std::ranges::equal(spelled.text, word) || m_builtinsSpelledInTexts.contains(spelled.builtin))
+        for (uint32_t index : RowsOfProgramFacts::indicesAtPlaceInFilter(m_rows.builtinsByPlaceInFilter, place)) {
+            const BuiltinSpelledInProgramFacts& spelled = m_rows.builtinsKeptOnlyWhenNamed[index];
+            if (!std::ranges::equal(spelled.text, word))
+                continue;
+            spellsNothing = false;
+            if ((isKeyInList && !spelled.isMethod) || m_builtinsSpelledInTexts.contains(spelled.builtin))
                 continue;
             m_builtinsSpelledInTexts.append(spelled.builtin);
             note(Finding::Kind::BuiltinSpelledInText, 0, spelled.builtin.index(), witnessAt(value));
         }
     });
-    if (!holdsWordOfFilter)
-        m_rows.stringsWithoutWordOfFilter.set(id.index(), 1);
+    if (spellsNothing)
+        m_rows.stringsThatSpellNothing.set(id.index(), 1);
 }
 
 void BodyLookOfProgramFacts::noteBuiltinsSpelledIn(const DataNode& node, const BodyValue& value)
@@ -2515,7 +2575,14 @@ void BodyLookOfProgramFacts::noteBuiltinsSpelledIn(const DataNode& node, const B
 
 void BodyLookOfProgramFacts::noteModuleSpelledBy(PropertyKeyID id, const BodyValue& value)
 {
-    if (!id || m_rows.modulesOfLibrary.isEmpty())
+    if (!id)
+        return;
+    if (BuiltinName name = m_isOfProgram ? m_program.builtinNameOf(id) : BuiltinName()) {
+        BuiltinID global = m_builtins.findGlobal(name);
+        if (global && m_builtins.at(m_builtins.canonicalID(global)).flags.contains(BuiltinFlag::EvaluatesText))
+            note(Finding::Kind::BuiltinSpelledInText, spelledAsKeyInProgramFacts, m_builtins.canonicalID(global).index(), witnessAt(value));
+    }
+    if (m_rows.modulesOfLibrary.isEmpty())
         return;
     const PropertyKey& key = m_program.at(id);
     if (key.kind != PropertyKeyKind::Text)
@@ -2527,6 +2594,72 @@ void BodyLookOfProgramFacts::noteModuleSpelledBy(PropertyKeyID id, const BodyVal
         if (std::ranges::equal(text, spelled.specifier))
             note(Finding::Kind::NamedModule, 1, spelled.module.index(), witnessAt(value));
     }
+}
+
+bool BodyLookOfProgramFacts::isNameOfMethod(BuiltinName name) const
+{
+    return name && std::ranges::any_of(m_builtins.classesWithInstanceMember(name), [&](BuiltinClassID builtinClass) {
+        BuiltinID prototype = m_builtins.at(builtinClass).prototype;
+        BuiltinID member = prototype ? m_builtins.findMember(m_builtins.canonicalID(prototype), name).member : BuiltinID();
+        return member && m_builtins.at(member).kind == BuiltinKind::Method;
+    });
+}
+
+BuiltinID BodyLookOfProgramFacts::constructorOfFunctionWrittenAt(ValueID value) const
+{
+    static constexpr unsigned mostSteps = 8;
+    FunctionID function;
+    for (unsigned step = 0; step < mostSteps && !function; ++step) {
+        value = m_index.stripCasts(value);
+        if (value && m_index.isParameter(value)) {
+            value = m_index.valueNarrowedInto(value);
+            if (!value)
+                return { };
+            continue;
+        }
+        if (!value)
+            return { };
+        BodyValue definition = m_index.value(value);
+        switch (definition.opcode()) {
+        case Opcode::NewClosure:
+            function = definition.as<Opcode::NewClosure>().function();
+            break;
+        case Opcode::GetModuleVariable: {
+            const Variable& variable = m_program.at(definition.as<Opcode::GetModuleVariable>().variable());
+            if (variable.initialization != VariableInitialization::Function)
+                return { };
+            function = variable.function;
+            break;
+        }
+        case Opcode::PropGet: {
+            BuiltinName name = builtinMemberNameOf(m_program, definition.as<Opcode::PropGet>().key()).name;
+            if (name != BuiltinNames::__proto__)
+                return isNameOfMethod(name) ? m_builtins.at(BuiltinClasses::Function).constructor : BuiltinID();
+            value = definition.operand(0);
+            break;
+        }
+        case Opcode::CheckInitialized:
+            value = definition.operand(0);
+            break;
+        case Opcode::Call: {
+            BuiltinID callee = m_builtinOfValue.isEmpty() ? BuiltinID() : builtinAt(definition.calleeOperand());
+            auto arguments = definition.as<Opcode::Call>().argumentsOperands();
+            BuiltinID canonical = callee ? m_builtins.canonicalID(callee) : BuiltinID();
+            bool givesPrototype = canonical && (canonical == m_builtins.canonicalID(Builtins::ObjectGetPrototypeOf) || canonical == m_builtins.canonicalID(Builtins::ReflectGetPrototypeOf));
+            if (!givesPrototype || arguments.empty())
+                return { };
+            value = arguments[0];
+            break;
+        }
+        default:
+            return { };
+        }
+    }
+    if (!function)
+        return { };
+    bool isAsync = m_program.at(function).has(FunctionFlags::IsAsync);
+    BuiltinClassID classOfFunction = m_program.at(function).has(FunctionFlags::IsGenerator) ? (isAsync ? BuiltinClasses::AsyncGeneratorFunction : BuiltinClasses::GeneratorFunction) : (isAsync ? BuiltinClasses::AsyncFunction : BuiltinClasses::Function);
+    return m_builtins.at(classOfFunction).constructor;
 }
 
 ALWAYS_INLINE void BodyLookOfProgramFacts::look(const BodyValue& value)
@@ -2544,7 +2677,7 @@ ALWAYS_INLINE void BodyLookOfProgramFacts::look(const BodyValue& value)
         noteModuleSpelledBy(value.as<Opcode::PropDefine>().key(), value);
     if (steps & Step::storesUnderName)
         noteModuleSpelledBy(value.as<Opcode::PropSet>().key(), value);
-    if ((steps & Step::makesObject) && !m_rows.modulesOfLibrary.isEmpty()) {
+    if ((steps & Step::makesObject) && (m_isOfProgram || !m_rows.modulesOfLibrary.isEmpty())) {
         auto allocation = value.as<Opcode::NewObject>();
         if (allocation.layout()) {
             const Layout& layout = m_program.at(allocation.layout());
@@ -2560,6 +2693,13 @@ ALWAYS_INLINE void BodyLookOfProgramFacts::look(const BodyValue& value)
         lookAtLoad(value);
     if ((steps & Step::readsUnderName) && (m_builtinOfValue.isEmpty() || !builtinAt(value.operand(0)))) {
         PropertyKeyID key = value.as<Opcode::PropGet>().key();
+        if (m_isOfProgram && key && m_program.builtinNameOf(key) == BuiltinNames::constructor) {
+            bool mayBeCalled = !constructorIsOnlyInspected(m_program, m_index, value.id());
+            if (mayBeCalled)
+                note(Finding::Kind::ConstructorMayBeCalled, 0, Wire::none, witnessAt(value));
+            if (BuiltinID constructor = constructorOfFunctionWrittenAt(value.operand(0)); constructor && mayBeCalled)
+                noteUse(constructor, BuiltinUse::Constructed, value);
+        }
         if (key && m_program.builtinNameOf(key) && !m_namesReadOffUnknownValues.contains(key)) {
             m_namesReadOffUnknownValues.append(key);
             note(Finding::Kind::NameReadOffUnknownValue, 0, key.index(), witnessAt(value));
@@ -2651,7 +2791,8 @@ ALWAYS_INLINE void BodyLookOfProgramFacts::lookAtEnd(const BodyBlock& block)
         if (!meetUseOf(operand) || !isFollowed(operand))
             return;
         bool isInspected = (terminator.operandUses(operandIndex) - OperandUses { OperandUse::Inspects }).isEmpty();
-        noteFate(operand, isInspected ? Fate::IsInspected : Fate::IsLetGo, terminator);
+        bool isReturnedToCaller = terminator.kind() == TerminatorKind::Return && !m_function.has(FunctionFlags::IsGenerator) && linkHoldsAsTheObject(operand);
+        noteFate(operand, isInspected ? Fate::IsInspected : isReturnedToCaller ? Fate::IsFollowedByLink : Fate::IsLetGo, terminator);
     });
     block.forEachOutgoingEdge([&](BodyTarget target, bool isHandlerEdge) ALWAYS_INLINE_LAMBDA {
         std::span<const ValueID> arguments = target.arguments();
@@ -2665,9 +2806,11 @@ ALWAYS_INLINE void BodyLookOfProgramFacts::lookAtEnd(const BodyBlock& block)
             return;
         if (result.test && !result.isOnTakenEdge && m_index.opcodeOf(result.test) == Opcode::ToBoolean && !originOfURL(result.subject))
             return;
-        if (result.parameter.index() >= block.endOfValues().index() && m_index.onlyIncomingEdge(m_index.blockOf(result.parameter)))
+        if (result.parameter.index() >= block.endOfValues().index() && m_index.onlyIncomingEdge(m_index.blockOf(result.parameter))) {
             handOn(result.subject, result.parameter);
-        else
+            if (!linkHoldsAsTheObject(result.subject))
+                m_parametersNotHeldByLink.set(result.parameter.index());
+        } else
             noteFate(result.subject, Fate::IsLetGo, terminator);
     });
 }
@@ -3245,6 +3388,42 @@ FunctionsDoneInIterations findFunctionsFinishedInIterations(const Program& progr
     return found;
 }
 
+BitVector functionsNearLoopsIn(const Program& program, const LinkTables& linked)
+{
+    static constexpr unsigned levelsBelowLoops = 2;
+    const uint32_t numberOfFunctions = static_cast<uint32_t>(program.functions.size());
+    const uint32_t numberOfNodes = linked.numberOfNodesOfReferrers();
+    BitVector nearLoops(numberOfNodes);
+    for (uint32_t index = 0; index < numberOfFunctions; ++index) {
+        FunctionID function(index);
+        const LinkedFunction& link = linked.function(function);
+        if (!link.isReached || program.at(function).isModuleBody())
+            continue;
+        bool isRepeated = link.isIterationCallback || linked.isCalledInLoops(function) || linked.functionsDoneInIterations.get(index) || linked.functionsCalledByValueInLoops.get(index);
+        if (isRepeated || link.isNamedInItsCycle || linked.functionsReachedByRecursion.get(index))
+            nearLoops.quickSet(index);
+    }
+    Vector<uint32_t> below;
+    for (unsigned level = 0; level < levelsBelowLoops && linked.firstReferrer.size() == numberOfNodes + 1; ++level) {
+        below.shrink(0);
+        for (uint32_t node = 0; node < numberOfNodes; ++node) {
+            auto isNear = [&](FunctionID referrer) {
+                return nearLoops.quickGet(referrer.index());
+            };
+            if (!nearLoops.quickGet(node) && std::ranges::any_of(linked.referrersOf(FunctionID(node)), isNear))
+                below.append(node);
+        }
+        for (uint32_t node : below)
+            nearLoops.quickSet(node);
+    }
+    for (uint32_t index = 0; index < numberOfFunctions; ++index) {
+        FunctionID function(index);
+        if (program.at(function).isModuleBody() || linked.function(function).runsAtMostOnce)
+            nearLoops.quickSet(index);
+    }
+    return nearLoops;
+}
+
 void markLiteralsStoredByCallees(ThinSummaries& summaries, const LinkTables& linked, const LinkTables& held)
 {
     ThinSummaries::ElementStores stores = summaries.takeElementStores();
@@ -3501,7 +3680,7 @@ void lookAtBodies(LooksAtBodies& looks, const Program& program, const ThinSummar
     RowsOfProgramFacts rows(program.builtins(), build.options().featuresRetainedByName);
     if (build.options().excludesFeaturesNamedAtRunTime())
         rows.listSpecifiersOfLibrary(program);
-    rows.stringsWithoutWordOfFilter = BytesSharedByThreads(program.strings.size());
+    rows.stringsThatSpellNothing = BytesSharedByThreads(program.strings.size());
     RefusedCode refused = codeRefusedInProgramFacts(program, build);
     auto numberOfFunctions = static_cast<unsigned>(program.functions.size());
 
@@ -3986,7 +4165,9 @@ void FeaturesOfProgramFacts::visitRow(BuiltinID builtin)
     }
     if (!makersRoot && (entry.kind == BuiltinKind::Function || entry.kind == BuiltinKind::Accessor || entry.kind == BuiltinKind::Prototype) && entry.holder) {
         const Builtin& holder = m_builtins.at(m_builtins.canonicalID(entry.holder));
-        if (holder.kind == BuiltinKind::Constructor && !holder.flags.contains(BuiltinFlag::EvaluatesText))
+        // A function has the features of its class unless its row says that it has none.
+        bool needsNothingOfClass = entry.kind == BuiltinKind::Function && m_builtins.featureUsesOf(builtin).empty();
+        if (holder.kind == BuiltinKind::Constructor && !holder.flags.contains(BuiltinFlag::EvaluatesText) && !needsNothingOfClass)
             noteCodeMayRun(m_builtins.canonicalID(entry.holder), witness);
     }
     for (const BuiltinOverload& overload : m_builtins.overloadsOf(builtin))
@@ -4087,6 +4268,7 @@ Vector<FeatureUseRecord> FeaturesOfProgramFacts::run(std::span<const BuiltinUseR
             for (const BuiltinFeatureUse& line : m_builtins.featureUsesOf(BuiltinID(index)))
                 features.set(static_cast<uint32_t>(line.feature));
         }
+        features.set(static_cast<uint32_t>(RemovableFeature::BuiltinFunctions));
         for (size_t feature : features)
             m_records.append(FeatureUseRecord { static_cast<uint32_t>(feature), Wire::none, noWitness, FeatureUseKind::Named });
         return WTF::move(m_records);
@@ -4102,6 +4284,8 @@ Vector<FeatureUseRecord> FeaturesOfProgramFacts::run(std::span<const BuiltinUseR
     for (size_t index : m_codeMayRun)
         appendRecordsOf(BuiltinID(static_cast<uint32_t>(index)));
     sortRecordsAndMarkUnnamed();
+    for (size_t index : m_codeMayRun)
+        m_records.append(FeatureUseRecord { static_cast<uint32_t>(RemovableFeature::BuiltinFunctions), static_cast<uint32_t>(index), m_witnesses[index], FeatureUseKind::Named });
     return WTF::move(m_records);
 }
 
@@ -4267,6 +4451,12 @@ void WritesOnBuiltinsInProgramFacts::closeOverNamesReadThroughLostBuiltins(BitVe
     }
 }
 
+static bool evaluatesOnlyTextInProgramFacts(const BuiltinTable& builtins, BuiltinID canonical)
+{
+    const Builtin& entry = builtins.at(canonical);
+    return entry.origin == BuiltinOrigin::Engine && entry.flags.contains(BuiltinFlag::EvaluatesText) && !entry.flags.contains(BuiltinFlag::RunsUnseenCode) && !builtins.unseenCodeOf(canonical);
+}
+
 bool WritesOnBuiltinsInProgramFacts::runsCodeThatNoLockIsLaidBeside(BuiltinID canonical, bool mayPassOptionThatRunsCode) const
 {
     const Builtin& entry = m_builtins.at(canonical);
@@ -4293,8 +4483,7 @@ bool WritesOnBuiltinsInProgramFacts::runsCodeThatNoLockIsLaidBeside(BuiltinID ca
     case UnseenCodeCause::RunsMachineCode:
         return false;
     }
-    bool runsOnlyText = entry.origin == BuiltinOrigin::Engine && entry.flags.contains(BuiltinFlag::EvaluatesText) && !entry.flags.contains(BuiltinFlag::RunsUnseenCode) && !m_builtins.unseenCodeOf(canonical);
-    return !runsOnlyText && !m_builtins.has(BuiltinMark::EvaluatesTextInGlobalScope, canonical);
+    return !evaluatesOnlyTextInProgramFacts(m_builtins, canonical) && !m_builtins.has(BuiltinMark::EvaluatesTextInGlobalScope, canonical);
 }
 
 static bool exposesPrototypesInProgramFacts(const BuiltinTable& builtins, BuiltinID canonical)
@@ -4377,6 +4566,7 @@ void WritesOnBuiltinsInProgramFacts::take(const FindingOfProgramFacts& finding)
     case Kind::WorkerStartFromURL:
     case Kind::NamedModule:
     case Kind::LoaderHandedToText:
+    case Kind::ConstructorMayBeCalled:
     case Kind::LightFormIsAskedForMore:
     case Kind::CallUnderComputedKey:
         break;
@@ -4526,6 +4716,7 @@ public:
     }
     void noteNameCalledByNativeCodeOffUnseenObjects(PropertyKeyID key) { m_namesCalledByNativeCodeOffUnseenObjects.set(key.index()); }
     void noteNameSpelledByProgram(PropertyKeyID key) { m_namesSpelledByProgram.set(key.index()); }
+    void noteNameThatBecomesText(PropertyKeyID key) { m_namesThatBecomeTexts.set(key.index()); }
     void noteReadUnderKeyNobodyKnows() { m_readsUnderComputedKeys = true; }
     void noteReadUnderKeyNobodyKnowsOff(BuiltinID canonicalHolder)
     {
@@ -4535,14 +4726,31 @@ public:
     }
     void notePrototypeAboveOtherObjects(BuiltinID canonicalPrototype) { lookThrough(canonicalPrototype); }
     void noteReadUnderNameThatLoopGave() { m_readsUnderNamesThatLoopsGave = true; }
+    void noteReadOffFunctionUnderKeyNobodyKnows() { m_readsOffFunctionsUnderKeysNobodyKnows = true; }
     void noteInstancesAnswerEveryNameWithObjects() { m_objectsMayHaveMethodCalledWithStartupLoads = true; }
     std::span<const FunctionID> functionsThatAnswerEveryNameOnInstances() const { return m_functionsThatAnswerEveryNameOnInstances.span(); }
     void noteUse(BuiltinID builtin, OptionSet<BuiltinUse> uses) { m_uses[builtin.index()].add(uses); }
-    void noteCall(BuiltinID builtin) { noteUse(m_builtins.canonicalID(builtin), callingUsesOf(m_builtins.at(m_builtins.canonicalID(builtin)).kind) | OptionSet<BuiltinUse> { BuiltinUse::Read }); }
+    void noteCall(BuiltinID builtin)
+    {
+        BuiltinID canonical = m_builtins.canonicalID(builtin);
+        m_isAppliedInSight.quickSet(canonical.index());
+        noteUse(canonical, callingUsesOf(m_builtins.at(canonical).kind) | OptionSet<BuiltinUse> { BuiltinUse::Read });
+    }
     void noteReadOfMember(BuiltinID);
+    void noteReadByLink(BuiltinID member)
+    {
+        if (m_builtins.at(member).name == BuiltinNames::constructor)
+            m_isAppliedInSight.quickSet(m_builtins.canonicalID(member).index());
+        noteReadOfMember(member);
+    }
     void noteStoreUnderKeyNobodyKnowsOn(BuiltinID canonicalHolder);
     void noteDeletionOfMemberOf(BuiltinID canonicalHolder);
     void noteLossOf(BuiltinID, const Witness& = noWitness);
+    void noteLossByLink(BuiltinID builtin)
+    {
+        m_isAppliedInSight.quickSet(m_builtins.canonicalID(builtin).index());
+        noteLossOf(builtin);
+    }
     void noteCallOutOfSight(BuiltinID builtin) { m_isCalledOutOfSightOfLink.quickSet(m_builtins.canonicalID(builtin).index()); }
     void noteCallWithoutRow(BuiltinID builtin) { m_isCalledWithoutRow.quickSet(m_builtins.canonicalID(builtin).index()); }
     void noteRowApplied(BuiltinID canonical, BuiltinOverloadID row)
@@ -4580,7 +4788,12 @@ public:
         return (mode == BuiltinCallMode::Call || mode == BuiltinCallMode::Construct) && linkTellsWhichRowsApply(canonical) && !m_rowsThatLinkApplies.get(row.index());
     }
     bool anyRowMayApply(BuiltinID canonical) const { return m_isOutOfSight.quickGet(canonical.index()) || m_isCalledWithoutRow.quickGet(canonical.index()) || m_uses[canonical.index()].contains(BuiltinUse::Escaped); }
-    void noteConstruction(BuiltinID builtin) { noteUse(m_builtins.canonicalID(builtin), BuiltinUse::Constructed); }
+    void noteConstruction(BuiltinID builtin)
+    {
+        BuiltinID canonical = m_builtins.canonicalID(builtin);
+        m_isAppliedInSight.quickSet(canonical.index());
+        noteUse(canonical, BuiltinUse::Constructed);
+    }
     bool mayRun(BuiltinID canonical) const;
     bool mayRunOrHasObjects(BuiltinID canonical) const;
     bool liesInModuleThatProgramHolds(BuiltinID canonical) const;
@@ -4590,6 +4803,7 @@ public:
     bool programMayReachPrototypes() const;
     bool writersMayRunUnseen() const;
     bool readersMayBeHandedAnyKey() const;
+    bool isPartOfMakerOfLightForm(FunctionID) const;
     bool isOutOfSight(BuiltinID canonical) const { return m_uses[canonical.index()].contains(BuiltinUse::Escaped) || m_isOutOfSight.quickGet(canonical.index()); }
     bool isInReach(BuiltinID canonical) const { return !(m_uses[canonical.index()] - OptionSet<BuiltinUse> { BuiltinUse::Tested }).isEmpty(); }
     bool machineCodeMayBeLoaded() const;
@@ -4632,6 +4846,8 @@ public:
         return classes;
     }
     Vector<ModuleID> takeModulesSpelledInTexts() { return std::exchange(m_modulesSpelledInTexts, { }); }
+    bool mustAllowRuntimeNames() const { return m_defersRuntimeNames && (hasRecordOfUnseenCode() || m_hasDeferredMembers); }
+    bool askLightFormsForMore();
     BitVector allowRuntimeNames();
     BitVector builtinsThatCodeInSightUses() const;
     bool isReachableByName(BuiltinID member) const;
@@ -4657,6 +4873,7 @@ private:
     using Finding = FindingOfProgramFacts;
 
     static OptionSet<BuiltinUse> callingUsesOf(BuiltinKind);
+    bool everyAnswerIsFollowed(BuiltinID canonical) const;
 
     bool hasRecordThat(bool (*holdsOf)(UnseenCodeCause)) const { return std::ranges::any_of(m_program.unseenCode, holdsOf, &UnseenCodeRecord::cause); }
     bool isReached(FunctionID id) const { return m_inputs.linked.function(id).isReached; }
@@ -4665,6 +4882,8 @@ private:
     void takeNamesOf(FunctionID);
 
     void noteObjectsMayExist(BuiltinClassID);
+    void noteObjectsOfAnyClassMayExist();
+    bool hasMembersNobodyListed(BuiltinID canonicalObject) const;
     void noteTypeIsMade(BuiltinTypeID, BuiltinOrigin);
     bool hostMakesInstancesOf(BuiltinClassID) const;
     bool objectsMayExist(BuiltinClassID) const;
@@ -4682,6 +4901,7 @@ private:
     void evaluate(ModuleID, const Witness&);
 
     void letGo(BuiltinID canonical, const Witness&);
+    void noteReadsOffNativeModules();
     void lookThrough(BuiltinID canonicalHolder);
     void spreadBelow(BuiltinID canonicalHolder);
     void findMembersOffUnknownValues(BuiltinID canonicalHolder);
@@ -4713,6 +4933,7 @@ private:
     void listLoadsOfUnseenCode();
     void listLoadsOfMachineCode();
     void listBuiltinUses();
+    void listMethodsThatUnknownObjectsMayBeAskedFor();
     Vector<BuiltinUseRecord> usesWithWhatNobodyNamesAsEscaped() const;
     BitVector builtinsFoundByNameAlone() const;
     BitVector builtinsThatCodeInSightHandsOn() const;
@@ -4779,6 +5000,7 @@ private:
     bool m_climberMayBeHandedWhatNobodyKnows { false };
     BitVector m_isOutOfSight;
     BitVector m_isCalledOutOfSightOfLink;
+    BitVector m_isAppliedInSight;
     BitVector m_isCalledWithoutRow;
     BitVector m_isLetGoByOperation;
     BitVector m_isCalledWhereLinkHasNoCall;
@@ -4825,6 +5047,7 @@ private:
     BitVector m_isFoundByWhatCodeWrote;
     BitVector m_isCalledByCodeInSight;
     BitVector m_isSpelledInTexts;
+    BitVector m_isSpelledAsKey;
     BitVector m_modulesImportedByProgram;
     bool m_eventsAreWithheld { true };
     bool m_defersRuntimeNames { false };
@@ -4841,8 +5064,10 @@ private:
     BitVector m_namesCalledByNativeCodeOffUnseenObjects;
     BitVector m_classesThatRowsOfHostName;
     BitVector m_namesSpelledByProgram;
+    BitVector m_namesThatBecomeTexts;
     bool m_readsUnderComputedKeys { false };
     bool m_readsUnderNamesThatLoopsGave { false };
+    bool m_readsOffFunctionsUnderKeysNobodyKnows { false };
     Vector<BuiltinID, 2> m_makersOfObjectsThatListWhatTheyLike;
     bool m_loopsMayGiveAnyName { false };
     Vector<FunctionID> m_functionsThatAnswerEveryNameOnInstances;
@@ -4872,6 +5097,7 @@ private:
     Vector<std::pair<BuiltinID, Witness>, 4> m_whereNameOfRunIsCalledOffWrittenPrimitives;
     Vector<Witness> m_startsWithoutName;
     bool m_loaderIsHandedToText { false };
+    bool m_constructorMayBeCalled { false };
     bool m_hostIsAskedForValueOfModule { false };
     Witness m_whereConstructorOfWorkersIsLetGo { noWitness };
 };
@@ -4908,6 +5134,7 @@ BuilderOfProgramFacts::BuilderOfProgramFacts(const InputsOfProgramFacts& inputs,
     , m_isLetGo(m_builtins.builtinCount())
     , m_isOutOfSight(m_builtins.builtinCount())
     , m_isCalledOutOfSightOfLink(m_builtins.builtinCount())
+    , m_isAppliedInSight(m_builtins.builtinCount())
     , m_isCalledWithoutRow(m_builtins.builtinCount())
     , m_isLetGoByOperation(m_builtins.builtinCount())
     , m_isCalledWhereLinkHasNoCall(m_builtins.builtinCount())
@@ -4925,6 +5152,7 @@ BuilderOfProgramFacts::BuilderOfProgramFacts(const InputsOfProgramFacts& inputs,
     , m_isFoundByWhatCodeWrote(m_builtins.builtinCount())
     , m_isCalledByCodeInSight(m_builtins.builtinCount())
     , m_isSpelledInTexts(m_builtins.builtinCount())
+    , m_isSpelledAsKey(m_builtins.builtinCount())
     , m_modulesImportedByProgram(m_builtins.builtinCount())
     , m_writes(inputs.program, m_refused, inputs.linked.lookups)
     , m_namesOfProtocols(m_builtins.nameCount())
@@ -5102,6 +5330,22 @@ bool BuilderOfProgramFacts::writersMayRunUnseen() const
     return false;
 }
 
+// What it constructs is the light form itself: LightFormIsAskedForMore says where somebody asks that for a name that the form does not serve.
+bool BuilderOfProgramFacts::isPartOfMakerOfLightForm(FunctionID id) const
+{
+    if (!id)
+        return false;
+    RuntimeFunctionID enclosing = m_source.at(id).enclosingRuntimeFunction;
+    return std::ranges::any_of(m_rows.conditionsOnLightForms, [&](const BuiltinCondition* condition) {
+        return std::ranges::any_of(m_builtins.calledFunctionsOf(m_builtins.canonicalID(condition->isAskedForOtherNames)), [&](const BuiltinCalledFunction& called) {
+            if (called.condition)
+                return false;
+            const RuntimeFunctionEntry* made = findRuntimeFunction(m_source, called.function);
+            return enclosing == called.function || (made && made->function == id);
+        });
+    });
+}
+
 bool BuilderOfProgramFacts::readersMayBeHandedAnyKey() const
 {
     const BitVector& handedOn = m_inputs.linked.lookups.builtinsLetGo;
@@ -5140,6 +5384,8 @@ void BuilderOfProgramFacts::take(std::span<const Finding> findings)
             auto uses = OptionSet<BuiltinUse>::fromRaw(finding.detail);
             BuiltinID canonical = m_builtins.canonicalID(BuiltinID(finding.subject));
             m_uses[finding.subject].add(uses);
+            if (uses.containsAny(callingUsesInProgramFacts) || (uses.contains(BuiltinUse::Escaped) && finding.isOfProgram && finding.kind == Finding::Kind::UseOfBuiltin))
+                m_isAppliedInSight.quickSet(canonical.index());
             keepPlaceOf(canonical, m_witnesses[finding.subject], finding.witness);
             if (!(uses - OptionSet<BuiltinUse> { BuiltinUse::Tested }).isEmpty()) {
                 m_isNamedByOperation.quickSet(finding.subject);
@@ -5219,6 +5465,8 @@ void BuilderOfProgramFacts::take(std::span<const Finding> findings)
             m_mayBePassedOptionThatRunsCode.quickSet(finding.subject);
             break;
         case Finding::Kind::InstanceThatMayAnswerEveryName:
+            if (isPartOfMakerOfLightForm(FunctionID(finding.witness.function)))
+                break;
             if (finding.key == Wire::none)
                 m_objectsMayHaveMethodCalledWithStartupLoads = true;
             else
@@ -5230,14 +5478,17 @@ void BuilderOfProgramFacts::take(std::span<const Finding> findings)
                 break;
             }
             add(m_program.unseenCode, static_cast<UnseenCodeCause>(finding.detail), { }, finding.witness);
-            if (static_cast<UnseenCodeCause>(finding.detail) == UnseenCodeCause::LoadsModuleByName)
+            if (static_cast<UnseenCodeCause>(finding.detail) == UnseenCodeCause::LoadsModuleByName) {
                 m_loadsOfProgramByName.append(finding.witness);
+                if (m_loadsOfProgramByName.size() == 1)
+                    noteReadsOffNativeModules();
+            }
             break;
         case Finding::Kind::CallUnderComputedKey:
             m_callsUnderComputedKeys.append(finding);
             break;
         case Finding::Kind::BuiltinSpelledInText:
-            m_isSpelledInTexts.quickSet(finding.subject);
+            (finding.detail & spelledAsKeyInProgramFacts ? m_isSpelledAsKey : m_isSpelledInTexts).quickSet(finding.subject);
             break;
         case Finding::Kind::CallOfEvent:
             m_callsOfEventsNamedInBodies.append(finding);
@@ -5250,6 +5501,9 @@ void BuilderOfProgramFacts::take(std::span<const Finding> findings)
             break;
         case Finding::Kind::LoaderHandedToText:
             m_loaderIsHandedToText = true;
+            break;
+        case Finding::Kind::ConstructorMayBeCalled:
+            m_constructorMayBeCalled = true;
             break;
         case Finding::Kind::WorkerStartFromURL:
             m_program.workerStartsFromURLs.append(finding.witness);
@@ -5330,10 +5584,26 @@ void BuilderOfProgramFacts::noteObjectsMayExist(BuiltinClassID builtinClass)
         if (m_classesWithObjects.at(current.index()))
             return;
         m_classesWithObjects.set(current.index(), true);
+        BuiltinID prototype = m_builtins.at(current).prototype;
+        if (m_builtins.at(current).origin == BuiltinOrigin::Host && (!prototype || hasMembersNobodyListed(m_builtins.canonicalID(prototype))))
+            noteObjectsOfAnyClassMayExist();
         if (isMarked(current, BuiltinMark::InstancesShowWhatTheirMethodAnswersToFormatters))
             noteHalfOfWhatShowsAnswersOfMethods(m_objectsThatShowWhatTheirMethodAnswersMayExist);
         m_classesWithObjectsHaveGrown = true;
     }
+}
+
+void BuilderOfProgramFacts::noteObjectsOfAnyClassMayExist()
+{
+    if (!std::exchange(m_objectsOfAnyClassMayExist, true))
+        m_classesWithObjectsHaveGrown = true;
+}
+
+// A member of the host that has no row may make anything.
+bool BuilderOfProgramFacts::hasMembersNobodyListed(BuiltinID canonicalObject) const
+{
+    const Builtin& object = m_builtins.at(canonicalObject);
+    return object.origin == BuiltinOrigin::Host && !object.flags.contains(BuiltinFlag::ListsAllMembers);
 }
 
 bool BuilderOfProgramFacts::hostMakesInstancesOf(BuiltinClassID builtinClass) const
@@ -5361,8 +5631,8 @@ void BuilderOfProgramFacts::noteTypeIsMade(BuiltinTypeID type, BuiltinOrigin ori
     if (isKnown && isKnownOutOfSight)
         return;
     const BuiltinType& made = m_builtins.at(type);
-    if (origin == BuiltinOrigin::Host && made.flags.containsAny({ BuiltinTypeFlag::IsAnything, BuiltinTypeFlag::HasAnyObject }) && !made.flags.contains(BuiltinTypeFlag::IsMadeOfListedClasses) && !std::exchange(m_objectsOfAnyClassMayExist, true))
-        m_classesWithObjectsHaveGrown = true;
+    if (origin == BuiltinOrigin::Host && made.flags.containsAny({ BuiltinTypeFlag::IsAnything, BuiltinTypeFlag::HasAnyObject }) && !made.flags.contains(BuiltinTypeFlag::IsMadeOfListedClasses))
+        noteObjectsOfAnyClassMayExist();
     for (const BuiltinTypePart& part : made.parts) {
         if (part.builtinClass)
             noteObjectsMayExist(part.builtinClass);
@@ -5528,7 +5798,10 @@ void BuilderOfProgramFacts::noteWhatRowsMake(BuiltinID canonical)
     };
     if (entry.instanceClass && (anyRow || uses.containsAny(callingUsesInProgramFacts)))
         noteObjectsMayExist(entry.instanceClass);
+    if (origin == BuiltinOrigin::Host && (entry.kind == BuiltinKind::Function || entry.kind == BuiltinKind::Method) && hasMembersNobodyListed(canonical))
+        noteObjectsOfAnyClassMayExist();
     BuiltinOrigin originOfBuiltin = origin;
+    bool exposesOnlyDescribedObjects = m_builtins.exposesOnlyDescribedObjects(canonical);
     for (BuiltinOverloadID row : m_builtins.overloadIDsOf(canonical)) {
         const BuiltinOverload& overload = m_builtins.at(row);
         bool isTaken = anyRow || (overload.mode == BuiltinCallMode::Call ? uses.contains(BuiltinUse::Called) : overload.mode != BuiltinCallMode::Construct || uses.contains(BuiltinUse::Constructed));
@@ -5556,8 +5829,8 @@ void BuilderOfProgramFacts::noteWhatRowsMake(BuiltinID canonical)
             noteKeysThatRowNames(overload);
         origin = codeOfRowIsInSight ? BuiltinOrigin::Engine : originOfBuiltin;
         bool constructsOperand = std::ranges::any_of(overload.flow.callbacks, &BuiltinCallback::constructs);
-        if (overload.isUndeclared() && !constructsOperand && !std::exchange(m_objectsOfAnyClassMayExist, true))
-            m_classesWithObjectsHaveGrown = true;
+        if (overload.isUndeclared() && !constructsOperand && !exposesOnlyDescribedObjects)
+            noteObjectsOfAnyClassMayExist();
         auto isOfCellThatTableDescribes = [&](const BuiltinPlace& place) {
             if (place.kind != BuiltinPlaceKind::NativeCell)
                 return false;
@@ -5570,7 +5843,7 @@ void BuilderOfProgramFacts::noteWhatRowsMake(BuiltinID canonical)
         auto goesIntoResult = [](const BuiltinTransfer& transfer) { return transfer.to.kind == BuiltinPlaceKind::Result; };
         auto answers = overload.flow.transfers | std::views::filter(goesIntoResult);
         bool answersWhatTableDescribes = !answers.empty() && std::ranges::all_of(answers, isOfCellThatTableDescribes, &BuiltinTransfer::from);
-        noteTypeIsMade(overload.result.type, answersWhatTableDescribes ? BuiltinOrigin::Engine : origin);
+        noteTypeIsMade(overload.result.type, answersWhatTableDescribes || exposesOnlyDescribedObjects ? BuiltinOrigin::Engine : origin);
         noteClassesBelowWhoseFeaturesMakerNames(canonical, overload.result.type);
         for (const BuiltinResultProperty& property : overload.result.properties)
             noteTypeIsMade(property.type, origin);
@@ -5673,8 +5946,9 @@ void BuilderOfProgramFacts::take(const LookupsPastProgramObjects& lookups)
     m_namesCalledWithOperands.merge(lookups.namesCalledWithOperands);
     m_namesCalledByNativeCodeOffUnseenObjects.merge(lookups.namesCalledByNativeCodeOffUnseenObjects);
     m_namesSpelledByProgram.merge(lookups.namesSpelledByProgram);
+    m_namesThatBecomeTexts.merge(lookups.namesThatBecomeTexts);
     for (size_t index : lookups.builtinsRead)
-        noteReadOfMember(BuiltinID(static_cast<uint32_t>(index)));
+        noteReadByLink(BuiltinID(static_cast<uint32_t>(index)));
     for (size_t index : lookups.builtinsCalled)
         noteCall(BuiltinID(static_cast<uint32_t>(index)));
     for (size_t index : lookups.builtinsConstructed)
@@ -5717,7 +5991,7 @@ void BuilderOfProgramFacts::take(const LookupsPastProgramObjects& lookups)
         noteLetGoByLink(BuiltinID(static_cast<uint32_t>(index)));
     for (size_t index : lookups.builtinsLetGo) {
         noteLetGoByLink(BuiltinID(static_cast<uint32_t>(index)));
-        noteLossOf(BuiltinID(static_cast<uint32_t>(index)));
+        noteLossByLink(BuiltinID(static_cast<uint32_t>(index)));
     }
     for (size_t index : lookups.holdersStoredOnUnderAnyName)
         noteStoreUnderKeyNobodyKnowsOn(BuiltinID(static_cast<uint32_t>(index)));
@@ -5725,6 +5999,7 @@ void BuilderOfProgramFacts::take(const LookupsPastProgramObjects& lookups)
         noteDeletionOfMemberOf(BuiltinID(static_cast<uint32_t>(index)));
     m_readsUnderComputedKeys |= lookups.readsUnderKeysNobodyKnows;
     m_readsUnderNamesThatLoopsGave |= lookups.readsUnderNamesThatLoopsGave;
+    m_readsOffFunctionsUnderKeysNobodyKnows |= lookups.readsOffFunctionsUnderKeysNobodyKnows;
     m_nativeCodeMayHoldObjects |= lookups.nativeCodeMayHoldObjects;
     m_registryMayGiveKeyOfPrinter |= std::ranges::any_of(m_builtins.namesOfHostMethodsCallingStartupLoads(), [&](BuiltinName key) {
         return lookups.conditionsThatOperandsMayMeet.contains(wordOfConditionInProgramFacts(m_builtins.canonicalID(Builtins::SymbolFor), key));
@@ -5838,6 +6113,24 @@ void BuilderOfProgramFacts::letGo(BuiltinID canonical, const Witness& witness)
     lookThrough(canonical);
 }
 
+// The loader gives a module without JavaScript source under any name. Whoever lists the names of its namespace reads its members. They are there, and nothing is handed out.
+void BuilderOfProgramFacts::noteReadsOffNativeModules()
+{
+    if (m_defersRuntimeNames || m_inputs.linked.lookups.wereRuntimeNamesDeferred)
+        return;
+    for (uint32_t index = 0; m_builtins.contains(RuntimeModuleID(index)); ++index) {
+        const RuntimeModuleData& module = m_builtins.at(RuntimeModuleID(index));
+        if (!module.namespaceObject || module.flags.contains(RuntimeModuleFlag::HasSource))
+            continue;
+        for (BuiltinID member : m_builtins.membersOf(m_builtins.canonicalID(module.namespaceObject))) {
+            BuiltinID canonical = m_builtins.canonicalID(member);
+            bool letsCodeIn = m_rows.areEvents.quickGet(canonical.index()) || isLoaderOfMachineCodeInProgramFacts(m_builtins, canonical);
+            if (!letsCodeIn)
+                m_uses[member.index()].add(BuiltinUse::Read);
+        }
+    }
+}
+
 void BuilderOfProgramFacts::lookThrough(BuiltinID canonicalHolder)
 {
     if (!m_isLookedThrough.quickSet(canonicalHolder.index()))
@@ -5935,7 +6228,8 @@ void BuilderOfProgramFacts::findMembersOffUnknownValues(BuiltinID canonicalHolde
     }
     if (formatterWalksPrototype(canonicalHolder))
         noteGettersThatFormatterRuns(canonicalHolder);
-    if (mayHoldObjectInProgramFacts(m_builtins, canonicalHolder) && !m_builtins.at(objectAnsweredByBindingInProgramFacts(m_builtins, canonicalHolder)).flags.containsAny({ BuiltinFlag::ListsAllMembers, BuiltinFlag::IsGlobalObject }) && !liesInModuleThatProgramHolds(canonicalHolder) && (m_readsUnderComputedKeys || m_isReadUnderComputedKeys.quickGet(canonicalHolder.index()) || m_readsUnderNamesThatLoopsGave || !m_namesRead.isEmpty()))
+    bool onlyAnswersWhatTableDescribes = m_builtins.exposesOnlyDescribedObjects(canonicalHolder) || (m_builtins.at(canonicalHolder).origin == BuiltinOrigin::Engine && !standsForObjectInProgramFacts(m_builtins, canonicalHolder));
+    if (!onlyAnswersWhatTableDescribes && mayHoldObjectInProgramFacts(m_builtins, canonicalHolder) && !m_builtins.at(objectAnsweredByBindingInProgramFacts(m_builtins, canonicalHolder)).flags.containsAny({ BuiltinFlag::ListsAllMembers, BuiltinFlag::IsGlobalObject }) && !liesInModuleThatProgramHolds(canonicalHolder) && (m_readsUnderComputedKeys || m_isReadUnderComputedKeys.quickGet(canonicalHolder.index()) || m_readsUnderNamesThatLoopsGave || !m_namesRead.isEmpty()))
         m_objectsMayHaveMethodCalledWithStartupLoads = true;
     BuiltinClassID classOfHolder = m_classOfPrototype[canonicalHolder.index()];
     bool defersMembers = defersMembersOf(canonicalHolder);
@@ -6084,17 +6378,49 @@ std::optional<UnseenCodeCause> BuilderOfProgramFacts::causeOfLettingCodeIn(Built
     return UnseenCodeCause::RunsUnseenCode;
 }
 
+bool BuilderOfProgramFacts::everyAnswerIsFollowed(BuiltinID canonical) const
+{
+    if (!loaderReturnedByInProgramFacts(m_builtins, canonical))
+        return false;
+    if (m_uses[canonical.index()].containsAny({ BuiltinUse::Constructed, BuiltinUse::Escaped }) || m_isOutOfSight.quickGet(canonical.index()))
+        return false;
+    auto placeOf = [](uint32_t function, uint32_t value) {
+        return static_cast<uint64_t>(function) << 32 | value;
+    };
+    Vector<uint64_t, 4> followed;
+    for (const Finding& call : m_callsOfEventsNamedInBodies) {
+        if (call.subject != canonical.index())
+            continue;
+        if (call.detail != answerIsFollowedInProgramFacts)
+            return false;
+        followed.append(placeOf(call.witness.function, call.witness.value));
+    }
+    if (followed.isEmpty())
+        return false;
+    std::ranges::sort(followed);
+    return std::ranges::all_of(m_inputs.linked.lookups.callsOfBuiltinsAtSites, [&](const LinkedCallOfBuiltin& listed) {
+        return listed.row != canonical || (listed.caller && listed.site && std::ranges::binary_search(followed, placeOf(listed.caller.index(), listed.site.index())));
+    });
+}
+
 void BuilderOfProgramFacts::listBuiltinsThatLetCodeIn()
 {
     bool someAreNamedAtRunTime = m_inputs.linked.lookups.wereRuntimeNamesDeferred;
     BitVector usedByCodeInSight = someAreNamedAtRunTime ? builtinsThatCodeInSightUses() : BitVector();
+    PropertyKeyID keyOfConstructor = m_source.keyOf(BuiltinNames::constructor);
+    bool mayReadConstructorUnderText = m_readsOffFunctionsUnderKeysNobodyKnows && keyOfConstructor && m_namesThatBecomeTexts.get(keyOfConstructor.index());
     for (size_t index : m_rows.areEvents) {
         if (someAreNamedAtRunTime && !usedByCodeInSight.quickGet(index))
             continue;
         BuiltinID builtin(static_cast<uint32_t>(index));
         OptionSet<BuiltinUse> uses = m_uses[index];
         bool readIsEvent = m_builtins.has(BuiltinMark::ReadLoadsCodeByName, builtin) || m_builtins.at(builtin).kind == BuiltinKind::Accessor;
-        if (!uses.containsAny(usesOfObjectItselfInProgramFacts) && !(readIsEvent && uses.contains(BuiltinUse::Read)))
+        // An image without unseen code refuses the text of an evaluator that comes to a call out of sight.
+        bool mayBeReadUnderText = mayReadConstructorUnderText && m_builtins.at(builtin).kind == BuiltinKind::Constructor;
+        bool onlyCallsCount = evaluatesOnlyTextInProgramFacts(m_builtins, builtin) && !m_isSpelledAsKey.quickGet(index) && !mayBeReadUnderText;
+        if (!(onlyCallsCount ? m_isAppliedInSight.quickGet(index) : uses.containsAny(usesOfObjectItselfInProgramFacts)) && !(readIsEvent && uses.contains(BuiltinUse::Read)))
+            continue;
+        if (everyAnswerIsFollowed(builtin))
             continue;
         if (std::optional<UnseenCodeCause> cause = causeOfLettingCodeIn(builtin))
             addAtCallsInTextOfProgram(m_program.unseenCode, *cause, builtin, builtin);
@@ -6132,6 +6458,19 @@ void BuilderOfProgramFacts::listLoadsOfMachineCode()
                 addAtCallsInTextOfProgram(m_program.loadsOfMachineCode, UnseenCodeCause::RunsMachineCode, loader.named, BuiltinID(index));
         }
     }
+}
+
+bool BuilderOfProgramFacts::askLightFormsForMore()
+{
+    bool someAreAskedNow = false;
+    for (const BuiltinCondition* condition : m_rows.conditionsOnLightForms) {
+        BuiltinID canonical = m_builtins.canonicalID(condition->isAskedForOtherNames);
+        if (!isInReach(canonical) || isAskedForOtherNames(canonical))
+            continue;
+        m_lightFormsAskedForMore.set(canonical.index());
+        someAreAskedNow = true;
+    }
+    return someAreAskedNow;
 }
 
 BitVector BuilderOfProgramFacts::allowRuntimeNames()
@@ -6194,6 +6533,22 @@ void BuilderOfProgramFacts::listBuiltinUses()
             uses.add(BuiltinUse::NamedAtRunTime);
         if (!m_uses[index].isEmpty())
             m_tables.builtinUses.append(BuiltinUseRecord { index, static_cast<BuiltinUse>(uses.toRaw()), m_witnesses[index] });
+    }
+}
+
+// Native code makes objects that no row tells of: an error, what a handler is called with, what another process sent. Whoever holds one may call what it names.
+void BuilderOfProgramFacts::listMethodsThatUnknownObjectsMayBeAskedFor()
+{
+    bool anyNameMayBeRead = m_readsUnderComputedKeys || m_readsUnderNamesThatLoopsGave || m_hasDeferredMembers;
+    for (uint32_t index = 0; index < m_builtins.builtinCount(); ++index) {
+        BuiltinID method(index);
+        const Builtin& entry = m_builtins.at(method);
+        if (entry.kind != BuiltinKind::Method || !entry.name)
+            continue;
+        PropertyKeyID key = m_source.keyOf(entry.name);
+        bool isNamedByProgram = key && (m_namesRead.get(key.index()) || m_namesCalled.get(key.index()));
+        if (anyNameMayBeRead || isNamedByProgram || m_builtins.isSymbolName(entry.name) || m_namesOfProtocols.get(entry.name.index()))
+            m_tables.featureUses.append(FeatureUseRecord { static_cast<uint32_t>(RemovableFeature::BuiltinFunctions), m_builtins.canonicalID(method).index(), noWitness, FeatureUseKind::Named });
     }
 }
 
@@ -7438,10 +7793,12 @@ bool BuilderOfProgramFacts::mayRecompileRegExps() const
 void BuilderOfProgramFacts::listWorkers()
 {
     bool isNamedByOperation = false;
+    bool someWorkerIsMade = false;
     bool isOutOfSight = false;
     Witness lowestEscape = noWitness;
     for (size_t index : m_rows.startWorkers) {
         isNamedByOperation |= m_isNamedByOperation.quickGet(index);
+        someWorkerIsMade |= m_uses[index].contains(BuiltinUse::Constructed);
         if (!m_uses[index].contains(BuiltinUse::Escaped) && !m_isOutOfSight.quickGet(index))
             continue;
         isOutOfSight = true;
@@ -7449,6 +7806,10 @@ void BuilderOfProgramFacts::listWorkers()
     }
     if (isOutOfSight && (hasFunction(lowestEscape) || isNamedByOperation))
         noteStartWithoutName(m_whereConstructorOfWorkersIsLetGo);
+    // What a Worker hands out as its constructor starts another.
+    PropertyKeyID keyOfConstructor = m_source.keyOf(BuiltinNames::constructor);
+    if (!isOutOfSight && someWorkerIsMade && m_constructorMayBeCalled && keyOfConstructor && m_namesSpelledByProgram.get(keyOfConstructor.index()))
+        noteStartWithoutName(noWitness);
     AOT::sort(m_startsWithoutName, isLowerWitness);
     removeRepeatedElements(m_startsWithoutName, [](const Witness& a, const Witness& b) {
         return !isLowerWitness(a, b) && !isLowerWitness(b, a);
@@ -7606,8 +7967,7 @@ void BuilderOfProgramFacts::settle()
 
     if (hasRecordThat(admitsUnknownJavaScriptInProgramFacts) && !m_source.admitsInspector && !m_defersRuntimeNames) {
         letGo(m_globalObject, noWitness);
-        if (!std::exchange(m_objectsOfAnyClassMayExist, true))
-            m_classesWithObjectsHaveGrown = true;
+        noteObjectsOfAnyClassMayExist();
         lookThroughPrototypesOfClassesWithObjects();
     }
 }
@@ -7634,7 +7994,7 @@ void BuilderOfProgramFacts::takeBuiltinsThatCameIntoReach(Vector<BuiltinID>& lis
             continue;
         const Builtin& entry = m_builtins.at(builtin);
         bool givesOnlySymbolsRegisteredUnderOtherTexts = builtin == m_builtins.canonicalID(Builtins::SymbolFor) && !m_registryMayGiveKeyOfPrinter && !anyRowMayApply(builtin);
-        bool givesSymbolInUse = mayRun(builtin) && !givesOnlySymbolsRegisteredUnderOtherTexts && !entry.flags.contains(BuiltinFlag::IsCompilerHelper) && !liesInModuleThatProgramHolds(builtin) && std::ranges::any_of(m_builtins.overloadIDsOf(builtin), [&](BuiltinOverloadID row) {
+        bool givesSymbolInUse = mayRun(builtin) && !m_builtins.exposesOnlyDescribedObjects(builtin) && !givesOnlySymbolsRegisteredUnderOtherTexts && !entry.flags.contains(BuiltinFlag::IsCompilerHelper) && !liesInModuleThatProgramHolds(builtin) && std::ranges::any_of(m_builtins.overloadIDsOf(builtin), [&](BuiltinOverloadID row) {
             if (noCallAppliesRow(builtin, row))
                 return false;
             const BuiltinOverload& overload = m_builtins.at(row);
@@ -7719,6 +8079,7 @@ void BuilderOfProgramFacts::run()
     BitVector foundByNameAlone = builtinsFoundByNameAlone();
     BitVector handedOnByCodeInSight = builtinsThatCodeInSightHandsOn();
     m_tables.featureUses = FeaturesOfProgramFacts(m_inputs, m_refused, builtinsWhoseOperandsNobodyKnows, foundByNameAlone, handedOnByCodeInSight, unseenCodeMayRun).run(usesWithWhatNobodyNamesAsEscaped().span());
+    listMethodsThatUnknownObjectsMayBeAskedFor();
     layPlacesWhereProgramReadsNames();
     m_program.mayReadLegacyRegExpStatics = mayReadRecordOfLastMatch();
     m_program.mayRecompileRegExps = mayRecompileRegExps();
@@ -7727,9 +8088,441 @@ void BuilderOfProgramFacts::run()
     listLocaleUses();
 }
 
+static ValueID valueBehindCastsAndChecks(const BodyIndex& index, ValueID value)
+{
+    value = index.stripCasts(value);
+    while (value && !index.isParameter(value) && (index.opcodeOf(value) == Opcode::CheckInitialized || index.opcodeOf(value) == Opcode::FinishObject))
+        value = index.stripCasts(index.value(value).operand(0));
+    return value;
+}
+
+// The first value that the body of its module assigns to a variable.
+class FirstAssignments {
+public:
+    explicit FirstAssignments(const InputsOfProgramFacts& inputs)
+        : m_inputs(inputs)
+    {
+    }
+
+    struct Found {
+        const BodyIndex* body { nullptr };
+        ValueID store;
+        ValueID value;
+    };
+
+    Found find(VariableID variable)
+    {
+        const Program& program = m_inputs.program;
+        if (variable.index() >= program.variables.size() || !program.at(variable).module)
+            return { };
+        FunctionID body = program.at(program.at(variable).module).body;
+        const BodyIndex* index = body ? m_inputs.bodies.find(body) : nullptr;
+        if (!index)
+            return { };
+        if (m_bodiesSeen.add(body.index()).isNewEntry)
+            listStores(*index);
+        auto found = m_stores.find(variable.index());
+        if (found == m_stores.end())
+            return { };
+        return { index, found->value, index->value(found->value).as<Opcode::PutModuleVariable>().valueOperand() };
+    }
+
+private:
+    using Traits = WTF::UnsignedWithZeroKeyHashTraits<uint32_t>;
+
+    void listStores(const BodyIndex& index)
+    {
+        for (uint32_t place = 0; place < index.numberOfValues(); ++place) {
+            if (ValueID id(place); !index.isParameter(id) && index.opcodeOf(id) == Opcode::PutModuleVariable)
+                m_stores.add(index.value(id).as<Opcode::PutModuleVariable>().variable().index(), id);
+        }
+    }
+
+    const InputsOfProgramFacts& m_inputs;
+    HashSet<uint32_t, DefaultHash<uint32_t>, Traits> m_bodiesSeen;
+    HashMap<uint32_t, ValueID, DefaultHash<uint32_t>, Traits> m_stores;
+};
+
+static std::optional<HandlerOfProxies> handlerOfClass(const InputsOfProgramFacts& inputs, FirstAssignments& assignments, const BodyIndex& index, ValueID construction)
+{
+    const Program& program = inputs.program;
+    const BodyIndex* body = &index;
+    ValueID callee = valueBehindCastsAndChecks(index, index.value(construction).as<Opcode::Construct>().calleeOperand());
+    if (!callee || index.isParameter(callee))
+        return std::nullopt;
+    if (index.opcodeOf(callee) == Opcode::GetModuleVariable) {
+        FirstAssignments::Found first = assignments.find(index.value(callee).as<Opcode::GetModuleVariable>().variable());
+        if (!first.body)
+            return std::nullopt;
+        body = first.body;
+        callee = valueBehindCastsAndChecks(*body, first.value);
+    }
+    while (!body->isParameter(callee) && body->opcodeOf(callee) == Opcode::FinishClass)
+        callee = valueBehindCastsAndChecks(*body, body->value(callee).operand(0));
+    if (body->isParameter(callee) || body->opcodeOf(callee) != Opcode::NewClass)
+        return std::nullopt;
+    LayoutID layout = body->value(callee).as<Opcode::NewClass>().layout();
+    if (!layout)
+        return std::nullopt;
+    return HandlerOfProxies { layout, inputs.linked.findWrittenMethod(program, layout, program.keyOf(BuiltinNames::get)), inputs.linked.findWrittenMethod(program, layout, program.keyOf(BuiltinNames::set)) };
+}
+
+static std::optional<HandlerOfProxies> handlerWrittenAt(const InputsOfProgramFacts& inputs, FirstAssignments& assignments, const BodyIndex& index, ValueID value, ValueID user)
+{
+    const Program& program = inputs.program;
+    ValueID literal = valueBehindCastsAndChecks(index, value);
+    if (literal && !index.isParameter(literal) && index.opcodeOf(literal) == Opcode::Construct)
+        return handlerOfClass(inputs, assignments, index, literal);
+    if (!literal || index.isParameter(literal) || index.opcodeOf(literal) != Opcode::NewObject)
+        return std::nullopt;
+    HandlerOfProxies handler { index.value(literal).as<Opcode::NewObject>().layout() };
+    auto take = [&](PropertyKeyID key, ValueID held) {
+        ValueID closure = held ? index.stripCasts(held) : ValueID();
+        FunctionID function = closure && !index.isParameter(closure) && index.opcodeOf(closure) == Opcode::NewClosure ? index.value(closure).as<Opcode::NewClosure>().function() : FunctionID();
+        if (key == program.keyOf(BuiltinNames::get))
+            handler.get = function;
+        else if (key == program.keyOf(BuiltinNames::set))
+            handler.set = function;
+    };
+    const Vector<Field>& listed = program.at(handler.layout).fields;
+    auto fields = index.value(literal).as<Opcode::NewObject>().fields();
+    std::span<const ValueID> values = index.value(literal).variadicOperands();
+    for (size_t place = 0; place < fields.size() && place < values.size(); ++place) {
+        if (fields[place] < listed.size())
+            take(listed[fields[place]].key, values[place]);
+    }
+    for (uint32_t place = literal.index() + 1; place < user.index(); ++place) {
+        ValueID id(place);
+        if (index.isParameter(id) || index.opcodeOf(id) != Opcode::PropDefine)
+            continue;
+        auto definition = index.value(id).as<Opcode::PropDefine>();
+        if (index.stripCasts(definition.objectOperand()) == literal)
+            take(definition.key(), definition.valueOperand());
+    }
+    return handler;
+}
+
+static std::optional<HandlerOfProxies> handlerInVariable(const InputsOfProgramFacts& inputs, FirstAssignments& assignments, VariableID variable)
+{
+    if (variable.index() >= inputs.program.variables.size() || !inputs.program.at(variable).flags.contains(VariableFlags::IsImmutable))
+        return std::nullopt;
+    FirstAssignments::Found first = assignments.find(variable);
+    return first.body ? handlerWrittenAt(inputs, assignments, *first.body, first.value, first.store) : std::nullopt;
+}
+
+class FinderOfProxies {
+public:
+    FinderOfProxies(const InputsOfProgramFacts& inputs, ProxiesInSight& found)
+        : m_inputs(inputs)
+        , m_program(inputs.program)
+        , m_found(found)
+        , m_assignments(inputs)
+        , m_isListed(inputs.linked.functions.size())
+    {
+    }
+
+    void run();
+
+private:
+    using NumberOfHandler = ProxiesInSight::NumberOfHandler;
+
+    void list(FunctionID);
+    NumberOfHandler numberOfHandlerGivenTo(const BodyIndex&, ValueID construction);
+    NumberOfHandler numberOfHandlerOf(FunctionID, const BodyIndex&, ValueID, std::span<const NumberOfHandler> held);
+    void follow(FunctionID);
+    void followAll();
+    bool makesOtherObject(FunctionID, const BodyIndex&, ValueID);
+    bool findFieldsThatHoldOtherObjects();
+    bool findParametersThatTakeOthers();
+
+    const InputsOfProgramFacts& m_inputs;
+    const Program& m_program;
+    ProxiesInSight& m_found;
+    FirstAssignments m_assignments;
+    HashSet<uint64_t, DefaultHash<uint64_t>, WTF::UnsignedWithZeroKeyHashTraits<uint64_t>> m_fieldsThatHoldOtherObjects;
+    HashSet<uint64_t, DefaultHash<uint64_t>, WTF::UnsignedWithZeroKeyHashTraits<uint64_t>> m_parametersThatTakeOthers;
+    bool m_looksForOtherArguments { false };
+    BitVector m_isListed;
+    Vector<FunctionID> m_functions;
+    Vector<FunctionID> m_called;
+    bool m_hasFoundMore { false };
+};
+
+void FinderOfProxies::list(FunctionID function)
+{
+    if (!isLibraryCode(m_program, m_program.at(function)) && !m_isListed.set(function.index()))
+        m_functions.append(function);
+}
+
+ProxiesInSight::NumberOfHandler FinderOfProxies::numberOfHandlerGivenTo(const BodyIndex& index, ValueID id)
+{
+    const BuiltinTable& builtins = m_program.builtins();
+    auto construction = index.value(id).as<Opcode::Construct>();
+    ValueID callee = index.stripCasts(construction.calleeOperand());
+    if (index.isParameter(callee) || index.opcodeOf(callee) != Opcode::Builtin || construction.argumentsOperands().size() != 2)
+        return ProxiesInSight::none;
+    if (builtins.canonicalID(index.value(callee).as<Opcode::Builtin>().builtin()) != builtins.canonicalID(Builtins::Proxy))
+        return ProxiesInSight::none;
+    ValueID given = valueBehindCastsAndChecks(index, construction.argumentsOperands()[1]);
+    if (!given || index.isParameter(given))
+        return ProxiesInSight::none;
+    VariableID variable = index.opcodeOf(given) == Opcode::GetModuleVariable ? index.value(given).as<Opcode::GetModuleVariable>().variable() : VariableID();
+    if (NumberOfHandler known = variable ? m_found.numberKeptInVariable(variable) : ProxiesInSight::none)
+        return known;
+    std::optional<HandlerOfProxies> handler = variable ? handlerInVariable(m_inputs, m_assignments, variable) : handlerWrittenAt(m_inputs, m_assignments, index, given, id);
+    if (!handler)
+        return ProxiesInSight::none;
+    NumberOfHandler number = m_found.add(*handler);
+    if (variable)
+        m_found.keepInVariable(variable, number);
+    return number;
+}
+
+ProxiesInSight::NumberOfHandler FinderOfProxies::numberOfHandlerOf(FunctionID function, const BodyIndex& index, ValueID id, std::span<const NumberOfHandler> held)
+{
+    BodyValue value = index.value(id);
+    Opcode opcode = value.opcode();
+    if (opcodesThatStateTypes.contains(opcode) || opcode == Opcode::CheckInitialized)
+        return held[value.operand(0).index()];
+    switch (opcode) {
+    case Opcode::Construct:
+        if (NumberOfHandler number = numberOfHandlerGivenTo(index, id))
+            return number;
+        [[fallthrough]];
+    case Opcode::Call:
+    case Opcode::CallDirect: {
+        FunctionID callee = m_inputs.linked.calleeAt(function, id);
+        return callee ? m_found.numberReturnedBy(callee) : ProxiesInSight::none;
+    }
+    case Opcode::GetModuleVariable:
+        return m_found.numberInVariable(value.as<Opcode::GetModuleVariable>().variable());
+    case Opcode::PropGet:
+        if (NumberOfHandler number = value.isFreeName() ? ProxiesInSight::none : held[value.objectOperand().index()])
+            return m_found.at(number).get ? m_found.numberReturnedBy(m_found.at(number).get) : ProxiesInSight::none;
+        return m_program.at(function).module ? m_found.numberInField(m_program.at(function).module, value.key()) : ProxiesInSight::none;
+    case Opcode::ElemGet: {
+        NumberOfHandler number = held[value.objectOperand().index()];
+        return number && m_found.at(number).get ? m_found.numberReturnedBy(m_found.at(number).get) : ProxiesInSight::none;
+    }
+    default:
+        return ProxiesInSight::none;
+    }
+}
+
+void FinderOfProxies::follow(FunctionID function)
+{
+    const BodyIndex* found = m_inputs.bodies.find(function);
+    if (!found)
+        return;
+    const BodyIndex& index = *found;
+    Vector<NumberOfHandler> held;
+    held.fill(ProxiesInSight::none, index.numberOfValues());
+    bool hasChanged = false;
+    auto hold = [&](ValueID id, NumberOfHandler number) {
+        if (!number || held[id.index()])
+            return;
+        held[id.index()] = number;
+        hasChanged = true;
+    };
+    BodyBlock entry = index.block(entryBlock);
+    for (uint32_t parameter = 0; parameter < entry.numberOfParameters(); ++parameter)
+        hold(entry.parameter(parameter), m_found.numberInEntryParameter(function, parameter));
+    do {
+        hasChanged = false;
+        for (uint32_t place = 0; place < index.numberOfValues(); ++place) {
+            if (ValueID id(place); !held[place] && !index.isParameter(id))
+                hold(id, numberOfHandlerOf(function, index, id, held.span()));
+        }
+        for (BlockID from : index.blocksInDominatorOrder()) {
+            for (BodyTarget target : index.terminator(from).targets()) {
+                BodyBlock entered = index.block(target.block());
+                std::span<const ValueID> arguments = target.arguments();
+                for (uint32_t place = 0; place < arguments.size() && place < entered.numberOfParameters(); ++place)
+                    hold(entered.parameter(place), arguments[place] ? held[arguments[place].index()] : ProxiesInSight::none);
+            }
+        }
+    } while (hasChanged);
+
+    ModuleID module = m_program.at(function).module;
+    auto putInField = [&](PropertyKeyID key, ValueID value) {
+        if (module && value && held[value.index()] && !m_fieldsThatHoldOtherObjects.contains(ProxiesInSight::placeOf(module, key)))
+            m_hasFoundMore |= m_found.putInField(module, key, held[value.index()]);
+    };
+    for (uint32_t place = 0; place < index.numberOfValues(); ++place) {
+        ValueID id(place);
+        if (index.isParameter(id))
+            continue;
+        BodyValue value = index.value(id);
+        if (value.opcode() == Opcode::PutModuleVariable) {
+            auto store = value.as<Opcode::PutModuleVariable>();
+            if (NumberOfHandler number = held[store.valueOperand().index()])
+                m_hasFoundMore |= m_found.putInVariable(store.variable(), number);
+        } else if (value.opcode() == Opcode::PropSet)
+            putInField(value.key(), value.valueOperand());
+        else if (value.opcode() == Opcode::PropDefine) {
+            auto definition = value.as<Opcode::PropDefine>();
+            putInField(definition.key(), definition.valueOperand());
+        } else if (value.opcode() == Opcode::Call) {
+            std::span<const ValueID> arguments = value.as<Opcode::Call>().argumentsOperands();
+            FunctionID callee;
+            for (uint32_t argument = 0; argument < arguments.size(); ++argument) {
+                NumberOfHandler number = arguments[argument] ? held[arguments[argument].index()] : ProxiesInSight::none;
+                if (!number && !m_looksForOtherArguments)
+                    continue;
+                if (!callee)
+                    callee = m_inputs.linked.calleeAt(function, id);
+                if (!callee || argument >= m_program.at(callee).numberOfPositionalParameters())
+                    break;
+                uint32_t parameter = m_program.at(callee).firstParameterIndex() + argument;
+                if (!number) {
+                    if (m_found.numberInEntryParameter(callee, parameter))
+                        m_parametersThatTakeOthers.add(ProxiesInSight::placeOf(callee, parameter));
+                    continue;
+                }
+                if (m_parametersThatTakeOthers.contains(ProxiesInSight::placeOf(callee, parameter)))
+                    continue;
+                if (m_found.putInEntryParameter(callee, parameter, number)) {
+                    m_hasFoundMore = true;
+                    m_called.append(callee);
+                }
+            }
+        } else if (value.opcode() == Opcode::NewObject) {
+            const Vector<Field>& listed = m_program.at(value.as<Opcode::NewObject>().layout()).fields;
+            auto fields = value.as<Opcode::NewObject>().fields();
+            std::span<const ValueID> values = value.variadicOperands();
+            for (size_t field = 0; field < fields.size() && field < values.size(); ++field) {
+                if (fields[field] < listed.size())
+                    putInField(listed[fields[field]].key, values[field]);
+            }
+        }
+    }
+    if (m_program.at(function).isCoroutine())
+        return;
+    for (BlockID block : index.blocksInDominatorOrder()) {
+        BodyTerminator terminator = index.terminator(block);
+        if (terminator.kind() != TerminatorKind::Return)
+            continue;
+        ValueID returned = terminator.operand(0);
+        if (NumberOfHandler number = returned ? held[returned.index()] : ProxiesInSight::none)
+            m_hasFoundMore |= m_found.returnFrom(function, number);
+    }
+}
+
+bool FinderOfProxies::makesOtherObject(FunctionID function, const BodyIndex& index, ValueID value)
+{
+    static constexpr OpcodeSet otherObjects { Opcode::NewObject, Opcode::NewArray, Opcode::NewClosure, Opcode::Data };
+    value = value ? valueBehindCastsAndChecks(index, value) : ValueID();
+    if (!value || index.isParameter(value))
+        return false;
+    Opcode opcode = index.opcodeOf(value);
+    if (opcode != Opcode::Construct)
+        return otherObjects.contains(opcode);
+    if (numberOfHandlerGivenTo(index, value))
+        return false;
+    FunctionID callee = m_inputs.linked.calleeAt(function, value);
+    return callee && !m_found.numberReturnedBy(callee);
+}
+
+// A field that holds a proxy in one place and an object of the program in another is expected to hold the object.
+bool FinderOfProxies::findFieldsThatHoldOtherObjects()
+{
+    if (m_found.fields().isEmpty())
+        return false;
+    auto look = [&](FunctionID function, const BodyIndex& index, PropertyKeyID key, ValueID value) {
+        uint64_t place = ProxiesInSight::placeOf(m_program.at(function).module, key);
+        if (m_found.fields().contains(place) && makesOtherObject(function, index, value))
+            m_fieldsThatHoldOtherObjects.add(place);
+    };
+    for (uint32_t number = 0; number < m_inputs.linked.functions.size(); ++number) {
+        FunctionID function(number);
+        const BodyIndex* found = m_program.at(function).module && !isLibraryCode(m_program, m_program.at(function)) ? m_inputs.bodies.find(function) : nullptr;
+        if (!found || !found->holdsAnyOf({ Opcode::PropSet, Opcode::PropDefine, Opcode::NewObject }))
+            continue;
+        const BodyIndex& index = *found;
+        for (uint32_t place = 0; place < index.numberOfValues(); ++place) {
+            ValueID id(place);
+            if (index.isParameter(id))
+                continue;
+            BodyValue value = index.value(id);
+            if (value.opcode() == Opcode::PropSet)
+                look(function, index, value.key(), value.valueOperand());
+            else if (value.opcode() == Opcode::PropDefine)
+                look(function, index, value.as<Opcode::PropDefine>().key(), value.as<Opcode::PropDefine>().valueOperand());
+            else if (value.opcode() == Opcode::NewObject) {
+                const Vector<Field>& listed = m_program.at(value.as<Opcode::NewObject>().layout()).fields;
+                auto fields = value.as<Opcode::NewObject>().fields();
+                std::span<const ValueID> values = value.variadicOperands();
+                for (size_t field = 0; field < fields.size() && field < values.size(); ++field) {
+                    if (fields[field] < listed.size())
+                        look(function, index, listed[fields[field]].key, values[field]);
+                }
+            }
+        }
+    }
+    return !m_fieldsThatHoldOtherObjects.isEmpty();
+}
+
+// The same of a parameter for which some call hands in what is not seen to be a proxy.
+bool FinderOfProxies::findParametersThatTakeOthers()
+{
+    if (m_found.parameters().isEmpty())
+        return false;
+    m_looksForOtherArguments = true;
+    for (FunctionID function : m_functions)
+        follow(function);
+    m_looksForOtherArguments = false;
+    BitVector isCalledByOthers(m_inputs.linked.functions.size());
+    for (const LinkedCall& call : m_inputs.linked.calls) {
+        if (!m_isListed.get(call.caller.index()))
+            isCalledByOthers.set(call.callee.index());
+    }
+    for (uint64_t place : m_found.parameters().keys()) {
+        if (isCalledByOthers.get(place >> 32))
+            m_parametersThatTakeOthers.add(place);
+    }
+    return !m_parametersThatTakeOthers.isEmpty();
+}
+
+void FinderOfProxies::run()
+{
+    followAll();
+    bool fieldsHoldOthers = findFieldsThatHoldOtherObjects();
+    bool parametersTakeOthers = findParametersThatTakeOthers();
+    if (!fieldsHoldOthers && !parametersTakeOthers)
+        return;
+    m_found = { };
+    m_isListed.clearAll();
+    m_functions.clear();
+    m_called.clear();
+    followAll();
+}
+
+void FinderOfProxies::followAll()
+{
+    for (uint32_t function = 0; function < m_inputs.linked.functions.size(); ++function) {
+        if (m_inputs.linked.functions[function].makesProxies)
+            list(FunctionID(function));
+    }
+    constexpr unsigned mostRounds = 8;
+    for (unsigned round = 0; round < mostRounds && !m_functions.isEmpty(); ++round) {
+        m_hasFoundMore = false;
+        for (FunctionID function : m_functions)
+            follow(function);
+        if (!m_hasFoundMore)
+            return;
+        for (FunctionID function : std::exchange(m_called, { }))
+            list(function);
+        for (const LinkedCall& call : m_inputs.linked.calls) {
+            if (m_found.numberReturnedBy(call.callee))
+                list(call.caller);
+        }
+    }
+}
+
 void computeFactsOfProgram(const InputsOfProgramFacts& inputs, FactTables& tables)
 {
     BuilderOfProgramFacts(inputs, tables).run();
+    FinderOfProxies(inputs, tables.proxiesInSight).run();
 }
 
 BuiltinsInReach::BuiltinsInReach(const Program& program, const LooksAtBodies& looks, const ThinSummaries& summaries, BuildContext& build)
@@ -7854,6 +8647,14 @@ void BuiltinsInReach::noteNameSpelledByProgram(PropertyKeyID key)
     m_builder->noteNameSpelledByProgram(key);
 }
 
+void BuiltinsInReach::noteNameThatBecomesText(PropertyKeyID key)
+{
+    if (m_linked->lookups.namesThatBecomeTexts.set(key.index()))
+        return;
+    m_wasToldSomethingNew = true;
+    m_builder->noteNameThatBecomesText(key);
+}
+
 void BuiltinsInReach::noteReadOfProgramUnderKeyNobodyKnows(FunctionID reader, ValueID site)
 {
     m_linked->lookups.readsOfProgramUnderKeysNobodyKnows.add((static_cast<uint64_t>(reader.index()) + 1) << 32 | site.index());
@@ -7865,6 +8666,14 @@ void BuiltinsInReach::noteReadUnderNameThatLoopGave()
         return;
     m_wasToldSomethingNew = true;
     m_builder->noteReadUnderNameThatLoopGave();
+}
+
+void BuiltinsInReach::noteReadOffFunctionUnderKeyNobodyKnows()
+{
+    if (std::exchange(m_linked->lookups.readsOffFunctionsUnderKeysNobodyKnows, true))
+        return;
+    m_wasToldSomethingNew = true;
+    m_builder->noteReadOffFunctionUnderKeyNobodyKnows();
 }
 
 void BuiltinsInReach::noteReadUnderKeyNobodyKnowsOff(BuiltinID canonicalHolder)
@@ -7909,7 +8718,7 @@ void BuiltinsInReach::noteRead(BuiltinID builtin)
     if (m_linked->lookups.builtinsRead.set(builtin.index()))
         return;
     m_wasToldSomethingNew = true;
-    m_builder->noteReadOfMember(builtin);
+    m_builder->noteReadByLink(builtin);
 }
 
 void BuiltinsInReach::noteCalled(BuiltinID builtin)
@@ -7934,7 +8743,7 @@ void BuiltinsInReach::noteLetGo(BuiltinID builtin)
         return;
     m_wasToldSomethingNew = true;
     m_builder->noteLetGoByLink(builtin);
-    m_builder->noteLossOf(builtin);
+    m_builder->noteLossByLink(builtin);
 }
 
 void BuiltinsInReach::noteCalledAtSite(FunctionID caller, ValueID site, bool isConstruction, BuiltinID row)
@@ -8404,9 +9213,18 @@ Vector<ModuleID> BuiltinsInReach::takeModulesSpelledInTexts()
     return m_builder->takeModulesSpelledInTexts();
 }
 
+// Code that comes in at run time may ask process.stdout for any name, so it is the whole stream that runs. What the whole stream needs, the program needs by name.
+bool BuiltinsInReach::askLightFormsForMoreBeforeRuntimeNames()
+{
+    if (!m_builder->mustAllowRuntimeNames() || !m_builder->askLightFormsForMore())
+        return false;
+    m_wasToldSomethingNew = true;
+    return true;
+}
+
 bool BuiltinsInReach::allowRuntimeNames()
 {
-    if (!m_builder->defersRuntimeNames() || (!m_builder->hasRecordOfUnseenCode() && !m_builder->hasDeferredMembers()))
+    if (!m_builder->mustAllowRuntimeNames())
         return false;
     LookupsPastProgramObjects& lookups = m_linked->lookups;
     lookups.wereRuntimeNamesDeferred = true;

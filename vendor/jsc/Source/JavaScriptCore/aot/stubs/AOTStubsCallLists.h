@@ -31,6 +31,8 @@ constexpr StubKey callFromArgumentListFrameWithWords(unsigned numberOfWords, uns
 }
 
 static constexpr unsigned maxListLengthCopiedTwice = 4096;
+// A longer list is not copied for a callee that reads none of its arguments, or only their number.
+static constexpr unsigned maxListLengthCopiedUnasked = 64;
 
 struct ArgumentList {
     GPRReg count;

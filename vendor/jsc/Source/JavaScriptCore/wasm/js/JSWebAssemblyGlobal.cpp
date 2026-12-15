@@ -29,6 +29,7 @@
 
 #if ENABLE(WEBASSEMBLY)
 
+#include "AOTRemovableFeature.h"
 #include "JSCInlines.h"
 
 namespace JSC {
@@ -54,14 +55,16 @@ JSWebAssemblyGlobal::JSWebAssemblyGlobal(VM& vm, Structure* structure, Ref<Wasm:
 {
 }
 
-void JSWebAssemblyGlobal::destroy(JSCell* cell)
+NEVER_INLINE void JSWebAssemblyGlobal::destroy(JSCell* cell)
 {
+    JSC_REMOVABLE_DEFINITION(WebAssembly, &JSWebAssemblyGlobal::destroy);
     static_cast<JSWebAssemblyGlobal*>(cell)->JSWebAssemblyGlobal::~JSWebAssemblyGlobal();
 }
 
 template<typename Visitor>
 void JSWebAssemblyGlobal::visitChildrenImpl(JSCell* cell, Visitor& visitor)
 {
+    JSC_REMOVABLE_DEFINITION(WebAssembly, static_cast<void (*)(JSCell*, Visitor&)>(&JSWebAssemblyGlobal::visitChildren));
     JSWebAssemblyGlobal* thisObject = uncheckedDowncast<JSWebAssemblyGlobal>(cell);
     ASSERT_GC_OBJECT_INHERITS(thisObject, info());
 

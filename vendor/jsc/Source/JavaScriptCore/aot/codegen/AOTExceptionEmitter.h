@@ -60,6 +60,7 @@ private:
     const LandingPad& landingPadFor(BlockID, const Edge& handler);
     HandlerType handlerTypeOf(BlockID handler) const;
     HandlerType handlerTypeByOperations(BlockID handler) const;
+    HandlerType recordedHandlerTypeOf(BlockID handler) const;
     bool isEnteredByJump(BlockID handler) const { return m_handlersEnteredByJump.get(handler.index()); }
     bool keepsException(BlockID handler) const { return m_cleanupsThatKeepException.get(handler.index()); }
     bool isCaughtByCleanup(ValueID) const;
@@ -74,11 +75,16 @@ private:
     void throwAfterCleanup(const TerminatorContext&, Boxed thrown);
     void findValuesCaughtByCleanups(Vector<BlockID, 8>& blocksThatThrowIntoHandlers);
     void findCleanupsThatKeepException();
+    enum class UseOfCaughtValues : uint8_t { None, ThrownOutOfFunction, Seen, NotKnown };
+    UseOfCaughtValues useOfCaughtValuesInHandler(BlockID handler) const;
+    void findHandlersThatSeeNothing();
     LValue caughtWord(const ValueContext&);
     Boxed valueOfException(CellPointer exception);
 
     BitVector m_handlersEnteredByJump;
     BitVector m_cleanupsThatKeepException;
+    BitVector m_handlersThatThrowUnseen;
+    BitVector m_handlersThatDropUnseen;
     BitVector m_valuesCaughtByCleanups;
     std::span<BlockID> m_cleanupsOfCaughtValues;
     BlockMap<LValue> m_caughtPhis;

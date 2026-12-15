@@ -203,13 +203,17 @@ public:
         unsigned attributes { 0 };
     };
     void moveFieldToExtraProperties(VM&, const FieldData&, LeavingProperty, SlotExitReason);
+    void reserveFieldOverwrittenAfterSpread(VM&, const FieldData&);
     bool tryRepeat(VM&, const FieldExit&, JSValue);
     bool tryRepeat(VM&, const FieldReturn&, JSValue);
     bool tryRepeat(VM&, const AddedExtraProperty&, JSValue);
+    bool tryRepeat(VM&, const DefinedField&, JSValue);
     bool tryDefineAsOnTheLastObject(VM&, PropertyName, const PropertyDescriptor&);
     bool tryRepeatAccessorDefinition(VM&, JSGlobalObject*, const FieldData*, PropertyName, const PropertyDescriptor&);
     bool tryRepeatAccessorDefinition(VM&, JSGlobalObject*, const FieldData*, PropertyName, JSObject* getterOrNull, JSObject* setterOrNull, unsigned attributes);
     bool tryMoveFieldBackToSlot(VM&, const FieldData&);
+    enum class HowFieldComesBack : bool { AsItIs, Redefined };
+    bool tryMoveFieldBackToSlot(VM&, const FieldData&, LeavingProperty, HowFieldComesBack);
     void didMoveEveryFieldBackToSlot();
     void deleteField(VM&, const FieldData&);
     bool hasEveryFieldOfBirth() const;
@@ -240,10 +244,18 @@ public:
     enum class MemoryOfAddedNames : bool { IsAsked, WasAskedInVain };
     bool tryAddAbsentExtraProperty(VM&, PropertyName, JSValue valueOrAccessor, unsigned attributes, MemoryOfAddedNames = MemoryOfAddedNames::IsAsked);
     void replaceExtraProperty(VM&, PropertyName, LeavingProperty);
+    LeavingProperty findConfigurableFieldOutsideSlot(VM&, const FieldData&) const;
+    void replaceFieldOutsideSlot(VM&, const FieldData&, PropertyName, LeavingProperty);
     bool tryDefineAbsentGetterInSlot(VM&, JSGlobalObject*, UniquedStringImpl* name, JSObject* getter, unsigned attributes);
     bool tryDefineAbsentGetterInSlot(VM&, JSGlobalObject*, const FieldData&, UniquedStringImpl* name, JSObject* getter, unsigned attributes);
-    bool tryDefineAccessorsOfLiteral(VM&, JSGlobalObject*, std::span<const EncodedJSValue> keysAndFunctions, uint32_t getters, uint32_t enumerable);
+    struct NamedAccessor {
+        UniquedStringImpl* name { nullptr };
+        JSObject* function { nullptr };
+    };
+    bool tryDefineAccessorsOfLiteral(VM&, JSGlobalObject*, std::span<const NamedAccessor>, uint32_t getters, uint32_t enumerable);
     static bool getOwnPropertySlot(JSObject*, JSGlobalObject*, PropertyName, PropertySlot&);
+    static bool getOwnPropertySlotSlow(JSObject*, JSGlobalObject*, PropertyName, PropertySlot&);
+    static bool getOwnPropertySlotWithoutExtraProperties(JSObject*, JSGlobalObject*, PropertyName, PropertySlot&);
     static bool getOwnPropertySlotByIndex(JSObject*, JSGlobalObject*, unsigned, PropertySlot&);
     static void getOwnPropertyNames(JSObject*, JSGlobalObject*, PropertyNameArrayBuilder&, DontEnumPropertiesMode);
     static bool put(JSCell*, JSGlobalObject*, PropertyName, JSValue, PutPropertySlot&);
@@ -267,6 +279,7 @@ public:
     bool tryNameHeldStructure(VM&);
     void ensureStructureForExtraProperties(VM&);
     void finishFillingExtraProperties(VM&);
+    void prepareToListKeys(VM&);
     static bool ensureStructureForExtraPropertiesIfNeeded(VM&, JSCell*);
     enum class ExtraPropertyStore : uint8_t { NotHandled, Replaced, Added };
     enum class ExtraPropertyStoreFlag : uint8_t {
@@ -336,7 +349,6 @@ public:
     bool forEachFieldAsProperty(const ScopedLambda<bool(UniquedStringImpl&, JSValue)>&, SymbolKeys = SymbolKeys::Skip) const;
     std::optional<std::span<const FieldAsProperty>> fieldsInKeyOrder() const;
     JSValue readListedField(const FieldAsProperty&) const;
-    const Vector<PropertyListEntry>* fieldsAndExtraPropertiesInKeyOrder(VM&) const;
     JSValue readPropertyListEntry(const PropertyListEntry&, JSObject* extraProperties) const;
     JSCellButterfly* keysWithExtraProperties(VM&) const;
     JSArray* tryCreateKeysArrayWithExtraProperties(JSGlobalObject*) const;

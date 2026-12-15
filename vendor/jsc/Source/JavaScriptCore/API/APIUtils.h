@@ -47,7 +47,8 @@ inline ExceptionStatus handleExceptionIfNeeded(JSC::TopExceptionScope& scope, JS
             *returnedExceptionRef = toRef(globalObject, exception->value());
         scope.clearException();
 #if ENABLE(REMOTE_INSPECTOR)
-        protect(globalObject->inspectorController())->reportAPIException(globalObject, exception);
+        if (globalObject->inspectable())
+            protect(globalObject->inspectorController())->reportAPIException(globalObject, exception);
 #endif
         return ExceptionStatus::DidThrow;
     }
@@ -60,6 +61,8 @@ inline void setException(JSContextRef ctx, JSValueRef* returnedExceptionRef, JSC
     if (returnedExceptionRef)
         *returnedExceptionRef = toRef(globalObject, exception);
 #if ENABLE(REMOTE_INSPECTOR)
+    if (!globalObject->inspectable())
+        return;
     JSC::VM& vm = getVM(globalObject);
     protect(globalObject->inspectorController())->reportAPIException(globalObject, JSC::Exception::create(vm, exception));
 #endif

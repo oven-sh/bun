@@ -319,6 +319,7 @@ void Code::reset(CodeUnit unit)
     m_numberOfFrameWords = 0;
     m_hasHandlers = false;
     m_hasBoxesForHandlers = false;
+    m_boxesOfDoubles.shrink(0);
     m_hasSuspensions = false;
     m_hasLoops = false;
     m_holdsFrameCells = false;
@@ -488,6 +489,12 @@ void Code::setLoopMarks(BlockID blockID, bool isInLoop, bool isLoopHead)
     block.isLoopHead = isLoopHead;
     if (isInLoop || isLoopHead)
         m_hasLoops = true;
+}
+
+void Code::setTestsEveryRow(BlockID loopHead)
+{
+    RELEASE_ASSERT(!m_isSwept);
+    m_blocks[checkedIndexInCode(loopHead, m_blocks.size())].testsEveryRow = true;
 }
 
 void Code::noteBeliefAheadOfEdges(BlockID blockID, BeliefAheadOfEdges belief)
@@ -853,6 +860,8 @@ ValueID Code::appendConversion(BlockID blockID, Opcode opcode, ValueID operand, 
     ValueID id = appendRecordToCode(m_operations, operation);
     block.m_last = id;
     m_opcodesOfValues.add(opcode);
+    if (opcode == Opcode::Box && at(operand).representation == Representation::Double && !isConstant(operand))
+        m_boxesOfDoubles.append(id);
     return id;
 }
 
@@ -1098,6 +1107,8 @@ void Code::abandonBackTo(const Mark& mark, std::span<const OpenBlock> openBlocks
     RELEASE_ASSERT(mark.numberOfInlineFrames && mark.numberOfInlineFrames <= m_inlineFrames.size() && mark.numberOfEntries <= m_entries.size());
     RELEASE_ASSERT(mark.numberOfChangesToOlderParts <= m_changesToOlderParts.size());
 
+    while (!m_boxesOfDoubles.isEmpty() && m_boxesOfDoubles.last().index() >= mark.numberOfOperations)
+        m_boxesOfDoubles.removeLast();
     while (m_changesToOlderParts.size() > mark.numberOfChangesToOlderParts) {
         ChangeToOlderPart change = m_changesToOlderParts.takeLast();
         if (change.marked) {

@@ -1214,6 +1214,51 @@ static bool hasSingleCallInLoops(const BodyIndex& body)
     return number == 1;
 }
 
+static bool isInBlockThatThrows(const Walker& walker)
+{
+    BlockID block = walker.inputBlockBeingWalked();
+    if (!block)
+        return false;
+    TerminatorKind end = walker.currentBodyIndex().terminator(block).kind();
+    return end == TerminatorKind::Throw || end == TerminatorKind::Rethrow;
+}
+
+static uint32_t weightOfConstantArithmetic(const Walker& walker, FunctionID leaf)
+{
+    const BodyIndex* body = walker.facts().bodies().find(leaf);
+    if (!body || !body->holdsAnyOf(OpcodeSet { Opcode::GetModuleVariable }))
+        return 0;
+    const LinkTables& linked = walker.facts().linked();
+    Vector<ValueID, 8> constants;
+    uint32_t weight = 0;
+    for (uint32_t number = 0; number < body->numberOfBlocks(); ++number) {
+        for (BodyValue operation : body->block(BlockID(number)).values()) {
+            if (operation.opcode() == Opcode::GetModuleVariable) {
+                VariableID variable = operation.as<Opcode::GetModuleVariable>().variable();
+                if (!variable)
+                    continue;
+                const LinkedCell& cell = linked.variable(variable);
+                Type held = walker.types().at(cell.proven ? cell.proven : TypeID(TypeTable::anything));
+                if (cell.isFilledAtEveryRead && cell.everyWriterIsKnown && held.isInteger() && held.integers.isSingleValue())
+                    constants.append(operation.id());
+                continue;
+            }
+            if (constants.isEmpty() || (operation.opcode() != Opcode::CheckInitialized && !allNumericOperators.contains(operation.opcode())))
+                continue;
+            bool isConstant = true;
+            operation.forEachOperand([&](ValueID operand, uint32_t) {
+                ValueID written = operand ? body->stripCasts(operand) : ValueID();
+                isConstant &= written && !body->isParameter(written) && (body->opcodeOf(written) == Opcode::Integer || constants.contains(written));
+            });
+            if (isConstant) {
+                constants.append(operation.id());
+                ++weight;
+            }
+        }
+    }
+    return weight;
+}
+
 static bool copyPaysAtInlining(const Walker& walker, FunctionID callee, size_t numberOfOperands, const PlaceOfCall& place, const std::span<const Reference>* passedOperands)
 {
     if (copyIsDrawnAwayAtInlining(walker, callee, place))
@@ -1243,6 +1288,8 @@ static bool copyPaysAtInlining(const Walker& walker, FunctionID callee, size_t n
     uint32_t weight = walker.facts().linked().function(callee).weightAsLeaf;
     if (place.isInLoop && weight != LinkedFunction::notLeaf)
         weight -= std::min(weight, summary.weightThatSwitchesSave);
+    if (place.isInLoop && weight != LinkedFunction::notLeaf && weight > inlineLimitOfLeaves + numberOfOperands)
+        weight -= std::min(weight, weightOfConstantArithmetic(walker, callee));
     if (weight <= (place.isInLoop ? inlineLimitOfLeaves : inlineLimitOfLeavesOutsideLoops) + numberOfOperands
         && (place.caller == walker.unit().function || walker.operationsCopiedAtWrittenCall() + weight <= window))
         return true;
@@ -1305,7 +1352,10 @@ static bool copyPaysAtInlining(const Walker& walker, FunctionID callee, size_t n
     }
     if (place.caller != walker.unit().function && passedOperands && summary.numberOfOperations <= inlineLimitInLoopsWithoutObjects && operationsFitWindowOfCallWrittenInLoop(walker, summary.numberOfOperations) && passedTypesDecideOperations(walker, callee, *passedOperands))
         return true;
-    if (place.caller != walker.unit().function && (place.caller != walker.currentFunction() || (!walker.isInLoopOfBodyAtWork() && !walker.program().at(callee).has(FunctionFlags::HasRestParameter)) || walker.operationsCopiedAtWrittenCall() + summary.numberOfOperations > window))
+    const BodyIndex* bodyOfCallee = walker.facts().bodies().find(callee);
+    bool storesField = bodyOfCallee && bodyOfCallee->holdsAnyOf(OpcodeSet { Opcode::PropSet, Opcode::PrivateSet });
+    bool fitsInSurroundingCopy = storesField && walker.operationsCopiedAtWrittenCall() + operations <= inlineLimitInLoopsWithoutObjects && !isInBlockThatThrows(walker);
+    if (place.caller != walker.unit().function && !fitsInSurroundingCopy && (place.caller != walker.currentFunction() || (!walker.isInLoopOfBodyAtWork() && !walker.program().at(callee).has(FunctionFlags::HasRestParameter)) || walker.operationsCopiedAtWrittenCall() + summary.numberOfOperations > window))
         return false;
     if (summary.numberOfOperations > inlineLimitInLoopsWithoutObjects && summary.numberOfOperations <= inlineLimitInLoopsWithoutObjects + maxThrowingOperations) {
         if (const BodyIndex* body = walker.facts().bodies().find(callee); body && summary.numberOfOperations <= inlineLimitInLoopsWithoutObjects + failingPrivateNameCheckOperations(*body))
@@ -1866,6 +1916,24 @@ static bool copyOpensWhatWasJustMadeAtInlining(const Walker& walker, FunctionID 
         ValueID parameter = body->block(entryBlock).parameter(static_cast<uint32_t>(entry));
         if (isIteratorOfTableJustMade(walker, handed) && findOpeningThatAloneTakesParameter(*body, parameter))
             return true;
+        auto iteratesParameter = [&] {
+            for (uint32_t block = 0; block < body->numberOfBlocks(); ++block) {
+                for (BodyValue operation : body->block(BlockID(block)).values()) {
+                    if (operation.opcode() != Opcode::IteratorOpen)
+                        continue;
+                    auto open = operation.as<Opcode::IteratorOpen>();
+                    if (open.iteratorKind() == IteratorKind::Sync && !open.isDelegating() && !open.isDestructuring() && body->stripCasts(open.iterableOperand()) == parameter)
+                        return true;
+                }
+            }
+            return false;
+        };
+        if (walker.types().at(walker.typeOf(handed)).hasOnlyLayouts() && iteratesParameter()) {
+            Walker& mutableWalker = const_cast<Walker&>(walker);
+            FunctionID iteratorMethod = findMethodInSightOfProvenType(mutableWalker, mutableWalker.typeOf(handed), mutableWalker.types().wellKnownSymbolKey(WellKnownSymbol::Iterator));
+            if (iteratorMethod && !walker.program().at(iteratorMethod).isCoroutine())
+                return true;
+        }
         const Operation& made = walker.code().at(handed.id());
         if (made.opcode != Opcode::CallDirect || made.role() == CodeRole::CoroutineBody || !walker.program().at(made.function()).has(FunctionFlags::IsGenerator) || walker.program().at(made.function()).has(FunctionFlags::IsAsync))
             continue;
@@ -1875,15 +1943,8 @@ static bool copyOpensWhatWasJustMadeAtInlining(const Walker& walker, FunctionID 
             return true;
         if (body->numberOfLoops() || summary.numberOfOperations > inlineLimitInLoopsWithoutObjects)
             continue;
-        for (uint32_t block = 0; block < body->numberOfBlocks(); ++block) {
-            for (BodyValue operation : body->block(BlockID(block)).values()) {
-                if (operation.opcode() != Opcode::IteratorOpen)
-                    continue;
-                auto open = operation.as<Opcode::IteratorOpen>();
-                if (open.iteratorKind() == IteratorKind::Sync && !open.isDelegating() && !open.isDestructuring() && body->stripCasts(open.iterableOperand()) == parameter)
-                    return true;
-            }
-        }
+        if (iteratesParameter())
+            return true;
     }
     return false;
 }
@@ -2046,6 +2107,78 @@ static bool passesCallbackOfStub(const Walker& walker, FunctionID callee, const 
     return stubCanRunCallback(walker.program(), walker.facts(), callee, function, hasInitialValue);
 }
 
+static bool passesEnvironmentMadeHere(const Walker& walker, std::span<const Reference> passedOperands)
+{
+    return std::ranges::any_of(passedOperands, [&](Reference operand) {
+        if (!operand || !operand.isValue())
+            return false;
+        ValueID cell = underlyingCellOf(walker.code(), operand.id());
+        if (walker.code().isConstant(cell) || walker.code().at(cell).opcode != Opcode::NewObject || !walker.state().isFresh(Reference::value(cell)))
+            return false;
+        LayoutID layout = walker.code().at(cell).layout();
+        return layout && walker.program().at(layout).kind == LayoutKind::Environment;
+    });
+}
+
+static bool returnsUndefinedAlone(const Walker& walker, FunctionID callee)
+{
+    const BodyIndex* body = walker.facts().bodies().find(callee);
+    if (!body || body->numberOfBlocks() != 1)
+        return false;
+    BodyTerminator end = body->terminator(BlockID(0u));
+    return endsInReturnAtInlining(end) && end.operand(0) && body->opcodeOf(end.operand(0)) == Opcode::Undefined;
+}
+
+static bool isForwarderNoLargerThanItsCall(const Walker& walker, FunctionID callee, size_t numberOfOperands)
+{
+    static constexpr size_t callAndReadOfCallee = 2;
+    const ThinSummary& summary = walker.facts().summaries().at(callee);
+    if (summary.numberOfOwnCalls != 1)
+        return false;
+    size_t size = summary.numberOfOperations + summary.numberOfArgumentsOfOwnCalls;
+    size_t sizeOfCall = callAndReadOfCallee + numberOfOperands;
+    return size <= sizeOfCall || (size == sizeOfCall + 1 && returnsUndefinedAlone(walker, callee));
+}
+
+static bool callsClosureMadeHere(const Walker& walker, const Draft& site)
+{
+    if (site.opcode != Opcode::Call && site.opcode != Opcode::Construct)
+        return false;
+    Reference closure = closureCalledAtInlining(site);
+    if (!closure || !closure.isValue())
+        return false;
+    ValueID made = underlyingCellOf(walker.code(), closure.id());
+    return !walker.code().isConstant(made) && walker.code().at(made).opcode == Opcode::NewClosure && !walker.program().at(walker.code().at(made).function()).captures.isEmpty();
+}
+
+static bool constructsWhatLoopMayUse(const Walker& walker, const Draft& site)
+{
+    if (!constructionsOfInlining.contains(site.opcode) && (site.opcode != Opcode::CallDirect || !site.isConstruction()))
+        return false;
+    auto hasLoops = [&](FunctionID function) {
+        return function && walker.facts().summaries().at(function).has(SummaryTrait::HasLoops);
+    };
+    return hasLoops(walker.unit().function) || hasLoops(walker.currentFunction());
+}
+
+static bool isOrdinaryCopyFarFromLoops(const Walker& walker, const Draft& site, FunctionID callee, const PlaceOfCall& place, size_t numberOfOperands, const OperandsInSightAtInlining* inSight)
+{
+    if (place.isInLoop || walker.isInLoop() || walker.unrolledLoopHeader() || constructsWhatLoopMayUse(walker, site))
+        return false;
+    const BitVector& functionsNearLoops = walker.facts().linked().functionsNearLoops;
+    auto isNearLoops = [&](FunctionID function) {
+        return function && functionsNearLoops.get(function.index());
+    };
+    if (isNearLoops(walker.unit().function) || isNearLoops(walker.currentFunction()))
+        return false;
+    const ThinSummary& summary = walker.facts().summaries().at(callee);
+    if (summary.has(SummaryTrait::HasLoops) || isNoLargerThanCallWithItsOwnCallsAtInlining(summary, numberOfOperands) || isForwarderNoLargerThanItsCall(walker, callee, numberOfOperands))
+        return false;
+    if (walker.facts().linked().function(callee).weightAsLeaf <= inlineLimitOfLeavesOutsideLoops + numberOfOperands)
+        return false;
+    return !inSight || (!callsClosureMadeHere(walker, site) && !passesEnvironmentMadeHere(walker, inSight->passedOperands));
+}
+
 static bool callAdmitsCopyAtInlining(const Walker& walker, const Draft& site, FunctionID callee, const PlaceOfCall& place, const OperandsInSightAtInlining* inSight)
 {
     auto copyPays = [&](size_t numberOfOperands) {
@@ -2057,7 +2190,7 @@ static bool callAdmitsCopyAtInlining(const Walker& walker, const Draft& site, Fu
             return false;
         if (isFetchedSoonerAsCall(walker, callee, numberOfOperands, place))
             return false;
-        return ((!inSight || !inSight->calleeStandsBehindBuiltin) && copyPaysAtInlining(walker, callee, numberOfOperands, place, inSight ? &inSight->passedOperands : nullptr))
+        return ((!inSight || !inSight->calleeStandsBehindBuiltin) && !isOrdinaryCopyFarFromLoops(walker, site, callee, place, numberOfOperands, inSight) && copyPaysAtInlining(walker, callee, numberOfOperands, place, inSight ? &inSight->passedOperands : nullptr))
             || isProfitableForPassedClosure(walker, callee, place, inSight ? &inSight->passedOperands : nullptr)
             || copyPaysForClosureThatCalleeOnlyCallsAtInlining(walker, callee, place, inSight ? &inSight->passedOperands : nullptr)
             || copyOfNakedConstructorPaysAtInlining(walker, callee, place, inSight ? &inSight->passedOperands : nullptr)
@@ -3558,6 +3691,15 @@ static bool guardsAskForUndefinedAlone(Walker& walker, FunctionID callee, std::s
     return someGuardAsks;
 }
 
+static bool hasGuardForObjectsThatNeverArrive(Walker& walker, FunctionID callee, std::span<const Reference> entryArguments)
+{
+    for (uint32_t index = 0; index < entryArguments.size(); ++index) {
+        if (entryArguments[index].isValue() && parameterIsNoneOfObjects(walker, callee, index, walker.typeOf(entryArguments[index])))
+            return true;
+    }
+    return false;
+}
+
 static bool usesSignOfParameter(const Program& program, const BodyIndex& body, uint32_t parameter)
 {
     static constexpr OpcodeSet signless = allSums | allRelations | allEqualities | OpcodeSet { Opcode::BitAnd, Opcode::BitOr, Opcode::BitXor, Opcode::BitNot, Opcode::LShift, Opcode::RShift };
@@ -3641,6 +3783,73 @@ static bool readsParameterElements(Walker& walker, const BodyIndex& index)
     return false;
 }
 
+static bool readsElementsOfParameterFields(Walker& walker, const BodyIndex& index)
+{
+    static constexpr uint32_t fewestReads = 3;
+    static constexpr uint32_t maxValuesPerRead = 16;
+    uint32_t reads = 0;
+    for (uint32_t number = 0; number < index.numberOfBlocks(); ++number) {
+        if (!index.isReachable(BlockID(number)) || index.loopOf(BlockID(number)))
+            continue;
+        for (BodyValue operation : index.block(BlockID(number)).values()) {
+            if (operation.opcode() != Opcode::ElemGet)
+                continue;
+            ValueID list = index.stripCasts(operation.objectOperand());
+            if (index.isParameter(list) || index.opcodeOf(list) != Opcode::PropGet || index.value(list).isFreeName())
+                continue;
+            ValueID holder = index.stripCasts(index.value(list).objectOperand());
+            if (!index.isParameter(holder) && index.opcodeOf(holder) == Opcode::ToThis)
+                holder = index.stripCasts(index.value(holder).operand(0));
+            if (!index.isParameter(holder) || index.blockOf(holder) != entryBlock)
+                continue;
+            Reference arriving = walker.referenceBoundTo(holder);
+            if (arriving && arriving.isValue() && walker.types().isUninformative(walker.typeOf(arriving)))
+                ++reads;
+        }
+    }
+    return reads >= fewestReads && reads * maxValuesPerRead >= index.numberOfValues();
+}
+
+bool isKeyOfKnownRange(const BodyIndex& index, ValueID written)
+{
+    ValueID key = index.stripCasts(written);
+    if (index.isParameter(key))
+        return false;
+    Opcode opcode = index.opcodeOf(key);
+    if (opcode == Opcode::Integer)
+        return true;
+    auto isInteger = [&](ValueID operand) {
+        operand = index.stripCasts(operand);
+        return !index.isParameter(operand) && index.opcodeOf(operand) == Opcode::Integer;
+    };
+    BodyValue operation = index.value(key);
+    if (opcode == Opcode::BitAnd)
+        return isInteger(operation.operand(0)) || isInteger(operation.operand(1));
+    if (opcode == Opcode::URShift)
+        return isInteger(operation.operand(1));
+    return (opcode == Opcode::BitOr || opcode == Opcode::Add) && isKeyOfKnownRange(index, operation.operand(0)) && isKeyOfKnownRange(index, operation.operand(1));
+}
+
+static bool readsViewsUnderKeysOfKnownRanges(Walker& walker, const BodyIndex& index)
+{
+    static constexpr uint32_t fewestReads = 3;
+    static constexpr uint32_t maxValuesPerRead = 16;
+    uint32_t reads = 0;
+    for (uint32_t number = 0; number < index.numberOfBlocks(); ++number) {
+        if (!index.isReachable(BlockID(number)))
+            continue;
+        for (BodyValue operation : index.block(BlockID(number)).values()) {
+            if (operation.opcode() != Opcode::ElemGet || !isKeyOfKnownRange(index, operation.propertyOperand()))
+                continue;
+            ValueID view = index.stripCasts(operation.objectOperand());
+            Reference arriving = index.isParameter(view) && index.blockOf(view) == entryBlock ? walker.referenceBoundTo(view) : Reference();
+            if (arriving && arriving.isValue() && isViewOfNumbersReadInLine(walker, walker.typeOf(arriving)))
+                ++reads;
+        }
+    }
+    return reads >= fewestReads && reads * maxValuesPerRead >= index.numberOfValues();
+}
+
 bool stepsParameterRoundCycle(Walker&);
 
 bool Walker::mayCopyOwnBody(AdmitsCleanups admitsCleanups)
@@ -3665,8 +3874,20 @@ bool Walker::mayCopyOwnBody(AdmitsCleanups admitsCleanups)
 bool Walker::shouldSpecializeBody()
 {
     const BodyIndex& index = *m_frames[0].index;
-    if (index.hasLoops() || !mayCopyOwnBody(AdmitsCleanups::No))
+    if (!mayCopyOwnBody(AdmitsCleanups::No))
         return false;
+    const LinkTables& linked = facts().linked();
+    bool isCalledRepeatedly = isUnitReachedByLoopsOrRecursion() || linked.isCalledInLoops(unit().function) || linked.functionsCalledByValueInLoops.get(unit().function.index());
+    if (index.opcodes().contains(Opcode::ElemGet) && isCalledRepeatedly && readsElementsOfParameterFields(*this, index)) {
+        count(StatisticID::BodiesCopiedForElementsOfFields);
+        return true;
+    }
+    if (index.hasLoops())
+        return false;
+    if (index.opcodes().contains(Opcode::ElemGet) && isCalledRepeatedly && readsViewsUnderKeysOfKnownRanges(*this, index)) {
+        count(StatisticID::BodiesCopiedForElementsOfViews);
+        return true;
+    }
     return (index.opcodes().contains(Opcode::ElemGet) && callsItself(*this, index, unit().function) && readsParameterElements(*this, index)) || stepsParameterRoundCycle(*this);
 }
 
@@ -3793,7 +4014,14 @@ bool Walker::canGuardRecursion()
     if (!isInRecursiveCopy() || m_frames.last().inlinedHeadBlocks || !mayLeaveCopyForCall())
         return false;
     const Frame& leaving = frameLeftForCall();
-    return (leaving.isSpecializedBody && !leaving.index->hasLoops()) || leaving.canCallInstead;
+    if (leaving.isSpecializedBody && leaving.index->hasLoops())
+        return !leaving.isVersionOfArrayKind && !isInLoop();
+    return leaving.isSpecializedBody || leaving.canCallInstead;
+}
+
+bool Walker::guardsLeaveOwnBody()
+{
+    return m_versionedLoops.isEmpty() && m_frames.last().isSpecializedBody && canGuardRecursion();
 }
 
 BlockID Walker::elementGuardFallback()
@@ -3846,9 +4074,9 @@ bool Walker::isElementReadByName(Reference argument, const BodyIndex& callback, 
 
 bool Walker::fillsListOfFusedChain(const Draft& draft, const Effects& effects) const
 {
-    static constexpr OpcodeSet storesIntoNewList { Opcode::TryPutIndex, Opcode::TryPutByValDirect, Opcode::ElemDefine, Opcode::PutContiguousIndex, Opcode::PutOwnContiguousIndex, Opcode::AppendElement };
-    static constexpr OpcodeSet newLists { Opcode::NewArray, Opcode::NewArrayLike, Opcode::SortKeyArray };
-    static constexpr OpcodeSet allocationsOfArrayLength { Opcode::NewArrayLike, Opcode::SortKeyArray };
+    static constexpr OpcodeSet storesIntoNewList { Opcode::TryPutIndex, Opcode::TryPutByValDirect, Opcode::ElemDefine, Opcode::PutContiguousIndex, Opcode::PutOwnContiguousIndex, Opcode::AppendElement, Opcode::TryCopyFilledElements, Opcode::TruncateNewArray };
+    static constexpr OpcodeSet newLists { Opcode::NewArray, Opcode::NewArrayLike, Opcode::NewContiguousArray, Opcode::SortKeyArray };
+    static constexpr OpcodeSet allocationsOfArrayLength { Opcode::NewArrayLike, Opcode::NewContiguousArray, Opcode::SortKeyArray };
     if (allocationsOfArrayLength.contains(draft.opcode) && m_frames.size() == m_frameOfFusedChain)
         return true;
     if (draft.opcode == Opcode::SortByKeys && m_frames.size() == m_frameOfFusedChain)
@@ -4119,6 +4347,8 @@ bool Walker::walkInline(const BodyValue& call, FunctionID callee, std::span<cons
     }
     if (!mayBeWalkedAtInlining(*this, callee, entersBodyOfCoroutineAtInlining(site)) || !operandsFitAtInlining(*this, written, function, arguments))
         return false;
+    if (!inlinedHeadBlocks && writesOutLargeLiteral(*this, facts().bodies().at(callee)))
+        return false;
     if (walksOwnBodyOfUnit())
         m_operationsCopiedAtWrittenCall = 0;
     m_operationsCopiedAtWrittenCall += operationsCountedOfCopy(*this, callee);
@@ -4136,7 +4366,7 @@ bool Walker::walkInline(const BodyValue& call, FunctionID callee, std::span<cons
         m_state.forbidRestart();
     callsBack |= isInCallbackCopy();
 
-    if (isInLoop() && !canRestartIteration() && !inlinedHeadBlocks && !site.isTailCall && !site.resultIsReturnedAtOnce && guardsAskForUndefinedAlone(*this, callee, entryArguments.span()))
+    if (isInLoop() && !inlinedHeadBlocks && !site.isTailCall && !site.resultIsReturnedAtOnce && ((!canRestartIteration() && guardsAskForUndefinedAlone(*this, callee, entryArguments.span())) || hasGuardForObjectsThatNeverArrive(*this, callee, entryArguments.span())))
         m_walksCopyWhereItsGuardFailed = true;
     auto endWalkWhereGuardFailed = makeScopeExit([&] {
         m_walksCopyWhereItsGuardFailed = false;

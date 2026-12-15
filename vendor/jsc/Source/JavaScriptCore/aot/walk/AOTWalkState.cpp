@@ -86,11 +86,12 @@ struct WalkState::Held::Lists {
     static constexpr uint32_t firstListByLayoutAlone = firstLayoutOfList + listsByLayout;
     static constexpr uint32_t firstLayoutOfListAlone = firstListByLayoutAlone + listsByLayout;
     static constexpr uint32_t firstListOfAnchors = firstLayoutOfListAlone + listsByLayout;
-    static constexpr uint32_t headsOfPlaces = firstListOfAnchors + listsOfOneHeap;
-    static constexpr uint32_t entriesOfPlace = 3;
+    static constexpr uint32_t headsOfPlaces = firstListOfAnchors + 2 * listsOfOneHeap;
+    static constexpr uint32_t entriesOfPlace = 4;
     static constexpr uint32_t entryByBit = 0;
     static constexpr uint32_t entryByLayout = 1;
     static constexpr uint32_t entryInChain = 2;
+    static constexpr uint32_t lengthOfChain = 3;
     static constexpr uint32_t standsInChain = notListed - 1;
 
     static constexpr uint32_t listOfShapes = numberOfCellFacts;
@@ -169,38 +170,51 @@ struct WalkState::Held::Lists {
     static uint32_t entryOf(uint32_t place, uint32_t whichEntry) { return headsOfPlaces + place * entriesOfPlace + whichEntry; }
     static unsigned hashOfChain(uint32_t layout, uint32_t bit) { return WTF::pairIntHash(layout, bit); }
 
-    uint32_t findAnchor(const auto& records, uint32_t layout, uint32_t bit) const
+    enum class CellsOfChain : bool { Any, New };
+    struct Anchors {
+        Table table;
+        uint32_t number { 0 };
+    };
+    Anchors& anchorsOf(CellsOfChain cells) { return anchors[static_cast<unsigned>(cells)]; }
+    const Anchors& anchorsOf(CellsOfChain cells) const { return anchors[static_cast<unsigned>(cells)]; }
+    static uint32_t firstListOfAnchorsOf(CellsOfChain cells) { return firstListOfAnchors + static_cast<unsigned>(cells) * listsOfOneHeap; }
+
+    uint32_t findAnchor(const auto& records, uint32_t layout, uint32_t bit, CellsOfChain cells) const
     {
-        if (!numberOfAnchors)
+        const Anchors& listed = anchorsOf(cells);
+        if (!listed.number)
             return none;
-        return findInTable(anchors, hashOfChain(layout, bit), [&](uint32_t position) {
+        return findInTable(listed.table, hashOfChain(layout, bit), [&](uint32_t position) {
             return records[position].first == layout && records[position].bit == bit;
         });
     }
-    void sortOut(const auto& records, uint32_t place)
+    void sortOut(const auto& records, uint32_t place, CellsOfChain cells)
     {
-        if (entryOf(place, entryInChain) >= places.size())
-            places.grow(notListed, entryOf(place, entryInChain) + 1);
+        if (entryOf(place, lengthOfChain) >= places.size())
+            places.grow(notListed, entryOf(place, lengthOfChain) + 1);
         ASSERT(places[entryOf(place, entryByBit)] == notListed && places[entryOf(place, entryInChain)] == notListed);
         uint32_t layout = records[place].first;
         uint32_t bit = records[place].bit;
-        uint32_t anchor = findAnchor(records, layout, bit);
+        uint32_t anchor = findAnchor(records, layout, bit, cells);
         if (anchor != none) {
             places.mutableAt(entryOf(place, entryByBit)) = standsInChain;
             places.mutableAt(entryOf(place, entryInChain)) = std::exchange(places.mutableAt(entryOf(anchor, entryInChain)), place);
+            ++places.mutableAt(entryOf(anchor, lengthOfChain));
             return;
         }
-        addPlace(firstListOfAnchors + bit, entryByBit, place);
+        Anchors& sorted = anchorsOf(cells);
+        addPlace(firstListOfAnchorsOf(cells) + bit, entryByBit, place);
         places.mutableAt(entryOf(place, entryInChain)) = none;
-        ++numberOfAnchors;
-        if (numberOfAnchors * 2 <= anchors.size()) {
-            addToTable(anchors, hashOfChain(layout, bit), place);
+        places.mutableAt(entryOf(place, lengthOfChain)) = 1;
+        ++sorted.number;
+        if (sorted.number * 2 <= sorted.table.size()) {
+            addToTable(sorted.table, hashOfChain(layout, bit), place);
             return;
         }
-        anchors.fill(none, roundUpToPowerOfTwo(numberOfAnchors * 4));
+        sorted.table.fill(none, roundUpToPowerOfTwo(sorted.number * 4));
         for (uint32_t list = 0; list < listsOfOneHeap; ++list) {
-            for (uint32_t listed = places[firstListOfAnchors + list]; listed != none; listed = places[entryOf(listed, entryByBit)])
-                addToTable(anchors, hashOfChain(records[listed].first, records[listed].bit), listed);
+            for (uint32_t listed = places[firstListOfAnchorsOf(cells) + list]; listed != none; listed = places[entryOf(listed, entryByBit)])
+                addToTable(sorted.table, hashOfChain(records[listed].first, records[listed].bit), listed);
         }
     }
     void goThroughChain(uint32_t anchor, NOESCAPE const Invocable<bool(uint32_t place)> auto& stays)
@@ -216,14 +230,17 @@ struct WalkState::Held::Lists {
                 places.mutableAt(entry) = notListed;
                 places.mutableAt(entryOf(place, entryByBit)) = notListed;
                 places.mutableAt(entryOfPrevious) = next;
+                --places.mutableAt(entryOf(anchor, lengthOfChain));
             }
             place = next;
         }
     }
     void goThroughChainsOf(uint32_t bit, NOESCAPE const Invocable<bool(uint32_t place)> auto& stays)
     {
-        for (uint32_t anchor = places[firstListOfAnchors + bit]; anchor != none; anchor = places[entryOf(anchor, entryByBit)])
-            goThroughChain(anchor, stays);
+        for (CellsOfChain cells : { CellsOfChain::Any, CellsOfChain::New }) {
+            for (uint32_t anchor = places[firstListOfAnchorsOf(cells) + bit]; anchor != none; anchor = places[entryOf(anchor, entryByBit)])
+                goThroughChain(anchor, stays);
+        }
     }
 
     uint32_t findChainOfHolders(uint32_t sought, uint32_t kind) const
@@ -276,10 +293,9 @@ struct WalkState::Held::Lists {
 
     Table places;
     Table holders;
-    Table anchors;
+    std::array<Anchors, 2> anchors;
     Table chainsOfHolders;
     Table tableOfChainsOfHolders;
-    uint32_t numberOfAnchors { 0 };
     uint32_t numberOfChainsOfHolders { 0 };
 };
 
@@ -1480,6 +1496,8 @@ void WalkState::Held::endByLists(const WhatEnds& ends)
         Vector<uint32_t, 16> foundToBeOfLayoutAlone;
         auto slotIsWritten = isWrittenAmong(ends.slots);
         auto slotStays = staysBehindWrite(ends.slots, slotIsWritten);
+        uint32_t own = writesOneLayout && writer->classOfRoot.isNewCellItself ? findHolder(writer->root) : none;
+        bool goesThroughOwnSlots = false;
         auto goThroughSlotsOf = [&](uint32_t list) {
             m_lists->goThroughPlaces(Lists::firstListOfSlots + list, Lists::entryByBit, [&](uint32_t position) {
                 if (!slotStays(position))
@@ -1489,16 +1507,41 @@ void WalkState::Held::endByLists(const WhatEnds& ends)
                 foundToBeOfLayoutAlone.append(position);
                 return false;
             });
-            if (!writesOneLayout)
+            if (!writesOneLayout) {
                 m_lists->goThroughChainsOf(list, slotStays);
-            else if (uint32_t anchor = m_lists->findAnchor(m_places, writer->classOfRoot.layoutAlone.index(), list); anchor != none)
+                return;
+            }
+            for (Lists::CellsOfChain cells : { Lists::CellsOfChain::Any, Lists::CellsOfChain::New }) {
+                uint32_t anchor = m_lists->findAnchor(m_places, writer->classOfRoot.layoutAlone.index(), list, cells);
+                if (anchor == none)
+                    continue;
+                if (cells == Lists::CellsOfChain::New && writer->classOfRoot.isNewCellItself) {
+                    if (own == none)
+                        continue;
+                    if (m_lists->places[Lists::entryOf(anchor, Lists::lengthOfChain)] > m_holders[own].numberOfPlaces) {
+                        goesThroughOwnSlots = true;
+                        continue;
+                    }
+                }
                 m_lists->goThroughChain(anchor, slotStays);
+            }
         };
         for (uint64_t bits = ends.slots; bits; bits &= bits - 1)
             goThroughSlotsOf(std::countr_zero(bits));
         goThroughSlotsOf(Place::entireHeap);
-        for (uint32_t position : foundToBeOfLayoutAlone)
-            m_lists->sortOut(m_places, position);
+        if (goesThroughOwnSlots) {
+            Vector<uint32_t, 16> ownSlots;
+            for (uint32_t position = m_holders[own].firstPlace; position != none; position = m_places[position].next) {
+                if (m_places[position].kind == PlaceKind::Slot)
+                    ownSlots.append(position);
+            }
+            for (uint32_t position : ownSlots)
+                slotStays(position);
+        }
+        for (uint32_t position : foundToBeOfLayoutAlone) {
+            bool isOfNewCell = writer->classOf(m_holders[m_places[position].holder].object).isNewCellItself;
+            m_lists->sortOut(m_places, position, isOfNewCell ? Lists::CellsOfChain::New : Lists::CellsOfChain::Any);
+        }
     }
     goThroughPlaces(Lists::firstListOfEnvironmentFields, ends.environmentFields, holderIsWritten);
     if (ends.variableWrittenAlone) {
@@ -1540,7 +1583,7 @@ void WalkState::Held::endByLists(const WhatEnds& ends)
         endHolderIfNothingHangsOn(holder);
 }
 
-void WalkState::Held::invalidateAliasedSlotsByLists(uint32_t own, uint8_t bit, FieldReference field, bool storesIntoLayoutAlone, NOESCAPE const ScopedLambda<bool(Reference other)>& mayBeSameObject, NOESCAPE const ScopedLambda<bool(Reference, LayoutID)>& isOfLayoutAlone)
+void WalkState::Held::invalidateAliasedSlotsByLists(uint32_t own, uint8_t bit, FieldReference field, bool storesIntoLayoutAlone, bool storesIntoNewCell, NOESCAPE const ScopedLambda<bool(Reference other)>& mayBeSameObject, NOESCAPE const ScopedLambda<bool(Reference, LayoutID)>& isOfLayoutAlone)
 {
     uint32_t layout = field.layout.index();
     Vector<uint32_t, 16> holdersThatLostSomething;
@@ -1573,8 +1616,12 @@ void WalkState::Held::invalidateAliasedSlotsByLists(uint32_t own, uint8_t bit, F
             return endIf(position, isSameField);
         };
         m_lists->goThroughPlaces(Lists::firstListOfSlots + list, Lists::entryByBit, staysBesideStore);
-        if (uint32_t anchor = m_lists->findAnchor(m_places, layout, list); anchor != none)
-            m_lists->goThroughChain(anchor, staysBesideStore);
+        for (Lists::CellsOfChain cells : { Lists::CellsOfChain::Any, Lists::CellsOfChain::New }) {
+            if (cells == Lists::CellsOfChain::New && storesIntoNewCell)
+                continue;
+            if (uint32_t anchor = m_lists->findAnchor(m_places, layout, list, cells); anchor != none)
+                m_lists->goThroughChain(anchor, staysBesideStore);
+        }
     };
     if (bit == Place::entireHeap) {
         for (uint32_t list = 0; list < Lists::listsOfOneHeap; ++list)
@@ -1625,7 +1672,7 @@ void WalkState::Held::invalidateAliasedSlotsByLists(uint32_t own, uint8_t bit, F
         endHolderIfNothingHangsOn(holder);
 }
 
-void WalkState::Held::invalidateAliasedSlots(const ProgramOfState& program, Reference object, FieldReference field, NOESCAPE const ScopedLambda<bool(Reference other)>& mayBeSameObject, NOESCAPE const ScopedLambda<bool(Reference, LayoutID)>& isOfLayoutAlone)
+void WalkState::Held::invalidateAliasedSlots(const ProgramOfState& program, Reference object, FieldReference field, bool isNewCell, NOESCAPE const ScopedLambda<bool(Reference other)>& mayBeSameObject, NOESCAPE const ScopedLambda<bool(Reference, LayoutID)>& isOfLayoutAlone)
 {
     if (!m_numberOfPlaces)
         return;
@@ -1640,7 +1687,7 @@ void WalkState::Held::invalidateAliasedSlots(const ProgramOfState& program, Refe
         return;
     }
     if (goesByLists()) [[unlikely]] {
-        invalidateAliasedSlotsByLists(own, bitOfSlot(program, field), field, isOfLayoutAlone(object, field.layout), mayBeSameObject, isOfLayoutAlone);
+        invalidateAliasedSlotsByLists(own, bitOfSlot(program, field), field, isOfLayoutAlone(object, field.layout), isNewCell, mayBeSameObject, isOfLayoutAlone);
         dropEndedRecordsIfMany();
         return;
     }

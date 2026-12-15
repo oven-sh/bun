@@ -584,8 +584,8 @@ std::optional<CodeGenerator::LiteralChain> CodeGenerator::findLiteralChain(Block
     static constexpr size_t minComparisons = 3;
     static constexpr size_t minComparisonsForTable = 6;
     const bool isInLoop = code().at(id).isInLoop;
-    const bool goesByTable = !isInLoop && !usesLoopForms(id);
-    if ((goesByTable && isInRecursion(id)) || isLayingOutTurns() || m_keepsValuesInHeapFrame)
+    const bool goesByTable = !isInLoop && !usesLoopForms(id) && !isInRecursion(id);
+    if (isLayingOutTurns() || m_keepsValuesInHeapFrame)
         return std::nullopt;
     const TypeArena& types = inputs().types;
     auto canSwitchOn = [&](const ComparisonWithLiteral& comparison) {

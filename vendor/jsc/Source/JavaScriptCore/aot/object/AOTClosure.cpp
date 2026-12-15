@@ -263,11 +263,17 @@ JSC_DEFINE_HOST_FUNCTION(callClassConstructor, (JSGlobalObject* globalObject, Ca
     return JSValue::encode(throwException(globalObject, scope, createConstructorCalledWithoutNewError(globalObject, kind, name)));
 }
 
+static ALWAYS_INLINE CallData callDataOf(const JSCell* cell, const void* StubWords::* entrypoint)
+{
+    JSGlobalObject* realm = cell->structure()->realm();
+    return CallData::forCompiledCode(realm->aotInstance()->stubs.*entrypoint, realm);
+}
+
 CallData Closure::getCallData(JSCell* cell)
 {
     ASSERT(uncheckedDowncast<Closure>(cell)->kind().isConstructor == !!(uncheckedDowncast<Closure>(cell)->entry() >> ClosureWord::isNotCallableBit));
     if (!(uncheckedDowncast<Closure>(cell)->entry() >> ClosureWord::isNotCallableBit))
-        return CallData::forCompiledCode(closureEntrypoint().taggedPtr(), cell->structure()->realm());
+        return callDataOf(cell, &StubWords::closureEntrypoint);
     return nativeCallData(callClassConstructor);
 }
 
@@ -1117,12 +1123,12 @@ size_t SlimClosure::estimatedSize(JSCell* cell, VM&)
 
 CallData SlimClosure::getCallData(JSCell* cell)
 {
-    return CallData::forCompiledCode(slimClosureEntrypoint().taggedPtr(), cell->structure()->realm());
+    return callDataOf(cell, &StubWords::slimClosureEntrypoint);
 }
 
 CallData ReifiedSlimClosure::getCallData(JSCell* cell)
 {
-    return CallData::forCompiledCode(slimClosureEntrypoint().taggedPtr(), cell->structure()->realm());
+    return callDataOf(cell, &StubWords::slimClosureEntrypoint);
 }
 
 CallData SlimClosure::getConstructData(JSCell* cell)

@@ -64,6 +64,7 @@ struct FunctionsDoneInIterations {
     BitVector copiedInRecursion;
 };
 FunctionsDoneInIterations findFunctionsFinishedInIterations(const Program&, const ThinSummaries&, const LinkTables& linked, const LinkTables& held);
+BitVector functionsNearLoopsIn(const Program&, const LinkTables&);
 FieldsOfNumbers fieldsUsedInProductsIn(const LooksAtBodies&, const BitVector& functionsCalledInLoops);
 FieldsOfNumbers fieldsStoredCountsIn(const LooksAtBodies&, const Program&, const LinkTables& linked);
 const BitVector& keysStoredWhatIsNoInt32In(const LooksAtBodies&);
@@ -90,10 +91,12 @@ public:
     void noteNameCalled(PropertyKeyID, bool mayPassOperands);
     void noteNameCalledByNativeCodeOffUnseenObjects(PropertyKeyID);
     void noteNameSpelledByProgram(PropertyKeyID);
+    void noteNameThatBecomesText(PropertyKeyID);
     void noteReadUnderKeyNobodyKnows();
     void noteReadUnderKeyNobodyKnowsOff(BuiltinID canonicalHolder);
     void notePrototypeAboveOtherObjects(BuiltinID canonicalPrototype);
     void noteReadUnderNameThatLoopGave();
+    void noteReadOffFunctionUnderKeyNobodyKnows();
     void noteReadOfProgramUnderKeyNobodyKnows(FunctionID, ValueID);
     void noteRead(BuiltinID);
     void noteCalled(BuiltinID);
@@ -140,6 +143,7 @@ public:
     bool loaderOfMachineCodeIsInUse() const;
     bool defersRuntimeNames() const;
     Vector<ModuleID> takeModulesSpelledInTexts();
+    bool askLightFormsForMoreBeforeRuntimeNames();
     bool allowRuntimeNames();
     bool objectsMayHaveMethodCalledWithStartupLoads() const;
 

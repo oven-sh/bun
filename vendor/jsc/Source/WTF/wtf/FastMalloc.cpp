@@ -786,6 +786,11 @@ void* tryFastMallocForClass(size_t size, uint32_t hashOfClassName)
     return bmalloc::MimallocDomains::tryMalloc(bmalloc::MimallocDomains::heapOfObjects(hashOfClassName), size);
 }
 
+void* fastZeroedMallocForClass(size_t size, uint32_t hashOfClassName)
+{
+    return bmalloc::MimallocDomains::zeroedMalloc(bmalloc::MimallocDomains::heapOfObjects(hashOfClassName), size);
+}
+
 void* fastAlignedMallocForClass(size_t alignment, size_t size, uint32_t hashOfClassName)
 {
     return bmalloc::MimallocDomains::memalign(bmalloc::MimallocDomains::heapOfObjects(hashOfClassName), alignment, size);
@@ -825,6 +830,7 @@ void* domainAlignedMalloc(MallocDomain, size_t alignment, size_t size) { return 
 void* domainRealloc(MallocDomain, void* block, size_t size) { return fastCompactRealloc(block, size); }
 void* fastMallocForClass(size_t size, uint32_t) { return fastMalloc(size); }
 void* tryFastMallocForClass(size_t size, uint32_t) { return FastMalloc::tryMalloc(size); }
+void* fastZeroedMallocForClass(size_t size, uint32_t) { return fastZeroedMalloc(size); }
 void* fastAlignedMallocForClass(size_t alignment, size_t size, uint32_t) { return fastAlignedMalloc(alignment, size); }
 void* tryFastAlignedMallocForClass(size_t alignment, size_t size, uint32_t) { return tryFastAlignedMalloc(alignment, size); }
 int mallocDomainOf(const void*) { return -1; }

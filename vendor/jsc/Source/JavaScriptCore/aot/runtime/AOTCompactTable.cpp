@@ -145,17 +145,21 @@ static constexpr unsigned firstGrowthPlanFor(CompactTable::Width value)
     return static_cast<unsigned>(value) / static_cast<unsigned>(CompactTable::Width::Narrow) * CompactTable::growthPlansPerValueWidth;
 }
 
-auto CompactTable::makeGrowthPlans(Width key) -> GrowthPlans
+auto CompactTable::makeGrowthPlans() -> GrowthPlans
 {
-    static_assert(growthPlanValueWidths.size() * growthPlansPerValueWidth == std::tuple_size_v<GrowthPlans>);
+    static_assert(growthPlanValueWidths.size() * growthPlansPerValueWidth == growthPlansPerKeyWidth);
     GrowthPlans result { };
-    for (Width width : growthPlanValueWidths) {
-        for (uint32_t column = 0; column < growthPlansPerValueWidth; ++column) {
-            uint32_t capacity = capacityFor(capacityAfterGrowth(column * 2, column * 2), key, width);
-            uint64_t indexBits = indexBitsFor(capacity);
-            uint64_t sizeStep = MarkedSpace::sizeClassToIndex(allocationSize(capacity, key, width));
-            RELEASE_ASSERT(capacity <= maxCapacityWithShortSlots && sizeStep < 1u << (64 - sizeStepShiftOfGrowthPlan) && allocationSize(capacity, key, width) <= MarkedSpace::largeCutoff);
-            result[firstGrowthPlanFor(width) + column] = capacity | indexBits << 32 | static_cast<uint64_t>(keysShiftFor(indexBits, capacity)) << 40 | static_cast<uint64_t>(width) << 48 | sizeStep << sizeStepShiftOfGrowthPlan;
+    for (Width key : { Width::Narrow, Width::Wide }) {
+        for (Width width : growthPlanValueWidths) {
+            for (uint32_t column = 0; column < growthPlansPerValueWidth; ++column) {
+                uint32_t capacity = capacityFor(capacityAfterGrowth(column * 2, column * 2), key, width);
+                uint64_t indexBits = indexBitsFor(capacity);
+                uint64_t keysShiftAndFlags = keysShiftFor(indexBits, capacity) | (key == Width::Wide ? keysAreWide : 0);
+                uint64_t sizeStep = MarkedSpace::sizeClassToIndex(allocationSize(capacity, key, width));
+                RELEASE_ASSERT(capacity <= maxCapacityWithShortSlots && sizeStep < 1u << (64 - sizeStepShiftOfGrowthPlan) && allocationSize(capacity, key, width) <= MarkedSpace::largeCutoff);
+                unsigned firstOfKeyWidth = key == Width::Wide ? growthPlansPerKeyWidth : 0;
+                result[firstOfKeyWidth + firstGrowthPlanFor(width) + column] = capacity | indexBits << 32 | keysShiftAndFlags << 40 | static_cast<uint64_t>(width) << 48 | sizeStep << sizeStepShiftOfGrowthPlan;
+            }
         }
     }
     return result;
@@ -163,13 +167,7 @@ auto CompactTable::makeGrowthPlans(Width key) -> GrowthPlans
 
 const uint64_t* CompactTable::growthPlans()
 {
-    static const GrowthPlans plans = makeGrowthPlans(Width::Narrow);
-    return plans.data();
-}
-
-const uint64_t* CompactTable::growthPlansOfWideKeys()
-{
-    static const GrowthPlans plans = makeGrowthPlans(Width::Wide);
+    static const GrowthPlans plans = makeGrowthPlans();
     return plans.data();
 }
 
@@ -622,7 +620,7 @@ void CompactTable::giveBackPagesBehind(size_t offset)
         return;
     uintptr_t start = roundUpToMultipleOf(pageSize(), std::bit_cast<uintptr_t>(this) + offset);
     uintptr_t end = (std::bit_cast<uintptr_t>(this) + cellSize()) & ~(pageSize() - 1);
-    if (start >= end)
+    if (start >= end || end - start < minBytesToGiveBack)
         return;
     while (madvise(std::bit_cast<void*>(start), end - start, MADV_DONTNEED) == -1 && errno == EAGAIN) { }
 #else
@@ -683,7 +681,7 @@ CompactTable* CompactTable::copyWithAbsentKey(VM& vm, JSValue key, unsigned hash
     Width keyWidth = this->keyWidth();
     Width valueWidth = m_valueWidth;
     bool hasWideKeys = keyWidth == Width::Wide;
-    uint64_t plan = (hasWideKeys ? growthPlansOfWideKeys() : growthPlans())[firstGrowthPlanFor(valueWidth) + count / 2];
+    uint64_t plan = growthPlansFor(keyWidth)[firstGrowthPlanFor(valueWidth) + count / 2];
     uint32_t capacity = static_cast<uint32_t>(plan);
     unsigned indexBits = static_cast<uint8_t>(plan >> 32);
     uint8_t keysShift = keysShiftFor(indexBits, capacity);
@@ -915,23 +913,48 @@ static ALWAYS_INLINE bool tryShareCharactersOfEqual(JSRopeString* piece, StringI
     return true;
 }
 
-ALWAYS_INLINE_INTO_OTHER_FILES void CompactTable::resolveSubstringKey(JSRopeString* key) const
+ALWAYS_INLINE bool CompactTable::resolveSubstringAndTryAdd(VM& vm, JSRopeString* key, JSValue value)
 {
     StringImpl& base = *key->substringBase()->tryGetValueImpl();
     unsigned offset = key->substringOffset();
     unsigned length = key->length();
-    auto resolve = [&]<typename CharacterType>(std::span<const CharacterType> characters) ALWAYS_INLINE_LAMBDA {
+    static constexpr unsigned maxLengthOfCopiedKey = 12;
+    bool holdsEntry = narrowColumnHolds(key) && (m_valueWidth != Width::Narrow || narrowColumnHolds(value));
+    auto resolveAndAdd = [&]<typename CharacterType>(std::span<const CharacterType> characters) ALWAYS_INLINE_LAMBDA {
         unsigned hash = StringHasher::computeHashAndMaskTop8Bits(characters);
-        if (Lookup lookup = tryFindCharactersQuickly(characters, hash); lookup.result == QuickLookup::Found) {
-            if (tryShareCharactersOfEqual(key, *asString(uncheckedKeyAt(lookup.entry))->tryGetValueImpl()))
-                return;
+        Lookup lookup = tryFindCharactersQuickly(characters, hash);
+        if (lookup.result == QuickLookup::Found && tryShareCharactersOfEqual(key, *asString(uncheckedKeyAt(lookup.entry))->tryGetValueImpl())) {
+            if (!holdsEntry)
+                return false;
+            setValueInline(lookup.entry, value);
+            vm.writeBarrier(this);
+            return true;
         }
-        key->resolveBySharing(length == base.length() ? base : StringImpl::createSubstringSharingImpl(base, offset, length, hash).get());
+        RefPtr<StringImpl> copy;
+        if constexpr (std::is_same_v<CharacterType, Latin1Character>) {
+            if (length && length < base.length() && length <= maxLengthOfCopiedKey)
+                copy = StringImpl::tryCreate(characters, hash);
+        }
+        if (copy)
+            key->resolveTo(vm, copy.releaseNonNull());
+        else if (length == base.length()) {
+            base.hash();
+            key->resolveBySharing(base);
+        } else
+            key->resolveBySharing(StringImpl::createSubstringSharingImpl(base, offset, length, hash).get());
+        if (lookup.result != QuickLookup::Absent || !holdsEntry || m_used == m_capacity)
+            return false;
+        uint32_t entry = m_used;
+        at<uint32_t>(offsetOfKeys())[entry] = MarkedBlockCage::encode(cageBaseOf(this), key);
+        setValueInline(entry, value);
+        addToIndex(entry, hash);
+        WTF::storeStoreFence();
+        m_used = entry + 1;
+        ++m_alive;
+        vm.writeBarrier(this);
+        return true;
     };
-    if (base.is8Bit())
-        resolve(base.span8().subspan(offset, length));
-    else
-        resolve(base.span16().subspan(offset, length));
+    return base.is8Bit() ? resolveAndAdd(base.span8().subspan(offset, length)) : resolveAndAdd(base.span16().subspan(offset, length));
 }
 
 static NEVER_INLINE bool tryAddNumber(CompactTable* table, VM& vm, JSValue key, JSValue value)
@@ -950,9 +973,10 @@ bool CompactTable::add(JSGlobalObject* globalObject, JSObject* owner, JSValue ke
         RETURN_IF_EXCEPTION(scope, false);
     }
     if (key.isString() && asString(key)->isRope()) {
-        if (asString(key)->isSubstring())
-            table->resolveSubstringKey(uncheckedDowncast<JSRopeString>(asString(key)));
-        else if (Instance* instance = Instance::of(globalObject); !instance || !tryResolveLongText(*instance, asString(key))) {
+        if (asString(key)->isSubstring()) {
+            if (table->resolveSubstringAndTryAdd(vm, uncheckedDowncast<JSRopeString>(asString(key)), value))
+                return true;
+        } else if (Instance* instance = Instance::of(globalObject); !instance || !tryResolveLongText(*instance, asString(key))) {
             asString(key)->value(globalObject);
             RETURN_IF_EXCEPTION(scope, false);
         }
@@ -1391,21 +1415,43 @@ CompactTable* CompactTable::tryMoveToHeap(JSGlobalObject* globalObject, JSObject
     auto scope = DECLARE_THROW_SCOPE(vm);
     CompactTable* table = tableOf(owner);
     RELEASE_ASSERT(table->isInImage());
+    const TableInImage& entries = table->tableInImage();
     uint32_t count = table->m_used;
     DeferGCForAWhile deferGC(vm);
-    Width narrowest = vm.aotState().image->header().options.useWideReferences() ? Width::Wide : Width::Narrow;
-    Width keyWidth = narrowest;
-    for (uint32_t entry = 0; keyWidth == Width::Narrow && entry < count; ++entry)
-        keyWidth = widthFor(vm, table->keyAt(entry));
-    Width valueWidth = table->hasValues() ? narrowest : Width::None;
-    for (uint32_t entry = 0; valueWidth == Width::Narrow && entry < count; ++entry)
-        valueWidth = widthFor(vm, table->valueInImage(entry));
-    CompactTable* copy = tryCreate(globalObject, keyWidth, valueWidth, count);
+    Vector<JSValue, 64> keys(count, [&](size_t entry) {
+        return table->keyAt(entry);
+    });
+    Vector<JSValue, 64> values(table->hasValues() ? count : 0, [&](size_t entry) {
+        return table->valueInImage(entry);
+    });
+    auto widthOfColumn = [&](const Vector<JSValue, 64>& column) {
+        bool isNarrow = !vm.aotState().image->header().options.useWideReferences() && std::ranges::all_of(column, [&](JSValue held) {
+            return canHold(vm, Width::Narrow, held);
+        });
+        return isNarrow ? Width::Narrow : Width::Wide;
+    };
+    CompactTable* copy = tryCreate(globalObject, widthOfColumn(keys), table->hasValues() ? widthOfColumn(values) : Width::None, count);
     RETURN_IF_EXCEPTION(scope, nullptr);
-    for (uint32_t entry = 0; entry < count; ++entry) {
-        JSValue key = table->keyAt(entry);
-        copy->append(vm, key, hashOfStoredKey(key), table->valueAt(entry));
+    // The index of a table in the image says where its entries are, so it holds for a copy of the same size.
+    bool takesIndex = copy->slotKind() == slotKindFor(entries.capacity) && copy->indexBits() == entries.indexBits;
+    if (takesIndex) {
+        size_t sizeOfIndex = static_cast<size_t>(2) << entries.keysShift;
+        RELEASE_ASSERT(copy->offsetOfKeys() == offsetOfIndex() + sizeOfIndex);
+        memcpy(copy->at<uint8_t>(offsetOfIndex()), entries.index(), sizeOfIndex);
     }
+    for (uint32_t entry = 0; entry < count; ++entry) {
+        copy->setKey(entry, keys[entry]);
+        if (table->hasValues())
+            copy->setValueInline(entry, values[entry]);
+        // A search compares the hashes that its keys have, so each has to have one.
+        unsigned hash = hashOfStoredKey(keys[entry]);
+        if (!takesIndex)
+            copy->addToIndex(entry, hash);
+    }
+    WTF::storeStoreFence();
+    copy->m_used = count;
+    copy->m_alive = count;
+    vm.writeBarrier(copy);
     table->becomeObsolete(vm, Status::Replaced, copy);
     setStorage(vm, owner, copy);
     return copy;
@@ -2133,8 +2179,18 @@ static NEVER_INLINE OperationReturnType<EncodedJSValue> JIT_OPERATION_ATTRIBUTES
         OPERATION_RETURN(scope, JSValue::encode(jsBoolean(!!found)));
 }
 
+static ALWAYS_INLINE std::optional<uint32_t> findBigInt(Instance* instance, CompactTable* table, JSValue key)
+{
+    return table ? table->find(instance->globalObject, key) : std::nullopt;
+}
+
 JSC_DEFINE_JIT_OPERATION(operationAOTMapGet, EncodedJSValue, (Instance* instance, JSCell* map, EncodedJSValue lookupKey))
 {
+    if (JSValue key = JSValue::decode(lookupKey); key.isHeapBigInt()) {
+        CompactTable* table = CompactTable::tableOf(asObject(map));
+        std::optional<uint32_t> found = findBigInt(instance, table, key);
+        return { JSValue::encode(found ? table->valueAt(*found) : jsUndefined()), nullptr };
+    }
     JSValue value;
     switch (tryFindSubstringQuickly(uncheckedDowncast<JSMap>(map), JSValue::decode(lookupKey), false, value)) {
     case CompactTable::QuickLookup::Found:
@@ -2149,6 +2205,8 @@ JSC_DEFINE_JIT_OPERATION(operationAOTMapGet, EncodedJSValue, (Instance* instance
 
 JSC_DEFINE_JIT_OPERATION(operationAOTMapHas, EncodedJSValue, (Instance* instance, JSCell* map, EncodedJSValue lookupKey))
 {
+    if (JSValue key = JSValue::decode(lookupKey); key.isHeapBigInt())
+        return { JSValue::encode(jsBoolean(findBigInt(instance, CompactTable::tableOf(asObject(map)), key).has_value())), nullptr };
     JSValue value;
     if (auto lookup = tryFindSubstringQuickly(asObject(map), JSValue::decode(lookupKey), true, value); lookup != CompactTable::QuickLookup::Unknown)
         return { JSValue::encode(jsBoolean(lookup == CompactTable::QuickLookup::Found)), nullptr };
@@ -2196,11 +2254,21 @@ JSC_DEFINE_NOEXCEPT_JIT_OPERATION(operationAOTFindCharacters16InMap, int64_t, (J
     return findCharactersInMap(map, characters, length);
 }
 
+template<typename Collection>
+static ALWAYS_INLINE void addToCollection(JSGlobalObject* globalObject, Collection* collection, JSValue key, JSValue value)
+{
+    if (key.isString() && asString(key)->isRope() && collection->hasCompactStorage()) {
+        CompactTable::add(globalObject, collection, key, value);
+        return;
+    }
+    collection->add(globalObject, key, value);
+}
+
 JSC_DEFINE_JIT_OPERATION(operationAOTMapSet, EncodedJSValue, (Instance* instance, JSCell* map, EncodedJSValue lookupKey, EncodedJSValue value))
 {
     AOT_OPERATION_BEGIN(instance, Entry::operationAOTMapSet);
     instance->allocation.compactTableGrowthPlans = CompactTable::growthPlans();
-    uncheckedDowncast<JSMap>(map)->set(globalObject, JSValue::decode(lookupKey), JSValue::decode(value));
+    addToCollection(globalObject, uncheckedDowncast<JSMap>(map), JSValue::decode(lookupKey), JSValue::decode(value));
     OPERATION_RETURN(scope, JSValue::encode(map));
 }
 
@@ -2208,7 +2276,7 @@ JSC_DEFINE_JIT_OPERATION(operationAOTSetAdd, EncodedJSValue, (Instance* instance
 {
     AOT_OPERATION_BEGIN(instance, Entry::operationAOTSetAdd);
     instance->allocation.compactTableGrowthPlans = CompactTable::growthPlans();
-    uncheckedDowncast<JSSet>(set)->add(globalObject, JSValue::decode(lookupKey));
+    addToCollection(globalObject, uncheckedDowncast<JSSet>(set), JSValue::decode(lookupKey), { });
     OPERATION_RETURN(scope, JSValue::encode(set));
 }
 

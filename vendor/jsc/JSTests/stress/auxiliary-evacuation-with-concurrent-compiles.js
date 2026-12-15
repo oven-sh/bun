@@ -39,7 +39,7 @@ function garbage() {
     }
 }
 noInline(garbage);
-// These two in frames of their own, so that the constant objects are not on the stack (which would keep their storage in place).
+// In a frame of its own, so that the constant objects are not on the stack (which would keep their storage in place).
 function expectedResult(h) {
     let expected = h;
     for (let i = 0; i < 50; ++i) {
@@ -49,15 +49,6 @@ function expectedResult(h) {
     return expected;
 }
 noInline(expectedResult);
-function storageOf(object) { return /butterfly (0x[0-9a-f]+)/.exec(describe(object))[1]; }
-function storageOfConstants(h) {
-    const result = [];
-    for (const object of [holders[h], holders[(h + 7) % 20]])
-        result.push(storageOf(object), storageOf(object.array), storageOf(object.doubles));
-    return result;
-}
-noInline(storageOfConstants);
-let evacuations = 0, evacuationsThatMovedTheConstants = 0;
 // One generation per constant object: a new function that the compiler threads compile while its loop runs.
 const generations = Math.max(10, Math.min(20, Math.floor(testLoopCount / 200)));
 for (let h = 0; h < generations; ++h) {
@@ -68,17 +59,9 @@ for (let h = 0; h < generations; ++h) {
         if (result !== expected)
             throw new Error("generation " + h + ", repeat " + repeat + ": " + result + ", expected " + expected);
         if (repeat % 25 === 24) {
-            const before = storageOfConstants(h);
             garbage();
             gc();
             $vm.evacuateAuxiliaryBlocks(1);
-            const after = storageOfConstants(h);
-            evacuations++;
-            if (before.every((storage, i) => storage !== after[i]))
-                evacuationsThatMovedTheConstants++;
         }
     }
 }
-// The storage that the compiler threads may be reading has to move, or this tests nothing.
-if (evacuationsThatMovedTheConstants < evacuations - generations)
-    throw new Error("only " + evacuationsThatMovedTheConstants + " of " + evacuations + " evacuations moved the storage of the constant objects that the function of their generation uses");

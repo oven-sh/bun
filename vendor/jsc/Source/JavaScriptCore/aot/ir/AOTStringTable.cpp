@@ -25,13 +25,19 @@ namespace JSC { namespace AOT { namespace Typed {
 
 static constexpr char32_t minCodePointForLength[] = { 0, 0, 0x80, 0x800, 0x10000 };
 
+std::optional<uint8_t> singleLatin1CharacterOf(std::span<const uint8_t> bytes)
+{
+    static_assert(maxSingleCharacterString == 0xff);
+    if (bytes.size() == 1 && bytes[0] < 0x80)
+        return bytes[0];
+    if (bytes.size() == 2 && (bytes[0] == 0xc2 || bytes[0] == 0xc3) && (bytes[1] & 0xc0) == 0x80)
+        return static_cast<uint8_t>((bytes[0] & 0x3) << 6 | (bytes[1] & 0x3f));
+    return std::nullopt;
+}
+
 bool hasCellOfVM(std::span<const uint8_t> bytes)
 {
-    constexpr size_t maxEncodedSizeOfLatin1Character = 2;
-    if (bytes.size() > maxEncodedSizeOfLatin1Character)
-        return false;
-    Vector<char16_t> units = decodeProgramString(bytes);
-    return units.isEmpty() || (units.size() == 1 && units[0] <= maxSingleCharacterString);
+    return bytes.empty() || singleLatin1CharacterOf(bytes);
 }
 
 Vector<char16_t> decodeProgramString(std::span<const uint8_t> bytes)

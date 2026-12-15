@@ -1,10 +1,10 @@
 # Where this fork's tests differ from upstream's, and why
 
-`JSTests/`, `LayoutTests/js` and the PerformanceTests collections are upstream's tests. This fork changes 136 of them and
+`JSTests/`, `LayoutTests/js` and the PerformanceTests collections are upstream's tests. This fork changes 137 of them and
 three runner scripts. Every change is listed here by the reason for it, so that after an upstream sync a failing test can
 be sorted into one of three piles:
 
-1. **The fork behaves differently on purpose.** Update the expectation. Sections A1–A13 list every such behavior, how to
+1. **The fork behaves differently on purpose.** Update the expectation. Sections A1–A14 list every such behavior, how to
    recognize it in a failure, and the fork code that causes it. If a failure matches one of these and the fork code is
    still there, the test is the thing to change.
 2. **The test cannot pass in a mode or build we run.** Skip it in that mode only, with the reason. Section B.
@@ -192,6 +192,15 @@ Rules for an edit to an upstream test:
   it no longer holds what it was written for: upstream's synchronous compile waits for the thread that the pool promises
   the Wasm class, and here the caller compiles the module. The pool's minimums are upstream's code and have no test here.
 
+### A14. A `var arguments` beside parameter expressions is a variable of its own
+
+- Fork code: the loop over `varDeclarations()` in the constructor of `BytecodeGenerator` for a function. Upstream makes one
+  variable of it and of the `arguments` that the parameters' scope has.
+- Why: the language has two, and the second starts with the value of the first one.
+- How to recognize it: a function that is made in a parameter's default value and reads `arguments` still sees the arguments
+  object after the body has assigned to its `var arguments`.
+- Files (1): `stress/arrow-functions-as-default-parameter-values.js` (one assertion).
+
 ---
 
 ## B. The test cannot pass in a mode or build we run: narrowed, not changed
@@ -265,6 +274,25 @@ Not upstream's: a sync neither brings nor changes them. Most are named `stress/b
 | file | what it holds the engine to |
 |---|---|
 | `stress/bun-async-context-propagation.js` | the embedder's async-context slot is captured when a job is scheduled and current while it runs |
+| `stress/assignment-result-is-written-after-its-store.js` | the variable that takes the result of a compound or chained assignment gets it after the store: `o = (o.c += 1)` stores into the object |
+| `stress/assignment-to-own-name-of-sloppy-function-expression.js` | an assignment to the name of a sloppy function expression, which changes nothing, has its value |
+| `stress/with-binding-deleted-by-unscopables-getter.js` | a binding of `with` that its `@@unscopables` getter deletes reads as undefined in sloppy code |
+| `stress/with-binding-deleted-by-unscopables-getter-loljit.js` | the same with `--useLOLJIT=1` |
+| `stress/string-replace-remove-dense-character.js` | `replace()` removes every occurrence of one character (`appendRangesBetweenOccurrences()` in `runtime/StringPrototypeInlines.h`), in Latin-1 and UTF-16 texts, however close the occurrences are |
+| `stress/eval-in-parameter-expression-declares-in-function.js` | a sloppy `eval()` in a parameter expression declares its variables in the function, outside of the parameters and the body |
+| `stress/eval-that-declares-nothing-beside-parameter-expressions.js` | behind a sloppy `eval()` in the body, a parameter beside parameter expressions is looked up when it is read: it is found, whatever has the same name outside of the function |
+| `stress/super-property-checks-this-first.js` | a `super` property that is written or deleted in front of `super()` throws before its key and its value are evaluated |
+| `stress/proxy-call-throws-in-realm-of-caller.js` | a call of a proxy that cannot be made, and `new` of a host function that is no constructor, throw in the caller's realm |
+| `stress/for-of-and-for-in-check-tdz-of-assigned-variable.js` | `for (x of ...)` and `for (x in ...)` throw where `x` is not initialized yet |
+| `stress/object-literal-duplicate-accessors-keep-key-order.js` | two accessors of one kind and name in a literal or class keep the place of the first one |
+| `stress/object-literal-computed-key-is-converted-before-value.js` | a computed key in a literal becomes a property key before its value is evaluated |
+| `stress/async-function-rejects-when-its-body-is-too-deep.js` | an async function whose body is too deep to generate rejects, and does not throw at its caller |
+| `stress/async-function-called-near-end-of-stack-compiles-later.js` | an async function whose body is too deep to compile where it is first called still compiles when it is called from an empty stack |
+| `stress/instanceof-that-throws-keeps-destination.js` | an `instanceof` that throws after an OSR exit leaves the variable it assigns to alone |
+| `stress/array-pattern-does-not-close-iterator-whose-value-throws.js` | an array pattern does not call `return()` of an iterator whose result throws from `done` or `value` |
+| `stress/class-field-new-target-in-arrow-function.js` | `new.target` in a class field or static block is undefined, also inside an arrow function of global code |
+| `stress/generator-arguments-eval-and-var.js` | `arguments` in a generator or async function is the one of its wrapper, also where only `eval()` asks for it and where the body has a `var arguments` |
+| `stress/var-arguments-beside-parameter-expressions.js` | a `var arguments` beside parameter expressions is a variable of its own that starts as the arguments object (A14) |
 | `wasm/stress/marking-helper-leaves-collection-of-sleeping-agent.js` | a marking helper with nothing to do gives its thread back to the pool of helper threads when its collection has waited `gcHelpersLeaveDelayMS` for a mutator to poll (`SlotVisitor::drainFromShared`): an agent sleeps in `Atomics.wait()` with a collection under way, once with the conn and once behind its collector thread, the pool then runs no helper and is asked for none, a collection of the main heap has helpers, and a module is compiled by more than one thread of the pool. It fails with `--gcHelpersLeaveWhenConductorIsAway=0` |
 | `stress/marking-helper-comes-back-to-its-collection.js` | a helper that left is asked for again where its collection has work (`Collector::recallHelpers`): with `--gcHelpersLeaveDelayMS=0`, a synchronous collection takes more tasks of the pool than it has helpers |
 | `stress/marking-helper-stays-in-its-collection-with-the-leave-off.js` | with `--gcHelpersLeaveWhenConductorIsAway=0` a helper has upstream's lifetime: no task of a helper ends without work, and no collection takes more tasks of the pool than it has helpers |
@@ -305,6 +333,7 @@ Not upstream's: a sync neither brings nor changes them. Most are named `stress/b
 | `stress/regexp-flat-program-texts-behind-runs.js` | a flat program whose start scan is selective (`\/[^\/]*\.log`) looks once for the text that every match holds behind a run without a bound, when its attempts have come 128 units without a match and as many are left: results are those of a search written out by hand, and the bytecode's |
 | `stress/regexp-flat-program-alternative-at-input-end.js` | a flat program of a pattern with an alternative that begins with `$` (`\/name\|$`) still searches for where a match can begin and for the text that the other alternatives hold, and tries the end of the subject last: `(?:R)\|$` finds what R finds, or the end |
 | `stress/regexp-flat-program-start-pair.js` | a flat program of a pattern that begins with a text looks through a subject of 64 units or more for two units of the text, a vector at a time, before it asks its start table: it matches where `indexOf` finds the text |
+| `stress/regexp-flat-program-guarded-loops.js` | the flat program takes the characters that a negative lookahead in a loop cannot begin with as a run (`runOfUnguardedCharacters()` in `yarr/YarrFlatProgramBuilder.cpp`): `(?:(?!\*\/).)*`, and the `(?:(?!(?:^\|\/)\.).)*?` of patterns made from globs |
 | `stress/regexp-image-code-hands-long-searches-over.js` | with `--useRegExpImageMode=1`, in a `jsc` that has the ahead-of-time compiler: the code of a pattern stops after nine turns a unit and 65,537, and the match is made again by the flat programs, which give it up where the JIT does. In a `jsc` without the compiler the option changes nothing, and both runs hold the JIT to the same answers |
 | `stress/switch-string-substring-of-base-widened-by-atomization.js` | a `switch` over strings that reads the characters of a substring in place, in its base, goes by the width that the base has now: atomizing the base may have put an equal 16-bit string in its place since the substring was made (DFG and FTL) |
 | `stress/bun-weak-map-and-set-shrunk-before-eden-collection.js` | the buffer of a `WeakMap` or `WeakSet` counts in the heap's size as it is behind a collection (`WeakMapImpl::reconcileWeakReferencesAtGCEnd`; upstream counts it as the last visit found it), but an eden collection never leaves that size below what the collection before it left: a buffer that shrank stops counting at the next full collection |

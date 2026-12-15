@@ -42,6 +42,7 @@ Reference buildAwaitOfElement(Walker&, Reference element, std::span<const Refere
 bool canWaitForStepOfAsyncGenerator(Walker&);
 std::optional<Reference> buildAwaitOfProtocolCall(Walker&, const BodyValue& site, FunctionID callee, Reference thisValue, Reference closure, std::span<const Reference> held, Origin);
 bool canCallCompilerHelper(Walker&, FunctionID helper);
+bool copyCompilerHelper(Walker&, const BodyValue& operation, FunctionID helper, std::span<const Reference> arguments);
 Reference callCompilerHelper(Walker&, FunctionID helper, std::span<const Reference> arguments, Origin);
 Reference buildStepOfAsyncGenerator(Walker&, Reference generator, Reference sent, std::span<const Reference> held, BuiltinID awaitedCallee, Reference goesByDriver, Origin);
 
@@ -147,9 +148,11 @@ struct ClassSteppedUnseen {
     bool isListForWantOfWord { false };
     bool isGuessedMap { false };
     bool textMayComeInstead { false };
+    bool bytesMayComeInstead { false };
     bool mapMayComeInstead { false };
     LayoutID subclass;
     PropertyKeyID opener;
+    BuiltinName nameOfMethod;
 };
 
 } // namespace
@@ -1243,6 +1246,7 @@ public:
 
         iteration.subclass = stepped.contents == ContentsStepped::List ? stepped.subclass : LayoutID();
         iteration.isStringOrArray = stepped.textMayComeInstead;
+        iteration.isBytesOrArray = stepped.bytesMayComeInstead;
         iteration.isArrayOrMap = stepped.mapMayComeInstead;
 
         BlockID byProtocol = addBlock();
@@ -1277,6 +1281,14 @@ public:
             byIndex[0] = continueIfPristine(iterable, ClassSteppedUnseen { BuiltinClasses::String, ContentsStepped::Text }, neitherTextNorList);
             jumpTo(after, byIndex.span());
             continueIn(neitherTextNorList);
+        }
+        if (iteration.isBytesOrArray) {
+            BlockID neitherBytesNorList = addBlock();
+            Reference bytes = continueIfPristine(iterable, ClassSteppedUnseen { BuiltinClasses::Uint8Array, ContentsStepped::View }, neitherBytesNorList);
+            beginByIndex(bytes, ContentsStepped::View);
+            byIndex[0] = bytes;
+            jumpTo(after, byIndex.span());
+            continueIn(neitherBytesNorList);
         }
         if (iteration.isArrayOrMap) {
             BlockID neitherListNorMap = addBlock();
@@ -1717,10 +1729,10 @@ public:
             const bool passesGeneratorsOn = iteration.wayToStep && m_walker.fileHoldsGenerators() && m_walker.program().at(m_walker.unit().function).isCoroutine();
             const BlockFrequency frequencyOfProtocol = passesGeneratorsOn ? BlockFrequency::Normal : BlockFrequency::Unlikely;
             BlockID byProtocol = addBlock(iteration.isStringOrArray && iteration.contents == ContentsStepped::Text ? BlockFrequency::Normal : frequencyOfProtocol);
-            if (iteration.isStringOrArray && !m_walker.opensGuesses()) {
-                m_whereNeitherTextNorListIsStepped = addBlock();
+            if ((iteration.isStringOrArray || iteration.isBytesOrArray) && !m_walker.opensGuesses()) {
+                m_blockForNeitherKind = addBlock();
                 BlockID holdsOneOfThem = addBlock(BlockFrequency::Unlikely);
-                branch(testType(iteration.list, TypeTable::undefined), m_whereNeitherTextNorListIsStepped, holdsOneOfThem);
+                branch(testType(iteration.list, TypeTable::undefined), m_blockForNeitherKind, holdsOneOfThem);
                 continueIn(holdsOneOfThem);
             }
             list = continueIfIndexedIteration(iteration, byProtocol);
@@ -1783,9 +1795,10 @@ public:
     {
         if (iteration.kind == JSC::IterationKind::Keys)
             return position;
+        const bool isView = iteration.contents == ContentsStepped::View;
         bool restsOnLinksWord = isEffectFree && !iteration.literal && !(isFreshAllocation(m_walker, iteration.list) && isKnownPristine(m_walker, iteration.list));
-        Reference element = elementAt(list, position, isEffectFree, insideLength, iteration.elementsProven, restsOnLinksWord, iteration.listHasNoHoles);
-        if (iteration.kind == JSC::IterationKind::Values && !m_walker.isUnreachable() && !m_walker.hasFailed())
+        Reference element = isView ? elementOfView(list, position, insideLength) : elementAt(list, position, isEffectFree, insideLength, iteration.elementsProven, restsOnLinksWord, iteration.listHasNoHoles);
+        if (iteration.kind == JSC::IterationKind::Values && !isView && !m_walker.isUnreachable() && !m_walker.hasFailed())
             prefetchIteratedElementsAhead(m_walker, list, position);
         if (iteration.kind != JSC::IterationKind::Entries || shouldElideEntryPair || m_walker.isUnreachable())
             return element;
@@ -1892,7 +1905,7 @@ public:
         m_isStepUsedAsIndex = isUsedAsIndex(stepValue);
         m_valueThatStepHandsToArithmeticAlone = stepValue && !m_isStepUsedAsIndex && onlyUserTakesUndefinedForNaNInTypedElements(m_walker, index.value(stepValue)) ? stepValue : ValueID();
         std::optional<PassedTest> insideLength = m_walker.boundsProofAfterComparison(entered.list, inside, length, isInside);
-        Reference given = entered.contents == ContentsStepped::View ? elementOfView(entered.list, inside, insideLength) : stepValueAt(entered, entered.list, inside, isEffectFree, insideLength, entered.isEntryPairElided);
+        Reference given = stepValueAt(entered, entered.list, inside, isEffectFree, insideLength, entered.isEntryPairElided);
         m_valueThatStepHandsToArithmeticAlone = { };
         m_isStepUsedAsIndex = false;
         if (m_walker.isUnreachable() || m_walker.hasFailed())
@@ -2079,11 +2092,11 @@ public:
         jumpTo(after);
 
         continueIn(byProtocol);
-        if (iteration.isStringOrArray) {
-            BlockID neitherTextNorList = addBlock(BlockFrequency::Unlikely);
-            continueIfIndexedIteration(overOtherOfTextAndList(iteration), neitherTextNorList);
+        if (iteration.isStringOrArray || iteration.isBytesOrArray) {
+            BlockID neitherOfTwo = addBlock(BlockFrequency::Unlikely);
+            continueIfIndexedIteration(iterationOverOtherKind(iteration), neitherOfTwo);
             jumpTo(after);
-            continueIn(neitherTextNorList);
+            continueIn(neitherOfTwo);
         }
         if (iteration.isArrayOrMap) {
             BlockID neitherListNorMap = addBlock(BlockFrequency::Unlikely);
@@ -2359,7 +2372,48 @@ public:
         return true;
     }
 
-    bool tryAppendObjectOfProgramInLibrary(Reference array, Reference iterable)
+    bool mayCopyLoopOver(Reference iterable)
+    {
+        FunctionID iteratorMethod = findMethodInSightOfProvenType(m_walker, m_walker.typeOf(iterable), m_walker.types().wellKnownSymbolKey(WellKnownSymbol::Iterator));
+        return iteratorMethod && !m_walker.program().at(iteratorMethod).isCoroutine() && (m_walker.isInLoop() || !m_walker.program().at(m_walker.unit().function).isModuleBody());
+    }
+
+    std::optional<Walker::IndexedIteration> trySplitInLibrary(const BodyValue& open, Reference iterable, ValueID restArray)
+    {
+        TypeArena& types = m_walker.types();
+        FunctionID splits = m_walker.isUnreachable() ? FunctionID() : functionOfIterationHelper(m_walker.program(), IterationHelper::SplitIterable);
+        if (!iterable || !iterable.isValue() || !types.at(m_walker.typeOf(iterable)).isObject() || !types.at(m_walker.typeOf(iterable)).hasOnlyLayouts() || !canCallCompilerHelper(m_walker, splits) || !mayCopyLoopOver(iterable))
+            return std::nullopt;
+        auto makeList = [&] {
+            Draft made = draft(Opcode::NewArray);
+            made.setContents(TypeTable::anything);
+            return build(WTF::move(made));
+        };
+        uint32_t numberOfSteps = *open.as<Opcode::IteratorOpen>().elementCount();
+        Reference taken = makeList();
+        Reference rest = makeList();
+        if (!taken || !rest || !copyCompilerHelper(m_walker, open, splits, std::array { taken, rest, iterable, integer(numberOfSteps) }))
+            return std::nullopt;
+
+        Walker::IndexedIteration steps;
+        steps.list = taken;
+        steps.builtinClass = BuiltinClasses::Array;
+        steps.position = integer(0);
+        steps.stepsOfPatternStandInRow = true;
+        Walker::IndexedIteration pattern;
+        pattern.hasPrecomputedSteps = true;
+        for (uint32_t step = 0; step < numberOfSteps && !m_walker.isUnreachable(); ++step) {
+            Draft read = draft(Opcode::ResultAt);
+            read.setResultsOperand(resumeByIndex(steps, std::nullopt));
+            read.setIndex(static_cast<uint32_t>(IteratorResumeResult::Value));
+            pattern.precomputedSteps.append(build(WTF::move(read)));
+        }
+        pattern.restList = rest;
+        pattern.restArray = restArray;
+        return pattern;
+    }
+
+    bool tryAppendObjectOfProgramInLibrary(const BodyValue& spread, Reference array, Reference iterable)
     {
         FunctionID appends = m_walker.isUnreachable() ? FunctionID() : functionOfIterationHelper(m_walker.program(), IterationHelper::AppendIterable);
         if (!canCallCompilerHelper(m_walker, appends))
@@ -2367,7 +2421,12 @@ public:
         Draft check = draft(Opcode::RequireObjectCoercible);
         check.setValueOperand(iterable);
         check.setNullishAccess(NullishAccess::Spread);
-        callHelper(appends, { array, build(WTF::move(check)) });
+        Reference present = build(WTF::move(check));
+        if (m_walker.isUnreachable())
+            return true;
+        if (mayCopyLoopOver(present) && copyCompilerHelper(m_walker, spread, appends, std::array { array, present }))
+            return true;
+        callHelper(appends, { array, present });
         if (!m_walker.isUnreachable())
             m_walker.state().invalidateHeap();
         return true;
@@ -2718,7 +2777,7 @@ private:
         BuiltinClassID below = stepped.contents == ContentsStepped::View ? classBelowWithTestedStructure(table, stepped.builtinClass) : BuiltinClassID();
         if (!below)
             return false;
-        BuiltinName name = table.nameOf(WellKnownSymbol::Iterator);
+        BuiltinName name = stepped.nameOfMethod ? stepped.nameOfMethod : table.nameOf(WellKnownSymbol::Iterator);
         std::optional<BuiltinID> own = findMemberAboveForIteration(m_walker, table.at(stepped.builtinClass).prototype, name);
         std::optional<BuiltinID> ofBelow = findMemberAboveForIteration(m_walker, table.at(below).prototype, name);
         return own && *own && ofBelow && *ofBelow && table.canonicalID(*own) == table.canonicalID(*ofBelow);
@@ -2855,6 +2914,9 @@ private:
             return believed;
         };
         if (iteration.contents == ContentsStepped::View) {
+            hoistViewMemoryTest(m_walker, list, m_origin);
+            if (m_walker.hasFailed() || m_walker.isUnreachable())
+                return { };
             return heldAgainstMemory([&] {
                 Draft length = draft(Opcode::GetTypedArrayLength);
                 length.setViewOperand(list);
@@ -3217,7 +3279,7 @@ private:
             return;
         }
         std::optional<PassedTest> insideLength = m_walker.boundsProofAfterComparison(list, inside, length, isInside);
-        Reference value = iteration.contents == ContentsStepped::View ? elementOfView(list, inside, insideLength) : stepValueAt(iteration, list, inside, isEffectFree, insideLength, iteration.isEntryPairElided);
+        Reference value = stepValueAt(iteration, list, inside, isEffectFree, insideLength, iteration.isEntryPairElided);
         Reference next = known ? integer(*known + 1) : operatorOnNumbers(Opcode::Increment, inside);
         if (iteration.isEntryPairElided)
             endStepByProtocol(iteration, after, boolean(false), undefined(), next, inside, value);
@@ -3300,22 +3362,26 @@ private:
         continueIn(byValue);
     }
 
-    static Walker::IndexedIteration overOtherOfTextAndList(const Walker::IndexedIteration& iteration)
+    static Walker::IndexedIteration iterationOverOtherKind(const Walker::IndexedIteration& iteration)
     {
         Walker::IndexedIteration other = iteration;
-        bool isOverText = iteration.contents == ContentsStepped::Text;
-        other.builtinClass = isOverText ? BuiltinClasses::Array : BuiltinClasses::String;
-        other.contents = isOverText ? ContentsStepped::List : ContentsStepped::Text;
+        if (iteration.contents != ContentsStepped::List) {
+            other.builtinClass = BuiltinClasses::Array;
+            other.contents = ContentsStepped::List;
+        } else {
+            other.builtinClass = iteration.isBytesOrArray ? BuiltinClasses::Uint8Array : BuiltinClasses::String;
+            other.contents = iteration.isBytesOrArray ? ContentsStepped::View : ContentsStepped::Text;
+        }
         return other;
     }
 
-    void stepOtherOfTextAndList(const Walker::IndexedIteration& iteration, BlockID after)
+    void stepOtherKind(const Walker::IndexedIteration& iteration, BlockID after)
     {
-        BlockID otherwise = std::exchange(m_whereNeitherTextNorListIsStepped, BlockID());
+        BlockID otherwise = std::exchange(m_blockForNeitherKind, BlockID());
         if (!otherwise)
             otherwise = addBlock(BlockFrequency::Unlikely);
         SetForScope asUsualAsText(m_frequencyOfBlocksAdded, iteration.contents == ContentsStepped::Text ? BlockFrequency::Normal : m_frequencyOfBlocksAdded);
-        Walker::IndexedIteration other = overOtherOfTextAndList(iteration);
+        Walker::IndexedIteration other = iterationOverOtherKind(iteration);
         Reference holder = continueIfIndexedIteration(other, otherwise);
         stepByIndex(other, holder, lengthOf(other, holder), false, after);
         continueIn(otherwise);
@@ -3349,11 +3415,13 @@ private:
             endStepByProtocol(iteration, after, stepped.results[0], stepped.results[1], iteration.position);
             return;
         }
-        if (iteration.isStringOrArray)
-            stepOtherOfTextAndList(iteration, after);
+        if (iteration.isStringOrArray || iteration.isBytesOrArray)
+            stepOtherKind(iteration, after);
         if (iteration.isArrayOrMap)
             stepMapInsteadOfList(iteration, after);
         FunctionID stepsForTheOddOne = !iteration.state && iteration.canSkipDoneChecks && m_protocolIsForTheOddOne ? findHelper(IterationHelper::StepIterator) : FunctionID();
+        if (FunctionID stepsForPattern = stepsForTheOddOne && iteration.isOnlyTakenApart ? findHelper(IterationHelper::StepIteratorForPattern) : FunctionID())
+            stepsForTheOddOne = stepsForPattern;
         if (stepsForTheOddOne) {
             Reference stepValue = callHelper(stepsForTheOddOne, { iteration.iterator, iteration.next });
             Draft isClosed = draft(Opcode::IsCollectionIteratorClosedMark);
@@ -4138,7 +4206,7 @@ private:
     Reference m_sentToDelegate;
     bool m_stepsDelegate { false };
     bool m_protocolIsForTheOddOne { false };
-    BlockID m_whereNeitherTextNorListIsStepped;
+    BlockID m_blockForNeitherKind;
     BlockID m_doneBlock;
     ValueID m_valueThatStepHandsToArithmeticAlone;
     bool m_isStepUsedAsIndex { false };
@@ -4375,6 +4443,45 @@ static bool isEntryPairOnlyDestructured(const BodyIndex& index, ValueID open)
     return index.value(pattern).as<Opcode::IteratorOpen>().elementCount() == 2 && stepsOfPatternStandInRow(index, index.value(pattern));
 }
 
+// Nothing that the program could see runs between the step and the pattern.
+static bool isStepTakenApartAtOnce(Walker& walker, const BodyIndex& index, ValueID open)
+{
+    if (!isArrayIteratorProtocolIntact(walker) || !isEntryPairOnlyDestructured(index, open))
+        return false;
+    ValueID step;
+    for (const BodyMentionOfIteration& mention : index.mentionsOfIteration(open)) {
+        if (index.opcodeOf(mention.user) == Opcode::IteratorResume)
+            step = mention.user;
+    }
+    auto isUnseen = [&](const BodyValue& value) {
+        return value.opcode() == Opcode::ResultAt || opcodesThatStateTypes.contains(value.opcode()) || isUnseenBetweenStepsOfPattern(value.opcode());
+    };
+    BodyBlock block = index.block(index.blockOf(step));
+    for (uint32_t number = step.index() + 1; number < block.endOfValues().index(); ++number) {
+        if (!isUnseen(index.value(ValueID(number))))
+            return false;
+    }
+    BodyTerminator terminator = block.terminator();
+    if (terminator.kind() != TerminatorKind::Branch)
+        return false;
+    auto opensPatternAtOnce = [&](BlockID side) {
+        while (index.numberOfIncomingEdges(side) == 1 && !index.isLoopHead(side) && !index.isEnteredByHandlerEdge(side)) {
+            BodyBlock behind = index.block(side);
+            for (BodyValue value : behind.values()) {
+                if (value.opcode() == Opcode::IteratorOpen)
+                    return value.as<Opcode::IteratorOpen>().isDestructuring() && index.stripCasts(value.as<Opcode::IteratorOpen>().iterableOperand()) && index.opcodeOf(index.stripCasts(value.as<Opcode::IteratorOpen>().iterableOperand())) == Opcode::ResultAt && index.value(index.stripCasts(value.as<Opcode::IteratorOpen>().iterableOperand())).operand(0) == step;
+                if (!isUnseen(value))
+                    return false;
+            }
+            if (behind.terminator().kind() != TerminatorKind::Jump || behind.terminator().next().block().index() <= side.index())
+                return false;
+            side = behind.terminator().next().block();
+        }
+        return false;
+    };
+    return opensPatternAtOnce(terminator.taken().block()) || opensPatternAtOnce(terminator.notTaken().block());
+}
+
 bool isListOfEntriesTakenApartAtOnce(Walker& walker, const BodyValue& call)
 {
     Reference called = walker.referenceOf(call.operand(OperandIndex::Call::callee));
@@ -4398,7 +4505,7 @@ bool isListOfEntriesTakenApartAtOnce(Walker& walker, const BodyValue& call)
 
 static bool canElideEntryPair(Walker& walker, const BodyIndex& index, const Walker::IndexedIteration& iteration, ValueID open)
 {
-    bool stepsPairs = (iteration.contents == ContentsStepped::Map && iteration.table) || (iteration.contents == ContentsStepped::List && !iteration.table && !iteration.isStringOrArray);
+    bool stepsPairs = (iteration.contents == ContentsStepped::Map && iteration.table) || iteration.contents == ContentsStepped::View || (iteration.contents == ContentsStepped::List && !iteration.table && !iteration.isStringOrArray && !iteration.isBytesOrArray);
     return stepsPairs && iteration.kind == JSC::IterationKind::Entries && walker.has(Mechanism::TypedOperations) && isArrayIteratorProtocolIntact(walker) && isEntryPairOnlyDestructured(index, open);
 }
 
@@ -4602,6 +4709,7 @@ static bool openDelegatedIteration(Walker& walker, const BodyValue& open)
         if (!tested)
             return false;
         tested->textMayComeInstead = false;
+        tested->bytesMayComeInstead = false;
         tested->mapMayComeInstead = false;
         iteration = builder.openByIndexOrProtocol(iterable, *tested, false, true, true);
         walker.recordSpeculation();
@@ -4876,6 +4984,16 @@ static bool openTypedIteration(Walker& walker, const BodyValue& open)
         }
     }
 
+    if (RestOfPattern rest; !isSurelyAsMade && open.as<Opcode::IteratorOpen>().hasRest() && isArrayIteratorProtocolIntact(walker) && stepsOfPatternStandInRow(index, open, &rest) && rest.array) {
+        std::optional<Walker::IndexedIteration> pattern = builder.trySplitInLibrary(open, iterable, rest.array);
+        if (walker.isUnreachable())
+            return true;
+        if (pattern) {
+            walker.bind(open.id(), walker.addIndexedIteration(WTF::move(*pattern)));
+            return true;
+        }
+    }
+
     WayOfIteration way = findWayOfIteration(index, open.id());
     if (!way.canBeFollowed)
         return false;
@@ -4890,6 +5008,14 @@ static bool openTypedIteration(Walker& walker, const BodyValue& open)
         if (texts && (comparesStepValuesWithCharacters(walker, index, loop, open.id()) || usesStepValuesAsCharacters(walker, index, loop, open.id()))) {
             tested->textMayComeInstead = true;
             walker.count(StatisticID::ArrayIterationsWithStringFallback);
+        }
+    }
+    if (tested && tested->contents == ContentsStepped::List && !tested->subclass && !tested->textMayComeInstead && (tested->isListForWantOfWord || isListInferredFromUseAlone(walker, iterated)) && way.hasSingleStepAtHeader && way.headOfLoopThatSteps && !walker.program().admitsReplacedBuiltins) {
+        TypeID bytes = walker.types().builtinClass(BuiltinClasses::Uint8Array);
+        std::optional<ClassSteppedUnseen> views = walker.types().overlap(walker.typeOf(iterable), bytes) ? findClassSteppedUnseen(walker, bytes) : std::nullopt;
+        if (views && views->contents == ContentsStepped::View && !views->restsOnWatchAboveInstances && usesStepValuesAsNumbers(walker, index, index.loopOf(way.headOfLoopThatSteps), open.id())) {
+            tested->bytesMayComeInstead = true;
+            walker.count(StatisticID::ArrayIterationsWithBytesFallback);
         }
     }
 
@@ -4925,6 +5051,7 @@ static bool openTypedIteration(Walker& walker, const BodyValue& open)
             builder.expectNoStepByProtocol();
         iteration = builder.openByIndexOrProtocol(iterable, *tested, way.stepsStandUnderOwnCleanup || !way.closesStandBelowOnlyStep, way.canSkipDoneChecks);
         iteration.isEntryPairElided = canElideEntryPair(walker, index, iteration, open.id());
+        iteration.isOnlyTakenApart = isStepTakenApartAtOnce(walker, index, open.id());
         walker.recordSpeculation();
     }
     if (!iteration.isProtocolOnly)
@@ -5492,7 +5619,7 @@ bool openLoopOverIteratorThatEngineMakesOfItsOpcodes(Walker& walker, const BodyV
 
     Reference receiver = walker.referenceOf(receiverID);
     std::optional<ClassSteppedUnseen> proven = findClassSteppedUnseen(walker, receiver);
-    bool isAsMadeForGood = proven && receiverStaysAsMadeByLink(walker, call);
+    bool isAsMadeForGood = proven && proven->contents != ContentsStepped::View && receiverStaysAsMadeByLink(walker, call);
     std::optional<ClassSteppedUnseen> tested = isAsMadeForGood ? proven : findClassToTestFor(walker, receiverID, receiver, !!way.headOfLoopThatSteps, read.key());
     if (!isAsMadeForGood && way.headOfLoopThatSteps && !(tested && tested->subclass) && (name == BuiltinNames::values || name == BuiltinNames::keys) && !isReadUnderIndexesInLoop(index, way.headOfLoopThatSteps, receiverID)) {
         std::optional<ClassSteppedUnseen> maps = orMapToTestFor(walker, receiverID, receiver, tested);
@@ -5502,10 +5629,13 @@ bool openLoopOverIteratorThatEngineMakesOfItsOpcodes(Walker& walker, const BodyV
         else
             tested = maps;
     }
-    if (!tested || (tested->contents != ContentsStepped::Map && tested->contents != ContentsStepped::Set && tested->contents != ContentsStepped::List))
+    bool stepsView = tested && tested->contents == ContentsStepped::View && !delegates && hasInlineElementAccess(walker.program().builtins().typedArrayTypeOf(tested->builtinClass));
+    if (!tested || (!stepsView && tested->contents != ContentsStepped::Map && tested->contents != ContentsStepped::Set && tested->contents != ContentsStepped::List))
         return false;
+    if (stepsView)
+        tested->nameOfMethod = name;
     std::optional<JSC::IterationKind> kind = kindOfIterationThatNobodySees(walker, tested->builtinClass, false, name);
-    if (!kind && !isAsMadeForGood && walker.program().admitsReplacedBuiltins) {
+    if (!kind && !isAsMadeForGood && !stepsView && walker.program().admitsReplacedBuiltins) {
         BuiltinID methodThatOpens;
         kind = kindOfIterationThatNobodySees(walker, tested->builtinClass, false, name, MembersBehindWatch::AreAsBuilt, &methodThatOpens);
         restOnWatchAboveInstances(walker, *tested, methodThatOpens, name);
@@ -5530,15 +5660,17 @@ bool openLoopOverIteratorThatEngineMakesOfItsOpcodes(Walker& walker, const BodyV
         iteration.table = builder.tableThatFirstStepBeginsIn(receiver, tested->contents);
         iteration.isAsMadeForGood = true;
         iteration.canSkipDoneChecks = way.canSkipDoneChecks;
+        iteration.isEntryPairElided = !delegates && canElideEntryPair(walker, index, iteration, openID);
     } else {
         builder.setIteratorCall(block.id(), place, placeOfOpen, open.as<Opcode::IteratorOpen>().iterableOperand());
         iteration = builder.openByIndexOrProtocol(receiver, *tested, way.stepsStandUnderOwnCleanup || !way.closesStandBelowOnlyStep, way.canSkipDoneChecks);
         iteration.isEntryPairElided = !delegates && canElideEntryPair(walker, index, iteration, openID);
+        iteration.isOnlyTakenApart = !delegates && isStepTakenApartAtOnce(walker, index, openID);
         walker.recordSpeculation();
     }
     iteration.isDelegating = delegates;
     iteration.inputHead = way.headOfLoopThatSteps;
-    if (iteration.contents == ContentsStepped::List && !delegates)
+    if ((iteration.contents == ContentsStepped::List || iteration.contents == ContentsStepped::View) && !delegates)
         iteration.isDeadAfterLoop = !iteration.isProtocolOnly && way.hasSingleStepAtHeader && (!iteration.hasProtocolFallback || iteration.state || iteration.canSkipDoneChecks);
     if (const LinkedContentsAtOperation* contents = walker.facts().linked().contentsAtOperation(walker.currentFunction(), callID)) {
         if (iteration.table && iteration.contents != ContentsStepped::List) {
@@ -5691,7 +5823,7 @@ static bool appendSpreadOfList(Walker& walker, const BodyValue& spread)
         TypeID proven = iterable.isValue() ? walker.typeOf(iterable) : TypeID();
         bool isGenerator = proven && types.isSubset(proven, types.builtinClass(BuiltinClasses::Generator));
         bool isOfProgram = proven && types.at(proven).hasOnlyLayouts() && !builtinClassBelowType(walker, proven);
-        bool isInLibrary = (isGenerator && builder.tryAppendGeneratorInLibrary(array, iterable)) || (isOfProgram && builder.tryAppendObjectOfProgramInLibrary(array, iterable));
+        bool isInLibrary = (isGenerator && builder.tryAppendGeneratorInLibrary(array, iterable)) || (isOfProgram && builder.tryAppendObjectOfProgramInLibrary(spread, array, iterable));
         if (!isInLibrary)
             builder.appendAllOutOfLine(array, iterable);
     }
@@ -5799,15 +5931,76 @@ const Walker::IndexedIteration* findIndexedArrayIteration(Walker& walker, const 
     return &iteration;
 }
 
-const Walker::IndexedIteration* findDestructuredEntriesIteration(Walker& walker, const BodyIndex& index, const BodyValue& open)
+static ValueID stepTakenApartAt(const BodyIndex& index, const BodyValue& open)
 {
     if (open.opcode() != Opcode::IteratorOpen || !open.as<Opcode::IteratorOpen>().isDestructuring())
-        return nullptr;
+        return { };
     ValueID pair = index.stripCasts(open.as<Opcode::IteratorOpen>().iterableOperand());
     if (!pair || index.isParameter(pair) || index.opcodeOf(pair) != Opcode::ResultAt)
-        return nullptr;
+        return { };
     ValueID step = index.value(pair).operand(0);
-    if (index.isParameter(step))
+    return index.isParameter(step) ? ValueID() : step;
+}
+
+bool takesElidedEntryApart(Walker& walker, const BodyIndex& index, const BodyValue& open)
+{
+    ValueID step = &index == &walker.currentBodyIndex() ? stepTakenApartAt(index, open) : ValueID();
+    ValueID opened = step && index.opcodeOf(step) == Opcode::IteratorResume ? index.value(step).operand(0) : ValueID();
+    Reference state = opened && !index.isParameter(opened) && index.opcodeOf(opened) == Opcode::IteratorOpen ? walker.referenceBoundTo(opened) : Reference();
+    return state && state.isVirtual() && walker.indexedIteration(state).isEntryPairElided;
+}
+
+bool takesEntryOfViewApart(Walker& walker, const BodyIndex& index, const BodyValue& open)
+{
+    ValueID step = stepTakenApartAt(index, open);
+    return step && stepsViewByIndexAlone(walker, index, index.value(step));
+}
+
+static ValueID stepOfEntryWhoseValueIs(const BodyIndex& index, ValueID value)
+{
+    ValueID step = value && !index.isParameter(value) && index.opcodeOf(value) == Opcode::ResultAt ? index.value(value).operand(0) : ValueID();
+    if (!step || index.isParameter(step) || index.opcodeOf(step) != Opcode::IteratorResume || index.value(step).as<Opcode::IteratorResume>().stepIndex() != std::optional<uint32_t>(1))
+        return { };
+    ValueID open = index.value(step).operand(0);
+    return open && !index.isParameter(open) ? stepTakenApartAt(index, index.value(open)) : ValueID();
+}
+
+ValueID findElementOfEntryTakenApart(Walker& walker, const BodyIndex& index, const BodyValue& step)
+{
+    const Walker::IndexedIteration* stepped = findIndexedArrayIteration(walker, index, step, true);
+    if (!stepped || !stepped->isEntryPairElided)
+        return { };
+    for (BlockID member : index.membersOf(index.loopOf(index.blockOf(step.id())))) {
+        for (BodyValue value : index.block(member).values()) {
+            if (value.opcode() == Opcode::ResultAt && value.as<Opcode::ResultAt>().index() == static_cast<uint32_t>(IteratorResumeResult::Value) && stepOfEntryWhoseValueIs(index, value.id()) == step.id())
+                return value.id();
+        }
+    }
+    return { };
+}
+
+bool isElementOfEntryOfView(Walker& walker, const BodyIndex& index, ValueID value)
+{
+    ValueID step = stepOfEntryWhoseValueIs(index, value);
+    return step && stepsViewByIndexAlone(walker, index, index.value(step));
+}
+
+const Walker::IndexedIteration* findIterationThatGivesElement(Walker& walker, const BodyIndex& index, ValueID value)
+{
+    ValueID step = value && !index.isParameter(value) && index.opcodeOf(value) == Opcode::ResultAt ? index.value(value).operand(0) : ValueID();
+    if (!step || index.isParameter(step))
+        return nullptr;
+    if (const Walker::IndexedIteration* stepped = findIndexedArrayIteration(walker, index, index.value(step)))
+        return stepped;
+    ValueID stepOfEntry = stepOfEntryWhoseValueIs(index, value);
+    const Walker::IndexedIteration* stepped = stepOfEntry ? findIndexedArrayIteration(walker, index, index.value(stepOfEntry), true) : nullptr;
+    return stepped && stepped->isEntryPairElided ? stepped : nullptr;
+}
+
+const Walker::IndexedIteration* findDestructuredEntriesIteration(Walker& walker, const BodyIndex& index, const BodyValue& open)
+{
+    ValueID step = stepTakenApartAt(index, open);
+    if (!step)
         return nullptr;
     const Walker::IndexedIteration* stepped = findIndexedArrayIteration(walker, index, index.value(step), true);
     return stepped && stepped->isEntryPairElided ? stepped : nullptr;

@@ -164,6 +164,10 @@ void RepresentationEmitter::generate(const ValueContext& value)
         define(value, emitter<OperatorEmitter>().boxedSum(sum));
         return;
     }
+    if (value.opcode() == Opcode::Box && generator().isOnlyTakenAsNumber(value.id())) [[unlikely]] {
+        define(value, emitter<ConversionEmitter>().boxDouble(in<Number>(converted)));
+        return;
+    }
     if (value.opcode() == Opcode::Box && value.representation() == Representation::JSValue && representationOf(converted) == Representation::Int64 && emitter<ArrayIntrinsicEmitter>().standsBehindTestThatFoundElement(value, { }, converted)) {
         define(value, emitter<ConversionEmitter>().boxInteger(in<Integer>(converted), Range { 0, IndexingHeader::maximumLength - 1 }));
         return;

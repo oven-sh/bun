@@ -22,6 +22,7 @@
 #include "ErrorInstance.h"
 
 #include "AOTErrorMessages.h"
+#include "AOTImage.h"
 #include "AOTStackTrace.h"
 #include "CodeBlock.h"
 #include "CustomGetterSetter.h"
@@ -30,6 +31,7 @@
 #include "IntegrityInlines.h"
 #include "Interpreter.h"
 #include "JSCInlines.h"
+#include "JSObjectVisitInlines.h"
 #include "ParseInt.h"
 #include "StackFrame.h"
 #include "VM.h"
@@ -47,6 +49,16 @@ JSC_DEFINE_CUSTOM_GETTER(errorInstanceMaterializingStackGetter, (JSGlobalObject*
     auto* errorInstance = uncheckedDowncast<ErrorInstance>(JSValue::decode(thisValue));
     errorInstance->materializeErrorInfoIfNeeded(vm);
     return JSValue::encode(errorInstance->getDirect(vm, vm.propertyNames->stack));
+}
+
+unsigned ErrorInstance::inlineCapacityOfStructures()
+{
+    static_assert(OBJECT_OFFSETOF(ErrorInstance, m_inlineStorage) == JSObject::offsetOfInlineStorage());
+#if ENABLE(AOT)
+    return AOT::Image::current() ? maxInlineCapacity : 0;
+#else
+    return 0;
+#endif
 }
 
 ErrorInstance::ErrorInstance(VM& vm, Structure* structure, ErrorType errorType)
@@ -144,7 +156,8 @@ void ErrorInstance::setStackFrames(VM& vm, WTF::Vector<StackFrame>&& stackFrames
     m_stackTrace = WTF::move(stackTrace);
     m_returnAddresses = nullptr;
     // A collection may already have formatted the frames these replace.
-    m_stackString = String();
+    if (m_rareData)
+        m_rareData->stackString = String();
     m_hasErrorInfo = false;
 #if USE(BUN_JSC_ADDITIONS)
     m_stackStringIsFramesOnly = false;
@@ -154,14 +167,46 @@ void ErrorInstance::setStackFrames(VM& vm, WTF::Vector<StackFrame>&& stackFrames
     reportStackTraceMemory(vm);
 }
 
+#if USE(BUN_JSC_ADDITIONS)
+bool ErrorInstance::tryReplaceStackTraceByFramesBelow(VM& vm, JSCell* caller, unsigned limit)
+{
+    ASSERT(!m_errorInfoMaterialized);
+#if ENABLE(AOT)
+    if (!vm.hasCompiledCode())
+        return false;
+    auto* returnAddresses = AOT::tryCaptureStackTraceBelow(vm, this, limit, caller);
+    if (!returnAddresses)
+        return false;
+    {
+        Locker locker { cellLock() };
+        m_stackTrace = nullptr;
+        m_returnAddresses = returnAddresses;
+        if (m_rareData)
+            m_rareData->stackString = String();
+        m_hasErrorInfo = false;
+        m_stackStringIsFramesOnly = false;
+    }
+    vm.writeBarrier(this);
+    return true;
+#else
+    UNUSED_PARAM(vm);
+    UNUSED_PARAM(caller);
+    UNUSED_PARAM(limit);
+    return false;
+#endif
+}
+#endif
+
 size_t ErrorInstance::stackTraceMemorySize() const
 {
     size_t size = 0;
     if (m_stackTrace)
         size += m_stackTrace->sizeInBytes();
-    if (m_capturedStackTrace)
-        size += m_capturedStackTrace->sizeInBytes();
-    if (auto* string = m_stackString.impl())
+    if (!m_rareData)
+        return size;
+    if (m_rareData->capturedStackTrace)
+        size += m_rareData->capturedStackTrace->sizeInBytes();
+    if (auto* string = m_rareData->stackString.impl())
         size += string->sizeInBytes();
     return size;
 }
@@ -194,7 +239,12 @@ void ErrorInstance::visitChildrenImpl(JSCell* cell, Visitor& visitor)
 {
     ErrorInstance* thisObject = uncheckedDowncast<ErrorInstance>(cell);
     ASSERT_GC_OBJECT_INHERITS(thisObject, info());
-    Base::visitChildren(thisObject, visitor);
+    typename Visitor::DefaultMarkingViolationAssertionScope assertionScope(visitor);
+    JSCell::visitChildren(thisObject, visitor);
+    if (Structure* structure = thisObject->visitButterfly(visitor)) {
+        if (unsigned storageSize = structure->inlineSize())
+            visitor.appendValuesHidden(thisObject->inlineStorage(), storageSize);
+    }
     if (size_t reportedInKB = thisObject->m_reportedStackTraceMemoryInKB.load(std::memory_order_relaxed)) [[unlikely]]
         visitor.reportExtraMemoryVisited(reportedInKB * KB);
     if (!thisObject->m_returnAddresses)
@@ -218,8 +268,8 @@ size_t ErrorInstance::estimatedSize(JSCell* cell, VM& vm)
     if (errorInstance->m_returnAddresses)
         size += errorInstance->m_returnAddresses->sizeInBytes();
 #endif
-    if (!errorInstance->m_stackString.isEmpty())
-        size += errorInstance->m_stackString.impl()->costDuringGC();
+    if (errorInstance->m_rareData && !errorInstance->m_rareData->stackString.isEmpty())
+        size += errorInstance->m_rareData->stackString.impl()->costDuringGC();
 
     return Base::estimatedSize(cell, vm) + size;
 }
@@ -294,7 +344,7 @@ void ErrorInstance::captureStackTrace(VM& vm, JSGlobalObject* globalObject, size
 
 void ErrorInstance::finishCreation(VM& vm, const String& message, JSValue cause, SourceAppender appender, RuntimeType type, bool useCurrentFrame, JSCell* subclassCaller)
 {
-    Base::finishCreation(vm);
+    Base::Base::finishCreation(vm);
     ASSERT(inherits(info()));
 
     m_sourceAppender = appender;
@@ -345,7 +395,7 @@ void ErrorInstance::finishCreation(VM& vm, const String& message, JSValue cause,
 
 void ErrorInstance::finishCreation(VM& vm, const String& message, JSValue cause, JSCell* owner, CallLinkInfo* callLinkInfo)
 {
-    Base::finishCreation(vm);
+    Base::Base::finishCreation(vm);
     ASSERT(inherits(info()));
 
     std::unique_ptr<Vector<StackFrame>> stackTrace = getStackTrace(vm, this, /* useCurrentFrame */ true, owner, callLinkInfo);
@@ -366,17 +416,18 @@ void ErrorInstance::finishCreation(VM& vm, const String& message, JSValue cause,
 
 void ErrorInstance::finishCreation(VM& vm, String&& message, LineColumn lineColumn, String&& sourceURL, String&& stackString, String&& cause)
 {
-    Base::finishCreation(vm);
+    Base::Base::finishCreation(vm);
     ASSERT(inherits(info()));
 
-    m_lineColumn = lineColumn;
-    m_sourceURL = WTF::move(sourceURL);
+    RareData& rareData = ensureRareData();
+    rareData.lineColumn = lineColumn;
+    rareData.sourceURL = WTF::move(sourceURL);
 
     {
         Locker locker { cellLock() };
-        m_stackString = WTF::move(stackString);
+        rareData.stackString = WTF::move(stackString);
     }
-    m_hasErrorInfo = !m_stackString.isNull();
+    m_hasErrorInfo = !rareData.stackString.isNull();
 
     if (!message.isNull())
         putDirect(vm, vm.propertyNames->message, jsString(vm, WTF::move(message)), static_cast<unsigned>(PropertyAttribute::DontEnum));
@@ -388,7 +439,7 @@ void ErrorInstance::finishCreation(VM& vm, String&& message, LineColumn lineColu
 
 void ErrorInstance::finishCreationForEmbedderError(VM& vm)
 {
-    Base::finishCreation(vm);
+    Base::Base::finishCreation(vm);
     ASSERT(inherits(info()));
 
     std::unique_ptr<Vector<StackFrame>> stackTrace = getStackTrace(vm, this, /* useCurrentFrame */ true);
@@ -408,17 +459,18 @@ void ErrorInstance::setErrorInfoForEmbedderError(LineColumn lineColumn, String&&
 {
     VM& vm = this->vm();
     ASSERT(!m_errorInfoMaterialized);
-    ASSERT(!m_capturedStackTrace);
+    ASSERT(!m_rareData || !m_rareData->capturedStackTrace);
 
     {
         Locker locker { cellLock() };
         m_stackTrace = nullptr;
         m_returnAddresses = nullptr;
     }
-    m_lineColumn = lineColumn;
-    m_sourceURL = WTF::move(sourceURL);
-    m_stackString = WTF::move(stackString);
-    m_hasErrorInfo = !m_stackString.isNull();
+    RareData& rareData = ensureRareData();
+    rareData.lineColumn = lineColumn;
+    rareData.sourceURL = WTF::move(sourceURL);
+    rareData.stackString = WTF::move(stackString);
+    m_hasErrorInfo = !rareData.stackString.isNull();
 #if USE(BUN_JSC_ADDITIONS)
     m_stackStringIsFramesOnly = false;
 #endif
@@ -530,12 +582,12 @@ void ErrorInstance::reconcileWeakReferencesAtGCEnd(VM& vm, CollectionScope)
     // get caught in a trace.
     // Since the frames are weak, a dead one means the trace can no longer be reconstructed, so
     // materialize it into strings while it is still readable.
-    if (m_capturedStackTrace && hasUnmarkedFrame(vm, *m_capturedStackTrace)) {
+    if (m_rareData && m_rareData->capturedStackTrace && hasUnmarkedFrame(vm, *m_rareData->capturedStackTrace)) {
         DeferGCForAWhile deferGC(vm);
-        String stackString = Interpreter::stackTraceAsString(vm, *m_capturedStackTrace);
+        String stackString = Interpreter::stackTraceAsString(vm, *m_rareData->capturedStackTrace);
         Locker locker { cellLock() };
-        m_stackString = WTF::move(stackString);
-        m_capturedStackTrace->clear();
+        m_rareData->stackString = WTF::move(stackString);
+        m_rareData->capturedStackTrace->clear();
         updateReportedStackTraceMemory();
     }
 
@@ -561,15 +613,16 @@ void ErrorInstance::computeErrorInfo(VM& vm, bool allocationAllowed)
 
     if (m_stackTrace && !m_stackTrace->isEmpty()) {
         auto& fn = vm.onComputeErrorInfo();
+        RareData& rareData = ensureRareData();
         WTF::String stackString;
         if (fn) {
             if (!m_stackPropertyProvidedByCapturedStackTrace) {
                 // Possibly the end of a collection: the hook formats the frames, and stackWithHeader() prepends the header.
-                stackString = fn(vm, *m_stackTrace.get(), m_lineColumn.line, m_lineColumn.column, m_sourceURL);
+                stackString = fn(vm, *m_stackTrace.get(), rareData.lineColumn.line, rareData.lineColumn.column, rareData.sourceURL);
                 m_stackStringIsFramesOnly = true;
             }
         } else {
-            getLineColumnAndSource(vm, m_stackTrace.get(), m_lineColumn, m_sourceURL);
+            getLineColumnAndSource(vm, m_stackTrace.get(), rareData.lineColumn, rareData.sourceURL);
             if (!m_stackPropertyProvidedByCapturedStackTrace)
                 stackString = Interpreter::stackTraceAsString(vm, *m_stackTrace.get());
         }
@@ -578,9 +631,9 @@ void ErrorInstance::computeErrorInfo(VM& vm, bool allocationAllowed)
         {
             Locker locker { cellLock() };
             m_stackTrace = nullptr;
-            // Otherwise m_stackString is the captured stack trace's, if a collection had to format it.
+            // Otherwise the string is the captured stack trace's, if a collection had to format it.
             if (!m_stackPropertyProvidedByCapturedStackTrace)
-                m_stackString = WTF::move(stackString);
+                rareData.stackString = WTF::move(stackString);
             updateReportedStackTraceMemory();
         }
 
@@ -625,15 +678,18 @@ bool ErrorInstance::materializeErrorInfoIfNeeded(VM& vm)
         m_errorInfoMaterialized = true;
         DeferGCForAWhile deferGC(vm);
 
+        RareData temporaryData;
+        RareData& rareData = m_rareData || m_errorType == ErrorType::SyntaxError ? ensureRareData() : temporaryData;
+
         JSValue stack;
         if (!m_stackPropertyProvidedByCapturedStackTrace)
-            stack = fn(vm, *m_stackTrace.get(), m_lineColumn.line, m_lineColumn.column, m_sourceURL, this);
+            stack = fn(vm, *m_stackTrace.get(), rareData.lineColumn.line, rareData.lineColumn.column, rareData.sourceURL, this);
 
         {
             Locker locker { cellLock() };
             m_stackTrace->clear();
             m_stackTrace = nullptr;
-            m_stackString = String();
+            rareData.stackString = String();
             updateReportedStackTraceMemory();
         }
 
@@ -641,10 +697,10 @@ bool ErrorInstance::materializeErrorInfoIfNeeded(VM& vm)
 
         // An error has these from the start, so one with immutable properties still gets them. No JavaScript runs from here on.
         AllowLazyMaterializationOfImmutableProperties allowMaterialization(vm);
-        putDirect(vm, vm.propertyNames->line, jsNumber(m_lineColumn.line), attributes);
-        putDirect(vm, vm.propertyNames->column, jsNumber(m_lineColumn.column), attributes);
-        if (!m_sourceURL.isEmpty())
-            putDirect(vm, vm.propertyNames->sourceURL, jsString(vm, WTF::move(m_sourceURL)), attributes);
+        putDirect(vm, vm.propertyNames->line, jsNumber(rareData.lineColumn.line), attributes);
+        putDirect(vm, vm.propertyNames->column, jsNumber(rareData.lineColumn.column), attributes);
+        if (!rareData.sourceURL.isEmpty())
+            putDirect(vm, vm.propertyNames->sourceURL, jsString(vm, WTF::move(rareData.sourceURL)), attributes);
 
         if (!m_stackPropertyProvidedByCapturedStackTrace)
             putDirect(vm, vm.propertyNames->stack, stack, attributes);
@@ -656,22 +712,23 @@ bool ErrorInstance::materializeErrorInfoIfNeeded(VM& vm)
     computeErrorInfo(vm, true);
 
     if (m_hasErrorInfo) {
+        RareData& rareData = ensureRareData();
         auto attributes = static_cast<unsigned>(PropertyAttribute::DontEnum);
 
         {
             // An error has these from the start, so one with immutable properties still gets them. No JavaScript runs inside.
             AllowLazyMaterializationOfImmutableProperties allowMaterialization(vm);
-            putDirect(vm, vm.propertyNames->line, jsNumber(m_lineColumn.line), attributes);
-            putDirect(vm, vm.propertyNames->column, jsNumber(m_lineColumn.column), attributes);
-            if (!m_sourceURL.isEmpty())
-                putDirect(vm, vm.propertyNames->sourceURL, jsString(vm, WTF::move(m_sourceURL)), attributes);
+            putDirect(vm, vm.propertyNames->line, jsNumber(rareData.lineColumn.line), attributes);
+            putDirect(vm, vm.propertyNames->column, jsNumber(rareData.lineColumn.column), attributes);
+            if (!rareData.sourceURL.isEmpty())
+                putDirect(vm, vm.propertyNames->sourceURL, jsString(vm, WTF::move(rareData.sourceURL)), attributes);
         }
 
         if (!m_stackPropertyProvidedByCapturedStackTrace) {
             WTF::String stackString;
             {
                 Locker locker { cellLock() };
-                stackString = WTF::move(m_stackString);
+                stackString = WTF::move(rareData.stackString);
                 updateReportedStackTraceMemory();
             }
             // The value is made before the scope opens: stackWithHeader() reads this error's name and message.
@@ -713,14 +770,15 @@ bool ErrorInstance::materializeErrorInfoIfNeeded(VM& vm, PropertyName propertyNa
 
 bool ErrorInstance::trySaveCapturedStackTraceForLazyMaterialization(VM& vm, Vector<StackFrame>& stackTrace)
 {
-    bool needsPlaceholder = !m_capturedStackTrace;
+    bool needsPlaceholder = !m_rareData || !m_rareData->capturedStackTrace;
     if (needsPlaceholder && (isValidOffset(getDirectOffset(vm, vm.propertyNames->stack)) || !isStructureExtensible()))
         return false;
     auto capturedStackTrace = makeUnique<Vector<StackFrame>>(WTF::move(stackTrace));
     {
         Locker locker { cellLock() };
-        m_capturedStackTrace = WTF::move(capturedStackTrace);
-        m_stackString = String();
+        RareData& rareData = ensureRareData();
+        rareData.capturedStackTrace = WTF::move(capturedStackTrace);
+        rareData.stackString = String();
     }
     if (needsPlaceholder)
         putDirectCustomAccessor(vm, vm.propertyNames->stack, CustomGetterSetter::create(vm, errorInstanceMaterializingStackGetter, nullptr), PropertyAttribute::DontEnum | PropertyAttribute::CustomValue);
@@ -731,15 +789,15 @@ bool ErrorInstance::trySaveCapturedStackTraceForLazyMaterialization(VM& vm, Vect
 
 bool ErrorInstance::materializeCapturedStackPropertyIfSaved(VM& vm)
 {
-    if (!m_capturedStackTrace)
+    if (!m_rareData || !m_rareData->capturedStackTrace)
         return false;
 
     std::unique_ptr<Vector<StackFrame>> capturedStackTrace;
     String stackString;
     {
         Locker locker { cellLock() };
-        capturedStackTrace = WTF::move(m_capturedStackTrace);
-        stackString = WTF::move(m_stackString);
+        capturedStackTrace = WTF::move(m_rareData->capturedStackTrace);
+        stackString = WTF::move(m_rareData->stackString);
         updateReportedStackTraceMemory();
     }
     if (stackString.isNull()) {

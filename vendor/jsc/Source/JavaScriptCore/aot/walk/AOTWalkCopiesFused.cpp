@@ -8,6 +8,7 @@
 
 #if ENABLE(AOT)
 
+#include "AOTLinkTables.h"
 #include "AOTEffectsDeclared.h"
 #include "AOTEffectsOfOperations.h"
 #include "AOTIRProgram.h"
@@ -102,6 +103,8 @@ static bool isValueOfProgramInCopiesFused(const Walker& walker, Reference value)
 bool buildCopyWithWhatFollowsOfItsOpcodes(Walker& walker, const BodyValue& copy)
 {
     if (copy.opcode() != Opcode::CopyObject || !walker.has(Mechanism::TypedOperations))
+        return false;
+    if (walker.facts().linked().recordsMadeByCopy(walker.currentFunction(), copy.id()))
         return false;
     auto operation = copy.as<Opcode::CopyObject>();
     if (operation.assigns() || !operation.excludedKeys().isEmpty() || !operation.excludedOperands().empty())

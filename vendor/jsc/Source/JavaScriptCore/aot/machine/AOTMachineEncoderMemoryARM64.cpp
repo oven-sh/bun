@@ -53,6 +53,23 @@ static AddressForm makeMemoryAddressEncodableARM64(Encoder& encoder, const Addre
         if (isMemoryOffsetEncodableARM64(width, address.offset))
             return address;
 
+        constexpr unsigned logBytesPerPage = 12;
+        constexpr int32_t offsetInPage = (1 << logBytesPerPage) - 1;
+        int32_t rest = address.offset & offsetInPage;
+        int32_t pages = address.offset >> logBytesPerPage;
+        if (isUInt12(std::abs(pages)) && isMemoryOffsetEncodableARM64(width, rest)) {
+            AddressForm inPage;
+            inPage.kind = AddressForm::BaseOffset;
+            inPage.base = encoder.m_jit.getCachedMemoryTempRegisterIDAndInvalidate();
+            inPage.offset = rest;
+            RELEASE_ASSERT(address.base != inPage.base);
+            if (pages < 0)
+                encoder.m_jit.m_assembler.sub<64>(inPage.base, address.base, UInt12(-pages), logBytesPerPage);
+            else
+                encoder.m_jit.m_assembler.add<64>(inPage.base, address.base, UInt12(pages), logBytesPerPage);
+            return inPage;
+        }
+
         AddressForm indexed;
         indexed.kind = AddressForm::BaseIndex;
         indexed.base = address.base;
@@ -185,7 +202,9 @@ static void emitInstanceWordLoadARM64(Encoder& encoder, const Operation* load, C
         return;
 
     case Width16:
-        emitMemoryLoadARM64(encoder.m_jit, load, materializeInstanceWordAddressARM64(encoder, symbol), destination);
+        relocations.loadInstanceHalfword(symbol, instanceGPR, destination.gpr());
+        if (load->opcode() == Load16S)
+            encoder.m_jit.signExtend16To32(destination.gpr(), destination.gpr());
         return;
 
     case Width32:
@@ -218,7 +237,7 @@ static void emitInstanceWordStoreARM64(Encoder& encoder, Width width, StoreSourc
         return;
 
     case Width16:
-        emitMemoryStoreARM64(encoder.m_jit, width, source, materializeInstanceWordAddressARM64(encoder, symbol));
+        relocations.storeInstanceHalfword(symbol, source.gpr, instanceGPR);
         return;
 
     case Width32:

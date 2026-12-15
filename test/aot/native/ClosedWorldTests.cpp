@@ -17,7 +17,6 @@ static constexpr Flags runsText = refusesOriginals | Flags { ImageFlag::AdmitsUn
 static constexpr Flags runsModuleFromOutside = refusesOriginals | Flags { ImageFlag::AdmitsUnknownJavaScript, ImageFlag::LoadsModulesByName, ImageFlag::AllowsLibrarySource, ImageFlag::LetsGlobalObjectGo };
 static constexpr Flags loadsCodeFromOutside = runsModuleFromOutside | Flags { ImageFlag::LoadsCodeOutsideImage };
 static constexpr Flags runsTextThatLoadsCode = isHardenedBuild ? runsText : loadsCodeFromOutside;
-static constexpr Flags showsWaysBetweenModuleObjects = refusesOriginals | Flags { ImageFlag::ShowsWaysBetweenModuleObjects };
 
 #define AOT_APPLY_EVALUATOR_TEXT R"IR(function f1 name="apply" parameters=[{type=anything}] results=[{type=anything}] {
   b0(v0: anything):
@@ -391,30 +390,6 @@ static void testOriginalOfModuleOfRunTimeIsOriginalOfNoFile()
     });
 }
 
-#define AOT_TAKES_MAIN_MODULE_AS_VALUE(flagsOfMain) R"IR(module m0 path="/app/main.cjs" displayPath="main.cjs" kind=CommonJs flags=[)IR" flagsOfMain R"IR(] body=f0
-entry module=m0
-function f0 name="main" module=m0 )IR" AOT_COMMONJS_SIGNATURE R"IR(    v0 = ModuleBuiltin builtin=ModuleRequire module=m0
-    v1 = PropGet v0 key="main"
-    v2 = Builtin builtin=GlobalThis
-    v3 = PropGet v2 key="print" [isFreeName]
-    v4 = Call v3, -, v1
-    Return
-}
-)IR"_s
-
-static constexpr ASCIILiteral takesMainModuleAsFrontEndSays = AOT_TAKES_MAIN_MODULE_AS_VALUE("CachesEvaluationError, ReachesModuleObjects");
-static constexpr ASCIILiteral takesMainModuleBehindFrontEnd = AOT_TAKES_MAIN_MODULE_AS_VALUE("CachesEvaluationError");
-
-// Whoever holds a module object has its _compile(), which runs a text.
-static void testOnlyFrontEndSaysWhetherWaysBetweenModuleObjectsAreShown()
-{
-    checkImageFlags({
-        { takesMainModuleAsFrontEndSays, runsTextThatLoadsCode | showsWaysBetweenModuleObjects },
-        { takesMainModuleBehindFrontEnd, runsTextThatLoadsCode },
-        { takesMainModuleAsFrontEndSays, loadsCodeFromOutside | showsWaysBetweenModuleObjects, { "admit=Inspector"_s, "exclude=CodeOutsideImage"_s } },
-    });
-}
-
 std::span<const NativeTest> bunClosedWorldTests()
 {
     static constexpr NativeTest tests[] = {
@@ -425,7 +400,6 @@ std::span<const NativeTest> bunClosedWorldTests()
         { "closed-world/flags/excluded-text-leaves-the-program-closed"_s, testExcludedTextLeavesTheProgramClosed },
         { "closed-world/flags/mock-of-a-module-of-the-run-time-is-a-mock-of-no-file"_s, testMockOfModuleOfRunTimeIsMockOfNoFile },
         { "closed-world/flags/original-of-a-module-of-the-run-time-is-the-original-of-no-file"_s, testOriginalOfModuleOfRunTimeIsOriginalOfNoFile },
-        { "closed-world/flags/only-the-front-end-says-whether-ways-between-module-objects-are-shown"_s, testOnlyFrontEndSaysWhetherWaysBetweenModuleObjectsAreShown },
     };
     return tests;
 }

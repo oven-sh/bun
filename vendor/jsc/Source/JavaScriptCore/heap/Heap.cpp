@@ -2469,7 +2469,8 @@ void Heap::sweepAndClearCachesInEpilogue()
         cache->age(m_lastCollectionScope && m_lastCollectionScope.value() == CollectionScope::Full ? CollectionScope::Full : CollectionScope::Eden);
 
     if (m_lastCollectionScope && m_lastCollectionScope.value() == CollectionScope::Full) {
-        vm().jsonCache().clearStrings();
+        if (JSONCache* cache = vm().jsonCacheIfUsed())
+            cache->clearStrings();
         // Compiled code reads these tables itself. They have a fixed size, so what they keep is bounded.
         if (!Options::runsCompiledImage())
             vm().numericStrings.clearOnGarbageCollection();
@@ -2479,7 +2480,8 @@ void Heap::sweepAndClearCachesInEpilogue()
     vm().nonLatin1SingleCharacterStringCache.clear();
     if (auto* cache = vm().stringSplitCache())
         cache->clear();
-    vm().jsonCache().clearJSStrings();
+    if (JSONCache* cache = vm().jsonCacheIfUsed())
+        cache->clearJSStrings();
 
     // Drop the old buffers of strings no stack refers to. No GCOwnedDataScope can be reading them, and a
     // compiler thread that read one has since stopped at a safepoint, so it no longer holds it.

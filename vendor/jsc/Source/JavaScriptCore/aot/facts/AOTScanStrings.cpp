@@ -38,13 +38,19 @@ struct ModulesNamedInScanStrings {
 
 } // anonymous namespace
 
-void notePathsOfModulesReadInScan(const BodyValue& value, SummaryBeingMade& summary)
+void notePathsOfModulesReadInScan(const Program& program, const BodyValue& value, SummaryBeingMade& summary)
 {
     Opcode opcode = value.opcode();
     if (!opcodesThatNameModulesInScanStrings.contains(opcode) || opcodesThatGoByNumbersOfModulesInScanStrings.contains(opcode))
         return;
     if (opcode == Opcode::ImportModule && !value.as<Opcode::ImportModule>().optionsOperand())
         return;
+    // Code outside the image sees who requires it. See planModuleEvaluation() for other modules.
+    if (opcode == Opcode::RequireModule) {
+        ModuleID required = value.as<Opcode::RequireModule>().module();
+        if (required && program.at(required).kind != ModuleKind::External)
+            return;
+    }
     ModulesNamedInScanStrings named { summary.modulesWhosePathIsRead };
     value.forEachReference(named);
 }

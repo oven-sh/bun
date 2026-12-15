@@ -4667,6 +4667,10 @@ else
     const CalleeFrameAtEntry = -CallerFrameAndPCSize
 end
 
+# Compiled code calls these too, where no bytecode is left to run, so they lie beside the trampolines.
+endSectionPart()
+section "trampolines"
+
 global _llint_aot_char_code_at_thunk
 _llint_aot_char_code_at_thunk:
     loadi CalleeFrameAtEntry + ArgumentCountIncludingThis + LowWordOffset[sp], t0
@@ -5391,6 +5395,9 @@ _llint_aot_set_add_thunk:
     addInThunk(constexpr JSSetType, 1, macro (value) move ValueEmpty, value end, .setAddHostFunction)
 .setAddHostFunction:
     jmp _llint_native_call_trampoline
+
+endSectionPart()
+section "bytecode"
 end
 
 if not C_LOOP

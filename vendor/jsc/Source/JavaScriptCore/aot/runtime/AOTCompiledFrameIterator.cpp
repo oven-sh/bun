@@ -408,15 +408,14 @@ bool Modules::isHostRequestStale() const
     VM& vm = *m_instance.vm;
     if (!vm.topCallFrame)
         return false;
-    bool isInterpreted = false;
-    bool isCompiledCodeEnteredSince = false;
+    bool isCodeEnteredSince = false;
     StackVisitor::visit(vm.topCallFrame, vm, [&](auto& visitor) {
         if constexpr (std::remove_cvref_t<decltype(visitor)>::visitsCompiledFrames) {
             if (visitor->isCompiledFrame()) {
                 const CompiledFrame& frame = visitor->compiledFrame();
                 if (frame.visibility != TraceVisibility::Visible)
                     return IterationStatus::Continue;
-                isCompiledCodeEnteredSince = m_currentHostRequest.wasMadeBeforeEntering(frame.callFrame);
+                isCodeEnteredSince = m_currentHostRequest.wasMadeBeforeEntering(frame.callFrame);
                 return IterationStatus::Done;
             }
         }
@@ -428,7 +427,7 @@ bool Modules::isHostRequestStale() const
         case StackVisitor::Frame::CodeType::Eval:
         case StackVisitor::Frame::CodeType::Module:
         case StackVisitor::Frame::CodeType::Global:
-            isInterpreted = true;
+            isCodeEnteredSince = m_currentHostRequest.wasMadeBeforeEntering(visitor->callFrame());
             return IterationStatus::Done;
         case StackVisitor::Frame::CodeType::Native:
         case StackVisitor::Frame::CodeType::Wasm:
@@ -436,7 +435,7 @@ bool Modules::isHostRequestStale() const
         }
         RELEASE_ASSERT_NOT_REACHED();
     });
-    return isInterpreted || isCompiledCodeEnteredSince;
+    return isCodeEnteredSince;
 }
 
 CompiledFrameIterator::CompiledFrameIterator(VM& vm, const Cursor& cursor, bool calleeWasEntered)
@@ -874,7 +873,7 @@ static SampledTop sampledTopAtReturnSite(const Image& image, const CodeLocation&
 static SUPPRESS_ASAN std::optional<SampledTop> findTopWithoutFrameRecord(const Image& image, const SampledRegisters& registers, const CodeLocation& top, const SuspendedThreadStack& stack)
 {
     const ImageFrame& frame = image.frameOf(top.function);
-    if (frame.hasFrameRecord() || !stack.contains(registers.stackPointer))
+    if (frame.hasFrameRecord() || !stack.contains(static_cast<void* const*>(registers.stackPointer)))
         return std::nullopt;
     uintptr_t stackPointer = std::bit_cast<uintptr_t>(registers.stackPointer);
     std::array<uintptr_t, 2> candidates { stackPointer + frame.frameSizeInBytes(), stackPointer - sizeof(void*) };
@@ -891,7 +890,7 @@ static SUPPRESS_ASAN std::optional<SampledTop> findTopWithoutFrameRecord(const I
 static SUPPRESS_ASAN SampledTop findTopInCompiledCode(const Image& image, const SampledRegisters& registers, const CodeLocation& top, const SuspendedThreadStack& stack)
 {
     SampledTop result { static_cast<CallFrame*>(registers.framePointer), registers.pc, nullptr };
-    if (!stack.contains(registers.framePointer))
+    if (!stack.containsRecordOf(result.callFrame))
         return result;
     if (top.kind == CodeKind::Function) {
         if (auto topWithoutFrameRecord = findTopWithoutFrameRecord(image, registers, top, stack))
@@ -900,7 +899,7 @@ static SUPPRESS_ASAN SampledTop findTopInCompiledCode(const Image& image, const 
     auto* record = static_cast<const CallerFrameAndPC*>(registers.framePointer);
     const void* callReturnAddress = removeReturnAddressSignature(registers.linkRegister);
     if (!isARM64())
-        callReturnAddress = stack.contains(registers.stackPointer) ? *static_cast<void* const*>(registers.stackPointer) : nullptr;
+        callReturnAddress = stack.contains(static_cast<void* const*>(registers.stackPointer)) ? *static_cast<void* const*>(registers.stackPointer) : nullptr;
     if (!callReturnAddress || callReturnAddress == removeReturnAddressSignature(record->returnPC))
         return result;
     CodeLocation caller = image.locate(callReturnAddress);
@@ -1006,7 +1005,7 @@ static SUPPRESS_ASAN std::optional<FrameAtSite> findFrameWithRecordAt(const Imag
 
 static SUPPRESS_ASAN std::optional<SampledTop> findCallerOfCodeWithoutFrameRecord(const Image& image, const SuspendedThreadStack& stack, const void* stackPointer, CallFrame* frameRecord, const CodeLocation& returnSite, const void* returnAddress)
 {
-    if (!isX86_64() || !stack.contains(stackPointer))
+    if (!isX86_64() || !stack.contains(static_cast<void* const*>(stackPointer)))
         return std::nullopt;
     CalleeOfCall callee = findCalleeOfCallEndingAt(image, returnSite, returnAddress);
     if (!callee.mayBeFunction)
@@ -1036,13 +1035,13 @@ static SUPPRESS_ASAN std::optional<SampledTop> findTopBelowNativeCode(const Imag
 {
     auto* frame = static_cast<CallFrame*>(registers.framePointer);
     const void* linkRegister = removeReturnAddressSignature(registers.linkRegister);
-    if (linkRegister && stack.contains(frame)
+    if (linkRegister && stack.containsRecordOf(frame)
         && removeReturnAddressSignature(reinterpret_cast<const CallerFrameAndPC*>(frame)->returnPC) != linkRegister
         && image.locate(linkRegister).runsCompiledCode())
         return SampledTop { frame, linkRegister, nullptr };
     const void* pc = registers.pc;
     const void* endOfFrameBelow = registers.stackPointer;
-    while (stack.contains(frame)) {
+    while (stack.containsRecordOf(frame)) {
         auto* record = reinterpret_cast<const CallerFrameAndPC*>(frame);
         const void* returnAddress = removeReturnAddressSignature(record->returnPC);
         CodeLocation returnSite = image.locate(returnAddress);
@@ -1139,7 +1138,11 @@ static CallSiteCache::Entry createFunctionEntry(const Image& image, InlineFrameR
         return countShownFrames(image, reader, entry.code, entry.site, filter, innermostIsTailDeleted);
     };
     entry.shownFrameCount = countFrames(ShownFrameFilter(true), entry.site.isTailCall());
+    bool isOfPlainSite = !entry.site.isTailCall() && !entry.namesTailCallingBuiltin;
+    entry.isOfPlainCall = isOfPlainSite && !entry.site.isConstruct();
+    entry.isOfPlainConstruction = isOfPlainSite && entry.site.isConstruct() && !entry.namesConstructedCallee;
     entry.shownFrameCountOnTop = std::min<uint16_t>(countFrames(ShownFrameFilter(false), false), CallSiteCache::Entry::tooManyFramesToCount);
+    entry.isShownAlikeOnTop = entry.shownFrameCount && entry.shownFrameCount == entry.shownFrameCountOnTop;
     if (entry.site.isTailCall())
         entry.shownFrameCountOnTopBehindTailCall = std::min<uint16_t>(countFrames(ShownFrameFilter(false), true), CallSiteCache::Entry::tooManyFramesToCount);
     return entry;

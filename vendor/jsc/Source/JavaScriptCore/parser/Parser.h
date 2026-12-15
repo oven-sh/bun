@@ -739,7 +739,8 @@ public:
         if (m_usesEval)
             setInnerArrowFunctionUsesEval();
         
-        if (usedVariablesContains(m_vm.propertyNames->arguments.impl()))
+        UniquedStringImpl* arguments = m_vm.propertyNames->arguments.impl();
+        if (usedVariablesContains(arguments) && !m_declaredVariables.contains(arguments) && !m_lexicalVariables.contains(arguments))
             setInnerArrowFunctionUsesArguments();
     }
 
@@ -1326,6 +1327,8 @@ private:
         // When reaching the top level scope (it can be non ordinary function scope), we return it.
         return scope;
     }
+
+    bool declaresArgumentsVariable(Scope* scope) { return scope->declaredVariables().contains(m_vm.propertyNames->arguments.impl()); }
 
     // Walk to the closest scope that has its own `arguments` binding (or the top-level
     // scope). Arrow functions and lexical scopes are transparent for `arguments`.

@@ -26,6 +26,7 @@
 #include "config.h"
 #include "SyntheticModuleRecord.h"
 
+#include "AOTRemovableFeature.h"
 #include "ArgList.h"
 #include "BuiltinNames.h"
 #include "JSCInlines.h"
@@ -308,7 +309,7 @@ SyntheticModuleRecord* SyntheticModuleRecord::parseJSONModule(JSGlobalObject* gl
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    JSValue result = JSONParseWithException(globalObject, sourceCode.view());
+    JSValue result = callRemovable<RemovableFeature::JSONParse, RemovedFeatureStub::Throw, JSONParseWithException>(globalObject, sourceCode.view());
     RETURN_IF_EXCEPTION(scope, { });
 
     RELEASE_AND_RETURN(scope, SyntheticModuleRecord::tryCreateDefaultExportSyntheticModule(globalObject, moduleLoader, moduleKey, result, SourceProviderSourceType::JSON));

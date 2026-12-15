@@ -332,7 +332,7 @@ CellPointer ArrayAllocationEmitter::newLiteralAsWritten(const ValueContext& valu
         if (std::optional<EmptyArray> emptyArray = emptyArrayWithPushCapacity(value.block(), value.id()))
             return callNewEmptyArray(value, *emptyArray);
     }
-    if (length == 1 && form.kind == ArrayStorage::Contiguous && !hasPropertyRoom && isFirstOfGroup(value)) {
+    if (length == 1 && form.kind == ArrayStorage::Contiguous && !hasPropertyRoom && (isFirstOfGroup(value) || generator().pushesOnto(value.id()))) {
         build().statistics().count(StatisticID::ArrayLiteralsAllocatedWithCapacity);
         Boxed element = boxElements<Boxed>(generator(), value, elements)[0];
         return CellPointer(callStub(value, arrayLiteralToGrow(), { element.value() }).first);

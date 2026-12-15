@@ -38,6 +38,7 @@ public:
     LValue joinWords(LValue firstPair, LValue secondPair);
     LValue computeIntegers(Opcode, unsigned lanes, LValue left, LValue right);
     LValue shiftWords(bool isLeft, LValue words, unsigned amount);
+    LValue compareWords(LValue left, LValue right);
     LValue reduceWords(Opcode, LValue words);
     LValue sumsOfPairs(LValue words);
 

@@ -121,6 +121,7 @@ const listColumns: ReadonlySet<string> = new Set<keyof EntryColumns>([
   "loads",
   "callsFunctions",
   "nativeSymbols",
+  "symbolsInPropertyTables",
   "marks",
 ]);
 const flagColumns = [
@@ -272,14 +273,19 @@ function pristineTestOf(builder: ModelBuilder, { name, columns }: ClassDeclarati
 }
 
 const isCellTypeOfTypedArray = (jsType: string) =>
-  typedArrayTypes.some(type => type !== "NotTypedArray" && type !== "TypeDataView" && jsType === `${type.slice(4)}ArrayType`);
+  typedArrayTypes.some(
+    type => type !== "NotTypedArray" && type !== "TypeDataView" && jsType === `${type.slice(4)}ArrayType`,
+  );
 
 function declareClasses({ builder, sorted }: EntryContext): void {
   for (const { declaration, source } of select(sorted, "Class")) {
     const { name, columns } = declaration;
     if (builder.isLeftOut(declaration.path)) continue;
     if (columns.cellTypeIsShared && (columns.jsType === undefined || instanceTestOf(columns) !== "None")) {
-      builder.problems.add(source, `the class ${name} shares the type of its cells, so it names that type and no other test`);
+      builder.problems.add(
+        source,
+        `the class ${name} shares the type of its cells, so it names that type and no other test`,
+      );
     }
     const builtinClass: MutableClass = {
       id: -1,
@@ -305,7 +311,8 @@ function declareClasses({ builder, sorted }: EntryContext): void {
       namesDefinedOnNewInstances:
         columns.namesDefinedOnNewInstances?.map(text => builder.internComponent(text)) ?? null,
       constructorOnlyReadsPrototypeOfNewTarget: columns.constructorOnlyReadsPrototypeOfNewTarget ?? false,
-      constructorAdder: columns.constructorAdder === undefined ? null : builder.internComponent(columns.constructorAdder),
+      constructorAdder:
+        columns.constructorAdder === undefined ? null : builder.internComponent(columns.constructorAdder),
       slots: [],
       stateHeap: columns.stateHeap ?? null,
       types: [],
@@ -319,7 +326,11 @@ function declareClasses({ builder, sorted }: EntryContext): void {
     const parentName = declaration.columns.extends;
     if (parentName !== undefined) builtinClass.parent = builder.resolveClass(parentName, source);
     const { parent } = builtinClass;
-    if (parent !== null && builder.writtenClassOf(parent).declaration.columns.cellTypeIsShared && builtinClass.jsType !== parent.jsType) {
+    if (
+      parent !== null &&
+      builder.writtenClassOf(parent).declaration.columns.cellTypeIsShared &&
+      builtinClass.jsType !== parent.jsType
+    ) {
       builder.problems.add(
         source,
         `the class ${builtinClass.token} stands below ${parent.token}, whose instances share the cell type ${parent.jsType}, and names ${builtinClass.jsType}`,
@@ -562,7 +573,9 @@ function checkPropertyOverObject(
   const made = structural.find(({ declaration }) => isObjectKind(declaration.kind));
   if (made === undefined) return;
   for (const { declaration, source } of declared) {
-    const holdsAnything = declaration.signatures.some(({ mode, result }) => mode === "Get" && result.type === "Anything");
+    const holdsAnything = declaration.signatures.some(
+      ({ mode, result }) => mode === "Get" && result.type === "Anything",
+    );
     if (declaration.kind !== "DataProperty" || !holdsAnything) continue;
     builder.problems.add(
       source,
@@ -654,7 +667,9 @@ function mergeMembers(
     };
     const result = resultsByConstruction.get(signature.mode);
     const hasUninformativeResult = signature.result.type === "Anything" && signature.result.freshness === undefined;
-    return result === undefined || !hasUninformativeResult || signature.isUndeclared ? signature : { ...signature, result };
+    return result === undefined || !hasUninformativeResult || signature.isUndeclared
+      ? signature
+      : { ...signature, result };
   };
   for (const { declaration, source } of handWrittenFirst) {
     if (declaration.isOwnPropertyOfInstances) addFlag(builtin, "IsOwnPropertyOfInstances");
@@ -1044,8 +1059,11 @@ function finishEntries(context: EntryContext): void {
     }
     if (holder !== null && holder === compilerHelpers) addFlag(builtin, "IsCompilerHelper");
     builtin.isAddedAtFirstRead =
-      columnOf(builder, builtin, "addedAtFirstRead") === true && holder !== null && !holder.flags.includes("IsGlobalObject");
-    builtin.isAddedAsEnumerable = builtin.isAddedAtFirstRead && columnOf(builder, builtin, "addedAsEnumerable") === true;
+      columnOf(builder, builtin, "addedAtFirstRead") === true &&
+      holder !== null &&
+      !holder.flags.includes("IsGlobalObject");
+    builtin.isAddedAsEnumerable =
+      builtin.isAddedAtFirstRead && columnOf(builder, builtin, "addedAsEnumerable") === true;
     const isConstructorOfClass = builtin.kind === "Constructor" && holder?.kind === "Prototype";
     const laidWith = (isConstructorOfClass ? builtin.sameObjectAs : null) ?? builtin;
     builtin.canBeListed = columnOf(builder, builtin, "canBeListed") ?? laidWith.origin !== "Engine";

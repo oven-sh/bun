@@ -57,6 +57,7 @@ JSObject* createBuiltinWithoutPathError(JSGlobalObject*);
 JSObject* createBuiltinNotCompiledError(JSGlobalObject*, const String& builtin);
 JSObject* createBuiltinBehindTargetOfEventNotCompiledError(JSGlobalObject*, const String& builtin);
 JSObject* createBuiltinFunctionNotCompiledError(JSGlobalObject*, const String& functionName);
+JSObject* createBuiltinNotCompiledIntoTestRunError(JSGlobalObject*, const String& builtin);
 JSObject* createBuiltinsNotCompiledError(JSGlobalObject*, std::span<const String> builtins);
 JSObject* createExternalModuleNotLoadedError(JSGlobalObject*, const String& path);
 enum class IsCompiledFile : bool { No, Yes };

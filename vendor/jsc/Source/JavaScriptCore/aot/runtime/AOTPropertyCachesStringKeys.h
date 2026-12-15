@@ -562,6 +562,8 @@ private:
         return CompactTable::hasCharacters<Latin1Character>(impl, characters) ? candidate : nullptr;
     }
     JSString* findAmongEqualHashes(const uint64_t* pair, std::span<const Latin1Character>) const;
+    JSString* makeTextOfInt32(VM&, int32_t);
+    bool beginIntegerKeys();
     bool cacheIntegerKey(uint32_t integer, JSString* key);
     size_t removeDeadCachedKeys(VM&);
     size_t removeDeadKeysByParts(VM&);

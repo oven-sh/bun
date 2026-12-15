@@ -19,6 +19,7 @@
 #include "JSGlobalObject.h"
 #include "JSPromise.h"
 #include "JSPromiseCombinatorsGlobalContext.h"
+#include "JSPromiseReaction.h"
 #include "MicrotaskQueue.h"
 #include <wtf/ScopedLambda.h>
 
@@ -155,16 +156,18 @@ void generatePromiseThen(StubAssembler& jit)
     const GPRReg otherHandler = jit.allocateScratch(isOnFulfilled ? StubRegister::A3 : StubRegister::A2);
     const GPRReg word = jit.allocateScratch(StubRegister::A5);
     const GPRReg other = otherHandler;
-    const auto kind = isOnFulfilled ? JSPromise::InlineReactionKind::FulfillHandler : JSPromise::InlineReactionKind::RejectHandler;
-    const uint64_t reactionBits = (static_cast<uint64_t>(JSPromise::isHandledFlag) | static_cast<uint64_t>(kind) << JSPromise::inlineReactionKindShift) << promiseFlagsShift;
+    const JobRegisters job { jit.allocateScratch(StubRegister::T9), given, jit.allocateScratch(StubRegister::T12), word };
+    const auto kindOfReaction = isOnFulfilled ? JSPromise::InlineReactionKind::FulfillHandler : JSPromise::InlineReactionKind::RejectHandler;
+    const uint64_t reactionBits = (static_cast<uint64_t>(JSPromise::isHandledFlag) | static_cast<uint64_t>(kindOfReaction) << JSPromise::inlineReactionKindShift) << promiseFlagsShift;
     RELEASE_ASSERT(promise == operationArgumentGPR(1) && derived == operationArgumentGPR(4) && handler == operationArgumentGPR(isOnFulfilled ? 2 : 3));
     RELEASE_ASSERT(noOverlap(promise, handler, derived, otherHandler, word, given, instanceGPR));
+    RELEASE_ASSERT(noOverlap(promise, handler, derived, other, job.queue, job.slot, job.next, job.scratch, instanceGPR));
 
     JumpList needsOperation;
     JumpList takesNoInlineReaction;
     Jump capturesNothing = emitBranchIfTracksNoAsyncContext(jit, other);
     emitLoadCurrentAsyncContext(jit, other);
-    needsOperation.append(jit.branch64(CCallHelpers::NotEqual, other, TrustedImm64(JSValue::ValueUndefined)));
+    Jump hasAsyncContext = jit.branch64(CCallHelpers::NotEqual, other, TrustedImm64(JSValue::ValueUndefined));
     capturesNothing.link(&jit);
     emitBranchUnlessHolds(jit, awaitedTakesInlineReaction, { InvalidGPRReg, promise, word, other }, takesNoInlineReaction);
     needsOperation.append(branchIfBarrierIsNeeded(jit, promise, other));
@@ -176,9 +179,8 @@ void generatePromiseThen(StubAssembler& jit)
     jit.returnToCaller();
 
     takesNoInlineReaction.link(&jit);
+    Label isNotPending = jit.label();
     if (isOnFulfilled) {
-        const JobRegisters job { jit.allocateScratch(StubRegister::T9), given, jit.allocateScratch(StubRegister::T12), word };
-        RELEASE_ASSERT(noOverlap(promise, handler, derived, other, job.queue, job.slot, job.next, job.scratch, instanceGPR));
         emitBranchUnlessHolds(jit, awaitedIsFulfilled, { InvalidGPRReg, promise, word, other }, needsOperation);
         emitReserveJob(jit, job, needsOperation);
         jit.store64(derived, argumentOfJob(job.slot, 0));
@@ -191,8 +193,6 @@ void generatePromiseThen(StubAssembler& jit)
         jit.move(derived, given);
         jit.returnToCaller();
     } else {
-        const JobRegisters job { jit.allocateScratch(StubRegister::T9), given, jit.allocateScratch(StubRegister::T12), word };
-        RELEASE_ASSERT(noOverlap(promise, handler, derived, other, job.queue, job.slot, job.next, job.scratch, instanceGPR));
         emitBranchUnlessHolds(jit, awaitedIsFulfilled, { InvalidGPRReg, promise, word, other }, needsOperation);
         emitReserveJob(jit, job, needsOperation);
         jit.store64(derived, argumentOfJob(job.slot, 0));
@@ -204,6 +204,52 @@ void generatePromiseThen(StubAssembler& jit)
         emitPublishJob(jit, InternalMicrotask::PromiseResolveWithoutHandlerJob, JSPromise::Status::Fulfilled, job);
         jit.move(derived, given);
         jit.returnToCaller();
+    }
+
+    hasAsyncContext.link(&jit);
+    {
+        JumpList isSettled;
+        emitBranchUnlessHolds(jit, awaitedTakesInlineReaction, { InvalidGPRReg, promise, word, other }, isSettled);
+        needsOperation.append(branchIfBarrierIsNeeded(jit, promise, other));
+
+        constexpr unsigned kind = static_cast<unsigned>(InlineAllocation::FullPromiseReaction);
+        const GPRReg reaction = job.queue;
+        const GPRReg allocator = job.next;
+        jit.loadPtr(Address(instanceGPR, AOT_INSTANCE_OFFSET(allocation.inlineAllocations[kind].allocator)), allocator);
+        needsOperation.append(jit.branchTestPtr(CCallHelpers::Zero, allocator));
+        auto refill = allocateCellWithLateRefill(jit, reaction, allocator, other, needsOperation);
+        jit.load64(Address(instanceGPR, AOT_INSTANCE_OFFSET(allocation.inlineAllocations[kind].header)), other);
+        jit.store64(other, Address(reaction));
+        jit.store64(derived, Address(reaction, JSPromiseReaction::offsetOfPromise()));
+        jit.store64(TrustedImm32(0), Address(reaction, JSPromiseReaction::offsetOfNext()));
+        jit.store64(handler, Address(reaction, isOnFulfilled ? JSFullPromiseReaction::offsetOfOnFulfilled() : JSFullPromiseReaction::offsetOfOnRejected()));
+        jit.move(TrustedImm64(JSValue::ValueUndefined), other);
+        jit.store64(other, Address(reaction, isOnFulfilled ? JSFullPromiseReaction::offsetOfOnRejected() : JSFullPromiseReaction::offsetOfOnFulfilled()));
+        emitLoadCurrentAsyncContext(jit, other);
+        jit.store64(other, Address(reaction, JSFullPromiseReaction::offsetOfContext()));
+        fenceAfterAllocation(jit);
+        jit.or64(reaction, word);
+        jit.or64(TrustedImm64(static_cast<int64_t>(promiseIsHandledBits)), word);
+        jit.store64(word, Address(promise, JSPromise::offsetOfPacked()));
+        jit.move(derived, given);
+        jit.returnToCaller();
+        emitLateRefill(jit, refill, needsOperation);
+
+        if (isOnFulfilled) {
+            isSettled.link(&jit);
+            emitBranchUnlessHolds(jit, awaitedIsFulfilled, { InvalidGPRReg, promise, word, other }, needsOperation);
+            emitReserveJob(jit, job, needsOperation);
+            jit.store64(derived, argumentOfJob(job.slot, 0));
+            jit.store64(handler, argumentOfJob(job.slot, 1));
+            jit.load64(Address(promise, JSPromise::offsetOfSlot()), other);
+            jit.store64(other, argumentOfJob(job.slot, 2));
+            emitLoadCurrentAsyncContext(jit, other);
+            jit.store64(other, argumentOfJob(job.slot, 3));
+            emitPublishJob(jit, InternalMicrotask::PromiseReactionJob, JSPromise::Status::Fulfilled, job, promiseReactionJobAsyncContextFlag);
+            jit.move(derived, given);
+            jit.returnToCaller();
+        } else
+            isSettled.linkTo(isNotPending, &jit);
     }
 
     needsOperation.link(&jit);
@@ -350,6 +396,7 @@ static void emitFulfillPromiseWithoutBarrier(StubAssembler& jit, GPRReg promise,
     isFulfilled.append(jit.jump());
 
     hasNoHandler.link(&jit);
+    Jump hasReactionCell = jit.branch32(CCallHelpers::Equal, other, TrustedImm32(static_cast<int32_t>(JSPromise::isHandledFlag)));
     jit.and32(TrustedImm32(~static_cast<int32_t>(JSPromise::inlineReactionMicrotaskMask | JSPromise::inlineReactionAsyncContextFlag)), other);
     needsEngine.append(jit.branch32(CCallHelpers::NotEqual, other, TrustedImm32(flagsOfReaction(JSPromise::InlineReactionKind::InternalMicrotask))));
     emitReserveJob(jit, job, needsEngine);
@@ -378,6 +425,35 @@ static void emitFulfillPromiseWithoutBarrier(StubAssembler& jit, GPRReg promise,
     jit.store64(other, Address(job.slot, QueuedTask::offsetOfDispatcher()));
     settle();
     jit.store64(job.next, Address(job.queue, MicrotaskQueue::offsetOfEnd()));
+    isFulfilled.append(jit.jump());
+
+    hasReactionCell.link(&jit);
+    emitLoadReactionCell(jit, word, other);
+    needsEngine.append(jit.branchIfNotType(other, JSFullPromiseReactionType));
+    needsEngine.append(jit.branchTest64(CCallHelpers::NonZero, Address(other, JSPromiseReaction::offsetOfNext())));
+    needsEngine.append(jit.branchTest8(CCallHelpers::Zero, Address(other, JSCell::typeInfoFlagsOffset()), TrustedImm32(static_cast<int32_t>(TypeInfoPerCellBit))));
+    emitReserveJob(jit, job, needsEngine);
+    jit.load64(Address(promise, JSPromise::offsetOfPacked()), word);
+    emitLoadReactionCell(jit, word, other);
+    jit.load64(Address(other, JSPromiseReaction::offsetOfPromise()), word);
+    jit.store64(word, argumentOfJob(job.slot, 0));
+    jit.load64(Address(other, JSFullPromiseReaction::offsetOfOnFulfilled()), word);
+    Jump passesValueOn = jit.branch64(CCallHelpers::Equal, word, TrustedImm64(JSValue::ValueUndefined));
+    jit.store64(word, argumentOfJob(job.slot, 1));
+    jit.store64(value, argumentOfJob(job.slot, 2));
+    jit.load64(Address(other, JSFullPromiseReaction::offsetOfContext()), word);
+    jit.store64(word, argumentOfJob(job.slot, 3));
+    settle();
+    emitPublishJob(jit, InternalMicrotask::PromiseReactionJob, JSPromise::Status::Fulfilled, job, promiseReactionJobAsyncContextFlag);
+    isFulfilled.append(jit.jump());
+
+    passesValueOn.link(&jit);
+    jit.store64(value, argumentOfJob(job.slot, 1));
+    jit.move(TrustedImm64(JSValue::ValueUndefined), other);
+    jit.store64(other, argumentOfJob(job.slot, 2));
+    jit.store64(TrustedImm32(0), argumentOfJob(job.slot, 3));
+    settle();
+    emitPublishJob(jit, InternalMicrotask::PromiseResolveWithoutHandlerJob, JSPromise::Status::Fulfilled, job);
     isFulfilled.link(&jit);
 }
 

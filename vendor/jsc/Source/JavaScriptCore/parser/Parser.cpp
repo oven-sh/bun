@@ -329,7 +329,7 @@ std::expected<typename Parser<LexerType>::ParseInnerResult, String> Parser<Lexer
     scope->finalizeLexicalEnvironment();
 
     if (isGeneratorWrapperParseMode(parseMode) || isAsyncFunctionOrAsyncGeneratorWrapperParseMode(parseMode)) {
-        if (scope->usedVariablesContains(m_vm.propertyNames->arguments.impl()))
+        if (scope->usesEval() || scope->usedVariablesContains(m_vm.propertyNames->arguments.impl()))
             context.propagateArgumentsUse();
     }
 
@@ -579,6 +579,7 @@ template <class TreeBuilder> TreeSourceElements Parser<LexerType>::parseGenerato
     info.startOffset = parametersStart;
 
     SuperBinding bodySuperBinding = m_superBinding;
+    bool bodyDeclaresArguments = false;
     {
         AutoPopScope generatorBodyScope(this, pushScope());
 
@@ -591,8 +592,11 @@ template <class TreeBuilder> TreeSourceElements Parser<LexerType>::parseGenerato
         SyntaxChecker generatorFunctionContext(const_cast<VM&>(m_vm), m_lexer.get());
         failIfFalse(parseSourceElements(generatorFunctionContext, mode), "Cannot parse the body of a generator");
         bodySuperBinding = adjustSuperBindingForBaseConstructor(ConstructorKind::None, m_superBinding, SourceParseMode::GeneratorBodyMode, generatorBodyScope.scope());
+        bodyDeclaresArguments = declaresArgumentsVariable(generatorBodyScope.scope());
         popScope(generatorBodyScope, TreeBuilder::NeedsFreeVariableInfo);
     }
+    if (bodyDeclaresArguments)
+        currentScope()->useVariable(m_vm.propertyNames->arguments.impl(), false);
     info.body = context.createFunctionMetadata(startLocation, tokenLocation(), functionStart, functionNameStart, parametersStart, implementationVisibility(), lexicallyScopedFeatures(), ConstructorKind::None, bodySuperBinding, info.parameterCount, SourceParseMode::GeneratorBodyMode, false);
 
     // The body is parsed as its own source, so the current token is EOF; the closing brace is the
@@ -621,6 +625,7 @@ template <class TreeBuilder> TreeSourceElements Parser<LexerType>::parseAsyncFun
     SetForScope innerParseMode(m_parseMode, bodyParseMode);
 
     bool bodyUsesAwait = false;
+    bool bodyDeclaresArguments = false;
     SuperBinding bodySuperBinding = m_superBinding;
     SavePoint bodySavePoint = createSavePoint(context);
     {
@@ -644,6 +649,8 @@ template <class TreeBuilder> TreeSourceElements Parser<LexerType>::parseAsyncFun
         bodyUsesAwait = asyncFunctionBodyScope->usesAwait();
         if (bodyUsesAwait)
             bodySuperBinding = adjustSuperBindingForBaseConstructor(ConstructorKind::None, m_superBinding, bodyParseMode, asyncFunctionBodyScope.scope());
+
+        bodyDeclaresArguments = declaresArgumentsVariable(asyncFunctionBodyScope.scope());
 
         // When body doesn't use await, we'll inline it directly in the wrapper.
         // In this case, there's no body function, so we don't need to track closed variables
@@ -669,6 +676,9 @@ template <class TreeBuilder> TreeSourceElements Parser<LexerType>::parseAsyncFun
             return parseArrowFunctionSingleExpressionBodySourceElements(context);
         return parseSourceElements(context, mode);
     }
+
+    if (bodyDeclaresArguments && bodyParseMode != SourceParseMode::AsyncArrowFunctionBodyMode)
+        currentScope()->useVariable(m_vm.propertyNames->arguments.impl(), false);
 
     // Full async function path (has await) - create body function with generator parameters.
     auto sourceElements = context.createSourceElements();
@@ -713,6 +723,7 @@ template <class TreeBuilder> TreeSourceElements Parser<LexerType>::parseAsyncGen
     SourceParseMode parseMode = SourceParseMode::AsyncGeneratorBodyMode;
     SetForScope innerParseMode(m_parseMode, parseMode);
     SuperBinding bodySuperBinding = m_superBinding;
+    bool bodyDeclaresArguments = false;
     {
         AutoPopScope asyncFunctionBodyScope(this, pushScope());
 
@@ -732,8 +743,11 @@ template <class TreeBuilder> TreeSourceElements Parser<LexerType>::parseAsyncGen
                 failIfFalse(parseSourceElements(syntaxChecker, mode), "Cannot parse the body of async function");
         }
         bodySuperBinding = adjustSuperBindingForBaseConstructor(ConstructorKind::None, m_superBinding, parseMode, asyncFunctionBodyScope.scope());
+        bodyDeclaresArguments = declaresArgumentsVariable(asyncFunctionBodyScope.scope());
         popScope(asyncFunctionBodyScope, TreeBuilder::NeedsFreeVariableInfo);
     }
+    if (bodyDeclaresArguments)
+        currentScope()->useVariable(m_vm.propertyNames->arguments.impl(), false);
     info.body = context.createFunctionMetadata(startLocation, tokenLocation(), functionStart, functionNameStart, parametersStart, implementationVisibility(), lexicallyScopedFeatures(), ConstructorKind::None, bodySuperBinding, info.parameterCount, parseMode, isArrowFunctionBodyExpression);
 
     // The body is parsed as its own source, so the current token is EOF; the closing brace is the
@@ -2818,6 +2832,8 @@ template <class TreeBuilder> bool Parser<LexerType>::parseFunctionInfo(TreeBuild
     });
     if (!nonLocalCapturesFromParameterExpressions.isEmpty())
         parentScope->collectFreeVariablesFrom(functionScope.scope(), TreeBuilder::NeedsFreeVariableInfo);
+    if (functionScope->isArrowFunction() && nonLocalCapturesFromParameterExpressions.contains(m_vm.propertyNames->arguments.impl()))
+        functionScope->setInnerArrowFunctionUsesArguments();
 
     auto performParsingFunctionBody = [&] {
         return parseFunctionBody(context, syntaxChecker, startLocation, functionStart, functionNameStart, parametersStart, constructorKind, expectedSuperBinding, functionBodyType, functionInfo.parameterCount);
@@ -4526,6 +4542,7 @@ template <class TreeBuilder> TreeExpression Parser<LexerType>::parseAwaitExpress
     ASSERT(isAsyncFunctionParseMode(sourceParseMode()) || isModuleParseMode(sourceParseMode()));
     ASSERT(m_parserState.functionParsePhase != FunctionParsePhase::Parameters);
     ASSERT(!m_parserState.classFieldInitMasksAsync);
+    failIfStackOverflow();
     JSTokenLocation location(tokenLocation());
     JSTextPosition divotStart = tokenStartPosition();
     next();
@@ -5644,7 +5661,8 @@ template <class TreeBuilder> TreeExpression Parser<LexerType>::parseMemberExpres
                 semanticFailIfFalse(!closestOrdinaryFunctionScope->isGlobalCode() || isFunctionEvalContextType || isClassFieldInitializer, "new.target is not valid inside arrow functions in global code");
                 currentScope()->setInnerArrowFunctionUsesNewTarget();
             }
-            base = context.createNewTargetExpr(location);
+            bool belongsToClassElement = isClassFieldInitializer || (currentScope()->isStaticBlock() && closestOrdinaryFunctionScope->containingScope());
+            base = belongsToClassElement ? context.createNewTargetExprOfClassElement(location) : context.createNewTargetExpr(location);
             newCount--;
             next();
         } else {

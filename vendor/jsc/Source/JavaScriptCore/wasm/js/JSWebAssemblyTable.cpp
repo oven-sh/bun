@@ -28,6 +28,7 @@
 
 #if ENABLE(WEBASSEMBLY)
 
+#include "AOTRemovableFeature.h"
 #include "ExceptionScope.h"
 #include "JSCInlines.h"
 #include "JSString.h"
@@ -58,14 +59,16 @@ JSWebAssemblyTable::JSWebAssemblyTable(VM& vm, Structure* structure, Ref<Wasm::T
 {
 }
 
-void JSWebAssemblyTable::destroy(JSCell* cell)
+NEVER_INLINE void JSWebAssemblyTable::destroy(JSCell* cell)
 {
+    JSC_REMOVABLE_DEFINITION(WebAssembly, &JSWebAssemblyTable::destroy);
     static_cast<JSWebAssemblyTable*>(cell)->JSWebAssemblyTable::~JSWebAssemblyTable();
 }
 
 template<typename Visitor>
 void JSWebAssemblyTable::visitChildrenImpl(JSCell* cell, Visitor& visitor)
 {
+    JSC_REMOVABLE_DEFINITION(WebAssembly, static_cast<void (*)(JSCell*, Visitor&)>(&JSWebAssemblyTable::visitChildren));
     JSWebAssemblyTable* thisObject = uncheckedDowncast<JSWebAssemblyTable>(cell);
     ASSERT_GC_OBJECT_INHERITS(thisObject, info());
 

@@ -26,6 +26,7 @@
 #include "AOTOperationScope.h"
 #include "AOTPropertyCachesStringKeys.h"
 #include "AOTQuotedStringCache.h"
+#include "AOTRemovableFeature.h"
 #include "AOTRopeCharacters.h"
 #include "AOTRuntimeReporter.h"
 #include "AOTSlotRepresentation.h"
@@ -55,6 +56,7 @@
 #include <bit>
 #include <compare>
 #include <span>
+#include <string_view>
 #include <tuple>
 #include <wtf/SIMDHelpers.h>
 #include <wtf/SIMDUTF.h>
@@ -152,7 +154,23 @@ static ALWAYS_INLINE size_t reverseFindCharacter(const CharacterType* characters
 {
     if (position < 0 || !length || !canRepresent<CharacterType>(character))
         return notFound;
-    return WTF::reverseFind(unsafeMakeSpan(characters, length), static_cast<CharacterType>(character), std::min<unsigned>(position, length - 1));
+    size_t end = std::min<size_t>(position, length - 1) + 1;
+    if constexpr (sizeof(CharacterType) == 2) {
+        constexpr size_t stride = SIMD::stride<uint16_t>;
+        const auto sought = SIMD::splat<uint16_t>(character);
+        while (end >= 4 * stride) {
+            const uint16_t* units = std::bit_cast<const uint16_t*>(characters) + end - 4 * stride;
+            auto equalUnits = [&](size_t vector) ALWAYS_INLINE_LAMBDA {
+                return SIMD::equal(SIMD::load(units + vector * stride), sought);
+            };
+            if (SIMD::isNonZero(SIMD::bitOr(SIMD::bitOr(equalUnits(0), equalUnits(1)), SIMD::bitOr(equalUnits(2), equalUnits(3)))))
+                break;
+            end -= 4 * stride;
+        }
+        if (!end)
+            return notFound;
+    }
+    return WTF::reverseFind(unsafeMakeSpan(characters, length), static_cast<CharacterType>(character), end - 1);
 }
 
 constexpr uint32_t longestTextComparedAtEveryPlace = 32;
@@ -312,6 +330,83 @@ static NEVER_INLINE size_t AOT_PRESERVE_MOST_LEAF_ATTRIBUTES reverseFindLongStri
     }
 }
 
+// A place is compared where the first and the last character stand. The places behind the last whole vector are asked all at once too: by the vector that ends at the last of them, or by two parts of one.
+// The text to find has at least one character and is no longer than what is left of the text from `start` on.
+template<typename CharacterType, typename OtherCharacterType>
+static ALWAYS_INLINE size_t findShortString(const CharacterType* characters, size_t length, const OtherCharacterType* other, size_t otherLength, size_t start)
+{
+    using Unit = std::conditional_t<sizeof(CharacterType) == 1, uint8_t, uint16_t>;
+    constexpr size_t stride = SIMD::stride<Unit>;
+    constexpr unsigned bitsPerPlace = SIMD::bitsPerLaneInMask<Unit>;
+    const size_t lastOffset = otherLength - 1;
+    const Unit* firsts = std::bit_cast<const Unit*>(characters);
+    const Unit* lasts = firsts + lastOffset;
+    const auto first = SIMD::splat<Unit>(other[0]);
+    const auto last = SIMD::splat<Unit>(other[lastOffset]);
+    auto candidatesAmong = [&](auto firstUnits, auto lastUnits) ALWAYS_INLINE_LAMBDA {
+        return SIMD::laneMask(SIMD::bitAnd(SIMD::equal(firstUnits, first), SIMD::equal(lastUnits, last)));
+    };
+    auto middleStandsAt = [&](size_t place) ALWAYS_INLINE_LAMBDA {
+        return otherLength <= 2 || WTF::equal(characters + place + 1, unsafeMakeSpan(other + 1, otherLength - 2));
+    };
+    // The places are those from `low` on, and from lane `lanesOfLow` on those from `high` on.
+    auto findAmong = [&](uint64_t candidates, size_t low, size_t lanesOfLow, size_t high) ALWAYS_INLINE_LAMBDA -> size_t {
+        while (candidates) {
+            size_t lane = std::countr_zero(candidates) / bitsPerPlace;
+            size_t place = lane < lanesOfLow ? low + lane : high + lane - lanesOfLow;
+            if (middleStandsAt(place))
+                return place;
+            candidates &= ~(((1ull << bitsPerPlace) - 1) << (lane * bitsPerPlace));
+        }
+        return notFound;
+    };
+
+    const size_t end = length - lastOffset;
+    size_t i = start;
+    for (; i + stride <= end; i += stride) {
+        if (uint64_t candidates = candidatesAmong(SIMD::load(firsts + i), SIMD::load(lasts + i))) {
+            size_t found = findAmong(candidates, i, stride, 0);
+            if (found != notFound)
+                return found;
+        }
+    }
+    const size_t left = end - i;
+    if (!left)
+        return notFound;
+    if (i != start) {
+        size_t place = end - stride;
+        return findAmong(candidatesAmong(SIMD::load(firsts + place), SIMD::load(lasts + place)) >> ((stride - left) * bitsPerPlace), i, stride, 0);
+    }
+    constexpr size_t half = stride / 2;
+    if (left >= half) {
+        auto loadBothEnds = [&](const Unit* units) ALWAYS_INLINE_LAMBDA {
+            if constexpr (sizeof(Unit) == 1)
+                return simde_vcombine_u8(simde_vld1_u8(units + i), simde_vld1_u8(units + end - half));
+            else
+                return simde_vcombine_u16(simde_vld1_u16(units + i), simde_vld1_u16(units + end - half));
+        };
+        return findAmong(candidatesAmong(loadBothEnds(firsts), loadBothEnds(lasts)), i, half, end - half);
+    }
+    constexpr size_t quarter = stride / 4;
+    if (left >= quarter) {
+        auto loadBothEnds = [&](const Unit* units) ALWAYS_INLINE_LAMBDA {
+            static_assert(quarter * sizeof(Unit) == sizeof(uint32_t));
+            uint64_t both = WTF::unalignedLoad<uint32_t>(units + i) | static_cast<uint64_t>(WTF::unalignedLoad<uint32_t>(units + end - quarter)) << 32;
+            if constexpr (sizeof(Unit) == 1)
+                return simde_vreinterpretq_u8_u64(simde_vdupq_n_u64(both));
+            else
+                return simde_vreinterpretq_u16_u64(simde_vdupq_n_u64(both));
+        };
+        constexpr uint64_t lanesLoaded = (1ull << (half * bitsPerPlace)) - 1;
+        return findAmong(candidatesAmong(loadBothEnds(firsts), loadBothEnds(lasts)) & lanesLoaded, i, quarter, end - quarter);
+    }
+    for (; i < end; ++i) {
+        if (firsts[i] == other[0] && lasts[i] == other[lastOffset] && middleStandsAt(i))
+            return i;
+    }
+    return notFound;
+}
+
 template<typename CharacterType>
 static ALWAYS_INLINE size_t findString(const CharacterType* characters, uint32_t length, const CharacterType* other, uint32_t otherLength, uint32_t start)
 {
@@ -323,39 +418,7 @@ static ALWAYS_INLINE size_t findString(const CharacterType* characters, uint32_t
         return notFound;
     if (otherLength > longestTextComparedAtEveryPlace)
         return findLongString(characters, length, other, otherLength, start);
-    CharacterType first = other[0];
-    auto rest = unsafeMakeSpan(other + 1, otherLength - 1);
-    auto starts = unsafeMakeSpan(characters, length - otherLength + 1);
-    if constexpr (std::is_same_v<CharacterType, Latin1Character>) {
-        constexpr size_t stride = SIMD::stride<uint8_t>;
-        const uint8_t* firsts = byteCast<uint8_t>(characters);
-        const uint8_t* lasts = firsts + otherLength - 1;
-        auto firstOfText = SIMD::splat<uint8_t>(first);
-        auto lastOfText = SIMD::splat<uint8_t>(other[otherLength - 1]);
-        for (size_t i = start;; ++i) {
-            if (i + stride <= starts.size()) {
-                auto found = SIMD::findFirstNonZeroIndex(SIMD::bitAnd(SIMD::equal(SIMD::load(firsts + i), firstOfText), SIMD::equal(SIMD::load(lasts + i), lastOfText)));
-                if (!found) {
-                    i += stride - 1;
-                    continue;
-                }
-                i += *found;
-            } else {
-                while (i < starts.size() && characters[i] != first)
-                    ++i;
-                if (i >= starts.size())
-                    return notFound;
-            }
-            if (WTF::equal(characters + i + 1, rest))
-                return i;
-        }
-    } else {
-        for (size_t i = start;; ++i) {
-            i = WTF::find(starts, first, i);
-            if (i == notFound || WTF::equal(characters + i + 1, rest))
-                return i;
-        }
-    }
+    return findShortString(characters, length, other, otherLength, start);
 }
 
 static ALWAYS_INLINE size_t reverseFindString(const Latin1Character* characters, uint32_t length, const Latin1Character* other, uint32_t otherLength, int32_t position)
@@ -400,6 +463,8 @@ static ALWAYS_INLINE size_t reverseFindString(const char16_t* characters, uint32
     unsigned start = std::min<unsigned>(std::max(position, 0), length - otherLength);
     if (!otherLength)
         return start;
+    if (otherLength == 1)
+        return reverseFindCharacter(characters, length, other[0], start);
     char16_t first = other[0];
     auto rest = unsafeMakeSpan(other + 1, otherLength - 1);
     auto starts = unsafeMakeSpan(characters, start + 1);
@@ -615,6 +680,58 @@ extern "C" size_t AOT_PRESERVE_MOST_LEAF_ATTRIBUTES operationAOTStringReverseFin
 }
 
 #if CPU(X86_64)
+template<typename OtherCharacterType>
+__attribute__((target("avx2"))) static NEVER_INLINE size_t AOT_PRESERVE_MOST_LEAF_ATTRIBUTES findInWideStringWithAVX2(const char16_t* characters, uint32_t length, const OtherCharacterType* other, uint32_t otherLength, uint32_t start)
+{
+    const size_t numberOfStarts = length - otherLength + 1;
+    const char16_t* firsts = characters;
+    const char16_t* lasts = firsts + otherLength - 1;
+    const __m256i first = _mm256_set1_epi16(static_cast<short>(other[0]));
+    const __m256i last = _mm256_set1_epi16(static_cast<short>(other[otherLength - 1]));
+    auto rest = unsafeMakeSpan(other + 1, otherLength - 1);
+    size_t place = start;
+    for (; place + 32 <= numberOfStarts; place += 32) {
+        auto* ofFirsts = reinterpret_cast<const __m256i*>(firsts + place);
+        auto* ofLasts = reinterpret_cast<const __m256i*>(lasts + place);
+        __m256i low = _mm256_and_si256(_mm256_cmpeq_epi16(_mm256_loadu_si256(ofFirsts), first), _mm256_cmpeq_epi16(_mm256_loadu_si256(ofLasts), last));
+        __m256i high = _mm256_and_si256(_mm256_cmpeq_epi16(_mm256_loadu_si256(ofFirsts + 1), first), _mm256_cmpeq_epi16(_mm256_loadu_si256(ofLasts + 1), last));
+        __m256i any = _mm256_or_si256(low, high);
+        if (_mm256_testz_si256(any, any)) [[likely]]
+            continue;
+        // Two bits a character.
+        uint64_t candidates = static_cast<uint32_t>(_mm256_movemask_epi8(low)) | static_cast<uint64_t>(static_cast<uint32_t>(_mm256_movemask_epi8(high))) << 32;
+        for (candidates &= 0x5555555555555555ull; candidates; candidates &= candidates - 1) {
+            size_t candidate = place + std::countr_zero(candidates) / 2;
+            if (WTF::equal(characters + candidate + 1, rest))
+                return candidate;
+        }
+    }
+    if (place == numberOfStarts)
+        return notFound;
+    return findShortString(characters, length, other, otherLength, place);
+}
+#endif
+
+template<typename OtherCharacterType>
+static ALWAYS_INLINE size_t findInWideString(const char16_t* characters, uint32_t length, const OtherCharacterType* other, uint32_t otherLength, uint32_t start)
+{
+    if (start > length)
+        return notFound;
+    if (!otherLength)
+        return start;
+    if (otherLength > length - start)
+        return notFound;
+    if (otherLength > longestTextComparedAtEveryPlace)
+        return findLongString(characters, length, other, otherLength, start);
+#if CPU(X86_64)
+    constexpr uint32_t leastPlacesOfVectors = 128;
+    if (length - start >= otherLength + leastPlacesOfVectors && CPUFeatureSet::host().contains(CPUFeature::AVX2))
+        return findInWideStringWithAVX2(characters, length, other, otherLength, start);
+#endif
+    return findShortString(characters, length, other, otherLength, start);
+}
+
+#if CPU(X86_64)
 __attribute__((target("avx2"))) static NEVER_INLINE size_t AOT_PRESERVE_MOST_LEAF_ATTRIBUTES findStringWithAVX2(const Latin1Character* characters, uint32_t length, const Latin1Character* other, uint32_t otherLength, uint32_t start)
 {
     const size_t numberOfStarts = length - otherLength + 1;
@@ -674,7 +791,7 @@ static ALWAYS_INLINE size_t findText(VM& vm, StringView subject, StringView soug
 
 extern "C" size_t AOT_PRESERVE_MOST_LEAF_ATTRIBUTES operationAOTStringFind16(const char16_t* characters, uint32_t length, const char16_t* other, uint32_t otherLength, uint32_t start)
 {
-    return findString(characters, length, other, otherLength, start);
+    return findInWideString(characters, length, other, otherLength, start);
 }
 
 extern "C" size_t AOT_PRESERVE_MOST_LEAF_ATTRIBUTES operationAOTStringReverseFind8(const Latin1Character* characters, uint32_t length, const Latin1Character* other, uint32_t otherLength, int32_t position)
@@ -695,8 +812,17 @@ static ALWAYS_INLINE bool blockIsASCII(const Latin1Character* block)
     return !((word(0) | word(1) | word(2) | word(3) | word(4) | word(5) | word(6) | word(7)) & 0x8080808080808080ULL);
 }
 
+static NEVER_INLINE size_t AOT_PRESERVE_MOST_LEAF_ATTRIBUTES utf8LengthOfLongLatin1(const Latin1Character* characters, uint32_t length)
+{
+    const char* bytes = byteCast<char>(characters);
+    return simdutf::validate_ascii(bytes, length) ? length : simdutf::utf8_length_from_latin1(bytes, length);
+}
+
 extern "C" size_t AOT_PRESERVE_MOST_LEAF_ATTRIBUTES operationAOTStringUTF8Length8(const Latin1Character* characters, uint32_t length)
 {
+    constexpr uint32_t leastLongLength = 512;
+    if (length >= leastLongLength) [[unlikely]]
+        return utf8LengthOfLongLatin1(characters, length);
     static_assert(std::endian::native == std::endian::little);
     constexpr uint64_t highBits = 0x8080808080808080ULL;
     constexpr uint32_t blockLength = 8 * sizeof(uint64_t);
@@ -917,20 +1043,51 @@ JSC_DEFINE_JIT_OPERATION(operationAOTSubstring, JSCell*, (Instance* instance, JS
     OPERATION_RETURN(scope, jsSubstring(globalObject, base, from, to - from));
 }
 
-const Latin1Character* tryWriteRope(const JSString* rope, Latin1Character* to, const Latin1Character* endOfRoom)
+static ALWAYS_INLINE std::optional<unsigned> tryWritePart(const JSString* part, Latin1Character* to, const Latin1Character* end, const Latin1Character* endOfRoom)
+{
+    unsigned length;
+    const Latin1Character* characters = latin1CharactersInPlace(part, length);
+    if (!characters)
+        return std::nullopt;
+    if (length <= static_cast<size_t>(end - to)) [[likely]]
+        copyIntoRoom(characters, length, to, endOfRoom - to);
+    return length;
+}
+
+static ALWAYS_INLINE std::optional<unsigned> tryWritePart(const JSString* part, char16_t* to, const char16_t* end, const char16_t* endOfRoom)
+{
+    const StringImpl* base = part->tryGetValueImpl();
+    unsigned start = 0;
+    const unsigned length = part->length();
+    if (!base) {
+        auto* rope = uncheckedDowncast<JSRopeString>(part);
+        if (!rope->isSubstring())
+            return std::nullopt;
+        base = rope->substringBase()->tryGetValueImpl();
+        start = rope->substringOffset();
+    }
+    if (length > static_cast<size_t>(end - to)) [[unlikely]]
+        return length;
+    if (base->is8Bit())
+        StringImpl::copyCharacters(std::span { to, length }, base->span8().subspan(start, length));
+    else
+        copyIntoRoom(reinterpret_cast<const Latin1Character*>(base->span16().data() + start), length * sizeof(char16_t), reinterpret_cast<Latin1Character*>(to), (endOfRoom - to) * sizeof(char16_t));
+    return length;
+}
+
+template<typename CharacterType>
+static ALWAYS_INLINE const CharacterType* tryWriteParts(const JSString* rope, CharacterType* to, const CharacterType* endOfRoom)
 {
     constexpr size_t maxPendingParts = 32;
     std::array<const JSString*, maxPendingParts> pendingParts;
     size_t numberOfPendingParts = 0;
-    const Latin1Character* const end = to + rope->length();
+    const CharacterType* const end = to + rope->length();
     const JSString* current = rope;
     while (true) {
-        unsigned length;
-        if (const Latin1Character* characters = latin1CharactersInPlace(current, length)) {
-            if (length > static_cast<size_t>(end - to)) [[unlikely]]
+        if (std::optional<unsigned> length = tryWritePart(current, to, end, endOfRoom)) {
+            if (*length > static_cast<size_t>(end - to)) [[unlikely]]
                 return nullptr;
-            copyIntoRoom(characters, length, to, endOfRoom - to);
-            to += length;
+            to += *length;
             if (!numberOfPendingParts)
                 break;
             current = pendingParts[--numberOfPendingParts];
@@ -947,6 +1104,16 @@ const Latin1Character* tryWriteRope(const JSString* rope, Latin1Character* to, c
     }
     RELEASE_ASSERT(to == end);
     return to;
+}
+
+const Latin1Character* tryWriteRope(const JSString* rope, Latin1Character* to, const Latin1Character* endOfRoom)
+{
+    return tryWriteParts(rope, to, endOfRoom);
+}
+
+const char16_t* tryWriteRope(const JSString* rope, char16_t* to, const char16_t* endOfRoom)
+{
+    return tryWriteParts(rope, to, endOfRoom);
 }
 
 static ALWAYS_INLINE bool tryResolveShortRope(VM& vm, JSRopeString* rope)
@@ -1157,24 +1324,6 @@ JSC_DEFINE_JIT_OPERATION(operationAOTStringHasAt, size_t, (Instance* instance, J
     [[clang::musttail]] return stringHasAtGeneric(instance, string, other, position);
 }
 
-static ALWAYS_INLINE size_t findNarrowStringInWideOne(const char16_t* characters, uint32_t length, const Latin1Character* other, uint32_t otherLength, uint32_t start)
-{
-    if (start > length)
-        return notFound;
-    if (!otherLength)
-        return start;
-    if (otherLength > length - start)
-        return notFound;
-    if (otherLength > longestTextComparedAtEveryPlace)
-        return findLongString(characters, length, other, otherLength, start);
-    auto starts = unsafeMakeSpan(characters, length - otherLength + 1);
-    for (size_t i = start;; ++i) {
-        i = WTF::find(starts, static_cast<char16_t>(other[0]), i);
-        if (i == notFound || WTF::equal(other + 1, unsafeMakeSpan(characters + i + 1, otherLength - 1)))
-            return i;
-    }
-}
-
 static ALWAYS_INLINE std::optional<size_t> tryFindInFlatString(JSCell* string, JSCell* other, uint32_t start)
 {
     std::optional<StringView> base = tryGetFlatView(uncheckedDowncast<JSString>(string));
@@ -1191,11 +1340,13 @@ static ALWAYS_INLINE std::optional<size_t> tryFindInFlatString(JSCell* string, J
     }
     if (argument->is8Bit()) {
         if (base->is8Bit())
-            return findString(base->span8().data(), length, argument->span8().data(), otherLength, start);
-        return findNarrowStringInWideOne(base->span16().data(), length, argument->span8().data(), otherLength, start);
+            return length > 256 ? operationAOTStringFind8(base->span8().data(), length, argument->span8().data(), otherLength, start) : findString(base->span8().data(), length, argument->span8().data(), otherLength, start);
+        return findInWideString(base->span16().data(), length, argument->span8().data(), otherLength, start);
     }
     if (!base->is8Bit())
-        return findString(base->span16().data(), length, argument->span16().data(), otherLength, start);
+        return findInWideString(base->span16().data(), length, argument->span16().data(), otherLength, start);
+    if (otherLength && argument->span16()[0] > maxLatin1Character)
+        return notFound;
     return std::nullopt;
 }
 
@@ -1460,7 +1611,7 @@ JSC_DEFINE_NOEXCEPT_JIT_OPERATION(operationAOTNarrowCharactersOfString, size_t, 
         return reinterpret_cast<size_t>(&answer);
     if (string->is8Bit()) {
         std::span<Latin1Character> characters { byteCast<Latin1Character>(answer.characters.data()), length };
-        if (string->isNonSubstringRope())
+        if (string->isNonSubstringRope() && !isAskedAboutForTheFirstTime(string))
             resolveComparedRope(string);
         if (!string->isRope())
             memcpySpan(characters, string->tryGetValueImpl()->span8());
@@ -1506,7 +1657,7 @@ JSC_DEFINE_NOEXCEPT_JIT_OPERATION(operationAOTStringSwitchCase, size_t, (Instanc
     std::array<Latin1Character, StringSwitchTable::maxLength> characters;
     auto narrow = std::span { characters }.first(length);
     if (string->is8Bit()) {
-        if (string->isNonSubstringRope())
+        if (string->isNonSubstringRope() && !isAskedAboutForTheFirstTime(string))
             resolveComparedRope(string);
         string->resolveToBuffer(narrow);
         return StringSwitchTable::indexOf(bytes, asBytes(narrow));
@@ -2085,36 +2236,147 @@ JSC_DEFINE_JIT_OPERATION(operationAOTStringPad, JSCell*, (Instance* instance, JS
     OPERATION_RETURN(scope, createPaddedString<char16_t>(globalObject, view, pattern, length, !!isAtStart));
 }
 
-static bool isUnchangedByURICoding(StringView text, URICoding coding)
+static consteval std::array<uint8_t, 256> lengthsEncodedAsURI(std::string_view unescapedCharacters)
 {
-    static constexpr auto leftAloneInURI = makeLatin1CharacterBitSet("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!#$&'()*+,-./:;=?@_~"_s);
-    static constexpr auto leftAloneInURIComponent = makeLatin1CharacterBitSet("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!'()*-._~"_s);
-    if (!text.is8Bit())
-        return false;
-    switch (coding) {
-    case URICoding::DecodeURI:
-    case URICoding::DecodeURIComponent:
-        return !text.contains('%');
-    case URICoding::EncodeURI:
-    case URICoding::EncodeURIComponent: {
-        const auto& leftAlone = coding == URICoding::EncodeURI ? leftAloneInURI : leftAloneInURIComponent;
-        return std::ranges::all_of(text.span8(), [&](Latin1Character character) {
-            return leftAlone.get(character);
-        });
+    constexpr uint8_t lengthOfEscapedOctet = 3;
+    std::array<uint8_t, 256> lengths { };
+    for (unsigned character = 0; character < lengths.size(); ++character)
+        lengths[character] = character < 0x80 ? lengthOfEscapedOctet : 2 * lengthOfEscapedOctet;
+    for (char character : unescapedCharacters)
+        lengths[static_cast<uint8_t>(character)] = 1;
+    return lengths;
+}
+
+template<typename CharacterType>
+static JSString* tryEncodeAsURI(VM& vm, JSString* string, std::span<const CharacterType> characters, const std::array<uint8_t, 256>& lengths)
+{
+    size_t length = 0;
+    for (size_t index = 0; index < characters.size(); ++index) {
+        char32_t character = characters[index];
+        if (character < lengths.size())
+            length += lengths[character];
+        else if (character < 0x800)
+            length += 6;
+        else if (!U16_IS_SURROGATE(character))
+            length += 9;
+        else if (U16_IS_LEAD(character) && index + 1 < characters.size() && U16_IS_TRAIL(characters[index + 1])) {
+            length += 12;
+            ++index;
+        } else
+            return nullptr;
     }
+    if (length == characters.size())
+        return string;
+    if (length > String::MaxLength)
+        return nullptr;
+
+    std::span<Latin1Character> encoded;
+    RefPtr<StringImpl> impl = StringImpl::tryCreateUninitialized(length, encoded);
+    if (!impl) [[unlikely]]
+        return nullptr;
+    Latin1Character* to = encoded.data();
+    for (size_t index = 0; index < characters.size(); ++index) {
+        char32_t character = characters[index];
+        if (character < lengths.size() && lengths[character] == 1) {
+            *to++ = static_cast<Latin1Character>(character);
+            continue;
+        }
+        if (U16_IS_LEAD(character)) {
+            ++index;
+            character = U16_GET_SUPPLEMENTARY(character, characters[index]);
+        }
+        std::array<uint8_t, U8_MAX_LENGTH> octets;
+        unsigned numberOfOctets = 0;
+        U8_APPEND_UNSAFE(octets, numberOfOctets, character);
+        for (uint8_t octet : std::span { octets }.first(numberOfOctets)) {
+            *to++ = '%';
+            *to++ = upperNibbleToASCIIHexDigit(octet);
+            *to++ = lowerNibbleToASCIIHexDigit(octet);
+        }
     }
-    RELEASE_ASSERT_NOT_REACHED();
+    RELEASE_ASSERT(to == std::to_address(encoded.end()));
+    return jsString(vm, String { impl.releaseNonNull() });
+}
+
+static std::optional<uint8_t> escapedOctetAt(std::span<const Latin1Character> characters, size_t index)
+{
+    if (characters.size() - index < 3 || characters[index] != '%' || !isASCIIHexDigit(characters[index + 1]) || !isASCIIHexDigit(characters[index + 2]))
+        return std::nullopt;
+    return toASCIIHexValue(characters[index + 1], characters[index + 2]);
+}
+
+static JSString* tryDecodeURI(VM& vm, JSString* string, std::span<const Latin1Character> characters, bool keepsReservedCharacters)
+{
+    static constexpr auto reservedCharacters = makeLatin1CharacterBitSet("#$&+,/:;=?@"_s);
+    constexpr size_t maxLength = 1 << 16;
+    if (!StringView { characters }.contains('%'))
+        return string;
+    if (characters.size() > maxLength)
+        return nullptr;
+
+    Vector<char16_t, 512> decoded;
+    decoded.reserveInitialCapacity(characters.size());
+    for (size_t index = 0; index < characters.size();) {
+        if (characters[index] != '%') {
+            decoded.append(characters[index++]);
+            continue;
+        }
+        std::optional<uint8_t> first = escapedOctetAt(characters, index);
+        if (!first)
+            return nullptr;
+        if (*first < 0x80) {
+            if (keepsReservedCharacters && reservedCharacters.get(*first)) {
+                decoded.append(characters[index++]);
+                continue;
+            }
+            decoded.append(*first);
+            index += 3;
+            continue;
+        }
+        std::array<uint8_t, U8_MAX_LENGTH> octets { *first };
+        const int32_t numberOfOctets = 1 + U8_COUNT_TRAIL_BYTES(*first);
+        for (int32_t place = 1; place < numberOfOctets; ++place) {
+            const size_t indexOfOctet = index + 3 * place;
+            std::optional<uint8_t> octet = indexOfOctet < characters.size() ? escapedOctetAt(characters, indexOfOctet) : std::nullopt;
+            if (!octet)
+                return nullptr;
+            octets[place] = *octet;
+        }
+        UChar32 character;
+        int32_t offset = 0;
+        U8_NEXT(octets, offset, numberOfOctets, character);
+        if (character < 0)
+            return nullptr;
+        if (U_IS_BMP(character))
+            decoded.append(static_cast<char16_t>(character));
+        else {
+            decoded.append(U16_LEAD(character));
+            decoded.append(U16_TRAIL(character));
+        }
+        index += 3 * numberOfOctets;
+    }
+    return jsString(vm, String { StringImpl::create8BitIfPossible(decoded.span()) });
+}
+
+static JSString* tryCodeAsURI(VM& vm, JSString* string, StringView text, URICoding coding)
+{
+    static constexpr auto lengthsInURI = lengthsEncodedAsURI("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!#$&'()*+,-./:;=?@_~");
+    static constexpr auto lengthsInURIComponent = lengthsEncodedAsURI("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!'()*-._~");
+    if (coding == URICoding::DecodeURI || coding == URICoding::DecodeURIComponent)
+        return text.is8Bit() ? tryDecodeURI(vm, string, text.span8(), coding == URICoding::DecodeURI) : nullptr;
+    const auto& lengths = coding == URICoding::EncodeURI ? lengthsInURI : lengthsInURIComponent;
+    return text.is8Bit() ? tryEncodeAsURI(vm, string, text.span8(), lengths) : tryEncodeAsURI(vm, string, text.span16(), lengths);
 }
 
 JSC_DEFINE_JIT_OPERATION(operationAOTCodeURIOfAnyValue, EncodedJSValue, (Instance* instance, EncodedJSValue encodedValue, uint32_t coding))
 {
     AOT_OPERATION_BEGIN(instance, Entry::operationAOTCodeURIOfAnyValue);
     JSValue value = JSValue::decode(encodedValue);
-    if (value.isString()) {
+    if (value.isString() && !isFeatureRemoved(RemovableFeature::URICoding)) {
         auto view = asString(value)->view(globalObject);
         OPERATION_RETURN_IF_EXCEPTION(scope, encodedJSValue());
-        if (isUnchangedByURICoding(view, static_cast<URICoding>(coding)))
-            OPERATION_RETURN(scope, encodedValue);
+        if (JSString* coded = tryCodeAsURI(vm, asString(value), view, static_cast<URICoding>(coding)))
+            OPERATION_RETURN(scope, JSValue::encode(coded));
     }
     OPERATION_RETURN(scope, encodedJSValue());
 }
@@ -2284,14 +2546,14 @@ JSC_DEFINE_JIT_OPERATION(operationAOTStringReplaceAllString, JSCell*, (Instance*
 
 static constexpr size_t minWordsOfAtomList = 8;
 
-static void fillAtomListTable(JSCellButterfly* butterfly, unsigned length)
+void fillAtomListTable(JSCellButterfly* butterfly, unsigned length)
 {
     auto elements = butterfly->toButterfly()->contiguous().data();
     auto impl = [&](unsigned index) {
         return asString(elements[index].get())->getValueImpl();
     };
     for (unsigned index = 0; index < length; ++index) {
-        if (!impl(index)->is8Bit())
+        if (!impl(index)->is8Bit() || !impl(index)->length())
             return;
     }
     std::span<uint8_t> slots { reinterpret_cast<uint8_t*>(elements + length), AtomListTable::numberOfSlots };
@@ -2304,6 +2566,21 @@ static void fillAtomListTable(JSCellButterfly* butterfly, unsigned length)
             slots[slot] = static_cast<uint8_t>(index + 1);
     }
     butterfly->setPerCellBit(true);
+}
+
+std::optional<unsigned> findInAtomListTable(const JSCellButterfly& butterfly, std::span<const Latin1Character> word)
+{
+    ASSERT(butterfly.perCellBit());
+    if (word.empty())
+        return std::nullopt;
+    auto elements = butterfly.toButterfly()->contiguous().data();
+    std::span<const uint8_t> slots { reinterpret_cast<const uint8_t*>(elements + butterfly.publicLength()), AtomListTable::numberOfSlots };
+    for (unsigned slot = AtomListTable::hash(word); slots[slot]; ++slot) {
+        unsigned index = slots[slot] - 1;
+        if (equalSpans(asString(elements[index].get())->getValueImpl()->span8(), word))
+            return index;
+    }
+    return std::nullopt;
 }
 
 static JSArray* tryCreateAtomList(JSGlobalObject* globalObject, VM& vm, StringView subject, std::span<const unsigned> ends, unsigned separatorLength)
@@ -2342,10 +2619,11 @@ static JSArray* trySplitAtPlainText(JSGlobalObject* globalObject, VM& vm, JSStri
     StringImpl* separatorImpl = separator->tryGetValueImpl();
     if (!separatorImpl || !separatorImpl->length() || !limit || !string->is8Bit() || globalObject->isHavingABadTime())
         return nullptr;
+    bool canBeCached = limit == std::numeric_limits<uint32_t>::max() && StringSplitCache::canBeKey(separatorImpl);
     bool subjectIsLiteral = false;
     bool entersCache = false;
+    bool isRepeatedText = false;
     if (StringImpl* impl = string->tryGetValueImpl(); StringSplitCache::canBeKey(impl)) {
-        bool canBeCached = limit == std::numeric_limits<uint32_t>::max() && StringSplitCache::canBeKey(separatorImpl);
         if (auto* cache = canBeCached ? vm.stringSplitCache() : nullptr) {
             if (auto* butterfly = cache->getForKeys(impl, separatorImpl)) {
                 StringSplitCache::noteHitOfImageString();
@@ -2360,6 +2638,13 @@ static JSArray* trySplitAtPlainText(JSGlobalObject* globalObject, VM& vm, JSStri
         if (impl->isAtom() && !entersCache)
             return nullptr;
         subjectIsLiteral = canBeCached;
+    } else if (canBeCached && StringSplitCache::canBeRepeatedText(impl) && StringSplitCache::wasSplitRecently(*impl)) {
+        auto* cache = vm.stringSplitCache();
+        if (auto* butterfly = cache ? cache->getForKeys(impl, separatorImpl) : nullptr) {
+            StringSplitCache::noteHitOfImageString();
+            return JSArray::createWithButterfly(vm, nullptr, globalObject->originalArrayStructureForIndexingType(CopyOnWriteArrayWithContiguous), butterfly->toButterfly());
+        }
+        isRepeatedText = StringSplitCache::hasRoomForImageString();
     }
 
     Vector<unsigned, 16> ends;
@@ -2410,6 +2695,19 @@ static JSArray* trySplitAtPlainText(JSGlobalObject* globalObject, VM& vm, JSStri
         auto* rope = uncheckedDowncast<JSRopeString>(string);
         base = rope->substringBase();
         start = rope->substringOffset();
+    }
+    if (isRepeatedText) {
+        auto* butterfly = JSCellButterfly::tryCreate(vm, vm.cellButterflyStructure(CopyOnWriteArrayWithContiguous), ends.size());
+        if (!butterfly) [[unlikely]] {
+            throwOutOfMemoryError(globalObject, scope);
+            return nullptr;
+        }
+        for (unsigned i = 0; i < ends.size(); ++i) {
+            butterfly->setIndex(vm, i, jsSubstringOfResolved(vm, string, start, ends[i] - start));
+            start = ends[i] + separatorLength;
+        }
+        vm.ensureStringSplitCache().setForString(string->tryGetValueImpl(), separatorImpl, butterfly);
+        return JSArray::createWithButterfly(vm, nullptr, globalObject->originalArrayStructureForIndexingType(CopyOnWriteArrayWithContiguous), butterfly->toButterfly());
     }
     Structure* structure = globalObject->originalArrayStructureForIndexingType(ArrayWithContiguous);
     JSArray* result;
@@ -2473,9 +2771,9 @@ JSC_DEFINE_JIT_OPERATION(operationAOTStringSplitWithOwnStorage, JSCell*, (Instan
 struct ShortKeyCharacters {
     std::span<const Latin1Character> span() const LIFETIME_BOUND { return std::span { characters }.first(length); }
 
-    std::array<Latin1Character, StringKeyCache::maxCachedKeyLength + maxJSONIntegerLength> characters;
+    std::array<Latin1Character, StringKeyCache::maxCachedKeyLength + jsonNumberBytes> characters;
     size_t length { 0 };
-    bool hasRopePart { false };
+    bool isFoundByParts { true };
     bool mayBeIndex { true };
 };
 static_assert(StringKeyCache::maxCachedKeyLength >= StringKeyCache::minReadableBytes);
@@ -2512,15 +2810,18 @@ static ALWAYS_INLINE bool tryWriteShortKey(std::span<const EncodedJSValue> primi
                 key.mayBeIndex &= !size || isASCIIDigit(from.back());
             } else {
                 string->resolveToBuffer(std::span<Latin1Character> { cursor, size });
-                key.hasRopePart |= !isRepeatedSubstringKey(string);
+                key.isFoundByParts &= isRepeatedSubstringKey(string);
             }
             cursor += size;
             continue;
         }
-        std::optional<int32_t> integer = primitive.tryGetAsInt32();
-        if (!integer)
+        if (std::optional<int32_t> integer = primitive.tryGetAsInt32())
+            cursor = appendJSONInteger(cursor, *integer);
+        else if (primitive.isDouble() && std::isfinite(primitive.asDouble())) {
+            cursor = appendJSONNumber(cursor, primitive.asDouble());
+            key.isFoundByParts = false;
+        } else
             return false;
-        cursor = appendJSONInteger(cursor, *integer);
         if (cursor > limit)
             return false;
     }
@@ -2605,6 +2906,7 @@ static JSString* tryJoinShortPrimitives(VM& vm, std::span<const EncodedJSValue> 
 {
     static constexpr size_t maxLengthOfPart = 48;
     static constexpr size_t maxLength = 256;
+    static_assert(jsonNumberBytes <= maxLengthOfPart);
     std::array<Latin1Character, maxLength + maxLengthOfPart> characters;
     Latin1Character* cursor = characters.data();
     Latin1Character* const limit = cursor + maxLength;
@@ -2613,6 +2915,8 @@ static JSString* tryJoinShortPrimitives(VM& vm, std::span<const EncodedJSValue> 
         JSValue primitive = JSValue::decode(encoded);
         if (primitive.isInt32())
             cursor = appendJSONInteger(cursor, primitive.asInt32());
+        else if (primitive.isDouble() && std::isfinite(primitive.asDouble()))
+            cursor = appendJSONNumber(cursor, primitive.asDouble());
         else {
             JSString* string = primitive.isString() ? asString(primitive) : nullptr;
             if (!string || !string->is8Bit() || string->length() > maxLengthOfPart)
@@ -2770,7 +3074,7 @@ static NEVER_INLINE OperationReturnType<JSCell*> JIT_OPERATION_ATTRIBUTES concat
     }
     ShortKeyCharacters characters;
     if (tryWriteShortKey(unsafeMakeSpan(parts, count), characters) && characters.length >= 2) [[likely]] {
-        if (characters.hasRopePart)
+        if (!characters.isFoundByParts)
             keys.lastLookupByParts().countAndKinds = 0;
         JSString* key;
         unsigned hash;

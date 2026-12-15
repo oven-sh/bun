@@ -33,7 +33,7 @@ namespace JSC { namespace AOT {
 template<typename... Records>
 static constexpr bool fillWholeWordsOfRequestTable = ((!(sizeof(Records) % sizeof(uint32_t)) && alignof(Records) == alignof(uint32_t)) && ...);
 
-static_assert(fillWholeWordsOfRequestTable<NewClassRequest, TemplateObjectRequest, TemplateObjectRequest::Part, DirectEvalRequest, EvalBindingData, DataRequest, CollectionDataRequest, ImportChecksRequest, ImportChecksRequest::Check, PrefetchRequest, PrefetchRequest::Step>);
+static_assert(fillWholeWordsOfRequestTable<NewClassRequest, TemplateObjectRequest, TemplateObjectRequest::Part, DirectEvalRequest, EvalBindingData, DataRequest, CollectionDataRequest, ImportChecksRequest, ImportChecksRequest::Check, PrefetchRequest, PrefetchRequest::Step, AccessorsOfLiteralRequest, AccessorsOfLiteralRequest::Accessor>);
 
 static constexpr bool limitOfRequestTableIs(LimitID limit, uint64_t width)
 {
@@ -105,6 +105,16 @@ static std::optional<size_t> sizeOfRecordInRequestTable(const Typed::Program& pr
                 return std::nullopt;
         }
         return sizeof(PrefetchRequest) + sizeof(PrefetchRequest::Step) * (words.size() / 2);
+    case RequestKind::AccessorsOfLiteral:
+    case RequestKind::AccessorsInSlots:
+        if (words.empty() || words.size() % 2)
+            return std::nullopt;
+        for (size_t index = 0; index < words.size(); index += 2) {
+            bool isKnown = static_cast<RequestKind>(key[0]) == RequestKind::AccessorsInSlots ? words[index] <= UINT16_MAX : words[index] < program.types.numberOfPropertyKeys();
+            if (!isKnown || AccessorMentioned::decode(words[index + 1]).function.index() >= program.functions.size())
+                return std::nullopt;
+        }
+        return sizeof(AccessorsOfLiteralRequest) + sizeof(AccessorsOfLiteralRequest::Accessor) * (words.size() / 2);
     }
     return std::nullopt;
 }
@@ -185,6 +195,12 @@ void nameWhatRequestTablesName(const TableInputs& inputs, const GatheredMentions
                 if (PrefetchStep::decode(words[index + 1]).kind == PrefetchStep::Kind::Field)
                     names.keys.set(words[index]);
             }
+            break;
+        case RequestKind::AccessorsOfLiteral:
+            for (size_t index = 0; index < words.size(); index += 2)
+                names.keys.set(words[index]);
+            break;
+        case RequestKind::AccessorsInSlots:
             break;
         }
     }
@@ -446,6 +462,24 @@ static void encodePrefetchRequest(const TableEncoder& encoder, std::span<const u
     }
 }
 
+static void encodeAccessorsRequest(const TableEncoder& encoder, RequestKind kind, std::span<const uint32_t> keysAndFunctions, std::span<uint8_t>& bytes)
+{
+    consumeAndReinterpretCastTo<AccessorsOfLiteralRequest>(bytes).count = static_cast<uint32_t>(keysAndFunctions.size() / 2);
+    const FunctionNumbers& functions = encoder.numbers.functions();
+    for (size_t index = 0; index < keysAndFunctions.size(); index += 2) {
+        AccessorMentioned mentioned = AccessorMentioned::decode(keysAndFunctions[index + 1]);
+        auto& accessor = consumeAndReinterpretCastTo<AccessorsOfLiteralRequest::Accessor>(bytes);
+        accessor.nameOrField = kind == RequestKind::AccessorsInSlots ? keysAndFunctions[index] : encoder.identifierNumber(PropertyKeyID(keysAndFunctions[index]), "an accessor of a literal"_s);
+        accessor.isGetter = mentioned.isGetter;
+        std::optional<FunctionID> entry = encoder.findEntrypoint(mentioned.function);
+        if (!entry || *entry < functions.firstClosureFunction() || *entry >= functions.endOfClosureFunctions()) {
+            encoder.fail("the function of an accessor has no closure number"_s);
+            continue;
+        }
+        accessor.closureNumber = functions.closureNumberOf(*entry);
+    }
+}
+
 static void encodeTableOfRequests(TableEncoder& encoder)
 {
     const NumberedKeys& requests = encoder.numbers.requests();
@@ -505,6 +539,10 @@ static void encodeTableOfRequests(TableEncoder& encoder)
             break;
         case RequestKind::Prefetch:
             encodePrefetchRequest(encoder, words, bytes);
+            break;
+        case RequestKind::AccessorsOfLiteral:
+        case RequestKind::AccessorsInSlots:
+            encodeAccessorsRequest(encoder, static_cast<RequestKind>(key[0]), words, bytes);
             break;
         }
         RELEASE_ASSERT(bytes.empty());

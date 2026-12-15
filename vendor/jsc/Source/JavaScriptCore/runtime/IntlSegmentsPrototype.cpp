@@ -26,6 +26,7 @@
 #include "config.h"
 #include "IntlSegmentsPrototype.h"
 
+#include "AOTRemovableFeature.h"
 #include "IntlSegments.h"
 #include "JSCInlines.h"
 
@@ -76,6 +77,7 @@ void IntlSegmentsPrototype::finishCreation(VM& vm, JSGlobalObject* globalObject)
 // https://tc39.es/proposal-intl-segmenter/#sec-%segmentsprototype%.containing
 JSC_DEFINE_HOST_FUNCTION(intlSegmentsPrototypeFuncContaining, (JSGlobalObject* globalObject, CallFrame* callFrame))
 {
+    JSC_REMOVABLE_HOST_FUNCTION_DEFINITION(IntlSegmenter, intlSegmentsPrototypeFuncContaining);
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
@@ -89,6 +91,7 @@ JSC_DEFINE_HOST_FUNCTION(intlSegmentsPrototypeFuncContaining, (JSGlobalObject* g
 // https://tc39.es/proposal-intl-segmenter/#sec-%segmentsprototype%-@@iterator
 JSC_DEFINE_HOST_FUNCTION(intlSegmentsPrototypeFuncIterator, (JSGlobalObject* globalObject, CallFrame* callFrame))
 {
+    JSC_REMOVABLE_HOST_FUNCTION_DEFINITION(IntlSegmenter, intlSegmentsPrototypeFuncIterator);
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 

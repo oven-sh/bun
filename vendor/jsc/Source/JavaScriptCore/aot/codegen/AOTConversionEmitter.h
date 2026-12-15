@@ -34,6 +34,7 @@ public:
     Operand inRepresentation(const OperationContext&, Operand produced, const Type& producedType, Representation wanted);
 
     Boxed boxNumber(Operand);
+    Boxed boxNumberOfType(Number, const Type&);
     Boxed boxDouble(Number value) { return Boxed(m_out.sub(m_out.bitCast(value.value(), Machine::Int64), m_numberTag)); }
     Boxed boxNumberByStub(Number value) { return boxByStub(BoxedNumberForm::Double, value.value()); }
     Boxed boxNumberByStub(OptionalInteger value) { return boxByStub(BoxedNumberForm::OptionalInteger, value.value()); }

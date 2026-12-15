@@ -206,8 +206,7 @@ static Jump branchUnlessEntryHasName(StubAssembler& jit, const FieldTableProbe& 
     return hasOtherName;
 #else
     jit.load32(fieldTableEntry(probe), probe.index);
-    jit.lshift32(probe.name, TrustedImm32(FieldTableEntry::nameShift), probe.table);
-    jit.xor32(probe.table, probe.index);
+    jit.xorLeftShift32(probe.index, probe.name, TrustedImm32(FieldTableEntry::nameShift), probe.index);
     return jit.branch32(CCallHelpers::Above, probe.index, TrustedImm32(FieldTableEntry::maxFormAndOperand));
 #endif
 }

@@ -83,6 +83,9 @@ inline ValueID valueOfOrigin(Machine::Origin origin)
     return origin && origin.bits() < firstOriginOfTerminators ? ValueID(origin.bits() - 1) : ValueID();
 }
 
+bool mayNameAccessorMadeByDefinition(const Program&, PropertyKeyID);
+bool mayBeMadeByDefinitionOfAccessors(const Program&, const Plan&, FunctionID);
+
 class CodeGenerator {
     WTF_MAKE_NONCOPYABLE(CodeGenerator);
 public:
@@ -236,6 +239,15 @@ public:
     }
     bool ownerIsYoung(ValueID store) const { return !m_keepsValuesInHeapFrame && code().marksOf(store).contains(SweepMark::OwnerIsYoung); }
     bool laterFenceCovers(ValueID allocation) const { return !m_keepsValuesInHeapFrame && code().marksOf(allocation).contains(SweepMark::LaterFenceCovers); }
+    bool definitionMakesAccessors(ValueID, BlockID) const;
+    struct TableOfAccessors {
+        ValueID lastDefinition;
+        Vector<uint32_t, 16> keysAndFunctions;
+        // The run time holds the order word of the object against the first and writes the second, unless the code knows them.
+        uint32_t expectedOrderWord { 0 };
+        std::optional<uint32_t> orderWord;
+    };
+    const TableOfAccessors* findTableOfAccessors(ValueID lastDefinition) const;
     bool isDeferredClosure(ValueID id) const { return isDeferredClosure(code().at(id)); }
     std::optional<ArrayStorage> kindOfListFoundInFrontOfTurnsLaidOut(ValueID list) const;
     bool liesInsideByQuestionInFrontOfTurnsLaidOut(ValueID read) const;
@@ -408,7 +420,9 @@ public:
         return m_loopCarriedNumbers.isEmpty() ? nullptr : m_phisOfLoopCarriedNumbers.get(conversion.index());
     }
     void findBoxesLeftToHandlers();
+    void findBoxesOnlyTakenAsNumbers();
     uint32_t findLoopExitThatRenames(std::span<const ValueID>) const;
+    bool isOnlyTakenAsNumber(ValueID box) const { return m_boxesOnlyTakenAsNumbers.get(box.index()); }
     bool isLeftToHandlers(ValueID id) const { return m_leavesBoxesToHandlers && m_boxesLeftToHandlers.get(id.index()); }
     Operand boxForHandler(ValueID box);
     ALWAYS_INLINE ValueID sumBoxedBy(const Operation& box) const
@@ -584,6 +598,23 @@ private:
         return isDeferredClosureSlow(definition);
     }
     bool isDeferredClosureSlow(const Operation&) const;
+    bool isLeftToDefinitionOfAccessors(BlockID, ValueID closure) const;
+    struct DefinitionOfAccessor {
+        ValueID object;
+        LayoutID layout;
+        FieldIndex field;
+        bool knowsOrderWord { false };
+        Vector<uint32_t, 4> keysAndFunctions;
+        Vector<ValueID, 4> values;
+    };
+    bool mayLeaveClosuresToTables(BlockID) const;
+    bool mayLeaveClosureToTable(BlockID, ValueID closure) const;
+    std::optional<DefinitionOfAccessor> findDefinitionOfAccessor(BlockID, ValueID);
+    void findTablesOfAccessors(BlockID);
+    bool isLeftToTableOfAccessors(BlockID, ValueID);
+    BlockID m_blockWhoseTablesOfAccessorsAreFound;
+    Vector<TableOfAccessors, 1> m_tablesOfAccessors;
+    BitVector m_valuesLeftToTables;
     const PlacedSlot* slotOfScopeReadInPlaceOfClosureSlow(ValueID, const Operation&) const;
     ValueID m_closureReadForItsScope;
 public:
@@ -594,6 +625,7 @@ public:
     std::span<const std::pair<ValueID, ValueID>> usersOfLiteralInBlock(BlockID, ValueID literal);
     bool isLiteralStoredIntoByName(BlockID, ValueID literal);
     bool pushesElements();
+    bool pushesOnto(ValueID list);
     bool isLiteralHeldAcrossSuspension(BlockID, ValueID literal);
 private:
     void listUsersOfLiterals(BlockID);
@@ -601,6 +633,7 @@ private:
     Vector<std::pair<ValueID, ValueID>> m_usersOfLiteralsInBlock;
     Vector<ValueID> m_literalsStoredIntoByName;
     std::optional<bool> m_pushesElements;
+    std::optional<Vector<uint32_t, 4>> m_listsPushedOnto;
     Vector<ValueID> m_literalsHeldAcrossSuspensions;
     struct LoopCarriedString {
         ValueID string;
@@ -935,6 +968,9 @@ private:
         Vector<EarlierTerm, 1> earlierTerms;
         bool isReadInIterations { false };
         LValue wordOfBase { nullptr };
+        int64_t largestTerm { 0 };
+        bool termIsSum { false };
+        std::optional<size_t> indexOfRunningInteger;
         bool subtractsSomeTerm() const { return isSubtracted || std::ranges::any_of(earlierTerms, &EarlierTerm::isSubtracted); }
     };
     struct BoundAskedInFront {
@@ -1065,7 +1101,19 @@ private:
         Terms terms { Terms::Words };
         LValue vector { nullptr };
     };
+    struct WideChoice {
+        ValueID parameter;
+        ValueID test;
+        ValueID whenTrue;
+        ValueID whenFalse;
+    };
     struct WideLoop {
+        const WideChoice* choiceOf(ValueID parameter) const
+        {
+            auto found = std::ranges::find(choices, parameter, &WideChoice::parameter);
+            return found == choices.end() ? nullptr : &*found;
+        }
+
         WideLanes lanes { WideLanes::Numbers };
         Vector<std::pair<size_t, int64_t>, 4> steps;
         Vector<ValueID, 8> scalars;
@@ -1090,6 +1138,7 @@ private:
         Vector<std::pair<ValueID, LValue>, 2> reciprocals;
         LValue signs { nullptr };
         LValue magnitudes { nullptr };
+        Vector<WideChoice, 2> choices;
         Vector<std::pair<ValueID, LValue>, 2> masks;
         Vector<ValueID, 8> invariants;
         Vector<LValue, 8> splats;
@@ -1103,6 +1152,7 @@ private:
     std::optional<WideLoop> findWideLoop(const CountedLoop&) const;
     void layOutWide(const CountedLoop&, WideLoop&);
     void emitWideOperation(WideLoop&, size_t place, unsigned group);
+    LValue emitWideChoice(WideLoop&, const WideChoice&, unsigned group);
     LValue wideOperand(const WideLoop&, ValueID);
     LValue wideNumber(const WideLoop&, ValueID, unsigned group);
     LValue wideInteger(WideLoop&, ValueID, unsigned group);
@@ -1440,6 +1490,7 @@ private:
     uint32_t findSharedViewKinds(const CountedLoop&) const;
     void layOutTurnsForEachKindOfView(CountedLoop&);
     void keepArgumentsForNextTurn(const Edge&);
+    std::optional<size_t> findRunningInteger(const Edge& back, ValueID integer, int64_t& largestStep) const;
     void findSumsOfIntegers(CountedLoop&, const Edge& back) const;
     void findExactCounters(CountedLoop&, const Edge& back) const;
     bool addToSumOfIntegers(ValueID);
@@ -1514,6 +1565,7 @@ private:
     Vector<ValueID, 4> m_valuesLeftOutOfTurnsLaidOut;
     Vector<ValueID, 4> m_stepsLeftToBackEdge;
     BitVector m_boxesLeftToHandlers;
+    BitVector m_boxesOnlyTakenAsNumbers;
     bool m_leavesBoxesToHandlers { false };
     std::span<const ListAskedForKind> m_listsAskedForKindInFrontOfTurnsLaidOut;
     std::span<const BoundAskedInFront> m_boundsAskedInFrontOfTurnsLaidOut;

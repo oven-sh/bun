@@ -176,6 +176,7 @@ void growVectorFor(StubAssembler&, const VectorGrowth&, GPRReg neededLength, Jum
 
 void loadTextOfIndexForTrap(StubAssembler&, GPRReg base, GPRReg key, GPRReg storage, GPRReg index, GPRReg text, JumpList& hasNoText);
 void loadKeptTextOfIndex(StubAssembler&, GPRReg key, GPRReg storage, GPRReg index, GPRReg text, JumpList& hasNoText);
+void replaceImmediateKeyWithString(StubAssembler&, GPRReg key, GPRReg string, JumpList& isNoImmediate);
 
 Jump branchIfBarrierIsNeeded(StubAssembler&, GPRReg owner, GPRReg scratch);
 Jump branchIfOwnerIsInFrame(StubAssembler&, GPRReg scratch);

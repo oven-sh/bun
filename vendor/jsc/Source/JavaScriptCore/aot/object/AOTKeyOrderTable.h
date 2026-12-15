@@ -18,6 +18,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <wtf/FixedVector.h>
 #include <wtf/HashMap.h>
 #include <wtf/Noncopyable.h>
 #include <wtf/Ref.h>
@@ -119,15 +120,21 @@ public:
             m_listedFields[newer + 1] = place;
         place = { shape, orderAndCount, key, lists ? isListed : isNotListed };
     }
-    bool isOrderOfFinishedBirth(const LayoutData& layout, uint32_t orderWord) const
+    /// An order in which every field of a birth is listed. Whether a field with a raw value is filled, its slot alone says.
+    struct OrderOfFinishedBirth {
+        uint64_t key { 0 };
+        FixedVector<const FieldData*> fieldsWithRawValues;
+    };
+    const OrderOfFinishedBirth* findOrderOfFinishedBirth(const LayoutData& layout, uint32_t orderWord) const
     {
         uint64_t key = keyOfFinishedBirth(layout, orderWord);
-        return m_ordersOfFinishedBirths[placeOfFinishedBirth(key)] == key;
+        const OrderOfFinishedBirth& remembered = m_ordersOfFinishedBirths[placeOfFinishedBirth(key)];
+        return remembered.key == key ? &remembered : nullptr;
     }
-    void rememberOrderOfFinishedBirth(const LayoutData& layout, uint32_t orderWord)
+    void rememberOrderOfFinishedBirth(const LayoutData& layout, uint32_t orderWord, FixedVector<const FieldData*>&& fieldsWithRawValues)
     {
         uint64_t key = keyOfFinishedBirth(layout, orderWord);
-        m_ordersOfFinishedBirths[placeOfFinishedBirth(key)] = key;
+        m_ordersOfFinishedBirths[placeOfFinishedBirth(key)] = { key, WTF::move(fieldsWithRawValues) };
     }
     EnumeratorBelowCompiledObjects& enumeratorBelowCompiledObjects(uint32_t structureID) LIFETIME_BOUND { return m_enumeratorsBelowCompiledObjects[(structureID >> structureIDPlaceShift) & (m_enumeratorsBelowCompiledObjects.size() - 1)]; }
     PlacesOfPositionedKeys& placesOfPositionedKeys(const Object& object) LIFETIME_BOUND { return m_placesOfPositionedKeys[std::bit_cast<uintptr_t>(&object) >> 4 & (m_placesOfPositionedKeys.size() - 1)]; }
@@ -177,7 +184,7 @@ private:
     static constexpr size_t numberOfFinishedBirths = 128;
     static uint64_t keyOfFinishedBirth(const LayoutData& layout, uint32_t orderWord) { return (static_cast<uint64_t>(layout.index) + 1) << 32 | orderWord; }
     static size_t placeOfFinishedBirth(uint64_t key) { return ((key >> 32) ^ (key >> 15)) % numberOfFinishedBirths; }
-    std::array<uint64_t, numberOfFinishedBirths> m_ordersOfFinishedBirths { };
+    std::array<OrderOfFinishedBirth, numberOfFinishedBirths> m_ordersOfFinishedBirths { };
     HashMap<uint32_t, FieldsBySlotKey, IntHash<uint32_t>, WTF::UnsignedWithZeroKeyHashTraits<uint32_t>> m_fieldsBySlotKey;
     std::optional<ChainDependentOwnerID> m_ownerOfPublishedEnumerators;
 };

@@ -306,6 +306,10 @@ private:
         case RequestKind::ImportChecks:
             addMentionsImpliedByImportChecks(request.subspan(1));
             return;
+        case RequestKind::AccessorsOfLiteral:
+        case RequestKind::AccessorsInSlots:
+            addMentionsImpliedByAccessorsOfLiteral(request.subspan(1));
+            return;
         }
         reportMalformedMention("the request has no kind"_s);
     }
@@ -318,6 +322,18 @@ private:
         }
         for (size_t index = 0; index < variablesAndFailures.size(); index += 2)
             add(NumberSpace::Variable, variablesAndFailures.subspan(index, 1));
+    }
+
+    void addMentionsImpliedByAccessorsOfLiteral(std::span<const uint32_t> keysAndFunctions)
+    {
+        if (keysAndFunctions.empty() || keysAndFunctions.size() % 2) {
+            reportMalformedMention("the request for the accessors of a literal does not list keys and functions"_s);
+            return;
+        }
+        for (size_t index = 1; index < keysAndFunctions.size(); index += 2) {
+            uint32_t function = AccessorMentioned::decode(keysAndFunctions[index]).function.index();
+            add(NumberSpace::ClosureFunction, singleElementSpan(function));
+        }
     }
 
     void addMentionsImpliedByDirectEvalRequest(std::span<const uint32_t> scopeAndModule)

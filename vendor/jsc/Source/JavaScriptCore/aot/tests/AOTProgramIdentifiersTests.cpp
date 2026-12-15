@@ -7,6 +7,8 @@
 
 #if ENABLE(AOT)
 
+#include "AOTEngineNames.h"
+#include "AOTHost.h"
 #include "AOTIdentifierTable.h"
 #include "AOTImage.h"
 #include "AOTLoadedProgramTestSupport.h"
@@ -35,6 +37,19 @@ std::span<const NativeTest> programIdentifiersTests();
 
 static constexpr ASCIILiteral programWithTextNames =
     "layout L0 name=\"Names\" fields=[{key=\"alpha\" declared={type=number}}, {key=\"beta\" declared={type=number}}]\n"
+    "variable g0 name=\"kept\" module=m0 declared={type=anything} initialization=Undefined\n"
+    "module m0 path=\"/main.js\" displayPath=\"main.js\" body=f0 exports=[{name=\"kept\" variable=g0}]\n"
+    "entry module=m0 hostReads=[{exportName=\"kept\"}]\n"
+    "function f0 name=\"main\" kind=Module results=[{type=anything}] {\n"
+    "  b0():\n"
+    "    v0 = Integer integer=1\n"
+    "    v1 = NewObject -, v0, v0 layout=L0 fields=[0, 1]\n"
+    "    PutModuleVariable v1 variable=g0\n"
+    "    Return\n"
+    "}\n"_s;
+
+static constexpr ASCIILiteral programWithEngineNames =
+    "layout L0 name=\"Names\" fields=[{key=\"length\" declared={type=number}}, {key=\"await\" declared={type=number}}]\n"
     "variable g0 name=\"kept\" module=m0 declared={type=anything} initialization=Undefined\n"
     "module m0 path=\"/main.js\" displayPath=\"main.js\" body=f0 exports=[{name=\"kept\" variable=g0}]\n"
     "entry module=m0 hostReads=[{exportName=\"kept\"}]\n"
@@ -297,6 +312,31 @@ static void testNameIsAskedForAgainAndAgain(LoadedProgram&)
     AOT_TEST_CHECK(numberOfNames && numberOfHashesWithoutName > 3 * 64);
 }
 
+static void testEngineNamesAreAtomsOfImage(LoadedProgram& program)
+{
+    VM& vm = program.vm();
+    std::span<const uint32_t> numbers = Image::current()->programTables().identifiersOfEngineNames();
+    AOT_TEST_CHECK(listsEngineAndHostNames(numbers));
+    unsigned numberOfNamesInImage = 0;
+    for (size_t index = 0; index < textsOfEngineNames.size(); ++index) {
+        ASCIILiteral text = textsOfEngineNames[index];
+        AtomStringImpl* atom = ProgramIdentifiers::findAtom(text, StringHasher::computeHashAndMaskTop8Bits(text.span8()));
+        uint32_t number = numbers[index];
+        AOT_TEST_CHECK(!!atom == !!number && (!number || atomOfImage(number) == atom));
+        numberOfNamesInImage += !!number;
+        AOT_TEST_CHECK(identifierOfEngineName(vm, static_cast<EngineName>(index), text) == Identifier::fromString(vm, text));
+    }
+    AOT_TEST_CHECK(numberOfNamesInImage == textsOfEngineNames.size());
+    AOT_TEST_CHECK(!numbers[textsOfEngineNames.size()]);
+    AOT_TEST_CHECK(identifierOfNameOfHost(vm, namesOfHost().size(), "aNameThatIsNotOfTheHost"_s) == Identifier::fromString(vm, "aNameThatIsNotOfTheHost"_s));
+    for (unsigned character = 1; character < numberOfCharactersAmongEngineNames; ++character) {
+        uint32_t number = numbers[firstCharacterAmongEngineNames + character];
+        AOT_TEST_CHECK(number && vm.smallStrings.singleCharacterStringRep(character).ptr() == atomOfImage(number));
+    }
+    AOT_TEST_CHECK(vm.propertyNames->length.impl() == atomOfImage(findNumber(PropertyKeyKind::Text, "length"_s)));
+    AOT_TEST_CHECK(vm.propertyNames->awaitKeyword.impl() == atomOfImage(findNumber(PropertyKeyKind::Text, "await"_s)));
+}
+
 static void testTableOfIdentifiers()
 {
     AOT_TEST_CHECK(IdentifierTable::create({ }).isEmpty());
@@ -476,6 +516,9 @@ template<LoadedProgramTest body>
 static constexpr void (*withTextNames)() = runNativeTestWithLoadedProgram<programIdentifiersTests, programWithTextNames, body>;
 
 template<LoadedProgramTest body>
+static constexpr void (*withEngineNames)() = runNativeTestWithLoadedProgram<programIdentifiersTests, programWithEngineNames, body>;
+
+template<LoadedProgramTest body>
 static constexpr void (*withSymbols)() = runNativeTestWithLoadedProgram<programIdentifiersTests, programWithSymbols, body>;
 
 std::span<const NativeTest> programIdentifiersTests()
@@ -487,6 +530,7 @@ std::span<const NativeTest> programIdentifiersTests()
         { "program-identifiers/name-outside-program-has-no-number"_s, withTextNames<testNameOutsideProgramHasNoNumber> },
         { "program-identifiers/names-of-one-bucket"_s, withTextNames<testNamesOfOneBucket> },
         { "program-identifiers/name-is-asked-for-again-and-again"_s, withTextNames<testNameIsAskedForAgainAndAgain> },
+        { "program-identifiers/engine-names-are-atoms-of-image"_s, withEngineNames<testEngineNamesAreAtomsOfImage> },
         { "program-identifiers/table-of-identifiers"_s, testTableOfIdentifiers },
         { "program-identifiers/symbol-is-created-once"_s, withSymbols<testSymbolIsCreatedOnce> },
         { "program-identifiers/empty-text-is-the-engines"_s, withSymbols<testEmptyTextIsTheEngines> },

@@ -23,6 +23,7 @@
 
 #include "BuiltinNames.h"
 #include "ExceptionHelpers.h"
+#include "GetterSetter.h"
 #include "JSArray.h"
 #include "JSCInlines.h"
 #include "JSCellButterfly.h"
@@ -213,10 +214,97 @@ JSValue objectConstructorGetOwnPropertyDescriptor(JSGlobalObject* globalObject, 
     return describeOwnProperty(globalObject, object, propertyName);
 }
 
+bool takesEveryNewProperty(JSObject* object)
+{
+    Structure* structure = object->structure();
+    return object->type() == FinalObjectType && structure->maxOffset() == invalidOffset && structure->isStructureExtensible() && !structure->mayHaveImmutableProperties();
+}
+
+void addNewProperty(JSGlobalObject* globalObject, JSObject* object, PropertyName propertyName, const PropertyDescriptor& descriptor)
+{
+    VM& vm = globalObject->vm();
+    if (descriptor.isAccessorDescriptor()) {
+        unsigned attributes = (descriptor.attributes() | PropertyAttribute::Accessor) & ~PropertyAttribute::ReadOnly;
+        GetterSetter* accessor = descriptor.slowGetterSetter(globalObject);
+        if (!object->tryPutDirectByExistingTransition(vm, propertyName, accessor, attributes))
+            object->putDirectNonIndexAccessor(vm, propertyName, accessor, attributes);
+        return;
+    }
+    JSValue value = descriptor.value() ? descriptor.value() : jsUndefined();
+    unsigned attributes = descriptor.attributes() & ~PropertyAttribute::Accessor;
+    if (!object->tryPutDirectByExistingTransition(vm, propertyName, value, attributes))
+        object->putDirect(vm, propertyName, value, attributes);
+}
+
+#if ENABLE(AOT)
+static JSObject* tryDescribeProperties(JSGlobalObject* globalObject, JSObject* object)
+{
+    VM& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    bool isCompiled = AOT::PropertyWalk::isCompiledObject(object);
+    if (!isCompiled && (object->type() != FinalObjectType || hasIndexedProperties(object->indexingType()) || object->hasNonReifiedStaticProperties()))
+        return nullptr;
+    if (object->structure()->mayHaveImmutableProperties())
+        return nullptr;
+
+    Vector<UniquedStringImpl*, 24> names;
+    Vector<unsigned, 24> attributes;
+    MarkedArgumentBuffer values;
+    bool canDescribe = true;
+    auto append = [&](UniquedStringImpl* name, JSValue value, unsigned attributesOfProperty) {
+        canDescribe &= !(attributesOfProperty & PropertyAttribute::CustomAccessorOrValue) && !parseIndex(*name);
+        names.append(name);
+        attributes.append(attributesOfProperty);
+        values.appendWithCrashOnOverflow(value);
+    };
+    EnsureStillAliveScope objectScope(object);
+    if (isCompiled) {
+        AOT::prepareForWalk(globalObject, object);
+        RETURN_IF_EXCEPTION(scope, nullptr);
+        canDescribe &= AOT::PropertyWalk::tryReadOwnDescriptors(vm, object, [&](const AOT::PropertyWalk::OwnProperty& property) {
+            append(property.name, property.value, property.attributes);
+        });
+    } else {
+        bool hasSymbol = false;
+        for (bool visitsSymbols : { false, true }) {
+            if (visitsSymbols && !hasSymbol)
+                break;
+            object->structure()->forEachProperty(vm, [&](const PropertyTableEntry& entry) -> bool {
+                PropertyName propertyName(entry.key());
+                hasSymbol |= propertyName.isSymbol();
+                if (propertyName.isSymbol() == visitsSymbols && !propertyName.isPrivateName())
+                    append(entry.key(), object->getDirect(entry.offset()), entry.attributes());
+                return true;
+            });
+        }
+    }
+    if (!canDescribe)
+        return nullptr;
+
+    MarkedArgumentBuffer described;
+    for (size_t index = 0; index < names.size(); ++index) {
+        PropertyDescriptor descriptor;
+        descriptor.setDescriptor(values.at(index), attributes[index]);
+        described.appendWithCrashOnOverflow(constructObjectFromPropertyDescriptor(globalObject, descriptor));
+    }
+    JSObject* descriptors = constructEmptyObject(globalObject);
+    descriptors->putOwnDataPropertyBatching(vm, names.mutableSpan().data(), described.data(), names.size());
+    return descriptors;
+}
+#endif
+
 JSValue objectConstructorGetOwnPropertyDescriptors(JSGlobalObject* globalObject, JSObject* object)
 {
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
+#if ENABLE(AOT)
+    if (vm.hasCompiledCode()) {
+        JSObject* descriptors = tryDescribeProperties(globalObject, object);
+        RETURN_IF_EXCEPTION(scope, { });
+        if (descriptors)
+            return descriptors;
+    }
+#endif
     PropertyNameArrayBuilder properties(vm, PropertyNameMode::StringsAndSymbols, PrivateSymbolMode::Exclude);
     object->methodTable()->getOwnPropertyNames(object, globalObject, properties, DontEnumPropertiesMode::Include);
     RETURN_IF_EXCEPTION(scope, { });
@@ -1130,6 +1218,24 @@ static JSValue defineProperties(JSGlobalObject* globalObject, JSObject* object, 
 
     RELEASE_ASSERT(!markBuffer.hasOverflowed());
 #undef RETURN_IF_EXCEPTION_CLEARING_OVERFLOW
+
+#if ENABLE(AOT)
+    if (vm.hasCompiledCode() && takesEveryNewProperty(object)) {
+        bool arePlain = std::ranges::all_of(descriptors, [](const PropertyDescriptor& descriptor) {
+            return descriptor.isDataDescriptor() && descriptor.value() && !descriptor.attributes();
+        });
+        if (arePlain) {
+            Vector<UniquedStringImpl*, 16> names(numProperties, [&](size_t index) {
+                return propertyNames[index].get();
+            });
+            object->putOwnDataPropertyBatching(vm, names.mutableSpan().data(), markBuffer.data(), numProperties);
+            return object;
+        }
+        for (unsigned index = 0; index < numProperties; ++index)
+            addNewProperty(globalObject, object, propertyNames[index].get(), descriptors[index]);
+        return object;
+    }
+#endif
 
     for (unsigned index = 0; index < numProperties; index++) {
         PropertyName propertyName(propertyNames[index].get());

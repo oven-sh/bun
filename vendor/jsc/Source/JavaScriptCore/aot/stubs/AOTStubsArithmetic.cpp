@@ -115,6 +115,14 @@ static void boxInt32AndReturn(StubAssembler& jit, GPRReg int32, GPRReg result)
     jit.returnToCaller();
 }
 
+static void boxResultOfBitsAndReturn(StubAssembler& jit, GPRReg int32, GPRReg result)
+{
+    boxInt32(jit, int32, result);
+    if (leavesTestOfResultInFlags(jit.key()))
+        jit.testOnFlags32(result);
+    jit.returnToCaller();
+}
+
 static void boxResultOfArithmeticAndReturn(StubAssembler& jit, FPRReg number, FPRReg scratchNumber, GPRReg scratch, GPRReg result)
 {
     JumpList notInt32;
@@ -424,7 +432,7 @@ static void emitBitCase(StubAssembler& jit, const BinaryRegisters& registers, Bi
         jit.returnToCaller();
         fitsInt32.link(&jit);
     }
-    boxInt32AndReturn(jit, scratch, registers.left);
+    boxResultOfBitsAndReturn(jit, scratch, registers.left);
 }
 
 static void emitStringOrder(StubAssembler& jit, const BinaryRegisters& registers, BinaryOperator operation)
@@ -771,6 +779,12 @@ void generateBinaryOperation(StubAssembler& jit)
         isCell.link(&jit);
     }
     const Entry entry = binaryOperations[static_cast<uint8_t>(operation)];
+    if (leavesTestOfResultInFlags(jit.key())) {
+        jit.callOperationAndReturn(entry, { .secondArgumentIn = registers.left, .thirdArgumentIn = registers.right }, [&] {
+            jit.testOnFlags32(jit.result());
+        }, SavedRegistersAreRead::ByCallerAlone);
+        return;
+    }
     if (!answersInFlags(jit.key()))
         return callBinaryOperation(jit, entry);
     jit.callOperationAndReturn(entry, { .secondArgumentIn = registers.left, .thirdArgumentIn = registers.right, .valueDestination = registers.scratch }, [&] {

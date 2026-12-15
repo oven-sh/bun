@@ -532,12 +532,44 @@ export default b.declarations(
       flat: [
         {
           this: pristineArray,
+          args: { depth: b.undefined.optional },
+          returns: anyArray.fresh.dense,
+          ...operandCodeEffects,
+          readsStateBeforeConversions: true,
+          uses: {
+            this: [
+              b.readsContents(),
+              readsNestedArrays,
+              b.arraysAmongContentsFlattened,
+              b.reachableValuesStoredIn(elementOfResult),
+            ],
+          },
+          ...rareMethod("arrayProtoFuncFlat"),
+          implementation: b.hostCall,
+        },
+        {
+          this: pristineArray,
+          args: { depth: b.int(1, 1) },
+          returns: anyArray.fresh.dense,
+          ...operandCodeEffects,
+          readsStateBeforeConversions: true,
+          uses: {
+            this: [
+              b.readsContents(),
+              readsNestedArrays,
+              b.arraysAmongContentsFlattened,
+              b.reachableValuesStoredIn(elementOfResult),
+            ],
+          },
+          implementation: b.hostCall,
+        },
+        {
+          this: pristineArray,
           args: { depth: optionalRelativeIndex },
           returns: anyArray.fresh.dense,
           ...operandCodeEffects,
           readsStateBeforeConversions: true,
           uses: { this: [b.readsContents(), readsNestedArrays, b.reachableValuesStoredIn(elementOfResult)] },
-          ...rareMethod("arrayProtoFuncFlat"),
           implementation: b.hostCall,
         },
         {

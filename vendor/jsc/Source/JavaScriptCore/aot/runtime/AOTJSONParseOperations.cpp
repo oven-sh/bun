@@ -104,7 +104,7 @@ JSONValueParser::LearnedNames& JSONRuntime::learnedNames()
 JSONValueParser::LearnedStrings& JSONRuntime::learnedStrings()
 {
     if (!m_learnedStrings) [[unlikely]]
-        m_learnedStrings.make();
+        m_learnedStrings.makeFromZeros();
     return *m_learnedStrings;
 }
 
@@ -112,7 +112,7 @@ void JSONValueParser::RepeatedValues::addPlan(StructureID structureID, const Obj
 {
     if (isOrderStoredOutOfLine(plan.orderAndCount())) [[unlikely]]
         return;
-    m_isEmpty = false;
+    m_hasEntries = true;
     uint64_t key = keyOf(structureID, plan.orderAndCount());
     PlanOfRecord* first = m_plans.data() + indexOf(key);
     for (unsigned distance = 0; distance < plansTried; ++distance) {
@@ -134,7 +134,7 @@ void JSONValueParser::RepeatedValues::addFieldsWithObjects(StructureID structure
 JSONValueParser::RepeatedValues& JSONRuntime::repeatedValues()
 {
     if (!m_repeatedValues) [[unlikely]]
-        m_repeatedValues.make();
+        m_repeatedValues.makeFromZeros();
     return *m_repeatedValues;
 }
 
@@ -827,7 +827,7 @@ ALWAYS_INLINE void JSONValueParser::LearnedStrings::set(LearnedString& learned, 
         }
         return bits;
     }();
-    m_isEmpty = false;
+    m_hasEntries = true;
     const std::array<uint64_t, 2>& after = bitsAfter.data()[std::min<size_t>(textLength, LearnedString::headLength)];
     uint64_t low = after.data()[0], high = after.data()[1];
     learned.afterText[0] = low;
@@ -839,26 +839,89 @@ ALWAYS_INLINE void JSONValueParser::LearnedStrings::set(LearnedString& learned, 
     learned.next = nullptr;
 }
 
+ALWAYS_INLINE JSString* JSONValueParser::LearnedStrings::findShortString(uint64_t hash, std::span<const uint8_t> text) const
+{
+    const ShortString& known = m_shortStrings.data()[placeOfShortString(hash)];
+    JSString* string = known.string();
+    if (!string || known.tag() != ShortString::tagOf(hash))
+        return nullptr;
+    StringImpl* impl = string->tryGetValueImpl();
+    if (!impl || !impl->is8Bit() || impl->length() != text.size() || !equal(impl->span8().data(), byteCast<Latin1Character>(text)))
+        return nullptr;
+    return string;
+}
+
+ALWAYS_INLINE void JSONValueParser::LearnedStrings::addShortString(uint64_t hash, JSString* string)
+{
+    m_hasShortStrings = true;
+    m_shortStrings.data()[placeOfShortString(hash)].set(string, ShortString::tagOf(hash));
+}
+
+NEVER_INLINE auto JSONValueParser::parseNonLatin1String(Cursor quote) -> LearnedString*
+{
+    if (auto cached = findCachedJSONString(m_words, m_vm, quote))
+        return unlearnedString(quote, *cached);
+    return unlearnedString(quote, makeUncachedJSONString(m_instance, m_vm, quote + 1));
+}
+
+NEVER_INLINE auto JSONValueParser::parseStringWithEscapes(Cursor quote, Cursor firstSpecial) -> LearnedString*
+{
+    return unlearnedString(quote, makeJSONStringWithEscapes(m_instance, m_vm, quote + 1, firstSpecial));
+}
+
+ALWAYS_INLINE JSString* JSONValueParser::tryMakeLatin1String(std::span<const uint8_t> text)
+{
+    constexpr bool isSourceText = true;
+    return m_cache.tryMakeJSString(m_vm, byteCast<Latin1Character>(text), isSourceText);
+}
+
+NEVER_INLINE auto JSONValueParser::parseLongString(Cursor quote, size_t length) -> LearnedString*
+{
+    Cursor start = quote + 1;
+    JSString* string = tryMakeLatin1String({ start, length });
+    return unlearnedString(quote, { string, string ? start + length + 1 : nullptr });
+}
+
+NEVER_INLINE auto JSONValueParser::parseUnknownString(Cursor quote, size_t length, uint64_t hash) -> LearnedString*
+{
+    Cursor start = quote + 1;
+    std::span text { start, length };
+    JSString* string;
+    if (length > 1 && length <= LearnedStrings::maxShortStringLength) {
+        uint64_t shortHash = LearnedStrings::hashOfShortString(hash);
+        string = m_learnedStrings.findShortString(shortHash, text);
+        if (!string) {
+            string = jsShortString(m_vm, StringImpl::create(byteCast<Latin1Character>(text)));
+            m_learnedStrings.addShortString(shortHash, string);
+        } else
+            string->toAtomString(m_globalObject);
+    } else
+        string = tryMakeLatin1String(text);
+    if (!m_learnedStrings.wasSeen(hash))
+        return unlearnedString(quote, { string, string ? start + length + 1 : nullptr });
+    if (!string) [[unlikely]]
+        return nullptr;
+    LearnedString& learned = m_learnedStrings.at(hash);
+    m_learnedStrings.set(learned, quote, length + 2, string);
+    learned.quote = quote;
+    learned.sourceNumber = m_sourceNumber;
+    return &learned;
+}
+
 NEVER_INLINE auto JSONValueParser::parseString(Cursor quote) -> LearnedString*
 {
-    if (m_words.sourceEncoding != JSONSourceEncoding::Latin1) [[unlikely]] {
-        if (auto cached = findCachedJSONString(m_words, m_vm, quote))
-            return unlearnedString(quote, *cached);
-        return unlearnedString(quote, makeUncachedJSONString(m_instance, m_vm, quote + 1));
-    }
+    if (m_words.sourceEncoding != JSONSourceEncoding::Latin1) [[unlikely]]
+        return parseNonLatin1String(quote);
     Cursor start = quote + 1;
     Cursor end = findEndOfPlainJSONCharacters(start, m_sourceEnd);
     if (end >= m_sourceEnd) [[unlikely]]
         return nullptr;
     if (*end != '"') [[unlikely]]
-        return unlearnedString(quote, makeJSONStringWithEscapes(m_instance, m_vm, start, end));
+        return parseStringWithEscapes(quote, end);
     size_t length = end - start;
+    if (length > LearnedStrings::maxLength) [[unlikely]]
+        return parseLongString(quote, length);
     std::span text { start, length };
-    constexpr bool isSourceText = true;
-    if (length > LearnedStrings::maxLength) [[unlikely]] {
-        JSString* string = m_cache.tryMakeJSString(m_vm, byteCast<Latin1Character>(text), isSourceText);
-        return unlearnedString(quote, { string, string ? end + 1 : nullptr });
-    }
     uint64_t hash = LearnedStrings::hashOf(LearnedString::Key::of(text));
     LearnedString& learned = m_learnedStrings.at(hash);
     bool isKnown = [&] {
@@ -869,14 +932,8 @@ NEVER_INLINE auto JSONValueParser::parseString(Cursor quote) -> LearnedString*
         StringImpl* impl = learned.string->tryGetValueImpl();
         return impl && impl->is8Bit() && equal(impl->span8().data(), byteCast<Latin1Character>(text));
     }();
-    if (!isKnown) {
-        JSString* string = m_cache.tryMakeJSString(m_vm, byteCast<Latin1Character>(text), isSourceText);
-        if (!m_learnedStrings.wasSeen(hash))
-            return unlearnedString(quote, { string, string ? end + 1 : nullptr });
-        if (!string) [[unlikely]]
-            return nullptr;
-        m_learnedStrings.set(learned, quote, length + 2, string);
-    }
+    if (!isKnown)
+        return parseUnknownString(quote, length, hash);
     learned.quote = quote;
     learned.sourceNumber = m_sourceNumber;
     return &learned;
@@ -1045,10 +1102,22 @@ static ALWAYS_INLINE JSObject* createObjectOfStructure(VM& vm, Structure* struct
     return JSFinalObject::createWithButterflyCopyingInlineStorage(vm, structure, butterfly, inlineValues);
 }
 
-JSObject* JSONValueParser::createOrdinaryObject(Members& members, unsigned count, Structure* structure)
+NEVER_INLINE JSObject* JSONValueParser::createOrdinaryObjectSlow(Members& members, unsigned count, Structure* structure)
+{
+    return createObjectOfStructure(m_vm, structure, members.values, count);
+}
+
+NEVER_INLINE JSObject* JSONValueParser::createOrdinaryObject(Members& members, unsigned count, Structure* structure)
 {
     ++m_numberOfOrdinaryObjectsMade;
-    return createObjectOfStructure(m_vm, structure, members.values, count);
+    if (count > JSFinalObject::defaultInlineCapacity) [[unlikely]]
+        return createOrdinaryObjectSlow(members, count, structure);
+    static_assert(2 * JSFinalObject::defaultInlineCapacity <= Members::capacity);
+    std::fill_n(members.values + count, JSFinalObject::defaultInlineCapacity, JSValue::encode(JSValue()));
+    if (structure->inlineCapacity() != JSFinalObject::defaultInlineCapacity) [[unlikely]]
+        return createOrdinaryObjectSlow(members, count, structure);
+    ASSERT(!structure->outOfLineCapacity());
+    return JSFinalObject::createWithButterflyCopyingInlineStorage(m_vm, structure, nullptr, reinterpret_cast<const WriteBarrierBase<Unknown>*>(members.values));
 }
 
 ALWAYS_INLINE JSObject* JSONValueParser::createRecord(Members& members, unsigned count, uint8_t kindsOfAll, LearnedName& name)

@@ -243,6 +243,7 @@ static RegisterID* emitGetSuperFunctionForConstruct(BytecodeGenerator& generator
 
 RefPtr<RegisterID> SuperNode::emitBytecode(BytecodeGenerator& generator, RegisterID* dst)
 {
+    generator.ensureThis();
     RegisterID* result = emitSuperBaseForCallee(generator);
     return generator.move(generator.finalDestination(dst), result);
 }
@@ -933,8 +934,8 @@ RegisterID* PropertyListNode::emitBytecode(BytecodeGenerator& generator, Registe
     // Were there any get/set properties?
     if (p) {
         // Build a list of getter/setter pairs to try to put them at the same time. If we encounter
-        // a constant property by the same name as accessor or a computed property or a spread,
-        // just emit everything as that may override previous values.
+        // a constant property by the same name as accessor, a second accessor of the same kind and name,
+        // a computed property or a spread, just emit everything as that may override previous values.
         bool canOverrideProperties = false;
 
         GetterSetterMap instanceMap;
@@ -962,14 +963,11 @@ RegisterID* PropertyListNode::emitBytecode(BytecodeGenerator& generator, Registe
             GetterSetterMap::AddResult result = map.add(node->name(), pair);
             auto& resultPair = result.iterator->value;
             if (!result.isNewEntry) {
-                if (resultPair.first->m_type == node->m_type) {
-                    resultPair.first->setIsOverriddenByDuplicate();
-                    resultPair.first = node;
-                } else {
-                    if (resultPair.second)
-                        resultPair.second->setIsOverriddenByDuplicate();
-                    resultPair.second = node;
+                if (resultPair.second || resultPair.first->m_type == node->m_type) {
+                    canOverrideProperties = true;
+                    break;
                 }
+                resultPair.second = node;
             }
         }
 
@@ -1046,7 +1044,7 @@ RegisterID* PropertyListNode::emitBytecode(BytecodeGenerator& generator, Registe
             GetterSetterPair& pair = it->value;
 
             // Was this already generated as a part of its partner?
-            if (pair.second == node || node->isOverriddenByDuplicate())
+            if (pair.second == node)
                 continue;
 
             // Generate the paired node now.
@@ -1085,6 +1083,13 @@ RegisterID* PropertyListNode::emitBytecode(BytecodeGenerator& generator, Registe
     return dstOrConstructor;
 }
 
+static bool mayObserveKeyConversion(BytecodeGenerator& generator, ExpressionNode* value)
+{
+    if (value->isResolveNode() && generator.needsTDZCheck(generator.variable(static_cast<ResolveNode*>(value)->ident())))
+        return true;
+    return !value->isPure(generator) && !value->isBaseFuncExprNode();
+}
+
 void PropertyListNode::emitPutConstantProperty(BytecodeGenerator& generator, RegisterID* newObj, PropertyNode& node)
 {
     // Private fields are handled in a synthetic classFieldInitializer function, not here.
@@ -1103,8 +1108,11 @@ void PropertyListNode::emitPutConstantProperty(BytecodeGenerator& generator, Reg
         propertyName = generator.newTemporary();
         if (shouldSetFunctionName)
             generator.emitToPropertyKey(propertyName.get(), generator.emitNode(node.m_expression));
-        else
+        else {
             generator.emitNode(propertyName.get(), node.m_expression);
+            if (!node.m_expression->isConstant() && mayObserveKeyConversion(generator, node.m_assign))
+                generator.emitToPropertyKeyOrNumber(propertyName.get(), propertyName.get());
+        }
     }
 
     RefPtr<RegisterID> value = generator.emitNode(node.m_assign);
@@ -2862,13 +2870,13 @@ RefPtr<RegisterID> PostfixNode::emitResolve(BytecodeGenerator& generator, Regist
         if (threwException)
             return value;
     }
-    RefPtr<RegisterID> oldValue = emitPostIncOrDec(generator, generator.finalDestination(dst), value.get(), m_operator);
+    RefPtr<RegisterID> oldValue = emitPostIncOrDec(generator, generator.tempDestination(dst), value.get(), m_operator);
     if (!var.isReadOnly()) {
         generator.emitPutToScope(scope.get(), var, value.get(), generator.ecmaMode().isStrict() ? ThrowIfNotFound : DoNotThrowIfNotFound, InitializationMode::NotInitialization);
         generator.emitProfileType(value.get(), var, divotStart(), divotEnd());
     }
 
-    return oldValue;
+    return generator.move(dst, oldValue.get());
 }
 
 RefPtr<RegisterID> PostfixNode::emitBracket(BytecodeGenerator& generator, RegisterID* dst)
@@ -4029,9 +4037,9 @@ RefPtr<RegisterID> ReadModifyResolveNode::emitBytecode(BytecodeGenerator& genera
     if (RegisterID* local = var.local()) {
         generator.emitTDZCheckIfNecessary(var, local, nullptr);
         if (var.isReadOnly()) {
-            RefPtr<RegisterID> result = emitReadModifyAssignment(generator, generator.finalDestination(dst), local, m_right, m_operator, OperandTypes(ResultType::unknownType(), m_right->resultDescriptor()), nullptr, &var);
+            RefPtr<RegisterID> result = emitReadModifyAssignment(generator, generator.tempDestination(dst), local, m_right, m_operator, OperandTypes(ResultType::unknownType(), m_right->resultDescriptor()), nullptr, &var);
             generator.emitProfileType(result.get(), divotStart(), divotEnd());
-            return result;
+            return generator.move(dst, result.get());
         }
         
         if (generator.leftHandSideNeedsCopy(m_rightHasAssignments, m_right->isPure(generator))) {
@@ -4052,13 +4060,12 @@ RefPtr<RegisterID> ReadModifyResolveNode::emitBytecode(BytecodeGenerator& genera
     RefPtr<RegisterID> scope = generator.emitResolveScope(nullptr, var);
     RefPtr<RegisterID> value = generator.emitGetFromScope(generator.newTemporary(), scope.get(), var, ThrowIfNotFound);
     generator.emitTDZCheckIfNecessary(var, value.get(), nullptr);
-    RefPtr<RegisterID> result = emitReadModifyAssignment(generator, generator.finalDestination(dst, value.get()), value.get(), m_right, m_operator, OperandTypes(ResultType::unknownType(), m_right->resultDescriptor()), this, var.isReadOnly() ? &var : nullptr);
-    RegisterID* returnResult = result.get();
+    RefPtr<RegisterID> result = emitReadModifyAssignment(generator, generator.tempDestination(dst), value.get(), m_right, m_operator, OperandTypes(ResultType::unknownType(), m_right->resultDescriptor()), this, var.isReadOnly() ? &var : nullptr);
     if (!var.isReadOnly()) {
-        returnResult = generator.emitPutToScope(scope.get(), var, result.get(), generator.ecmaMode().isStrict() ? ThrowIfNotFound : DoNotThrowIfNotFound, InitializationMode::NotInitialization);
+        generator.emitPutToScope(scope.get(), var, result.get(), generator.ecmaMode().isStrict() ? ThrowIfNotFound : DoNotThrowIfNotFound, InitializationMode::NotInitialization);
         generator.emitProfileType(result.get(), var, divotStart(), divotEnd());
     }
-    return returnResult;
+    return generator.move(dst, result.get());
 }
 
 // ------------------------------ ShortCircuitReadModifyResolveNode -----------------------------------
@@ -4199,7 +4206,8 @@ RefPtr<RegisterID> AssignResolveNode::emitBytecode(BytecodeGenerator& generator,
         RefPtr<RegisterID> result;
 
         if (isReadOnly) {
-            result = generator.emitNode(dst, m_right); // Execute side effects first.
+            result = generator.tempDestination(dst);
+            result = generator.emitNode(result.get(), m_right); // Execute side effects first.
 
             if (m_assignmentContext == AssignmentContext::AssignmentExpression) {
                 generator.emitExpressionInfo(newDivot, divotStart(), newDivot);
@@ -4208,6 +4216,7 @@ RefPtr<RegisterID> AssignResolveNode::emitBytecode(BytecodeGenerator& generator,
 
             generator.emitReadOnlyExceptionIfNeeded(var);
             generator.emitProfileType(result.get(), var, divotStart(), divotEnd());
+            result = generator.move(dst, result.get());
         } else if ((m_assignmentContext == AssignmentContext::AssignmentExpression && generator.needsTDZCheck(var)) || var.isSpecial()) {
             RefPtr<RegisterID> tempDst = generator.tempDestination(dst);
             generator.emitNode(tempDst.get(), m_right); // Execute side effects first.
@@ -4243,7 +4252,8 @@ RefPtr<RegisterID> AssignResolveNode::emitBytecode(BytecodeGenerator& generator,
     }
     if (dst == generator.ignoredResult())
         dst = nullptr;
-    RefPtr<RegisterID> result = generator.emitNode(dst, m_right); // Execute side effects first.
+    RefPtr<RegisterID> value = generator.destinationForAssignResult(dst);
+    RefPtr<RegisterID> result = generator.emitNode(value.get(), m_right); // Execute side effects first.
     generator.emitExpressionInfo(newDivot, divotStart(), newDivot);
     if (isReadOnly) {
         bool threwException = generator.emitReadOnlyExceptionIfNeeded(var);
@@ -4261,7 +4271,7 @@ RefPtr<RegisterID> AssignResolveNode::emitBytecode(BytecodeGenerator& generator,
 
     if (m_assignmentContext != AssignmentContext::AssignmentExpression)
         generator.liftTDZCheckIfPossible(var);
-    return returnResult;
+    return generator.move(dst, returnResult);
 }
 
 // ------------------------------ AssignDotNode -----------------------------------
@@ -4288,12 +4298,12 @@ RefPtr<RegisterID> ReadModifyDotNode::emitBytecode(BytecodeGenerator& generator,
     RefPtr<RegisterID> thisValue;
     RefPtr<RegisterID> value = emitGetPropertyValue(generator, generator.tempDestination(dst), base.get(), thisValue);
 
-    RefPtr<RegisterID> updatedValue = emitReadModifyAssignment(generator, generator.finalDestination(dst, value.get()), value.get(), m_right, m_operator, OperandTypes(ResultType::unknownType(), m_right->resultDescriptor()));
+    RefPtr<RegisterID> updatedValue = emitReadModifyAssignment(generator, generator.tempDestination(dst), value.get(), m_right, m_operator, OperandTypes(ResultType::unknownType(), m_right->resultDescriptor()));
 
     generator.emitExpressionInfo(divot(), divotStart(), divotEnd());
-    RefPtr<RegisterID> ret = emitPutProperty(generator, base.get(), updatedValue.get(), thisValue);
+    emitPutProperty(generator, base.get(), updatedValue.get(), thisValue);
     generator.emitProfileType(updatedValue.get(), divotStart(), divotEnd());
-    return ret;
+    return generator.move(dst, updatedValue.get());
 }
 
 // ------------------------------ ShortCircuitReadModifyDotNode -----------------------------------
@@ -4398,7 +4408,7 @@ RefPtr<RegisterID> ReadModifyBracketNode::emitBytecode(BytecodeGenerator& genera
         value = generator.emitGetByVal(generator.tempDestination(dst), base.get(), thisValue.get(), property.get());
     } else
         value = generator.emitGetByVal(generator.tempDestination(dst), base.get(), property.get());
-    RefPtr<RegisterID> updatedValue = emitReadModifyAssignment(generator, generator.finalDestination(dst, value.get()), value.get(), m_right, m_operator, OperandTypes(ResultType::unknownType(), m_right->resultDescriptor()));
+    RefPtr<RegisterID> updatedValue = emitReadModifyAssignment(generator, generator.tempDestination(dst), value.get(), m_right, m_operator, OperandTypes(ResultType::unknownType(), m_right->resultDescriptor()));
 
     generator.emitExpressionInfo(divot(), divotStart(), divotEnd());
     if (m_base->isSuperNode())
@@ -4407,7 +4417,7 @@ RefPtr<RegisterID> ReadModifyBracketNode::emitBytecode(BytecodeGenerator& genera
         generator.emitPutByVal(base.get(), property.get(), updatedValue.get());
     generator.emitProfileType(updatedValue.get(), divotStart(), divotEnd());
 
-    return updatedValue;
+    return generator.move(dst, updatedValue.get());
 }
 
 // ------------------------------ ShortCircuitReadModifyBracketNode -----------------------------------
@@ -4793,21 +4803,33 @@ RegisterID* ForInNode::tryGetBoundLocal(BytecodeGenerator& generator)
     return nullptr;
 }
 
+static void emitTDZCheckOfTarget(BytecodeGenerator& generator, ExpressionNode* target, const Variable& variable, RegisterID* local, RegisterID* scope)
+{
+    if (!generator.needsTDZCheck(variable))
+        return;
+    JSTextPosition start = target->position();
+    JSTextPosition end = start + variable.ident()->length();
+    generator.emitExpressionInfo(end, start, end);
+    generator.emitTDZCheckIfNecessary(variable, local, scope);
+}
+
 void ForInNode::emitLoopHeader(BytecodeGenerator& generator, RegisterID* propertyName)
 {
     auto lambdaEmitResolveVariable = [&](UniquedStringImpl* uid) {
         Variable var = generator.variable(uid);
         if (RegisterID* local = var.local()) {
+            emitTDZCheckOfTarget(generator, m_lexpr, var, local, nullptr);
             if (var.isReadOnly())
                 generator.emitReadOnlyExceptionIfNeeded(var);
             generator.move(local, propertyName);
         } else {
             if (generator.ecmaMode().isStrict())
                 generator.emitExpressionInfo(divot(), divotStart(), divotEnd());
+            RefPtr<RegisterID> scope = generator.emitResolveScope(nullptr, var);
+            emitTDZCheckOfTarget(generator, m_lexpr, var, nullptr, scope.get());
+            generator.emitExpressionInfo(divot(), divotStart(), divotEnd());
             if (var.isReadOnly())
                 generator.emitReadOnlyExceptionIfNeeded(var);
-            RefPtr<RegisterID> scope = generator.emitResolveScope(nullptr, var);
-            generator.emitExpressionInfo(divot(), divotStart(), divotEnd());
             generator.emitPutToScope(scope.get(), var, propertyName, generator.ecmaMode().isStrict() ? ThrowIfNotFound : DoNotThrowIfNotFound, InitializationMode::NotInitialization);
         }
         generator.emitProfileType(propertyName, var, m_lexpr->position(), m_lexpr->position() + uid->length());
@@ -4959,15 +4981,20 @@ void ForOfNode::emitBytecode(BytecodeGenerator& generator, RegisterID* dst)
                 UniquedStringImpl* uid = static_cast<ResolveNode*>(m_lexpr)->ident();
                 Variable var = generator.variable(uid);
                 if (RegisterID* local = var.local()) {
+                    if (!isUsingDeclaration)
+                        emitTDZCheckOfTarget(generator, m_lexpr, var, local, nullptr);
                     if (var.isReadOnly() && !isUsingDeclaration)
                         generator.emitReadOnlyExceptionIfNeeded(var);
                     generator.move(local, value);
                 } else {
                     if (generator.ecmaMode().isStrict())
                         generator.emitExpressionInfo(divot(), divotStart(), divotEnd());
-                    if (var.isReadOnly() && !isUsingDeclaration)
-                        generator.emitReadOnlyExceptionIfNeeded(var);
                     RefPtr<RegisterID> scope = generator.emitResolveScope(nullptr, var);
+                    if (!isUsingDeclaration) {
+                        emitTDZCheckOfTarget(generator, m_lexpr, var, nullptr, scope.get());
+                        if (var.isReadOnly())
+                            generator.emitReadOnlyExceptionIfNeeded(var);
+                    }
                     generator.emitExpressionInfo(divot(), divotStart(), divotEnd());
                     generator.emitPutToScope(scope.get(), var, value, generator.ecmaMode().isStrict() ? ThrowIfNotFound : DoNotThrowIfNotFound, isUsingDeclaration ? InitializationMode::ConstInitialization : InitializationMode::NotInitialization);
                 }
@@ -5752,6 +5779,7 @@ void FunctionNode::emitBytecode(BytecodeGenerator& generator, RegisterID*)
         Ref<Label> driveLabel = generator.newLabel();
 
         TryData* tryData = generator.pushTry(tryStartLabel.get(), catchLabel.get(), HandlerType::SynthesizedCatch);
+        generator.emitThrowAsyncFunctionBodyErrorIfNeeded();
 
         RefPtr<RegisterID> nextResult = generator.newTemporary();
         {
@@ -6258,7 +6286,9 @@ void ArrayPatternNode::bindValue(BytecodeGenerator& generator, RegisterID* rhs) 
                         // handlers are not emitted on the fast path and `done` won't be checked in case of an abrupt completion.
                         generator.emitLoad(done.get(), jsBoolean(true));
                     }
-                    generator.emitIteratorNext(done.get(), value.get(), iterable.get(), nextOrIndex.get(), nextArgs, this);
+                    RefPtr<RegisterID> isDone = bindValueOrDefaultValueCanThrow ? generator.newTemporary() : done.get();
+                    generator.emitIteratorNext(isDone.get(), value.get(), iterable.get(), nextOrIndex.get(), nextArgs, this);
+                    generator.move(done.get(), isDone.get());
                     generator.emitJumpIfFalse(done.get(), valueIsSet.get());
                     generator.emitLabel(iterationSkipped.get());
                     generator.emitLoad(value.get(), jsUndefined());
@@ -6301,7 +6331,9 @@ void ArrayPatternNode::bindValue(BytecodeGenerator& generator, RegisterID* rhs) 
                         // handlers are not emitted on the fast path and `done` won't be checked in case of an abrupt completion.
                         generator.emitLoad(done.get(), jsBoolean(true));
                     }
-                    generator.emitIteratorNext(done.get(), value.get(), iterable.get(), nextOrIndex.get(), nextArgs, this);
+                    RefPtr<RegisterID> isDone = bindValueOrDefaultValueCanThrow ? generator.newTemporary() : done.get();
+                    generator.emitIteratorNext(isDone.get(), value.get(), iterable.get(), nextOrIndex.get(), nextArgs, this);
+                    generator.move(done.get(), isDone.get());
                     generator.emitJumpIfTrue(done.get(), iterationDone.get());
                 }
 

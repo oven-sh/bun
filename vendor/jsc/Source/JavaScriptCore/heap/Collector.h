@@ -242,6 +242,7 @@ private:
     // The per-heap part of the Begin and End phases.
     void beginCollectionInEachHeap(GCConductor, CollectionScope, MonotonicTime startTime) WTF_REQUIRES_CAPABILITY(conductorWithWorldStoppedRole);
     void setUpVisitors(CollectionScope) WTF_REQUIRES_CAPABILITY(conductorWithWorldStoppedRole);
+    void createParallelSlotVisitors();
     static bool startsHelpersLazily() { return Options::runsCompiledImage(); }
     // Nothing else may give m_helperClient its task, or its first demand on the shared pool: the guards and hasStartedHelpers()
     // are here for both. Behind it the demand changes with m_markingMutex held: a helper that leaves takes it away
@@ -323,7 +324,9 @@ private:
     // We pool the slot visitors used by parallel marking threads. It's useful to be able to
     // enumerate over them, and it's useful to have them cache some small amount of memory from
     // one GC to the next.
+    // They are created by the first collection: two mark stacks each are more memory than a short program's heap.
     Vector<std::unique_ptr<SlotVisitor>> m_parallelSlotVisitors;
+    unsigned m_numberOfParallelSlotVisitors { 0 };
     // GC marking threads claim these at the start of marking, and return them at the end.
     Vector<SlotVisitor*> m_availableParallelSlotVisitors WTF_GUARDED_BY_LOCK(m_parallelSlotVisitorLock);
     // Upstream has the second alone (WebKit/WebKit@6a719e0b40). The first is for a collector that starts its helpers lazily: createHelperClient().

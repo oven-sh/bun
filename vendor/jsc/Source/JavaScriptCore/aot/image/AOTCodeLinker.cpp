@@ -427,9 +427,13 @@ struct CodeLinker {
                 continue;
             int32_t distance = static_cast<int32_t>(static_cast<uint32_t>(*target));
             bool isApplied;
-            if (relocation.space == SymbolSpace::InstanceWord && isFarInstanceWord(distance))
+            if (needsLiteral(relocation, static_cast<uint32_t>(*target)))
                 isApplied = applyToFarInstanceWord(piece, relocation, distance, numberOfDetoursTaken);
             else {
+#if CPU(ARM64)
+                if (isShortNumberMove(relocation))
+                    target = encodeShortMove(relocation, static_cast<uint32_t>(*target));
+#endif
                 isApplied = withKindAsConstant(relocation.kind, [&](auto kind) ALWAYS_INLINE_LAMBDA {
                     [[clang::always_inline]] return MacroAssembler::applyRelocation(kind, code, piece.start + relocation.offset, *target);
                 });

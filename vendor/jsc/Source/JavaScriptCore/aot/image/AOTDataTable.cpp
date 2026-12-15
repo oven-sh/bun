@@ -210,6 +210,8 @@ static void forEachRequestForData(const NumberedKeys& requests, NOESCAPE const I
         case RequestKind::FormatPattern:
         case RequestKind::ImportChecks:
         case RequestKind::Prefetch:
+        case RequestKind::AccessorsOfLiteral:
+        case RequestKind::AccessorsInSlots:
             break;
         }
     }

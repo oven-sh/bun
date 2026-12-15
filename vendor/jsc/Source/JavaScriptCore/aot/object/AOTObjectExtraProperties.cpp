@@ -11,9 +11,11 @@
 #include "AOTChainDependents.h"
 #include "AOTObjectInternal.h"
 #include "AOTObjectModel.h"
+#include "AOTObjectModelCaches.h"
 #include "AOTPendingStars.h"
 #include "AOTPropertyCaches.h"
 #include "AOTPropertyCachesAnswers.h"
+#include "AOTPropertyListCache.h"
 #include "AOTRuntimeReporter.h"
 #include "AOTState.h"
 #include "AOTVector.h"
@@ -949,6 +951,21 @@ void Object::finishFillingExtraProperties(VM& vm)
         setVariantOfStructure(vm, state().objects->structures.withExtraProperties(vm, current, structure));
     if (hasKeyOrderOfItsOwn())
         tryLeaveKeyOrderOfItsOwn(vm, state());
+}
+
+// The list of its keys is found by the numbers of its structures and of its key order, which an object that is filled as a table may not have yet.
+void Object::prepareToListKeys(VM& vm)
+{
+    JSObject* extra = extraProperties();
+    if (!extra || isInFrame()) [[likely]]
+        return;
+    if (extra->structure()->isDictionary()) {
+        if (state().objects->caches->propertyLists.isSecondWalk(extra->structureID(), shapeWord(), orderWord() & orderAndCountMask))
+            finishFillingExtraProperties(vm);
+    } else if (hasKeyOrderOfItsOwn()) {
+        ensureStructureForExtraProperties(vm);
+        tryLeaveKeyOrderOfItsOwn(vm, state());
+    }
 }
 
 bool Object::tryNameHeldStructure(VM& vm)

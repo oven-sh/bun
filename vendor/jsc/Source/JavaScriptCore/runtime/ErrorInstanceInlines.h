@@ -27,7 +27,7 @@ namespace JSC {
 
 inline Structure* ErrorInstance::createStructure(VM& vm, JSGlobalObject* globalObject, JSValue prototype)
 {
-    return Structure::create(vm, globalObject, prototype, TypeInfo(ErrorInstanceType, StructureFlags), info());
+    return Structure::create(vm, globalObject, prototype, TypeInfo(ErrorInstanceType, StructureFlags), info(), NonArray, inlineCapacityOfStructures());
 }
 
 inline ErrorInstance* ErrorInstance::create(VM& vm, Structure* structure, const String& message, JSValue cause, SourceAppender appender, RuntimeType type, ErrorType errorType, bool useCurrentFrame, JSCell* subclassCaller)

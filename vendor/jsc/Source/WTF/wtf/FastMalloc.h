@@ -299,6 +299,7 @@ WTF_EXPORT_PRIVATE void* domainAlignedMalloc(MallocDomain, size_t alignment, siz
 WTF_EXPORT_PRIVATE void* domainRealloc(MallocDomain, void*, size_t) RETURNS_NONNULL;
 WTF_EXPORT_PRIVATE void* fastMallocForClass(size_t, uint32_t hashOfClassName) RETURNS_NONNULL;
 WTF_EXPORT_PRIVATE void* tryFastMallocForClass(size_t, uint32_t hashOfClassName);
+WTF_EXPORT_PRIVATE void* fastZeroedMallocForClass(size_t, uint32_t hashOfClassName) RETURNS_NONNULL;
 WTF_EXPORT_PRIVATE void* fastAlignedMallocForClass(size_t alignment, size_t, uint32_t hashOfClassName) RETURNS_NONNULL;
 WTF_EXPORT_PRIVATE void* tryFastAlignedMallocForClass(size_t alignment, size_t, uint32_t hashOfClassName);
 // The number of the allocator's domain that holds the block, or -1: not a block of the allocator, or it has no domains.
@@ -686,6 +687,7 @@ using WTF::fastCompactAlignedMalloc;
 #define WTF_HASH_OF_CLASS(_type) std::integral_constant<uint32_t, ::WTF::hashOfType<_type>()>::value
 #define WTF_MALLOC_FOR_CLASS(_type, size) ::WTF::fastMallocForClass(size, WTF_HASH_OF_CLASS(_type))
 #define WTF_TRY_MALLOC_FOR_CLASS(_type, size) ::WTF::tryFastMallocForClass(size, WTF_HASH_OF_CLASS(_type))
+#define WTF_ZEROED_MALLOC_FOR_CLASS(_type, size) ::WTF::fastZeroedMallocForClass(size, WTF_HASH_OF_CLASS(_type))
 #define WTF_ALIGNED_MALLOC_FOR_CLASS(_type, alignment, size) ::WTF::fastAlignedMallocForClass(alignment, size, WTF_HASH_OF_CLASS(_type))
 #define WTF_COMPACT_MALLOC_FOR_CLASS(_type, size) WTF_MALLOC_FOR_CLASS(_type, size)
 #define WTF_COMPACT_ALIGNED_MALLOC_FOR_CLASS(_type, alignment, size) WTF_ALIGNED_MALLOC_FOR_CLASS(_type, alignment, size)
@@ -698,6 +700,7 @@ using WTF::fastCompactAlignedMalloc;
 #else
 #define WTF_MALLOC_FOR_CLASS(_type, size) ::WTF::fastMalloc(size)
 #define WTF_TRY_MALLOC_FOR_CLASS(_type, size) ::WTF::FastMalloc::tryMalloc(size)
+#define WTF_ZEROED_MALLOC_FOR_CLASS(_type, size) ::WTF::fastZeroedMalloc(size)
 #define WTF_ALIGNED_MALLOC_FOR_CLASS(_type, alignment, size) ::WTF::fastAlignedMalloc(alignment, size)
 #define WTF_COMPACT_MALLOC_FOR_CLASS(_type, size) ::WTF::fastCompactMalloc(size)
 #define WTF_COMPACT_ALIGNED_MALLOC_FOR_CLASS(_type, alignment, size) ::WTF::fastCompactAlignedMalloc(alignment, size)

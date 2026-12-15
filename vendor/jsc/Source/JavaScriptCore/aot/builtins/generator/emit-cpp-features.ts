@@ -48,6 +48,34 @@ function findGuardedSymbols(
   return builtin.attachments.nativeSymbols.map(symbol => ({ symbol, feature, stub, builtin }));
 }
 
+const featureOfUnguardedFunctions: FeatureName = "BuiltinFunctions";
+
+export function symbolsOf({ attachments }: ModelBuiltin): string[] {
+  return [...new Set([...attachments.nativeSymbols, ...attachments.symbolsInPropertyTables])];
+}
+
+// Classes of the host have these under a symbol as well, and no row says so.
+const namesUnderSymbols: ReadonlySet<string> = new Set(["entries", "values", "inspect"]);
+
+function isUnguardedFunction(builtin: ModelBuiltin): boolean {
+  const { kind, name, origin, sameObjectAs, attachments } = builtin;
+  if (origin === "Host" && namesUnderSymbols.has(name.text)) return false;
+  if (sameObjectAs !== null || symbolsOf(builtin).length === 0) return false;
+  if (attachments.featureUses.some(use => use.isGuard || (use.condition === null && use.overload === null)))
+    return false;
+  return kind === "Function" || kind === "Method";
+}
+
+// The link cuts each from its property tables. A trimmed executable has those of which the facts of its program say that they may run.
+export function unguardedFunctionsOf(model: TableModel): ModelBuiltin[] {
+  const symbolsOfOthers = new Set(
+    model.builtins.filter(builtin => builtin.sameObjectAs === null && !isUnguardedFunction(builtin)).flatMap(symbolsOf),
+  );
+  return model.builtins.filter(
+    builtin => isUnguardedFunction(builtin) && !symbolsOf(builtin).some(symbol => symbolsOfOthers.has(symbol)),
+  );
+}
+
 function compareGuardedSymbols(left: GuardedSymbol, right: GuardedSymbol): number {
   return compareBytes(left.symbol, right.symbol) || left.builtin.id - right.builtin.id;
 }
@@ -60,12 +88,22 @@ export function emitCppFeatures(model: TableModel, features: readonly TableFeatu
   const engineFeatures = features.filter(feature => feature.isEngine).sort((left, right) => left.index - right.index);
   const engineFeatureNames = new Set(engineFeatures.map(feature => feature.name));
   const problems = new Problems();
-  const guardedSymbols = model.builtins
-    .flatMap(builtin => findGuardedSymbols(builtin, engineFeatureNames, problems))
+  const positions = new Map(namedBuiltinsOf(model).map((builtin, position) => [builtin, position]));
+  const unguarded = unguardedFunctionsOf(model).filter(
+    builtin =>
+      builtin.origin === "Engine" && positions.has(builtin) && engineFeatureNames.has(featureOfUnguardedFunctions),
+  );
+  const guardedSymbols = [
+    ...model.builtins.flatMap(builtin => findGuardedSymbols(builtin, engineFeatureNames, problems)),
+    ...unguarded.flatMap(builtin =>
+      symbolsOf(builtin).map(
+        (symbol): GuardedSymbol => ({ symbol, feature: featureOfUnguardedFunctions, stub: "Throw", builtin }),
+      ),
+    ),
+  ]
     .sort(compareGuardedSymbols)
     .filter(isFirstWithSymbol);
   problems.throwIfAny();
-  const positions = new Map(namedBuiltinsOf(model).map((builtin, position) => [builtin, position]));
   const formatGuardedSymbol = ({ symbol, feature, stub, builtin }: GuardedSymbol): string =>
     `${symbol}, ${feature}, ${stub}, ${positions.get(builtin)}`;
   const blocks = [

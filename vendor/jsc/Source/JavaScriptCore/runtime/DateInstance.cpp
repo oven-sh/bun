@@ -34,6 +34,11 @@ DateInstance::DateInstance(VM& vm, Structure* structure)
 {
 }
 
+NEVER_INLINE DateInstance* DateInstance::create(VM& vm, Structure* structure, double date)
+{
+    return createInline(vm, structure, date);
+}
+
 void DateInstance::finishCreation(VM& vm, double time)
 {
     Base::finishCreation(vm);

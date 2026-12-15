@@ -285,11 +285,11 @@ function checkSpecialCases(overloads: readonly ModelOverload[], problems: Proble
   }));
   for (const [index, overload] of overloads.entries()) {
     if (!overload.flags.includes("IsSpecialCase")) continue;
-    const general = overloads[index + 1];
+    const general = overloads.slice(index + 1).find(following => !following.flags.includes("IsSpecialCase"));
     if (general === undefined) {
       problems.add(
         overload.source,
-        `${describeOverload(overload)} is a special case, and no ${overload.mode} overload follows it`,
+        `${describeOverload(overload)} is a special case, and no general ${overload.mode} overload follows it`,
       );
       continue;
     }
@@ -297,7 +297,7 @@ function checkSpecialCases(overloads: readonly ModelOverload[], problems: Proble
       if (coversParameter(parameterAt(general, position), parameterAt(overload, position), atoms)) continue;
       problems.add(
         overload.source,
-        `${describeOverload(overload)} is a special case of the next overload, which does not take all it takes as ${describeOperand(position)}`,
+        `${describeOverload(overload)} is a special case of the general overload that follows it, which does not take all it takes as ${describeOperand(position)}`,
       );
     }
   }

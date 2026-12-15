@@ -183,6 +183,8 @@ struct ListsReadInLoop {
     bool someListIsTakenUnderCounterAskedInFront { false };
     bool hasConditionalArray { false };
     BlockID alternateStorageEntry;
+    Reference listWhoseLengthBoundsLoop { };
+    BlockID startForListOfOtherStorage { };
     Vector<std::pair<uint32_t, uint32_t>, 4> distinctAllocations { };
     Reference counterBound { };
     Reference clampedCounterBound { };

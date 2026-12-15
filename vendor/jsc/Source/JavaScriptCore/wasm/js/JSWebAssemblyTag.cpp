@@ -28,6 +28,7 @@
 
 #if ENABLE(WEBASSEMBLY)
 
+#include "AOTRemovableFeature.h"
 #include "JSCellInlines.h"
 #include "JSObjectInlines.h"
 #include "StructureCreateInlines.h"
@@ -56,8 +57,9 @@ JSWebAssemblyTag::JSWebAssemblyTag(VM& vm, Structure* structure, const Wasm::Tag
 {
 }
 
-void JSWebAssemblyTag::destroy(JSCell* cell)
+NEVER_INLINE void JSWebAssemblyTag::destroy(JSCell* cell)
 {
+    JSC_REMOVABLE_DEFINITION(WebAssembly, &JSWebAssemblyTag::destroy);
     static_cast<JSWebAssemblyTag*>(cell)->JSWebAssemblyTag::~JSWebAssemblyTag();
 }
 

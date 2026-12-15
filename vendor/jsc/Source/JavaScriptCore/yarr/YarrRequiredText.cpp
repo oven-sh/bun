@@ -148,13 +148,28 @@ constexpr unsigned commonnessOf(unsigned unit)
 }
 constexpr unsigned commonnessOfAllNonASCII = 24;
 
+struct EquallyCommonUnits {
+    unsigned commonness { 0 };
+    std::array<uint64_t, 2> units { };
+};
+
+constexpr auto unitsByCommonness = [] {
+    std::array<EquallyCommonUnits, 8> result { };
+    for (unsigned unit = 0; unit < 128; ++unit) {
+        unsigned i = 0;
+        while (result[i].commonness && result[i].commonness != commonnessOf(unit))
+            ++i;
+        result[i].commonness = commonnessOf(unit);
+        result[i].units[unit >> 6] |= 1ull << (unit & 63);
+    }
+    return result;
+}();
+
 unsigned commonnessOf(const Place& place)
 {
     unsigned commonness = place.matchesAllNonASCII ? commonnessOfAllNonASCII : 0;
-    for (unsigned word = 0; word < 2; ++word) {
-        for (uint64_t rest = place.asciiMembers[word]; rest; rest &= rest - 1)
-            commonness += commonnessOf(word * 64 + std::countr_zero(rest));
-    }
+    for (auto& [each, units] : unitsByCommonness)
+        commonness += each * (std::popcount(place.asciiMembers[0] & units[0]) + std::popcount(place.asciiMembers[1] & units[1]));
     return commonness;
 }
 
@@ -316,8 +331,14 @@ private:
         bool hasOneUnit = false;
         bool hasTwoUnits = false;
         for (auto [begin, end] : m_pattern.m_firstFollowSets.set(term.m_matchedSet).ranges) {
-            for (char32_t unit = begin; unit <= end && unit < 128; ++unit)
-                place.asciiMembers[unit >> 6] |= 1ull << (unit & 63);
+            if (begin < 128) {
+                unsigned last = std::min<char32_t>(end, 127);
+                for (unsigned word = begin >> 6; word <= last >> 6; ++word) {
+                    unsigned low = word == begin >> 6 ? begin & 63 : 0;
+                    unsigned high = word == last >> 6 ? last & 63 : 63;
+                    place.asciiMembers[word] |= (~0ull >> (63 - high)) & (~0ull << low);
+                }
+            }
             place.matchesAllNonASCII |= end >= 128;
             hasOneUnit |= begin <= 0xffff;
             hasTwoUnits |= end > 0xffff;
@@ -660,8 +681,10 @@ RequiredTexts find(const YarrPattern& pattern, Covers covers)
     }
 
     RequiredTexts result;
-    if (rarest)
+    if (rarest) {
+        result.reserveInitialCapacity(maxRequiredTexts);
         result.append(makeRequiredText(*rarest));
+    }
     if (nearest && rarest->run->distance.greatest == unbounded && !endsWalkSoon(*rarest))
         result.append(makeRequiredText(*nearest));
     for (auto& required : result)
@@ -697,13 +720,17 @@ std::optional<RequiredText> findTextOfEveryMatch(const YarrPattern& pattern)
 {
     if (pattern.m_analysis != PatternAnalysis::Performed || pattern.sticky())
         return std::nullopt;
+    // For any other pattern byteCompile() has no use for it.
+    bool triesOnlyFirstPosition = std::ranges::all_of(pattern.m_body->m_alternatives, [](auto& alternative) {
+        return isTriedAtFirstPlaceAlone(*alternative) || beginsAtInputEndAlone(*alternative);
+    });
+    if (!triesOnlyFirstPosition)
+        return std::nullopt;
     RequiredTexts result = find(pattern, Covers::EveryAlternative);
     if (result.isEmpty())
         return std::nullopt;
     fillTables(result[0], pattern);
-    result[0].isForFirstAttemptOnly = result[0].allowsEmptyMatchAtEnd && std::ranges::all_of(pattern.m_body->m_alternatives, [](auto& alternative) {
-        return isTriedAtFirstPlaceAlone(*alternative) || beginsAtInputEndAlone(*alternative);
-    });
+    result[0].isForFirstAttemptOnly = result[0].allowsEmptyMatchAtEnd;
     return WTF::move(result[0]);
 }
 

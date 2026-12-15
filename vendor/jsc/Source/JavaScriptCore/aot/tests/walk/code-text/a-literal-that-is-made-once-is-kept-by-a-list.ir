@@ -1,0 +1,23 @@
+# every run of the function has the same object: whoever may write it would write it for the next
+# RUN: verify-code
+# CHECK: OpcodeNotInForm: {{*}}an operation stores into a literal that is made once, or hands it on
+# -- code
+# code f0:Body {
+#   b0(v0: anything @JSValue) entry=0:
+#     v1: L0 @Cell = Data data=d0 encoding=SharedObject traits=[mayCollect, mayTouchMemory]
+#     v2: L0 @JSValue = Box v1
+#     v3 @Void = ElemSet v0, v0, v2 traits=[mayThrow, mayThrowByRule, mayCollect, mayCallUnknownCode, mayBeTerminated, mayWriteObservableState, mayTouchMemory, mayWriteOutsideObjects]
+#     Return v0
+# }
+# -- end of code
+
+module m0 path="main.js" displayPath="main.js"
+layout L0 module=m0 fields=[{key="MAX" declared={type=anything} flags=[IsRequired]}, {key="MIN" declared={type=anything} flags=[IsRequired]}] declaredOrder=[0, 1] ownFieldCount=2
+data d0 root=Object{layout=L0 members=[{key="MAX" value=Number{value=1000}}, {key="MIN" value=Number{value=0}}]} module=m0
+function f0 name="picks" parameters=[{type=anything}] results=[{type=anything}] {
+  b0(v0: anything):
+    v1 = Data data=d0
+    v2 = ElemGet v1, v0
+    Return v2
+}
+entry module=m0

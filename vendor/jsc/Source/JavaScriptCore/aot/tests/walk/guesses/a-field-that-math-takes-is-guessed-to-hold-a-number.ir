@@ -1,0 +1,60 @@
+# class P { constructor(x) { this.x = x; } }
+# function largest(points) { let m = 0; for (let i = 0; i < points.length; i++) m = Math.max(m, points[i].x); return m; }   sink(P, largest);
+# What a field holds is guessed to be a number where Math takes it, as it is where an operator does: the loop has a copy that converts nothing.
+# RUN: walk f2:Body mechanisms=all
+# CHECK-LABEL: code f2:Body
+# CHECK: isInLoop=true isLoopHead=true
+# CHECK: = GetSlot {{*}}key="x" {{*}}level=Proven
+# CHECK-NEXT: = TypeTest {{*}}testedType=number
+# CHECK: = CallInline {{*}}inlineBuiltin=MathMax
+# RUN(SHELL): run-in-shell globalThis.sink = (P, largest) => { const of = list => { const points = []; for (let i = 0; i < list.length; i++) points[i] = new P(list[i]); return largest(points); }; let asked = 0; const noted = { valueOf() { asked++; return 9; } }; print(of([]), of([1, 5, 2]), of([1.5, -0]), of([1, "7", 3]), of([1, undefined]), of([2, null, true]), of([1, noted, 4]), asked); try { of([1, Symbol(), 2]); } catch (e) { print(e.name); } try { of([1, 3n]); } catch (e) { print(e.name); } };
+# SHELL: 0 5 1.5 7 NaN 2 9 1
+# SHELL-NEXT: TypeError
+# SHELL-NEXT: TypeError
+# SHELL-NEXT: exited with 0
+layout L0 kind=Instance name="P" module=m0 constructor=f1 fields=[{key="x" declared={type=anything} flags=[IsRequired]}] ownFieldCount=1
+module m0 path="main.js" displayPath="main.js" body=f0
+entry module=m0
+function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = NewClosure function=f1
+    v1 = NewClass v0 layout=L0
+    v2 = FinishClass v1 layout=L0
+    v3 = NewClosure function=f2
+    v4 = Builtin builtin=GlobalThis
+    v5 = PropGet v4 key="sink" [isFreeName]
+    v6 = Call v5, -, v2, v3
+    Return v6
+}
+function f1 name="P" module=m0 kind=BaseConstructor flags=[HasNewTarget, HasExplicitName] length=1 thisType={type=anything} parameters=[{type=anything}] results=[{type=object flags=[IsFromCompiler]}] constructedClass=L0 {
+  b0(v0: anything, v1: anything):
+    v2 = GetConstructPrototype v0 layout=L0
+    v3 = NewObject v2 layout=L0
+    PropSet v3, v1 key="x"
+    Return v3
+}
+function f2 name="largest" module=m0 length=1 thisType={type=anything} parameters=[{type=undefined|null|Array<undefined|null|L0> flags=[IsExpected]}] results=[{type=anything}] {
+  b0(v0: undefined|null|Array<undefined|null|L0>):
+    v1 = Integer
+    v2 = Convert v1 declared={type=number flags=[IsExpected]}
+    v3 = Integer
+    v4 = Convert v3 declared={type=i32 flags=[IsExpected]}
+    Jump -> next b1(v2, v4)
+  b1(v5, v6):
+    LoopHint
+    v8 = PropGet v0 key="length" @10
+    v9 = Less v6, v8 @11
+    Branch v9 -> taken b2(), notTaken b3()
+  b2():
+    v10 = Builtin builtin=Math @20
+    v11 = Builtin builtin=MathMax @21
+    v12 = ElemGet v0, v6 @22
+    v13 = PropGet v12 key="x" @23
+    v14 = Call v11, v10, v5, v13 calleeName="Math.max" @24
+    v15 = Convert v14 declared={type=number flags=[IsExpected]}
+    v16 = Increment v6
+    v17 = Convert v16 declared={type=i32 flags=[IsExpected]}
+    Jump -> next b1(v15, v17)
+  b3():
+    Return v5
+}

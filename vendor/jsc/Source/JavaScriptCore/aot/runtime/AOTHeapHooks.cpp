@@ -31,6 +31,7 @@
 #include "SlotVisitorInlines.h"
 #include "VM.h"
 #include <algorithm>
+#include <array>
 #include <span>
 #include <type_traits>
 
@@ -39,6 +40,11 @@ extern "C" void Bun__didFinishFirstCollectionOfCompiledProgram();
 #include <wtf/StdLibExtras.h>
 #include <wtf/TZoneMallocInlines.h>
 #include <wtf/text/WTFString.h>
+
+#if OS(MACOS)
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#endif
 
 namespace JSC { namespace AOT {
 
@@ -127,8 +133,10 @@ void finalize(VM& vm, CollectionScope scope)
         state.realmWhoseDatesAreWrittenInPlace = nullptr;
 
     state.caches->finalize(vm, scope);
-    for (Instance* instance : state.instances)
+    for (Instance* instance : state.instances) {
+        instance->iteration.reusedEntryPair = nullptr;
         instance->state->caches->finalize(vm, scope);
+    }
     if (!std::exchange(state.didFinishCollection, true))
         Bun__didFinishFirstCollectionOfCompiledProgram();
 }
@@ -254,6 +262,32 @@ static void forEachPiece(std::span<uint8_t> bytes, NOESCAPE const Invocable<void
     }
 }
 
+static void zeroNonzeroPiecesOfTouchedPages(std::span<uint8_t> bytes)
+{
+#if OS(MACOS)
+    // Reading a page that was never touched makes it resident here.
+    constexpr size_t maxPagesInQuery = 256;
+    std::array<int, maxPagesInQuery> dispositions;
+    size_t sizeOfPage = pageSize();
+    while (bytes.size() >= sizeOfPage) {
+        auto start = reinterpret_cast<uintptr_t>(bytes.data());
+        uintptr_t startOfPage = start - start % sizeOfPage;
+        auto part = bytes.first(std::min(bytes.size(), maxPagesInQuery * sizeOfPage - (start - startOfPage)));
+        size_t numberOfPages = (start - startOfPage + part.size() + sizeOfPage - 1) / sizeOfPage;
+        mach_vm_size_t numberOfAnswers = numberOfPages;
+        kern_return_t result = mach_vm_page_range_query(mach_task_self(), startOfPage, numberOfPages * sizeOfPage, reinterpret_cast<mach_vm_address_t>(dispositions.data()), &numberOfAnswers);
+        if (result != KERN_SUCCESS || numberOfAnswers != numberOfPages)
+            break;
+        forEachPiece(part, [&](size_t number, std::span<uint8_t> piece, bool) {
+            if (dispositions[number])
+                zeroNonzeroPieces(piece);
+        });
+        bytes = bytes.subspan(part.size());
+    }
+#endif
+    zeroNonzeroPieces(bytes);
+}
+
 static void zeroNonzeroPiecesAndGiveBackWholePages(std::span<uint8_t> bytes)
 {
     PagesToGiveBack pages;
@@ -325,7 +359,7 @@ void CacheRegistry::addClearedEachCollection(ASCIILiteral name, std::span<uint8_
         if (pageGivenBackStaysAwayWhenRead && entry.size >= pageSize())
             zeroDirtyPiecesAndReleaseIdlePages(bytes, entry.writtenPages);
         else
-            zeroNonzeroPieces(bytes);
+            zeroNonzeroPiecesOfTouchedPages(bytes);
     };
     append(WTF::move(entry));
 }
@@ -343,7 +377,7 @@ void CacheRegistry::addClearedAndGivenBackEachCollection(ASCIILiteral name, std:
         if (pageGivenBackStaysAwayWhenRead)
             zeroNonzeroPiecesAndGiveBackWholePages(bytes);
         else
-            zeroNonzeroPieces(bytes);
+            zeroNonzeroPiecesOfTouchedPages(bytes);
     };
     append(WTF::move(entry));
 }

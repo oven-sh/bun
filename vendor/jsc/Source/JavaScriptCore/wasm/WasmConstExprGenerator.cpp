@@ -508,9 +508,8 @@ protected:
     template <typename ...Args>
     [[nodiscard]] NEVER_INLINE UnexpectedResult fail(Args... args) const
     {
-        using namespace FailureHelper; // See ADL comment in WasmParser.h.
         size_t offset = m_offsetInSource + m_parser->offset();
-        return UnexpectedResult(makeString("WebAssembly.Module doesn't parse at byte "_s, String::number(offset), ": "_s, makeString(args)...));
+        return UnexpectedResult(FailureHelper::makeMessage("WebAssembly.Module doesn't parse at byte "_s, offset, std::array<FailureHelper::MessagePart, sizeof...(args)> { FailureHelper::messagePart(args)... }));
     }
 #define WASM_COMPILE_FAIL_IF(condition, ...) do { \
         if (condition) [[unlikely]]                  \

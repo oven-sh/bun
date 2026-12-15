@@ -46,6 +46,18 @@ void ObjectCreationEmitter::generateDefineOwnProperty(const ValueContext& value)
     RELEASE_ASSERT(!definedValueID || !getterID);
 
     Boxed object = in<Boxed>(objectID);
+    if (const CodeGenerator::TableOfAccessors* table = generator().findTableOfAccessors(value.id())) {
+        uint32_t request = m_mentions.request(RequestKind::AccessorsInSlots, table->keysAndFunctions.span());
+        CellPointer cell = unboxCell(object);
+        uint32_t orderWord = table->orderWord ? *table->orderWord : value->orderWordAfter()->value();
+        uint32_t expectedOrderWord = table->orderWord ? table->expectedOrderWord : orderWord;
+        callVoidOperation(value, RuntimeOperation::DefineAccessorsInSlots, { cell, numberOf(request), word32(static_cast<int32_t>(expectedOrderWord)), word32(static_cast<int32_t>(orderWord)) });
+        if (!table->orderWord)
+            storeField(cell, m_heaps.AOTObject_orderWord, word32(static_cast<int32_t>(orderWord)));
+        if (!typeOf(value.id()).isNever())
+            defineNarrowed(value, object);
+        return;
+    }
     auto defineByRunTime = [&] {
         Boxed key = in<Boxed>(value->computedKeyOperand());
         Boxed valueOrGetter = inOptional<Boxed>(definedValueID ? definedValueID : getterID).value_or(undefined());
@@ -78,6 +90,16 @@ void ObjectCreationEmitter::generateDefineAccessors(const ValueContext& value)
     RELEASE_ASSERT(functions.size() == count && count <= widthOfAccessorMasks);
 
     CellPointer object = in<CellPointer>(value->objectOperand());
+    if (generator().definitionMakesAccessors(value.id(), value.block())) {
+        Vector<uint32_t, 16> keysAndFunctions;
+        for (size_t i = 0; i < count; ++i) {
+            keysAndFunctions.append(keys[i].index());
+            keysAndFunctions.append(AccessorMentioned { operationAt(functions[i]).function(), !!(value->getterMask() >> i & 1) }.encoded());
+        }
+        uint32_t request = m_mentions.request(RequestKind::AccessorsOfLiteral, keysAndFunctions.span());
+        callVoidOperation(value, RuntimeOperation::DefineAccessorsOfLiteral, { boxCell(object), numberOf(request) });
+        return;
+    }
     ConstantEmitter& constants = emitter<ConstantEmitter>();
     Vector<Boxed, 16> keysAndFunctions;
     for (size_t i = 0; i < count; ++i) {

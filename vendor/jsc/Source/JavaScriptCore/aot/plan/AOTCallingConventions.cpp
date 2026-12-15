@@ -784,15 +784,20 @@ static bool tellsAbsentFromUndefinedInConvention(const Program& program, const D
     return written && (program.at(written).primitives & Primitive::Absent);
 }
 
-static bool calculatesWithParameterInConvention(const Facts& facts, FunctionID id, unsigned entryParameter)
+static bool neverNeedsBoxOfParameterInConvention(const Facts& facts, FunctionID id, unsigned entryParameter)
 {
     static constexpr OpcodeSet calculations { Opcode::Sub, Opcode::Mul, Opcode::Div };
     static constexpr OpcodeSet accesses { Opcode::ElemGet, Opcode::ElemSet };
     static constexpr OpcodeSet steps = opcodesThatStateTypes | OpcodeSet { Opcode::Increment, Opcode::Decrement, Opcode::ToNumeric };
     const BodyIndex* body = facts.bodies().find(id);
-    if (!body || !body->holdsAnyOf(calculations) || entryParameter >= body->block(entryBlock).numberOfParameters())
+    if (!body || entryParameter >= body->block(entryBlock).numberOfParameters())
         return false;
-    Vector<ValueID, 8> names { body->block(entryBlock).parameter(entryParameter) };
+    ValueID entry = body->block(entryBlock).parameter(entryParameter);
+    if (body->isUnused(entry))
+        return true;
+    if (!body->holdsAnyOf(calculations))
+        return false;
+    Vector<ValueID, 8> names { entry };
     bool isCalculatedWith = false;
     for (BlockID block : body->blocksInDominatorOrder()) {
         for (BodyValue operation : body->block(block).values()) {
@@ -814,7 +819,7 @@ static Representation formOfParameterInConvention(const Program& program, const 
         return formOfParameterProvenToBe(program, proven);
     TypeID written = parameter.written();
     bool isWrittenAsOptionalNumber = written && representationOf(program.at(written)) == Representation::OptionalDouble;
-    return isWrittenAsOptionalNumber || calculatesWithParameterInConvention(facts, id, entryParameter) ? Representation::OptionalDouble : Representation::JSValue;
+    return isWrittenAsOptionalNumber || neverNeedsBoxOfParameterInConvention(facts, id, entryParameter) ? Representation::OptionalDouble : Representation::JSValue;
 }
 
 static bool isIntegerOfLoopInConvention(const Facts& facts, FunctionID id, unsigned entryParameter, bool hasNoFraction)

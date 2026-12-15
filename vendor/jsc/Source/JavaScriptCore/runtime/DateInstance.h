@@ -35,7 +35,9 @@ public:
         return &vm.dateInstanceSpace();
     }
 
-    static DateInstance* create(VM& vm, Structure* structure, double date)
+    JS_EXPORT_PRIVATE static DateInstance* create(VM&, Structure*, double date);
+
+    ALWAYS_INLINE static DateInstance* createInline(VM& vm, Structure* structure, double date)
     {
         DateInstance* instance = new (NotNull, allocateCell<DateInstance>(vm)) DateInstance(vm, structure);
         instance->finishCreation(vm, date);

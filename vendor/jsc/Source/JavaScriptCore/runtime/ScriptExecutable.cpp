@@ -428,6 +428,14 @@ void ScriptExecutable::prepareForExecutionImpl(VM& vm, JSFunction* function, JSS
     }
 #endif
 
+    throwScope.release();
+    createCodeBlock(vm, function, scope, kind, resultCodeBlock);
+}
+
+void ScriptExecutable::createCodeBlock(VM& vm, JSFunction* function, JSScope* scope, CodeSpecializationKind kind, CodeBlock*& resultCodeBlock)
+{
+    JSC_BEGIN_REMOVABLE_ENTRY_POINT(Interpreter, Abort, void)
+    auto throwScope = DECLARE_THROW_SCOPE(vm);
     CodeBlock* codeBlock = newCodeBlockFor(kind, function, scope);
     RETURN_IF_EXCEPTION(throwScope, void());
 
@@ -452,6 +460,7 @@ void ScriptExecutable::prepareForExecutionImpl(VM& vm, JSFunction* function, JSS
     }
 
     installCode(vm, codeBlock, codeBlock->codeType(), codeBlock->specializationKind(), Profiler::JettisonReason::NotJettisoned);
+    JSC_END_REMOVABLE_ENTRY_POINT
 }
 
 ScriptExecutable* ScriptExecutable::topLevelExecutable()

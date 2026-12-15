@@ -39,11 +39,16 @@
 #include "WasmTypeDefinitionInlines.h"
 #include "WasmTypeSectionState.h"
 #include "Width.h"
+#include <array>
+#include <memory>
+#include <optional>
+#include <span>
 #include <type_traits>
 #include <wtf/LEBDecoder.h>
 #include <wtf/StdLibExtras.h>
 #include <wtf/StringPrintStream.h>
 #include <wtf/text/MakeString.h>
+#include <wtf/text/StringBuilder.h>
 #include <wtf/text/WTFString.h>
 #include <wtf/unicode/UTF8Conversion.h>
 
@@ -55,6 +60,31 @@ namespace FailureHelper {
 // FIXME We should move this to makeString. It's in its own namespace to enable C++ Argument Dependent Lookup à la std::swap: user code can deblare its own "boxFailure" and the fail() helper will find it.
 template<typename T>
 inline String makeString(const T& failure) { return WTF::toString(failure); }
+
+// So that a message is put together by the same code whatever its parts are.
+struct MessagePart {
+    const void* value;
+    String (*makeText)(const void* value, const void* context);
+};
+
+template<typename T> String makeTextOfPart(const void* value, const void*)
+{
+    using FailureHelper::makeString;
+    using Wasm::makeString;
+    return makeString(*static_cast<const T*>(value));
+}
+template<typename T> MessagePart messagePart(const T& value) { return { std::addressof(value), makeTextOfPart<T> }; }
+
+NEVER_INLINE inline String makeMessage(ASCIILiteral prefix, std::optional<size_t> offset, std::span<const MessagePart> parts, const void* context = nullptr)
+{
+    StringBuilder builder;
+    builder.append(prefix);
+    if (offset)
+        builder.append(*offset, ": "_s);
+    for (const MessagePart& part : parts)
+        builder.append(part.makeText(part.value, context));
+    return builder.toString();
+}
 }
 
 class ParserBase {
@@ -99,8 +129,7 @@ protected:
     template <typename ...Args>
     [[nodiscard]] NEVER_INLINE UnexpectedResult fail(Args... args) const
     {
-        using namespace FailureHelper; // See ADL comment in namespace above.
-        return UnexpectedResult(makeString("WebAssembly.Module doesn't parse at byte "_s, m_offset, ": "_s, makeString(args)...));
+        return UnexpectedResult(FailureHelper::makeMessage("WebAssembly.Module doesn't parse at byte "_s, m_offset, std::array<FailureHelper::MessagePart, sizeof...(args)> { FailureHelper::messagePart(args)... }));
     }
 #define WASM_PARSER_FAIL_IF(condition, ...) do { \
     if (condition) [[unlikely]]                     \

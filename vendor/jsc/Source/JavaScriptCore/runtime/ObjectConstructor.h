@@ -150,6 +150,9 @@ inline JSObject* constructObjectFromPropertyDescriptor(JSGlobalObject* globalObj
 }
 
 
+// Nothing lies on the object, and nothing refuses what is laid there: a definition has nothing to check.
+bool takesEveryNewProperty(JSObject*);
+void addNewProperty(JSGlobalObject*, JSObject*, PropertyName, const PropertyDescriptor&);
 JS_EXPORT_PRIVATE JSObject* objectConstructorFreeze(JSGlobalObject*, JSObject*);
 JS_EXPORT_PRIVATE JSObject* objectConstructorSeal(JSGlobalObject*, JSObject*);
 JSValue objectConstructorGetOwnPropertyDescriptor(JSGlobalObject*, JSObject*, const Identifier&);

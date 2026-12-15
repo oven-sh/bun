@@ -55,6 +55,10 @@ MathBuiltinEmitter::MathBuiltinEmitter(CodeGenerator& generator)
 void MathBuiltinEmitter::round(const InlineCall& call, Rounding rounding)
 {
     Number x = numberOperand(call.argument(0));
+    if (x.value()->opcode() == Machine::IToD) {
+        finish(call, x);
+        return;
+    }
     switch (rounding) {
     case Rounding::Floor:
         finish(call, floor(x));

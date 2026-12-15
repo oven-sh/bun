@@ -41,6 +41,7 @@ struct OutputOfCompileThread {
     ListOfKeptCode code;
     BlocksOfUnits blocks;
     Vector<Typed::WalkNotes> notes;
+    Vector<Typed::CountedNote> countedNotes;
     WTF::BitSet<numberOfEntries> entriesUsed;
     Typed::CompileWorker::InstructionsOfSteps instructionsOfSteps;
     Vector<UseOfCompileThreads::Unit> timesOfUnits;
@@ -420,6 +421,7 @@ CompiledProgram compileQueuedUnits(const Typed::CompileInputs& inputs, Typed::Ty
             queue.didFinish(thread);
         }
         output.notes = WTF::move(worker.notes());
+        output.countedNotes = WTF::move(worker.countedNotes());
         output.entriesUsed = worker.totals().entriesUsed;
         output.instructionsOfSteps = worker.instructionsOfSteps();
     });
@@ -435,6 +437,9 @@ CompiledProgram compileQueuedUnits(const Typed::CompileInputs& inputs, Typed::Ty
     if (timesUnits)
         program.useOfThreads = describeUseOfCompileThreads(outputs.span());
     program.notes = takeNotesOfCompileThreads(outputs.mutableSpan(), loops);
+    program.countedNotes = Vector<Vector<Typed::CountedNote>>(outputs.size(), [&](size_t index) {
+        return WTF::move(outputs[index].countedNotes);
+    });
     Vector<CodeUnit> fusedCallEntries = queue.mentionedFusedCallEntries();
     if (std::optional<LinkedFunctions> functions = linkCodeOfCompileThreads(outputs.mutableSpan(), fusedCallEntries.span(), inputs, build))
         program.functions = WTF::move(*functions);

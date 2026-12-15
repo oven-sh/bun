@@ -28,6 +28,7 @@
 
 #if ENABLE(WEBASSEMBLY)
 
+#include "AOTRemovableFeature.h"
 #include "BuiltinNames.h"
 #include "Debugger.h"
 #include "JSCInlines.h"
@@ -88,8 +89,9 @@ void JSWebAssemblyModule::finishCreation(VM& vm)
     m_exportSymbolTable.set(vm, this, exportSymbolTable);
 }
 
-void JSWebAssemblyModule::destroy(JSCell* cell)
+NEVER_INLINE void JSWebAssemblyModule::destroy(JSCell* cell)
 {
+    JSC_REMOVABLE_DEFINITION(WebAssembly, &JSWebAssemblyModule::destroy);
     static_cast<JSWebAssemblyModule*>(cell)->JSWebAssemblyModule::~JSWebAssemblyModule();
     Wasm::TypeInformation::requestCleanup();
 }
@@ -131,6 +133,7 @@ std::span<const JSWebAssemblyModule::ImportName> JSWebAssemblyModule::importName
 template<typename Visitor>
 void JSWebAssemblyModule::visitChildrenImpl(JSCell* cell, Visitor& visitor)
 {
+    JSC_REMOVABLE_DEFINITION(WebAssembly, static_cast<void (*)(JSCell*, Visitor&)>(&JSWebAssemblyModule::visitChildren));
     JSWebAssemblyModule* thisObject = uncheckedDowncast<JSWebAssemblyModule>(cell);
     ASSERT_GC_OBJECT_INHERITS(thisObject, info());
 

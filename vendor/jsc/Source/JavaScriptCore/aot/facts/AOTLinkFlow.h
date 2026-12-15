@@ -601,7 +601,7 @@ private:
 using FlowNodeID = ID<struct FlowNodeIDTag>;
 
 struct FlowObserver {
-    enum class Kind : uint8_t { SubjectOfCall, CalleeOfCall, ReceiverOfCall, SubjectOfAccess, KeyOfAccess, SubjectOfChange, OtherOfChange, OperandOfOperator, Inspected, MemberOfSharedCall, MemberOfSharedAccess, MemberOfAccess, SymbolOfPreparation, PassedToBeNamed, PassedToBeLinked, OperandOnlyLookedAt, KeysAreListed, TestedParameter, FieldOfAccessorLaid, FieldIsOnlyAsked };
+    enum class Kind : uint8_t { SubjectOfCall, CalleeOfCall, ReceiverOfCall, SubjectOfAccess, KeyOfAccess, SubjectOfChange, OtherOfChange, OperandOfOperator, Inspected, MemberOfSharedCall, MemberOfSharedAccess, MemberOfAccess, SymbolOfPreparation, PassedToBeNamed, PassedToBeLinked, OperandOnlyLookedAt, KeysAreListed, TestedParameter, KeyOfMember, FieldOfAccessorLaid, FieldIsOnlyAsked };
 
     Kind kind { Kind::SubjectOfCall };
     FunctionID function;
@@ -758,6 +758,7 @@ public:
     void noteListIsWritten(SiteID, FunctionID, uint32_t firstPlace, uint32_t numberOfPlaces);
     FlowNodeID whatIsWrittenAt(SiteID, uint32_t place);
     uint32_t numberOfPlacesWrittenOf(SiteID) const;
+    void forEachNodeWrittenAt(SiteID, uint32_t place, NOESCAPE const ScopedLambda<void(FlowNodeID)>&) const;
     void tellWrittenListIsChanged(const LinkType&);
     uint32_t writtenLengthOf(SiteID site) const { return m_sites[m_familiesOfSites.representativeWithoutShortening(site.index())].writtenLength; }
     uint32_t leastLengthOfViewsIn(const LinkType&) const;
@@ -846,6 +847,9 @@ public:
     };
     FoundMembers findMembers(LayoutID, ClassSide, PropertyKeyID) const;
     bool namesMayBeIncomplete(LayoutID, ClassSide) const;
+    bool mayFindUnlistedMember(LayoutID, PropertyKeyID) const;
+    bool hasFollowedMemberKeys(LayoutID layout) const { return m_classesWithFollowedMemberKeys.get(layout.index()); }
+    bool isIncompleteOnlyByFollowedKeys(LayoutID layout) const { return m_layoutsIncompleteOnlyByFollowedKeys.get(layout.index()); }
     bool hasComputedKeysOfItsOwn(LayoutID, ClassSide) const;
     bool staticNamesMayBeIncompleteBesideConstructorFunctions(LayoutID layout) const { return m_staticSidesBelowIncompleteNamesBesideConstructorFunctions.quickGet(layout.index()); }
     bool extendsAloneLinksClassObjects(LayoutID below, LayoutID above) const;
@@ -1155,6 +1159,7 @@ public:
         LinkType type = typeOfNode(id.index());
         return m_flowIsAtRest ? typeAtRest(type) : type;
     }
+    bool unseenObjectsArriveAt(FlowNodeID id) const { return id.index() < m_nodes.size() && typeOfNode(id.index()).hasUnknownObjects; }
     ALWAYS_INLINE bool holdsNothingAt(FlowNodeID id) const
     {
         if (id.index() >= m_nodes.size())
@@ -1373,6 +1378,12 @@ public:
         BuiltinID m_holder;
         PropertyKeyID m_key;
     };
+    // Whoever puts another object above an object of the host has that in hand, and it is out of sight from then on: stillNothing() tells.
+    bool linkStaysWhileInSight(BuiltinID canonicalHolder) const
+    {
+        const Builtin& object = program.builtins().at(canonicalHolder);
+        return object.kind == BuiltinKind::Namespace && object.origin == BuiltinOrigin::Host && object.prototypeLink == BuiltinPrototypeLink::Builtin && !isOutOfSight(canonicalHolder);
+    }
     enum class LockAbsentName : bool { No, IfPossible };
     std::optional<StillNothing> stillNothing(BuiltinID canonicalHolder, PropertyKeyID key, NOESCAPE const Invocable<bool(FlowNodeID)> auto& tellAgainAt, LockAbsentName lock = LockAbsentName::No)
     {
@@ -1469,7 +1480,7 @@ public:
     std::optional<uint32_t> findWhatSomeLaneWasGiven(MadeOnDemand, uint64_t words) const;
     void keepWhatSomeLaneWasGiven(MadeOnDemand, uint64_t words, uint32_t) const;
     void forgetWhatSomeLaneWasGiven(MadeOnDemand);
-    enum class Note : uint8_t { NameRead, NameCalled, ReadUnderKeyNobodyKnows, ReadUnderKeyNobodyKnowsOffHolder, ReadUnderNameThatLoopGave, BuiltinRead, BuiltinCalled, BuiltinCalledOutOfSight, FieldWrittenAfterConstruction, LayoutAllocated, ClassConstructed, ChangeOfLayout, WriteOnBuiltin, BuiltinHandedWhatIsNoTextNumberOrBoolean, WriteThroughLostBuiltins, ReadThroughLostBuiltins, WriteThroughUnseenByProgram, NameWrittenThroughUnseenByLibrary, WriteThroughUnseenInSight, OptionThatRunsCodePassed, OperandMayMeetCondition, ObjectHandedToFormatter, TypeHandedToHandler, BuiltinReadThroughAggregate, ExportIsShown, BuiltinCalledAtSite, LostFunctionCalled, LostFunctionsCalledByFamily, EveryLostFunctionCalled, LayoutGainsWhatUnseenCodeGaveSources, LayoutDefinedOnUnderWrittenKeys, LayoutDefinedOnUnderKeyThatIsNotWritten, LayoutGivenAccessorByDescriptorInSight, FieldGivenAccessorByDescriptorInSight, FieldWithUnseenAccessor, LayoutGetsNullAbove, LayoutDeletedUnderUnknownKey, FieldDeletedByName, PrototypeLaidAboveOtherObjects, FieldMayBeEmpty, PrototypeObjectRead, NameReadWithAnswerInSight, NameReadOffInstance, InstancesChangePrototype, BuiltinsReadByNameAreUsed, BuiltinsLostAtJoinsAreUsed, InstanceMadeOutOfSight, InstanceHandedToFormatter, RowApplied, CallLeftToUnseen, InstancesLoseTheirConstructor, BuiltinUsedViaFlow, ReadOfProgramUnderKeyNobodyKnows, BuiltinStandsAboveClass, BuiltinFoundWhereFlowBroughtHolder, BuiltinCalledWithOperandsNobodyRead, NameCalledByNativeCodeOffUnseenObjects };
+    enum class Note : uint8_t { NameRead, NameCalled, ReadUnderKeyNobodyKnows, ReadUnderKeyNobodyKnowsOffHolder, ReadUnderNameThatLoopGave, ReadOffFunctionUnderKeyNobodyKnows, BuiltinRead, BuiltinCalled, BuiltinCalledOutOfSight, FieldWrittenAfterConstruction, LayoutAllocated, ClassConstructed, ChangeOfLayout, WriteOnBuiltin, BuiltinHandedWhatIsNoTextNumberOrBoolean, WriteThroughLostBuiltins, ReadThroughLostBuiltins, WriteThroughUnseenByProgram, NameWrittenThroughUnseenByLibrary, WriteThroughUnseenInSight, OptionThatRunsCodePassed, OperandMayMeetCondition, ObjectHandedToFormatter, TypeHandedToHandler, BuiltinReadThroughAggregate, ExportIsShown, BuiltinCalledAtSite, LostFunctionCalled, LostFunctionsCalledByFamily, EveryLostFunctionCalled, LayoutGainsWhatUnseenCodeGaveSources, LayoutDefinedOnUnderWrittenKeys, LayoutDefinedOnUnderKeyThatIsNotWritten, LayoutGivenAccessorByDescriptorInSight, FieldGivenAccessorByDescriptorInSight, FieldWithUnseenAccessor, LayoutGetsNullAbove, LayoutDeletedUnderUnknownKey, FieldDeletedByName, PrototypeLaidAboveOtherObjects, FieldMayBeEmpty, PrototypeObjectRead, NameReadWithAnswerInSight, NameReadOffInstance, InstancesChangePrototype, BuiltinsReadByNameAreUsed, BuiltinsLostAtJoinsAreUsed, InstanceMadeOutOfSight, InstanceHandedToFormatter, RowApplied, CallLeftToUnseen, InstancesLoseTheirConstructor, BuiltinUsedViaFlow, ReadOfProgramUnderKeyNobodyKnows, BuiltinStandsAboveClass, BuiltinFoundWhereFlowBroughtHolder, BuiltinCalledWithOperandsNobodyRead, NameCalledByNativeCodeOffUnseenObjects };
     void note(Note, uint32_t number, uint32_t more = 0);
     void noteFieldGivenAccessorByDescriptorInSight(FieldReference);
     void noteFieldWithUnseenAccessor(FieldReference);
@@ -1481,6 +1492,7 @@ public:
     static constexpr uint32_t withoutRow = 1;
     static constexpr uint32_t spelledByProgram = 1;
     static constexpr uint32_t passesNoOperand = 2;
+    static constexpr uint32_t becomesText = 2;
     static constexpr uint32_t walkedByFormatter = 0;
     static constexpr uint32_t printedByCodeOfItsClass = 1;
     static constexpr uint32_t onlyDeletes = 1 << 16;
@@ -1770,6 +1782,8 @@ public:
     bool readsUnderIndex(FunctionID, BodyValue element) const;
     bool appendTextsOfElement(FunctionID, const BodyIndex&, BodyValue element, Vector<StringID, 8>&) const;
     bool onlyReadsList(FunctionID, ValueID list, VariableID) const;
+    std::span<const FunctionID> namersOfVariable(VariableID) const;
+    FunctionID findMakerOfVariable(VariableID) const;
     bool isListVariableOnlyRead(VariableID) const;
     bool onlyReadsTable(FunctionID, VariableID) const;
     ValueID findTableInVariable(VariableID) const;
@@ -1820,7 +1834,11 @@ public:
     void preparationObserved(const FlowObserver&, const LinkType&);
     void noteKeyOfAccessInLibrary(FunctionID, uint32_t record, const SummaryAccess&);
     void changeObserved(const FlowObserver&, const LinkType&);
+    void giveObjectMadeByCopy(FunctionID, const SummaryChange&);
+    bool copyKeepsLayouts(FunctionID, const SummaryChange&) const;
     void passedToBeNamedObserved(const FlowObserver&, const LinkType&);
+    void keyOfMemberObserved(const FlowObserver&, const LinkType&);
+    void listHeirs();
     void prototypeHelperCallObserved(const FlowObserver&);
     bool isPlainClosureMadeWith(FunctionID, PropertyKeyID) const;
     bool isClassObjectMadeWith(FunctionID, PropertyKeyID) const;
@@ -2558,7 +2576,9 @@ private:
     HashSet<std::pair<uint32_t, uint32_t>> m_prototypeHelperCallsListed;
     HashSet<std::pair<uint64_t, uint64_t>> m_namesStoredByHelpers;
     bool markFieldsSkippedByCopies();
+    bool escapeCopiesThatMaySkipFields();
     std::optional<Vector<FunctionID>> m_copyingFunctions;
+    std::optional<Vector<std::pair<FunctionID, uint32_t>>> m_copiesThatMakeObjects;
     BitVector m_plainFieldLayouts;
     bool canCopySkipField(LayoutID) const;
     BitVector m_parserAllocatedLayouts;
@@ -2605,6 +2625,7 @@ private:
         MethodKind kind { MethodKind::Method };
         uint32_t index { 0 };
         FunctionID function;
+        bool keyIsFollowed { false };
     };
 
     struct Deferred {
@@ -2894,6 +2915,8 @@ private:
     Vector<MemberOfClass> m_membersOfClasses;
     std::array<BitVector, 2> m_keysOfMembers;
     BitVector m_sidesWithComputedKeys;
+    BitVector m_classesWithFollowedMemberKeys;
+    BitVector m_layoutsIncompleteOnlyByFollowedKeys;
     BitVector m_fieldsWithSettersWritten;
     BitVector m_layoutsWithAccessorsWritten;
     static constexpr uint32_t siteAmongNodesOnDemand = 1u << 27;
@@ -2906,6 +2929,8 @@ private:
     BitVector m_staticSidesBelowIncompleteNamesBesideConstructorFunctions;
     void findSidesBelowIncompleteNames();
     BitVector m_layoutsBelowMembersUnderNumbers;
+    Vector<LayoutID> m_firstHeirs;
+    Vector<LayoutID> m_nextHeirs;
     void findLayoutsBelowMembersUnderNumbers();
     BitVector m_layoutsWithFieldsUnderComputedKeys;
     struct KeysThatRowOfConstructorsFills {

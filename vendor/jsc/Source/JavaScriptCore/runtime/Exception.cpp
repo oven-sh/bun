@@ -123,7 +123,7 @@ void Exception::retainReturnAddresses(VM& vm, AOT::ReturnAddressTrace* returnAdd
 ErrorInstance* Exception::errorToTakeStackFrom(VM& vm, JSValue thrownValue)
 {
     auto* error = dynamicDowncast<ErrorInstance>(thrownValue);
-    if (!error || !error->returnAddresses() || error->realm()->debugger())
+    if (!error || !error->returnAddresses() || error->returnAddresses()->isOfCaptureStackTrace || error->realm()->debugger())
         return nullptr;
     CallFrame* topFrame = vm.topJSCallFrame();
     if (topFrame && topFrame->codeBlock())

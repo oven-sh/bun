@@ -228,7 +228,7 @@ const temporalDateToLocaleString = {
   runsOnlyOperandCode: true,
   uses: { this: b.inspected, locales: localeList, options: optionBag(dateTimeFormatOptions) },
   reads: [hostSettings],
-  usesFeature: "IntlDateTimeFormat",
+  usesFeature: ["IntlDateTimeFormat", "Date"],
   implementation: b.hostCall,
 } satisfies b.FunctionField;
 
@@ -288,7 +288,7 @@ export default b.declarations(
   formatterClass(
     "DateTimeFormat",
     "dateTimeFormat",
-    ["IntlDateTimeFormat"],
+    ["IntlDateTimeFormat", "Date"],
     dateTimeFormatOptions,
     boundFormat("FormatDateTime", "date", [pristineDateFormatted]),
   ),

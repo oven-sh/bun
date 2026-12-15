@@ -787,11 +787,9 @@ namespace JSC {
         bool isStaticClassField() const { return isStaticClassProperty() && !needsSuperBinding(); }
         bool isStaticClassBlock() const { return m_type & Block; }
         bool isStaticClassElement() const { return isStaticClassBlock() || isStaticClassField(); }
-        bool isOverriddenByDuplicate() const { return m_isOverriddenByDuplicate; }
         bool isPrivate() const { return m_type & (PrivateField | PrivateMethod | PrivateGetter | PrivateSetter); }
         bool hasComputedName() const { return m_expression; }
         bool isComputedClassField() const { return isClassField() && hasComputedName(); }
-        void setIsOverriddenByDuplicate() { m_isOverriddenByDuplicate = true; }
 
         ALWAYS_INLINE static bool isUnderscoreProtoSetter(VM& vm, const PropertyNode& node)
         {
@@ -812,7 +810,6 @@ namespace JSC {
         unsigned m_needsSuperBinding : 1;
         static_assert(1 << 2 > static_cast<unsigned>(ClassElementTag::LastTag), "ClassElementTag shouldn't use more than two bits");
         unsigned m_classElementTag : 2;
-        unsigned m_isOverriddenByDuplicate : 1 { false };
     };
 
     class PropertyListNode final : public ExpressionNode {

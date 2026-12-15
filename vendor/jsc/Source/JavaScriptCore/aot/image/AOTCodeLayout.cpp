@@ -117,15 +117,24 @@ Vector<FarInstanceWords> findFarInstanceWords(const LinkedFunctions& functions, 
         const CodeBody& body = functions[position].body;
         FarInstanceWords& words = wordsByBody[position];
         Vector<uint32_t, 16> sites;
+        uint32_t shortNumberMoves = 0;
+        uint32_t numberLiteralLoads = 0;
         for (const Relocation& relocation : body.relocations) {
-            if (relocation.space != SymbolSpace::InstanceWord || relocation.symbol >= body.mentions.size())
+            const bool isNumber = isShortNumberMove(relocation);
+            if ((relocation.space != SymbolSpace::InstanceWord && !isNumber) || relocation.symbol >= body.mentions.size())
                 continue;
-            std::optional<uint32_t> distance = numbers.valueOf(body.mentions[relocation.symbol], body.mentionWords.span(), true);
-            if (!distance || !isFarInstanceWord(static_cast<int32_t>(*distance)))
+            shortNumberMoves += isNumber;
+            std::optional<uint32_t> word = numbers.valueOf(body.mentions[relocation.symbol], body.mentionWords.span(), !isNumber);
+            if (!word || !needsLiteral(relocation, *word))
                 continue;
-            words.distances.append(static_cast<int32_t>(*distance));
+            numberLiteralLoads += isNumber;
+            words.distances.append(static_cast<int32_t>(*word));
             sites.append(relocation.offset);
         }
+        if (shortNumberMoves)
+            context.statistics().count(StatisticID::ShortNumberMoves, shortNumberMoves);
+        if (numberLiteralLoads)
+            context.statistics().count(StatisticID::NumberLiteralLoads, numberLiteralLoads);
         if (sites.isEmpty())
             return;
         AOT::sortInLine(words.distances);

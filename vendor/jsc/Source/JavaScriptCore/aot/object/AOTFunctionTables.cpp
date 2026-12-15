@@ -600,7 +600,7 @@ bool isClosureOf(JSCell* cell, FunctionID function)
 {
     BuiltinID calledBuiltin = builtinOfFunctionInFrames(function);
     if (std::optional<FunctionID> closureFunction = functionOf(cell))
-        return !calledBuiltin && sourceFunctionOf(*closureFunction) == sourceFunctionOf(function);
+        return !calledBuiltin && (*closureFunction == function || sourceFunctionOf(*closureFunction) == sourceFunctionOf(function));
     std::optional<uint32_t> implemented = calledBuiltin ? std::optional<uint32_t>(calledBuiltin.index()) : programTables().builtinImplementedBy(function.index());
     JSObject* object = cell->getObject();
     if (!implemented || !object)

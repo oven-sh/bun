@@ -117,10 +117,10 @@ void EngineIntrinsicEmitter::generateResumeGenerator(const ValueContext& value)
     defineAs(value, iteratorResult, typeOf(value.id()));
 }
 
-void EngineIntrinsicEmitter::generateStepMatchIterator(const ValueContext& value)
+void EngineIntrinsicEmitter::generateStepNativeIterator(const ValueContext& value)
 {
     Boxed iterator = boxedOperand(value, value->iteratorOperand());
-    defineAs(value, callOperation<Boxed>(value, RuntimeOperation::StepMatchIterator, { iterator }), typeOf(value.id()));
+    defineAs(value, callOperation<Boxed>(value, RuntimeOperation::StepNativeIterator, { iterator }), typeOf(value.id()));
 }
 
 void EngineIntrinsicEmitter::generateStepGenerator(const ValueContext& value)

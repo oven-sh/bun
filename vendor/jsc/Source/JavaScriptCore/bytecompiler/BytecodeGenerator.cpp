@@ -814,11 +814,12 @@ BytecodeGenerator::BytecodeGenerator(VM& vm, FunctionNode* functionNode, Unlinke
         createVariable(uid, varKind(uid), functionSymbolTable);
         m_functionsToInitialize.append(std::make_pair(function, NormalFunctionVariable));
     }
+    bool bodyTakesArgumentsFromWrapper = isGeneratorOrAsyncFunctionBodyParseMode(parseMode) && parseMode != SourceParseMode::AsyncArrowFunctionBodyMode;
     for (auto& entry : functionNode->varDeclarations()) {
         ASSERT(!entry.value.isLet() && !entry.value.isConst());
         if (!entry.value.isVar()) // This is either a parameter or callee.
             continue;
-        if (shouldCreateArgumentsVariableInParameterScope && entry.key.get() == propertyNames().arguments.impl())
+        if (entry.key.get() == propertyNames().arguments.impl() && (entry.value.isSloppyModeHoistedFunction() ? shouldCreateArgumentsVariableInParameterScope : bodyTakesArgumentsFromWrapper))
             continue;
         if (generatorOrAsyncWrapperFunctionParameterNames && generatorOrAsyncWrapperFunctionParameterNames->contains(entry.key.get()))
             continue;
@@ -1279,6 +1280,9 @@ void BytecodeGenerator::initializeDefaultParameterValuesAndSetupFunctionScopeSta
             if (captures(name))
                 addResult.iterator->value.setIsCaptured();
         }
+        if (m_usesSloppyEval)
+            pushVarScopeOfParameterExpressions();
+
         // This implements step 25 of section 9.2.12.
         pushLexicalScopeInternal(environment, TDZCheckOptimization::Optimize, NestedScopeType::IsNotNested, nullptr, TDZRequirement::UnderTDZ, ScopeType::LetConstScope, ScopeRegisterType::Block);
 
@@ -1461,6 +1465,23 @@ void BytecodeGenerator::initializeVarLexicalEnvironment(int symbolTableConstantI
     m_lexicalScopeStack.append({ functionSymbolTable, m_lexicalEnvironmentRegister, isWithScope, symbolTableConstantIndex });
     declaredNamesScopesChanged();
     m_varScopeLexicalScopeStackIndex = m_lexicalScopeStack.size() - 1;
+}
+
+void BytecodeGenerator::pushVarScopeOfParameterExpressions()
+{
+    SymbolTable* symbolTable = SymbolTable::create(m_vm);
+    symbolTable->setUsesSloppyEval(true);
+    int symbolTableConstantIndex = addConstantValue(symbolTable)->index();
+
+    RegisterID* newScope = newBlockScopeVariable();
+    newScope->ref();
+    OpCreateLexicalEnvironment::emit(this, newScope, scopeRegister(), VirtualRegister { symbolTableConstantIndex }, addConstantValue(jsUndefined()));
+    move(scopeRegister(), newScope);
+    pushLocalControlFlowScope();
+
+    bool isWithScope = false;
+    m_lexicalScopeStack.append({ symbolTable, newScope, isWithScope, symbolTableConstantIndex });
+    declaredNamesScopesChanged();
 }
 
 UniquedStringImpl* BytecodeGenerator::visibleNameForParameter(DestructuringPatternNode* pattern)
@@ -2660,6 +2681,8 @@ Variable BytecodeGenerator::variable(UniquedStringImpl* property, ThisResolution
         SymbolTableEntry::Fast symbolTableEntry = symbolTable->get(NoLockingNecessary, property);
         if (symbolTableEntry.isNull())
             continue;
+        if (isOutsideOfVarScopeOfSloppyEval(i) && !property->isSymbol())
+            return Variable(property);
         bool resultIsCallee = false;
         if (symbolTable->scopeType() == SymbolTable::ScopeType::FunctionNameScope) {
             if (m_usesSloppyEval) {
@@ -2759,6 +2782,15 @@ std::optional<Variable> BytecodeGenerator::tryResolveVariable(ExpressionNode* ex
 
 // Indicates the least upper bound of resolve type based on local scope. The bytecode linker
 // will start with this ResolveType and compute the least upper bound including intercepting scopes.
+ResolveType BytecodeGenerator::resolveType(const Variable& variable)
+{
+    for (unsigned i = m_lexicalScopeStack.size(); i--; ) {
+        if (isOutsideOfVarScopeOfSloppyEval(i) && m_lexicalScopeStack[i].m_symbolTable->contains(NoLockingNecessary, variable.ident()))
+            return Dynamic;
+    }
+    return resolveType();
+}
+
 ResolveType BytecodeGenerator::resolveType()
 {
     for (unsigned i = m_lexicalScopeStack.size(); i--; ) {
@@ -2829,7 +2861,7 @@ RegisterID* BytecodeGenerator::emitResolveScope(RegisterID* dst, const Variable&
         // Indicates non-local resolution.
         
         dst = tempDestination(dst);
-        OpResolveScope::emit(this, kill(dst), scopeRegister(), addConstant(variable.ident()), resolveType(), localScopeDepth());
+        OpResolveScope::emit(this, kill(dst), scopeRegister(), addConstant(variable.ident()), resolveType(variable), localScopeDepth());
         return dst;
     }
     
@@ -2864,7 +2896,7 @@ RegisterID* BytecodeGenerator::emitGetFromScope(RegisterID* dst, RegisterID* sco
             kill(dst),
             scope,
             addConstant(variable.ident()),
-            GetPutInfo(resolveMode, variable.offset().isScope() ? (isLazyModuleFunctionDeclaration(variable) ? ResolvedLazyClosureVar : ResolvedClosureVar) : resolveType(), InitializationMode::NotInitialization, ecmaMode()),
+            GetPutInfo(resolveMode, variable.offset().isScope() ? (isLazyModuleFunctionDeclaration(variable) ? ResolvedLazyClosureVar : ResolvedClosureVar) : resolveType(variable), InitializationMode::NotInitialization, ecmaMode()),
             localScopeDepth(),
             variable.offset().isScope() ? variable.offset().scopeOffset().offset() : 0,
             nextValueProfileIndex());
@@ -2896,7 +2928,7 @@ RegisterID* BytecodeGenerator::emitPutToScope(RegisterID* scope, const Variable&
             symbolTableOrScopeDepth = SymbolTableOrScopeDepth::symbolTable(VirtualRegister { variable.symbolTableConstantIndex() });
         } else {
             ASSERT(resolveType() != ResolvedClosureVar);
-            getPutInfo = GetPutInfo(resolveMode, resolveType(), initializationMode, ecmaMode());
+            getPutInfo = GetPutInfo(resolveMode, resolveType(variable), initializationMode, ecmaMode());
             symbolTableOrScopeDepth = SymbolTableOrScopeDepth::scopeDepth(localScopeDepth());
         }
         OpPutToScope::emit(this, scope, addConstant(variable.ident()), value, getPutInfo, symbolTableOrScopeDepth, !!offset ? offset.offset() : 0);
@@ -3311,6 +3343,25 @@ RegisterID* BytecodeGenerator::emitNewPromise(RegisterID* dst)
     return dst;
 }
 
+static bool isStackNearlyEmpty(VM& vm)
+{
+    auto* limit = static_cast<char*>(vm.softStackLimit());
+    auto* origin = static_cast<char*>(Thread::currentSingleton().stack().origin());
+    auto* top = static_cast<char*>(currentStackPointer());
+    constexpr ptrdiff_t partsOfStack = 16;
+    return origin - top < (origin - limit) / partsOfStack;
+}
+
+void BytecodeGenerator::emitThrowAsyncFunctionBodyErrorIfNeeded()
+{
+    if (!m_asyncFunctionBodyError.isValid()) [[likely]]
+        return;
+    if (m_asyncFunctionBodyError.type() == ParserError::StackOverflow)
+        emitThrowStaticError(ErrorTypeWithExtension::RangeError, "Maximum call stack size exceeded."_s);
+    else
+        emitThrowOutOfMemoryError();
+}
+
 unsigned BytecodeGenerator::emitNewGeneratorBodyFunction(RegisterID* dst, FuncExprNode* body)
 {
     FunctionMetadataNode* metadata = body->metadata();
@@ -3329,7 +3380,10 @@ unsigned BytecodeGenerator::emitNewGeneratorBodyFunction(RegisterID* dst, FuncEx
     UnlinkedFunctionCodeBlock* bodyCodeBlock = executable->unlinkedCodeBlockFor(m_vm, executable->linkedSourceCode(m_scopeNode->source()), CodeSpecializationKind::CodeForCall, m_codeGenerationMode, error, executable->parseMode(), optimizeBody, UnlinkedFunctionExecutable::UpdateCodeCache::No);
     if (!bodyCodeBlock) {
         ASSERT(error.isValid());
-        m_generatorBodyError = error;
+        if (isAsyncFunctionWrapperParseMode(parseMode()) && error.type() != ParserError::SyntaxError && isStackNearlyEmpty(m_vm))
+            m_asyncFunctionBodyError = error;
+        else
+            m_generatorBodyError = error;
         return 0;
     }
     return numberOfGeneratorFrameSlots(bodyCodeBlock);

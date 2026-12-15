@@ -29,6 +29,11 @@
 #include <sys/mman.h>
 #endif
 
+#if OS(MACOS)
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#endif
+
 namespace JSC { namespace AOT {
 
 namespace {
@@ -299,6 +304,37 @@ static void testIdleSpanPagesAreReleasedAtNextCollection()
     OSAllocator::decommitAndRelease(pages.data(), size);
 }
 
+#if OS(MACOS)
+static void testUntouchedPagesStayNonresident()
+{
+    TestVM test;
+    CacheRegistry registry;
+    constexpr size_t sizeOfBorder = 8;
+    constexpr size_t numberOfPages = 300;
+    size_t size = numberOfPages * pageSize();
+    std::span<uint8_t> pages { static_cast<uint8_t*>(OSAllocator::reserveAndCommit(size, OSAllocator::FastMallocPages)), size };
+    registry.addClearedEachCollection("pages"_s, pages.subspan(sizeOfBorder, size - 2 * sizeOfBorder));
+    auto isThere = [&](size_t page) {
+        int disposition = 0;
+        mach_vm_size_t count = 1;
+        kern_return_t result = mach_vm_page_range_query(mach_task_self(), reinterpret_cast<mach_vm_address_t>(pages.data() + page * pageSize()), pageSize(), reinterpret_cast<mach_vm_address_t>(&disposition), &count);
+        RELEASE_ASSERT(result == KERN_SUCCESS && count == 1);
+        return !!disposition;
+    };
+
+    for (size_t written : { size_t { 0 }, size_t { 1 }, size_t { 255 }, size_t { 256 }, numberOfPages - 1 }) {
+        uint8_t& byte = pages[written * pageSize() + sizeOfBorder];
+        byte = 1;
+        registry.finalize(test.vm(), CollectionScope::Eden);
+        AOT_TEST_CHECK(!byte);
+        AOT_TEST_CHECK(isThere(written));
+    }
+    for (size_t page : { 2, 100, 254, 257, 298 })
+        AOT_TEST_CHECK(!isThere(page));
+    OSAllocator::decommitAndRelease(pages.data(), size);
+}
+#endif
+
 static void testWeakOwnerIsAskedAtEveryCollection()
 {
     TestVM test;
@@ -562,6 +598,9 @@ std::span<const NativeTest> cacheRegistryTests()
         { "spanIsClearedEveryTime"_s, testSpanIsClearedEveryTime },
         { "wholePagesOfSpanAreGivenBackAndWhatLiesBesideItStays"_s, testWholePagesOfSpanAreGivenBackAndWhatLiesBesideItStays },
         { "idleSpanPagesAreReleasedAtNextCollection"_s, testIdleSpanPagesAreReleasedAtNextCollection },
+#if OS(MACOS)
+        { "pagesNeverTouchedStayAway"_s, testUntouchedPagesStayNonresident },
+#endif
         { "weakOwnerIsAskedAtEveryCollection"_s, testWeakOwnerIsAskedAtEveryCollection },
         { "weakOwnerSweepsNoRegionInEdenUntilRecordAll"_s, testWeakOwnerSweepsNoRegionInEdenUntilRecordAll },
         { "weakOwnerSweepsScannedRegionsInFull"_s, testWeakOwnerSweepsScannedRegionsInFull },

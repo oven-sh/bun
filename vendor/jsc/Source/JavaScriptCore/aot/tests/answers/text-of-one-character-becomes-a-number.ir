@@ -1,0 +1,24 @@
+# function number(x) { return Math.fround(x); } sink(number);
+# The stub that converts a value to a number answers for a string of one character by itself.
+# RUN: run-in-shell mechanisms=all globalThis.sink = number => { const wrong = []; for (let code = 0; code < 300; code++) { const text = String.fromCharCode(code); for (const [string, expected] of [[text, Math.fround(text)], [text + "1", Math.fround(text + "1")]]) if (!Object.is(number(string), expected)) wrong.push(code, string.length, number(string)); } print(wrong.length, number("7"), number("0"), number("+"), number("("), number(" "), number(" "), number("")); };
+# CHECK: 0 7 0 NaN NaN 0 0 0
+# CHECK-NEXT: exited with 0
+
+module m0 path="main.js" displayPath="main.js" body=f0
+entry module=m0
+function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0():
+    v0 = NewClosure function=f1
+    v1 = Builtin builtin=GlobalThis
+    v2 = PropGet v1 key="sink" [isFreeName]
+    v3 = Call v2, -, v0 calleeName="sink"
+    v4 = Undefined
+    Return v4
+}
+function f1 name="number" module=m0 length=1 thisType={type=anything} parameters=[{type=anything}] results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0(v0: anything):
+    v1 = Builtin builtin=Math
+    v2 = Builtin builtin=MathFround
+    v3 = Call v2, v1, v0 calleeKey="fround" calleeName="Math.fround"
+    Return v3
+}

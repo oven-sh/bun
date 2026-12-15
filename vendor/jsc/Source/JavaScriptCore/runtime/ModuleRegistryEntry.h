@@ -82,6 +82,9 @@ public:
 
     void setRecord(VM&, AbstractModuleRecord*);
     void setLoadPromise(VM&, JSPromise*);
+#if ENABLE(AOT)
+    void setModulePromise(VM& vm, JSPromise* promise) { m_modulePromise.set(vm, this, promise); }
+#endif
     void setFetchError(JSGlobalObject*, JSValue);
     void setInstantiationError(JSGlobalObject*, JSValue);
     void setEvaluationError(JSGlobalObject*, JSValue);

@@ -458,8 +458,7 @@ public:
     template <typename ...Args>
     [[nodiscard]] NEVER_INLINE UnexpectedResult fail(Args... args) const
     {
-        using namespace FailureHelper; // See ADL comment in WasmParser.h.
-        return UnexpectedResult(makeString("WebAssembly.Module failed compiling: "_s, makeString(args)...));
+        return UnexpectedResult(FailureHelper::makeMessage("WebAssembly.Module failed compiling: "_s, std::nullopt, std::array<FailureHelper::MessagePart, sizeof...(args)> { FailureHelper::messagePart(args)... }));
     }
 #define WASM_COMPILE_FAIL_IF(condition, ...) do { \
         if (condition) [[unlikely]]                  \

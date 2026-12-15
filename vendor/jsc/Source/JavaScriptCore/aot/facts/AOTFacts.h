@@ -16,6 +16,7 @@
 #include <memory>
 #include <optional>
 #include <wtf/FastMalloc.h>
+#include <wtf/HashMap.h>
 #include <wtf/Noncopyable.h>
 #include <wtf/ScopedLambda.h>
 
@@ -143,6 +144,65 @@ struct BeforeEvaluation {
     LinkedFirstStores firstStores;
 };
 
+struct HandlerOfProxies {
+    friend bool operator==(const HandlerOfProxies&, const HandlerOfProxies&) = default;
+
+    LayoutID layout;
+    FunctionID get;
+    FunctionID set;
+};
+
+// Where the program is seen to put a proxy, and the handler that it has there. A guess: each use asks again at run time.
+class ProxiesInSight {
+public:
+    bool isEmpty() const { return m_handlers.isEmpty(); }
+    const HandlerOfProxies* inVariable(VariableID variable) const LIFETIME_BOUND { return find(m_variables, variable.index()); }
+    const HandlerOfProxies* keptInVariable(VariableID variable) const LIFETIME_BOUND { return find(m_keptHandlers, variable.index()); }
+    const HandlerOfProxies* inField(ModuleID module, PropertyKeyID key) const LIFETIME_BOUND { return find(m_fields, placeOf(module, key)); }
+    const HandlerOfProxies* returnedBy(FunctionID function) const LIFETIME_BOUND { return find(m_results, function.index()); }
+    const HandlerOfProxies* inEntryParameter(FunctionID function, uint32_t parameter) const LIFETIME_BOUND { return find(m_parameters, placeOf(function, parameter)); }
+
+    using NumberOfHandler = uint32_t;
+    using Places = HashMap<uint64_t, NumberOfHandler, DefaultHash<uint64_t>, WTF::UnsignedWithZeroKeyHashTraits<uint64_t>>;
+    static constexpr NumberOfHandler none = 0;
+    static uint64_t placeOf(ModuleID module, PropertyKeyID key) { return static_cast<uint64_t>(module.index()) << 32 | key.bits(); }
+    static uint64_t placeOf(FunctionID function, uint32_t parameter) { return static_cast<uint64_t>(function.index()) << 32 | parameter; }
+    const Places& fields() const LIFETIME_BOUND { return m_fields; }
+    const Places& parameters() const LIFETIME_BOUND { return m_parameters; }
+    NumberOfHandler add(const HandlerOfProxies& handler)
+    {
+        if (size_t place = m_handlers.find(handler); place != notFound)
+            return place + 1;
+        m_handlers.append(handler);
+        return m_handlers.size();
+    }
+    NumberOfHandler numberInVariable(VariableID variable) const { return m_variables.get(variable.index()); }
+    NumberOfHandler numberKeptInVariable(VariableID variable) const { return m_keptHandlers.get(variable.index()); }
+    NumberOfHandler numberInField(ModuleID module, PropertyKeyID key) const { return m_fields.get(placeOf(module, key)); }
+    NumberOfHandler numberReturnedBy(FunctionID function) const { return m_results.get(function.index()); }
+    NumberOfHandler numberInEntryParameter(FunctionID function, uint32_t parameter) const { return m_parameters.get(placeOf(function, parameter)); }
+    const HandlerOfProxies& at(NumberOfHandler number) const LIFETIME_BOUND { return m_handlers[number - 1]; }
+    bool putInVariable(VariableID variable, NumberOfHandler handler) { return m_variables.add(variable.index(), handler).isNewEntry; }
+    void keepInVariable(VariableID variable, NumberOfHandler handler) { m_keptHandlers.add(variable.index(), handler); }
+    bool putInField(ModuleID module, PropertyKeyID key, NumberOfHandler handler) { return m_fields.add(placeOf(module, key), handler).isNewEntry; }
+    bool putInEntryParameter(FunctionID function, uint32_t parameter, NumberOfHandler handler) { return m_parameters.add(placeOf(function, parameter), handler).isNewEntry; }
+    bool returnFrom(FunctionID function, NumberOfHandler handler) { return m_results.add(function.index(), handler).isNewEntry; }
+
+private:
+    const HandlerOfProxies* find(const Places& places, uint64_t place) const LIFETIME_BOUND
+    {
+        NumberOfHandler number = places.get(place);
+        return number ? &m_handlers[number - 1] : nullptr;
+    }
+
+    Vector<HandlerOfProxies> m_handlers;
+    Places m_variables;
+    Places m_keptHandlers;
+    Places m_fields;
+    Places m_results;
+    Places m_parameters;
+};
+
 struct FactTables {
     WTF_MAKE_NONCOPYABLE(FactTables);
 public:
@@ -186,6 +246,7 @@ public:
     };
     Vector<FunctionStoredInField> functionsStoredInFields;
     BitVector functionsWhoseResultIsReadAsKey;
+    ProxiesInSight proxiesInSight;
 
     BitVector constantBuiltinMembers;
     BitVector builtinMembersLockedAtStartUp;
@@ -246,7 +307,7 @@ public:
         LayoutsByNames layoutsByNames;
     };
     WhatMiddleAloneReads takeWhatMiddleAloneReads() { return { WTF::move(m_bodies), WTF::move(m_summaries), WTF::move(m_families), std::exchange(m_held, { }), std::exchange(m_layoutsByNames, { }) }; }
-    void trimSummariesForWalk(const ParallelLoops& loops) { m_summaries->trimForWalk(loops); }
+    void trimSummariesForWalk(const ParallelLoops& loops, bool keepsNamesForVerifier) { m_summaries->trimForWalk(loops, keepsNamesForVerifier); }
     const BodyIndexTable& bodies() const { return *m_bodies; }
     const BeforeEvaluation& beforeEvaluation() const LIFETIME_BOUND { return m_tables.beforeEvaluation; }
     FunctionID functionThatCallEntersByBinding(const BodyIndex&, const BodyValue& call, ValueID* checkThatPasses = nullptr) const;
@@ -336,6 +397,7 @@ public:
     bool isPathReadByOperation(ModuleID id) const { return !m_tables.modulesWhosePathNoOperationReads.get(id.index()); }
     const FactTables::FunctionGivenToVariable* findFunctionGivenTo(VariableID id) const { return findFactRow(m_tables.functionsGivenToVariables.span(), id.index(), &FactTables::FunctionGivenToVariable::variable); }
     const FactTables::FunctionStoredInField* findFunctionGivenTo(FieldReference field) const { return findFactRow(m_tables.functionsStoredInFields.span(), field, &FactTables::FunctionStoredInField::field); }
+    const ProxiesInSight& proxiesInSight() const LIFETIME_BOUND { return m_tables.proxiesInSight; }
     bool resultIsReadAsKey(FunctionID id) const { return m_tables.functionsWhoseResultIsReadAsKey.get(id.index()); }
 
     bool unseenCodeCanRun() const { return m_tables.program.unseenCodeCanRun; }

@@ -487,10 +487,12 @@ static void testIndexesAreNotNames(LoadedProgram& program)
         AOT_TEST_CHECK(rope->isRope());
         return rope;
     };
-    AOT_TEST_CHECK(nameOfKeyWithoutAllocating(realm, createRopeOfDigits(), KeyAtomization::OnlyExisting).kind == KeyNameKind::NotAName);
+    for (KeyAtomization atomization : { KeyAtomization::OnlyExisting, KeyAtomization::Atomize }) {
+        JSString* rope = createRopeOfDigits();
+        KeyName name = nameOfKeyWithoutAllocating(realm, rope, atomization);
+        AOT_TEST_CHECK(name.kind == KeyNameKind::Index && name.index == 1234 && !name.uid && rope->isRope());
+    }
     AOT_TEST_CHECK(!indexOfKey(createRopeOfDigits()));
-    KeyName nameOfRope = nameOfKeyWithoutAllocating(realm, createRopeOfDigits(), KeyAtomization::Atomize);
-    AOT_TEST_CHECK(nameOfRope.kind == KeyNameKind::Index && nameOfRope.index == 1234 && !nameOfRope.uid);
 
     AOT_TEST_CHECK(indexOfKey(jsNumber(7)) == 7u && indexOfKey(jsNumber(7.0)) == 7u);
     AOT_TEST_CHECK(!indexOfKey(jsNumber(-1)) && !indexOfKey(jsNumber(7.5)) && !indexOfKey(jsUndefined()) && !indexOfKey(Symbol::create(vm)));

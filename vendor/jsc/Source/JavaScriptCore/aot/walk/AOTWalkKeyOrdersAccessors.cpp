@@ -182,6 +182,7 @@ struct ProxyWrittenIntoVariable {
     LayoutID handler;
     FunctionID trap;
     bool targetIsArray { false };
+    bool targetIsUnknown { false };
 };
 
 static std::optional<ProxyWrittenIntoVariable> findProxyInVariable(const Walker& walker, Reference proxy, BuiltinName trap)
@@ -268,6 +269,63 @@ static std::optional<ProxyWrittenIntoVariable> findProxyInVariable(const Walker&
     return std::nullopt;
 }
 
+const HandlerOfProxies* findHandlerOfProxyExpectedAt(const Walker& walker, ValueID value)
+{
+    const ProxiesInSight& proxies = walker.facts().proxiesInSight();
+    if (proxies.isEmpty() || !value)
+        return nullptr;
+    const BodyIndex& index = walker.currentBodyIndex();
+    value = index.stripCasts(value);
+    while (!index.isParameter(value) && index.opcodeOf(value) == Opcode::CheckInitialized)
+        value = index.stripCasts(index.value(value).operand(0));
+    if (index.isParameter(value))
+        return index.isInBlock(value, entryBlock) ? proxies.inEntryParameter(walker.currentFunction(), value.index()) : nullptr;
+    BodyValue made = index.value(value);
+    switch (made.opcode()) {
+    case Opcode::GetModuleVariable:
+        return proxies.inVariable(made.as<Opcode::GetModuleVariable>().variable());
+    case Opcode::PropGet: {
+        if (made.isFreeName())
+            return nullptr;
+        if (const HandlerOfProxies* above = findHandlerOfProxyExpectedAt(walker, made.objectOperand()))
+            return above->get ? proxies.returnedBy(above->get) : nullptr;
+        ModuleID module = walker.program().at(walker.currentFunction()).module;
+        return module ? proxies.inField(module, made.key()) : nullptr;
+    }
+    case Opcode::ElemGet: {
+        const HandlerOfProxies* above = findHandlerOfProxyExpectedAt(walker, made.objectOperand());
+        return above && above->get ? proxies.returnedBy(above->get) : nullptr;
+    }
+    case Opcode::Call:
+    case Opcode::CallDirect:
+    case Opcode::Construct: {
+        FunctionID callee = walker.facts().linked().calleeAt(walker.currentFunction(), value);
+        return callee ? proxies.returnedBy(callee) : nullptr;
+    }
+    default:
+        return nullptr;
+    }
+}
+
+static const HandlerOfProxies* findHandlerKeptInVariable(const Walker& walker, ValueID handler)
+{
+    const Code& code = walker.code();
+    while (!code.isConstant(handler) && (code.at(handler).opcode == Opcode::CheckInitialized || cellPreservingOpcodes.contains(code.at(handler).opcode)))
+        handler = code.at(handler).operand(0);
+    if (code.isConstant(handler) || code.at(handler).opcode != Opcode::GetModuleVariable)
+        return nullptr;
+    return walker.facts().proxiesInSight().keptInVariable(code.at(handler).variable());
+}
+
+static std::optional<ProxyWrittenIntoVariable> findProxyOfExpectedHandler(const Walker& walker, Reference proxy, ValueID value, BuiltinName trap)
+{
+    const HandlerOfProxies* handler = proxy && proxy.isValue() ? findHandlerOfProxyExpectedAt(walker, value) : nullptr;
+    FunctionID function = !handler ? FunctionID() : trap == BuiltinNames::set ? handler->set : handler->get;
+    if (!function)
+        return std::nullopt;
+    return ProxyWrittenIntoVariable { .target = { }, .handler = handler->layout, .trap = function, .targetIsArray = false, .targetIsUnknown = true };
+}
+
 TypeID typeOfReadThroughKnownProxy(Walker& walker, Reference proxy)
 {
     if (std::optional<ProxyWrittenIntoVariable> written = findProxyInVariable(walker, proxy, BuiltinNames::get))
@@ -289,6 +347,14 @@ bool accessThroughKnownProxy(Walker& walker, const BodyValue& access)
     bool isStore = access.opcode() == Opcode::PropSet;
     std::optional<KnownProxy> sight = findKnownProxy(walker, proxy);
     std::optional<ProxyWrittenIntoVariable> written = sight ? std::nullopt : findProxyInVariable(walker, proxy, isStore ? BuiltinNames::set : BuiltinNames::get);
+    if (!sight && !written)
+        written = findProxyOfExpectedHandler(walker, proxy, access.objectOperand(), isStore ? BuiltinNames::set : BuiltinNames::get);
+    if (const HandlerOfProxies* kept = sight ? findHandlerKeptInVariable(walker, sight->handler) : nullptr) {
+        if (FunctionID function = isStore ? kept->set : kept->get) {
+            written = ProxyWrittenIntoVariable { .target = { }, .handler = kept->layout, .trap = function, .targetIsArray = false, .targetIsUnknown = true };
+            sight = std::nullopt;
+        }
+    }
     if (!sight && !written)
         return false;
     const Program& program = walker.program();
@@ -321,12 +387,14 @@ bool accessThroughKnownProxy(Walker& walker, const BodyValue& access)
     };
     TypeID arrays = types.builtinClass(BuiltinClasses::Array);
     bool targetIsArray = written ? written->targetIsArray : types.isSubset(walker.typeOf(target), arrays);
-    LayoutID layoutOfTarget = targetIsArray ? LayoutID() : written ? written->target : onlyLayoutOfInKeyOrdersAccessors(walker, walker.typeOf(target));
+    const bool targetIsUnknown = written && written->targetIsUnknown;
+    const bool targetHasLayout = !targetIsArray && !targetIsUnknown;
+    LayoutID layoutOfTarget = !targetHasLayout ? LayoutID() : written ? written->target : onlyLayoutOfInKeyOrdersAccessors(walker, walker.typeOf(target));
     LayoutID layoutOfHandler = written ? written->handler : onlyLayoutOfInKeyOrdersAccessors(walker, walker.typeOf(handler));
-    if ((!targetIsArray && !holdsCompiledObjects(layoutOfTarget)) || !holdsCompiledObjects(layoutOfHandler))
+    if ((targetHasLayout && !holdsCompiledObjects(layoutOfTarget)) || !holdsCompiledObjects(layoutOfHandler))
         return false;
-    uint32_t numberOfListedFields = targetIsArray ? 0 : program.at(layoutOfTarget).fields.size();
-    uint32_t numberOfFields = targetIsArray ? 0 : numberOfListedFields + walker.facts().linked().numberOfAppendedKeysOfPlan(layoutOfTarget);
+    uint32_t numberOfListedFields = !targetHasLayout ? 0 : program.at(layoutOfTarget).fields.size();
+    uint32_t numberOfFields = !targetHasLayout ? 0 : numberOfListedFields + walker.facts().linked().numberOfAppendedKeysOfPlan(layoutOfTarget);
     for (uint32_t number = 0; number < numberOfFields; ++number) {
         static constexpr OptionSet<FieldForm> possiblyBindingForms { FieldForm::IsReadOnly, FieldForm::IsNotConfigurable };
         OptionSet<FieldForm> form = walker.facts().field(FieldReference { layoutOfTarget, FieldIndex(number) }).formOfValue;
@@ -340,12 +408,19 @@ bool accessThroughKnownProxy(Walker& walker, const BodyValue& access)
     };
     FunctionID trap = written ? written->trap : functionWrittenUnder(walker, nameOfTrap, sight->handler, sight->made);
     bool hasNoTrap = !isStore && !trap && (written || code.at(handler.id()).opcode == Opcode::NewObject);
-    if (hasNoTrap && (targetIsArray || isKeyed))
+    if (hasNoTrap && (!targetHasLayout || isKeyed))
         return false;
     bool handlerListsName = plan.slots().findField(program, layoutOfHandler, nameOfTrap).has_value();
     std::optional<FieldIndex> fieldOfTrap = findSlotOfValue(layoutOfHandler, nameOfTrap);
     std::optional<FieldIndex> field = hasNoTrap ? findSlotOfValue(layoutOfTarget, key) : fieldOfTrap;
-    if (!field || (handlerListsName && !fieldOfTrap))
+    Vector<MemberConditionRecord, 4> guardsOfTrap;
+    const bool mayBeMethodOfClass = trap && !handlerListsName;
+    const bool trapIsProven = mayBeMethodOfClass && findMethodAboveProvenType(walker, types.forLayout(layoutOfHandler), nameOfTrap);
+    const bool trapIsGuarded = mayBeMethodOfClass && !trapIsProven && methodDeclaredAboveObjects(walker, layoutOfHandler, nameOfTrap) == trap && findGuardsOfMethodAboveObjectsOf(walker, types.forLayout(layoutOfHandler), nameOfTrap, guardsOfTrap) && std::ranges::none_of(guardsOfTrap, [](const MemberConditionRecord& guard) {
+        return guard.kind == MemberConditionKind::MemberAssigned;
+    });
+    const bool trapIsMethodOfClass = trapIsProven || trapIsGuarded;
+    if ((!field && !trapIsMethodOfClass) || (handlerListsName && !fieldOfTrap))
         return false;
     if (hasNoTrap && (!recordFindsNothingAbove(walker, layoutOfHandler, nameOfTrap) || (!handlerListsName && std::ranges::contains(walker.facts().linked().appendedKeysOf(layoutOfHandler), nameOfTrap))))
         return false;
@@ -394,7 +469,7 @@ bool accessThroughKnownProxy(Walker& walker, const BodyValue& access)
             walker.restartIteration();
     };
     auto testTargetBindsNoAnswer = [&] {
-        if (targetIsArray) {
+        if (!targetHasLayout) {
             Draft test(Opcode::BindsNoTrapAnswer, origin);
             test.setTargetOperand(target);
             return test;
@@ -407,7 +482,7 @@ bool accessThroughKnownProxy(Walker& walker, const BodyValue& access)
         return test;
     };
     auto targetBindsNoAnswer = [&] {
-        return !targetIsArray && walker.state().cellFacts(target).containsAll(factsBindingNoAnswer);
+        return targetHasLayout && walker.state().cellFacts(target).containsAll(factsBindingNoAnswer);
     };
     Draft nameAsString(Opcode::String, origin);
     nameAsString.setString(name);
@@ -466,7 +541,7 @@ bool accessThroughKnownProxy(Walker& walker, const BodyValue& access)
             Reference hasShape = continueIfCheckPasses(WTF::move(test), asWritten);
             return hasShape ? buildProof(held, hasShape, OperandIndex::ShapeTest::object) : Reference();
         };
-        target = targetGiven = readField(static_cast<unsigned>(ProxyObject::Field::Target), layoutOfTarget, arrays);
+        target = targetGiven = readField(static_cast<unsigned>(ProxyObject::Field::Target), layoutOfTarget, targetIsUnknown ? TypeTable::object : arrays);
         handler = handlerGiven = target ? readField(static_cast<unsigned>(ProxyObject::Field::Handler), layoutOfHandler, TypeID()) : Reference();
         if (!handler) {
             if (!walker.hasFailed())
@@ -522,17 +597,46 @@ bool accessThroughKnownProxy(Walker& walker, const BodyValue& access)
     }
     bool goesOn = targetBindsNoAnswer() || !!continueIfCheckPasses(testTargetBindsNoAnswer(), asWritten);
     if (goesOn) {
-        if (!targetIsArray)
+        if (targetHasLayout)
             walker.state().recordCellFacts(target, factsBindingNoAnswer | OptionSet<CellFact> { CellFact::NotFrozen });
-        Draft look(Opcode::IsSlotFilled, origin);
-        fillSlotOperationInKeyOrdersAccessors(walker, look, handler, FieldReference { layoutOfHandler, *field }, nameOfTrap);
-        goesOn = !!continueIfCheckPasses(WTF::move(look), asWritten);
+        if (trapIsGuarded) {
+            Draft plain(Opcode::HasNoExtraProperties, origin);
+            plain.setObjectOperand(handler);
+            plain.setHasNoFieldOutsideSlot(true);
+            goesOn = !!continueIfCheckPasses(WTF::move(plain), asWritten);
+            if (goesOn) {
+                Draft test(Opcode::HasLayoutPrototype, origin);
+                test.setObjectOperand(handler);
+                goesOn = !!continueIfCheckPasses(WTF::move(test), asWritten);
+            }
+            if (goesOn) {
+                Draft look(Opcode::AreMembersUnchanged, origin);
+                look.setConditions(guardsOfTrap.span());
+                goesOn = !!continueIfCheckPasses(WTF::move(look), asWritten);
+            }
+        }
+        if (!trapIsMethodOfClass) {
+            Draft look(Opcode::IsSlotFilled, origin);
+            fillSlotOperationInKeyOrdersAccessors(walker, look, handler, FieldReference { layoutOfHandler, *field }, nameOfTrap);
+            goesOn = !!continueIfCheckPasses(WTF::move(look), asWritten);
+        }
     }
     Reference closure;
-    if (goesOn) {
-        Draft load(Opcode::GetSlot, origin);
-        fillSlotOperationInKeyOrdersAccessors(walker, load, handler, FieldReference { layoutOfHandler, *field }, nameOfTrap);
-        Reference held = walker.build(WTF::move(load));
+    if (goesOn && trapIsGuarded) {
+        Draft made(Opcode::NewClosure, origin);
+        made.setFunction(trap);
+        made.setIsHeldByClosureTable(true);
+        walker.chooseConservativeFields(made);
+        closure = walker.build(WTF::move(made));
+    } else if (goesOn) {
+        Reference held;
+        if (trapIsMethodOfClass)
+            held = readMethodAboveProvenObject(walker, handler, nameOfTrap, origin);
+        else {
+            Draft load(Opcode::GetSlot, origin);
+            fillSlotOperationInKeyOrdersAccessors(walker, load, handler, FieldReference { layoutOfHandler, *field }, nameOfTrap);
+            held = walker.build(WTF::move(load));
+        }
         Draft test(Opcode::TypeTest, origin);
         test.setValueOperand(held);
         test.setTestedType(closures);

@@ -605,7 +605,9 @@ static LayoutRecordParts collectPartsOfObjectLayoutRecord(const TableEncoder& en
     data.hasExtensionData = planned.hasExtension();
     data.hasExtraPropertiesSlot = planned.hasExtraPropertiesWord();
     data.index = id.index();
-    data.size = planned.size;
+    if (planned.size > std::numeric_limits<decltype(data.size)>::max())
+        encoder.fail("RecordCannotHoldSizeOfLayout"_s, id);
+    data.size = static_cast<uint16_t>(planned.size);
     data.numberOfFields = static_cast<uint16_t>(fields.size());
     data.numberOfFieldOperands = static_cast<uint16_t>(fieldOperands.size());
 
@@ -732,7 +734,7 @@ static uint32_t appendObjectLayoutRecord(TableEncoder& encoder, LayoutID id, con
     record.marksOtherPrototypes = encoder.plan.layout(id).marksOtherPrototypes;
     record.isSaidNeverToReachUnseenCode = AOT::hasFlag(encoder.build.options().testing, Wire::TestingSwitch::CheckProofsAtRunTime) && !encoder.facts.linked().layout(id).reachesUnseenCode;
     record.shape = shapeNumber;
-    record.numberOfOrders = parts.numberOfKeyOrders;
+    record.numberOfOrders = static_cast<uint16_t>(parts.numberOfKeyOrders);
     record.referencesOffset = distanceFromLayoutRecord(offset, referencesOffset);
     record.ordersOffset = ordersOffset;
 

@@ -27,6 +27,7 @@
 #include "AOTSweep.h"
 #include "AOTTypeArena.h"
 #include "AOTTypeRelations.h"
+#include "AOTWalkBlocksThatEveryTurnPasses.h"
 #include "AOTWalkLoopsOverGeneratorsBuilder.h"
 #include "AOTWalkTextBuilderRows.h"
 #include "AOTWalkNumberForms.h"
@@ -1320,6 +1321,8 @@ TypeID typeOfIsArrayAhead(Walker& walker, const BodyIndex& index, const BodyValu
     return types.isSubset(asked, lists) ? TypeArena::fromPrimitives(Primitive::True) : TypeID();
 }
 
+bool copyCompilerHelper(Walker&, const BodyValue& operation, FunctionID helper, std::span<const Reference> arguments);
+
 namespace {
 
 class EffectsSinkInWalkBuiltins : public EffectBoundBuilder {
@@ -1354,6 +1357,8 @@ public:
     }
 
     bool plan();
+    bool hasIteratorMethodInSight(TypeID iterable);
+    Reference buildListOfElements(Reference iterable, Origin);
     FunctionID findLibraryFunctionOfRowsReached(RowsThatNameLibraryFunction);
     TypeID findTypeOfResultOfRowsReached();
     BuiltinOverloadID findMatchingOverload();
@@ -1414,6 +1419,7 @@ private:
     bool conversionsMayRunCode() const;
     bool planConversion(Operand&) const;
     bool tryGuardStringOperand(Operand&, Origin);
+    bool tryGuardNumberOperand(Operand&, Origin);
     Outcome planOperand(Operand&, BuiltinOperand) const;
     bool planOperands();
     bool hasNativeEntry() const;
@@ -1499,6 +1505,23 @@ private:
     Effects m_effectsOfAttempt { Effects::unknownCode() };
 };
 
+static bool isCallOfNameThatEntersNoBuiltin(const Walker& walker, const BodyValue& call)
+{
+    if (call.opcode() != Opcode::Call && call.opcode() != Opcode::CallList)
+        return false;
+    const BodyIndex& index = walker.currentBodyIndex();
+    ValueID read = index.stripCasts(call.calleeOperand());
+    while (read && index.isParameter(read)) {
+        ValueID tested = index.valueNarrowedInto(read);
+        if (!tested)
+            return false;
+        read = index.stripCasts(tested);
+    }
+    if (!read || index.opcodeOf(read) != Opcode::PropGet || index.value(read).isFreeName())
+        return false;
+    return walker.facts().linked().callsByNameEnterNoBuiltin(walker.currentFunction(), index.value(read).key());
+}
+
 bool CallInWalkBuiltins::findCallee()
 {
     if (m_mode == BuiltinCallMode::Get || m_mode == BuiltinCallMode::Set) {
@@ -1524,6 +1547,8 @@ bool CallInWalkBuiltins::findCallee()
     const BodyIndex& index = m_walker.currentBodyIndex();
     ValueID read = index.stripCasts(m_call.calleeOperand());
     bool isReadByName = read && !index.isParameter(read) && index.opcodeOf(read) == Opcode::PropGet && !index.value(read).isFreeName();
+    if (isCallOfNameThatEntersNoBuiltin(m_walker, m_call))
+        return false;
 
     TypeID proven = m_inputs.typeOf(m_call.calleeOperand());
     if (!proven)
@@ -2017,6 +2042,8 @@ bool CallInWalkBuiltins::chooseForm()
             m_inlineForm = InlineForm::Call;
         bool stubDoesSameWork = !m_walker.isInLoop() && implementation.inlineBuiltin == InlineBuiltin::ArrayAt;
         bool pushesSeveralOnce = implementation.inlineBuiltin == InlineBuiltin::ArrayPush && m_arguments.size() > 1 && !m_walker.isInRepeatedCode();
+        if (implementation.inlineBuiltin == InlineBuiltin::GetPrototypeOf && !m_walker.isInRepeatedCode() && (m_arguments.isEmpty() || !m_types.at(m_arguments[0].type).isObject()))
+            return false;
         if (stubDoesSameWork || pushesSeveralOnce || (m_inlineForm != InlineForm::TwoWay && hostReadsMembersFirstIn(m_table, *m_overload)))
             m_inlineForm = InlineForm::Call;
     }
@@ -2558,12 +2585,23 @@ bool CallInWalkBuiltins::plan()
     return true;
 }
 
+bool CallInWalkBuiltins::hasIteratorMethodInSight(TypeID iterable)
+{
+    if (!iterable || !m_types.at(iterable).isObject() || !m_types.at(iterable).hasOnlyLayouts())
+        return false;
+    FunctionID method = findMethodInSightOfProvenType(m_walker, iterable, m_types.wellKnownSymbolKey(WellKnownSymbol::Iterator));
+    return method && !m_program.at(method).isCoroutine();
+}
+
 FunctionID CallInWalkBuiltins::findLibraryFunctionOfRowsReached(RowsThatNameLibraryFunction taken)
 {
     if (!findCallee() || !mayBelieveRows() || !describeOperands() || m_mode != BuiltinCallMode::Call || !rowsSpeakOfThis())
         return { };
+    BuiltinOperandTypes passed = typesAndAspectsPassed();
+    if (m_builtin == m_table.canonicalID(Builtins::ArrayFrom) && !m_passed.isEmpty() && hasIteratorMethodInSight(m_passed[0].type))
+        passed.arguments[0] = TypeTable::string;
     FunctionID named;
-    for (BuiltinOverloadID id : overloadsReachedBy(m_context, m_builtin, m_mode, typesAndAspectsPassed())) {
+    for (BuiltinOverloadID id : overloadsReachedBy(m_context, m_builtin, m_mode, passed)) {
         const BuiltinOverload& row = m_table.at(id);
         const RuntimeFunctionEntry* held = row.isUndeclared() ? nullptr : findRuntimeFunction(m_program, row.libraryFunction());
         if (!held || !held->function || (named && named != held->function))
@@ -2624,6 +2662,35 @@ bool CallInWalkBuiltins::tryGuardStringOperand(Operand& operand, Origin origin)
     return true;
 }
 
+bool CallInWalkBuiltins::tryGuardNumberOperand(Operand& operand, Origin origin)
+{
+    if (!m_walker.has(Mechanism::Guesses) || !m_walker.opensGuesses() || !m_walker.isInLoop() || !m_walker.canRestartIteration() || !m_walker.canBuildIterationGuard())
+        return false;
+    if (!operand.value || !operand.value.isValue() || !m_types.isUninformative(m_walker.typeOf(operand.value)))
+        return false;
+    origin.isTailCall = false;
+    Reference isNumber = buildTestOfNumber(m_walker, operand.value, TypeTable::number, origin);
+    if (!isNumber)
+        return false;
+    BlockID passed = m_walker.addBlock();
+    BlockID failed = m_walker.addBlock(BlockFrequency::Rare);
+    m_walker.letGuessFailUnasked(failed, origin);
+    m_walker.branch(isNumber, passed, failed);
+    m_walker.continueIn(failed);
+    if (!m_walker.isUnreachable())
+        m_walker.restartIteration();
+    m_walker.continueIn(passed);
+    m_walker.recordSpeculation();
+    if (m_walker.isUnreachable() || m_walker.hasFailed())
+        return false;
+    Reference number = buildProofOfNumber(m_walker, operand.value, isNumber, origin);
+    if (!number)
+        return false;
+    m_walker.count(StatisticID::NumberOperandsGuardedInIterations);
+    operand.value = number;
+    return true;
+}
+
 bool CallInWalkBuiltins::settle(Operand& operand, Origin origin)
 {
     if (!operand.written)
@@ -2634,6 +2701,8 @@ bool CallInWalkBuiltins::settle(Operand& operand, Origin origin)
         if (opcode == Opcode::ToNumber && m_types.at(m_walker.typeOf(operand.value)).isNumber())
             continue;
         if (opcode == Opcode::ToString && tryGuardStringOperand(operand, origin))
+            continue;
+        if (opcode == Opcode::ToNumber && tryGuardNumberOperand(operand, origin))
             continue;
         bool isTyped = m_walker.has(Mechanism::TypedOperations);
         if (isTyped && m_walker.isUnreachable())
@@ -2815,6 +2884,35 @@ bool CallInWalkBuiltins::convertForStringObject(Reference& argument, Origin orig
     return true;
 }
 
+Reference CallInWalkBuiltins::buildListOfElements(Reference iterable, Origin origin)
+{
+    FunctionID appends = functionOfIterationHelper(m_program, IterationHelper::AppendIterable);
+    bool runsOnce = !m_walker.isInLoop() && m_program.at(m_walker.unit().function).isModuleBody();
+    if (runsOnce || m_program.admitsReplacedBuiltins || !iterable || !iterable.isValue() || !canCallCompilerHelper(m_walker, appends) || !hasIteratorMethodInSight(m_walker.typeOf(iterable)))
+        return { };
+    auto resultOf = [&](FunctionID method) {
+        TypeID result = method ? m_walker.facts().linked().function(method).result : TypeID();
+        return result && m_types.at(result).isObject() && m_types.at(result).hasOnlyLayouts() ? result : TypeID();
+    };
+    TypeID iterator = resultOf(findMethodInSightOfProvenType(m_walker, m_walker.typeOf(iterable), m_types.wellKnownSymbolKey(WellKnownSymbol::Iterator)));
+    if (!iterator)
+        return { };
+    PropertyKeyID keyOfNext = m_program.keyOf(BuiltinNames::next);
+    FunctionID next = findMethodInSightOfProvenType(m_walker, iterator, keyOfNext);
+    LayoutID record = next ? LayoutID() : singleLayoutOf(m_types, m_types.at(iterator));
+    if (std::optional<FieldReference> field = record ? findField(m_program, record, keyOfNext) : std::nullopt) {
+        TypeID held = m_walker.facts().linked().provenOfField(*field);
+        next = held && m_types.at(held).isObject() ? singleFunctionOf(m_types, m_types.at(held)) : FunctionID();
+    }
+    if (!next || !resultOf(next))
+        return { };
+    Draft made(Opcode::NewArray, origin);
+    made.setContents(TypeTable::anything);
+    m_walker.chooseConservativeFields(made);
+    Reference list = m_walker.build(WTF::move(made));
+    return list && copyCompilerHelper(m_walker, m_call, appends, std::array { list, iterable }) ? list : Reference();
+}
+
 void CallInWalkBuiltins::build()
 {
     holdLinksWordAgainstOperands();
@@ -2832,6 +2930,12 @@ void CallInWalkBuiltins::build()
         if (!settle(argument, originInFrontOfCall))
             return;
         arguments.append(argument.value);
+    }
+    if (m_mode == BuiltinCallMode::Construct && m_builtin == m_table.canonicalID(Builtins::Set) && arguments.size() == 1) {
+        if (Reference list = buildListOfElements(arguments[0], originInFrontOfCall))
+            arguments[0] = list;
+        if (m_walker.isUnreachable() || m_walker.hasFailed())
+            return;
     }
 
     if (constructsStringObject()) {
@@ -3414,6 +3518,12 @@ Reference CallInWalkBuiltins::buildSearchInModuleArray(std::span<const Reference
     return m_walker.joinArms(arms.span(), m_walker.addBlock(), std::span<Reference>(&met, 1)) ? met : Reference();
 }
 
+static bool isReachedInEveryTurn(const BodyIndex& index, BlockID block)
+{
+    LoopID loop = index.loopOf(block);
+    return loop ? BackEdgeDominators(index, loop).contains(block) : block == entryBlock;
+}
+
 Reference CallInWalkBuiltins::buildLookupByTag(Reference key)
 {
     Reference collection = m_receiver->value;
@@ -3422,7 +3532,9 @@ Reference CallInWalkBuiltins::buildLookupByTag(Reference key)
     const Type& typeOfKey = m_types.at(m_walker.typeOf(key));
     bool keyIsString = typeOfKey.isAnyStringOrNullish();
     bool keysAreCells = keyIsString || (typeOfKey.hasObjects() && !(typeOfKey.primitives & ~Primitive::UndefinedOrNull));
-    if (!keysAreCells && !typeOfKey.isNumber())
+    if (!keysAreCells && !typeOfKey.isNumberOrNullish())
+        return { };
+    if (!keysAreCells && !typeOfKey.isNumber() && !isReachedInEveryTurn(m_walker.currentBodyIndex(), m_walker.currentBodyIndex().blockOf(m_call.id())))
         return { };
     Effects ofTableRead = Effects::none();
     ofTableRead.reads = LocationMasks(AbstractHeapSet { AbstractHeap::CollectionStorage });
@@ -4083,10 +4195,9 @@ static bool stubEntersCompiledMethodInWalkBuiltins(Walker& walker, BuiltinID met
     return namesFunction;
 }
 
-TypeID typeThatMapIsExpectedToGive(Walker& walker, const BodyValue& call)
+TypeID expectedResultOfCollectionCall(Walker& walker, const BodyValue& call)
 {
-    const LinkedContentsAtOperation* contents = call.opcode() == Opcode::Call ? walker.facts().held().contentsAtOperation(walker.currentFunction(), call.id()) : nullptr;
-    if (!contents || !contents->value)
+    if (call.opcode() != Opcode::Call)
         return { };
     auto operation = call.as<Opcode::Call>();
     const BodyIndex& index = walker.currentBodyIndex();
@@ -4095,9 +4206,18 @@ TypeID typeThatMapIsExpectedToGive(Walker& walker, const BodyValue& call)
         return { };
     if (index.stripCasts(index.value(read).objectOperand()) != index.stripCasts(operation.thisValueOperand()))
         return { };
-    const BuiltinTable& table = walker.program().builtins();
-    for (auto [builtinClass, method] : { std::pair { BuiltinClassID(BuiltinClasses::Map), BuiltinID(Builtins::MapPrototypeGet) }, std::pair { BuiltinClassID(BuiltinClasses::WeakMap), BuiltinID(Builtins::WeakMapPrototypeGet) } }) {
-        BuiltinID member = findMemberReadOffInWalkBuiltins(walker, walker.types().builtinClass(builtinClass), index.value(read).key(), true);
+    const Program& program = walker.program();
+    PropertyKeyID key = index.value(read).key();
+    if (key != program.keyOf(BuiltinNames::get) && key != program.keyOf(BuiltinNames::pop) && key != program.keyOf(BuiltinNames::shift))
+        return { };
+    const LinkedContentsAtOperation* contents = walker.facts().held().contentsAtOperation(walker.currentFunction(), call.id());
+    if (!contents || !contents->value)
+        contents = walker.facts().linked().contentsAtOperation(walker.currentFunction(), call.id());
+    if (!contents || !contents->value)
+        return { };
+    const BuiltinTable& table = program.builtins();
+    for (auto [builtinClass, method] : { std::pair { BuiltinClassID(BuiltinClasses::Map), BuiltinID(Builtins::MapPrototypeGet) }, std::pair { BuiltinClassID(BuiltinClasses::WeakMap), BuiltinID(Builtins::WeakMapPrototypeGet) }, std::pair { BuiltinClassID(BuiltinClasses::Array), BuiltinID(Builtins::ArrayPrototypePop) }, std::pair { BuiltinClassID(BuiltinClasses::Array), BuiltinID(Builtins::ArrayPrototypeShift) } }) {
+        BuiltinID member = findMemberReadOffInWalkBuiltins(walker, walker.types().builtinClass(builtinClass), key, true);
         if (member && table.canonicalID(member) == table.canonicalID(method))
             return walker.types().withPrimitives(contents->value, Primitive::Undefined);
     }

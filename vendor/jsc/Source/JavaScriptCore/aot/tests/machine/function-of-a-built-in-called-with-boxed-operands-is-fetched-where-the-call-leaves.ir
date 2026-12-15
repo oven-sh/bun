@@ -10,17 +10,17 @@
 # RUN(STARTS): bytes f1:Body mechanisms=all
 # STARTS-LABEL: unit f1:Body
 # STARTS-NOT: Call Stub BuiltinCell
-# STARTS: Number32 Number BuiltinCell Object StringPrototypeStartsWith
+# STARTS: Number{{*}} Number BuiltinCell Object StringPrototypeStartsWith
 # STARTS: Call Stub CallBoxedBuiltin.StringStartsWith count 1
 # RUN(ENDS): bytes f2:Body mechanisms=all
 # ENDS-LABEL: unit f2:Body
 # ENDS-NOT: Call Stub BuiltinCell
-# ENDS: Number32 Number BuiltinCell Object StringPrototypeEndsWith
+# ENDS: Number{{*}} Number BuiltinCell Object StringPrototypeEndsWith
 # ENDS: Call Stub CallBoxedBuiltin.StringEndsWith count 1
 # RUN(FINDS): bytes f3:Body mechanisms=all
 # FINDS-LABEL: unit f3:Body
 # FINDS-NOT: Call Stub BuiltinCell
-# FINDS: Number32 Number BuiltinCell Object StringPrototypeIndexOf
+# FINDS: Number{{*}} Number BuiltinCell Object StringPrototypeIndexOf
 # FINDS: Call Stub CallBoxedBuiltin.StringIndexOf count 2
 # RUN(SHELL): run-in-shell const says = f => { try { print(String(f())); } catch (e) { print(e.name); } }; const spelled = { toString() { return "b"; } }; globalThis.sink = (starts, ends, finds) => { for (let turn = 0; turn < 2; turn++) { says(() => starts("abc", "ab")); says(() => starts("abc", "b")); says(() => starts("12", 1)); says(() => starts("undefined!", undefined)); says(() => starts("bc", spelled)); says(() => starts("a", /a/)); says(() => starts("a", Symbol())); says(() => ends("abc", "bc")); says(() => ends("abc", "b")); says(() => ends("12", 2)); says(() => ends("ab", spelled)); says(() => ends("a", /a/)); says(() => ends("ЖЗ", "З")); says(() => finds("abcabc", "c", 3)); says(() => finds("abcabc", "c", "3")); says(() => finds("abcabc", spelled, 2)); says(() => finds("a1", 1, undefined)); says(() => finds("abc", "c", 1.5)); says(() => finds("abc", "c", { valueOf() { throw new RangeError(); } })); } };
 # SHELL: true

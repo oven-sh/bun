@@ -76,6 +76,10 @@ struct EffectsNetWords {
     uint8_t* exercised;
     uint64_t callHeldToThrowNothing;
     uint64_t rowsOfCallHeldToThrowNothing;
+    uint64_t operationHeldToRunNoOtherCode;
+    uint64_t rowsOfOperationHeldToRunNoOtherCode;
+    uint64_t operationThatRanOtherCode;
+    uint64_t rowsOfOperationThatRanOtherCode;
 };
 
 struct RuntimeWords {

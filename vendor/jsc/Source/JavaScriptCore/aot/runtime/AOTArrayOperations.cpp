@@ -14,6 +14,7 @@
 #include "AOTBuiltinTableRealm.h"
 #include "AOTCellFormat.h"
 #include "AOTConvention.h"
+#include "AOTHeapCacheRegistry.h"
 #include "AOTInstance.h"
 #include "AOTObjectWords.h"
 #include "AOTOperationArguments.h"
@@ -1177,13 +1178,28 @@ static void startWindow(ArrayAllocationProfile& profile)
     std::ranges::fill(profile.largestLengths, 0);
 }
 
+RecentArrays& RecentArrays::create(State& state)
+{
+    auto* recentArrays = static_cast<RecentArrays*>(state.pages.allocate(sizeof(RecentArrays)));
+    state.caches->addClearedEachCollection("recent arrays"_s, asMutableByteSpan(recentArrays->m_entries));
+    state.instance.arrays.recentArrays = recentArrays;
+    return *recentArrays;
+}
+
 void reviewArrayAllocationProfile(ArrayAllocationProfile& profile, JSArray* lastArrayOrNull)
 {
     if (!lastArrayOrNull) {
         if (profile.intervalDoublings)
             --profile.intervalDoublings;
+        // Two sites that share an entry would otherwise be reviewed for each array that they make.
+        if (!profile.shape() && ++profile.reviews == ArrayAllocationProfile::reviewsInWindow) {
+            profile.set(profile.capacity(), Int32Shape);
+            startWindow(profile);
+        }
         return;
     }
+    if (!profile.shape())
+        startWindow(profile);
     IndexingType shape = lastArrayOrNull->indexingType() & IndexingShapeMask;
     if (shape != Int32Shape && shape != DoubleShape && shape != ContiguousShape) {
         if (!profile.shape())
@@ -1231,25 +1247,19 @@ JSC_DEFINE_JIT_OPERATION(operationAOTNewArrayAtReviewedSite, JSCell*, (Instance*
     AOT_OPERATION_BEGIN(instance, Entry::operationAOTNewArrayAtReviewedSite);
     uint8_t* statics = instance->statics();
     uint8_t* address = static_cast<uint8_t*>(profileAddress);
-    uint64_t distanceToLastArray = instance->arrays.distanceFromProfileToLastArray;
-    RELEASE_ASSERT(address >= statics && distanceToLastArray >= sizeof(ArrayAllocationProfile));
-    RELEASE_ASSERT(address + distanceToLastArray + ArrayAllocationProfile::sizeOfLastArrayWord <= statics + instance->tables().instanceSizes.sizeOfStatics);
+    RELEASE_ASSERT(address >= statics && address + sizeof(ArrayAllocationProfile) <= statics + instance->tables().instanceSizes.sizeOfStatics);
     RELEASE_ASSERT(seedIndexingType == ArrayWithInt32 || seedIndexingType == ArrayWithDouble || seedIndexingType == ArrayWithContiguous);
     auto& profile = *reinterpret_cast<ArrayAllocationProfile*>(address);
-    auto& lastArray = *reinterpret_cast<JSArray**>(address + distanceToLastArray);
     ASSERT(profile.isDueForReview());
 
-    reviewArrayAllocationProfile(profile, lastArray);
-    profile.startInterval();
+    RecentArrays& recentArrays = RecentArrays::ensure(*instance);
+    recentArrays.review(profile);
 
     IndexingType shape = std::max<IndexingType>(profile.shape(), seedIndexingType & IndexingShapeMask);
     JSArray* array = JSArray::tryCreate(vm, globalObject->arrayStructureForIndexingTypeDuringAllocation(IsArray | shape), 0, capacityInUse(profile));
-    if (!array) {
+    recentArrays.set(profile, array);
+    if (!array)
         throwOutOfMemoryError(globalObject, scope);
-        OPERATION_RETURN(scope, nullptr);
-    }
-    // Not a root: every collection zeroes this word, so it neither keeps the array alive nor dangles.
-    lastArray = array;
     OPERATION_RETURN(scope, array);
 }
 
@@ -1258,27 +1268,23 @@ JSC_DEFINE_NOEXCEPT_JIT_OPERATION(operationAOTNewArrayWithLengthAtReviewedSite, 
     AOT_OPERATION_BEGIN(instance, Entry::operationAOTNewArrayWithLengthAtReviewedSite);
     uint8_t* statics = instance->statics();
     uint8_t* address = static_cast<uint8_t*>(profileAddress);
-    uint64_t distanceToLastArray = instance->arrays.distanceFromProfileToLastArray;
     uint32_t seedIndexingType = seedAndLengthAndCapacity >> seedShiftBesideLengthAndCapacity;
     unsigned capacity = (seedAndLengthAndCapacity & ((1u << seedShiftBesideLengthAndCapacity) - 1)) >> holeArrayCapacityShift;
     unsigned length = seedAndLengthAndCapacity & ((1u << holeArrayCapacityShift) - 1);
-    RELEASE_ASSERT(address >= statics && distanceToLastArray >= sizeof(ArrayAllocationProfile));
-    RELEASE_ASSERT(address + distanceToLastArray + ArrayAllocationProfile::sizeOfLastArrayWord <= statics + instance->tables().instanceSizes.sizeOfStatics);
+    RELEASE_ASSERT(address >= statics && address + sizeof(ArrayAllocationProfile) <= statics + instance->tables().instanceSizes.sizeOfStatics);
     RELEASE_ASSERT(seedIndexingType == ArrayWithInt32 || seedIndexingType == ArrayWithDouble);
     RELEASE_ASSERT(capacity & 1 && capacity <= maxHoleArrayCapacity && length <= capacity);
     auto& profile = *reinterpret_cast<ArrayAllocationProfile*>(address);
-    auto& lastArray = *reinterpret_cast<JSArray**>(address + distanceToLastArray);
     ASSERT(profile.isDueForReview());
 
-    reviewArrayAllocationProfile(profile, lastArray);
-    profile.startInterval();
-    lastArray = nullptr;
+    RecentArrays& recentArrays = RecentArrays::ensure(*instance);
+    recentArrays.review(profile);
     if (globalObject->isHavingABadTime())
         OPERATION_RETURN(scope, nullptr);
 
     IndexingType shape = std::max<IndexingType>(profile.shape(), seedIndexingType & IndexingShapeMask);
     JSArray* array = tryCreateArrayWithStorage(vm, globalObject->originalArrayStructureForIndexingType(IsArray | shape), length, capacity);
-    lastArray = array;
+    recentArrays.set(profile, array);
     OPERATION_RETURN(scope, array);
 }
 

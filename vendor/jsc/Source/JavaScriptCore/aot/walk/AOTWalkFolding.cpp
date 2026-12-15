@@ -8,6 +8,7 @@
 
 #if ENABLE(AOT)
 
+#include "AOTBodyIndex.h"
 #include "AOTBuiltinTypes.h"
 #include "AOTFoldingOfConstants.h"
 #include "AOTIRProgram.h"
@@ -16,12 +17,15 @@
 #include "AOTStringTable.h"
 #include "AOTTypeNarrowing.h"
 #include "AOTTypeRelations.h"
+#include "AOTWalkCountersOfLoops.h"
 #include "AOTWalkResultsInParts.h"
 #include "AOTWalkStringFolds.h"
 #include "AOTWalkKnown.h"
 #include "AOTWalkListReadsInLoops.h"
+#include "AOTWalkNumberForms.h"
 #include "MathCommon.h"
 #include "PureNaN.h"
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
@@ -1223,6 +1227,91 @@ static Reference foldIsUnlockedInstance(Walker& walker, const BodyValue& value)
     return { };
 }
 
+OperatorForm operatorFormFor(Walker&, const Draft&);
+
+static std::optional<int64_t> literalIntegerInFolding(const BodyIndex& index, ValueID value)
+{
+    value = index.stripCasts(value);
+    return !index.isParameter(value) && index.opcodeOf(value) == Opcode::Integer ? std::optional(index.value(value).integer()) : std::nullopt;
+}
+
+static bool hasZeroLowBitsInFolding(Walker& walker, ValueID value, unsigned numberOfBits, Vector<ValueID, 8>& joins)
+{
+    const BodyIndex& index = walker.currentBodyIndex();
+    value = index.stripCasts(value);
+    if (index.isParameter(value)) {
+        BlockID block = index.blockOf(value);
+        if (joins.contains(value))
+            return true;
+        if (block == entryBlock || index.isEnteredByHandlerEdge(block) || joins.size() == 8)
+            return false;
+        joins.append(value);
+        uint32_t position = value.index() - index.block(block).firstParameter().index();
+        std::span<const BodyIncomingEdge> incoming = walker.incomingEdgesOf(index, block);
+        return !incoming.empty() && std::ranges::all_of(incoming, [&](const BodyIncomingEdge& edge) {
+            std::span<const ValueID> arguments = edge.target.arguments();
+            return position < arguments.size() && hasZeroLowBitsInFolding(walker, arguments[position], numberOfBits, joins);
+        });
+    }
+    auto isMultiple = [&](int64_t integer) {
+        return !(integer & ((int64_t { 1 } << numberOfBits) - 1));
+    };
+    BodyValue made = index.value(value);
+    switch (made.opcode()) {
+    case Opcode::Integer:
+        return isMultiple(made.integer());
+    case Opcode::LShift: {
+        std::optional<int64_t> amount = literalIntegerInFolding(index, made.operand(1));
+        return amount && static_cast<unsigned>(*amount & 31) >= numberOfBits;
+    }
+    case Opcode::BitAnd:
+        return std::ranges::any_of(std::array { made.operand(0), made.operand(1) }, [&](ValueID operand) {
+            std::optional<int64_t> mask = literalIntegerInFolding(index, operand);
+            return mask && isMultiple(*mask);
+        });
+    default:
+        return false;
+    }
+}
+
+static Reference shiftThatDividesInFolding(Walker& walker, const BodyValue& division)
+{
+    std::optional<int64_t> divisor = literalIntegerInFolding(walker.currentBodyIndex(), division.operand(1));
+    if (!divisor || *divisor < 2 || *divisor > (int64_t { 1 } << 30) || !std::has_single_bit(static_cast<uint64_t>(*divisor)))
+        return { };
+    Reference dividend = walker.referenceOf(division.operand(0));
+    if (!dividend || !dividend.isValue() || !walker.types().at(walker.typeOf(dividend)).isInt32())
+        return { };
+    unsigned numberOfBits = std::countr_zero(static_cast<uint64_t>(*divisor));
+    Vector<ValueID, 8> joins;
+    if (!hasZeroLowBitsInFolding(walker, division.operand(0), numberOfBits, joins))
+        return { };
+    Origin origin = walker.originOf(division);
+    origin.isTailCall = false;
+    Draft shift(Opcode::RShift, origin);
+    walker.chooseConservativeFields(shift);
+    shift.setLeftOperand(dividend);
+    shift.setRightOperand(walker.constant(PrimitiveKnownToFolding::number(numberOfBits)));
+    if (operatorFormFor(walker, shift) != OperatorForm::Integers)
+        return { };
+    shift.setForm(OperatorForm::Integers);
+    return walker.build(WTF::move(shift));
+}
+
+static Reference wholeQuotientInFolding(Walker& walker, const BodyValue& division)
+{
+    Reference dividend = walker.referenceOf(division.operand(0));
+    Reference divisor = walker.referenceOf(division.operand(1));
+    auto isInteger = [&](Reference value) {
+        return value && value.isRecord() && walker.types().at(walker.typeOf(value)).isInteger();
+    };
+    if (!isInteger(dividend) || !isInteger(divisor) || walker.types().at(walker.typeOf(divisor)).integers.minimum < 1 || !isTestedForNoRemainder(walker, division))
+        return { };
+    Origin origin = walker.originOf(division);
+    origin.isTailCall = false;
+    return buildDivisionOfIntegers(walker, origin, dividend, divisor, QuotientRounding::Floor);
+}
+
 static ALWAYS_INLINE Reference answerKnownToFolding(Walker& walker, const BodyValue& value)
 {
     Opcode opcode = value.opcode();
@@ -1242,6 +1331,12 @@ static ALWAYS_INLINE Reference answerKnownToFolding(Walker& walker, const BodyVa
     if (operationsOnPrimitivesInFolding.contains(opcode)) {
         if (Reference constant = foldOverKnownPrimitivesInFolding(walker, value))
             return constant;
+    }
+    if (opcode == Opcode::Div) {
+        if (Reference quotient = shiftThatDividesInFolding(walker, value))
+            return quotient;
+        if (Reference quotient = wholeQuotientInFolding(walker, value))
+            return quotient;
     }
     if (testsThatTypesDecideInFolding.contains(opcode)) {
         if (std::optional<bool> answer = answerThatTypesDecideInFolding(walker, value)) {

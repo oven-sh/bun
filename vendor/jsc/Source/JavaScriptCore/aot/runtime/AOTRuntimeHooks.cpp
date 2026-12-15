@@ -332,6 +332,14 @@ bool isThreadInNoHelperThreadsScope()
     return t_noHelperThreadsScopes;
 }
 
+void willInterceptIndexedAccesses(VM& vm)
+{
+    for (Instance* instance : vm.aotState().instances) {
+        if (State* state = instance->state; state && state->objects)
+            zeroSpan(std::span { instance->objects.prototypeTransitions, 2 * numberOfPrototypeTransitions });
+    }
+}
+
 } // namespace JSC::AOT::RuntimeHooks
 
 #endif // ENABLE(AOT)

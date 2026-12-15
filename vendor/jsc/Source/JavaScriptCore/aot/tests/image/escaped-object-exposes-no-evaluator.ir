@@ -1,9 +1,10 @@
 # take(Function.prototype)
-# The text of the program hands the holder on, and nobody follows what is done with it: `Reflect.get(holder, "constructor")` names the member in a text. So all that hangs below it has gone out of sight with it, the evaluator too.
-# It is the control of Bun's test/aot/engine-tests/image/holder-that-the-library-lets-go-hands-out-no-evaluator.ir.
+# The text of the program hands the holder on, and nobody follows what is done with it. What hangs below it has gone out of sight with it, the evaluator too, but nothing in the program names the evaluator or calls it: the image admits no text, and the run time refuses the text of whoever comes by it.
+# The control: evaluator-that-the-program-hands-on-admits-code.ir.
 # OPTIONS: exclude=CodeOutsideImage
 # RUN: image
-# CHECK: flags {{*}}AdmitsUnknownJavaScript
+# CHECK: flags
+# CHECK-NOT: AdmitsUnknownJavaScript
 
 module m0 path="main.js" displayPath="main.js" body=f0
 entry module=m0

@@ -361,10 +361,15 @@ function holdsOnlyPrimitives({ kind, flags, overloads }: ModelBuiltin): boolean 
   return overloads.every(({ mode, result }) => mode === "Get" && isPrimitive(result.type));
 }
 
-function holdsOnlyBuiltinsThatName(uses: readonly ModelFeatureUse[], { kind, flags, overloads }: ModelBuiltin): boolean {
+function holdsOnlyBuiltinsThatName(
+  uses: readonly ModelFeatureUse[],
+  { kind, flags, overloads }: ModelBuiltin,
+): boolean {
   if (kind !== "DataProperty" || flags.includes("IsLazilyCreated") || overloads.length === 0) return false;
   const namesThem = (held: ModelBuiltin): boolean =>
-    uses.every(({ feature }) => (held.sameObjectAs ?? held).attachments.featureUses.some(own => own.feature === feature));
+    uses.every(({ feature }) =>
+      (held.sameObjectAs ?? held).attachments.featureUses.some(own => own.feature === feature),
+    );
   return overloads.every(
     ({ mode, result: { type } }) =>
       mode === "Get" &&
@@ -464,7 +469,11 @@ const noHostValue: ModelHostValue = { place: "None" };
 function resolveHostValue({ builder, types }: AttachmentContext, spec: HostValueSpec, source: Source): ModelHostValue {
   switch (spec.place) {
     case "NewValue":
-      return { place: "NewValue", type: types.intern(spec.value, null, source), holdsWhatIsThrown: spec.holdsWhatIsThrown ?? false };
+      return {
+        place: "NewValue",
+        type: types.intern(spec.value, null, source),
+        holdsWhatIsThrown: spec.holdsWhatIsThrown ?? false,
+      };
     case "NativeCell":
       return { place: "NativeCell", cell: builder.internName(spec.cell, "Text"), holdsOnlyWhatIsStored: false };
     case "NativeMemory":
@@ -789,6 +798,7 @@ function buildEntryAttachments(context: AttachmentContext, builtin: ModelBuiltin
     boxedCallStub: boxedCallStub?.value ?? null,
     nativeFunction: findNativeFunction(builder, builtin, nativeSymbols),
     nativeSymbols,
+    symbolsInPropertyTables: writtenColumn(builder, builtin, "symbolsInPropertyTables").flatMap(({ value }) => value),
     creationSymbol: creationSymbol?.value ?? null,
     linkTimeConstant: linkTimeConstant?.value ?? null,
   };
@@ -1012,7 +1022,10 @@ function runsOnlySeenCode(builder: ModelBuilder, seen: SeenCode, builtin: ModelB
   return writtenColumn(builder, builtin, "nativeSymbols").some(({ source }) => seen.nativeFiles.has(source.file));
 }
 
-function buildConditionOnInstancesThatAnswerEveryName(builder: ModelBuilder, builtin: ModelBuiltin): ModelCondition | null {
+function buildConditionOnInstancesThatAnswerEveryName(
+  builder: ModelBuilder,
+  builtin: ModelBuiltin,
+): ModelCondition | null {
   const [written] = writtenColumn(builder, builtin, "instancesAnswerEveryName");
   if (written === undefined) return null;
   const condition = resolveCondition(builder, builtin, written.value, written.source);

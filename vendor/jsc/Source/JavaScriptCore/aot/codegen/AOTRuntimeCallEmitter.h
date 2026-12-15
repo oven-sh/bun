@@ -102,6 +102,7 @@ public:
         LValue collectionsInFront { nullptr };
         bool isHeldToThrowNothing { false };
         uint64_t callHeldToThrowNothing { 0 };
+        bool isHeldToRunNoOtherCode { false };
         const WatchOfEffects* around { nullptr };
         uint8_t lanesNotWritten { 0 };
         uint8_t secondLanesNotWritten { 0 };
@@ -125,6 +126,7 @@ public:
         LValue loud { nullptr };
     };
     DeedsInFrontOfQuietCall countDeedOf(const ValueContext&);
+    bool isProvenToRunNoOtherCode(const ValueContext&) const;
     void takeBackCountOfExtension();
     void putBackDeedsBehindQuietCall(DeedsInFrontOfQuietCall);
     void saveDeedsForHandler(DeedsInFrontOfQuietCall);
@@ -200,6 +202,7 @@ private:
     LValue readCollectionsForEffectsNet(LValue behind);
     Vector<std::pair<ValueID, std::unique_ptr<WatchOfEffects>>, 2> m_watchesOfWhatMayRunAgain;
     void noteCallHeldToThrowNothing(uint64_t call, uint32_t rows);
+    void noteOperationHeldToRunNoOtherCode(uint64_t operation, uint32_t rows);
     void markRowsExercised(uint32_t rows, std::span<const PartOfEffects>);
     void stopAtFalseEffects(const OperationContext&, uint32_t rows, LValue holds, uint32_t part, LValue differs);
     LType typeOfResult(StubResult);

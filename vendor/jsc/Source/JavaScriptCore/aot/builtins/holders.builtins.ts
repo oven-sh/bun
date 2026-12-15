@@ -351,7 +351,7 @@ const temporalClass = (
   statics: NonNullable<b.ClassOptions["static"]> = {},
 ) =>
   b.class(`Temporal.${name}`, {
-    usesFeature: "Temporal",
+    usesFeature: ["Temporal", "Date"],
     prototypeUsesFeature: true,
     nativeSymbols: [`callTemporal${name}`, `constructTemporal${name}`],
     constructorTable: b.staticTable(`runtime/Temporal${name}Constructor.cpp`, `temporal${name}ConstructorTable`),
@@ -543,6 +543,7 @@ export default b.declarations(
   }),
   b.class("%IteratorHelper%", {
     ...lockedIteratorColumns,
+    jsType: "JSIteratorHelperType",
     prototypeTable: b.staticTable("runtime/JSIteratorHelperPrototype.cpp", "jsIteratorHelperPrototypeTable"),
     proto: {
       next: libraryStep("JSIteratorHelperPrototype", "next", iteratorResult),
@@ -740,7 +741,7 @@ export default b.declarations(
       plainTimeISO: { ...temporalOfOperands(0, newTemporal("PlainTime")), writes: [hostSettings] },
       zonedDateTimeISO: { ...temporalOfOperands(0, newTemporal("ZonedDateTime")), writes: [hostSettings] },
     },
-    { usesFeature: "Temporal", table: b.staticTable("runtime/TemporalNow.cpp", "temporalNowTable") },
+    { usesFeature: ["Temporal", "Date"], table: b.staticTable("runtime/TemporalNow.cpp", "temporalNowTable") },
   ),
   temporalClass("Duration", "durationPrototypeTable", true, {
     ...Object.fromEntries(durationUnits.map(unit => [unit, temporalGetter(b.f64)])),

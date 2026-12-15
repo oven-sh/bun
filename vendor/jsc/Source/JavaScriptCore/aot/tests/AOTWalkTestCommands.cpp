@@ -496,6 +496,7 @@ static void runNotesCommand(TestCommandContext& context)
         return;
     CompileInputs inputs(*stage.prepared()->compileInputs);
     inputs.walk.options.takesNotes = true;
+    inputs.walk.options.onlyCountsNotes = false;
     CompileWorker worker(inputs, context.build, stage.program().types);
     for (CodeUnit unit : *units) {
         size_t numberOfUnitsWithNotes = worker.notes().size();

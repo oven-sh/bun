@@ -239,10 +239,12 @@ static void emitCompareWithEntry(StubAssembler& jit, const HashTableRegisters& r
     if (!search.comparesStrings) {
         ASSERT(search.keyWidth == KeyWidth::Either);
         Jump isWide = jit.branchTest8(CCallHelpers::NonZero, Address(table, CompactTable::offsetOfKeysShift()), TrustedImm32(CompactTable::keysAreWide));
-        jit.load32(BaseIndex(registers.keys, registers.entry, CCallHelpers::TimesFour), candidate);
-        Jump isImmediate = jit.branch32(CCallHelpers::Below, candidate, TrustedImm32(minCell32));
+        const BaseIndex word(registers.keys, registers.entry, CCallHelpers::TimesFour);
+        jit.load32(word, candidate);
         decodeCell32(jit, candidate, candidate);
-        isImmediate.link(&jit);
+        exits.foundAmongNarrowKeys.append(jit.branch64(CCallHelpers::Equal, candidate, key));
+        next.append(jit.branch32(CCallHelpers::AboveOrEqual, word, TrustedImm32(minCell32)));
+        jit.load32(word, candidate);
         exits.foundAmongNarrowKeys.append(jit.branch64(CCallHelpers::Equal, candidate, key));
         next.append(jit.jump());
 
@@ -935,8 +937,8 @@ static void emitClassifyOtherKeys(StubAssembler& jit, const HashTableRegisters& 
 {
     const GPRReg key = registers.key;
     notCell.link(&jit);
-    isComparedByBits.append(jit.branchIfNotNumber(key));
     isComparedByBits.append(jit.branchIfInt32(key));
+    isComparedByBits.append(jit.branchIfNotNumber(key));
     const FPRReg number = jit.allocateScratch(FPRInfo::argumentFPR0);
     const FPRReg rounded = jit.allocateScratch(FPRInfo::argumentFPR1);
     unboxDouble(jit, key, registers.entry, number);

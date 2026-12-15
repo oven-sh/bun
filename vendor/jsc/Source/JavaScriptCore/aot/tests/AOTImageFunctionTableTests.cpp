@@ -227,6 +227,34 @@ static SUPPRESS_ASAN void testSampleInNativeCode()
     }
 }
 
+static SUPPRESS_ASAN void testSampleAtEndOfStack()
+{
+    TestBuild build(4);
+    TestImage image = build.build(bodies(plainBody(1, 32), plainBody(2, 48)));
+    const Image& loaded = *image.image;
+    auto* returnAddress = const_cast<uint8_t*>(image.address(2, sizeof(uint32_t) + sizeOfNearCall));
+    void* nativeCode = reinterpret_cast<void*>(&testSampleAtEndOfStack);
+
+    alignas(16) std::array<void*, 32> stack { };
+    constexpr size_t record = 16;
+    auto* frame = std::bit_cast<CallFrame*>(&stack[record]);
+    stack[record] = &stack[record + 8];
+    stack[record + 1] = returnAddress;
+    for (size_t wordsAbove : { 0, 1, 2 }) {
+        SuspendedThreadStack sampled { Thread::currentSingleton().stack().withSoftOrigin(&stack[record + wordsAbove]) };
+        bool isReadable = wordsAbove == 2;
+        AOT_TEST_CHECK(sampled.containsRecordOf(frame) == isReadable);
+        for (void* linkRegister : { static_cast<void*>(nullptr), static_cast<void*>(const_cast<uint8_t*>(image.address(1, sizeof(uint32_t) + sizeOfNearCall))) }) {
+            if (linkRegister && !isARM64())
+                continue;
+            SampledRegisters registers { frame, nativeCode, linkRegister, &stack[record - 8] };
+            AOT_TEST_CHECK(findSampledTop(loaded, registers, nullptr, sampled.bounds).has_value() == isReadable);
+        }
+        MachineFrameIterator<SuspendedThreadStack> frames(loaded, frame, returnAddress, sampled);
+        AOT_TEST_CHECK(static_cast<bool>(frames) == isReadable);
+    }
+}
+
 static CompiledCode bodyWithFrameMap(uint32_t function, const Vector<uint32_t>& frameMapWords)
 {
     CodeSketch sketch = sketchWithSite(function, 16);
@@ -888,6 +916,7 @@ std::span<const NativeTest> imageFunctionTableTests()
         { "image/functions/image-function-of"_s, testImageFunctionOf },
         { "image/functions/records"_s, testRecords },
         { "image/functions/sample-in-native-code"_s, testSampleInNativeCode },
+        { "image/functions/sample-at-end-of-stack"_s, testSampleAtEndOfStack },
         { "image/functions/frame-maps"_s, testFrameMaps },
         { "image/functions/has-frame-at-return-offsets"_s, testHasFrameAtReturnOffsets },
 #if CPU(X86_64)

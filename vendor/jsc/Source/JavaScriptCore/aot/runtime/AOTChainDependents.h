@@ -15,6 +15,7 @@
 #include <array>
 #include <bit>
 #include <span>
+#include <utility>
 #include <wtf/HashMap.h>
 #include <wtf/HashSet.h>
 #include <wtf/TZoneMalloc.h>
@@ -96,6 +97,8 @@ public:
 enum class ChainDependentOwnerID : uint8_t { NoOwner = UINT8_MAX };
 
 struct ChainDependent {
+    WTF_DEPRECATED_MAKE_STRUCT_FAST_ALLOCATED(ChainDependent);
+
     friend bool operator==(const ChainDependent& a, const ChainDependent& b) { return a.uidOrNull == b.uidOrNull && a.subject == b.subject && a.owner == b.owner; }
 
     unsigned hashOfUID() const { return bytesOfHash[0] | bytesOfHash[1] << 8 | bytesOfHash[2] << 16; }
@@ -149,7 +152,36 @@ private:
         static bool equal(const ChainDependent& a, const ChainDependent& b) { return a == b; }
         static constexpr bool safeToCompareToEmptyOrDeleted = true;
     };
-    using DependentSet = HashSet<ChainDependent, Hash, HashTraits>;
+    class DependentSet {
+    public:
+        DependentSet() = default;
+        DependentSet(DependentSet&& other)
+            : m_bits(std::exchange(other.m_bits, 0))
+        {
+        }
+        DependentSet& operator=(DependentSet&& other)
+        {
+            DependentSet moved(WTF::move(other));
+            std::swap(m_bits, moved.m_bits);
+            return *this;
+        }
+        ~DependentSet();
+
+        bool isEmpty() const { return !size(); }
+        size_t size() const;
+        bool add(const ChainDependent&);
+        void forEach(const Invocable<void(const ChainDependent&)> auto&) const;
+        void removeIf(const Invocable<bool(const ChainDependent&)> auto&);
+
+    private:
+        using Table = HashSet<ChainDependent, Hash, HashTraits>;
+        static constexpr uintptr_t isTable = 1;
+
+        Table* tableOrNull() const { return m_bits & isTable ? std::bit_cast<Table*>(m_bits & ~isTable) : nullptr; }
+        ChainDependent* onlyDependentOrNull() const { return m_bits & isTable ? nullptr : std::bit_cast<ChainDependent*>(m_bits); }
+
+        uintptr_t m_bits { 0 };
+    };
     struct ObjectDependents {
         bool isEmpty() const { return onAnyName.isEmpty() && byName.isEmpty(); }
         size_t size() const;

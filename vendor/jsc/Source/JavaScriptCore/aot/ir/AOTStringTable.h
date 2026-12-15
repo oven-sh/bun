@@ -30,6 +30,7 @@ class ParallelLoops;
 namespace Typed {
 
 Vector<char16_t> decodeProgramString(std::span<const uint8_t>);
+std::optional<uint8_t> singleLatin1CharacterOf(std::span<const uint8_t>);
 bool hasCellOfVM(std::span<const uint8_t>);
 Vector<uint8_t> encodeProgramString(std::span<const char16_t>);
 Vector<uint8_t> encodeProgramString(StringView);

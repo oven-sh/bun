@@ -47,6 +47,68 @@ export function mapOfView(callback /*, thisArg */) {
     return result;
 }
 
+$linkTimeConstant;
+export function filteredViewOfOtherClass(constructor, ownConstructor, kept, count) {
+    "use strict";
+
+    if (!$isObject(constructor))
+        $throwTypeError("constructor Property should not be null");
+    var species = constructor.$$species;
+    if ($isUndefinedOrNull(species) || species === ownConstructor)
+        return undefined;
+    if (!$isConstructor(species))
+        $throwTypeError("species is not a constructor");
+    var made = new species(count);
+    if (!$isTypedArrayView(made))
+        $throwTypeError("species constructor did not return a TypedArray View");
+    if ($typedArrayLength(made) < count)
+        $throwTypeError("TypedArray.prototype.slice constructed typed array of insufficient length");
+    // It throws where one holds BigInts and the other numbers.
+    new ownConstructor(made);
+    for (var i = 0; i < count; ++i)
+        made[i] = kept[i];
+    return made;
+}
+
+// As mapOfView. The class is asked again behind the calls of the callback, which may have changed it.
+$overriddenName = "filter";
+export function filterOfView(callback /*, thisArg */) {
+    "use strict";
+
+    var length = $typedArrayLength(this);
+
+    if (!$isCallable(callback))
+        $throwTypeError("TypedArray.prototype.filter callback must be a function");
+
+    var thisArg = $argument(1);
+    var ownConstructor = this.constructor;
+    var kept = new ownConstructor(length);
+    var count = 0;
+    for (var i = 0; i < length; ++i) {
+        var element = this[i];
+        if (callback.$call(thisArg, element, i, this)) {
+            // Behind the end of a view that has become shorter, the element kept is NaN, or zero where the elements are BigInts.
+            if (element !== undefined)
+                kept[count] = element;
+            else if (typeof kept[count] === "number")
+                kept[count] = NaN;
+            ++count;
+        }
+    }
+
+    var constructor = this.constructor;
+    if (constructor !== ownConstructor && constructor !== undefined) {
+        var made = $filteredViewOfOtherClass(constructor, ownConstructor, kept, count);
+        if (made)
+            return made;
+    }
+
+    var result = new ownConstructor(count);
+    for (var k = 0; k < count; ++k)
+        result[k] = kept[k];
+    return result;
+}
+
 export function forEach(callback /*, thisArg */) {
     "use strict";
 

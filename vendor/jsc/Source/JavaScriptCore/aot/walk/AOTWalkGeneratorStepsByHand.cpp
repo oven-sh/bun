@@ -430,7 +430,8 @@ static bool buildStepInStepsByHand(Walker& walker, const BodyValue& call, Refere
     origin.isTailCall = false;
     const Reference receiver = generator;
     BlockID byCall;
-    if (readsNextAfterStep && mustReadGeneratorNext(walker)) {
+    bool testsGeneratorHere = readsNextAfterStep && mustReadGeneratorNext(walker);
+    if (testsGeneratorHere) {
         byCall = walker.addBlock(BlockFrequency::Rare);
         generator = buildFirstReadOfNextInStepsByHand(walker, generator, byCall, origin);
     }
@@ -453,7 +454,7 @@ static bool buildStepInStepsByHand(Walker& walker, const BodyValue& call, Refere
                 return true;
         }
     }
-    Reference stepped = walker.isUnreachable() ? Reference() : buildStepOfGenerator(walker, generator, ResumeMode::Next, sent, checkLeftToStepOf(walker, generator), origin);
+    Reference stepped = walker.isUnreachable() ? Reference() : buildStepOfGenerator(walker, generator, ResumeMode::Next, sent, testsGeneratorHere ? GeneratorStepCheck::None : checkLeftToStepOf(walker, generator), origin);
     Reference value = buildResultAtInStepsByHand(walker, stepped, StepGeneratorResult::Value, origin);
     Reference status = buildResultAtInStepsByHand(walker, stepped, StepGeneratorResult::Status, origin);
     Reference isNotStepped = buildTestOfStatusInStepsByHand(walker, status, GeneratorStepStatus::NotStepped, origin);

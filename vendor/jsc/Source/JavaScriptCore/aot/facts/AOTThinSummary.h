@@ -130,6 +130,9 @@ struct SummaryNode {
     uint32_t first { 0 };
     uint32_t second { 0 };
 
+    /** The value that a join stands for where the types that Link finds are checked at run time. */
+    ValueID claimedValue() const { return kind == Kind::Join && second ? ValueID(second - 1) : ValueID(); }
+
     friend constexpr bool operator==(const SummaryNode&, const SummaryNode&) = default;
 };
 
@@ -218,6 +221,7 @@ struct SummaryCall {
     bool describesPrototypeInSight : 1 { false };
     bool copiesIntoPrototype : 1 { false };
     bool passesWrittenParts : 1 { false };
+    bool handsReturnOn : 1 { false };
     uint16_t lengthOfWrittenList : 13 { 0 };
     FunctionID function;
     BuiltinID builtin;
@@ -243,6 +247,7 @@ struct SummaryAccess {
     ValueID site;
     Kind kind { Kind::Read };
     bool isPartOfConstruction : 1 { false };
+    bool standsOnEveryWayToReturn : 1 { false };
     bool subjectIsAnsweredBySuperCall : 1 { false };
     bool storesObjectMadeForIt : 1 { false };
     bool storesConstructedObject : 1 { false };
@@ -266,6 +271,7 @@ struct SummaryAccess {
     bool readsPrototypeOfHeritage : 1 { false };
     bool isByMethodDecorator : 1 { false };
     bool setsFlagsAlone : 1 { false };
+    bool settlesStepOfIteration : 1 { false };
     std::optional<OptionSet<FieldForm>> formCreated;
     uint32_t subject { 0 };
     uint32_t receiver { noSummaryNode };
@@ -341,6 +347,7 @@ struct SummaryMember {
     uint32_t index { 0 };
     PropertyKeyID key;
     uint32_t value { 0 };
+    uint32_t keyNode { noSummaryNode };
 };
 
 bool canHoldAccessors(const Program&, LayoutID);
@@ -368,6 +375,9 @@ struct SummaryChange {
     bool liesOnNoWayToReturn { false };
     bool heirIsMadeByCall { false };
     bool definesWhatItCopies { false };
+    bool makesObjectItCopiesInto { false };
+    // For a spread in a literal: one bit for each of the layout's first 64 fields that the literal defines after the spread.
+    uint64_t fieldsOverwrittenAfterSpread { 0 };
     bool isSpelledByLoop { false };
     bool subjectIsMadeInBody { false };
     bool isUnderNameThatNobodyElseNames { false };
@@ -376,6 +386,7 @@ struct SummaryChange {
     bool descriptorSetsFlagsAlone { false };
     bool isEntryWrittenInMap { false };
     bool laysAccessorAsWritten { false };
+    bool definesDecoratorSetter { false };
     bool laysNewValueOfNativeCode { false };
     bool laysTextNumberOrBooleanThatIsWritten { false };
     bool definesValueWithAttributes { false };
@@ -496,6 +507,7 @@ struct SummaryUnitInVariable {
 bool isStoredOnPrototypeItself(const Program&, PropertyKeyID);
 
 bool isBodyOfWrappedModule(const Program&, FunctionID);
+bool isBundleModuleBody(const Program&, FunctionID);
 bool isModuleOfBundle(const Program&, ModuleID);
 
 struct SummaryClassInVariable {
@@ -980,13 +992,24 @@ public:
     size_t size() const { return m_summaries.size(); }
     void append(ThinSummary&& summary) { m_summaries.append(WTF::move(summary)); }
 
-    void trimForWalk(const ParallelLoops& loops)
+    void trimForWalk(const ParallelLoops& loops, bool keepsNamesForVerifier)
     {
+        if (keepsNamesForVerifier)
+            m_namesInBodies.grow(numberOfRangesOfIndices(m_summaries.size()));
         forEachRangeOfIndicesInParallel(loops, m_summaries.size(), [&](size_t first, size_t end) {
-            for (ThinSummary& summary : m_summaries.mutableSpan().subspan(first, end - first))
+            for (ThinSummary& summary : m_summaries.mutableSpan().subspan(first, end - first)) {
+                if (keepsNamesForVerifier)
+                    m_namesInBodies[first / indicesInRangeOfLoop].append(summary);
                 summary.trimForWalk();
+            }
         });
     }
+
+    struct NamesInBody {
+        std::span<const VariableID> variables;
+        std::span<const FunctionID> functions;
+    };
+    NamesInBody namesInBody(FunctionID id) const LIFETIME_BOUND { return m_namesInBodies[id.index() / indicesInRangeOfLoop].at(id.index() % indicesInRangeOfLoop); }
 
     const BitVector& textsSpelledThatNameFieldsNeverWritten() const LIFETIME_BOUND { return m_textsSpelledThatNameFieldsNeverWritten; }
     void setTextsSpelledThatNameFieldsNeverWritten(BitVector&& texts) { m_textsSpelledThatNameFieldsNeverWritten = WTF::move(texts); }
@@ -1044,7 +1067,43 @@ public:
     }
 
 private:
+    class NamesInBodies {
+    public:
+        void append(const ThinSummary& summary)
+        {
+            for (const SummaryNode& node : summary.nodes) {
+                if (node.kind == SummaryNode::Kind::Variable)
+                    m_variables.append(VariableID(node.first));
+                else if (node.kind == SummaryNode::Kind::Closure)
+                    m_functions.append(FunctionID(node.first));
+            }
+            for (const SummaryCall& call : summary.calls) {
+                if (call.callee == SummaryCall::Callee::Binding && call.function)
+                    m_functions.append(call.function);
+            }
+            m_ends.append({ static_cast<uint32_t>(m_variables.size()), static_cast<uint32_t>(m_functions.size()) });
+        }
+
+        NamesInBody at(size_t index) const LIFETIME_BOUND
+        {
+            Ends begins = index ? m_ends[index - 1] : Ends { };
+            Ends ends = m_ends[index];
+            return { m_variables.subspan(begins.variables, ends.variables - begins.variables), m_functions.subspan(begins.functions, ends.functions - begins.functions) };
+        }
+
+    private:
+        struct Ends {
+            uint32_t variables { 0 };
+            uint32_t functions { 0 };
+        };
+
+        Vector<VariableID> m_variables;
+        Vector<FunctionID> m_functions;
+        Vector<Ends> m_ends;
+    };
+
     LargeList<ThinSummary> m_summaries;
+    Vector<NamesInBodies> m_namesInBodies;
     BitVector m_textsSpelledThatNameFieldsNeverWritten;
     BitVector m_namesUnderWhichEventsHang;
     SetsOfLayoutsWritten m_setsOfLayoutsWrittenInBodies;
@@ -1058,7 +1117,7 @@ private:
     ElementStores m_elementStores;
 };
 
-ThinSummaries scanBodies(const Program&, Diagnostics&, const ParallelLoops&, Mechanisms = allMechanisms);
+ThinSummaries scanBodies(const Program&, Diagnostics&, const ParallelLoops&, Mechanisms = allMechanisms, bool listsClaims = false);
 
 PropertyKeyID keyOfSymbolThatCallMakes(const Program&, FunctionID, const BodyValue& call, const ScopedLambda<BodyValue(ValueID)>& definitionOf);
 PropertyKeyID keyOfSymbolMadeOnceBy(const Program&, const SummaryCall&);

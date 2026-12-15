@@ -1,6 +1,7 @@
 # `counter` is copied into `use`, and the closure that the copy returns is taken by the next call of `use`: it has one user, so it will lie in the frame, and a closure in the frame marks no scope.
 # The release of the scope stands at the copy's Return, in front of that call: it may not release, or the cell waits for its next maker while the closure still reads it. In `counter` itself the scope is born on the way of the closure: the way that returns the number makes none, and has none to release.
 # function counter(keep) { let id = 0; function bump() { id++; } bump(); if (keep) return () => ++id; return id; }  function use(take) { return take(counter(true)) + 1; }  sink(counter, use);
+# A small function is copied outside loops where the code may run often: main.js calls the copier in a loop.
 # RUN: walk f4 mechanisms=all
 # CHECK-LABEL: code f4:Body
 # CHECK: = NewObject {{*}}layout=L0
@@ -23,6 +24,15 @@ function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anythi
     v2 = PropGet v1 key="sink" [isFreeName]
     v3 = NewClosure function=f4
     v4 = Call v2, -, v0, v3 calleeName="sink"
+    Jump -> next b1()
+  b1():
+    LoopHint
+    v6 = ToBoolean v4
+    Branch v6 -> taken b2(), notTaken b3()
+  b2():
+    v7 = Call v3, -, v4
+    Jump -> next b1()
+  b3():
     Return v4
 }
 function f1 name="counter" module=m0 length=1 thisType={type=anything} parameters=[{type=anything}] results=[{type=anything}] {

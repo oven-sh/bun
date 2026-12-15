@@ -6167,8 +6167,7 @@ JSC_DEFINE_JIT_OPERATION(operationGetDynamicVar, EncodedJSValue, (JSGlobalObject
     Identifier ident = Identifier::fromUid(vm, impl);
     OPERATION_RETURN(scope, JSValue::encode(CommonSlowPaths::getPropertySlotForGetFromScope(globalObject, jsScope, ident, [&] (bool found, PropertySlot& slot) -> JSValue {
         if (!found) {
-            GetPutInfo getPutInfo(getPutInfoBits);
-            if (getPutInfo.resolveMode() == ThrowIfNotFound)
+            if (CommonSlowPaths::shouldThrowForMissingVariable(jsScope, GetPutInfo(getPutInfoBits)))
                 throwException(globalObject, scope, createUndefinedVariableError(globalObject, ident));
             return jsUndefined();
         }

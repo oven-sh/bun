@@ -1754,36 +1754,48 @@ void CalleeSummarizerForLinkEffects::writeNamesWithoutCallees()
         const ThinSummary& summary = m_flow.summaries.at(id);
         auto hasNoCallee = [&](uint32_t call) {
             const auto& callees = m_flow.calleesOfCalls[m_flow.firstCallOfFunction[index] + call];
-            return callees.listed().isEmpty() && callees.builtins().isEmpty() && callees.shared().isEmpty() && !callees.mayEnterLost && !callees.mayEnterUnseen;
+            return callees.listed().isEmpty() && callees.builtins().isEmpty() && callees.shared().isEmpty() && !callees.mayEnterUnseen;
+        };
+        auto mayEnterLost = [&](uint32_t call) {
+            return m_flow.calleesOfCalls[m_flow.firstCallOfFunction[index] + call].mayEnterLost;
+        };
+        auto nameCalled = [&](const SummaryCall& call) {
+            bool callsWhatWasRead = call.callee == SummaryCall::Callee::Value && call.subject != noSummaryNode && summary.nodes[call.subject].kind == SummaryNode::Kind::ResultOfAccess;
+            return callsWhatWasRead ? summary.accesses[summary.nodes[call.subject].first].key : call.key;
         };
         Vector<PropertyKeyID, 8> names;
         for (uint32_t call = 0; call < summary.calls.size(); ++call) {
             const SummaryCall& summarized = summary.calls[call];
-            if (summarized.callee == SummaryCall::Callee::Name && !summarized.isMadeByProtocol && summarized.key && hasNoCallee(call))
-                names.append(summarized.key);
+            bool isOfName = summarized.callee == SummaryCall::Callee::Name || summarized.callee == SummaryCall::Callee::Value;
+            if (PropertyKeyID name = nameCalled(summarized); isOfName && name && !summarized.isMadeByProtocol && hasNoCallee(call))
+                names.append(name);
         }
         if (names.isEmpty())
             continue;
         std::ranges::sort(names);
         auto repeats = std::ranges::unique(names);
         names.shrink(repeats.begin() - names.begin());
+        BitVector hasCallee(names.size());
         BitVector mayBeFound(names.size());
-        auto note = [&](PropertyKeyID key) {
+        auto note = [&](PropertyKeyID key, BitVector& noted) {
             auto name = std::ranges::lower_bound(names, key);
             if (name != names.end() && *name == key)
-                mayBeFound.set(name - names.begin());
+                noted.set(name - names.begin());
         };
         for (uint32_t call = 0; call < summary.calls.size(); ++call) {
+            const SummaryCall& summarized = summary.calls[call];
             if (!hasNoCallee(call))
-                note(summary.calls[call].key);
+                note(nameCalled(summarized), hasCallee);
+            else if (summarized.callee == SummaryCall::Callee::Value || mayEnterLost(call))
+                note(nameCalled(summarized), mayBeFound);
         }
         for (const SummaryAccess& access : summary.accesses) {
             if (!access.answerIsOnlyCalled)
-                note(access.key);
+                note(access.key, mayBeFound);
         }
         for (size_t place = 0; place < names.size(); ++place) {
-            if (!mayBeFound.get(place))
-                found.append(LinkedNameWithoutCallees { id, names[place] });
+            if (!hasCallee.get(place))
+                found.append(LinkedNameWithoutCallees { id, names[place], !mayBeFound.get(place) });
         }
     }
     m_tables.namesWithoutCallees = WTF::move(found);

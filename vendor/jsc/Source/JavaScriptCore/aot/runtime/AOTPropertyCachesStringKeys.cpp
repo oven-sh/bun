@@ -108,23 +108,24 @@ void StringKeyCache::resizeIntegerKeys(size_t tableSize)
     publishIntegerKeys();
 }
 
-bool StringKeyCache::cacheIntegerKey(uint32_t integer, JSString* key)
+NEVER_INLINE bool StringKeyCache::beginIntegerKeys()
 {
-    if (!canEncode(key))
+    if (!tryResize(m_integerKeys, minTableSize))
         return false;
-    if (m_integerKeys.isEmpty()) [[unlikely]] {
-        if (!tryResize(m_integerKeys, minTableSize))
-            return false;
-        publishIntegerKeys();
-    }
-    size_t tableSize = m_integerKeys.size();
-    uint64_t& entry = m_integerKeys[integer & (tableSize - 1)];
-    bool overwrites = entry && entry >> 32 != integer;
-    entry = static_cast<uint64_t>(integer) << 32 | MarkedBlockCage::encode(m_cageBase, key);
+    publishIntegerKeys();
+    return true;
+}
+
+ALWAYS_INLINE bool StringKeyCache::cacheIntegerKey(uint32_t integer, JSString* key)
+{
+    if (!canEncode(key) || (m_integerKeys.isEmpty() && !beginIntegerKeys())) [[unlikely]]
+        return false;
+    std::span<uint64_t> entries = m_integerKeys.mutableSpan();
+    uint64_t former = std::exchange(entries.data()[integer & (entries.size() - 1)], static_cast<uint64_t>(integer) << 32 | MarkedBlockCage::encode(m_cageBase, key));
     ++m_integerKeysEnteredSinceSweep;
     m_writtenSinceCollection.recordAll();
-    if (overwrites && ++m_integerKeyEvictionCount > tableSize / 4 && tableSize < maxIntegerKeyTableSize) [[unlikely]]
-        resizeIntegerKeys(tableSize * 2);
+    if (former && former >> 32 != integer && ++m_integerKeyEvictionCount > entries.size() / 4 && entries.size() < maxIntegerKeyTableSize) [[unlikely]]
+        resizeIntegerKeys(entries.size() * 2);
     return true;
 }
 
@@ -132,16 +133,21 @@ JSString* StringKeyCache::textOfInt32(VM& vm, int32_t integer)
 {
     if (integer < static_cast<int32_t>(NumericStrings::cacheSize)) {
         JSString* text = int32ToString(vm, integer, 10);
-        text->tryGetValueImpl()->hash();
+        if (integer >= 0)
+            text->tryGetValueImpl()->hash();
         return text;
     }
     if (JSString* text = tryFindIntegerKey(static_cast<uint32_t>(integer)))
         return text;
+    return makeTextOfInt32(vm, integer);
+}
+
+NEVER_INLINE JSString* StringKeyCache::makeTextOfInt32(VM& vm, int32_t integer)
+{
     std::array<Latin1Character, maxJSONIntegerLength> buffer;
     const Latin1Character* end = appendJSONInteger(buffer.data(), integer);
     std::span<const Latin1Character> digits { buffer.data(), static_cast<size_t>(end - buffer.data()) };
-    unsigned hash = RapidHash::computeHashAndMaskTop8Bits<Latin1Character>(digits);
-    JSString* text = jsNontrivialString(vm, String(StringImpl::create(digits, hash)));
+    JSString* text = jsNontrivialString(vm, String(StringImpl::create(digits)));
     if (!cacheIntegerKey(static_cast<uint32_t>(integer), text)) [[unlikely]]
         vm.numericStrings.setJSString(integer, text->tryGetValue(), text);
     return text;
@@ -368,6 +374,10 @@ size_t StringKeyCache::removeDeadEntries(VM& vm, CollectionScope scope)
         removedCount += removeDeadIntegerKeys(vm);
         removedCount += removeDeadKeysByParts(vm);
         removedCount += removeDeadKeysOfPairs(vm);
+        m_cachedKeyEvictionCount = 0;
+        m_integerKeyEvictionCount = 0;
+        m_keysByPartsEvictionCount = 0;
+        m_keyOfPairEvictionCount = 0;
     });
     return removedCount;
 }

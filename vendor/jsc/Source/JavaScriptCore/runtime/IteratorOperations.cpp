@@ -27,6 +27,7 @@
 #include "config.h"
 #include "IteratorOperations.h"
 
+#include "AOTPropertyWalk.h"
 #include "CachedCall.h"
 #include "InterpreterInlines.h"
 #include "JSArrayIterator.h"
@@ -98,16 +99,28 @@ JSValue iteratorNextExported(JSGlobalObject* globalObject, IterationRecord itera
     return iteratorNextImpl(globalObject, iterationRecord, argument);
 }
 
+static ALWAYS_INLINE JSValue getFromIteratorResult(JSGlobalObject* globalObject, JSValue iterResult, const Identifier& name)
+{
+#if ENABLE(AOT)
+    if (iterResult.isCell() && AOT::PropertyWalk::isCompiledObject(iterResult.asCell())) {
+        JSValue value;
+        if (AOT::PropertyWalk::tryGetOwnValue(asObject(iterResult), name.impl(), value) == AOT::PropertyWalk::Presence::Present)
+            return value;
+    }
+#endif
+    return iterResult.get(globalObject, name);
+}
+
 JSValue iteratorValue(JSGlobalObject* globalObject, JSValue iterResult)
 {
-    return iterResult.get(globalObject, globalObject->vm().propertyNames->value);
+    return getFromIteratorResult(globalObject, iterResult, globalObject->vm().propertyNames->value);
 }
 
 static bool iteratorCompleteImpl(JSGlobalObject* globalObject, JSValue iterResult)
 {
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
-    JSValue done = iterResult.get(globalObject, globalObject->vm().propertyNames->done);
+    JSValue done = getFromIteratorResult(globalObject, iterResult, vm.propertyNames->done);
     RETURN_IF_EXCEPTION(scope, true);
     RELEASE_AND_RETURN(scope, done.toBoolean(globalObject));
 }

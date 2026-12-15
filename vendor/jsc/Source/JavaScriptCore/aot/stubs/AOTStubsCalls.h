@@ -20,6 +20,7 @@ constexpr StubKey callValueWithoutThis(unsigned count, CallPosition position = C
 constexpr StubKey callValueCell(unsigned count, CallPosition position = CallPosition::Ordinary) { return StubKey(StubFamily::CallValueCell).withCount(count).withForm(static_cast<uint8_t>(position)); }
 constexpr StubKey callValueCellWithoutThis(unsigned count, CallPosition position = CallPosition::Ordinary) { return StubKey(StubFamily::CallValueCellWithoutThis).withCount(count).withForm(static_cast<uint8_t>(position)); }
 constexpr StubKey callValueFunctionOfEngine(unsigned count, CallPosition position = CallPosition::Ordinary) { return StubKey(StubFamily::CallValueFunctionOfEngine).withCount(count).withForm(static_cast<uint8_t>(position)); }
+constexpr StubKey callValueCellBehindSlimTest(unsigned count) { return StubKey(StubFamily::CallValueCellBehindSlimTest).withCount(count); }
 constexpr unsigned formOfDelegatedCallValue = descriptorOf(StubFamily::CallValue).numberOfForms - 1;
 constexpr unsigned numberOfCallValueCopies = formOfDelegatedCallValue - 1;
 constexpr bool isCallValueCopy(StubKey key) { return key.form() > static_cast<uint8_t>(CallPosition::Tail); }

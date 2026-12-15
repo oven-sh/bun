@@ -9,6 +9,7 @@
 #if ENABLE(AOT)
 
 #include "AOTBuiltinTable.h"
+#include "AOTCallSiteCache.h"
 #include "AOTCompiledFrame.h"
 #include "AOTFunctionNames.h"
 #include "AOTImage.h"
@@ -17,6 +18,7 @@
 #include "AOTRealmStartup.h"
 #include "AOTStackTrace.h"
 #include "AOTTraceFrame.h"
+#include "AOTVMState.h"
 #include "CodeBlock.h"
 #include "StackVisitor.h"
 #include "ArgList.h"
@@ -102,6 +104,14 @@ static String quoteShownFrame(const TraceFrame& frame)
     return quoted;
 }
 
+static String quoteShownFrame(VM& vm, const TraceFrame& frame)
+{
+    CallSiteCache::QuotedSource& remembered = vm.aotState().callSiteCache->quotedSourceAt(frame.code, frame.callSite);
+    if (remembered.code != frame.code || remembered.callSite != frame.callSite)
+        remembered = { frame.code, frame.callSite, quoteShownFrame(frame) };
+    return remembered.text;
+}
+
 String failedExpressionSource(VM& vm)
 {
     std::optional<TraceFrame> frame = findShownFrameOnTop(vm, HiddenFrameOnTop::IsShown);
@@ -113,7 +123,7 @@ String failedExpressionSource(VM& vm)
         }
         frame = findShownFrameOnTop(vm, HiddenFrameOnTop::IsLeftOut);
     }
-    return frame ? quoteShownFrame(*frame) : String();
+    return frame ? quoteShownFrame(vm, *frame) : String();
 }
 
 String primitiveKindForErrorMessage(JSValue value)
@@ -294,6 +304,11 @@ JSObject* createBuiltinBehindTargetOfEventNotCompiledError(JSGlobalObject* globa
 JSObject* createBuiltinFunctionNotCompiledError(JSGlobalObject* globalObject, const String& functionName)
 {
     return createBuiltinNotCompiledError(globalObject, functionName.isEmpty() ? "A built-in function"_str : makeString("The built-in function '"_s, functionName, '\''));
+}
+
+JSObject* createBuiltinNotCompiledIntoTestRunError(JSGlobalObject* globalObject, const String& builtin)
+{
+    return createError(globalObject, withAOTErrorNote(makeString(builtin, " was not compiled into this test run. A file was written after the run was compiled, and its new code may be what uses it. Run the tests again."_s)));
 }
 
 JSObject* createBuiltinsNotCompiledError(JSGlobalObject* globalObject, std::span<const String> builtins)

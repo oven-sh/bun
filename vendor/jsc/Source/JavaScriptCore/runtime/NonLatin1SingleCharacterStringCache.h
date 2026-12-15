@@ -37,6 +37,8 @@ class NonLatin1SingleCharacterStringCache {
 public:
     static constexpr unsigned capacity = 256;
 
+    NonLatin1SingleCharacterStringCache() { }
+
     JS_EXPORT_PRIVATE JSString* make(VM&, GCDeferralContext*, char16_t);
 
     ALWAYS_INLINE void clear()
@@ -46,11 +48,11 @@ public:
 
 private:
     struct Entry {
-        JSString* string { nullptr };
-        char16_t character { 0 };
+        JSString* string;
+        char16_t character;
     };
 
-    std::array<Entry, capacity> m_cache { };
+    std::array<Entry, capacity> m_cache;
 };
 
 } // namespace JSC

@@ -26,6 +26,7 @@
 #include "AOTWalkStrings.h"
 #include "AOTWalkTextBuilders.h"
 #include <algorithm>
+#include <wtf/HashSet.h>
 #include <wtf/Scope.h>
 
 namespace JSC { namespace AOT { namespace Typed {
@@ -1727,22 +1728,29 @@ static bool comparesFieldWithInteger(Walker& walker, const BodyValue& operation)
 
 Walker::NumberAskedBesideNumber Walker::askValueBesideNumberForNumber(const BodyValue& operation)
 {
-    static constexpr OpcodeSet steps { Opcode::Increment, Opcode::Decrement, Opcode::ToNumeric };
-    bool isStep = steps.contains(operation.opcode());
-    if (effectRuleOf(operation.opcode()) != EffectRule::Operator || (numberOfNamedOperandsOf(operation.opcode()) != 2 && !isStep) || !m_opensGuesses || !canBuildIterationGuardAfterStores() || !canRestartIteration())
+    static constexpr OpcodeSet operatorsOnOneValue { Opcode::Increment, Opcode::Decrement, Opcode::ToNumeric, Opcode::Negate, Opcode::BitNot };
+    bool hasOneOperand = operatorsOnOneValue.contains(operation.opcode());
+    if (effectRuleOf(operation.opcode()) != EffectRule::Operator || (numberOfNamedOperandsOf(operation.opcode()) != 2 && !hasOneOperand) || !m_opensGuesses || program().at(currentFunction()).has(FunctionFlags::IsChecked))
         return { };
-    const VersionedLoop& versionedLoop = m_versionedLoops.last();
-    bool isEnteredAnew = m_frames[versionedLoop.frameIndex].index->loopDepthOf(versionedLoop.inputHead) > 1;
-    bool wouldLeaveTurn = !currentGenericVersionSpeculates() && canBuildIterationGuard() && !isEnteredAnew;
-    if ((wouldLeaveTurn && (isStep || m_skipsFieldBounds || !comparesFieldWithInteger(*this, operation))) || program().at(currentFunction()).has(FunctionFlags::IsChecked) || leavesOutQuestionThatEveryTurnWouldAsk())
-        return { };
+    bool wouldLeaveBody = guardsLeaveOwnBody();
+    bool wouldLeaveTurn = false;
+    if (!wouldLeaveBody) {
+        if (!canBuildIterationGuardAfterStores() || !canRestartIteration())
+            return { };
+        const VersionedLoop& versionedLoop = m_versionedLoops.last();
+        bool isEnteredAnew = m_frames[versionedLoop.frameIndex].index->loopDepthOf(versionedLoop.inputHead) > 1;
+        wouldLeaveTurn = !currentGenericVersionSpeculates() && canBuildIterationGuard() && !isEnteredAnew;
+        bool isInCopiedCallee = m_frames.size() - 1 > versionedLoop.frameIndex;
+        if ((wouldLeaveTurn && (m_skipsFieldBounds || !(isInCopiedCallee || (!hasOneOperand && comparesFieldWithInteger(*this, operation))))) || leavesOutQuestionThatEveryTurnWouldAsk())
+            return { };
+    }
     auto isUnknown = [&](Reference value) {
         TypeID type = typeOf(value);
         return m_types.isUninformative(type) || m_types.isUninformative(m_types.withPrimitives(type, Primitive::UndefinedOrNull));
     };
     static constexpr OpcodeSet operatorsAskedOnBothSides = allRelations | OpcodeSet { Opcode::Add, Opcode::Sub, Opcode::Mul, Opcode::Div, Opcode::Mod };
     Reference left = referenceOf(operation.operand(0));
-    Reference right = isStep ? Reference() : referenceOf(operation.operand(1));
+    Reference right = hasOneOperand ? Reference() : referenceOf(operation.operand(1));
     if (operatorsAskedOnBothSides.contains(operation.opcode()) && left && left.isValue() && right && right.isValue() && left != right && isUnknown(left) && isUnknown(right)) {
         guardExpectedType(*this, operation.operand(0), numberSpeculatedInIteration(*this, operation.operand(0)), draftOf(operation).origin(), GuardedIterations::SomeWithUnguardedVersion);
         if (isUnreachable() || m_hasFailed)
@@ -1752,8 +1760,8 @@ Walker::NumberAskedBesideNumber Walker::askValueBesideNumberForNumber(const Body
         Reference value = referenceOf(operation.operand(asked));
         if (!value || !value.isValue() || !isUnknown(value))
             continue;
-        Reference beside = isStep ? Reference() : referenceOf(operation.operand(1 - asked));
-        if (!isStep && (!beside || !m_types.at(typeOf(beside)).isNumber()))
+        Reference beside = hasOneOperand ? Reference() : referenceOf(operation.operand(1 - asked));
+        if (!hasOneOperand && (!beside || !m_types.at(typeOf(beside)).isNumber()))
             continue;
         guardExpectedType(*this, operation.operand(asked), numberSpeculatedInIteration(*this, operation.operand(asked)), draftOf(operation).origin(), GuardedIterations::SomeWithUnguardedVersion);
         if (isUnreachable() || m_hasFailed)
@@ -1823,6 +1831,8 @@ void Walker::proveWhatLooksCountOnAt(const BodyValue& operation)
             count(StatisticID::NamesReadOutsideFields);
             return;
         }
+        if (operation.opcode() == Opcode::PropGet && operand == operation.objectOperand() && !mayLeaveCopyForCall() && isExpectedOfParsers(*this, expected))
+            return;
         if (operators.contains(operation.opcode()) && m_types.at(expected).isNumber() && !m_types.at(expected).isInteger() && (readsNameSteppedInLoop(operand) || usesSpeakForInt32(*this, operand, TruncatedSum::SaysNothing)))
             expected = TypeTable::int32;
         if (!guessAtCalleeAsksForBuiltinWhereItFails(*this, operation, operand) && (operand != operation.operand(0) || !rowIsToldApartFromViewsInTurn(*this, operation, expected)))
@@ -2025,6 +2035,85 @@ TypeID Walker::backEdgeCheckType(BlockID inputHead, uint32_t parameter) const
             return held;
     }
     return { };
+}
+
+struct LengthThatBoundsLoop {
+    ValueID list;
+    ValueID readOfLength;
+    uint32_t positionOfCounter;
+};
+
+static std::optional<LengthThatBoundsLoop> findLengthThatBoundsLoop(const Program& program, const BodyIndex& index, BlockID inputHead)
+{
+    BodyBlock head = index.block(inputHead);
+    LoopID loop = index.loopOf(inputHead);
+    BodyTerminator end = head.terminator();
+    if (head.hasHandler() || end.kind() != TerminatorKind::Branch || !index.isInLoop(end.targets()[0].block(), loop) || index.isInLoop(end.targets()[1].block(), loop))
+        return std::nullopt;
+    ValueID compared = end.operand(0);
+    if (compared < head.firstValue() || compared >= head.endOfValues() || index.value(compared).opcode() != Opcode::Less)
+        return std::nullopt;
+    ValueID counter = index.stripCasts(index.value(compared).operand(0));
+    ValueID read = index.stripCasts(index.value(compared).operand(1));
+    if (counter < head.firstParameter() || counter >= head.firstValue() || read < head.firstValue() || read >= head.endOfValues())
+        return std::nullopt;
+    BodyValue length = index.value(read);
+    if (length.opcode() != Opcode::PropGet || length.isFreeName() || length.key() != program.keyOf(BuiltinNames::length) || length.objectOperand() >= head.firstParameter())
+        return std::nullopt;
+    for (uint32_t number = head.firstValue().index(); number < head.endOfValues().index(); ++number) {
+        ValueID value(number);
+        if (value != compared && value != read && index.value(value).opcode() != Opcode::LoopHint)
+            return std::nullopt;
+    }
+    return LengthThatBoundsLoop { length.objectOperand(), read, counter.index() - head.firstParameter().index() };
+}
+
+void Walker::walkExitAtHeadOfLoop(BlockID inputHead, std::span<const Reference> entering, ValueID readOfLength, Reference length)
+{
+    size_t frameIndex = m_frames.size() - 1;
+    const BodyIndex& index = *m_frames[frameIndex].index;
+    BodyBlock head = index.block(inputHead);
+    BlockID blockInFront = m_frames[frameIndex].block;
+    uint32_t walkedUpTo = m_frames[frameIndex].walkedUpTo;
+    bool isInPreheader = m_frames[frameIndex].isInPreheader;
+    Origin origin = m_origin;
+    Vector<std::pair<ValueID, Reference>, 8> boundBefore;
+    for (uint32_t number = head.firstParameter().index(); number < head.endOfValues().index(); ++number)
+        boundBefore.append({ ValueID(number), referenceBoundTo(ValueID(number)) });
+
+    m_frames[frameIndex].block = { };
+    setCurrentInputBlock(inputHead);
+    bindValuesThatLoopBringsRound(inputHead, entering);
+    bind(readOfLength, length);
+    Draft isBelowLength(Opcode::Boolean, origin);
+    isBelowLength.setBoolean(false);
+    isBelowLength.representation = Representation::JSValue;
+    bind(head.terminator().operand(0), constant(WTF::move(isBelowLength)));
+    m_frames[frameIndex].walkedUpTo = head.numberOfValues();
+    walkTerminator(head.terminator());
+    if (m_hasFailed)
+        return;
+
+    m_frames[frameIndex].block = { };
+    setCurrentInputBlock(blockInFront);
+    m_frames[frameIndex].walkedUpTo = walkedUpTo;
+    m_frames[frameIndex].isInPreheader = isInPreheader;
+    m_origin = origin;
+    for (auto [value, reference] : boundBefore)
+        bind(value, reference);
+}
+
+TypeID Walker::narrowToNumberTestedOnBackEdge(BlockID head, size_t parameter, TypeID comingRound)
+{
+    for (const VersionedLoop& version : m_versionedLoops) {
+        if (version.frameIndex >= m_frames.size() || m_frames[version.frameIndex].blocks[version.inputHead.index()].head != head)
+            continue;
+        for (auto [position, held] : version.backEdgeChecks) {
+            if (position == parameter && held == TypeID(TypeTable::number) && m_types.overlap(comingRound, held))
+                comingRound = m_types.intersectionOf(comingRound, held);
+        }
+    }
+    return comingRound;
 }
 
 TypeID Walker::typeAskedOfWhatOtherCodeBringsRound(BlockID head, TypeID ofParameter, TypeID comingRound)
@@ -3665,6 +3754,67 @@ BitVector Walker::findLoopsThatReckonWithElements(const BodyIndex& index)
     auto isNumericOperator = [](Opcode opcode) {
         return opcode != Opcode::Add && allNumericOperators.contains(opcode);
     };
+    BitVector sumsForNumericOperators;
+    Vector<ValueID, 8> sumsToFollow;
+    auto followSum = [&](ValueID operand) {
+        while (!index.isParameter(operand) && opcodesThatStateTypes.contains(index.opcodeOf(operand))) {
+            if (!index.onlyUsingValue(operand))
+                return;
+            operand = index.value(operand).operand(0);
+        }
+        if (!index.isParameter(operand) && index.opcodeOf(operand) == Opcode::Add && index.onlyUsingValue(operand) && !sumsForNumericOperators.get(operand.index())) {
+            sumsForNumericOperators.set(operand.index());
+            sumsToFollow.append(operand);
+        }
+    };
+    for (uint32_t block = 0; block < index.numberOfBlocks() && index.holdsAnyOf(OpcodeSet { Opcode::Add }); ++block) {
+        for (BodyValue operation : index.block(BlockID(block)).values()) {
+            if (!isNumericOperator(operation.opcode()))
+                continue;
+            operation.forEachOperand([&](ValueID operand, uint32_t) { followSum(operand); });
+            while (!sumsToFollow.isEmpty()) {
+                BodyValue sum = index.value(sumsToFollow.takeLast());
+                followSum(sum.operand(0));
+                followSum(sum.operand(1));
+            }
+        }
+    }
+    auto nameOfHolder = [&](ValueID holder) -> uint64_t {
+        enum class NamedBy : uint8_t { Value = 1, Variable, Key };
+        auto name = [](NamedBy namedBy, uint32_t number) {
+            return static_cast<uint64_t>(namedBy) << 32 | number;
+        };
+        holder = index.stripCasts(holder);
+        while (!index.isParameter(holder) && index.opcodeOf(holder) == Opcode::CheckInitialized)
+            holder = index.stripCasts(index.value(holder).operand(0));
+        if (!index.isParameter(holder) && index.opcodeOf(holder) == Opcode::GetModuleVariable)
+            return name(NamedBy::Variable, index.value(holder).variable().index());
+        if (!index.isParameter(holder) && index.opcodeOf(holder) == Opcode::PropGet)
+            return name(NamedBy::Key, index.value(holder).key().index());
+        return name(NamedBy::Value, holder.index());
+    };
+    auto readsEveryListItStoresInto = [&](LoopID loop) {
+        HashSet<uint64_t> listsRead;
+        HashSet<uint64_t> listsStoredInto;
+        for (BlockID member : index.membersOf(loop)) {
+            for (BodyValue operation : index.block(member).values()) {
+                if (operation.opcode() == Opcode::ElemGet)
+                    listsRead.add(nameOfHolder(operation.objectOperand()));
+                else if (operation.opcode() == Opcode::ElemSet)
+                    listsStoredInto.add(nameOfHolder(operation.objectOperand()));
+            }
+        }
+        for (uint64_t list : listsStoredInto) {
+            if (!listsRead.contains(list))
+                return false;
+        }
+        return true;
+    };
+    auto isReadAnewInTurns = [&](ValueID holder, LoopID loop) {
+        static constexpr OpcodeSet readsOfVariables { Opcode::GetModuleVariable, Opcode::CheckInitialized };
+        return index.isInLoop(index.blockOf(holder), loop) && !readsOfVariables.contains(index.opcodeOf(holder));
+    };
+    BitVector loopsAskedForSums;
     auto isElement = [&](ValueID operand) {
         ValueID element = index.stripCasts(operand);
         return !index.isParameter(element) && index.opcodeOf(element) == Opcode::ElemGet;
@@ -3717,14 +3867,28 @@ BitVector Walker::findLoopsThatReckonWithElements(const BodyIndex& index)
                         loops.set(loop.index());
                 }
             }
-            if (!isNumericOperator(operation.opcode()))
+            bool isSum = sumsForNumericOperators.get(operation.id().index());
+            if (!isNumericOperator(operation.opcode()) && !isSum)
                 continue;
             operation.forEachOperand([&](ValueID operand, uint32_t) {
                 ValueID element = index.stripCasts(operand);
                 if (index.isParameter(element) || index.opcodeOf(element) != Opcode::ElemGet)
                     return;
-                if (LoopID loopOfElement = index.loopOf(index.blockOf(element)))
+                LoopID loopOfElement = index.loopOf(index.blockOf(element));
+                if (!loopOfElement)
+                    return;
+                if (!isSum) {
                     loops.set(loopOfElement.index());
+                    return;
+                }
+                size_t place = 2 * index.numberOfLoops() + loopOfElement.index();
+                ValueID list = index.stripCasts(index.value(element).objectOperand());
+                bool canBeTestedInFront = !index.isParameter(list) && !isReadAnewInTurns(list, loopOfElement);
+                if (!canBeTestedInFront || index.loop(loopOfElement).numberOfLoopsWithin != 1 || loopsAskedForSums.get(loopOfElement.index()))
+                    return;
+                loopsAskedForSums.set(loopOfElement.index());
+                if (exceedsVersionedLoopSize(index, loopOfElement) && readsEveryListItStoresInto(loopOfElement))
+                    loops.set(place);
             });
         }
     }
@@ -3811,6 +3975,21 @@ static bool passesElementsForNumbers(Walker& walker, const BodyIndex& index, Loo
     return false;
 }
 
+const BitVector& Walker::loopsThatReckonWithElements(const BodyIndex& index)
+{
+    return m_loopsThatReckonWithElements.ensure(&index, [&] {
+        return findLoopsThatReckonWithElements(index);
+    }).iterator->value;
+}
+
+bool Walker::isLargeLoopBuiltForOneKind(const BodyIndex& index, LoopID loop)
+{
+    if (!exceedsVersionedLoopSize(index, loop))
+        return false;
+    const BitVector& loops = loopsThatReckonWithElements(index);
+    return loops.get(2 * index.numberOfLoops() + loop.index()) && !loops.get(loop.index());
+}
+
 bool Walker::isTooLargeToVersion(const BodyIndex& index, LoopID loop)
 {
     if (!exceedsVersionedLoopSize(index, loop))
@@ -3819,11 +3998,9 @@ bool Walker::isTooLargeToVersion(const BodyIndex& index, LoopID loop)
         count(StatisticID::LargeLoopsOfElementsVersioned);
         return false;
     }
-    const BitVector& loops = m_loopsThatReckonWithElements.ensure(&index, [&] {
-        return findLoopsThatReckonWithElements(index);
-    }).iterator->value;
+    const BitVector& loops = loopsThatReckonWithElements(index);
     bool comparesElements = loops.get(index.numberOfLoops() + loop.index());
-    if (loops.get(loop.index()) || (comparesElements && holdsComparisonsOfViewElements(*this, index, loop))) {
+    if (loops.get(loop.index()) || isLargeLoopBuiltForOneKind(index, loop) || (comparesElements && holdsComparisonsOfViewElements(*this, index, loop))) {
         count(StatisticID::LargeLoopsOfElementsVersioned);
         return false;
     }
@@ -3974,7 +4151,7 @@ static bool belongsToDisposal(const BodyIndex& index, std::span<const BlockID> h
 
 static BlockID findOuterCloseHandler(Walker& walker, const BodyIndex& index, LoopID loop, ValueID open)
 {
-    bool isOpenedByPattern = !index.isParameter(open) && (findDestructuredEntriesIteration(walker, index, index.value(open)) || destructuresReturnedLiteral(walker, index, open));
+    bool isOpenedByPattern = !index.isParameter(open) && (takesElidedEntryApart(walker, index, index.value(open)) || destructuresReturnedLiteral(walker, index, open));
     for (BlockID member : index.membersOf(loop)) {
         BodyBlock block = index.block(member);
         if (block.hasHandler() && !index.isInLoop(block.handler().block(), loop) && (isOpenedByPattern ? iteratorClosedLeavingLoop(index, block, loop) : iteratorClosedLeavingFunction(index, block)) == open)
@@ -4242,6 +4419,28 @@ static ExpectedComparator findExpectedComparator(Walker& walker, BlockID inputHe
     return { };
 }
 
+static TypeID findListExpectedOfIteration(Walker& walker, BlockID inputHead, uint32_t iteration)
+{
+    const BodyIndex& index = walker.currentBodyIndex();
+    TypeArena& types = walker.types();
+    TypeID anyList = types.builtinClass(BuiltinClasses::Array);
+    for (BlockID member : index.membersOf(index.loopOf(inputHead))) {
+        for (BodyValue operation : index.block(member).values()) {
+            ValueID open = operation.opcode() == Opcode::IteratorResume ? operation.operand(0) : ValueID();
+            if (!open || index.isParameter(open) || index.opcodeOf(open) != Opcode::IteratorOpen)
+                continue;
+            Reference state = walker.referenceOf(open);
+            if (!state || !state.isVirtual() || state.object().index() != iteration)
+                continue;
+            TypeID expected = findExpectation(walker, index.value(open).as<Opcode::IteratorOpen>().iterableOperand()).type;
+            TypeID list = expected ? types.withoutNullish(expected) : TypeID();
+            bool holdsNumbers = list && !isNeverType(list) && types.isSubset(list, anyList) && isDeclaredToHoldNumbersAlone(walker.program(), types, list);
+            return holdsNumbers ? list : anyList;
+        }
+    }
+    return anyList;
+}
+
 bool Walker::buildLoopForEachMember(BlockID inputHead, const LoopPreview& preview, std::span<const Reference> entering)
 {
     size_t frameIndex = m_frames.size() - 1;
@@ -4263,18 +4462,19 @@ bool Walker::buildLoopForEachMember(BlockID inputHead, const LoopPreview& previe
         if (steppedAtHead.asTheyEntered.size() != 1 || standsInCopyOfLoopAround)
             return false;
         const IndexedIteration& entered = steppedAtHead.asTheyEntered[0].second;
-        if (!entered.isStringOrArray || !entered.hasProtocolFallback || !entered.isDeadAfterLoop || entered.state || entered.table || entered.contents != IndexedIteration::Contents::List || !entered.list || !entered.list.isValue())
+        if ((!entered.isStringOrArray && !entered.isBytesOrArray) || !entered.hasProtocolFallback || !entered.isDeadAfterLoop || entered.state || entered.table || entered.contents != IndexedIteration::Contents::List || !entered.list || !entered.list.isValue())
             return false;
     }
-    bool tellsTextFromListOfIteration = !steppedAtHead.asTheyEntered.isEmpty();
+    bool tellsIterablesApart = !steppedAtHead.asTheyEntered.isEmpty();
     std::optional<Vector<ValueID, 8>> readBehindLoop = findValuesOfLoopReadBehindIt(inputHead);
     if (!readBehindLoop)
         return false;
     Vector<HoistedSpeculation, 4> members;
-    if (tellsTextFromListOfIteration) {
+    if (tellsIterablesApart) {
         Reference held = steppedAtHead.asTheyEntered[0].second.list;
-        members.append(HoistedSpeculation { held, TypeID(TypeTable::string), { }, { } });
-        members.append(HoistedSpeculation { held, m_types.builtinClass(BuiltinClasses::Array), { }, { } });
+        const auto& [place, entered] = steppedAtHead.asTheyEntered[0];
+        members.append(HoistedSpeculation { held, entered.isBytesOrArray ? m_types.builtinClass(BuiltinClasses::Uint8Array) : TypeID(TypeTable::string), { }, { } });
+        members.append(HoistedSpeculation { held, entered.isBytesOrArray ? findListExpectedOfIteration(*this, inputHead, place) : m_types.builtinClass(BuiltinClasses::Array), { }, { } });
     } else
         members = findMembersToldApartInFrontOfLoop(*this, inputHead, preview);
     bool isToldApart = !members.isEmpty() && (members.size() >= 2 || members[0].nothingWasExpected);
@@ -4677,7 +4877,7 @@ bool Walker::buildLoopForEachMember(BlockID inputHead, const LoopPreview& previe
     auto someMemberIs = [&](BuiltinClassID builtinClass) {
         return members.containsIf([&](const HoistedSpeculation& member) { return m_types.isSubset(member.tested, m_types.builtinClass(builtinClass)) || m_types.isSubset(m_types.builtinClass(builtinClass), member.tested); });
     };
-    bool tellsListFromBytes = someMemberIs(BuiltinClasses::Array) && someMemberIs(BuiltinClasses::Uint8Array);
+    bool tellsListFromBytes = !tellsIterablesApart && someMemberIs(BuiltinClasses::Array) && someMemberIs(BuiltinClasses::Uint8Array);
     if (tellsListFromBytes)
         count(StatisticID::ArrayOrUint8ArrayLoopsVersioned);
     if (standsInCopyOfLoopAround)
@@ -4686,13 +4886,17 @@ bool Walker::buildLoopForEachMember(BlockID inputHead, const LoopPreview& previe
         count(StatisticID::LoopsVersionedForAnyArray);
     if (members.containsIf([&](const HoistedSpeculation& member) { return !!classOfViewBesideInstancesBelowIt(*this, member.tested); }))
         count(StatisticID::TypedArraySubclassLoopsVersioned);
-    if (someMemberIs(BuiltinClasses::Array) && members.containsIf([&](const HoistedSpeculation& member) { return member.tested == TypeID(TypeTable::string); }))
-        count(tellsTextFromListOfIteration ? StatisticID::ForOfLoopsVersionedByIterable : StatisticID::ArrayOrStringLoopsVersioned);
+    if (tellsIterablesApart)
+        count(StatisticID::ForOfLoopsVersionedByIterable);
+    else if (someMemberIs(BuiltinClasses::Array) && members.containsIf([&](const HoistedSpeculation& member) { return member.tested == TypeID(TypeTable::string); }))
+        count(StatisticID::ArrayOrStringLoopsVersioned);
     bool asksForListAlone = members[0].nothingWasExpected && !isDeclaredToHoldNumbersAlone(program(), m_types, members.last().tested) && std::ranges::all_of(members, [&](const HoistedSpeculation& member) {
         return m_types.isSubset(member.tested, m_types.builtinClass(BuiltinClasses::Array));
     });
     if (asksForListAlone)
         count(StatisticID::CounterIndexedLoopsVersioned);
+
+    bool asksForTextAlone = members.size() == 1 && members[0].nothingWasExpected && members[0].tested == TypeID(TypeTable::string);
 
     BlockID genericStart = addBlock(BlockFrequency::Rare);
     BlockID startOfRest;
@@ -4712,7 +4916,7 @@ bool Walker::buildLoopForEachMember(BlockID inputHead, const LoopPreview& previe
     }
     BlockID startForWhatIsNoBuiltin;
     WalkState atEndOfTests;
-    bool hasRest = (((tellsListFromBytes || asksForListAlone) && members[0].nothingWasExpected && !(members[0].readOfVariableInLoop && members[0].isStoredIntoInLoop)) || isReadInSomeTurnsOnly) && !isUnreachable();
+    bool hasRest = (((tellsListFromBytes || asksForListAlone || asksForTextAlone) && members[0].nothingWasExpected && !(members[0].readOfVariableInLoop && members[0].isStoredIntoInLoop)) || isReadInSomeTurnsOnly) && !isUnreachable();
     auto onlyOperatorsAndSuchReadsRanOtherCode = [&] {
         SetForScope asInThatCopy(m_walksCopyForWhatIsNoBuiltin, true);
         SetForScope ofThisHolder(m_holderThatIsNoBuiltin, HolderThatIsNoBuiltin { members[0].names.span(), members[0].value, frameIndex });
@@ -4838,6 +5042,7 @@ bool Walker::buildLoopForEachMember(BlockID inputHead, const LoopPreview& previe
         m_sharedGenericVersions.last().start = whereFrontFails;
         m_sharedGenericVersions.last().otherHoldersAreAskedForLists = start.asksOtherHoldersForLists;
         m_sharedGenericVersions.last().boundIsAskedForText = start.asksBoundForText;
+        m_sharedGenericVersions.last().buildsOtherKindOfStorage = isRest && asksForTextAlone;
         if (whereFrontFails == startOfRest)
             count(StatisticID::LoopVersionsFailingIntoFallback);
         for (uint32_t number = 0; number < carriedInFrontOfLoop.size(); ++number)
@@ -4846,11 +5051,13 @@ bool Walker::buildLoopForEachMember(BlockID inputHead, const LoopPreview& previe
         for (const auto& [place, entered] : steppedAtHead.asTheyEntered) {
             IndexedIteration& iteration = m_indexedIterations[place];
             bool isText = start.tested == TypeID(TypeTable::string);
-            iteration.contents = isText ? IndexedIteration::Contents::Text : IndexedIteration::Contents::List;
-            iteration.builtinClass = isText ? BuiltinClasses::String : BuiltinClasses::Array;
+            bool isOfBytes = start.tested == m_types.builtinClass(BuiltinClasses::Uint8Array);
+            iteration.contents = isText ? IndexedIteration::Contents::Text : isOfBytes ? IndexedIteration::Contents::View : IndexedIteration::Contents::List;
+            iteration.builtinClass = isText ? BuiltinClasses::String : isOfBytes ? BuiltinClasses::Uint8Array : BuiltinClasses::Array;
             iteration.list = start.proof;
             iteration.hasProtocolFallback = false;
             iteration.isStringOrArray = false;
+            iteration.isBytesOrArray = false;
             iteration.iterator = { };
             iteration.next = { };
             iteration.wayToStep = { };
@@ -5309,6 +5516,7 @@ bool Walker::tryVersionLoop(BlockID inputHead, const LoopPreview& preview, std::
     BlockID sharedStart = shared && !isPreheaderEnteredFromIteration ? shared->start : BlockID();
     BlockID sharedEntry = shared ? shared->entry : BlockID();
     bool sharedCopyIsPlainWalk = shared && shared->isPlainWalk;
+    bool sharedCopyBuildsOtherKindOfStorage = shared && shared->buildsOtherKindOfStorage;
     bool frontLeadsToNextStartOfMember = shared && shared->otherHoldersAreAskedForLists;
     if (sharedCopyIsPlainWalk)
         m_sharedGenericVersions.removeLast();
@@ -5379,12 +5587,15 @@ bool Walker::tryVersionLoop(BlockID inputHead, const LoopPreview& preview, std::
             Vector<HoistedSpeculation, 4> speculationsDuringIteration;
             if (onlyListsAreAccessed)
                 speculationsDuringIteration = findHoistedSpeculations(*this, inputHead, preview);
-            if (speculationsDuringIteration.isEmpty())
-                return false;
-            SetForScope asked(m_restartablePreviewHeader, areIterationsRestartable(inputHead, preview) ? inputHead : m_restartablePreviewHeader);
-            ListsReadInLoop arraysDuringIteration = findListsReadInLoop(*this, inputHead, preview, entering, speculationsDuringIteration);
-            if (arraysDuringIteration.lists.isEmpty() || !rowLeavesLists(*this, inputHead, arraysDuringIteration.lists.span(), speculationsDuringIteration.span(), entering))
-                return false;
+            if (speculationsDuringIteration.isEmpty()) {
+                if (!onlyListsAreAccessed || !turnsReadRowsOfNumbersThatTheyFind(*this, inputHead, { }, { }))
+                    return false;
+            } else {
+                SetForScope asked(m_restartablePreviewHeader, areIterationsRestartable(inputHead, preview) ? inputHead : m_restartablePreviewHeader);
+                ListsReadInLoop arraysDuringIteration = findListsReadInLoop(*this, inputHead, preview, entering, speculationsDuringIteration);
+                if (arraysDuringIteration.lists.isEmpty() || !rowLeavesLists(*this, inputHead, arraysDuringIteration.lists.span(), speculationsDuringIteration.span(), entering))
+                    return false;
+            }
         }
     }
     Vector<HoistedSpeculation, 4> guesses = findHoistedSpeculations(*this, inputHead, preview);
@@ -5536,15 +5747,16 @@ bool Walker::tryVersionLoop(BlockID inputHead, const LoopPreview& preview, std::
     auto needsAlternateForDoubles = [](const HoistedArrayGuard& list) {
         return list.isWritable && list.storage == ArrayStorage::Int32 && list.alternateStorage == ArrayStorage::Double;
     };
+    bool isBuiltForOneKind = isLargeLoopBuiltForOneKind(index, index.loopOf(inputHead));
     for (HoistedArrayGuard& list : listsRead.lists) {
-        if (unswitches)
+        if (unswitches || isBuiltForOneKind)
             list.hasAlternateStorage = false;
         if (asksForInt32s && list.storage == ArrayStorage::Double && list.admitsInt32Storage && !list.isWritable) {
             list.storage = unswitchCandidates[0].storageAsked;
             list.admitsInt32Storage = false;
             takesInt32s = true;
         }
-        if (!list.hasAlternateStorage || (!m_walksCopyForAnotherKindOfStorage && (!shared || sharedCopyIsPlainWalk || list.holdsIndices || list.prefersInt32s || needsAlternateForDoubles(list)) && genericVersionHasEntry && !stepsByProtocol && !m_coldCopyDepth && !m_walksCopyWithoutSomeIterationGuesses))
+        if (!list.hasAlternateStorage || (!m_walksCopyForAnotherKindOfStorage && (!shared || sharedCopyIsPlainWalk || sharedCopyBuildsOtherKindOfStorage || list.holdsIndices || list.prefersInt32s || needsAlternateForDoubles(list)) && genericVersionHasEntry && !stepsByProtocol && !m_coldCopyDepth && !m_walksCopyWithoutSomeIterationGuesses))
             continue;
         if (list.keepsStorageWithoutAlternate) {
             list.hasAlternateStorage = false;
@@ -5701,7 +5913,7 @@ bool Walker::tryVersionLoop(BlockID inputHead, const LoopPreview& preview, std::
         if (!index.hasIrreducibleFlow())
             everyIteration.emplace(index, loop);
         SetForScope purchaseAsks(m_purchaseAsksWhetherTurnsCanBeQuiet, std::ranges::none_of(m_operationsThatRanOtherCodeOfRow, [&](ValueID ran) {
-            return ran && effectRuleOf(index.value(ran).opcode()) == EffectRule::Call && !hasFewExpectedCallees(*this, index.value(ran));
+            return ran && effectRuleOf(index.value(ran).opcode()) == EffectRule::Call && !hasFewExpectedCallees(*this, index.value(ran)) && !isMathCall(*this, index, index.value(ran));
         }));
         for (ValueID ran : m_operationsThatRanOtherCodeOfRow) {
             if (!ran || !index.isInLoop(index.blockOf(ran), loop))
@@ -5710,10 +5922,10 @@ bool Walker::tryVersionLoop(BlockID inputHead, const LoopPreview& preview, std::
             BodyValue operation = index.value(ran);
             bool storesIntoListTested = operation.opcode() == Opcode::ElemSet && (storesIntoListTestedInFrontOfLoop(*this, index, operation, index.block(inputHead).firstParameter().index(), listsRead.lists.span()) || storesListedNumberIntoView(*this, index, operation, typeInRow(operation.objectOperand()), index.block(inputHead).firstParameter().index(), listsRead.lists.span(), guesses.span(), { }));
             storesIntoListTested |= operation.opcode() == Opcode::ElemSet && areIterationsRestartable(inputHead, preview) && storesNumberIntoRow(*this, index, operation, typeInRow(operation.valueOperand()), index.block(inputHead).firstParameter().index(), listsRead.lists.span());
-            bool readsListTested = !listsRead.lists.isEmpty() && (operation.opcode() == Opcode::ElemGet || storesIntoListTested || (operation.opcode() == Opcode::PropGet && !operation.isFreeName() && operation.key() == program().keyOf(BuiltinNames::length)) || findIndexedArrayIteration(*this, index, operation));
+            bool readsListTested = !listsRead.lists.isEmpty() && (operation.opcode() == Opcode::ElemGet || storesIntoListTested || (operation.opcode() == Opcode::PropGet && !operation.isFreeName() && operation.key() == program().keyOf(BuiltinNames::length)) || findIndexedArrayIteration(*this, index, operation, true) || findDestructuredEntriesIteration(*this, index, operation));
             ValueID step = !listsRead.lists.isEmpty() && operation.opcode() == Opcode::ResultAt ? operation.operand(0) : ValueID();
-            readsListTested |= step && !index.isParameter(step) && findIndexedArrayIteration(*this, index, index.value(step));
-            readsListTested |= stepsViewByIndexAlone(*this, index, operation) || convertsCheckedCounter(*this, operation, inputHead, entering) || convertsInvariantKey(*this, operation);
+            readsListTested |= step && !index.isParameter(step) && findIndexedArrayIteration(*this, index, index.value(step), true);
+            readsListTested |= stepsViewByIndexAlone(*this, index, operation) || takesEntryOfViewApart(*this, index, operation) || convertsCheckedCounter(*this, operation, inputHead, entering) || convertsInvariantKey(*this, operation);
             readsListTested |= stepsTextByIndexAlone(*this, index, operation) || indexesViewByViewElement(*this, index, operation, scopedLambda<TypeID(ValueID)>(typeInRow)) || isServedUnderListedElement(*this, index, operation, TypesOfInputs(typeInRow), index.block(inputHead).firstParameter().index(), listsRead.lists.span(), guesses.span(), { });
             readsListTested |= countsOnListsFoundFromInFront && readsListFoundByReadFromInFront(program(), index, operation, index.block(inputHead).firstParameter().index(), foundFromInFront);
             ValueID row = countsOnListsFoundFromInFront && operation.opcode() == Opcode::ElemGet ? index.stripCasts(operation.objectOperand()) : ValueID();
@@ -6060,7 +6272,7 @@ bool Walker::tryVersionLoop(BlockID inputHead, const LoopPreview& preview, std::
         return made ? made : referenceOf(loopBoundComparison.number);
     };
     auto asksWhetherBoundOfHeadIsNumber = [&](const HoistedSpeculation& guess) {
-        return loopBoundComparison.relation && !loopBoundComparison.variable && guess.value == invariantLoopBound() && m_types.at(guess.tested).isNumber();
+        return loopBoundComparison.relation && !loopBoundComparison.variable && guess.value == invariantLoopBound() && !guess.isAskedByKey && m_types.at(guess.tested).isNumber();
     };
     bool someReadAsksItsSite = std::ranges::any_of(m_operationsThatRanOtherCodeOfRow, [&](ValueID ran) {
         return ran && asksItsSiteAlone(index.value(ran));
@@ -6137,12 +6349,18 @@ bool Walker::tryVersionLoop(BlockID inputHead, const LoopPreview& preview, std::
     genericVersionSpeculates &= hasNoCheckedBinding || specializedPreview || !listsRead.lists.isEmpty();
     genericVersionSpeculates &= !specializedPreview || !specializedPreview->countsOnMembersAbovePrimitives || !specializedPreview->guessesCountedOn.isEmpty();
     genericVersionSpeculates |= steppedAtHead.asTheyEntered.containsIf([&](const auto& stepped) {
-        return stepped.second.isStringOrArray && guesses.containsIf([&](const HoistedSpeculation& guess) { return guess.value == stepped.second.list; });
+        return (stepped.second.isStringOrArray || stepped.second.isBytesOrArray) && guesses.containsIf([&](const HoistedSpeculation& guess) { return guess.value == stepped.second.list; });
     });
     genericVersionSpeculates |= m_ignoresNameGuesses;
     genericVersionSpeculates &= !unswitches;
-    if (!genericVersionSpeculates && counters.containsIf(testMayWellFail)) {
-        counters.removeAllMatching(testMayWellFail);
+    auto mayFailWhereOtherVersionIsSlow = [&](const HoistedCounterCheck& counter) {
+        if (!counter.testMayWellFail)
+            return false;
+        bool entersAsNumber = counter.isSum && entering[counter.position] && m_types.isSubset(typeOf(entering[counter.position]), counter.tested);
+        return !entersAsNumber || (index.loop(loop).numberOfLoopsWithin == 1 && !isOperandOfNumberOperatorInLoop(*this, inputHead, counter.position));
+    };
+    if (!genericVersionSpeculates && counters.containsIf(mayFailWhereOtherVersionIsSlow)) {
+        counters.removeAllMatching(mayFailWhereOtherVersionIsSlow);
         hasTestInFront = unswitches || !guesses.isEmpty() || !listsRead.lists.isEmpty() || !counters.isEmpty() || asksAtHead || !guardsAskedOfObjectsOfTurns.isEmpty() || !fieldsTestedInFront.isEmpty();
         if (!hasTestInFront && !guardsFilledSlots && hasNoCheckedBinding && !specializedPreview && !holdsCounterBelowRoom && !guardsSecondCounters)
             return false;
@@ -6563,11 +6781,15 @@ bool Walker::tryVersionLoop(BlockID inputHead, const LoopPreview& preview, std::
         Reference proof = buildProofInFrontOfLoop(*this, guess, test, origin);
         if (proof && proof.isValue() && guess.tested && m_types.at(guess.tested).isInt32() && representationOf(proof) == Representation::Double && m_types.at(typeOf(proof)).isInt32()) {
             if (Reference word = convert(proof, guess.isTermOfKey ? Representation::Int64 : Representation::Int32, origin); word && word.isValue() && word != proof) {
-                Draft number(Opcode::IntegerToNumber, origin);
-                number.setOperand(0, word);
-                number.representation = Representation::Double;
-                if (Reference held = build(WTF::move(number)))
-                    proof = held;
+                if (guess.isIndexAddend)
+                    proof = word;
+                else {
+                    Draft number(Opcode::IntegerToNumber, origin);
+                    number.setOperand(0, word);
+                    number.representation = Representation::Double;
+                    if (Reference held = build(WTF::move(number)))
+                        proof = held;
+                }
             }
         }
         if (proof && proof.isValue() && guess.isTermOfKey && representationOf(proof) == Representation::JSValue && m_types.at(typeOf(proof)).isInt32()) {
@@ -6700,6 +6922,7 @@ bool Walker::tryVersionLoop(BlockID inputHead, const LoopPreview& preview, std::
     }
     bool holdsCounterBelowLengthsOfLists = heldBelowRoom.accesses.containsIf([](const AccessUnderCounterOfLoop& access) { return access.isOfList; });
     std::optional<WalkState> knownInFrontOfTestsOfLists;
+    std::optional<LengthThatBoundsLoop> lengthThatBoundsLoop = findLengthThatBoundsLoop(program(), index, inputHead);
     auto buildTestsOfLists = [&] {
         if (listsRead.lists.containsIf([](const HoistedArrayGuard& list) { return list.hasAlternateStorage; }) && !listsRead.lists.containsIf(isConvertedInPreheader))
             knownInFrontOfTestsOfLists = m_state;
@@ -6708,7 +6931,20 @@ bool Walker::tryVersionLoop(BlockID inputHead, const LoopPreview& preview, std::
             listsRead.counterBound = invariantLoopBound();
             listsRead.clampedCounterBound = lesserOfBoundAndGreatestInt32;
         }
+        bool carriesNumberThatOtherCopyBoxes = false;
+        for (size_t place = 0; place < std::min(entering.size(), preview.typesOfParameters.size()); ++place) {
+            Reference entered = specializedEntryValues[place];
+            bool isRawNumber = entered && entered.isRecord() && representationOf(entered) == Representation::Double;
+            carriesNumberThatOtherCopyBoxes |= isRawNumber && !m_types.isSubset(joinTypes(preview.typesOfParameters[place], ownTypeOf(entering[place])), TypeTable::number);
+        }
+        bool mayPassLoopOverEmptyList = carriesNumberThatOtherCopyBoxes && isInLoop() && lengthThatBoundsLoop && !unswitches && !isPreheaderEnteredFromIteration && !restartsOuter && !isUnderHandler() && steppedAtHead.asTheyEntered.isEmpty() && !exitsChainAtGenericLoop(frameIndex) && !loopCarriesValuesOfConsumerRound(inputHead);
+        listsRead.listWhoseLengthBoundsLoop = mayPassLoopOverEmptyList ? referenceOf(lengthThatBoundsLoop->list) : Reference();
         buildTestsOfListsReadInLoop(*this, inputHead, entering, listsRead, guesses.span(), proofs.span(), genericStart, origin);
+        if (!listsRead.startForListOfOtherStorage)
+            return;
+        if (!genericStart)
+            genericStart = addBlock(BlockFrequency::Rare);
+        hasRareGenericStartEdge = true;
     };
     if (holdsCounterBelowLengthsOfLists)
         buildTestsOfLists();
@@ -7089,10 +7325,10 @@ bool Walker::tryVersionLoop(BlockID inputHead, const LoopPreview& preview, std::
     }
     takeIterationsAsTheyEntered();
     for (const auto& [place, entered] : steppedAtHead.asTheyEntered) {
-        if (!genericVersionSpeculates || !entered.isStringOrArray || entered.contents != IndexedIteration::Contents::List)
+        if (!genericVersionSpeculates || (!entered.isStringOrArray && !entered.isBytesOrArray) || entered.contents != IndexedIteration::Contents::List)
             continue;
-        m_indexedIterations[place].contents = IndexedIteration::Contents::Text;
-        m_indexedIterations[place].builtinClass = BuiltinClasses::String;
+        m_indexedIterations[place].contents = entered.isBytesOrArray ? IndexedIteration::Contents::View : IndexedIteration::Contents::Text;
+        m_indexedIterations[place].builtinClass = entered.isBytesOrArray ? BuiltinClasses::Uint8Array : BuiltinClasses::String;
     }
 
     for (ValueID value : readBehindLoop)
@@ -7109,6 +7345,25 @@ bool Walker::tryVersionLoop(BlockID inputHead, const LoopPreview& preview, std::
     WalkState ownGenericStartState;
     if (isPreheaderEnteredFromIteration)
         ownGenericStartState = stateWhereTestsPassed;
+    if (listsRead.startForListOfOtherStorage && !m_hasFailed) {
+        continueIn(listsRead.startForListOfOtherStorage);
+        Reference length = isUnreachable() ? Reference() : buildArrayLength(*this, listsRead.listWhoseLengthBoundsLoop, origin);
+        Reference counter = specializedEntryValues[lengthThatBoundsLoop->positionOfCounter];
+        bool isInteger = length && counter && counter.isRecord() && m_types.at(typeOf(counter)).isInteger();
+        Reference isEntered = isInteger && !isUnreachable() ? buildIntegerOperator(*this, Opcode::Less, counter, length, origin) : Reference();
+        if (isEntered && isEntered.isValue() && !m_code.isConstant(isEntered.id()) && !isUnreachable()) {
+            BlockID isEmpty = addBlock(BlockFrequency::Rare);
+            branch(isEntered, genericStart, isEmpty);
+            continueIn(isEmpty);
+            walkExitAtHeadOfLoop(inputHead, specializedEntryValues.span(), lengthThatBoundsLoop->readOfLength, length);
+            count(StatisticID::LoopsOverEmptyListsPassed);
+        } else if (!isUnreachable())
+            jumpTo(genericStart, { });
+        if (m_hasFailed)
+            return true;
+        m_block = specializedStart;
+        m_state = stateWhereTestsPassed;
+    }
     bool visitsGenericVersionLast = unswitches && !m_state.holdsFreshObjects();
     if (!sharedEntry) {
         if (visitsGenericVersionLast) {

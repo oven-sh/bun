@@ -97,6 +97,12 @@ public:
     }
     bool isVariableOfModuleInHeapSnapshots(uint32_t closureNumber, uint32_t slot) const { return m_capturesThatAreVariablesOfModules.contains(keyOfCapture(closureNumber, slot)); }
 
+    ALWAYS_INLINE UniquedStringImpl* tryGetAtomOfEngineName(unsigned index)
+    {
+        uint32_t number = m_identifiersOfEngineNames ? m_identifiersOfEngineNames[index] : 0;
+        return number ? uid(number) : nullptr;
+    }
+
     static String textOf(const Image&, uint32_t number);
     static AtomStringImpl* findAtom(StringView, unsigned hash);
     AtomStringImpl* findAtomOfNativeText(std::span<const Latin1Character>);
@@ -125,6 +131,7 @@ private:
     VM& m_vm;
     const Image& m_image;
     const uint32_t m_count;
+    const uint32_t* m_identifiersOfEngineNames { nullptr };
 #if ENABLE(AOT_POSITION_INDEPENDENT_IMAGE)
     const ImageText& m_text;
 #else

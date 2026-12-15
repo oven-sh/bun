@@ -173,6 +173,7 @@ public:
     }
     AccessInLinkAccesses(LinkFlow&, const PrivatePartsInLinkAccesses&, const SharedAccessInLinkAccesses&, uint32_t member, bool laysObservers);
 
+    bool answerIsOnlyInspected() const;
     void resolve();
     void resolveMemberOfSharedAccess();
     void storeNamePassedAt(const LinkFlow::StoreUnderParameter&, FunctionID caller, uint32_t call);
@@ -276,6 +277,7 @@ private:
     void resolvePrototypeLinkOfLayout(LayoutID, const Layout&);
     void resolveOnNamespace(LayoutID, const Layout&);
     void giveWhatNamespaceDoesNotList(LayoutID, ModuleID);
+    bool tellsWhatLibraryFileExports(LayoutID, const Layout&);
     void giveExport(ModuleID, uint32_t index);
     bool wasNamedBefore(LayoutID) const;
     void resolveOnSet(const LinkType& subject);
@@ -336,7 +338,7 @@ private:
     LookupInLinkAccesses lookUpInTableFrom(BuiltinID start, PropertyKeyID, BuiltinID& member) const;
     enum class EngineMayDefineInheritedNames : bool { No, Yes };
     bool giveWhatIsFoundFrom(BuiltinID start, EngineMayDefineInheritedNames = EngineMayDefineInheritedNames::No);
-    bool areListsThatOnlyProgramNames(const LinkType& instances);
+    bool engineDefinesNoNamesOn(const LinkType& instances);
     const BuiltinHostObject* findHostObjectThatSubjectIsReadAs() const;
     bool giveWhatOtherNamesHold(const BuiltinHostObject&);
     bool tellsWhatMayAnswerFrom(BuiltinID start);
@@ -2661,6 +2663,35 @@ bool LinkFlow::onlyReadsList(FunctionID id, ValueID list, VariableID variable) c
     return isOnlyRead;
 }
 
+std::span<const FunctionID> LinkFlow::namersOfVariable(VariableID id) const
+{
+    uint32_t first = m_firstNamerOfVariable[id.index()];
+    return m_namersOfVariables.span().subspan(first, m_firstNamerOfVariable[id.index() + 1] - first);
+}
+
+FunctionID LinkFlow::findMakerOfVariable(VariableID id) const
+{
+    const Variable& variable = program.at(id);
+    if (!variable.module || !variable.flags.contains(VariableFlags::IsImmutable))
+        return { };
+    FunctionID maker = program.at(variable.module).body;
+    bool isStored = false;
+    for (FunctionID namer : namersOfVariable(id)) {
+        const BodyIndex* index = isBodyOfWrappedModule(program, namer) || isBundleModuleBody(program, namer) ? bodiesLookedAt(looks).find(namer) : nullptr;
+        for (uint32_t number = 0; index && number < index->numberOfBlocks(); ++number) {
+            for (BodyValue value : index->block(BlockID(number)).values()) {
+                if (value.opcode() != Opcode::PutModuleVariable || value.as<Opcode::PutModuleVariable>().variable() != id)
+                    continue;
+                if (isStored)
+                    return { };
+                isStored = true;
+                maker = namer;
+            }
+        }
+    }
+    return maker;
+}
+
 bool LinkFlow::isListVariableOnlyRead(VariableID id) const
 {
     const Variable& variable = program.at(id);
@@ -2669,9 +2700,9 @@ bool LinkFlow::isListVariableOnlyRead(VariableID id) const
         return false;
     if (m_modulesWithDirectEval.at(moduleID.index()))
         return false;
-    uint32_t first = m_firstNamerOfVariable[id.index()];
-    return std::ranges::all_of(m_namersOfVariables.span().subspan(first, m_firstNamerOfVariable[id.index() + 1] - first), [&](FunctionID function) {
-        return function == program.at(moduleID).body || onlyReadsList(function, { }, id);
+    FunctionID maker = findMakerOfVariable(id);
+    return std::ranges::all_of(namersOfVariable(id), [&](FunctionID function) {
+        return function == maker || onlyReadsList(function, { }, id);
     });
 }
 
@@ -2735,8 +2766,7 @@ LinkFlow::ReadList LinkFlow::findReadListSlow(FunctionID id, const BodyIndex& in
     FunctionID owner = id;
     const BodyIndex* made = &index;
     if (variable) {
-        ModuleID module = program.at(variable).module;
-        owner = module && program.at(variable).flags.contains(VariableFlags::IsImmutable) ? program.at(module).body : FunctionID();
+        owner = findMakerOfVariable(variable);
         made = owner ? bodiesLookedAt(looks).find(owner) : nullptr;
         list = { };
     }
@@ -2760,7 +2790,7 @@ LinkFlow::ReadList LinkFlow::findReadListSlow(FunctionID id, const BodyIndex& in
     Vector<StringID, 8> texts;
     if (!appendTextsOfWrittenListForLinkAccesses(program, *made, list, texts) || !onlyReadsList(owner, list, variable))
         return { };
-    if (variable && (owner != program.at(program.at(variable).module).body || !isListVariableOnlyRead(variable)))
+    if (variable && (owner != findMakerOfVariable(variable) || !isListVariableOnlyRead(variable)))
         return { };
     return { owner, list };
 }
@@ -2835,7 +2865,7 @@ ValueID LinkFlow::findTableInVariable(VariableID id) const
     ModuleID module = variable.module;
     if (!variable.flags.contains(VariableFlags::IsImmutable) || !module || isExportedVariable(id) || m_modulesWithDirectEval.at(module.index()))
         return { };
-    FunctionID maker = program.at(module).body;
+    FunctionID maker = findMakerOfVariable(id);
     const BodyIndex* made = maker ? bodiesLookedAt(looks).find(maker) : nullptr;
     if (!made)
         return { };
@@ -2853,8 +2883,7 @@ ValueID LinkFlow::findTableInVariable(VariableID id) const
     Vector<StringID, 8> texts;
     if (!table || !appendTextsOfTableForLinkAccesses(program, *made, table, texts))
         return { };
-    uint32_t first = m_firstNamerOfVariable[id.index()];
-    bool isOnlyRead = std::ranges::all_of(m_namersOfVariables.span().subspan(first, m_firstNamerOfVariable[id.index() + 1] - first), [&](FunctionID function) {
+    bool isOnlyRead = std::ranges::all_of(namersOfVariable(id), [&](FunctionID function) {
         return onlyReadsTable(function, id);
     });
     return isOnlyRead ? table : ValueID();
@@ -2925,7 +2954,7 @@ bool LinkFlow::appendTextsOfTableElement(FunctionID id, const BodyIndex& index, 
     }
     if (!table)
         return false;
-    const BodyIndex& made = *bodiesLookedAt(looks).find(program.at(program.at(variable).module).body);
+    const BodyIndex& made = *bodiesLookedAt(looks).find(findMakerOfVariable(variable));
     const auto& object = program.at(made.value(table).as<Opcode::Data>().data()).root.as<DataNode::Object>();
     auto appendTextsUnderProvenNames = [&] {
         Vector<StringID, 8> namesRead;
@@ -3959,6 +3988,42 @@ NEVER_INLINE void AccessInLinkAccesses::readGatheredArguments()
     m_subject = gathered;
 }
 
+static bool isOnlyInspectedInLinkAccesses(const BodyIndex& index, ValueID id)
+{
+    std::optional<BodyUser> user = index.onlyUser(id);
+    if (!user)
+        return index.isUnused(id);
+    if (user->kind == BodyUseKind::TerminatorOperand)
+        return index.terminator(user->block).kind() == TerminatorKind::Branch;
+    if (user->kind != BodyUseKind::Operand)
+        return false;
+    BodyValue value = index.value(user->value);
+    bool isInspected = true;
+    value.forEachOperand([&](ValueID operand, uint32_t place) {
+        isInspected &= operand != id || (value.operandUses(place) - OperandUses { OperandUse::Inspects }).isEmpty();
+    });
+    return isInspected;
+}
+
+bool constructorIsOnlyInspected(const Program& program, const BodyIndex& index, ValueID read)
+{
+    std::optional<BodyUser> user = index.onlyUser(read);
+    if (user && user->kind == BodyUseKind::Operand) {
+        BodyValue value = index.value(user->value);
+        if (value.opcode() == Opcode::PropGet) {
+            BuiltinName name = program.builtinNameOf(value.as<Opcode::PropGet>().key());
+            return name != BuiltinNames::constructor && name != BuiltinNames::prototype && name != BuiltinNames::__proto__;
+        }
+    }
+    return isOnlyInspectedInLinkAccesses(index, read);
+}
+
+bool AccessInLinkAccesses::answerIsOnlyInspected() const
+{
+    const BodyIndex* index = m_shared || !m_access.site ? nullptr : bodiesLookedAt(m_flow.looks).find(m_function);
+    return index && constructorIsOnlyInspected(m_program, *index, m_access.site);
+}
+
 void AccessInLinkAccesses::resolve()
 {
     if (!m_access.key && isRead() && !m_shared) [[unlikely]]
@@ -4064,6 +4129,12 @@ void AccessInLinkAccesses::resolve()
         m_flow.addEdge(m_subject, m_flow.unseen());
     if ((subject.hasUnknownObjects && !m_before.hasUnknownObjects) || (subject.hasDirectUnknownObjects() && !m_before.hasDirectUnknownObjects()))
         cannotTell(subject.hasDirectUnknownObjects() ? UnknownIs::InSight : UnknownIs::ByEscapeAlone);
+    if (isRead() && subject.functions != LinkType::Functions::None && !m_flow.isInLibraryCode()) {
+        if (!isNamed() && !m_keyIsOnlyNumbers && !m_keyCannotNameBuiltin)
+            m_flow.note(LinkFlow::Note::ReadOffFunctionUnderKeyNobodyKnows, 0);
+        else if (isNamed() && subject.functions != LinkType::Functions::Lost && m_program.builtinNameOf(m_access.key) == BuiltinNames::constructor && !answerIsOnlyInspected())
+            m_flow.noteLossOf(m_table.canonicalID(m_table.at(BuiltinClasses::Function).constructor));
+    }
     if (isRead() && m_value && subject.holdsLostBuiltins && isNamed()) {
         m_flow.note(LinkFlow::Note::ReadThroughLostBuiltins, m_access.key.bits());
         LinkType found = LinkType::anything();
@@ -4234,7 +4305,7 @@ void AccessInLinkAccesses::resolveOnLayout(LayoutID id, const LinkType& pooled)
     }
 
     bool isDefinition = m_access.kind == Kind::Define;
-    if (!isDefinition && m_flow.namesMayBeIncomplete(id, ClassSide::Prototype)) {
+    if (!isDefinition && m_flow.mayFindUnlistedMember(id, m_access.key)) {
         m_flow.escape(id);
         cannotTell();
     }
@@ -4368,6 +4439,8 @@ void AccessInLinkAccesses::resolvePrototypeLinkOfLayout(LayoutID id, const Layou
 void AccessInLinkAccesses::resolveOnNamespace(LayoutID id, const Layout& layout)
 {
     mayThrow();
+    if (tellsWhatLibraryFileExports(id, layout))
+        return;
     if (layout.namespaceOf && m_program.at(layout.namespaceOf).kind == ModuleKind::RuntimeSource)
         m_flow.escape(id);
     if (!isRead()) {
@@ -4391,6 +4464,21 @@ void AccessInLinkAccesses::resolveOnNamespace(LayoutID id, const Layout& layout)
     if (std::ranges::any_of(m_program.at(layout.namespaceOf).requests, &ModuleRequest::isDynamicStarExport))
         m_flow.escape(id);
     giveAnything();
+}
+
+// The loader makes the namespace of a library file off the object that the file exports: what lies on that under a name is what the namespace has under it, or nothing.
+bool AccessInLinkAccesses::tellsWhatLibraryFileExports(LayoutID id, const Layout& layout)
+{
+    if (!isRead() || !isNamed() || m_program.at(m_access.key).kind != PropertyKeyKind::Text || m_nameClass == NameClass::Proto || m_flow.testRuns().isTestRun())
+        return false;
+    if (!layout.namespaceOf || m_program.layoutOfNamespaceThatListsNoName(layout.namespaceOf) != id)
+        return false;
+    FlowNodeID exported = m_flow.resultToFollow(m_program.at(layout.namespaceOf).body, 0);
+    m_flow.addEdge(exported, m_subject);
+    if (m_access.key == m_program.keyOf(BuiltinNames::defaultKeyword))
+        giveFrom(exported);
+    givePrimitives(Primitive::Undefined);
+    return true;
 }
 
 void AccessInLinkAccesses::giveWhatNamespaceDoesNotList(LayoutID id, ModuleID module)
@@ -4631,7 +4719,7 @@ void AccessInLinkAccesses::resolveOnPrototype(LayoutID id)
     }
 
     bool isDefinition = m_access.kind == Kind::Define;
-    if (!isDefinition && m_flow.namesMayBeIncomplete(id, ClassSide::Prototype)) {
+    if (!isDefinition && m_flow.mayFindUnlistedMember(id, m_access.key)) {
         letPrototypeEscape(id);
         cannotTell();
     }
@@ -5551,7 +5639,7 @@ void AccessInLinkAccesses::resolveUnderNameOnClass(const LinkType& instances)
             m_flow.note(LinkFlow::Note::NameReadOffInstance, m_access.key.bits(), builtinClass.index());
         giveFrom(m_flow.contentsOf(instances, SlotOfContents::underUnknownNames()));
         BuiltinID member;
-        bool onlyProgramLaysName = lookUpFrom(prototype, member) == LookupInLinkAccesses::Unknown && isKeyAbsentFromChain(prototype) && areListsThatOnlyProgramNames(instances);
+        bool onlyProgramLaysName = lookUpFrom(prototype, member) == LookupInLinkAccesses::Unknown && isKeyAbsentFromChain(prototype) && engineDefinesNoNamesOn(instances);
         if (!giveWhatIsFoundFrom(prototype, onlyProgramLaysName ? EngineMayDefineInheritedNames::No : EngineMayDefineInheritedNames::Yes))
             m_flow.escapeAllOf(instances);
         return;
@@ -5586,7 +5674,7 @@ void AccessInLinkAccesses::resolveUnderNameOnClass(const LinkType& instances)
     if (m_access.kind == Kind::Store && tableSpeaksOfObject && nativeSetterFoundFromKeepsReceiver(prototype))
         return;
     auto onlyProgramLaysName = [&] {
-        return tableSpeaksOfObject && areListsThatOnlyProgramNames(instances) && isNameUndefinedFrom(prototype);
+        return tableSpeaksOfObject && engineDefinesNoNamesOn(instances) && isNameUndefinedFrom(prototype);
     };
     if (m_access.kind != Kind::Define && (!prototype || (mayRunCodeFoundFrom(prototype) && !onlyProgramLaysName()))) {
         m_flow.escapeAllOf(instances);
@@ -6224,17 +6312,17 @@ bool AccessInLinkAccesses::tellsWhatMayAnswerUnderAnyNameBelow(BuiltinClassID bu
     return true;
 }
 
-bool AccessInLinkAccesses::areListsThatOnlyProgramNames(const LinkType& instances)
+bool AccessInLinkAccesses::engineDefinesNoNamesOn(const LinkType& instances)
 {
-    if (instances.classes != LinkType::Classes::Site || instances.builtinClass != BuiltinClasses::Array || !m_flow.isOfClassItself(instances.site) || !m_flow.isCreatedWithoutEngineNames(instances.site))
+    if (instances.classes != LinkType::Classes::Site || !m_table.newInstancesHaveNoOwnNames(instances.builtinClass) || !m_flow.isCreatedWithoutEngineNames(instances.site))
         return false;
-    for (SlotOfContents slot : { SlotOfContents::mayBeOfClassBelow(), SlotOfContents::mayHaveNamesOfEngine() }) {
+    auto isUnmarked = [&](SlotOfContents slot) {
         FlowNodeID mark = m_flow.contentsOf(instances, slot);
         tellAgainOnceClimbsWhoeverTells(mark);
-        if (!m_flow.typeAt(mark).isNever())
-            return false;
-    }
-    return true;
+        return m_flow.typeAt(mark).isNever();
+    };
+    bool isOfClassItself = !m_table.hasClassBelow(instances.builtinClass) || (m_flow.isOfClassItself(instances.site) && isUnmarked(SlotOfContents::mayBeOfClassBelow()));
+    return isOfClassItself && isUnmarked(SlotOfContents::mayHaveNamesOfEngine());
 }
 
 bool AccessInLinkAccesses::isNameUndefinedFrom(BuiltinID start, BuiltinID followed)
@@ -6255,7 +6343,7 @@ bool AccessInLinkAccesses::isNameUndefinedFrom(BuiltinID start, BuiltinID follow
     };
     for (BuiltinID holder = m_table.canonicalID(start); ; holder = m_table.canonicalID(m_table.at(holder).inheritsFrom)) {
         bool isGlobalObject = m_flow.isGlobalObject(holder);
-        if (!m_table.hasLockedPrototypeLink(holder) && !isGlobalObject)
+        if (!m_table.hasLockedPrototypeLink(holder) && !isGlobalObject && !m_flow.linkStaysWhileInSight(holder))
             return false;
         bool isClosed = isClosedKey(members, holder, m_access.key) || (isGlobalObject || holder == followed ? m_flow.followsBuiltinUnder(holder, m_access.key, tellAgainAt) : !!m_flow.stillNothing(holder, m_access.key, tellAgainAt));
         if (!isClosed)

@@ -57,15 +57,29 @@ static uint8_t numberOfRegisterParameters(const CodeGenerationInputs& inputs, Co
     return static_cast<uint8_t>(std::min<size_t>(numberOfArguments, numberOfArgumentGPRs));
 }
 
+// What ClosureWord::readsNoArgument() says. Such an entry may be told of arguments that were left where they are.
+static bool entryReadsNoArgument(const CodeGenerationInputs& inputs, CodeUnit unit)
+{
+    return unit.role == CodeRole::GenericCallEntry && !numberOfRegisterParameters(inputs, unit) && inputs.program.at(unit.function).readsNoArgumentValue();
+}
+
 void countEntryIntoCode(Machine::PatchOperation* count)
 {
     count->effects = Machine::Effects::none();
     count->effects.writesLocalState = true;
     count->setRunsWithoutFrame(true);
     count->clobber(RegisterSet::macroClobberedGPRs());
-    count->setGenerator([](CCallHelpers& jit, const Machine::PatchParameters&) {
+    count->numGPScratchRegisters = 1;
+    count->setGenerator([](CCallHelpers& jit, const Machine::PatchParameters& params) {
         AllowMacroScratchRegisterUsage allowScratch(jit);
         jit.add64(CCallHelpers::TrustedImm32(1), CCallHelpers::Address(instanceGPR, AOT_INSTANCE_OFFSET(effectsNet.entriesIntoCode)));
+        GPRReg held = params.gpScratch(0);
+        jit.load64(CCallHelpers::Address(instanceGPR, AOT_INSTANCE_OFFSET(effectsNet.operationHeldToRunNoOtherCode)), held);
+        CCallHelpers::Jump isNotHeld = jit.branchTest64(CCallHelpers::Zero, held);
+        jit.store64(held, CCallHelpers::Address(instanceGPR, AOT_INSTANCE_OFFSET(effectsNet.operationThatRanOtherCode)));
+        jit.load64(CCallHelpers::Address(instanceGPR, AOT_INSTANCE_OFFSET(effectsNet.rowsOfOperationHeldToRunNoOtherCode)), held);
+        jit.store64(held, CCallHelpers::Address(instanceGPR, AOT_INSTANCE_OFFSET(effectsNet.rowsOfOperationThatRanOtherCode)));
+        isNotHeld.link(&jit);
     });
 }
 
@@ -135,7 +149,7 @@ Operand EntryEmitter::read(const ArgumentLocation& location, EntryConvention con
         case EntryConvention::Direct:
             return Operand(location.representation, loadStackWord());
         case EntryConvention::GenericRegisters:
-            RELEASE_ASSERT(location.representation == Representation::JSValue);
+            RELEASE_ASSERT(location.representation == Representation::JSValue && !entryReadsNoArgument(inputs(), m_unit));
             return either<Boxed>(below(word32(numberOfArgumentGPRs + location.stackIndex), m_argumentCount), [&] {
                 return Boxed(loadStackWord());
             }, [&] {
@@ -158,7 +172,7 @@ Word32 EntryEmitter::argumentCount() const
 
 Pointer EntryEmitter::argumentList() const
 {
-    RELEASE_ASSERT(m_argumentCount.value());
+    RELEASE_ASSERT(m_argumentCount.value() && !entryReadsNoArgument(inputs(), m_unit));
     return m_argumentList;
 }
 
@@ -215,7 +229,12 @@ bool readsCallerFrame(const CodeGenerationInputs& inputs, const Code& code)
 
 static uint8_t argumentsBorrowedThrough(const CodeGenerationInputs& inputs, CodeUnit unit)
 {
-    return unit.role == CodeRole::GenericCallEntry ? inputs.plan.conventions().genericEntry(unit).borrowedArguments : 0;
+    if (unit.role != CodeRole::GenericCallEntry)
+        return 0;
+    if (entryReadsNoArgument(inputs, unit))
+        return 1;
+    unsigned numberOfParameters = std::min<unsigned>(numberOfRegisterParameters(inputs, unit), ClosureWord::numberOfBorrowedArguments);
+    return static_cast<uint8_t>(inputs.plan.conventions().genericEntry(unit).borrowedArguments & ((1u << numberOfParameters) - 1));
 }
 
 static bool rowOfTailCallsThroughEntryEnds(const CodeGenerationInputs& inputs, CodeUnit unit)

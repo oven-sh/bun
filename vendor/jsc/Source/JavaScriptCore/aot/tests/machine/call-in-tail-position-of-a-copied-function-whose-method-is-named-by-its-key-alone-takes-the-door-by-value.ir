@@ -1,6 +1,7 @@
 # function seeks(list, operand) { return list.indexOf(operand()); }      function finds(list, operand) { said = seeks(list, operand); }      sink(finds);
 # Nothing is expected of the receiver: the method is named by its key alone, so the read in front of the operand stays a whole read. The call stands in tail position in a function that is copied into its caller:
 # it comes back into the unit. By value it takes the door of the built-in class, as the same call in ordinary position does, and not the road of calls in tail position.
+# A small function is copied outside loops where the code may run often: main.js calls the copier in a loop.
 # RUN: walk f1 mechanisms=all
 # CHECK-LABEL: code f1:Body
 # CHECK: frame 1 callee=f2
@@ -33,6 +34,15 @@ function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anythi
     v1 = Builtin builtin=GlobalThis
     v2 = PropGet v1 key="sink" [isFreeName]
     v3 = Call v2, -, v0
+    Jump -> next b1()
+  b1():
+    LoopHint
+    v5 = ToBoolean v3
+    Branch v5 -> taken b2(), notTaken b3()
+  b2():
+    v6 = Call v0, -, v3, v3
+    Jump -> next b1()
+  b3():
     Return v3
 }
 function f1 name="finds" module=m0 length=2 thisType={type=anything} parameters=[{type=anything}, {type=anything}] results=[{type=anything}] {

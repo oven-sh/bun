@@ -1,0 +1,59 @@
+# function f(rows) { let t = 0; for (let i = 0; i < rows.length; i++) { const row = rows[i]; for (let j = 0; j < row.length; j++) t += row[j]; } return t; }
+# f(JSON.parse(text));
+# The inner loop hands the sum out as a number. The outer loop carries it as a number, and no turn boxes it.
+# RUN: walk f1 mechanisms=all
+# CHECK-LABEL: code f1
+# CHECK-NOT: number|string @JSValue, {{*}} @Int64) isInLoop=true
+# CHECK: number @Double, {{*}} @Int64) isInLoop=true isLoopHead=true
+
+module m0 path="main.js" displayPath="main.js" body=f0
+entry module=m0
+function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = NewClosure function=f1
+    v1 = Convert v0 declared={type=f1 flags=[IsFromCompiler]}
+    v2 = Builtin builtin=GlobalThis
+    v3 = PropGet v2 key="text" [isFreeName]
+    v4 = Builtin builtin=JSON
+    v5 = PropGet v4 key="parse"
+    v6 = Convert v5 declared={type=builtin(JSONParse) flags=[IsExpected]}
+    v7 = Call v6, v4, v3 calleeKey="parse" calleeName="JSON.parse"
+    v8 = Call v1, -, v7 calleeName="f"
+    Return v8
+}
+function f1 name="f" module=m0 position=118 flags=[HasExplicitName] length=1 thisType={type=anything} parameters=[{type=undefined|null|Array<undefined|null|Array<number>> flags=[IsExpected]}] results=[{type=anything}] {
+  b0(v0: undefined|null|Array<undefined|null|Array<number>>):
+    v1 = Integer
+    v2 = Convert v1 declared={type=number flags=[IsExpected]}
+    v3 = Integer
+    v4 = Convert v3 declared={type=i32 flags=[IsExpected]}
+    Jump -> next b1(v2, v4)
+  b1(v5, v6):
+    LoopHint
+    v8 = PropGet v0 key="length"
+    v9 = Less v6, v8
+    Branch v9 -> taken b2(), notTaken b6()
+  b2():
+    v10 = ElemGet v0, v6
+    v11 = Integer
+    v12 = Convert v11 declared={type=i32 flags=[IsExpected]}
+    Jump -> next b3(v5, v12)
+  b3(v13, v14):
+    LoopHint
+    v16 = PropGet v10 key="length"
+    v17 = Less v14, v16
+    Branch v17 -> taken b4(), notTaken b5()
+  b4():
+    v18 = ElemGet v10, v14
+    v19 = Add v13, v18
+    v20 = Convert v19 declared={type=number flags=[IsExpected]}
+    v21 = Increment v14
+    v22 = Convert v21 declared={type=i32 flags=[IsExpected]}
+    Jump -> next b3(v20, v22)
+  b5():
+    v23 = Increment v6
+    v24 = Convert v23 declared={type=i32 flags=[IsExpected]}
+    Jump -> next b1(v13, v24)
+  b6():
+    Return v5
+}

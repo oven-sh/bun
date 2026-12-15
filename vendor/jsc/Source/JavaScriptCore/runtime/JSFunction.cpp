@@ -58,7 +58,8 @@ JSC_DEFINE_HOST_FUNCTION(callHostFunctionAsConstructor, (JSGlobalObject* globalO
 {
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
-    return throwVMError(globalObject, scope, createNotAConstructorError(globalObject, callFrame->jsCallee()));
+    JSGlobalObject* callerGlobalObject = CallFrame::globalObjectOfClosestCodeBlock(vm, callFrame);
+    return throwVMError(callerGlobalObject, scope, createNotAConstructorError(callerGlobalObject, callFrame->jsCallee()));
 }
 
 static JSC_DECLARE_CUSTOM_GETTER(nameOfFunctionNamedAsBound);

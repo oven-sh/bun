@@ -112,7 +112,7 @@ private:
     static_assert(defaultLimitValue(LimitID::MaxStaticsSize, Architecture::ARM64) <= UINT32_MAX && defaultLimitValue(LimitID::MaxStaticsSize, Architecture::X86_64) <= UINT32_MAX);
     static_assert(sizeof(EncodedJSValue) == wordSize && sizeof(JSCell*) == wordSize);
     static_assert(byteOffsetOfClassGuardBit(3 * bitsPerByte) == 3 && maskOfClassGuardBit(3 * bitsPerByte) == 1 && noClassGuardBit % bitsPerByte);
-    static_assert(sizeof(ArrayAllocationProfile) == wordSize && ArrayAllocationProfile::sizeOfLastArrayWord == wordSize);
+    static_assert(sizeof(ArrayAllocationProfile) == wordSize);
 
     static WordKind kindOfZeroWord(const PlannedVariable& planned)
     {
@@ -512,18 +512,9 @@ private:
 
     bool placeArrayProfiles()
     {
-        uint64_t sizeOfProfiles = static_cast<uint64_t>(m_statics.arrayProfileOffsets.size()) * wordSize;
-        if (!sizeOfProfiles)
-            return true;
         for (uint32_t& offset : m_statics.arrayProfileOffsets)
             offset = allocate(wordSize, wordSize);
-        uint32_t firstLastArray = allocate(sizeOfProfiles, wordSize);
-        if (!fitsWithin(m_limit))
-            return false;
-        RELEASE_ASSERT(firstLastArray == m_statics.arrayProfileOffsets.first() + sizeOfProfiles);
-        m_statics.distanceFromArrayProfileToLastArray = static_cast<uint32_t>(sizeOfProfiles);
-        m_statics.clearedEachCollection.append({ firstLastArray, static_cast<uint32_t>(sizeOfProfiles) });
-        return true;
+        return fitsWithin(m_limit);
     }
 
     bool placeRowsOfReads()

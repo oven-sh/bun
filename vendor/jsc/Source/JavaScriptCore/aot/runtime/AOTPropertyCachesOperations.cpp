@@ -29,6 +29,8 @@
 #include "ExceptionHelpers.h"
 #include "GetterSetter.h"
 #include "JSCInlines.h"
+#include "JSGenericTypedArrayViewInlines.h"
+#include "JSTypedArrays.h"
 #include "Lookup.h"
 #include "NumericStrings.h"
 #include "ProxyObject.h"
@@ -600,6 +602,13 @@ static bool isPlainObjectBelowNoIndexedProperties(Structure* structure)
     return prototype.isNull() || (realm && prototype == realm->objectPrototype() && realm->objectPrototypeChainIsSane());
 }
 
+template<typename View>
+static ALWAYS_INLINE JSValue tryGetBigIntElement(JSGlobalObject* globalObject, JSCell* cell, uint32_t index)
+{
+    auto* view = uncheckedDowncast<View>(cell);
+    return view->inBounds(index) ? View::Adaptor::toJSValue(globalObject, view->getIndexQuicklyAsNativeValue(index)) : JSValue();
+}
+
 static JSValue getByVal(Instance* instance, JSValue base, JSValue property)
 {
     VM& vm = *instance->vm;
@@ -612,6 +621,12 @@ static JSValue getByVal(Instance* instance, JSValue base, JSValue property)
     if (std::optional<uint32_t> index = indexOfKey(property)) {
         if (base.isObject()) {
             JSObject* object = asObject(base);
+            if (object->type() == BigInt64ArrayType || object->type() == BigUint64ArrayType) {
+                JSValue element = object->type() == BigInt64ArrayType ? tryGetBigIntElement<JSBigInt64Array>(globalObject, object, *index) : tryGetBigIntElement<JSBigUint64Array>(globalObject, object, *index);
+                RETURN_IF_EXCEPTION(scope, { });
+                if (element)
+                    return element;
+            }
             if (JSValue result = object->tryGetIndexQuickly(*index))
                 return result;
             Structure* structure = object->structure();
@@ -703,22 +718,22 @@ static void cacheForwardingHandler(Instance* instance, JSObject* handler)
     static_assert(JSObject::butterflyOffset() == sizeof(uint64_t) && offsetOfOrderWord == sizeof(uint64_t));
     VM& vm = *instance->vm;
     auto scope = DECLARE_THROW_SCOPE(vm);
-    Structure* structure = handler->structure();
+    StructureID structureID = handler->structureID();
     Object* compiled = compiledObjectOrNull(handler);
-    if (structure->isDictionary() || (compiled ? compiled->hasFlagsInOrderWord() : handler->type() != FinalObjectType))
+    if (handler->structure()->isDictionary() || (compiled ? compiled->hasFlagsInOrderWord() : handler->type() != FinalObjectType))
         return;
     for (const Identifier* name : { &vm.propertyNames->getOwnPropertyDescriptor, &vm.propertyNames->defineProperty }) {
         getUnderKeyForReceiver(instance, handler, *name, handler);
         RETURN_IF_EXCEPTION(scope, void());
-        const Slot* slot = instance->state->propertyCaches->findByKey(structure, name->impl(), SlotAccess::Read);
-        if (!slot || handler->structure() != structure)
+        const Slot* slot = instance->state->propertyCaches->findByKey(handler->structure(), name->impl(), SlotAccess::Read);
+        if (!slot || handler->structureID() != structureID)
             return;
         if (slot->kind != Slot::Kind::Absent && (slot->kind != Slot::Kind::Field || !(slot->has(Slot::absentIsUndefined) || slot->has(Slot::emptySlotMayBeUndefined))))
             return;
     }
-    ForwardingProxyHandlers::Entry& entry = instance->propertyCaches.forwardingProxyHandlers.entries[ForwardingProxyHandlers::offsetFor(structure->id().bits()) >> ForwardingProxyHandlers::sizeShift];
+    ForwardingProxyHandlers::Entry& entry = instance->propertyCaches.forwardingProxyHandlers.entries[ForwardingProxyHandlers::offsetFor(structureID.bits()) >> ForwardingProxyHandlers::sizeShift];
     entry.wordAfterHeader = *std::bit_cast<const uint64_t*>(std::bit_cast<const char*>(handler) + JSObject::butterflyOffset());
-    entry.structureID = structure->id().bits();
+    entry.structureID = structureID.bits();
     instance->propertyCaches.placesSayAbsence = 1;
 }
 
@@ -851,6 +866,19 @@ JSC_DEFINE_JIT_OPERATION(operationAOTSetWithProxyTrap, void, (Instance* instance
 {
     AOT_OPERATION_BEGIN(instance, Entry::operationAOTSetWithProxyTrap);
     const ProxyAccessWords& words = proxyAccessWords(wordsOfAccess);
+    if (JSValue::decode(trap).isUndefinedOrNull()) {
+        auto name = toPropertyKey(instance, words.key);
+        OPERATION_RETURN_IF_EXCEPTION(scope);
+        bool isOrdinaryStore = isOrdinaryReflectSet(globalObject, words.target, words.proxy, name);
+        OPERATION_RETURN_IF_EXCEPTION(scope);
+        if (isOrdinaryStore) {
+            cacheForwardingHandler(instance, words.handler);
+            OPERATION_RETURN_IF_EXCEPTION(scope);
+            countEvent(vm, RuntimeCounterID::StoresOfProxiesLeftToTargets);
+            std::bit_cast<ProxyAccessWords*>(wordsOfAccess)->handler = nullptr;
+            OPERATION_RETURN(scope);
+        }
+    }
     ProxyObject::setWithTrap(globalObject, words.target, words.handler, JSValue::decode(trap), words.key, JSValue::decode(words.storedValue), words.proxy, words.storeIsStrictOrHeaderOfSlot);
     OPERATION_RETURN(scope);
 }
@@ -922,18 +950,32 @@ static bool tryStoreFirstElement(Instance* instance, JSObject* object, uint32_t 
     return true;
 }
 
-static NEVER_INLINE void putFirstElement(Instance* instance, JSObject* object, uint32_t index, JSValue value, bool isStrict)
+enum class FirstElementStore : uint8_t { PutsStrict, PutsSloppy, Defines };
+
+static NEVER_INLINE void storeFirstElement(Instance* instance, JSObject* object, uint32_t index, JSValue value, FirstElementStore store)
 {
     JSGlobalObject* globalObject = instance->globalObject;
     auto scope = DECLARE_THROW_SCOPE(*instance->vm);
     Structure* before = WTF::opaque(object->structure());
     bool isOrdinary = isOrdinaryStructureWithoutElements(globalObject, before);
-    JSValue(object).putByIndex(globalObject, index, value, isStrict);
+    if (store == FirstElementStore::Defines)
+        object->putDirectIndex(globalObject, index, value, 0, PutDirectIndexShouldThrow);
+    else
+        JSValue(object).putByIndex(globalObject, index, value, store == FirstElementStore::PutsStrict);
     RETURN_IF_EXCEPTION(scope, void());
     Structure* after = object->structure();
     if (isOrdinary && (hasInt32(after->indexingType()) || hasDouble(after->indexingType()) || hasContiguous(after->indexingType())) && after->previousID() == before)
         instance->state->propertyCaches->tables().rememberFirstElement(before->id(), after);
     ensureStillAliveHere(before);
+}
+
+bool tryDefineFirstElement(Instance* instance, JSObject* object, uint32_t index, JSValue value)
+{
+    if (object->type() != FinalObjectType || hasIndexedProperties(object->indexingType()))
+        return false;
+    if (!tryStoreFirstElement(instance, object, index, value))
+        storeFirstElement(instance, object, index, value, FirstElementStore::Defines);
+    return true;
 }
 
 static void putByVal(Instance* instance, JSValue base, JSValue property, JSValue value, bool isStrict)
@@ -952,7 +994,7 @@ static void putByVal(Instance* instance, JSValue base, JSValue property, JSValue
         scope.release();
         if (base.isCell() && base.asCell()->type() == FinalObjectType && !hasIndexedProperties(asObject(base)->indexingType())) {
             if (!tryStoreFirstElement(instance, asObject(base), *index, value))
-                putFirstElement(instance, asObject(base), *index, value, isStrict);
+                storeFirstElement(instance, asObject(base), *index, value, isStrict ? FirstElementStore::PutsStrict : FirstElementStore::PutsSloppy);
             return;
         }
         if (!base.isObject() || !asObject(base)->trySetIndexQuickly(vm, *index, value))
@@ -1286,6 +1328,11 @@ static JSValue getFromCellAndCache(Instance* instance, JSValue base, const Ident
     return result;
 }
 
+static void ensurePropertyTableOfObjectPrototype(JSGlobalObject* globalObject)
+{
+    globalObject->objectPrototype()->structure()->propertyTableInOrderOfAddition(globalObject->vm());
+}
+
 JSC_DEFINE_JIT_OPERATION(operationAOTGetByValAndCache, EncodedJSValue, (Instance* instance, EncodedJSValue encodedBase, EncodedJSValue encodedProperty))
 {
     AOT_OPERATION_BEGIN(instance, Entry::operationAOTGetByValAndCache);
@@ -1319,6 +1366,8 @@ JSC_DEFINE_JIT_OPERATION(operationAOTGetByValAndCache, EncodedJSValue, (Instance
                 OPERATION_RETURN(scope, JSValue::encode(jsUndefined()));
         }
     }
+    if (!name && property.isString())
+        ensurePropertyTableOfObjectPrototype(globalObject);
     OPERATION_RETURN(scope, JSValue::encode(name ? getFromCellAndCache(instance, base, *name) : getByVal(instance, base, property)));
 }
 
@@ -1534,6 +1583,7 @@ static bool hasByValAndCache(Instance* instance, JSObject* object, JSValue prope
     Identifier identifier = property.toPropertyKey(globalObject);
     RETURN_IF_EXCEPTION(scope, false);
     if ((!property.isString() && !property.isSymbol()) || parseIndex(identifier)) {
+        ensurePropertyTableOfObjectPrototype(globalObject);
         if (isIn)
             RELEASE_AND_RETURN(scope, object->hasProperty(globalObject, identifier));
         PropertySlot slot(object, lookupThatFindsOwnProperty(hasStarsThatWait(object)));

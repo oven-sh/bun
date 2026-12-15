@@ -5,6 +5,7 @@
 
 #include "config.h"
 #include "AOTArrayAllocationProfile.h"
+#include "AOTAtomListTable.h"
 
 #if ENABLE(AOT)
 
@@ -132,17 +133,19 @@ static ALWAYS_INLINE CharacterType* appendFlatString(CharacterType* destination,
 template<typename CharacterType>
 static NEVER_INLINE CharacterType* appendRope(CharacterType* destination, const CharacterType* endOfRoom, JSString* rope)
 {
-    if (JSString* second = rope->isNonSubstringRope() && !thirdPartOf(rope) ? secondPartOf(rope) : nullptr) {
-        const StringImpl* firstImpl = firstPartOf(rope)->tryGetValueImpl();
-        const StringImpl* secondImpl = second->tryGetValueImpl();
-        constexpr bool takes16Bit = !std::is_same_v<CharacterType, Latin1Character>;
-        if (firstImpl && secondImpl && (takes16Bit || (firstImpl->is8Bit() && secondImpl->is8Bit())))
-            return appendFlatString(appendFlatString(destination, *firstImpl), *secondImpl);
-    }
     unsigned length = rope->length();
     if constexpr (std::is_same_v<CharacterType, Latin1Character>) {
+        if (!rope->isSubstring()) {
+            if (Latin1Character* afterRope = tryWriteRopeOfFlatParts(uncheckedDowncast<JSRopeString>(rope), destination, endOfRoom))
+                return afterRope;
+        }
         if (tryWriteRope(rope, destination, endOfRoom)) [[likely]]
             return destination + length;
+    } else if (JSString* second = !rope->isSubstring() && !thirdPartOf(rope) ? secondPartOf(rope) : nullptr) {
+        const StringImpl* firstImpl = firstPartOf(rope)->tryGetValueImpl();
+        const StringImpl* secondImpl = second->tryGetValueImpl();
+        if (firstImpl && secondImpl)
+            return appendFlatString(appendFlatString(destination, *firstImpl), *secondImpl);
     }
     rope->resolveToBuffer(std::span { destination, length });
     return destination + length;
@@ -205,10 +208,7 @@ static ALWAYS_INLINE JSString* joinFewStrings(VM& vm, StringImpl* const* string,
                 end[unit] = source[unit];
         };
         if constexpr (std::is_same_v<CharacterType, Latin1Character>) {
-            if (length > sizeof(uint64_t))
-                memcpy(end, appended.span8().data(), length);
-            else
-                append(appended.span8().data());
+            copyIntoRoom(appended.span8().data(), length, end, std::to_address(buffer.end()) - end);
         } else if (appended.is8Bit())
             append(appended.span8().data());
         else if (length == 2)
@@ -275,7 +275,7 @@ static NEVER_INLINE JSString* tryJoinFewStrings(JSGlobalObject* globalObject, JS
 {
     static constexpr unsigned maxKeptStringUnits = 64;
     VM& vm = globalObject->vm();
-    static constexpr unsigned mostStrings = 16;
+    static constexpr unsigned mostStrings = 32;
     static constexpr unsigned mostUnits = 512;
     Butterfly& butterfly = *array->butterfly();
     unsigned count = butterfly.publicLength();
@@ -331,6 +331,11 @@ static ALWAYS_INLINE JSString* tryJoinFewStrings(JSGlobalObject* globalObject, J
 {
     if (!hasContiguous(array->indexingType()) && !hasInt32(array->indexingType())) [[unlikely]]
         return nullptr;
+    if (Butterfly& butterfly = *array->butterfly(); butterfly.publicLength()) {
+        JSValue first = butterfly.contiguous().data()[0].get();
+        if (first && first.isString() && asString(first)->isRope())
+            return nullptr;
+    }
     if (!separatorOrNull)
         return tryJoinFewStrings<true>(globalObject, array, ',');
     StringImpl* separator = separatorOrNull->tryGetValueImpl();
@@ -364,7 +369,7 @@ static ALWAYS_INLINE bool canJoinNestedList(JSArray* outer, JSValue element)
 static NEVER_INLINE JSString* tryJoinFewPrimitives(JSGlobalObject* globalObject, JSArray* array, std::span<const Latin1Character> separator)
 {
     static constexpr unsigned mostElements = 32;
-    static constexpr unsigned mostUnits = 256;
+    static constexpr unsigned mostUnits = 1024;
     static constexpr unsigned mostUnitsOfNumber = 32;
     static constexpr unsigned maxKeptStringUnits = 64;
     VM& vm = globalObject->vm();
@@ -386,12 +391,11 @@ static NEVER_INLINE JSString* tryJoinFewPrimitives(JSGlobalObject* globalObject,
         unsigned ropeLength = rope->length();
         if (!rope->is8Bit() || end > limit || ropeLength > static_cast<size_t>(limit - end))
             return false;
-        if (JSString* second = rope->isNonSubstringRope() && !thirdPartOf(rope) ? secondPartOf(rope) : nullptr) {
-            const StringImpl* firstImpl = firstPartOf(rope)->tryGetValueImpl();
-            const StringImpl* secondImpl = second->tryGetValueImpl();
-            if (firstImpl && secondImpl && firstImpl->is8Bit() && secondImpl->is8Bit()) {
-                hasRopePairs = true;
-                return append(firstImpl->span8()) && append(secondImpl->span8());
+        if (!rope->isSubstring()) {
+            if (Latin1Character* afterRope = tryWriteRopeOfFlatParts(uncheckedDowncast<JSRopeString>(rope), end, std::to_address(units.end()))) {
+                hasRopePairs |= !thirdPartOf(rope);
+                end = afterRope;
+                return true;
             }
         }
         if (!tryWriteRope(rope, end, std::to_address(units.end())))
@@ -488,9 +492,10 @@ static NEVER_INLINE JSString* tryJoinFewPrimitives(JSGlobalObject* globalObject,
     if (!impl) [[unlikely]]
         return nullptr;
     memcpySpan(copy, text);
-    JSString* joined = jsNontrivialString(vm, String { impl.releaseNonNull() });
-    if (!places.empty())
-        keepText(places, joined);
+    if (places.empty())
+        return jsNontrivialString(vm, String { impl.releaseNonNull() });
+    JSString* joined = jsShortString(vm, impl.releaseNonNull());
+    keepText(places, joined);
     return joined;
 }
 
@@ -1204,6 +1209,16 @@ JSC_DEFINE_JIT_OPERATION(operationAOTArraySearchOfAnyValue, EncodedJSValue, (Ins
     if (searched.isString() && startsInArray && isJSArray(receiver) && hasContiguous(asArray(receiver)->indexingType())) {
         JSArray* array = asArray(receiver);
         JSString* text = asString(searched);
+        if (fromIndex.isUndefined() && isCopyOnWrite(array->indexingMode()) && !JSCellButterfly::isOutsideHeap(array->butterfly())) {
+            if (const auto* storage = JSCellButterfly::fromButterfly(array->butterfly()); storage->perCellBit()) {
+                auto view = text->view(globalObject);
+                OPERATION_RETURN_IF_EXCEPTION(scope, encodedJSValue());
+                if (view->is8Bit()) {
+                    std::optional<unsigned> found = findInAtomListTable(*storage, view->span8());
+                    OPERATION_RETURN(scope, JSValue::encode(answersIndex ? jsNumber(found ? static_cast<int32_t>(*found) : -1) : jsBoolean(!!found)));
+                }
+            }
+        }
         unsigned textLength = text->length();
         unsigned length = array->butterfly()->publicLength();
         const WriteBarrier<Unknown>* elements = array->butterfly()->contiguous().data();

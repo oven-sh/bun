@@ -26,8 +26,10 @@ using Flags = OptionSet<ImageFlag>;
 static constexpr Flags refusesOriginals { ImageFlag::RefusesOriginalsBesideMocks };
 static constexpr Flags closed = refusesOriginals;
 static constexpr Flags runsModuleFromOutside = refusesOriginals | Flags { ImageFlag::AdmitsUnknownJavaScript, ImageFlag::LoadsModulesByName, ImageFlag::AllowsLibrarySource, ImageFlag::LetsGlobalObjectGo };
+static constexpr Flags runsText = refusesOriginals | Flags { ImageFlag::AdmitsUnknownJavaScript, ImageFlag::LoadsModulesByName, ImageFlag::LetsGlobalObjectGo };
 static constexpr Flags findsModulesByName = refusesOriginals | Flags { ImageFlag::LoadsModulesByName };
 static constexpr Flags loadsCodeFromOutside = runsModuleFromOutside | Flags { ImageFlag::LoadsCodeOutsideImage };
+static constexpr Flags showsWaysBetweenModuleObjects = refusesOriginals | Flags { ImageFlag::ShowsWaysBetweenModuleObjects };
 static constexpr Flags open = loadsCodeFromOutside;
 
 #define AOT_APPLY_EVALUATOR_TEXT R"IR(function f1 name="apply" parameters=[{type=anything}] results=[{type=anything}] {
@@ -271,6 +273,20 @@ static constexpr ASCIILiteral removesFromModuleCache = AOT_MAIN_OF_TWO_COMMONJS_
 }
 )IR" AOT_OTHER_COMMONJS_MODULE;
 
+#define AOT_TAKES_MAIN_MODULE_AS_VALUE(flagsOfMain) R"IR(module m0 path="/app/main.cjs" displayPath="main.cjs" kind=CommonJs flags=[)IR" flagsOfMain R"IR(] body=f0
+entry module=m0
+function f0 name="main" module=m0 )IR" AOT_COMMONJS_SIGNATURE R"IR(    v0 = ModuleBuiltin builtin=ModuleRequire module=m0
+    v1 = PropGet v0 key="main"
+    v2 = Builtin builtin=GlobalThis
+    v3 = PropGet v2 key="print" [isFreeName]
+    v4 = Call v3, -, v1
+    Return
+}
+)IR"_s
+
+static constexpr ASCIILiteral takesMainModuleAsFrontEndSays = AOT_TAKES_MAIN_MODULE_AS_VALUE("CachesEvaluationError, ReachesModuleObjects");
+static constexpr ASCIILiteral takesMainModuleBehindFrontEnd = AOT_TAKES_MAIN_MODULE_AS_VALUE("CachesEvaluationError");
+
 #define AOT_HOLDS_MOCK_OF_FILE(flagsOfVariable) R"IR(variable g0 name="exports" module=m1 declared={type=anything} initialization=Undefined
 variable g1 module=m1 declared={type=anything|absent} flags=[)IR" flagsOfVariable R"IR(]
 module m0 path="/main.js" displayPath="main.js" body=f0
@@ -474,6 +490,25 @@ static void testWhatIsDoneToModuleCacheLeavesTheProgramClosed()
     });
 }
 
+// Module.prototype._compile() runs any text, where the host has it.
+static bool moduleObjectsCompileText()
+{
+    const BuiltinTable& builtins = BuiltinTable::singleton();
+    BuiltinName compile = builtins.nameOf(byteCast<uint8_t>("_compile"_s.span()));
+    return compile && builtins.findOwnMember(Builtins::ModuleObject, compile);
+}
+
+static void testFrontEndAloneSaysWhetherWaysBetweenModuleObjectsAreShown()
+{
+    Flags withoutCodeFromOutside = moduleObjectsCompileText() ? runsText : findsModulesByName;
+    checkImageFlags({
+        { takesMainModuleAsFrontEndSays, (isHardenedBuild ? withoutCodeFromOutside : loadsCodeFromOutside) | showsWaysBetweenModuleObjects },
+        { takesMainModuleBehindFrontEnd, isHardenedBuild ? withoutCodeFromOutside : loadsCodeFromOutside },
+        { takesMainModuleAsFrontEndSays, withoutCodeFromOutside | showsWaysBetweenModuleObjects, { "exclude=CodeOutsideImage"_s } },
+        { takesMainModuleAsFrontEndSays, open | showsWaysBetweenModuleObjects, { "admit=Inspector"_s, "exclude=CodeOutsideImage"_s } },
+    });
+}
+
 static void testObfuscationIsAnotherFlag()
 {
     checkImageFlags({ { printsSum, closed | Flags { ImageFlag::IsObfuscated }, { "obfuscate"_s } } });
@@ -601,6 +636,7 @@ std::span<const NativeTest> closedWorldTests()
         { "closed-world/flags/loader-called-as-value-loads-by-name"_s, testLoaderCalledAsValueLoadsByName },
         { "closed-world/flags/load-by-name-in-library-function-leaves-the-program-closed"_s, testLoadByNameInLibraryFunctionLeavesTheProgramClosed },
         { "closed-world/flags/what-is-done-to-module-cache-leaves-the-program-closed"_s, testWhatIsDoneToModuleCacheLeavesTheProgramClosed },
+        { "closed-world/flags/front-end-alone-says-whether-ways-between-module-objects-are-shown"_s, testFrontEndAloneSaysWhetherWaysBetweenModuleObjectsAreShown },
         { "closed-world/flags/obfuscation-is-another-flag"_s, testObfuscationIsAnotherFlag },
         { "closed-world/flags/executable-refuses-originals-unless-a-variable-says-that-one-may-run"_s, testExecutableRefusesOriginalsUnlessVariableSaysThatOneMayRun },
         { "closed-world/flags/test-run-refuses-originals-only-beside-a-mock-of-a-file"_s, testTestRunRefusesOriginalsOnlyBesideMockOfFile },

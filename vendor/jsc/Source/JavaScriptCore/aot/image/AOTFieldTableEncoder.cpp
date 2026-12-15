@@ -154,7 +154,10 @@ public:
             m_entryOfFirstNameOfLastRow = 0;
 
         const uint32_t firstName = row[0].name;
-        uint32_t firstEntry = m_entryOfFirstNameOfLastRow > firstName ? m_entryOfFirstNameOfLastRow - firstName : 0;
+        // The last row was placed by all of its names, so what it passed over may still take this one.
+        constexpr uint32_t entriesLookedAtAgain = 4096;
+        uint32_t entriesInFront = firstName + entriesLookedAtAgain;
+        uint32_t firstEntry = m_entryOfFirstNameOfLastRow > entriesInFront ? m_entryOfFirstNameOfLastRow - entriesInFront : 0;
         for (;;) {
             if (firstEntry > maxFirstEntry)
                 return std::nullopt;

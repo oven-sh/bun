@@ -17,6 +17,7 @@
 namespace JSC { namespace AOT {
 
 class BuildContext;
+class MentionList;
 
 enum class LinkFailure : uint8_t {
     ProcessAddressInCode,
@@ -54,6 +55,7 @@ static_assert(static_cast<unsigned>(ConstantKind::ByteLiteral) + 1 == numberOfCo
 static constexpr uint16_t primaryEntry = 0;
 static constexpr uint16_t entryInFrontOfStub = 1;
 static constexpr uint16_t entryInFrontOfStubThatDoesTwoMoves = 2;
+static constexpr uint16_t firstShortMoveEntry = 3;
 static constexpr unsigned sizeOfMoveInFrontOfStub = isX86_64() ? 3 : 4;
 
 constexpr unsigned sizeOfHeadOfStub(uint16_t entry)
@@ -88,6 +90,11 @@ struct Relocation {
     uint32_t symbol;
 };
 static_assert(sizeof(Relocation) == 12);
+
+constexpr bool isShortNumberMove(const Relocation& relocation)
+{
+    return isARM64() && relocation.space == SymbolSpace::Number && relocation.entry >= firstShortMoveEntry;
+}
 
 struct RelocatableCode {
     Vector<uint8_t> bytes;
@@ -234,7 +241,12 @@ public:
     CCallHelpers::Label returnAddressOf(uint32_t call) const;
     void routeTransfersThroughEnd();
 
+    void setMentions(const MentionList& mentions) { m_mentions = &mentions; }
+#if CPU(ARM64)
+    void moveNumber(CodeSymbol, GPRReg dest);
+#else
     void moveNumber(CodeSymbol symbol, GPRReg dest) { append(m_jit.moveNumber32WithPatch(dest), RelocationKind::Number32, symbol); }
+#endif
     void emitNumber32(CodeSymbol);
 
     void moveInstanceAddress(CodeSymbol, GPRReg instance, GPRReg dest);
@@ -242,6 +254,10 @@ public:
     void loadInstanceDouble(CodeSymbol, GPRReg instance, FPRReg dest);
     void storeInstanceWord(CodeSymbol, InstanceWordWidth, GPRReg source, GPRReg instance);
     void storeInstanceDouble(CodeSymbol, FPRReg source, GPRReg instance);
+#if CPU(ARM64)
+    void loadInstanceHalfword(CodeSymbol, GPRReg instance, GPRReg dest);
+    void storeInstanceHalfword(CodeSymbol, GPRReg source, GPRReg instance);
+#endif
 #if CPU(X86_64)
     template<typename Functor>
     auto withInstanceWordAsOperand(CodeSymbol symbol, GPRReg instance, const Functor& functor)
@@ -315,6 +331,7 @@ private:
 
     ImageAssembler& m_jit;
     Vector<PendingRelocation, 32> m_pending;
+    const MentionList* m_mentions { nullptr };
 };
 
 [[nodiscard]] ALWAYS_INLINE bool applyRelocation(std::span<uint8_t> code, size_t bodyStart, const Relocation& relocation, size_t target)
@@ -333,9 +350,21 @@ ALWAYS_INLINE bool isFarInstanceWord([[maybe_unused]] int32_t distance)
 #endif
 }
 
+ALWAYS_INLINE bool needsLiteral(const Relocation& relocation, uint32_t target)
+{
+    if (relocation.space == SymbolSpace::InstanceWord)
+        return isFarInstanceWord(static_cast<int32_t>(target));
+    return isShortNumberMove(relocation) && target > std::numeric_limits<uint16_t>::max();
+}
+
 #if CPU(ARM64)
 static constexpr size_t reachOfReadOfFarInstanceWord = MacroAssembler::instanceWordDistanceReadReach;
 static constexpr size_t sizeOfDetourToFarInstanceWord = MacroAssembler::instanceWordDetourSize;
+
+constexpr uint32_t shortMoveRegister(const Relocation& relocation) { return relocation.entry - firstShortMoveEntry; }
+constexpr uint32_t encodeShortMove(const Relocation& relocation, uint32_t number) { return 0x52800000 | number << 5 | shortMoveRegister(relocation); }
+[[nodiscard]] JS_EXPORT_PRIVATE bool patchLiteralLoad(std::span<uint8_t> code, size_t site, const Relocation&, size_t literal);
+[[nodiscard]] JS_EXPORT_PRIVATE bool patchShortMoveDetour(std::span<uint8_t> code, size_t site, const Relocation&, size_t detour, uint32_t number);
 #else
 static constexpr size_t reachOfReadOfFarInstanceWord = 0;
 static constexpr size_t sizeOfDetourToFarInstanceWord = 0;
@@ -344,6 +373,8 @@ static constexpr size_t sizeOfDetourToFarInstanceWord = 0;
 [[nodiscard]] ALWAYS_INLINE bool applyRelocationReadingDistance([[maybe_unused]] std::span<uint8_t> code, [[maybe_unused]] size_t bodyStart, [[maybe_unused]] const Relocation& relocation, [[maybe_unused]] size_t placeOfDistance)
 {
 #if CPU(ARM64)
+    if (isShortNumberMove(relocation))
+        return patchLiteralLoad(code, bodyStart + relocation.offset, relocation, placeOfDistance);
     return MacroAssembler::readInstanceWordDistance(relocation.kind, code, bodyStart + relocation.offset, placeOfDistance);
 #else
     RELEASE_ASSERT_NOT_REACHED();
@@ -353,6 +384,8 @@ static constexpr size_t sizeOfDetourToFarInstanceWord = 0;
 [[nodiscard]] ALWAYS_INLINE bool applyRelocationThroughDetour([[maybe_unused]] std::span<uint8_t> code, [[maybe_unused]] size_t bodyStart, [[maybe_unused]] const Relocation& relocation, [[maybe_unused]] size_t detour, [[maybe_unused]] int32_t distance)
 {
 #if CPU(ARM64)
+    if (isShortNumberMove(relocation))
+        return patchShortMoveDetour(code, bodyStart + relocation.offset, relocation, detour, static_cast<uint32_t>(distance));
     return MacroAssembler::makeInstanceWordDistanceInDetour(relocation.kind, code, bodyStart + relocation.offset, detour, distance);
 #else
     RELEASE_ASSERT_NOT_REACHED();

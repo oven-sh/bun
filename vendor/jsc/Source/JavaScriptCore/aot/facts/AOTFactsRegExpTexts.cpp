@@ -51,6 +51,7 @@ static constexpr uint32_t operationsFromOneStart = 1 << 17;
 static constexpr uint64_t operationsInAllForEachOfModule = 4;
 static constexpr uint64_t operationsInAllOfSmallestModule = 8 * operationsFromOneStart;
 static constexpr uint64_t operationsMoreForBodyInStartOfProgram = 56 * operationsFromOneStart;
+static constexpr uint64_t operationsBehindTextFoundInStartOfProgram = 24 * operationsFromOneStart;
 static constexpr unsigned deepestCall = 256;
 static constexpr unsigned mostOpenRegions = 1024;
 static constexpr uint32_t valuesMadeRoomForAtPriceOfOneOperation = 16;
@@ -60,6 +61,8 @@ static constexpr uint32_t charactersGoneOverAtPriceOfOneOperation = 16;
 static constexpr uint64_t operationsForCharacterOfPatternThatIsMade = 2;
 static constexpr uint8_t timesThroughBlockWhileGoingBothWays = 4;
 static constexpr uint32_t operationsForBuiltinHandedRegExp = 1 << 10;
+static constexpr unsigned longestTextMatchedWithPatternMadeHere = 1;
+static constexpr int32_t mostMatchesWithPatternMadeHere = 4;
 static constexpr size_t mostBytesMade = 256 * MB;
 static constexpr PropertyOffset placeOfMarkOfWhatNobodyKnows = 0;
 
@@ -334,6 +337,7 @@ private:
     void givePrototypeTo(JSValue closure);
     bool isPatternMadeHere(JSValue value) const { return value.inherits<RegExpObject>() && asObject(value)->getDirect(*m_vm, m_markOfPatternMadeHere); }
     JSValue notePatternMadeHere(JSValue);
+    bool mayMatchPatternMadeHere(JSValue callee, JSValue thisValue, std::span<const JSValue> arguments);
     void noteHandedToCodeThatNobodyKnows(std::span<const JSValue> arguments);
     std::optional<bool> isOfType(JSValue, TypeID) const;
 
@@ -401,7 +405,7 @@ private:
     bool payForHoldersPassed(JSValue, JSObject* last = nullptr);
     JSValue noteMadeByBuiltin(JSValue, uint64_t charactersHanded);
     bool mayMatchWithoutEnd(RegExp*);
-    bool isAsRealmMadeIt(RegExpObject* pattern) { return pattern->structure() == m_realm->regExpStructure() && pattern->getLastIndex().isNumber() && m_realm.get()->regExpPrimordialPropertiesWatchpointSet().isStillValid(); }
+    bool isAsRealmMadeIt(RegExpObject* pattern) { return (pattern->structure() == m_realm->regExpStructure() || pattern->structure() == m_structureOfPatternsMadeHere.get()) && pattern->getLastIndex().isNumber() && m_realm.get()->regExpPrimordialPropertiesWatchpointSet().isStillValid(); }
     void noteThrown(Exception*);
     bool hasThrown(TopExceptionScope&);
     void letGoOfWhatWasThrown(TopExceptionScope&);
@@ -456,6 +460,7 @@ private:
     void end()
     {
         m_operationsLeftInAll = 0;
+        m_operationsSetAside = 0;
         m_isOver = true;
     }
 
@@ -467,6 +472,7 @@ private:
             , m_module(module)
             , m_operationsLeft(rehearsal.m_operationsLeft)
             , m_operationsLeftInAll(rehearsal.m_operationsLeftInAll)
+            , m_operationsSetAside(std::exchange(rehearsal.m_operationsSetAside, 0))
         {
             uint64_t left = rehearsal.m_isOver || !module ? 0 : rehearsal.m_operationsLeftInAllOfModules[module.index()];
             rehearsal.m_operationsLeftInAll = left;
@@ -476,9 +482,10 @@ private:
         ~StartThatDrawsOnModule()
         {
             if (m_module)
-                m_rehearsal.m_operationsLeftInAllOfModules[m_module.index()] = m_rehearsal.m_operationsLeftInAll;
+                m_rehearsal.m_operationsLeftInAllOfModules[m_module.index()] = m_rehearsal.m_operationsLeftInAll + m_rehearsal.m_operationsSetAside;
             m_rehearsal.m_operationsLeft = m_operationsLeft;
             m_rehearsal.m_operationsLeftInAll = m_rehearsal.m_isOver ? 0 : m_operationsLeftInAll;
+            m_rehearsal.m_operationsSetAside = m_rehearsal.m_isOver ? 0 : m_operationsSetAside;
         }
 
     private:
@@ -486,6 +493,7 @@ private:
         ModuleID m_module;
         uint32_t m_operationsLeft;
         uint64_t m_operationsLeftInAll;
+        uint64_t m_operationsSetAside;
     };
 
     JSValue execute(Activation&, const BodyValue&);
@@ -512,6 +520,9 @@ private:
     Strong<JSObject> m_absent;
     Strong<JSObject> m_whatMarksWhatNobodyKnows;
     JSValue m_regExpConstructor;
+    JSValue m_regExpPrototypeExec;
+    JSValue m_regExpPrototypeTest;
+    Strong<Structure> m_structureOfPatternsMadeHere;
     JSValue m_objectAssign;
     HashSet<JSCell*> m_functionsThatAskTheWorld;
     HashMap<JSCell*, OptionSet<GrowthOfWork>> m_workOfBuiltins;
@@ -553,6 +564,7 @@ private:
 
     uint32_t m_operationsLeft { 0 };
     uint64_t m_operationsLeftInAll { operationsFromOneStart };
+    uint64_t m_operationsSetAside { 0 };
     Vector<uint64_t> m_operationsInAllOfModules;
     Vector<uint64_t> m_operationsLeftInAllOfModules;
     bool m_isOver { false };
@@ -753,6 +765,8 @@ RehearsalOfRegExpTexts::RehearsalOfRegExpTexts(VM& vm, const Program& program, c
     }
     m_objectSetPrototypeOf = inRealmByToken("ObjectSetPrototypeOf"_s);
     m_arrayFrom = inRealmByToken("ArrayFrom"_s);
+    m_regExpPrototypeExec = inRealmByToken("RegExpPrototypeExec"_s);
+    m_regExpPrototypeTest = inRealmByToken("RegExpPrototypeTest"_s);
     for (auto [token, growth] : { std::pair { "ArrayPrototypeJoin"_s, GrowthOfWork::LaysTextBetweenPlaces }, std::pair { "StringPrototypeReplace"_s, GrowthOfWork::LaysTextOverFind }, std::pair { "StringPrototypeReplaceAll"_s, GrowthOfWork::LaysTextOverEveryFind }, std::pair { "JSONParse"_s, GrowthOfWork::MakesCellsOfCharactersHanded } })
         mark(std::span(&token, 1), growth);
     for (ASCIILiteral token : { "FunctionPrototypeCall"_s, "FunctionPrototypeApply"_s }) {
@@ -1200,9 +1214,26 @@ Identifier RehearsalOfRegExpTexts::privateNameOf(LayoutID layout, uint32_t field
 
 JSValue RehearsalOfRegExpTexts::notePatternMadeHere(JSValue made)
 {
-    if (made.inherits<RegExpObject>())
-        asObject(made)->putDirect(*m_vm, m_markOfPatternMadeHere, jsBoolean(true));
+    if (!made.inherits<RegExpObject>())
+        return made;
+    JSObject* pattern = asObject(made);
+    bool hasOrdinaryStructure = pattern->structure() == m_realm->regExpStructure();
+    pattern->putDirect(*m_vm, m_markOfPatternMadeHere, jsNumber(0));
+    if (hasOrdinaryStructure)
+        m_structureOfPatternsMadeHere.set(*m_vm, pattern->structure());
     return made;
+}
+
+bool RehearsalOfRegExpTexts::mayMatchPatternMadeHere(JSValue callee, JSValue thisValue, std::span<const JSValue> arguments)
+{
+    if ((callee != m_regExpPrototypeExec && callee != m_regExpPrototypeTest) || arguments.size() != 1 || !arguments[0].isString() || asString(arguments[0])->length() > longestTextMatchedWithPatternMadeHere)
+        return false;
+    JSObject* pattern = asObject(thisValue);
+    int32_t matches = pattern->getDirect(*m_vm, m_markOfPatternMadeHere).asInt32();
+    if (matches >= mostMatchesWithPatternMadeHere)
+        return false;
+    pattern->putDirect(*m_vm, m_markOfPatternMadeHere, jsNumber(matches + 1));
+    return true;
 }
 
 std::optional<bool> RehearsalOfRegExpTexts::isOfType(JSValue value, TypeID id) const
@@ -1303,12 +1334,15 @@ bool RehearsalOfRegExpTexts::noteTexts(std::span<const JSValue> arguments)
     uint16_t significant = ImageRegExp::significantFlags(*flagsOfText).toRaw();
     if (!m_seen.contains({ text, significant })) {
         uint64_t priceOfMaking = text.length() * operationsForCharacterOfPatternThatIsMade;
-        if (priceOfMaking > m_operationsLeftInAll) {
+        uint64_t left = m_operationsLeftInAll + m_operationsSetAside;
+        if (priceOfMaking > left) {
             m_callsOfRegExp.set(site, false);
             m_sawTextThatNobodyKnows = true;
             return false;
         }
-        m_operationsLeftInAll -= priceOfMaking;
+        left -= priceOfMaking;
+        m_operationsLeftInAll = m_goesThroughStartOfProgram ? std::min(left, operationsBehindTextFoundInStartOfProgram) : left;
+        m_operationsSetAside = left - m_operationsLeftInAll;
         m_seen.add({ text, significant });
         m_found.append(RegExpTextWorkedOut { text.isolatedCopy(), significant, knowsFlags });
     }
@@ -1495,7 +1529,7 @@ JSValue RehearsalOfRegExpTexts::call(JSValue callee, JSValue thisValue, std::spa
     if (isOfProgram && !arguments.empty() && (!isKnown(thisValue) || thisValue.isUndefined()) && std::ranges::none_of(arguments, [&](JSValue argument) { return isKnown(argument); }))
         return unknown();
     bool onlyHandsOn = m_handsOnItsReceiver.contains(callee.asCell());
-    if (!isOfProgram && !onlyHandsOn && callee != m_regExpConstructor && (isPatternMadeHere(thisValue) || std::ranges::any_of(arguments, [&](JSValue argument) { return isPatternMadeHere(argument); })))
+    if (!isOfProgram && !onlyHandsOn && callee != m_regExpConstructor && ((isPatternMadeHere(thisValue) && !mayMatchPatternMadeHere(callee, thisValue, arguments)) || std::ranges::any_of(arguments, [&](JSValue argument) { return isPatternMadeHere(argument); })))
         return unknown();
     if (!isOfProgram && (asksTheWorld(thisValue) || std::ranges::any_of(arguments, [&](JSValue argument) { return asksTheWorld(argument); }))) {
         noteHandedToCodeThatNobodyKnows(arguments);
@@ -2653,6 +2687,11 @@ JSValue RehearsalOfRegExpTexts::execute(Activation& activation, const BodyValue&
             return unknown();
         std::optional<bool> answer = isOfType(of, test.testedType());
         return answer ? jsBoolean(*answer) : unknown();
+    }
+    case Opcode::IsClosureOf: {
+        auto test = value.as<Opcode::IsClosureOf>();
+        JSValue of = operand(test.valueOperand());
+        return isKnown(of) ? jsBoolean(closureIn(of).function == test.function()) : unknown();
     }
     case Opcode::InstanceOf: {
         JSValue of = operand(value.operand(0));

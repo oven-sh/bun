@@ -164,6 +164,7 @@ struct CompiledProgram {
     LinkedFunctions functions;
     WTF::BitSet<numberOfEntries> entriesUsed;
     Vector<Typed::WalkNotes> notes;
+    Vector<Vector<Typed::CountedNote>> countedNotes;
     uint64_t instructionsOfWalkAndSweep { 0 };
     uint64_t instructionsOfEmitToEncode { 0 };
     UseOfCompileThreads useOfThreads;

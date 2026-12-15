@@ -37,6 +37,7 @@ JS_EXPORT_PRIVATE JSObject* withAllPropertiesInline(JSGlobalObject*, JSObject*);
 void defineDataProperty(Instance*, JSObject*, PropertyName, JSValue, PutPropertySlot&);
 bool tryDefineElementOfCompiledObject(Instance*, JSObject*, uint32_t index, JSValue);
 bool trySetElementOfCompiledObject(Instance*, JSObject*, uint32_t index, JSValue);
+bool tryDefineFirstElement(Instance*, JSObject*, uint32_t index, JSValue);
 JSValue getWithoutCaches(Instance*, JSValue base, const Identifier&, JSValue receiver);
 inline JSValue getWithoutCaches(Instance* instance, JSValue base, const Identifier& identifier) { return getWithoutCaches(instance, base, identifier, base); }
 

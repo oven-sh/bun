@@ -1,0 +1,89 @@
+# const list = []; list.push(make(1)); const rows = JSON.parse(JSON.stringify(list)); with make = i => ({ k: "abc"[i], v: i })
+# function f(rows) { let t = 0, n = 0; for (let i = 0; i < rows.length; i++) { const row = rows[i]; for (let j = 0; j < row.length; j++) { const x = row[j]; n += x.k.length; t += x.v; } } return t + n; }
+# The literal's objects stay with compiled code, so what JSON.parse() makes has not their layout. A list inside a list is no different.
+# RUN: walk f1 mechanisms=all
+# STATISTIC: UnescapedShapesDroppedForElements >= 1
+# CHECK-LABEL: code f1
+# CHECK-NOT: layouts=[L0]
+# CHECK: receiverIsNoObjectOfCompiledCode
+
+module m0 path="main.js" displayPath="main.js" body=f0
+entry module=m0
+data d0 root=Array{contents=anything} module=m0
+layout L0 module=m0 position=99 fields=[{key="k" declared={type=anything} flags=[IsRequired]}, {key="v" declared={type=undefined|number flags=[IsExpected]}}] place=99 ownFieldCount=2
+function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = NewClosure function=f1
+    v1 = Convert v0 declared={type=f1 flags=[IsFromCompiler]}
+    v2 = Builtin builtin=JSON
+    v3 = PropGet v2 key="parse"
+    v4 = Convert v3 declared={type=builtin(JSONParse) flags=[IsExpected]}
+    v5 = Builtin builtin=JSON
+    v6 = PropGet v5 key="stringify"
+    v7 = Convert v6 declared={type=builtin(JSONStringify) flags=[IsExpected]}
+    v8 = Data data=d0
+    v9 = NewClosure function=f2
+    v10 = Integer integer=1
+    v11 = Call v9, -, v10
+    v12 = PropGet v8 key="push"
+    v13 = Call v12, v8, v11 calleeKey="push" calleeName="list.push"
+    v14 = Call v7, v5, v8 calleeKey="stringify" calleeName="JSON.stringify"
+    v15 = Call v4, v2, v14 calleeKey="parse" calleeName="JSON.parse"
+    v16 = Convert v15 declared={type=undefined|null|Array<undefined|null|Array<undefined|null|L0>> flags=[IsExpected]}
+    v17 = Call v1, -, v16 calleeName="f"
+    Return v17
+}
+function f1 name="f" module=m0 position=132 flags=[HasExplicitName] length=1 thisType={type=anything} parameters=[{type=undefined|null|Array<undefined|null|Array<undefined|null|L0>> flags=[IsExpected]}] results=[{type=anything}] {
+  b0(v0: undefined|null|Array<undefined|null|Array<undefined|null|L0>>):
+    v1 = Integer
+    v2 = Convert v1 declared={type=number flags=[IsExpected]}
+    v3 = Integer
+    v4 = Convert v3 declared={type=number flags=[IsExpected]}
+    v5 = Integer
+    v6 = Convert v5 declared={type=i32 flags=[IsExpected]}
+    Jump -> next b1(v2, v4, v6)
+  b1(v7, v8, v9):
+    LoopHint
+    v11 = PropGet v0 key="length"
+    v12 = Less v9, v11
+    Branch v12 -> taken b2(), notTaken b6()
+  b2():
+    v13 = ElemGet v0, v9
+    v14 = Convert v13 declared={type=undefined|null|Array<undefined|null|L0> flags=[IsExpected]}
+    v15 = Integer
+    v16 = Convert v15 declared={type=i32 flags=[IsExpected]}
+    Jump -> next b3(v7, v8, v16)
+  b3(v17, v18, v19):
+    LoopHint
+    v21 = PropGet v14 key="length"
+    v22 = Less v19, v21
+    Branch v22 -> taken b4(), notTaken b5()
+  b4():
+    v23 = ElemGet v14, v19
+    v24 = PropGet v23 key="k"
+    v25 = PropGet v24 key="length"
+    v26 = Add v18, v25
+    v27 = Convert v26 declared={type=number flags=[IsExpected]}
+    v28 = PropGet v23 key="v"
+    v29 = Add v17, v28
+    v30 = Convert v29 declared={type=number flags=[IsExpected]}
+    v31 = Increment v19
+    v32 = Convert v31 declared={type=i32 flags=[IsExpected]}
+    Jump -> next b3(v30, v27, v32)
+  b5():
+    v33 = Increment v9
+    v34 = Convert v33 declared={type=i32 flags=[IsExpected]}
+    Jump -> next b1(v17, v18, v34)
+  b6():
+    v35 = Add v7, v8
+    Return v35
+}
+function f2 module=m0 position=61 kind=Arrow length=1 thisType={type=anything} parameters=[{type=number flags=[IsExpected]}] results=[{type=anything}] {
+  b0(v0: number):
+    v1 = String string="abc"
+    v2 = ElemGet v1, v0
+    v3 = NewObject -, v2 layout=L0 fields=[0]
+    PropDefine v3, v0 key="v"
+    v5 = FinishObject v3
+    Return v5
+}

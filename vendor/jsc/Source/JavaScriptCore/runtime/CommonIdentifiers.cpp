@@ -22,6 +22,7 @@
 #include "CommonIdentifiers.h"
 
 #include "BuiltinNames.h"
+#include "AOTEngineNames.h"
 #include "IdentifierInlines.h"
 #include <wtf/TZoneMallocInlines.h>
 
@@ -29,8 +30,8 @@ namespace JSC {
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(CommonIdentifiers);
 
-#define INITIALIZE_PROPERTY_NAME(name) , name(Identifier::fromString(vm, #name ""_s))
-#define INITIALIZE_KEYWORD(name) , name##Keyword(Identifier::fromString(vm, #name ""_s))
+#define INITIALIZE_PROPERTY_NAME(name) , name(AOT::identifierOfEngineName(vm, AOT::EngineName::Property_##name, #name ""_s))
+#define INITIALIZE_KEYWORD(name) , name##Keyword(AOT::identifierOfEngineName(vm, AOT::EngineName::Keyword_##name, #name ""_s))
 #define INITIALIZE_PRIVATE_NAME(name) , name##PrivateName(m_builtinNames->name##PrivateName())
 #define INITIALIZE_SYMBOL(name) , name##Symbol(m_builtinNames->name##Symbol())
 #define INITIALIZE_PRIVATE_FIELD_NAME(name) , name##PrivateField(Identifier::fromString(vm, "#" #name ""_s))

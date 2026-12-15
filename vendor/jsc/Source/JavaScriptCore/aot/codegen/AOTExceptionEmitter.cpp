@@ -9,6 +9,7 @@
 #if ENABLE(AOT)
 
 #include "AOTCallSiteTable.h"
+#include "AOTCaughtValues.h"
 #include "AOTCodeRecords.h"
 #include "AOTInliningAcrossFiles.h"
 #include "AOTRuntimeCallEmitter.h"
@@ -36,6 +37,7 @@ ExceptionEmitter::ExceptionEmitter(CodeGenerator& generator)
 
     Vector<BlockID, 8> blocksThatThrowIntoHandlers;
     findValuesCaughtByCleanups(blocksThatThrowIntoHandlers);
+    findHandlersThatSeeNothing();
     for (BlockID id : blocksThatThrowIntoHandlers) {
         BlockID handler = handlerOf(id);
         if (!handler)
@@ -185,6 +187,156 @@ void ExceptionEmitter::findCleanupsThatKeepException()
     }
 }
 
+ExceptionEmitter::UseOfCaughtValues ExceptionEmitter::useOfCaughtValuesInHandler(BlockID handler) const
+{
+    const Block& block = m_code.at(handler);
+    TerminatorKind kind = block.terminator.kind;
+    bool isThrow = kind == TerminatorKind::Throw || kind == TerminatorKind::Rethrow;
+    bool leavesFunction = isThrow && !handlerOf(handler);
+    bool isThrown = false;
+    bool hasOtherUses = false;
+    size_t numberOfCaughtValues = 0;
+    std::span<const ValueID> values = m_code.valuesOf(handler);
+    for (ValueID value : values) {
+        if (opcodeOf(value) != Opcode::CatchValue && opcodeOf(value) != Opcode::CatchException)
+            break;
+        ++numberOfCaughtValues;
+        uint32_t numberOfThrows = 0;
+        if (leavesFunction) {
+            block.terminator.forEachOperand([&](ValueID operand, uint32_t) {
+                numberOfThrows += operand == value;
+            });
+        }
+        isThrown |= !!numberOfThrows;
+        hasOtherUses |= m_code.useCountOf(value) != numberOfThrows;
+    }
+    if (!hasOtherUses)
+        return isThrown ? UseOfCaughtValues::ThrownOutOfFunction : UseOfCaughtValues::None;
+
+    std::span<const ValueID> caughtValues = values.first(numberOfCaughtValues);
+    bool isSeen = false;
+    auto noteUse = [&](ValueID operand, uint32_t) {
+        isSeen |= operand && std::ranges::contains(caughtValues, definitionOf(operand));
+    };
+    for (ValueID value : values.subspan(numberOfCaughtValues)) {
+        if (opcodeOf(value) != Opcode::NewSuppressedError)
+            m_code.at(value).forEachOperand(noteUse);
+    }
+    if (!isThrow)
+        block.terminator.forEachOperand(noteUse);
+    return isSeen ? UseOfCaughtValues::Seen : UseOfCaughtValues::NotKnown;
+}
+
+void ExceptionEmitter::findHandlersThatSeeNothing()
+{
+    // What a suspended function caught may be thrown at whoever resumes it.
+    if (functionSuspends())
+        return;
+    auto noteThatHandlerSeesNothing = [&](BlockID handler, bool throwsOutOfFunction) {
+        if (handlerTypeOf(handler) == HandlerType::Finally)
+            m_handlersThatThrowUnseen.set(handler.index());
+        else if (!throwsOutOfFunction)
+            m_handlersThatDropUnseen.set(handler.index());
+    };
+    Vector<BlockID, 8> handlers;
+    forEachReachedBlock([&](BlockID id, const Block& block) {
+        if (!block.isHandlerBlock() || handlerTypeOf(id) == HandlerType::SynthesizedCatch)
+            return;
+        switch (useOfCaughtValuesInHandler(id)) {
+        case UseOfCaughtValues::None:
+            noteThatHandlerSeesNothing(id, false);
+            return;
+        case UseOfCaughtValues::ThrownOutOfFunction:
+            noteThatHandlerSeesNothing(id, true);
+            return;
+        case UseOfCaughtValues::Seen:
+            return;
+        case UseOfCaughtValues::NotKnown:
+            handlers.append(id);
+            return;
+        }
+    });
+    if (handlers.isEmpty())
+        return;
+
+    // What is caught is used nowhere but in blocks that a handler leads to.
+    Vector<BlockID, 16> blocksBehindHandlers;
+    BitVector isBehindHandler;
+    auto addBlock = [&](BlockID id) {
+        if (m_code.isReached(id) && !isBehindHandler.set(id.index()))
+            blocksBehindHandlers.append(id);
+    };
+    for (BlockID handler : handlers)
+        addBlock(handler);
+    for (size_t index = 0; index < blocksBehindHandlers.size(); ++index) {
+        m_code.forEachEdgeOf(blocksBehindHandlers[index], [&](EdgeID, const Edge& edge) {
+            addBlock(edge.to);
+        });
+    }
+
+    CaughtValues caught;
+    for (BlockID id : blocksBehindHandlers) {
+        const Block& block = m_code.at(id);
+        for (ValueID value : m_code.valuesOf(id)) {
+            const Operation& operation = m_code.at(value);
+            operation.forEachOperand([&](ValueID operand, uint32_t) {
+                if (!operand)
+                    return;
+                if (operation.opcode == Opcode::NewSuppressedError)
+                    caught.noteFlow(definitionOf(operand), value);
+                else
+                    caught.noteUse(definitionOf(operand));
+            });
+        }
+        TerminatorKind kind = block.terminator.kind;
+        bool isThrow = kind == TerminatorKind::Throw || kind == TerminatorKind::Rethrow;
+        BlockID handler = isThrow ? handlerOf(id) : BlockID();
+        block.terminator.forEachOperand([&](ValueID operand, uint32_t) {
+            if (!operand)
+                return;
+            if (!isThrow) {
+                caught.noteUse(definitionOf(operand));
+                return;
+            }
+            if (!handler) {
+                caught.noteThrowOutOfFunction(definitionOf(operand));
+                return;
+            }
+            for (ValueID value : m_code.valuesOf(handler)) {
+                if (opcodeOf(value) != Opcode::CatchValue && opcodeOf(value) != Opcode::CatchException)
+                    break;
+                caught.noteFlow(definitionOf(operand), value);
+            }
+        });
+        m_code.forEachEdgeOf(id, [&](EdgeID, const Edge& edge) {
+            std::span<const ValueID> arguments = edge.arguments();
+            if (arguments.empty())
+                return;
+            std::span<const ValueID> parameters = m_code.at(edge.to).parameters();
+            for (size_t i = 0; i < arguments.size(); ++i) {
+                if (i < parameters.size())
+                    caught.noteFlow(definitionOf(arguments[i]), parameters[i]);
+                else
+                    caught.noteUse(definitionOf(arguments[i]));
+            }
+        });
+    }
+    caught.finish();
+
+    for (BlockID handler : handlers) {
+        bool onlyThrowsAgain = true;
+        bool throwsOutOfFunction = false;
+        for (ValueID value : m_code.valuesOf(handler)) {
+            if (opcodeOf(value) != Opcode::CatchValue && opcodeOf(value) != Opcode::CatchException)
+                break;
+            onlyThrowsAgain &= caught.isOnlyThrownAgain(value);
+            throwsOutOfFunction |= caught.isThrownOutOfFunction(value);
+        }
+        if (onlyThrowsAgain)
+            noteThatHandlerSeesNothing(handler, throwsOutOfFunction);
+    }
+}
+
 bool ExceptionEmitter::isCaughtByCleanup(ValueID value) const
 {
     return m_valuesCaughtByCleanups.get(definitionOf(value).index());
@@ -215,6 +367,13 @@ HandlerType ExceptionEmitter::handlerTypeOf(BlockID handler) const
     return keepsException(handler) ? HandlerType::Finally : handlerTypeByOperations(handler);
 }
 
+HandlerType ExceptionEmitter::recordedHandlerTypeOf(BlockID handler) const
+{
+    if (m_handlersThatDropUnseen.get(handler.index()))
+        return HandlerType::SynthesizedCatch;
+    return m_handlersThatThrowUnseen.get(handler.index()) ? HandlerType::SynthesizedFinally : handlerTypeOf(handler);
+}
+
 void ExceptionEmitter::attachLandingPad(const OperationContext& context, Machine::PatchOperation* patch, uint32_t site, bool mayReturn)
 {
     const Edge* handler = context.handler();
@@ -233,7 +392,7 @@ void ExceptionEmitter::attachLandingPad(const OperationContext& context, Machine
     patch->clobberLateOnSuccessor(landingPadSuccessor, emitter<RuntimeCallEmitter>().registersClobberedByCalls());
     patch->effects.terminal = true;
 
-    patch->setGenerator([records = &m_records.exceptions, siteGenerator = patch->generator(), site, landingPadNumber = landingPad.indexInRecords, landingPadSuccessor, type = landingPad.type, mayReturn](CCallHelpers& jit, const Machine::PatchParameters& params) {
+    patch->setGenerator([records = &m_records.exceptions, siteGenerator = patch->generator(), site, landingPadNumber = landingPad.indexInRecords, landingPadSuccessor, type = recordedHandlerTypeOf(handler->to), mayReturn](CCallHelpers& jit, const Machine::PatchParameters& params) {
         siteGenerator->run(jit, params);
         std::span<MacroAssembler::Label* const> labels = params.successorLabels();
         if (mayReturn && !params.fallsThroughToSuccessor(0)) {

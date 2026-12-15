@@ -624,6 +624,46 @@ static NEVER_INLINE TypeID finishedSecondCounterType(TypeArena& types, const Cod
     return isProven ? narrowed.type : shown;
 }
 
+static std::optional<Vector<ValueID, 2>> findStartsOfSecondCounter(const TypeArena& types, const Code& code, const Operation& narrowed)
+{
+    ValueID test = narrowed.testOperand();
+    if (!test || code.at(test).numberOfOperands() != 2)
+        return std::nullopt;
+    std::optional<SecondCounter> second = secondCounterNarrowed(types, code, narrowed, narrowed.valueOperand(), test);
+    if (!second)
+        return std::nullopt;
+    auto isInteger = [&](ValueID value) {
+        return code.at(valueBehindNamesInWalk(code, value)).opcode == Opcode::Integer;
+    };
+    ValueID bound = code.at(test).operand(1 - (narrowed.operandIndex() & 1));
+    const Operation& limit = code.at(bound);
+    bool mayBeGreatestInt32 = limit.representation == Representation::Int32 && limit.type && types.at(limit.type).isInteger() && types.at(limit.type).integers.maximum >= std::numeric_limits<int32_t>::max();
+    if (!isInteger(bound) && (!second->counterRises || !mayBeGreatestInt32))
+        return std::nullopt;
+    BlockID head = code.blockOf(second->stepped);
+    if (code.blockOf(second->counter) != head)
+        return std::nullopt;
+    size_t placeOfStepped = code.at(head).placeOfParameter(second->stepped);
+    size_t placeOfCounter = code.at(head).placeOfParameter(second->counter);
+    Vector<ValueID, 2> starts;
+    for (EdgeID edge = code.at(head).firstEdgeIn(); edge; edge = code.at(edge).nextInto()) {
+        std::span<const ValueID> arguments = code.at(edge).arguments();
+        if (std::max(placeOfStepped, placeOfCounter) >= arguments.size() || !arguments[placeOfStepped] || !arguments[placeOfCounter])
+            return std::nullopt;
+        std::optional<Range> steps = findStepsFrom(code, types, arguments[placeOfStepped], second->stepped, StepsAreExact::AsAssumed);
+        std::optional<Range> counted = findStepsFrom(code, types, arguments[placeOfCounter], second->counter, StepsAreExact::AsAssumed);
+        if (steps && counted) {
+            if (!steps->isSubsetOf(second->steps) || (second->counterRises ? counted->minimum <= 0 : counted->maximum >= 0))
+                return std::nullopt;
+            continue;
+        }
+        if (!isInteger(arguments[placeOfCounter]))
+            return std::nullopt;
+        starts.append(arguments[placeOfStepped]);
+    }
+    return starts;
+}
+
 template<typename Record>
 static TypeID typeOfNarrowedRecordInWalk(const TypingContext& context, const Code& code, const Record& narrowed, ValueID value, ValueID test, BlockID block)
 {
@@ -1655,6 +1695,10 @@ ALWAYS_INLINE_INTO_OTHER_FILES void Walker::holdVariableOfAnotherFileStoredFirst
     TypeID held = m_positionsOfBuild->variable(TypeLevel::Proven, variable);
     if (!held)
         return;
+    Type known = m_types.at(held);
+    bool isKnownInteger = known.isInteger() && known.integers.isSingleValue();
+    if (isKnownInteger && facts().linked().variables[variable.index()].everyWriterIsKnown && !checksProofs())
+        return;
     Draft read(Opcode::GetModuleVariable, m_origin);
     read.setVariable(variable);
     chooseConservativeFields(read);
@@ -2314,7 +2358,8 @@ void Walker::checkProofOfRecord(ValueID record, const Draft& draft, TypeID prove
     uint32_t numberChecked = numberOfProofsChecked(source);
     if (withoutProof.type() != proven)
         checkProof(Reference::value(record), withoutProof, source, draft.origin());
-    if (numberChecked == numberOfProofsChecked(source) && readsThatHandOverWhatLies.contains(draft.opcode))
+    bool readsGetterSetter = draft.opcode == Opcode::GetAssignedMember && draft.readsGetterSetter();
+    if (numberChecked == numberOfProofsChecked(source) && readsThatHandOverWhatLies.contains(draft.opcode) && !readsGetterSetter)
         checkThatReadGivesValue(Reference::value(record), source, draft.origin());
 }
 
@@ -2449,6 +2494,12 @@ void Walker::forEachValueThatTypeShownLeansOn(ValueID id, NOESCAPE const Invocab
     }
     if (ValueID behind = record.operand(0))
         functor(behind);
+    if (m_dropsChecksOfProofs && record.opcode == Opcode::Narrowed && record.narrowsWithCounter()) {
+        if (auto starts = findStartsOfSecondCounter(m_types, m_code, record)) {
+            for (ValueID start : *starts)
+                functor(start);
+        }
+    }
     if (ValueID test = record.opcode == Opcode::Narrowed ? record.testOperand() : ValueID()) {
         for (ValueID operand : m_code.at(test).operands()) {
             if (operand)
@@ -2549,6 +2600,15 @@ ALWAYS_INLINE_INTO_OTHER_FILES TypeID Walker::computeTypeShown(ValueID id)
         return passed ? m_types.withPrimitives(passed, emptyWord) : ofValue;
     }
     ValueID testID = record.opcode == Opcode::Narrowed ? record.testOperand() : ValueID();
+    if (m_dropsChecksOfProofs && testID && record.narrowsWithCounter() && m_types.isSubset(ofValue, m_code.at(behind).type)) {
+        std::optional<Vector<ValueID, 2>> starts = findStartsOfSecondCounter(m_types, m_code, record);
+        bool startsAreShown = starts && std::ranges::all_of(*starts, [&](ValueID start) {
+            TypeID type = shown(start);
+            return type && m_types.isSubset(type, m_code.at(start).type);
+        });
+        if (startsAreShown && finishedSecondCounterType(m_types, m_code, record) == record.type)
+            return m_types.intersectionOf(ofValue, record.type);
+    }
     if (!testID || record.narrowsHolderOfOperand() || record.narrowsOtherResultOfOperand() || record.narrowsTermOfOperand())
         return ofValue;
     const Operation& test = m_code.at(testID);
@@ -3786,6 +3846,11 @@ Representation Walker::formOfParameter(TypeID type, std::span<const Representati
     auto isIntegerForm = [](Representation argument) {
         return argument == Representation::Int32 || argument == Representation::Int64;
     };
+    auto isOptionalInteger = [](Representation argument) {
+        return argument == Representation::OptionalInt64;
+    };
+    if (form == Representation::OptionalInt64 && has(Mechanism::UnboxedNumbers) && isInLoop() && std::ranges::all_of(arguments, isOptionalInteger))
+        return form;
     if (form == Representation::OptionalInt64 && has(Mechanism::UnboxedNumbers) && std::ranges::any_of(arguments, isIntegerForm) && (std::ranges::contains(arguments, Representation::OptionalInt64) || !m_types.at(type).integers.isSubsetOf(Range::int32())))
         return form;
     if (numberRepresentations.contains(form) || optionalRepresentations.contains(form))
@@ -3935,6 +4000,18 @@ Reference Walker::convert(Reference reference, Representation wanted, Origin ori
         return made;
     Reference asHandedIn = reference;
     Representation held = representationOf(reference);
+    static constexpr RepresentationSet formsOfUnboxedNumbers { Representation::Int32, Representation::Int64, Representation::Double };
+    if (held == Representation::JSValue && formsOfUnboxedNumbers.contains(wanted)) {
+        for (Representation form : { Representation::Int32, Representation::Int64 }) {
+            Reference integer = findConversionMade(*this, reference, form);
+            if (!integer || !isLegalRepresentation(m_types, typeOf(integer), wanted) || (m_numberOfLoopsThatMayBeLeft < m_openLoops.size() && !isInvariantInLoop(m_numberOfLoopsThatMayBeLeft, integer)))
+                continue;
+            Reference converted = convert(integer, wanted, origin);
+            if (converted)
+                noteConversionMade(*this, asHandedIn, wanted, converted);
+            return converted;
+        }
+    }
     ConversionInSteps path;
     if (held != Representation::Unchosen)
         path = findConversionInSteps(m_types, typeOf(reference), held, wanted);
@@ -4114,11 +4191,28 @@ void Walker::convertOperands(DraftType& draft)
         }
         return false;
     };
+    auto isInvariantIntegerBesideDouble = [&](uint32_t operandIndex) {
+        if constexpr (requires { draft.opcode; }) {
+            if (m_openLoops.isEmpty() || numberOfOperands != 2 || !allRelations.contains(draft.opcode) || draft.form() != OperatorForm::Numbers)
+                return false;
+            Reference side = draft.operand(operandIndex);
+            Reference other = draft.operand(1 - operandIndex);
+            if (!side || !side.isValue() || !other || !other.isRecord() || forms[operandIndex] == Representation::OptionalInt64)
+                return false;
+            Representation held = representationOf(side);
+            Representation heldBeside = representationOf(other);
+            if ((held != Representation::Int32 && held != Representation::Int64) || (heldBeside != Representation::Double && heldBeside != Representation::OptionalDouble))
+                return false;
+            return m_types.at(typeOf(side)).isInteger() && isInvariantInLoop(m_openLoops.size() - 1, side);
+        }
+        return false;
+    };
     for (uint32_t operandIndex = 0; operandIndex < numberOfOperands; ++operandIndex) {
         bool isHoisted = !comparesRawDoubles && isInvariantOptionalNumber(operandIndex);
         if (isHoisted)
             count(StatisticID::OptionalOperandsHoisted);
-        Representation wanted = comparesRawDoubles && representationOf(draft.operand(operandIndex)) != Representation::OptionalDouble ? Representation::Double : isHoisted ? Representation::OptionalDouble : forms[operandIndex];
+        bool comparesAsDouble = (comparesRawDoubles && representationOf(draft.operand(operandIndex)) != Representation::OptionalDouble) || isInvariantIntegerBesideDouble(operandIndex);
+        Representation wanted = comparesAsDouble ? Representation::Double : isHoisted ? Representation::OptionalDouble : forms[operandIndex];
         if (!hasRegister(wanted))
             continue;
         Reference operand = draft.operand(operandIndex);
@@ -4777,6 +4871,7 @@ Reference Walker::build(Draft&& draft, const Effects* foundByCaller)
     bool isIgnoredArrayStore = false;
     bool endsNoGuard = false;
     bool isFirstStep = false;
+    bool isStoreThatRunsNoCode = false;
     std::optional<UndoableStore> undoableStoreOfSlot;
     if (!hasNoEffects) {
         switch (draft.opcode) {
@@ -4784,6 +4879,11 @@ Reference Walker::build(Draft&& draft, const Effects* foundByCaller)
         case Opcode::PutSlotOrAdd:
             if (!testsItsOwnGuess(draft))
                 addEffectsOfStoringNothing(*this, membersOf(m_types, draft.receivers()), draft.key(), typeOf(draft.valueOperand()), effects);
+            else
+                isStoreThatRunsNoCode = narrowEffectsOfStoreThatRunsNoCode(*this, draft, effects);
+            break;
+        case Opcode::PropSet:
+            isStoreThatRunsNoCode = !draft.isFreeName() && narrowEffectsOfStoreThatRunsNoCode(*this, draft, effects);
             break;
         case Opcode::GetPropertyOfHeir:
         case Opcode::PutPropertyOfHeir:
@@ -5033,11 +5133,12 @@ Reference Walker::build(Draft&& draft, const Effects* foundByCaller)
         return { };
     }
     ValueID id = m_code.append(m_block, draft, proven, hasNoEffects ? EffectTraits() : EffectTraits(effects));
+    m_readsHoleAsNaN |= draft.opcode == Opcode::GetArrayElement && draft.readsHoleAsNaN();
     if (m_inputs.options.checksEffects && m_operationWritesWhatTurnHasMade && !hasNoEffects && !effects.mayBeRunAgainUnseen()) [[unlikely]]
         m_code.noteThatOperationWritesWhatTurnHasMade(id);
     if (m_inputs.options.verifiesCode) [[unlikely]]
         noteOperationBuiltWhereCodeIsVerified(id, draft);
-    if (m_inputs.options.checksEffects && (foundByCaller || endsNoGuard || opcodesWhoseEffectsAreFoundByWalk.contains(draft.opcode))) [[unlikely]] {
+    if (m_inputs.options.checksEffects && (foundByCaller || endsNoGuard || isStoreThatRunsNoCode || opcodesWhoseEffectsAreFoundByWalk.contains(draft.opcode))) [[unlikely]] {
         Effects believed = effects;
         if (endsNoGuard)
             believed.writes.remove(AbstractHeapSet { AbstractHeap::MemberGuards });
@@ -8222,17 +8323,27 @@ bool Walker::isWhatHeadNamesForHandler(size_t frameIndex, ValueID argument, Refe
         return read;
     };
     auto joinsNamesOf = [&](ValueID joined, ValueID named) {
-        if (m_code.isConstant(joined) || m_code.at(joined).opcode != Opcode::Parameter)
-            return false;
-        const Block& block = m_code.at(m_code.blockOf(joined));
-        EdgeID edge = block.firstEdgeIn();
-        if (!edge || block.isEntry || block.isLoopHead || block.isHandlerBlock())
-            return false;
-        uint32_t place = block.placeOfParameter(joined);
-        for (; edge; edge = m_code.at(edge).nextInto()) {
-            std::span<const ValueID> arguments = m_code.at(edge).arguments();
-            if (place >= arguments.size() || !arguments[place] || behindNamesAndChecks(arguments[place]) != named)
+        Vector<ValueID, 8> pending { joined };
+        HashSet<ValueID> joins;
+        while (!pending.isEmpty()) {
+            ValueID value = pending.takeLast();
+            if (value == named)
+                continue;
+            if (!value || m_code.isConstant(value) || m_code.at(value).opcode != Opcode::Parameter)
                 return false;
+            if (!joins.add(value).isNewEntry)
+                continue;
+            const Block& block = m_code.at(m_code.blockOf(value));
+            EdgeID edge = block.firstEdgeIn();
+            if (!edge || block.isEntry || block.isLoopHead || block.isHandlerBlock())
+                return false;
+            uint32_t place = block.placeOfParameter(value);
+            for (; edge; edge = m_code.at(edge).nextInto()) {
+                std::span<const ValueID> arguments = m_code.at(edge).arguments();
+                if (place >= arguments.size() || !arguments[place])
+                    return false;
+                pending.append(behindNamesAndChecks(arguments[place]));
+            }
         }
         return true;
     };
@@ -8493,6 +8604,7 @@ static bool comesRoundAsNarrowReference(Walker& walker, BlockID inputHead, uint3
     const BodyIndex& index = walker.currentBodyIndex();
     LoopID loop = index.loopOf(inputHead);
     ValueID parameter = index.block(inputHead).parameter(position);
+    RepresentationContext context { walker.program(), walker.plan(), walker.types(), walker.unit() };
     bool isRead = false;
     for (const BodyIncomingEdge& edge : walker.incomingEdgesOf(index, inputHead)) {
         if (!index.isInLoop(edge.from, loop))
@@ -8504,6 +8616,8 @@ static bool comesRoundAsNarrowReference(Walker& walker, BlockID inputHead, uint3
         if (next == parameter)
             continue;
         if (index.isParameter(next) || index.opcodeOf(next) != Opcode::PropGet)
+            return false;
+        if (representationStoredInSlot(context, index.value(next).key(), types.at(type).layouts) == Representation::JSValue)
             return false;
         isRead = true;
     }
@@ -8667,8 +8781,15 @@ void Walker::enterLoopHead(BlockID inputHead)
     if (!mergedObjects.isEmpty())
         dropIncompleteMergedObjects(mergedObjects, fieldsThatComeRound);
 
+    if (has(Mechanism::LoopInvariants))
+        readCharactersInFrontOfLoop(*this, inputHead, preview.effects);
+    if (m_hasFailed || isUnreachable())
+        return;
+
     BlockID head = m_code.addBlock(BlockRole::Ordinary, frequency);
     m_code.setLoopMarks(head, !m_coldCopyDepth, true);
+    if (isLargeLoopBuiltForOneKind(currentBodyIndex(), currentBodyIndex().loopOf(inputHead)))
+        m_code.setTestsEveryRow(head);
     Vector<ValueID, 8> parameters;
     for (uint32_t index = 0; index < numberOfParameters; ++index) {
         TypeID type = preview.typesOfParameters[index];
@@ -9377,7 +9498,7 @@ template<Opcode known> bool Walker::walkThroughChainOf(const BodyValue& walked)
     }
     if (!isBuilt && m_explainsClosedAccessesTo) [[unlikely]]
         explainClosedAccess(*this, value, *m_explainsClosedAccessesTo);
-    if (effectRuleOf(known) == EffectRule::Operator && !isBuilt && !m_versionedLoops.isEmpty() && askValueBesideNumberForNumber(value))
+    if (effectRuleOf(known) == EffectRule::Operator && !isBuilt && (!m_versionedLoops.isEmpty() || walksSpecializedBody()) && askValueBesideNumberForNumber(value))
         isBuilt = has(Mechanism::TypedOperations) && buildTypedOperation(*this, value);
     if (!isBuilt)
         isBuilt = buildOperatorBesideOneNumber(*this, value) || buildAccessByIndexOffExpectedView(*this, value) || buildReadByIndexOffAnyBase(*this, value) || askPlainVectorBehindRow(*this, value);
@@ -9999,6 +10120,7 @@ void Walker::walkOperation(const BodyValue& value)
         noteClosuresThatAllocationAloneTakes(value);
     }
     SetForScope valueBeingWalked(m_valueBeingWalked, value.id());
+    uint32_t firstRecordOfOperation = m_code.numberOfValues();
     FunctionID function = currentFunction();
     uint32_t numberThatMayEnterByValueInFront = m_numberOfOperationsBuiltThatMayEnterByValue;
     auto leaveAnythingWhereOperationMayEnterByValue = makeScopeExit([&] {
@@ -10072,6 +10194,8 @@ void Walker::walkOperation(const BodyValue& value)
         walkReadTypedByLink(value, steps, function, numberThatMayEnterByValueInFront);
         if (value.opcode() == Opcode::ElemGet && !isUnreachable() && !hasFailed())
             prefetchElementsAhead(*this, value);
+        if (checksProofs()) [[unlikely]]
+            checkClaim(value, function, firstRecordOfOperation);
         return;
     }
 
@@ -10081,6 +10205,60 @@ void Walker::walkOperation(const BodyValue& value)
         materializeOperandsAndWalk(value, steps, function, numberThatMayEnterByValueInFront);
     else
         walkMaterializedOperation(value, steps, function, numberThatMayEnterByValueInFront, false, false);
+    if (checksProofs()) [[unlikely]]
+        checkClaim(value, function, firstRecordOfOperation);
+}
+
+/** A call that is awaited, returned or iterated over may have been answered by what its taker makes of it. */
+static bool isOnlyTakenWhole(const BodyIndex& index, ValueID value, bool isInCopy)
+{
+    std::optional<BodyUser> user = index.onlyUser(value);
+    while (user && user->kind == BodyUseKind::Operand && opcodesThatStateTypes.contains(index.opcodeOf(user->value)))
+        user = index.onlyUser(user->value);
+    if (!user)
+        return false;
+    static constexpr OpcodeSet takers { Opcode::Await, Opcode::IteratorOpen };
+    if (user->kind == BodyUseKind::Operand)
+        return takers.contains(index.opcodeOf(user->value));
+    TerminatorKind end = index.terminator(user->block).kind();
+    return isInCopy || (user->kind == BodyUseKind::TerminatorOperand && (end == TerminatorKind::Return || end == TerminatorKind::ReturnCall));
+}
+
+/** A type that Link has found is checked where the value comes, whether or not code rests on it. */
+NEVER_INLINE void Walker::checkClaim(const BodyValue& value, FunctionID function, uint32_t firstRecordOfOperation)
+{
+    if (isUnreachable() || hasFailed() || currentFunction() != function || currentBodyIndex().isUnused(value.id()))
+        return;
+    TypeID claim = facts().linked().claimOf(function, value.id());
+    if (claim)
+        claim = asFarAsUnitMayAsk(claim);
+    if (m_types.isUninformative(claim) || isOnlyTakenWhole(currentBodyIndex(), value.id(), depthOfCopies()))
+        return;
+    // Where only bit operations take an integer it may be held as its lowest 32 bits.
+    if (Range integers = m_types.at(claim).integers; !integers.isEmpty() && integers.maximum > INT32_MAX)
+        claim = m_types.withIntegers(claim, Range::full());
+    // A hole becomes undefined where the value is used, or NaN where that takes a number.
+    uint16_t forHoles = Primitive::Absent;
+    if (value.opcode() == Opcode::ElemGet && m_types.at(claim).primitives & Primitive::Number)
+        forHoles |= Primitive::Number;
+    claim = m_types.withPrimitives(claim, forHoles);
+    Reference claimed = referenceOf(value.id());
+    if (!claimed || !claimed.isValue() || claimed.isConstant())
+        return;
+    // What was not made here, or is of another kind, stands in for the value.
+    const Operation& made = m_code.at(claimed.id());
+    bool isMadeHere = claimed.id().index() >= firstRecordOfOperation && made.block() == currentBlock();
+    // A number that is held as itself may stand for null or for a hole by its bits.
+    bool holdsWholeValue = made.representation == Representation::JSValue || made.representation == Representation::Cell;
+    if (!isMadeHere || !holdsWholeValue || !m_types.overlap(typeOf(claimed), claim))
+        return;
+    // The code behind the check is what it would be without it.
+    TypeID askedBefore = m_typesAsked.get(claimed.id().index());
+    buildCheckOfProof(claimed, claim, TypeTable::anything, ProofSource::OtherOperation, m_origin, true);
+    if (askedBefore)
+        setTypeAsked(claimed.id(), askedBefore);
+    else
+        removeTypeAsked(claimed.id());
 }
 
 ALWAYS_INLINE_INTO_OTHER_FILES void Walker::walkJump(const BodyTerminator& terminator)

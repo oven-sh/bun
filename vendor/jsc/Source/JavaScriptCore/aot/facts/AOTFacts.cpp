@@ -1579,7 +1579,8 @@ std::unique_ptr<Facts> computeFacts(Program& program, BuildContext& build, const
     PhaseTimes times(build, "scan and Link"_s);
     runLanes(loops, {
         [&] {
-            parts.summaries = makeUniqueWithoutFastMallocCheck<ThinSummaries>(scanBodies(program, build.diagnostics(), build.parallelLoops(), parts.mechanisms));
+            bool listsClaims = build.options().checksClaimsOfFlow;
+            parts.summaries = makeUniqueWithoutFastMallocCheck<ThinSummaries>(scanBodies(program, build.diagnostics(), build.parallelLoops(), parts.mechanisms, listsClaims));
         },
         [&] {
             StepTimes stepsOfLane(build, "facts"_s);
@@ -1699,6 +1700,7 @@ std::unique_ptr<Facts> computeFacts(Program& program, BuildContext& build, const
         [&] { judgeParametersForFacts(program, build, parts); },
         [&] { fillTablesOfFunctionsForFacts(program, request, build, parts); },
     });
+    parts.linked.functionsNearLoops = functionsNearLoopsIn(program, parts.linked);
     parts.layoutsByNames.dropFewSparseRecords(program, setsDeclaredInProgram.span());
     for (size_t layout = 0; layout < parts.linked.layouts.size() && layout < parts.tables.classes.size(); ++layout) {
         if (parts.tables.classes[layout].evaluations != ExecutionCount::AtMostOnce) {

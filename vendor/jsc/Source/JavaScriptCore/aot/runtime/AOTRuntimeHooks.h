@@ -64,6 +64,7 @@ void installDeferredWatchpoints(JSGlobalObject*);
 inline void didChangePrototypeChain(VM& vm, JSObject* changed, UniquedStringImpl* nameOrNull) { didChangeChainObject(vm, changed, nameOrNull); }
 inline void didSetPrototypeOfPrototype(VM& vm, JSObject* changed) { didSetPrototypeOfChainObject(vm, changed); }
 void willAddElementsToPrototype(VM&);
+void willInterceptIndexedAccesses(VM&);
 bool shouldUseDictionaryForAddition(VM&, JSObject*, Structure*, UniquedStringImpl*);
 void didCreateAdditionTransition(VM&, Structure* made);
 Structure* addBrandForSuperCall(VM&, JSFunction* newTarget, Structure*);

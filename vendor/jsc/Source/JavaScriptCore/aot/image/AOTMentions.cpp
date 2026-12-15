@@ -115,6 +115,8 @@ static bool requestMentionHasExpectedWordCount(RequestKind kind, size_t numberOf
         return !!numberOfWords;
     case RequestKind::ImportChecks:
     case RequestKind::Prefetch:
+    case RequestKind::AccessorsOfLiteral:
+    case RequestKind::AccessorsInSlots:
         return numberOfWords && !(numberOfWords % 2);
     }
     RELEASE_ASSERT_NOT_REACHED();
@@ -649,6 +651,8 @@ static LayoutID classOfRequestMention(std::span<const uint32_t> key)
     case RequestKind::FormatPattern:
     case RequestKind::ImportChecks:
     case RequestKind::Prefetch:
+    case RequestKind::AccessorsOfLiteral:
+    case RequestKind::AccessorsInSlots:
         return { };
     }
     RELEASE_ASSERT_NOT_REACHED();
@@ -678,6 +682,10 @@ void forEachUnitBehindSlowCase(const Mention& mention, std::span<const uint32_t>
         if (static_cast<RequestKind>(key[0]) == RequestKind::ImportChecks) {
             for (size_t index = 1; index < key.size(); index += 2)
                 units.addClosureIfPlanned(plan.variable(VariableID(key[index])).function);
+        }
+        if (static_cast<RequestKind>(key[0]) == RequestKind::AccessorsOfLiteral || static_cast<RequestKind>(key[0]) == RequestKind::AccessorsInSlots) {
+            for (size_t index = 2; index < key.size(); index += 2)
+                units.addClosureOf(AccessorMentioned::decode(key[index]).function);
         }
         return;
     case NumberSpace::ModuleValue:

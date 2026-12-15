@@ -56,8 +56,19 @@ export function iteratorStepValue(nextMethod, iterator) {
         }
         return status === $generatorStepStatusCompleted ? $collectionIteratorClosedMark() : value;
     }
+    if (nextMethod === $iteratorHelperProtoNext && $isIteratorHelper(iterator)) {
+        const generator = $getIteratorHelperInternalField(iterator, $iteratorHelperFieldGenerator);
+        const step = $stepGenerator(generator, $resumeModeNext, undefined, $generatorStepCheckIsGenerator);
+        const value = $resultAt(step, $stepGeneratorResultValue);
+        const status = $resultAt(step, $stepGeneratorResultStatus);
+        if (status === $generatorStepStatusNotStepped) {
+            const answer = $resumeGenerator(generator, $resumeModeNext, undefined);
+            return answer.done === true ? $collectionIteratorClosedMark() : answer.value;
+        }
+        return status === $generatorStepStatusCompleted ? $collectionIteratorClosedMark() : value;
+    }
     if (nextMethod === $regExpStringIteratorProtoNext && $isRegExpStringIterator(iterator)) {
-        const match = $stepMatchIterator(iterator);
+        const match = $stepNativeIterator(iterator);
         return match === null ? $collectionIteratorClosedMark() : match;
     }
     const result = $iteratorGenericNext(nextMethod, iterator);

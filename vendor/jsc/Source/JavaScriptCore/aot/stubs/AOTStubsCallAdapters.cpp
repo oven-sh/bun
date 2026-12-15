@@ -429,6 +429,8 @@ void generateStartModule(StubAssembler& jit)
     const Address moduleToAbandon(fp, static_cast<int32_t>(ModuleStartFrame::offsetOfModuleToAbandon));
     const Address resumesLoad(fp, static_cast<int32_t>(ModuleStartFrame::offsetOfModuleToAbandon + sizeof(uint32_t)));
     const Address exceptionInFrame(fp, static_cast<int32_t>(ModuleStartFrame::offsetOfException));
+    const Address nextRequestInFrame(fp, static_cast<int32_t>(ModuleStartFrame::offsetOfNextRequest));
+    const Address endOfRequestsInFrame(fp, static_cast<int32_t>(ModuleStartFrame::offsetOfEndOfRequests));
     const TrustedImm32 inRecord(static_cast<int32_t>(StoredModuleStatus::InRecord));
     const TrustedImm32 flagOfStep(static_cast<int32_t>(ModuleStartStepData::flagBit));
     RELEASE_ASSERT(start == directArgumentGPR(0) && start == operationArgumentGPR(0) && operand == operationArgumentGPR(1));
@@ -452,6 +454,7 @@ void generateStartModule(StubAssembler& jit)
     jit.emitFunctionPrologue();
     jit.subPtr(TrustedImm32(ModuleStartFrame::size), sp);
     jit.store64(TrustedImm32(0), moduleToAbandon);
+    jit.store64(TrustedImm32(0), endOfRequestsInFrame);
     jit.zeroExtend32ToWord(start, start);
     jit.loadPtr(Address(instanceGPR, AOT_INSTANCE_OFFSET(image.tables)), table);
     loadProgramTable(jit, table, ProgramTableIndex::moduleStarts, step);
@@ -472,6 +475,7 @@ void generateStartModule(StubAssembler& jit)
     JumpList hasThrown;
     Jump callsStart = branchIfStepIs(Operation::CallStart);
     Jump callsBody = branchIfStepIs(Operation::CallBody);
+    Jump callsStartsOfRequests = branchIfStepIs(Operation::CallStartsOfRequests);
     begins.append(branchIfStepIs(Operation::BeginOrReturn));
     Jump finishesAndReturns = branchIfStepIs(Operation::FinishAndReturn);
     Jump callsStartUnlessStopped = branchIfStepIs(Operation::CallStartUnlessStopped);
@@ -489,8 +493,10 @@ void generateStartModule(StubAssembler& jit)
     jit.load8(BaseIndex(table, operand, CCallHelpers::TimesOne), status);
     jit.branch32(CCallHelpers::Above, status, inRecord).linkTo(takesNextStep, &jit);
     jit.move(operand, start);
+    Label startsFoundModule = jit.label();
     jit.loadLabelAddress(entry, target);
-    Jump hasTarget = jit.jump();
+    JumpList hasTarget;
+    hasTarget.append(jit.jump());
 
     callsBody.link(&jit);
     jit.loadPtr(Address(instanceGPR, AOT_INSTANCE_OFFSET(image.functionStartGroups)), table);
@@ -516,8 +522,49 @@ void generateStartModule(StubAssembler& jit)
     Label afterCall = jit.bindReturnLabel(StubFrameKind::ModuleStart);
     jit.addPtr(TrustedImm32(-static_cast<int32_t>(ModuleStartFrame::size)), fp, sp);
     jit.loadPtr(nextStepInFrame, nextStep);
-    jit.branchTestPtr(CCallHelpers::Zero, nextStep, TrustedImm32(static_cast<int32_t>(ModuleStartFrame::hasThrownBit))).linkTo(takesNextStep, &jit);
+    Jump callHasThrown = jit.branchTestPtr(CCallHelpers::NonZero, nextStep, TrustedImm32(static_cast<int32_t>(ModuleStartFrame::hasThrownBit)));
+    jit.loadPtr(endOfRequestsInFrame, step);
+    jit.branchTestPtr(CCallHelpers::Zero, step).linkTo(takesNextStep, &jit);
+    jit.loadPtr(nextRequestInFrame, operand);
+    Jump isAmongRequests = jit.jump();
 
+    callsStartsOfRequests.link(&jit);
+    jit.load32(Address(nextStep), step);
+    jit.addPtr(TrustedImm32(sizeof(ModuleStartStepData)), nextStep);
+    jit.urshift32(TrustedImm32(ModuleStartStepData::operandShift), step);
+    jit.loadPtr(Address(instanceGPR, AOT_INSTANCE_OFFSET(image.tables)), table);
+    loadProgramTable(jit, table, ProgramTableIndex::moduleRequests, operation);
+    static_assert(sizeof(ModuleRequestData) == 3);
+    for (GPRReg request : { operand, step }) {
+        jit.getEffectiveAddress(BaseIndex(request, request, CCallHelpers::TimesTwo), request);
+        jit.addPtr(operation, request);
+    }
+    isAmongRequests.link(&jit);
+    Label findsStatusOfRequests = jit.label();
+    jit.loadPtr(Address(instanceGPR, AOT_INSTANCE_OFFSET(modules.status)), table);
+    Label takesNextRequest = jit.label();
+    Jump isPastLastRequest = jit.branchPtr(CCallHelpers::Equal, operand, step);
+    jit.load8(Address(operand, 2), operation);
+    jit.and32(TrustedImm32(ModuleRequestData::maxTarget >> 16), operation);
+    jit.lshift32(TrustedImm32(16), operation);
+    jit.load16(Address(operand), status);
+    jit.or32(status, operation);
+    jit.addPtr(TrustedImm32(sizeof(ModuleRequestData)), operand);
+    jit.load8(BaseIndex(table, operation, CCallHelpers::TimesOne), status);
+    jit.branch32(CCallHelpers::Above, status, inRecord).linkTo(takesNextRequest, &jit);
+    jit.move(operation, start);
+    jit.loadPtr(Address(instanceGPR, AOT_INSTANCE_OFFSET(image.tables)), table);
+    loadProgramTable(jit, table, ProgramTableIndex::moduleStarts, operation);
+    jit.load32(BaseIndex(operation, start, CCallHelpers::TimesFour), operation);
+    jit.branchTest32(CCallHelpers::Zero, operation).linkTo(findsStatusOfRequests, &jit);
+    jit.storePtr(operand, nextRequestInFrame);
+    jit.storePtr(step, endOfRequestsInFrame);
+    jit.jump().linkTo(startsFoundModule, &jit);
+    isPastLastRequest.link(&jit);
+    jit.store64(TrustedImm32(0), endOfRequestsInFrame);
+    jit.jump().linkTo(takesNextStep, &jit);
+
+    callHasThrown.link(&jit);
     jit.move(instanceGPR, operationArgumentGPR(0));
     jit.callOperation(Entry::operationAOTCatchException, jit.reuseScratch(StubRegister::Operation));
     jit.store64(GPRInfo::returnValueGPR, exceptionInFrame);

@@ -93,6 +93,7 @@ Reference buildParsedIntegerOfRange(Walker&, const PieceOfString&, Reference rad
 Reference buildSearchForAtomOfRegExp(Walker&, const BodyValue& call, BuiltinOverloadID, const RegExpWrittenForCall&, Reference string, Origin);
 
 bool buildCharacterByIndex(Walker&, const BodyValue&, const InputsOfTypedOperation&);
+void readCharactersInFrontOfLoop(Walker&, BlockID inputHead, const Effects& effectsOfLoop);
 bool readsCharacterOfText(InlineBuiltin);
 bool buildEqualityOnStrings(Walker&, const BodyValue&, const InputsOfTypedOperation&);
 bool buildRelationOnStrings(Walker&, const BodyValue&, const InputsOfTypedOperation&);

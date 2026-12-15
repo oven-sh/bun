@@ -63,6 +63,7 @@ const entryFlagsByRole: Readonly<Record<OperandRole, BuiltinFlag | null>> = {
   WorkerEntryPath: null,
   DescribedWhenRefused: null,
   ContentsOfContentsAreOnlyStored: null,
+  ArraysAmongContentsAreFlattened: null,
   KeepsWhatCanBeReached: null,
   MayReplaceLocale: null,
   PrivateFieldsAreCompared: null,

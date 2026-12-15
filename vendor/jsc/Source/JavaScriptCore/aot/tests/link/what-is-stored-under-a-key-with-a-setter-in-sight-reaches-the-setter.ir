@@ -5,8 +5,8 @@
 # RUN: summary f1
 # CHECK: change {{*}}DefinesByDescriptor {{*}}descriptor-in-sight setter-in-sight=Closure f2
 # RUN(STORED): link fields mechanisms=all
-# STORED-NOT: field L2.0 "n" proven=
-# STORED-NOT: field L2.0 "n" {{*}}writers-known
+# STORED-NOT: field L2.0 "n" {{*}}written-at-construction-alone
+# STORED-NOT: field L2.0 "n" proven=int[0, 2147483647] {{*}}
 # The object itself stays with compiled code.
 # RUN(SHUT): link functions layouts mechanisms=all
 # SHUT: function f1 {{*}}result=L1

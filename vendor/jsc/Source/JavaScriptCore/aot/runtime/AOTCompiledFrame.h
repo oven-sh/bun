@@ -90,7 +90,12 @@ struct MachineFrame {
 };
 
 struct SuspendedThreadStack {
-    bool contains(const void* frame) const { return !(std::bit_cast<uintptr_t>(frame) % sizeof(void*)) && bounds.contains(const_cast<void*>(frame)); }
+    template<typename T> bool contains(const T* address) const
+    {
+        uintptr_t start = std::bit_cast<uintptr_t>(address);
+        return !(start % sizeof(void*)) && bounds.contains(address) && std::bit_cast<uintptr_t>(bounds.origin()) - start >= sizeof(T);
+    }
+    bool containsRecordOf(const CallFrame* frame) const { return contains(reinterpret_cast<const CallerFrameAndPC*>(frame)); }
 
     StackBounds bounds;
 };
@@ -102,7 +107,7 @@ public:
         : m_image(&image)
         , m_stack(stack)
     {
-        m_frame = { callFrame, pc, callFrame && m_stack.contains(callFrame) ? m_image->locate(pc) : CodeLocation { }, framePointer ? framePointer : callFrame, !framePointer };
+        m_frame = { callFrame, pc, callFrame && m_stack.containsRecordOf(callFrame) ? m_image->locate(pc) : CodeLocation { }, framePointer ? framePointer : callFrame, !framePointer };
         m_frame.bytesAboveReturnAddress = bytesAboveReturnAddressAt(m_frame.code, imageFrameAt(m_frame.code));
     }
 
@@ -117,7 +122,7 @@ public:
         CodeLocation code = m_image->locate(pc);
         ImageFrame imageFrame = imageFrameAt(code);
         CallFrame* callFrame = frameAtReturnSite(imageFrame, callerStackPointer(m_frame.callFrame, m_frame.bytesAboveReturnAddress), framePointer);
-        if (callFrame <= m_frame.callFrame || !m_stack.contains(callFrame)) {
+        if (callFrame <= m_frame.callFrame || !m_stack.containsRecordOf(callFrame)) {
             m_frame = { };
             return *this;
         }

@@ -19,10 +19,12 @@
 #include "AOTObjectModel.h"
 #include "AOTPendingStars.h"
 #include "AOTProgramStatics.h"
+#include "AOTProgramStrings.h"
 #include "AOTRuntimeReporter.h"
 #include "AOTSort.h"
 #include "AOTState.h"
 #include "AOTVector.h"
+#include "CodeCache.h"
 #include "JSCellButterfly.h"
 #include "Error.h"
 #include "ExceptionHelpers.h"
@@ -2005,7 +2007,8 @@ bool Modules::tryCaptureFields(ModuleID module, JSValue value)
         PropertySlot slot(exports, PropertySlot::InternalMethodType::VMInquiry, &vm);
         bool hasMark = exports->getPropertySlot(realm, vm.propertyNames->__esModule, slot);
         RETURN_IF_EXCEPTION(scope, false);
-        if (hasMark) {
+        // Plain Bun does not ask a getter.
+        if (hasMark && !slot.isAccessor()) {
             JSValue mark = slot.getValue(realm, vm.propertyNames->__esModule);
             TRY_CLEAR_EXCEPTION(scope, false);
             isMarkedAsESModule = mark && !mark.isUndefinedOrNull() && mark.pureToBoolean() == TriState::True;
@@ -2185,6 +2188,61 @@ void Modules::fillDeferredExports(ModuleID importer)
     }
 }
 
+auto Modules::namesOfFilesBehindStars(ModuleID module) -> HashMap<RefPtr<UniquedStringImpl>, NameBehindStars, IdentifierRepHash>
+{
+    VM& vm = *m_instance.vm;
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    if (isTestRun() || m_mocks || someMockIsSeen() || m_table.anyModuleHasInstances() || vm.codeCache()->hasModuleRecordWithLiveExports())
+        return { };
+
+    HashMap<RefPtr<UniquedStringImpl>, NameBehindStars, IdentifierRepHash> names;
+    auto add = [&](const Identifier& name, NameBehindStars kind) {
+        auto added = names.add(name.impl(), kind);
+        if (!added.isNewEntry)
+            added.iterator->value = NameBehindStars::HasMore;
+    };
+    auto addNamesOfTable = [&](ModuleID importer) {
+        for (const ModuleExportData& entry : m_table.exports(importer))
+            add(identifier(entry.name), NameBehindStars::HasMore);
+        for (const AmbiguousExportData& entry : m_table.ambiguousExports(importer))
+            add(Identifier::fromString(vm, ProgramStrings::text(m_table.programTables(), entry.nameString())), NameBehindStars::HasMore);
+        for (const RequiredNameData& requiredName : m_table.requiredNames(importer)) {
+            if (const ExportStatementData* statement = m_table.findExportStatement(requiredName))
+                add(Identifier::fromString(vm, ProgramStrings::text(m_table.programTables(), statement->exportNameString())), NameBehindStars::HasMore);
+        }
+    };
+    addNamesOfTable(module);
+    BitVector seen(m_table.size());
+    seen.quickSet(module.index());
+    Vector<std::pair<ModuleID, unsigned>, 8> pending { { module, 0 } };
+    while (!pending.isEmpty()) {
+        DynamicStars stars = m_table.dynamicStars(pending.last().first);
+        if (pending.last().second == stars.numberOfPlaces()) {
+            pending.removeLast();
+            continue;
+        }
+        std::optional<ModuleRequestData> request = stars.at(pending.last().second++);
+        if (!request || seen.quickSet(request->targetModule().index()))
+            continue;
+        ModuleID source = request->targetModule();
+        const ModuleData& sourceData = data(source);
+        if (sourceData.capturesExports()) {
+            if (moduleWithNamesOf(source) != source)
+                return { };
+            forEachCapturedExport(source, [&](const Identifier& name, JSValue) {
+                add(name, NameBehindStars::HasOneFile);
+            });
+            RETURN_IF_EXCEPTION(scope, { });
+            continue;
+        }
+        if (!sourceData.isESModuleOfProgram() || sourceData.isUncompiledCode() || !sourceData.hasExportTable())
+            return { };
+        addNamesOfTable(source);
+        pending.append({ source, 0 });
+    }
+    return names;
+}
+
 auto Modules::collectDynamicExports(ModuleID module) -> Vector<DynamicExport>
 {
     VM& vm = *m_instance.vm;
@@ -2228,6 +2286,7 @@ auto Modules::collectDynamicExports(ModuleID module) -> Vector<DynamicExport>
         IdentifierSet listedNames;
         BitVector entriesThatYieldToStars;
         HashMap<RefPtr<UniquedStringImpl>, uint32_t, IdentifierRepHash> whereHeldNamesLand;
+        std::optional<HashMap<RefPtr<UniquedStringImpl>, NameBehindStars, IdentifierRepHash>> namesOfFiles;
         bool mockMaySettleNames = hasAnyActiveMock() || keepsSomeEndedMock();
         IdentifierSet namesPassedByWhileHidden;
         Vector<Identifier> namesToSearchFor;
@@ -2256,6 +2315,18 @@ auto Modules::collectDynamicExports(ModuleID module) -> Vector<DynamicExport>
             }
             if (name == vm.propertyNames->defaultKeyword || isHeldByTable || !listedNames.add(name.impl()).isNewEntry)
                 return false;
+            if (source && !own && data(*source).capturesExports()) {
+                if (!namesOfFiles) {
+                    auto found = namesOfFilesBehindStars(module);
+                    RETURN_IF_EXCEPTION(scope, false);
+                    namesOfFiles = WTF::move(found);
+                }
+                auto found = namesOfFiles->find(name.impl());
+                if (found != namesOfFiles->end() && found->value == NameBehindStars::HasOneFile) {
+                    countEvent(vm, RuntimeCounterID::NamesOfOneFileBehindStars);
+                    return true;
+                }
+            }
             return record->resolveExport(realm, name).type == StarExportResolution::Type::Resolved;
         };
         Vector<std::pair<ModuleID, unsigned>, 8> pending { { module, 0 } };

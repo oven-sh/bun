@@ -617,7 +617,9 @@ static bool buildMatchOnTwoWaysInResultsInParts(Walker& walker, const BodyValue&
     TypeID widest = walker.isInLoop() ? widestTypeOfOperation(walker, call) : TypeID();
     if (!typeOfWhole || (widest && !types.isSubset(types.withPrimitives(typeOfWhole, Primitive::Null), widest)))
         return false;
-    if (!endOfBlockAsksWhetherThereIsResult(walker, call) || !walker.canThreadBranchAfterMatch(call))
+    const bool isAskedFor = endOfBlockAsksWhetherThereIsResult(walker, call) && walker.canThreadBranchAfterMatch(call);
+    const ValueID throwingRead = isAskedFor ? ValueID() : walker.findReadThatThrowsIfNull(call);
+    if (!isAskedFor && !throwingRead)
         return false;
 
     Reference isFound = walker.build(WTF::move(match));
@@ -625,15 +627,19 @@ static bool buildMatchOnTwoWaysInResultsInParts(Walker& walker, const BodyValue&
         return true;
     walker.count(StatisticID::RegExpMatchAllocationsElided);
     BlockID present = walker.addBlock();
-    BlockID absent = walker.addBlock();
+    BlockID absent = throwingRead ? walker.addBlock(BlockFrequency::Rare) : walker.addBlock();
     walker.branch(isFound, present, absent);
 
     walker.continueIn(absent);
     walker.bind(call.id(), walker.constant(PrimitiveKnownToFolding::null()));
-    if (!walker.threadBranchAfter(call)) {
+    if (throwingRead)
+        walker.walkReadThatThrows(call, throwingRead);
+    else if (!walker.threadBranchAfter(call)) {
         walker.fail("the way of a match that finds nothing does not walk the end of its block"_s);
         return true;
     }
+    if (walker.hasFailed())
+        return true;
 
     walker.continueIn(present);
     NotesOfResultInParts notes;
@@ -642,7 +648,7 @@ static bool buildMatchOnTwoWaysInResultsInParts(Walker& walker, const BodyValue&
         return true;
     noteMatchArray(walker, asked, array, notes, origin);
     walker.bind(call.id(), array);
-    if (!walker.threadBranchAfter(call))
+    if (!throwingRead && !walker.threadBranchAfter(call))
         walker.fail("the way of a match that finds something does not walk the end of its block"_s);
     return true;
 }

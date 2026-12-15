@@ -31,6 +31,7 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
 
 #if ENABLE(WEBASSEMBLY)
 
+#include "AOTRemovableFeature.h"
 #include "GCMemoryOperations.h"
 #include "JSCInlines.h"
 #include "JSWebAssemblyArrayInlines.h"
@@ -109,6 +110,7 @@ void JSWebAssemblyArray::copy(VM& vm, JSWebAssemblyArray& dst, uint32_t dstOffse
 template<typename Visitor>
 void JSWebAssemblyArray::visitChildrenImpl(JSCell* cell, Visitor& visitor)
 {
+    JSC_REMOVABLE_DEFINITION(WebAssembly, static_cast<void (*)(JSCell*, Visitor&)>(&JSWebAssemblyArray::visitChildren));
     JSWebAssemblyArray* thisObject = uncheckedDowncast<JSWebAssemblyArray>(cell);
     ASSERT_GC_OBJECT_INHERITS(thisObject, info());
 

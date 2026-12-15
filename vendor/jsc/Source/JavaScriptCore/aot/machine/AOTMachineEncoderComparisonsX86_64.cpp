@@ -925,6 +925,10 @@ static ALWAYS_INLINE MacroAssembler::RelationalCondition emitFlagsOfX86WordReadB
 std::optional<MacroAssembler::RelationalCondition> Encoder::tryEmitFlagsOfPredicate(const Step& step, const Operation* predicate)
 {
     ASSERT(predicate == childWithoutCheck(step.operation, 0));
+    if (m_callThatLeftFlags) [[unlikely]] {
+        if (std::optional<MacroAssembler::RelationalCondition> condition = conditionLeftInFlagsByCall(step, predicate))
+            return condition;
+    }
     if (!isFused(predicate)) {
         Location location = step.sources[0];
         if (!location.isRegister())

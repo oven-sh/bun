@@ -1,0 +1,42 @@
+# function tick() { tell() }  function spread(list) { return tick(...list) }  drive(spread)
+# The callee reads no argument, so the list is not copied into a frame. A list that the stack would not hold is refused all the same, and the callee is not called.
+# RUN: run-in-shell let calls = 0; globalThis.tell = () => { calls++; return "told"; }; globalThis.drive = spread => { for (const list of [[], [1, 2, 3], new Array(64).fill(1), new Array(65).fill(1), new Array(100).fill(1.5), new Array(5000).fill("a"), [, 1, , 2], new Array(300), new Array(3000000).fill(0)]) { calls = 0; try { const answer = spread(list); print(list.length + " " + answer + " " + calls); } catch (error) { print(list.length + " " + error.name + ": " + error.message + " " + calls); } } };
+# CHECK: 0 told 1
+# CHECK-NEXT: 3 told 1
+# CHECK-NEXT: 64 told 1
+# CHECK-NEXT: 65 told 1
+# CHECK-NEXT: 100 told 1
+# CHECK-NEXT: 5000 told 1
+# CHECK-NEXT: 4 told 1
+# CHECK-NEXT: 300 told 1
+# CHECK-NEXT: 3000000 RangeError: Maximum call stack size exceeded. 0
+# CHECK-NEXT: exited with 0
+
+variable g0 module=m0 declared={type=function flags=[IsFromCompiler]} flags=[IsImmutable]
+module m0 path="main.js" displayPath="main.js" body=f0 namespaceLayout=L(m0)
+entry module=m0
+function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = NewClosure function=f1
+    PutModuleVariable v0 variable=g0
+    v2 = NewClosure function=f2
+    v3 = Builtin builtin=GlobalThis
+    v4 = PropGet v3 key="drive" [isFreeName]
+    v5 = Call v4, -, v2 calleeName="drive"
+    Return v5
+}
+function f1 name="tick" module=m0 thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = Builtin builtin=GlobalThis
+    v1 = PropGet v0 key="tell" [isFreeName]
+    v2 = Call v1, - calleeName="tell"
+    Return v2
+}
+function f2 name="spread" module=m0 length=1 thisType={type=anything} parameters=[{type=anything}] results=[{type=anything}] {
+  b0(v0: anything):
+    v1 = GetModuleVariable variable=g0
+    v2 = NewArray contents=anything
+    AppendSpread v2, v0
+    v4 = CallList v1, -, v2 calleeName="tick"
+    Return v4
+}

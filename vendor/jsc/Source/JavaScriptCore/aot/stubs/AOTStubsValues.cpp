@@ -92,6 +92,7 @@ static void generateTruthiness(StubAssembler& jit, bool answersInFlags)
         if (answersInFlags)
             return jit.returnFlagsConstant(constant);
         jit.move(TrustedImm32(constant), jit.result());
+        jit.testOnFlags32(jit.result());
         jit.returnToCaller();
     };
     auto returnIsNotZero = [&](GPRReg word) {
@@ -471,6 +472,7 @@ static void emitCompareStringImplsAndReturn(StubAssembler& jit, GPRReg leftImpl,
     });
     if (form == Equality::StrictInFlags)
         return jit.returnFlags32(CCallHelpers::Equal, result, TrustedImm32(1));
+    jit.testOnFlags32(result);
     jit.returnToCaller();
 }
 
@@ -498,12 +500,17 @@ void generateEqual(StubAssembler& jit)
         if (answersInFlags)
             return jit.returnFlagsConstant(answer);
         jit.move(TrustedImm32(answer), result);
+        if (form == Equality::Strict)
+            jit.testOnFlags32(result);
         jit.returnToCaller();
     };
     auto callOperationAndReturn = [&](Entry entry, bool checksException) {
         OperationCall call = equalityOperationCall(isStrict, left, right, checksException);
-        if (!answersInFlags)
-            return jit.callOperationAndReturn(entry, call);
+        if (!answersInFlags) {
+            return jit.callOperationAndReturn(entry, call, [&] {
+                jit.testOnFlags32(result);
+            }, SavedRegistersAreRead::ByCallerAlone);
+        }
         call.valueDestination = leftValue;
         jit.callOperationAndReturn(entry, call, [&] {
             jit.compareOnFlags32(leftValue, TrustedImm32(1));
@@ -767,11 +774,25 @@ void generateToNumberAsDouble(StubAssembler& jit)
     Jump isNoLetter = jit.branch32(CCallHelpers::Above, scratch, TrustedImm32('z' - 'a'));
     isOther.append(jit.branch32(CCallHelpers::Equal, scratch, TrustedImm32('i' - 'a')));
     isNaN.link(&jit);
+    Label returnsNaN = jit.label();
     jit.move(TrustedImm64(std::bit_cast<int64_t>(PNaN)), scratch);
     jit.move64ToDouble(scratch, result);
     jit.returnToCaller();
 
     isNoLetter.link(&jit);
+    jit.loadPtr(Address(value, JSString::offsetOfValue()), scratch);
+    isOther.append(jit.branchIfRopeStringImpl(scratch));
+    Jump isNotSingleCharacter = jit.branch32(CCallHelpers::NotEqual, Address(scratch, StringImpl::lengthMemoryOffset()), TrustedImm32(1));
+    jit.loadPtr(Address(scratch, StringImpl::dataOffset()), scratch);
+    jit.load8(Address(scratch), scratch);
+    jit.sub32(TrustedImm32('!'), scratch);
+    isOther.append(jit.branch32(CCallHelpers::Above, scratch, TrustedImm32('~' - '!')));
+    jit.sub32(TrustedImm32('0' - '!'), scratch);
+    jit.branch32(CCallHelpers::Above, scratch, TrustedImm32('9' - '0')).linkTo(returnsNaN, &jit);
+    jit.convertInt32ToDouble(scratch, result);
+    jit.returnToCaller();
+
+    isNotSingleCharacter.link(&jit);
     constexpr int32_t mostCharacters = 9;
     static_assert(areDistinctOnEveryISA(StubRegister::T9, StubRegister::T10, StubRegister::T11, StubRegister::T12, StubRegister::T13));
     const GPRReg remaining = gprOf(StubRegister::T10);
@@ -783,8 +804,6 @@ void generateToNumberAsDouble(StubAssembler& jit)
         for (GPRReg reg : borrowed | std::views::reverse)
             jit.popToRestore(reg);
     };
-    jit.loadPtr(Address(value, JSString::offsetOfValue()), scratch);
-    isOther.append(jit.branchIfRopeStringImpl(scratch));
     isOther.append(jit.branch32(CCallHelpers::Above, Address(scratch, StringImpl::lengthMemoryOffset()), TrustedImm32(mostCharacters)));
     for (GPRReg reg : borrowed)
         jit.pushToSave(reg);

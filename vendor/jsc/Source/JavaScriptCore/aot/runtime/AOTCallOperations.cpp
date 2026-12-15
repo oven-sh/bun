@@ -731,8 +731,22 @@ static bool isCountedAsThrownByEffects(VM& vm)
     return !error || (!error->isOutOfMemoryError() && !error->isStackOverflowError());
 }
 
+static void stopIfOperationThatThrewRanOtherCode(VM& vm, Instance* instance)
+{
+    EffectsNetWords& words = instance->effectsNet;
+    uint64_t held = std::exchange(words.operationHeldToRunNoOtherCode, 0);
+    uint64_t ran = std::exchange(words.operationThatRanOtherCode, 0);
+    uint64_t rows = ran ? words.rowsOfOperationThatRanOtherCode : words.rowsOfOperationHeldToRunNoOtherCode;
+    if (!ran && vm.didEnterVM)
+        ran = held;
+    if (ran)
+        operationAOTStopAtFalseEffects(instance, static_cast<uint32_t>(ran >> 32 & INT32_MAX), static_cast<uint32_t>(ran), static_cast<uint32_t>(Typed::PartOfEffects::RunsOtherCode), static_cast<uint32_t>(rows), 0);
+}
+
 JSC_DEFINE_NOEXCEPT_JIT_OPERATION(operationAOTLookupExceptionHandler, UGPRPair, (VM* vm, Instance* instance))
 {
+    if (instance->effectsNet.operationHeldToRunNoOtherCode || instance->effectsNet.operationThatRanOtherCode) [[unlikely]]
+        stopIfOperationThatThrewRanOtherCode(*vm, instance);
     if (uint64_t held = std::exchange(instance->effectsNet.callHeldToThrowNothing, 0); held && isCountedAsThrownByEffects(*vm)) [[unlikely]]
         operationAOTStopAtFalseEffects(instance, static_cast<uint32_t>(held >> 32 & INT32_MAX), static_cast<uint32_t>(held), static_cast<uint32_t>(Typed::PartOfEffects::Throws), static_cast<uint32_t>(instance->effectsNet.rowsOfCallHeldToThrowNothing), 0);
     return lookupExceptionHandler(*vm, instance, AOT_OPERATION_FRAME_RECORD());

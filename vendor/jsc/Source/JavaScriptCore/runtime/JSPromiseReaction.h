@@ -63,6 +63,9 @@ public:
 
     static JSValue tryGetContext(JSValue reactionsValue);
 
+    static constexpr ptrdiff_t offsetOfPromise() { return OBJECT_OFFSETOF(JSPromiseReaction, m_promise); }
+    static constexpr ptrdiff_t offsetOfNext() { return OBJECT_OFFSETOF(JSPromiseReaction, m_next); }
+
 protected:
     JSPromiseReaction(VM& vm, Structure* structure, JSValue promise, JSPromiseReaction* next, uint8_t payload)
         : Base(vm, structure)
@@ -156,6 +159,10 @@ public:
     static JSFullPromiseReaction* createWithAsyncContext(VM&, JSValue promise, JSValue onFulfilled, JSValue onRejected, JSValue asyncContext, JSPromiseReaction* next);
     bool contextIsAsyncContext() const { return perCellBit(); }
 #endif
+
+    static constexpr ptrdiff_t offsetOfOnFulfilled() { return OBJECT_OFFSETOF(JSFullPromiseReaction, m_onFulfilled); }
+    static constexpr ptrdiff_t offsetOfOnRejected() { return OBJECT_OFFSETOF(JSFullPromiseReaction, m_onRejected); }
+    static constexpr ptrdiff_t offsetOfContext() { return OBJECT_OFFSETOF(JSFullPromiseReaction, m_context); }
 
     JSValue onFulfilled() const { return m_onFulfilled.get(); }
     JSValue onRejected() const { return m_onRejected.get(); }

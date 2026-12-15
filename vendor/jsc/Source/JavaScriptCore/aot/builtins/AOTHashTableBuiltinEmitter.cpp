@@ -77,10 +77,15 @@ Boxed HashTableBuiltinEmitter::normalizedNumber(Number key)
 
 Boxed HashTableBuiltinEmitter::normalizedKey(const OperationContext& context, ValueID id)
 {
+    bool calleeNormalizes = keyComparisonForType(typeOf(id)) != KeyComparison::Bits;
+    return calleeNormalizes ? boxedOperand(context, id) : normalizedKeyForInlineSearch(context, id);
+}
+
+Boxed HashTableBuiltinEmitter::normalizedKeyForInlineSearch(const OperationContext& context, ValueID id)
+{
     const Type& type = typeOf(id);
     Boxed key = boxedOperand(context, id);
-    bool calleeNormalizes = keyComparisonForType(type) != KeyComparison::Bits;
-    if (calleeNormalizes || !(type.primitives & Primitive::Number))
+    if (!(type.primitives & Primitive::Number))
         return key;
 
     static constexpr RepresentationSet integers { Representation::Int32, Representation::Int64, Representation::OptionalInt64 };
@@ -158,7 +163,6 @@ Operand HashTableBuiltinEmitter::search(const OperationContext& context, ValueID
 Operand HashTableBuiltinEmitter::lookUpNormalizedKey(const OperationContext& context, ValueID collection, ValueID key, Boxed normalizedKey, HashTableOwner owner, LookupAnswer answer)
 {
     KeyComparison comparison = keyComparisonForType(typeOf(key));
-    RELEASE_ASSERT(comparison != KeyComparison::AnyValue);
     return lookUpByStub(context, cellOperand(collection), normalizedKey, lookupStubFor(owner, answer, comparison), answer);
 }
 

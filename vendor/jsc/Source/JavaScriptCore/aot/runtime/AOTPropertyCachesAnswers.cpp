@@ -467,6 +467,10 @@ PropertyAnswer classifyNamespaceRead(const ReadQuery& query)
             return uncacheableOnce(SlotAccess::Read);
         return { .kind = PropertyAnswerKind::Constant, .isOwn = true, .constant = held };
     }
+    ModuleID module = moduleNamespace->module();
+    bool hasBodyRun = state.modules->status(module) == ModuleStatus::Evaluated && state.modules->data(module).isSimple();
+    if (moduleExport.isSetByOwnBodyAlone() && hasBodyRun && !resolved.isFollowed && !state.modules->isTestRun() && !state.modules->hasInstances(module))
+        return { .kind = PropertyAnswerKind::Constant, .isOwn = true, .constant = held };
     return { .kind = PropertyAnswerKind::Variable, .isOwn = true, .variable = moduleExport.variable };
 }
 
@@ -543,9 +547,14 @@ static PropertyAnswer classifyReadAboveReceiver(const ReadQuery& query)
     return answer;
 }
 
-static bool readsPrivateMemberOfString(const ReadQuery& query)
+static bool isCacheableReadOfPrivateMember(const ReadQuery& query)
 {
-    return query.base.isString() && PropertyName(query.uid).isPrivateName();
+    if (!PropertyName(query.uid).isPrivateName())
+        return false;
+    if (query.base.isString())
+        return true;
+    Structure* structure = query.structureBefore;
+    return query.base.isObject() && query.slot.isCacheableValue() && !structure->isCompiledStructure() && !isProxyType(structure->typeInfo().type());
 }
 
 static bool readsPrototypeAccessor(const ReadQuery& query)
@@ -561,7 +570,7 @@ PropertyAnswer classifyRead(const ReadQuery& query)
     UniquedStringImpl* uid = query.uid;
     const PropertySlot& slot = query.slot;
     bool mayAllocate = query.mode == ChainWalkMode::MayAllocate;
-    if (!structure || (isNeverCachedName(vm, uid) && !readsPrototypeAccessor(query) && !readsPrivateMemberOfString(query)))
+    if (!structure || (isNeverCachedName(vm, uid) && !readsPrototypeAccessor(query) && !isCacheableReadOfPrivateMember(query)))
         return PropertyAnswer::uncacheable(access);
     if (!query.base.isObject()) {
         if (query.base.isCell() && vm.aotState().propertyCaches->isSharedByInstances())

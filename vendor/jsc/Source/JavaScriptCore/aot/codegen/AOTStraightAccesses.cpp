@@ -147,8 +147,14 @@ static void generatePropGet(StraightEmitter& emitter, const BodyValue& value)
     const SiteUse use = !readsSizeOfTable && !asksShapeFirst && emitter.plan().slots().someLayoutHasField(key) ? SiteUse::ReadUnderNameOfField : SiteUse::Read;
     if (std::optional<NumberedImmediate> answers = hasStubOfItsOwn ? std::nullopt : answersAtSiteInStraightAccess(emitter, value, key, use)) {
         StubKey atSite = readsSizeOfTable ? readSizeOfTableAtSite() : asksShapeFirst ? readAtSite(ReceiverAtSite::IsAnyValue) : readAtSiteAskingStructureFirst(ReceiverAtSite::IsAnyValue, use);
+        const bool asksTruth = !readsSizeOfTable && emitter.isReadByBranchAlone(value);
+        if (asksTruth)
+            atSite = atSite.withFamily(asksShapeFirst ? StubFamily::ReadTruthAtSite : StubFamily::ReadTruthAtSiteAskingStructureFirst);
         emitter.callStub(value, atSite, { value.objectOperand() }, { .numberedImmediate = *answers });
-        emitter.define(value);
+        if (asksTruth)
+            emitter.defineTruthInFlags(value);
+        else
+            emitter.define(value);
         emitter.countReadThatAsksItsSite();
         return;
     }
@@ -223,6 +229,11 @@ static void generatePropDelete(StraightEmitter& emitter, const BodyValue& value)
 
 static void generateAccessorDefinition(StraightEmitter& emitter, const BodyValue& value, uint32_t accessorFlags)
 {
+    if (const StraightEmitter::LiteralWithAccessors* literal = emitter.literalWhoseAccessorsEndWith(value.id())) {
+        uint32_t request = emitter.mentions().request(RequestKind::AccessorsOfLiteral, literal->keysAndFunctions.span());
+        emitter.callOperation(value, RuntimeOperation::DefineAccessorsOfLiteral, { value.objectOperand(), StraightArgument::number(request) });
+        return;
+    }
     StraightArgument key = keyArgumentInStraightAccess(emitter, value, operationArgumentGPR(2));
     emitter.callOperation(value, RuntimeOperation::DefineAccessor, { value.objectOperand(), key, value.functionOperand(), StraightArgument::word(accessorFlags) });
 }

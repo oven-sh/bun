@@ -64,7 +64,7 @@ struct ClosureWord {
     static constexpr uint32_t encodeUpperHalf(unsigned numberOfParameters, uint32_t function, Flags flags)
     {
         RELEASE_ASSERT_UNDER_CONSTEXPR_CONTEXT(numberOfParameters <= maxNumberOfParameters && function < firstReservedFunction && !(flags.borrowedArguments >> numberOfBorrowedArguments));
-        RELEASE_ASSERT_UNDER_CONSTEXPR_CONTEXT(!flags.returnsCapture || (!numberOfParameters && !flags.borrowedArguments));
+        RELEASE_ASSERT_UNDER_CONSTEXPR_CONTEXT(!flags.returnsCapture || (!numberOfParameters && !(flags.borrowedArguments >> 1)));
         return function
             | static_cast<uint32_t>(flags.borrowedArguments) << (borrowsArgumentShift - numberOfOffsetBits)
             | static_cast<uint32_t>(flags.returnsCapture) << (returnsCaptureBit - numberOfOffsetBits)
@@ -93,6 +93,10 @@ struct ClosureWord {
     static constexpr bool isCallable(uint64_t word) { return !(word >> isNotCallableBit); }
     static constexpr bool takesNewTarget(uint64_t word) { return word >> takesNewTargetBit & 1; }
     static constexpr uint8_t borrowedArgumentsOf(uint64_t word) { return word >> borrowsArgumentShift & ((1u << numberOfBorrowedArguments) - 1); }
+    // A callee without parameters in registers may still have a list of its arguments. One that reads only their number has this bit too.
+    static constexpr uint32_t maskOfNoArgumentRead = 1u << (isNotCallableBit - numberOfOffsetBits) | 1u << (isClosureWordBit - numberOfOffsetBits) | maxNumberOfParameters << (numberOfParametersShift - numberOfOffsetBits) | 1u << (borrowsArgumentShift - numberOfOffsetBits);
+    static constexpr uint32_t upperHalfWhereNoArgumentIsRead = maskOfNoArgumentRead & ~(1u << (isNotCallableBit - numberOfOffsetBits));
+    static constexpr bool readsNoArgument(uint64_t word) { return (static_cast<uint32_t>(word >> numberOfOffsetBits) & maskOfNoArgumentRead) == upperHalfWhereNoArgumentIsRead; }
     static constexpr bool endsItsTailCalls(uint64_t word) { return word >> endsItsTailCallsBit & 1; }
 };
 
@@ -108,6 +112,7 @@ static_assert(static_cast<int64_t>(ClosureWord::encode({ 16, 3 }, 7, { .takesNew
 static_assert(static_cast<int64_t>(ClosureWord::encode({ 16, 0 }, 7, { .returnsCapture = true })) >= ClosureWord::minWordOfCalleeTaking(0) && ClosureWord::encode({ 16, 0 }, 7, { .returnsCapture = true }) >> ClosureWord::returnsCaptureBit & 1);
 static_assert(ClosureWord::endsItsTailCalls(ClosureWord::encode({ 16, 3 }, 7, { .endsItsTailCalls = true })) && !ClosureWord::endsItsTailCalls(ClosureWord::encode({ 16, 3 }, 7, { .takesNewTarget = true, .borrowedArguments = 3 })));
 static_assert(static_cast<int64_t>(ClosureWord::encode({ 16, 3 }, 7, { .takesNewTarget = true, .endsItsTailCalls = true })) < ClosureWord::minWordOfCalleeTaking(2));
+static_assert(ClosureWord::readsNoArgument(ClosureWord::encode({ 16, 0 }, 7, { .borrowedArguments = 1, .returnsCapture = true })) && !ClosureWord::readsNoArgument(ClosureWord::encode({ 16, 0 }, 7, { .returnsCapture = true })) && !ClosureWord::readsNoArgument(ClosureWord::encode({ 16, 1 }, 7, { .borrowedArguments = 1 })) && !ClosureWord::readsNoArgument(ClosureWord::encode({ 16, 0 }, 7, { .isNotCallable = true, .borrowedArguments = 1 })));
 static_assert(offsetOfSlimClosureWord + static_cast<ptrdiff_t>(sizeof(uint32_t)) == offsetOfShapeWord);
 
 } } // namespace JSC::AOT

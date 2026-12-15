@@ -51,6 +51,8 @@ enum class ModuleLoadFlag : uint8_t {
     UseImportMap = 1 << 2,
 };
 
+enum class ModuleVisit : uint8_t;
+
 class JSModuleLoader final : public JSCell {
 public:
     using Base = JSCell;
@@ -166,6 +168,7 @@ public:
     using ModuleCompletion = Variant<AbstractModuleRecord*, Exception*>;
 
     void innerModuleLoading(JSGlobalObject*, ModuleGraphLoadingState*, AbstractModuleRecord*);
+    ModuleVisit visitModule(JSGlobalObject*, ModuleGraphLoadingState*, AbstractModuleRecord*);
     // payload is opaque to callers and is either a ModuleGraphLoadingState* (graph load) or a ModuleLoaderPayload* (top-level dynamic import).
     void finishLoadingImportedModule(JSGlobalObject*, const ModuleReferrer&, const ModuleRequest&, JSCell* payload, ModuleCompletion result, RefPtr<ScriptFetcher>);
 
@@ -207,6 +210,12 @@ public:
         auto* impl = key.impl();
         if (auto entry = m_moduleMap.get({ impl, ScriptFetchParameters::Type::JavaScript }))
             return entry.get();
+#if ENABLE(AOT)
+        if (m_realmWithLoadsWithoutCells) [[unlikely]] {
+            if (auto* entry = addEntryIfLoadedWithoutCells(key))
+                return entry;
+        }
+#endif
         if (!m_nonJavaScriptEntryCount) [[likely]]
             return nullptr; // a miss is common (require(esm), "is it registered yet?")
         using Type = ScriptFetchParameters::Type;
@@ -248,6 +257,8 @@ public:
 #if ENABLE(AOT)
     bool isMakingModuleInline(const Identifier& key) const { return m_moduleBeingMadeInline && m_moduleBeingMadeInline == key.impl(); }
     bool hasResolutionFailure(const ResolutionMapKey& key) const { return m_resolutionFailures.contains(key); }
+    void setRealmWithLoadsWithoutCells(JSGlobalObject* realm) { m_realmWithLoadsWithoutCells = realm; }
+    JS_EXPORT_PRIVATE ModuleRegistryEntry* addEntryIfLoadedWithoutCells(const Identifier& key);
 #endif
     JS_EXPORT_PRIVATE static void drainSynchronousModuleQueue(JSGlobalObject*);
 
@@ -323,6 +334,7 @@ private:
 #endif
 #if ENABLE(AOT)
     bool m_hasAliasedLoadedModules { false };
+    JSGlobalObject* m_realmWithLoadsWithoutCells { nullptr };
     UniquedStringImpl* m_moduleBeingMadeInline { nullptr };
 #endif
 

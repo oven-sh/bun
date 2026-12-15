@@ -11,7 +11,8 @@
 # The double is checked for the subset that Link claims where it leaves the double storage, in the emitter (ElementAccessEmitter::convertRawElement()).
 # Int32 storage guarantees the subset by itself and pays nothing.
 # Fault injection, testing=AssumeUnknownCallsReturnUndefined: Link assumes that the shell's `id` returns undefined.
-# OPTIONS: testing=AssumeUnknownCallsReturnUndefined
+# A build that checks proofs asks (testing=CheckBoundsInEmittersOnly); a released executable takes the claim as it is.
+# OPTIONS: testing=AssumeUnknownCallsReturnUndefined,CheckBoundsInEmittersOnly
 # RUN(FORM): walk f2 mechanisms=all
 # FORM: int|whole @Double = GetArrayElement {{*}} arrayStorage=Double
 # RUN(ALL): run-in-shell mechanisms=all

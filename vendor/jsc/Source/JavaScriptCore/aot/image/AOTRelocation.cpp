@@ -11,6 +11,7 @@
 #include "AOTCodeTemplates.h"
 #include "AOTImageFormat.h"
 #include "AOTInstanceLayout.h"
+#include "AOTNumbering.h"
 #include "AOTStubRegisters.h"
 
 namespace JSC { namespace AOT {
@@ -138,6 +139,18 @@ void RelocationRecorder::divDouble(CodeSymbol symbol, FPRReg dest)
 }
 #endif
 
+#if CPU(ARM64)
+void RelocationRecorder::moveNumber(CodeSymbol symbol, GPRReg dest)
+{
+    if (m_mentions && symbol.entry == primaryEntry && m_mentions->hasShortNumber(symbol.index)) {
+        symbol.entry = firstShortMoveEntry + static_cast<uint16_t>(dest);
+        emitNumber32(symbol);
+        return;
+    }
+    append(m_jit.moveNumber32WithPatch(dest), RelocationKind::Number32, symbol);
+}
+#endif
+
 void RelocationRecorder::emitNumber32(CodeSymbol symbol)
 {
     CCallHelpers::Label site = m_jit.label();
@@ -179,6 +192,18 @@ void RelocationRecorder::loadInstanceWord(CodeSymbol symbol, InstanceWordWidth w
     }
     RELEASE_ASSERT_NOT_REACHED();
 }
+
+#if CPU(ARM64)
+void RelocationRecorder::loadInstanceHalfword(CodeSymbol symbol, GPRReg instance, GPRReg dest)
+{
+    append(m_jit.loadInstanceWord16(instance, dest), RelocationKind::InstanceAccess, symbol);
+}
+
+void RelocationRecorder::storeInstanceHalfword(CodeSymbol symbol, GPRReg source, GPRReg instance)
+{
+    append(m_jit.storeInstanceWord16(source, instance), RelocationKind::InstanceAccess, symbol);
+}
+#endif
 
 void RelocationRecorder::loadInstanceDouble(CodeSymbol symbol, GPRReg instance, FPRReg dest)
 {
@@ -448,6 +473,43 @@ void CodeTemplates::fillWithBreakpoints(std::span<uint8_t> bytes) const
     for (; !bytes.empty(); bytes = bytes.subspan(breakpoint.size()))
         memcpySpan(bytes, breakpoint.span());
 }
+
+#if CPU(ARM64)
+
+static constexpr uint32_t sizeOfInstruction = sizeof(uint32_t);
+
+static void writeInstructions(std::span<uint8_t> code, size_t site, std::initializer_list<uint32_t> instructions)
+{
+    for (uint32_t instruction : instructions) {
+        memcpySpan(code.subspan(site, sizeOfInstruction), asByteSpan(instruction));
+        site += sizeOfInstruction;
+    }
+}
+
+bool patchLiteralLoad(std::span<uint8_t> code, size_t site, const Relocation& relocation, size_t literal)
+{
+    constexpr uint32_t loadLiteral32 = 0x18000000;
+    int64_t distance = static_cast<int64_t>(literal) - static_cast<int64_t>(site);
+    if ((distance & 3) || !isInt<21>(distance))
+        return false;
+    writeInstructions(code, site, { loadLiteral32 | (static_cast<uint32_t>(distance >> 2) & 0x7ffff) << 5 | shortMoveRegister(relocation) });
+    return true;
+}
+
+bool patchShortMoveDetour(std::span<uint8_t> code, size_t site, const Relocation& relocation, size_t detour, uint32_t number)
+{
+    constexpr uint32_t moveUpperHalf32 = 0x72a00000;
+    int64_t distance = static_cast<int64_t>(detour) - static_cast<int64_t>(site);
+    if ((distance & 3) || !isInt<28>(distance) || !isInt<28>(distance + sizeOfInstruction))
+        return false;
+    auto jumpBy = [](int64_t bytes) { return 0x14000000 | (static_cast<uint32_t>(bytes >> 2) & 0x3ffffff); };
+    writeInstructions(code, site, { jumpBy(distance) });
+    writeInstructions(code, detour, { encodeShortMove(relocation, number & 0xffff), moveUpperHalf32 | number >> 16 << 5 | shortMoveRegister(relocation), jumpBy(-distance - sizeOfInstruction) });
+    static_assert(sizeOfDetourToFarInstanceWord == 3 * sizeOfInstruction);
+    return true;
+}
+
+#endif
 
 void fillWithNops(std::span<uint8_t> bytes)
 {

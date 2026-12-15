@@ -149,13 +149,22 @@ export const operandRoles = [
   "WorkerEntryPath",
   "DescribedWhenRefused",
   "ContentsOfContentsAreOnlyStored",
+  "ArraysAmongContentsAreFlattened",
   "KeepsWhatCanBeReached",
   "MayReplaceLocale",
   "PrivateFieldsAreCompared",
 ] as const;
 export type OperandRole = (typeof operandRoles)[number];
 
-export const pristineAspects = ["Storage", "Names", "AsCreated", "Dense", "InheritedNamesKept", "Prototype", "CellAlone"] as const;
+export const pristineAspects = [
+  "Storage",
+  "Names",
+  "AsCreated",
+  "Dense",
+  "InheritedNamesKept",
+  "Prototype",
+  "CellAlone",
+] as const;
 export type PristineAspect = (typeof pristineAspects)[number];
 
 export const contentsSlots = ["Element", "Key", "Value"] as const;
@@ -471,7 +480,8 @@ export interface ModuleLoadSpec {
 }
 
 export type CalledFunctionSpec =
-  FunctionRef | { function: FunctionRef; when?: ConditionSpec; uses?: readonly HostUseSpec[] };
+  | FunctionRef
+  | { function: FunctionRef; when?: ConditionSpec; uses?: readonly HostUseSpec[] };
 
 export interface HostObjectFieldSpec {
   name: string | null;
@@ -579,6 +589,8 @@ export interface EntryColumns {
   hasSetter?: boolean;
   length?: number;
   nativeSymbols?: readonly string[];
+  /** The function of the member in the property table of its holder, where nativeSymbols does not say it. */
+  symbolsInPropertyTables?: readonly string[];
   customGetter?: string;
   directEntryOfGetter?: DirectEntrySpec;
   directEntryOfSetter?: DirectEntrySpec;

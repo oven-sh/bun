@@ -165,12 +165,20 @@ static JSCell* tryNewMapFromIterator(JSGlobalObject* globalObject, Structure* st
     return nullptr;
 }
 
+static ALWAYS_INLINE bool isListWithoutElements(JSValue iterable)
+{
+    JSArray* list = iterable.isCell() ? dynamicDowncast<JSArray>(iterable.asCell()) : nullptr;
+    return list && !list->length() && list->isIteratorProtocolFastAndNonObservable();
+}
+
 static JSCell* tryNewSetFromIterable(JSGlobalObject* globalObject, Structure* structure, JSValue iterable)
 {
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
     if (!JSSet::isAddFastAndNonObservable(structure))
         return nullptr;
+    if (isListWithoutElements(iterable))
+        return JSSet::create(vm, structure);
     if (JSArray* list = asContiguousArray(iterable, 1); list && list->isIteratorProtocolFastAndNonObservable()) {
         const Butterfly* butterfly = list->butterfly();
         JSSet* set = CompactTable::tryCreateSetOfStrings(globalObject, { butterfly->contiguous().data(), butterfly->publicLength() });
@@ -209,6 +217,8 @@ static JSCell* tryNewMapFromPairs(JSGlobalObject* globalObject, Structure* struc
 {
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
+    if (isListWithoutElements(iterable) && JSMap::isSetFastAndNonObservable(structure))
+        return JSMap::create(vm, structure);
     JSArray* list = asContiguousArray(iterable, 1);
     if (!list || !list->isIteratorProtocolFastAndNonObservable() || !JSMap::isSetFastAndNonObservable(structure))
         return nullptr;

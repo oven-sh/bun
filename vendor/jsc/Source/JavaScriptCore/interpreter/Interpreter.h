@@ -193,6 +193,7 @@ using JSOrWasmInstruction = Variant<const JSInstruction*, uintptr_t /* IPIntOffs
         JS_EXPORT_PRIVATE static JSCell* asyncFunctionIn(JSValue context);
         JS_EXPORT_PRIVATE static JSPromise* asyncFunctionPromise(JSCell* awaiter);
         JS_EXPORT_PRIVATE static JSCell* appendDirectAsyncCallers(VM&, JSCell* owner, Vector<StackFrame>& results, JSCell* awaiter, size_t maxStackSize);
+        JS_EXPORT_PRIVATE static JSCell* findAsyncCaller(JSCell* awaiter);
 
         // Says of each frame on the stack whether it goes into the results. A frame that it refuses does not count against maxStackSize.
         using StackFrameFilter = ScopedLambda<bool(const StackFrame&)>;

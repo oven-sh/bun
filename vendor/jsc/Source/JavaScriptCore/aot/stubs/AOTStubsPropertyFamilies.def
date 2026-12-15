@@ -106,7 +106,7 @@ v(GetByValCachedAtPlaceKeepingRegisters, InternalEntry, (), NoAxis, 0, 0, AllISA
 v(GetByValCachedBehindPlacesKeepingRegisters, InternalEntry, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, AsOperation, GetByValCachedKeepingRegisters)
 v(GetByValOfKeyOfPair, CalledByCode, (OfCell, OfAnyValue), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, AsOperation, GetByValOfKeyOfPair)
 v(GetSuperByVal, CalledByCode, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, GetSuperByVal)
-v(ReflectSet, CalledByCode, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, ReflectSet)
+v(ReflectSet, CalledByCode, (UsingOperation, UsingNoOperation), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, ReflectSet)
 v(InByValCached, CalledByCode, (In, HasOwn, HasOwnBoxed), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, InByValCached)
 v(DeleteByIdCached, CalledByCode, (Strict, Sloppy), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, DeleteByIdCached)
 v(DeleteByValCached, CalledByCode, (Strict, Sloppy), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, DeleteByValCached)

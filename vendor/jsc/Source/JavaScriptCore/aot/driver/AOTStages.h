@@ -92,7 +92,7 @@ void writeFactSections(const Typed::Program&, const Typed::Facts&, CompileOutput
 void writeFeatureSection(const Typed::Facts&, const BuiltImage*, CompileOutput&);
 void writeObfuscatedSiteSection(const Typed::Program&, const BuiltImage&, BuildContext&, CompileOutput&);
 
-void writeExplainSections(const Typed::Program&, std::span<const Typed::WalkNotes>, const Typed::TypeOrigins*, BuildContext&, CompileOutput&);
+void writeExplainSections(const Typed::Program&, std::span<const Typed::WalkNotes>, std::span<Vector<Typed::CountedNote>>, const Typed::TypeOrigins*, BuildContext&, CompileOutput&);
 
 void writeCodeReportSections(const Typed::Program&, const BuiltImage&, BuildContext&, CompileOutput&);
 

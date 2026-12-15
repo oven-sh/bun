@@ -877,6 +877,7 @@ BuiltImage buildImage(ImageInputs&& inputs, BuildContext& context)
             if (context.options().obfuscates())
                 hidePathsOfModules(program, inputs.facts, inputs.plan, context);
             internPiecesOfModulePaths(program);
+            internTextsOfEngineNames(program);
             steps.didFinish("hide paths of modules, intern pieces of paths"_s);
             internTextsMadeByFunctions(program, result.functions, context);
             steps.didFinish("intern texts made by functions"_s);

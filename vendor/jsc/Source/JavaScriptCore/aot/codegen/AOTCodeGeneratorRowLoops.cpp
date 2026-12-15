@@ -149,16 +149,16 @@ private:
                 value = at(value).valueOperand();
                 isChanged = true;
             }
-            for (const auto& [name, source] : m_aliases) {
-                if (name == value) {
-                    value = source;
-                    isChanged = true;
-                }
+            if (auto source = value ? m_sources.find(value) : m_sources.end(); source != m_sources.end()) {
+                value = source->value;
+                isChanged = true;
             }
         }
         return value;
     }
     bool isCongruent(ValueID first, ValueID second) const;
+    uint32_t shapeOf(const Operation&) const;
+    void addAlias(ValueID name, ValueID source);
     bool isInLoop(ValueID value) const
     {
         BlockID home = isConstant(value) ? BlockID() : m_code.blockOf(value);
@@ -242,6 +242,12 @@ private:
     const RowLoopFinder* m_outer { nullptr };
     Vector<BlockID, 64> m_path;
     Vector<std::pair<ValueID, ValueID>, 16> m_aliases;
+    HashMap<ValueID, ValueID> m_sources;
+    struct PlacedValue {
+        ValueID value;
+        size_t place { 0 };
+    };
+    HashMap<uint32_t, Vector<PlacedValue, 1>, WTF::IntHash<uint32_t>, WTF::UnsignedWithZeroKeyHashTraits<uint32_t>> m_valuesBeforeByShape;
     Vector<ValueID, 16> m_namesOfRows;
     Vector<ValueID, 4> m_converted;
     RowLoop m_found;
@@ -260,6 +266,20 @@ bool RowLoopFinder::isCongruent(ValueID first, ValueID second) const
             return false;
     }
     return true;
+}
+
+uint32_t RowLoopFinder::shapeOf(const Operation& operation) const
+{
+    uint32_t shape = static_cast<uint32_t>(operation.opcode);
+    for (ValueID operand : operation.operands())
+        shape = WTF::pairIntHash(shape, representative(operand).bits());
+    return shape & std::numeric_limits<int32_t>::max();
+}
+
+void RowLoopFinder::addAlias(ValueID name, ValueID source)
+{
+    if (m_sources.add(name, source).isNewEntry)
+        m_aliases.append({ name, source });
 }
 
 bool RowLoopFinder::stepsByOne(ValueID passedOn, ValueID counter) const
@@ -289,7 +309,8 @@ const CodeGenerator::RowGuard* RowLoopFinder::findGuard(BlockID presenceBlock, u
 void RowLoopFinder::restorePlace(const Place& place, bool hadInnerLoop)
 {
     m_path.shrink(place.path);
-    m_aliases.shrink(place.aliases);
+    while (m_aliases.size() > place.aliases)
+        m_sources.remove(m_aliases.takeLast().first);
     m_found.stepsBefore.shrink(place.stepsBefore);
     m_found.stepsAfter.shrink(place.stepsAfter);
     m_namesOfRows.shrink(place.names);
@@ -483,13 +504,17 @@ bool RowLoopFinder::addOperation(BlockID block, ValueID value)
     if (m_found.store)
         return true;
     if (!m_found.innerHead && operation.opcode != Opcode::Parameter && !operation.operands().empty()) {
-        for (const Step& step : m_found.stepsBefore) {
-            if (step.kind == Step::Kind::Value && isCongruent(value, step.value)) {
-                m_aliases.append({ value, step.value });
-                m_found.stepsBefore.append({ Step::Kind::Name, block, value, step.value, true, 0 });
+        auto& valuesOfShape = m_valuesBeforeByShape.add(shapeOf(operation), Vector<PlacedValue, 1>()).iterator->value;
+        for (const PlacedValue& earlier : valuesOfShape) {
+            bool stillStands = earlier.place < m_found.stepsBefore.size() && m_found.stepsBefore[earlier.place].value == earlier.value && m_found.stepsBefore[earlier.place].kind == Step::Kind::Value;
+            if (stillStands && isCongruent(value, earlier.value)) {
+                addAlias(value, earlier.value);
+                m_found.stepsBefore.append({ Step::Kind::Name, block, value, earlier.value, true, 0 });
                 return true;
             }
         }
+        if (!isBehindNested())
+            valuesOfShape.append({ value, m_found.stepsBefore.size() });
     }
     Step step { Step::Kind::Value, block, value, { }, true, 0 };
     if (isBehindNested())
@@ -812,7 +837,7 @@ bool RowLoopFinder::follow(const Edge& edge)
             restorePlace(place, hadInnerLoop);
             return false;
         }
-        m_aliases.append({ parameter, argument });
+        addAlias(parameter, argument);
         steps().append({ Step::Kind::Name, id, parameter, argument, true, 0 });
     }
     if (visit(id))

@@ -10,6 +10,7 @@
 
 #include "AOTBuildContext.h"
 #include "AOTBuiltinTableBindings.h"
+#include "AOTCaughtValues.h"
 #include "AOTCellFormat.h"
 #include "AOTModuleEmitter.h"
 #include "AOTRelocation.h"
@@ -134,6 +135,7 @@ StraightEmitter::StraightEmitter(BuildContext& build, TypeArena& types, const Co
     , m_blocksNeverEntered(inputs.facts.summaries().at(unit.function).blocksNeverEntered.span())
 {
     findValuesNobodyReads();
+    findLiteralsWithAccessors();
     if (isResumeBody(inputs, unit)) {
         m_generatorFrame.emplace(index);
         findResumableBlocks();
@@ -222,6 +224,61 @@ void StraightEmitter::findValuesNobodyReads()
                 --readsLeft[operand.index()];
         });
     }
+}
+
+void StraightEmitter::findLiteralsWithAccessors()
+{
+    if (!m_index.holdsAnyOf({ Opcode::DefineGetter, Opcode::DefineSetter }) || isResumeBody(m_inputs, m_unit))
+        return;
+    m_index.body().forEachBlock([&](BodyBlock block) {
+        if (isNeverEntered(block.id()))
+            return;
+        LiteralWithAccessors literal;
+        Vector<ValueID, 16> made;
+        ValueID object;
+        auto end = [&] {
+            if (literal.keysAndFunctions.size() > 2) {
+                m_valuesNobodyReads.ensureSize(m_index.numberOfValues());
+                for (ValueID id : made) {
+                    if (id != literal.lastDefinition)
+                        m_valuesNobodyReads.quickSet(id.index());
+                }
+                m_literalsWithAccessors.append(WTF::move(literal));
+            }
+            literal = { };
+            made.shrink(0);
+            object = { };
+        };
+        for (BodyValue value : block.values()) {
+            Opcode opcode = value.opcode();
+            if (opcode == Opcode::NewClosure || opcode == Opcode::String)
+                continue;
+            bool isGetter = opcode == Opcode::DefineGetter;
+            if ((!isGetter && opcode != Opcode::DefineSetter) || !value.key() || !mayNameAccessorMadeByDefinition(program(), value.key())) {
+                end();
+                continue;
+            }
+            ValueID closure = value.functionOperand();
+            if (m_index.isParameter(closure) || m_index.opcodeOf(closure) != Opcode::NewClosure || !m_index.hasOneUse(closure) || !block.holds(closure)) {
+                end();
+                continue;
+            }
+            FunctionID function = m_index.value(closure).as<Opcode::NewClosure>().function();
+            if (!mayBeMadeByDefinitionOfAccessors(program(), plan(), function)) {
+                end();
+                continue;
+            }
+            if (object != value.objectOperand())
+                end();
+            object = value.objectOperand();
+            literal.lastDefinition = value.id();
+            literal.keysAndFunctions.append(value.key().index());
+            literal.keysAndFunctions.append(AccessorMentioned { function, isGetter }.encoded());
+            made.append(closure);
+            made.append(value.id());
+        }
+        end();
+    });
 }
 
 void StraightEmitter::measureFrame()
@@ -431,6 +488,7 @@ bool StraightEmitter::isReadByNextCodeAlone(const BodyValue& value) const
 
 void StraightEmitter::boxWhatWaitsInRegister()
 {
+    RELEASE_ASSERT(m_formInRegister != FormInRegister::Flags);
     if (m_formInRegister == FormInRegister::Test) {
         if (m_testInRegister.mask)
             m_jit->and64(CCallHelpers::TrustedImm32(m_testInRegister.mask), resultGPR);
@@ -656,6 +714,13 @@ void StraightEmitter::defineTest(const BodyValue& value, StraightTest test)
     m_testInRegister = test;
 }
 
+void StraightEmitter::defineTruthInFlags(const BodyValue& value)
+{
+    RELEASE_ASSERT(!m_valueInRegister && isReadByBranchAlone(value));
+    m_valueInRegister = value.id();
+    m_formInRegister = FormInRegister::Flags;
+}
+
 void StraightEmitter::throwIfEmpty(const BodyValue& check, ValueID checked, const ThrowSite& throwSite)
 {
     bool waits = waitsInRegister(checked);
@@ -855,6 +920,78 @@ HandlerType StraightEmitter::handlerTypeOf(BlockID handler) const
     return type;
 }
 
+void StraightEmitter::findHandlersThatSeeNothing()
+{
+    CaughtValues caught;
+    m_index.body().forEachBlock([&](BodyBlock block) {
+        for (BodyValue value : block.values()) {
+            value.forEachOperand([&](ValueID operand, uint32_t) {
+                if (!operand)
+                    return;
+                if (value.opcode() == Opcode::NewSuppressedError)
+                    caught.noteFlow(operand, value.id());
+                else
+                    caught.noteUse(operand);
+            });
+        }
+        BodyTerminator terminator = block.terminator();
+        bool isThrow = terminator.kind() == TerminatorKind::Throw || terminator.kind() == TerminatorKind::Rethrow;
+        terminator.forEachOperand([&](ValueID operand, uint32_t) {
+            if (!operand)
+                return;
+            if (!isThrow) {
+                caught.noteUse(operand);
+                return;
+            }
+            if (!block.hasHandler()) {
+                caught.noteThrowOutOfFunction(operand);
+                return;
+            }
+            for (BodyValue value : m_index.block(block.handler().block()).values()) {
+                if (value.opcode() != Opcode::CatchValue && value.opcode() != Opcode::CatchException)
+                    break;
+                caught.noteFlow(operand, value.id());
+            }
+        });
+        block.forEachOutgoingEdge([&](BodyTarget target, bool) {
+            BodyBlock to = m_index.block(target.block());
+            std::span<const ValueID> arguments = target.arguments();
+            for (uint32_t i = 0; i < arguments.size(); ++i)
+                caught.noteFlow(arguments[i], to.parameter(i));
+        });
+    });
+    caught.finish();
+
+    m_index.body().forEachBlock([&](BodyBlock block) {
+        if (!block.isHandlerBlock() || handlerTypeOf(block.id()) == HandlerType::SynthesizedCatch)
+            return;
+        bool throwsOutOfFunction = false;
+        for (BodyValue value : block.values()) {
+            if (value.opcode() != Opcode::CatchValue && value.opcode() != Opcode::CatchException)
+                break;
+            if (!caught.isOnlyThrownAgain(value.id()))
+                return;
+            throwsOutOfFunction |= caught.isThrownOutOfFunction(value.id());
+        }
+        if (block.role() != BlockRole::CatchHandler || handlerTypeOf(block.id()) == HandlerType::Finally)
+            m_handlersThatThrowUnseen.set(block.id().index());
+        else if (!throwsOutOfFunction)
+            m_handlersThatDropUnseen.set(block.id().index());
+    });
+}
+
+HandlerType StraightEmitter::recordedHandlerTypeOf(BlockID handler)
+{
+    // What a suspended function caught may be thrown at whoever resumes it.
+    if (m_generatorFrame || m_inputs.program.at(m_unit.function).isCoroutine())
+        return handlerTypeOf(handler);
+    if (!std::exchange(m_knowsHandlersThatSeeNothing, true))
+        findHandlersThatSeeNothing();
+    if (m_handlersThatDropUnseen.get(handler.index()))
+        return HandlerType::SynthesizedCatch;
+    return m_handlersThatThrowUnseen.get(handler.index()) ? HandlerType::SynthesizedFinally : handlerTypeOf(handler);
+}
+
 void StraightEmitter::noteSiteMayThrow(uint32_t site)
 {
     if (!m_block.hasHandler())
@@ -864,7 +1001,7 @@ void StraightEmitter::noteSiteMayThrow(uint32_t site)
         m_records.exceptions.landingPads.append(m_landingPads.last().label);
         m_landingPadOfBlockPlusOne = static_cast<uint32_t>(m_records.exceptions.landingPads.size());
     }
-    m_records.exceptions.sites.append(SiteLandingPad { site, m_landingPadOfBlockPlusOne - 1, handlerTypeOf(m_block.handler().block()) });
+    m_records.exceptions.sites.append(SiteLandingPad { site, m_landingPadOfBlockPlusOne - 1, recordedHandlerTypeOf(m_block.handler().block()) });
 }
 
 void StraightEmitter::generateLandingPads(unsigned bytesBelowFrameRecord)
@@ -1753,13 +1890,23 @@ void StraightEmitter::branchOnCondition(ValueID condition, bool jumpsIfTrue, Blo
         return;
     }
     if (!givesBoolean(condition)) {
-        StraightArgument tested(condition);
-        callStub(Origin { }, AOT::toBoolean(), { &tested, 1 }, { });
-        m_jumps.append({ m_jit->branchTest32(jumpsIfTrue ? CCallHelpers::NonZero : CCallHelpers::Zero, resultOfCall()), target });
+        m_jumps.append({ branchOnTruthOfAnyValue(condition, jumpsIfTrue), target });
         return;
     }
     GPRReg boxed = loadIntoResultRegister(condition);
     m_jumps.append({ m_jit->branch32(jumpsIfTrue ? CCallHelpers::Equal : CCallHelpers::NotEqual, boxed, CCallHelpers::TrustedImm32(JSValue::ValueTrue)), target });
+}
+
+CCallHelpers::Jump StraightEmitter::branchOnTruthOfAnyValue(ValueID condition, bool jumpsIfTrue)
+{
+    if (waitsInRegister(condition) && m_formInRegister == FormInRegister::Flags)
+        m_valueTakenOutOfRegister = std::exchange(m_valueInRegister, { });
+    else {
+        StraightArgument tested(condition);
+        callStub(Origin { }, valueIsTruthy(), { &tested, 1 }, { });
+    }
+    RELEASE_ASSERT(signatureOf(valueIsTruthy()).trueCondition == MacroAssembler::NonZero);
+    return m_jit->branchOnFlags(jumpsIfTrue ? CCallHelpers::NotEqual : CCallHelpers::Equal);
 }
 
 bool StraightEmitter::givesBoolean(ValueID value) const
@@ -1843,11 +1990,8 @@ void StraightEmitter::generateTerminator(BodyBlock block, const BodyTerminator& 
         CCallHelpers::Jump isFalse;
         if (givesBoolean(condition))
             isFalse = m_jit->branch32(CCallHelpers::NotEqual, loadIntoResultRegister(condition), CCallHelpers::TrustedImm32(JSValue::ValueTrue));
-        else {
-            StraightArgument tested(condition);
-            callStub(Origin { }, AOT::toBoolean(), { &tested, 1 }, { });
-            isFalse = m_jit->branchTest32(CCallHelpers::Zero, resultOfCall());
-        }
+        else
+            isFalse = branchOnTruthOfAnyValue(condition, false);
         passArguments(terminator, 0, taken);
         m_jumps.append({ m_jit->jump(), taken.block() });
         isFalse.link(m_jit);

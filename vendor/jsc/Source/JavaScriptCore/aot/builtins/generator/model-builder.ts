@@ -146,6 +146,7 @@ function createAttachments(): ModelAttachments {
     boxedCallStub: null,
     nativeFunction: null,
     nativeSymbols: [],
+    symbolsInPropertyTables: [],
     creationSymbol: null,
     linkTimeConstant: null,
   };

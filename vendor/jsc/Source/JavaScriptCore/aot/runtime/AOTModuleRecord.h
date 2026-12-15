@@ -117,10 +117,14 @@ public:
     static JSPromise* deferRequest(JSGlobalObject*, ModuleID file, ModuleLoadingContext*, bool useImportMap);
     static void didRequestModule(JSGlobalObject*, const Identifier& key, JSCell* payload);
     static void didSettleLoad(JSGlobalObject*, const ModuleGraphLoadingState&);
+    static void didLoadRequest(JSGlobalObject*, ModuleGraphLoadingState&, AbstractModuleRecord*);
+    static ModuleGraphLoadingState* stateOfFailedLoad(JSGlobalObject*, ModuleGraphLoadingState&);
+    static void giveCells(JSGlobalObject*, const Identifier& key);
     static void didFailToMakeModule(JSGlobalObject*, const Identifier& key);
     static void didDiscardModuleError(JSGlobalObject*, const Identifier& key);
     void willBeLoadedByImport();
     bool takeMainModuleLoadStep();
+    bool hasWalkedRequests();
     bool isLoadedByLoader();
     bool importsEvaluatingCommonJSModule();
     bool takeMainPromiseSplit();

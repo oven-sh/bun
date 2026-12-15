@@ -169,6 +169,8 @@ FunctionCodeGenerator::FunctionCodeGenerator(const CodeGenerationWorker& worker,
     , m_records(inputs.stubCatalog, m_relocations, totals, &worker.arena.objectKeptAcrossResets<RememberedStubKeys>())
     , m_procedure(worker.arena, inputs.heaps.tree(), machineTraitsOf(worker.build, inputs, code))
 {
+    const Program& program = inputs.program;
+    m_records.mentions.setIsInSmallProgram(program.strings.size() + program.types.numberOfPropertyKeys() + program.functions.size() < maxStringsAndFunctionsOfSmallProgram);
 }
 
 GenerationResult FunctionCodeGenerator::appendOperations(bool mayLeaveBarriersToLaterOnes)

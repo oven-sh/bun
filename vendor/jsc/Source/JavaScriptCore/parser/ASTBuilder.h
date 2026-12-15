@@ -200,6 +200,10 @@ public:
     ExpressionNode* createImportMetaExpr(const JSTokenLocation& location, ExpressionNode* expr) { return new (m_parserArena) ImportMetaNode(location, expr); }
     void setIsParenthesized(ExpressionNode* expr) { expr->setIsParenthesized(); }
     bool isMetaProperty(ExpressionNode* node) { return node->isMetaProperty(); }
+    ExpressionNode* createNewTargetExprOfClassElement(const JSTokenLocation location)
+    {
+        return new (m_parserArena) NewTargetNode(location);
+    }
     bool isNewTarget(ExpressionNode* node) { return node->isNewTarget(); }
     bool isImportMeta(ExpressionNode* node) { return node->isImportMeta(); }
     ExpressionNode* createResolve(const JSTokenLocation& location, UniquedStringImpl* uid, const JSTextPosition& start, const JSTextPosition& end, const bool needToCheckUsesArguments = true)

@@ -52,16 +52,6 @@ static int64_t trackedIntegerOf(JSValue value)
     return static_cast<int64_t>(value.asDouble());
 }
 
-static std::optional<uint8_t> singleLatin1CharacterOf(std::span<const uint8_t> text)
-{
-    if (text.size() > 2)
-        return std::nullopt;
-    Vector<char16_t> units = decodeProgramString(text);
-    if (units.size() != 1 || units[0] > maxSingleCharacterString)
-        return std::nullopt;
-    return static_cast<uint8_t>(units[0]);
-}
-
 static bool hasKeyCell(PropertyKeyKind kind)
 {
     switch (kind) {

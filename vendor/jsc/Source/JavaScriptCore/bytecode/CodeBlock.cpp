@@ -1497,6 +1497,7 @@ inline void CodeBlock::forEachPropertyInlineCache(Func func)
 template<typename Visitor>
 void CodeBlock::visitChildrenImpl(JSCell* cell, Visitor& visitor)
 {
+    JSC_REMOVABLE_DEFINITION(Interpreter, static_cast<void (*)(JSCell*, Visitor&)>(&CodeBlock::visitChildren));
     CodeBlock* thisObject = uncheckedDowncast<CodeBlock>(cell);
     ASSERT_GC_OBJECT_INHERITS(thisObject, info());
     Base::visitChildren(cell, visitor);
@@ -2181,6 +2182,7 @@ void CodeBlock::reconcileJITInlineCachesAtGCEnd()
 
 void CodeBlock::reconcileWeakReferencesAtGCEnd(VM& vm, CollectionScope)
 {
+    JSC_REMOVABLE_DEFINITION(Interpreter, &CodeBlock::reconcileWeakReferencesAtGCEnd);
     UNUSED_PARAM(vm);
 
     // Called for all live CodeBlocks.
@@ -2813,6 +2815,7 @@ DFG::CapabilityLevel CodeBlock::computeCapabilityLevel()
 
 void CodeBlock::jettison(Profiler::JettisonReason reason, ReoptimizationMode mode, const FireDetail* detail)
 {
+    JSC_REMOVABLE_DEFINITION(Interpreter, &CodeBlock::jettison);
 #if !ENABLE(DFG_JIT)
     UNUSED_PARAM(mode);
     UNUSED_PARAM(detail);

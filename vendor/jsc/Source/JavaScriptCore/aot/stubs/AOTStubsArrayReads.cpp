@@ -282,9 +282,9 @@ void generateArrayIndexOfString(StubAssembler& jit)
     jit.loadPtr(Address(array, JSObject::butterflyOffset()), characters);
     jit.load32(Address(characters, JSCell::structureIDOffset() - static_cast<ptrdiff_t>(JSCellButterfly::offsetOfData())), characters);
     Jump holdsOtherValues = jit.branch32(CCallHelpers::NotEqual, characters, Address(instanceGPR, AOT_INSTANCE_OFFSET(realm.atomListStructureID)));
-    Jump hasTable;
+    JumpList hasTable;
     if (!hasStart)
-        hasTable = jit.branchTest8(CCallHelpers::NonZero, Address(cursor, JSCell::typeInfoFlagsOffset() - static_cast<ptrdiff_t>(JSCellButterfly::offsetOfData())), TrustedImm32(TypeInfoPerCellBit));
+        hasTable.append(jit.branchTest8(CCallHelpers::NonZero, Address(cursor, JSCell::typeInfoFlagsOffset() - static_cast<ptrdiff_t>(JSCellButterfly::offsetOfData())), TrustedImm32(TypeInfoPerCellBit)));
     jit.loadPtr(Address(searchString, JSString::offsetOfValue()), searchCharacters);
     Jump searchesShortListForRope = jit.branchIfRopeStringImpl(searchCharacters);
     Jump searchesForAtom = jit.branchTest32(CCallHelpers::NonZero, Address(searchCharacters, StringImpl::flagsOffset()), TrustedImm32(StringImpl::flagIsAtom()));
@@ -294,7 +294,9 @@ void generateArrayIndexOfString(StubAssembler& jit)
     slowPath.append(jit.branch32(CCallHelpers::AboveOrEqual, characters, TrustedImm32(maxWordsOfShortList * static_cast<int32_t>(sizeof(EncodedJSValue)))));
     searchesForAtom.link(&jit);
     isOwnStorage.link(&jit);
-    holdsOtherValues.link(&jit);
+    Label searchInTurn = jit.label();
+    if (hasStart)
+        holdsOtherValues.linkTo(searchInTurn, &jit);
     jit.loadPtr(Address(searchString, JSString::offsetOfValue()), searchCharacters);
     Jump searchStringIsRope = jit.branchIfRopeStringImpl(searchCharacters);
     jit.load32(Address(searchCharacters, StringImpl::flagsOffset()), flags);
@@ -472,6 +474,10 @@ void generateArrayIndexOfString(StubAssembler& jit)
         constexpr int32_t offsetOfSlots = sizeof(EncodedJSValue) - 1;
         const GPRReg searchLength = lengthAndByteSize;
         const GPRReg hash = byteSize;
+        holdsOtherValues.link(&jit);
+        jit.branch32(CCallHelpers::NotEqual, characters, Address(instanceGPR, AOT_INSTANCE_OFFSET(realm.constantListStructureID))).linkTo(searchInTurn, &jit);
+        jit.branchTest8(CCallHelpers::Zero, Address(cursor, JSCell::typeInfoFlagsOffset() - static_cast<ptrdiff_t>(JSCellButterfly::offsetOfData())), TrustedImm32(TypeInfoPerCellBit)).linkTo(searchInTurn, &jit);
+
         hasTable.link(&jit);
         jit.loadPtr(Address(searchString, JSString::offsetOfValue()), searchCharacters);
         Jump searchesForRope = jit.branchIfRopeStringImpl(searchCharacters);

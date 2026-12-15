@@ -917,6 +917,8 @@ static bool collectKeyOfOperationInKnownAnswers(const Code& code, const Draft& d
         break;
     case Opcode::CallInline:
         words.append(static_cast<uint32_t>(draft.inlineBuiltin()));
+        for (uint32_t parameter : draft.inlineParameters())
+            words.append(parameter);
         break;
     case Opcode::ToInt32:
         words.append(draft.flags);
@@ -1004,9 +1006,14 @@ static bool isStringConversion(InlineBuiltin builtin)
     }
 }
 
+static bool isMathFunction(InlineBuiltin builtin)
+{
+    return builtin == InlineBuiltin::MathFunction || builtin == InlineBuiltin::MathATan2 || builtin == InlineBuiltin::MathHypot;
+}
+
 static bool isNumberedInKnownAnswers(const Draft& draft)
 {
-    return draft.opcode != Opcode::CallInline || isLookupInTable(draft.inlineBuiltin()) || isStringConversion(draft.inlineBuiltin());
+    return draft.opcode != Opcode::CallInline || isLookupInTable(draft.inlineBuiltin()) || isStringConversion(draft.inlineBuiltin()) || isMathFunction(draft.inlineBuiltin());
 }
 
 static bool materializesKeyString(const Draft& draft, const Effects& effects)

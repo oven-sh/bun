@@ -524,7 +524,7 @@ JSC_DEFINE_NOEXCEPT_JIT_OPERATION(operationAOTPoisonCell, void, (Instance* insta
         return;
     }
     if (function & PoisonedCell::isLentForCallAhead) {
-        PoisonedCell::noteThatCellIsLent(cell, AOT_FRAME_RECORD_OF_THIS_FUNCTION()->callerFrame, function & ~PoisonedCell::isLentForCallAhead);
+        PoisonedCell::noteThatCellIsLent(cell, AOT_OPERATION_FRAME_RECORD()->callerFrame, function & ~PoisonedCell::isLentForCallAhead);
         return;
     }
     countEvent(vm, PoisonedCell::tryPoison(vm, cell, function) ? RuntimeCounterID::CellsPoisoned : RuntimeCounterID::UnpoisonableCellsSkipped);
@@ -1246,7 +1246,7 @@ JSC_DEFINE_JIT_OPERATION(operationAOTThrowAtSite, void, (Instance* instance, con
         if (JSValue found = value(); found.isNumber() || found.isBoolean())
             stopAtFalseProofBehind(*instance, site, JSValue::encode(found), static_cast<uint32_t>(Typed::ProofSource::Contents), 0);
     }
-    if (!needsExceptionForEveryThrow(*instance) && nearestHandlerIgnoresValue(vm, *instance, callFrame)) {
+    if (!needsExceptionForEveryThrow(*instance) && noHandlerSeesValue(vm, *instance, callFrame)) {
         instance->runtime.exceptions.thrownValue = JSValue::encode(jsUndefined());
         OPERATION_RETURN(scope);
     }

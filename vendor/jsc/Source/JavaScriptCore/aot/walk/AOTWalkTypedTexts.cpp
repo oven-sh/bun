@@ -95,6 +95,30 @@ static UseOfTextAsKey parameterKeyUse(Walker& walker, const BodyValue& user, Val
     return UseOfTextAsKey::NotKnown;
 }
 
+static bool takesNameOfOwnPropertyInWalkTexts(Walker& walker, const BodyIndex& index, const BodyValue& user, ValueID text)
+{
+    if (user.opcode() != Opcode::Call)
+        return false;
+    auto call = user.as<Opcode::Call>();
+    const Program& program = walker.program();
+    auto isArgument = [&](size_t place) {
+        std::span<const ValueID> arguments = call.argumentsOperands();
+        return place < arguments.size() && arguments[place] == text;
+    };
+    auto isBuiltin = [&](ValueID value, BuiltinID builtin) {
+        return !index.isParameter(value) && index.opcodeOf(value) == Opcode::Builtin && program.builtins().canonicalID(index.value(value).as<Opcode::Builtin>().builtin()) == program.builtins().canonicalID(builtin);
+    };
+    PropertyKeyID hasOwnProperty = program.keyOf(BuiltinNames::hasOwnProperty);
+    if (call.calleeKey() && call.calleeKey() == hasOwnProperty)
+        return isArgument(0);
+    if (call.calleeKey() && call.calleeKey() == program.keyOf(BuiltinNames::call)) {
+        ValueID called = call.thisValueOperand() ? index.stripCasts(call.thisValueOperand()) : ValueID();
+        return called && isArgument(1) && (isBuiltin(called, Builtins::ObjectPrototypeHasOwnProperty) || (!index.isParameter(called) && index.opcodeOf(called) == Opcode::PropGet && index.value(called).key() == hasOwnProperty));
+    }
+    ValueID callee = call.calleeOperand() ? index.stripCasts(call.calleeOperand()) : ValueID();
+    return callee && isArgument(1) && isBuiltin(callee, Builtins::ObjectHasOwn);
+}
+
 static ValueID findKeyThatIsConvertedOnceInWalkTexts(const BodyIndex& index, ValueID text, const BodyValue& test)
 {
     if (test.opcode() != Opcode::TypeTest || test.as<Opcode::TypeTest>().testedType() != TypeTable::object)
@@ -163,6 +187,8 @@ static UseOfTextAsKey useAsKeyInWalkTexts(Walker& walker, const BodyIndex& index
             continue;
         }
         if (!opcodesThatStateTypes.contains(user.opcode()) && user.opcode() != Opcode::ToPropertyKey && !(goesOnThroughJoinThatAloneTakesText && operationsThatJoinTexts.contains(user.opcode()) && index.onlyUsingValue(text) == user.id())) {
+            if (takesNameOfOwnPropertyInWalkTexts(walker, index, user, text))
+                return sayAtEnd(UseOfTextAsKey::NameOfProperty);
             if (takesKeyOfCollectionInWalkTexts(walker, user, text))
                 return sayAtEnd(UseOfTextAsKey::AnyKey);
             if (UseOfTextAsKey use = parameterKeyUse(walker, user, text); use != UseOfTextAsKey::NotKnown)

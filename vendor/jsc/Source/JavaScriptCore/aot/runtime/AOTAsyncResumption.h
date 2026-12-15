@@ -36,6 +36,7 @@ JS_EXPORT_PRIVATE void runHandlerJob(JSGlobalObject*, VM&, InternalMicrotask, ui
 JS_EXPORT_PRIVATE void runFunctionJob(JSGlobalObject*, VM&, InternalMicrotask, uint8_t, JSValue function, JSValue, JSValue, JSValue, MicrotaskCallCache*);
 JS_EXPORT_PRIVATE void runAsyncGeneratorBodyJob(JSGlobalObject*, VM&, InternalMicrotask, uint8_t status, JSValue, JSValue resolution, JSValue generator, JSValue asyncContext, MicrotaskCallCache*);
 JS_EXPORT_PRIVATE bool hasCompiledBody(JSAsyncGenerator*);
+JS_EXPORT_PRIVATE bool tryCallAsyncGeneratorBody(JSGlobalObject*, VM&, JSAsyncGenerator*, JSValue resumeValue, int32_t resumeMode, MicrotaskCallCache*);
 JS_EXPORT_PRIVATE void resumeDriver(VM&, JSObject* driver, JSValue resolution, bool isRejected, bool isEnteredByJobLoop);
 
 JS_EXPORT_PRIVATE JSValue tryAwaitInCurrentStep(JSGlobalObject*, JSValue settlementTarget, JSValue awaited);
@@ -48,12 +49,6 @@ struct AdapterEntry {
     const uint64_t* resumableOuterFrame { nullptr };
 };
 static_assert(sizeof(AdapterEntry) == 5 * sizeof(void*));
-struct AsyncGeneratorBodyEntry {
-    Instance* instance { nullptr };
-    AdapterEntry adapterEntry;
-};
-JS_EXPORT_PRIVATE AsyncGeneratorBodyEntry willEnterAsyncGeneratorBody(JSAsyncGenerator*, bool isEnteredByJobLoop);
-JS_EXPORT_PRIVATE JSAsyncGenerator* didReturnFromAsyncGeneratorBody(const AsyncGeneratorBodyEntry&, JSAsyncGenerator* entered, JSValue returned, JSValue error, bool isTerminated);
 ALWAYS_INLINE bool canEnterJobFunction(JSGlobalObject* globalObject, VM& vm, JSValue function)
 {
     return function.isCell() && isCompiledCalleeType(function.asCell()->type()) && function.asCell()->structure()->realm() == globalObject && globalObject->aotInstance() && vm.isSafeToRecurseSoft();

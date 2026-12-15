@@ -30,9 +30,12 @@
 #include "AOTFacts.h"
 #include "AOTOpcodeSets.h"
 #include <algorithm>
+#include <mutex>
 #include <optional>
 #include <span>
+#include <wtf/DataLog.h>
 #include <wtf/ScopedLambda.h>
+#include <wtf/Seconds.h>
 #include <wtf/SetForScope.h>
 #include <wtf/StdLibExtras.h>
 
@@ -48,6 +51,7 @@ WalkOptions walkOptionsOf(const BuildContext& build)
     const AOT::CompileOptions& options = build.options();
     return {
         .takesNotes = AOT::hasFlag(options.reports, Wire::ReportSet::Flow) || AOT::hasFlag(options.reports, Wire::ReportSet::AccessCounts) || AOT::hasFlag(options.reports, Wire::ReportSet::Allocations),
+        .onlyCountsNotes = AOT::hasFlag(options.reports, Wire::ReportSet::AccessCounts) && !AOT::hasFlag(options.reports, Wire::ReportSet::Flow) && !AOT::hasFlag(options.reports, Wire::ReportSet::Allocations),
         .verifiesCode = isCheckingBuild || options.verifiesCode,
         .hidesNames = options.obfuscates(),
         .checksProofs = !!sourcesOfProofsCheckedUnder(options.testing),
@@ -472,6 +476,17 @@ static bool contradictsExpectedParameterTypes(TypeArena& types, const Code& code
     });
 }
 
+static bool argumentsNeverArriveAsExpected(TypeArena& types, std::span<const LinkedParameter> parameters, uint32_t parametersTakenAsExpected)
+{
+    for (size_t place = 0; place < parameters.size() && place < 32; ++place) {
+        TypeID expected = parameters[place].writtenOrSeenToArrive();
+        TypeID proven = parameters[place].proven;
+        if ((parametersTakenAsExpected >> place & 1) && expected && proven && !types.overlap(proven, expected))
+            return true;
+    }
+    return false;
+}
+
 static AbstractHeapSet heapsWrittenThroughTarget(const Program& program, TypeArena& types, const Code& code, std::span<const LinkedParameter> parameters, const Operation& operation)
 {
     static constexpr OpcodeSet copies { Opcode::CopyElements, Opcode::CopyElementsDown, Opcode::FillElements };
@@ -523,12 +538,14 @@ static String findOperationThatLinkHasNotCounted(const WalkInputs& inputs, TypeA
     Effects countedGivenArguments = given ? given->onReturn : Effects::none();
     if (given)
         countedGivenArguments.merge(given->onThrow);
+    if (inputs.options.ignoresBranchHints || inputs.options.shufflesBlockFrequencies) [[unlikely]]
+        given = nullptr;
+    if (given && argumentsNeverArriveAsExpected(types, parameters, given->parametersTakenAsExpected))
+        given = nullptr;
     if (inputs.options.understatedEffects) [[unlikely]] {
         UnderstatedEffects row = UnderstatedEffects::decode(inputs.options.understatedEffects);
         row.cut(KindOfEffectsRow::Summary, unit.function.index(), given ? countedGivenArguments : counted);
     }
-    if (inputs.options.ignoresBranchHints || inputs.options.shufflesBlockFrequencies) [[unlikely]]
-        given = nullptr;
     ClosuresThatCalledParametersHold leftToCaller;
     if (given && given->parametersCalled)
         leftToCaller = findClosuresThatCalledParametersHold(inputs, types, code, given->parametersCalled);
@@ -879,21 +896,14 @@ static bool isDominatedByFirstStore(const WalkInputs& inputs, FunctionID unit, V
         FunctionID function = toVisit.takeLast();
         if (inputs.program.at(function).module != module || inputs.program.at(function).isModuleBody() || seen.set(function.index()))
             continue;
-        const ThinSummary& summary = inputs.facts.summaries().at(function);
-        for (const SummaryNode& node : summary.nodes) {
-            if (node.kind == SummaryNode::Kind::Closure)
-                toVisit.append(FunctionID(node.first));
-            if (node.kind != SummaryNode::Kind::Variable)
-                continue;
-            if (node.first == variable.index())
+        ThinSummaries::NamesInBody names = inputs.facts.summaries().namesInBody(function);
+        for (VariableID named : names.variables) {
+            if (named == variable)
                 return true;
-            if (FunctionID declared = inputs.program.variables[node.first].function)
+            if (FunctionID declared = inputs.program.variables[named.index()].function)
                 toVisit.append(declared);
         }
-        for (const SummaryCall& call : summary.calls) {
-            if (call.callee == SummaryCall::Callee::Binding && call.function)
-                toVisit.append(call.function);
-        }
+        toVisit.append(names.functions);
     }
     return false;
 }
@@ -1192,7 +1202,11 @@ bool CompileWorker::walkAndSweep(CodeUnit unit, WalkMode way)
     if (uint32_t doors = m_walker->unsatisfiableProofCheckCount())
         counters.count(StatisticID::UnsatisfiableProofChecks, doors);
 
-    if (inputs.options.takesNotes && notesAreTakenOfCompileUnit(unit.role)) {
+    if (inputs.options.onlyCountsNotes && notesAreTakenOfCompileUnit(unit.role)) {
+        uint32_t numberOfValuesInDouble = countNotesOfSweptCode(m_types, inputs.program, code, m_countedNotes);
+        if (unit.role != CodeRole::ParameterGuard)
+            counters.count(StatisticID::ValuesInDouble, numberOfValuesInDouble);
+    } else if (inputs.options.takesNotes && notesAreTakenOfCompileUnit(unit.role)) {
         WalkNotes notes = notesOfSweptCode(m_types, code, AOT::hasFlag(m_build.options().reports, Wire::ReportSet::AccessCounts), AOT::hasFlag(m_build.options().reports, Wire::ReportSet::Flow) && AOT::hasFlag(m_build.options().reports, Wire::ReportSet::AccessCounts));
         if (unit.role != CodeRole::ParameterGuard)
             counters.count(StatisticID::ValuesInDouble, notes.numberOfValuesInDouble);
@@ -1509,9 +1523,21 @@ std::optional<CompiledCode> CompileWorker::compileEntryByHand(CodeUnit unit)
     return compiled;
 }
 
+[[noreturn]] static NEVER_INLINE void waitUntilProcessIsStopped()
+{
+    static std::once_flag saysSo;
+    std::call_once(saysSo, [] {
+        dataLogLn("AOT: waiting in walk");
+    });
+    while (true)
+        sleep(1_s);
+}
+
 std::optional<CompiledCode> CompileWorker::compile(CodeUnit unit)
 {
     CurrentWorkScope work(m_inputs.walk.program, unit.function, "walk"_s);
+    if (AOT::hasFlag(m_build.options().testing, Wire::TestingSwitch::WaitInWalk)) [[unlikely]]
+        waitUntilProcessIsStopped();
 
     m_arena->reset();
     if (std::optional<CompiledCode> straight = compileStraight(unit))

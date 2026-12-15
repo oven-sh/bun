@@ -426,8 +426,9 @@ void BuildDriver::explain()
 {
     {
         PhaseTimes times(m_context, Stage::GenerateCode);
-        writeExplainSections(*m_prepared.program, m_compiled.notes.span(), m_typeOrigins.get(), m_context, m_output);
+        writeExplainSections(*m_prepared.program, m_compiled.notes.span(), m_compiled.countedNotes.mutableSpan(), m_typeOrigins.get(), m_context, m_output);
         times.didFinish("write the records of --explain"_s);
+        m_compiled.countedNotes.clear();
         destroyNotes();
         times.didFinish("destroy notes"_s);
     }

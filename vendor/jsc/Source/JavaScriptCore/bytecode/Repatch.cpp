@@ -26,6 +26,7 @@
 #include "config.h"
 #include "Repatch.h"
 
+#include "AOTRemovableFeature.h"
 #include "BinarySwitch.h"
 #include "CCallHelpers.h"
 #include "CacheableIdentifierInlines.h"
@@ -113,8 +114,11 @@ CodePtr<JSEntryPtrTag> jsToWasmICCodePtr(CodeSpecializationKind kind, JSObject* 
         return nullptr;
     if (kind != CodeSpecializationKind::CodeForCall)
         return nullptr;
-    if (auto* wasmFunction = dynamicDowncast<WebAssemblyFunction>(callee))
-        return wasmFunction->jsCallICEntrypoint();
+    if (auto* wasmFunction = dynamicDowncast<WebAssemblyFunction>(callee)) {
+        return callRemovableBody<RemovableFeature::WebAssembly, RemovedFeatureStub::Abort, CodePtr<JSEntryPtrTag>>(nullptr, [&] {
+            return wasmFunction->jsCallICEntrypoint();
+        });
+    }
 #else
     UNUSED_PARAM(kind);
     UNUSED_PARAM(callee);

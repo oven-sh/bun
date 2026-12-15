@@ -96,14 +96,15 @@ Structure* StructureCache::emptyObjectStructureConcurrently(JSObject* prototype,
 
 Structure* StructureCache::emptyStructureForPrototypeFromBaseStructure(JSGlobalObject* globalObject, JSObject* prototype, Structure* baseStructure, ShouldCacheStructure shouldCacheStructure)
 {
-    // We currently do not have inline capacity static analysis for subclasses and all internal function constructors have a default inline capacity of 0.
+    // We currently do not have inline capacity static analysis for subclasses and all internal function constructors but those of errors have a default inline capacity of 0.
     // Subclass instances are the same kind of exotic object as the base, so they must also report that they may intercept indexed accesses.
     IndexingType indexingType = baseStructure->indexingModeIncludingHistory() & AllWritableArrayTypesAndHistory;
     prototype->didBecomePrototype(globalObject->vm());
     if (prototype->anyObjectInChainMayInterceptIndexedAccesses() && hasIndexedProperties(indexingType))
         indexingType = (indexingType & ~IndexingShapeMask) | SlowPutArrayStorageShape;
 
-    return createEmptyStructure(globalObject, prototype, baseStructure->typeInfo(), baseStructure->classInfoForCells(), indexingType, 0, false, nullptr, shouldCacheStructure);
+    unsigned inlineCapacity = baseStructure->typeInfo().type() == ErrorInstanceType ? baseStructure->inlineCapacity() : 0;
+    return createEmptyStructure(globalObject, prototype, baseStructure->typeInfo(), baseStructure->classInfoForCells(), indexingType, inlineCapacity, false, nullptr, shouldCacheStructure);
 }
 
 Structure* StructureCache::emptyObjectStructureForPrototype(JSGlobalObject* globalObject, JSObject* prototype, unsigned inlineCapacity, bool makePolyProtoStructure, FunctionExecutable* executable)

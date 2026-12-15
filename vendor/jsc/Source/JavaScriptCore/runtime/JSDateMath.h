@@ -116,7 +116,12 @@ public:
     // Whether to consult the cross-instance memo. It pays off for a Date built from a time value
     // some other Date has already decomposed, and costs a probe for one being walked forward.
     enum class UseSharedCache : bool { No, Yes };
-    PlainGregorianDateTime msToGregorianDateTime(double millisecondsFromEpoch, TimeType outputTimeType, UseSharedCache = UseSharedCache::Yes);
+    PlainGregorianDateTime msToGregorianDateTime(double millisecondsFromEpoch, TimeType outputTimeType, UseSharedCache useSharedCache = UseSharedCache::Yes)
+    {
+        if (outputTimeType == TimeType::LocalTime)
+            return msToLocalGregorianDateTime(millisecondsFromEpoch, useSharedCache);
+        return msToUTCGregorianDateTime(millisecondsFromEpoch, useSharedCache);
+    }
     double gregorianDateTimeToMS(int32_t year, int32_t month, int32_t monthDay, int32_t hour, int32_t minute, int32_t second, double milliseconds, TimeType);
     double localTimeToMS(double milliseconds, TimeType);
     JS_EXPORT_PRIVATE double parseDate(JSGlobalObject*, VM&, const WTF::String&);
@@ -211,7 +216,10 @@ private:
     LocalTimeOffset localTimeOffset(int64_t millisecondsFromEpoch, TimeType = TimeType::UTCTime);
 
     LocalTimeOffset calculateLocalTimeOffset(double millisecondsFromEpoch, TimeType inputTimeType);
-    PlainGregorianDateTime computeGregorianDateTime(double millisecondsFromEpoch, TimeType outputTimeType);
+    JS_EXPORT_PRIVATE PlainGregorianDateTime msToLocalGregorianDateTime(double millisecondsFromEpoch, UseSharedCache);
+    JS_EXPORT_PRIVATE PlainGregorianDateTime msToUTCGregorianDateTime(double millisecondsFromEpoch, UseSharedCache);
+    template<TimeType> PlainGregorianDateTime findGregorianDateTime(double millisecondsFromEpoch, UseSharedCache);
+    template<TimeType> PlainGregorianDateTime computeGregorianDateTime(double millisecondsFromEpoch);
     std::tuple<int32_t, int32_t, int32_t> yearMonthDayFromDaysWithCache(int32_t days);
 
     OpaqueICUTimeZone* timeZoneCache();

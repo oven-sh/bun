@@ -202,7 +202,10 @@ static NEVER_INLINE OperationReturnType<EncodedJSValue> JIT_OPERATION_ATTRIBUTES
 
 static NEVER_INLINE OperationReturnType<EncodedJSValue> JIT_OPERATION_ATTRIBUTES numberOfTextOrOtherValue(Instance* instance, EncodedJSValue encodedValue)
 {
-    if (JSValue value = JSValue::decode(encodedValue); value.isString()) {
+    JSValue value = JSValue::decode(encodedValue);
+    if (value.isHeapBigInt())
+        return { JSValue::encode(JSBigInt::toNumber(value)), nullptr };
+    if (value.isString()) {
         auto characters = latin1CharactersWithoutResolving(asString(value));
         if (std::optional<double> number = characters ? numberOfShortText(*characters) : std::nullopt)
             return { JSValue::encode(jsNumber(*number)), nullptr };

@@ -8,6 +8,6 @@ export function next() {
         $throwTypeError("%RegExpStringIteratorPrototype%.next requires |this| to be a RegExp String Iterator instance");
     }
 
-    const match = $stepMatchIterator(this);
+    const match = $stepNativeIterator(this);
     return match === null ? $makeIteratorResult(undefined, true) : $makeIteratorResult(match, false);
 }

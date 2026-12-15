@@ -117,7 +117,7 @@ String defaultSourceAppender(const String& originalMessage, StringView sourceTex
         return defaultApproximateSourceError(originalMessage, sourceText);
 
     ASSERT(occurrence == ErrorInstance::SourceTextWhereErrorOccurred::FoundExactSource);
-    return makeString(clampErrorMessage(originalMessage), " (evaluating '"_s, sourceText, "')"_s);
+    return makeStringSpecialized(clampErrorMessage(originalMessage), " (evaluating '"_s, sourceText, "')"_s);
 }
 
 NODELETE static StringView functionCallBase(StringView sourceText)

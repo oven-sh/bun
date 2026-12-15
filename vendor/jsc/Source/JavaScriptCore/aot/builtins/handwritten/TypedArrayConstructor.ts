@@ -56,7 +56,14 @@ export function from(items /* [ , mapfn [ , thisArg ] ] */)
             $throwTypeError("TypedArray.from requires that the property of the first argument, items[Symbol.iterator], when exists, be a function");
 
         // Where nobody sees the steps, native code lists the values.
-        var accumulator: any = $arrayFromFastWithoutMapFn($Array, items);
+        var accumulator: any;
+        if ($isTypedArrayView(items) && iteratorMethod === $typedArrayProtoValues && !$isTypedArrayOutOfBounds(items)) {
+            accumulator = [];
+            var length = $typedArrayLength(items);
+            for (var i = 0; i < length; ++i)
+                $arrayPush(accumulator, items[i]);
+        } else
+            accumulator = $arrayFromFastWithoutMapFn($Array, items);
         if (accumulator === undefined) {
             accumulator = [];
             var iterator = iteratorMethod.$call(items);

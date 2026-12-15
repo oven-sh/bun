@@ -887,6 +887,8 @@ void generateGrowCompactTable(StubAssembler& jit)
     const GPRReg slot = value ? *value : jit.allocateScratch(StubRegister::A1);
     JumpList givesUp;
     AssemblyHelpers::FreeListRefill refill;
+    Jump keyIsNotCell;
+    Label keyFits;
 
     if (jit.options().useWideReferences) {
         emitCallTableOperation(jit, registers, value ? Entry::operationAOTMapSet : Entry::operationAOTSetAdd, value);
@@ -897,13 +899,15 @@ void generateGrowCompactTable(StubAssembler& jit)
         const GPRReg growthPlan = to;
         const GPRReg allocator = scratch;
         jit.loadPtr(Address(owner, offsetOfHashTableStorage()), table);
-        givesUp.append(jit.branchIfNotCell(key));
+        keyIsNotCell = jit.branchIfNotCell(key);
         givesUp.append(jit.branchIfType(key, HeapBigIntType));
+        Jump keysAreWide = branchIfKeysAreWide(jit, registers);
         givesUp.append(jit.branchTest64(CCallHelpers::NonZero, key, TrustedImm32(MarkedBlock::atomSize - 1)));
+        keysAreWide.link(&jit);
+        keyFits = jit.label();
         jit.load32(Address(table, CompactTable::offsetOfUsed()), count);
         givesUp.append(jit.branch32(CCallHelpers::NotEqual, count, Address(table, CompactTable::offsetOfAliveCount())));
         givesUp.append(jit.branch32(CCallHelpers::AboveOrEqual, count, TrustedImm32(CompactTable::maxCountWithGrowthPlan)));
-        givesUp.append(branchIfKeysAreWide(jit, registers));
         givesUp.append(jit.branchTest8(CCallHelpers::NonZero, Address(instanceGPR, AOT_INSTANCE_OFFSET(mutatorShouldBeFenced))));
         if (value) {
             Jump valuesAreWide = branchIfValuesAreWide(jit, registers);
@@ -915,6 +919,9 @@ void generateGrowCompactTable(StubAssembler& jit)
         jit.load8(Address(table, CompactTable::offsetOfValueWidth()), growthPlan);
         jit.lshift32(TrustedImm32(6), growthPlan);
         jit.add64(scratch, growthPlan);
+        Jump keysAreNarrow = jit.branchTest8(CCallHelpers::Zero, Address(table, CompactTable::offsetOfKeysShift()), TrustedImm32(CompactTable::keysAreWide));
+        jit.add64(TrustedImm32(CompactTable::growthPlansPerKeyWidth * sizeof(uint64_t)), growthPlan);
+        keysAreNarrow.link(&jit);
         jit.load64(BaseIndex(growthPlan, count, CCallHelpers::TimesFour), growthPlan);
 
         jit.urshift64(growthPlan, TrustedImm32(CompactTable::sizeStepShiftOfGrowthPlan), allocator);
@@ -943,7 +950,9 @@ void generateGrowCompactTable(StubAssembler& jit)
     jit.addPtr(TrustedImm32(index), larger, to);
     jit.load8(Address(larger, CompactTable::offsetOfIndexBits()), scratch);
     Jump getsSlots = jit.branchTest32(CCallHelpers::NonZero, scratch);
-    Jump keyIsNotString = jit.branchIfNotType(key, StringType);
+    JumpList keyIsNotString;
+    keyIsNotString.append(jit.branchIfNotCell(key));
+    keyIsNotString.append(jit.branchIfNotType(key, StringType));
     jit.loadPtr(Address(key, JSString::offsetOfValue()), end);
     jit.load32(Address(end, StringImpl::flagsOffset()), end);
     jit.urshift32(TrustedImm32(StringImpl::s_flagCount + CompactTable::tagShiftOfTags), end);
@@ -991,13 +1000,27 @@ void generateGrowCompactTable(StubAssembler& jit)
         jit.addPtr(TrustedImm32(sizeof(uint64_t)), to);
         emitZeroWordsOfTable(jit, to, end);
     };
+    auto branchIfLargerKeysAreWide = [&] {
+        return jit.branchTest8(CCallHelpers::NonZero, Address(larger, CompactTable::offsetOfKeysShift()), TrustedImm32(CompactTable::keysAreWide));
+    };
     hasIndex.link(&jit);
-    jit.getEffectiveAddress(BaseIndex(from, count, CCallHelpers::TimesFour), end);
-    emitCopyWordsOfTable(jit, from, to, end, scratch);
-    encodeCellOfProgram(jit, key, scratch);
-    jit.zeroExtend32ToWord(scratch, scratch);
-    jit.store64(scratch, Address(to));
-    zeroRestOfColumn(CCallHelpers::TimesFour);
+    {
+        Jump keysAreWide = branchIfLargerKeysAreWide();
+        jit.getEffectiveAddress(BaseIndex(from, count, CCallHelpers::TimesFour), end);
+        emitCopyWordsOfTable(jit, from, to, end, scratch);
+        encodeCellOfProgram(jit, key, scratch);
+        jit.zeroExtend32ToWord(scratch, scratch);
+        jit.store64(scratch, Address(to));
+        zeroRestOfColumn(CCallHelpers::TimesFour);
+        Jump hasKeys = jit.jump();
+
+        keysAreWide.link(&jit);
+        jit.getEffectiveAddress(BaseIndex(from, count, CCallHelpers::TimesEight), end);
+        emitCopyWordsOfTable(jit, from, to, end, scratch);
+        jit.store64(key, Address(to));
+        zeroRestOfColumn(CCallHelpers::TimesEight);
+        hasKeys.link(&jit);
+    }
     if (value) {
         Jump valuesAreWide = jit.branchTest8(CCallHelpers::NonZero, Address(larger, CompactTable::offsetOfValueWidth()), TrustedImm32(static_cast<int32_t>(CompactTable::Width::Wide)));
         jit.getEffectiveAddress(BaseIndex(from, count, CCallHelpers::TimesFour), end);
@@ -1038,12 +1061,17 @@ void generateGrowCompactTable(StubAssembler& jit)
         Vector<GPRReg, 2> saved { key };
         if (value)
             saved.append(*value);
-        jit.preserving(saved.span(), [&] {
-            jit.recordClobbers(RegisterSet { hash, slot });
+        auto emitIndexKeys = [&](CompactTable::Width keyWidth) {
             Label nextEntry = jit.label();
-            jit.load32(BaseIndex(keys, entry, CCallHelpers::TimesFour), hash);
-            Jump isNotCell = jit.branch32(CCallHelpers::Below, hash, TrustedImm32(minCell32));
-            decodeCell32(jit, hash, hash);
+            Jump isNotCell;
+            if (keyWidth == CompactTable::Width::Wide) {
+                jit.load64(BaseIndex(keys, entry, CCallHelpers::TimesEight), hash);
+                isNotCell = jit.branchIfNotCell(hash);
+            } else {
+                jit.load32(BaseIndex(keys, entry, CCallHelpers::TimesFour), hash);
+                isNotCell = jit.branch32(CCallHelpers::Below, hash, TrustedImm32(minCell32));
+                decodeCell32(jit, hash, hash);
+            }
             Jump isNotString = jit.branchIfNotType(hash, StringType);
             jit.loadPtr(Address(hash, JSString::offsetOfValue()), hash);
             jit.load32(Address(hash, StringImpl::flagsOffset()), hash);
@@ -1091,6 +1119,15 @@ void generateGrowCompactTable(StubAssembler& jit)
             isBigInt.link(&jit);
             jit.move(TrustedImm32(0), count);
             isIndexed.link(&jit);
+        };
+        jit.preserving(saved.span(), [&] {
+            jit.recordClobbers(RegisterSet { hash, slot });
+            Jump keysAreWide = branchIfLargerKeysAreWide();
+            emitIndexKeys(CompactTable::Width::Narrow);
+            Jump hasIndexedKeys = jit.jump();
+            keysAreWide.link(&jit);
+            emitIndexKeys(CompactTable::Width::Wide);
+            hasIndexedKeys.link(&jit);
         });
         givesUp.append(jit.branchTest32(CCallHelpers::Zero, count));
         jit.loadPtr(Address(owner, offsetOfHashTableStorage()), table);
@@ -1122,6 +1159,8 @@ void generateGrowCompactTable(StubAssembler& jit)
     jit.jump().linkTo(fullTableIsRemembered, &jit);
 
     emitLateRefill(jit, refill, givesUp);
+    keyIsNotCell.link(&jit);
+    branchIfKeysAreWide(jit, registers).linkTo(keyFits, &jit);
     givesUp.link(&jit);
     emitCallTableOperation(jit, registers, value ? Entry::operationAOTMapSet : Entry::operationAOTSetAdd, value);
 }
@@ -1296,9 +1335,12 @@ static void emitNextFrontEnd(StubAssembler& jit, CompactTableOwner kind, Entry r
 }
 
 StubSignature signatureOfNextSetElement(StubKey) { return StubSignature::withGPRResult({ gprOf(StubRegister::A1) }); }
+StubSignature signatureOfStepNativeIteratorFrontEnd(StubKey) { return operationFrontEndSignature(1); }
 
-void generateNextSetElement(StubAssembler& jit)
+static void emitStepOfIterator(StubAssembler& jit, CompactTableOwner kind)
 {
+    static_assert(static_cast<uint32_t>(JSMapIterator::Field::Entry) == static_cast<uint32_t>(JSSetIterator::Field::Entry) && static_cast<uint32_t>(JSMapIterator::Field::IteratedObject) == static_cast<uint32_t>(JSSetIterator::Field::IteratedObject) && static_cast<uint32_t>(JSMapIterator::Field::Storage) == static_cast<uint32_t>(JSSetIterator::Field::Storage));
+    const bool storesPair = kind == CompactTableOwner::Map;
     static_assert(CompactTable::keysShiftMask == 31, "a shift by 32 bits drops the other flags");
     constexpr int32_t kindMask = static_cast<uint8_t>(~CompactTable::keysShiftMask);
     constexpr int32_t walkedNarrowKeys = CompactTable::wasWalked;
@@ -1326,11 +1368,37 @@ void generateNextSetElement(StubAssembler& jit)
             else
                 jit.load32(BaseIndex(column, entry, CCallHelpers::TimesFour, CompactTable::offsetOfIndex()), element);
         };
+        auto decodeNarrow = [&](GPRReg word) {
+            Jump isImmediate = jit.branch32(CCallHelpers::Below, word, TrustedImm32(minCell32));
+            decodeCell32(jit, word, word);
+            isImmediate.link(&jit);
+        };
         auto returnKey = [&] {
-            if (!isWide) {
-                Jump isImmediate = jit.branch32(CCallHelpers::Below, element, TrustedImm32(minCell32));
-                decodeCell32(jit, element, element);
-                isImmediate.link(&jit);
+            if (!isWide)
+                decodeNarrow(element);
+            if (storesPair) {
+                const GPRReg value = jit.secondResult();
+                auto returnEntry = [&] {
+                    jit.loadPtr(Address(instanceGPR, AOT_INSTANCE_OFFSET(iteration.reusedEntryPair)), owner);
+                    jit.loadPtr(Address(owner, JSObject::butterflyOffset()), column);
+                    jit.store64(element, Address(column));
+                    jit.store64(value, Address(column, sizeof(EncodedJSValue)));
+                    jit.move(owner, element);
+                    jit.move(TrustedImm32(0), jit.secondResult());
+                    jit.returnToCaller();
+                };
+                RELEASE_ASSERT(noOverlap(value, table, column, entry, owner, element, instanceGPR));
+                jit.load32(Address(table, CompactTable::offsetOfCapacity()), owner);
+                jit.getEffectiveAddress(BaseIndex(column, owner, isWide ? CCallHelpers::TimesEight : CCallHelpers::TimesFour, CompactTable::offsetOfIndex()), column);
+                Jump valuesAreWide = jit.branchTest8(CCallHelpers::NonZero, Address(table, CompactTable::offsetOfValueWidth()), TrustedImm32(static_cast<int32_t>(CompactTable::Width::Wide)));
+                jit.load32(BaseIndex(column, entry, CCallHelpers::TimesFour), value);
+                decodeNarrow(value);
+                returnEntry();
+
+                valuesAreWide.link(&jit);
+                jit.load64(BaseIndex(column, entry, CCallHelpers::TimesEight), value);
+                returnEntry();
+                return;
             }
             jit.returnToCaller();
         };
@@ -1361,11 +1429,19 @@ void generateNextSetElement(StubAssembler& jit)
         hasNoElement.append(jit.branch32(CCallHelpers::AboveOrEqual, entry, used));
         loadKey();
         jit.branchTest64(CCallHelpers::Zero, element).linkTo(scan, &jit);
-        jit.add32(TrustedImm32(1), entry);
-        jit.store32(entry, entryPayload);
+        jit.add32(TrustedImm32(1), entry, owner);
+        jit.store32(owner, entryPayload);
         returnKey();
     };
 
+    if (storesPair) {
+        callsOperation.append(jit.branch8(CCallHelpers::NotEqual, Address(iterator, JSCell::typeInfoTypeOffset()), TrustedImm32(JSMapIteratorType)));
+        callsOperation.append(jit.branch32(CCallHelpers::NotEqual, fieldOf(JSSetIterator::Field::Kind), TrustedImm32(static_cast<int32_t>(IterationKind::Entries))));
+        jit.loadPtr(Address(instanceGPR, AOT_INSTANCE_OFFSET(iteration.reusedEntryPair)), owner);
+        callsOperation.append(jit.branchTestPtr(CCallHelpers::Zero, owner));
+        callsOperation.append(jit.branch8(CCallHelpers::NotEqual, Address(owner, JSCell::indexingTypeAndMiscOffset()), TrustedImm32(ArrayWithContiguous)));
+        callsOperation.append(branchIfBarrierIsNeeded(jit, owner, column));
+    }
     jit.loadPtr(fieldOf(JSSetIterator::Field::Storage), table);
     jit.loadPtr(fieldOf(JSSetIterator::Field::IteratedObject), owner);
     callsOperation.append(jit.branchPtr(CCallHelpers::NotEqual, table, Address(owner, offsetOfHashTableStorage())));
@@ -1391,11 +1467,19 @@ void generateNextSetElement(StubAssembler& jit)
     jit.loadPtr(Address(instanceGPR, AOT_INSTANCE_OFFSET(vm)), element);
     jit.loadPtr(Address(element, VM::offsetOfOrderedHashTableSentinel()), element);
     jit.storePtr(element, fieldOf(JSSetIterator::Field::Storage));
+    if (storesPair)
+        jit.move(TrustedImm32(0), jit.secondResult());
     jit.returnToCaller();
 
     callsOperation.link(&jit);
-    jit.callOperationAndReturn(Entry::operationAOTNextSetElement, { .saves = OperationCall::Saves::CallerSavedRegisters, .checksException = false });
+    if (storesPair)
+        jit.tailCallOperation(Entry::RawStepNativeIterator, OperationCall::FirstArgument::Instance);
+    else
+        jit.callOperationAndReturn(Entry::operationAOTNextSetElement, { .saves = OperationCall::Saves::CallerSavedRegisters, .checksException = false });
 }
+
+void generateNextSetElement(StubAssembler& jit) { emitStepOfIterator(jit, CompactTableOwner::Set); }
+void generateStepNativeIteratorFrontEnd(StubAssembler& jit) { emitStepOfIterator(jit, CompactTableOwner::Map); }
 
 void generateMapNextFrontEnd(StubAssembler& jit) { emitNextFrontEnd(jit, CompactTableOwner::Map, Entry::RawMapNext); }
 void generateSetNextFrontEnd(StubAssembler& jit) { emitNextFrontEnd(jit, CompactTableOwner::Set, Entry::RawSetNext); }

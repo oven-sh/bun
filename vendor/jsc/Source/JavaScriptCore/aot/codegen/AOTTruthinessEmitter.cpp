@@ -125,7 +125,7 @@ bool TruthinessEmitter::tryDeferToShapeTest(const ValueContext& question, Boxed 
     const Type& type = typeOf(question->valueOperand());
     if (!type.hasObjects() || !(type.primitives & Primitive::UndefinedOrNull) || type.primitives & Primitive::Absent)
         return false;
-    if (generator().isLayingOutTurns() || AOT::hasFlag(build().options().testing, Wire::TestingSwitch::CheckEffectsAtRunTime))
+    if (generator().isLayingOutTurns() || generator().keepsValuesInHeapFrame() || AOT::hasFlag(build().options().testing, Wire::TestingSwitch::CheckEffectsAtRunTime))
         return false;
     bool isInLoop = generator().usesLoopForms(question.block());
     if (!isInLoop && (!question->expectsObjectOrNothing() || m_code.at(question.block()).frequency == BlockFrequency::Rare))

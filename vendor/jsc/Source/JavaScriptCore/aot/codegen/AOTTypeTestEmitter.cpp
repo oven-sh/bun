@@ -82,6 +82,8 @@ TypeTestPlansKeptAcrossUnits& TypeTestEmitter::whatIsKeptAcrossUnits()
         if (m_plansKeptAcrossUnits->plan != &m_plan || m_plansKeptAcrossUnits->table != &types().table()) {
             for (TypeTestPlansKeptAcrossUnits::Plans& plans : m_plansKeptAcrossUnits->plans)
                 plans.clear();
+            for (TypeTestPlansKeptAcrossUnits::Plans& plans : m_plansKeptAcrossUnits->plansOfTestsForObjects)
+                plans.clear();
             m_plansKeptAcrossUnits->kindsInSets.clear();
             m_plansKeptAcrossUnits->plan = &m_plan;
             m_plansKeptAcrossUnits->table = &types().table();
@@ -90,9 +92,10 @@ TypeTestPlansKeptAcrossUnits& TypeTestEmitter::whatIsKeptAcrossUnits()
     return *m_plansKeptAcrossUnits;
 }
 
-TypeTestPlansKeptAcrossUnits::Plans& TypeTestEmitter::plansKeptAcrossUnits(Representation representation)
+TypeTestPlansKeptAcrossUnits::Plans& TypeTestEmitter::plansKeptAcrossUnits(Representation representation, TypeID to)
 {
-    return whatIsKeptAcrossUnits().plans[static_cast<size_t>(representation)];
+    TypeTestPlansKeptAcrossUnits& kept = whatIsKeptAcrossUnits();
+    return (holdsOnlyPrimitives(to) ? kept.plans : kept.plansOfTestsForObjects)[static_cast<size_t>(representation)];
 }
 
 const TypeTestPlan& TypeTestEmitter::planFor(TypeID from, Representation representation, TypeID to)
@@ -102,8 +105,8 @@ const TypeTestPlan& TypeTestEmitter::planFor(TypeID from, Representation represe
     auto compute = [&] {
         return std::unique_ptr<TypeTestPlan>(new TypeTestPlan(computeTypeTestPlan(types(), TypeTestContext { m_plan, hasOneInstance(), &whatIsKeptAcrossUnits().kindsInSets }, from, representation, to)));
     };
-    if (holdsOnlyPrimitives(to) && !liesInThread(from)) {
-        TypeTestPlansKeptAcrossUnits::Plans& kept = plansKeptAcrossUnits(representation);
+    if (!liesInThread(from) && !liesInThread(to)) {
+        TypeTestPlansKeptAcrossUnits::Plans& kept = plansKeptAcrossUnits(representation, to);
         if (auto found = kept.find(key); found != kept.end())
             return *found->value;
         if (kept.size() < TypeTestPlansKeptAcrossUnits::mostPlansOfRepresentation)
@@ -621,6 +624,8 @@ Condition TypeTestEmitter::isIntegerIn(Number number, Range range)
     ConversionEmitter& conversions = emitter<ConversionEmitter>();
     if (std::optional<Integer> int32 = range == Range::int32() ? conversions.int32Behind(number) : std::nullopt)
         return lessThanOrEqual(*int32, integer(std::numeric_limits<int32_t>::max()));
+    if (number.value()->opcode() == Machine::IToD && number.value()->child(0)->type() == Machine::Int64 && range.isSubsetOf(Range::int32()))
+        return isInRange(Integer(number.value()->child(0)), range);
 #if CPU(ARM64)
     if (MacroAssembler::supportsDoubleToInt32ConversionUsingJavaScriptSemantics(build().targetFeatures()) && range.isSubsetOf(Range::int32())) {
         Machine::PatchOperation* patchpoint = m_out.patchpoint(Machine::Int32);

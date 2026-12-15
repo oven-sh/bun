@@ -697,6 +697,7 @@ struct Block {
     BlockFrequency frequency { BlockFrequency::Normal };
     bool isInLoop { false };
     bool isLoopHead { false };
+    bool testsEveryRow { false };
     bool isEntry { false };
     bool meetsStepWrittenByHand { false };
     bool keepsSitesThoughRare { false };
@@ -1073,6 +1074,7 @@ public:
     bool hasHandlers() const { return m_hasHandlers; }
     bool hasBoxesForHandlers() const { return m_hasBoxesForHandlers; }
     void noteBoxForHandler() { m_hasBoxesForHandlers = true; }
+    std::span<const ValueID> boxesOfDoubles() const LIFETIME_BOUND { return m_boxesOfDoubles.span(); }
     bool hasSuspensions() const { return m_hasSuspensions; }
     bool hasLoops() const { return m_hasLoops; }
     bool holdsFrameCells() const { return m_holdsFrameCells; }
@@ -1163,6 +1165,7 @@ public:
     BlockID addBlock(BlockRole = BlockRole::Ordinary, BlockFrequency = BlockFrequency::Normal);
     BlockID addBlockBehindEdge(EdgeID, BlockFrequency, bool isInLoop);
     void setLoopMarks(BlockID, bool isInLoop, bool isLoopHead);
+    void setTestsEveryRow(BlockID);
     void markRareBlockThatKeepsSites(BlockID);
     void markBlockInRareLoop(BlockID);
     void noteBeliefAheadOfEdges(BlockID, BeliefAheadOfEdges);
@@ -1392,6 +1395,7 @@ private:
     Vector<PartsAbandoned, 4> m_partsAbandoned;
     bool m_keepsChangesToOlderParts { false };
     BlockID m_graveyard;
+    Vector<ValueID, 8> m_boxesOfDoubles;
     OpcodeSet m_opcodesOfValues;
     uint32_t m_numberOfFrameWords { 0 };
     bool m_hasHandlers { false };

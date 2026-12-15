@@ -283,6 +283,10 @@ void BodyVerifier::verifyRuleOfOpcode(const BodyBlock& block, uint32_t indexInBl
         return;
     }
 
+    case Opcode::NewTemplateObject:
+        verifyTemplateObject(block, value);
+        return;
+
     case Opcode::CountExecution: {
         auto counter = value.as<Opcode::CountExecution>();
         if (requireRecordOfVerifiedOperation(*this, block, value.id(), counter.module()))
@@ -293,7 +297,7 @@ void BodyVerifier::verifyRuleOfOpcode(const BodyBlock& block, uint32_t indexInBl
     case Opcode::Upcast: case Opcode::NarrowByField: case Opcode::Check: case Opcode::CheckInitialized: case Opcode::RequireObjectCoercible: case Opcode::RequireObject: case Opcode::TypeTest: case Opcode::IsUnlockedInstance:
     case Opcode::Undefined: case Opcode::Null: case Opcode::Absent: case Opcode::Boolean: case Opcode::Integer: case Opcode::Double: case Opcode::String: case Opcode::BigInt: case Opcode::Data:
     case Opcode::GetModuleVariable: case Opcode::PutModuleVariable: case Opcode::ScopeHasBinding:
-    case Opcode::NewDictionary: case Opcode::AppendElement: case Opcode::AppendSpread: case Opcode::AppendHole: case Opcode::NewRegExp: case Opcode::NewTemplateObject:
+    case Opcode::NewDictionary: case Opcode::AppendElement: case Opcode::AppendSpread: case Opcode::AppendHole: case Opcode::NewRegExp:
     case Opcode::NewRuntimeError: case Opcode::NewSuppressedError:
     case Opcode::PropGet: case Opcode::PropSet: case Opcode::PropDefine: case Opcode::PropHas: case Opcode::PropDelete:
     case Opcode::ElemGet: case Opcode::ElemSet: case Opcode::ElemHas: case Opcode::ElemDelete: case Opcode::ElemDefine:
@@ -313,7 +317,7 @@ void BodyVerifier::verifyRuleOfOpcode(const BodyBlock& block, uint32_t indexInBl
     case Opcode::AreLoaderFunctionsStored: case Opcode::ResolveModule: case Opcode::ThrowModuleFailure: case Opcode::ImportDynamic: case Opcode::RequireDynamic: case Opcode::ResolveDynamic:
     case Opcode::IsConstructor: case Opcode::ReadsIteratorOfListUnseen: case Opcode::ArraySpeciesCreate: case Opcode::GetByValWithThis: case Opcode::GetOwnProperty: case Opcode::ToLength:
     case Opcode::ThrowNewError: case Opcode::ResumeGenerator: case Opcode::StepGenerator: case Opcode::IsGeneratorSuspendedAtStart: case Opcode::IsUnmodifiedGenerator:
-    case Opcode::CreateIteratorResult: case Opcode::StepMatchIterator: case Opcode::StepArrayIterator: case Opcode::StepMapIterator: case Opcode::StepSetIterator:
+    case Opcode::CreateIteratorResult: case Opcode::StepNativeIterator: case Opcode::StepArrayIterator: case Opcode::StepMapIterator: case Opcode::StepSetIterator:
     case Opcode::RequireBuiltinModule: case Opcode::LinkTimeConstant: case Opcode::HasJSType: case Opcode::FindsDeclaredMember: case Opcode::FindsNoMember: case Opcode::IsPlainInstanceOf: case Opcode::IsPlainHeirOf: case Opcode::IsAsBorn: case Opcode::IsAsBornExceptForAddedNames: case Opcode::IsPrototypeChainPlain: case Opcode::GetInternalField: case Opcode::PutInternalField:
     case Opcode::NewPromise: case Opcode::CreatePromise: case Opcode::ResolvePromise: case Opcode::RejectPromise:
     case Opcode::IsPristineArray: case Opcode::ArrayStorageKind: case Opcode::HasContiguousIndex: case Opcode::GetContiguousIndex: case Opcode::GetDoubleIndex:
@@ -582,6 +586,45 @@ void BodyVerifier::verifyAllocation(const BodyBlock& block, const BodyValue& val
         m_errors.last().layout = allocation.layout();
         return;
     }
+}
+
+static bool storesWhereItWasRead(const BodyBlock& block, const BodyValue& read, ValueID stored)
+{
+    for (BodyValue store : block.values()) {
+        if (store.opcode() == Opcode::PutModuleVariable && read.opcode() == Opcode::GetModuleVariable && store.variable() == read.variable() && store.valueOperand() == stored)
+            return true;
+        if (store.opcode() == Opcode::PutEnvironmentField && read.opcode() == Opcode::GetEnvironmentField && store.layout() == read.layout() && store.field() == read.field() && store.valueOperand() == stored)
+            return true;
+    }
+    return false;
+}
+
+void BodyVerifier::verifyTemplateObject(const BodyBlock& block, const BodyValue& value)
+{
+    ModuleID module = function().module;
+    if (!m_checksTemplateObjects || !module || !hasTemplateObjectsOfEachRun(program().at(module)))
+        return;
+    if (function().isModuleBody() && !index().loopOf(block.id()))
+        return;
+
+    BlockID tested = block.id();
+    std::span<const BlockID> predecessors = flowGraph().predecessors(tested);
+    while (predecessors.size() == 1 && predecessors[0].index() < tested.index() && index().terminator(predecessors[0]).kind() == TerminatorKind::Jump) {
+        tested = predecessors[0];
+        predecessors = flowGraph().predecessors(tested);
+    }
+    if (predecessors.size() == 1 && index().terminator(predecessors[0]).isConditionalBranch()) {
+        BodyTerminator branch = index().terminator(predecessors[0]);
+        ValueID condition = branch.as<TerminatorKind::Branch>().conditionOperand();
+        if (branch.taken().block() == tested && !index().isParameter(condition) && index().opcodeOf(condition) == Opcode::TypeTest && index().value(condition).testedType() == TypeTable::undefined) {
+            ValueID held = index().stripCasts(index().value(condition).valueOperand());
+            if (index().isParameter(held) || index().opcodeOf(held) == Opcode::Undefined)
+                return;
+            if (storesWhereItWasRead(block, index().value(held), value.id()))
+                return;
+        }
+    }
+    fail(InternalErrorKind::UnguardedTemplateObject, block.id(), value.id());
 }
 
 void BodyVerifier::verifyObjectUnderConstruction(const BodyBlock& block, const BodyValue& value)

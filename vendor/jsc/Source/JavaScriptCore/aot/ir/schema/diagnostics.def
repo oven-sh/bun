@@ -100,6 +100,7 @@ enum InternalErrorKind (stage: Stage, message: Text) {
     UnspecifiedValueInspected(Optimize, "the operation looks at value {count}, which is unspecified on a path that reaches it")
     OperandMustBeDefinition(ReadAndVerify, "the operand must be the defining value, not a block parameter")
     CycleWithoutLoopMark(ReadAndVerify, "a cycle has no loop mark")
+    UnguardedTemplateObject(ReadAndVerify, "a file that may run again makes a template object without testing that its run has none")
     InvalidCatch(ReadAndVerify, "a caught value is read outside a handler block")
     InvalidReturnCall(ReadAndVerify, "the tail call breaks a rule of tail calls")
     InvalidBuiltinCall(Optimize, "the overload does not take these operands")

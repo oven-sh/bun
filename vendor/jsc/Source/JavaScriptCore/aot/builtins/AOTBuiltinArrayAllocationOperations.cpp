@@ -14,6 +14,7 @@
 #include "AOTOperationScope.h"
 #include "AOTSchemaRuntimeOperations.h"
 #include "AOTSlotRepresentation.h"
+#include "AOTState.h"
 #include "AOTUnwinding.h"
 #include "ArrayConstructor.h"
 #include "IndexingTypeInlines.h"
@@ -147,26 +148,20 @@ JSC_DEFINE_JIT_OPERATION(operationAOTNewArrayWithHolesAtSite, JSCell*, (Instance
     AOT_OPERATION_BEGIN(instance, Entry::operationAOTNewArrayWithHolesAtSite);
     uint8_t* statics = instance->statics();
     uint8_t* address = static_cast<uint8_t*>(profileAddress);
-    uint64_t distanceToLastArray = instance->arrays.distanceFromProfileToLastArray;
-    RELEASE_ASSERT(address >= statics && distanceToLastArray >= sizeof(ArrayAllocationProfile));
-    RELEASE_ASSERT(address + distanceToLastArray + ArrayAllocationProfile::sizeOfLastArrayWord <= statics + instance->tables().instanceSizes.sizeOfStatics);
+    RELEASE_ASSERT(address >= statics && address + sizeof(ArrayAllocationProfile) <= statics + instance->tables().instanceSizes.sizeOfStatics);
     RELEASE_ASSERT(seedIndexingType == ArrayWithUndecided || seedIndexingType == ArrayWithInt32 || seedIndexingType == ArrayWithDouble);
     auto& profile = *reinterpret_cast<ArrayAllocationProfile*>(address);
-    auto& lastArray = *reinterpret_cast<JSArray**>(address + distanceToLastArray);
 
     bool isReviewed = !(profile.word & ArrayAllocationProfile::countMask);
     profile.word -= ArrayAllocationProfile::oneAllocation;
-    if (isReviewed) {
-        reviewArrayAllocationProfile(profile, lastArray);
-        profile.startInterval();
-        lastArray = nullptr;
-    }
+    if (isReviewed)
+        RecentArrays::ensure(*instance).review(profile);
     IndexingType shape = std::max<IndexingType>(profile.shape(), seedIndexingType & IndexingShapeMask);
     if (shape == UndecidedShape)
         shape = Int32Shape;
     JSArray* array = bearArrayWithHoles(globalObject, vm, scope, source, length, IsArray | shape, 0);
-    if (isReviewed && array)
-        lastArray = array;
+    if (isReviewed)
+        RecentArrays::ensure(*instance).set(profile, array);
     OPERATION_RETURN(scope, array);
 }
 
@@ -175,15 +170,12 @@ JSC_DEFINE_NOEXCEPT_JIT_OPERATION(operationAOTReviewArraySite, void, (Instance* 
     AOT_OPERATION_BEGIN_WITHOUT_COLLECTION(instance, Entry::operationAOTReviewArraySite);
     uint8_t* statics = instance->statics();
     uint8_t* address = static_cast<uint8_t*>(profileAddress);
-    uint64_t distanceToLastArray = instance->arrays.distanceFromProfileToLastArray;
-    RELEASE_ASSERT(address >= statics && distanceToLastArray >= sizeof(ArrayAllocationProfile));
-    RELEASE_ASSERT(address + distanceToLastArray + ArrayAllocationProfile::sizeOfLastArrayWord <= statics + instance->tables().instanceSizes.sizeOfStatics);
+    RELEASE_ASSERT(address >= statics && address + sizeof(ArrayAllocationProfile) <= statics + instance->tables().instanceSizes.sizeOfStatics);
     auto& profile = *reinterpret_cast<ArrayAllocationProfile*>(address);
-    auto& lastArray = *reinterpret_cast<JSArray**>(address + distanceToLastArray);
     ASSERT(profile.isDueForReview());
-    reviewArrayAllocationProfile(profile, lastArray);
-    profile.startInterval();
-    lastArray = cellArgument<JSArray>(array, Entry::operationAOTReviewArraySite);
+    RecentArrays& recentArrays = RecentArrays::ensure(*instance);
+    recentArrays.review(profile);
+    recentArrays.set(profile, cellArgument<JSArray>(array, Entry::operationAOTReviewArraySite));
 }
 
 JSC_DEFINE_JIT_OPERATION(operationAOTNewArrayOfGiven, JSCell*, (Instance* instance, EncodedJSValue encodedGiven))

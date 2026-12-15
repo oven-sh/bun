@@ -36,16 +36,6 @@ OpcodeSet StraightEmitter::opcodesOfConstants()
     return { Opcode::Undefined, Opcode::Null, Opcode::Absent, Opcode::Boolean, Opcode::Integer, Opcode::Double, Opcode::String, Opcode::BigInt, Opcode::Builtin, Opcode::ModuleBuiltin, Opcode::Data, Opcode::NewClosure };
 }
 
-static std::optional<uint8_t> singleLatin1CharacterInStraightForm(std::span<const uint8_t> text)
-{
-    if (text.size() > 2)
-        return std::nullopt;
-    Vector<char16_t> units = decodeProgramString(text);
-    if (units.size() != 1 || units[0] > maxSingleCharacterString)
-        return std::nullopt;
-    return static_cast<uint8_t>(units[0]);
-}
-
 static void generateStringConstant(StraightEmitter& emitter, const BodyValue& value)
 {
     CCallHelpers& jit = emitter.jit();
@@ -54,7 +44,7 @@ static void generateStringConstant(StraightEmitter& emitter, const BodyValue& va
     std::span<const uint8_t> text = emitter.program().string(string);
     if (text.empty())
         jit.loadPtr(CCallHelpers::Address(instanceGPR, AOT_INSTANCE_PREFIX_OFFSET(emptyString)), cell);
-    else if (std::optional<uint8_t> character = singleLatin1CharacterInStraightForm(text)) {
+    else if (std::optional<uint8_t> character = singleLatin1CharacterOf(text)) {
         emitter.recordInlined(text);
         jit.loadPtr(CCallHelpers::Address(instanceGPR, AOT_INSTANCE_OFFSET(singleCharacterStrings)), cell);
         jit.loadPtr(CCallHelpers::Address(cell, *character * sizeof(JSString*)), cell);

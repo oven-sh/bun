@@ -124,6 +124,7 @@ void OpaqueICUTimeZoneDeleter::operator()(OpaqueICUTimeZone* timeZone)
 // If this function is called with NaN it returns random value.
 LocalTimeOffset DateCache::calculateLocalTimeOffset(double millisecondsFromEpoch, TimeType inputTimeType)
 {
+    JSC_BEGIN_REMOVABLE_ENTRY_POINT(Date, Abort, LocalTimeOffset)
     int32_t rawOffset = 0;
     int32_t dstOffset = 0;
     UErrorCode status = U_ZERO_ERROR;
@@ -151,6 +152,7 @@ LocalTimeOffset DateCache::calculateLocalTimeOffset(double millisecondsFromEpoch
     }
 
     return { !!dstOffset, rawOffset + dstOffset };
+    JSC_END_REMOVABLE_ENTRY_POINT
 }
 
 LocalTimeOffsetCache* DateCache::DSTCache::leastRecentlyUsed(LocalTimeOffsetCache* exclude)
@@ -368,12 +370,15 @@ ALWAYS_INLINE std::tuple<int32_t, int32_t, int32_t> DateCache::yearMonthDayFromD
 }
 
 // input is UTC
-ALWAYS_INLINE PlainGregorianDateTime DateCache::computeGregorianDateTime(double millisecondsFromEpoch, TimeType outputTimeType)
+template<TimeType outputTimeType>
+ALWAYS_INLINE PlainGregorianDateTime DateCache::computeGregorianDateTime(double millisecondsFromEpoch)
 {
     LocalTimeOffset localTime;
-    if (outputTimeType == TimeType::LocalTime && JSDateMathInternal::canNarrowToInt64Milliseconds(millisecondsFromEpoch)) {
-        localTime = localTimeOffset(static_cast<int64_t>(millisecondsFromEpoch));
-        millisecondsFromEpoch += localTime.offset;
+    if constexpr (outputTimeType == TimeType::LocalTime) {
+        if (JSDateMathInternal::canNarrowToInt64Milliseconds(millisecondsFromEpoch)) {
+            localTime = localTimeOffset(static_cast<int64_t>(millisecondsFromEpoch));
+            millisecondsFromEpoch += localTime.offset;
+        }
     }
     if (!JSDateMathInternal::canNarrowToInt64Milliseconds(millisecondsFromEpoch))
         return { };
@@ -388,19 +393,30 @@ ALWAYS_INLINE PlainGregorianDateTime DateCache::computeGregorianDateTime(double 
     return PlainGregorianDateTime(year, month, day, WTF::weekDay(days), hour, minute, second, localTime.offset / WTF::Int64Milliseconds::msPerMinute, localTime.isDST);
 }
 
-PlainGregorianDateTime DateCache::msToGregorianDateTime(double millisecondsFromEpoch, TimeType outputTimeType, UseSharedCache useSharedCache)
+template<TimeType outputTimeType>
+ALWAYS_INLINE PlainGregorianDateTime DateCache::findGregorianDateTime(double millisecondsFromEpoch, UseSharedCache useSharedCache)
 {
     if (useSharedCache == UseSharedCache::No)
-        return computeGregorianDateTime(millisecondsFromEpoch, outputTimeType);
+        return computeGregorianDateTime<outputTimeType>(millisecondsFromEpoch);
 
     auto& cache = m_brokenDownDateCaches[static_cast<unsigned>(outputTimeType)];
     if (auto cached = cache.get(millisecondsFromEpoch))
         return cached;
 
-    auto result = computeGregorianDateTime(millisecondsFromEpoch, outputTimeType);
+    auto result = computeGregorianDateTime<outputTimeType>(millisecondsFromEpoch);
     if (result)
         cache.set(millisecondsFromEpoch, result);
     return result;
+}
+
+PlainGregorianDateTime DateCache::msToLocalGregorianDateTime(double millisecondsFromEpoch, UseSharedCache useSharedCache)
+{
+    return findGregorianDateTime<TimeType::LocalTime>(millisecondsFromEpoch, useSharedCache);
+}
+
+PlainGregorianDateTime DateCache::msToUTCGregorianDateTime(double millisecondsFromEpoch, UseSharedCache useSharedCache)
+{
+    return findGregorianDateTime<TimeType::UTCTime>(millisecondsFromEpoch, useSharedCache);
 }
 
 double DateCache::parseDate(JSGlobalObject* globalObject, VM& vm, const String& date)
@@ -482,6 +498,7 @@ TimeZone DateCache::defaultTimeZone()
 
 String DateCache::timeZoneDisplayName(bool isDST)
 {
+    JSC_BEGIN_REMOVABLE_ENTRY_POINT(Date, Abort, String)
     if (m_timeZoneStandardDisplayNameCache.isNull()) {
         auto& timeZoneCache = *this->timeZoneCache();
         auto language = makeUTF8CString(defaultLanguage());
@@ -501,6 +518,7 @@ String DateCache::timeZoneDisplayName(bool isDST)
     if (isDST)
         return m_timeZoneDSTDisplayNameCache;
     return m_timeZoneStandardDisplayNameCache;
+    JSC_END_REMOVABLE_ENTRY_POINT
 }
 
 static Lock timeZoneCacheLock;
@@ -569,6 +587,7 @@ ALWAYS_INLINE LocalTimeOffset DateCache::localTimeOffset(int64_t millisecondsFro
 
 void DateCache::timeZoneCacheSlow()
 {
+    JSC_BEGIN_REMOVABLE_ENTRY_POINT(Date, Abort, void)
     ASSERT(!m_timeZoneCache);
     TimeZone canonical = retrieveTimeZoneInformation();
     String timeZoneForICU = canonical.toICUString();
@@ -581,6 +600,7 @@ void DateCache::timeZoneCacheSlow()
     ASSERT_UNUSED(status, U_SUCCESS(status));
     ucal_setGregorianChange(cache->m_calendar.get(), minECMAScriptTime, &status); // Ignore "unsupported" error.
     m_timeZoneCache = std::unique_ptr<OpaqueICUTimeZone, OpaqueICUTimeZoneDeleter>(cache);
+    JSC_END_REMOVABLE_ENTRY_POINT
 }
 
 void DateCache::clearForTimeZoneChange()

@@ -1313,13 +1313,27 @@ void generateSearchArray(StubAssembler& jit)
     callMethod(jit, registers, exits, false);
 }
 
+static constexpr int32_t mostElementsOfNewArray = 1 << 16;
+
+// A stub that stores cells in the array fences before it returns.
+static void makeArray(StubAssembler& jit, const CallbackRegisters& registers, ArrayElementKind kind, std::initializer_list<GPRReg> kept)
+{
+    jit.preserving(kept, [&] {
+        jit.callStub(newArrayOfLength(kind));
+        jit.move(GPRInfo::returnValueGPR, registers.value);
+    });
+}
+
 static constexpr int32_t mostElementsOnStack = 128;
-static constexpr int32_t bytesOnStack = mostElementsOnStack * sizeof(EncodedJSValue);
+static constexpr int32_t offsetOfCollected = mostElementsOnStack * sizeof(EncodedJSValue);
+static constexpr int32_t offsetOfArrayWithCollected = offsetOfCollected + sizeof(CPURegister);
+static constexpr int32_t bytesOnStack = offsetOfArrayWithCollected + sizeof(CPURegister);
+static_assert(!(bytesOnStack % stackAlignmentBytes()));
 
 static void takeCollectedElements(StubAssembler& jit, const CallbackRegisters& registers, GPRReg elements, GPRReg scratch)
 {
     jit.loadPtr(Address(registers.value, JSObject::butterflyOffset()), elements);
-    jit.move(CCallHelpers::stackPointerRegister, registers.cursor);
+    jit.loadPtr(Address(CCallHelpers::stackPointerRegister, offsetOfCollected), registers.cursor);
     Jump isEmpty = branchAtEnd(jit, registers);
     Label next = jit.label();
     jit.load64(Address(registers.cursor), scratch);
@@ -1330,11 +1344,32 @@ static void takeCollectedElements(StubAssembler& jit, const CallbackRegisters& r
     jit.addPtr(TrustedImm32(bytesOnStack), CCallHelpers::stackPointerRegister);
 }
 
+static Jump beginCollecting(StubAssembler& jit, const CallbackRegisters& registers, ArrayElementKind kind, GPRReg elements, GPRReg count, std::initializer_list<GPRReg> kept, JumpList& bailouts, const Invocable<void()> auto& restoreNumbers)
+{
+    jit.subPtr(TrustedImm32(bytesOnStack), CCallHelpers::stackPointerRegister);
+    jit.move(registers.end, count);
+    jit.subPtr(registers.cursor, count);
+    jit.urshift64(TrustedImm32(3), count);
+    Jump isLong = jit.branch64(CCallHelpers::Above, count, TrustedImm32(mostElementsOnStack));
+    jit.move(CCallHelpers::stackPointerRegister, elements);
+    Jump hasRoom = jit.jump();
+    isLong.link(&jit);
+    bailouts.append(jit.branch64(CCallHelpers::Above, count, TrustedImm32(mostElementsOfNewArray)));
+    makeArray(jit, registers, kind, kept);
+    restoreNumbers();
+    loadCursorAndEnd(jit, registers);
+    jit.storePtr(registers.value, Address(CCallHelpers::stackPointerRegister, offsetOfArrayWithCollected));
+    jit.loadPtr(Address(registers.value, JSObject::butterflyOffset()), elements);
+    hasRoom.link(&jit);
+    jit.storePtr(elements, Address(CCallHelpers::stackPointerRegister, offsetOfCollected));
+    return branchAtEnd(jit, registers);
+}
+
 static void countCollectedElements(StubAssembler& jit, const CallbackRegisters& registers, GPRReg elements, GPRReg count)
 {
     jit.move(elements, registers.end);
     jit.move(elements, count);
-    jit.move(CCallHelpers::stackPointerRegister, registers.cursor);
+    jit.loadPtr(Address(CCallHelpers::stackPointerRegister, offsetOfCollected), registers.cursor);
     jit.subPtr(registers.cursor, count);
     jit.urshift64(TrustedImm32(3), count);
 }
@@ -1686,22 +1721,11 @@ static void checkSpecies(StubAssembler& jit, const CallbackRegisters& registers,
     otherSpecies.append(branchIfWatchpointSetIsNotWatched(jit, Address(registers.value, OBJECT_OFFSETOF(JSGlobalObject, m_arraySpeciesWatchpointSet)), registers.value));
 }
 
-static constexpr int32_t mostElementsOfNewArray = 1 << 16;
-
 static std::array<GPRReg, 5> preservedRegisters(StubAssembler& jit, const CallbackRegisters& registers) { return { thisGPR, registers.callback, registers.flags, jit.immediate(), registers.answer }; }
 
 static void loadPreservedDistance(StubAssembler& jit, const std::array<GPRReg, 5>& preserved, GPRReg distance, size_t bytesBelow)
 {
     jit.load64(Address(CCallHelpers::stackPointerRegister, bytesBelow + (preserved.size() - 1) * sizeof(CPURegister)), distance);
-}
-
-// A stub that stores cells in the array fences before it returns.
-static void makeArray(StubAssembler& jit, const CallbackRegisters& registers, ArrayElementKind kind, std::initializer_list<GPRReg> kept)
-{
-    jit.preserving(kept, [&] {
-        jit.callStub(newArrayOfLength(kind));
-        jit.move(GPRInfo::returnValueGPR, registers.value);
-    });
 }
 
 static void replaceByLength(StubAssembler& jit, GPRReg value, GPRReg scratch, JumpList& bailouts)
@@ -2406,7 +2430,6 @@ void generateFilterArray(StubAssembler& jit)
     const CallbackRegisters registers = CallbackRegisters::allocate(jit);
     ElementTester tester(jit, registers, source, static_cast<ElementTest>(jit.key().form() % numberOfElementTests));
     const GPRReg count = gprOf(StubRegister::T9);
-    const GPRReg made = count;
     const GPRReg elements = thisGPR;
     RELEASE_ASSERT(count == jit.immediate());
     CallbackExits exits;
@@ -2414,26 +2437,29 @@ void generateFilterArray(StubAssembler& jit)
     checkSpecies(jit, registers, exits.methodCalls);
     tester.prepareOperand(exits.methodCalls);
 
-    constexpr uint32_t storesElements = ArrayCallbackFlags::hasNoInitialValue;
     JumpList isMade;
     auto filter = [&](bool amongDoubles) {
         exits.bailouts.clear();
         jit.emitFunctionPrologue();
         const std::array preserved = preservedRegisters(jit, registers);
-        ColdParts coldParts;
-        ColdParts coldPartsOfShort;
-        JumpList bailoutsOfShort;
-        JumpList isCollected;
         jit.preserving(std::span<const GPRReg>(preserved), [&] {
-            if (amongDoubles)
-                tester.prepareForDoubles(exits.bailouts);
-            loadCursorAndEnd(jit, registers);
-            JumpList isDone;
+            ColdParts coldParts;
+            JumpList bailoutsWhileCollecting;
+            JumpList isCollected;
+            auto restoreNumbers = [&] {
+                if (tester.keepsBound())
+                    tester.prepareBound();
+            };
             auto collect = [&](Elements elementsRead, bool keepsFailed) {
                 Label next = jit.label();
-                loadValue(jit, registers, elementsRead, coldPartsOfShort, bailoutsOfShort, EmptyField::IsLeftToTest);
                 JumpList passes;
-                tester.emitTest(passes);
+                if (amongDoubles) {
+                    loadNumberInDoubles(jit, registers, tester.number(), bailoutsWhileCollecting);
+                    tester.emitTestOfNumber(passes, bailoutsWhileCollecting);
+                } else {
+                    loadValue(jit, registers, elementsRead, coldParts, bailoutsWhileCollecting, EmptyField::IsLeftToTest);
+                    tester.emitTest(passes);
+                }
                 Label failed = jit.label();
                 Label keeps = failed;
                 Label skips = failed;
@@ -2452,135 +2478,61 @@ void generateFilterArray(StubAssembler& jit)
                     keeps = jit.label();
                     keepElement();
                 }
-                tester.finishTest(keepsFailed ? skips : keeps, failed);
+                if (!amongDoubles)
+                    tester.finishTest(keepsFailed ? skips : keeps, failed);
                 jit.jump().linkTo(skips, &jit);
             };
-            auto emitPasses = [&](Elements elementsRead) {
-                if (!amongDoubles) {
-                    jit.move(registers.end, registers.value);
-                    jit.subPtr(registers.cursor, registers.value);
-                    jit.sub64(TrustedImm32(1), registers.value);
-                    Jump isLong = jit.branch64(CCallHelpers::AboveOrEqual, registers.value, TrustedImm32(bytesOnStack));
-                    jit.subPtr(TrustedImm32(bytesOnStack), CCallHelpers::stackPointerRegister);
-                    jit.move(CCallHelpers::stackPointerRegister, elements);
-                    Jump keepsFailed = jit.branchTest32(CCallHelpers::NonZero, registers.flags, TrustedImm32(ArrayCallbackFlags::testIsNegated));
-                    collect(elementsRead, false);
-                    keepsFailed.link(&jit);
-                    collect(elementsRead, true);
-                    tester.emitColdTests(bailoutsOfShort);
-                    isLong.link(&jit);
-                }
-                jit.move(TrustedImm32(0), count);
-                Label begins = jit.label();
-                JumpList isAtEnd;
-                isAtEnd.append(branchAtEnd(jit, registers));
-                Label next = jit.label();
-                JumpList passes;
-                if (amongDoubles) {
-                    loadNumberInDoubles(jit, registers, tester.number(), exits.bailouts);
-                    tester.emitTestOfNumber(passes, exits.bailouts);
-                } else {
-                    loadValue(jit, registers, elementsRead, coldParts, exits.bailouts);
-                    tester.emitTest(passes);
-                }
-                Label failed = jit.label();
-                Jump isTaken = jit.branchTest32(CCallHelpers::NonZero, registers.flags, TrustedImm32(ArrayCallbackFlags::testIsNegated));
-                Label skip = jit.label();
-                advance(jit, registers, next);
-                isAtEnd.append(jit.jump());
-                passes.link(&jit);
-                if (!amongDoubles)
-                    tester.finishTest(jit.label(), failed);
-                jit.branchTest32(CCallHelpers::NonZero, registers.flags, TrustedImm32(ArrayCallbackFlags::testIsNegated)).linkTo(skip, &jit);
-                isTaken.link(&jit);
-                Jump stores = jit.branchTest32(CCallHelpers::NonZero, registers.flags, TrustedImm32(storesElements));
-                jit.add32(TrustedImm32(1), count);
-                jit.jump().linkTo(skip, &jit);
-                stores.link(&jit);
-                jit.load64(Address(registers.cursor), registers.value);
-                jit.store64(registers.value, Address(elements));
-                jit.addPtr(TrustedImm32(sizeof(EncodedJSValue)), elements);
-                jit.jump().linkTo(skip, &jit);
-
-                isAtEnd.link(&jit);
-                isDone.append(jit.branchTest32(CCallHelpers::NonZero, registers.flags, TrustedImm32(storesElements)));
-                exits.bailouts.append(jit.branch32(CCallHelpers::Above, count, TrustedImm32(mostElementsOfNewArray)));
+            auto collectElements = [&](Elements elementsRead) {
                 const std::initializer_list<GPRReg> kept { thisGPR, registers.answer, registers.place, registers.flags, registers.operand };
-                if (amongDoubles)
-                    makeArray(jit, registers, ArrayElementKind::Double, kept);
-                else {
-                    Jump holdsObjects;
-                    if (source == CallbackSource::Element) {
-                        loadShape(jit, registers.value);
-                        holdsObjects = jit.branch32(CCallHelpers::NotEqual, registers.value, TrustedImm32(Int32Shape));
-                        makeArray(jit, registers, ArrayElementKind::Int32, kept);
-                    }
-                    Jump isOfIntegers = source == CallbackSource::Element ? jit.jump() : Jump();
-                    if (holdsObjects.isSet())
-                        holdsObjects.link(&jit);
-                    makeArray(jit, registers, ArrayElementKind::Contiguous, kept);
-                    if (isOfIntegers.isSet())
-                        isOfIntegers.link(&jit);
-                }
-                loadCursorAndEnd(jit, registers);
-                jit.move(registers.value, made);
-                if (tester.keepsBound())
-                    tester.prepareBound();
-                jit.loadPtr(Address(made, JSObject::butterflyOffset()), elements);
-                jit.or32(TrustedImm32(storesElements), registers.flags);
-                jit.jump().linkTo(begins, &jit);
-                tester.emitColdTests(exits.bailouts);
+                isCollected.append(beginCollecting(jit, registers, amongDoubles ? ArrayElementKind::Double : ArrayElementKind::Contiguous, elements, count, kept, bailoutsWhileCollecting, restoreNumbers));
+                Jump keepsFailed = jit.branchTest32(CCallHelpers::NonZero, registers.flags, TrustedImm32(ArrayCallbackFlags::testIsNegated));
+                collect(elementsRead, false);
+                keepsFailed.link(&jit);
+                collect(elementsRead, true);
+                if (!amongDoubles)
+                    tester.emitColdTests(bailoutsWhileCollecting);
             };
+            if (amongDoubles)
+                tester.prepareForDoubles(exits.bailouts);
+            loadCursorAndEnd(jit, registers);
             if (source == CallbackSource::Element)
-                emitPasses(amongDoubles ? Elements::Doubles : Elements::Values);
+                collectElements(amongDoubles ? Elements::Doubles : Elements::Values);
             else {
                 Jump hasShape = loadPlaceOfField(jit, registers, exits.bailouts);
-                emitPasses(Elements::FieldsByStructure);
+                collectElements(Elements::FieldsByStructure);
                 hasShape.link(&jit);
-                emitPasses(Elements::FieldsByShape);
+                collectElements(Elements::FieldsByShape);
             }
 
-            isDone.link(&jit);
-            jit.move(made, registers.value);
-            JumpList hasArray;
-            hasArray.append(jit.jump());
-#if CPU(X86_64)
-            const std::initializer_list<GPRReg> keptAtSite { thisGPR, registers.place, registers.flags, registers.operand, registers.end, registers.cursor, count };
-#else
-            const std::initializer_list<GPRReg> keptAtSite { registers.flags, count };
-#endif
-            auto restoreNumbers = [&] {
-                if (tester.keepsBound())
-                    tester.prepareBound();
-            };
-            emitColdParts(jit, registers, coldParts, exits.bailouts, keptAtSite, [&](GPRReg distance, size_t bytesBelow) { loadPreservedDistance(jit, preserved, distance, bytesBelow); }, restoreNumbers);
-            if (!amongDoubles) {
-                isCollected.link(&jit);
-                countCollectedElements(jit, registers, elements, count);
+            isCollected.link(&jit);
+            countCollectedElements(jit, registers, elements, count);
+            if (amongDoubles)
+                makeArray(jit, registers, ArrayElementKind::Double, { registers.end });
+            else {
                 Jump holdsObjects;
+                Jump isOfIntegers;
                 if (source == CallbackSource::Element) {
                     jit.loadPtr(Address(CCallHelpers::stackPointerRegister, bytesOnStack), thisGPR);
                     loadShape(jit, registers.value);
                     holdsObjects = jit.branch32(CCallHelpers::NotEqual, registers.value, TrustedImm32(Int32Shape));
                     makeArray(jit, registers, ArrayElementKind::Int32, { registers.end });
-                }
-                Jump isOfIntegers = source == CallbackSource::Element ? jit.jump() : Jump();
-                if (holdsObjects.isSet())
+                    isOfIntegers = jit.jump();
                     holdsObjects.link(&jit);
+                }
                 makeArray(jit, registers, ArrayElementKind::Contiguous, { registers.end });
                 if (isOfIntegers.isSet())
                     isOfIntegers.link(&jit);
-                takeCollectedElements(jit, registers, elements, count);
-                hasArray.append(jit.jump());
-#if CPU(X86_64)
-                const std::initializer_list<GPRReg> keptOfShort { thisGPR, registers.place, registers.flags, registers.operand, registers.end, registers.cursor };
-#else
-                const std::initializer_list<GPRReg> keptOfShort { thisGPR, registers.flags };
-#endif
-                emitColdParts(jit, registers, coldPartsOfShort, bailoutsOfShort, keptOfShort, [&](GPRReg distance, size_t bytesBelow) { loadPreservedDistance(jit, preserved, distance, bytesBelow + bytesOnStack); }, restoreNumbers);
-                bailoutsOfShort.link(&jit);
-                jit.addPtr(TrustedImm32(bytesOnStack), CCallHelpers::stackPointerRegister);
             }
+            takeCollectedElements(jit, registers, elements, count);
+            Jump hasArray = jit.jump();
+#if CPU(X86_64)
+            const std::initializer_list<GPRReg> keptAtSite { thisGPR, registers.place, registers.flags, registers.operand, registers.end, registers.cursor };
+#else
+            const std::initializer_list<GPRReg> keptAtSite { thisGPR, registers.flags };
+#endif
+            emitColdParts(jit, registers, coldParts, bailoutsWhileCollecting, keptAtSite, [&](GPRReg distance, size_t bytesBelow) { loadPreservedDistance(jit, preserved, distance, bytesBelow + bytesOnStack); }, restoreNumbers);
+            bailoutsWhileCollecting.link(&jit);
+            jit.addPtr(TrustedImm32(bytesOnStack), CCallHelpers::stackPointerRegister);
             exits.bailouts.link(&jit);
             jit.move(TrustedImm32(0), registers.value);
             hasArray.link(&jit);
@@ -2620,10 +2572,6 @@ void generateFilterFieldPairs(StubAssembler& jit)
     CallbackExits exits;
     const ArrayCheck check = checkArray(jit, registers, exits);
     checkSpecies(jit, registers, exits.methodCalls);
-    jit.loadPtr(Address(thisGPR, JSObject::butterflyOffset()), value);
-    jit.load32(Address(value, Butterfly::offsetOfPublicLength()), value);
-    jit.sub32(TrustedImm32(1), value);
-    exits.methodCalls.append(jit.branch32(CCallHelpers::AboveOrEqual, value, TrustedImm32(mostElementsOnStack)));
 
     jit.emitFunctionPrologue();
     const std::array preserved = preservedRegisters(jit, registers);
@@ -2663,8 +2611,7 @@ void generateFilterFieldPairs(StubAssembler& jit)
         };
         auto loadDistances = [&](GPRReg distances, size_t bytesBelow) { loadPreservedDistance(jit, preserved, distances, bytesBelow + bytesOnStack); };
         loadCursorAndEnd(jit, registers);
-        jit.subPtr(TrustedImm32(bytesOnStack), CCallHelpers::stackPointerRegister);
-        jit.move(CCallHelpers::stackPointerRegister, elements);
+        isCollected.append(beginCollecting(jit, registers, ArrayElementKind::Contiguous, elements, second, { thisGPR, registers.flags }, exits.bailouts, [] { }));
         JumpList hasShape = reader.loadPlaces([&](GPRReg distances) { loadDistances(distances, 0); }, exits.bailouts);
         reader.emitForEachForm([&](Elements elementsRead) {
             Jump keepsFailed = jit.branchTest32(CCallHelpers::NonZero, registers.flags, TrustedImm32(ArrayCallbackFlags::testIsNegated));

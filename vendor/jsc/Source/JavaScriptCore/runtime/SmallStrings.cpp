@@ -26,6 +26,7 @@
 #include "config.h"
 #include "SmallStrings.h"
 
+#include "AOTEngineNames.h"
 #include "JSCJSValueInlines.h"
 #include <wtf/text/StringImpl.h>
 
@@ -49,8 +50,7 @@ void SmallStrings::initializeCommonStrings(VM& vm)
 
     for (unsigned i = 0; i < singleCharacterStringCount; ++i) {
         ASSERT(!m_singleCharacterStrings[i]);
-        std::array<const Latin1Character, 1> string = { static_cast<Latin1Character>(i) };
-        m_singleCharacterStrings[i] = JSString::createHasOtherOwner(vm, AtomStringImpl::add(string).releaseNonNull());
+        m_singleCharacterStrings[i] = JSString::createHasOtherOwner(vm, AOT::atomOfCharacter(vm, static_cast<Latin1Character>(i)));
         ASSERT(m_needsToBeVisited);
     }
 

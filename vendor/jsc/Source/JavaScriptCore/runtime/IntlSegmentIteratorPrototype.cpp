@@ -26,6 +26,7 @@
 #include "config.h"
 #include "IntlSegmentIteratorPrototype.h"
 
+#include "AOTRemovableFeature.h"
 #include "IntlSegmentIterator.h"
 #include "JSCInlines.h"
 
@@ -74,6 +75,7 @@ void IntlSegmentIteratorPrototype::finishCreation(VM& vm)
 // https://tc39.es/proposal-intl-segmenter/#sec-%segmentiteratorprototype%.next
 JSC_DEFINE_HOST_FUNCTION(intlSegmentIteratorPrototypeFuncNext, (JSGlobalObject* globalObject, CallFrame* callFrame))
 {
+    JSC_REMOVABLE_HOST_FUNCTION_DEFINITION(IntlSegmenter, intlSegmentIteratorPrototypeFuncNext);
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 

@@ -143,7 +143,7 @@ export function from(items /*, mapFn, thisArg */)
 
         if (nextMethod === $regExpStringIteratorProtoNext && $isRegExpStringIterator(iterator)) {
             for (;;) {
-                var match = $stepMatchIterator(iterator);
+                var match = $stepNativeIterator(iterator);
                 if (match === null) {
                     result.length = k;
                     return result;

@@ -52,6 +52,7 @@
 # awaited(late).then(print);
 # last(late);
 # L0 = Dial . L1 = Meter . L2 = Gauge . f1 = row . f2 = apart . f3 = between . f4 = keeps . f5 = user . f6 = again . f7 = caught . f8 = valued . f11 = bare . f12 = turns . f13 = relinked . f14 = alias . f15 = awaited . f16 = pair . f17 = mixed . f18 = dial . f19 = others
+# A small function is copied outside loops where the code may run often: main.js calls the copier in a loop.
 # OPTIONS: mechanisms=all
 # RUN(ROW): walk f1
 # ROW: = FindsDeclaredMember {{*}}key="read" conditions=[{layout=L1 key="read"}, {layout=L1 key="step"}, {layout=L1 key="name"}, {layout=L1 key="unit"}] receivers=[L1]
@@ -513,6 +514,15 @@ function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anythi
     v198 = PropGet v197 key="last" [isFreeName] @4998
     v199 = Call v198, -, v191 calleeName="last" @4998
     v200 = Undefined @4998
+    Jump -> next b1()
+  b1():
+    LoopHint
+    v202 = ToBoolean v199
+    Branch v202 -> taken b2(), notTaken b3()
+  b2():
+    v203 = Call v23, -, v191
+    Jump -> next b1()
+  b3():
     Return v200 @4998
 }
 function f1 name="row" module=m4 position=539 role=Library flags=[HasExplicitName] length=1 thisType={type=anything} parameters=[{type=undefined|null|L1 flags=[IsExpected]}] results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame] {

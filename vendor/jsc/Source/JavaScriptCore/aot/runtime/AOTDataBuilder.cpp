@@ -7,8 +7,11 @@
 
 #if ENABLE(AOT)
 
+#include "AOTArrayAllocationProfile.h"
+#include "AOTAtomListTable.h"
 #include "AOTCheckedSpan.h"
 #include "AOTCompactTable.h"
+#include "AOTConvention.h"
 #include "AOTInstance.h"
 #include "AOTObject.h"
 #include "AOTObjectModel.h"
@@ -39,6 +42,7 @@
 #include "ObjectConstructor.h"
 #include "ObjectInitializationScope.h"
 #include <bit>
+#include <optional>
 #include <span>
 
 namespace JSC { namespace AOT {
@@ -48,14 +52,19 @@ struct Builder {
     VM& vm;
     State& state;
     std::span<const uint64_t> data;
-    MarkedArgumentBuffer& roots;
-    bool usesWideReferences { state.instance.options().useWideReferences() };
     bool dataIsOutsideHeap { JSCellButterfly::isOutsideHeap(std::bit_cast<const Butterfly*>(data.data())) };
     uint32_t allocationOfReferences { UINT32_MAX };
     const uint32_t* references { nullptr };
     uint32_t nodeWithOwnStorage { UINT32_MAX };
-    IndexingType typeOfEmptyArrays { NonArray };
-    uint64_t headerOfEmptyArrays { 0 };
+    std::optional<MarkedArgumentBuffer> rootsIfNeeded { };
+
+    bool usesWideReferences() const { return state.instance.options().useWideReferences(); }
+    MarkedArgumentBuffer& roots()
+    {
+        if (!rootsIfNeeded)
+            rootsIfNeeded.emplace();
+        return *rootsIfNeeded;
+    }
 };
 
 struct ArrayNode {
@@ -106,30 +115,77 @@ ALWAYS_INLINE static JSArray* tryCreateArrayAroundStorage(Builder& builder, cons
     return header ? createArrayCell(builder, header, node.storage()) : nullptr;
 }
 
-static JSArray* tryCreateEmptyArray(Builder& builder, IndexingType indexingType)
+ALWAYS_INLINE static Butterfly* tryCreateEmptyButterfly(VM& vm, IndexingType indexingType, unsigned vectorLength)
 {
-    VM& vm = builder.vm;
-    Structure* structure = builder.realm->arrayStructureForIndexingTypeDuringAllocation(indexingType);
-    if (hasAnyArrayStorage(structure->indexingType())) [[unlikely]]
-        return nullptr;
-    unsigned vectorLength = Butterfly::optimalContiguousVectorLength(structure, 0);
     void* memory = vm.auxiliarySpace().allocate(vm, Butterfly::totalSize(0, 0, true, vectorLength * sizeof(EncodedJSValue)), nullptr, AllocationFailureMode::ReturnNull);
     if (!memory) [[unlikely]]
         return nullptr;
     Butterfly* butterfly = Butterfly::fromBase(memory, 0, 0);
     butterfly->setVectorLength(vectorLength);
     butterfly->setPublicLength(0);
-    if (hasDouble(structure->indexingType())) {
+    if (hasDouble(indexingType)) {
         for (unsigned index = 0; index < vectorLength; ++index)
             butterfly->contiguousDouble().data()[index] = PNaN;
     } else
         zeroSpan(unsafeMakeSpan(reinterpret_cast<uint64_t*>(butterfly->contiguous().data()), vectorLength));
-    if (builder.headerOfEmptyArrays && builder.typeOfEmptyArrays == indexingType)
-        return createArrayCell(builder, builder.headerOfEmptyArrays, butterfly);
-    JSArray* array = JSArray::createWithButterfly(vm, nullptr, structure, butterfly);
-    builder.typeOfEmptyArrays = indexingType;
-    builder.headerOfEmptyArrays = *reinterpret_cast<const uint64_t*>(array);
-    return array;
+    return butterfly;
+}
+
+static NEVER_INLINE JSArray* tryCreateEmptyArrayWithStructure(VM& vm, Structure* structure)
+{
+    if (hasAnyArrayStorage(structure->indexingType()))
+        return nullptr;
+    unsigned vectorLength = Butterfly::optimalContiguousVectorLength(structure, 0);
+    Butterfly* butterfly = tryCreateEmptyButterfly(vm, structure->indexingType(), vectorLength);
+    return butterfly ? JSArray::createWithButterfly(vm, nullptr, structure, butterfly) : nullptr;
+}
+
+static uint64_t headerOfNewArray(const Instance& instance, IndexingType indexingType)
+{
+    return *reinterpret_cast<const uint64_t*>(reinterpret_cast<const uint8_t*>(&instance) + Instance::offsetOfNewArrayHeader(indexingType));
+}
+
+ALWAYS_INLINE static JSArray* tryCreateEmptyArrayWithStorage(Builder& builder, IndexingType indexingType)
+{
+    static constexpr unsigned vectorLength = arrayLiteralVectorLength(0);
+    static constexpr size_t wordsBeforeElements = sizeOfArrayWithStorage(0) / sizeof(uint64_t);
+    static_assert(sizeOfArrayWithStorage(0) == sizeof(JSArray) + sizeof(IndexingHeader));
+    Instance& instance = builder.state.instance;
+    uint64_t header = headerOfNewArray(instance, indexingType);
+    if (!header || instance.shortArrays.lacksAllocatorFor(vectorLength)) [[unlikely]]
+        return nullptr;
+    auto* allocator = static_cast<LocalAllocator*>(instance.shortArrays.allocators[ShortArrayWords::indexOfAllocator(vectorLength)]);
+    auto* words = static_cast<uint64_t*>(allocator->allocate(builder.vm.heap, sizeOfArrayWithStorage(vectorLength), nullptr, AllocationFailureMode::ReturnNull));
+    if (!words) [[unlikely]]
+        return nullptr;
+    words[0] = header;
+    words[1] = std::bit_cast<uint64_t>(words + wordsBeforeElements);
+    words[2] = static_cast<uint64_t>(vectorLength) << 32;
+    uint64_t hole = hasDouble(indexingType) ? std::bit_cast<uint64_t>(PNaN) : static_cast<uint64_t>(JSValue::encode(JSValue()));
+    for (unsigned index = 0; index < vectorLength; ++index)
+        words[wordsBeforeElements + index] = hole;
+    return reinterpret_cast<JSArray*>(words);
+}
+
+static NEVER_INLINE void findAllocatorOfEmptyArrays(Builder& builder)
+{
+    static constexpr unsigned vectorLength = arrayLiteralVectorLength(0);
+    if (!builder.vm.heap.arrayWithStorageSpace().allocatorFor(sizeOfArrayWithStorage(vectorLength), AllocatorForMode::EnsureAllocator))
+        return;
+    builder.state.instance.findMissingShortArrayAllocator(vectorLength);
+}
+
+static JSArray* tryCreateEmptyArray(Builder& builder, IndexingType indexingType)
+{
+    uint64_t header = headerOfNewArray(builder.state.instance, indexingType);
+    if (header && builder.state.instance.shortArrays.lacksAllocatorFor(arrayLiteralVectorLength(0))) [[unlikely]]
+        findAllocatorOfEmptyArrays(builder);
+    if (JSArray* array = tryCreateEmptyArrayWithStorage(builder, indexingType))
+        return array;
+    if (!header) [[unlikely]]
+        return tryCreateEmptyArrayWithStructure(builder.vm, builder.realm->arrayStructureForIndexingTypeDuringAllocation(indexingType));
+    Butterfly* butterfly = tryCreateEmptyButterfly(builder.vm, indexingType, Butterfly::optimalContiguousVectorLength(static_cast<size_t>(0), 0));
+    return butterfly ? createArrayCell(builder, header, butterfly) : nullptr;
 }
 
 static JSValue numberOrHole(uint64_t bits)
@@ -169,7 +225,7 @@ ALWAYS_INLINE static JSValue buildValue(Builder& builder, uint64_t word)
     case DataWord::Kind::Node:
         return buildNode(builder, DataWord::operandOf(word));
     case DataWord::Kind::StringConstant:
-        if (!builder.usesWideReferences) [[likely]]
+        if (!builder.usesWideReferences()) [[likely]]
             return MarkedBlockCage::decode(builder.state.instance.cellCageBase, narrowStringConstant(builder, DataWord::operandOf(word)));
         break;
     case DataWord::Kind::Immediate:
@@ -192,17 +248,26 @@ static void appendValues(Builder& builder, std::span<const uint64_t> words)
     for (uint64_t word : words) {
         JSValue value = buildValue(builder, word);
         RETURN_IF_EXCEPTION(scope, void());
-        builder.roots.append(value);
+        builder.roots().append(value);
     }
-    if (builder.roots.hasOverflowed()) [[unlikely]]
+    if (builder.roots().hasOverflowed()) [[unlikely]]
         throwOutOfMemoryError(builder.realm, scope);
+}
+
+ALWAYS_INLINE static JSArray* tryBuildEmptyArray(Builder& builder, uint32_t first)
+{
+    RELEASE_ASSERT(first < builder.data.size());
+    DataNodeHeader header = DataNodeHeader::decode(builder.data[first]);
+    if (header.kind() != DataNodeHeader::Kind::Array || header.count || header.operand & DataNodeHeader::isStorage || first == builder.nodeWithOwnStorage)
+        return nullptr;
+    return tryCreateEmptyArrayWithStorage(builder, static_cast<IndexingType>(header.operand & DataNodeHeader::indexingTypeMask));
 }
 
 ALWAYS_INLINE static const uint32_t* referencesOfAllocation(Builder& builder, uint32_t allocation)
 {
     if (builder.allocationOfReferences != allocation) [[unlikely]] {
         const ProgramTables& tables = builder.state.tables;
-        builder.references = inlineReferenceTableOf(tables.layoutForShape(tables.allocations()[allocation].shape)).data();
+        builder.references = inlineReferenceTableOf(tables.layoutForShape(tables.allocations().shapeOf(allocation))).data();
         builder.allocationOfReferences = allocation;
     }
     return builder.references;
@@ -232,8 +297,16 @@ ALWAYS_INLINE static JSObject* buildObjectFromBody(Builder& builder, const uint6
     const uint32_t* counts = referencesOfAllocation(builder, header.operand);
     uint64_t* words = allocateObjectCell(builder, header.operand);
     uint32_t count = header.count;
-    for (uint32_t index = 0; index < count; ++index)
-        words[offsetOfFirstField / sizeof(uint64_t) + index] = node[1 + index];
+    const uint64_t* source = node + 1;
+    uint64_t* target = words + offsetOfFirstField / sizeof(uint64_t);
+    for (size_t pairs = count / 2; pairs; --pairs) {
+        uint64_t first = *source++;
+        uint64_t second = *source++;
+        *target++ = first;
+        *target++ = second;
+    }
+    if (count % 2)
+        *target = *source;
     if (counts) {
         uint8_t* fields = reinterpret_cast<uint8_t*>(words);
         auto abandon = [&] {
@@ -258,6 +331,12 @@ ALWAYS_INLINE static JSObject* buildObjectFromBody(Builder& builder, const uint6
             if (NarrowDataWord::kindOf(word) == DataWord::Kind::StringConstant) {
                 word = narrowStringConstant(builder, NarrowDataWord::operandOf(word));
                 continue;
+            }
+            if (NarrowDataWord::kindOf(word) == DataWord::Kind::Node) {
+                if (JSArray* array = tryBuildEmptyArray(builder, NarrowDataWord::operandOf(word))) {
+                    word = MarkedBlockCage::encode(builder.state.instance.cellCageBase, array);
+                    continue;
+                }
             }
             JSValue value = buildValue(builder, NarrowDataWord::widen(word));
             EXCEPTION_ASSERT(!!scope.exception() == !value);
@@ -305,12 +384,32 @@ static JSArray* tryBuildArrayOfValues(Builder& builder, const ArrayNode& node)
     return createArrayCell(builder, header, butterfly);
 }
 
+static JSCellButterfly* tryCreateStorageOfWords(VM& vm, State& state, const ArrayNode& node)
+{
+    uint32_t count = static_cast<uint32_t>(node.words.size());
+    if (node.indexingType != ArrayWithContiguous || count < AtomListTable::minWordsInConstantList || count > AtomListTable::maxWords)
+        return nullptr;
+    bool holdsWordsAlone = std::ranges::all_of(node.words, [](uint64_t word) {
+        return DataWord::kindOf(word) == DataWord::Kind::StringConstant;
+    });
+    JSCellButterfly* storage = holdsWordsAlone ? JSCellButterfly::tryCreate(vm, CopyOnWriteArrayWithContiguous, count + AtomListTable::sizeInElements) : nullptr;
+    if (!storage)
+        return nullptr;
+    EnsureStillAliveScope storageScope(storage);
+    storage->toButterfly()->setPublicLength(count);
+    storage->toButterfly()->setVectorLength(count);
+    for (uint32_t index = 0; index < count; ++index)
+        storage->setIndex(vm, index, constantOfDataWord(state, node.words[index]));
+    fillAtomListTable(storage, count);
+    return storage;
+}
+
 static NEVER_INLINE JSArray* buildArrayAsRealmDoes(Builder& builder, const ArrayNode& node)
 {
     VM& vm = builder.vm;
     auto scope = DECLARE_THROW_SCOPE(vm);
     uint32_t count = static_cast<uint32_t>(node.words.size());
-    size_t firstRoot = builder.roots.size();
+    size_t firstRoot = builder.roots().size();
     bool wordsAreInt32s = node.isStorage && node.indexingType == ArrayWithInt32;
     if (!node.holdsRawDoubles() && !wordsAreInt32s) {
         appendValues(builder, node.words);
@@ -335,13 +434,13 @@ static NEVER_INLINE JSArray* buildArrayAsRealmDoes(Builder& builder, const Array
     }
     uint32_t numberOfHoles = 0;
     for (uint32_t index = 0; index < count; ++index) {
-        JSValue element = node.holdsRawDoubles() ? numberOrHole(node.words[index]) : wordsAreInt32s ? JSValue::decode(node.words[index]) : builder.roots.at(firstRoot + index);
+        JSValue element = node.holdsRawDoubles() ? numberOrHole(node.words[index]) : wordsAreInt32s ? JSValue::decode(node.words[index]) : builder.roots().at(firstRoot + index);
         numberOfHoles += !element;
         array->initializeIndex(initializationScope, index, element, createdType);
     }
     if (hasAnyArrayStorage(createdType))
         array->butterfly()->arrayStorage()->m_numValuesInVector -= numberOfHoles;
-    builder.roots.shrink(firstRoot);
+    builder.roots().shrink(firstRoot);
     return array;
 }
 
@@ -367,7 +466,7 @@ static void defineOtherMembers(Builder& builder, Object& object, std::span<const
         return identifierAt(instance, identifierNumbers[index]).impl();
     });
     Vector<EncodedJSValue, 16, CrashOnOverflow, 16, ValuesMalloc> values(identifierNumbers.size(), [&](size_t index) {
-        return JSValue::encode(builder.roots.at(firstRoot + index));
+        return JSValue::encode(builder.roots().at(firstRoot + index));
     });
     bool someNameHasField = std::ranges::any_of(names, [&](UniquedStringImpl* name) {
         return object.fieldNamed(builder.state, name);
@@ -395,7 +494,7 @@ static NEVER_INLINE JSObject* buildObject(Builder& builder, uint32_t first)
         otherMembers = membersOfNodeAt(builder.data, DataWord::operandOf(words.back()), DataNodeHeader::Kind::OtherMembers);
     }
 
-    size_t firstRoot = builder.roots.size();
+    size_t firstRoot = builder.roots().size();
     appendValues(builder, words.first(count));
     RETURN_IF_EXCEPTION(scope, nullptr);
     appendValues(builder, otherMembers.values);
@@ -406,14 +505,14 @@ static NEVER_INLINE JSObject* buildObject(Builder& builder, uint32_t first)
     Object* object = uncheckedDowncast<Object>(objects.structures.allocate(vm, header.operand));
     std::span<const FieldData> fields = object->layout().fields();
     for (uint32_t index = 0; index < count; ++index) {
-        bool isStored = object->store(vm, checkedAt(fields, fieldIndices[index]), AcceptedValue::provenAtBuildTime(builder.roots.at(firstRoot + index)));
+        bool isStored = object->store(vm, checkedAt(fields, fieldIndices[index]), AcceptedValue::provenAtBuildTime(builder.roots().at(firstRoot + index)));
         RELEASE_ASSERT(isStored);
     }
     if (!otherMembers.values.empty()) {
         defineOtherMembers(builder, *object, otherMembers.identifierNumbers, firstRoot + count);
         RETURN_IF_EXCEPTION(scope, nullptr);
     }
-    builder.roots.shrink(firstRoot);
+    builder.roots().shrink(firstRoot);
     return object;
 }
 
@@ -451,22 +550,12 @@ static NEVER_INLINE JSObject* buildOrdinaryObject(Builder& builder, uint32_t fir
     return object;
 }
 
-static JSObject* buildNode(Builder& builder, uint32_t first)
+static NEVER_INLINE JSObject* buildNodeSlow(Builder& builder, uint32_t first)
 {
     VM& vm = builder.vm;
     auto scope = DECLARE_THROW_SCOPE(vm);
-    RELEASE_ASSERT(first < builder.data.size());
     const uint64_t* node = builder.data.data() + first;
     DataNodeHeader header = DataNodeHeader::decode(*node);
-    if (header.kind() == DataNodeHeader::Kind::Array && first != builder.nodeWithOwnStorage) {
-        ArrayNode array = arrayNodeAt(node, header);
-        if (JSArray* created = tryCreateArrayAroundStorage(builder, array))
-            return created;
-        if (!header.count) {
-            if (JSArray* created = tryCreateEmptyArray(builder, array.indexingType))
-                return created;
-        }
-    }
     if (!vm.isSafeToRecurse()) [[unlikely]] {
         throwStackOverflowError(builder.realm, scope);
         return nullptr;
@@ -474,6 +563,10 @@ static JSObject* buildNode(Builder& builder, uint32_t first)
     switch (header.kind()) {
     case DataNodeHeader::Kind::Array: {
         ArrayNode array = arrayNodeAt(node, header);
+        if (uint64_t headerOfCell = first == builder.nodeWithOwnStorage ? 0 : headerOfCopyOnWriteArray(builder.state.instance, array.indexingType)) {
+            if (JSCellButterfly* storage = tryCreateStorageOfWords(vm, builder.state, array))
+                return createArrayCell(builder, headerOfCell, storage->toButterfly());
+        }
         JSArray* created = tryBuildArrayOfValues(builder, array);
         RETURN_IF_EXCEPTION(scope, nullptr);
         if (created)
@@ -493,10 +586,37 @@ static JSObject* buildNode(Builder& builder, uint32_t first)
     RELEASE_ASSERT_NOT_REACHED();
 }
 
+static JSObject* buildNode(Builder& builder, uint32_t first)
+{
+    RELEASE_ASSERT(first < builder.data.size());
+    const uint64_t* node = builder.data.data() + first;
+    DataNodeHeader header = DataNodeHeader::decode(*node);
+    if (header.kind() == DataNodeHeader::Kind::Array && first != builder.nodeWithOwnStorage) {
+        ArrayNode array = arrayNodeAt(node, header);
+        if (JSArray* created = tryCreateArrayAroundStorage(builder, array))
+            return created;
+        if (!header.count) {
+            if (JSArray* created = tryCreateEmptyArray(builder, array.indexingType))
+                return created;
+        }
+    }
+    return buildNodeSlow(builder, first);
+}
+
+ALWAYS_INLINE static JSObject* buildRoot(Builder& builder, uint32_t first)
+{
+    RELEASE_ASSERT(first < builder.data.size());
+    const uint64_t* node = builder.data.data() + first;
+    DataNodeHeader header = DataNodeHeader::decode(*node);
+    return header.kind() == DataNodeHeader::Kind::ObjectBody ? buildObjectFromBody(builder, node, header) : buildNode(builder, first);
+}
+
 static JSCellButterfly* tryCreateSharedStorage(JSGlobalObject* realm, State& state, const ArrayNode& node)
 {
     VM& vm = realm->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
+    if (JSCellButterfly* storage = tryCreateStorageOfWords(vm, state, node))
+        return storage;
     uint32_t count = static_cast<uint32_t>(node.words.size());
     JSCellButterfly* storage = JSCellButterfly::tryCreate(vm, node.indexingType | CopyOnWrite, count);
     if (!storage) {
@@ -516,11 +636,10 @@ JSObject* tryBuildData(JSGlobalObject* realm, State& state, const DataRequest& r
     auto scope = DECLARE_THROW_SCOPE(vm);
     if (request.sharedStorageOffset == DataRequest::noSharedStorage || request.sharedStorageOffset == DataRequest::rootHasOwnStorage) {
         DeferGC deferGC(vm);
-        MarkedArgumentBuffer roots;
-        Builder builder { realm, vm, state, state.tables.data(), roots };
+        Builder builder { realm, vm, state, state.tables.data() };
         if (request.sharedStorageOffset == DataRequest::rootHasOwnStorage)
             builder.nodeWithOwnStorage = request.root;
-        JSObject* root = buildNode(builder, request.root);
+        JSObject* root = buildRoot(builder, request.root);
         vm.mutatorFence();
         RELEASE_AND_RETURN(scope, root);
     }
@@ -529,8 +648,7 @@ JSObject* tryBuildData(JSGlobalObject* realm, State& state, const DataRequest& r
         if (JSObject* shared = state.statics->at<JSObject*>(request.sharedStorageOffset))
             return shared;
         DeferGC deferGC(vm);
-        MarkedArgumentBuffer roots;
-        Builder builder { realm, vm, state, state.tables.data(), roots };
+        Builder builder { realm, vm, state, state.tables.data() };
         JSObject* shared = buildNode(builder, request.root);
         RETURN_IF_EXCEPTION(scope, nullptr);
         vm.mutatorFence();
@@ -550,7 +668,7 @@ JSObject* tryBuildData(JSGlobalObject* realm, State& state, const DataRequest& r
 
 ALWAYS_INLINE static CompactTable::Width widthOfColumnForData(const Builder& builder, JSValue first)
 {
-    return builder.usesWideReferences || first.isNumber() ? CompactTable::Width::Wide : CompactTable::Width::Narrow;
+    return builder.usesWideReferences() || first.isNumber() ? CompactTable::Width::Wide : CompactTable::Width::Narrow;
 }
 
 template<typename Collection>
@@ -570,8 +688,7 @@ JSSet* tryBuildSet(JSGlobalObject* realm, State& state, const CollectionDataRequ
         return CompactTable::createSetInImage(realm, state, *state.tables.at<TableInImage>(request.tableInImage));
 
     DeferGC deferGC(vm);
-    MarkedArgumentBuffer roots;
-    Builder builder { realm, vm, state, state.tables.data(), roots };
+    Builder builder { realm, vm, state, state.tables.data() };
     ArrayNode keys = arrayNodeAt(builder.data, request.elements);
     JSSet* set = JSSet::create(vm, realm->setStructure());
     for (uint32_t index = 0; index < keys.words.size(); ++index) {
@@ -595,8 +712,7 @@ JSMap* tryBuildMap(JSGlobalObject* realm, State& state, const CollectionDataRequ
         return CompactTable::createMapInImage(realm, state, *state.tables.at<TableInImage>(request.tableInImage));
 
     DeferGC deferGC(vm);
-    MarkedArgumentBuffer roots;
-    Builder builder { realm, vm, state, state.tables.data(), roots };
+    Builder builder { realm, vm, state, state.tables.data() };
     ArrayNode entries = arrayNodeAt(builder.data, request.elements);
     RELEASE_ASSERT(!entries.holdsRawDoubles());
     JSMap* map = JSMap::create(vm, realm->mapStructure());

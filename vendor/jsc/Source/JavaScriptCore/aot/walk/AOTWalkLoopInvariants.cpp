@@ -8,6 +8,7 @@
 
 #if ENABLE(AOT)
 
+#include "AOTBuiltinTable.h"
 #include "AOTEffectsOfOperations.h"
 #include "AOTIRProgram.h"
 #include "AOTLinkTables.h"
@@ -17,6 +18,7 @@
 #include "AOTPlan.h"
 #include "AOTRepresentationRules.h"
 #include "AOTResultRules.h"
+#include "AOTTypedArrayKinds.h"
 #include "AOTWalkKnown.h"
 #include "AOTWalkListReadsInLoops.h"
 #include "AOTWalkStrings.h"
@@ -670,6 +672,15 @@ bool Walker::isChosenByInvariant(uint32_t loopIndex, const HoistPoint& point) co
     return executesOnEveryIteration(loopIndex, around);
 }
 
+static bool holdsTypedArray(const Program& program, TypeReader types, TypeID held)
+{
+    if (!held || holdsOnlyPrimitives(held))
+        return false;
+    Type type = types.at(held);
+    const ClassPart* onlyClass = type.isObject() ? singleBuiltinClassOf(types, type) : nullptr;
+    return onlyClass && hasInlineElementAccess(program.builtins().typedArrayTypeOf(onlyClass->builtinClass));
+}
+
 std::optional<uint32_t> Walker::findLoopToBuildInFrontOf(const Draft& draft, const Effects& effects, TypeID proven) const
 {
     if ((draft.opcode == Opcode::GetValueAtSiteOrAbsent || draft.opcode == Opcode::HasPropertyOrAbsent || draft.opcode == Opcode::GetGlobalPropertyAddress) && (effects.reads.containsAny(AbstractHeapSet { AbstractHeap::RuntimeState }) || effects.writes.containsAny(AbstractHeapSet { AbstractHeap::RuntimeState }))) {
@@ -782,7 +793,8 @@ std::optional<uint32_t> Walker::findLoopToBuildInFrontOf(const Draft& draft, con
         mayStandWhereNotEveryTurnAsks |= isCheapDouble && isChosenByInvariant(index, point);
         mayStandWhereNotEveryTurnAsks |= isOnPathOfCapturedViews() && viewHeaderReads.contains(draft.opcode) && m_code.at(m_block).frequency != BlockFrequency::Rare;
         bool checksMainPath = preparedDivisors.contains(draft.opcode) || (draft.opcode == Opcode::GetSlot && reads.isEmpty());
-        if (!mayStandWhereNotEveryTurnAsks && !(viewHeaderReads.contains(draft.opcode) && isAfterFewBranches(index, point)) && !(checksMainPath ? isOnMainPath(index, point) : executesOnEveryIteration(index, point)))
+        bool readsTypedArray = viewHeaderReads.contains(draft.opcode) || ((draft.opcode == Opcode::GetSlot || conversionsOfForm.contains(draft.opcode)) && holdsTypedArray(program(), m_types, proven));
+        if (!mayStandWhereNotEveryTurnAsks && !(readsTypedArray && isAfterFewBranches(index, point)) && !(checksMainPath ? isOnMainPath(index, point) : executesOnEveryIteration(index, point)))
             return IterationStatus::Done;
         if (readsWhatTurnsMayWrite && isReadForCall(draft) && !executesOnEveryIteration(index, point))
             return IterationStatus::Done;
@@ -1498,6 +1510,24 @@ void Walker::appendCarriedResults(BlockID head, Vector<Reference, 8>& arguments)
             size_t place = loop->carriedElements.findIf([&](const OpenLoop::CarriedElement& element) { return element.slot == slot; });
             std::optional<uint64_t> stored = place != notFound ? findKnown(*this, KnownNote::CarriedElement, loop->carriedElements[place].array, Reference::value(parameter), 1) : std::nullopt;
             result = stored ? Reference::fromBits(static_cast<uint32_t>(*stored)) : Reference();
+        } else if (requests[slot].isViewElement) {
+            size_t place = loop->carriedElements.findIf([&](const OpenLoop::CarriedElement& element) { return element.slot == slot; });
+            if (place != notFound) {
+                const OpenLoop::CarriedElement& element = loop->carriedElements[place];
+                std::optional<uint64_t> known = element.array ? findKnown(*this, KnownNote::CarriedElement, element.array, Reference::value(parameter), 1) : std::nullopt;
+                result = known ? Reference::fromBits(static_cast<uint32_t>(*known)) : Reference();
+            }
+            if (place == notFound || !result || !m_types.isSubset(ownTypeOf(result), m_code.at(parameter).type)) {
+                OpenLoop& changed = m_openLoops.changeable(loop - m_openLoops.begin());
+                if (place == notFound) {
+                    place = changed.carriedElements.size();
+                    changed.carriedElements.append({ slot, noCounter, 0, { } });
+                }
+                changed.carriedElements[place].isMissingOnBackEdge = true;
+                loop = &changed;
+                if (changed.carriedElements[place].isRead)
+                    strikeCarriedElement(head, m_carriedResultRequests.find(loop->carriedResultsSummary)->value[slot], representationOf(Reference::value(parameter)));
+            }
         } else if (requests[slot].isElement) {
             size_t place = loop->carriedElements.findIf([&](const OpenLoop::CarriedElement& element) { return element.slot == slot; });
             if (place == notFound) {
@@ -1510,7 +1540,8 @@ void Walker::appendCarriedResults(BlockID head, Vector<Reference, 8>& arguments)
             if (!comesBeforeRead && loop->carriedElements[place].counterPosition == noCounter)
                 result = findElementAtConstant(loop->carriedElements[place].array, loop->carriedElements[place].offset);
             else if (!comesBeforeRead) {
-                std::optional<uint64_t> stored = passesNextCounter(*loop, loop->carriedElements[place].counterPosition, arguments.span()) ? findKnown(*this, KnownNote::CarriedElement, loop->carriedElements[place].array, Reference::value(parameter), 1) : std::nullopt;
+                bool isSameElementNextTurn = loop->carriedElements[place].counterPosition == unchangingKey || passesNextCounter(*loop, loop->carriedElements[place].counterPosition, arguments.span());
+                std::optional<uint64_t> stored = isSameElementNextTurn ? findKnown(*this, KnownNote::CarriedElement, loop->carriedElements[place].array, Reference::value(parameter), 1) : std::nullopt;
                 result = stored ? Reference::fromBits(static_cast<uint32_t>(*stored)) : Reference();
             }
             if (!comesBeforeRead && (!result || !m_types.isSubset(ownTypeOf(result), m_code.at(parameter).type))) {
@@ -2034,6 +2065,13 @@ static Walker::ElementRecurrences findElementRecurrences(Walker& walker, const B
         BlockID head = index.loop(loop).head;
         reads.shrink(0);
         stores.shrink(0);
+        Vector<ValueID, 4> storedKeys;
+        for (BlockID member : index.membersOf(loop)) {
+            for (BodyValue operation : index.block(member).values()) {
+                if (operation.opcode() == Opcode::ElemSet)
+                    storedKeys.append(index.stripCasts(operation.propertyOperand()));
+            }
+        }
         for (BlockID member : index.membersOf(loop)) {
             for (BodyValue operation : index.block(member).values()) {
                 if (operation.opcode() != Opcode::ElemGet && operation.opcode() != Opcode::ElemSet)
@@ -2041,8 +2079,14 @@ static Walker::ElementRecurrences findElementRecurrences(Walker& walker, const B
                 if (addAtConstant(number, operation))
                     continue;
                 Position position = positionOf(head, operation.propertyOperand());
-                if (!position.counter)
+                if (!position.counter) {
+                    ValueID key = index.stripCasts(operation.propertyOperand());
+                    if (operation.opcode() == Opcode::ElemSet)
+                        found.stores.append({ number, Walker::unchangingKey, 0, operation.id() });
+                    else if (storedKeys.contains(key) || !index.isInLoop(index.blockOf(key), loop))
+                        found.reads.append({ number, Walker::unchangingKey, 0, operation.id() });
                     continue;
+                }
                 if (operation.opcode() == Opcode::ElemGet)
                     reads.append({ position, operation.id() });
                 else
@@ -2195,11 +2239,25 @@ void Walker::noteCarriedElements(BlockID head)
     const Vector<CarriedResult>& requests = m_carriedResultRequests.find(loop->carriedResultsSummary)->value;
     std::span<const ValueID> parameters = m_code.at(head).parameters().last(loop->carriedResultCount);
     bool hasElements = false;
+    auto standsUnderUnchangingKey = [&](ValueID read) {
+        const Vector<RecurringAccess>& reads = elementRecurrences().reads;
+        auto recurrence = std::ranges::find(reads, read, &RecurringAccess::id);
+        return recurrence != reads.end() && recurrence->counterPosition == unchangingKey;
+    };
     for (uint32_t slot = 0; slot < loop->carriedResultCount; ++slot) {
         if (requests[slot].isField() && !requests[slot].isStruck) {
             LocationMasks stores(requests[slot].staticField ? AbstractHeapSet { AbstractHeap::NamedProperties, AbstractHeap::ClassObjects } : AbstractHeapSet { });
             stores.add(program(), MemoryLocation::objectField(requests[slot].fieldKey));
             noteKnown(*this, KnownNote::CarriedField, { }, Reference::value(parameters[slot]), 0, stores, 1);
+            hasElements = true;
+        }
+        if (requests[slot].isViewElement && !requests[slot].isStruck) {
+            Reference view = arrayNameAtHeader(*this, index.loop(loop->loop).head, index.value(requests[slot].site).objectOperand());
+            if (!view || !view.isValue())
+                continue;
+            LocationMasks places(AbstractHeapSet { AbstractHeap::TypedArrayStorage, AbstractHeap::TypedArrayElements });
+            noteKnown(*this, KnownNote::CarriedElement, view, Reference::value(parameters[slot]), 0, places, noCarriedElementGuard);
+            noteKnown(*this, KnownNote::CarriedElement, view, Reference::value(parameters[slot]), 1, places, Reference::value(parameters[slot]).bits());
             hasElements = true;
         }
         if (!(requests[slot].isElement || requests[slot].isUpdatedKey || requests[slot].isUpdatedBits) || requests[slot].isStruck)
@@ -2209,12 +2267,19 @@ void Walker::noteCarriedElements(BlockID head)
         if (!array || !array.isValue())
             continue;
         noteKnown(*this, KnownNote::CarriedElement, array, Reference::value(parameters[slot]), 0, LocationMasks(requests[slot].constantPosition ? AbstractHeapSet { } : elementGuardHeaps), guard.value_or(noCarriedElementGuard));
+        if (standsUnderUnchangingKey(requests[slot].site))
+            noteKnown(*this, KnownNote::CarriedElement, array, Reference::value(parameters[slot]), 1, LocationMasks(elementGuardHeaps), Reference::value(parameters[slot]).bits());
         if (requests[slot].constantPosition)
             noteKnown(*this, KnownNote::ConstantElementsKept, array, firstCarriedParameter(*loop), 0, LocationMasks(elementGuardHeaps), 1);
         hasElements = true;
     }
     if (hasElements)
         m_openLoops.changeable(loop - m_openLoops.begin()).stateAtHeader = std::make_shared<const WalkState>(m_state);
+}
+
+bool Walker::isUnchangingIndex(uint32_t openLoop, Reference key) const
+{
+    return key && key.isValue() && m_types.at(typeOf(key)).isInteger() && isInvariantInLoop(openLoop, key);
 }
 
 Reference Walker::buildCarriedElement(const BodyValue& read, Reference array, IterationPurity purity, bool mayBeInt32, NOESCAPE const ScopedLambda<Reference(Reference position, bool isInt32, bool isGuardedAtHeader)>& readInPreheader)
@@ -2231,7 +2296,11 @@ Reference Walker::buildCarriedElement(const BodyValue& read, Reference array, It
     const Vector<RecurringAccess>& reads = elementRecurrences().reads;
     auto recurrence = std::ranges::find(reads, read.id(), &RecurringAccess::id);
     bool isAtConstant = recurrence != reads.end() && recurrence->counterPosition == noCounter;
-    if (recurrence == reads.end() || (!isAtConstant && !isCounterOfIteration(loop, recurrence->counterPosition)))
+    if (recurrence == reads.end())
+        return { };
+    bool isUnderUnchangingKey = recurrence->counterPosition == unchangingKey;
+    Reference unchanging = isUnderUnchangingKey ? referenceOf(read.propertyOperand()) : Reference();
+    if (isUnderUnchangingKey ? !isUnchangingIndex(*place, unchanging) : !isAtConstant && !isCounterOfIteration(loop, recurrence->counterPosition))
         return { };
     size_t placeOfParameter = m_code.at(loop.head).parameters().size() - loop.carriedResultCount + slot;
     Reference headerParameter = Reference::value(m_code.at(loop.head).parameters()[placeOfParameter]);
@@ -2252,8 +2321,8 @@ Reference Walker::buildCarriedElement(const BodyValue& read, Reference array, It
     std::span<const ValueID> enters = loop.recordsEntering();
     if (enters.size() != m_code.at(loop.head).parameters().size())
         return { };
-    Reference entering;
-    if (!isAtConstant) {
+    Reference entering = unchanging;
+    if (!isAtConstant && !unchanging) {
         ValueID counter = enters[recurrence->counterPosition];
         entering = m_code.isConstant(counter) ? Reference::constant(counter) : Reference::value(counter);
         if (!m_types.at(typeOf(entering)).isInteger())
@@ -2409,7 +2478,11 @@ void Walker::carryElement(const RecurringAccess& access, const BodyValue& store,
         return;
     const OpenLoop& loop = m_openLoops[*place];
     TypeID type = typeOf(stored);
-    if (!type || !m_types.at(type).isNumber() || (recurrence->counterPosition != noCounter && !isCounterOfIteration(loop, recurrence->counterPosition)))
+    bool isUnderUnchangingKey = recurrence->counterPosition == unchangingKey;
+    Reference unchanging = isUnderUnchangingKey ? referenceOf(store.propertyOperand()) : Reference();
+    if (isUnderUnchangingKey ? !isUnchangingIndex(*place, unchanging) : recurrence->counterPosition != noCounter && !isCounterOfIteration(loop, recurrence->counterPosition))
+        return;
+    if (!type || !m_types.at(type).isNumber())
         return;
     const BodyIndex& index = currentBodyIndex();
     FunctionID copiedCallee = loop.frame == m_frames.size() - 1 ? FunctionID() : currentFunction();
@@ -2418,6 +2491,13 @@ void Walker::carryElement(const RecurringAccess& access, const BodyValue& store,
     auto found = std::ranges::find_if(reads, [&](const RecurringAccess& each) {
         if (each.id.index() > store.id().index() && index.dominates(index.blockOf(store.id()), index.blockOf(each.id)))
             return false;
+        if (unchanging) {
+            if (each.id.index() > store.id().index() || !index.dominates(index.blockOf(each.id), index.blockOf(store.id())))
+                return false;
+            ValueID key = index.value(each.id).propertyOperand();
+            if (index.stripCasts(key) != index.stripCasts(store.propertyOperand()) && referenceOf(key) != unchanging)
+                return false;
+        }
         ValueID object = index.value(each.id).objectOperand();
         Reference read = copiedCallee ? Reference() : arrayNameAtHeader(*this, inputHead, object);
         if (!read)
@@ -2464,6 +2544,127 @@ void Walker::carryElement(const RecurringAccess& access, const BodyValue& store,
     Reference known = m_openLoops[*place].carriedElements[element].array;
     if (known && underlyingCellOf(m_code, known.id()) == root)
         noteKnown(*this, KnownNote::CarriedElement, known, Reference::value(parameter), 1, LocationMasks(elementGuardHeaps), stored.bits());
+}
+
+Reference Walker::keyBehindNames(Reference key) const
+{
+    static constexpr OpcodeSet namesOfNumber { Opcode::Narrowed, Opcode::NarrowInteger, Opcode::WidenInteger };
+    while (key && key.isValue() && !m_code.isConstant(key.id()) && namesOfNumber.contains(m_code.at(key.id()).opcode) && !m_code.isConstant(m_code.at(key.id()).operand(0)))
+        key = Reference::value(m_code.at(key.id()).operand(0));
+    return key;
+}
+
+bool Walker::isUnchangingInInnermostLoop(Reference key) const
+{
+    std::optional<uint32_t> place = innermostOpenLoop();
+    return place && isUnchangingIndex(*place, key);
+}
+
+void Walker::carryViewElement(const BodyValue& store, Reference view, Reference nameOfKey, uint32_t viewIndex, Reference stored)
+{
+    Reference key = keyBehindNames(nameOfKey);
+    std::optional<uint32_t> place = hasFailed() || isUnreachable() ? std::nullopt : openLoopOfElement(store.id());
+    if (!place || !view.isValue() || !isInvariantInLoop(*place, view) || (key && !isInvariantInLoop(*place, key)))
+        return;
+    const OpenLoop& loop = m_openLoops[*place];
+    if (loop.frame != m_frames.size() - 1)
+        return;
+    const BodyIndex& index = currentBodyIndex();
+    ValueID root = underlyingCellOf(m_code, view.id());
+    auto isReadOfElement = [&](const BodyValue& read) {
+        if (read.opcode() != Opcode::ElemGet || read.id().index() >= store.id().index())
+            return false;
+        Reference object = referenceOf(read.objectOperand());
+        if (!object || !object.isValue() || underlyingCellOf(m_code, object.id()) != root)
+            return false;
+        return index.stripCasts(read.propertyOperand()) == index.stripCasts(store.propertyOperand()) || (key && keyBehindNames(referenceOf(read.propertyOperand())) == key);
+    };
+    ValueID readInLoop;
+    for (BlockID block : index.membersOf(loop.loop)) {
+        if (index.loopOf(block) != loop.loop || !index.dominates(block, index.blockOf(store.id())))
+            continue;
+        for (BodyValue operation : index.block(block).values()) {
+            if (isReadOfElement(operation) && (!readInLoop || operation.id().index() < readInLoop.index()))
+                readInLoop = operation.id();
+        }
+    }
+    if (!readInLoop)
+        return;
+    auto isForRead = [&](const CarriedResult& requested) { return requested.isViewElement && requested.site == readInLoop; };
+    BlockID inputHead = m_frames[loop.frame].index->loop(loop.loop).head;
+    size_t slot = loop.carriedResultCount ? m_carriedResultRequests.find(loop.carriedResultsSummary)->value.findIf(isForRead) : notFound;
+    if (slot >= loop.carriedResultCount) {
+        if (m_trialVisits.isEmpty() || m_trialVisits.last().frameIndex != loop.frame || m_trialVisits.last().inputHead != inputHead)
+            return;
+        Vector<CarriedResult>& requests = m_carriedResultRequests.add(m_trialVisits.last().summaryIndex, Vector<CarriedResult> { }).iterator->value;
+        if (requests.containsIf(isForRead))
+            return;
+        CarriedResult requested { readInLoop, TypeID(TypeTable::number), false, false, Representation::Double };
+        requested.isViewElement = true;
+        requests.append(requested);
+        m_trialVisits.last().requestsCarriedResult = true;
+        return;
+    }
+    size_t held = loop.carriedElements.findIf([&](const OpenLoop::CarriedElement& element) { return element.slot == slot; });
+    if (held == notFound) {
+        OpenLoop::CarriedElement element { static_cast<uint32_t>(slot), noCounter, 0, view };
+        element.viewKey = key;
+        element.viewIndex = viewIndex;
+        held = loop.carriedElements.size();
+        m_openLoops.changeable(*place).carriedElements.append(element);
+    }
+    const OpenLoop::CarriedElement& element = m_openLoops[*place].carriedElements[held];
+    bool isThatElement = element.array && underlyingCellOf(m_code, element.array.id()) == root && element.viewIndex == viewIndex && element.viewKey == key;
+    if (!isThatElement)
+        return;
+    ValueID parameter = m_code.at(m_openLoops[*place].head).parameters().last(m_openLoops[*place].carriedResultCount)[slot];
+    noteKnown(*this, KnownNote::CarriedElement, element.array, Reference::value(parameter), 1, LocationMasks(AbstractHeapSet { AbstractHeap::TypedArrayStorage, AbstractHeap::TypedArrayElements }), stored.bits());
+}
+
+Reference Walker::buildCarriedViewElement(const BodyValue& read, Reference view, Reference key, uint32_t viewIndex, NOESCAPE const ScopedLambda<Reference(uint32_t openLoop)>& readInPreheader)
+{
+    std::optional<uint32_t> place = openLoopOfElement(read.id());
+    if (!place || m_code.at(m_block).frequency != BlockFrequency::Normal || !m_openLoops[*place].carriedResultCount || !isInvariantInLoop(*place, view) || (key && !isInvariantInLoop(*place, key)))
+        return { };
+    const OpenLoop& loop = m_openLoops[*place];
+    Vector<CarriedResult>& requests = m_carriedResultRequests.find(loop.carriedResultsSummary)->value;
+    size_t slot = requests.findIf([&](const CarriedResult& requested) { return requested.isViewElement && !requested.isStruck && requested.site == read.id(); });
+    if (slot >= loop.carriedResultCount || loop.carriedSlotsBuilt.contains(static_cast<uint32_t>(slot)) || loop.firstReloadBlock || !loop.stateAtHeader)
+        return { };
+    size_t placeOfParameter = m_code.at(loop.head).parameters().size() - loop.carriedResultCount + slot;
+    Reference headerParameter = Reference::value(m_code.at(loop.head).parameters()[placeOfParameter]);
+    if (!findKnown(*this, KnownNote::CarriedElement, view, headerParameter, 0))
+        return { };
+    auto strike = [&] {
+        requests[slot].isStruck = true;
+        m_trialVisits.last().requestsCarriedResult = true;
+        return Reference();
+    };
+    if (loop.carriedElements.containsIf([&](const OpenLoop::CarriedElement& each) { return each.slot == slot; }))
+        return strike();
+    std::span<const ValueID> enters = loop.recordsEntering();
+    if (enters.size() != m_code.at(loop.head).parameters().size())
+        return { };
+    WalkState stateOfIteration = std::exchange(m_state, WalkState(*loop.stateAtHeader));
+    Reference first = readInPreheader(*place);
+    m_state = WTF::move(stateOfIteration);
+    if (hasFailed() || isUnreachable())
+        return { };
+    if (!first || !first.isRecord() || representationOf(first) != representationOf(headerParameter) || !m_types.isSubset(typeOf(first), m_code.at(headerParameter.id()).type))
+        return strike();
+    OpenLoop& changed = m_openLoops.changeable(*place);
+    changed.carriedSlotsBuilt.append(static_cast<uint32_t>(slot));
+    OpenLoop::CarriedElement carried { static_cast<uint32_t>(slot), noCounter, 0, view, true };
+    carried.viewKey = key;
+    carried.viewIndex = viewIndex;
+    changed.carriedElements.append(carried);
+    auto withElement = std::make_shared<ArgumentsOfEdge>(*changed.entering);
+    withElement->m_records[placeOfParameter] = first.id();
+    changed.entering = WTF::move(withElement);
+    recordSpeculation();
+    m_trialVisits.last().carriesElement = true;
+    count(StatisticID::ElementsCarriedAroundLoops);
+    return headerParameter;
 }
 
 Reference Walker::buildOnFirstArrival(ValueID site, const Draft& call, const Effects& effects)
@@ -3090,9 +3291,10 @@ Reference Walker::appendConversionAmongOpenLoops(Opcode opcode, Representation t
     if (numberOfLoopsAround && proven == ownTypeOf(operand)) {
         HoistPoint point = currentHoistPoint();
         bool isCheapDouble = opcode == Opcode::Unbox && to == Representation::Double && m_code.at(m_block).frequency == BlockFrequency::Unlikely;
+        bool unboxesTypedArray = opcode == Opcode::Unbox && holdsTypedArray(program(), m_types, proven);
         forEachOpenLoopAround(numberOfLoopsAround, 0, [&](uint32_t index) {
             const OpenLoop& loop = m_openLoops[index];
-            if (!loop.preheaderBlock || !isInvariantInLoop(index, operand) || !(executesOnEveryIteration(index, point) || (isCheapDouble && isChosenByInvariant(index, point))))
+            if (!loop.preheaderBlock || !isInvariantInLoop(index, operand) || !(executesOnEveryIteration(index, point) || (isCheapDouble && isChosenByInvariant(index, point)) || (unboxesTypedArray && isAfterFewBranches(index, point))))
                 return IterationStatus::Done;
             point = hoistPointInFrontOf(index);
             block = loop.preheaderBlock;

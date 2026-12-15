@@ -212,6 +212,8 @@ public:
         return true;
     }
 
+    bool endsWith(InternalMicrotask job, JSValue argument) const { return !m_queue.isEmpty() && m_queue.last().job() == job && m_queue.last().m_arguments[0] == argument; }
+
     // Keeps their order and appends them to the other queue.
     void moveTasksAfter(size_t count, MarkedMicrotaskDeque& other)
     {
@@ -290,6 +292,7 @@ public:
 
 #if ENABLE(AOT)
     bool allOf(NOESCAPE const Invocable<bool(const QueuedTask&)> auto& functor) const { return m_queue.allOf(functor); }
+    bool endsWith(InternalMicrotask job, JSValue argument) const { return m_queue.endsWith(job, argument); }
 
     void moveTasksAfter(size_t count, MicrotaskQueue& other)
     {

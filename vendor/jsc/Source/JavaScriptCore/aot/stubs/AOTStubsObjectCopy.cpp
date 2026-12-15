@@ -171,7 +171,7 @@ static void generateFrontEndOfObjectCopy(StubAssembler& jit, ObjectIsCopiedBy co
     auto loadWordsOfRecord = [&] {
         jit.load32(Address(size, OBJECT_OFFSETOF(LayoutData, shape)), shapeWord);
         jit.neg32(shapeWord);
-        jit.load32(Address(size, OBJECT_OFFSETOF(LayoutData, size)), size);
+        jit.load16(Address(size, OBJECT_OFFSETOF(LayoutData, size)), size);
         jit.load64(Address(source), header);
         jit.lshift64(TrustedImm32(8), header);
         jit.urshift64(TrustedImm32(8), header);
@@ -646,7 +646,7 @@ static void copyFieldWords(StubAssembler& jit, const ChunkCopy& copy)
     static_assert(offsetOfFirstField == chunkSize);
     const GPRReg secondWord = excludedRun;
     UNUSED_VARIABLE(count);
-    jit.load32(Address(layout, OBJECT_OFFSETOF(LayoutData, size)), fieldBytes);
+    jit.load16(Address(layout, OBJECT_OFFSETOF(LayoutData, size)), fieldBytes);
     jit.add32(TrustedImm32(wordSize - 1 - offsetOfFirstField), fieldBytes);
     jit.and32(TrustedImm32(~(wordSize - 1)), fieldBytes);
     Jump hasWholeChunks = jit.branchTest32(CCallHelpers::Zero, fieldBytes, TrustedImm32(wordSize));

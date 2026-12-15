@@ -19,13 +19,13 @@ operation IsPristine (value: Any/inspects, builtinClass: BuiltinClass, aspects: 
 engine operation HasStructureOfClass (value: Any/inspects, layout: Layout) [| engine asksElements] -> natural(boolean) ; reads(NamedProperties, PrototypeLinks) ; proves = StructureOfClass ; runtime = RememberStructureOfClass ; form = Open
 engine operation PassesStoresAbove (object: Object/inspects) -> natural(boolean) ; reads(ShapeWords, NamedProperties, PrototypeLinks, RuntimeState) writes(RuntimeState) ; runtime = AreStoresPassedAbove ; form = Open
 engine operation IsMemberAsBuilt (builtin: Builtin) -> natural(boolean) ; reads(NamedProperties) ; form = Open
-engine operation BindsNoTrapAnswer (target: Object/inspects) -> natural(boolean) ; reads(NamedProperties, PrototypeLinks, ArrayStorage) ; form = Open
+engine operation BindsNoTrapAnswer (target: Object/inspects) -> natural(boolean) ; reads(ShapeWords, OrderWords, NamedProperties, PrototypeLinks, ArrayStorage) ; form = Open
 engine operation HasNumberOfBoundArguments (function: Object/inspects, count: UInt32) -> natural(boolean) ; reads(RuntimeState) ; form = Open
 engine operation IsUnmodifiedAsyncGenerator (generator: Object/inspects) -> natural(boolean) ; reads(NamedProperties, PrototypeLinks) ; form = Open
 engine operation MakesPlainGenerators (function: Object/inspects) -> natural(boolean) ; reads(NamedProperties, PrototypeLinks, RuntimeState) ; form = Open
 engine operation IsPlainGeneratorPrototype (prototype: Object/inspects) -> natural(boolean) ; reads(NamedProperties, PrototypeLinks) ; form = Open
 engine operation GetWordOfBoundFunction (function: Object/inspects, index: UInt32) -> unknown ; reads(RuntimeState) ; form = Open
-engine operation GetAssignedMember (conditions: List<MemberConditionRecord>) -> unknown ; reads(MemberGuards[conditions]) ; form = Open
+engine operation GetAssignedMember (conditions: List<MemberConditionRecord>) [readsGetterSetter] -> unknown ; reads(MemberGuards[conditions]) ; form = Open
 operation IsHolderWithoutAddedNames (builtin: Builtin) -> natural(boolean) ; reads(NamedProperties) ; AsRead..Placed ; flow = TableProves ; form = Open
 operation HasArrayStorage (array: Array/inspects, arrayStorage: ArrayStorage, engine data?: Data) [isWritable | engine admitsInt32Storage] -> natural(boolean) ; reads(ArrayStorage) ; proves = ArrayStorage ; form = Open
 operation IsElementPresent (array: Array/inspects, position: Number/inspects, storage?: ArrayStoragePointer/inspects, holdsDoubles?: Boolean/inspects, length...: Integer/inspects, arrayStorage: ArrayStorage) [keyIsIntegral | engine admitsInt32Storage isInBounds listHasNoHoles] -> natural(boolean) ; reads(ArrayStorage, Elements[Array]) ; proves = InBounds ; relies = ArrayStorage ; form = Open
@@ -74,7 +74,7 @@ operation HasPropertyOrAbsent (object: Any/inspects, key: PropertyKey, valueType
 operation GetOwnValueUnderKeyOrAbsent (object: Any/inspects, property: Any/inspects, valueType: Type) -> declared(valueType) ; reads(ShapeWords, NamedProperties) ; replaces = ElemGet ; form = Closed
 operation GetValueUnderKeyOrAbsent (object: Any/inspects, property: Any/inspects, valueType: Type) -> declared(valueType) ; reads(ShapeWords, NamedProperties, ObjectFields, PrototypeLinks, StringStorage, RuntimeState) writes(StringStorage, RuntimeState) ; replaces = ElemGet ; form = Closed
 operation ElemGetOrOwnAccessor (object: Object/retains, property: Any/inspects) -> unknown ; unknownCode ; accessClass = ByName ; replaces = ElemGet ; runtime = GetByValAndCache ; form = Closed
-operation GetGetterOfAccessorOrUndefined (value: Any/inspects) -> unknown ; reads(ShapeWords, RuntimeState) ; replaces = ElemGet ; form = Open
+operation GetGetterOfAccessorOrUndefined (value: Any/inspects) [| engine readsSetter] -> unknown ; reads(ShapeWords, RuntimeState) ; replaces = ElemGet ; form = Open
 operation GetCachedGetter (object: Object/inspects, key: PropertyKey) [isBeforeLoop | engine asksRuntimeOnMiss] -> unknown ; reads(ShapeWords, NamedProperties, ObjectFields, PrototypeLinks, ArrayStorage, RuntimeState) writes(RuntimeState) ; replaces = PropGet ; form = Closed
 engine operation GetCachedSetter (object: Object/inspects, key: PropertyKey) [isBeforeLoop asksRuntimeOnMiss] -> unknown ; reads(ShapeWords, NamedProperties, ObjectFields, PrototypeLinks, ArrayStorage, RuntimeState) writes(RuntimeState) ; replaces = PropSet ; form = Closed
 engine operation GetPropertyOfHeir (object: Object/inspects, layout: Layout, field: Field) -> unknown ; reads(NamedProperties) ; replaces = PropGet ; form = Open

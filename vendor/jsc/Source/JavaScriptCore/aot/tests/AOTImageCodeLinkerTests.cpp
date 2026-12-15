@@ -889,6 +889,67 @@ static void testFarInstanceWordsAreReached()
             AOT_TEST_CHECK(!WTF::unalignedLoad<uint64_t>(wordAt(distances[index] - 8)) && !WTF::unalignedLoad<uint64_t>(wordAt(distances[index] + 8)));
     }
 }
+
+static void testShortNumberMoves()
+{
+    static constexpr uint32_t numbers[] = { 0, 7, 0xffff, 0x10000, 0x12345678, 0xfffffffe };
+    constexpr uint32_t numberOfNumbers = std::size(numbers);
+    constexpr GPRReg sum = GPRInfo::argumentGPR0;
+    constexpr GPRReg moved = GPRInfo::argumentGPR1;
+
+    MentionList mentions;
+    ImageAssembler jit;
+    RelocationRecorder recorder(jit, testAssemblerPolicy());
+    recorder.setMentions(mentions);
+    jit.move(CCallHelpers::TrustedImm64(0), sum);
+    for (uint32_t index = 0; index < numberOfNumbers; ++index) {
+        AOT_TEST_CHECK(mentions.add(NumberSpace::Name, index) == index);
+        jit.move(CCallHelpers::TrustedImm64(-1), moved);
+        recorder.moveNumber({ SymbolSpace::Number, index }, moved);
+        jit.lshift64(CCallHelpers::TrustedImm32(5), sum);
+        jit.add64(moved, sum);
+    }
+    AOT_TEST_CHECK(mentions.add(NumberSpace::StringCell, numberOfNumbers) == numberOfNumbers);
+    recorder.moveNumber({ SymbolSpace::Number, numberOfNumbers }, moved);
+    jit.add64(moved, sum);
+    jit.move(sum, GPRInfo::returnValueGPR);
+    jit.ret();
+    auto unit = recorder.finalize(LinkBuffer::Profile::FTL, nullptr);
+    AOT_TEST_CHECK(unit && unit->relocations.size() == numberOfNumbers + 1);
+
+    uint64_t expected = 0;
+    for (uint32_t number : numbers)
+        expected = (expected << 5) + number;
+    expected += numbers[4];
+    for (bool takesDetours : { false, true }) {
+        Vector<uint8_t> code(unit->bytes);
+        size_t sizeOfBody = code.size();
+        size_t sizeBehindBodyOfEach = takesDetours ? sizeOfDetourToFarInstanceWord : sizeof(uint32_t);
+        code.grow(sizeOfBody + numberOfNumbers * sizeBehindBodyOfEach);
+        for (const Relocation& relocation : unit->relocations) {
+            AOT_TEST_CHECK(isShortNumberMove(relocation) == (relocation.symbol < numberOfNumbers));
+            if (!isShortNumberMove(relocation)) {
+                AOT_TEST_CHECK(applyRelocation(code.mutableSpan(), 0, relocation, numbers[4]));
+                continue;
+            }
+            uint32_t number = numbers[relocation.symbol];
+            AOT_TEST_CHECK(needsLiteral(relocation, number) == (number > 0xffff));
+            if (!needsLiteral(relocation, number)) {
+                AOT_TEST_CHECK(applyRelocation(code.mutableSpan(), 0, relocation, encodeShortMove(relocation, number)));
+                continue;
+            }
+            size_t place = sizeOfBody + relocation.symbol * sizeBehindBodyOfEach;
+            if (takesDetours) {
+                AOT_TEST_CHECK(applyRelocationThroughDetour(code.mutableSpan(), 0, relocation, place, static_cast<int32_t>(number)));
+                continue;
+            }
+            WTF::unalignedStore<uint32_t>(code.mutableSpan().subspan(place).data(), number);
+            AOT_TEST_CHECK(applyRelocationReadingDistance(code.mutableSpan(), 0, relocation, place));
+        }
+        ExecutableCopy executable(code.span());
+        AOT_TEST_CHECK(executable.call<uint64_t>(0) == expected);
+    }
+}
 #endif // CPU(ARM64)
 
 std::span<const NativeTest> codeLinkerTests()
@@ -910,6 +971,7 @@ std::span<const NativeTest> codeLinkerTests()
         { "image/linker/far-instance-word-without-room-is-reported"_s, testFarInstanceWordWithoutRoomIsReported },
         { "image/linker/body-with-far-instance-words-keeps-its-final-jump"_s, testBodyWithFarInstanceWordsKeepsItsFinalJump },
         { "image/linker/far-instance-words-are-reached"_s, whenExecutable<testFarInstanceWordsAreReached> },
+        { "image/linker/short-number-moves"_s, whenExecutable<testShortNumberMoves> },
 #endif
     };
     return tests;

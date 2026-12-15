@@ -386,6 +386,12 @@ static void printStartsOfModulesInImage(PrintStream& out, const ProgramTables& t
             case Operation::CallStart:
                 out.print(" start ", step.operand());
                 break;
+            case Operation::CallStartsOfRequests:
+                out.print(" starts-of-requests ", step.operand());
+                break;
+            case Operation::UpToRequest:
+                out.print(" up-to ", step.operand());
+                break;
             case Operation::CallStartUnlessStopped:
                 out.print(" return-if-loading-stops-behind m", steps[place - 1].operand(), ", start ", step.operand());
                 break;

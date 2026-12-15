@@ -252,6 +252,10 @@ static uint64_t sizeInBytesOfRequestKey(const Typed::Program& program, std::span
     case RequestKind::Prefetch:
         RELEASE_ASSERT(!(words.size() % 2));
         return sizeof(PrefetchRequest) + sizeof(PrefetchRequest::Step) * (words.size() / 2);
+    case RequestKind::AccessorsOfLiteral:
+    case RequestKind::AccessorsInSlots:
+        RELEASE_ASSERT(!(words.size() % 2));
+        return sizeof(AccessorsOfLiteralRequest) + sizeof(AccessorsOfLiteralRequest::Accessor) * (words.size() / 2);
     }
     RELEASE_ASSERT_NOT_REACHED();
 }

@@ -23,6 +23,7 @@ public:
 
     void remove(const InlineCall&, HashTableOwner);
     Boxed normalizedKey(const OperationContext&, ValueID);
+    Boxed normalizedKeyForInlineSearch(const OperationContext&, ValueID);
     Word32 hashOfBits(Boxed normalizedKey);
     Integer sizeOf(CellPointer table, HashTableOwner);
     Integer findPlace(const OperationContext&, ValueID map, ValueID key);

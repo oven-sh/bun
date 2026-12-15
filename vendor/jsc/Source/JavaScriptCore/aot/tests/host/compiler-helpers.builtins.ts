@@ -15,7 +15,9 @@ const helpersIn = (file: string, usesByHelper: Readonly<Record<string, UsesByPar
         runsUnseenCode: false,
         uses,
         implementation: b.compiled(file, name),
-        ...(name === "applyMethodDecorators" ? { marks: ["AppliesMethodDecorators"] as const } : {}),
+        ...(name === "applyMethodDecorators" || name === "applyAccessorDecorators"
+          ? { marks: ["AppliesMethodDecorators"] as const }
+          : {}),
       } satisfies b.FunctionField,
     ]),
   );

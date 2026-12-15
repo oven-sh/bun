@@ -21,6 +21,7 @@
 #include "AOTStubBlob.h"
 #include "AOTStubCatalog.h"
 #include "AOTStubTestSupport.h"
+#include "AOTStubsCallHost.h"
 #include "AOTStubsPropertyKeys.h"
 #include "AOTVector.h"
 #include "BaselineJITRegisters.h"
@@ -726,6 +727,10 @@ inline StubRunner::StubRunner(const StubOptions& options, std::span<const StubKe
         const std::array handlers = answerHandlerKeys(table);
         for (unsigned bits = 0; bits < handlers.size(); ++bits)
             instance.slotHandlers()[numberOfSlotHandlerTables + static_cast<unsigned>(table)][bits] = addressOf(handlers[bits]);
+    }
+    for (unsigned count = BoxedCallEntry::minArgumentCount; count <= BoxedCallEntry::maxArgumentCount; ++count) {
+        instance.boxedCallRows()[StubWords::rowOfBoxedCallToLookUp].targets[count - BoxedCallEntry::minArgumentCount] = addressOf(callHostFunctionLookingUpBoxedCall(count));
+        instance.boxedCallRows()[StubWords::rowWithoutBoxedCall].targets[count - BoxedCallEntry::minArgumentCount] = addressOf(callHostFunctionWithExecutable(count));
     }
     compileLandings();
 }

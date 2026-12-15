@@ -912,12 +912,6 @@ CachedPropertyList* cachedPropertyList(VM& vm, const Object& object)
     return &propertyLists.add({ structure->id(), shapeWord, orderAndCount, WTF::move(properties) });
 }
 
-const Vector<PropertyListEntry>* Object::fieldsAndExtraPropertiesInKeyOrder(VM& vm) const
-{
-    CachedPropertyList* list = cachedPropertyList(vm, *this);
-    return list ? &list->properties : nullptr;
-}
-
 JSValue Object::readPropertyListEntry(const PropertyListEntry& property, JSObject* extra) const
 {
     if (!property.field)

@@ -358,6 +358,7 @@ Vector<uint8_t> encodeProgramTables(const TableInputs&, ImageNumbers&, std::arra
 void checkProgramTables(const TableInputs&, const ImageNumbers&, std::span<const uint8_t> tables, BuildContext&);
 
 void internPiecesOfModulePaths(Typed::Program&);
+void internTextsOfEngineNames(Typed::Program&);
 void hidePathsOfModules(Typed::Program&, const Typed::Facts&, const Typed::Plan&, const BuildContext&);
 
 } } // namespace JSC::AOT

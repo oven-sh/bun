@@ -28,6 +28,7 @@
 
 #if ENABLE(WEBASSEMBLY)
 
+#include "AOTRemovableFeature.h"
 #include "AOTRuntimeReporter.h"
 #include "AbstractModuleRecord.h"
 #include "JSCInlines.h"
@@ -194,12 +195,14 @@ JSWebAssemblyInstance::~JSWebAssemblyInstance()
 NEVER_INLINE void JSWebAssemblyInstance::destroy(JSCell* cell)
 {
     JSC_REMOVABLE_DEFINITION(WebAssembly, &JSWebAssemblyInstance::destroy);
+    JSC_REMOVABLE_DEFINITION(WebAssembly, &JSWebAssemblyInstance::destroy);
     static_cast<JSWebAssemblyInstance*>(cell)->JSWebAssemblyInstance::~JSWebAssemblyInstance();
 }
 
 template<typename Visitor>
 void JSWebAssemblyInstance::visitChildrenImpl(JSCell* cell, Visitor& visitor)
 {
+    JSC_REMOVABLE_DEFINITION(WebAssembly, static_cast<void (*)(JSCell*, Visitor&)>(&JSWebAssemblyInstance::visitChildren));
     auto* thisObject = uncheckedDowncast<JSWebAssemblyInstance>(cell);
     ASSERT_GC_OBJECT_INHERITS(thisObject, info());
 

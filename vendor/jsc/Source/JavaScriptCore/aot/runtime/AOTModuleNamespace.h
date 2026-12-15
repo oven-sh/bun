@@ -45,6 +45,7 @@ public:
     ModuleID module() const { return m_module; }
     bool isDeferred() const { return m_isDeferred; }
     bool isAnsweredByMock() const;
+    bool someMockIsSeen() const;
     JSObject* activeMock() const;
     void setKeepsToModule(bool);
     bool keepsToModule() const;
@@ -100,6 +101,7 @@ public:
 
     bool hasOwnStructure() const { return m_hasOwnStructure; }
     void ensureOwnStructure(VM&);
+    const EncodedJSValue* keepConstantInWord(VM&, UniquedStringImpl*, JSValue);
     void leaveStructureThatCachesKnow(VM&);
 
     static bool getOwnPropertySlot(JSObject*, JSGlobalObject*, PropertyName, PropertySlot&);
@@ -133,6 +135,7 @@ private:
     WriteBarrier<JSCell> m_moduleInstance;
     WriteBarrier<JSCellButterfly> m_hiddenExports;
     WriteBarrier<JSObject> m_mockNames;
+    WriteBarrier<JSCellButterfly> m_wordsOfConstants;
     ModuleID m_module;
     ModuleID m_facade;
     bool m_isDeferred;

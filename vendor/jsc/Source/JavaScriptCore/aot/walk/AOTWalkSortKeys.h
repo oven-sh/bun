@@ -11,7 +11,7 @@
 
 namespace JSC { namespace AOT { namespace Typed {
 
-bool sortByKeysOfComparator(Walker&, const BodyValue& call);
+bool sortByKeysOfComparator(Walker&, const BodyValue& call, BuiltinID method);
 bool copyKeyOfComparator(Walker&, const BodyValue& call, FunctionID comparator);
 
 } } } // namespace JSC::AOT::Typed

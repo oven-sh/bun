@@ -24,6 +24,7 @@ struct TypeTestPlansKeptAcrossUnits {
     const Plan* plan { nullptr };
     const TypeTable* table { nullptr };
     std::array<Plans, numberOfEnumerators<Representation>> plans;
+    std::array<Plans, numberOfEnumerators<Representation>> plansOfTestsForObjects;
     KindsInLayoutSets kindsInSets;
 };
 
@@ -106,7 +107,7 @@ private:
     std::optional<BuiltinID> onlyBuiltinThatPasses(const TypeTestPlan&) const;
 
     TypeTestPlansKeptAcrossUnits& whatIsKeptAcrossUnits();
-    TypeTestPlansKeptAcrossUnits::Plans& plansKeptAcrossUnits(Representation);
+    TypeTestPlansKeptAcrossUnits::Plans& plansKeptAcrossUnits(Representation, TypeID to);
 
     TypeTestPlansKeptAcrossUnits* m_plansKeptAcrossUnits { nullptr };
     std::array<PlanMap, numberOfEnumerators<Representation>> m_plans;

@@ -154,12 +154,14 @@ void BigIntValues::findLikelyValues()
         } else if (isNumberRepresentation(operation.representation) || operation.opcode == Opcode::Integer || operation.opcode == Opcode::Double)
             classesOfNumbers.quickSet(classOf(index));
     }
-    for (ValueID value : bigInts)
-        likelyClasses.quickSet(classOf(value.index()));
-    for (ValueID value : remaindersOfProducts) {
+    auto setUnlessHoldsNumbers = [&](ValueID value) {
         if (uint32_t found = classOf(value.index()); !classesOfNumbers.quickGet(found))
             likelyClasses.quickSet(found);
-    }
+    };
+    for (ValueID value : bigInts)
+        setUnlessHoldsNumbers(value);
+    for (ValueID value : remaindersOfProducts)
+        setUnlessHoldsNumbers(value);
     m_isLikely.ensureSize(numberOfValues);
     for (uint32_t index = 0; index < numberOfValues; ++index) {
         if (likelyClasses.quickGet(classOf(index)))

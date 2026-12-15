@@ -31,6 +31,7 @@
 #include "JSTypedArrays.h"
 #include "ObjectConstructor.h"
 #include "StructureCache.h"
+#include <type_traits>
 #include <wtf/SIMDUTF.h>
 #include <wtf/UnalignedAccess.h>
 #include <wtf/text/StringCommon.h>
@@ -129,6 +130,17 @@ static JSCell* typedArrayOfNumbers(JSGlobalObject* globalObject, JSArray* array,
     if (!view) [[unlikely]]
         return nullptr;
     auto* target = view->typedVector();
+    using Element = typename Adaptor::Type;
+    if constexpr (std::is_integral_v<Element> && View::TypedArrayStorageType != TypeUint8Clamped) {
+        if (shape == Int32Shape) {
+            const EncodedJSValue* elements = butterfly->indexingPayload<EncodedJSValue>();
+#pragma clang loop vectorize(enable) interleave(enable)
+            for (unsigned index = 0; index < length; ++index)
+                target[index] = static_cast<Element>(elements[index]);
+            ensureStillAliveHere(array);
+            return view;
+        }
+    }
     if (shape == DoubleShape) {
         const double* numbers = butterfly->indexingPayload<double>();
         for (unsigned index = 0; index < length; ++index)

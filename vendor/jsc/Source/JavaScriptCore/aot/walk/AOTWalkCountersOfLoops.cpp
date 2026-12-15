@@ -32,7 +32,8 @@ static constexpr OpcodeSet stepsByNumberOrFactorOfCountersOfLoops = stepsByNumbe
 static constexpr OpcodeSet operatorsOnBitsOfCountersOfLoops { Opcode::BitOr, Opcode::BitAnd, Opcode::BitXor, Opcode::BitNot, Opcode::LShift, Opcode::RShift };
 static constexpr OpcodeSet accessesUnderKeysInCountersOfLoops { Opcode::ElemGet, Opcode::ElemSet };
 static constexpr size_t mostNamesOfCounterOfLoop = 16;
-static constexpr size_t maxLoopCounterSteps = 64;
+static constexpr size_t maxNamesPerCounterStep = 4;
+static constexpr size_t maxLoopCounterSteps = 128;
 
 using NamesOfCounterOfLoop = Vector<ValueID, mostNamesOfCounterOfLoop>;
 
@@ -212,6 +213,18 @@ bool isNumberCarriedBesideTextOrBigInt(const Walker& walker, Reference enters, T
         return false;
     Type round = walker.types().at(carried);
     return round.hasOnlyPrimitives(Primitive::Number | Primitive::AnyString | Primitive::BigInt) && round.primitives & Primitive::Number && !round.isNumber() && walker.types().at(walker.typeOf(enters)).primitives & Primitive::Number;
+}
+
+bool isOperandOfNumberOperatorInLoop(Walker& walker, BlockID inputHead, uint32_t position)
+{
+    const BodyIndex& index = walker.currentBodyIndex();
+    std::shared_ptr<const UsersOfValuesInCountersOfLoops> users = usersOfValuesOfLoopInCountersOfLoops(walker, index, inputHead);
+    UsersOfNamesInCountersOfLoops usersLeft(*users, { index.block(inputHead).parameter(position) });
+    while (ValueID user = usersLeft.next()) {
+        if (!index.isParameter(user) && numberProducingOperators.contains(index.opcodeOf(user)))
+            return true;
+    }
+    return false;
 }
 
 TypeID findCarriedNumberType(Walker& walker, BlockID inputHead, const LoopPreview& preview, Reference enters, uint32_t position)
@@ -424,11 +437,11 @@ static bool isSteppedAllRoundInCountersOfLoops(Walker& walker, const BodyIndex& 
     Vector<ValueID, 2> takenOnTrust;
     size_t numberOfStepsAskedInFrontBefore = stepsAskedInFront ? stepsAskedInFront->size() : 0;
     UsersOfNamesInCountersOfLoops usersLeft(users);
-    size_t numberOfStepsByOne = 0;
+    size_t numberOfSteps = 0;
     auto add = [&](ValueID name, bool standsBehindStep) {
-        if (names.size() >= mostNamesOfCounterOfLoop + std::min<size_t>(numberOfStepsByOne * 2, maxLoopCounterSteps))
+        if (names.size() >= mostNamesOfCounterOfLoop + std::min<size_t>(numberOfSteps * maxNamesPerCounterStep, maxLoopCounterSteps))
             return;
-        numberOfStepsByOne += !index.isParameter(name) && stepsByOneOfCountersOfLoops.contains(index.opcodeOf(name));
+        numberOfSteps += !index.isParameter(name) && (stepsByOneOfCountersOfLoops | stepsByNumberOfCountersOfLoops).contains(index.opcodeOf(name));
         names.append(name);
         usersLeft.takeUsersBehind(name);
         if (standsBehindStep)
@@ -794,7 +807,7 @@ static bool isCarriedWord(Walker& walker, const BodyIndex& index, BlockID inputH
 
 enum class WhatComesRoundInCountersOfLoops : uint8_t { NotAsked, IsBeingAsked, Int32, Other };
 
-static bool comesRoundAsInt32InCountersOfLoops(Walker& walker, const BodyIndex& index, BlockID inputHead, const LoopPreview& preview, uint32_t position, Vector<WhatComesRoundInCountersOfLoops, 8>& answers)
+static bool comesRoundAsInt32InCountersOfLoops(Walker& walker, const BodyIndex& index, BlockID inputHead, const LoopPreview& preview, uint32_t position, Vector<WhatComesRoundInCountersOfLoops, 8>& answers, bool isAnsweredByCalls = false)
 {
     if (answers[position] != WhatComesRoundInCountersOfLoops::NotAsked)
         return answers[position] == WhatComesRoundInCountersOfLoops::Int32;
@@ -812,11 +825,13 @@ static bool comesRoundAsInt32InCountersOfLoops(Walker& walker, const BodyIndex& 
             if (!brought)
                 return false;
             if (index.isParameter(brought) && index.blockOf(brought) == inputHead) {
-                if (!comesRoundAsInt32InCountersOfLoops(walker, index, inputHead, preview, brought.index() - firstParameter, answers))
+                if (!comesRoundAsInt32InCountersOfLoops(walker, index, inputHead, preview, brought.index() - firstParameter, answers, isAnsweredByCalls))
                     return false;
             } else {
                 size_t place = brought.index() - preview.firstValue;
                 TypeID found = brought.index() >= preview.firstValue && place < preview.typesOfValues.size() ? preview.typesOfValues[place] : TypeID();
+                if (isAnsweredByCalls && (index.isParameter(brought) || index.opcodeOf(brought) != Opcode::Call))
+                    return false;
                 TypeID number = found ? types.withoutPrimitives(found, Primitive::BigInt) : TypeID();
                 if (!found && !index.isParameter(brought) && allBitwiseOperators.contains(index.opcodeOf(brought)))
                     number = TypeTable::int32;
@@ -1535,6 +1550,43 @@ static ValueID numberThatRoundedQuotientDividesInCountersOfLoops(Walker& walker,
     return divisor && walker.types().at(divisor).integers.minimum >= 1 ? index.value(quotient).operand(0) : ValueID();
 }
 
+bool isTestedForNoRemainder(Walker& walker, const BodyValue& division)
+{
+    const BodyIndex& index = walker.currentBodyIndex();
+    ValueID dividend = index.stripCasts(division.operand(0));
+    ValueID divisor = index.stripCasts(division.operand(1));
+    auto isRemainder = [&](ValueID value) {
+        value = index.stripCasts(value);
+        if (index.isParameter(value) || index.opcodeOf(value) != Opcode::Mod)
+            return false;
+        BodyValue remainder = index.value(value);
+        return index.stripCasts(remainder.operand(0)) == dividend && index.stripCasts(remainder.operand(1)) == divisor;
+    };
+    auto isWrittenZero = [&](ValueID value) {
+        value = index.stripCasts(value);
+        return !index.isParameter(value) && index.opcodeOf(value) == Opcode::Integer && !index.value(value).as<Opcode::Integer>().integer();
+    };
+    for (BlockID block = index.blockOf(division.id()); block && block != entryBlock; block = index.immediateDominator(block)) {
+        if (walker.incomingEdgesOf(index, block).size() != 1)
+            continue;
+        BodyTerminator branch = index.terminator(index.immediateDominator(block));
+        if (branch.kind() != TerminatorKind::Branch)
+            continue;
+        ValueID test = index.stripCasts(branch.operand(0));
+        if (index.isParameter(test))
+            continue;
+        BodyValue comparison = index.value(test);
+        bool isEquality = comparison.opcode() == Opcode::StrictEq || comparison.opcode() == Opcode::Eq;
+        if (!isEquality || branch.targets()[0].block() != block)
+            continue;
+        for (unsigned zero : { 0, 1 }) {
+            if (isWrittenZero(comparison.operand(zero)) && isRemainder(comparison.operand(1 - zero)))
+                return true;
+        }
+    }
+    return false;
+}
+
 static ValueID findTestedDivisor(const BodyIndex& index, BlockID inputHead, const BodyValue& remainder)
 {
     ValueID divisor = parameterOfHeadNamedInCountersOfLoops(index, remainder.operand(1), inputHead);
@@ -1614,6 +1666,11 @@ std::optional<NumberThatDivisionsBringRound> findNumberThatDivisionsBringRound(W
                 } else
                     return std::nullopt;
                 found.remainders.append(value);
+            } else if (made.opcode() == Opcode::Div) {
+                TypeID divisor = typeOfDivisorInCountersOfLoops(walker, index, firstValueOfLoop, made.operand(1));
+                if (!divisor || types.at(divisor).integers.minimum < 1 || !isTestedForNoRemainder(walker, made) || !follow(made.operand(0)))
+                    return std::nullopt;
+                found.integers = found.integers.unionWith(Range::one(0));
             } else {
                 ValueID divided = numberThatRoundedQuotientDividesInCountersOfLoops(walker, index, firstValueOfLoop, made);
                 if (!divided || !follow(divided))
@@ -3018,6 +3075,41 @@ static bool accessesViewUnderCounter(Walker& walker, const BodyIndex& index, con
     return false;
 }
 
+static bool isPositionInView(Walker& walker, const BodyIndex& index, const UsersOfValuesInCountersOfLoops& users, BlockID inputHead, const NamesOfCounterOfLoop& names, std::span<const HoistedSpeculation> guesses)
+{
+    static constexpr unsigned mostSteps = 4;
+    uint32_t firstValueOfLoop = index.block(inputHead).firstParameter().index();
+    auto accessUnder = [&](ValueID user) {
+        if (accessesUnderKeysInCountersOfLoops.contains(index.opcodeOf(user)))
+            return names.contains(index.value(user).propertyOperand()) ? user : ValueID();
+        ValueID name = user;
+        for (unsigned step = 0; step < mostSteps; ++step) {
+            if (!stepsByNumberOfCountersOfLoops.contains(index.opcodeOf(name)) && !opcodesThatStateTypes.contains(index.opcodeOf(name)))
+                return ValueID();
+            ValueID reader = index.onlyUsingValue(name);
+            if (!reader || index.isParameter(reader))
+                return ValueID();
+            if (accessesUnderKeysInCountersOfLoops.contains(index.opcodeOf(reader)))
+                return index.value(reader).propertyOperand() == name ? reader : ValueID();
+            name = reader;
+        }
+        return ValueID();
+    };
+    UsersOfNamesInCountersOfLoops usersLeft(users, names);
+    while (ValueID user = usersLeft.next()) {
+        ValueID access = index.isParameter(user) ? ValueID() : accessUnder(user);
+        ValueID object = access ? index.stripCasts(index.value(access).objectOperand()) : ValueID();
+        Reference view = object && object.index() < firstValueOfLoop ? walker.referenceOf(object) : Reference();
+        if (!view || !view.isValue())
+            continue;
+        auto guess = std::ranges::find(guesses, view, &HoistedSpeculation::value);
+        TypeID held = guess != guesses.end() && guess->tested ? guess->tested : walker.typeOf(view);
+        if (isViewOfNumbersReadInLine(walker, walker.types().withoutPrimitives(held, Primitive::UndefinedOrNull)))
+            return true;
+    }
+    return false;
+}
+
 static void guessAddendsOfCarriedSum(Walker& walker, const BodyIndex& index, BlockID inputHead, uint32_t position, NamesBeforeLoop& namesBeforeLoop, std::span<const Reference> entering, Vector<HoistedSpeculation, 4>& guesses)
 {
     uint32_t firstValueOfLoop = index.block(inputHead).firstParameter().index();
@@ -3110,6 +3202,7 @@ Vector<HoistedCounterCheck, 2> findHoistedCounterChecks(Walker& walker, BlockID 
         return counters;
     const BodyIndex& index = walker.currentBodyIndex();
     bool holdsOperatorsOnBits = index.holdsAnyOf(operatorsOnBitsOfCountersOfLoops | OpcodeSet { Opcode::URShift });
+    bool holdsCalls = index.holdsAnyOf(OpcodeSet { Opcode::Call });
     bool holdsElementReads = index.holdsAnyOf(OpcodeSet { Opcode::ElemGet, Opcode::Mod });
     if (!holdsOperatorsOnBits && !holdsElementReads && !index.holdsAnyOf(stepsByOneOfCountersOfLoops | stepsByNumberOfCountersOfLoops | divisionsOfCountersOfLoops))
         return counters;
@@ -3267,7 +3360,8 @@ Vector<HoistedCounterCheck, 2> findHoistedCounterChecks(Walker& walker, BlockID 
         bool isTestedAlready = placeOfGuess != notFound || std::ranges::find(entering.first(position), enters) != entering.first(position).end();
         if (isTestedAlready)
             continue;
-        if (holdsOperatorsOnBits && (comesRoundAsInt32InCountersOfLoops(walker, index, inputHead, preview, position, whatComesRound) || isRotatedWord(walker, index, inputHead, position, entering))) {
+        bool comesRoundAsInt32 = (holdsOperatorsOnBits || holdsCalls) && comesRoundAsInt32InCountersOfLoops(walker, index, inputHead, preview, position, whatComesRound, !holdsOperatorsOnBits);
+        if (comesRoundAsInt32 || (holdsOperatorsOnBits && isRotatedWord(walker, index, inputHead, position, entering))) {
             Type entering = walker.types().at(walker.typeOf(enters));
             bool entersAsWiderInteger = !(entering.primitives & Primitive::Double) && !entering.integers.isSubsetOf(Range::int32());
             BodyTerminator end = index.block(inputHead).terminator();
@@ -3302,6 +3396,15 @@ Vector<HoistedCounterCheck, 2> findHoistedCounterChecks(Walker& walker, BlockID 
                         if (!walker.types().at(walker.typeOf(enters)).isNumber() && isSteppedAllRoundInCountersOfLoops(walker, index, users(), inputHead, position, names, &preview, nullptr, false, true, false, true)) {
                             counters.append({ position, TypeTable::number });
                             walker.count(StatisticID::InvariantNumberGuardsHoisted);
+                            continue;
+                        }
+                        names.shrink(0);
+                        isSteppedAllRoundInCountersOfLoops(walker, index, users(), inputHead, position, names);
+                        bool mayComeRoundAsInt32 = inTurns && !isNeverType(inTurns) && (walker.types().at(inTurns).primitives & Primitive::Integer);
+                        if (holdsAccessesUnderKeys && mayComeRoundAsInt32 && isPositionInView(walker, index, users(), inputHead, names, guesses.span())) {
+                            counters.append({ position, TypeTable::int32, true });
+                            walker.count(StatisticID::CarriedIndexGuardsHoisted);
+                            guessBoundsInCountersOfLoops(walker, index, users(), inputHead, names, namesBeforeLoop, entering, guesses);
                         }
                         continue;
                     }
@@ -3514,7 +3617,7 @@ private:
             if (accesses.contains(operation.opcode())) {
                 m_terms.shrink(0);
                 m_hasProduct = false;
-                ValueID key = scope.body.stripCasts(operation.propertyOperand());
+                ValueID key = scope.body.stripCasts(findUpdatedKey(m_walker, scope.body, operation.propertyOperand()));
                 if (key && !scope.body.isParameter(key) && collectKey(scope, key) && m_hasProduct && !m_terms.isEmpty())
                     visit(m_terms.span());
                 continue;
@@ -3580,11 +3683,32 @@ private:
         return !scope.body.isParameter(value) && scope.body.opcodeOf(value) == Opcode::GetModuleVariable ? scope.body.value(value).variable() : VariableID();
     }
 
+    bool withReturnedNumber(const KeyScope& scope, const BodyValue& operation, NOESCAPE const Invocable<bool(const KeyScope&, ValueID)> auto& collectReturned)
+    {
+        unsigned callers = 0;
+        for (const KeyScope* caller = scope.caller; caller; caller = caller->caller)
+            ++callers;
+        FunctionID callee = callers < deepestCall ? m_walker.facts().linked().calleeAt(scope.function, operation.id()) : FunctionID();
+        const BodyIndex* body = callee ? m_walker.facts().bodies().find(callee) : nullptr;
+        auto call = operation.as<Opcode::Call>();
+        if (!body || body->numberOfBlocks() != 1 || m_walker.program().at(callee).isCoroutine() || !copyOfCalleeCalledInLoopPays(m_walker, callee, call.argumentsOperands().size()))
+            return false;
+        BodyTerminator end = body->terminator(entryBlock);
+        ValueID returned = end.kind() == TerminatorKind::Return && end.operand(0) ? body->stripCasts(end.operand(0)) : ValueID();
+        KeyScope inner { *body, callee, call.argumentsOperands(), call.thisValueOperand(), &scope };
+        return returned && collectReturned(inner, returned);
+    }
+
     bool collectKey(const KeyScope& scope, ValueID key)
     {
         if (ValueID sum = sumTruncated(scope.body, key))
             key = sum;
         Opcode opcode = scope.body.opcodeOf(key);
+        if (opcode == Opcode::Call) {
+            return withReturnedNumber(scope, scope.body.value(key), [&](const KeyScope& callee, ValueID returned) {
+                return !callee.body.isParameter(returned) && collectKey(callee, returned);
+            });
+        }
         m_hasProduct |= opcode == Opcode::Mod;
         if (opcode == Opcode::Mod) {
             BodyValue remainder = scope.body.value(key);
@@ -3630,6 +3754,15 @@ private:
                 return role == KeyTermRole::Addend && !scope.caller && isIntegerInLoop(value);
             m_terms.append({ role, { }, { }, { }, variable });
             return true;
+        }
+        if (opcode == Opcode::Call) {
+            size_t kept = m_terms.size();
+            bool isCollected = withReturnedNumber(scope, made, [&](const KeyScope& callee, ValueID returned) {
+                return collect(callee, returned, role, depth + 1);
+            });
+            if (isCollected)
+                return true;
+            m_terms.shrink(kept);
         }
         if (role != KeyTermRole::Addend)
             return false;
@@ -3846,12 +3979,15 @@ void speculateOnKeyTerms(Walker& walker, BlockID inputHead, const LoopPreview& p
             });
             if (listed != notFound) {
                 TypeID both = types.intersectionOf(guesses[listed].tested, term.tested);
-                if (both && !isNeverType(both) && types.at(both).isInteger())
+                if (both && !isNeverType(both) && types.at(both).isInteger()) {
                     guesses[listed].tested = both;
+                    guesses[listed].isAskedByKey = true;
+                }
                 continue;
             }
             guesses.append(HoistedSpeculation { term.value, term.tested, { }, term.holder ? Vector<ValueID, 2>() : namesBeforeLoop.findNamesOf(term.value) });
             guesses.last().isTermOfKey = true;
+            guesses.last().isAskedByKey = true;
             if (term.holder)
                 guesses.last().fieldInPreheader = HoistedSpeculation::FieldInPreheader { walker.referenceOf(term.holder), term.field };
             walker.count(StatisticID::InvariantNumberGuardsHoisted);

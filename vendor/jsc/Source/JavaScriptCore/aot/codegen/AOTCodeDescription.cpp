@@ -539,7 +539,7 @@ static void describeSitesInOrder(const DescribedUnit& described, const CodeRecor
         const RecordedSite& record = recorded[recordedNumber - 1];
         const SiteLandingPad* landingPad = landingPads.isEmpty() ? nullptr : landingPads[recordedNumber];
         bool recordsOnlyPosition = !reference.isFirstRead && record.kind == CallSiteKind::Plain;
-        if (recordsOnlyPosition && last.record && *last.record == record && leadToSameHandler(last.landingPad, landingPad)) {
+        if (recordsOnlyPosition && last.record && last.record->origin.position == record.origin.position && *last.record == record && leadToSameHandler(last.landingPad, landingPad)) {
             *reference.site = numberOfSites;
             continue;
         }

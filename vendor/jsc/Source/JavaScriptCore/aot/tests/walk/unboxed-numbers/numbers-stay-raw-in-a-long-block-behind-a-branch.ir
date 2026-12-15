@@ -1,0 +1,180 @@
+# function step(quad) { const x = quad.x - quad.p, y = quad.y - quad.q, sum = x * x + y * y; if (sum < quad.r) return x * sum; return y + sum + x * x + y * x + sum * x + x * y + ... }
+# function visit(callback, quad) { let last; for (let i = 0; i < 4; i++) last = callback(quad); return last }
+# Nothing is known of `quad`, so each read is guessed to give a number. The block that ends the function has 109 operations. If the path of the guesses met the slow one in front of it, the three raw numbers would be boxed, then tested and unboxed again.
+# RUN: walk f1 mechanisms=all
+# CHECK-LABEL: code f1:Body
+# CHECK: [[sum]]: number @Double = Add {{*}}form=Numbers
+# CHECK: = Less [[sum]], {{*}}
+# CHECK: = Mul [[sum]], [[sum]] form=Numbers
+# RUN(RUNS): run-in-shell mechanisms=all globalThis.next = (list => () => list.shift())([{ x: 6, p: 1, y: 2, q: 2, r: 30 }, { x: 6, p: 1, y: 4, q: 2, r: 3 }, { x: 11n, p: 1n, y: 2n, q: 2n, r: 3 }]);
+# RUNS: 125
+# RUNS-NEXT: 7807
+# RUNS-NEXT: 72700
+# RUNS-NEXT: exited with 0
+
+module m0 path="/main.js" displayPath="main.js" body=f0
+entry module=m0
+function f0 name="main" module=m0 kind=Module results=[{type=anything}] {
+  b0():
+    v0 = NewClosure function=f1
+    v1 = NewClosure function=f2
+    v2 = Builtin builtin=GlobalThis
+    v3 = PropGet v2 key="print" [isFreeName]
+    v4 = PropGet v2 key="next" [isFreeName]
+    v5 = Call v4 calleeName="next"
+    v6 = Call v1, -, v0, v5 calleeName="visit"
+    v7 = Call v3, -, v6 calleeName="print"
+    v8 = Call v4 calleeName="next"
+    v9 = Call v1, -, v0, v8 calleeName="visit"
+    v10 = Call v3, -, v9 calleeName="print"
+    v11 = Call v4 calleeName="next"
+    v12 = Call v1, -, v0, v11 calleeName="visit"
+    v13 = Call v3, -, v12 calleeName="print"
+    Return
+}
+function f1 name="step" module=m0 length=1 parameters=[{type=anything}] results=[{type=anything}] {
+  b0(v0: anything):
+    v1 = PropGet v0 key="x"
+    v2 = PropGet v0 key="p"
+    v3 = Sub v1, v2
+    v4 = PropGet v0 key="y"
+    v5 = PropGet v0 key="q"
+    v6 = Sub v4, v5
+    v7 = Mul v3, v3
+    v8 = Mul v6, v6
+    v9 = Add v7, v8
+    v10 = PropGet v0 key="r"
+    v11 = Less v9, v10
+    Branch v11 -> taken b1(), notTaken b2()
+  b1():
+    v12 = Mul v3, v9
+    Return v12
+  b2():
+    v13 = Add v6, v9
+    v14 = Mul v3, v3
+    v15 = Add v13, v14
+    v16 = Mul v6, v3
+    v17 = Add v15, v16
+    v18 = Mul v9, v3
+    v19 = Add v17, v18
+    v20 = Mul v3, v6
+    v21 = Add v19, v20
+    v22 = Mul v6, v6
+    v23 = Add v21, v22
+    v24 = Mul v9, v6
+    v25 = Add v23, v24
+    v26 = Mul v3, v9
+    v27 = Add v25, v26
+    v28 = Mul v6, v9
+    v29 = Add v27, v28
+    v30 = Mul v9, v9
+    v31 = Add v29, v30
+    v32 = Mul v3, v3
+    v33 = Add v31, v32
+    v34 = Mul v6, v3
+    v35 = Add v33, v34
+    v36 = Mul v9, v3
+    v37 = Add v35, v36
+    v38 = Mul v3, v6
+    v39 = Add v37, v38
+    v40 = Mul v6, v6
+    v41 = Add v39, v40
+    v42 = Mul v9, v6
+    v43 = Add v41, v42
+    v44 = Mul v3, v9
+    v45 = Add v43, v44
+    v46 = Mul v6, v9
+    v47 = Add v45, v46
+    v48 = Mul v9, v9
+    v49 = Add v47, v48
+    v50 = Mul v3, v3
+    v51 = Add v49, v50
+    v52 = Mul v6, v3
+    v53 = Add v51, v52
+    v54 = Mul v9, v3
+    v55 = Add v53, v54
+    v56 = Mul v3, v6
+    v57 = Add v55, v56
+    v58 = Mul v6, v6
+    v59 = Add v57, v58
+    v60 = Mul v9, v6
+    v61 = Add v59, v60
+    v62 = Mul v3, v9
+    v63 = Add v61, v62
+    v64 = Mul v6, v9
+    v65 = Add v63, v64
+    v66 = Mul v9, v9
+    v67 = Add v65, v66
+    v68 = Mul v3, v3
+    v69 = Add v67, v68
+    v70 = Mul v6, v3
+    v71 = Add v69, v70
+    v72 = Mul v9, v3
+    v73 = Add v71, v72
+    v74 = Mul v3, v6
+    v75 = Add v73, v74
+    v76 = Mul v6, v6
+    v77 = Add v75, v76
+    v78 = Mul v9, v6
+    v79 = Add v77, v78
+    v80 = Mul v3, v9
+    v81 = Add v79, v80
+    v82 = Mul v6, v9
+    v83 = Add v81, v82
+    v84 = Mul v9, v9
+    v85 = Add v83, v84
+    v86 = Mul v3, v3
+    v87 = Add v85, v86
+    v88 = Mul v6, v3
+    v89 = Add v87, v88
+    v90 = Mul v9, v3
+    v91 = Add v89, v90
+    v92 = Mul v3, v6
+    v93 = Add v91, v92
+    v94 = Mul v6, v6
+    v95 = Add v93, v94
+    v96 = Mul v9, v6
+    v97 = Add v95, v96
+    v98 = Mul v3, v9
+    v99 = Add v97, v98
+    v100 = Mul v6, v9
+    v101 = Add v99, v100
+    v102 = Mul v9, v9
+    v103 = Add v101, v102
+    v104 = Mul v3, v3
+    v105 = Add v103, v104
+    v106 = Mul v6, v3
+    v107 = Add v105, v106
+    v108 = Mul v9, v3
+    v109 = Add v107, v108
+    v110 = Mul v3, v6
+    v111 = Add v109, v110
+    v112 = Mul v6, v6
+    v113 = Add v111, v112
+    v114 = Mul v9, v6
+    v115 = Add v113, v114
+    v116 = Mul v3, v9
+    v117 = Add v115, v116
+    v118 = Mul v6, v9
+    v119 = Add v117, v118
+    v120 = Mul v9, v9
+    v121 = Add v119, v120
+    Return v121
+}
+function f2 name="visit" module=m0 length=2 parameters=[{type=anything}, {type=anything}] results=[{type=anything}] {
+  b0(v0: anything, v1: anything):
+    v2 = Undefined
+    v3 = Integer integer=0
+    v4 = Integer integer=4
+    Jump -> next b1(v2, v3)
+  b1(v5, v6):
+    LoopHint
+    v8 = Less v6, v4
+    Branch v8 -> taken b2(), notTaken b3()
+  b2():
+    v9 = Call v0, -, v1 calleeName="callback"
+    v10 = Increment v6
+    Jump -> next b1(v9, v10)
+  b3():
+    Return v5
+}

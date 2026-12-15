@@ -183,7 +183,7 @@ static BoundsOfTablePart landmarkOfTablePart(const ProgramTables& tables, TableP
     case TablePartID::FieldTable:
         return boundsOf(ProgramTableIndex::fieldTable);
     case TablePartID::Statics:
-        return boundsOf(ProgramTableIndex::staticsLayout);
+        return boundsOf(ProgramTableIndex::staticsRuns);
     case TablePartID::Functions:
         return boundsOf(ProgramTableIndex::functionRecordNumbers);
     case TablePartID::FunctionSources:
@@ -373,14 +373,22 @@ static void checkModuleTables(const JoinedTables& check)
         case ModuleStartStepData::Operation::AbandonOnThrow:
         case ModuleStartStepData::Operation::ResumeLoadOnThrow:
             return step.operand() < numberOfModules && !step.hasFlag();
+        case ModuleStartStepData::Operation::CallStartsOfRequests:
+        case ModuleStartStepData::Operation::UpToRequest:
+            return step.operand() <= tables.moduleRequests().size() && !step.hasFlag();
         }
         return false;
     };
+    bool requestsHaveEnds = true;
+    for (size_t index = 1; index < steps.size(); ++index) {
+        bool namesFirst = steps[index - 1].operation() == ModuleStartStepData::Operation::CallStartsOfRequests;
+        requestsHaveEnds &= namesFirst == (steps[index].operation() == ModuleStartStepData::Operation::UpToRequest) && (!namesFirst || steps[index - 1].operand() < steps[index].operand());
+    }
     bool everyRowBeginsBehindAnEnd = std::ranges::all_of(starts, [&](uint32_t firstStep) {
         return firstStep < steps.size() && (!firstStep || steps[firstStep - 1].endsRow());
     });
     bool hasRowsOfPlan = starts.empty() ? steps.empty() : starts.size() == numberOfModules && !steps.empty() && !steps.front().bits && steps.back().endsRow();
-    check.expect(hasRowsOfPlan && everyRowBeginsBehindAnEnd && std::ranges::all_of(steps, namesWhatExists), "TableOutOfBounds"_s, { }, "moduleStartSteps"_s);
+    check.expect(hasRowsOfPlan && everyRowBeginsBehindAnEnd && requestsHaveEnds && std::ranges::all_of(steps, namesWhatExists), "TableOutOfBounds"_s, { }, "moduleStartSteps"_s);
 
     std::span<const UncompiledModuleData> uncompiledModules = tables.modulesOfUncompiledCode();
     bool listsUncompiledCode = std::ranges::is_sorted(uncompiledModules, { }, &UncompiledModuleData::module) && std::ranges::all_of(uncompiledModules, [&](const UncompiledModuleData& entry) {

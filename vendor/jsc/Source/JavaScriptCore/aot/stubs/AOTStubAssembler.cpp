@@ -695,6 +695,48 @@ void StubAssembler::returnToCaller()
     ret();
 }
 
+void StubAssembler::testOnFlags32(GPRReg reg)
+{
+#if CPU(X86_64)
+    m_assembler.testl_rr(reg, reg);
+#else
+    m_assembler.tst<32>(reg, reg);
+#endif
+}
+
+void StubAssembler::returnSmallValueToCaller()
+{
+    if (m_stubBehindEveryReturn != valueIsTruthy()) {
+        returnToCaller();
+        return;
+    }
+    std::optional<StubKey> stub = std::exchange(m_stubBehindEveryReturn, std::nullopt);
+    returnFlagsTest32(signatureOf(valueIsTruthy()).operands[0].gpr(), TrustedImm32(1));
+    m_stubBehindEveryReturn = stub;
+}
+
+void StubAssembler::returnInt32ToCaller()
+{
+    if (m_stubBehindEveryReturn != valueIsTruthy()) {
+        returnToCaller();
+        return;
+    }
+    std::optional<StubKey> stub = std::exchange(m_stubBehindEveryReturn, std::nullopt);
+    returnFlagsTest32(signatureOf(valueIsTruthy()).operands[0].gpr());
+    m_stubBehindEveryReturn = stub;
+}
+
+void StubAssembler::returnLargeValueToCaller()
+{
+    if (m_stubBehindEveryReturn != valueIsTruthy()) {
+        returnToCaller();
+        return;
+    }
+    RELEASE_ASSERT(m_savedRegisterStack.isEmpty());
+    checkHasNoBorrowedFPRs();
+    jumpToStub(largeValueIsTruthy());
+}
+
 void StubAssembler::returnFlags32(RelationalCondition, GPRReg left, GPRReg right)
 {
     compareOnFlags32(left, right);

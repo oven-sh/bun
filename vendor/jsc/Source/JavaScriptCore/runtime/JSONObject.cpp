@@ -124,7 +124,9 @@ class Stringifier {
     WTF_MAKE_NONCOPYABLE(Stringifier);
     WTF_FORBID_HEAP_ALLOCATION;
 public:
-    static String stringify(JSGlobalObject&, JSValue, JSValue replacer, JSValue space);
+    enum class ToJSONOfRoot : bool { IsCalled, WasCalled };
+    static String stringify(JSGlobalObject&, JSValue, JSValue replacer, JSValue space, ToJSONOfRoot = ToJSONOfRoot::IsCalled);
+    static JSValue toJSON(JSGlobalObject*, JSValue, const PropertyNameForFunctionCall&);
 
 private:
     class Holder {
@@ -159,10 +161,11 @@ private:
 
     Stringifier(JSGlobalObject*, JSValue replacer, JSValue space);
 
-    JSValue toJSON(JSValue, const PropertyNameForFunctionCall&);
-
     enum StringifyResult { StringifyFailed, StringifySucceeded, StringifyFailedDueToUndefinedOrSymbolValue };
     StringifyResult appendStringifiedValue(StringBuilder&, JSValue, const Holder&, const PropertyNameForFunctionCall&);
+#if ENABLE(AOT)
+    bool tryAppendCompiledObjectOfPrimitives(StringBuilder&, JSObject*);
+#endif
 
     bool willIndent() const;
     void indent();
@@ -173,6 +176,7 @@ private:
     JSGlobalObject* const m_globalObject;
     JSValue m_replacer;
     bool m_usingArrayReplacer { false };
+    bool m_toJSONWasCalled { false };
     PropertyNameArrayBuilder m_arrayReplacerPropertyNames;
     CallData m_replacerCallData;
     String m_gap;
@@ -300,13 +304,14 @@ Stringifier::Stringifier(JSGlobalObject* globalObject, JSValue replacer, JSValue
     m_gap = gap(globalObject, space);
 }
 
-String Stringifier::stringify(JSGlobalObject& globalObject, JSValue value, JSValue replacer, JSValue space)
+String Stringifier::stringify(JSGlobalObject& globalObject, JSValue value, JSValue replacer, JSValue space, ToJSONOfRoot toJSONOfRoot)
 {
     VM& vm = globalObject.vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     Stringifier stringifier(&globalObject, replacer, space);
     RETURN_IF_EXCEPTION(scope, { });
+    stringifier.m_toJSONWasCalled = toJSONOfRoot == ToJSONOfRoot::WasCalled;
 
     PropertyNameForFunctionCall emptyPropertyName(vm.propertyNames->emptyIdentifier.impl());
 
@@ -318,7 +323,10 @@ String Stringifier::stringify(JSGlobalObject& globalObject, JSValue value, JSVal
         object->putDirect(vm, vm.propertyNames->emptyIdentifier, value);
     }
 
+    constexpr unsigned capacityOfShortList = 256;
     StringBuilder result(OverflowPolicy::RecordOverflow);
+    if (value.isObject() && asObject(value)->type() == ArrayType)
+        result.reserveCapacity(capacityOfShortList);
     Holder root(Holder::RootHolder, object);
     auto stringifyResult = stringifier.appendStringifiedValue(result, value, root, emptyPropertyName);
     RETURN_IF_EXCEPTION(scope, { });
@@ -331,9 +339,9 @@ String Stringifier::stringify(JSGlobalObject& globalObject, JSValue value, JSVal
     RELEASE_AND_RETURN(scope, WTF::move(result).toString());
 }
 
-ALWAYS_INLINE JSValue Stringifier::toJSON(JSValue baseValue, const PropertyNameForFunctionCall& propertyName)
+ALWAYS_INLINE JSValue Stringifier::toJSON(JSGlobalObject* globalObject, JSValue baseValue, const PropertyNameForFunctionCall& propertyName)
 {
-    VM& vm = m_globalObject->vm();
+    VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
     scope.assertNoException();
 
@@ -344,13 +352,13 @@ ALWAYS_INLINE JSValue Stringifier::toJSON(JSValue baseValue, const PropertyNameF
     if (!toJSONFunction) {
         PropertySlot slot(baseValue, PropertySlot::InternalMethodType::Get);
         VMEntryObserver entryObserver(vm);
-        bool hasProperty = baseValue.getPropertySlot(m_globalObject, vm.propertyNames->toJSON, slot);
+        bool hasProperty = baseValue.getPropertySlot(globalObject, vm.propertyNames->toJSON, slot);
         RETURN_IF_EXCEPTION(scope, { });
-        toJSONFunction = hasProperty ? slot.getValue(m_globalObject, vm.propertyNames->toJSON) : jsUndefined();
+        toJSONFunction = hasProperty ? slot.getValue(globalObject, vm.propertyNames->toJSON) : jsUndefined();
         RETURN_IF_EXCEPTION(scope, { });
 
         if (baseValue.isObject() && !entryObserver.didEnter())
-            asObject(baseValue)->structure()->cacheSpecialProperty(m_globalObject, vm, toJSONFunction, CachedSpecialPropertyKey::ToJSON, slot);
+            asObject(baseValue)->structure()->cacheSpecialProperty(globalObject, vm, toJSONFunction, CachedSpecialPropertyKey::ToJSON, slot);
     }
 
     auto callData = JSC::getCallData(toJSONFunction);
@@ -360,7 +368,7 @@ ALWAYS_INLINE JSValue Stringifier::toJSON(JSValue baseValue, const PropertyNameF
     auto args = WTF::toArray<EncodedJSValue>({
         JSValue::encode(propertyName.value(vm)),
     });
-    RELEASE_AND_RETURN(scope, call(m_globalObject, asObject(toJSONFunction), callData, baseValue, ArgList { args.data(), args.size() }));
+    RELEASE_AND_RETURN(scope, call(globalObject, asObject(toJSONFunction), callData, baseValue, ArgList { args.data(), args.size() }));
 }
 
 // We clamp recursion well beyond anything reasonable.
@@ -379,8 +387,8 @@ Stringifier::StringifyResult Stringifier::appendStringifiedValue(StringBuilder& 
     }
 
     // Call the toJSON function.
-    if (value.isObject() || value.isBigInt()) {
-        value = toJSON(value, propertyName);
+    if (!std::exchange(m_toJSONWasCalled, false) && (value.isObject() || value.isBigInt())) {
+        value = toJSON(m_globalObject, value, propertyName);
         RETURN_IF_EXCEPTION(scope, StringifyFailed);
     }
 
@@ -398,7 +406,7 @@ Stringifier::StringifyResult Stringifier::appendStringifiedValue(StringBuilder& 
     if ((value.isUndefined() || value.isSymbol()) && !holder.isArray())
         return StringifyFailedDueToUndefinedOrSymbolValue;
 
-    if (value.isObject()) {
+    if (value.isObject() && asObject(value)->type() != CompiledObjectType && asObject(value)->type() != ArrayType) {
         JSObject* object = asObject(value);
         if (object->inherits<JSRawJSONObject>()) {
             String string = uncheckedDowncast<JSRawJSONObject>(object)->rawJSON(vm)->value(m_globalObject);
@@ -481,9 +489,14 @@ Stringifier::StringifyResult Stringifier::appendStringifiedValue(StringBuilder& 
         return StringifyFailed;
     }
 
+#if ENABLE(AOT)
+    if (object->type() == CompiledObjectType && !m_holderStack.isEmpty() && !isCallableReplacer() && !m_usingArrayReplacer && !willIndent() && tryAppendCompiledObjectOfPrimitives(builder, object))
+        return StringifySucceeded;
+#endif
+
     bool holderStackWasEmpty = m_holderStack.isEmpty();
     Structure* structure = object->structure();
-    m_holderStack.append(Holder(m_globalObject, object, structure));
+    m_holderStack.constructAndAppend(m_globalObject, object, structure);
     m_objectStack.appendWithCrashOnOverflow(object);
     m_objectStack.appendWithCrashOnOverflow(structure);
     RETURN_IF_EXCEPTION(scope, StringifyFailed);
@@ -544,6 +557,45 @@ static std::optional<std::span<const AOT::FieldAsProperty>> fieldsWithJSONKeys(J
             return std::nullopt;
     }
     return fields;
+}
+#endif
+
+#if ENABLE(AOT)
+bool Stringifier::tryAppendCompiledObjectOfPrimitives(StringBuilder& builder, JSObject* object)
+{
+    auto fields = fieldsWithJSONKeys(object);
+    if (!fields)
+        return false;
+    for (const AOT::FieldAsProperty& field : *fields) {
+        JSValue value = AOT::PropertyWalk::readListedField(object, field);
+        const bool isRopeOrObject = !value || (value.isCell() && !value.isSymbol() && !(value.isString() && asString(value)->tryGetValueImpl()));
+        if (isRopeOrObject || value.isBigInt())
+            return false;
+    }
+    bool isFirst = true;
+    builder.append('{');
+    for (const AOT::FieldAsProperty& field : *fields) {
+        JSValue value = AOT::PropertyWalk::readListedField(object, field);
+        if (value.isUndefined() || value.isSymbol())
+            continue;
+        if (!std::exchange(isFirst, false))
+            builder.append(',');
+        builder.append(field.jsonKey.subspan(1));
+        if (value.isString())
+            builder.appendQuotedJSONString(asString(value)->tryGetValue().data);
+        else if (value.isInt32())
+            builder.append(value.asInt32());
+        else if (value.isBoolean())
+            builder.append(value.isTrue() ? "true"_s : "false"_s);
+        else if (value.isNull() || !std::isfinite(value.asDouble()))
+            builder.append("null"_s);
+        else if (auto integer = tryConvertToStrictInt32(value.asDouble()))
+            builder.append(*integer);
+        else
+            builder.append(value.asDouble());
+    }
+    builder.append('}');
+    return true;
 }
 #endif
 
@@ -881,13 +933,24 @@ private:
     static std::optional<unsigned> reservationFor(std::span<const AOT::FieldAsProperty>);
     template<typename StringCharType> bool writeQuotedString(Cursor&, std::span<const StringCharType>, unsigned reservation);
     template<typename StringCharType> bool writeRestOfQuotedString(Cursor&, std::span<const StringCharType> rest, unsigned reservation);
-    template<HasGap hasGap> bool writeListedFields(Cursor&, JSObject&, std::span<const AOT::FieldAsProperty>, unsigned reservation);
+    struct KnownObject {
+        uint64_t structureAndOrder;
+        const AOT::FieldAsProperty* fields;
+        uint32_t numberOfFields;
+        uint32_t reservation;
+    };
+    static constexpr unsigned numberOfKnownObjectsLog2 = 3;
+    const KnownObject* knownObjectFor(JSObject&);
+    const KnownObject* learnObject(JSObject&, KnownObject&, uint64_t structureAndOrder);
+    Cursor cursorAt(size_t position) { return { buffer() + position, buffer() + m_capacity }; }
+    template<HasGap hasGap> Cursor writeListedFields(Cursor, JSObject&, const KnownObject&);
+    Cursor writeMember(Cursor, JSCell&);
+    Cursor writeArrayOfMember(Cursor, JSArray&);
+    Cursor writeArrayOfObjects(Cursor, JSArray&, std::span<const WriteBarrier<Unknown>> elements);
+    Cursor writeElementsInCompiledProgram(Cursor, std::span<const WriteBarrier<Unknown>> elements);
     template<HasGap hasGap> void appendListedFields(JSObject&, std::span<const AOT::FieldAsProperty>);
     bool isMemberWrittenByItsFields(JSObject&);
-    bool writeListedFieldsOfMember(Cursor&, JSObject&, std::span<const AOT::FieldAsProperty>, unsigned reservation);
     void appendElementsInCompiledProgram(std::span<const WriteBarrier<Unknown>> elements);
-    enum class ArrayResult : uint8_t { No, Yes, Failed };
-    ArrayResult writePrimitiveArray(Cursor&, JSArray&);
     bool isCompiledStructureKnown(const JSObject& object) const { return (m_compiledStructuresKnown & knowsCompiledStructure) && object.structureID().bits() == m_compiledStructureWithoutToJSON; }
 #endif
     template<HasGap hasGap> bool appendPreparedObjectKey(const PreparedProperty&, bool& wroteProperty, unsigned newLineAndIndent, unsigned valueCapacity, CharType*& out, unsigned& length, unsigned& capacity);
@@ -1011,6 +1074,7 @@ private:
     // These two fill existing padding, so the members after them keep the offsets that they have without ENABLE(AOT).
     static constexpr uint8_t knowsCompiledStructure = 1;
     static constexpr uint8_t knowsCompiledStructureOfMember = 2;
+    static constexpr uint8_t hasClearedKnownObjects = 4;
     uint8_t m_compiledStructuresKnown { 0 };
     TriState m_datesHaveBuiltinToJSON { TriState::Indeterminate };
 #endif
@@ -1052,6 +1116,9 @@ private:
 #endif
 
     CharType m_buffer[staticBufferSize];
+#if ENABLE(AOT)
+    std::array<KnownObject, 1u << numberOfKnownObjectsLog2> m_knownObjects;
+#endif
 };
 
 #if !FAST_STRINGIFY_LOG_USAGE
@@ -3224,10 +3291,32 @@ bool FastStringifier<CharType, bufferMode>::mayHaveOwnOrInheritedToJSON(JSObject
 struct FieldsWrittenBySlot {
     Latin1Character* next;
     const AOT::FieldAsProperty* firstFieldNotWritten;
+    JSCell* cellNotWritten { nullptr };
 };
 
+static ALWAYS_INLINE Latin1Character* tryAppendPlainString(Latin1Character* next, const Latin1Character* lastEndOfString, const JSString& string)
+{
+    const StringImpl* impl = string.tryGetValueImpl();
+    if (!impl || !impl->is8Bit()) [[unlikely]]
+        return nullptr;
+    const std::span<const Latin1Character> characters = impl->span8();
+    if (next + characters.size() > lastEndOfString) [[unlikely]]
+        return nullptr;
+    *next++ = '"';
+    if (stringCopySameType<Latin1Character, true>(characters, next)) [[unlikely]]
+        return nullptr;
+    next += characters.size();
+    *next++ = '"';
+    return next;
+}
+
+static ALWAYS_INLINE const Latin1Character* lastEndOfStringBefore(const Latin1Character* limit, size_t reservation)
+{
+    return limit - (2 + reservation);
+}
+
 // Writes the members of a compiled object that is not in a stack frame, and stops at the first one that needs more than its slot, its key and the reserved space.
-static ALWAYS_INLINE FieldsWrittenBySlot writeFieldsBySlotInline(Latin1Character* next, const Latin1Character* limit, const JSObject& object, const AOT::FieldAsProperty* field, const AOT::FieldAsProperty* end, size_t reservation)
+static ALWAYS_INLINE FieldsWrittenBySlot writeFieldsBySlotInline(Latin1Character* next, const Latin1Character* lastEndOfString, const JSObject& object, const AOT::FieldAsProperty* field, const AOT::FieldAsProperty* end)
 {
     constexpr size_t blockSize = AOT::FieldAsProperty::jsonKeyBlockSize;
     for (; field != end; ++field) {
@@ -3330,18 +3419,11 @@ static ALWAYS_INLINE FieldsWrittenBySlot writeFieldsBySlotInline(Latin1Character
         }
 
         if (cell->type() != StringType)
-            break;
-        const StringImpl* string = asString(cell)->tryGetValueImpl();
-        if (!string || !string->is8Bit()) [[unlikely]]
-            break;
-        const size_t length = string->length();
-        if (static_cast<size_t>(limit - afterKey) < 1 + length + 1 + reservation) [[unlikely]]
-            break;
-        *afterKey = '"';
-        if (stringCopySameType<Latin1Character, true>(string->span8(), afterKey + 1)) [[unlikely]]
-            break;
-        afterKey[1 + length] = '"';
-        next = afterKey + 1 + length + 1;
+            return { next, field, cell };
+        Latin1Character* afterString = tryAppendPlainString(afterKey, lastEndOfString, *asString(cell));
+        if (!afterString) [[unlikely]]
+            return { next, field };
+        next = afterString;
     }
     return { next, field };
 }
@@ -3355,7 +3437,7 @@ static bool areFieldsPlain(std::span<const AOT::FieldAsProperty> fields)
 }
 
 // writeFieldsBySlotInline() for plain fields: it does not check a field's representation or the length of its key.
-static ALWAYS_INLINE FieldsWrittenBySlot writePlainFieldsInline(Latin1Character* next, const Latin1Character* limit, const JSObject& object, const AOT::FieldAsProperty* field, const AOT::FieldAsProperty* end, size_t reservation)
+static ALWAYS_INLINE FieldsWrittenBySlot writePlainFieldsInline(Latin1Character* next, const Latin1Character* lastEndOfString, const JSObject& object, const AOT::FieldAsProperty* field, const AOT::FieldAsProperty* end)
 {
     for (; field != end; ++field) {
         memcpy(next, field->jsonKey.data(), AOT::FieldAsProperty::jsonKeyBlockSize);
@@ -3366,8 +3448,9 @@ static ALWAYS_INLINE FieldsWrittenBySlot writePlainFieldsInline(Latin1Character*
             continue;
         }
         if (!held.isCell()) {
+            static_assert(JSValue::ValueTrue == (JSValue::ValueFalse | 1));
             if (held.isBoolean())
-                next = AOT::appendJSONBoolean(afterKey, held.isTrue());
+                next = AOT::appendJSONBoolean(afterKey, JSValue::encode(held) & 1);
             else if (held.isDouble())
                 next = AOT::appendJSONNumber(afterKey, held.asDouble());
             else if (held.isNull())
@@ -3381,24 +3464,12 @@ static ALWAYS_INLINE FieldsWrittenBySlot writePlainFieldsInline(Latin1Character*
         JSCell* cell = held.asCell();
         if (cell->type() != StringType)
             return { next, field };
-        const StringImpl* string = asString(cell)->tryGetValueImpl();
-        if (!string || !string->is8Bit()) [[unlikely]]
+        Latin1Character* afterString = tryAppendPlainString(afterKey, lastEndOfString, *asString(cell));
+        if (!afterString) [[unlikely]]
             return { next, field };
-        const size_t length = string->length();
-        if (static_cast<size_t>(limit - afterKey) < 1 + length + 1 + reservation) [[unlikely]]
-            return { next, field };
-        *afterKey = '"';
-        if (stringCopySameType<Latin1Character, true>(string->span8(), afterKey + 1)) [[unlikely]]
-            return { next, field };
-        afterKey[1 + length] = '"';
-        next = afterKey + 1 + length + 1;
+        next = afterString;
     }
     return { next, field };
-}
-
-static NEVER_INLINE FieldsWrittenBySlot writeFieldsBySlot(Latin1Character* next, const Latin1Character* limit, const JSObject& object, const AOT::FieldAsProperty* field, const AOT::FieldAsProperty* end, size_t reservation)
-{
-    return writeFieldsBySlotInline(next, limit, object, field, end, reservation);
 }
 
 struct ElementsWrittenBySlot {
@@ -3415,32 +3486,38 @@ static NEVER_INLINE ElementsWrittenBySlot writeElementsBySlot(Latin1Character* n
     const AOT::FieldAsProperty* const end = first + fields.size();
     const StructureID structureOfKnown = known.structureID();
     const uint32_t orderOfKnown = AOT::PropertyWalk::orderWordWithoutIntegrity(&known);
-    for (; index < length; ++index) {
-        JSValue element = elements[index].get();
+    if (static_cast<size_t>(limit - next) < 1 + reservation) [[unlikely]]
+        return { next, index, false };
+    const Latin1Character* const lastEndOfString = lastEndOfStringBefore(limit, reservation);
+    const WriteBarrier<Unknown>* const endOfElements = elements + length;
+    const WriteBarrier<Unknown>* current = elements + index;
+    bool stoppedAtField = false;
+    for (; current != endOfElements && next <= lastEndOfString + 1; ++current) {
+        JSValue element = current->get();
         if (!element || !element.isCell()) [[unlikely]]
             break;
         // It is treated as an object only after its Structure shows that it is one.
         const JSObject& object = *static_cast<const JSObject*>(element.asCell());
         if (object.structureID() != structureOfKnown || AOT::PropertyWalk::orderWordWithoutIntegrity(&object) != orderOfKnown || AOT::PropertyWalk::isInFrame(&object)) [[unlikely]]
             break;
-        if (static_cast<size_t>(limit - next) < 1 + reservation) [[unlikely]]
-            break;
         *next = ',';
         // Every key starts with a comma. The first comma lands where the opening brace belongs.
         Latin1Character* brace = next + 1;
         FieldsWrittenBySlot written;
         if constexpr (fieldsArePlain)
-            written = writePlainFieldsInline(brace, limit, object, first, end, reservation);
+            written = writePlainFieldsInline(brace, lastEndOfString, object, first, end);
         else
-            written = writeFieldsBySlotInline(brace, limit, object, first, end, reservation);
-        if (written.firstFieldNotWritten != end) [[unlikely]]
-            return { next, index, true };
+            written = writeFieldsBySlotInline(brace, lastEndOfString, object, first, end);
+        if (written.firstFieldNotWritten != end) [[unlikely]] {
+            stoppedAtField = true;
+            break;
+        }
         next = written.next;
         next += next == brace;
         *brace = '{';
         *next++ = '}';
     }
-    return { next, index, false };
+    return { next, static_cast<unsigned>(current - elements), stoppedAtField };
 }
 
 // Space for this many characters after the cursor.
@@ -3495,8 +3572,10 @@ ALWAYS_INLINE bool FastStringifier<CharType, bufferMode>::writeQuotedString(Curs
             isComplete = !stringCopy(string.last(blockSize), cursor.next + length - blockSize);
     }
     if (!isComplete) [[unlikely]] {
-        cursor.next += copied;
-        return writeRestOfQuotedString(cursor, string.subspan(copied), reservation);
+        Cursor rest { cursor.next + copied, cursor.limit };
+        bool isWritten = writeRestOfQuotedString(rest, string.subspan(copied), reservation);
+        cursor = rest;
+        return isWritten;
     }
     if constexpr (sizeof(StringCharType) == 2) {
         if (!m_hasSeenWideString)
@@ -3531,11 +3610,13 @@ NEVER_INLINE bool FastStringifier<CharType, bufferMode>::writeRestOfQuotedString
     return reserve(cursor, reservation);
 }
 
-// Writes a compiled object whose own properties are these fields. Returns false on failure.
+// Writes a compiled object whose own properties are the fields of the known one.
 template<typename CharType, BufferMode bufferMode>
 template<HasGap hasGap>
-ALWAYS_INLINE bool FastStringifier<CharType, bufferMode>::writeListedFields(Cursor& cursor, JSObject& object, std::span<const AOT::FieldAsProperty> fields, unsigned reservation)
+NEVER_INLINE auto FastStringifier<CharType, bufferMode>::writeListedFields(Cursor cursor, JSObject& object, const KnownObject& known) -> Cursor
 {
+    const std::span fields { known.fields, known.numberOfFields };
+    unsigned reservation = known.reservation;
     constexpr bool writesLatin1 = std::same_as<CharType, Latin1Character>;
     constexpr size_t blockSize = AOT::FieldAsProperty::jsonKeyBlockSize;
 
@@ -3561,29 +3642,43 @@ ALWAYS_INLINE bool FastStringifier<CharType, bufferMode>::writeListedFields(Curs
         }
     };
     if (!enterHolder<hasGap>()) [[unlikely]]
-        return false;
+        return { };
     if constexpr (hasGap == HasGap::Yes) {
         // A newline and the indent before each member, a space after its colon, and a newline before the closing brace.
         size_t size = reservation + (fields.size() + 1) * static_cast<size_t>(newLineAndIndentSize() + 1) + std::max<size_t>(maxGapLength, earlierTextCopyGranularity<CharType>);
         if (size > std::numeric_limits<unsigned>::max()) [[unlikely]] {
             recordBufferFull();
-            return false;
+            return { };
         }
         reservation = size;
     }
 
     if (!reserve(cursor, reservation)) [[unlikely]]
-        return false;
+        return { };
     // Every key starts with a comma. The first comma lands where the opening brace belongs, and the brace overwrites it at the end.
     const size_t positionOfBrace = cursor.next - buffer();
     const bool readsSlots = writesLatin1 && hasGap == HasGap::No && !AOT::PropertyWalk::isInFrame(&object);
 
     for (const AOT::FieldAsProperty* current = fields.data(), *end = current + fields.size(); ; ++current) {
+        [[maybe_unused]] JSCell* held = nullptr;
         if constexpr (writesLatin1 && hasGap == HasGap::No) {
             if (readsSlots && current != end) [[likely]] {
-                FieldsWrittenBySlot written = writeFieldsBySlot(cursor.next, cursor.limit, object, current, end, reservation);
+                FieldsWrittenBySlot written = writeFieldsBySlotInline(cursor.next, lastEndOfStringBefore(cursor.limit, reservation), object, current, end);
                 cursor.next = written.next;
                 current = written.firstFieldNotWritten;
+                held = written.cellNotWritten;
+                if (held && (held->type() == CompiledObjectType || held->type() == ArrayType)) {
+                    const size_t positionOfKey = cursor.next - buffer();
+                    if (Cursor behindMember = writeMember({ cursor.next + current->jsonKey.size(), cursor.limit }, *held); behindMember.next) [[likely]] {
+                        cursor = behindMember;
+                        if (!reserve(cursor, reservation)) [[unlikely]]
+                            return { };
+                        continue;
+                    }
+                    if (haveFailure()) [[unlikely]]
+                        return { };
+                    cursor = cursorAt(positionOfKey);
+                }
             }
         }
         if (current == end)
@@ -3592,7 +3687,7 @@ ALWAYS_INLINE bool FastStringifier<CharType, bufferMode>::writeListedFields(Curs
         auto key = field.jsonKey;
         if (key.empty()) [[unlikely]] {
             recordFailure("16-bit property name"_s);
-            return false;
+            return { };
         }
         // A position, not a pointer: making room for a string may move the buffer.
         const size_t positionOfMember = cursor.next - buffer();
@@ -3620,7 +3715,9 @@ ALWAYS_INLINE bool FastStringifier<CharType, bufferMode>::writeListedFields(Curs
         };
 
         JSValue value;
-        if constexpr (writesLatin1) {
+        if (held)
+            value = held;
+        else if constexpr (writesLatin1) {
             AOT::PropertyWalk::readListedFieldUnboxed(&object, field, [&](auto unboxed) ALWAYS_INLINE_LAMBDA {
                 using Unboxed = decltype(unboxed);
                 if constexpr (std::same_as<Unboxed, JSValue>)
@@ -3656,7 +3753,7 @@ ALWAYS_INLINE bool FastStringifier<CharType, bufferMode>::writeListedFields(Curs
                     else
                         isWritten = string->is8Bit() ? writeQuotedString(cursor, string->span8(), reservation) : writeQuotedString(cursor, string->span16(), reservation);
                     if (!isWritten) [[unlikely]]
-                        return false;
+                        return { };
                     continue;
                 }
             } else if (type == SymbolType)
@@ -3664,38 +3761,25 @@ ALWAYS_INLINE bool FastStringifier<CharType, bufferMode>::writeListedFields(Curs
             else if (isFunctionType(type)) {
                 if (mayHaveOwnOrInheritedToJSON(*asObject(&cell))) [[unlikely]] {
                     recordFailure("function may have toJSON"_s);
-                    return false;
+                    return { };
                 }
                 continue;
             } else if constexpr (writesLatin1 && hasGap == HasGap::No) {
-                if (type == ArrayType) {
+                if (!held && (type == ArrayType || type == CompiledObjectType)) {
                     appendKey();
-                    switch (writePrimitiveArray(cursor, *asArray(&cell))) {
-                    case ArrayResult::Yes:
+                    if (Cursor behindMember = writeMember(cursor, cell); behindMember.next) {
+                        cursor = behindMember;
                         if (!reserve(cursor, reservation)) [[unlikely]]
-                            return false;
+                            return { };
                         continue;
-                    case ArrayResult::Failed:
-                        return false;
-                    case ArrayResult::No:
-                        cursor.next = buffer() + positionOfMember;
-                        break;
                     }
+                    if (haveFailure()) [[unlikely]]
+                        return { };
+                    cursor = cursorAt(positionOfMember);
                 }
-                // A compiled object that is fully known continues with this cursor.
-                if (type == CompiledObjectType && !AOT::PropertyWalk::hasExtraProperties(asObject(&cell))) {
-                    if (!isMemberWrittenByItsFields(*asObject(&cell))) [[unlikely]] {
-                        recordFailure("compiled object that is callable, has a prototype of its own or static properties that are not made yet, or may have toJSON"_s);
-                        return false;
-                    }
-                    auto fieldsOfMember = AOT::PropertyWalk::fieldsInKeyOrder(asObject(&cell));
-                    auto reservationOfMember = fieldsOfMember ? reservationFor(*fieldsOfMember) : std::nullopt;
-                    if (reservationOfMember) [[likely]] {
-                        appendKey();
-                        if (!writeListedFieldsOfMember(cursor, *asObject(&cell), *fieldsOfMember, *reservationOfMember) || !reserve(cursor, reservation)) [[unlikely]]
-                            return false;
-                        continue;
-                    }
+                if (type == CompiledObjectType && !AOT::PropertyWalk::hasExtraProperties(asObject(&cell)) && !isMemberWrittenByItsFields(*asObject(&cell))) [[unlikely]] {
+                    recordFailure("compiled object that is callable, has a prototype of its own or static properties that are not made yet, or may have toJSON"_s);
+                    return { };
                 }
             }
         } else {
@@ -3728,10 +3812,10 @@ ALWAYS_INLINE bool FastStringifier<CharType, bufferMode>::writeListedFields(Curs
         publishLength(cursor);
         append<hasGap>(value);
         if (haveFailure()) [[unlikely]]
-            return false;
+            return { };
         cursor = cursorAtEnd();
         if (!reserve(cursor, reservation)) [[unlikely]]
-            return false;
+            return { };
     }
 
     CharType* brace = buffer() + positionOfBrace;
@@ -3743,40 +3827,60 @@ ALWAYS_INLINE bool FastStringifier<CharType, bufferMode>::writeListedFields(Curs
     cursor.next += cursor.next == brace;
     *brace = '{';
     *cursor.next++ = '}';
-    return true;
+    return cursor;
 }
 
-// Writes an array of strings, numbers, booleans, null and undefined. Writes nothing if there are other elements, or strings that cannot be copied verbatim.
+// Writes an array of strings, numbers, booleans, null and undefined, or one that begins with an object. Writes nothing if there are other elements, or strings that cannot be copied verbatim.
 template<typename CharType, BufferMode bufferMode>
-NEVER_INLINE auto FastStringifier<CharType, bufferMode>::writePrimitiveArray(Cursor& cursor, JSArray& array) -> ArrayResult
+NEVER_INLINE auto FastStringifier<CharType, bufferMode>::writeArrayOfMember(Cursor cursor, JSArray& array) -> Cursor
 {
     if constexpr (std::same_as<CharType, Latin1Character>) {
-        // appendArray() checks the prototype of arrays at the first array.
-        if (!m_checkedArrayPrototype || !m_globalObject.isOriginalArrayStructure(array.structure()))
-            return ArrayResult::No;
+        if (!m_globalObject.isOriginalArrayStructure(array.structure()))
+            return { };
+        if (!m_checkedArrayPrototype) {
+            if (mayHaveToJSON(*m_globalObject.arrayPrototype())) [[unlikely]] {
+                recordFailure("array prototype may have toJSON"_s);
+                return { };
+            }
+            m_checkedArrayPrototype = true;
+        }
         IndexingType indexingType = array.indexingType();
         if (!hasInt32(indexingType) && !hasContiguous(indexingType))
-            return ArrayResult::No;
+            return { };
         auto* butterfly = array.butterfly();
         const unsigned length = butterfly->publicLength();
         if (length > butterfly->vectorLength()) [[unlikely]]
-            return ArrayResult::No;
+            return { };
 
         // A comma, a non-string value and the closing bracket.
         constexpr size_t maxShortElementLength = 1 + std::max<size_t>(AOT::maxJSONNumberLength, maxInt32StringLength) + 1;
         auto elements = butterfly->contiguous();
-        const size_t arrayOffset = cursor.next - buffer();
+        if (JSValue first = length ? elements.at(&array, 0).get() : JSValue(); first && first.isCell()) {
+            JSType type = first.asCell()->type();
+            if (type == CompiledObjectType || type == ArrayType)
+                return writeArrayOfObjects(cursor, array, std::span { elements.data(), length });
+            if (type != StringType) {
+                if (isStackExhausted()) [[unlikely]] {
+                    if (!hasStackSpaceAtWatchedLevel(&array, currentStackPointer()))
+                        return { };
+                }
+                publishLength(cursor);
+                appendContiguousArray<HasGap::No>(std::span { elements.data(), length });
+                if (haveFailure()) [[unlikely]]
+                    return { };
+                return cursorAtEnd();
+            }
+        }
         if (!enterHolder<HasGap::No>() || !reserve(cursor, 2)) [[unlikely]]
-            return ArrayResult::Failed;
+            return { };
         auto rollBack = [&] {
             leaveHolder<HasGap::No>();
-            cursor.next = buffer() + arrayOffset;
-            return ArrayResult::No;
+            return Cursor { };
         };
         *cursor.next++ = '[';
         for (unsigned i = 0; i < length; ++i) {
             if (!reserve(cursor, maxShortElementLength)) [[unlikely]]
-                return ArrayResult::Failed;
+                return { };
             if (i)
                 *cursor.next++ = ',';
             JSValue element = elements.at(&array, i).get();
@@ -3794,7 +3898,7 @@ NEVER_INLINE auto FastStringifier<CharType, bufferMode>::writePrimitiveArray(Cur
                     return rollBack();
                 const size_t stringLength = string->length();
                 if (!reserve(cursor, 1 + stringLength + 1 + 1)) [[unlikely]]
-                    return ArrayResult::Failed;
+                    return { };
                 *cursor.next = '"';
                 if (stringCopySameType<CharType, true>(string->span8(), cursor.next + 1)) [[unlikely]]
                     return rollBack();
@@ -3813,11 +3917,11 @@ NEVER_INLINE auto FastStringifier<CharType, bufferMode>::writePrimitiveArray(Cur
         }
         *cursor.next++ = ']';
         leaveHolder<HasGap::No>();
-        return ArrayResult::Yes;
+        return cursor;
     } else {
         UNUSED_PARAM(cursor);
         UNUSED_PARAM(array);
-        return ArrayResult::No;
+        return { };
     }
 }
 
@@ -3843,14 +3947,74 @@ ALWAYS_INLINE bool FastStringifier<CharType, bufferMode>::isMemberWrittenByItsFi
 }
 
 template<typename CharType, BufferMode bufferMode>
-NEVER_INLINE bool FastStringifier<CharType, bufferMode>::writeListedFieldsOfMember(Cursor& cursor, JSObject& object, std::span<const AOT::FieldAsProperty> fields, unsigned reservation)
+ALWAYS_INLINE auto FastStringifier<CharType, bufferMode>::knownObjectFor(JSObject& object) -> const KnownObject*
 {
+    if (!(m_compiledStructuresKnown & hasClearedKnownObjects)) [[unlikely]] {
+        for (auto& known : m_knownObjects)
+            known.structureAndOrder = 0;
+        m_compiledStructuresKnown |= hasClearedKnownObjects;
+    }
+    const uint32_t bits = object.structureID().bits();
+    const uint64_t structureAndOrder = static_cast<uint64_t>(bits) << 32 | AOT::PropertyWalk::orderWordWithoutIntegrity(&object);
+    auto& known = m_knownObjects[(bits * 0x9e3779b9u) >> (32 - numberOfKnownObjectsLog2)];
+    if (known.structureAndOrder == structureAndOrder) [[likely]]
+        return &known;
+    return learnObject(object, known, structureAndOrder);
+}
+
+template<typename CharType, BufferMode bufferMode>
+NEVER_INLINE auto FastStringifier<CharType, bufferMode>::learnObject(JSObject& object, KnownObject& known, uint64_t structureAndOrder) -> const KnownObject*
+{
+    if (AOT::PropertyWalk::hasExtraProperties(&object) || !isMemberWrittenByItsFields(object)) [[unlikely]]
+        return nullptr;
+    const bool isKnownMemberStructure = (m_compiledStructuresKnown & knowsCompiledStructureOfMember) && object.structureID().bits() == m_compiledStructureOfMemberWithoutToJSON;
+    if (!isKnownMemberStructure && !isCompiledStructureKnown(object)) [[unlikely]]
+        return nullptr;
+    auto fields = AOT::PropertyWalk::fieldsInKeyOrder(&object);
+    auto reservation = fields ? reservationFor(*fields) : std::nullopt;
+    if (!reservation) [[unlikely]]
+        return nullptr;
+    known = { structureAndOrder, fields->data(), static_cast<uint32_t>(fields->size()), *reservation };
+    return &known;
+}
+
+template<typename CharType, BufferMode bufferMode>
+ALWAYS_INLINE auto FastStringifier<CharType, bufferMode>::writeMember(Cursor cursor, JSCell& cell) -> Cursor
+{
+    if (cell.type() == ArrayType)
+        return writeArrayOfMember(cursor, *asArray(&cell));
+    if (cell.type() != CompiledObjectType)
+        return { };
+    JSObject& object = *asObject(&cell);
+    const KnownObject* known = knownObjectFor(object);
+    if (!known) [[unlikely]]
+        return { };
     // Also with a static buffer: it no longer holds fewer characters where less of the stack is left.
     if (isStackExhausted()) [[unlikely]] {
         if (!hasStackSpaceAtWatchedLevel(&object, currentStackPointer()))
-            return false;
+            return { };
     }
-    return writeListedFields<HasGap::No>(cursor, object, fields, reservation);
+    return writeListedFields<HasGap::No>(cursor, object, *known);
+}
+
+template<typename CharType, BufferMode bufferMode>
+NEVER_INLINE auto FastStringifier<CharType, bufferMode>::writeArrayOfObjects(Cursor cursor, JSArray& array, std::span<const WriteBarrier<Unknown>> elements) -> Cursor
+{
+    if (isStackExhausted()) [[unlikely]] {
+        if (!hasStackSpaceAtWatchedLevel(&array, currentStackPointer()))
+            return { };
+    }
+    if (!enterHolder<HasGap::No>() || !reserve(cursor, 1)) [[unlikely]]
+        return { };
+    *cursor.next++ = '[';
+    cursor = writeElementsInCompiledProgram(cursor, elements);
+    if (!cursor.next) [[unlikely]]
+        return { };
+    leaveHolder<HasGap::No>();
+    if (!reserve(cursor, 1)) [[unlikely]]
+        return { };
+    *cursor.next++ = ']';
+    return cursor;
 }
 
 template<typename CharType, BufferMode bufferMode>
@@ -3862,8 +4026,8 @@ NEVER_INLINE void FastStringifier<CharType, bufferMode>::appendListedFields(JSOb
         recordFailure("long property names"_s);
         return;
     }
-    Cursor cursor = cursorAtEnd();
-    if (writeListedFields<hasGap>(cursor, object, fields, *reservation)) [[likely]]
+    const KnownObject known { 0, fields.data(), static_cast<uint32_t>(fields.size()), *reservation };
+    if (Cursor cursor = writeListedFields<hasGap>(cursorAtEnd(), object, known); cursor.next) [[likely]]
         publishLength(cursor);
 }
 
@@ -3871,7 +4035,6 @@ NEVER_INLINE void FastStringifier<CharType, bufferMode>::appendListedFields(JSOb
 template<typename CharType, BufferMode bufferMode>
 NEVER_INLINE void FastStringifier<CharType, bufferMode>::appendElementsInCompiledProgram(std::span<const WriteBarrier<Unknown>> elements)
 {
-    unsigned length = elements.size();
     if constexpr (growsBuffer) {
         if (std::bit_cast<uint8_t*>(currentStackPointer()) < m_stackLimit) [[unlikely]] {
             // Whoever called appendContiguousArray() has already reported the array.
@@ -3880,17 +4043,24 @@ NEVER_INLINE void FastStringifier<CharType, bufferMode>::appendElementsInCompile
         }
     }
 
+    if (Cursor cursor = writeElementsInCompiledProgram(cursorAtEnd(), elements); cursor.next) [[likely]]
+        publishLength(cursor);
+}
+
+template<typename CharType, BufferMode bufferMode>
+NEVER_INLINE auto FastStringifier<CharType, bufferMode>::writeElementsInCompiledProgram(Cursor cursor, std::span<const WriteBarrier<Unknown>> elements) -> Cursor
+{
+    const unsigned length = elements.size();
     const JSObject* known = nullptr;
-    std::span<const AOT::FieldAsProperty> fields;
-    unsigned reservation = 0;
+    KnownObject knownObject { };
     bool fieldsArePlain = false;
-    Cursor cursor = cursorAtEnd();
     bool writesElementsBySlot = std::same_as<CharType, Latin1Character>;
     for (unsigned i = 0; i < length; ++i) {
         if constexpr (std::same_as<CharType, Latin1Character>) {
             if (known && writesElementsBySlot) {
-                ElementsWrittenBySlot written = fieldsArePlain ? writeElementsBySlot<true>(cursor.next, cursor.limit, elements.data(), i, length, *known, fields, reservation)
-                    : writeElementsBySlot<false>(cursor.next, cursor.limit, elements.data(), i, length, *known, fields, reservation);
+                const std::span fields { knownObject.fields, knownObject.numberOfFields };
+                ElementsWrittenBySlot written = fieldsArePlain ? writeElementsBySlot<true>(cursor.next, cursor.limit, elements.data(), i, length, *known, fields, knownObject.reservation)
+                    : writeElementsBySlot<false>(cursor.next, cursor.limit, elements.data(), i, length, *known, fields, knownObject.reservation);
                 cursor.next = written.next;
                 i = written.firstElementNotWritten;
                 writesElementsBySlot = !written.stoppedAtField;
@@ -3901,48 +4071,66 @@ NEVER_INLINE void FastStringifier<CharType, bufferMode>::appendElementsInCompile
         JSValue element = elements[i].get();
         if (!element) [[unlikely]] {
             recordFailure("!canGetIndexQuickly"_s);
-            return;
+            return { };
         }
-        if (known && element.isCell() && element.asCell()->type() == CompiledObjectType && AOT::PropertyWalk::haveSameFieldsInKeyOrder(known, asObject(element.asCell()))) [[likely]] {
-            if constexpr (growsBuffer) {
-                if (std::bit_cast<uint8_t*>(currentStackPointer()) < m_stackLimit) [[unlikely]] {
-                    if (!hasStackSpaceAtWatchedLevel(element, currentStackPointer()))
-                        return;
+        if (element.isCell() && element.asCell()->type() == CompiledObjectType) [[likely]] {
+            JSObject& object = *asObject(element.asCell());
+            if (!known || !AOT::PropertyWalk::haveSameFieldsInKeyOrder(known, &object)) {
+                known = nullptr;
+                if (const KnownObject* found = knownObjectFor(object)) [[likely]] {
+                    known = &object;
+                    knownObject = *found;
+                    if constexpr (std::same_as<CharType, Latin1Character>) {
+                        if (writesElementsBySlot && i + 1 < length)
+                            fieldsArePlain = areFieldsPlain({ knownObject.fields, knownObject.numberOfFields });
+                    }
                 }
             }
-            // The previous element's reservation has space for the comma.
-            *cursor.next++ = ',';
-            if (!writeListedFields<HasGap::No>(cursor, *asObject(element.asCell()), fields, reservation)) [[unlikely]]
-                return;
-            continue;
+            if (known) [[likely]] {
+                if constexpr (growsBuffer) {
+                    if (isStackExhausted()) [[unlikely]] {
+                        if (!hasStackSpaceAtWatchedLevel(element, currentStackPointer()))
+                            return { };
+                    }
+                }
+                if (i) {
+                    if (!reserve(cursor, 1)) [[unlikely]]
+                        return { };
+                    *cursor.next++ = ',';
+                }
+                cursor = writeListedFields<HasGap::No>(cursor, object, knownObject);
+                if (!cursor.next) [[unlikely]]
+                    return { };
+                continue;
+            }
         }
 
         if (!reserve(cursor, 1)) [[unlikely]]
-            return;
+            return { };
         if (i)
             *cursor.next++ = ',';
+        if (element.isCell() && element.asCell()->type() == ArrayType) {
+            const size_t positionOfElement = cursor.next - buffer();
+            if (Cursor behindElement = writeArrayOfMember(cursor, *asArray(element.asCell())); behindElement.next) {
+                cursor = behindElement;
+                known = nullptr;
+                continue;
+            }
+            if (haveFailure()) [[unlikely]]
+                return { };
+            cursor = cursorAt(positionOfElement);
+        }
         publishLength(cursor);
         append<HasGap::No>(element.isUndefined() ? jsNull() : element);
         if (haveFailure()) [[unlikely]]
-            return;
+            return { };
         cursor = cursorAtEnd();
         if (!reserve(cursor, 1)) [[unlikely]]
-            return;
+            return { };
 
         known = nullptr;
-        if (element.isCell() && element.asCell()->type() == CompiledObjectType && isCompiledStructureKnown(*asObject(element.asCell()))) {
-            if (auto listed = AOT::PropertyWalk::fieldsInKeyOrder(asObject(element.asCell()))) {
-                if (auto size = reservationFor(*listed)) {
-                    known = asObject(element.asCell());
-                    fields = *listed;
-                    reservation = *size;
-                    if constexpr (std::same_as<CharType, Latin1Character>)
-                        fieldsArePlain = areFieldsPlain(fields);
-                }
-            }
-        }
     }
-    publishLength(cursor);
+    return cursor;
 }
 #endif
 
@@ -4081,6 +4269,35 @@ static bool recentResultsOverflowedStaticBuffer(VM& vm)
     return smallerRecentDynamicBufferLength(dynamicBufferLengths<Latin1Character>(vm)) > FastStringifier<Latin1Character, BufferMode::StaticBuffer>::staticBufferSize;
 }
 
+static bool fastCasesWriteWithoutToJSON(JSValue value)
+{
+    if (!value.isObject())
+        return true;
+    const JSType type = asObject(value)->type();
+    return type == CompiledObjectType || type == FinalObjectType || type == ArrayType;
+}
+
+static NEVER_INLINE String stringifyBehindFastCases(JSGlobalObject& globalObject, JSValue value, JSValue replacer, JSValue space)
+{
+    VM& vm = globalObject.vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    if (!value.isObject() || replacer.isObject() || space.isObject())
+        RELEASE_AND_RETURN(scope, Stringifier::stringify(globalObject, value, replacer, space));
+
+    JSValue answer = Stringifier::toJSON(&globalObject, value, PropertyNameForFunctionCall { vm.propertyNames->emptyIdentifier.impl() });
+    RETURN_IF_EXCEPTION(scope, { });
+    if (answer != value && fastCasesWriteWithoutToJSON(answer) && std::bit_cast<uint8_t*>(currentStackPointer()) >= std::bit_cast<uint8_t*>(vm.softStackLimit())) {
+        std::optional<FailureReason> failureReason;
+        if (stringifyHints.isWideInStaticBuffer)
+            failureReason = FailureReason::Found16BitEarly;
+        else if (String result = FastStringifier<Latin1Character, BufferMode::StaticBuffer>::stringify(globalObject, answer, replacer, space, failureReason); !result.isNull())
+            return result;
+        if (String result = stringifyAfterFirstFastCaseFailed(globalObject, answer, replacer, space, failureReason); !result.isNull())
+            return result;
+    }
+    RELEASE_AND_RETURN(scope, Stringifier::stringify(globalObject, answer, replacer, space, Stringifier::ToJSONOfRoot::WasCalled));
+}
+
 static NEVER_INLINE String stringify(JSGlobalObject& globalObject, JSValue value, JSValue replacer, JSValue space)
 {
     // Nothing is written for undefined, and without an object among the other arguments no code runs that could tell.
@@ -4127,7 +4344,7 @@ static NEVER_INLINE String stringify(JSGlobalObject& globalObject, JSValue value
     if (vm.hasCompiledCode()) [[unlikely]]
         AOT::countEvent(vm, AOT::RuntimeCounterID::JSONStringifySlowPaths);
 #endif
-    String result = Stringifier::stringify(globalObject, value, replacer, space);
+    String result = stringifyBehindFastCases(globalObject, value, replacer, space);
 #if FAST_STRINGIFY_LOG_USAGE
     if (!result.isNull())
         dataLogLn("Not fastStringify: ", result);

@@ -16,6 +16,7 @@
 #include "AOTWalkNotes.h"
 #include <algorithm>
 #include <array>
+#include <functional>
 #include <optional>
 #include <tuple>
 #include <utility>
@@ -640,6 +641,138 @@ static Vector<Wire::AccessCountRecord> countExplainedAccesses(const Typed::Progr
     return counts;
 }
 
+static Wire::KnowledgeLevel levelOfRank(uint8_t rank)
+{
+    return !rank ? Wire::KnowledgeLevel::Unknown : rank < 4 ? Wire::KnowledgeLevel::Expected : Wire::KnowledgeLevel::Proven;
+}
+
+static Vector<Wire::AccessCountRecord> countNotes(const Typed::Program& program, std::span<Vector<Typed::CountedNote>> notesOfThreads, const ParallelLoops& loops)
+{
+    using Typed::CountedNote;
+    size_t numberOfFunctions = program.functions.size();
+    size_t numberOfRanges = numberOfRangesOfIndices(numberOfFunctions);
+
+    struct NotesByRange {
+        Vector<CountedNote> notes;
+        Vector<size_t> endOfRange;
+        std::span<const CountedNote> at(size_t range) const
+        {
+            size_t first = range ? endOfRange[range - 1] : 0;
+            return notes.subspan(first, endOfRange[range] - first);
+        }
+    };
+    Vector<NotesByRange> byRange(notesOfThreads.size());
+    forEachIndexInParallel(loops, static_cast<unsigned>(notesOfThreads.size()), [&](unsigned thread) {
+        Vector<CountedNote> notes = std::exchange(notesOfThreads[thread], { });
+        auto rangeOf = [](const CountedNote& note) { return note.writtenIn.index() / indicesInRangeOfLoop; };
+        Vector<size_t> next;
+        next.fill(0, numberOfRanges + 1);
+        for (const CountedNote& note : notes)
+            ++next[rangeOf(note) + 1];
+        for (size_t range = 1; range < numberOfRanges; ++range)
+            next[range] += next[range - 1];
+        Vector<CountedNote> ordered(notes.size());
+        for (const CountedNote& note : notes)
+            ordered[next[rangeOf(note)]++] = note;
+        next.shrink(numberOfRanges);
+        byRange[thread] = { WTF::move(ordered), WTF::move(next) };
+    });
+
+    Vector<Vector<Wire::AccessCountRecord>> countsOfRanges(numberOfRanges);
+    forEachRangeOfIndicesInParallel(loops, numberOfFunctions, [&](size_t firstFunction, size_t endOfFunctions) {
+        size_t range = firstFunction / indicesInRangeOfLoop;
+        Vector<size_t> next;
+        next.fill(0, endOfFunctions - firstFunction + 1);
+        for (const NotesByRange& notes : byRange) {
+            for (const CountedNote& note : notes.at(range))
+                ++next[note.writtenIn.index() - firstFunction + 1];
+        }
+        for (size_t index = 1; index < next.size(); ++index)
+            next[index] += next[index - 1];
+
+        // A note as a number: its position, what it counts as, its rank, its cost.
+        constexpr uint8_t isTypeTest = 0xff;
+        static_assert(numberOfEnumerators<Wire::AccessKind> <= isTypeTest);
+        Vector<uint64_t> notesByFunction(next.last());
+        for (const NotesByRange& notes : byRange) {
+            for (const CountedNote& note : notes.at(range)) {
+                uint8_t what = note.isTypeTest ? isTypeTest : static_cast<uint8_t>(note.access);
+                notesByFunction[next[note.writtenIn.index() - firstFunction]++] = static_cast<uint64_t>(note.position) << 32 | what << 16 | *rankOfExplainedOperation(note.kind) << 8 | static_cast<uint8_t>(note.cost);
+            }
+        }
+
+        Vector<Wire::AccessCountRecord>& counts = countsOfRanges[range];
+        size_t end = 0;
+        for (size_t function = firstFunction; function < endOfFunctions; ++function) {
+            size_t first = std::exchange(end, next[function - firstFunction]);
+            std::span<uint64_t> rest = notesByFunction.mutableSpan().subspan(first, end - first);
+            if (rest.empty())
+                continue;
+            std::ranges::sort(rest);
+            uint32_t module = program.functions[function].module.index();
+            if (counts.isEmpty() || counts.last().module != module) {
+                Wire::AccessCountRecord record;
+                record.module = module;
+                counts.append(record);
+            }
+            Wire::AccessCountRecord& record = counts.last();
+            while (!rest.empty()) {
+                uint64_t note = rest.front();
+                uint8_t cost = static_cast<uint8_t>(note);
+                size_t numberOfNotes = 1;
+                for (; numberOfNotes < rest.size() && rest[numberOfNotes] >> 16 == note >> 16; ++numberOfNotes)
+                    cost = std::min(cost, static_cast<uint8_t>(rest[numberOfNotes]));
+                rest = rest.subspan(numberOfNotes);
+
+                uint8_t what = static_cast<uint8_t>(note >> 16);
+                if (what == isTypeTest) {
+                    ++record.typeTests;
+                    continue;
+                }
+                auto* countsByLevel = countersOfExplainedAccess(record, static_cast<Wire::AccessKind>(what));
+                ++(*countsByLevel)[static_cast<size_t>(levelOfRank(static_cast<uint8_t>(note >> 8)))];
+                if (countsByLevel == &record.accesses)
+                    ++record.accessCosts[cost];
+            }
+        }
+    });
+
+    Vector<Wire::AccessCountRecord> counts(program.modules.size(), [](size_t module) {
+        Wire::AccessCountRecord record;
+        record.module = static_cast<uint32_t>(module);
+        return record;
+    });
+    auto add = [](auto& to, const auto& from) {
+        std::ranges::transform(to, from, to.begin(), std::plus { });
+    };
+    BitVector isCounted(counts.size());
+    for (const Vector<Wire::AccessCountRecord>& countsOfRange : countsOfRanges) {
+        for (const Wire::AccessCountRecord& record : countsOfRange) {
+            isCounted.set(record.module);
+            add(counts[record.module].accesses, record.accesses);
+            add(counts[record.module].calls, record.calls);
+            add(counts[record.module].accessCosts, record.accessCosts);
+            counts[record.module].typeTests += record.typeTests;
+        }
+    }
+    counts.removeAllMatching([&](const Wire::AccessCountRecord& record) {
+        return !isCounted.get(record.module);
+    });
+    return counts;
+}
+
+static void writeAccessCounts(std::span<const Wire::AccessCountRecord> counts, BuildContext& build, CompileOutput& output)
+{
+    for (const Wire::AccessCountRecord& record : counts) {
+        build.statistics().count(StatisticID::AccessesUnknown, record.accesses[static_cast<size_t>(Wire::KnowledgeLevel::Unknown)]);
+        build.statistics().count(StatisticID::AccessesGuarded, record.accesses[static_cast<size_t>(Wire::KnowledgeLevel::Expected)]);
+        build.statistics().count(StatisticID::AccessesProven, record.accesses[static_cast<size_t>(Wire::KnowledgeLevel::Proven)]);
+        build.statistics().count(StatisticID::IndirectCalls, record.calls[static_cast<size_t>(Wire::KnowledgeLevel::Unknown)]);
+        build.statistics().count(StatisticID::DirectCalls, record.calls[static_cast<size_t>(Wire::KnowledgeLevel::Expected)] + record.calls[static_cast<size_t>(Wire::KnowledgeLevel::Proven)]);
+    }
+    output.setRecords(Wire::ResultSection::AccessCounts, counts);
+}
+
 static Vector<Wire::AllocationRemarkRecord> explainAllocations(const Typed::Program& program, std::span<const Typed::WalkNotes> units, const ParallelLoops& loops, CompileOutput& output)
 {
     Vector<PlacedExplainNote> notes = placeExplainNotes(program, units, NotesToExplain::Objects, loops);
@@ -707,7 +840,7 @@ static void writeExplainedLayoutNames(const Typed::Program& program, const BitVe
     output.setRecords(Wire::ResultSection::LayoutNames, records.span());
 }
 
-void writeExplainSections(const Typed::Program& program, std::span<const Typed::WalkNotes> units, const Typed::TypeOrigins* origins, BuildContext& build, CompileOutput& output)
+void writeExplainSections(const Typed::Program& program, std::span<const Typed::WalkNotes> units, std::span<Vector<Typed::CountedNote>> countedNotes, const Typed::TypeOrigins* origins, BuildContext& build, CompileOutput& output)
 {
     Wire::ReportSet reports = build.options().reports;
     bool explainsFlow = hasFlag(reports, Wire::ReportSet::Flow);
@@ -717,6 +850,10 @@ void writeExplainSections(const Typed::Program& program, std::span<const Typed::
         return;
 
     const ParallelLoops& loops = build.parallelLoops();
+    if (countsAccesses && !explainsFlow && !explainsAllocations) {
+        writeAccessCounts(countNotes(program, countedNotes, loops).span(), build, output);
+        return;
+    }
     NamesInExplainRecords names(program);
 
     if (explainsFlow || countsAccesses) {
@@ -731,14 +868,7 @@ void writeExplainSections(const Typed::Program& program, std::span<const Typed::
         Vector<Wire::TypeTestRecord> typeTests = explainTypeTests(program, units, loops);
         if (countsAccesses) {
             Vector<Wire::AccessCountRecord> counts = countExplainedAccesses(program, accesses.span(), typeTests.span());
-            for (const Wire::AccessCountRecord& record : counts) {
-                build.statistics().count(StatisticID::AccessesUnknown, record.accesses[static_cast<size_t>(Wire::KnowledgeLevel::Unknown)]);
-                build.statistics().count(StatisticID::AccessesGuarded, record.accesses[static_cast<size_t>(Wire::KnowledgeLevel::Expected)]);
-                build.statistics().count(StatisticID::AccessesProven, record.accesses[static_cast<size_t>(Wire::KnowledgeLevel::Proven)]);
-                build.statistics().count(StatisticID::IndirectCalls, record.calls[static_cast<size_t>(Wire::KnowledgeLevel::Unknown)]);
-                build.statistics().count(StatisticID::DirectCalls, record.calls[static_cast<size_t>(Wire::KnowledgeLevel::Expected)] + record.calls[static_cast<size_t>(Wire::KnowledgeLevel::Proven)]);
-            }
-            output.setRecords(Wire::ResultSection::AccessCounts, counts.span());
+            writeAccessCounts(counts.span(), build, output);
         }
         if (explainsFlow) {
             for (const Wire::AccessRecord& record : accesses) {

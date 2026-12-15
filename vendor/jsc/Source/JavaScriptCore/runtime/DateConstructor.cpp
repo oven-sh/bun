@@ -22,6 +22,7 @@
 #include "config.h"
 #include "DateConstructor.h"
 
+#include "AOTRemovableFeature.h"
 #include "DateConversion.h"
 #include "DateInstance.h"
 #include "DatePrototype.h"
@@ -97,6 +98,15 @@ static double millisecondsFromComponents(JSGlobalObject* globalObject, const Arg
     return timeClip(vm.dateCache.localTimeToMS(time, timeType));
 }
 
+static NEVER_INLINE JSObject* createDateForSubclass(JSGlobalObject* globalObject, JSObject* newTarget, double value)
+{
+    VM& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    Structure* dateStructure = JSC_GET_DERIVED_STRUCTURE(vm, dateStructure, newTarget, globalObject->dateConstructor());
+    RETURN_IF_EXCEPTION(scope, nullptr);
+    return callRemovable<RemovableFeature::Date, RemovedFeatureStub::Abort, static_cast<DateInstance* (*)(VM&, Structure*, double)>(&DateInstance::create)>(vm, dateStructure, value);
+}
+
 // ECMA 15.9.3
 JSObject* constructDate(JSGlobalObject* globalObject, JSValue newTarget, const ArgList& args)
 {
@@ -131,15 +141,10 @@ JSObject* constructDate(JSGlobalObject* globalObject, JSValue newTarget, const A
         RETURN_IF_EXCEPTION(scope, nullptr);
     }
 
-    Structure* dateStructure = nullptr;
-    if (!newTarget)
-        dateStructure = globalObject->dateStructure();
-    else {
-        dateStructure = JSC_GET_DERIVED_STRUCTURE(vm, dateStructure, asObject(newTarget), globalObject->dateConstructor());
-        RETURN_IF_EXCEPTION(scope, nullptr);
-    }
+    if (!newTarget || newTarget == globalObject->dateConstructor()) [[likely]]
+        return DateInstance::createInline(vm, globalObject->dateStructure(), value);
 
-    return DateInstance::create(vm, dateStructure, value);
+    RELEASE_AND_RETURN(scope, createDateForSubclass(globalObject, asObject(newTarget), value));
 }
     
 JSC_DEFINE_HOST_FUNCTION(constructWithDateConstructor, (JSGlobalObject* globalObject, CallFrame* callFrame))

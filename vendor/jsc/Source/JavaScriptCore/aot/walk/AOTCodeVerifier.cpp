@@ -28,6 +28,8 @@
 #include "AOTWalk.h"
 #include "AOTWalkNumberGuesses.h"
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <utility>
 #include <wtf/BitVector.h>
 #include <wtf/HashMap.h>
@@ -108,12 +110,14 @@ private:
 
     bool isRecord(ValueID id) const { return id && id.index() < m_code.numberOfValues(); }
     bool isBlock(BlockID id) const { return id && id.index() < m_code.numberOfBlocks(); }
-    std::span<const ValueID> operationsOf(BlockID) const;
+    ALWAYS_INLINE std::span<const ValueID> operationsOf(BlockID) const;
     std::span<const EdgeID> incomingEdgesOf(BlockID) const;
 
     static uint32_t headOf(BlockID block) { return block.index() * 2; }
     static uint32_t tailOf(BlockID block) { return block.index() * 2 + 1; }
     static bool isTail(uint32_t node) { return node & 1; }
+    // Only a block under a handler is left in two places.
+    bool hasTail(BlockID block) const { return !!m_code.handlerOf(block); }
     uint32_t root() const { return m_code.numberOfBlocks() * 2; }
     uint32_t numberOfSuccessorsOf(uint32_t node) const;
     uint32_t successorOf(uint32_t node, uint32_t index) const;
@@ -139,6 +143,7 @@ private:
     const DataNode::Array* findWrittenDataShownOf(ValueID cell, BlockID);
     std::optional<Vector<ValueID>> m_testsForWrittenData;
 
+    ALWAYS_INLINE void noteOperation(const Operation&);
     void listRecords();
     void verifyEdges();
     void verifyEntries();
@@ -194,11 +199,13 @@ private:
     static bool hasOnlyLowestBitsOfInt32(const Operation& record) { return record.opcode == Opcode::ToInt32 && record.givesOnlyLowestBits(); }
     bool looksOnlyAtLowestBitsOfOperand(const Operation& user, uint32_t operandIndex) const { return user.opcode == Opcode::BitAnd && isMaskOfLowestBitsOfInt32(m_types.at(m_code.at(user.operand(1 - operandIndex)).type)); }
     bool looksOnlyAtLowestBitsOfOperand(const Terminator&, uint32_t) const { return false; }
-    bool isListOfFlatEntries(ValueID) const;
+    bool makesListOfFlatEntries(const Operation&) const;
+    bool isListOfFlatEntries(ValueID id) const { return m_hasListsOfFlatEntries && makesListOfFlatEntries(m_code.at(underlyingCell(id))); }
     static bool readsListOfFlatEntries(const Operation& user) { return user.opcode == Opcode::GetArrayLength || user.opcode == Opcode::GetArrayElement || cellPreservingOpcodes.contains(user.opcode); }
     static bool readsListOfFlatEntries(const Terminator&) { return false; }
     static ValueID valueOwnedBy(const Terminator&);
     static size_t numberOfWrittenCasesOf(const Terminator&);
+    static EffectTraits boundOnTraitsOf(Opcode);
     static EffectTraits boundOnTraitsOf(const Operation&);
     static bool handsOperandsToCallee(Opcode);
     static ValueID operandHandedBackBy(const Operation&);
@@ -225,6 +232,10 @@ private:
     String m_failure;
     InternalErrorKind m_kindOfFailure { InternalErrorKind::OpcodeNotInForm };
 
+    OpcodeSet m_opcodes;
+    bool m_hasFrameCells { false };
+    bool m_hasSharedObjects { false };
+    bool m_hasListsOfFlatEntries { false };
     Vector<uint32_t> m_places;
     BitVector m_isOwnedByEnd;
     BitVector m_mayPointIntoFrame;
@@ -267,7 +278,6 @@ String CodeVerifier::run()
         &CodeVerifier::orderNodes,
         &CodeVerifier::listIncomingEdges,
         &CodeVerifier::computeDominators,
-        &CodeVerifier::numberDominatorTree,
         &CodeVerifier::verifyWordsOfRecords,
         &CodeVerifier::noteValuesOwnedByEnds,
         &CodeVerifier::verifyRecords,
@@ -293,7 +303,6 @@ String CodeVerifier::runOnSweptCode()
         &CodeVerifier::orderNodes,
         &CodeVerifier::listIncomingEdges,
         &CodeVerifier::computeDominators,
-        &CodeVerifier::numberDominatorTree,
         &CodeVerifier::verifyWordsOfRecords,
         &CodeVerifier::noteValuesOwnedByEnds,
         &CodeVerifier::verifyRecords,
@@ -356,7 +365,7 @@ void CodeVerifier::fail(BlockID block, ValueID record, ASCIILiteral rule, ValueI
     m_failure = text.toString();
 }
 
-std::span<const ValueID> CodeVerifier::operationsOf(BlockID block) const
+ALWAYS_INLINE std::span<const ValueID> CodeVerifier::operationsOf(BlockID block) const
 {
     uint32_t first = m_firstOperation[block.index()];
     return m_operations.span().subspan(first, m_firstOperation[block.index() + 1] - first);
@@ -366,6 +375,16 @@ std::span<const EdgeID> CodeVerifier::incomingEdgesOf(BlockID block) const
 {
     uint32_t first = m_firstIncomingEdge[block.index()];
     return m_incomingEdges.span().subspan(first, m_firstIncomingEdge[block.index() + 1] - first);
+}
+
+ALWAYS_INLINE void CodeVerifier::noteOperation(const Operation& operation)
+{
+    m_opcodes.add(operation.opcode);
+    m_hasFrameCells |= isFrameCell(operation);
+    if (operation.opcode == Opcode::Data)
+        m_hasSharedObjects |= operation.encoding() == DataEncoding::SharedObject;
+    else if (operation.opcode == Opcode::CallBuiltin)
+        m_hasListsOfFlatEntries |= makesListOfFlatEntries(operation);
 }
 
 void CodeVerifier::listRecords()
@@ -404,7 +423,10 @@ void CodeVerifier::listRecords()
                 return fail(block, id, "the block lists an operation that is none of its own"_s);
             if (std::exchange(m_places[id.index()], ++place) != notListed)
                 return fail(block, id, "the record is listed twice"_s);
-            if (!placeOfFirstThrow && m_code.at(id).traits().mayThrow())
+            const Operation& operation = m_code.at(id);
+            if (static_cast<unsigned>(operation.opcode) < numberOfEnumerators<Opcode>) [[likely]]
+                noteOperation(operation);
+            if (!placeOfFirstThrow && operation.traits().mayThrow())
                 placeOfFirstThrow = place;
         }
         m_placeOfFirstThrow.append(placeOfFirstThrow ? placeOfFirstThrow : place + 1);
@@ -491,9 +513,9 @@ uint32_t CodeVerifier::numberOfSuccessorsOf(uint32_t node) const
     if (node == root())
         return m_entryBlocks.size();
     BlockID block(node / 2);
-    if (isTail(node))
-        return m_code.at(block).hasEnded() ? m_code.at(block).terminator.numberOfEdges : 0;
-    return m_code.handlerOf(block) ? 2 : 1;
+    if (!isTail(node) && hasTail(block))
+        return 2;
+    return m_code.at(block).hasEnded() ? m_code.at(block).terminator.numberOfEdges : 0;
 }
 
 uint32_t CodeVerifier::successorOf(uint32_t node, uint32_t index) const
@@ -501,9 +523,9 @@ uint32_t CodeVerifier::successorOf(uint32_t node, uint32_t index) const
     if (node == root())
         return headOf(m_entryBlocks[index]);
     BlockID block(node / 2);
-    if (isTail(node))
-        return headOf(m_code.at(m_code.at(block).terminator.edge(index)).to);
-    return index ? headOf(m_code.at(m_code.handlerOf(block)).to) : tailOf(block);
+    if (!isTail(node) && hasTail(block))
+        return index ? headOf(m_code.at(m_code.handlerOf(block)).to) : tailOf(block);
+    return headOf(m_code.at(m_code.at(block).terminator.edge(index)).to);
 }
 
 void CodeVerifier::orderNodes()
@@ -568,13 +590,13 @@ void CodeVerifier::listIncomingEdges()
 uint32_t CodeVerifier::nodeThatEdgeLeaves(EdgeID edge) const
 {
     BlockID from = m_code.at(edge).from;
-    return m_code.handlerOf(from) == edge ? headOf(from) : tailOf(from);
+    return hasTail(from) && m_code.handlerOf(from) != edge ? tailOf(from) : headOf(from);
 }
 
 uint32_t CodeVerifier::nodeThatDefines(ValueID id) const
 {
     BlockID block = m_code.blockOf(id);
-    return m_places[id.index()] < m_placeOfFirstThrow[block.index()] ? headOf(block) : tailOf(block);
+    return m_places[id.index()] >= m_placeOfFirstThrow[block.index()] && hasTail(block) ? tailOf(block) : headOf(block);
 }
 
 bool CodeVerifier::dominates(uint32_t dominator, uint32_t node) const
@@ -596,6 +618,11 @@ void CodeVerifier::computeDominators()
         return m_numbers[jump] >= m_numbers[limit] ? jump : m_dominators[node];
     };
 
+    struct RetreatingEdge {
+        uint32_t to;
+        uint32_t from;
+    };
+    Vector<RetreatingEdge, 16> retreatingEdges;
     bool isFirstRound = true;
     for (bool hasChanged = true; hasChanged; isFirstRound = false) {
         hasChanged = false;
@@ -603,8 +630,10 @@ void CodeVerifier::computeDominators()
             ++epoch;
             uint32_t dominator = notReached;
             auto meet = [&](uint32_t predecessor) {
-                if (m_dominators[predecessor] == notReached)
+                if (m_dominators[predecessor] == notReached) {
+                    retreatingEdges.append(RetreatingEdge { node, predecessor });
                     return;
+                }
                 if (dominator == notReached) {
                     dominator = predecessor;
                     return;
@@ -638,7 +667,15 @@ void CodeVerifier::computeDominators()
                     jumps.stop();
             }
         }
+        if (isFirstRound) {
+            numberDominatorTree();
+            // An edge back to what dominates its start changes no dominator.
+            bool isReducible = std::ranges::all_of(retreatingEdges, [&](const RetreatingEdge& edge) { return dominates(edge.to, edge.from); });
+            if (isReducible)
+                return;
+        }
     }
+    numberDominatorTree();
 }
 
 void CodeVerifier::numberDominatorTree()
@@ -682,8 +719,11 @@ bool CodeVerifier::isDefinedWhereBlockMayThrow(ValueID definition, BlockID block
 {
     if (m_code.isConstant(definition))
         return true;
-    if (m_places[definition.index()] == notListed || !isReached(m_code.blockOf(definition)))
+    BlockID home = m_code.blockOf(definition);
+    if (m_places[definition.index()] == notListed || !isReached(home))
         return false;
+    if (home == block)
+        return m_places[definition.index()] < m_placeOfFirstThrow[block.index()];
     return dominates(nodeThatDefines(definition), headOf(block));
 }
 
@@ -818,7 +858,7 @@ bool CodeVerifier::hasLegalForm(const Operation& record) const
         return false;
     if (!hasRegister(record.representation) || record.representation == Representation::RawWord)
         return true;
-    return isLegalRepresentation(m_types.at(record.type), record.representation);
+    return isLegalRepresentation(m_types, record.type, record.representation);
 }
 
 std::optional<uint32_t> CodeVerifier::numberOfResultsGivenBy(const Operation& producer) const
@@ -844,22 +884,38 @@ bool CodeVerifier::holdsNoneOfItsResults(const Operation& producer) const
     return conventions.exists(entered) && conventions.numberOfResults(entered) != 1;
 }
 
-EffectTraits CodeVerifier::boundOnTraitsOf(const Operation& operation)
+EffectTraits CodeVerifier::boundOnTraitsOf(Opcode opcode)
 {
-    Opcode opcode = operation.opcode;
+    // Each thread that asks first finds the same.
+    static constinit std::array<std::atomic<uint16_t>, numberOfEnumerators<Opcode>> known { };
+    static constexpr uint16_t isKnown = 1 << 15;
+    static_assert(EffectTraits::numberOfBits < 15);
+    std::atomic<uint16_t>& bits = known[static_cast<unsigned>(opcode)];
+    if (uint16_t found = bits.load(std::memory_order_relaxed)) [[likely]]
+        return EffectTraits::fromBits(found & ~isKnown);
+
     EffectTraits bound(declaredBoundOf(opcode));
-    if (testsItsOwnGuess(operation))
-        bound |= EffectTraits(declaredBoundOf(*genericOperationOf(opcode)));
     uint32_t numberOfDeclaredOperands = numberOfNamedOperandsOf(opcode) + (hasVariadicOperand(opcode) ? 1 : 0);
     for (uint32_t operandIndex = 0; operandIndex < numberOfDeclaredOperands; ++operandIndex) {
         if (!protocolsOf(opcode, operandIndex).isEmpty() || operandUsesOf(opcode, operandIndex).containsAny({ OperandUse::Calls, OperandUse::CallsPerElement, OperandUse::CallsRepeatedly }))
             bound |= EffectTraits(Effects::unknownCode());
     }
-    if (bound.mayCollect()) {
-        Effects ofFailedAllocation = Effects::none();
-        ofFailedAllocation.mayThrow = ThrowEffect::onlyForLackOfMemory();
-        bound |= EffectTraits(ofFailedAllocation);
-    }
+    bits.store(bound.bits() | isKnown, std::memory_order_relaxed);
+    return bound;
+}
+
+EffectTraits CodeVerifier::boundOnTraitsOf(const Operation& operation)
+{
+    static constexpr EffectTraits ofFailedAllocation = []() consteval {
+        Effects effects = Effects::none();
+        effects.mayThrow = ThrowEffect::onlyForLackOfMemory();
+        return EffectTraits(effects);
+    }();
+    EffectTraits bound = boundOnTraitsOf(operation.opcode);
+    if (testsItsOwnGuess(operation))
+        bound |= EffectTraits(declaredBoundOf(*genericOperationOf(operation.opcode)));
+    if (bound.mayCollect())
+        bound |= ofFailedAllocation;
     return bound;
 }
 
@@ -890,7 +946,7 @@ void CodeVerifier::verifyOperation(BlockID block, uint32_t place, ValueID id, co
         return fail(block, id, "the operation has no emitter"_s);
 
     collectOperands(block, place, id, operation, opcode == Opcode::Narrowed ? operation.testOperand() : ValueID());
-    if (m_code.opcodesOfValues().contains(Opcode::Data))
+    if (m_hasSharedObjects)
         verifySharedObjects(block, id, operation);
     if (hasFailed())
         return;
@@ -1034,10 +1090,9 @@ ValueID CodeVerifier::underlyingCell(ValueID id) const
     return id;
 }
 
-bool CodeVerifier::isListOfFlatEntries(ValueID id) const
+bool CodeVerifier::makesListOfFlatEntries(const Operation& made) const
 {
     const BuiltinTable& table = m_program.builtins();
-    const Operation& made = m_code.at(underlyingCell(id));
     return made.opcode == Opcode::CallBuiltin && table.contains(Builtins::CompilerHelpersOwnEntriesFlat) && table.at(made.overload()).builtin == table.canonicalID(Builtins::CompilerHelpersOwnEntriesFlat);
 }
 
@@ -1479,6 +1534,8 @@ void CodeVerifier::verifyNarrowed(BlockID block, ValueID id, const Operation& na
 
 void CodeVerifier::verifyNarrowedValues()
 {
+    if (!m_opcodes.contains(Opcode::Narrowed))
+        return;
     for (BlockID block : m_reachedBlocks) {
         for (ValueID id : operationsOf(block)) {
             if (m_code.at(id).opcode != Opcode::Narrowed)
@@ -1582,6 +1639,7 @@ bool CodeVerifier::isOperatorSpecializationCheck(ValueID test) const
 
 bool CodeVerifier::failingEdgeLeavesScope(ValueID test) const
 {
+    static constexpr OpcodeSet endsOfEffectsChecks { Opcode::CheckIterationRestart, Opcode::CheckInlineeFallback };
     ValueID value = m_code.at(test).valueOperand();
     bool leavesScope = false;
     for (BlockID block : m_reachedBlocks) {
@@ -1591,7 +1649,7 @@ bool CodeVerifier::failingEdgeLeavesScope(ValueID test) const
         BlockID to = m_code.at(edge).to;
         for (uint32_t step = 0; isDefinedWhereBlockMayThrow(value, to); ++step) {
             const Terminator& end = m_code.at(to).terminator;
-            if (step == m_code.numberOfBlocks() || end.kind != TerminatorKind::Jump || !std::ranges::all_of(operationsOf(to), [&](ValueID id) { return m_code.at(id).traits().isPure(); }))
+            if (step == m_code.numberOfBlocks() || end.kind != TerminatorKind::Jump || !std::ranges::all_of(operationsOf(to), [&](ValueID id) { return m_code.at(id).traits().isPure() || endsOfEffectsChecks.contains(m_code.at(id).opcode); }))
                 return false;
             to = m_code.at(end.next()).to;
         }
@@ -1625,6 +1683,8 @@ bool CodeVerifier::treatsUndefinedAsNaN(ValueID id, const Operation& user, uint3
 
 void CodeVerifier::verifyUsersOfReadNumbers()
 {
+    if (!m_opcodes.contains(Opcode::NumberOrNaN))
+        return;
     Vector<ValueID, 8> numbers;
     for (BlockID block : m_reachedBlocks) {
         for (ValueID id : operationsOf(block)) {
@@ -1720,6 +1780,8 @@ void CodeVerifier::verifyUsersOfReadNumbers()
 
 void CodeVerifier::verifyUsersOfHolesReadAsNaN()
 {
+    if (!m_opcodes.contains(Opcode::GetArrayElement))
+        return;
     bool someHoleIsReadAsNaN = false;
     for (BlockID block : m_reachedBlocks) {
         for (ValueID id : operationsOf(block))
@@ -2178,7 +2240,8 @@ bool CodeVerifier::isAnsweredAt(ValueID test, bool testResult, BlockID block, ui
 
 void CodeVerifier::verifyTestsPassed()
 {
-    if (!m_code.keepsTestsPassed())
+    static constexpr OpcodeSet accesses = arrayAccessOpcodes | OpcodeSet { Opcode::GetTypedArrayElement, Opcode::PutTypedArrayElement, Opcode::ExtendArrayLength, Opcode::ShortenArray };
+    if (!m_code.keepsTestsPassed() || !m_opcodes.intersects(accesses))
         return;
     for (BlockID block : m_reachedBlocks) {
         for (ValueID id : operationsOf(block)) {
@@ -2315,6 +2378,8 @@ void CodeVerifier::verifyTestsPassed()
 void CodeVerifier::verifyLengthsHeldAgainst()
 {
     static constexpr OpcodeSet accessesHeldAgainstLengths { Opcode::GetArrayElement, Opcode::GetTypedArrayElement, Opcode::PutTypedArrayElement, Opcode::IsElementPresent, Opcode::HasArrayElement, Opcode::AppendElement };
+    if (!m_opcodes.intersects(accessesHeldAgainstLengths))
+        return;
     for (BlockID block : m_reachedBlocks) {
         for (ValueID id : operationsOf(block)) {
             const Operation& access = m_code.at(id);
@@ -2374,6 +2439,8 @@ void CodeVerifier::verifyDataViewAccesses()
 void CodeVerifier::verifyKindsOfStorageNamed()
 {
     static constexpr OpcodeSet accessesAtLevels { Opcode::GetArrayElement, Opcode::PutArrayElement, Opcode::HasArrayElement };
+    if (!m_opcodes.intersects(accessesAtLevels) && !m_opcodes.contains(Opcode::PutContiguousIndex))
+        return;
     std::optional<Vector<ValueID, 8>> tests;
     for (BlockID block : m_reachedBlocks) {
         for (ValueID id : operationsOf(block)) {
@@ -2627,6 +2694,9 @@ void CodeVerifier::verifyEnvironmentsHeldByClosuresOfFrame(BlockID block)
 
 void CodeVerifier::verifyFrameCells()
 {
+    static constexpr OpcodeSet opcodesLookedAt { Opcode::NewClosure, Opcode::FlattenString, Opcode::StackStringBuilderBegin };
+    if (!m_hasFrameCells && !m_opcodes.intersects(opcodesLookedAt))
+        return;
     m_mayPointIntoFrame.ensureSize(m_code.numberOfValues());
     bool hasFrameCells = false;
     bool hasClosuresOfFrame = false;

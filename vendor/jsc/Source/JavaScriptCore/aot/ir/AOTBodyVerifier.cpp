@@ -84,6 +84,7 @@ bool verifyBodies(const Program& program, BuildContext& build, BodyIndexTable* t
     constexpr bool leavesLibraryCodeOut = false;
 #endif
     bool comparesIndexes = !tableThatKeepsIndexes || isCheckingBuild || build.validates();
+    bool checksTemplateObjects = comparesIndexes || AOT::hasFlag(build.options().testing, Wire::TestingSwitch::CheckProofsAtRunTime);
     const ParallelLoops& loops = build.parallelLoops();
     ChunksOfIndices division = divideIntoChunks(static_cast<unsigned>(program.functions.size()));
     Vector<Vector<InternalError>> errorsOfChunks(division.size());
@@ -103,6 +104,8 @@ bool verifyBodies(const Program& program, BuildContext& build, BodyIndexTable* t
                 verifier.keepIndexIn(*tableThatKeepsIndexes, worker);
             if (!comparesIndexes)
                 verifier.leaveIndexUncompared();
+            if (!checksTemplateObjects)
+                verifier.leaveTemplateObjectsUnchecked();
             if (!verifier.run())
                 errorsOfChunks[chunk].append(WTF::move(verifier.takeErrors().first()));
         }

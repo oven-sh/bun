@@ -67,6 +67,14 @@ public:
     ModuleKind kindOf(unsigned module) const { return m_nodes[module].data.kind; }
     const ModuleData& data(unsigned module) const { return m_modules[module]; }
     ModuleNumbers linkRequests() const { return { m_linkRequests.span(), m_modules.size() }; }
+    Vector<uint32_t> linkRequestsOf(unsigned module) const
+    {
+        ModuleNumbers list = linkRequests().subspan(data(module).firstLinkRequest, data(module + 1).firstLinkRequest - data(module).firstLinkRequest);
+        Vector<uint32_t> targets;
+        for (uint32_t target : list)
+            targets.append(target);
+        return targets;
+    }
     std::span<const ModuleRequestData> requestsOfAllModules() const { return m_requests.span(); }
     bool resolvesNames(unsigned module) const { return !!m_nodes[module].numberOfRequiredNames; }
 
@@ -454,10 +462,54 @@ static void testLinksOfRandomGraphsGoTheSameWayThroughLeaders()
     AOT_TEST_CHECK(modulesThatOnlyPassOn > 4000 && stepsLeftOut > 4000 && modulesWithNothingToDo > 400 && walksThatBeginBelowLeaders > 400 && leadersThatWentByAllRequests > 400);
 }
 
+static void testLinkRequestsThatEarlierOnesLeadToAreLeftOut()
+{
+    Graph graph;
+    auto addModuleWithName = [&](Flags flags = { }) {
+        unsigned module = graph.addSourceText(Body::Present, flags);
+        graph.addRequiredName(module);
+        return module;
+    };
+    auto addModuleThatRequests = [&](std::initializer_list<unsigned> targets) {
+        unsigned module = addModuleWithName();
+        for (unsigned target : targets)
+            graph.request(module, target);
+        // Without these a list is most of the module's requests, and is left out as a whole.
+        for (unsigned count = 0; count < 4; ++count)
+            graph.request(module, graph.addData());
+        return module;
+    };
+
+    unsigned lowest = addModuleWithName();
+    unsigned middle = addModuleWithName();
+    unsigned highest = addModuleWithName();
+    graph.request(middle, lowest);
+    graph.request(highest, middle);
+    unsigned fromHighest = addModuleThatRequests({ highest, lowest, middle });
+    unsigned fromLowest = addModuleThatRequests({ lowest, highest, middle });
+
+    unsigned firstOfCycle = addModuleWithName();
+    unsigned secondOfCycle = addModuleWithName();
+    graph.request(firstOfCycle, secondOfCycle);
+    graph.request(secondOfCycle, firstOfCycle);
+    unsigned fromCycle = addModuleThatRequests({ firstOfCycle, secondOfCycle });
+
+    unsigned asynchronous = addModuleWithName(Flag::HasTopLevelAwait);
+    graph.request(asynchronous, lowest);
+    unsigned fromAsynchronous = addModuleThatRequests({ asynchronous, lowest });
+
+    graph.compute();
+    AOT_TEST_CHECK((graph.linkRequestsOf(fromHighest) == Vector<uint32_t> { highest }));
+    AOT_TEST_CHECK((graph.linkRequestsOf(fromLowest) == Vector<uint32_t> { lowest, highest }));
+    AOT_TEST_CHECK((graph.linkRequestsOf(fromCycle) == Vector<uint32_t> { firstOfCycle, secondOfCycle }));
+    AOT_TEST_CHECK((graph.linkRequestsOf(fromAsynchronous) == Vector<uint32_t> { asynchronous, lowest }));
+}
+
 std::span<const NativeTest> moduleRequestListTests()
 {
     static constexpr NativeTest tests[] = {
         { "module-request-lists/groups-of-random-graphs-are-loaded-as-their-modules-are"_s, testGroupsOfRandomGraphsAreLoadedAsTheirModulesAre },
+        { "module-request-lists/link-requests-that-earlier-ones-lead-to-are-left-out"_s, testLinkRequestsThatEarlierOnesLeadToAreLeftOut },
         { "module-request-lists/links-of-random-graphs-go-the-same-way-through-leaders"_s, testLinksOfRandomGraphsGoTheSameWayThroughLeaders },
         { "module-request-lists/walks-of-random-graphs-do-the-same-work"_s, testWalksOfRandomGraphsDoTheSameWork },
     };

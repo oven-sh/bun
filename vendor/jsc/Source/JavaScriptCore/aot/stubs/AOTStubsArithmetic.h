@@ -61,6 +61,7 @@ enum class BoxedNumberForm : uint8_t { Double, OptionalDouble, Integer, Optional
 
 constexpr StubKey remainderTruth() { return StubKey(StubFamily::RemainderTruth); }
 constexpr StubKey binaryOperation(BinaryOperator operation, bool isAfterInt32Check) { return StubKey(StubFamily::BinaryOperation).withForm(binaryOperationForm(operation, isAfterInt32Check)); }
+constexpr bool leavesTestOfResultInFlags(StubKey key) { return key == binaryOperation(BinaryOperator::BitAnd, true); }
 constexpr StubKey binaryWithDouble(BinaryOperator operation, bool numberIsOnRight) { return StubKey(StubFamily::BinaryWithDouble).withForm(static_cast<uint8_t>(binaryWithDoubleForm(operation, numberIsOnRight))); }
 constexpr StubKey unaryOperation(UnaryOperationForm form) { return StubKey(StubFamily::UnaryOperation).withForm(static_cast<uint8_t>(form)); }
 constexpr StubKey boxNumber(BoxedNumberForm form) { return StubKey(StubFamily::BoxNumber).withForm(static_cast<uint8_t>(form)); }

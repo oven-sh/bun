@@ -870,6 +870,8 @@ JSContainerConvertor::Task JSContainerConvertor::take()
 static void reportExceptionToInspector(JSGlobalContextRef context, JSC::JSValue exceptionValue)
 {
     JSC::JSGlobalObject* globalObject = toJS(context);
+    if (!globalObject->inspectable())
+        return;
     JSC::VM& vm = globalObject->vm();
     JSC::Exception* exception = JSC::Exception::create(vm, exceptionValue);
     protect(globalObject->inspectorController())->reportAPIException(globalObject, exception);

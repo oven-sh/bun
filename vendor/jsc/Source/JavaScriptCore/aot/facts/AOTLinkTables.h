@@ -393,6 +393,12 @@ struct LinkedNativeCallResult {
     TypeID proven;
 };
 
+struct LinkedCopyOfRecord {
+    FunctionID function;
+    ValueID site;
+    TypeID records;
+};
+
 struct LinkedContentsAtOperation {
     FunctionID function;
     ValueID site;
@@ -403,6 +409,8 @@ struct LinkedContentsAtOperation {
 struct LinkedNameWithoutCallees {
     FunctionID function;
     PropertyKeyID name;
+    /// No function that was lost sight of may be called either, and the name is only read to be called.
+    bool isOnlyReadForCallsWithoutCallee { false };
 
     friend constexpr auto operator<=>(const LinkedNameWithoutCallees&, const LinkedNameWithoutCallees&) = default;
 };
@@ -505,6 +513,7 @@ struct LookupsPastProgramObjects {
     BitVector namesCalledWithOperands;
     BitVector namesCalledByNativeCodeOffUnseenObjects;
     BitVector namesSpelledByProgram;
+    BitVector namesThatBecomeTexts;
     BitVector builtinsRead;
     BitVector builtinsCalled;
     BitVector builtinsConstructed;
@@ -563,6 +572,7 @@ struct LookupsPastProgramObjects {
     bool lostBuiltinsReachUnseen { false };
     bool readsUnderKeysNobodyKnows { false };
     bool readsUnderNamesThatLoopsGave { false };
+    bool readsOffFunctionsUnderKeysNobodyKnows { false };
     HashSet<uint64_t> readsOfProgramUnderKeysNobodyKnows;
     bool wereRuntimeNamesDeferred { false };
     BitVector staticallyUsedBuiltins;
@@ -696,7 +706,9 @@ struct LinkTables : LinkedFirstStores {
     Vector<LinkedCoroutine> coroutines;
     const LinkedCoroutine* findCoroutine(FunctionID) const;
     Vector<LinkedResultOfRead> resultsOfReadsByKey;
+    Vector<LinkedResultOfRead> claims;
     Vector<LinkedNativeCallResult> nativeCallResults;
+    Vector<LinkedCopyOfRecord> copiesOfRecords;
     BitVector nativeFunctionCallers;
     Vector<LinkedContentsAtOperation> contentsAtOperations;
     Vector<LinkedNameWithoutCallees> namesWithoutCallees;
@@ -732,6 +744,7 @@ struct LinkTables : LinkedFirstStores {
     BitVector functionsInElements;
     bool isCalledInLoops(FunctionID function) const { return functionsCalledInLoops.get(function.index()) || functionsInElements.get(function.index()); }
     BitVector functionsCalledByValueInLoops;
+    BitVector functionsNearLoops;
     BitVector functionsCalledByComparators;
     BitVector constructorsCalledInLoops;
     BitVector constructorsCalledInNestedIterations;
@@ -1103,6 +1116,21 @@ struct LinkTables : LinkedFirstStores {
         });
         return found ? found->proven : TypeID();
     }
+    TypeID recordsMadeByCopy(FunctionID function, ValueID site) const
+    {
+        const LinkedCopyOfRecord* found = findListedUnder(copiesOfRecords.span(), placeOfSite(function, site), [](const LinkedCopyOfRecord& copy) {
+            return placeOfSite(copy.function, copy.site);
+        });
+        return found ? found->records : TypeID();
+    }
+    /** What Link says of any value, where it is checked at run time. */
+    TypeID claimOf(FunctionID function, ValueID site) const
+    {
+        const LinkedResultOfRead* found = findListedUnder(claims.span(), placeOfSite(function, site), [](const LinkedResultOfRead& claim) {
+            return placeOfSite(claim.function, claim.site);
+        });
+        return found ? found->proven : TypeID();
+    }
     TypeID resultOfReadByKey(FunctionID function, ValueID site) const
     {
         const LinkedResultOfRead* found = findListedUnder(resultsOfReadsByKey.span(), placeOfSite(function, site), [](const LinkedResultOfRead& read) {
@@ -1116,7 +1144,17 @@ struct LinkTables : LinkedFirstStores {
             return placeOfSite(contents.function, contents.site);
         });
     }
-    bool callsByNameHaveNoCallee(FunctionID function, PropertyKeyID name) const { return std::ranges::binary_search(namesWithoutCallees, LinkedNameWithoutCallees { function, name }); }
+    const LinkedNameWithoutCallees* findNameWithoutCallees(FunctionID function, PropertyKeyID name) const
+    {
+        auto found = std::ranges::lower_bound(namesWithoutCallees, LinkedNameWithoutCallees { function, name });
+        return found != namesWithoutCallees.end() && found->function == function && found->name == name ? &*found : nullptr;
+    }
+    bool callsByNameHaveNoCallee(FunctionID function, PropertyKeyID name) const
+    {
+        const LinkedNameWithoutCallees* found = findNameWithoutCallees(function, name);
+        return found && found->isOnlyReadForCallsWithoutCallee;
+    }
+    bool callsByNameEnterNoBuiltin(FunctionID function, PropertyKeyID name) const { return findNameWithoutCallees(function, name); }
     bool receiverStaysAsMadeAt(FunctionID function, ValueID site) const
     {
         auto placeOf = [](const LinkedReceiverAsMade& listed) {
@@ -1197,6 +1235,8 @@ bool callsOfBuiltinComeBack(const Program&, BuiltinID);
 bool classHolderIsMadeWithName(const Program&, ClassSide, PropertyKeyID);
 
 bool isGlobalObject(const Program&, const LinkTables&, const ThinSummary&, uint32_t node, uint32_t globalObject);
+
+bool constructorIsOnlyInspected(const Program&, const BodyIndex&, ValueID read);
 
 } } } // namespace JSC::AOT::Typed
 

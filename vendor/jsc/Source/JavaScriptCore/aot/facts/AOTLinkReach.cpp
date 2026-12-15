@@ -259,7 +259,6 @@ private:
     void handOutRecordsOfInternalFiles();
     bool handsBackRecordThatStaysAsBorn(ModuleID);
     Vector<ModuleID> m_modulesThatNativeCodeReadsNamesOff;
-    bool m_hasEnteredLoaderFunctionsForTestRun { false };
     bool m_hasEnteredLoaderFunctionsForValueOfHost { false };
     void enterWhatUndeclaredNativeCodeCalls();
     void enterWhatHostLoadsToPrintObjects();
@@ -1042,9 +1041,10 @@ BitVector StateOfLinkReach::findFilesThatHaveRunToTheirEndWhereOthersNameThem() 
     };
     uint32_t numberOfModules = static_cast<uint32_t>(m_program.modules.size());
     BitVector found(numberOfModules);
+    const bool codeOutsideImageMayAskCache = !refusedCodeOf(m_program).codeOutsideImage;
     for (uint32_t index = 0; index < numberOfModules; ++index) {
         const Module& module = m_program.modules[index];
-        bool isFoundInCache = module.flags.contains(ModuleFlags::IsListedInCache) && !module.requests.isEmpty();
+        bool isFoundInCache = codeOutsideImageMayAskCache && module.flags.contains(ModuleFlags::IsListedInCache) && !module.requests.isEmpty();
         if (module.kind == ModuleKind::CommonJs && module.body && module.flags.contains(ModuleFlags::CachesEvaluationError) && !isFoundInCache && !module.flags.containsAny(flagsOfModulesThatOthersMayFindUnfinished))
             found.quickSet(index);
     }
@@ -1052,6 +1052,70 @@ BitVector StateOfLinkReach::findFilesThatHaveRunToTheirEndWhereOthersNameThem() 
         for (const ModuleRequest& request : module.requests) {
             if (request.kind != ModuleRequestKind::Require || !request.completes)
                 found.quickClear(request.target.index());
+        }
+    }
+
+    Vector<Vector<ModuleID>> requestersOf(numberOfModules);
+    Vector<uint32_t> requestsLeft;
+    requestsLeft.fill(0, numberOfModules);
+    for (uint32_t index = 0; index < numberOfModules; ++index) {
+        for (const ModuleRequest& request : m_program.modules[index].requests) {
+            requestersOf[request.target.index()].append(ModuleID(index));
+            ++requestsLeft[request.target.index()];
+        }
+    }
+    BitVector waitsForOthers(numberOfModules);
+    Vector<ModuleID> toVisit;
+    auto noteThatRequestersWait = [&](ModuleID id) {
+        for (ModuleID requester : requestersOf[id.index()]) {
+            if (!waitsForOthers.quickSet(requester.index()))
+                toVisit.append(requester);
+        }
+    };
+    for (uint32_t index = 0; index < numberOfModules; ++index) {
+        const Module& module = m_program.modules[index];
+        if (module.flags.contains(ModuleFlags::HasTopLevelAwait) || (module.kind == ModuleKind::External && module.externalKind == ExternalKind::UncompiledCode))
+            noteThatRequestersWait(ModuleID(index));
+        if (module.flags.contains(ModuleFlags::HasTopLevelAwait))
+            waitsForOthers.quickSet(index);
+    }
+    while (!toVisit.isEmpty())
+        noteThatRequestersWait(toVisit.takeLast());
+
+    static constexpr OptionSet<ModuleFlags> flagsOfModulesEvaluatedOutOfOrder {
+        ModuleFlags::IsFoundByName, ModuleFlags::MayBeMocked, ModuleFlags::MayBeEvicted, ModuleFlags::MayBeReevaluated, ModuleFlags::LoaderReturnsNamespace,
+        ModuleFlags::IsExposedByRequireCache, ModuleFlags::IsExposedByTestRunner, ModuleFlags::IsImportableDuringEvaluation, ModuleFlags::IsLoadedByLoader, ModuleFlags::IsRequiredDuringLoad,
+        ModuleFlags::IsChangedOnDiskByRun, ModuleFlags::IsReloadable,
+    };
+    BitVector isRequired(numberOfModules);
+    for (const Module& module : m_program.modules) {
+        for (const ModuleRequest& request : module.requests) {
+            if (request.kind == ModuleRequestKind::Require)
+                isRequired.quickSet(request.target.index());
+        }
+    }
+    for (uint32_t index = 0; index < m_program.functions.size(); ++index) {
+        for (const ThinSummary::AnswerOfRequire& answer : m_flow.summaries.at(FunctionID(index)).answersOfRequire) {
+            if (answer.module)
+                isRequired.quickSet(answer.module.index());
+        }
+    }
+    for (uint32_t index = 0; index < numberOfModules; ++index) {
+        if (!requestsLeft[index])
+            toVisit.append(ModuleID(index));
+    }
+    while (!toVisit.isEmpty()) {
+        ModuleID id = toVisit.takeLast();
+        const Module& module = m_program.at(id);
+        bool isFoundInCache = codeOutsideImageMayAskCache && module.flags.contains(ModuleFlags::IsListedInCache);
+        bool isFoundUnfinished = isFoundInCache || isRequired.quickGet(id.index()) || module.flags.containsAny(flagsOfModulesEvaluatedOutOfOrder);
+        if (isFoundUnfinished)
+            continue;
+        if (module.kind == ModuleKind::SourceText && module.body && !isModuleOfBundle(m_program, id) && module.flags.contains(ModuleFlags::CachesEvaluationError) && !waitsForOthers.quickGet(id.index()))
+            found.quickSet(id.index());
+        for (const ModuleRequest& request : module.requests) {
+            if (request.completes && request.phase == ImportPhase::Evaluation && !--requestsLeft[request.target.index()])
+                toVisit.append(request.target);
         }
     }
 
@@ -1103,7 +1167,7 @@ void StateOfLinkReach::findVariablesStoredFirst(LinkFlow& flow, std::span<const 
     Vector<SummaryClassInVariable>& classesInVariables = flow.classesInVariables;
     Vector<SummaryUnitInVariable>& unitsInVariables = flow.unitsInVariables;
     BitVector isLeftOut(m_program.modules.size());
-    BitVector hasRunToItsEnd = isOfBundles ? BitVector() : findFilesThatHaveRunToTheirEndWhereOthersNameThem();
+    BitVector hasRunToItsEnd = findFilesThatHaveRunToTheirEndWhereOthersNameThem();
     BytesSharedByThreads modulesLeftOut(m_program.modules.size());
     forEachRangeOfIndicesInParallel(m_flow.loops.ofCurrentThread(), m_program.functions.size(), [&](size_t first, size_t end) {
         for (size_t index = first; index < end; ++index) {
@@ -1127,6 +1191,8 @@ void StateOfLinkReach::findVariablesStoredFirst(LinkFlow& flow, std::span<const 
     for (uint32_t index = 0; index < m_program.modules.size(); ++index) {
         bool isOfBundle = isModuleOfBundle(m_program, ModuleID(index));
         if (isOfBundle != isOfBundles)
+            isLeftOut.quickSet(index);
+        if (!isOfBundles && m_program.modules[index].kind == ModuleKind::SourceText && !hasRunToItsEnd.quickGet(index))
             isLeftOut.quickSet(index);
         if (FunctionID body = isOfBundle ? m_program.modules[index].body : FunctionID())
             filesOfBundles.quickSet(m_program.at(body).module.index());
@@ -1202,7 +1268,8 @@ void StateOfLinkReach::findVariablesStoredFirst(LinkFlow& flow, std::span<const 
             if (!mayName)
                 continue;
             auto noteUse = [&](FunctionID used) {
-                if (modulesOfBundles[used.index()] && modulesOfBundles[used.index()] != module)
+                ModuleID moduleOfUsed = modulesOfBundles[used.index()];
+                if (moduleOfUsed && moduleOfUsed != module && !hasRunToItsEnd.quickGet(moduleOfUsed.index()))
                     starts.append(Start { 0, used });
             };
             for (const SummaryNode& node : summary.nodes) {
@@ -1222,6 +1289,8 @@ void StateOfLinkReach::findVariablesStoredFirst(LinkFlow& flow, std::span<const 
         }
     }
     auto isNamedByOthers = [&](ModuleID module, uint32_t variable) {
+        if (hasRunToItsEnd.quickGet(module.index()) && m_program.variables[variable].module == module)
+            return false;
         return isOfBundles && namerOfVariable[variable] != nobody && namerOfVariable[variable] != module.index();
     };
 
@@ -1272,7 +1341,9 @@ void StateOfLinkReach::findVariablesStoredFirst(LinkFlow& flow, std::span<const 
                         toVisit.append(FunctionID(node.first));
                     if (node.kind != SummaryNode::Kind::Variable)
                         continue;
-                    if (start.position < placeOfFirstReader[node.first]) {
+                    ModuleID moduleOfVariable = m_program.variables[node.first].module;
+                    bool isOfOtherModule = isOfBundles && moduleOfVariable && moduleOfVariable != module && isModuleOfBundle(m_program, moduleOfVariable);
+                    if (!isOfOtherModule && start.position < placeOfFirstReader[node.first]) {
                         placeOfFirstReader[node.first] = start.position;
                         functionWhoseUseCounts[node.first] = start.function;
                     }
@@ -1285,8 +1356,15 @@ void StateOfLinkReach::findVariablesStoredFirst(LinkFlow& flow, std::span<const 
             }
         }
     };
+    BitVector variablesInExportTables(m_program.variables.size());
+    for (size_t index = 0; isOfBundles && index < m_program.modules.size(); ++index) {
+        for (const ModuleExport& exported : m_program.modules[index].exports) {
+            if (exported.variable)
+                variablesInExportTables.quickSet(exported.variable.index());
+        }
+    }
     auto isStoredBeforeReaders = [&](ModuleID module, SummaryPlaceInBody store) {
-        return store.position <= placeOfFirstReader[store.number] && !isNamedByOthers(module, store.number) && !m_program.variables[store.number].flags.contains(VariableFlags::HoldsInstance);
+        return !variablesInExportTables.quickGet(store.number) && store.position <= placeOfFirstReader[store.number] && !isNamedByOthers(module, store.number) && !m_program.variables[store.number].flags.contains(VariableFlags::HoldsInstance);
     };
     auto isMethodOfPlainFunction = [&](ModuleID module, const SummaryStoreOnPrototype& store) {
         if (store.kind != SummaryStoreOnPrototype::Kind::Store)
@@ -1950,7 +2028,7 @@ void StateOfLinkReach::enterLibraryBehind(BuiltinID canonical)
         waitOnConditionsOf(canonical);
     bool isNativeCodeOfHost = entry.origin == BuiltinOrigin::Host && !entry.flags.contains(BuiltinFlag::IsCompilerHelper);
     for (const BuiltinOverload& overload : builtins.overloadsOf(canonical)) {
-        if (isNativeCodeOfHost && mayRun && overload.isUndeclared())
+        if (isNativeCodeOfHost && mayRun && overload.isUndeclared() && !builtins.exposesOnlyDescribedObjects(canonical))
             enterWhatUndeclaredNativeCodeCalls();
     }
     for (const BuiltinCalledFunction& called : builtins.calledFunctionsOf(canonical)) {
@@ -2257,11 +2335,6 @@ bool StateOfLinkReach::enterLibraryInReach()
     }
     if (m_nativeCodeMayHoldObjects && m_builtinsInReach.objectsMayHaveMethodCalledWithStartupLoads())
         enterWhatHostLoadsToPrintObjects();
-    if (m_flow.testRuns().isTestRun() && !std::exchange(m_hasEnteredLoaderFunctionsForTestRun, true)) {
-        for (RuntimeFunctionID function : m_program.builtins().moduleLoaderFunctions())
-            enterLibraryFunction(function);
-        enterLibraryBehind(m_program.builtins().canonicalID(Builtins::ModuleRequireResolve));
-    }
     if (m_builtinsInReach.hostIsAskedForValueOfModule() && !std::exchange(m_hasEnteredLoaderFunctionsForValueOfHost, true)) {
         for (RuntimeFunctionID function : m_program.builtins().moduleLoaderFunctions())
             enterLibraryFunction(function);
@@ -2290,6 +2363,42 @@ bool StateOfLinkReach::enterLibraryInReach()
     bool hasEntered = holdersThatAreWatchedHaveComeOutOfSight || !m_steps.isEmpty() || !m_stepsThatOneThreadTakes.isEmpty() || !m_functionsToBringAlive.isEmpty() || !m_membersWrittenAfterAll.isEmpty() || promisesHaveChanged || entriesHaveComeToBeAskedForMore;
     finish();
     return hasEntered || somethingHasLeft || m_flow.hasBuiltinsLostAtJoinsToLetGo();
+}
+
+static bool onlyComparesWithTextInLinkReach(const Program& program, const BodyIndex& index, StringID text)
+{
+    if (index.holdsAnyOf(OpcodeSet { Opcode::Data, Opcode::NewTemplateObject }))
+        return false;
+    auto isOnlyCompared = [&](ValueID id) {
+        std::optional<BodyUser> user = index.onlyUser(id);
+        return index.isUnused(id) || (user && user->kind == BodyUseKind::Operand && index.opcodeOf(user->value) == Opcode::StrictEq);
+    };
+    for (uint32_t number = 0; number < index.numberOfBlocks(); ++number) {
+        BodyBlock block = index.block(BlockID(number));
+        for (BodyValue value : block.values()) {
+            switch (value.opcode()) {
+            case Opcode::String:
+                if (value.as<Opcode::String>().string() == text && !isOnlyCompared(value.id()))
+                    return false;
+                break;
+            case Opcode::PropSet: {
+                auto store = value.as<Opcode::PropSet>();
+                if (store.calledBuiltin() && program.at(store.key()).text == text)
+                    return false;
+                break;
+            }
+            case Opcode::NewClosure:
+                if (program.at(value.as<Opcode::NewClosure>().function()).name == text)
+                    return false;
+                break;
+            default:
+                break;
+            }
+        }
+        if (index.terminator(BlockID(number)).kind() == TerminatorKind::SwitchString)
+            return false;
+    }
+    return true;
 }
 
 void StateOfLinkReach::bringAlive(FunctionID id)
@@ -2322,8 +2431,11 @@ void StateOfLinkReach::bringAlive(FunctionID id)
     }
     if (summary.has(SummaryTrait::HasDirectEval) && !m_flow.leavesOutDirectEvals)
         admitDirectEvalsOf(id);
-    for (PropertyKeyID key : summary.textsThatNameEvents)
-        m_flow.note(LinkFlow::Note::NameRead, key.bits(), true);
+    for (PropertyKeyID key : summary.textsThatNameEvents) {
+        const BodyIndex* index = bodiesLookedAt(m_flow.looks).find(id);
+        bool becomesText = !index || !onlyComparesWithTextInLinkReach(m_program, *index, m_program.at(key).text);
+        m_flow.note(LinkFlow::Note::NameRead, key.bits(), LinkFlow::spelledByProgram | (becomesText ? LinkFlow::becomesText : 0));
+    }
     for (const ThinSummary::AnswerOfRequire& answer : summary.answersOfRequire) {
         const Module& module = m_program.at(answer.module);
         if (module.requireResult == RequireResult::ModuleExports && module.exportsVariable)
@@ -2449,12 +2561,16 @@ void StateOfLinkReach::bringAlive(FunctionID id)
         m_flow.addEdge(nodeAt(edge.from), nodeAt(edge.to), edge.passes);
     }
 
-    for (const SummaryMember& member : summary.members) {
+    for (uint32_t index = 0; index < summary.members.size(); ++index) {
+        const SummaryMember& member = summary.members[index];
         if (member.key)
             continue;
         switch (member.side) {
         case ClassSide::Prototype:
-            m_flow.escape(member.classLayout);
+            if (m_flow.hasFollowedMemberKeys(member.classLayout))
+                watch(member.keyNode, FlowObserver::Kind::KeyOfMember, index);
+            else
+                m_flow.escape(member.classLayout);
             break;
         case ClassSide::Static:
             if (FunctionID constructor = m_program.at(member.classLayout).constructor)

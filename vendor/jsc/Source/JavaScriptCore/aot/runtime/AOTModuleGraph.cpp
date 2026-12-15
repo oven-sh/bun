@@ -143,6 +143,68 @@ Typed::StronglyConnectedComponents computeModuleFlags(std::span<ModuleData> modu
     return components;
 }
 
+// A link visits the requests of a module in order, each with all that it leads to. One that an earlier one leads to has been visited by then.
+static BitVector findLinkRequestsThatEarlierOnesLeadTo(const LinkRequestsOfModules& linkRequests, const Typed::StronglyConnectedComponents& components, const BitVector& modulesLinkedWithAllTheyLeadTo)
+{
+    uint32_t numberOfModules = static_cast<uint32_t>(linkRequests.firstRequestOf.size() - 1);
+    constexpr uint32_t hasNoNumber = UINT32_MAX;
+    Vector<uint32_t> numberOf(FillWith { }, numberOfModules, hasNoNumber);
+    uint32_t endOfNumbers = 0;
+    Vector<uint32_t> modulesWithRequests;
+    for (uint32_t module : components.members) {
+        uint32_t first = linkRequests.firstRequestOf[module];
+        uint32_t end = linkRequests.firstRequestOf[module + 1];
+        if (first == end)
+            continue;
+        modulesWithRequests.append(module);
+        if (end - first == 1)
+            continue;
+        for (uint32_t target : linkRequests.requests.span().subspan(first, end - first)) {
+            if (numberOf[target] == hasNoNumber && modulesLinkedWithAllTheyLeadTo.quickGet(target))
+                numberOf[target] = endOfNumbers++;
+        }
+    }
+
+    // Several passes where the sets of all modules together would be larger than this.
+    constexpr uint32_t mostWords = 16 * MB / sizeof(uint64_t);
+    uint32_t wordsInSet = std::max<uint32_t>(1, std::min<uint32_t>((endOfNumbers + 63) / 64, mostWords / std::max<uint32_t>(numberOfModules, 1)));
+    BitVector found(linkRequests.requests.size());
+    Vector<uint64_t> wordsOfSets(static_cast<size_t>(numberOfModules) * wordsInSet);
+    Vector<uint64_t> ledTo(wordsInSet);
+    auto setOf = [&](uint32_t module) { return wordsOfSets.mutableSpan().subspan(static_cast<size_t>(module) * wordsInSet, wordsInSet); };
+    for (uint32_t firstNumber = 0; firstNumber < endOfNumbers; firstNumber += wordsInSet * 64) {
+        auto isInBlock = [&](uint32_t module) { return numberOf[module] - firstNumber < wordsInSet * 64; };
+        auto wordOf = [&](uint32_t module) { return (numberOf[module] - firstNumber) / 64; };
+        auto bitOf = [&](uint32_t module) { return 1ull << ((numberOf[module] - firstNumber) % 64); };
+        zeroSpan(wordsOfSets.mutableSpan());
+        for (uint32_t module = 0; module < numberOfModules; ++module) {
+            if (isInBlock(module))
+                setOf(module)[wordOf(module)] |= bitOf(module);
+        }
+        for (uint32_t module : modulesWithRequests) {
+            zeroSpan(ledTo.mutableSpan());
+            for (uint32_t request = linkRequests.firstRequestOf[module]; request < linkRequests.firstRequestOf[module + 1]; ++request) {
+                uint32_t target = linkRequests.requests[request];
+                if (!modulesLinkedWithAllTheyLeadTo.quickGet(target) || found.quickGet(request))
+                    continue;
+                if (isInBlock(target) && ledTo[wordOf(target)] & bitOf(target)) {
+                    found.quickSet(request);
+                    continue;
+                }
+                std::span<const uint64_t> setOfTarget = setOf(target);
+                for (uint32_t word = 0; word < wordsInSet; ++word)
+                    ledTo[word] |= setOfTarget[word];
+            }
+            if (!modulesLinkedWithAllTheyLeadTo.quickGet(module))
+                continue;
+            std::span<uint64_t> setOfModule = setOf(module);
+            for (uint32_t word = 0; word < wordsInSet; ++word)
+                setOfModule[word] |= ledTo[word];
+        }
+    }
+    return found;
+}
+
 LinkRequestsOfModules contractLinkRequests(std::span<ModuleData> modulesAndEndRecord, std::span<const ModuleRequestData> requests, const Typed::StronglyConnectedComponents& components)
 {
     constexpr uint32_t none = UINT32_MAX;
@@ -151,10 +213,13 @@ LinkRequestsOfModules contractLinkRequests(std::span<ModuleData> modulesAndEndRe
     ModuleGraph graph { modulesAndEndRecord, requests };
     uint32_t numberOfModules = graph.size();
 
-    auto mayOnlyPassLinkOn = [&](uint32_t index) {
+    auto isLinkedWithAllItLeadsTo = [&](uint32_t index) {
         const ModuleData& module = graph[index];
-        return module.isESModuleOfProgram() && !module.isFacade() && !module.capturesExports() && !graph.resolvesNames(index)
+        return module.isESModuleOfProgram() && !module.isFacade() && !module.capturesExports()
             && module.isSynchronous() && !module.reachesUncompiledCode() && components.membersOf(components.componentOf[index]).size() == 1;
+    };
+    auto mayOnlyPassLinkOn = [&](uint32_t index) {
+        return isLinkedWithAllItLeadsTo(index) && !graph.resolvesNames(index);
     };
 
     Vector<uint32_t> leaderOfImporters(FillWith { }, numberOfModules, none);
@@ -181,6 +246,7 @@ LinkRequestsOfModules contractLinkRequests(std::span<ModuleData> modulesAndEndRe
     };
     LinkRequestsOfModules result;
     result.firstRequestOf.fill(0, numberOfModules + 1);
+    BitVector mayGoByAllRequests(numberOfModules);
     Vector<Frame, 64> path;
     Vector<uint32_t> lastLeaderThatCameTo(FillWith { }, numberOfModules, none);
     for (uint32_t module = 0; module < numberOfModules; ++module) {
@@ -195,6 +261,7 @@ LinkRequestsOfModules contractLinkRequests(std::span<ModuleData> modulesAndEndRe
         if (!graph[module].linkFollowsRequests())
             continue;
         lastLeaderThatCameTo[module] = module;
+        bool goesPastRequestsOfModule = false;
         path.append(Frame { graph[module].firstRequest, graph[module + 1].firstRequest });
         while (!path.isEmpty()) {
             Frame& frame = path.last();
@@ -210,10 +277,39 @@ LinkRequestsOfModules contractLinkRequests(std::span<ModuleData> modulesAndEndRe
                 continue;
             }
             RELEASE_ASSERT(leaderOf[target] == module);
+            goesPastRequestsOfModule = true;
             path.append(Frame { graph[target].firstRequest, graph[target + 1].firstRequest });
         }
+        if (!goesPastRequestsOfModule)
+            mayGoByAllRequests.quickSet(module);
     }
     result.firstRequestOf[numberOfModules] = static_cast<uint32_t>(result.requests.size());
+
+    BitVector modulesLinkedWithAllTheyLeadTo(numberOfModules);
+    for (uint32_t module = 0; module < numberOfModules; ++module) {
+        if (leaderOf[module] == module && isLinkedWithAllItLeadsTo(module))
+            modulesLinkedWithAllTheyLeadTo.quickSet(module);
+    }
+    BitVector isLeftOut = findLinkRequestsThatEarlierOnesLeadTo(result, components, modulesLinkedWithAllTheyLeadTo);
+
+    size_t numberOfRequestsLaid = 0;
+    for (uint32_t module = 0; module < numberOfModules; ++module) {
+        uint32_t first = std::exchange(result.firstRequestOf[module], static_cast<uint32_t>(numberOfRequestsLaid));
+        uint32_t end = result.firstRequestOf[module + 1];
+        for (uint32_t request = first; request < end; ++request) {
+            if (!isLeftOut.quickGet(request))
+                result.requests[numberOfRequestsLaid++] = result.requests[request];
+        }
+        // A list that is most of the requests of its module is left out for the number of the module itself. Its link goes by the requests, and passes over those that need no link.
+        size_t numberOfLinkRequests = numberOfRequestsLaid - result.firstRequestOf[module];
+        size_t numberOfRequests = graph.requestsOf(module).size();
+        if (mayGoByAllRequests.quickGet(module) && numberOfLinkRequests > 1 && numberOfLinkRequests > numberOfRequests / 4 && end - first >= numberOfRequests - numberOfRequests / 4) {
+            numberOfRequestsLaid = result.firstRequestOf[module];
+            result.requests[numberOfRequestsLaid++] = module;
+        }
+    }
+    result.requests.shrink(numberOfRequestsLaid);
+    result.firstRequestOf[numberOfModules] = static_cast<uint32_t>(numberOfRequestsLaid);
     return result;
 }
 

@@ -145,8 +145,7 @@ static bool planPreparedProgram(PreparedProgram& prepared, BuildContext& build)
             prepared.stubCatalog = makeUniqueWithoutFastMallocCheck<const StubCatalog>(options);
         },
         [&] {
-            if (!willVerifyCode(prepared, build))
-                prepared.facts->trimSummariesForWalk(build.parallelLoops());
+            prepared.facts->trimSummariesForWalk(build.parallelLoops(), willVerifyCode(prepared, build));
         },
     });
     times.didFinish("make the stub catalog"_s);

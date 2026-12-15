@@ -60,7 +60,7 @@ runtime IsConstructor : size_t (EncodedJSValue value) ; reads(all)
 runtime ReadsIteratorOfListUnseen : size_t (EncodedJSValue value) ; reads(all)
 runtime ArraySpeciesCreate : EncodedJSValue (EncodedJSValue length, JSCell* array) ; unknownCode
 runtime ResumeGenerator : EncodedJSValue (EncodedJSValue generator, int32_t mode, EncodedJSValue value) ; unknownCode
-runtime StepMatchIterator : EncodedJSValue (EncodedJSValue iterator) ; unknownCode
+runtime StepNativeIterator : EncodedJSValue (EncodedJSValue iterator) ; unknownCode
 runtime IsGeneratorSuspendedAtStart : size_t (JSCell* generator) ; reads(all)
 runtime ToLength : EncodedJSValue (EncodedJSValue value) ; unknownCode
 runtime RequireBuiltinModule : EncodedJSValue (uint32_t id) ; unknownCode

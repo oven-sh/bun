@@ -1,6 +1,6 @@
-# If the elements of `[[o]].flat()` were taken for the elements of the outer list, what is read out of the result would be proven a list while it is the object.
-# function first(list) { return list.flat()[0]; }  first([[{ x: 1 }]]);
-# The row says that whatever can be reached from the list is stored into the result, and its record names only what the list itself holds. So the list escapes with all that it leads to, and the result holds anything.
+# If the elements of `[[o]].flat(2)` were taken for the elements of the outer list, what is read out of the result would be proven a list while it is the object.
+# function first(list) { return list.flat(2)[0]; }  first([[{ x: 1 }]]);
+# The row of a depth that may be past 1 says that whatever can be reached from the list is stored into the result, and its record names only what the list itself holds. So the list escapes with all that it leads to, and the result holds anything.
 # RUN: link functions layouts mechanisms=all
 # CHECK: function f1 callers-known
 # CHECK-NOT: result=
@@ -25,8 +25,9 @@ function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anythi
 function f1 name="first" module=m0 length=1 thisType={type=anything} parameters=[{type=anything}] results=[{type=anything}] {
   b0(v0: anything):
     v1 = PropGet v0 key="flat"
-    v2 = Call v1, v0 calleeKey="flat"
-    v3 = Integer
-    v4 = ElemGet v2, v3
-    Return v4
+    v2 = Integer integer=2
+    v3 = Call v1, v0, v2 calleeKey="flat"
+    v4 = Integer
+    v5 = ElemGet v3, v4
+    Return v5
 }

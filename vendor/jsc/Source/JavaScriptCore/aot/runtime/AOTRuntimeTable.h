@@ -218,6 +218,7 @@ constexpr ArgumentBufferAccess argumentBufferAccessOf(Entry entry)
     v(GlobalBindingOperations, CheckEvaluation) \
     v(GlobalBindingOperations, DeclareGlobal) \
     v(GlobalBindingOperations, DeleteFreeName) \
+    v(GlobalBindingOperations, FileGlobalProperty) \
     v(GlobalBindingOperations, GetGlobalBinding) \
     v(GlobalBindingOperations, GetGlobalObjectBinding) \
     v(GlobalBindingOperations, ScopeHasBinding) \
@@ -292,6 +293,8 @@ constexpr ArgumentBufferAccess argumentBufferAccessOf(Entry entry)
     v(PropertyDescriptorOperations, CallCustomGetter) \
     v(PropertyDescriptorOperations, DefineAccessor) \
     v(PropertyDescriptorOperations, DefineAccessors) \
+    v(PropertyDescriptorOperations, DefineAccessorsInSlots) \
+    v(PropertyDescriptorOperations, DefineAccessorsOfLiteral) \
     v(PropertyDescriptorOperations, DefineOwnProperty) \
     v(PropertyDescriptorOperations, GetOwnProperty) \
     v(PropertyDescriptorOperations, GetOwnPropertyDescriptor) \
@@ -354,7 +357,7 @@ constexpr ArgumentBufferAccess argumentBufferAccessOf(Entry entry)
     v(ArrayCreationOperations, ReadsIteratorOfListUnseen) \
     v(ArrayCreationOperations, ReserveArrayCapacity) \
     v(ArrayCreationOperations, ReviewArraySite) \
-    v(ArrayCreationOperations, StepMatchIterator) \
+    v(ArrayCreationOperations, StepNativeIterator) \
     v(ArrayCreationOperations, ThrowIfTooLongForList) \
     v(ArrayCreationOperations, ThrowNotIterable) \
     v(ArrayCreationOperations, TruncateNewArray) \

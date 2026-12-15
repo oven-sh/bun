@@ -73,6 +73,9 @@ bool listsEveryMemberUnder(const Program& program, BuiltinID holder, PropertyKey
     constexpr OptionSet<BuiltinFlag> flagsOfCompleteLists { BuiltinFlag::ListsAllMembers, BuiltinFlag::IsGlobalObject };
     if (BuiltinName name = program.builtinNameOf(key); name && program.builtins().isClosedOnHostFunctions(name) && program.builtins().isNativeFunctionOfHost(holder))
         return true;
+    // Whoever adds a member to an object of the host adds it to the table as well. A promise of the object turns on the one name.
+    if (BuiltinName name = program.builtinNameOf(key); name && program.builtins().at(holder).kind == BuiltinKind::Namespace && std::ranges::contains(program.builtins().keysReadBy(Protocol::Thenable), name))
+        return true;
     return program.builtins().at(holder).flags.containsAny(flagsOfCompleteLists) && program.at(key).kind != PropertyKeyKind::EnginePrivateName;
 }
 

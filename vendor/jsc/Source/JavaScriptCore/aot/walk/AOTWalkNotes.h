@@ -58,6 +58,44 @@ struct WalkNotes {
     uint32_t numberOfValuesInDouble { 0 };
 };
 
+// What the counts of accesses, calls and type tests need of a WalkNote.
+struct CountedNote {
+    FunctionID writtenIn;
+    uint32_t position { 0 };
+    AccessKind access { AccessKind::Unknown };
+    WalkNoteKind kind { WalkNoteKind::GenericOperation };
+    AccessCost cost { AccessCost::Free };
+    bool isTypeTest { false };
+};
+
+constexpr bool isTypeTest(WalkNoteKind kind) { return kind == WalkNoteKind::TestThatRejoins || kind == WalkNoteKind::TestThatLeaves || kind == WalkNoteKind::TestThatThrows; }
+
+constexpr bool isCounted(AccessKind kind)
+{
+    switch (kind) {
+    case AccessKind::Read:
+    case AccessKind::Store:
+    case AccessKind::Define:
+    case AccessKind::Has:
+    case AccessKind::Delete:
+    case AccessKind::Call:
+    case AccessKind::Construct:
+        return true;
+    case AccessKind::Unknown:
+    case AccessKind::Truthiness:
+    case AccessKind::Equality:
+    case AccessKind::Arithmetic:
+    case AccessKind::Comparison:
+    case AccessKind::Conversion:
+    case AccessKind::TypeOf:
+    case AccessKind::InstanceOf:
+    case AccessKind::Iteration:
+    case AccessKind::Spread:
+        return false;
+    }
+    return false;
+}
+
 inline Wire::SourceLocation locationOf(const Program& program, const WalkNotes&, const WalkNote& note) { return program.at(note.writtenIn).locationAt(note.origin.position); }
 
 } } } // namespace JSC::AOT::Typed

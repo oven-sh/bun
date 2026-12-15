@@ -16,6 +16,7 @@
 #include <wtf/HashMap.h>
 #include <wtf/Noncopyable.h>
 #include <wtf/TZoneMalloc.h>
+#include <wtf/text/WTFString.h>
 
 WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
 
@@ -50,6 +51,9 @@ public:
         bool namesConstructedCallee : 1 { false };
         bool namesTailCallingBuiltin : 1 { false };
         mutable bool mayHaveHandler : 1 { false };
+        bool isOfPlainCall : 1 { false };
+        bool isOfPlainConstruction : 1 { false };
+        bool isShownAlikeOnTop : 1 { false };
         OutermostVisibleFunction outermostVisibleFunction : 2 { OutermostVisibleFunction::Listed };
         TraceVisibility innermostVisibility { TraceVisibility::Visible };
         StubFrameKind stubFrameKind { StubFrameKind::Plain };
@@ -88,6 +92,14 @@ public:
     static constexpr size_t maxNumberOfEntries = 2048;
     static constexpr unsigned numberOfPositions = 16;
     static constexpr unsigned numberOfConstructorFrames = 32;
+    static constexpr unsigned numberOfQuotedSources = 8;
+
+    struct QuotedSource {
+        CompiledFunctionID code;
+        CallSiteIndex callSite;
+        String text;
+    };
+    QuotedSource& quotedSourceAt(CompiledFunctionID code, CallSiteIndex site) { return m_quotedSources[(code.index() * 31 + site.bits()) % numberOfQuotedSources]; }
 
 private:
     friend struct CallSiteCacheSlots;
@@ -119,6 +131,7 @@ private:
     std::array<Position, numberOfPositions> m_positions;
     SourcesOfModuleBodies m_sourcesOfModuleBodies;
     std::array<ConstructorFrames, numberOfConstructorFrames> m_constructorFrames;
+    std::array<QuotedSource, numberOfQuotedSources> m_quotedSources;
 };
 static_assert(std::has_single_bit(CallSiteCache::numberOfConstructorFrames));
 static_assert(sizeof(CallSiteCache::Entry) <= 64);

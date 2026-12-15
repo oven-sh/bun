@@ -170,6 +170,39 @@ Number ConversionEmitter::numberPartOf(Operand operand, const Type& type)
 
 static constexpr OpcodeSet boxings { Opcode::Box };
 
+static bool isExpectedToBeFraction(LValue value, unsigned depth = 0)
+{
+    constexpr unsigned maxDepth = 3;
+    auto isFractionConstant = [](LValue operand) {
+        return operand->hasDouble() && std::isfinite(operand->asDouble()) && operand->asDouble() != std::trunc(operand->asDouble());
+    };
+    auto isFraction = [&](LValue operand) {
+        return isFractionConstant(operand) || (depth < maxDepth && isExpectedToBeFraction(operand, depth + 1));
+    };
+    if (value->type() != Machine::Double)
+        return false;
+    switch (value->opcode()) {
+    case Machine::Sqrt:
+        return true;
+    case Machine::Div:
+        return !value->child(1)->hasDouble() || isFraction(value->child(0)) || isFractionConstant(value->child(1));
+    case Machine::Add:
+    case Machine::Sub:
+    case Machine::Mul:
+        return isFraction(value->child(0)) || isFraction(value->child(1));
+    default:
+        return false;
+    }
+}
+
+Boxed ConversionEmitter::boxNumberOfType(Number number, const Type& type)
+{
+    bool mayBeFraction = !type.primitives || type.primitives & Primitive::FractionalNumber;
+    if (mayBeFraction && !number.value()->hasDouble() && isExpectedToBeFraction(number.value()))
+        return boxDouble(number);
+    return boxNumber(number);
+}
+
 Boxed ConversionEmitter::box(const OperationContext& context, Operand operand, const Type& type)
 {
     if (operand.representation == Representation::JSValue)
@@ -195,7 +228,7 @@ Boxed ConversionEmitter::box(const OperationContext& context, Operand operand, c
     case Representation::Int64:
         return boxInteger(operand.as<Integer>(), type.integers);
     case Representation::Double:
-        return boxNumber(operand);
+        return boxNumberOfType(operand.as<Number>(), type);
     case Representation::OptionalInt64:
     case Representation::OptionalDouble:
         return boxOptional(operand, type);
@@ -227,7 +260,7 @@ Boxed ConversionEmitter::boxOptional(Operand operand, const Type& type)
     auto boxUnmarked = [&] {
         if (std::optional<Word32> narrow = operand.is<OptionalInteger>() ? narrowWordBehind(operand.as<OptionalInteger>()) : std::nullopt)
             return boxInt32(*narrow);
-        return operand.is<OptionalInteger>() ? boxInteger(Integer(operand.value), type.integers) : boxNumber(Number(operand.value));
+        return operand.is<OptionalInteger>() ? boxInteger(Integer(operand.value), type.integers) : boxNumberOfType(Number(operand.value), type);
     };
     if (!(type.primitives & Primitive::Number))
         return boxMarker();

@@ -490,6 +490,7 @@ JSString* NumericStrings::addJSString(VM& vm, int i)
     }
     auto& entry = lookup(i);
     if (i != entry.key || entry.value.isNull()) {
+        m_usesIntCache = true;
         entry.key = i;
         entry.value = String::number(i);
     } else {

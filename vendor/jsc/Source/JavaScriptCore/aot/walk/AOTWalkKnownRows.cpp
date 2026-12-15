@@ -522,7 +522,7 @@ bool callLibraryFunctionBehindRows(Walker& walker, const BodyValue& call)
     Draft written = walker.draftOf(call);
     if (walker.hasFailed())
         return false;
-    if (isFoundByRowsReached && findBuiltinCalledForKnownRows(walker, call) == walker.program().builtins().canonicalID(Builtins::ArrayPrototypeSort) && sortByKeysOfComparator(walker, call))
+    if (isFoundByRowsReached && sortByKeysOfComparator(walker, call, findBuiltinCalledForKnownRows(walker, call)))
         return true;
     if (FunctionID withoutCalls = isFoundByRowsReached ? findSortThatCallsNoComparatorForKnownRows(walker, call, findBuiltinCalledForKnownRows(walker, call)) : FunctionID()) {
         Reference listAndComparator[] { written.thisValueOperand(), written.argumentsOperands()[0] };

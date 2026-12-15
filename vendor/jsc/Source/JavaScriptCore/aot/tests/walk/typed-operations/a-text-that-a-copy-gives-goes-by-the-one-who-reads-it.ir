@@ -4,6 +4,7 @@
 # f1 = look, f2 = keep, f3 = show, f4 = twice, f5 = key, f6 = same, f7 = ask, f8 = shout, f9 = mark
 # function mark(a, b) { return `${a};${b}`; }  function ask(cache, a, b) { return cache.get(mark(a, b)); }  function shout(a, b) { return mark(a, b) + "!"; }
 # Where the call hands the text to a call of which nothing is known, what is known of all callers speaks; where it is joined on, it does not.
+# A small function is copied outside loops where the code may run often: main.js calls the copier in a loop.
 # RUN: walk f1:Body mechanisms=all
 # CHECK-LABEL: code f1:Body
 # CHECK: = Strcat {{*}}[isLikelyKey, isLikelyName]
@@ -43,6 +44,17 @@ function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anythi
     v6 = NewClosure function=f7
     v7 = NewClosure function=f8
     v8 = Call v1, -, v2, v3, v4, v5, v6, v7
+    Jump -> next b1()
+  b1():
+    LoopHint
+    v10 = ToBoolean v8
+    Branch v10 -> taken b2(), notTaken b3()
+  b2():
+    v11 = Call v2, -, v8, v8, v8
+    v12 = Call v3, -, v8, v8, v8
+    v13 = Call v5, -, v8, v8, v8
+    Jump -> next b1()
+  b3():
     Return v8
 }
 function f1 name="look" module=m0 length=3 thisType={type=anything} parameters=[{type=anything}, {type=anything}, {type=anything}] results=[{type=anything}] {

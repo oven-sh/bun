@@ -3099,7 +3099,7 @@ LLINT_SLOW_PATH_DECL(slow_path_get_from_scope)
 
     LLINT_RETURN(CommonSlowPaths::getPropertySlotForGetFromScope(globalObject, scope, ident, [&] (bool found, PropertySlot& slot) -> JSValue {
         if (!found) {
-            if (metadata.m_getPutInfo.resolveMode() == ThrowIfNotFound)
+            if (CommonSlowPaths::shouldThrowForMissingVariable(scope, metadata.m_getPutInfo))
                 return throwException(globalObject, throwScope, createUndefinedVariableError(globalObject, ident));
             return jsUndefined();
         }
@@ -3407,16 +3407,19 @@ static void handleIteratorNextCheckpoint(VM& vm, CallFrame* callFrame, JSGlobalO
 
     auto& doneRegister = callFrame->uncheckedR(bytecode.m_done);
     if (checkpointIndex == OpIteratorNext::getDone) {
-        doneRegister = iteratorResultObject.get(globalObject, vm.propertyNames->done);
+        JSValue done = iteratorResultObject.get(globalObject, vm.propertyNames->done);
         RETURN_IF_EXCEPTION(scope, void());
+        doneRegister = done;
     }
 
-    scope.release();
     auto& valueRegister = callFrame->uncheckedR(bytecode.m_value);
-    if (doneRegister.jsValue().toBoolean(globalObject))
+    if (doneRegister.jsValue().toBoolean(globalObject)) {
         valueRegister = jsUndefined();
-    else
-        valueRegister = iteratorResultObject.get(globalObject, vm.propertyNames->value);
+        return;
+    }
+    JSValue value = iteratorResultObject.get(globalObject, vm.propertyNames->value);
+    RETURN_IF_EXCEPTION(scope, void());
+    valueRegister = value;
 }
 
 static void handleOpInstanceofCheckpoint(VM& vm, CallFrame* callFrame, JSGlobalObject* globalObject, const OpInstanceof& bytecode, CheckpointOSRExitSideState& sideState)
@@ -3432,8 +3435,9 @@ static void handleOpInstanceofCheckpoint(VM& vm, CallFrame* callFrame, JSGlobalO
     if (checkpointIndex == OpInstanceof::getPrototype) {
         auto constructor = getOperand(callFrame, bytecode.m_constructor);
         if (hasInstanceOrPrototype != globalObject->functionProtoHasInstanceSymbolFunction() || !constructor.getObject()->structure()->typeInfo().implementsDefaultHasInstance()) {
-            dst = jsBoolean(constructor.getObject()->hasInstance(globalObject, value, hasInstanceOrPrototype));
+            bool result = constructor.getObject()->hasInstance(globalObject, value, hasInstanceOrPrototype);
             RETURN_IF_EXCEPTION(scope, void());
+            dst = jsBoolean(result);
             return;
         }
         if (!value.isObject()) {

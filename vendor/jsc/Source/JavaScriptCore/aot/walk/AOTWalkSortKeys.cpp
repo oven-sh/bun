@@ -193,6 +193,21 @@ static FunctionID findSortKeyHelper(const Walker& walker, BuiltinID helper)
     return { };
 }
 
+static BuiltinID sortKeyHelperForMethod(const Walker& walker, BuiltinID method)
+{
+    const BuiltinTable& table = walker.program().builtins();
+    if (method == table.canonicalID(Builtins::ArrayPrototypeSort))
+        return Builtins::CompilerHelpersSortByKeys;
+    if (method == table.canonicalID(Builtins::ArrayPrototypeToSorted))
+        return Builtins::CompilerHelpersToSortedByKeys;
+    return { };
+}
+
+static bool isSortKeyHelper(const Walker& walker, FunctionID function)
+{
+    return function == findSortKeyHelper(walker, Builtins::CompilerHelpersSortByKeys) || function == findSortKeyHelper(walker, Builtins::CompilerHelpersToSortedByKeys);
+}
+
 static FunctionID functionOfComparator(Walker& walker, ValueID passed)
 {
     Reference comparator = walker.referenceOf(passed);
@@ -312,8 +327,11 @@ bool KeyCopyCheck::mayBeCopied(ValueID value)
     return areOperandsCopied;
 }
 
-bool sortByKeysOfComparator(Walker& walker, const BodyValue& call)
+bool sortByKeysOfComparator(Walker& walker, const BodyValue& call, BuiltinID method)
 {
+    BuiltinID sortKeyHelper = sortKeyHelperForMethod(walker, method);
+    if (!sortKeyHelper)
+        return false;
     if (!walker.opensGuesses() || !walker.has(Mechanism::Inlining) || !walker.has(Mechanism::Guesses) || !walker.has(Mechanism::EscapeAnalysis) || walker.program().admitsReplacedBuiltins || walker.standsUnderHandler() || walker.hasStringsInBuilders()
         || walker.isInFusedChain() || walker.program().at(walker.unit().function).isCoroutine())
         return false;
@@ -324,7 +342,7 @@ bool sortByKeysOfComparator(Walker& walker, const BodyValue& call)
     std::optional<KeyOfComparator> key = comparator ? findKeyOfComparator(walker, comparator) : std::nullopt;
     if (!key || !typeArrivingAtComparator(walker, comparator, key->parameter) || !KeyCopyCheck(walker, comparator, *key).mayBeCopied(key->key))
         return false;
-    FunctionID helper = findSortKeyHelper(walker, Builtins::CompilerHelpersSortByKeys);
+    FunctionID helper = findSortKeyHelper(walker, sortKeyHelper);
     if (!mayCopyFusedChain(walker, helper))
         return false;
 
@@ -365,7 +383,7 @@ bool sortByKeysOfComparator(Walker& walker, const BodyValue& call)
 
 bool copyKeyOfComparator(Walker& walker, const BodyValue& call, FunctionID comparator)
 {
-    if (!walker.isInCopyOfFusedChain() || call.opcode() != Opcode::Call || !walker.currentBodyIndex().isParameter(walker.currentBodyIndex().stripCasts(call.calleeOperand())) || walker.currentFunction() != findSortKeyHelper(walker, Builtins::CompilerHelpersSortByKeys))
+    if (!walker.isInCopyOfFusedChain() || call.opcode() != Opcode::Call || !walker.currentBodyIndex().isParameter(walker.currentBodyIndex().stripCasts(call.calleeOperand())) || !isSortKeyHelper(walker, walker.currentFunction()))
         return false;
     std::span<const ValueID> arguments = call.argumentsOperands();
     std::optional<KeyOfComparator> key = arguments.size() == 1 ? findKeyOfComparator(walker, comparator) : std::nullopt;

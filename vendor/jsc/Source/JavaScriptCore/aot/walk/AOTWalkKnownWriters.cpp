@@ -665,9 +665,12 @@ static NEVER_INLINE void endWhatWriterWritesInKnownWriters(Walker& walker, const
             if (TypeID type = walker.typeOf(holder); type && walker.types().at(type).isOpaque(OpaqueKind::Enumerator))
                 return true;
             if (written) {
-                return std::ranges::any_of(*written, [&](Reference object) {
+                bool isWritten = std::ranges::any_of(*written, [&](Reference object) {
                     return mayBeSameObject(walker, object, holder);
                 });
+                if (isWritten)
+                    walker.noteObjectThatStoreMayChange(holder);
+                return isWritten;
             }
             if (Reference root = rootInKnownWriters(code, holder); state.isFresh(root))
                 return freshOperands.contains(root);

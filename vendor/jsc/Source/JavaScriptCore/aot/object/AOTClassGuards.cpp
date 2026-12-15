@@ -866,7 +866,7 @@ JSValue ClassTable::findAssignedMember(const AssignedMemberData& member) const
         } else if (holder) {
             unsigned attributes = 0;
             if (JSValue value = holder->getDirect(vm, uid, attributes))
-                return !holdsAssignedMember(m_state, value, attributes, member) ? jsUndefined() : FunctionID(member.getter) ? JSValue(uncheckedDowncast<GetterSetter>(value.asCell())->getter()) : value;
+                return !holdsAssignedMember(m_state, value, attributes, member) ? jsUndefined() : FunctionID(member.getter) && !FunctionID(member.setter) ? JSValue(uncheckedDowncast<GetterSetter>(value.asCell())->getter()) : value;
         } else if (!baseOf(*current) && !prototypeAwaitsFirstTouch(*current))
             return jsUndefined();
         if (declaresMember(*current, member.side(), member.name) || hasOtherParent(*current, member.side()))

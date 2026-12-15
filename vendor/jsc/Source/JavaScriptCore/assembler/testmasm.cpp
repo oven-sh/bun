@@ -1096,6 +1096,111 @@ void testCanBranchWithoutFlags()
 }
 #endif
 
+template<typename Immediate, typename Branch>
+void testBranchesWithWideImmediate(Immediate immediate, const Branch& branch)
+{
+    using Unsigned = std::make_unsigned_t<Immediate>;
+    constexpr std::pair<CCallHelpers::RelationalCondition, bool (*)(Immediate, Immediate)> conditions[] = {
+        { CCallHelpers::Equal, [](Immediate a, Immediate b) { return a == b; } },
+        { CCallHelpers::NotEqual, [](Immediate a, Immediate b) { return a != b; } },
+        { CCallHelpers::Above, [](Immediate a, Immediate b) { return static_cast<Unsigned>(a) > static_cast<Unsigned>(b); } },
+        { CCallHelpers::AboveOrEqual, [](Immediate a, Immediate b) { return static_cast<Unsigned>(a) >= static_cast<Unsigned>(b); } },
+        { CCallHelpers::Below, [](Immediate a, Immediate b) { return static_cast<Unsigned>(a) < static_cast<Unsigned>(b); } },
+        { CCallHelpers::BelowOrEqual, [](Immediate a, Immediate b) { return static_cast<Unsigned>(a) <= static_cast<Unsigned>(b); } },
+        { CCallHelpers::GreaterThan, [](Immediate a, Immediate b) { return a > b; } },
+        { CCallHelpers::GreaterThanOrEqual, [](Immediate a, Immediate b) { return a >= b; } },
+        { CCallHelpers::LessThan, [](Immediate a, Immediate b) { return a < b; } },
+        { CCallHelpers::LessThanOrEqual, [](Immediate a, Immediate b) { return a <= b; } },
+    };
+    Immediate above = static_cast<Immediate>(static_cast<Unsigned>(immediate) + 1);
+    Immediate below = static_cast<Immediate>(static_cast<Unsigned>(immediate) - 1);
+    for (auto [condition, holds] : conditions) {
+        auto test = compile([&](CCallHelpers& jit) {
+            emitFunctionPrologue(jit);
+            auto taken = branch(jit, condition, GPRInfo::argumentGPR0, immediate);
+            jit.move(CCallHelpers::TrustedImm32(0), GPRInfo::returnValueGPR);
+            auto done = jit.jump();
+            taken.link(&jit);
+            jit.move(CCallHelpers::TrustedImm32(1), GPRInfo::returnValueGPR);
+            done.link(&jit);
+            emitFunctionEpilogue(jit);
+            jit.ret();
+        });
+        for (Immediate value : { immediate, above, below, Immediate { 0 }, Immediate { -1 }, std::numeric_limits<Immediate>::min(), std::numeric_limits<Immediate>::max() })
+            CHECK_EQ(invoke<int>(test, value), holds(value, immediate));
+    }
+}
+
+void testBranchesWithWideImmediates()
+{
+    for (int32_t immediate : { 0x1fff, 0x2000, 0xffff, 0x10000, 0x10001, 0xfffff, 0x1000001, -0x1fff, -0x2000, -0x2001, -0x10001, std::numeric_limits<int32_t>::max(), std::numeric_limits<int32_t>::min() }) {
+        testBranchesWithWideImmediate<int32_t>(immediate, [](CCallHelpers& jit, auto condition, GPRReg left, int32_t right) { return jit.branch32(condition, left, CCallHelpers::TrustedImm32(right)); });
+        testBranchesWithWideImmediate<int64_t>(immediate, [](CCallHelpers& jit, auto condition, GPRReg left, int64_t right) { return jit.branch64(condition, left, CCallHelpers::TrustedImm32(static_cast<int32_t>(right))); });
+        testBranchesWithWideImmediate<int64_t>(immediate, [](CCallHelpers& jit, auto condition, GPRReg left, int64_t right) { return jit.branch64(condition, left, CCallHelpers::TrustedImm64(right)); });
+    }
+    for (int64_t immediate : { std::numeric_limits<int64_t>::max(), std::numeric_limits<int64_t>::min(), static_cast<int64_t>(0x7fff000000000fff) })
+        testBranchesWithWideImmediate<int64_t>(immediate, [](CCallHelpers& jit, auto condition, GPRReg left, int64_t right) { return jit.branch64(condition, left, CCallHelpers::TrustedImm64(right)); });
+}
+
+void testLoadsAndStoresWithWideOffsets()
+{
+    constexpr size_t middle = 1 << 20;
+    Vector<uint8_t> memory(2 * middle);
+    for (size_t index = 0; index < memory.size(); ++index)
+        memory[index] = static_cast<uint8_t>(index * 37 + (index >> 8));
+    uint8_t* base = memory.mutableSpan().data() + middle;
+
+    auto check = [&]<typename T>(T, int32_t offset, std::optional<CCallHelpers::Scale> scale) {
+        constexpr int64_t index = 3;
+        auto emit = [&](auto&& access) {
+            return compile([&](CCallHelpers& jit) {
+                emitFunctionPrologue(jit);
+                if (scale)
+                    access(jit, CCallHelpers::BaseIndex(GPRInfo::argumentGPR0, GPRInfo::argumentGPR1, *scale, offset));
+                else
+                    access(jit, CCallHelpers::Address(GPRInfo::argumentGPR0, offset));
+                emitFunctionEpilogue(jit);
+                jit.ret();
+            });
+        };
+        auto load = emit([](CCallHelpers& jit, auto address) {
+            if constexpr (sizeof(T) == 1)
+                jit.load8(address, GPRInfo::returnValueGPR);
+            else if constexpr (sizeof(T) == 2)
+                jit.load16(address, GPRInfo::returnValueGPR);
+            else if constexpr (sizeof(T) == 4)
+                jit.load32(address, GPRInfo::returnValueGPR);
+            else
+                jit.load64(address, GPRInfo::returnValueGPR);
+        });
+        auto store = emit([](CCallHelpers& jit, auto address) {
+            if constexpr (sizeof(T) == 1)
+                jit.store8(GPRInfo::argumentGPR2, address);
+            else if constexpr (sizeof(T) == 2)
+                jit.store16(GPRInfo::argumentGPR2, address);
+            else if constexpr (sizeof(T) == 4)
+                jit.store32(GPRInfo::argumentGPR2, address);
+            else
+                jit.store64(GPRInfo::argumentGPR2, address);
+        });
+        uint8_t* place = base + offset + (scale ? index << *scale : 0);
+        T expected = WTF::unalignedLoad<T>(place);
+        CHECK_EQ(static_cast<T>(invoke<uint64_t>(load, base, index)), expected);
+        T stored = static_cast<T>(~expected);
+        invoke<uint64_t>(store, base, index, static_cast<uint64_t>(stored));
+        CHECK_EQ(WTF::unalignedLoad<T>(place), stored);
+        WTF::unalignedStore<T>(place, expected);
+    };
+    for (int32_t offset : { 0, 1, 2, 8, 255, 256, 4095, 4096, 4104, 0x7ff8, 0x8001, 0x10000, 0x10008, 0x12345, 0x80010, -1, -8, -256, -257, -4096, -0x8008, -0x93ff8, -0x93ffd }) {
+        for (auto scale : { std::optional<CCallHelpers::Scale>(), std::optional(CCallHelpers::TimesOne), std::optional(CCallHelpers::TimesTwo), std::optional(CCallHelpers::TimesFour), std::optional(CCallHelpers::TimesEight) }) {
+            check(uint8_t { }, offset, scale);
+            check(uint16_t { }, offset, scale);
+            check(uint32_t { }, offset, scale);
+            check(uint64_t { }, offset, scale);
+        }
+    }
+}
+
 void testBranchTest8()
 {
     for (auto value : int32Operands()) {
@@ -14529,6 +14634,8 @@ void run(const char* filter) WTF_IGNORES_THREAD_SAFETY_ANALYSIS
     RUN(testSub32ArgImm());
 
     RUN(testBranch32());
+    RUN(testBranchesWithWideImmediates());
+    RUN(testLoadsAndStoresWithWideOffsets());
 
     RUN(testBranchTest8());
     RUN(testBranchTest16());

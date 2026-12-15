@@ -25,7 +25,9 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
+#include <memory>
 #include <wtf/HashFunctions.h>
 #include <wtf/TZoneMalloc.h>
 #include <wtf/text/WTFString.h>
@@ -37,6 +39,7 @@ class SmallStrings;
 class VM;
 
 class NumericStrings {
+    WTF_MAKE_NONCOPYABLE(NumericStrings);
 public:
     static const size_t cacheSize = 1024;
     static const size_t doubleCacheSize = 4096;
@@ -70,6 +73,18 @@ public:
         std::array<CacheEntryWithJSString<double>, doubleCacheSize> m_doubleCache { };
     };
 
+    NumericStrings()
+    {
+        ASSERT(m_smallIntCache.front().value.isNull() && m_intCache.front().value.isNull() && m_unsignedCache.back().value.isNull());
+    }
+
+    ~NumericStrings()
+    {
+        std::destroy_at(&m_smallIntCache);
+        std::destroy_at(&m_intCache);
+        std::destroy_at(&m_unsignedCache);
+    }
+
     ALWAYS_INLINE const String& add(double d)
     {
         // Integral doubles format faster as integers, and share the integer caches. ToString(-0) is "0".
@@ -94,6 +109,7 @@ public:
         auto& entry = lookup(i);
         if (i == entry.key && !entry.value.isNull())
             return entry.value;
+        m_usesIntCache = true;
         entry.key = i;
         entry.value = String::number(i);
         entry.jsString = nullptr;
@@ -118,6 +134,7 @@ public:
     void setJSString(int i, const String& value, JSString* string)
     {
         ASSERT(static_cast<unsigned>(i) >= cacheSize);
+        m_usesIntCache = true;
         auto& entry = lookup(i);
         entry.key = i;
         entry.value = value;
@@ -126,28 +143,32 @@ public:
 
     void clearOnGarbageCollection()
     {
-        for (auto& entry : m_intCache)
-            entry.jsString = nullptr;
+        if (m_usesIntCache) {
+            for (auto& entry : m_intCache)
+                entry.jsString = nullptr;
+        }
         if (m_doubleCache) {
             for (auto& entry : m_doubleCache->m_doubleCache)
                 entry.jsString = nullptr;
         }
         // 0-9 are managed by SmallStrings. They never die.
-        for (unsigned i = 10; i < m_smallIntCache.size(); ++i)
+        for (unsigned i = 10; i < m_endOfUsedSmallIntCache; ++i)
             m_smallIntCache[i].jsString = nullptr;
     }
 
     template<typename Visitor>
     void visitAggregate(Visitor& visitor)
     {
-        for (auto& entry : m_intCache)
-            visitor.appendUnbarriered(entry.jsString);
+        if (m_usesIntCache) {
+            for (auto& entry : m_intCache)
+                visitor.appendUnbarriered(entry.jsString);
+        }
         if (m_doubleCache) {
             for (auto& entry : m_doubleCache->m_doubleCache)
                 visitor.appendUnbarriered(entry.jsString);
         }
         // 0-9 are managed by SmallStrings. They never die.
-        for (unsigned i = 10; i < m_smallIntCache.size(); ++i)
+        for (unsigned i = 10; i < m_endOfUsedSmallIntCache; ++i)
             visitor.appendUnbarriered(m_smallIntCache[i].jsString);
     }
 
@@ -169,16 +190,20 @@ private:
     ALWAYS_INLINE StringWithJSString& lookupSmallString(unsigned i)
     {
         ASSERT(i < cacheSize);
-        if (m_smallIntCache[i].value.isNull())
+        if (m_smallIntCache[i].value.isNull()) {
+            m_endOfUsedSmallIntCache = std::max(m_endOfUsedSmallIntCache, i + 1);
             m_smallIntCache[i].value = String::number(i);
+        }
         return m_smallIntCache[i];
     }
 
     JS_EXPORT_PRIVATE void initializeDoubleCache();
 
-    std::array<StringWithJSString, cacheSize> m_smallIntCache { };
-    std::array<CacheEntryWithJSString<int>, cacheSize> m_intCache { };
-    std::array<CacheEntry<unsigned>, cacheSize> m_unsignedCache { };
+    union { std::array<StringWithJSString, cacheSize> m_smallIntCache; };
+    union { std::array<CacheEntryWithJSString<int>, cacheSize> m_intCache; };
+    union { std::array<CacheEntry<unsigned>, cacheSize> m_unsignedCache; };
+    bool m_usesIntCache { false };
+    unsigned m_endOfUsedSmallIntCache { 0 };
     std::unique_ptr<DoubleCache> m_doubleCache;
 };
 

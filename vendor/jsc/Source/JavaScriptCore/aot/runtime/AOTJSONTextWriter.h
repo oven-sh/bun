@@ -41,16 +41,16 @@ ALWAYS_INLINE Latin1Character* appendFourJSONDigits(Latin1Character* cursor, uin
 
 ALWAYS_INLINE Latin1Character* appendUpToFourJSONDigits(Latin1Character* cursor, uint32_t value)
 {
-    uint32_t high = value / 100;
-    uint32_t low = value % 100;
     if (value < 100) {
         if (value < 10) {
             *cursor = '0' + value;
             return cursor + 1;
         }
-        memcpy(cursor, jsonDigitPairs + 2 * low, 2);
+        memcpy(cursor, jsonDigitPairs + 2 * value, 2);
         return cursor + 2;
     }
+    uint32_t high = value / 100;
+    uint32_t low = value % 100;
     if (value < 1000) {
         *cursor = '0' + high;
         memcpy(cursor + 1, jsonDigitPairs + 2 * low, 2);
@@ -80,8 +80,9 @@ ALWAYS_INLINE Latin1Character* appendJSONLiteral(Latin1Character* cursor, ASCIIL
 
 ALWAYS_INLINE Latin1Character* appendJSONBoolean(Latin1Character* cursor, bool value)
 {
-    memcpy(cursor, value ? "true" : "fals", 4);
-    cursor[4] = 'e';
+    static constexpr char texts[][8] = { "false", "true" };
+    static_assert(sizeof(texts[0]) <= maxJSONNumberLength);
+    memcpy(cursor, texts[value], sizeof(texts[0]));
     return cursor + 5 - value;
 }
 

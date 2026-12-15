@@ -260,6 +260,49 @@ static void testProfileReviewIntervalGrowsWhileNothingChanges()
     AOT_TEST_CHECK(profile.capacity() == 1);
 }
 
+static void testProfileIsRarelyReviewedWithoutArray()
+{
+    ArrayAllocationProfile profile { };
+    for (unsigned reviews = 1; reviews < window; ++reviews) {
+        reviewArrayAllocationProfile(profile, nullptr);
+        AOT_TEST_CHECK(!profile.shape() && profile.interval() == 1);
+    }
+    reviewArrayAllocationProfile(profile, nullptr);
+    AOT_TEST_CHECK(profile.interval() == ArrayAllocationProfile::shortestInterval && hasNewWindow(profile) && !profile.capacity());
+}
+
+static void testRecentArrays()
+{
+    Realms realms;
+    Vector<ArrayAllocationProfile> profiles(FillWith { }, RecentArrays::numberOfEntries + 1, ArrayAllocationProfile { });
+    auto recentArrays = makeUniqueWithoutFastMallocCheck<RecentArrays>();
+    JSArray* first = createArray(realms, ArrayWithInt32, 1);
+    JSArray* second = createArray(realms, ArrayWithInt32, 2);
+
+    AOT_TEST_CHECK(!recentArrays->find(profiles[0]));
+    recentArrays->set(profiles[0], first);
+    recentArrays->set(profiles[1], second);
+    AOT_TEST_CHECK(recentArrays->find(profiles[0]) == first && recentArrays->find(profiles[1]) == second && !recentArrays->find(profiles[2]));
+    recentArrays->set(profiles[0], nullptr);
+    AOT_TEST_CHECK(!recentArrays->find(profiles[0]));
+
+    ArrayAllocationProfile& profile = profiles[2];
+    recentArrays->set(profile, second);
+    profile.word -= ArrayAllocationProfile::oneAllocation;
+    AOT_TEST_CHECK(profile.isNew());
+    recentArrays->review(profile);
+    AOT_TEST_CHECK(!profile.isNew() && !profile.shape() && !profile.isDueForReview());
+    profile.word -= ArrayAllocationProfile::oneAllocation;
+    AOT_TEST_CHECK(!profile.isNew() && profile.isDueForReview());
+    recentArrays->review(profile);
+    AOT_TEST_CHECK(profile.shape() == Int32Shape && !profile.isDueForReview() && hasWindow(profile, 1, 2, 0, 0));
+
+    recentArrays->set(profiles[0], first);
+    AOT_TEST_CHECK(!recentArrays->find(profiles.last()));
+    recentArrays->set(profiles.last(), second);
+    AOT_TEST_CHECK(recentArrays->find(profiles.last()) == second && !recentArrays->find(profiles[0]));
+}
+
 std::span<const NativeTest> arrayTests()
 {
     static constexpr NativeTest tests[] = {
@@ -271,6 +314,8 @@ std::span<const NativeTest> arrayTests()
         { "arrays/profile/samples-walk-through-the-residues-of-the-interval"_s, testProfileSamplesWalkThroughTheResiduesOfTheInterval },
         { "arrays/profile/learns-nothing-from-lists-that-are-still-empty"_s, testProfileLearnsNothingFromListsThatAreStillEmpty },
         { "arrays/profile/review-interval-grows-while-nothing-changes"_s, testProfileReviewIntervalGrowsWhileNothingChanges },
+        { "arrays/profile/is-reviewed-seldom-although-no-array-is-known"_s, testProfileIsRarelyReviewedWithoutArray },
+        { "arrays/recent"_s, testRecentArrays },
     };
     return tests;
 }

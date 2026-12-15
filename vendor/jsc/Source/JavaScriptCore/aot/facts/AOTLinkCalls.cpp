@@ -14,6 +14,7 @@
 #include "AOTBuiltinTypes.h"
 #include "AOTIRProgram.h"
 #include "AOTInliningAcrossFiles.h"
+#include "AOTIterationHelpers.h"
 #include "AOTLinkExceptions.h"
 #include "AOTLocalesPassedAtCalls.h"
 #include "AOTNameClass.h"
@@ -944,6 +945,8 @@ private:
     using HoldersPassed = Vector<LinkFlow::StillNothing, 4>;
     bool tableListsMemberAbove(BuiltinID firstHolder);
     bool isNameUndefinedFrom(BuiltinID firstHolder);
+    bool isNameUndefinedFrom(BuiltinID firstHolder, PropertyKeyID, const MembersUnderKey&, uint8_t distance, LinkFlow::LockAbsentName);
+    bool noPropertyIsDefinedAbove(BuiltinClassID, PropertyKeyID, uint8_t distance);
     bool isNameUndefinedOn(BuiltinID);
     bool isNameUndefinedAbove(BuiltinClassID);
     std::optional<HoldersPassed> passHoldersUpToMemberFrom(BuiltinID firstHolder);
@@ -1073,6 +1076,7 @@ private:
     bool inheritsFromObjectAlone(LayoutID) const;
     bool isNameOfConversion() const;
     void callExportOf(const Layout&);
+    bool callWhatLibraryFileExports(LayoutID);
     void callMemberOfClosure(FunctionID);
     BuiltinID builtinConstructorAbove(LayoutID);
     void callMemberOfLostClosures(const LinkType&);
@@ -1086,7 +1090,7 @@ private:
     bool listsAloneHaveMemberCalledThatMakesList(bool& holdsWhatCanBeRead);
     MemberOfTable findOnObjectsOfClassItself(BuiltinClassID, PropertyKeyID);
     bool isOfClassItself(const LinkType& instances, uint8_t distance);
-    bool areListsThatOnlyProgramNames(const LinkType& instances);
+    bool engineDefinesNoNamesOn(const LinkType& instances);
     MemberOfTable findAbove(BuiltinID firstHolder, PropertyKeyID, const MembersUnderKey&, std::span<const LinkFlow::StillNothing> forEachHolderPassed = { });
     MemberOfTable findOnInstancesOf(BuiltinClassID, PropertyKeyID, const MembersUnderKey&);
     MemberOfTable findOnce(uint64_t question, const Invocable<MemberOfTable()> auto& find);
@@ -1157,6 +1161,7 @@ private:
     BuiltinID m_memberWhoseOperandsAreRead;
     bool m_unseenCodeProvidesInstances { false };
     Fit fitOf(const RowCall&, const BuiltinParameter&);
+    std::optional<Range> integerWrittenAs(const RowCall&, BuiltinOperand) const;
     TypeID typeOfIntegerConstantAt(const Source*) const;
     void addFit(const LinkType&, const Source*, const BuiltinType& accepted, Fit&);
     bool isAsClassMakesIt(const LinkType& instances, PristineAspectSet, const Source*);
@@ -1170,6 +1175,7 @@ private:
     bool handlerMayBeThere(RowCall&, const BuiltinPlace& callee);
     using PathIntoLiteral = PathIntoLiteralInLinkCalls;
     bool isTakenApart(const RowCall&, std::optional<BuiltinOperand>) const;
+    bool isValuePassedToReturn(const RowCall&, const BuiltinTransfer&) const;
     uint32_t nodeOfWrittenParts(const RowCall&, ContentsSlot) const;
     bool mayTakeApartLiteralAt(RowCall&, const BuiltinParameter&, bool byFields = false);
     bool stepsAreFieldsOrAbsent(RowCall&, const BuiltinParameter&, std::span<const PathIntoLiteral>);
@@ -1230,6 +1236,8 @@ private:
     bool hasKnownPrototypeChain(LayoutID, ClassSide) const;
     LinkType prototypeOfObjectsOf(LayoutID) const;
     Values contentsOf(const Values& holders, NamesRead = NamesRead::All);
+    Values flattened(const Values&);
+    bool mayBeToldWhetherToSpread(const Values&);
     void settle(Values&, bool rowHasJustMadeThem = false);
     void storeAt(RowCall&, const BuiltinPlace&, const Values&);
     bool isBoundAsReceiverThatNoRowSpeaksOf(const RowCall&, const BuiltinPlace&);
@@ -1328,6 +1336,13 @@ private:
     UsedByParts askByParts(const LinkType&, const Source*, const Questions&);
     bool callConversions(const LinkType&, const Source*, const Questions&);
     bool addConversionMethods(LayoutID, PropertyKeyID, uint8_t distance, Values&);
+    bool appendFollowedLayouts(const LinkType&, Vector<LayoutID, 4>&);
+    enum class Presence : uint8_t { IsCertain, MayBeAbsent };
+    bool addMembersUnderKey(LayoutID, PropertyKeyID, Presence, Values&);
+    bool iterateObjectsOfProgram(const LinkType&, Values& iterated);
+    bool isSurelyNotIterable(const LinkType&, const Source*);
+    void addValuesOfSteps(const Values& steps, Values& iterated);
+    void addValuesOfIterators(const Values& iterators, Values& iterated);
     bool isDataDescriptorInSight(const Source*) const;
     bool isMapOfAccessorsAsWritten(const Values&) const;
     bool mayAnswer(const LinkType&, const Source*, const Questions&, bool ownValuesAreFollowed);
@@ -1354,6 +1369,7 @@ private:
     void askAgain(uint32_t step);
     bool holdsMoreThanUndefined(FlowNodeID, uint8_t distance);
     bool mayFindAbove(LayoutID, PropertyKeyID, uint8_t distance);
+    Lookup findAboveRecord(PropertyKeyID);
     bool mayFind(const LinkType& objects, PropertyKeyID, uint8_t distance, bool membersOfTableAnswerNothing, bool primitivesAnswerNothing, bool ownPropertiesAnswerNothing = false);
 
     LinkFlow& m_flow;
@@ -2450,17 +2466,18 @@ ALWAYS_INLINE void CallInLinkCalls::callName()
     bool isServedByLightForm = light && std::ranges::contains(light->methodsServed, m_program.builtinNameOf(m_call.key));
     bool isBroughtByFlow = receiver.builtin && (m_shared || (!isServedByLightForm && (m_call.receiver == noSummaryNode || !m_flow.isSpelledInBody(m_caller, m_call.receiver))));
     bool callsFoundMember = false;
+    bool findsUndefined = false;
     if (isServedByLightForm) {
         give(passToUnseen(passedByCall().withoutReceiver()));
     } else if (receiver.builtin && !isSettledButForOwnCallees()) {
         MemberOfTable found = findAbove(receiver.builtin);
         callsFoundMember = found.outcome == Lookup::Found && !light && !m_shared;
-        bool isUndefined = found.outcome != Lookup::Found && isNameUndefinedOn(receiver.builtin);
-        if (isUndefined)
+        findsUndefined = found.outcome != Lookup::Found && isNameUndefinedOn(receiver.builtin);
+        if (findsUndefined)
             found.outcome = Lookup::Absent;
-        callMemberOfTable(found, valuesOf(builtinForLinkCalls(receiver.builtin)), isUndefined ? WhenAbsent::CallThrows : WhenAbsent::MayHaveBeenAdded);
+        callMemberOfTable(found, valuesOf(builtinForLinkCalls(receiver.builtin)), findsUndefined ? WhenAbsent::CallThrows : WhenAbsent::MayHaveBeenAdded);
     }
-    if (isBroughtByFlow && !callsFoundMember)
+    if (isBroughtByFlow && !callsFoundMember && !findsUndefined)
         m_flow.note(LinkFlow::Note::BuiltinUsedViaFlow, m_builtins.canonicalID(receiver.builtin).index());
     if (receiver.hasUnknownObjects) {
         UnknownIs how = howUnknownIs(receiver);
@@ -2770,7 +2787,8 @@ void CallInLinkCalls::callMemberOfInstance(LayoutID id)
     case LayoutKind::BuiltinResult:
         break;
     case LayoutKind::ModuleNamespace:
-        callExportOf(layout);
+        if (!callWhatLibraryFileExports(id))
+            callExportOf(layout);
         return;
     case LayoutKind::Environment:
     case LayoutKind::Closure:
@@ -2780,8 +2798,8 @@ void CallInLinkCalls::callMemberOfInstance(LayoutID id)
     }
 
     NameClass nameClass = m_flow.nameClassOf(m_call.key);
-    if (nameClass == NameClass::Proto || m_flow.escapedLayouts.get(id.index()) || m_flow.namesMayBeIncomplete(id, ClassSide::Prototype)) {
-        bool givesUpInSight = nameClass == NameClass::Proto || m_flow.namesMayBeIncomplete(id, ClassSide::Prototype);
+    if (nameClass == NameClass::Proto || m_flow.escapedLayouts.get(id.index()) || m_flow.mayFindUnlistedMember(id, m_call.key)) {
+        bool givesUpInSight = nameClass == NameClass::Proto || m_flow.mayFindUnlistedMember(id, m_call.key);
         callUnseen(givesUpInSight ? UnknownIs::InSight : UnknownIs::ByEscapeAlone);
         if (givesUpInSight) {
             if (nameClass != NameClass::Proto)
@@ -2861,8 +2879,8 @@ void CallInLinkCalls::callMemberOfPrototype(LayoutID id)
     bool isResolvedByProgram = !members.lookupGoesOnAboveClasses() || ((members.mayAnswer() || foundOnPrototypes) && m_flow.isAbsentFromObjectPrototype(m_call.key));
     BuiltinID above = findOwnMember(m_program, m_builtins.canonicalID(Builtins::ObjectPrototype), m_call.key);
     bool isResolvedByTable = !isResolvedByProgram && inheritsFromObjectAlone(id) && (isNameOfConversion() || (above && m_builtins.at(above).kind == BuiltinKind::Method));
-    if ((!isResolvedByProgram && !isResolvedByTable) || m_flow.escapedLayouts.get(id.index()) || m_flow.namesMayBeIncomplete(id, ClassSide::Prototype)) {
-        bool givesUpInSight = (!isResolvedByProgram && !isResolvedByTable) || m_flow.namesMayBeIncomplete(id, ClassSide::Prototype);
+    if ((!isResolvedByProgram && !isResolvedByTable) || m_flow.escapedLayouts.get(id.index()) || m_flow.mayFindUnlistedMember(id, m_call.key)) {
+        bool givesUpInSight = (!isResolvedByProgram && !isResolvedByTable) || m_flow.mayFindUnlistedMember(id, m_call.key);
         callUnseen(givesUpInSight ? UnknownIs::InSight : UnknownIs::ByEscapeAlone);
         if (givesUpInSight)
             return;
@@ -2889,6 +2907,38 @@ void CallInLinkCalls::callMemberOfPrototype(LayoutID id)
             return;
         }
     }
+}
+
+// As AccessInLinkAccesses::tellsWhatLibraryFileExports(). The function is called on the namespace.
+bool CallInLinkCalls::callWhatLibraryFileExports(LayoutID id)
+{
+    ModuleID file = m_program.at(id).namespaceOf;
+    if (!file || m_program.layoutOfNamespaceThatListsNoName(file) != id || m_program.at(m_call.key).kind != PropertyKeyKind::Text || m_flow.testRuns().isTestRun())
+        return false;
+    FlowNodeID exported = m_flow.resultToFollow(m_program.at(file).body, 0);
+    watch(exported, 1);
+    const LinkType type = heldAt(exported);
+    bool namesRecordsAlone = type.functions == LinkType::Functions::None && type.classes == LinkType::Classes::None && !type.builtin && !type.hasUnknownObjects && !type.holdsLostBuiltins
+        && (type.objects == LinkType::Objects::None || type.objects == LinkType::Objects::Layout || type.objects == LinkType::Objects::Set);
+    if (!namesRecordsAlone)
+        return false;
+    bool mayFindWhatNoFieldHolds = false;
+    m_flow.forEachLayoutOf(type, [&](LayoutID holder) {
+        std::optional<FieldReference> field = findField(m_program, holder, m_call.key);
+        mayFindWhatNoFieldHolds |= field ? fieldAt(m_program, *field).form.contains(FieldForm::IsAccessor) : m_flow.mayFindUnlistedMember(holder, m_call.key) || m_flow.findMembers(holder, ClassSide::Prototype, m_call.key).mayAnswer();
+    });
+    if (mayFindWhatNoFieldHolds)
+        return false;
+    Passed passed = passedByCall();
+    m_flow.forEachLayoutOf(type, [&](LayoutID holder) {
+        if (std::optional<FieldReference> field = findField(m_program, holder, m_call.key)) {
+            callValueAt(m_flow.field(*field), passed);
+            return;
+        }
+        callValueAt(m_flow.foundBesideFieldsFor(holder, m_call.key), passed);
+        callValueAt(m_flow.appendedField(holder, m_call.key), passed);
+    });
+    return true;
 }
 
 void CallInLinkCalls::callExportOf(const Layout& layout)
@@ -3104,7 +3154,7 @@ void CallInLinkCalls::callMemberOfClass(const LinkType& instances)
     callContentsAt(m_flow.contentsOf(instances, SlotOfContents::underUnknownNames()));
     callContentsAt(m_flow.contentsOf(instances, SlotOfContents::under(m_call.key)));
     MemberOfTable found = findOnObjectsOfClassItself(builtinClass);
-    if (found.outcome == Lookup::Unknown && areListsThatOnlyProgramNames(instances) && isNameUndefinedAbove(builtinClass))
+    if (found.outcome == Lookup::Unknown && engineDefinesNoNamesOn(instances) && isNameUndefinedAbove(builtinClass))
         found.outcome = Lookup::Absent;
     auto passesFunction = [&] {
         return std::ranges::any_of(passed.arguments, [&](const Values& argument) {
@@ -3242,23 +3292,28 @@ bool CallInLinkCalls::tableListsMemberAbove(BuiltinID firstHolder)
     }
 }
 
-bool CallInLinkCalls::isNameUndefinedFrom(BuiltinID firstHolder)
+bool CallInLinkCalls::isNameUndefinedFrom(BuiltinID firstHolder, PropertyKeyID key, const MembersUnderKey& members, uint8_t distance, LinkFlow::LockAbsentName lock)
 {
-    if (FlowNodeID added = m_flow.testRuns().nodeOfNameAdded(m_call.key); added && (!watch(added, 0) || m_flow.testRuns().isNameAdded(added)))
+    if (FlowNodeID added = m_flow.testRuns().nodeOfNameAdded(key); added && (!watch(added, distance) || m_flow.testRuns().isNameAdded(added)))
         return false;
     for (BuiltinID holder = m_builtins.canonicalID(firstHolder); ; holder = m_builtins.canonicalID(m_builtins.at(holder).inheritsFrom)) {
         if (compiledModuleWithObject(m_program, holder) || m_builtins.at(m_builtins.rootOf(holder)).scope != BuiltinScope::Realm)
             return false;
-        if (membersUnderKey().findOwnMember(holder) || !listsEveryMemberUnder(m_program, holder, m_call.key) || !m_builtins.hasLockedPrototypeLink(holder))
+        if (members.findOwnMember(holder) || !listsEveryMemberUnder(m_program, holder, key) || (!m_builtins.hasLockedPrototypeLink(holder) && !m_flow.linkStaysWhileInSight(holder)))
             return false;
-        bool isClosed = membersUnderKey().isClosedKey(holder) || m_flow.stillNothing(holder, m_call.key, [&](FlowNodeID laid) {
-            return watch(laid, 0);
-        }, LinkFlow::LockAbsentName::IfPossible);
+        bool isClosed = members.isClosedKey(holder) || m_flow.stillNothing(holder, key, [&](FlowNodeID laid) {
+            return watch(laid, distance);
+        }, lock);
         if (!isClosed)
             return false;
         if (m_builtins.at(holder).prototypeLink != BuiltinPrototypeLink::Builtin)
             return m_builtins.at(holder).prototypeLink == BuiltinPrototypeLink::Null;
     }
+}
+
+bool CallInLinkCalls::isNameUndefinedFrom(BuiltinID firstHolder)
+{
+    return isNameUndefinedFrom(firstHolder, m_call.key, membersUnderKey(), 0, LinkFlow::LockAbsentName::IfPossible);
 }
 
 bool CallInLinkCalls::isNameUndefinedOn(BuiltinID holder)
@@ -3285,6 +3340,23 @@ bool CallInLinkCalls::isNameUndefinedAbove(BuiltinClassID builtinClass)
     for (BuiltinClassID current = builtinClass; current; current = m_builtins.at(current).parent) {
         if (BuiltinID prototype = m_builtins.at(current).prototype)
             return isNameUndefinedFrom(prototype);
+    }
+    return false;
+}
+
+bool CallInLinkCalls::noPropertyIsDefinedAbove(BuiltinClassID builtinClass, PropertyKeyID key, uint8_t distance)
+{
+    BuiltinName name = m_program.builtinNameOf(key);
+    if (!builtinClass || m_program.at(key).kind == PropertyKeyKind::PrivateName || m_builtins.mayDefineOnNewInstances(builtinClass, name))
+        return false;
+    bool isRedefinedBelow = name && std::ranges::any_of(m_builtins.classesWithInstanceMember(name), [&](BuiltinClassID other) {
+        return m_builtins.isSameOrSubclassOf(other, builtinClass);
+    });
+    if (isRedefinedBelow)
+        return false;
+    for (BuiltinClassID current = builtinClass; current; current = m_builtins.at(current).parent) {
+        if (BuiltinID prototype = m_builtins.at(current).prototype)
+            return isNameUndefinedFrom(prototype, key, MembersUnderKey(m_program, key), distance, LinkFlow::LockAbsentName::No);
     }
     return false;
 }
@@ -3344,9 +3416,9 @@ bool CallInLinkCalls::isOfClassItself(const LinkType& instances, uint8_t distanc
     return mark && watch(mark, distance) && heldAt(mark).isNever();
 }
 
-bool CallInLinkCalls::areListsThatOnlyProgramNames(const LinkType& instances)
+bool CallInLinkCalls::engineDefinesNoNamesOn(const LinkType& instances)
 {
-    if (instances.classes != LinkType::Classes::Site || instances.builtinClass != BuiltinClasses::Array || !isOfClassItself(instances, 1))
+    if (instances.classes != LinkType::Classes::Site || !m_builtins.newInstancesHaveNoOwnNames(instances.builtinClass) || (m_builtins.hasClassBelow(instances.builtinClass) && !isOfClassItself(instances, 1)))
         return false;
     FlowNodeID mark = m_flow.contentsOf(instances, SlotOfContents::mayHaveNamesOfEngine());
     return mark && watch(mark, 1) && heldAt(mark).isNever() && m_flow.isCreatedWithoutEngineNames(instances.site);
@@ -4805,6 +4877,11 @@ FitInLinkCalls CallInLinkCalls::fitOf(const RowCall& call, const BuiltinParamete
         if (takesWhateverIsPassed) {
             fit.mayBeInside = true;
             fit.mayBeInsideInSight = true;
+        } else if (std::optional<Range> written = accepted->flags.contains(BuiltinTypeFlag::HasOnlyIntegers) ? integerWrittenAs(call, operand) : std::nullopt) {
+            TypeFit fitOfInteger = fitOfPrimitiveInBuiltinType(*accepted, PrimitiveSet::Integer, *written);
+            fit.mayBeInside |= fitOfInteger != TypeFit::Outside;
+            fit.mayBeInsideInSight |= fitOfInteger != TypeFit::Outside;
+            fit.mayBeOutside |= fitOfInteger != TypeFit::Inside;
         } else if (TypeID written = accepted->flags.contains(BuiltinTypeFlag::HasOnlyIntegers) ? typeOfIntegerConstantAt(source) : TypeID()) {
             TypeFit fitOfInteger = fitOfPrimitiveInBuiltinType(*accepted, PrimitiveSet::Integer, integersInID(written));
             fit.mayBeInside |= fitOfInteger != TypeFit::Outside;
@@ -4814,6 +4891,19 @@ FitInLinkCalls CallInLinkCalls::fitOf(const RowCall& call, const BuiltinParamete
             addFit(type, source, *accepted, fit);
     });
     return fit;
+}
+
+std::optional<Range> CallInLinkCalls::integerWrittenAs(const RowCall& call, BuiltinOperand operand) const
+{
+    ValueID passed = valueWrittenAs(call, operand);
+    if (!passed)
+        return std::nullopt;
+    const BodyIndex& index = *bodiesLookedAt(m_flow.looks).find(m_caller);
+    ValueID written = index.stripCasts(passed);
+    if (!written || index.isParameter(written) || index.opcodeOf(written) != Opcode::Integer)
+        return std::nullopt;
+    int64_t integer = index.value(written).as<Opcode::Integer>().integer();
+    return Range { integer, integer };
 }
 
 TypeID CallInLinkCalls::typeOfIntegerConstantAt(const Source* source) const
@@ -5063,7 +5153,13 @@ void CallInLinkCalls::applyRow(RowCall& call)
     for (const BuiltinTransfer& transfer : row.flow.transfers) {
         if (isTakenApart(call, transfer.from.operand))
             continue;
+        if (!m_shared && m_call.handsReturnOn && isValuePassedToReturn(call, transfer))
+            continue;
         const BuiltinParameter* source = transfer.from.kind == BuiltinPlaceKind::OwnValues ? m_builtins.parameterFor(row, *transfer.from.operand) : nullptr;
+        if (source && source->roles.contains(BuiltinOperandRole::ArraysAmongContentsAreFlattened)) {
+            storeAt(call, transfer.to, flattened(contentsOf(valuesAt(call, *transfer.from.operand), NamesRead::ThoseThatMayBeIndexes)));
+            continue;
+        }
         bool takesPairs = source && source->roles.contains(BuiltinOperandRole::ContentsOfContentsAreOnlyStored) && transfer.to.kind == BuiltinPlaceKind::ResultSlot;
         if (std::optional<ContentsSlot> slot = takesPairs ? m_builtins.at(transfer.to.slot).contentsSlot : std::nullopt) {
             if (uint32_t parts = nodeOfWrittenParts(call, *slot); parts != noSummaryNode) {
@@ -5095,6 +5191,24 @@ void CallInLinkCalls::applyRow(RowCall& call)
         noteTrapsOfHandler(call);
 }
 
+// A delegating generator hands on what its own return() was handed. A step that finishes by it answers whoever called return(), and is none of the steps that the delegating generator yields.
+bool CallInLinkCalls::isValuePassedToReturn(const RowCall& call, const BuiltinTransfer& transfer) const
+{
+    if (transfer.to.kind != BuiltinPlaceKind::ResultField || !transfer.to.holdsOnlyWhatIsStored)
+        return false;
+    BuiltinID callee = m_builtins.canonicalID(call.builtin);
+    if (callee != m_builtins.canonicalID(Builtins::GeneratorPrototypeReturn) && callee != m_builtins.canonicalID(Builtins::AsyncGeneratorPrototypeReturn))
+        return false;
+    if (transfer.from.kind == BuiltinPlaceKind::Operand)
+        return transfer.from.operand->kind() == BuiltinOperand::Kind::Argument;
+    return transfer.from.kind == BuiltinPlaceKind::NewValue && m_builtins.at(transfer.from.newValueType).isAnything();
+}
+
+static bool holdsObjectsOfLayoutsAlone(const LinkType& type)
+{
+    return type.objects != LinkType::Objects::None && type.functions == LinkType::Functions::None && type.classes == LinkType::Classes::None && !type.builtin && !type.hasUnknownObjects && !type.holdsLostBuiltins;
+}
+
 void CallInLinkCalls::applyParameter(RowCall& call, const BuiltinParameter& parameter)
 {
     ValuesAtOperandInLinkCalls atOperand = valuesAt(call, parameter.operand);
@@ -5102,6 +5216,14 @@ void CallInLinkCalls::applyParameter(RowCall& call, const BuiltinParameter& para
     forEachType(values, [&](const LinkType& type, const Source*) {
         m_flow.noteLossOfLightFormAmong(type);
     });
+    if (call.mode == BuiltinCallMode::Construct && call.builtin == m_builtins.canonicalID(Builtins::Set) && parameter.protocols.contains(Protocol::Iterate)) {
+        bool mayBeListedFirst = false;
+        forEachType(values, [&](const LinkType& type, const Source*) {
+            mayBeListedFirst |= holdsObjectsOfLayoutsAlone(type);
+        });
+        if (FunctionID appends = mayBeListedFirst ? functionOfIterationHelper(m_program, IterationHelper::AppendIterable) : FunctionID())
+            m_flow.reach(appends);
+    }
     OperandUses uses = parameter.uses;
     if (uses.containsAny(usesThatChangeListsForLinkCalls)) {
         forEachType(values, [&](const LinkType& type, const Source*) {
@@ -5146,7 +5268,8 @@ void CallInLinkCalls::applyParameter(RowCall& call, const BuiltinParameter& para
     });
     bool isChangedOutOfSight = uses.containsAny(usesThatChangeObjectsForLinkCalls) && !changeIsRecorded;
     escapesWhole |= isChangedOutOfSight && !((uses & usesThatChangeObjectsForLinkCalls) - usesThatOnlyWriteOnObjectsForLinkCalls).isEmpty();
-    bool looksNoFurtherThanContents = parameter.roles.contains(BuiltinOperandRole::ContentsOfContentsAreOnlyStored);
+    bool flattensArrays = parameter.roles.contains(BuiltinOperandRole::ArraysAmongContentsAreFlattened);
+    bool looksNoFurtherThanContents = flattensArrays || parameter.roles.contains(BuiltinOperandRole::ContentsOfContentsAreOnlyStored);
     escapesWhole |= parameter.roles.contains(BuiltinOperandRole::KeepsWhatCanBeReached) && !looksNoFurtherThanContents;
     bool escapes = escapesWhole || isChangedOutOfSight;
     if (escapes && parameter.protocols.contains(Protocol::Iterate)) {
@@ -5217,7 +5340,28 @@ void CallInLinkCalls::applyParameter(RowCall& call, const BuiltinParameter& para
     else
         ask(appliesToContents ? contentsOf(values, NamesRead::ThoseThatMayBeIndexes) : values, questions);
     if (uses.contains(OperandUse::AppliesTransitively))
-        ask(valuesIteratedOf(values), questions);
+        ask(flattensArrays ? contentsOf(values, NamesRead::ThoseThatMayBeIndexes) : valuesIteratedOf(values), questions);
+}
+
+ValuesInLinkCalls CallInLinkCalls::flattened(const Values& values)
+{
+    Values stored;
+    forEachType(values, [&](const LinkType& type, const Source* source) {
+        bool isArray = type.classes == LinkType::Classes::Site && type.builtinClass == BuiltinClasses::Array;
+        LinkType kept = type;
+        if (isArray) {
+            kept.dropInstances();
+            addContentsOf(type, source, stored, NamesRead::ThoseThatMayBeIndexes);
+        } else if (type.classes != LinkType::Classes::None)
+            add(stored, m_flow.contentsOf(type, ContentsSlot::Element), beyond(source));
+        add(stored, kept);
+        bool mayBeListInSight = type.hasDirectUnknownObjects() || type.builtin || mayBeListWithLayout(type);
+        if (mayBeListInSight || type.hasUnknownObjects) {
+            throwAnything();
+            add(stored, mayBeListInSight ? LinkType::anything() : LinkType::anything().asEscapeOnly());
+        }
+    });
+    return stored;
 }
 
 void CallInLinkCalls::applyCallback(RowCall& call, const BuiltinCallback& callback)
@@ -5302,17 +5446,7 @@ void CallInLinkCalls::applyCallback(RowCall& call, const BuiltinCallback& callba
             storeAt(call, callback.resultTo, answers);
         break;
     case BuiltinCallbackResultUse::Flattened: {
-        Values stored = answers;
-        forEachType(answers, [&](const LinkType& answer, const Source* source) {
-            if (answer.classes != LinkType::Classes::None)
-                add(stored, m_flow.contentsOf(answer, ContentsSlot::Element), beyond(source));
-            bool mayBeListInSight = answer.hasDirectUnknownObjects() || answer.builtin || mayBeListWithLayout(answer);
-            if (mayBeListInSight || answer.hasUnknownObjects) {
-                throwAnything();
-                add(stored, mayBeListInSight ? LinkType::anything() : LinkType::anything().asEscapeOnly());
-            }
-        });
-        storeAt(call, callback.resultTo, stored);
+        storeAt(call, callback.resultTo, flattened(answers));
         break;
     }
     }
@@ -6009,10 +6143,32 @@ bool CallInLinkCalls::findsNoElements(const RowCall& call, const BuiltinProperty
     return !mayFind;
 }
 
+bool CallInLinkCalls::mayBeToldWhetherToSpread(const Values& values)
+{
+    if (m_program.admitsReplacedBuiltins)
+        return true;
+    PropertyKeyID key = m_program.keyOf(m_builtins.nameOf(WellKnownSymbol::IsConcatSpreadable));
+    if (!key)
+        return false;
+    bool mayBeTold = false;
+    forEachType(values, [&](const LinkType& type, const Source* source) {
+        mayBeTold |= type.classes == LinkType::Classes::Mixed || type.holdsLostBuiltins || mayFind(type, key, source ? source->distance : 0, false, true);
+    });
+    return mayBeTold;
+}
+
 void CallInLinkCalls::applyAction(RowCall& call, const BuiltinPropertyAction& action)
 {
     if (findsNoElements(call, action))
         return;
+    if (action.kind == BuiltinPropertyActionKind::ReadsByKey && action.key.kind == BuiltinKeyKind::Indexes) {
+        ValuesAtOperandInLinkCalls atOperand = valuesAt(call, action.object);
+        const Values& values = atOperand;
+        if (!mayBeToldWhetherToSpread(values)) {
+            storeAt(call, action.value, flattened(values));
+            return;
+        }
+    }
     bool reads = false;
     bool knowsThatLinkIsLeftAlone = false;
     switch (action.kind) {
@@ -6425,6 +6581,12 @@ void CallInLinkCalls::tellWhatReadFinds(const RowCall& call, const BuiltinProper
         });
         if (spellsNoMemberOfTable)
             return;
+        bool mayBeFunction = false;
+        forEachType(objects, [&](const LinkType& type, const Source*) {
+            mayBeFunction |= type.functions != LinkType::Functions::None;
+        });
+        if (mayBeFunction && readsThroughPrototypes && !m_flow.isInLibraryCode())
+            m_flow.note(LinkFlow::Note::ReadOffFunctionUnderKeyNobodyKnows, 0);
         break;
     }
     case BuiltinKeyKind::None:
@@ -6800,11 +6962,15 @@ void CallInLinkCalls::addValuesOfPart(RowCall& call, const BuiltinTypePart& part
     RELEASE_ASSERT_NOT_REACHED();
 }
 
-static bool createsArrayWithoutOwnNames(const BuiltinTable& builtins, BuiltinID creator)
+static bool createsInstanceWithoutOwnNames(const BuiltinTable& builtins, BuiltinClassID made, BuiltinID creator)
 {
     if (!creator)
         return false;
     BuiltinID canonical = builtins.canonicalID(creator);
+    if (made != BuiltinClasses::Array) {
+        BuiltinID constructor = builtins.at(made).constructor;
+        return constructor && builtins.canonicalID(constructor) == canonical && builtins.at(canonical).origin == BuiltinOrigin::Engine && builtins.newInstancesHaveNoOwnNames(made);
+    }
     for (BuiltinID listed : { Builtins::Array, Builtins::ObjectKeys, Builtins::ObjectValues, Builtins::ObjectEntries, Builtins::ObjectGetOwnPropertyNames, Builtins::ReflectOwnKeys, Builtins::StringPrototypeSplit }) {
         if (builtins.canonicalID(listed) == canonical)
             return true;
@@ -6818,9 +6984,9 @@ SiteID CallInLinkCalls::siteOf(const BuiltinTypePart& part, BuiltinClassID made,
     bool isCreatedWithoutHoles = made != BuiltinClasses::Array || part.kind == BuiltinTypePartKind::Layout || part.pristine.contains(PristineAspects::Dense);
     if (m_makesWhatRowsMakeAtOneSiteOfProgram)
         return m_flow.siteOf(LinkFlow::MakerOfSite::PartOfRow, UINT32_MAX, static_cast<uint32_t>(numberOfPart), made, false, part.isOfClassItself, isCreatedWithoutHoles);
-    bool isCreatedWithoutNames = made == BuiltinClasses::Array && part.kind == BuiltinTypePartKind::Instance && createsArrayWithoutOwnNames(m_builtins, creator);
+    bool isCreatedWithoutNames = part.kind == BuiltinTypePartKind::Instance && createsInstanceWithoutOwnNames(m_builtins, made, creator);
     SiteID site = m_flow.siteOf(LinkFlow::MakerOfSite::PartOfRow, m_number, static_cast<uint32_t>(numberOfPart), made, isResultOfCall && onlyWaitRightBehindSeesResult(), part.isOfClassItself, isCreatedWithoutHoles, isCreatedWithoutNames);
-    if (made == BuiltinClasses::Array && !isCreatedWithoutNames && m_flow.isCreatedWithoutEngineNames(site))
+    if (!isCreatedWithoutNames && m_flow.isCreatedWithoutEngineNames(site))
         m_flow.markSite(site, SlotOfContents::mayHaveNamesOfEngine());
     return site;
 }
@@ -7146,6 +7312,14 @@ ValuesInLinkCalls CallInLinkCalls::stepValuesOf(IterationKind kind, const Values
             }
         }
         if (holder.classes == LinkType::Classes::Mixed || holder.objects != LinkType::Objects::None || holder.functions != LinkType::Functions::None || holder.hasUnknownObjects || holder.builtin) {
+            if (stepsThrough != StepsThrough::Indexes) {
+                if (iterateObjectsOfProgram(holder, held)) {
+                    add(keys, LinkType::anything());
+                    return;
+                }
+                if (isSurelyNotIterable(holder, source))
+                    return;
+            }
             escape(holder, source);
             add(keys, LinkType::anything());
             add(held, LinkType::anything());
@@ -7831,18 +8005,8 @@ bool CallInLinkCalls::addConversionMethods(LayoutID id, PropertyKeyID key, uint8
     return true;
 }
 
-bool CallInLinkCalls::callConversions(const LinkType& type, const Source* source, const Questions& questions)
+bool CallInLinkCalls::appendFollowedLayouts(const LinkType& type, Vector<LayoutID, 4>& layouts)
 {
-    Questions conversion;
-    addConversion(conversion);
-    if (m_shared || m_stepThatWatches || questions != conversion || type.holdsLostBuiltins)
-        return false;
-    uint8_t distance = static_cast<uint8_t>((source ? source->distance : 0) + 1);
-    PropertyKeyID tag = m_program.keyOf(m_builtins.nameOf(WellKnownSymbol::ToStringTag));
-    if (tag && mayFind(type, tag, distance, true, true))
-        return false;
-
-    Vector<LayoutID, 4> layouts;
     switch (type.objects) {
     case LinkType::Objects::Layout:
         layouts.append(type.layout);
@@ -7861,6 +8025,159 @@ bool CallInLinkCalls::callConversions(const LinkType& type, const Source* source
     case LinkType::Objects::Lost:
         return false;
     }
+    return std::ranges::all_of(layouts, [&](LayoutID id) {
+        const Layout& layout = m_program.at(id);
+        bool isFollowed = (layout.kind == LayoutKind::Record || layout.kind == LayoutKind::Instance) && !layout.has(LayoutFlags::IsOfCreatedObject);
+        return isFollowed && !m_flow.escapedLayouts.get(id.index()) && !m_flow.namesMayBeIncomplete(id, ClassSide::Prototype);
+    });
+}
+
+bool CallInLinkCalls::addMembersUnderKey(LayoutID id, PropertyKeyID key, Presence presence, Values& values)
+{
+    std::optional<FieldReference> field = findField(m_program, id, key);
+    if (field) {
+        const Field& listed = fieldAt(m_program, *field);
+        if (listed.form.contains(FieldForm::IsAccessor))
+            return false;
+        watch(m_flow.field(*field), 1);
+        add(values, m_flow.field(*field), 1);
+        if (std::optional<ProvenInEveryVersion> established = listed.declared.established()) {
+            if (TypeID type = *established)
+                add(values, m_flow.fromTypeID(type));
+        }
+    }
+    LinkFlow::FoundMembers members = m_flow.findMembers(id, ClassSide::Prototype, key);
+    for (const LinkFlow::FoundMember& member : members) {
+        if (member.kind != MethodKind::Method)
+            return false;
+        add(values, m_flow.member(member.classLayout, ClassSide::Prototype, member.index), 1);
+    }
+    if (!field && members.lookupGoesOnAboveClasses() && (presence == Presence::IsCertain || mayFindAbove(id, key, 0)))
+        return false;
+    Vector<FlowNodeID, 4> elsewhere { m_flow.foundBesideFieldsFor(id, key), m_flow.extraPropertyReadNode(id), m_flow.appendedField(id, key) };
+    if (FlowNodeID foundOnPrototypes = m_flow.foundOnPrototypesAbove(id, key))
+        elsewhere.append(foundOnPrototypes);
+    return std::ranges::none_of(elsewhere, [&](FlowNodeID node) {
+        return holdsMoreThanUndefined(node, 0);
+    });
+}
+
+void CallInLinkCalls::addValuesOfSteps(const Values& steps, Values& iterated)
+{
+    PropertyKeyID done = m_program.keyOf(BuiltinNames::done);
+    PropertyKeyID value = m_program.keyOf(BuiltinNames::value);
+    forEachType(steps, [&](const LinkType& step, const Source* source) {
+        if (step == primitivesForLinkCalls(step.primitives))
+            return;
+        Vector<LayoutID, 4> layouts;
+        bool isRead = holdsObjectsOfLayoutsAlone(step) && appendFollowedLayouts(step, layouts);
+        Values read;
+        Values ends;
+        for (LayoutID id : layouts)
+            isRead = isRead && addMembersUnderKey(id, done, Presence::MayBeAbsent, ends) && addMembersUnderKey(id, value, Presence::MayBeAbsent, read);
+        if (isRead) {
+            add(iterated, read);
+            add(iterated, primitivesForLinkCalls(Primitive::Undefined));
+            return;
+        }
+        escape(step, source);
+        add(iterated, LinkType::anything());
+    });
+}
+
+void CallInLinkCalls::addValuesOfIterators(const Values& iterators, Values& iterated)
+{
+    PropertyKeyID next = m_program.keyOf(BuiltinNames::next);
+    PropertyKeyID close = m_program.keyOf(BuiltinNames::returnKeyword);
+    Values others;
+    forEachType(iterators, [&](const LinkType& iterator, const Source* source) {
+        tellWhatIterationCalls(iterator);
+        struct Steps {
+            LayoutID layout;
+            Values next;
+            Values close;
+        };
+        Vector<Steps, 4> found;
+        Vector<LayoutID, 4> layouts;
+        if (iterator == primitivesForLinkCalls(iterator.primitives))
+            return;
+        bool isStepped = holdsObjectsOfLayoutsAlone(iterator) && appendFollowedLayouts(iterator, layouts);
+        for (LayoutID id : layouts) {
+            if (!isStepped)
+                break;
+            Steps steps { id, { }, { } };
+            isStepped = addMembersUnderKey(id, next, Presence::MayBeAbsent, steps.next) && addMembersUnderKey(id, close, Presence::MayBeAbsent, steps.close);
+            found.append(WTF::move(steps));
+        }
+        if (!isStepped) {
+            if (iterator.classes == LinkType::Classes::Site && iterator.objects == LinkType::Objects::None && iterator.functions == LinkType::Functions::None && !iterator.hasUnknownObjects && !iterator.builtin && !iterator.holdsLostBuiltins) {
+                if (source)
+                    add(others, source->node, 1, source->passes);
+                else
+                    add(others, iterator);
+                return;
+            }
+            escape(iterator, source);
+            add(iterated, LinkType::anything());
+            return;
+        }
+        for (const Steps& steps : found) {
+            PassedMadeInLinkCalls passed;
+            passed.receiver = valuesOf(objectsForLinkCalls(steps.layout));
+            addValuesOfSteps(callValues(steps.next, passed, true), iterated);
+            callValues(steps.close, passed, true);
+        }
+    });
+    if (!others.isEmpty())
+        add(iterated, stepValuesOf(IterationKind::Values, others));
+}
+
+bool CallInLinkCalls::iterateObjectsOfProgram(const LinkType& type, Values& iterated)
+{
+    if (m_shared || m_stepThatWatches || !holdsObjectsOfLayoutsAlone(type))
+        return false;
+    PropertyKeyID opener = m_program.keyOf(m_builtins.nameOf(WellKnownSymbol::Iterator));
+    Vector<LayoutID, 4> layouts;
+    if (!opener || !appendFollowedLayouts(type, layouts))
+        return false;
+    Vector<Values, 4> methods;
+    for (LayoutID id : layouts) {
+        Values found;
+        if (!addMembersUnderKey(id, opener, Presence::IsCertain, found))
+            return false;
+        methods.append(WTF::move(found));
+    }
+    for (size_t index = 0; index < layouts.size(); ++index) {
+        PassedMadeInLinkCalls passed;
+        passed.receiver = valuesOf(objectsForLinkCalls(layouts[index]));
+        addValuesOfIterators(callValues(methods[index], passed, true), iterated);
+    }
+    return true;
+}
+
+bool CallInLinkCalls::isSurelyNotIterable(const LinkType& type, const Source* source)
+{
+    if (!holdsObjectsOfLayoutsAlone(type))
+        return false;
+    Questions questions;
+    addKeysAnsweredByProgramAlone(questions, m_builtins.keysReadBy(Protocol::Iterate));
+    return !mayAnswer(type, source, questions, false);
+}
+
+bool CallInLinkCalls::callConversions(const LinkType& type, const Source* source, const Questions& questions)
+{
+    Questions conversion;
+    addConversion(conversion);
+    if (m_shared || m_stepThatWatches || questions != conversion || type.holdsLostBuiltins)
+        return false;
+    uint8_t distance = static_cast<uint8_t>((source ? source->distance : 0) + 1);
+    PropertyKeyID tag = m_program.keyOf(m_builtins.nameOf(WellKnownSymbol::ToStringTag));
+    if (tag && mayFind(type, tag, distance, true, true))
+        return false;
+
+    Vector<LayoutID, 4> layouts;
+    if (!appendFollowedLayouts(type, layouts))
+        return false;
     struct Conversion {
         LayoutID layout;
         bool takesHint { false };
@@ -7869,10 +8186,6 @@ bool CallInLinkCalls::callConversions(const LinkType& type, const Source* source
     Vector<Conversion, 4> conversions;
     BuiltinName nameTakingHint = m_builtins.nameOf(WellKnownSymbol::ToPrimitive);
     for (LayoutID id : layouts) {
-        const Layout& layout = m_program.at(id);
-        bool isFollowed = (layout.kind == LayoutKind::Record || layout.kind == LayoutKind::Instance) && !layout.has(LayoutFlags::IsOfCreatedObject);
-        if (!isFollowed || m_flow.escapedLayouts.get(id.index()) || m_flow.namesMayBeIncomplete(id, ClassSide::Prototype))
-            return false;
         for (BuiltinName name : m_builtins.keysReadBy(Protocol::ToPrimitive)) {
             PropertyKeyID key = name ? m_program.keyOf(name) : PropertyKeyID();
             if (!key)
@@ -7935,6 +8248,8 @@ bool CallInLinkCalls::ask(const Values& subjects, const Questions& questions)
             m_flow.note(LinkFlow::Note::ObjectHandedToFormatter, LinkFlow::walkedByFormatter);
         if (questions.iterate)
             tellWhatIterationCalls(type);
+        if (Values iterated; questions.iterate && iterateObjectsOfProgram(type, iterated))
+            return;
         UsedByParts asked = UsedByParts::NothingAnswers;
         if (mayAnswer(type, source, questions, false))
             asked = askByParts(type, source, questions);
@@ -8314,6 +8629,14 @@ bool CallInLinkCalls::mayFindAbove(LayoutID layout, PropertyKeyID key, uint8_t d
     return foundOnPrototypes && holdsMoreThanUndefined(foundOnPrototypes, distance);
 }
 
+CallInLinkCalls::Lookup CallInLinkCalls::findAboveRecord(PropertyKeyID key)
+{
+    BuiltinID prototype = m_builtins.at(BuiltinClassID(BuiltinClasses::Object)).prototype;
+    MembersUnderKey members(m_program, key);
+    Lookup outcome = findAbove(prototype, key, members).outcome;
+    return outcome == Lookup::Unknown && isNameUndefinedFrom(prototype, key, members, 1, LinkFlow::LockAbsentName::No) ? Lookup::Absent : outcome;
+}
+
 bool CallInLinkCalls::mayFind(const LinkType& objects, PropertyKeyID key, uint8_t distance, bool membersOfTableAnswerNothing, bool primitivesAnswerNothing, bool ownPropertiesAnswerNothing)
 {
     auto holdsWhatAnswers = [&](FlowNodeID node) { return holdsMoreThanUndefined(node, distance); };
@@ -8322,12 +8645,15 @@ bool CallInLinkCalls::mayFind(const LinkType& objects, PropertyKeyID key, uint8_
         NameClass nameClass = m_flow.nameClassOf(key);
         bool isArguments = objects.builtinClass == BuiltinClasses::Arguments;
         BuiltinClassID above = classAboveInstances(objects.builtinClass);
-        if (nameClass == NameClass::Proto || mayBeElementKey(nameClass) || (isArguments ? key == m_program.keyOf(BuiltinNames::callee) : !m_builtins.mayHavePristineInstances(above)))
+        bool isRecordJustMade = ownPropertiesAnswerNothing && objects.builtinClass == BuiltinClasses::Object && m_flow.layoutOfRecordsOfFamilyOf(objects.site);
+        if (nameClass == NameClass::Proto || mayBeElementKey(nameClass) || (isArguments ? key == m_program.keyOf(BuiltinNames::callee) : !isRecordJustMade && !m_builtins.mayHavePristineInstances(above)))
             return true;
         if (!ownPropertiesAnswerNothing && (holdsWhatAnswers(m_flow.contentsOf(objects, SlotOfContents::underUnknownNames())) || holdsWhatAnswers(m_flow.contentsOf(objects, SlotOfContents::under(key)))))
             return true;
         bool isOwnArgumentsProperty = isArguments && (key == m_program.keyOf(BuiltinNames::length) || key == m_program.keyOf(m_builtins.nameOf(WellKnownSymbol::Iterator)));
-        Lookup outcome = isOwnArgumentsProperty ? Lookup::Found : (!isArguments && isOfClassItself(objects, static_cast<uint8_t>(distance + 1)) ? findOnObjectsOfClassItself(above, key) : findOnInstancesOf(above, key)).outcome;
+        Lookup outcome = isOwnArgumentsProperty ? Lookup::Found : isRecordJustMade ? findAboveRecord(key) : (!isArguments && isOfClassItself(objects, static_cast<uint8_t>(distance + 1)) ? findOnObjectsOfClassItself(above, key) : findOnInstancesOf(above, key)).outcome;
+        if (outcome == Lookup::Unknown && !isArguments && noPropertyIsDefinedAbove(above, key, static_cast<uint8_t>(distance + 1)))
+            outcome = Lookup::Absent;
         if (outcome == Lookup::Unknown || (outcome == Lookup::Found && !membersOfTableAnswerNothing))
             return true;
     }
@@ -8363,7 +8689,8 @@ bool CallInLinkCalls::mayFind(const LinkType& objects, PropertyKeyID key, uint8_
             break;
         if (layout && m_flow.namesMayBeIncomplete(layout, ClassSide::Static) && (holdsWhatAnswers(m_flow.foundOnClassObjectsFrom(layout)) || holdsWhatAnswers(m_flow.constructorChainStoreNode(layout, key))))
             return true;
-        if (findOnObjectsOfClassItself(classOfClosuresForLinkCalls(closed), key).outcome == Lookup::Unknown)
+        BuiltinClassID closureClass = classOfClosuresForLinkCalls(closed);
+        if (findOnObjectsOfClassItself(closureClass, key).outcome == Lookup::Unknown && !noPropertyIsDefinedAbove(closureClass, key, static_cast<uint8_t>(distance + 1)))
             return true;
         break;
     }
@@ -8387,7 +8714,7 @@ bool CallInLinkCalls::mayFind(const LinkType& objects, PropertyKeyID key, uint8_
         if (m_flow.lostFunctionsAreAtUnseen(objects) || isPrivateNameInLink(m_program, key) || nameClass == NameClass::Proto || nameClass == NameClass::Prototype || mayBeElementKey(nameClass))
             return true;
         for (BuiltinClassID closureClass : { BuiltinClassID(BuiltinClasses::Function), BuiltinClassID(BuiltinClasses::AsyncFunction), BuiltinClassID(BuiltinClasses::GeneratorFunction), BuiltinClassID(BuiltinClasses::AsyncGeneratorFunction) }) {
-            if (findOnObjectsOfClassItself(closureClass, key).outcome == Lookup::Unknown)
+            if (findOnObjectsOfClassItself(closureClass, key).outcome == Lookup::Unknown && !noPropertyIsDefinedAbove(closureClass, key, static_cast<uint8_t>(distance + 1)))
                 return true;
         }
         LinkType closures;

@@ -366,6 +366,7 @@ aot/runtime/AOTJSONParseOperations.cpp
 aot/runtime/AOTJSONWriteOperations.cpp
 aot/runtime/AOTJobs.cpp
 aot/runtime/AOTKeyedLookup.cpp
+aot/runtime/AOTLoadsWithoutCells.cpp
 aot/runtime/AOTMembersLeftOut.cpp
 aot/runtime/AOTModuleEvaluation.cpp
 aot/runtime/AOTModuleGraph.cpp

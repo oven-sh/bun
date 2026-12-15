@@ -30,6 +30,8 @@ namespace JSC { namespace AOT {
 StubSignature signatureOfCallHostFunction(StubKey) { return callConventionSignature({ }); }
 StubSignature signatureOfCallHostFunctionWithoutBoxedCall(StubKey) { return callConventionSignature({ }); }
 StubSignature signatureOfCallHostFunctionThatMayBeUnfetched(StubKey) { return callConventionSignature({ }); }
+StubSignature signatureOfCallHostFunctionLookingUpBoxedCall(StubKey) { return callConventionSignature({ }); }
+StubSignature signatureOfCallHostFunctionWithExecutable(StubKey) { return callConventionSignature({ }); }
 StubSignature signatureOfCallHostFunctionCheckingResult(StubKey) { return callConventionSignature({ }); }
 StubSignature signatureOfCallHostFunctionThatMayBeUnfetchedCheckingResult(StubKey) { return callConventionSignature({ }); }
 StubSignature signatureOfCallInternalFunction(StubKey) { return callConventionSignature({ }); }
@@ -212,17 +214,17 @@ void generateCallHostFunction(StubAssembler& jit)
     const GPRReg executable = registers.scratch;
     const Address nativeFunction(executable, NativeExecutable::offsetOfNativeFunctionFor(CodeSpecializationKind::CodeForCall));
 
-    JumpList hasNoBoxedCall;
     if (exists(callHostFunctionWithoutBoxedCall(count))) {
         emitLoadExecutable(jit, executable);
-        emitBoxedCallDispatch(jit, registers, count, hasNoBoxedCall);
+        emitBoxedCallDispatch(jit, registers, count);
         jit.bindEntry(callHostFunctionThatMayBeUnfetched(count));
         fetchFunctionLeftUnfetched(jit, executable, count);
         jit.bindEntry(callHostFunctionWithoutBoxedCall(count));
     } else if (count > BoxedCallEntry::maxArgumentCount)
         pushManyWithinCapacity(jit, registers, count);
     emitLoadExecutable(jit, executable);
-    hasNoBoxedCall.link(&jit);
+    if (exists(callHostFunctionWithExecutable(count)))
+        jit.bindEntry(callHostFunctionWithExecutable(count));
     jit.emitFunctionPrologue();
     emitHostCallFrame(jit, { calleeGPR, thisGPR, count, std::nullopt });
     if (count > BoxedCallEntry::maxArgumentCount)

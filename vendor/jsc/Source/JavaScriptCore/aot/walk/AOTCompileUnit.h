@@ -82,6 +82,7 @@ bool checksBoundsUnder(Switches testing)
 
 struct WalkOptions {
     bool takesNotes { false };
+    bool onlyCountsNotes { false };
     bool verifiesCode { false };
     bool hidesNames { false };
     Mechanisms mechanisms { allMechanisms };
@@ -292,6 +293,7 @@ struct CompileInputs {
 };
 
 WalkNotes notesOfSweptCode(TypeReader, const Code&, bool notesResolvedOperations, bool explainsOperations);
+uint32_t countNotesOfSweptCode(TypeReader, const Program&, const Code&, Vector<CountedNote>&);
 
 class CompileWorker {
     WTF_MAKE_NONCOPYABLE(CompileWorker);
@@ -310,6 +312,7 @@ public:
 
     CodeGenerationTotals& totals() LIFETIME_BOUND { return m_totals; }
     Vector<WalkNotes>& notes() LIFETIME_BOUND { return m_notes; }
+    Vector<CountedNote>& countedNotes() LIFETIME_BOUND { return m_countedNotes; }
     Vector<FunctionID, 8>& functionsThatUnitMayEnterByValue() LIFETIME_BOUND { return m_functionsThatUnitMayEnterByValue; }
     Walker& walker() LIFETIME_BOUND { return *m_walker; }
 
@@ -342,6 +345,7 @@ private:
     std::unique_ptr<RoomsOfSweep> m_roomsOfSweep { makeUniqueWithoutFastMallocCheck<RoomsOfSweep>() };
     CodeGenerationTotals m_totals;
     Vector<WalkNotes> m_notes;
+    Vector<CountedNote> m_countedNotes;
     Vector<FunctionID, 8> m_functionsThatUnitMayEnterByValue;
     InstructionsOfSteps m_instructionsOfSteps;
 };

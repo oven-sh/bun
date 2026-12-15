@@ -187,6 +187,7 @@ public:
         m_workerOfTableThatKeepsIndex = worker;
     }
     void leaveIndexUncompared() { m_comparesIndexWithPlainComputation = false; }
+    void leaveTemplateObjectsUnchecked() { m_checksTemplateObjects = false; }
 
     bool runWords();
     bool failWhereOrderMisleadsBodyIndex();
@@ -256,6 +257,7 @@ private:
     void verifyCast(const BodyBlock&, const BodyValue&);
     void verifyConvertedAllocation(const BodyBlock&, const BodyValue&);
     void verifyAllocation(const BodyBlock&, const BodyValue&);
+    void verifyTemplateObject(const BodyBlock&, const BodyValue&);
     void verifyObjectUnderConstruction(const BodyBlock&, const BodyValue&);
     void verifyMethodIndexes();
     void verifyReturn(const BodyBlock&, const BodyTerminator&);
@@ -283,6 +285,7 @@ private:
     std::unique_ptr<BodyIndexTable> m_indexes;
     BodyIndexTable* m_tableThatKeepsIndex { nullptr };
     bool m_comparesIndexWithPlainComputation { true };
+    bool m_checksTemplateObjects { true };
     unsigned m_workerOfTableThatKeepsIndex { 0 };
     const BodyIndex* m_index { nullptr };
     std::optional<BodyIndexBuilder> m_builderOfIndex;
@@ -309,7 +312,7 @@ inline constexpr OpcodeSet definitionsThatMayGiveSeveralResultsInVerifiedBodies 
 inline constexpr OpcodeSet definitionsThatFewOperandsTakeInVerifiedBodies = definitionsThatMayGiveSeveralResultsInVerifiedBodies | opcodesThatOpenIterationsInVerifiedBodies;
 
 inline constexpr OpcodeSet opcodesWithRuleOfTheirOwnInVerifiedBodies {
-    Opcode::CatchValue, Opcode::CatchException, Opcode::NarrowByTest, Opcode::Convert, Opcode::NewObject, Opcode::NewArray,
+    Opcode::CatchValue, Opcode::CatchException, Opcode::NarrowByTest, Opcode::Convert, Opcode::NewObject, Opcode::NewArray, Opcode::NewTemplateObject,
     Opcode::FinishObject, Opcode::GetClassPrototype, Opcode::DefineMethod, Opcode::FinishClass, Opcode::NewClass, Opcode::SuperConstruct, Opcode::SuperConstructList,
     Opcode::NewClosure, Opcode::GetCapture, Opcode::IsClosureOf, Opcode::CallDirect, Opcode::Results,
     Opcode::CreateUnmappedArguments, Opcode::CreateMappedArguments, Opcode::GetMappedArgument, Opcode::SetMappedArgument,

@@ -358,6 +358,9 @@ AOT_DEFINE_STEP_ON_BIGINTS(MultiplyOfUsualLength)
 AOT_DEFINE_STEP_ON_BIGINTS(MultiplyByDigit)
 AOT_DEFINE_STEP_ON_BIGINTS(Divide)
 AOT_DEFINE_STEP_ON_BIGINTS(BitwiseAnd)
+AOT_DEFINE_STEP_ON_BIGINTS(BitwiseOr)
+AOT_DEFINE_STEP_ON_BIGINTS(BitwiseXor)
+AOT_DEFINE_STEP_ON_BIGINTS(LeftShift)
 AOT_DEFINE_STEP_ON_BIGINTS(SignedRightShift)
 AOT_DEFINE_STEP_WITH_CACHED_DIVISOR(Remainder)
 struct RemainderOfUsualProduct {
@@ -428,7 +431,7 @@ static ALWAYS_INLINE JSBigInt* tryShortBigInts(Instance* instance, EncodedJSValu
             return { JSValue::encode(jsNumber(ofIntegers)), nullptr }; \
     }
 
-#define AOT_DEFINE_BITWISE_OPERATION_WITH_FAST_PATH(name, function, bigIntFunction, tryBigInts, ofIntegers) \
+#define AOT_DEFINE_BITWISE_OPERATION(name, function, bigIntFunction, tryBigInts, ofIntegers) \
     static NEVER_INLINE OperationReturnType<EncodedJSValue> JIT_OPERATION_ATTRIBUTES name##OfAnyValues(Instance*, EncodedJSValue, EncodedJSValue); \
     JSC_DEFINE_JIT_OPERATION(name, EncodedJSValue, (Instance* instance, EncodedJSValue encodedLeft, EncodedJSValue encodedRight)) \
     { \
@@ -437,19 +440,6 @@ static ALWAYS_INLINE JSBigInt* tryShortBigInts(Instance* instance, EncodedJSValu
         AOT_MUST_TAIL_CALL return name##OfAnyValues(instance, encodedLeft, encodedRight); \
     } \
     OperationReturnType<EncodedJSValue> JIT_OPERATION_ATTRIBUTES name##OfAnyValues(Instance* instance, EncodedJSValue encodedLeft, EncodedJSValue encodedRight) \
-    { \
-        AOT_RETURN_IF_DIGITS_OR_WORDS(ofIntegers) \
-        AOT_OPERATION_BEGIN(instance, Entry::name); \
-        JSValue left = JSValue::decode(encodedLeft); \
-        JSValue right = JSValue::decode(encodedRight); \
-        if (left.isHeapBigInt() && right.isHeapBigInt()) \
-            OPERATION_RETURN(scope, JSValue::encode(JSBigInt::bigIntFunction(globalObject, left.asHeapBigInt(), right.asHeapBigInt()))); \
-        AOT_TAKE_PRIMITIVES(left, right, PreferNumber, encodedJSValue()) \
-        OPERATION_RETURN(scope, JSValue::encode(function(globalObject, left, right))); \
-    }
-
-#define AOT_DEFINE_BITWISE_OPERATION(name, function, bigIntFunction, ofIntegers) \
-    JSC_DEFINE_JIT_OPERATION(name, EncodedJSValue, (Instance* instance, EncodedJSValue encodedLeft, EncodedJSValue encodedRight)) \
     { \
         AOT_RETURN_IF_DIGITS_OR_WORDS(ofIntegers) \
         AOT_OPERATION_BEGIN(instance, Entry::name); \
@@ -485,11 +475,11 @@ AOT_DEFINE_NUMERIC_BINARY_OPERATION(operationAOTValueMul, jsMul, multiply, tryIn
 AOT_DEFINE_NUMERIC_BINARY_OPERATION(operationAOTValueDiv, jsDiv, divide, tryInHeap<StepOnBigInts::Divide>, findNoBigInt, x / y)
 AOT_DEFINE_NUMERIC_BINARY_OPERATION(operationAOTValueMod, jsRemainder, remainder, tryInHeap<StepOnBigInts::Remainder>, (tryBigIntsOfUsualLength<2 * BigIntArithmetic::usualLength, tryInHeap<StepOnBigInts::RemainderOfUsualProduct>>), Math::fmodDouble(x, y))
 AOT_DEFINE_BINARY_OPERATION(operationAOTValuePow, EncodedJSValue, JSValue::encode(jsPow(globalObject, left, right)))
-AOT_DEFINE_BITWISE_OPERATION_WITH_FAST_PATH(operationAOTValueBitAnd, jsBitwiseAnd, bitwiseAnd, tryInHeap<StepOnBigInts::BitwiseAnd>, *x & *y)
-AOT_DEFINE_BITWISE_OPERATION(operationAOTValueBitOr, jsBitwiseOr, bitwiseOr, *x | *y)
-AOT_DEFINE_BITWISE_OPERATION(operationAOTValueBitXor, jsBitwiseXor, bitwiseXor, *x ^ *y)
-AOT_DEFINE_BITWISE_OPERATION(operationAOTValueLShift, jsLShift, leftShift, static_cast<int32_t>(static_cast<uint32_t>(*x) << (*y & 31)))
-AOT_DEFINE_BITWISE_OPERATION_WITH_FAST_PATH(operationAOTValueRShift, jsRShift, signedRightShift, tryInHeap<StepOnBigInts::SignedRightShift>, *x >> (*y & 31))
+AOT_DEFINE_BITWISE_OPERATION(operationAOTValueBitAnd, jsBitwiseAnd, bitwiseAnd, tryInHeap<StepOnBigInts::BitwiseAnd>, *x & *y)
+AOT_DEFINE_BITWISE_OPERATION(operationAOTValueBitOr, jsBitwiseOr, bitwiseOr, tryInHeap<StepOnBigInts::BitwiseOr>, *x | *y)
+AOT_DEFINE_BITWISE_OPERATION(operationAOTValueBitXor, jsBitwiseXor, bitwiseXor, tryInHeap<StepOnBigInts::BitwiseXor>, *x ^ *y)
+AOT_DEFINE_BITWISE_OPERATION(operationAOTValueLShift, jsLShift, leftShift, tryInHeap<StepOnBigInts::LeftShift>, static_cast<int32_t>(static_cast<uint32_t>(*x) << (*y & 31)))
+AOT_DEFINE_BITWISE_OPERATION(operationAOTValueRShift, jsRShift, signedRightShift, tryInHeap<StepOnBigInts::SignedRightShift>, *x >> (*y & 31))
 AOT_DEFINE_COMPARISON_OPERATION(operationAOTCompareLess, == JSBigInt::ComparisonResult::LessThan, <, jsLess<true>(globalObject, left, right))
 AOT_DEFINE_COMPARISON_OPERATION(operationAOTCompareLessEq, != JSBigInt::ComparisonResult::GreaterThan, <=, jsLessEq<true>(globalObject, left, right))
 AOT_DEFINE_COMPARISON_OPERATION(operationAOTCompareGreater, == JSBigInt::ComparisonResult::GreaterThan, >, jsLess<false>(globalObject, right, left))
@@ -643,6 +633,11 @@ static NEVER_INLINE OperationReturnType<EncodedJSValue> JIT_OPERATION_ATTRIBUTES
     auto convert = [&](JSValue value) -> JSString* {
         if (value.isInt32())
             return instance->state->stringKeys->textOfInt32(vm, value.asInt32());
+        if (value.isDouble()) {
+            double number = value.asDouble();
+            int32_t integer = truncateDoubleToInt32(number);
+            return integer == number ? instance->state->stringKeys->textOfInt32(vm, integer) : vm.numericStrings.addJSString(vm, number);
+        }
         JSValue string = stringIfStringObject(globalObject, value);
         return string.isString() ? asString(string) : nullptr;
     };
@@ -660,14 +655,14 @@ static NEVER_INLINE OperationReturnType<EncodedJSValue> JIT_OPERATION_ATTRIBUTES
     OPERATION_RETURN(scope, JSValue::encode(joinTexts(globalObject, *instance, converted, asString(right))));
 }
 
-static ALWAYS_INLINE bool isInt32OrStringObject(JSValue value)
+static ALWAYS_INLINE bool isNumberOrStringObject(JSValue value)
 {
-    return value.isCell() ? value.asCell()->type() == StringObjectType : value.isInt32();
+    return value.isCell() ? value.asCell()->type() == StringObjectType : value.isNumber();
 }
 
 JSC_DEFINE_JIT_OPERATION(operationAOTValueAdd, EncodedJSValue, (Instance* instance, EncodedJSValue encodedLeft, EncodedJSValue encodedRight))
 {
-    if (JSValue left = JSValue::decode(encodedLeft), right = JSValue::decode(encodedRight); (left.isString() && isInt32OrStringObject(right)) || (right.isString() && isInt32OrStringObject(left)))
+    if (JSValue left = JSValue::decode(encodedLeft), right = JSValue::decode(encodedRight); (left.isString() && isNumberOrStringObject(right)) || (right.isString() && isNumberOrStringObject(left)))
         AOT_MUST_TAIL_CALL return addStringAndConvertedValue(instance, encodedLeft, encodedRight);
     if (JSValue left = JSValue::decode(encodedLeft), right = JSValue::decode(encodedRight); right.isCell() && right.asCell()->type() == ArrayType && left.isString()) {
         if (JSString* known = asString(left)->length() ? nullptr : findStringOfSharedElements(instance, asArray(right.asCell())))

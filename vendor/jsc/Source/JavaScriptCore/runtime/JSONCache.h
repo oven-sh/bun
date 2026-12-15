@@ -65,7 +65,7 @@ ALWAYS_INLINE auto findUnsafeJSONStringCharacter(VectorType input)
 // the same m_isParsing. Every entry therefore refers to a live Structure.
 class JSONCache {
     WTF_MAKE_NONCOPYABLE(JSONCache);
-    WTF_MAKE_TZONE_ALLOCATED(JSONCache);
+    WTF_DEPRECATED_MAKE_FAST_ALLOCATED(JSONCache);
 public:
     static constexpr auto maxStringLengthForCache = 27;
     static constexpr unsigned primaryStringCapacity = 256;
@@ -166,7 +166,8 @@ public:
         bool m_wasParsing;
     };
 
-    JSONCache() = default;
+    // Pages of zeros cost no memory until a parse writes to them. They are asked for when the VM starts: no memory may be left at the first parse.
+    static std::unique_ptr<JSONCache> create() { return std::unique_ptr<JSONCache> { std::launder(static_cast<JSONCache*>(WTF_ZEROED_MALLOC_FOR_CLASS(JSONCache, sizeof(JSONCache)))) }; }
 
     template<typename CharacterType>
     ALWAYS_INLINE Ref<AtomStringImpl> makeIdentifier(VM&, std::span<const CharacterType> characters);

@@ -92,7 +92,38 @@ ALWAYS_INLINE void copyIntoRoom(const Latin1Character* from, size_t length, Lati
     copyShortString({ from, length }, to);
 }
 
+ALWAYS_INLINE Latin1Character* tryWriteRopeOfFlatParts(const JSRopeString* rope, Latin1Character* to, const Latin1Character* endOfRoom)
+{
+    ASSERT(!rope->isSubstring() && rope->length() <= static_cast<size_t>(endOfRoom - to));
+    auto flatPart = [](const JSString* part) ALWAYS_INLINE_LAMBDA -> const StringImpl* {
+        const StringImpl* impl = part->tryGetValueImpl();
+        return impl && impl->is8Bit() ? impl : nullptr;
+    };
+    auto write = [&](const StringImpl& impl) ALWAYS_INLINE_LAMBDA {
+        unsigned length = impl.length();
+        copyIntoRoom(impl.span8().data(), length, to, endOfRoom - to);
+        to += length;
+    };
+    auto [first, second, third] = fibersOf(rope);
+    const StringImpl* firstImpl = flatPart(first);
+    const StringImpl* secondImpl = second ? flatPart(second) : nullptr;
+    if (!firstImpl || !secondImpl)
+        return nullptr;
+    const StringImpl* thirdImpl = nullptr;
+    if (third) {
+        thirdImpl = flatPart(third);
+        if (!thirdImpl)
+            return nullptr;
+    }
+    write(*firstImpl);
+    write(*secondImpl);
+    if (thirdImpl)
+        write(*thirdImpl);
+    return to;
+}
+
 const Latin1Character* tryWriteRope(const JSString* rope, Latin1Character* to, const Latin1Character* endOfRoom);
+const char16_t* tryWriteRope(const JSString* rope, char16_t* to, const char16_t* endOfRoom);
 
 } } // namespace JSC::AOT
 

@@ -251,10 +251,9 @@ public:
         return true;
     }
 
-    LayoutID layoutWithMostOf(std::span<const PropertyKeyID> names, ModuleID module) const
+    LayoutID layoutWithMostOf(std::span<const PropertyKeyID> names) const
     {
         static constexpr size_t mostHoldersOfRareName = 4;
-        uint32_t own[] = { module.index() };
         Vector<uint32_t, 8> candidates;
         for (PropertyKeyID name : names) {
             std::span<const uint32_t> holders = m_firstHolderOfName.isEmpty() ? std::span<const uint32_t>() : holdersOf(name);
@@ -268,7 +267,7 @@ public:
         bool isTied = false;
         for (uint32_t candidate : candidates) {
             size_t held = std::ranges::count_if(names, [&](PropertyKeyID name) { return has(candidate, name); });
-            if (held < mostHeld || !isWrittenInOneOf(own, candidate))
+            if (held < mostHeld || !isWrittenInSomeModule(candidate))
                 continue;
             isTied = held == mostHeld;
             mostHeld = held;
@@ -351,6 +350,8 @@ public:
         return std::ranges::any_of(fewer, [&](uint32_t member) { return std::ranges::binary_search(more, member); });
     }
 
+    bool isWrittenInSomeModule(uint32_t layout) const { return !rowOf(m_firstWriterOfLayout, m_writersOfLayouts, layout).empty(); }
+
     bool isWrittenInImporterOf(ModuleID module, uint32_t layout) const
     {
         return std::ranges::any_of(rowOf(m_firstWriterOfLayout, m_writersOfLayouts, layout), [&](uint32_t writer) {
@@ -361,6 +362,7 @@ public:
     bool isInheritedByInstances(PropertyKeyID name) const { return m_isInheritedByInstances.get(name.index()); }
     bool isNameOfSomeInstance(PropertyKeyID name) const { return m_isNameOfSomeInstance.get(name.index()); }
     bool isNameOfHierarchyIn(ModuleID module, PropertyKeyID name) const { return std::ranges::binary_search(rowOf(m_firstNameOfHierarchiesIn, m_namesOfHierarchies, module.index()), name.index()); }
+    bool isNameOfSomeHierarchy(PropertyKeyID name) const { return m_isNameOfSomeHierarchy.get(name.index()); }
     bool isNameOfSomeLayout(PropertyKeyID name) const { return !holdersOf(name).empty(); }
     bool severalLayoutsHold(PropertyKeyID name) const { return holdersOf(name).size() > 1; }
 
@@ -559,6 +561,8 @@ private:
             }
         }
         layRows(loops, listed, program.modules.size(), m_firstNameOfHierarchiesIn, m_namesOfHierarchies);
+        for (uint32_t name : m_namesOfHierarchies)
+            m_isNameOfSomeHierarchy.set(name);
     }
 
     static Vector<LayoutID> layoutsOfConstructorFunctions(const Program& program)
@@ -775,6 +779,7 @@ private:
     Vector<uint32_t> m_firstNameOfHierarchiesIn;
     Vector<uint32_t> m_namesOfHierarchies;
     BitVector m_isInheritedByInstances;
+    BitVector m_isNameOfSomeHierarchy;
 };
 
 } } } // namespace JSC::AOT::Typed

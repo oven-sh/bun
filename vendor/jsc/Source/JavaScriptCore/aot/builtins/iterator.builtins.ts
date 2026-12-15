@@ -19,7 +19,7 @@ const fieldsOfNewStack = {
 
 const promiseOfIteratorResult = b
   .instance("Promise")
-  .holding({ value: b.ordinaryObjectOf("IteratorResult"), reason: b.any }).fresh;
+  .holding({ value: b.ordinaryObjectOf("IteratorResult").fresh }).fresh;
 const rejectedPromise = b.instance("Promise").holding({ value: b.never, reason: b.instance("TypeError").unaliased }).fresh;
 
 const itemCallback = (times: b.CallbackTimes, result: b.CallbackResultUse) => [
@@ -104,13 +104,22 @@ const resumeMethod = (name: string, parameter: string, ...sent: readonly b.UseSp
     implementation: b.compiled("GeneratorPrototype", name),
   }) satisfies b.FunctionField;
 
+const stepOfAsyncGenerator = b.resultElementField("value");
+
 const asyncResumeMethod = (parameter: string, ...sent: readonly b.UseSpec[]) =>
   [
     {
       args: { [parameter]: b.any },
       returns: promiseOfIteratorResult,
       capability: "js",
-      uses: { this: updatesState, [parameter]: [b.retained, ...sent] },
+      uses: {
+        this: [
+          ...updatesState,
+          b.createdIn(b.union(b.slot("this", "element"), b.undefined), stepOfAsyncGenerator),
+          b.createdIn(b.any, b.resultSlot("reason")),
+        ],
+        [parameter]: [b.retained, ...sent],
+      },
       implementation: b.hostCall,
     },
     {
@@ -263,7 +272,13 @@ export default b.declarations(
     prototypeTable: b.staticTable("runtime/AsyncGeneratorPrototype.cpp", "asyncGeneratorPrototypeTable"),
     proto: {
       next: asyncResumeMethod("value"),
-      return: asyncResumeMethod("value", b.runs("Thenable", b.named("constructor")), ...updatesState),
+      return: asyncResumeMethod(
+        "value",
+        b.runs("Thenable", b.named("constructor")),
+        ...updatesState,
+        b.storedIn(stepOfAsyncGenerator),
+        b.createdIn(b.any, stepOfAsyncGenerator),
+      ),
       throw: asyncResumeMethod("exception", b.storedIn(b.resultSlot("reason"))),
     },
   }),

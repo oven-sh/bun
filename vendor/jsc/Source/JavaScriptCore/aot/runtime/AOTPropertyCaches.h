@@ -148,6 +148,7 @@ public:
 
     void waitLongerForNextFill(const void* site);
     unsigned takeSamplesToLeaveOutBeforeNextFill(const void* site);
+    unsigned samplesToLeaveOutBeforeNextFill(const void* site) const;
     void forgetHowOftenItWasFilled(const void* site);
     bool hasReachedLongestWait(const void* site) const { return refillCountOf(site) >= SiteCacheState::maxRefillCount; }
     bool didWaitForSamples(const void* site);
@@ -229,9 +230,12 @@ public:
     };
     void fill(uint32_t place, SiteUse, const AnswerByStructure&, UniquedStringImpl*, std::span<JSObject* const> changeableObjects, bool stubFollowsFurtherAnswers = false);
     void moveUpFurtherAnswer(uint32_t place, SiteUse, StructureID);
+    bool tryMakeRoomForShape(uint32_t place, uint32_t shapeWord, StructureID);
     void fillByShape(uint32_t place, SiteUse, SiteAnswers::Answer, std::optional<SiteAnswers::Answer> sameByStructure = std::nullopt);
     bool holdsAnotherStructure(uint32_t place, SiteUse, StructureID) const;
-    void addStructureThatLacksName(uint32_t place, StructureID, UniquedStringImpl*, std::span<JSObject* const> changeableObjects, bool mayGiveUp);
+    enum class PresenceOfName : bool { IsMissing, IsPresent };
+    bool noteSampleOfTrial(uint32_t place, StructureID, PresenceOfName);
+    void addStructureThatLacksName(uint32_t place, SiteUse, StructureID, UniquedStringImpl*, std::span<JSObject* const> changeableObjects, bool mayGiveUp);
     struct WhatStandsAbove {
         uint32_t holderOrWord;
         int32_t indexInStorageOfHolder { 0 };
@@ -262,13 +266,17 @@ private:
     uint32_t firstWordOfWideAnswersAt(uint32_t number) const { return static_cast<uint32_t>(m_answers.size() * wordsInAnswers - (number + 1) * wordsInWideAnswers); }
     WideSiteAnswers* wideAnswersOf(uint32_t place) const;
     WideSiteAnswers* ensureWideAnswersOf(uint32_t place);
-    void addFurtherAnswer(uint32_t place, const AnswerByStructure&, UniquedStringImpl*, std::span<JSObject* const> changeableObjects);
+    void addFurtherAnswer(uint32_t place, SiteUse, const AnswerByStructure&, UniquedStringImpl*, std::span<JSObject* const> changeableObjects);
     bool wasPutOut(uint32_t place, StructureID id) const { return m_visitorsPutOut.contains(static_cast<uint64_t>(place) << 32 | id.bits()); }
     void giveBackIfEmpty(uint32_t numberOfAnswers);
     void giveBackWideAnswersIfEmpty(uint32_t numberOfWideAnswers);
     bool tryDropWideAnswers(uint32_t place, WideSiteAnswers&);
-    bool noteSampleOfTrial(uint32_t place, StructureID);
-    bool beginTrialUnlessTried(uint32_t place, WideSiteAnswers&);
+    struct FrequentStructures;
+    struct TrialOfFurtherAnswers;
+    void finishTrial(uint32_t place, TrialOfFurtherAnswers);
+    bool awaitsStructureOfSecondAnswer(uint32_t place, StructureID) const;
+    bool isFrequentOrNotKnown(uint32_t place, StructureID, PresenceOfName, const WideSiteAnswers&);
+    bool beginTrialUnlessTried(uint32_t place, SiteUse, WideSiteAnswers&);
 
     State& m_state;
     SiteCaches& m_states;
@@ -284,14 +292,29 @@ private:
     struct TrialOfFurtherAnswers {
         static constexpr unsigned numberOfSamples = 48;
         static constexpr uint8_t overflowsBeforeTrial = 8;
-        bool serves(StructureID id) const { return std::ranges::contains(hidden.structuresOfFurtherAnswers, id.bits()) || std::ranges::contains(hidden.structuresThatLackName, id.bits()); }
+        FrequentStructures mostFrequent();
 
         WideSiteAnswers hidden;
-        uint8_t samples { 0 };
+        bool hidesSecondAnswer { false };
+        Vector<std::pair<uint32_t, PresenceOfName>> samples { };
+    };
+    struct FrequentStructures {
+        static constexpr uint8_t samplesToFill = 48;
+        static constexpr uint8_t samplesOfOthersBeforeNextTrial = 64;
+
+        std::array<uint32_t, WideSiteAnswers::numberOfFurtherAnswers> withName { };
+        std::array<uint32_t, WideSiteAnswers::numberOfStructuresThatLackName> withoutName { };
+        uint32_t ofSecondAnswer { 0 };
+        uint8_t samplesOfSecondAnswer { 0 };
         uint8_t samplesServed { 0 };
+        uint8_t samplesLeftToFill { samplesToFill };
+        uint8_t samplesOfOthers { 0 };
+
+        bool isOutdated() const { return samplesOfOthers >= samplesOfOthersBeforeNextTrial; }
     };
     using PlaceTraits = WTF::UnsignedWithZeroKeyHashTraits<uint32_t>;
     HashMap<uint32_t, TrialOfFurtherAnswers, DefaultHash<uint32_t>, PlaceTraits> m_trials;
+    HashMap<uint32_t, FrequentStructures, DefaultHash<uint32_t>, PlaceTraits> m_frequentStructures;
     HashMap<uint32_t, uint8_t, DefaultHash<uint32_t>, PlaceTraits> m_timesWithoutRoom;
     HashSet<uint32_t, DefaultHash<uint32_t>, PlaceTraits> m_placesWithoutFurtherAnswers;
     static constexpr uint8_t requestsThatOpenPage = 8;
@@ -443,6 +466,16 @@ public:
     const AbsenceFilter& absenceFilterFor(StructureID id) const { return m_absenceFilters[AbsenceFilter::indexFor(id.bits())]; }
     void rememberNameOfText(UniquedStringImpl*);
     void rememberNameOfWideText(UniquedStringImpl*);
+    template<typename CharacterType> UniquedStringImpl* findNameOfLongText(std::span<const CharacterType>);
+
+    template<typename CharacterType>
+    bool shouldLookForNameOfLongText()
+    {
+        uint32_t& misses = missesOfLongTextsInARow<CharacterType>();
+        constexpr uint32_t numberOfMissesInARowThatTire = 64;
+        constexpr uint32_t oneOf = 32;
+        return misses < numberOfMissesInARowThatTire || !(++misses % oneOf);
+    }
     const JSCell*& lastKeyWithoutAtomLike(const JSCell* key) { return m_tables.keysThatCameWithoutAtom[std::bit_cast<uintptr_t>(key) / MarkedBlock::atomSize % std::tuple_size_v<decltype(Tables::keysThatCameWithoutAtom)>]; }
 
     void dropChainDependent(VM&, uint32_t structureIDBits, UniquedStringImpl* uidOrNull) final;
@@ -464,6 +497,8 @@ private:
     void didChangeFilteredObject(JSObject* changed, UniquedStringImpl* uidOrNull);
     void forgetCreations();
     void rememberNameOfText(const NameOfText&);
+    void rememberNameOfLongText(UniquedStringImpl*);
+    template<typename CharacterType> uint32_t& missesOfLongTextsInARow() { return sizeof(CharacterType) == 1 ? m_tables.missesOfLongTextsInARow : m_tables.missesOfLongWideTextsInARow; }
 
     NameShapesOfStructure shapesBeforeListing(JSGlobalObject*, Structure*) const;
     NameShapes listOwnNames(Structure*) const;
@@ -476,6 +511,9 @@ private:
         std::array<uint8_t, MissesOfPairs::numberOfCounters> missesOfPairs;
         std::array<NameOfText, NameOfText::numberOfEntries> namesOfTexts;
         std::array<uint8_t, NameOfText::numberOfPairs> numbersOfNamesRemembered;
+        std::array<UniquedStringImpl*, 2 * NameOfLongText::numberOfPairs> namesOfLongTexts;
+        uint32_t missesOfLongTextsInARow;
+        uint32_t missesOfLongWideTextsInARow;
         std::array<const JSCell*, 256> keysThatCameWithoutAtom;
         std::array<NameShapesOfStructure, NameShapesOfStructure::numberOfEntries> nameShapes;
         NameShapes nameShapesOfObjectPrototypes;
@@ -597,6 +635,12 @@ public:
             return &added;
         return m_addedExtraPropertiesBesideTable.isEmpty() ? nullptr : m_addedExtraPropertiesBesideTable.find(structureID, name);
     }
+    void remember(const DefinedField& defined) { placeOfDefinedField(defined.structure, defined.name) = defined; }
+    const DefinedField* findDefinedField(StructureID structureID, UniquedStringImpl* name)
+    {
+        const DefinedField& defined = placeOfDefinedField(structureID, name);
+        return defined.name == name && defined.structure == structureID ? &defined : nullptr;
+    }
     void didAddProperty(Structure* before, Structure* after);
     const Slot* findByKey(Structure*, UniquedStringImpl*, SlotAccess);
     void fillSiteCacheFromTables(SiteCache, JSCell* base, uint32_t identifierNumber, SlotAccess);
@@ -691,6 +735,8 @@ private:
     EntriesBesideTable<FieldExit, uint64_t> m_fieldExitsBesideTable;
     FieldReturn& placeOfReturn(StructureID structureID, uint32_t name) { return m_fieldReturns[((structureID.bits() >> structureIDPlaceShift) + name) % FieldReturn::numberOfPlaces]; }
     std::array<FieldReturn, FieldReturn::numberOfPlaces> m_fieldReturns { };
+    DefinedField& placeOfDefinedField(StructureID structureID, UniquedStringImpl* name) { return m_definedFields[((structureID.bits() >> structureIDPlaceShift) + (std::bit_cast<uintptr_t>(name) >> 4)) % DefinedField::numberOfPlaces]; }
+    std::array<DefinedField, DefinedField::numberOfPlaces> m_definedFields { };
     std::array<ProxyHandlerTraps, ProxyHandlerTraps::numberOfPlaces> m_proxyHandlerTraps { };
     std::span<PrototypeChainFilter, PrototypeChainFilter::numberOfFilters> m_prototypeChainFilters;
     std::span<StringSwitchTarget, StringSwitchTarget::numberOfTargets> m_switchTargets;

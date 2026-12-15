@@ -39,6 +39,9 @@ static_assert(OBJECT_OFFSETOF(BoxedCallEntry, targets) == BoxedCallEntry::offset
 
 struct StubWords {
     static constexpr unsigned numberOfBoxedCallEntries = 128;
+    static constexpr unsigned rowOfBoxedCallToLookUp = 0;
+    static constexpr unsigned rowWithoutBoxedCall = numberOfBoxedCallEntries + 1;
+    static constexpr unsigned numberOfBoxedCallRows = rowWithoutBoxedCall + 1;
     static constexpr unsigned boxedCallHashShift = 4;
     static constexpr unsigned numberOfCompiledMethodsOfArray = 13;
 
@@ -49,7 +52,7 @@ struct StubWords {
 
     const void* returnAddresses[numberOfStubFrameKinds];
 #if !AOT_BOXED_CALLS_LIE_OUTSIDE_INSTANCE
-    BoxedCallEntry boxedCalls[numberOfBoxedCallEntries];
+    BoxedCallEntry boxedCallRows[numberOfBoxedCallRows];
 #endif
     const void* closureEntrypoint;
     const void* slimClosureEntrypoint;

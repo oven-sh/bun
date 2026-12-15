@@ -73,6 +73,7 @@ JSString* jsSubstring(VM&, const String&, unsigned offset, unsigned length);
 // These functions are faster than just calling jsString.
 JSString* jsNontrivialString(VM&, const String&);
 JSString* jsNontrivialString(VM&, String&&);
+JSString* jsShortString(VM&, Ref<StringImpl>&&);
 
 // Should be used for strings that are owned by an object that will
 // likely outlive the JSValue this makes, such as the parse tree or a
@@ -367,6 +368,7 @@ private:
     friend JSString* jsSingleCharacterString(VM&, Latin1Character);
     friend JSString* jsNontrivialString(VM&, const String&);
     friend JSString* jsNontrivialString(VM&, String&&);
+    friend JSString* jsShortString(VM&, Ref<StringImpl>&&);
     friend JSString* jsSubstring(VM&, const String&, unsigned, unsigned);
     friend JSString* jsSubstring(JSGlobalObject*, VM&, JSString*, unsigned, unsigned);
     friend JSString* tryJSSubstringImpl(VM&, JSString*, unsigned, unsigned);
@@ -929,6 +931,13 @@ inline JSString* jsNontrivialString(VM& vm, String&& s)
 {
     ASSERT(s.length() > 1);
     return JSString::create(vm, s.releaseImpl().releaseNonNull());
+}
+
+ALWAYS_INLINE JSString* jsShortString(VM& vm, Ref<StringImpl>&& impl)
+{
+    ASSERT(impl->length() > 1);
+    ASSERT(!Heap::shouldReportExtraMemory(impl->sizeInBytes()));
+    return JSString::createHasOtherOwner(vm, WTF::move(impl));
 }
 
 ALWAYS_INLINE Identifier JSRopeString::toIdentifier(JSGlobalObject* globalObject) const

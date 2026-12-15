@@ -9,6 +9,8 @@
 #if ENABLE(AOT)
 
 #include "AOTBuiltinTable.h"
+#include "AOTEngineNames.h"
+#include "AOTHost.h"
 #include "AOTIdentifierTable.h"
 #include "AOTImage.h"
 #include "AOTPropertyWalk.h"
@@ -82,6 +84,8 @@ ProgramIdentifiers::ProgramIdentifiers(VM& vm, const Image& image, ProgramIdenti
     , m_symbols(createSymbols(ofVM ? minNumberOfSymbolPlaces : std::max(minNumberOfSymbolPlaces, WTF::roundUpToPowerOfTwo(static_cast<uint32_t>(image.programTables().identifiersOfEngineSymbols().size()) * 2 + 2))))
 {
     RELEASE_ASSERT(&image == Image::current());
+    if (std::span<const uint32_t> identifiers = image.programTables().identifiersOfEngineNames(); listsEngineAndHostNames(identifiers)) [[likely]]
+        m_identifiersOfEngineNames = identifiers.data();
     createPlaceForNamesAskedForLately();
     AtomStringTable::setReadOnlyAtomLookup(findAtom);
 }
@@ -316,6 +320,11 @@ static ALWAYS_INLINE AtomStringImpl* noteNameAskedFor(NamesAskedForLately& latel
 static NEVER_INLINE AtomStringImpl* findAtomWithNumber(const Image& image, uint32_t number, StringView characters, unsigned hash, AtomStringImpl* (*findSlow)(StringView, unsigned))
 {
     ASSERT(!(hash & NameAskedForLately::mark));
+#if !ENABLE(AOT_POSITION_INDEPENDENT_IMAGE)
+    UniquedStringImpl& atom = image.text().identifierAtoms()[number];
+    if (atom.length() == characters.length() && atom.existingHash() == hash && atom.is8Bit() && characters.is8Bit() && areSameCharacters(atom.span8().data(), characters.span8().data(), characters.length())) [[likely]]
+        return static_cast<AtomStringImpl*>(&atom);
+#endif
     NamesAskedForLatelyOnThread& onThread = *s_namesAskedForLately.get();
     NamesAskedForLately& lately = onThread[hash % onThread.size()];
     for (const NameAskedForLately& name : lately) {
@@ -324,11 +333,6 @@ static NEVER_INLINE AtomStringImpl* findAtomWithNumber(const Image& image, uint3
         if (name.length == characters.length() && characters.is8Bit() && areSameCharacters(name.characters, characters.span8().data(), name.length))
             return name.atom;
     }
-#if !ENABLE(AOT_POSITION_INDEPENDENT_IMAGE)
-    UniquedStringImpl& atom = image.text().identifierAtoms()[number];
-    if (atom.length() == characters.length() && atom.existingHash() == hash && atom.is8Bit() && characters.is8Bit() && areSameCharacters(atom.span8().data(), characters.span8().data(), characters.length())) [[likely]]
-        return noteNameAskedFor(lately, static_cast<AtomStringImpl*>(&atom), hash, characters);
-#endif
 #if ENABLE(AOT_POSITION_INDEPENDENT_IMAGE)
     UNUSED_PARAM(image);
     UNUSED_PARAM(number);
@@ -438,6 +442,57 @@ UniquedStringImpl* tryFindName(VM& vm, std::span<const Latin1Character> characte
 }
 
 } // namespace PropertyWalk
+
+static constinit std::span<const ASCIILiteral> s_namesOfHost;
+static constinit uint32_t s_fingerprintOfNamesOfHost { 0 };
+
+std::span<const ASCIILiteral> namesOfHost() { return s_namesOfHost; }
+uint32_t fingerprintOfEngineAndHostNames() { return fingerprintOfEngineNames * 16777619u ^ s_fingerprintOfNamesOfHost; }
+bool listsEngineAndHostNames(std::span<const uint32_t> identifiers) { return identifiers.size() == firstNameOfHostAmongEngineNames + s_namesOfHost.size() + 1 && identifiers.back() == fingerprintOfEngineAndHostNames(); }
+
+void setNamesOfHost(std::span<const ASCIILiteral> names, uint32_t fingerprint)
+{
+    s_namesOfHost = names;
+    s_fingerprintOfNamesOfHost = fingerprint;
+}
+
+static ALWAYS_INLINE UniquedStringImpl* tryGetAtomOfEngineName(VM& vm, unsigned index)
+{
+    ProgramIdentifiers* identifiers = vm.aotState().identifiers.get();
+    return identifiers ? identifiers->tryGetAtomOfEngineName(index) : nullptr;
+}
+
+NEVER_INLINE Identifier identifierOfNameOfHost(VM& vm, unsigned index, ASCIILiteral text)
+{
+    if (index >= namesOfHost().size()) [[unlikely]]
+        return Identifier::fromString(vm, text);
+    ASSERT(namesOfHost()[index] == text);
+    if (UniquedStringImpl* atom = tryGetAtomOfEngineName(vm, firstNameOfHostAmongEngineNames + index)) [[likely]] {
+        ASSERT(StringView(*atom) == text);
+        return Identifier::fromUid(vm, atom);
+    }
+    return Identifier::fromString(vm, text);
+}
+
+NEVER_INLINE Identifier identifierOfEngineName(VM& vm, EngineName name, ASCIILiteral text)
+{
+    if (UniquedStringImpl* atom = tryGetAtomOfEngineName(vm, std::to_underlying(name))) [[likely]] {
+        ASSERT(StringView(*atom) == text);
+        return Identifier::fromUid(vm, atom);
+    }
+    return Identifier::fromString(vm, text);
+}
+
+Ref<AtomStringImpl> atomOfCharacter(VM& vm, Latin1Character character)
+{
+    if (character < numberOfCharactersAmongEngineNames) {
+        if (UniquedStringImpl* atom = tryGetAtomOfEngineName(vm, firstCharacterAmongEngineNames + character)) [[likely]] {
+            ASSERT(atom->length() == 1 && atom->span8()[0] == character);
+            return *static_cast<AtomStringImpl*>(atom);
+        }
+    }
+    return AtomStringImpl::add(singleElementSpan(character)).releaseNonNull();
+}
 
 String ProgramIdentifiers::textOf(const Image& image, uint32_t number)
 {

@@ -114,7 +114,7 @@ constexpr StubKey stringStartsWith() { return StubKey(StubFamily::StringStartsWi
 constexpr StubKey stringIndexOf() { return StubKey(StubFamily::StringIndexOf); }
 constexpr StubKey findBoxedCall() { return StubKey(StubFamily::FindBoxedCall); }
 
-void emitBoxedCallDispatch(StubAssembler&, const CallRegisters&, unsigned count, JumpList& hasNoBoxedCall);
+void emitBoxedCallDispatch(StubAssembler&, const CallRegisters&, unsigned count);
 
 static_assert(descriptorOf(StubFamily::CallBoxedBuiltin).numberOfForms == numberOfBuiltinBoxedStubs);
 static_assert(descriptorOf(StubFamily::CallMethodOfBuiltinClass).numberOfForms == numberOfBuiltinBoxedStubs);

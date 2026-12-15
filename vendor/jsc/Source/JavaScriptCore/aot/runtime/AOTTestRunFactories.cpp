@@ -2311,7 +2311,7 @@ bool Modules::sweepAheadOfFactories(ModuleID root)
             continue;
         }
         ModuleID imported(path.last().requests[path.last().next++]);
-        if (hasPassedMock && data(imported).isESModuleOfProgram() && !data(imported).isFacade() && m_table.fullPath(imported).startsWith('#'))
+        if ((hasPassedMock || data(path.last().module).isLoadedByLoader()) && data(imported).isESModuleOfProgram() && !data(imported).isFacade() && m_table.fullPath(imported).startsWith('#'))
             continue;
         ModuleID mocked = mockedModule(imported);
         if (data(mocked).isFacade() && needsOriginalBeforeFactory(fileOf(mocked)))

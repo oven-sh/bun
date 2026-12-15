@@ -377,13 +377,20 @@ static bool hoistBoundCheck(Walker& walker, Draft& relation)
         Type type = types.at(walker.typeOf(bound));
         Representation held = walker.representationOf(bound);
         bool isNumber = type.isNumber() && type.primitives & Primitive::Integer && (held == Representation::JSValue || held == Representation::Double);
-        if (!isNumber && (!(type.primitives & Primitive::Integer) || !type.hasOnlyPrimitives(Primitive::Integer | Primitive::Undefined | Primitive::Absent)))
+        constexpr uint16_t missing = Primitive::UndefinedOrNull | Primitive::Absent;
+        if (!isNumber && (!(type.primitives & Primitive::Integer) || !type.hasOnlyPrimitives(Primitive::Number | missing)))
             continue;
         if (type.isInteger())
             continue;
         if (!walker.isInvariantInSpecializedVersion(bound, Walker::IterationPurity::KnownEffectsOnly))
             return false;
-        Reference integer = isNumber ? roundBoundBeforeLoop(walker, relation.opcode, relation.origin(), bound, !side) : checkIntegerBeforeLoop(walker, bound, types.integer(type.integers), relation.origin(), StatisticID::IntegerBoundGuardsHoisted);
+        bool needsRounding = type.primitives & Primitive::Double;
+        if (!isNumber && needsRounding) {
+            bound = checkIntegerBeforeLoop(walker, bound, TypeTable::number, relation.origin(), StatisticID::IntegerBoundGuardsHoisted);
+            if (!bound)
+                return false;
+        }
+        Reference integer = isNumber || needsRounding ? roundBoundBeforeLoop(walker, relation.opcode, relation.origin(), bound, !side) : checkIntegerBeforeLoop(walker, bound, types.integer(type.integers), relation.origin(), StatisticID::IntegerBoundGuardsHoisted);
         if (!integer)
             return false;
         if (side)

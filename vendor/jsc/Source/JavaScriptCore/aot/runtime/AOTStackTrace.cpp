@@ -300,6 +300,57 @@ public:
             findFunctionFrame();
     }
 
+    template<typename Run>
+    ALWAYS_INLINE CompiledFunctionID captureFramesOfPlainCalls(Run& run, size_t maxNumberShown, uintptr_t codeStart, bool isFunctionAboveListed)
+    {
+        CompiledFunctionID outermostCode;
+        if (m_isAtFirstReadSite || m_plainFunctionConstructFrame || m_frameWithAwaitingCallers || m_hidesFrames) [[unlikely]]
+            return outermostCode;
+        const CallSiteCache::Entry* site = m_site;
+        CallFrame* callFrame = m_callFrame;
+        CallFrame* framePointer = m_framePointer;
+        EntryFrame* entryFrame = m_entryFrame;
+        size_t numberShown = run.numberShown;
+        while (numberShown < maxNumberShown) {
+            bool isConstruction = site->isOfPlainConstruction && isFunctionAboveListed;
+            if (!site->isOfPlainCall && !isConstruction)
+                break;
+            if (site->frame.hasFrameRecord()) {
+                if (callFrame->callerFrameOrEntryFrame() == entryFrame) [[unlikely]]
+                    break;
+                framePointer = callFrame->callerFrame();
+            }
+            if (isConstruction)
+                run.addFlagToLast(ReturnAddressTrace::Flag::IsConstructCall);
+            run.append(ReturnAddressTrace::encode(site->address, codeStart));
+            isFunctionAboveListed = site->outermostVisibleFunction == OutermostVisibleFunction::Listed;
+            numberShown += site->shownFrameCount;
+            outermostCode = site->code;
+
+            void* rawPC = callFrame->rawReturnPC();
+            void* stackPointer = callerStackPointer(callFrame, bytesAboveReturnAddressOf(site->frame));
+            const CallSiteCache::Entry* caller = m_cache.find(removeReturnAddressSignature(rawPC));
+            if (!caller || caller->isStubReturnSite()) [[unlikely]] {
+                run.numberShown = numberShown;
+                m_callFrame = callFrame;
+                m_framePointer = framePointer;
+                m_stackPointer = stackPointer;
+                m_rawPC = rawPC;
+                findFunctionFrame();
+                return outermostCode;
+            }
+            m_stackPointer = stackPointer;
+            m_rawPC = rawPC;
+            callFrame = frameAtReturnSite(caller->frame, stackPointer, framePointer);
+            site = caller;
+        }
+        run.numberShown = numberShown;
+        m_site = site;
+        m_callFrame = callFrame;
+        m_framePointer = framePointer;
+        return outermostCode;
+    }
+
 private:
     void leaveRun()
     {
@@ -508,6 +559,7 @@ static ALWAYS_INLINE void captureRun(VM& vm, RunWalk& walk, CapturedRun& run, si
     run.numberShown = framesAbove.numberShown;
     CompiledFunctionID outermostCode;
     CompiledFunctionID codeAbove;
+    bool isFunctionAboveListed = false;
     bool calleeOfFirstFrameWasEntered = calleeWasEntered;
     auto functionAboveIsHiddenBehindTailCall = [&]() ALWAYS_INLINE_LAMBDA {
         CallSiteCache& cache = *vm.aotState().callSiteCache;
@@ -542,6 +594,15 @@ static ALWAYS_INLINE void captureRun(VM& vm, RunWalk& walk, CapturedRun& run, si
     };
 
     for (;; walk.advance(), calleeWasEntered = true) {
+        if (!lastConstructorToSkip && !walk.isAtEnd() && (walk.site().isOfPlainCall || walk.site().isOfPlainConstruction) && (filter.hasShownFrame() || walk.site().isShownAlikeOnTop)) {
+            if (CompiledFunctionID code = walk.captureFramesOfPlainCalls(run, maxStackSize, codeStart, isFunctionAboveListed)) {
+                outermostCode = code;
+                codeAbove = code;
+                isFunctionAboveListed = false;
+                calleeWasEntered = true;
+                filter = ShownFrameFilter(true);
+            }
+        }
         bool isAtEnd = walk.isAtEnd();
         if (isAtEnd ? walk.runEnd().isConstruct : walk.site().site.isConstruct()) {
             FunctionID constructed = isAtEnd ? walk.runEnd().constructedFunction() : walk.constructedFunction();
@@ -562,6 +623,7 @@ static ALWAYS_INLINE void captureRun(VM& vm, RunWalk& walk, CapturedRun& run, si
             codeAbove = outermostCode;
 
         run.append(Trace::encode(site.address, codeStart));
+        isFunctionAboveListed = site.outermostVisibleFunction == OutermostVisibleFunction::Listed && !site.site.isTailCall();
         if (walk.isAtFirstReadSite())
             run.addFlagToLast(Trace::Flag::IsAtFirstReadSite);
 
@@ -588,18 +650,24 @@ static ALWAYS_INLINE void captureRun(VM& vm, RunWalk& walk, CapturedRun& run, si
     run.foundConstructorToSkip = !lastConstructorToSkip;
 }
 
-static void fillTrace(ReturnAddressTrace& trace, Instance* instance, const CapturedRun& run, size_t maxStackSize, const FramesAboveRun& framesAbove, bool calleeOfFirstFrameWasEntered)
+static void fillTrace(ReturnAddressTrace& trace, Instance* instance, const CapturedRun& run, size_t maxStackSize, const FramesAboveRun& framesAbove, bool calleeOfFirstFrameWasEntered, std::span<const uint32_t> awaitingCallers, bool isFull)
 {
-    trace.instance = instance;
-    trace.limit = std::min<size_t>(maxStackSize, ReturnAddressTrace::maxLimit);
-    trace.isFull = false;
-    trace.omittedFrameCount = run.numberOmitted;
-    trace.numberOfReturnAddresses = run.returnAddresses.size();
-    trace.numberOfFramesOnTop = framesAbove.numberShown;
-    trace.isBelowOtherFrames = framesAbove.exist;
-    trace.calleeOfFirstFrameWasEntered = calleeOfFirstFrameWasEntered;
+    trace = ReturnAddressTrace {
+        .instance = instance,
+        .limit = static_cast<uint32_t>(std::min<size_t>(maxStackSize, ReturnAddressTrace::maxLimit)),
+        .isFull = isFull,
+        .omittedFrameCount = static_cast<uint32_t>(run.numberOmitted),
+        .isBelowOtherFrames = framesAbove.exist,
+        .calleeOfFirstFrameWasEntered = calleeOfFirstFrameWasEntered,
+        .isOfCaptureStackTrace = false,
+        .numberOfReturnAddresses = static_cast<uint32_t>(run.returnAddresses.size()),
+        .numberOfFramesOnTop = static_cast<uint32_t>(framesAbove.numberShown),
+        .numberOfAwaitingCallers = static_cast<uint32_t>(awaitingCallers.size()),
+    };
     ASSERT(run.flagWords.size() == ReturnAddressTrace::numberOfFlagWords(run.returnAddresses.size()));
     memcpySpan(trace.returnAddresses(), run.returnAddresses.span());
+    if (!awaitingCallers.empty()) [[unlikely]]
+        memcpySpan(trace.awaitingCallers(), awaitingCallers);
     memcpySpan(trace.flagWords(), run.flagWords.span());
 }
 
@@ -766,29 +834,49 @@ static ALWAYS_INLINE const CallFrame* findFrameWithAwaitingCallers(VM& vm, const
     return std::bit_cast<const CallFrame*>(frameWithAwaitingCallers(*instance));
 }
 
-static ALWAYS_INLINE void appendFramesBelow(VM& vm, JSCell* owner, WTF::Vector<StackFrame>& results, const RunWalk& walk, bool hasRoom, JSC::Interpreter::StackTraceStart start, size_t maxStackSize)
+static ALWAYS_INLINE bool mayHaveFramesBelowOnStack(VM& vm, const RunWalk& walk)
 {
-    auto reserve = [&] {
-        if (!results.capacity())
-            results.reserveInitialCapacity(std::min(maxStackSize, CapturedRun::inlineCapacity / 2));
-    };
-    bool mayHaveFramesOnStack = hasRoom && walk.exit().callFrame;
 #if USE(BUN_JSC_ADDITIONS)
-    mayHaveFramesOnStack |= hasRoom && vm.onAppendStackTrace();
+    if (vm.onAppendStackTrace())
+        return true;
+#else
+    UNUSED_PARAM(vm);
 #endif
-    if (mayHaveFramesOnStack) {
-        reserve();
-        start.compiledFrameExit = &walk.exit();
-        vm.interpreter.appendStackTrace(owner, results, start, maxStackSize);
-        return;
-    }
-    if (!Options::useAsyncStackTrace() || !start.entryFrameOfFramesAbove)
-        return;
-    JSCell* awaiter = JSC::Interpreter::asyncFunctionIn(vmEntryRecord(start.entryFrameOfFramesAbove)->m_context);
-    if (!awaiter)
-        return;
-    reserve();
+    return walk.exit().callFrame;
+}
+
+static ALWAYS_INLINE JSCell* findAwaiterBelow(EntryFrame* entryFrame)
+{
+    return Options::useAsyncStackTrace() && entryFrame ? JSC::Interpreter::asyncFunctionIn(vmEntryRecord(entryFrame)->m_context) : nullptr;
+}
+
+static bool tryFindAwaitingCallers(JSCell* awaiter, size_t maxStackSize, AwaitingCallers&);
+
+static void reserveFramesBelow(WTF::Vector<StackFrame>& results, size_t maxStackSize)
+{
+    if (!results.capacity())
+        results.reserveInitialCapacity(std::min(maxStackSize, CapturedRun::inlineCapacity / 2));
+}
+
+static NEVER_INLINE void appendFramesBelowOnStack(VM& vm, JSCell* owner, WTF::Vector<StackFrame>& results, const RunWalk& walk, JSC::Interpreter::StackTraceStart start, size_t maxStackSize)
+{
+    reserveFramesBelow(results, maxStackSize);
+    start.compiledFrameExit = &walk.exit();
+    vm.interpreter.appendStackTrace(owner, results, start, maxStackSize);
+}
+
+static NEVER_INLINE void appendAwaitingCallersBelow(VM& vm, JSCell* owner, WTF::Vector<StackFrame>& results, JSCell* awaiter, size_t maxStackSize)
+{
+    reserveFramesBelow(results, maxStackSize);
     vm.interpreter.getAsyncStackTrace(owner, results, awaiter, maxStackSize < std::numeric_limits<size_t>::max() - results.size() ? results.size() + maxStackSize : std::numeric_limits<size_t>::max());
+}
+
+static ALWAYS_INLINE void appendFramesBelow(VM& vm, JSCell* owner, WTF::Vector<StackFrame>& results, const RunWalk& walk, bool hasRoom, const JSC::Interpreter::StackTraceStart& start, size_t maxStackSize)
+{
+    if (hasRoom && mayHaveFramesBelowOnStack(vm, walk))
+        appendFramesBelowOnStack(vm, owner, results, walk, start, maxStackSize);
+    else if (JSCell* awaiter = findAwaiterBelow(start.entryFrameOfFramesAbove))
+        appendAwaitingCallersBelow(vm, owner, results, awaiter, maxStackSize);
 }
 
 static ALWAYS_INLINE ReturnAddressTrace* tryMakeTrace(VM& vm, JSCell* owner, size_t maxStackSize, WTF::Vector<StackFrame>& otherFrames, const Invocable<void*(size_t)> auto& allocate, Instance* instance, const CapturedRun& run, const RunWalk& walk, const FramesAboveRun& framesAbove, bool calleeOfFirstFrameWasEntered, EntryFrame* entryFrameOfLastRun)
@@ -798,18 +886,35 @@ static ALWAYS_INLINE ReturnAddressTrace* tryMakeTrace(VM& vm, JSCell* owner, siz
         return nullptr;
     }
 
-    auto* trace = static_cast<ReturnAddressTrace*>(allocate(ReturnAddressTrace::allocationSize(run.returnAddresses.size())));
-    if (!trace)
-        return nullptr;
-    fillTrace(*trace, instance, run, maxStackSize, framesAbove, calleeOfFirstFrameWasEntered);
-
     size_t numberOfFramesAbove = std::min(run.numberShown, maxStackSize);
     EntryFrame* entryFrameOfFramesAbove = walk.isAmongFramesThatWait() ? nullptr : entryFrameOfLastRun;
-    appendFramesBelow(vm, owner, otherFrames, walk, numberOfFramesAbove < maxStackSize, {
-        .entryFrameOfFramesAbove = entryFrameOfFramesAbove,
-        .numberOfFramesAbove = numberOfFramesAbove - framesAbove.numberShown,
-    }, maxStackSize);
-    trace->isFull = numberOfFramesAbove - framesAbove.numberShown + otherFrames.size() >= maxStackSize;
+    bool mayHaveFramesOnStack = numberOfFramesAbove < maxStackSize && mayHaveFramesBelowOnStack(vm, walk);
+    AwaitingCallers awaitingCallers;
+    JSCell* awaiter = mayHaveFramesOnStack ? nullptr : findAwaiterBelow(entryFrameOfFramesAbove);
+    if (awaiter) [[unlikely]] {
+        if (tryFindAwaitingCallers(awaiter, maxStackSize, awaitingCallers))
+            awaiter = nullptr;
+        else
+            awaitingCallers.size = 0;
+    }
+    auto addressesOfCallers = awaitingCallers.span();
+
+    auto* trace = static_cast<ReturnAddressTrace*>(allocate(ReturnAddressTrace::allocationSize(run.returnAddresses.size(), addressesOfCallers.size())));
+    if (!trace)
+        return nullptr;
+    bool isFull = numberOfFramesAbove - framesAbove.numberShown + otherFrames.size() + addressesOfCallers.size() >= maxStackSize;
+    fillTrace(*trace, instance, run, maxStackSize, framesAbove, calleeOfFirstFrameWasEntered, addressesOfCallers, isFull);
+    if (!mayHaveFramesOnStack && !awaiter) [[likely]]
+        return trace;
+
+    if (mayHaveFramesOnStack) {
+        appendFramesBelowOnStack(vm, owner, otherFrames, walk, {
+            .entryFrameOfFramesAbove = entryFrameOfFramesAbove,
+            .numberOfFramesAbove = numberOfFramesAbove - framesAbove.numberShown,
+        }, maxStackSize);
+    } else
+        appendAwaitingCallersBelow(vm, owner, otherFrames, awaiter, maxStackSize);
+    trace->isFull = numberOfFramesAbove - framesAbove.numberShown + otherFrames.size() + addressesOfCallers.size() >= maxStackSize;
     return trace;
 }
 
@@ -877,6 +982,19 @@ ReturnAddressTrace* tryCaptureStackTrace(VM& vm, JSCell* owner, size_t maxStackS
         results.shrinkToFit();
         otherFrames = makeUnique<WTF::Vector<StackFrame>>(WTF::move(results));
     }
+    return trace;
+}
+
+ReturnAddressTrace* tryCaptureStackTraceBelow(VM& vm, JSCell* owner, size_t maxStackSize, JSCell* caller)
+{
+    std::unique_ptr<WTF::Vector<StackFrame>> otherFrames;
+    auto* trace = tryCaptureStackTrace(vm, owner, maxStackSize, otherFrames, caller, TopFramePolicy::Skip);
+    if (!trace || otherFrames || trace->isBelowOtherFrames || trace->omittedFrameCount != 1)
+        return nullptr;
+    const CallSiteCache::Entry* site = vm.aotState().callSiteCache->resolve(*Image::current(), ReturnAddressTrace::decode(trace->returnAddresses()[0], imageCodeStart()));
+    if (!site || site->isStubReturnSite() || site->site.inlineFrame || site->site.calledBuiltin || site->innermostVisibility != TraceVisibility::Visible || !isClosureOf(caller, site->innermostFunction))
+        return nullptr;
+    trace->isOfCaptureStackTrace = true;
     return trace;
 }
 
@@ -1469,6 +1587,19 @@ static ALWAYS_INLINE void appendFrames(CallSiteCache& cache, const SuspendedAsyn
         appendFrames(cache, suspended.coroutine->resumeAddress(), results);
 }
 
+void appendAwaitingCallers(const ReturnAddressTrace& trace, WTF::Vector<StackFrame>& results, size_t numberOfFramesInFront)
+{
+    if (!trace.numberOfAwaitingCallers)
+        return;
+    CallSiteCache& cache = *trace.instance->vm->aotState().callSiteCache;
+    uintptr_t codeStart = imageCodeStart();
+    size_t maxSize = (trace.isOfCaptureStackTrace ? numberOfFramesInFront : results.size()) + trace.limit;
+    for (uint32_t address : trace.awaitingCallers())
+        appendFrames(cache, ReturnAddressTrace::decode(address, codeStart), results);
+    if (results.size() > maxSize)
+        results.shrink(maxSize);
+}
+
 using ReturnAddresses = Vector<const void*, 8>;
 static ReturnAddresses findAwaitingCallsOnStack(const SavedFrame& saved)
 {
@@ -1492,7 +1623,11 @@ static ReturnAddresses findAwaitingCallsOnStack(const SavedFrame& saved)
 static ALWAYS_INLINE bool isModuleBody(VM& vm, const SavedFrame& saved)
 {
     const Image& image = *Image::current();
-    if (const CallSiteCache::Entry* entry = vm.aotState().callSiteCache->resolve(image, saved.resumeAddress()))
+    CallSiteCache& cache = *vm.aotState().callSiteCache;
+    const CallSiteCache::Entry* entry = cache.find(saved.resumeAddress());
+    if (!entry) [[unlikely]]
+        entry = cache.resolve(image, saved.resumeAddress());
+    if (entry)
         return entry->isInModuleBody;
     CodeLocation location = image.locate(saved.resumeAddress());
     return location.kind == CodeKind::Function && FunctionDescription(image.rootFunctionOf(location.function)).codeType() == ModuleCode;
@@ -1546,7 +1681,7 @@ void appendSuspendedAsyncFunction(VM& vm, JSCell*, WTF::Vector<StackFrame>& resu
     appendFrames(*vm.aotState().callSiteCache, findSuspendedAsyncFunction(coroutine), results);
 }
 
-JSCell* appendDirectAsyncCallers(VM& vm, JSCell*, WTF::Vector<StackFrame>& results, JSCell* coroutine, size_t maxStackSize)
+static ALWAYS_INLINE bool isAwaitedByCompiledCode(uint16_t flagsOfPromise)
 {
     constexpr uint16_t mask = JSPromise::stateMask | JSPromise::inlineReactionKindMask | JSPromise::inlineReactionMicrotaskMask;
     constexpr auto isAwaitedWith = [](InternalMicrotask task) {
@@ -1554,6 +1689,18 @@ JSCell* appendDirectAsyncCallers(VM& vm, JSCell*, WTF::Vector<StackFrame>& resul
             | static_cast<uint16_t>(JSPromise::InlineReactionKind::InternalMicrotask) << JSPromise::inlineReactionKindShift
             | static_cast<uint16_t>(task) << JSPromise::inlineReactionMicrotaskShift);
     };
+    flagsOfPromise &= mask;
+    return flagsOfPromise == isAwaitedWith(InternalMicrotask::CompiledAsyncFunctionResume) || flagsOfPromise == isAwaitedWith(InternalMicrotask::CompiledModuleBodyResume);
+}
+
+static ALWAYS_INLINE bool hasNoAwaiters(JSPromise& promise)
+{
+    uint16_t flags = promise.flags();
+    return (flags & JSPromise::stateMask) != static_cast<uint16_t>(JSPromise::Status::Pending) || (!(flags & JSPromise::inlineReactionKindMask) && !promise.payloadCell());
+}
+
+JSCell* appendDirectAsyncCallers(VM& vm, JSCell*, WTF::Vector<StackFrame>& results, JSCell* coroutine, size_t maxStackSize)
+{
     SuspendedAsyncFunction current = findSuspendedAsyncFunction(coroutine);
     if (!current.coroutine)
         return coroutine;
@@ -1581,12 +1728,8 @@ JSCell* appendDirectAsyncCallers(VM& vm, JSCell*, WTF::Vector<StackFrame>& resul
             // The elements of a combinator share its promise. The caller keeps the list of the promises it has followed.
             if (current.coroutine->continuation() == SavedFrame::Continuation::CombinatorElement)
                 return current.coroutine;
-            uint16_t flags = current.promise->flags();
-            bool isAwaitedByCompiledCode = (flags & mask) == isAwaitedWith(InternalMicrotask::CompiledAsyncFunctionResume) || (flags & mask) == isAwaitedWith(InternalMicrotask::CompiledModuleBodyResume);
-            if (!isAwaitedByCompiledCode || results.size() >= maxStackSize) {
-                bool hasNoAwaiters = (flags & JSPromise::stateMask) != static_cast<uint16_t>(JSPromise::Status::Pending) || (!(flags & JSPromise::inlineReactionKindMask) && !current.promise->payloadCell());
-                return hasNoAwaiters ? nullptr : current.coroutine;
-            }
+            if (!isAwaitedByCompiledCode(current.promise->flags()) || results.size() >= maxStackSize)
+                return hasNoAwaiters(*current.promise) ? nullptr : current.coroutine;
             JSValue context = current.promise->inlineReactionContext();
             if (!context || !context.isCell())
                 return current.coroutine;
@@ -1599,6 +1742,57 @@ JSCell* appendDirectAsyncCallers(VM& vm, JSCell*, WTF::Vector<StackFrame>& resul
         if (results.size() > maxStackSize)
             results.shrink(maxStackSize);
     }
+}
+
+static NEVER_INLINE bool tryFindAwaitingCallers(JSCell* awaiter, size_t maxStackSize, AwaitingCallers& callers)
+{
+    size_t limit = std::min<size_t>(maxStackSize, ReturnAddressTrace::maxAwaitingCallers);
+    uintptr_t codeStart = imageCodeStart();
+    auto tryAppend = [&](const SavedFrame& saved) ALWAYS_INLINE_LAMBDA {
+        uintptr_t offset = std::bit_cast<uintptr_t>(saved.resumeAddress()) - codeStart;
+        if (callers.size + 1 >= limit || offset >= ReturnAddressTrace::encodableCodeSize || offset % codeOffsetUnit) [[unlikely]]
+            return false;
+        callers.addresses[callers.size++] = ReturnAddressTrace::encode(saved.resumeAddress(), codeStart);
+        return true;
+    };
+
+    SuspendedAsyncFunction current = findSuspendedAsyncFunction(awaiter);
+    while (current.coroutine) {
+        if (current.coroutine->isOnStack() && frameWithAwaitingCallers(*Instance::owning(current.coroutine))) [[unlikely]]
+            return false;
+        JSCell* last = nullptr;
+        for (;;) {
+            SuspendedAsyncFunction caller;
+            if (current.waiter)
+                caller = describeSuspendedAsyncFunction(current.waiter);
+            else if (!current.promise)
+                break;
+            else if (current.coroutine->continuation() != SavedFrame::Continuation::CombinatorElement) {
+                if (!isAwaitedByCompiledCode(current.promise->flags())) {
+                    if (!hasNoAwaiters(*current.promise))
+                        last = current.coroutine;
+                    break;
+                }
+                JSValue context = current.promise->inlineReactionContext();
+                if (context && context.isCell())
+                    caller = findSuspendedAsyncFunction(context.asCell());
+            }
+            if (!caller.coroutine) {
+                last = current.coroutine;
+                break;
+            }
+            current = caller;
+            if (!tryAppend(*current.coroutine))
+                return false;
+        }
+        JSCell* next = last ? JSC::Interpreter::findAsyncCaller(last) : nullptr;
+        if (!next)
+            return true;
+        current = findSuspendedAsyncFunction(next);
+        if (!current.coroutine || !tryAppend(*current.coroutine))
+            return false;
+    }
+    return false;
 }
 
 } } // namespace JSC::AOT

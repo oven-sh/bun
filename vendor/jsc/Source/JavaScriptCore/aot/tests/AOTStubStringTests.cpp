@@ -564,7 +564,7 @@ static void testIntegerKeys()
     strings.checkIsFound(firstIntegerInHashedCache, IntegerStrings::cellWithNumber(numberOfCell));
     strings.checkIsLeftToOperation(integerInSamePlace);
     strings.enterKey(static_cast<uint32_t>(integerInSamePlace), numberOfCell);
-    strings.checkIsFound(firstIntegerInHashedCache, IntegerStrings::cachedCell());
+    strings.checkIsLeftToOperation(firstIntegerInHashedCache);
     strings.checkIsFound(7, IntegerStrings::cellOfSmallInteger(7));
     strings.cache(-1, IntegerStrings::cachedCell());
     strings.checkIsFound(-1, IntegerStrings::cachedCell());

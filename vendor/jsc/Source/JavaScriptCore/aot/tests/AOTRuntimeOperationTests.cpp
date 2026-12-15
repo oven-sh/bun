@@ -15,6 +15,7 @@
 #include "AOTImage.h"
 #include "AOTInstance.h"
 #include "AOTLoadedProgramTestSupport.h"
+#include "AOTModuleHost.h"
 #include "AOTOpcode.h"
 #include "AOTOperationCallScope.h"
 #include "AOTRuntimeReporter.h"
@@ -60,6 +61,7 @@ static constexpr ASCIILiteral radixOutsideOfItsRangeTest = "runtime-operations/a
 #endif
 static constexpr ASCIILiteral arrayLiteralsTest = "runtime-operations/array-literals-are-pristine-and-contiguous"_s;
 static constexpr ASCIILiteral badTimeStopsTest = "runtime-operations/a-realm-with-an-image-that-begins-to-have-a-bad-time-stops"_s;
+static constexpr ASCIILiteral failedAllocationTest = "runtime-operations/a-site-whose-array-cannot-be-made-has-no-recent-array"_s;
 static constexpr ASCIILiteral pushesAndHolesTest = "runtime-operations/pushes-and-holes"_s;
 static constexpr ASCIILiteral literalBornHoldingListTest = "runtime-operations/literal-born-holding-list"_s;
 static constexpr ASCIILiteral growingTextTest = "runtime-operations/a-text-that-is-added-to-grows-in-a-buffer"_s;
@@ -89,6 +91,41 @@ static constexpr ASCIILiteral programText =
     "    v3 = CatchValue\n"
     "    Return\n"
     "}\n"_s;
+
+static constexpr ASCIILiteral programWithArrayTooLong = R"IR(# LIBRARY: own
+module m0 path="/main.js" displayPath="main.js" body=f0
+module m1 path="/$bun/aot/written-lists.ts" displayPath="/$bun/aot/written-lists.ts" flags=[IsLibrary]
+entry module=m0
+function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = Builtin builtin=GlobalThis
+    v1 = PropGet v0 key="first"
+    v2 = PropGet v0 key="second"
+    v3 = NewClosure function=f1
+    v4 = Call v3, -, v1, v2
+    Return v4
+}
+function f1 name="products" module=m1 role=Library flags=[HasExplicitName] length=2 thisType={type=anything} parameters=[{type=anything}, {type=anything}] results=[{type=anything}] {
+  b0(v0: anything, v1: anything):
+    v2 = Integer
+    v3 = Integer integer=4294967296
+    v4 = Undefined
+    v5 = NewArrayLike v3, v4 @12
+    v6 = BitOr v0, v2
+    v7 = BitOr v1, v2
+    v8 = Mul v6, v7
+    v9 = TryPutByValDirect v5, v2, v8
+    Branch v9 -> taken b3(), notTaken b1()
+  b1():
+    v10 = TryPutIndex v5, v2, v8
+    Branch v10 -> taken b3(), notTaken b2()
+  b2():
+    ElemDefine v5, v2, v8
+    Jump -> next b3()
+  b3():
+    Return v5
+}
+)IR"_s;
 
 namespace {
 
@@ -430,6 +467,26 @@ static void checkPushesAndHoles(LoadedProgram& program)
     AOT_TEST_CHECK(elementsOf(realm, array) == Vector<EncodedJSValue>({ JSValue::encode(jsNumber(10)), JSValue::encode(jsNumber(11)), JSValue::encode(jsUndefined()), JSValue::encode(jsNumber(1.5)) }));
     AOT_TEST_CHECK(!hasAnyArrayStorage(array->indexingType()));
     array->validatePristine(program.vm());
+}
+
+static void checkSiteWhoseArrayCannotBeMadeHasNoRecentArray(LoadedProgram& program)
+{
+    VM& vm = program.vm();
+    Instance& instance = program.instance();
+    JSArray* earlier = createArrayOfNumbers(program.realm(), 10, 1);
+    RecentArrays& recentArrays = RecentArrays::ensure(instance);
+    unsigned numberOfPlaces = instance.tables().instanceSizes.sizeOfStatics / sizeof(ArrayAllocationProfile);
+    AOT_TEST_CHECK(numberOfPlaces && numberOfPlaces <= RecentArrays::numberOfEntries);
+    std::span places = unsafeMakeSpan(reinterpret_cast<ArrayAllocationProfile*>(instance.statics()), numberOfPlaces);
+
+    DeferGC deferGC(vm);
+    for (ArrayAllocationProfile& place : places)
+        recentArrays.set(place, earlier);
+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+    evaluateModuleSynchronously(program.realm(), ModuleID(0u));
+    AOT_TEST_CHECK(scope.exception());
+    scope.clearException();
+    AOT_TEST_CHECK(std::ranges::count_if(places, [&](const ArrayAllocationProfile& place) { return !recentArrays.find(place); }) == 1);
 }
 
 static JSString* joinFromNativeCode(LoadedProgram& program, JSString* left, JSString* right)
@@ -1170,6 +1227,11 @@ static void pushesAndHoles()
     runWithLoadedProgram(pushesAndHolesTest, programText, checkPushesAndHoles);
 }
 
+static void siteWhoseArrayCannotBeMadeHasNoRecentArray()
+{
+    runWithLoadedProgram(failedAllocationTest, programWithArrayTooLong, checkSiteWhoseArrayCannotBeMadeHasNoRecentArray);
+}
+
 static void textThatIsAddedToGrowsInBuffer()
 {
     runWithLoadedProgram(growingTextTest, programText, checkTextThatIsAddedToGrowsInBuffer);
@@ -1233,6 +1295,7 @@ std::span<const NativeTest> runtimeOperationTests()
 #endif
         { arrayLiteralsTest, arrayLiteralsArePristineAndContiguous },
         { badTimeStopsTest, realmWithImageThatBeginsToHaveABadTimeStops },
+        { failedAllocationTest, siteWhoseArrayCannotBeMadeHasNoRecentArray },
         { pushesAndHolesTest, pushesAndHoles },
         { literalBornHoldingListTest, literalsAreBornHoldingLists },
         { growingTextTest, textThatIsAddedToGrowsInBuffer },

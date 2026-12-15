@@ -17,6 +17,7 @@ runtime SetFreeName, SetFreeNameSloppy : void (uint32_t key, SiteCache cache, En
 runtime DeleteFreeName : size_t (uint32_t key) ; unknownCode
 runtime DeclareGlobal : void (uint32_t key, uint32_t step, uint32_t isFunction) ; unknownCode
 runtime CheckEvaluation : void () ; reads(all) writes(AllocatorState, RuntimeState) throws collects
+runtime FileGlobalProperty : uint64_t (uint32_t binding) ; reads(NamedProperties, RuntimeState)
 runtime GetGlobalBinding, GetGlobalObjectBinding : EncodedJSValue (uint32_t binding) ; unknownCode
 runtime SetGlobalBinding, SetGlobalBindingSloppy, SetGlobalObjectBinding, SetGlobalObjectBindingSloppy : void (uint32_t binding, EncodedJSValue value) ; unknownCode
 

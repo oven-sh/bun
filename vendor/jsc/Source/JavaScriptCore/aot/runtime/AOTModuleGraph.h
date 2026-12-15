@@ -89,16 +89,30 @@ void walkModulesToLink(const World& world, uint32_t root, Steps& steps)
         bool resolvesNames;
     };
 
+    ModuleNumbers linkRequests = world.linkRequests();
+    struct RequestsToFollow {
+        uint32_t first;
+        uint32_t end;
+        bool areAllRequests;
+    };
+    auto requestsToFollow = [&](uint32_t module, bool goesByAllRequests) ALWAYS_INLINE_LAMBDA {
+        const ModuleData& moduleData = world.data(module);
+        uint32_t firstLinkRequest = moduleData.firstLinkRequest;
+        uint32_t endOfLinkRequests = world.endOfLinkRequests(module);
+        bool namesItself = endOfLinkRequests - firstLinkRequest == 1 && linkRequests[firstLinkRequest] == module;
+        if (goesByAllRequests || namesItself)
+            return RequestsToFollow { moduleData.firstRequest, world.endOfRequests(module), true };
+        return RequestsToFollow { firstLinkRequest, endOfLinkRequests, false };
+    };
+
     Vector<Frame, 64> path;
     auto record = [&](uint32_t module) {
         const ModuleData& moduleData = world.data(module);
         if (moduleData.linkFollowsRequests() && world.isUnlinked(module)) {
             if (moduleData.onlyPassesLinkOn()) [[unlikely]]
                 world.didGetStateOfItsOwn(module);
-            if (moduleData.onlyPassesLinkOn() || world.goesByAllRequests(module)) [[unlikely]]
-                path.append(Frame { steps.size(), moduleData.firstRequest, world.endOfRequests(module), true, world.resolvesNames(module) });
-            else
-                path.append(Frame { steps.size(), moduleData.firstLinkRequest, world.endOfLinkRequests(module), false, world.resolvesNames(module) });
+            RequestsToFollow requests = requestsToFollow(module, moduleData.onlyPassesLinkOn() || world.goesByAllRequests(module));
+            path.append(Frame { steps.size(), requests.first, requests.end, requests.areAllRequests, world.resolvesNames(module) });
             steps.append(module, StepOfLinkWalk::Enter, false);
         }
         if (moduleData.capturesExports())
@@ -114,12 +128,21 @@ void walkModulesToLink(const World& world, uint32_t root, Steps& steps)
         return;
 
     bool leavesOutModulesWithNothingToDo = !world.loadsModulesIndividually() && !world.data(root).reachesUncompiledCode();
-    ModuleNumbers linkRequests = world.linkRequests();
     std::span<const ModuleRequestData> allRequests = world.requests();
     Vector<uint64_t> passedOver;
     std::span<const uint64_t> modulesPassedOver = world.modulesSettledForLinks();
     auto passOverFromNowOn = [&](uint32_t module) ALWAYS_INLINE_LAMBDA {
         passedOver[module / 64] |= 1ull << (module % 64);
+    };
+    auto findFirstToVisit = [&](uint32_t next, uint32_t end, bool goesByAllRequests) ALWAYS_INLINE_LAMBDA {
+        if (!goesByAllRequests)
+            return static_cast<uint32_t>(linkRequests.findFirstOutside(modulesPassedOver, next, end));
+        for (const ModuleRequestData& request : allRequests.subspan(next, end - next)) {
+            if (!(modulesPassedOver[request.target() / 64] >> (request.target() % 64) & 1))
+                break;
+            ++next;
+        }
+        return next;
     };
     while (!path.isEmpty()) {
         Frame& frame = path.last();
@@ -128,19 +151,11 @@ void walkModulesToLink(const World& world, uint32_t root, Steps& steps)
         bool goesByAllRequests = frame.goesByAllRequests;
         size_t depth = path.size();
         while (true) {
-            uint32_t target;
-            if (goesByAllRequests) [[unlikely]] {
-                while (next != end && (modulesPassedOver[allRequests[next].target() / 64] >> (allRequests[next].target() % 64) & 1))
-                    ++next;
-                if (next == end)
-                    break;
-                target = allRequests[next++].target();
-            } else {
-                next = static_cast<uint32_t>(linkRequests.findFirstOutside(modulesPassedOver, next, end));
-                if (next == end)
-                    break;
-                target = linkRequests[next++];
-            }
+            next = findFirstToVisit(next, end, goesByAllRequests);
+            if (next == end)
+                break;
+            uint32_t target = goesByAllRequests ? allRequests[next].target() : linkRequests[next];
+            ++next;
             if (passedOver.isEmpty()) {
                 passedOver = modulesPassedOver;
                 modulesPassedOver = passedOver.span();
@@ -153,15 +168,15 @@ void walkModulesToLink(const World& world, uint32_t root, Steps& steps)
                 continue;
             const ModuleData& targetData = world.data(target);
             if (leavesOutModulesWithNothingToDo && !targetData.capturesExports() && !targetData.isUncompiledCode() && !targetData.onlyPassesLinkOn() && !world.goesByAllRequests(target)) [[likely]] {
-                uint32_t endOfTarget = world.endOfLinkRequests(target);
-                uint32_t firstOfTarget = static_cast<uint32_t>(linkRequests.findFirstOutside(modulesPassedOver, targetData.firstLinkRequest, endOfTarget));
+                RequestsToFollow requests = requestsToFollow(target, false);
+                uint32_t firstOfTarget = findFirstToVisit(requests.first, requests.end, requests.areAllRequests);
                 bool targetResolvesNames = world.resolvesNames(target);
-                if (firstOfTarget == endOfTarget && !targetResolvesNames) {
+                if (firstOfTarget == requests.end && !targetResolvesNames) {
                     steps.onlyBecomesLinkedAlone(target);
                     continue;
                 }
                 path[depth - 1].nextRequest = next;
-                path.append(Frame { steps.size(), firstOfTarget, endOfTarget, false, targetResolvesNames });
+                path.append(Frame { steps.size(), firstOfTarget, requests.end, requests.areAllRequests, targetResolvesNames });
                 steps.append(target, StepOfLinkWalk::Enter, false);
                 break;
             }

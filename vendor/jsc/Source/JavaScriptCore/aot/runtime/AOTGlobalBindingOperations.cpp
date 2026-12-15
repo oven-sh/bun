@@ -8,6 +8,7 @@
 
 #if ENABLE(AOT)
 
+#include "AOTAllocationCounts.h"
 #include "AOTGlobalBindings.h"
 #include "AOTHeapCacheRegistry.h"
 #include "AOTInstance.h"
@@ -445,6 +446,25 @@ JSC_DEFINE_JIT_OPERATION(operationAOTGetGlobalObjectBinding, EncodedJSValue, (In
 {
     AOT_OPERATION_BEGIN(instance, Entry::operationAOTGetGlobalObjectBinding);
     OPERATION_RETURN(scope, JSValue::encode(getGlobalBinding(instance, binding, false)));
+}
+
+JSC_DEFINE_NOEXCEPT_JIT_OPERATION(operationAOTFileGlobalProperty, uint64_t, (Instance* instance, uint32_t binding))
+{
+    LeafOperationScope leaf(*instance->vm);
+    BindingAccess access = bindingAccess(instance, binding);
+    JSGlobalObject* globalObject = access.globalObject;
+    Structure* structure = globalObject->structure();
+    if (!forwardsToGlobalObject(globalObject) || !canCachePropertiesOf(globalObject) || !structure->propertyAccessesAreCacheable())
+        return 0;
+    unsigned attributes = 0;
+    PropertyOffset offset = structure->getConcurrently(access.uid(), attributes);
+    if (!isValidOffset(offset) || attributes & (PropertyAttribute::Accessor | PropertyAttribute::CustomAccessorOrValue) || !globalObject->getDirect(offset))
+        return 0;
+    if (!access.bindings.filesLocationAlone(binding) && access.bindings.fileConstant(access.vm, binding, globalObject, globalObject->getDirect(offset)))
+        return std::bit_cast<uint64_t>(&access.bindings.at(binding).constant);
+    int64_t location = locationOfProperty(globalObject, offset);
+    access.bindings.fileLocation(binding, globalObject->structure(), location);
+    return std::bit_cast<uint64_t>(location);
 }
 
 static bool tryReplaceAndFileLocation(const BindingAccess& access, JSValue value)

@@ -39,6 +39,7 @@ export default b.declarations(
               }),
             ],
           },
+          usesFeature: "JSONParse",
           implementation: b.hostCall,
         },
       ],

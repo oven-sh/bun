@@ -2,6 +2,7 @@
 # function pieces(text: string, operand: () => number) { return text.substring(operand(), 4); }      function cuts(text, operand) { said = pieces(text, operand); }      sink(adds, cuts);
 # The call stands in tail position in a function that is copied into its caller. There it is an ordinary call: it comes back into the unit. It bears the word `tail` all the same, and by value it went down
 # the road of calls in tail position: the call of a cell, the host function, the dispatch among the boxed calls, the handler. By name such a call takes the stubs of built-in classes; by value it does now too.
+# A small function is copied outside loops where the code may run often: main.js calls the copier in a loop.
 # RUN: walk f1 mechanisms=all
 # CHECK-LABEL: code f1:Body
 # CHECK: frame 1 callee=f3
@@ -44,6 +45,16 @@ function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anythi
     v2 = Builtin builtin=GlobalThis
     v3 = PropGet v2 key="sink" [isFreeName]
     v4 = Call v3, -, v0, v1
+    Jump -> next b1()
+  b1():
+    LoopHint
+    v6 = ToBoolean v4
+    Branch v6 -> taken b2(), notTaken b3()
+  b2():
+    v7 = Call v0, -, v4, v4
+    v8 = Call v1, -, v4, v4
+    Jump -> next b1()
+  b3():
     Return v4
 }
 function f1 name="adds" module=m0 length=2 thisType={type=anything} parameters=[{type=anything}, {type=anything}] results=[{type=anything}] {

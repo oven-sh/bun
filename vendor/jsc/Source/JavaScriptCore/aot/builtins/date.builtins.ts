@@ -113,7 +113,7 @@ const localized = [
       options: b.optionBag(dateTimeFormatOptions),
     },
     reads: [hostTimeZone],
-    usesFeature: "IntlDateTimeFormat",
+    usesFeature: ["IntlDateTimeFormat", "Date"],
     implementation: b.hostCall,
   },
 ] satisfies b.FunctionField[];
@@ -127,6 +127,8 @@ export default b.declarations(
     types: [b.exactType("Date")],
     constructorTable: b.staticTable("runtime/DateConstructor.cpp", "dateConstructorTable"),
     prototypeTable: b.staticTable("runtime/DatePrototype.cpp", "datePrototypeTable"),
+    usesFeature: "Date",
+    nativeSymbols: ["callDate", "constructWithDateConstructor"],
     call: {
       returns: b.string,
       capability: "heap",
@@ -187,6 +189,7 @@ export default b.declarations(
         capability: "none",
         reads: [clock],
         writes: [clock],
+        usesFeature: [],
         implementation: b.inline("DateNow"),
       },
       parse: {
@@ -195,6 +198,7 @@ export default b.declarations(
         capability: "heap",
         uses: { string: b.inspected },
         reads: [hostTimeZone],
+        usesFeature: "Date",
         implementation: b.hostCall,
       },
       UTC: {
@@ -202,6 +206,7 @@ export default b.declarations(
         returns: b.f64,
         capability: "none",
         deterministic: true,
+        usesFeature: [],
         implementation: b.hostCall,
       },
     },

@@ -169,10 +169,9 @@ static void recordIsFrozenAtBirthUnderInspector()
     runWithLoadedProgram(recordIsFrozenAtBirthUnderInspectorTest, textWithInternalFile, checkRecordIsFrozenAtBirthUnderInspector, { "admit=Inspector"_s });
 }
 
-// Without the inspector, a hardened build always refuses code from outside.
 static void recordIsNotFrozenAheadOfDoor()
 {
-    runWithLoadedProgram(recordIsNotFrozenAheadOfDoorTest, textWithInternalFile, isHardenedBuild ? checkRecordIsKeptWhereCodeFromOutsideIsRefused : checkRecordIsNotFrozenAheadOfDoor);
+    runWithLoadedProgram(recordIsNotFrozenAheadOfDoorTest, textWithInternalFile, checkRecordIsNotFrozenAheadOfDoor);
 }
 
 static void recordOfInternalFileIsFrozenAtDoor()
@@ -182,7 +181,7 @@ static void recordOfInternalFileIsFrozenAtDoor()
 
 static void recordThatIsStoredIntoIsNotFrozen()
 {
-    runWithLoadedProgram(recordThatIsStoredIntoIsNotFrozenTest, textWithInternalFileThatIsStoredInto, isHardenedBuild ? checkRecordIsKeptWhereCodeFromOutsideIsRefused : checkRecordThatIsStoredIntoIsNotFrozen);
+    runWithLoadedProgram(recordThatIsStoredIntoIsNotFrozenTest, textWithInternalFileThatIsStoredInto, checkRecordThatIsStoredIntoIsNotFrozen);
 }
 
 static void recordIsKeptWhereCodeFromOutsideIsRefused()

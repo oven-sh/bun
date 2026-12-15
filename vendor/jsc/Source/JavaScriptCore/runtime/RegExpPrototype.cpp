@@ -437,7 +437,12 @@ JSC_DEFINE_HOST_FUNCTION(regExpProtoFuncToString, (JSGlobalObject* globalObject,
     String flags = flagsValue.toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, { });
 
-    RELEASE_AND_RETURN(scope, JSValue::encode(jsMakeNontrivialString(globalObject, '/', source, '/', flags)));
+    String result = tryMakeStringSpecialized('/', source, '/', flags);
+    if (!result) [[unlikely]] {
+        throwOutOfMemoryError(globalObject, scope);
+        return { };
+    }
+    RELEASE_AND_RETURN(scope, JSValue::encode(jsNontrivialString(vm, WTF::move(result))));
 }
 
 JSC_DEFINE_HOST_FUNCTION(regExpProtoGetterGlobal, (JSGlobalObject* globalObject, CallFrame* callFrame))
@@ -823,7 +828,7 @@ static NEVER_INLINE JSArray* tryAddToRegExpSplitCache(JSGlobalObject* globalObje
 
     auto subject = inputString->value(globalObject);
     RETURN_IF_EXCEPTION(scope, nullptr);
-    ASSERT(StringSplitCache::canBeKey(subject->impl()));
+    ASSERT(StringSplitCache::canBeKey(subject->impl()) || StringSplitCache::canBeRepeatedText(subject->impl()));
 
     constexpr unsigned atomStringsArrayLimit = 100;
     bool makeAtomStringsArray = resultLength < atomStringsArrayLimit;
@@ -944,9 +949,12 @@ JSCell* regExpSplitFast(JSGlobalObject* globalObject, RegExpObject* regexpObject
     RegExp* regexp = regexpObject->regExp();
 
     bool cacheable = limit == 0xFFFFFFFFu && !globalObject->isHavingABadTime();
+    bool isRepeatedText = false;
     if (cacheable) {
         StringImpl* impl = inputString->tryGetValueImpl();
         cacheable = StringSplitCache::canBeKey(impl);
+        isRepeatedText = !cacheable && vm.hasCompiledCode() && StringSplitCache::canBeRepeatedText(impl) && StringSplitCache::wasSplitRecently(*impl);
+        cacheable |= isRepeatedText;
     }
     if (cacheable) {
         auto subject = inputString->value(globalObject);
@@ -957,12 +965,14 @@ JSCell* regExpSplitFast(JSGlobalObject* globalObject, RegExpObject* regexpObject
             // The skipped match loop would have updated the legacy RegExp statics
             // (RegExp.$1, lastMatch, leftContext, ...) via performMatch. Replay its final
             // match so those observable properties match the uncached path.
+            if (isRepeatedText)
+                StringSplitCache::noteHitOfImageString();
             if (cachedLastMatch)
                 globalObject->regExpGlobalData().recordMatch(vm, globalObject, regexp, inputString, cachedLastMatch, false);
             Structure* arrayStructure = globalObject->originalArrayStructureForIndexingType(CopyOnWriteArrayWithContiguous);
             return JSArray::createWithButterfly(vm, nullptr, arrayStructure, immutableButterfly->toButterfly());
         }
-        cacheable = StringSplitCache::isWorthCaching(*subject->impl());
+        cacheable = isRepeatedText ? StringSplitCache::hasRoomForImageString() : StringSplitCache::isWorthCaching(*subject->impl());
     }
 
     auto input = inputString->view(globalObject);

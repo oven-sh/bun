@@ -412,6 +412,8 @@ static bool collectStoresOfBaseCalledInBirths(Walker& walker, BodyReadInBirths& 
     std::optional<MemberConditionRecord> guard = findGuardOfCallOffConstructorFunction(walker, base);
     if (!guard || entered.kind != FunctionKind::Plain || entered.hasAny({ FunctionFlags::HasRestParameter, FunctionFlags::HasHiddenRest }))
         return false;
+    if (!copyOfCalleePaysAt(walker, base, arguments.size(), { body.function, walker.isInLoop() }))
+        return false;
     if (wasRead && !before.laysKeys) {
         body.callOfBase = call.id();
         body.bodyOfBase = before.head;

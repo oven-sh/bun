@@ -242,8 +242,39 @@ void ScanOfBody::tellWaysToReturnApart()
     m_summary.ownWritesOnWaysToReturn.append(writes);
 }
 
+bool ScanOfBody::everyWayToReturnComesThrough(uint32_t block) const
+{
+    const KnownEffectsOfScan& known = m_knownEffects;
+    BitVector isReachedWithoutBlock(m_function->body.numberOfBlocks());
+    uint32_t entry = entryBlock.index();
+    if (entry == block)
+        return true;
+    isReachedWithoutBlock.quickSet(entry);
+    for (bool hasReachedMore = true; std::exchange(hasReachedMore, false);) {
+        for (KnownEffectsOfScan::Edge edge : known.edges) {
+            if (edge.to != block && isReachedWithoutBlock.quickGet(edge.from) && !isReachedWithoutBlock.quickSet(edge.to))
+                hasReachedMore = true;
+        }
+    }
+    return std::ranges::none_of(known.blocksThatReturn, [&](uint32_t returning) {
+        return isReachedWithoutBlock.quickGet(returning);
+    });
+}
+
+void ScanOfBody::listDefinitionsOnEveryWayToReturn()
+{
+    if (m_function->isCoroutine())
+        return;
+    for (SummaryAccess& access : m_summary.accesses) {
+        bool definesValueInWrittenForm = access.kind == SummaryAccess::Kind::Define && access.isByDescriptor && access.formCreated && !access.formCreated->contains(FieldForm::IsAccessor);
+        if (definesValueInWrittenForm && access.site)
+            access.standsOnEveryWayToReturn = everyWayToReturnComesThrough(m_blocks[access.site.index()]);
+    }
+}
+
 void ScanOfBody::finishKnownEffects()
 {
+    listDefinitionsOnEveryWayToReturn();
     listOperandsOfOperatorsLeftApart();
     tellWaysToReturnApart();
     if (m_knownEffects.whatIsLeftApartMayThrow && !m_summary.ownEffects.mayThrow) {

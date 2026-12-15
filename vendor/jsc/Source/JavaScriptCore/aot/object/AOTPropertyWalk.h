@@ -12,6 +12,7 @@
 #include <JavaScriptCore/JSCell.h>
 #include <JavaScriptCore/PropertyName.h>
 #include <array>
+#include <optional>
 #include <span>
 #include <wtf/IterationStatus.h>
 #include <wtf/ScopedLambda.h>
@@ -21,6 +22,7 @@ namespace JSC {
 class JSCellButterfly;
 class JSGlobalObject;
 class JSObject;
+class JSString;
 class PropertySlot;
 class Structure;
 class Symbol;
@@ -45,6 +47,11 @@ struct OwnProperty {
     unsigned attributes;
 };
 
+struct StringField {
+    UniquedStringImpl* name;
+    JSString* value;
+};
+
 enum class Filter : uint8_t { EnumerableStrings, Strings, StringsAndSymbols };
 enum class Result : uint8_t { Completed, Stopped, NeedsGenericPath };
 enum class Presence : uint8_t { Present, Absent, Unknown };
@@ -58,6 +65,7 @@ JS_EXPORT_PRIVATE bool wouldHaveArrayStorage(JSObject* compiledObject);
 JS_EXPORT_PRIVATE bool convertsToOrdinaryObject(const ClassInfo* from, const ClassInfo* to);
 JS_EXPORT_PRIVATE Result forEachOwnProperty(VM&, JSObject*, Filter, const ScopedLambda<IterationStatus(const OwnProperty&)>&, Elements = Elements::NeedGenericPath);
 Result forEachOwnDescriptor(VM&, JSObject*, const ScopedLambda<IterationStatus(const OwnProperty&)>&);
+bool tryReadOwnDescriptors(VM&, JSObject* compiledObject, const ScopedLambda<void(const OwnProperty&)>&);
 JS_EXPORT_PRIVATE Result forEachOwnPropertyAsCreated(VM&, JSObject*, const ScopedLambda<IterationStatus(const OwnProperty&)>&, Elements = Elements::NeedGenericPath, Preparations = Preparations::NeedGenericPath);
 JS_EXPORT_PRIVATE Result forEachOwnPropertyAsCreatedAfterPreparing(JSGlobalObject*, JSObject*, const ScopedLambda<IterationStatus(const OwnProperty&)>&, Elements = Elements::NeedGenericPath);
 struct GetterWalkHooks {
@@ -91,6 +99,10 @@ JS_EXPORT_PRIVATE Presence tryGetOwnValue(JSObject* compiledObject, UniquedStrin
 using DescriptorMembers = std::array<JSValue, 6>;
 JS_EXPORT_PRIVATE bool tryReadDescriptorMembers(JSObject* compiledObject, DescriptorMembers&);
 JS_EXPORT_PRIVATE void putDirect(VM&, JSObject*, PropertyName, JSValue, unsigned attributes);
+JS_EXPORT_PRIVATE uint64_t ownKeyListID(JSObject* compiledObject);
+JS_EXPORT_PRIVATE bool isKnownNotToBeIterable(JSObject* compiledObject);
+JS_EXPORT_PRIVATE std::optional<size_t> tryListStringFields(JSObject* compiledObject, std::span<StringField>);
+JS_EXPORT_PRIVATE uint64_t tryReadOwnValues(JSObject* compiledObject, std::span<EncodedJSValue> values, size_t& count);
 struct ObjectsOnChain {
     MarkedArgumentBuffer objects;
     size_t numberBelowProxies { 0 };

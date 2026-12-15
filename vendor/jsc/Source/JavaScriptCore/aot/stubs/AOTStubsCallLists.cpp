@@ -8,6 +8,8 @@
 
 #if ENABLE(AOT)
 
+#include "AOTCellFormat.h"
+#include "AOTClosureWord.h"
 #include "AOTInstance.h"
 #include "AOTSavedCodeAddresses.h"
 #include "AOTStubFrames.h"
@@ -346,6 +348,7 @@ void generateCallWithArray(StubAssembler& jit)
     }
     jit.jumpToStub(callValueWithCount(jit.callPosition()));
 
+    Label passesOnlyCount = jit.label();
     for (unsigned i = 0; i < numberOfArgumentGPRs; ++i) {
         isPastLength[i].link(&jit);
         jit.move(TrustedImm64(JSValue::ValueUndefined), argumentGPR(i));
@@ -372,7 +375,7 @@ void generateCallWithArray(StubAssembler& jit)
         emitCallValueFromArgumentListFrame(jit);
     };
     exceedsArgumentRegisters.link(&jit);
-    Jump isLong = jit.branch32(CCallHelpers::Above, countGPR, TrustedImm32(maxListLengthCopiedTwice));
+    Jump asksCallee = jit.branch32(CCallHelpers::Above, countGPR, TrustedImm32(maxListLengthCopiedUnasked));
     Label usesListFrame = jit.label();
     jit.and32(TrustedImm32(IndexingShapeMask), mode);
     Jump longListHoldsDoubles = jit.branch32(CCallHelpers::Equal, mode, TrustedImm32(DoubleShape));
@@ -383,7 +386,30 @@ void generateCallWithArray(StubAssembler& jit)
     longListHoldsDoubles.link(&jit);
     copyToListFrameAndCall(true);
 
-    isLong.link(&jit);
+    asksCallee.link(&jit);
+    JumpList isCopied;
+    isCopied.append(jit.branchIfNotCell(calleeGPR));
+    // The callee may ask for the number of its arguments, so it has to be one that callValueWithCount() enters itself.
+    loadClosureWordOfThisRealm(jit, calleeGPR, registers, isCopied);
+    jit.urshift64(registers.word, TrustedImm32(ClosureWord::functionShift), element);
+    jit.and32(TrustedImm32(static_cast<int32_t>(ClosureWord::maskOfNoArgumentRead)), element);
+    isCopied.append(jit.branch32(CCallHelpers::NotEqual, element, TrustedImm32(static_cast<int32_t>(ClosureWord::upperHalfWhereNoArgumentIsRead))));
+    jit.move(mode, element);
+    jit.and32(TrustedImm32(IndexingShapeMask), element);
+    static_assert(UndecidedShape < Int32Shape && Int32Shape < DoubleShape && DoubleShape < ContiguousShape && ContiguousShape - UndecidedShape == 3 * (Int32Shape - UndecidedShape));
+    jit.sub32(TrustedImm32(UndecidedShape), element);
+    isCopied.append(jit.branch32(CCallHelpers::Above, element, TrustedImm32(ContiguousShape - UndecidedShape)));
+    doesNotFitOnStack.append(jit.branch32(CCallHelpers::Above, countGPR, TrustedImm32(maxArguments)));
+    emitDropArgumentListFrames(jit, element);
+    emitAlignedSizeOfWords(jit, countGPR, 0, mode);
+    jit.subPtr(sp, mode, element);
+    doesNotFitOnStack.append(jit.branchPtr(CCallHelpers::Below, element, softStackLimit()));
+    jit.jump().linkTo(passesOnlyCount, &jit);
+
+    isCopied.link(&jit);
+    jit.move(list, preservedList);
+    jit.loadPtr(Address(list, JSObject::butterflyOffset()), storage);
+    jit.branch32(CCallHelpers::BelowOrEqual, countGPR, TrustedImm32(maxListLengthCopiedTwice)).linkTo(usesListFrame, &jit);
     JumpList isEngineCallee;
     doesNotFitOnStack.append(jit.branch32(CCallHelpers::Above, countGPR, TrustedImm32(maxArguments)));
     branchIfNotCompiledCallee(jit, element, isEngineCallee);

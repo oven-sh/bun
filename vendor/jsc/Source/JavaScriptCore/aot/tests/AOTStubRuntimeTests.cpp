@@ -26,6 +26,7 @@
 #include "AOTStubsAllocation.h"
 #include "AOTStubsArithmetic.h"
 #include "AOTStubsBoxedCalls.h"
+#include "AOTStubsCallHost.h"
 #include "AOTStubsClosures.h"
 #include "AOTStubsOperations.h"
 #include "AOTStubsPrimitiveFastPaths.h"
@@ -134,6 +135,11 @@ static void testBoxedCallTable(LoadedProgram& program)
         }
     }
     AOT_TEST_CHECK(!probeBoxedCalls(entries, TaggedNativeFunction(hostFunctionWithoutBoxedCall).taggedPtr()));
+    for (unsigned count = BoxedCallEntry::minArgumentCount; count <= BoxedCallEntry::maxArgumentCount; ++count) {
+        std::span<const BoxedCallEntry> rows = program.instance().boxedCallRows();
+        AOT_TEST_CHECK(rows[StubWords::rowOfBoxedCallToLookUp].targets[count - BoxedCallEntry::minArgumentCount] == addressOfStubInCurrentImage(callHostFunctionLookingUpBoxedCall(count)));
+        AOT_TEST_CHECK(rows[StubWords::rowWithoutBoxedCall].targets[count - BoxedCallEntry::minArgumentCount] == addressOfStubInCurrentImage(callHostFunctionWithExecutable(count)));
+    }
 
     unsigned numberOfUsedEntries = 0;
     for (const BoxedCallEntry& entry : entries)
@@ -141,9 +147,9 @@ static void testBoxedCallTable(LoadedProgram& program)
     AOT_TEST_CHECK(numberOfUsedEntries == numberOfBuiltinBoxedStubs);
 
 #if defined(BUN_HARDENED) && OS(UNIX)
-    for (unsigned byte = 1; byte <= UINT8_MAX; ++byte) {
-        const BoxedCallEntry& entry = entries.data()[byte - 1];
-        AOT_TEST_CHECK(byte <= entries.size() || std::ranges::all_of(entry.targets, [](const void* target) { return !target; }));
+    for (unsigned byte = 0; byte <= UINT8_MAX; ++byte) {
+        const BoxedCallEntry& entry = program.instance().boxedCallRows().data()[byte];
+        AOT_TEST_CHECK(byte < StubWords::numberOfBoxedCallRows || std::ranges::all_of(entry.targets, [](const void* target) { return !target; }));
         AOT_TEST_CHECK(runInChild([&] { const_cast<const void* volatile&>(entry.targets[0]) = nullptr; }) == ChildOutcome::Crashed);
     }
 #endif

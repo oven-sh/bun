@@ -93,6 +93,9 @@ const LayoutData* ClassTable::constructorFunctionWithMostFields(VM& vm, const La
     constexpr OptionSet<ObjectMutation> mutationsOfInstancesOfSubclasses { ObjectMutation::ConstructDirectly, ObjectMutation::ChangePrototype, ObjectMutation::AddProperty };
     if (own ? !own->hasUntypedBase || isDefinedByClass(*own) : prototype->type() != FinalObjectType)
         return nullptr;
+    bool borrowsPrototypeOfOtherClass = !own && constructorFunctionWithPrototype(vm, prototype);
+    if (borrowsPrototypeOfOtherClass)
+        return nullptr;
     const LayoutData* found = nullptr;
     for (JSObject* object = prototype->getPrototypeDirect().getObject(); object && object->type() != ProxyObjectType; object = object->getPrototypeDirect().getObject()) {
         const LayoutData* above = constructorFunctionWithPrototype(vm, object);

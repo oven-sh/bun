@@ -473,10 +473,11 @@ static Wire::TypeOriginReason reasonOfWalkNote(TypeReader types, const Code& cod
     return type.layouts || type.hasUnboundedUnknown() ? Wire::TypeOriginReason::Unknown : Wire::TypeOriginReason::BuiltinProperty;
 }
 
-WalkNotes notesOfSweptCode(TypeReader types, const Code& code, bool notesResolvedOperations, bool explainsOperations)
+template<typename Take>
+static uint32_t noteSweptCode(TypeReader types, const Code& code, bool notesResolvedOperations, bool explainsOperations, bool notesObjects, const Take& take)
 {
     RELEASE_ASSERT(code.isSwept());
-    WalkNotes result { code.unit(), { }, 0 };
+    uint32_t numberOfValuesInDouble = 0;
     BitVector usualBlocks = findUsualBlocks(code);
     GuardsOfAccesses guards(types, code, usualBlocks);
     std::optional<WideSources> wideSources;
@@ -489,7 +490,7 @@ WalkNotes notesOfSweptCode(TypeReader types, const Code& code, bool notesResolve
         BlockID block = operation.block();
         if (!block || !code.isReached(block))
             continue;
-        result.numberOfValuesInDouble += code.isNeeded(id) && (operation.representation == Representation::Double || operation.representation == Representation::OptionalDouble);
+        numberOfValuesInDouble += code.isNeeded(id) && (operation.representation == Representation::Double || operation.representation == Representation::OptionalDouble);
 
         WalkNote note;
         if (!placeWalkNote(code, operation, note.origin, note.writtenIn))
@@ -498,6 +499,8 @@ WalkNotes notesOfSweptCode(TypeReader types, const Code& code, bool notesResolve
         note.isOnUsualPath = usualBlocks.quickGet(block.index());
 
         if (allocationsInWalkNotes.contains(operation.opcode)) {
+            if (!notesObjects)
+                continue;
             note.kind = code.isNeeded(id) ? WalkNoteKind::ObjectBuilt : WalkNoteKind::ObjectStayedVirtual;
             note.cost = costOfWalkNoteKind(note.kind);
             note.layout = layoutOfValueInWalkNote(types, code, id);
@@ -506,7 +509,7 @@ WalkNotes notesOfSweptCode(TypeReader types, const Code& code, bool notesResolve
                 if (ValueID user = code.onlyUserOf(id); user && placeWalkNote(code, code.at(user), note.neededAt, note.neededIn))
                     note.opcode = code.at(user).opcode;
             }
-            result.notes.append(note);
+            take(note);
             continue;
         }
         if (!code.isNeeded(id))
@@ -519,7 +522,7 @@ WalkNotes notesOfSweptCode(TypeReader types, const Code& code, bool notesResolve
             note.kind = WalkNoteKind::TestThatLeaves;
             note.cost = costOfWalkNoteKind(note.kind);
             note.layout = singleLayoutOf(types, types.at(operation.testedType()));
-            result.notes.append(note);
+            take(note);
             continue;
         }
         if (testsInWalkNotes.contains(operation.opcode)) {
@@ -527,7 +530,7 @@ WalkNotes notesOfSweptCode(TypeReader types, const Code& code, bool notesResolve
             note.cost = costOfWalkNoteKind(note.kind);
             if (ValueID tested = operation.child(0))
                 note.layout = layoutOfValueInWalkNote(types, code, tested);
-            result.notes.append(note);
+            take(note);
             continue;
         }
 
@@ -559,7 +562,7 @@ WalkNotes notesOfSweptCode(TypeReader types, const Code& code, bool notesResolve
             } else if (source)
                 noteWideSource(types, code, source, usualBlocks, note);
         }
-        result.notes.append(note);
+        take(note);
     }
     for (const Code::TestOfGuardInFrontOfCopy& noted : code.testsOfGuardsInFrontOfCopies()) {
         const Operation& operation = code.at(noted.test);
@@ -574,9 +577,31 @@ WalkNotes notesOfSweptCode(TypeReader types, const Code& code, bool notesResolve
         note.origin = Origin { noted.positionOfCallee, 0, false, false };
         note.writtenIn = noted.callee;
         note.layout = singleLayoutOf(types, types.at(operation.testedType()));
-        result.notes.append(note);
+        take(note);
     }
+    return numberOfValuesInDouble;
+}
+
+WalkNotes notesOfSweptCode(TypeReader types, const Code& code, bool notesResolvedOperations, bool explainsOperations)
+{
+    WalkNotes result { code.unit(), { }, 0 };
+    result.numberOfValuesInDouble = noteSweptCode(types, code, notesResolvedOperations, explainsOperations, true, [&](const WalkNote& note) {
+        result.notes.append(note);
+    });
     return result;
+}
+
+uint32_t countNotesOfSweptCode(TypeReader types, const Program& program, const Code& code, Vector<CountedNote>& counted)
+{
+    return noteSweptCode(types, code, true, false, false, [&](const WalkNote& note) {
+        if (!note.writtenIn || !hasModule(program.at(note.writtenIn).locationAt(note.origin.position)))
+            return;
+        AccessCost cost = note.isOnUsualPath ? note.cost : AccessCost::Free;
+        if (isCounted(note.access))
+            counted.append({ note.writtenIn, note.origin.position, note.access, note.kind, cost, false });
+        if (isTypeTest(note.kind))
+            counted.append({ note.writtenIn, note.origin.position, AccessKind::Unknown, note.kind, cost, true });
+    });
 }
 
 } } } // namespace JSC::AOT::Typed

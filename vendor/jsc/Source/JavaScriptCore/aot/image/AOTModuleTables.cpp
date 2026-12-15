@@ -554,6 +554,70 @@ static StartsOfModules listStartsOfModules(const TableEncoder& encoder)
     return result;
 }
 
+static StartsOfModules nameStartsByRequests(const StartsOfModules& starts, const ModuleLists& lists)
+{
+    using Operation = ModuleStartStepData::Operation;
+    constexpr size_t minStartsNamedByRequests = 3;
+    if (starts.firstSteps.isEmpty() || lists.requests.size() > ModuleStartStepData::maxOperand)
+        return starts;
+
+    StartsOfModules result;
+    result.firstSteps.fill(0, starts.firstSteps.size());
+    result.steps.append(starts.steps[0]);
+    for (uint32_t module = 0; module < starts.firstSteps.size(); ++module) {
+        if (!starts.firstSteps[module])
+            continue;
+        std::span<const ModuleStartStepData> row = starts.steps.span().subspan(starts.firstSteps[module]);
+        row = row.first(std::ranges::find_if(row, &ModuleStartStepData::endsRow) - row.begin() + 1);
+        result.firstSteps[module] = static_cast<uint32_t>(result.steps.size());
+        bool asksWhichStepCalled = std::ranges::any_of(row, [](ModuleStartStepData step) {
+            return step.operation() == Operation::ReturnIfLoadingStops || step.operation() == Operation::CallStartUnlessStopped || step.operation() == Operation::ResumeLoadOnThrow;
+        });
+        if (asksWhichStepCalled) {
+            result.steps.append(row);
+            continue;
+        }
+
+        uint32_t firstRequest = lists.modules[module].firstRequest;
+        std::span<const ModuleRequestData> requests = requestsInModuleTables(lists, module);
+        size_t nextRequest = 0;
+        auto isStartOf = [&](size_t step, const ModuleRequestData& request) {
+            return step < row.size() && row[step].operation() == Operation::CallStart && row[step].operand() == request.target();
+        };
+        for (size_t step = 0; step < row.size();) {
+            size_t first = requests.size();
+            if (row[step].operation() == Operation::CallStart) {
+                first = nextRequest;
+                while (first < requests.size() && !isStartOf(step, requests[first]))
+                    ++first;
+            }
+            if (first == requests.size()) {
+                result.steps.append(row[step++]);
+                continue;
+            }
+            size_t endOfStarts = step + 1;
+            size_t endOfRequests = first + 1;
+            for (size_t index = endOfRequests; index < requests.size(); ++index) {
+                if (!starts.firstSteps[requests[index].target()])
+                    continue;
+                if (!isStartOf(endOfStarts, requests[index]))
+                    break;
+                ++endOfStarts;
+                endOfRequests = index + 1;
+            }
+            nextRequest = endOfRequests;
+            if (endOfStarts - step < minStartsNamedByRequests)
+                result.steps.append(row.subspan(step, endOfStarts - step));
+            else {
+                result.steps.append(ModuleStartStepData::create(Operation::CallStartsOfRequests, firstRequest + first));
+                result.steps.append(ModuleStartStepData::create(Operation::UpToRequest, firstRequest + endOfRequests));
+            }
+            step = endOfStarts;
+        }
+    }
+    return result;
+}
+
 void encodeModuleTables(TableEncoder& encoder)
 {
     const Typed::Program& program = encoder.program;
@@ -600,6 +664,9 @@ void encodeModuleTables(TableEncoder& encoder)
         } },
     });
     times.didFinish("flags of the modules, beside what the tables list of modules, variables, functions and classes"_s);
+
+    startsOfModules = nameStartsByRequests(startsOfModules, lists);
+    times.didFinish("starts that requests name"_s);
 
     RequestsThatWalksFollow followed = listRequestsThatWalksFollow(loops, lists, componentsOfRequests);
     Vector<LinkPlanStepData> entryPointLinkPlan;

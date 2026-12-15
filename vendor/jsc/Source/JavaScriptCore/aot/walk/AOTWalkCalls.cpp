@@ -18,6 +18,7 @@
 #include "AOTLinkTables.h"
 #include "AOTOpcodeSets.h"
 #include "AOTRepresentationRules.h"
+#include "AOTStubsCallLists.h"
 #include "AOTWalkCoroutineCalls.h"
 #include "AOTWalkCoroutineCallsInternal.h"
 #include "AOTWalkKnown.h"
@@ -34,7 +35,6 @@ namespace JSC { namespace AOT { namespace Typed {
 OperatorForm operatorFormFor(Walker&, const Draft&);
 
 static constexpr OpcodeSet opcodesOfWalkCalls { Opcode::Call, Opcode::Construct, Opcode::SuperConstruct, Opcode::CallList, Opcode::CallDirect, Opcode::ConstructList, Opcode::SuperConstructList };
-static constexpr int64_t lengthOfShortListInWalkCalls = defaultLimitValue(LimitID::MaxReservedStackArguments, hostArchitecture());
 static constexpr OpcodeSet appendsToListInWalkCalls { Opcode::AppendElement, Opcode::AppendSpread };
 static_assert(!OperandIndex::AppendElement::array && !OperandIndex::AppendSpread::array);
 
@@ -470,10 +470,18 @@ static Reference buildSpreadArrayLength(Walker& walker, Reference array, Origin 
     return walker.build(WTF::move(length));
 }
 
+static int64_t lengthOfShortListInWalkCalls(const Walker& walker, const CallInWalkCalls& request)
+{
+    // A call that passes many arguments to a function without any may be there to find out how much of the stack is left. The call as written looks at the stack.
+    if (!request.isConstruction && walker.program().at(request.callee).readsNoArgument())
+        return maxListLengthCopiedUnasked;
+    return defaultLimitValue(LimitID::MaxReservedStackArguments, hostArchitecture());
+}
+
 static bool buildCallAsWrittenForLongListInWalkCalls(Walker& walker, const Draft& written, const CallInWalkCalls& request, Origin originInFrontOfCall, BlockID& continuationBlock, Reference& mergedResult)
 {
     Draft lengthOfShortList(Opcode::Integer, originInFrontOfCall);
-    lengthOfShortList.setInteger(lengthOfShortListInWalkCalls);
+    lengthOfShortList.setInteger(lengthOfShortListInWalkCalls(walker, request));
 
     Draft test(Opcode::LessEq, originInFrontOfCall);
     walker.chooseConservativeFields(test);
@@ -829,6 +837,31 @@ Reference callCompilerHelper(Walker& walker, FunctionID helper, std::span<const 
     if (result)
         walker.leaveArrivals(helper, operands.span());
     return result;
+}
+
+bool copyCompilerHelper(Walker& walker, const BodyValue& operation, FunctionID helper, std::span<const Reference> arguments)
+{
+    const Function& callee = walker.program().at(helper);
+    CallInWalkCalls request;
+    request.callee = helper;
+    request.arguments = arguments;
+    Vector<OperandInWalkCalls, 8> planned;
+    if (!walker.has(Mechanism::Inlining) || !planOperandsInWalkCalls(walker, request, callee, walker.plan().conventions().directEntryOf(helper), planned))
+        return false;
+    Origin origin = walker.originOf(operation);
+    origin.isTailCall = false;
+    Vector<Reference, 8> operands;
+    for (const OperandInWalkCalls& operand : planned) {
+        Reference built = buildOperandInWalkCalls(walker, request, callee, origin, operand);
+        if (!built)
+            return walker.isUnreachable();
+        operands.append(built);
+    }
+    Draft call(Opcode::CallDirect, origin);
+    walker.chooseConservativeFields(call);
+    call.setFunction(helper);
+    call.setVariadicOperands(operands.span());
+    return walker.walkInline(operation, helper, operands.span(), &call);
 }
 
 static bool isConstructedWithoutStubInWalkCalls(const Walker& walker, FunctionID id)
@@ -1792,12 +1825,28 @@ static bool bringOperandsIntoFormsOfCalleeInWalkCalls(Walker& walker, Origin ori
     return true;
 }
 
+static void endAtCallThatLinkNeverMakesInWalkCalls(Walker& walker, const Draft& written, std::span<const Reference> operands)
+{
+    Origin origin = written.origin();
+    origin.isTailCall = false;
+    auto operand = std::ranges::find_if(operands, [](Reference operand) { return operand && operand.isValue(); });
+    if (operand != operands.end())
+        walker.buildCheckOfProof(*operand, TypeTable::never, TypeTable::anything, ProofSource::ResultOfCall, origin);
+    walker.endAsUnreachable(origin);
+}
+
 static bool walkDirectCallOfInputInWalkCalls(Walker& walker, const BodyValue& call)
 {
     Draft direct = walker.draftOf(call);
     walker.chooseConservativeFields(direct);
     FunctionID callee = direct.function();
     Vector<Reference, 8> operands(direct.variadicOperands());
+    const LinkTables& link = walker.facts().linked();
+    bool isNeverMade = callee.index() < link.functions.size() && !link.function(callee).isReached && !walker.plan().conventions().exists({ callee, direct.role() });
+    if (isNeverMade) {
+        endAtCallThatLinkNeverMakesInWalkCalls(walker, direct, operands.span());
+        return true;
+    }
     if (returnsResultOfFunction(direct.role())) {
         if (!bringOperandsIntoFormsOfCalleeInWalkCalls(walker, walker.originOf(call), CodeUnit { callee, direct.role() }, operands))
             return true;
@@ -2752,20 +2801,6 @@ FunctionID findFunctionBehindCompiledBuiltin(const Walker& walker, TypeID typeOf
     return builtin ? findFunctionThatRowsNameInWalkCalls(walker.program(), walker.program().builtins().canonicalID(builtin)) : FunctionID();
 }
 
-static bool trapAtCallThatLinkNeverMakesInWalkCalls(Walker& walker, const Draft& written)
-{
-    Origin origin = written.origin();
-    origin.isTailCall = false;
-    for (Reference argument : written.argumentsOperands()) {
-        if (!argument || !argument.isValue())
-            continue;
-        walker.buildCheckOfProof(argument, TypeTable::never, TypeTable::anything, ProofSource::ResultOfCall, origin);
-        walker.endAsUnreachable(origin);
-        return true;
-    }
-    return false;
-}
-
 bool replaceCallOfCompiledBuiltin(Walker& walker, const BodyValue& call)
 {
     Reference callee = walker.referenceOf(call.calleeOperand());
@@ -2790,8 +2825,10 @@ bool replaceCallOfCompiledBuiltin(Walker& walker, const BodyValue& call)
     request.calleeComesBack = true;
     if (walker.hasFailed() || buildDirectCallInWalkCalls(walker, call, written, request))
         return true;
-    if (walker.facts().linked().function(request.callee).isReached || !trapAtCallThatLinkNeverMakesInWalkCalls(walker, written))
+    if (walker.facts().linked().function(request.callee).isReached)
         walker.fail("the function behind a built-in without a function object does not take the call"_s);
+    else
+        endAtCallThatLinkNeverMakesInWalkCalls(walker, written, written.argumentsOperands());
     return true;
 }
 

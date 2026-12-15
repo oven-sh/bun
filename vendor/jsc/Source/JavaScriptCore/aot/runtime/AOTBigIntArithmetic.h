@@ -414,6 +414,53 @@ public:
     }
 
     template<typename Place>
+    static ALWAYS_INLINE JSBigInt* tryBitwiseOr(Place place, JSBigInt* left, JSBigInt* right)
+    {
+        return tryCombineDigits(place, left, right, [](Digit x, Digit y) ALWAYS_INLINE_LAMBDA { return x | y; });
+    }
+
+    template<typename Place>
+    static ALWAYS_INLINE JSBigInt* tryBitwiseXor(Place place, JSBigInt* left, JSBigInt* right)
+    {
+        return tryCombineDigits(place, left, right, [](Digit x, Digit y) ALWAYS_INLINE_LAMBDA { return x ^ y; });
+    }
+
+    template<typename Place>
+    static ALWAYS_INLINE JSBigInt* tryLeftShift(Place place, JSBigInt* operand, JSBigInt* amount)
+    {
+        if (amount->sign())
+            return nullptr;
+        unsigned amountLength = amount->length();
+        unsigned length = operand->length();
+        if (!amountLength || !length)
+            return place.tryCopy(operand);
+        if (amountLength > 1 || length > maxTermLength || amount->digit(0) >= maxTermLength * JSBigInt::digitBits)
+            return nullptr;
+        unsigned digitShift = amount->digit(0) / JSBigInt::digitBits;
+        unsigned bitShift = amount->digit(0) % JSBigInt::digitBits;
+        const Digit* digits = operand->dataStorage();
+        bool hasCarry = static_cast<bool>(static_cast<UInt128>(digits[length - 1]) << bitShift >> JSBigInt::digitBits);
+        unsigned resultLength = digitShift + length + hasCarry;
+        if (resultLength > maxTermLength)
+            return nullptr;
+        JSBigInt* result = place.tryMake(resultLength, operand->sign());
+        if (!result) [[unlikely]]
+            return nullptr;
+        Digit* resultDigits = result->dataStorage();
+        for (unsigned index = 0; index < digitShift; ++index)
+            resultDigits[index] = 0;
+        Digit carry = 0;
+        for (unsigned index = 0; index < length; ++index) {
+            UInt128 shifted = static_cast<UInt128>(digits[index]) << bitShift;
+            resultDigits[digitShift + index] = static_cast<Digit>(shifted) | carry;
+            carry = static_cast<Digit>(shifted >> JSBigInt::digitBits);
+        }
+        if (hasCarry)
+            resultDigits[resultLength - 1] = carry;
+        return place.finish(result);
+    }
+
+    template<typename Place>
     static ALWAYS_INLINE JSBigInt* trySignedRightShift(Place place, JSBigInt* operand, JSBigInt* amount)
     {
         if (operand->sign() || amount->sign())
@@ -445,6 +492,29 @@ public:
 private:
     static constexpr unsigned maxFactorLength = 16;
     static constexpr unsigned maxTermLength = 32;
+
+    template<typename Place, typename Functor>
+    static ALWAYS_INLINE JSBigInt* tryCombineDigits(Place place, JSBigInt* left, JSBigInt* right, const Functor& combine)
+    {
+        if (left->sign() || right->sign())
+            return nullptr;
+        if (left->length() < right->length())
+            std::swap(left, right);
+        unsigned length = left->length();
+        unsigned shorterLength = right->length();
+        if (!length)
+            return place.zero();
+        if (length > maxTermLength) [[unlikely]]
+            return nullptr;
+        JSBigInt* result = place.tryMake(length, false);
+        if (!result) [[unlikely]]
+            return nullptr;
+        for (unsigned index = 0; index < shorterLength; ++index)
+            result->setDigit(index, combine(left->digit(index), right->digit(index)));
+        for (unsigned index = shorterLength; index < length; ++index)
+            result->setDigit(index, combine(left->digit(index), 0));
+        return place.finishTrimmed(result, length);
+    }
 
     static ALWAYS_INLINE std::span<Digit> digitsOf(JSBigInt* bigInt) { return { bigInt->dataStorage(), bigInt->length() }; }
 

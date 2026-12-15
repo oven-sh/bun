@@ -16,6 +16,7 @@
 #include "AOTOpcodeSets.h"
 #include "AOTTypeArena.h"
 #include "AOTTypeTable.h"
+#include "AOTWalkKnown.h"
 #include "AOTWalkNumberForms.h"
 #include "AOTWalkNumberGuesses.h"
 #include "PureNaN.h"
@@ -504,12 +505,60 @@ bool buildCharacterByIndex(Walker& walker, const BodyValue& value, const InputsO
     if (walker.isUnreachable())
         return false;
 
+    Reference string = walker.referenceOf(value.objectOperand());
+    Reference position = walker.referenceOf(value.propertyOperand());
+    if (std::optional<uint64_t> character = findKnown(walker, KnownNote::CharacterReadInFrontOfLoop, string, position)) {
+        walker.bind(value.id(), Reference::fromBits(static_cast<uint32_t>(*character)));
+        return true;
+    }
     Origin origin = walker.originOf(value);
     origin.isTailCall = false;
-    BuilderOfCharacterRead read(walker, value, CharacterReadInWalkStrings::Element, walker.referenceOf(value.objectOperand()), origin);
-    if (!read.build(walker.referenceOf(value.propertyOperand())))
+    BuilderOfCharacterRead read(walker, value, CharacterReadInWalkStrings::Element, string, origin);
+    return read.build(position);
+}
+
+static bool isComparedWithOtherCharacter(const BodyIndex& index, const BodyValue& read)
+{
+    ValueID equality = index.onlyUsingValue(read.id());
+    if (!equality || index.isParameter(equality) || !allEqualities.contains(index.opcodeOf(equality)))
         return false;
-    return true;
+    BodyValue comparison = index.value(equality);
+    ValueID left = index.stripCasts(comparison.operand(0));
+    ValueID other = left == read.id() ? index.stripCasts(comparison.operand(1)) : left;
+    return other && other != read.id() && !index.isParameter(other) && index.opcodeOf(other) == Opcode::ElemGet;
+}
+
+void readCharactersInFrontOfLoop(Walker& walker, BlockID inputHead, const Effects& effectsOfLoop)
+{
+    const BodyIndex& index = walker.currentBodyIndex();
+    if (!walker.has(Mechanism::TypedOperations) || !index.opcodes().contains(Opcode::ElemGet) || !index.holdsAnyOf(allEqualities))
+        return;
+    if (effectsOfLoop.maySuspend || !effectsOfLoop.mayCollect || walker.isUnreachable() || walker.hasStringsInBuilders() || walker.code().at(walker.currentBlock()).handler)
+        return;
+    TypeArena& types = walker.types();
+    uint32_t firstValueOfLoop = index.block(inputHead).firstParameter().index();
+    for (BlockID member : index.membersOf(index.loopOf(inputHead))) {
+        for (BodyValue read : index.block(member).values()) {
+            if (read.opcode() != Opcode::ElemGet || read.objectOperand().index() >= firstValueOfLoop || read.propertyOperand().index() >= firstValueOfLoop || !isComparedWithOtherCharacter(index, read))
+                continue;
+            Reference string = walker.referenceOf(read.objectOperand());
+            Reference position = walker.referenceOf(read.propertyOperand());
+            if (!string || !string.isValue() || !position || !isProvenString(walker, walker.typeOf(string)) || !types.at(walker.typeOf(position)).isNumber())
+                continue;
+            if (findKnown(walker, KnownNote::CharacterReadInFrontOfLoop, string, position))
+                continue;
+            Reference character;
+            {
+                Walker::ClosedArm withoutGuesses(walker);
+                if (buildCharacterByIndex(walker, read, InputsOfTypedOperation(walker, nullptr)) && !walker.isUnreachable())
+                    character = walker.referenceOf(read.id());
+            }
+            if (walker.hasFailed() || walker.isUnreachable())
+                return;
+            if (character)
+                noteKnown(walker, KnownNote::CharacterReadInFrontOfLoop, string, position, 0, LocationMasks(), character.bits());
+        }
+    }
 }
 
 static std::optional<CharacterReadInWalkStrings> characterReadByMethod(InlineBuiltin method)

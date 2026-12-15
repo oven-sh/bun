@@ -1,6 +1,7 @@
 # class Pair { #a; #b; constructor(a, b) { this.#a = a; this.#b = b; } }      function make(a, b) { return new Pair(a, b); }
 # The front end writes a read of the token of the class in front of every access under a private name. If each counted as an operation of the body, the constructor would be too large for a copy outside of loops,
 # where the same class with `_a` and `_b` is copied: called, it does not know its new.target, and asks its own fresh cell for its shape, its flags and its keys.
+# A small function is copied outside loops where the code may run often: main.js calls the copier in a loop.
 # RUN: walk f1 mechanisms=all
 # CHECK-LABEL: code f1:
 # CHECK: frame 1 callee=f2
@@ -25,6 +26,16 @@ function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anythi
     PropSet v8, v7 key="make"
     PropSet v8, v5 key="Pair"
     v11 = Undefined
+    Jump -> next b1()
+  b1():
+    LoopHint
+    v13 = PropGet v8 key="again" [isFreeName]
+    v14 = ToBoolean v13
+    Branch v14 -> taken b2(), notTaken b3()
+  b2():
+    v15 = Call v7, -, v13, v13
+    Jump -> next b1()
+  b3():
     Return v11
 }
 function f1 name="make" module=m0 length=2 thisType={type=anything} parameters=[{type=anything}, {type=anything}] results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame] {

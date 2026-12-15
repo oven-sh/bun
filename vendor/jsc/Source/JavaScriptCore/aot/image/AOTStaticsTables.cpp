@@ -356,9 +356,6 @@ static Vector<uint32_t> collectBitsOfNamesOfClassGuards(const TableEncoder& enco
 void encodeStaticsTables(TableEncoder& encoder)
 {
     const PlacedStatics& statics = encoder.numbers.statics();
-    StaticsLayout layout { };
-    layout.distanceFromArrayProfileToLastArray = statics.distanceFromArrayProfileToLastArray;
-    encoder.part.setTable(ProgramTableIndex::staticsLayout, Vector<StaticsLayout, 1> { layout });
     StaticsWordTables(encoder).encode();
     encodeNamesOfVariables(encoder);
     encoder.part.setTable(ProgramTableIndex::staticsClearedEachCollection, statics.clearedEachCollection);

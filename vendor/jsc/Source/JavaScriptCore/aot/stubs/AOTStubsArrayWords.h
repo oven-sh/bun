@@ -12,6 +12,8 @@
 
 namespace JSC { namespace AOT {
 
+class RecentArrays;
+
 struct MapLookup {
     const void* map;
     uint64_t key;
@@ -22,7 +24,7 @@ struct MapLookup {
 struct ArrayWords {
     static constexpr uint32_t numberOfStructuresWithoutNames = 4;
 
-    uint64_t distanceFromProfileToLastArray;
+    RecentArrays* recentArrays;
     void* releasedArray;
     void* releasedCopy;
     void* sortKeys;

@@ -28,6 +28,7 @@
 
 #if ENABLE(WEBASSEMBLY)
 
+#include "AOTRemovableFeature.h"
 #include "JSCJSValueInlines.h"
 #include "JSWebAssemblyArray.h"
 #include "JSWebAssemblyException.h"
@@ -875,6 +876,7 @@ void TypeInformation::cleanupIfRequested()
 
 void TypeInformation::tryCleanup()
 {
+    JSC_BEGIN_REMOVABLE_ENTRY_POINT(WebAssembly, ReturnDefault, void)
     auto& info = singleton();
     Locker locker { info.m_lock };
 
@@ -1021,6 +1023,7 @@ void TypeInformation::tryCleanup()
             " reclaimed=", singletonsBeforeSweep - singletonsAfter,
             " live=", singletonsAfter);
     }
+    JSC_END_REMOVABLE_ENTRY_POINT
 }
 
 size_t TypeInformation::canonicalTypeCount()

@@ -28,6 +28,7 @@
 
 #if ENABLE(WEBASSEMBLY)
 
+#include "AOTRemovableFeature.h"
 #include "JSCInlines.h"
 #include "JSWebAssemblyInstance.h"
 #include "WasmFormat.h"
@@ -180,6 +181,7 @@ void JSWebAssemblyStruct::set(uint32_t fieldIndex, v128_t argument)
 template<typename Visitor>
 void JSWebAssemblyStruct::visitChildrenImpl(JSCell* cell, Visitor& visitor)
 {
+    JSC_REMOVABLE_DEFINITION(WebAssembly, static_cast<void (*)(JSCell*, Visitor&)>(&JSWebAssemblyStruct::visitChildren));
     Base::visitChildren(cell, visitor);
 
     auto* wasmStruct = uncheckedDowncast<JSWebAssemblyStruct>(cell);

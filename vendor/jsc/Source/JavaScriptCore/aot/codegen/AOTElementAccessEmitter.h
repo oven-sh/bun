@@ -169,6 +169,7 @@ public:
     enum class NaNIndexMode : bool { TakeSlowPath, ProduceOutOfBoundsIndex };
     Integer indexOrElse(ValueID position, bool keyIsIntegral, LBasicBlock isNotAnIndex, NaNIndexMode = NaNIndexMode::TakeSlowPath);
     std::optional<Boxed> wordOfPosition(ValueID position);
+    Condition isIndex(Integer truncated, Number, bool keyIsIntegral, NaNIndexMode);
     Integer wordToIndexOrElse(Boxed, bool keyIsIntegral, LBasicBlock isNotAnIndex, NaNIndexMode);
     Integer indexOfAccessOrElse(const ValueContext& access, LBasicBlock isNotAnIndex, NaNIndexMode = NaNIndexMode::TakeSlowPath);
     enum class PositionUses : bool { One, OneOrSharedIndex };

@@ -4,6 +4,7 @@
 # Callbacks in series. `middle` is copied into the loop of `run`. The call of `inner` stands in that copy, where only the smallest callees were copied: a closure was made in each turn, and `inner` called it by value.
 # `inner` has no loop of its own and does nothing with the function but call it: IN A LOOP it is copied, and what it calls of its parameters too: no closure of f5 is made.
 # OUTSIDE OF LOOPS (`once`) THE CALL STAYS AS WRITTEN: the closure of f6 is made.
+# A small function is copied outside loops where the code may run often: main.js calls the copier in a loop.
 # RUN: walk f4 mechanisms=all
 # CHECK-LABEL: code f4:Body
 # CHECK: = NewClosure {{*}}function=f6
@@ -25,6 +26,16 @@ function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anythi
     v4 = Convert v3 declared={type=builtin(GlobalThis) flags=[IsExpected]}
     PropSet v4, v1 key="kept"
     v6 = Undefined
+    Jump -> next b1()
+  b1():
+    LoopHint
+    v8 = PropGet v2 key="again" [isFreeName]
+    v9 = ToBoolean v8
+    Branch v9 -> taken b2(), notTaken b3()
+  b2():
+    v10 = Call v1, -, v8
+    Jump -> next b1()
+  b3():
     Return v6
 }
 function f1 name="inner" module=m0 flags=[HasExplicitName] length=2 thisType={type=anything} parameters=[{type=anything}, {type=undefined|null|function flags=[IsExpected]}] results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {

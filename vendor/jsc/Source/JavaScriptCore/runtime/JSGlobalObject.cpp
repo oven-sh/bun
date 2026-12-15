@@ -486,7 +486,7 @@ JSC_DEFINE_HOST_FUNCTION(jsonParse, (JSGlobalObject* globalObject, CallFrame* ca
     auto json = callFrame->argument(0).toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, { });
 
-    return JSValue::encode(JSONParse(globalObject, json));
+    return JSValue::encode(callRemovable<RemovableFeature::JSONParse, RemovedFeatureStub::Throw, static_cast<JSValue (*)(JSGlobalObject*, StringView)>(JSONParse)>(globalObject, json));
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsonStringify, (JSGlobalObject* globalObject, CallFrame* callFrame))
@@ -997,8 +997,8 @@ JSGlobalObject::~JSGlobalObject()
 {
     clearWeakTickets();
 #if ENABLE(REMOTE_INSPECTOR)
-    protect(inspectorController())->globalObjectDestroyed();
-    m_inspectorDebuggable->globalObjectDestroyed();
+    if (m_inspectorController) [[likely]]
+        disconnectInspectorController();
 #endif
 
     if (m_debugger)
@@ -1135,10 +1135,7 @@ void JSGlobalObject::init(VM& vm)
 #endif
 
 #if ENABLE(REMOTE_INSPECTOR)
-    m_inspectorController = makeUnique<Inspector::JSGlobalObjectInspectorController>(*this);
-    lazyInitialize(m_inspectorDebuggable, JSGlobalObjectDebuggable::create(*this));
-    m_inspectorDebuggable->init();
-    m_consoleClient = protect(inspectorController())->consoleClient().get();
+    createInspectorController();
 #endif
 
     m_functionPrototype.set(vm, this, FunctionPrototype::create(vm, FunctionPrototype::createStructure(vm, this, jsNull()))); // The real prototype will be set once ObjectPrototype is created.
@@ -1821,6 +1818,7 @@ capitalName ## Constructor* lowerName ## Constructor = featureFlag ? capitalName
 
     m_defaultCollator.initLater(
         [] (const Initializer<IntlCollator>& init) {
+            JSC_BEGIN_REMOVABLE_ENTRY_POINT(IntlCollation, Abort, void)
             JSGlobalObject* globalObject = init.owner;
             VM& vm = init.vm;
             auto scope = DECLARE_THROW_SCOPE(vm);
@@ -1829,6 +1827,7 @@ capitalName ## Constructor* lowerName ## Constructor = featureFlag ? capitalName
             RETURN_IF_EXCEPTION(scope, void());
             init.set(collator);
             globalObject->m_canDoASCIIUCADUCETLocaleCompare = collator->canDoASCIIUCADUCETComparison();
+            JSC_END_REMOVABLE_ENTRY_POINT
         });
 
     m_defaultDateTimeFormat.initLater(
@@ -2202,10 +2201,10 @@ capitalName ## Constructor* lowerName ## Constructor = featureFlag ? capitalName
             init.set(JSFunction::create(init.vm, init.owner, 1, "typedArrayViewPrivateFuncIsResizableOrGrowableSharedTypedArrayView"_s, typedArrayViewPrivateFuncIsResizableOrGrowableSharedTypedArrayView, ImplementationVisibility::Private));
         });
     m_linkTimeConstants[static_cast<unsigned>(LinkTimeConstant::typedArrayFromFast)].initLater([] (const Initializer<JSCell>& init) {
-            init.set(JSFunction::create(init.vm, init.owner, 2, "typedArrayViewTypedArrayFromFast"_s, typedArrayViewPrivateFuncTypedArrayFromFast, ImplementationVisibility::Private));
+            init.set(JSFunction::create(init.vm, init.owner, 2, "typedArrayViewTypedArrayFromFast"_s, JSC_REGISTERED_HOST_FUNCTION(typedArrayViewPrivateFuncTypedArrayFromFast), ImplementationVisibility::Private));
         });
     m_linkTimeConstants[static_cast<unsigned>(LinkTimeConstant::arrayFromFastWithoutMapFn)].initLater([] (const Initializer<JSCell>& init) {
-        init.set(JSFunction::create(init.vm, init.owner, 2, "arrayFromFastWithoutMapFn"_s, arrayConstructorPrivateFromFastWithoutMapFn, ImplementationVisibility::Private));
+        init.set(JSFunction::create(init.vm, init.owner, 2, "arrayFromFastWithoutMapFn"_s, JSC_REGISTERED_HOST_FUNCTION(arrayConstructorPrivateFromFastWithoutMapFn), ImplementationVisibility::Private));
     });
     m_linkTimeConstants[static_cast<unsigned>(LinkTimeConstant::isDetached)].initLater([] (const Initializer<JSCell>& init) {
             init.set(JSFunction::create(init.vm, init.owner, 1, "typedArrayViewIsDetached"_s, typedArrayViewPrivateFuncIsDetached, ImplementationVisibility::Private));
@@ -3109,6 +3108,11 @@ void JSGlobalObject::haveABadTime(VM& vm)
     if (isHavingABadTime())
         return;
 
+#if ENABLE(AOT)
+    if (vm.hasCompiledCode())
+        AOT::RuntimeHooks::willInterceptIndexedAccesses(vm);
+#endif
+
     DeferGC deferGC(vm);
 
     // Consider the following objects and prototype chains:
@@ -3242,6 +3246,11 @@ void JSGlobalObject::haveABadTime(VM& vm, JSObject* interceptor)
         return;
     }
 
+#if ENABLE(AOT)
+    if (vm.hasCompiledCode())
+        AOT::RuntimeHooks::willInterceptIndexedAccesses(vm);
+#endif
+
     DeferGC deferGC(vm);
 
     m_typedArraysInterceptIndexedStores = true;
@@ -3296,6 +3305,7 @@ void JSGlobalObject::visitChildrenImpl(JSCell* cell, Visitor& visitor)
 
     visitor.append(thisObject->m_globalThis);
 
+    visitor.append(thisObject->m_structureOfStackTraceLimit);
 #if USE(BUN_JSC_ADDITIONS)
     visitor.append(thisObject->m_asyncContextData);
     visitor.append(thisObject->m_internalFieldTupleStructure);
@@ -4105,7 +4115,11 @@ void JSGlobalObject::setInspectable(bool inspectable)
 {
 #if ENABLE(REMOTE_INSPECTOR)
     // FIXME: <http://webkit.org/b/246237> Local inspection should be controlled by `inspectable` API.
+    if (!m_inspectorDebuggable) [[unlikely]]
+        return;
+    JSC_BEGIN_REMOVABLE_ENTRY_POINT(Inspector, Abort, void)
     m_inspectorDebuggable->setInspectable(inspectable);
+    JSC_END_REMOVABLE_ENTRY_POINT
 #else
     UNUSED_PARAM(inspectable);
 #endif
@@ -4115,7 +4129,7 @@ bool JSGlobalObject::inspectable() const
 {
 #if ENABLE(REMOTE_INSPECTOR)
     // FIXME: <http://webkit.org/b/246237> Local inspection should be controlled by `inspectable` API.
-    return m_inspectorDebuggable->inspectable();
+    return m_inspectorDebuggable && m_inspectorDebuggable->inspectable();
 #else
     return false;
 #endif
@@ -4124,7 +4138,8 @@ bool JSGlobalObject::inspectable() const
 void JSGlobalObject::setIsITML()
 {
 #if ENABLE(REMOTE_INSPECTOR)
-    m_inspectorDebuggable->setIsITML();
+    if (m_inspectorDebuggable)
+        m_inspectorDebuggable->setIsITML();
 #endif
 }
 
@@ -4133,7 +4148,8 @@ void JSGlobalObject::setName(const String& name)
     m_name = name;
 
 #if ENABLE(REMOTE_INSPECTOR)
-    m_inspectorDebuggable->update();
+    if (m_inspectorDebuggable) [[likely]]
+        m_inspectorDebuggable->update();
 #endif
 }
 
@@ -4315,7 +4331,20 @@ std::optional<unsigned> JSGlobalObject::stackTraceLimit() const
         return Options::defaultErrorStackTraceLimit();
 
     VM& vm = this->vm();
-    JSValue value = errorConstructor->getDirect(vm, vm.propertyNames->stackTraceLimit);
+    JSValue value;
+    if (errorConstructor->structureID() == m_structureOfStackTraceLimit.value()) [[likely]]
+        value = errorConstructor->getDirect(m_offsetOfStackTraceLimit);
+    else {
+        Structure* structure = errorConstructor->structure();
+        PropertyOffset offset = structure->get(vm, vm.propertyNames->stackTraceLimit);
+        if (offset == invalidOffset)
+            return std::nullopt;
+        value = errorConstructor->getDirect(offset);
+        if (!structure->isDictionary()) {
+            m_structureOfStackTraceLimit.set(vm, this, structure);
+            m_offsetOfStackTraceLimit = offset;
+        }
+    }
     if (!value.isNumber())
         return std::nullopt;
 
@@ -4459,6 +4488,31 @@ void JSGlobalObject::cachedFunctionExecutableForFunctionConstructor(FunctionExec
 Inspector::JSGlobalObjectInspectorController& JSGlobalObject::inspectorController() const
 {
     return *m_inspectorController.get();
+}
+
+void JSGlobalObject::createInspectorController()
+{
+    JSC_BEGIN_REMOVABLE_ENTRY_POINT(Inspector, ReturnDefault, void)
+    m_inspectorController = makeUnique<Inspector::JSGlobalObjectInspectorController>(*this);
+    lazyInitialize(m_inspectorDebuggable, JSGlobalObjectDebuggable::create(*this));
+    m_inspectorDebuggable->init();
+    m_consoleClient = protect(inspectorController())->consoleClient().get();
+    JSC_END_REMOVABLE_ENTRY_POINT
+}
+
+void JSGlobalObject::disconnectInspectorController()
+{
+    JSC_BEGIN_REMOVABLE_ENTRY_POINT(Inspector, Abort, void)
+    protect(inspectorController())->globalObjectDestroyed();
+    m_inspectorDebuggable->globalObjectDestroyed();
+    JSC_END_REMOVABLE_ENTRY_POINT
+}
+
+void JSGlobalObject::InspectorControllerDeleter::operator()(Inspector::JSGlobalObjectInspectorController* controller) const
+{
+    JSC_BEGIN_REMOVABLE_ENTRY_POINT(Inspector, Abort, void)
+    delete controller;
+    JSC_END_REMOVABLE_ENTRY_POINT
 }
 #endif
 

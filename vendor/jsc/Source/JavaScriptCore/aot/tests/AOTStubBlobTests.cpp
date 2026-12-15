@@ -323,9 +323,13 @@ static void testBodyEntries()
     checkEntries(catalog, enterClosure(), { enterClosure(), enterSlimClosure(), enterModuleBody(), enterClosureWithLoadedArguments() });
     checkEntries(catalog, runAsyncGeneratorStep(), { runAsyncGeneratorStep(), stepAsyncIteratorInEngine() });
     for (unsigned count = 0; count <= numberOfArgumentGPRs; ++count) {
+#if CPU(X86_64)
+        checkEntries(catalog, callValue(count), { callValue(count), callValueWithoutThis(count), callValueCell(count), callValueCellWithoutThis(count), callValueFunctionOfEngine(count), callValueCellBehindSlimTest(count) });
+#else
         checkEntries(catalog, callValue(count), { callValue(count), callValueWithoutThis(count), callValueCell(count), callValueCellWithoutThis(count), callValueFunctionOfEngine(count) });
+#endif
         if (exists(callHostFunctionWithoutBoxedCall(count)))
-            checkEntries(catalog, callHostFunction(count), { callHostFunction(count), callHostFunctionThatMayBeUnfetched(count), callHostFunctionWithoutBoxedCall(count) });
+            checkEntries(catalog, callHostFunction(count), { callHostFunction(count), callHostFunctionThatMayBeUnfetched(count), callHostFunctionWithoutBoxedCall(count), callHostFunctionLookingUpBoxedCall(count), callHostFunctionWithExecutable(count) });
         else
             checkEntries(catalog, callHostFunction(count), { callHostFunction(count) });
     }

@@ -11,6 +11,7 @@
 #include "AOTBuiltinOperationSupport.h"
 #include "AOTClassPrototype.h"
 #include "AOTClosure.h"
+#include "AOTClosureTable.h"
 #include "AOTCompiledCallee.h"
 #include "AOTCompiledStructure.h"
 #include "AOTFunctionNames.h"
@@ -32,6 +33,7 @@
 #include "AOTRuntimeReporter.h"
 #include "AOTRuntimeTable.h"
 #include "AOTSlimClosure.h"
+#include "AOTSlotAccess.h"
 #include "AOTState.h"
 #include "ArrayConventions.h"
 #include "Butterfly.h"
@@ -67,11 +69,29 @@ static bool canSkipDefineOwnProperty(VM& vm, JSObject* object, Structure* struct
     return closure && structure->isStructureExtensible() && !parseIndex(name) && closure->hasOrdinaryDefineOwnProperty(vm, name);
 }
 
+static bool tryReplaceConfigurableProperty(VM& vm, Object& object, PropertyName name, Object::LeavingProperty property)
+{
+    if (isPreparedBeforeLookups(vm, name.uid()))
+        return false;
+    if (const FieldData* field = object.fieldNamed(object.state(), name)) {
+        if (object.isInSlot(*field) || !object.findConfigurableFieldOutsideSlot(vm, *field).valueOrAccessor)
+            return false;
+        object.replaceFieldOutsideSlot(vm, *field, name, property);
+        return true;
+    }
+    if (object.findExtraProperty(vm, name).kind != Object::ExtraPropertyFound::Kind::MayBeRedefinedInEveryWay)
+        return false;
+    object.replaceExtraProperty(vm, name, property);
+    return true;
+}
+
 void defineDataProperty(Instance* instance, JSObject* object, PropertyName name, JSValue value, PutPropertySlot& slot)
 {
     VM& vm = *instance->vm;
     if (Object* compiled = compiledObjectOrNull(object)) {
         if (compiled->tryStoreExtraProperty(vm, name, value, { Object::ExtraPropertyStoreFlag::IsDefinition }).kind != Object::ExtraPropertyStore::NotHandled)
+            return;
+        if (tryReplaceConfigurableProperty(vm, *compiled, name, { value, 0 }))
             return;
     }
     Structure* structure = object->structure();
@@ -103,16 +123,33 @@ static JSObject* createExtraPropertiesWithElement(Instance* instance, uint32_t i
     return JSFinalObject::createWithButterfly(vm, instance->realm.extraPropertiesWithElementsStructure, butterfly);
 }
 
-
-static void rememberStructureWithFirstElement(Instance* instance, const CompiledStructure& before, const CompiledStructure& after, const JSObject& extra)
+static bool hasObjectPrototypeFromCreation(Instance* instance, const CompiledStructure& structure)
 {
-    Structure* withElements = instance->realm.extraPropertiesWithElementsStructure;
-    if (extra.structure() != withElements || !before.extraPropertiesSlot() || before.hasOtherPrototype() || before.hasKeyOrderOfOneObject())
-        return;
-    if (before.storedPrototype() != JSValue(instance->realm.objectPrototype) || before.typeInfoBlob() != after.typeInfoBlob())
-        return;
-    EncodedJSValue inPlaceOfPrototype = std::bit_cast<EncodedJSValue>(withElements);
+    return !structure.hasOtherPrototype() && structure.storedPrototype() == JSValue(instance->realm.objectPrototype);
+}
+
+static bool mayGetElementsFromStub(Instance* instance, Object& object)
+{
+    const CompiledStructure& structure = object.compiledStructure();
+    if (!structure.extraPropertiesSlot() || structure.hasKeyOrderOfOneObject())
+        return false;
+    return hasObjectPrototypeFromCreation(instance, structure) || (!object.state().objects->classes.mayNameMemberByIndex(object.layout()) && !object.needsSlowPutIndexing());
+}
+
+static void rememberStructureWithElement(Instance* instance, const CompiledStructure& before, const CompiledStructure& after)
+{
+    EncodedJSValue inPlaceOfPrototype = std::bit_cast<EncodedJSValue>(instance->realm.extraPropertiesWithElementsStructure);
     std::span { instance->objects.prototypeTransitions, numberOfPrototypeTransitions }[indexOfPrototypeTransition(before.id().bits(), inPlaceOfPrototype)] = { inPlaceOfPrototype, before.id().bits(), after.id().bits() };
+}
+
+static void rememberStructureWithFirstElement(Instance* instance, const CompiledStructure& before, Object& object, const JSObject& extra)
+{
+    const CompiledStructure& after = object.compiledStructure();
+    if (extra.structure() != instance->realm.extraPropertiesWithElementsStructure || !before.extraPropertiesSlot() || before.hasKeyOrderOfOneObject())
+        return;
+    if (before.typeInfoBlob() != after.typeInfoBlob() || !mayGetElementsFromStub(instance, object))
+        return;
+    rememberStructureWithElement(instance, before, after);
 }
 
 static bool mayAddElement(VM& vm, Object& object, uint32_t index)
@@ -150,7 +187,7 @@ static ALWAYS_INLINE bool tryStoreElementOfCompiledObject(Instance* instance, JS
             extra->putDirectIndex(instance->globalObject, index, value, 0, PutDirectIndexShouldThrow);
         }
         compiled->adoptExtraProperties(vm, extra);
-        rememberStructureWithFirstElement(instance, *before, compiled->compiledStructure(), *extra);
+        rememberStructureWithFirstElement(instance, *before, *compiled, *extra);
         ensureStillAliveHere(before);
         return true;
     }
@@ -159,6 +196,8 @@ static ALWAYS_INLINE bool tryStoreElementOfCompiledObject(Instance* instance, JS
         extra->putDirectIndex(instance->globalObject, index, value, 0, PutDirectIndexShouldThrow);
     if (extra->structureID() != structureBefore)
         compiled->didChangeExtraProperties(vm);
+    else if (!isThere && !hasObjectPrototypeFromCreation(instance, compiled->compiledStructure()) && mayGetElementsFromStub(instance, *compiled))
+        rememberStructureWithElement(instance, compiled->compiledStructure(), compiled->compiledStructure());
     return true;
 }
 
@@ -216,7 +255,8 @@ JSC_DEFINE_JIT_OPERATION(operationAOTDefineField, void, (Instance* instance, Enc
     JSObject* object = objectArgument(encodedObject, entry);
     JSValue key = JSValue::decode(encodedKey);
     if (std::optional<uint32_t> index = key.tryGetAsUint32Index(); index && canDefineElementsDirectly(object)) {
-        object->putDirectIndex(globalObject, *index, JSValue::decode(value), 0, PutDirectIndexShouldThrow);
+        if (!tryDefineFirstElement(instance, object, *index, JSValue::decode(value)))
+            object->putDirectIndex(globalObject, *index, JSValue::decode(value), 0, PutDirectIndexShouldThrow);
         OPERATION_RETURN(scope);
     }
     if (std::optional<uint32_t> index = key.tryGetAsUint32Index(); index && tryDefineElementOfCompiledObject(instance, object, *index, JSValue::decode(value)))
@@ -328,6 +368,25 @@ static ALWAYS_INLINE unsigned attributesOfDefinition(PropertyDescriptorBits bits
     return attributes | (bits.isWritable ? PropertyAttribute::None : PropertyAttribute::ReadOnly);
 }
 
+static unsigned attributesOfRedefinition(unsigned current, PropertyDescriptorBits bits)
+{
+    bool isEnumerable = bits.hasEnumerable ? bits.isEnumerable : !(current & PropertyAttribute::DontEnum);
+    bool isWritable = bits.hasWritable ? bits.isWritable : !(current & PropertyAttribute::ReadOnly);
+    bool becomesFixed = bits.hasConfigurable && !bits.isConfigurable;
+    return (isEnumerable ? PropertyAttribute::None : PropertyAttribute::DontEnum) | (isWritable ? PropertyAttribute::None : PropertyAttribute::ReadOnly) | (becomesFixed ? PropertyAttribute::DontDelete : PropertyAttribute::None);
+}
+
+static bool tryRepeatFieldExit(VM& vm, Object& object, const FieldData& field, JSValue value, PropertyDescriptorBits bits)
+{
+    if (!bits.hasValue || field.isPrivate() || field.isAccessor() || field.getterIsProven || field.setterIsProven)
+        return false;
+    const FieldExit* exit = object.state().propertyCaches->findFieldExit(object.structureID(), field.name);
+    if (!exit || !exit->isDefinition || object.orderWord() & (orderWordIntegrityBits | orderWordHasFieldOutsideSlot) || vm.aotState().spreadTarget == &object)
+        return false;
+    unsigned attributes = exit->wasInSlot ? attributesOfRedefinition(object.attributesOf(field), bits) : attributesOfDefinition(bits);
+    return attributes == exit->attributes && object.tryRepeat(vm, *exit, value);
+}
+
 static bool tryDefineWithoutDescriptor(JSGlobalObject* globalObject, JSObject* object, PropertyName name, JSValue valueOrGetter, JSValue setter, PropertyDescriptorBits bits)
 {
     VM& vm = globalObject->vm();
@@ -355,10 +414,16 @@ static bool tryDefineWithoutDescriptor(JSGlobalObject* globalObject, JSObject* o
         }
     }
     const FieldData* field = compiled ? compiled->fieldNamed(compiled->state(), name) : nullptr;
+    if (field && tryRepeatFieldExit(vm, *compiled, *field, valueOrGetter, bits))
+        return true;
     if (field && field->isAccessor() && bits.hasGet && !bits.hasSet && valueOrGetter.isObject() && compiled->tryDefineAbsentGetterInSlot(vm, globalObject, *field, name.uid(), asObject(valueOrGetter), attributes))
         return true;
     if (field && compiled->isInSlot(*field))
         return tryRedefineFieldInSlot(globalObject, *compiled, *field, valueOrGetter, bits);
+    if (Object::LeavingProperty current = field ? compiled->findConfigurableFieldOutsideSlot(vm, *field) : Object::LeavingProperty(); current.valueOrAccessor) {
+        compiled->replaceFieldOutsideSlot(vm, *field, name, redefinedBy(globalObject, current, valueOrGetter, setter, bits));
+        return true;
+    }
     if (compiled && !field) {
         using Kind = Object::ExtraPropertyFound::Kind;
         Object::ExtraPropertyFound found = compiled->findExtraProperty(vm, name);
@@ -469,7 +534,11 @@ static ALWAYS_INLINE bool tryRepeatDefinition(JSGlobalObject* globalObject, JSOb
     else
         return false;
     const AddedExtraProperty* added = caches.findAddedExtraProperty(compiled->structureID(), name);
-    if (!added || added->attributes != attributesOfDefinition(bits) || !descriptorObjectsInheritNoMembers(globalObject))
+    if (!added) {
+        const DefinedField* defined = caches.findDefinedField(compiled->structureID(), name);
+        return defined && defined->attributes == attributesOfDefinition(bits) && descriptorObjectsInheritNoMembers(globalObject) && compiled->tryRepeat(globalObject->vm(), *defined, bits.hasValue ? value : jsUndefined());
+    }
+    if (added->attributes != attributesOfDefinition(bits) || !descriptorObjectsInheritNoMembers(globalObject))
         return false;
     return compiled->tryRepeat(globalObject->vm(), *added, bits.hasValue ? value : jsUndefined());
 }
@@ -632,8 +701,12 @@ static void defineAccessor(JSGlobalObject* globalObject, JSObject* object, JSVal
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
     if (Object* compiled = compiledObjectOrNull(object)) {
-        std::array<EncodedJSValue, 2> keyAndFunction { JSValue::encode(key), JSValue::encode(function) };
-        if (compiled->tryDefineAccessorsOfLiteral(vm, globalObject, keyAndFunction, !!(accessorFlags & accessorIsGetter), !!(accessorFlags & accessorIsEnumerable)))
+        Object::NamedAccessor accessor { atomOfKey(key), asObject(function) };
+        unsigned attributes = PropertyAttribute::Accessor | (accessorFlags & accessorIsEnumerable ? PropertyAttribute::None : PropertyAttribute::DontEnum);
+        bool isGetter = accessorFlags & accessorIsGetter;
+        if (accessor.name && compiled->tryRepeatAccessorDefinition(vm, globalObject, compiled->fieldNamed(compiled->state(), accessor.name), accessor.name, isGetter ? accessor.function : nullptr, isGetter ? nullptr : accessor.function, attributes))
+            return;
+        if (compiled->tryDefineAccessorsOfLiteral(vm, globalObject, singleElementSpan(accessor), !!(accessorFlags & accessorIsGetter), !!(accessorFlags & accessorIsEnumerable)))
             return;
     }
     auto property = key.toPropertyKey(globalObject);
@@ -681,7 +754,10 @@ JSC_DEFINE_JIT_OPERATION(operationAOTDefineAccessors, void, (Instance* instance,
         crashOnWrongOperand(entry);
     auto accessors = spanReinterpretCast<const DefinedAccessor>(unsafeMakeSpan(keysAndFunctions, count * wordsPerAccessor));
     Object* compiledObject = compiledObjectOrNull(object);
-    if (compiledObject && compiledObject->tryDefineAccessorsOfLiteral(vm, globalObject, unsafeMakeSpan(keysAndFunctions, count * wordsPerAccessor), getters, enumerable))
+    std::array<Object::NamedAccessor, maskWidth> named;
+    for (uint32_t index = 0; index < count; ++index)
+        named[index] = { atomOfKey(JSValue::decode(accessors[index].key)), asObject(JSValue::decode(accessors[index].function)) };
+    if (compiledObject && compiledObject->tryDefineAccessorsOfLiteral(vm, globalObject, std::span { named }.first(count), getters, enumerable))
         OPERATION_RETURN(scope);
     for (uint32_t index = 0; index < count; ++index) {
         const DefinedAccessor& accessor = accessors[index];
@@ -698,6 +774,118 @@ JSC_DEFINE_JIT_OPERATION(operationAOTDefineAccessors, void, (Instance* instance,
         compiledObject->ensureStructureForExtraProperties(vm);
     OPERATION_RETURN(scope);
 }
+
+JSC_DEFINE_JIT_OPERATION(operationAOTDefineAccessorsOfLiteral, void, (Instance* instance, EncodedJSValue encodedObject, uint32_t request))
+{
+    AOT_OPERATION_BEGIN(instance, Entry::operationAOTDefineAccessorsOfLiteral);
+    prepareAllocationOfAccessors(instance);
+    JSObject* object = objectArgument(encodedObject, Entry::operationAOTDefineAccessorsOfLiteral);
+    Object* compiledObject = compiledObjectOrNull(object);
+    ClosureTable& closures = instance->state->objects->closures;
+    const auto& literal = requestAt<AccessorsOfLiteralRequest>(instance, request);
+    auto accessors = unsafeMakeSpan(literal.accessors, literal.count);
+    JSObject* lastSetter = nullptr;
+    uint32_t closureNumberOfLastSetter = 0;
+    while (!accessors.empty()) {
+        uint32_t nameNumber = accessors[0].nameOrField;
+        JSObject* getter = nullptr;
+        JSObject* setter = nullptr;
+        for (; !accessors.empty() && accessors[0].nameOrField == nameNumber; accessors = accessors.subspan(1)) {
+            bool isGetter = accessors[0].isGetter;
+            uint32_t closureNumber = accessors[0].closureNumber;
+            if (isGetter ? getter : setter)
+                break;
+            if (isGetter)
+                getter = closures.createClosureForOneCall(vm, closureFunctionWithNumber(closureNumber));
+            else {
+                if (!lastSetter || closureNumberOfLastSetter != closureNumber)
+                    lastSetter = closures.createClosureForOneCall(vm, closureFunctionWithNumber(closureNumber));
+                closureNumberOfLastSetter = closureNumber;
+                setter = lastSetter;
+            }
+        }
+        UniquedStringImpl* name = identifierAt(instance, nameNumber).impl();
+        if (compiledObject) {
+            std::array<Object::NamedAccessor, 2> halves { Object::NamedAccessor { name, getter ? getter : setter }, Object::NamedAccessor { name, setter } };
+            if (compiledObject->tryDefineAccessorsOfLiteral(vm, globalObject, std::span { halves }.first(getter && setter ? 2 : 1), !!getter, UINT32_MAX))
+                continue;
+        }
+        PropertyDescriptorBits bits { .hasValue = 0, .hasWritable = 0, .isWritable = 0, .hasEnumerable = 1, .isEnumerable = 1, .hasConfigurable = 1, .isConfigurable = 1, .hasGet = !!getter, .hasSet = !!setter, .isOfPropertyMap = 0, .unused = 0 };
+        bool isDefined = tryDefineOwnPropertyFromBits(globalObject, object, name, getter ? JSValue(getter) : jsUndefined(), setter ? JSValue(setter) : jsUndefined(), bits);
+        OPERATION_RETURN_IF_EXCEPTION(scope);
+        if (isDefined) [[likely]]
+            continue;
+        for (JSObject* half : { getter, setter }) {
+            if (!half)
+                continue;
+            defineAccessor(globalObject, object, name, half, true, half == getter);
+            OPERATION_RETURN_IF_EXCEPTION(scope);
+        }
+    }
+    if (compiledObject)
+        compiledObject->ensureStructureForExtraProperties(vm);
+    OPERATION_RETURN(scope);
+}
+
+WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
+
+JSC_DEFINE_JIT_OPERATION(operationAOTDefineAccessorsInSlots, void, (Instance* instance, JSCell* cell, uint32_t request, uint32_t expectedOrderWord, uint32_t orderWord))
+{
+    AOT_OPERATION_BEGIN(instance, Entry::operationAOTDefineAccessorsInSlots);
+    prepareAllocationOfAccessors(instance);
+    Object* object = cellArgument<Object>(cell, Entry::operationAOTDefineAccessorsInSlots);
+    std::span<const FieldData> fields = object->layout().fields();
+    Structure* structureOfClosures = instance->state->objects->closures.slimClosureStructure(FunctionKindData { });
+    const auto* closureWords = instance->functionTables.closureWords;
+    const auto& literal = requestAt<AccessorsOfLiteralRequest>(instance, request);
+    auto createClosure = [&](uint32_t closureNumber) -> JSObject* {
+        auto* closure = SlimClosure::createForCompiledCode(vm, structureOfClosures, SlimClosure::allocationSize(0));
+        WTF::storeStoreFence();
+        *reinterpret_cast<uint64_t*>(reinterpret_cast<uint8_t*>(closure) + SlimClosure::offsetOfWord()) = closureWords[closureNumber];
+        WTF::storeStoreFence();
+        return closure;
+    };
+    // The code knows that the object has none of the fields if both words are the same, and stores the word itself.
+    bool knowsOrderWord = expectedOrderWord == orderWord;
+    bool isInSlots = knowsOrderWord || (object->orderWord() == expectedOrderWord && !object->compiledStructure().mayBePrototype());
+    JSObject* lastSetter = nullptr;
+    uint32_t closureNumberOfLastSetter = 0;
+    for (uint32_t index = 0; index < literal.count;) {
+        uint32_t fieldNumber = literal.accessors[index].nameOrField;
+        JSObject* getter = nullptr;
+        JSObject* setter = nullptr;
+        for (; index < literal.count && literal.accessors[index].nameOrField == fieldNumber; ++index) {
+            uint32_t closureNumber = literal.accessors[index].closureNumber;
+            if (literal.accessors[index].isGetter) {
+                getter = createClosure(closureNumber);
+                continue;
+            }
+            if (!lastSetter || closureNumberOfLastSetter != closureNumber)
+                lastSetter = createClosure(closureNumber);
+            closureNumberOfLastSetter = closureNumber;
+            setter = lastSetter;
+        }
+        const FieldData& field = fields[fieldNumber];
+        if (!isInSlots) [[unlikely]] {
+            PropertyDescriptorBits bits { .hasValue = 0, .hasWritable = 0, .isWritable = 0, .hasEnumerable = 1, .isEnumerable = 1, .hasConfigurable = 1, .isConfigurable = 1, .hasGet = !!getter, .hasSet = !!setter, .isOfPropertyMap = 0, .unused = 0 };
+            PropertyDescriptor descriptor = descriptorFromBits(getter ? JSValue(getter) : jsUndefined(), setter ? JSValue(setter) : jsUndefined(), bits);
+            object->methodTable()->defineOwnProperty(object, globalObject, PropertyName(instance->state->objects->layouts.nameOf(vm, field)), descriptor, true);
+            OPERATION_RETURN_IF_EXCEPTION(scope);
+            continue;
+        }
+        if (field.isOutOfLine())
+            object->ensureStorageFor(vm, field);
+        auto* accessor = GetterSetter::create(vm, globalObject, getter, setter);
+        bool isWritten = tryWriteSlot(*instance, field.slot.representation(), object->slotOf(field), accessor);
+        RELEASE_ASSERT(isWritten);
+        vm.writeBarrier(object, accessor);
+    }
+    if (isInSlots && !knowsOrderWord)
+        object->at<uint32_t>(offsetOfOrderWord) = orderWord;
+    OPERATION_RETURN(scope);
+}
+
+WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
 
 static void defineMethod(JSGlobalObject* globalObject, JSObject* holder, PropertyName key, JSObject* function, MethodKind kind)
 {

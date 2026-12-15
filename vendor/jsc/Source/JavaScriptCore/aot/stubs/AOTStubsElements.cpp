@@ -623,7 +623,7 @@ void loadKeptTextOfIndex(StubAssembler& jit, GPRReg key, GPRReg storage, GPRReg 
     hasNoText.append(jit.branchTestPtr(CCallHelpers::Zero, text));
 }
 
-static void replaceImmediateKeyWithString(StubAssembler& jit, GPRReg key, GPRReg string, JumpList& isNoImmediate)
+void replaceImmediateKeyWithString(StubAssembler& jit, GPRReg key, GPRReg string, JumpList& isNoImmediate)
 {
     isNoImmediate.append(jit.branch64(CCallHelpers::AboveOrEqual, key, TrustedImm32(RealmWords::numberOfImmediates)));
     jit.loadPtr(BaseIndex(instanceGPR, key, CCallHelpers::TimesEight, AOT_INSTANCE_OFFSET(realm.stringsOfImmediates)), string);
@@ -1171,6 +1171,17 @@ void generateStoreElementOfCompiledObject(StubAssembler& jit)
     const Address orderWord(base, offsetOfOrderWord);
     const Address publicLength(butterfly, Butterfly::offsetOfPublicLength());
     JumpList slow;
+    auto findRememberedStructure = [&](GPRReg structureID) {
+        jit.load32(Address(base, JSCell::structureIDOffset()), structureID);
+        jit.loadPtr(Address(instanceGPR, AOT_INSTANCE_OFFSET(realm.extraPropertiesWithElementsStructure)), scratch);
+        jit.xor32(scratch, structureID, transition);
+        jit.urshift32(TrustedImm32(prototypeTransitionHashShift), transition);
+        jit.and32(TrustedImm32(numberOfPrototypeTransitions - 1), transition);
+        jit.lshift32(TrustedImm32(4), transition);
+        jit.addPtr(Address(instanceGPR, AOT_INSTANCE_OFFSET(objects.prototypeTransitions)), transition);
+        slow.append(jit.branch64(CCallHelpers::NotEqual, Address(transition, OBJECT_OFFSETOF(PrototypeTransition, prototype)), scratch));
+        slow.append(jit.branch32(CCallHelpers::NotEqual, Address(transition, OBJECT_OFFSETOF(PrototypeTransition, before)), structureID));
+    };
 
     Jump hasNoExtraProperties = jit.branchTest32(CCallHelpers::Zero, orderWord, TrustedImm32(orderWordHasExtraProperties));
     loadStructure(jit, base, structure);
@@ -1194,9 +1205,11 @@ void generateStoreElementOfCompiledObject(StubAssembler& jit)
     isBeyondLength.link(&jit);
     slow.append(jit.branchIfNotType(extraProperties, FinalObjectType));
     slow.append(jit.branchTest32(CCallHelpers::NonZero, Address(structure, Structure::bitFieldOffset()), TrustedImm32(Structure::s_mayBePrototypeBits)));
-    slow.append(jit.branchTest8(CCallHelpers::NonZero, Address(structure, CompiledStructure::offsetOfFlags()), TrustedImm32(static_cast<uint8_t>(CompiledStructure::Flag::HasOtherPrototype))));
+    JumpList hasOtherPrototype;
+    hasOtherPrototype.append(jit.branchTest8(CCallHelpers::NonZero, Address(structure, CompiledStructure::offsetOfFlags()), TrustedImm32(static_cast<uint8_t>(CompiledStructure::Flag::HasOtherPrototype))));
     jit.load64(Address(structure, Structure::prototypeOffset()), structure);
-    slow.append(jit.branch64(CCallHelpers::NotEqual, structure, Address(instanceGPR, AOT_INSTANCE_OFFSET(realm.objectPrototype))));
+    hasOtherPrototype.append(jit.branch64(CCallHelpers::NotEqual, structure, Address(instanceGPR, AOT_INSTANCE_OFFSET(realm.objectPrototype))));
+    Label mayAddElement = jit.label();
     slow.append(jit.branchTest32(CCallHelpers::NonZero, orderWord, TrustedImm32(~(orderAndCountMask | orderWordHasExtraProperties))));
     jit.branch32(CCallHelpers::Below, index, publicLength).linkTo(storeValue, &jit);
     Jump isBeyondVector = jit.branch32(CCallHelpers::AboveOrEqual, index, Address(butterfly, Butterfly::offsetOfVectorLength()));
@@ -1221,6 +1234,10 @@ void generateStoreElementOfCompiledObject(StubAssembler& jit)
     boxInt32(jit, index, key);
     slow.append(jit.jump());
 
+    hasOtherPrototype.link(&jit);
+    findRememberedStructure(structure);
+    jit.jump().linkTo(mayAddElement, &jit);
+
     hasNoExtraProperties.link(&jit);
     const GPRReg structureID = structure;
     const GPRReg allocator = structure;
@@ -1229,15 +1246,7 @@ void generateStoreElementOfCompiledObject(StubAssembler& jit)
     slow.append(jit.branchTest32(CCallHelpers::NonZero, orderWord, TrustedImm32(~orderAndCountMask)));
     jit.zeroExtend32ToWord(key, index);
     slow.append(jit.branch32(CCallHelpers::Above, index, TrustedImm32(maxIndexOfFirstElementStoredContiguously)));
-    jit.load32(Address(base, JSCell::structureIDOffset()), structureID);
-    jit.loadPtr(Address(instanceGPR, AOT_INSTANCE_OFFSET(realm.extraPropertiesWithElementsStructure)), scratch);
-    jit.xor32(scratch, structureID, transition);
-    jit.urshift32(TrustedImm32(prototypeTransitionHashShift), transition);
-    jit.and32(TrustedImm32(numberOfPrototypeTransitions - 1), transition);
-    jit.lshift32(TrustedImm32(4), transition);
-    jit.addPtr(Address(instanceGPR, AOT_INSTANCE_OFFSET(objects.prototypeTransitions)), transition);
-    slow.append(jit.branch64(CCallHelpers::NotEqual, Address(transition, OBJECT_OFFSETOF(PrototypeTransition, prototype)), scratch));
-    slow.append(jit.branch32(CCallHelpers::NotEqual, Address(transition, OBJECT_OFFSETOF(PrototypeTransition, before)), structureID));
+    findRememberedStructure(structureID);
     slow.append(branchIfBarrierIsNeeded(jit, base, scratch));
     slow.append(branchIfOwnerIsInFrame(jit, scratch));
 

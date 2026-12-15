@@ -647,6 +647,8 @@ static WordOfMentionKey wordOfRequestKeyAt(RequestKind kind, size_t index)
     case RequestKind::FormatPattern:
     case RequestKind::ImportChecks:
     case RequestKind::Prefetch:
+    case RequestKind::AccessorsOfLiteral:
+    case RequestKind::AccessorsInSlots:
         return WordOfMentionKey::Number;
     }
     RELEASE_ASSERT_NOT_REACHED();

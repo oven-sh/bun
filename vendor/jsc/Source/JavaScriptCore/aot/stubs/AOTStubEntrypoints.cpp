@@ -79,12 +79,6 @@ void initializeStubWords(Instance& instance)
     instance.stubs.closureEntrypoint = closureEntrypoint().taggedPtr();
     instance.stubs.slimClosureEntrypoint = slimClosureEntrypoint().taggedPtr();
     instance.stubs.closureEntryWithLoadedArguments = addressOfStubInCurrentImage(StubKey(StubFamily::EnterClosureWithLoadedArguments));
-    if (std::optional<BuiltinNativeFunction> push = BuiltinBindings::nativeFunctionOf(Builtins::ArrayPrototypePush); push && push->function)
-        instance.stubs.arrayPush = TaggedNativeFunction(push->function).taggedPtr();
-    if (std::optional<BuiltinNativeFunction> splice = BuiltinBindings::nativeFunctionOf(Builtins::ArrayPrototypeSplice); splice && splice->function)
-        instance.stubs.arraySplice = TaggedNativeFunction(splice->function).taggedPtr();
-    if (std::optional<BuiltinNativeFunction> unshift = BuiltinBindings::nativeFunctionOf(Builtins::ArrayPrototypeUnshift); unshift && unshift->function)
-        instance.stubs.arrayUnshift = TaggedNativeFunction(unshift->function).taggedPtr();
     instance.stubs.unshiftWhole = TaggedNativeFunction(hostFunctionAOTUnshiftWhole).taggedPtr();
     instance.stubs.spliceWhole = TaggedNativeFunction(hostFunctionAOTSpliceWhole).taggedPtr();
 
@@ -94,13 +88,34 @@ void initializeStubWords(Instance& instance)
     std::span<const StubAddressInImage> handlers = image.stubAddressesOf(StubFamily::CallBoxedBuiltin);
     RELEASE_ASSERT_WITH_MESSAGE(handlers.size() == descriptorOf(StubFamily::CallBoxedBuiltin).numberOfForms * numberOfCounts, "The AOT image has no such stub.");
 
+    auto setTargetsOfRow = [&](unsigned row, StubFamily family) {
+        std::span<const StubAddressInImage> addresses = image.stubAddressesOf(family);
+        RELEASE_ASSERT_WITH_MESSAGE(addresses.size() == numberOfCounts, "The AOT image has no such stub.");
+        for (unsigned index = 0; index < numberOfCounts; ++index)
+            instance.boxedCallRows()[row].targets[index] = sharedCode + addresses[index].offset;
+    };
+    setTargetsOfRow(StubWords::rowOfBoxedCallToLookUp, StubFamily::CallHostFunctionLookingUpBoxedCall);
+    setTargetsOfRow(StubWords::rowWithoutBoxedCall, StubFamily::CallHostFunctionWithExecutable);
+
     unsigned numberOfUsedEntries = 0;
-    for (const BuiltinBoxedCall& call : BuiltinTable::singleton().boxedCalls()) {
-        std::optional<BuiltinNativeFunction> binding = BuiltinBindings::nativeFunctionOf(call.builtin);
-        if (!binding || !binding->function)
+    for (const EngineNativeFunctionBinding& binding : engineBuiltinBindings.nativeFunctions) {
+        if (!binding.boxedCallStub || !binding.function)
             continue;
 
-        const void* nativeFunction = TaggedNativeFunction(binding->function).taggedPtr();
+        const void* nativeFunction = TaggedNativeFunction(binding.function).taggedPtr();
+        switch (*binding.boxedCallStub) {
+        case BuiltinBoxedStub::ArrayPush:
+            instance.stubs.arrayPush = nativeFunction;
+            break;
+        case BuiltinBoxedStub::ArraySplice:
+            instance.stubs.arraySplice = nativeFunction;
+            break;
+        case BuiltinBoxedStub::ArrayUnshift:
+            instance.stubs.arrayUnshift = nativeFunction;
+            break;
+        default:
+            break;
+        }
         BoxedCallEntry& entry = findBoxedCallEntry(instance.boxedCalls(), nativeFunction);
         bool isFree = !entry.nativeFunction;
         if (isFree) {
@@ -109,7 +124,7 @@ void initializeStubWords(Instance& instance)
             entry.nativeFunction = nativeFunction;
         }
 
-        BoxedCallForm form = boxedCallFormOf(call.stub);
+        BoxedCallForm form = boxedCallFormOf(*binding.boxedCallStub);
         std::span handlersOfForm = handlers.subspan(static_cast<unsigned>(form) * numberOfCounts, numberOfCounts);
         std::span targets { entry.targets };
         for (unsigned index = 0; index < numberOfCounts; ++index) {

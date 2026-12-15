@@ -110,7 +110,7 @@ String formatDateTime(PlainGregorianDateTime t, DateTimeFormat format, bool asUT
     auto result = std::span<const Latin1Character> { buffer }.first(buffer.size() - destination.size());
     if (timeZoneName.isEmpty())
         return result;
-    return makeString(result, " ("_s, timeZoneName, ')');
+    return makeStringSpecialized(result, " ("_s, timeZoneName, ')');
 }
 
 } // namespace JSC

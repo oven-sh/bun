@@ -19,6 +19,8 @@ enum class InternalFunctionEntry : uint8_t { Call, Construct };
 constexpr StubKey callHostFunction(unsigned count) { return StubKey(StubFamily::CallHostFunction).withCount(count); }
 constexpr StubKey callHostFunctionWithoutBoxedCall(unsigned count) { return StubKey(StubFamily::CallHostFunctionWithoutBoxedCall).withCount(count); }
 constexpr StubKey callHostFunctionThatMayBeUnfetched(unsigned count) { return StubKey(StubFamily::CallHostFunctionThatMayBeUnfetched).withCount(count); }
+constexpr StubKey callHostFunctionLookingUpBoxedCall(unsigned count) { return StubKey(StubFamily::CallHostFunctionLookingUpBoxedCall).withCount(count); }
+constexpr StubKey callHostFunctionWithExecutable(unsigned count) { return StubKey(StubFamily::CallHostFunctionWithExecutable).withCount(count); }
 constexpr StubKey callHostFunctionCheckingResult(HostResult result, unsigned count) { return StubKey(StubFamily::CallHostFunctionCheckingResult).withForm(static_cast<uint8_t>(result)).withCount(count); }
 constexpr StubKey callHostFunctionThatMayBeUnfetchedCheckingResult(HostResult result, unsigned count) { return StubKey(StubFamily::CallHostFunctionThatMayBeUnfetchedCheckingResult).withForm(static_cast<uint8_t>(result)).withCount(count); }
 constexpr StubKey callHostFunctionWithCount() { return StubKey(StubFamily::CallHostFunctionWithCount); }

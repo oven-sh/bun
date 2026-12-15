@@ -215,6 +215,22 @@ static void generatePutKnownFieldAcceptingAnyNumber(StubAssembler& jit, SlotRepr
     jit.linkToStub(isLeftToStubForAnyField, putKnownField(mode));
 }
 
+static void branchUnlessKindIsDueToBeRemembered(StubAssembler& jit, [[maybe_unused]] GPRReg scratch, JumpList& isNotDue)
+{
+    constexpr int32_t storesPerRememberedKind = 16;
+    constexpr int32_t step = (UINT8_MAX + 1) / storesPerRememberedKind;
+    constexpr int32_t offsetOfCounter = AOT_INSTANCE_OFFSET(propertyCaches.storesBeforeNextRememberedKind);
+#if CPU(ARM64)
+    jit.load8(Address(instanceGPR, offsetOfCounter), scratch);
+    jit.sub32(TrustedImm32(step), scratch);
+    jit.store8(scratch, Address(instanceGPR, offsetOfCounter));
+    isNotDue.append(jit.branch32(CCallHelpers::GreaterThanOrEqual, scratch, TrustedImm32(0)));
+#else
+    jit.m_assembler.subb_im(step, offsetOfCounter, instanceGPR);
+    isNotDue.append(Jump(jit.m_assembler.jCC(X86Assembler::ConditionNC)));
+#endif
+}
+
 void generatePutKnownField(StubAssembler& jit)
 {
     const PutMode mode = static_cast<PutMode>(jit.key().form());
@@ -272,6 +288,8 @@ void generatePutKnownField(StubAssembler& jit)
         JumpList isNotRemembered;
         const GPRReg nameOfField = registers.field.representation;
         const GPRReg index = structure;
+        if (!(bits & AcceptedKindOfValue::isRefused))
+            branchUnlessKindIsDueToBeRemembered(jit, index, isNotRemembered);
         isNotRemembered.append(jit.branchTest32(CCallHelpers::Zero, registers.type));
         isNotRemembered.append(jit.branchTest32(CCallHelpers::NonZero, Address(record, offsetOfFlagsWord), TrustedImm32(fieldIsOutOfLine | fieldAttributeFlags)));
         loadNameOfField(jit, record, nameOfField);

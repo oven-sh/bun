@@ -176,7 +176,43 @@ enum class RequestKind : uint32_t {
     FormatPattern,
     ImportChecks,
     Prefetch,
+    AccessorsOfLiteral,
+    AccessorsInSlots,
 };
+
+struct AccessorMentioned {
+    uint32_t encoded() const { return function.index() << 1 | isGetter; }
+    static AccessorMentioned decode(uint32_t word) { return { FunctionID(word >> 1), !!(word & 1) }; }
+
+    FunctionID function;
+    bool isGetter;
+};
+
+constexpr bool usuallyFitsUInt16(NumberSpace space)
+{
+    switch (space) {
+    case NumberSpace::Name:
+    case NumberSpace::KeyCell:
+    case NumberSpace::BuiltinCell:
+    case NumberSpace::BigInt:
+    case NumberSpace::GlobalBinding:
+    case NumberSpace::ClassRank:
+    case NumberSpace::ClosureCell:
+    case NumberSpace::Allocation:
+    case NumberSpace::PropertyRun:
+    case NumberSpace::RegExp:
+        return true;
+    default:
+        return false;
+    }
+}
+
+constexpr bool fitsUInt16InSmallProgram(NumberSpace space)
+{
+    return space == NumberSpace::String || space == NumberSpace::ShownString || space == NumberSpace::StringCell || space == NumberSpace::ClosureFunction;
+}
+
+static constexpr size_t maxStringsAndFunctionsOfSmallProgram = 1 << 16;
 
 struct Mention {
     NumberSpace space;
@@ -249,6 +285,12 @@ public:
     JS_EXPORT_PRIVATE uint32_t request(RequestKind, std::span<const uint32_t> words);
 
     bool isEmpty() const { return m_mentions.isEmpty(); }
+    void setIsInSmallProgram(bool isInSmallProgram) { m_isInSmallProgram = isInSmallProgram; }
+    bool hasShortNumber(uint32_t index) const
+    {
+        const Mention& mention = m_mentions[index];
+        return (usuallyFitsUInt16(mention.space) || (m_isInSmallProgram && fitsUInt16InSmallProgram(mention.space))) && mention.addend >= 0 && mention.addend <= UINT8_MAX;
+    }
     JS_EXPORT_PRIVATE void moveTo(CodeBody&);
 
 private:
@@ -260,6 +302,7 @@ private:
     Vector<Mention> m_mentions;
     Vector<uint32_t> m_words;
     Vector<uint32_t, smallestTableSize> m_table;
+    bool m_isInSmallProgram { false };
 };
 
 inline std::span<const uint32_t> keyOf(const Mention& mention LIFETIME_BOUND, std::span<const uint32_t> mentionWords)
@@ -432,7 +475,6 @@ struct PlacedStatics {
     Vector<uint32_t> regExpLiteralCellOffsets;
     Vector<uint32_t> templateObjectCellOffsets;
     Vector<uint32_t> arrayProfileOffsets;
-    uint32_t distanceFromArrayProfileToLastArray { 0 };
     Vector<uint32_t> readGroupCacheOffsets;
     Vector<ModuleBuiltinCell> moduleBuiltinCells;
     Vector<uint32_t> classGuardBits;

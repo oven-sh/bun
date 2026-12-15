@@ -360,25 +360,22 @@ private:
     template <typename ...Args>
     [[nodiscard]] NEVER_INLINE UnexpectedResult validationFail(const Args&... args) const
     {
-        using namespace FailureHelper; // See ADL comment in WasmParser.h.
         if (ASSERT_ENABLED && Options::crashOnFailedWasmValidate())
             WTFBreakpointTrap();
 
-        StringPrintStream out;
-        out.print("WebAssembly.Module doesn't validate: "_s, validationFailHelper(args)...);
-        return UnexpectedResult(out.toString());
+        return UnexpectedResult(FailureHelper::makeMessage("WebAssembly.Module doesn't validate: "_s, std::nullopt, std::array<FailureHelper::MessagePart, sizeof...(args)> { validationMessagePart(args)... }, &m_info));
     }
 
     template <typename Arg>
-    [[nodiscard]] String validationFailHelper(const Arg& arg) const
+    static FailureHelper::MessagePart validationMessagePart(const Arg& arg)
     {
         if constexpr (std::is_same<Arg, Type>())
-            return typeToStringModuleRelative(arg);
+            return { std::addressof(arg), [](const void* type, const void* info) { return typeToStringModuleRelative(*static_cast<const Type*>(type), *static_cast<const ModuleInformation*>(info)); } };
         else
-            return FailureHelper::makeString(arg);
+            return FailureHelper::messagePart(arg);
     }
 
-    String typeToStringModuleRelative(const Type& type) const
+    static String typeToStringModuleRelative(const Type& type, const ModuleInformation& info)
     {
         if (isRefType(type)) {
             StringPrintStream out;
@@ -399,8 +396,8 @@ private:
                     out.print("<struct:"_s);
                 }
                 // Print the type section index by searching for the matching type definition.
-                for (uint32_t i = 0; i < m_info.typeCount(); ++i) {
-                    if (m_info.rtt(TypeSignatureIndex(i)).asTypeIndex() == type.index()) {
+                for (uint32_t i = 0; i < info.typeCount(); ++i) {
+                    if (info.rtt(TypeSignatureIndex(i)).asTypeIndex() == type.index()) {
                         out.print(i);
                         break;
                     }

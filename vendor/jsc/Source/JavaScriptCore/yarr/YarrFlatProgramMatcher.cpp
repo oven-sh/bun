@@ -866,6 +866,12 @@ struct Enclosure {
         frame.extra = recordsNothing;
     }
 
+    // Out of line so that the machine does not spill registers in patterns without such runs.
+    NEVER_INLINE void continueBackwardRun(const FlatProgram& program, const FlatOp& op, const CharType* input, uint32_t* registers, FlatFrame& frame)
+    {
+        frame.position = endOfBackwardRun(program, op, input, frame.position, registers);
+    }
+
     static constexpr unsigned cannotReadBackward = std::numeric_limits<unsigned>::max();
     static constexpr uint32_t recordsNothing = std::numeric_limits<uint32_t>::max();
 
@@ -934,6 +940,64 @@ struct Enclosure {
         return canLeaveGroupEmpty ? least : cannotReadBackward;
     }
 
+    // The next place where a run of a lookbehind can end, and what stands in front of the run in the pattern can come to an end too. A step reads one unit: the pattern decodes no surrogate pairs.
+    NEVER_INLINE unsigned endOfBackwardRun(const FlatProgram& program, const FlatOp& op, const CharType* input, unsigned position, uint32_t* registers)
+    {
+        const CharacterSetBits& members = program.characterSets[op.set];
+        const std::array<uint64_t, 4> latin1Members = members.bits;
+        auto isMember = [&](CharType unit) ALWAYS_INLINE_LAMBDA {
+            if (sizeof(CharType) > 1 && unit > 0xff) [[unlikely]]
+                return wideRangesContain(program.wideRanges.span(), members, unit);
+            return !!(latin1Members[static_cast<uint8_t>(unit) >> 6] >> (unit & 63) & 1);
+        };
+        auto canEndAt = [&](unsigned at) ALWAYS_INLINE_LAMBDA {
+            const FirstSetBits& preceding = program.firstSets[op.firstSet];
+            if (preceding.atEnd)
+                return true;
+            return at && (input[at - 1] > 0xff || isInFirstSet(preceding, input[at - 1]));
+        };
+        unsigned begin = position;
+        switch (static_cast<FlatStepBackward>(op.registerIndex)) {
+        case FlatStepBackward::PossessiveRun:
+        case FlatStepBackward::GreedyRun:
+            while (position && isMember(input[position - 1]))
+                --position;
+            stepsReadBackward += begin - position;
+            if (static_cast<FlatStepBackward>(op.registerIndex) == FlatStepBackward::PossessiveRun) {
+                if (canEndAt(position))
+                    return position;
+                stepsReadBackward += begin - position;
+                return cannotReadBackward;
+            }
+            registers[op.argument] = begin;
+            for (; position <= begin; ++position) {
+                if (canEndAt(position))
+                    return position;
+            }
+            return cannotReadBackward;
+        case FlatStepBackward::ShorterGreedyRun:
+            for (unsigned greatest = registers[op.argument]; position < greatest;) {
+                if (canEndAt(++position)) {
+                    stepsReadBackward += 2 * (position - begin);
+                    return position;
+                }
+            }
+            stepsReadBackward += 2 * (position - begin);
+            return cannotReadBackward;
+        case FlatStepBackward::LazyRun:
+            while (position && isMember(input[position - 1])) {
+                if (canEndAt(--position)) {
+                    stepsReadBackward += 3 * (begin - position);
+                    return position;
+                }
+            }
+            stepsReadBackward += 3 * (begin - position);
+            return cannotReadBackward;
+        default:
+            RELEASE_ASSERT_NOT_REACHED();
+        }
+    }
+
     unsigned positionBehindStepBackward(const FlatProgram& program, const FlatOp& op, const CharType* input, unsigned position, const unsigned* output, uint32_t* registers)
     {
         switch (static_cast<FlatStepBackward>(op.registerIndex)) {
@@ -941,6 +1005,11 @@ struct Enclosure {
         case FlatStepBackward::GreedyRunBeforeReference:
         case FlatStepBackward::ShorterGreedyRunBeforeReference:
             return endOfRunBeforeReference(program, op, input, position, output, registers);
+        case FlatStepBackward::PossessiveRun:
+        case FlatStepBackward::GreedyRun:
+        case FlatStepBackward::ShorterGreedyRun:
+        case FlatStepBackward::LazyRun:
+            return endOfBackwardRun(program, op, input, position, registers);
         case FlatStepBackward::NeedsInput:
             return position >= op.needed ? position : cannotReadBackward;
         case FlatStepBackward::Set: {
@@ -992,6 +1061,8 @@ struct Enclosure {
     const unsigned length;
     const unsigned steps;
     unsigned noNewlineBefore { startSearch.startOffset };
+    // As many as it takes to read them a character at a time, since the machine last counted them.
+    unsigned stepsReadBackward { 0 };
     struct Nothing { };
     NO_UNIQUE_ADDRESS std::conditional_t<sizeof(CharType) == 1, Nothing, bool> hasMetSurrogate { }; // See FlatProgram::decodesSurrogatePairs.
     NO_UNIQUE_ADDRESS std::conditional_t<sizeof(CharType) == 1, Nothing, WideNeighbors> neighbors { };
@@ -1047,10 +1118,14 @@ struct Machine {
             setFrames(frameStorage.inlineStorage, framesOfRegisters);
 
         // Whoever finds a match sets the first two.
-        for (unsigned i = 2; i < slots; i += 2) {
-            output[i] = offsetNoMatch;
-            output[i + 1] = offsetNoMatch;
+        unsigned slot = 2;
+        for (; slot + 4 <= slots; slot += 4) {
+            SIMD::store(SIMD::splat<uint32_t>(offsetNoMatch), output + slot);
             WTF::compilerFence();
+        }
+        if (slot < slots) {
+            output[slot] = offsetNoMatch;
+            output[slot + 1] = offsetNoMatch;
         }
 
         // The size is in code units: a pattern in unicode mode has one only where every step takes a known number of them. The bytecode interpreter and the JIT begin at the same place.
@@ -1094,11 +1169,19 @@ struct Machine {
         }
     }
 
+    // Whoever goes back next takes one step.
+    ALWAYS_INLINE void countBackwardSteps()
+    {
+        if (unsigned steps = std::exchange(enclosure.stepsReadBackward, 0))
+            remainingSteps -= std::min(remainingSteps - 1, steps);
+    }
+
     ALWAYS_INLINE bool leaveMainLoop()
     {
         if constexpr (isFull) {
             if (op->registerIndex) {
                 enclosure.readBackward(program, *op, input, output, registers(), top[-1]);
+                countBackwardSteps();
                 return false;
             }
         }
@@ -2278,6 +2361,32 @@ struct Machine {
     ALWAYS_INLINE Step runBackReference() { return consumeCapturedText<false>(); }
     ALWAYS_INLINE Step runBackReferenceIgnoringCase() { return consumeCapturedText<true>(); }
 
+    // Of a run of a lookbehind that has been read: the frame holds the last place where it has ended. See Enclosure::endOfBackwardRun().
+    ALWAYS_INLINE Step runBackwardRun()
+    {
+        if (!tryReserveFrames(1))
+            return Step::NeedsFrames;
+        push(position, 0, 0);
+        return Step::Next;
+    }
+
+    ALWAYS_INLINE Step resumeBackwardRun()
+    {
+        if constexpr (!isFull)
+            RELEASE_ASSERT_NOT_REACHED();
+        else {
+            const FlatOp* from = opOf(top[-1]);
+            enclosure.continueBackwardRun(program, *from, input, registers(), top[-1]);
+            position = top[-1].position;
+            if (position == Enclosure<CharType>::cannotReadBackward) {
+                --top;
+                return Step::Failed;
+            }
+            op = from;
+            return Step::Next;
+        }
+    }
+
     ALWAYS_INLINE Step resumeChoice()
     {
         const FlatOp* from = opOf(top[-1]);
@@ -2465,6 +2574,7 @@ struct Machine {
         case Kind::LazyRun:
         case Kind::GreedyRunBeforeKnownCharacters:
         case Kind::LazyRunBeforeKnownCharacters:
+        case Kind::BackwardRun:
         case Kind::RecordFailure:
             return;
         FOR_EACH_FLAT_OP_WITHOUT_FRAME(FLAT_OP_CASE_LABEL)
@@ -2491,6 +2601,7 @@ struct Machine {
         case Kind::LazyRun:
         case Kind::GreedyRunBeforeKnownCharacters:
         case Kind::LazyRunBeforeKnownCharacters:
+        case Kind::BackwardRun:
         case Kind::LoggedSavePosition:
         case Kind::LoggedSetRegister:
         case Kind::LoggedIncrement:
@@ -2662,6 +2773,8 @@ static NEVER_INLINE JSRegExpResult matchBehindLimit(const FlatProgram& program, 
         return matchIfSubjectHoldsText(program, std::span { input, enclosure.length }, enclosure.startOffset(), output);
     if (enclosure.steps == matchLimit || program.jitCountsTurns)
         return JSRegExpResult::ErrorHitLimit;
+    if (program.programThatStepsBackwardByCharacter)
+        return matchRemembering<CharType, true>(*program.programThatStepsBackwardByCharacter, input, enclosure.length, enclosure.startOffset(), output);
     if (program.programThatFindsEndsOfRuns)
         return matchByPolicy<CharType, true>(*program.programThatFindsEndsOfRuns, std::span { input, enclosure.length }, enclosure.startOffset(), output, FlatMatchPolicy::HandsOverEarly);
     if (isFull || program.captureKeyedMemoRows)
@@ -2818,6 +2931,9 @@ template<typename CharType>
 static ALWAYS_INLINE JSRegExpResult match(const FlatProgram& program, std::span<const CharType> input, unsigned start, unsigned* output, FlatMatchPolicy policy)
 {
     unsigned length = input.size();
+    // Most expressions of a lexer fail here.
+    if (program.firstUnits.isKnown && start < length && !program.firstUnits.contains(input[start]))
+        return JSRegExpResult::NoMatch;
     if (policy == FlatMatchPolicy::HandsOverEarly && program.stepsPerCharacterBeforeStopping) [[likely]]
         return matchForgetting(program, input.data(), length, start, output, static_cast<unsigned>(std::min<uint64_t>(matchLimit, program.stepsPerCharacterBeforeStopping * (static_cast<uint64_t>(length) + 32))));
     if (policy != FlatMatchPolicy::HandsOverEarly || program.isEnteredOutOfLine)

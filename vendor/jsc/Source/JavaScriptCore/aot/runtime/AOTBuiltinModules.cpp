@@ -373,13 +373,35 @@ void noteGlobalObjectStoodInForReceiverOfEvents(JSGlobalObject* realm)
     CRASH();
 }
 
+static thread_local bool t_hasLoadedByName;
+
+void noteLoadByName()
+{
+    t_hasLoadedByName = true;
+}
+
+static bool isReachabilityBugIfNotCompiled()
+{
+    const Image& image = *Image::current();
+    // A load by a name that the build did not know may have given process, Bun or any other native module, whose members the program never spells.
+    return isClosedWorld(image) && !(t_hasLoadedByName && image.loadsModulesByName()) && !isReifyingForPresenceCheck();
+}
+
+static bool runsTextNewerThanBuild(JSGlobalObject* realm)
+{
+    Modules* modules = modulesOf(realm);
+    return modules && modules->runsTextNewerThanBuild();
+}
+
 void throwBuiltinNotCompiled(JSGlobalObject* realm, const String& builtin)
 {
     auto scope = DECLARE_THROW_SCOPE(realm->vm());
-    bool isReachabilityBug = isClosedWorld(*Image::current()) && !isReifyingForPresenceCheck();
+    bool isUnexpected = isReachabilityBugIfNotCompiled();
+    bool mayBeUsedByNewerText = isUnexpected && runsTextNewerThanBuild(realm);
+    bool isReachabilityBug = isUnexpected && !mayBeUsedByNewerText;
     if (isReachabilityBug && !t_eventMayExposeGlobalObject)
         crashOnReachabilityBug(builtin);
-    JSObject* error = isReachabilityBug ? createBuiltinBehindTargetOfEventNotCompiledError(realm, builtin) : createBuiltinNotCompiledError(realm, builtin);
+    JSObject* error = mayBeUsedByNewerText ? createBuiltinNotCompiledIntoTestRunError(realm, builtin) : isReachabilityBug ? createBuiltinBehindTargetOfEventNotCompiledError(realm, builtin) : createBuiltinNotCompiledError(realm, builtin);
     noteOmittedCodeError(realm, error);
     throwException(realm, scope, error);
 }
@@ -393,11 +415,13 @@ void throwLibraryFunctionNotCompiled(JSGlobalObject* realm, ScriptExecutable& ex
     Vector<String, 4> names = id ? globalBuiltinsThatRun(RuntimeFunctionID(*id)) : Vector<String, 4>();
     if (id && std::ranges::contains(table.moduleLoaderFunctions(), RuntimeFunctionID(*id)))
         names = { "The module loader"_str };
-    bool isReachabilityBug = isClosedWorld(*Image::current()) && !isReifyingForPresenceCheck();
-    String leftOut = !isReachabilityBug ? String() : names.isEmpty() ? makeString("The built-in function '"_s, function.name().string(), '\'') : makeStringByJoining(names.span(), " or "_s);
+    bool isUnexpected = isReachabilityBugIfNotCompiled();
+    bool mayBeUsedByNewerText = isUnexpected && runsTextNewerThanBuild(realm);
+    bool isReachabilityBug = isUnexpected && !mayBeUsedByNewerText;
+    String leftOut = !isUnexpected ? String() : names.isEmpty() ? makeString("The built-in function '"_s, function.name().string(), '\'') : makeStringByJoining(names.span(), " or "_s);
     if (isReachabilityBug && !t_eventMayExposeGlobalObject)
         crashOnReachabilityBug(leftOut);
-    JSObject* error = isReachabilityBug ? createBuiltinBehindTargetOfEventNotCompiledError(realm, leftOut) : names.size() == 1 ? createBuiltinNotCompiledError(realm, names[0]) : names.isEmpty() ? createBuiltinFunctionNotCompiledError(realm, function.name().string()) : createBuiltinsNotCompiledError(realm, names.span());
+    JSObject* error = mayBeUsedByNewerText ? createBuiltinNotCompiledIntoTestRunError(realm, leftOut) : isReachabilityBug ? createBuiltinBehindTargetOfEventNotCompiledError(realm, leftOut) : names.size() == 1 ? createBuiltinNotCompiledError(realm, names[0]) : names.isEmpty() ? createBuiltinFunctionNotCompiledError(realm, function.name().string()) : createBuiltinsNotCompiledError(realm, names.span());
     bool isGetterOfAccessor = id && table.contains(RuntimeFunctionID(*id)) && std::ranges::any_of(table.at(RuntimeFunctionID(*id)).implements, [&](BuiltinID builtin) {
         return table.at(builtin).kind == BuiltinKind::Accessor;
     });

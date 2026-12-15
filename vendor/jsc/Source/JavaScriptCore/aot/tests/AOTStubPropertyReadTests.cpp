@@ -2938,6 +2938,32 @@ static void testStubThatCanMeetNoFieldAsksNoShape()
     }
 }
 
+static void testMissIsCountedWhereNoStructureIsKnown()
+{
+    PropertyReads reads;
+    AnswersAtOnePlace place(reads.runner);
+    std::array<uint16_t, 1> nameOfSite { PropertyReads::name };
+    reads.runner.instance().image.namesOfSitesByDistance = reinterpret_cast<const uint8_t*>(nameOfSite.data()) - AnswersAtOnePlace::distance;
+    const StructureID otherStructureID = std::bit_cast<StructureID>(PropertyReads::structureIDOfHolder);
+    OrdinaryObjectWithTwoValues visitor(PropertyReads::structureID, 1, 2);
+    reads.fileInFrontBesideOthers(Slot::createInStorage(std::bit_cast<StructureID>(PropertyReads::structureID), Slot::Kind::Value, Slot::isOwn, nullptr, 0));
+    for (ReceiverAtSite receiverIs : { ReceiverAtSite::IsAnyValue, ReceiverAtSite::IsCell }) {
+        for (bool asksShapeFirst : { false, true }) {
+            auto isCounted = [&] {
+                place.misses() = 0;
+                StubRun run = reads.runner.run(readAtSiteRunningNoCode(receiverIs, asksShapeFirst), { visitor.address() }, AnswersAtOnePlace::distance);
+                AOT_TEST_CHECK(!run.calledOperation && run.result == bitsOf(jsNumber(1)));
+                return place.misses() == SiteCacheState::sampleStep;
+            };
+            place.answers().first = SiteAnswers::byShape(shapeWordOf(FieldTable::shapeWithOtherField), FakeTypedObject::offsetOfField);
+            place.answers().second = SiteAnswers::withoutKey(SiteUse::Read, false);
+            AOT_TEST_CHECK(isCounted());
+            place.answers().second = *SiteAnswers::tryByStructure(SiteUse::Read, otherStructureID, SiteAnswers::Form::OwnValueInCell, OrdinaryObjectWithTwoValues::offsetInCell);
+            AOT_TEST_CHECK(!isCounted());
+        }
+    }
+}
+
 static void testPlacesWhoseDistancesAgreeInSixteenBitsShareOneCount()
 {
     constexpr uint32_t bytesOfCounts = InstanceLayout::bytesReservedForMissesOfPlaces;
@@ -3668,6 +3694,7 @@ std::span<const NativeTest> stubPropertyReadTests()
         { "stubs/read-at-site/a-wide-place-asks-its-structures-in-front-of-the-shape"_s, ImageTests::whenExecutable<testWidePlaceAsksItsStructuresInFrontOfShape> },
         { "stubs/read-at-site/whether-a-name-is-there-is-answered-by-the-further-answers"_s, ImageTests::whenExecutable<testWhetherNameIsThereIsAnsweredByFurtherAnswers> },
         { "stubs/read-at-site/a-stub-that-can-meet-no-field-asks-no-shape"_s, ImageTests::whenExecutable<testStubThatCanMeetNoFieldAsksNoShape> },
+        { "stubs/read-at-site/a-miss-is-counted-where-no-structure-is-known"_s, ImageTests::whenExecutable<testMissIsCountedWhereNoStructureIsKnown> },
         { "stubs/read-at-site/places-whose-distances-agree-in-sixteen-bits-share-one-count"_s, ImageTests::whenExecutable<testPlacesWhoseDistancesAgreeInSixteenBitsShareOneCount> },
         { "stubs/read-at-site/instructions/a-boxed-field"_s, ImageTests::whenExecutable<testInstructionsOfHitAtPlace<HitAtPlace::BoxedField, 11>> },
         { "stubs/read-at-site/instructions/an-integer-field"_s, ImageTests::whenExecutable<testInstructionsOfHitAtPlace<HitAtPlace::Int32Field, 22>> },

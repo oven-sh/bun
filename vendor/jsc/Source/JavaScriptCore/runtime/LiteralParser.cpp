@@ -58,8 +58,6 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
 
 namespace JSC {
 
-WTF_MAKE_TZONE_ALLOCATED_IMPL(JSONCache);
-
 template<typename CharType, JSONReviverMode reviverMode>
 inline const CharType* LiteralParser<CharType, reviverMode>::Lexer::currentTokenStart() const
 {
@@ -2489,6 +2487,26 @@ JSValue LiteralParser<CharType, reviverMode>::parseRecursively(VM& vm, uint8_t* 
     m_elementStack.shrink(stackBase);
     RETURN_IF_EXCEPTION(scope, { });
     return array;
+}
+
+void JSONRanges::Entry::destroyProperties()
+{
+    Vector<Properties, 8> nested;
+    nested.append(std::exchange(properties, Properties { }));
+    auto takeFrom = [&](Entry& entry) {
+        if (!std::holds_alternative<std::monostate>(entry.properties))
+            nested.append(std::exchange(entry.properties, Properties { }));
+    };
+    while (!nested.isEmpty()) {
+        Properties current = nested.takeLast();
+        if (auto* array = std::get_if<Array>(&current)) {
+            for (Entry& entry : *array)
+                takeFrom(entry);
+        } else if (auto* object = std::get_if<Object>(&current)) {
+            for (Entry& entry : object->values())
+                takeFrom(entry);
+        }
+    }
 }
 
 constexpr unsigned maximumRangesStackRecursion = 4500;

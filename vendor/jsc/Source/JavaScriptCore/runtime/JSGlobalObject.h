@@ -408,6 +408,8 @@ public:
 
     WriteBarrierStructureID m_objectStructureForObjectConstructor;
 
+    mutable WriteBarrierStructureID m_structureOfStackTraceLimit;
+    mutable PropertyOffset m_offsetOfStackTraceLimit { invalidOffset };
 #if USE(BUN_JSC_ADDITIONS)
     WriteBarrierStructureID m_internalFieldTupleStructure;
 #endif
@@ -554,7 +556,13 @@ public:
 
 #if ENABLE(REMOTE_INSPECTOR)
     // FIXME: <http://webkit.org/b/246237> Local inspection should be controlled by `inspectable` API.
-    std::unique_ptr<Inspector::JSGlobalObjectInspectorController> m_inspectorController;
+    // Null in an executable from which --trim removed the Inspector, like m_inspectorDebuggable.
+    struct InspectorControllerDeleter {
+        InspectorControllerDeleter() = default;
+        InspectorControllerDeleter(std::default_delete<Inspector::JSGlobalObjectInspectorController>) { }
+        JS_EXPORT_PRIVATE void operator()(Inspector::JSGlobalObjectInspectorController*) const;
+    };
+    std::unique_ptr<Inspector::JSGlobalObjectInspectorController, InspectorControllerDeleter> m_inspectorController;
     // Not const as upstream has it: Bun replaces the debuggable that init() makes with one of a class of its own (Bun__ensureDebugger()).
     RefPtr<JSGlobalObjectDebuggable> m_inspectorDebuggable;
 #endif
@@ -1228,8 +1236,11 @@ public:
 
 #if ENABLE(REMOTE_INSPECTOR)
     // FIXME: <http://webkit.org/b/246237> Local inspection should be controlled by `inspectable` API.
+    bool hasInspectorController() const { return !!m_inspectorController; }
     NODELETE Inspector::JSGlobalObjectInspectorController& inspectorController() const;
     JSGlobalObjectDebuggable& inspectorDebuggable() { return *m_inspectorDebuggable; }
+    void createInspectorController();
+    void disconnectInspectorController();
 #endif
 
     void bumpGlobalLexicalBindingEpoch(VM&);

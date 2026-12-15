@@ -130,6 +130,36 @@ static Operation* numberFoldSumOfExactIntegers(Builder& builder, Opcode opcode, 
     return builder.unary(IToD, builder.binary(opcode, wideLeft, wideRight));
 }
 
+static Operation* numberFoldMagnitudeOfInteger(Builder& builder, Operation* number)
+{
+    if (!isExactConvertedInteger(number))
+        return nullptr;
+    Operation* integer = wideConvertedInteger(builder, number);
+    Operation* zero = builder.const64(0);
+    return builder.unary(IToD, builder.select(builder.binary(LessThan, integer, zero), builder.binary(Sub, zero, integer), integer));
+}
+
+static Operation* numberFoldExtremumOfIntegers(Builder& builder, Opcode opcode, Operation* left, Operation* right)
+{
+    auto integerOf = [&](Operation* number) -> Operation* {
+        if (number->opcode() == IToD)
+            return wideConvertedInteger(builder, number);
+        constexpr double limit = 0x1p52;
+        if (!number->hasDouble())
+            return nullptr;
+        double constant = number->asDouble();
+        bool isInteger = std::trunc(constant) == constant && std::abs(constant) <= limit && (constant || !std::signbit(constant));
+        return isInteger ? builder.const64(static_cast<int64_t>(constant)) : nullptr;
+    };
+    if (left->opcode() != IToD && right->opcode() != IToD)
+        return nullptr;
+    Operation* leftInteger = integerOf(left);
+    Operation* rightInteger = leftInteger ? integerOf(right) : nullptr;
+    if (!rightInteger)
+        return nullptr;
+    return builder.unary(IToD, builder.select(builder.binary(opcode == FMax ? GreaterThan : LessThan, leftInteger, rightInteger), leftInteger, rightInteger));
+}
+
 template<typename T>
 static Operation* foldMachineNumber(Builder& builder, Opcode opcode, Operation* left, Operation* rightOrNull)
 {
@@ -195,7 +225,7 @@ static Operation* foldMachineNumber(Builder& builder, Opcode opcode, Operation* 
             return left;
         if (left->opcode() == Neg)
             return builder.unary(Abs, left->child(0));
-        return nullptr;
+        return numberFoldMagnitudeOfInteger(builder, left);
 
     case Ceil:
         if (leftConstant)
@@ -220,12 +250,12 @@ static Operation* foldMachineNumber(Builder& builder, Opcode opcode, Operation* 
     case FMin:
         if (leftConstant && rightConstant)
             return numberFoldResult(builder, numberFoldMin(*leftConstant, *rightConstant), *leftConstant, *rightConstant);
-        return nullptr;
+        return numberFoldExtremumOfIntegers(builder, opcode, left, rightOrNull);
 
     case FMax:
         if (leftConstant && rightConstant)
             return numberFoldResult(builder, numberFoldMax(*leftConstant, *rightConstant), *leftConstant, *rightConstant);
-        return nullptr;
+        return numberFoldExtremumOfIntegers(builder, opcode, left, rightOrNull);
 
     default:
         break;

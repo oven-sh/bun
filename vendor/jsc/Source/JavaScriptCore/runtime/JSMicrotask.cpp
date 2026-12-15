@@ -32,6 +32,7 @@
 #include "AOTModuleMicrotasks.h"
 #include "AOTModuleRecord.h"
 #include "AOTReactionChain.h"
+#include "AOTRemovableFeature.h"
 #endif
 #include "AggregateError.h"
 #include "BuiltinNames.h"
@@ -240,8 +241,11 @@ static NEVER_INLINE JSValue callMicrotaskGeneric(JSGlobalObject* globalObject, J
     }
 
 #if ENABLE(WEBASSEMBLY)
-    if (callData.native.isWasm)
-        return JSValue::decode(vmEntryToWasm(uncheckedDowncast<WebAssemblyFunction>(functionObject)->jsToWasm(ArityCheckMode::MustCheckArity).taggedPtr(), &vm, &protoCallFrame));
+    if (callData.native.isWasm) {
+        return callRemovableBody<RemovableFeature::WebAssembly, RemovedFeatureStub::Abort, JSValue>(nullptr, [&] {
+            return JSValue::decode(vmEntryToWasm(uncheckedDowncast<WebAssemblyFunction>(functionObject)->jsToWasm(ArityCheckMode::MustCheckArity).taggedPtr(), &vm, &protoCallFrame));
+        });
+    }
 #endif
 
     return JSValue::decode(vmEntryToNative(nativeFunction.taggedPtr(), &vm, &protoCallFrame));
@@ -720,7 +724,7 @@ void reportErrorOfMicrotask(JSGlobalObject* globalObject, JSValue exceptionOrVal
 }
 
 // https://tc39.es/ecma262/#sec-asyncgeneratorresume (then AsyncGeneratorStart's completion handling).
-static void asyncGeneratorBodyCall(JSGlobalObject* globalObject, JSAsyncGenerator* generator, JSValue resumeValue, int32_t resumeMode, MicrotaskCallCache* microtaskCallCache)
+static NEVER_INLINE void callAsyncGeneratorBodyFunction(JSGlobalObject* globalObject, JSAsyncGenerator* generator, JSValue resumeValue, int32_t resumeMode, MicrotaskCallCache* microtaskCallCache)
 {
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -730,12 +734,6 @@ static void asyncGeneratorBodyCall(JSGlobalObject* globalObject, JSAsyncGenerato
 
     JSValue generatorFunction = generator->next();
     JSValue generatorThis = generator->thisValue();
-#if ENABLE(AOT)
-    AOT::AsyncGeneratorBodyEntry compiledEntry;
-    bool hasCompiledCode = vm.hasCompiledCode();
-    if (hasCompiledCode) [[unlikely]]
-        compiledEntry = AOT::willEnterAsyncGeneratorBody(generator, microtaskCallCache && microtaskCallCache->isOwnedByJobLoop());
-#endif
 
     JSValue value;
     JSValue error;
@@ -749,20 +747,19 @@ static void asyncGeneratorBodyCall(JSGlobalObject* globalObject, JSAsyncGenerato
             isTerminated = !catchScope.clearExceptionExceptTermination();
         }
     }
-#if ENABLE(AOT)
-    if (hasCompiledCode) [[unlikely]] {
-        generator = AOT::didReturnFromAsyncGeneratorBody(compiledEntry, generator, value, error, isTerminated);
-        if (!generator)
-            return;
-        // Code of this task runs further out, so a body that is called from here may not leave its work to the job loop.
-        if (compiledEntry.instance)
-            microtaskCallCache = &vm.syncResumeCallCache();
-    }
-#endif
     if (isTerminated) [[unlikely]]
         return;
 
     RELEASE_AND_RETURN(scope, finishAsyncGeneratorBodyCall(globalObject, generator, value, error, microtaskCallCache));
+}
+
+static void asyncGeneratorBodyCall(JSGlobalObject* globalObject, JSAsyncGenerator* generator, JSValue resumeValue, int32_t resumeMode, MicrotaskCallCache* microtaskCallCache)
+{
+#if ENABLE(AOT)
+    if (VM& vm = globalObject->vm(); vm.hasCompiledCode() && AOT::tryCallAsyncGeneratorBody(globalObject, vm, generator, resumeValue, resumeMode, microtaskCallCache))
+        return;
+#endif
+    callAsyncGeneratorBodyFunction(globalObject, generator, resumeValue, resumeMode, microtaskCallCache);
 }
 
 void finishAsyncGeneratorBodyCall(JSGlobalObject* globalObject, JSAsyncGenerator* generator, JSValue value, JSValue error, MicrotaskCallCache* microtaskCallCache)
@@ -1334,6 +1331,7 @@ static void runModuleGraphLoadingError(JSGlobalObject* globalObject, VM& vm, Int
         }
 #if ENABLE(AOT)
         if (vm.hasCompiledCode()) {
+            state = AOT::ModuleRecord::stateOfFailedLoad(globalObject, *state);
             AOT::ModuleRecord::didFailToLoad(globalObject, *state);
             scope.assertNoExceptionExceptTermination();
         }
@@ -2570,6 +2568,11 @@ static void runCompiledModuleImportStep(JSGlobalObject*, VM&, InternalMicrotask,
 {
     AOT::runCompiledModuleImportStep(argument0, argument1, argument2, payload);
 }
+
+static void runCompiledModuleLoadStep(JSGlobalObject* globalObject, VM&, InternalMicrotask, uint8_t, JSValue argument0, JSValue, JSValue, JSValue, MicrotaskCallCache*)
+{
+    AOT::runCompiledModuleLoadStep(globalObject, argument0);
+}
 #endif
 
 static void runAsyncFromSyncIteratorContinue(JSGlobalObject* globalObject, VM& vm, InternalMicrotask, uint8_t payload, JSValue, JSValue argument1, JSValue argument2, JSValue argument3, MicrotaskCallCache* microtaskCallCache)
@@ -2652,8 +2655,7 @@ static void runBunPerformMicrotaskJob(JSGlobalObject* globalObject, VM& vm, Inte
         return;
 
 #if ENABLE(AOT)
-    if (vm.hasCompiledCode() && argument2.isEmpty() && argument3.isEmpty() && argument1.isUndefined() && AOT::canEnterJobFunction(globalObject, vm, job)
-        && (!vm.isAsyncContextTrackingEnabled() || AsyncContextSwapScope::current(vm, globalObject).isUndefined())) {
+    if (vm.hasCompiledCode() && argument2.isEmpty() && argument3.isEmpty() && AOT::canEnterJobFunction(globalObject, vm, job)) {
         scope.release();
         LEAVE_FOR_COMPILED_JOB(AOT::runFunctionJob(globalObject, vm, task, payload, job, argument1, argument2, argument3, microtaskCallCache));
     }

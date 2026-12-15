@@ -96,7 +96,8 @@ static JumpList stepInsideOrderOfImage(StubAssembler& jit, const KeyOrderRegiste
         jit.loadPtr(Address(layout, CompiledStructure::offsetOfLayout()), layout);
     }
     jit.and32(TrustedImm32(orderWordOrderMask), r.words, r.entry);
-    doesNotApply.append(jit.branch32(CCallHelpers::AboveOrEqual, r.entry, Address(layout, OBJECT_OFFSETOF(LayoutData, numberOfOrders))));
+    jit.load16(Address(layout, OBJECT_OFFSETOF(LayoutData, numberOfOrders)), limit);
+    doesNotApply.append(jit.branch32(CCallHelpers::AboveOrEqual, r.entry, limit));
     jit.lshift32(TrustedImm32(2), r.entry);
     jit.add32(Address(layout, OBJECT_OFFSETOF(LayoutData, ordersOffset)), r.entry);
     jit.addPtr(tables, r.entry);
@@ -177,6 +178,16 @@ void appendFieldToKeyOrder(StubAssembler& jit, const KeyOrderRegisters& r, JumpL
     isListed.link(&jit);
 }
 
+static void joinHalves(StubAssembler& jit, GPRReg lower, GPRReg upperAndResult)
+{
+#if CPU(ARM64)
+    jit.orLeftShift64(lower, upperAndResult, TrustedImm32(32), upperAndResult);
+#else
+    jit.lshift64(TrustedImm32(32), upperAndResult);
+    jit.or64(lower, upperAndResult);
+#endif
+}
+
 enum class KeyOrderRunKind : uint8_t { OfOrder, WithExtraKeys, OfCreation };
 
 static void locateKeyOrderRun(StubAssembler& jit, const KeyOrderRegisters& r, GPRReg wordsBefore, GPRReg keys, GPRReg run, KeyOrderRunKind kind = KeyOrderRunKind::OfOrder)
@@ -211,9 +222,13 @@ static void locateLatestRun(StubAssembler& jit, const KeyOrderRegisters& r, GPRR
     if (kind == KeyOrderRunKind::OfCreation)
         jit.xor32(TrustedImm32(numberOfLatestRuns / 2 << logSizeOfKeyOrderRun), run);
     jit.addPtr(Address(instanceGPR, AOT_INSTANCE_OFFSET(objects.keyOrderRuns)), run);
+    if (isARM64())
+        jit.addPtr(TrustedImm32(offsetOfLatestRuns), run);
 }
 
-static Address memberOfLatestRun(GPRReg run, ptrdiff_t offset) { return Address(run, offsetOfLatestRuns + static_cast<int32_t>(offset)); }
+static constexpr int32_t offsetOfLocatedLatestRun = isARM64() ? 0 : offsetOfLatestRuns;
+
+static Address memberOfLatestRun(GPRReg run, ptrdiff_t offset) { return Address(run, offsetOfLocatedLatestRun + static_cast<int32_t>(offset)); }
 static Address memberOfRunBeforeLatest(GPRReg run, ptrdiff_t offset) { return memberOfLatestRun(run, offset + sizeof(KeyOrderRun)); }
 
 static void branchUnlessLatestRun(StubAssembler& jit, const KeyOrderRegisters& r, KeyOrderRunKind kind, JumpList& isNotLatest)
@@ -224,8 +239,7 @@ static void branchUnlessLatestRun(StubAssembler& jit, const KeyOrderRegisters& r
     jit.load32(Address(r.object, offsetOfShapeWord), r.words);
     locateLatestRun(jit, r, r.words, run, kind);
     jit.load32(Address(r.object, offsetOfOrderWord), r.scratch);
-    jit.lshift64(TrustedImm32(32), r.words);
-    jit.or64(r.scratch, r.words);
+    joinHalves(jit, r.scratch, r.words);
     isNotLatest.append(jit.branch64(CCallHelpers::NotEqual, memberOfLatestRun(run, KeyOrderRun::offsetOfOrderAndShapeWordsBefore()), r.words));
 }
 
@@ -350,8 +364,7 @@ static void loadCreationRunKeys(StubAssembler& jit, const KeyOrderRegisters& r)
 {
     static_assert(keysOfRunOfCreation(24, 3) == (3ull << 32 | 24));
     jit.load32(Address(r.object, JSCell::structureIDOffset()), r.scratch);
-    jit.lshift64(TrustedImm32(32), r.scratch);
-    jit.or64(r.slotKey, r.scratch);
+    joinHalves(jit, r.slotKey, r.scratch);
 }
 
 void loadOrderAfterRememberedCreation(StubAssembler& jit, const KeyOrderRegisters& r, JumpList& isNotRemembered)
@@ -370,7 +383,7 @@ void loadOrderAfterRememberedCreation(StubAssembler& jit, const KeyOrderRegister
     };
     JumpList isNotLatest;
     branchUnlessLatestRun(jit, r, KeyOrderRunKind::OfCreation, isNotLatest);
-    branchUnlessCreationIsRemembered(offsetOfLatestRuns, isNotLatest);
+    branchUnlessCreationIsRemembered(offsetOfLocatedLatestRun, isNotLatest);
     Jump isLatest = jit.jump();
 
     isNotLatest.link(&jit);

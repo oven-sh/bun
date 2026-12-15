@@ -4849,7 +4849,7 @@ JSC_DEFINE_JIT_OPERATION(operationGetFromScope, EncodedJSValue, (JSGlobalObject*
 
     OPERATION_RETURN(scope, JSValue::encode(CommonSlowPaths::getPropertySlotForGetFromScope(globalObject, environment, ident, [&] (bool found, PropertySlot& slot) -> JSValue {
         if (!found) {
-            if (getPutInfo.resolveMode() == ThrowIfNotFound)
+            if (CommonSlowPaths::shouldThrowForMissingVariable(environment, getPutInfo))
                 throwException(globalObject, scope, createUndefinedVariableError(globalObject, ident));
             return jsUndefined();
         }

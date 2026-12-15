@@ -88,10 +88,30 @@ public:
     struct Entry;
     using Object = HashMap<RefPtr<UniquedStringImpl>, Entry, IdentifierRepHash>;
     using Array = Vector<Entry>;
+    using Properties = Variant<std::monostate, Object, Array>;
     struct Entry {
+        Entry() = default;
+        Entry(unsigned value, WTF::Range<unsigned> range, Properties&& properties)
+            : value(value)
+            , range(range)
+            , properties(WTF::move(properties))
+        {
+        }
+        Entry(Entry&&) = default;
+        Entry& operator=(Entry&&) = default;
+        ~Entry()
+        {
+            if (!std::holds_alternative<std::monostate>(properties)) [[unlikely]]
+                destroyProperties();
+        }
+
         unsigned value { 0 }; // Where record() put it.
         WTF::Range<unsigned> range;
-        Variant<std::monostate, Object, Array> properties;
+        Properties properties;
+
+    private:
+        // Without recursion: the source may nest deeper than the stack has room for.
+        void destroyProperties();
     };
 
     JSONRanges() = default;

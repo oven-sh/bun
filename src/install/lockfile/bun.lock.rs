@@ -1666,6 +1666,16 @@ fn array_items(expr: &Expr) -> &[JSON::E::JsonValue] {
     }
 }
 
+/// The number of properties in the objects that are values of the object `info`. Its dependencies
+/// are among them.
+fn grandchildren(info: &JSON::E::JsonValue) -> usize {
+    let groups = info.as_object().map_or(&[][..], |info| info.properties());
+    (groups.iter())
+        .filter_map(|group| group.value.as_object())
+        .map(|group| group.properties().len())
+        .sum()
+}
+
 fn item_loc(source: &bun_ast::Source, key_loc: bun_ast::Loc, index: usize) -> bun_ast::Loc {
     let array_loc = value_loc_of(source, key_loc);
     JSON::array_item_loc(&source.contents, array_loc, index).unwrap_or(array_loc)
@@ -2172,6 +2182,18 @@ pub(crate) fn parse_into_binary_lockfile(
         }
     }
 
+    // A missing "packages" object is parsed like an empty one.
+    let pkgs_expr = root.get(b"packages");
+    let pkg_rows: &[JSON::E::PropertyJSON] = pkgs_expr.as_ref().map_or(&[], object_rows);
+
+    let workspace_infos = object_rows(&workspaces_obj).iter().map(|row| &row.value);
+    let pkg_infos = (pkg_rows.iter())
+        .filter_map(|row| row.value.as_array())
+        .flat_map(|info| info.items());
+    let listed: usize = workspace_infos.chain(pkg_infos).map(grandchildren).sum();
+    (lockfile.buffers.dependencies).reserve_exact(listed + member_rows.len());
+    (lockfile.packages).ensure_total_capacity(1 + member_rows.len() + pkg_rows.len())?;
+
     let mut optional_peers_buf: HashMap<u64, ()> = HashMap::default();
     let mut unresolved_rows: Vec<DependencyID> = Vec::new();
 
@@ -2285,9 +2307,6 @@ pub(crate) fn parse_into_binary_lockfile(
         }
     }
 
-    // A missing "packages" object is parsed like an empty one.
-    let pkgs_expr = root.get(b"packages");
-
     {
         if let Some(pkgs_expr) = &pkgs_expr {
             if !pkgs_expr.is_object() {
@@ -2298,7 +2317,6 @@ pub(crate) fn parse_into_binary_lockfile(
                 );
             }
         }
-        let pkg_rows: &[JSON::E::PropertyJSON] = pkgs_expr.as_ref().map_or(&[], object_rows);
         pkg_map.map.reserve(pkg_rows.len());
 
         // find the bundle roots.

@@ -296,6 +296,7 @@ impl Options<'_, '_> {
 
         if pretends_to_be_node() {
             hasher.update(b"node");
+            hasher.update(&[self.module_type as u8]);
         }
 
         if self.ignore_dce_annotations {
@@ -2026,7 +2027,8 @@ impl<'a, 'log> Parser<'a, 'log> {
                         || (p.options.features.commonjs_at_runtime
                             && !p.has_es_module_syntax
                             && !p.has_import_meta
-                            && pretends_to_be_node())
+                            && pretends_to_be_node()
+                            && !p.source.path.text.starts_with(b"data:"))
                         || (!p.options.bundle
                             && p.module_scope().strict_mode
                                 == bun_ast::StrictModeKind::ExplicitStrictMode)

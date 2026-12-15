@@ -1409,6 +1409,10 @@ const _: () = assert!(core::mem::size_of::<StoreRef<E::Binary>>() == core::mem::
 const _: () = assert!(core::mem::size_of::<crate::G::FnBody>() == 16);
 const _: () = assert!(core::mem::size_of::<E::Arrow>() <= 32);
 const _: () = assert!(core::mem::size_of::<crate::S::Block>() == 16);
+// The phase of an import is on its record, or in `import_record_index` for a call without one.
+const _: () = assert!(core::mem::size_of::<E::Import>() == 44);
+const _: () = assert!(core::mem::size_of::<crate::S::Import>() == 48);
+const _: () = assert!(core::mem::size_of::<crate::ImportRecord<'_>>() == 96);
 
 // Field-style accessors (`data.e_string()`, `data.e_object()`). The match arms
 // in this file use these heavily; keeping them as inherent methods avoids
@@ -2005,7 +2009,6 @@ impl Data {
                     options: el.options.deep_clone_no_detach(bump, stack_check)?,
                     import_record_index: el.import_record_index,
                     namespace_ref: el.namespace_ref,
-                    phase_source: el.phase_source,
                 });
                 Ok(Data::EImport(StoreRef::from_bump(item)))
             }

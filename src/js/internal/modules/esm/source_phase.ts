@@ -37,19 +37,12 @@ function compile(url: URL, source: Uint8Array) {
   return compiled;
 }
 
-function loadModuleSourceObject(key: string, canHaveSource: boolean) {
-  const wrapped = canHaveSource && compiledModules.$get(key);
-  if (wrapped) return wrapped;
-  const href = keyToURL(key);
-  const url = new URL(href);
-  const source = canHaveSource ? getWasmSource(url) : undefined;
-  if (source === undefined) {
-    throw $ERR_SOURCE_PHASE_NOT_DEFINED(`Source phase import object is not defined for module '${href}'`);
-  }
-  return compile(url, source);
+function loadModuleSourceObject(key: string, namespace?: object) {
+  return (namespace && modulesOfInstances.get(namespace)) ?? compiledModules.$get(key);
 }
 
 const compiledModules = new Map<string, WebAssembly.Module>();
+const modulesOfInstances = new (require("internal/primordials").SafeWeakMap)() as WeakMap<object, WebAssembly.Module>;
 const exportsOfInstances = new (require("internal/primordials").SafeWeakMap)() as WeakMap<
   object,
   Record<string, unknown>
@@ -81,6 +74,7 @@ function initializeImportMeta(key: string, meta: any, namespace: object) {
   const compiled = compiledModules.$get(key);
   if (compiled === undefined) return;
   compiledModules.$delete(key);
+  modulesOfInstances.set(namespace, compiled);
   meta.instantiate = (imports: Record<string, any>) => {
     require("internal/shared").emitExperimentalWarning("Importing WebAssembly module instances");
     for (const { module, name, kind } of WebAssembly.Module.imports(compiled)) {

@@ -251,10 +251,9 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
                     //   import { a, b } from 'mod' -> var {a, b} = await import('mod')
                     //   import * as X from 'mod'   -> var X = await import('mod')
                     //   import 'mod'              -> await import('mod')
-                    let path_str: &'a [u8] = self.import_records.items()
-                        [import_data.import_record_index as usize]
-                        .path
-                        .text;
+                    let record =
+                        &self.import_records.items()[import_data.import_record_index as usize];
+                    let (path_str, phase) = (record.path.text, record.phase);
                     let str_expr = self.new_expr(
                         E::String {
                             data: path_str.into(),
@@ -266,9 +265,8 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
                         E::Import {
                             expr: str_expr,
                             options: Expr::EMPTY,
-                            import_record_index: u32::MAX,
+                            import_record_index: E::Import::no_record(phase),
                             namespace_ref: bun_ast::Ref::NONE,
-                            phase_source: false,
                         },
                         stmt.loc,
                     );
@@ -378,6 +376,30 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
                                     op: js_ast::OpCode::BinAssign,
                                     left,
                                     right: dot_default,
+                                },
+                                stmt.loc,
+                            );
+                            inner_stmts.push(self.s(
+                                S::SExpr {
+                                    value: assign,
+                                    ..Default::default()
+                                },
+                                stmt.loc,
+                            ));
+                        } else if phase == bun_ast::ImportPhase::Source {
+                            // import source X from 'mod' -> var X = await import.source('mod')
+                            let left = self.new_expr(
+                                E::Identifier {
+                                    ref_: default_ref,
+                                    ..Default::default()
+                                },
+                                default_name.loc,
+                            );
+                            let assign = self.new_expr(
+                                E::Binary {
+                                    op: js_ast::OpCode::BinAssign,
+                                    left,
+                                    right: await_expr,
                                 },
                                 stmt.loc,
                             );

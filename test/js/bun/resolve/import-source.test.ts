@@ -5,16 +5,20 @@ import { bunEnv, bunExe, tempDir } from "harness";
 // (func (export "add") (param i32 i32) (result i32) local.get 0 local.get 1 i32.add)
 const wasm = Buffer.from("AGFzbQEAAAABBwFgAn9/AX8DAgEABwcBA2FkZAAACgkBBwAgACABags=", "base64");
 
-async function run(main: string, ...args: string[]) {
+const run = (main: string, ...args: string[]) => runAs(bunExe(), main, [...args, "./main.js"]);
+
+async function runAs(argv0: string, main: string, args: string[]) {
   using dir = tempDir("import-source", {
     "main.js": main,
     "add.wasm": wasm,
     "dep.js": `export default "dep";`,
     "list.json": "[1]",
-    "wrapper.js": `import source mod from "./add.wasm" with { type: "wasm" }; export { mod };`,
+    "runs.mjs": `console.log("evaluated");`,
+    "wrapper.js": `import source mod from "./add.wasm"; export { mod };`,
   });
   await using proc = Bun.spawn({
-    cmd: [bunExe(), ...args, "./main.js"],
+    cmd: [bunExe(), ...args],
+    argv0,
     env: bunEnv,
     cwd: String(dir),
     stdout: "pipe",
@@ -45,13 +49,42 @@ describe.concurrent("import source", () => {
     expect(exitCode).toBe(0);
   });
 
-  test("require() of the same file gives what it gives without it", async () => {
+  test("require() of a file that has no source gives what it gives without it", async () => {
     const { stdout, exitCode } = await run(`
-      import source mod from "./add.wasm";
       await import.source("./list.json").catch(() => {});
-      console.log(typeof mod, typeof require("./add.wasm"), Array.isArray(require("./list.json")));
+      console.log(Array.isArray(require("./list.json")));
     `);
-    expect(stdout).toBe("object string true\n");
+    expect(stdout).toBe("true\n");
+    expect(exitCode).toBe(0);
+  });
+
+  const phased = `import.defer("./runs.mjs").then(() => import.source("./runs.mjs")).catch(error => console.log(error.code))`;
+  test.each([
+    ["-e", phased, "ERR_SOURCE_PHASE_NOT_DEFINED"],
+    [
+      "-e, with WebAssembly",
+      `import.source("./add.wasm").catch(error => console.log(error.code))`,
+      "ERR_VM_MODULE_NOT_MODULE",
+    ],
+    ["the text of a Worker", `new worker_threads.Worker('${phased}', { eval: true })`, "ERR_SOURCE_PHASE_NOT_DEFINED"],
+    [
+      "a resolve hook that changes the type",
+      `import { registerHooks } from "node:module";
+       registerHooks({ resolve: (id, context, next) => ({ ...next(id, context), importAttributes: { type: "json" } }) });
+       await import.source("./list.json").catch(error => console.log(error.code));`,
+      "ERR_SOURCE_PHASE_NOT_DEFINED",
+    ],
+    [
+      "a load hook whose module has run",
+      `import { registerHooks } from "node:module";
+       registerHooks({ load: () => ({ format: "wasm", source: Buffer.from("${wasm.toString("base64")}", "base64"), shortCircuit: true }) });
+       await import("./dep.js");
+       console.log(WebAssembly.Module.exports(await import.source("./dep.js"))[0].name);`,
+      "add",
+    ],
+  ])("as node, the phase goes through %s", async (_, code, expected) => {
+    const { stdout, exitCode } = await runAs("node", "", ["-e", code]);
+    expect(stdout).toBe(expected + "\n");
     expect(exitCode).toBe(0);
   });
 
@@ -97,7 +130,7 @@ describe.concurrent("import source", () => {
 
   test("the bundler refuses it", async () => {
     const { stderr, exitCode } = await run(`import source mod from "./add.wasm"; console.log(mod);`, "build");
-    expect(stderr).toContain("Source phase imports cannot be bundled yet");
+    expect(stderr).toContain("Bundling source phase imports is not supported unless they are external");
     expect(exitCode).toBe(1);
   });
 
@@ -112,9 +145,11 @@ describe.concurrent("import source", () => {
     [{ loader: "js", trimUnusedImports: true }, ""],
     [{ loader: "js", trimUnusedImports: false, exports: { eliminate: ["f"] } }, "export function f() { return x; }"],
     [{ loader: "ts", exports: { eliminate: ["f"] } }, "export function f() { return x; }"],
-  ] satisfies [Bun.TranspilerOptions, string][])("an unused one is removed with %j", (options, rest) => {
+  ] satisfies [Bun.TranspilerOptions, string][])("an unused one keeps its binding with %j", (options, rest) => {
     const code = `import source x from "a"; import source y from "b"; y(); ${rest}`;
-    expect(new Bun.Transpiler(options).transformSync(code)).toBe(`import source y from "b";\ny();\n`);
+    expect(new Bun.Transpiler(options).transformSync(code)).toBe(
+      `import source x from "a";\nimport source y from "b";\ny();\n`,
+    );
   });
 
   test.each([

@@ -126,14 +126,26 @@ const extensionFormatMap = {
 
 // ---- internal/modules/esm/loader ----------------------------------------------
 
+// The engine compiles `import.source()` and `import.defer()` here: the Bun that bundles this file may not parse them yet.
+function importAtPhase(phase: string, specifier: string, parentURL?: string) {
+  const importer = new Module("<repl>");
+  const filename = parentURL ? Bun.fileURLToPath(parentURL) : process.execPath;
+  importer._compile(`module.exports = specifier => import.${phase}(specifier);`, filename);
+  return importer.exports(specifier);
+}
+
 const cascadedLoader = {
   kEvaluationPhase: "evaluation",
   kSourcePhase: "source",
-  import(specifier: string, parentURL?: string, _importAttributes?: object, _phase?: string) {
+  kDeferPhase: "defer",
+  import(specifier: string, parentURL?: string, _importAttributes?: object, phase?: string) {
     // Relative specifiers resolve against the referrer the REPL threads
     // through (cwd/repl), not against this bundled module.
     if (parentURL && (specifier.startsWith("./") || specifier.startsWith("../"))) {
-      return import(new URL(specifier, parentURL).href);
+      specifier = new URL(specifier, parentURL).href;
+    }
+    if (phase === cascadedLoader.kSourcePhase || phase === cascadedLoader.kDeferPhase) {
+      return importAtPhase(phase, specifier, parentURL);
     }
     return import(specifier);
   },

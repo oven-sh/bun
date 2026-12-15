@@ -1,4 +1,4 @@
-use bun_collections::DynamicBitSet;
+use bun_collections::IdSet;
 use bun_core::fmt::PathSep;
 use bun_core::fmt::PushFmt as _;
 use bun_core::{Global, Output, fmt as bun_fmt};
@@ -226,7 +226,7 @@ fn resolve_target(manager: &mut PackageManager, command: &'static str) -> Target
         lockfile.buffers.resolutions.as_slice(),
         reachable::Options {
             bundled: false,
-            ..reachable::Options::all(0)
+            ..reachable::Options::all(PackageID::ROOT)
         },
     );
 
@@ -240,7 +240,7 @@ fn resolve_target(manager: &mut PackageManager, command: &'static str) -> Target
             Ok(pkg) => pkg,
             Err(err) => folder_lookup_error(err, command, &folder, &name, &version),
         };
-        if !installed.is_set(pkg.meta.id as usize) {
+        if !installed.is_set(pkg.meta.id) {
             crash_bundled(&name);
         }
         (pkg, folder, Vec::new())
@@ -254,7 +254,7 @@ fn resolve_target(manager: &mut PackageManager, command: &'static str) -> Target
             workspace_package_id,
             hoisted_folder,
         );
-        let pkg = *lockfile.packages.get(pkg_id as usize);
+        let pkg = *lockfile.packages.get(pkg_id.index());
         (pkg, folder, other_folders)
     };
 
@@ -278,7 +278,7 @@ fn resolve_target(manager: &mut PackageManager, command: &'static str) -> Target
         pkg,
         folder,
         other_folders,
-        not_in_workspace_root: workspace_package_id != 0,
+        not_in_workspace_root: workspace_package_id != PackageID::ROOT,
     }
 }
 
@@ -300,9 +300,8 @@ fn path_argument_from_root(
     workspace_package_id: PackageID,
     argument: &[u8],
 ) -> Vec<u8> {
-    if workspace_package_id != 0 && !bun_paths::is_absolute(argument) {
-        let workspace =
-            *lockfile.packages.items_resolution()[workspace_package_id as usize].workspace();
+    if workspace_package_id != PackageID::ROOT && !bun_paths::is_absolute(argument) {
+        let workspace = *lockfile.packages.items_resolution()[workspace_package_id].workspace();
         let from_root = Path::join(&[lockfile.str(&workspace), argument])
             .into_portable()
             .to_vec();
@@ -382,7 +381,7 @@ pub(crate) fn package_for_folder(
     let mut has_npm = false;
     let mut has_other = false;
     for &id in entry.as_slice() {
-        let pkg = *lockfile.packages.get(id as usize);
+        let pkg = *lockfile.packages.get(id.index());
         if pkg.resolution.tag != ResolutionTag::Npm {
             has_other = true;
             continue;
@@ -394,7 +393,7 @@ pub(crate) fn package_for_folder(
         }
     }
     match (has_npm, has_other, entry.as_slice()) {
-        (false, true, [id]) => Ok(*lockfile.packages.get(*id as usize)),
+        (false, true, [id]) => Ok(*lockfile.packages.get(id.index())),
         (_, true, _) => Err(FolderLookupError::NeedsLabel),
         (_, false, _) => Err(FolderLookupError::NotInLockfile),
     }
@@ -1572,7 +1571,7 @@ pub(crate) fn isolated_store_folders(
     workspace_package_id: PackageID,
 ) -> Vec<Vec<u8>> {
     let store = handle_oom(build_whole_store(manager, lockfile));
-    let name = lockfile.str(&lockfile.packages.items_name()[pkg_id as usize]);
+    let name = lockfile.str(&lockfile.packages.items_name()[pkg_id]);
     let resolutions = lockfile.packages.items_resolution();
     let entry_dependencies = store.entries.items_dependencies();
     let node_pkg_ids = store.nodes.items_pkg_id();
@@ -1607,7 +1606,7 @@ pub(crate) fn isolated_store_folders(
         // Only one of a workspace's entries has its dependencies. A `workspace:` range links to a
         // different one.
         let same_package = matches!(
-            resolutions[pkg as usize].tag,
+            resolutions[pkg].tag,
             ResolutionTag::Root | ResolutionTag::Workspace
         );
         let entries = if same_package {
@@ -1653,7 +1652,7 @@ type IdPair = (DependencyID, PackageID);
 /// node_modules.
 fn pkg_info_for_name_and_version(
     lockfile: &Lockfile,
-    installed: &DynamicBitSet,
+    installed: &IdSet<PackageID>,
     pkg_maybe_version_to_patch: &[u8],
 ) -> (PackageID, Vec<u8>) {
     let (name, version) = Dependency::split_name_and_maybe_version(pkg_maybe_version_to_patch);
@@ -1670,20 +1669,19 @@ fn pkg_info_for_name_and_version(
     let mut is_bundled = false;
     let mut resolution_label = Vec::new();
 
-    for (dep_id, (dep, &pkg_id)) in dependencies.iter().zip(resolutions).enumerate() {
-        // `invalid_package_id` and any other id past the end: the dependency did not resolve.
-        let Some(&pkg_name_hash) = pkg_name_hashes.get(pkg_id as usize) else {
+    for ((dep_id, dep), &pkg_id) in dependencies.iter_enumerated().zip(resolutions) {
+        let Some(pkg_id) = pkg_id.within(pkg_name_hashes) else {
             continue;
         };
         let matches = if dep.name_hash == name_hash {
             &mut pairs
-        } else if pkg_name_hash == name_hash {
+        } else if pkg_name_hashes[pkg_id] == name_hash {
             &mut aliased
         } else {
             continue;
         };
         if let Some(v) = version {
-            let resolution = &pkg_resolutions[pkg_id as usize];
+            let resolution = &pkg_resolutions[pkg_id];
             let label = print_resolution_label(&mut resolution_label, resolution, strbuf);
             // Also accept the redacted label, which is what the list of versions below prints for
             // the user to copy.
@@ -1696,11 +1694,11 @@ fn pkg_info_for_name_and_version(
                 continue;
             }
         }
-        if dep.behavior.is_bundled() || !installed.is_set(pkg_id as usize) {
+        if dep.behavior.is_bundled() || !installed.is_set(pkg_id) {
             is_bundled = true;
             continue;
         }
-        matches.push((dep_id as DependencyID, pkg_id));
+        matches.push((dep_id, pkg_id));
     }
 
     // Not a union: an alias of another version must not make a dependency's name ambiguous.
@@ -1728,14 +1726,14 @@ fn pkg_info_for_name_and_version(
         );
         let mut printed: Vec<PackageID> = Vec::new();
         for &(_, pkg_id) in &pairs {
-            if printed.contains(&pkg_id) {
+            if pkg_id.is_in(&printed) {
                 continue;
             }
             printed.push(pkg_id);
             bun_core::pretty_error!(
                 "  {}@<blue>{}<r>\n",
-                bstr::BStr::new(lockfile.str(&lockfile.packages.items_name()[pkg_id as usize])),
-                bun_fmt::for_terminal(pkg_resolutions[pkg_id as usize].fmt(strbuf, PathSep::Posix))
+                bstr::BStr::new(lockfile.str(&lockfile.packages.items_name()[pkg_id])),
+                bun_fmt::for_terminal(pkg_resolutions[pkg_id].fmt(strbuf, PathSep::Posix))
             );
         }
         Global::crash();
@@ -1751,13 +1749,13 @@ fn pkg_info_for_name_and_version(
             );
             Global::crash();
         };
-        if let Some(&id) = (pairs.iter()).find(|id| node_modules.dependencies.contains(&id.0)) {
+        if let Some(&id) = (pairs.iter()).find(|id| id.0.is_in(node_modules.dependencies)) {
             break (id, node_modules.relative_path.as_bytes().to_vec());
         }
     };
 
     // An alias is installed under the dependency's name, which becomes a path.
-    let folder_name = dependencies[dep_id as usize].name.slice(strbuf);
+    let folder_name = dependencies[dep_id].name.slice(strbuf);
     if !alias_is_safe_install_target(folder_name) {
         bun_core::pretty_errorln!(
             "<r><red>error<r>: refusing to patch dependency with unsafe name {}",

@@ -520,6 +520,9 @@ impl FileScanner<'_, '_> {
     }
 
     fn scan_site(&mut self, index: u32, site: &ImportSite, answer: CodeAnswer<'_>) -> ScannedSite {
+        if self.is_source_phase_import(site) {
+            return ScannedSite::Erased;
+        }
         let finds_nothing = matches!(site.kind, ImportSiteKind::ImportCall(_))
             && matches!(answer, CodeAnswer::NotFound(_));
         let is_followed_further = is_followed_further_than_bundler(self.files, self.file, site);
@@ -545,6 +548,12 @@ impl FileScanner<'_, '_> {
             | ImportSpecifier::OneOf(_)
             | ImportSpecifier::Unknown => self.scan_computed_site(site, answer, asks_loader),
         }
+    }
+
+    /// The load stage refuses the statement, and a file that only a Worker may start then throws where it is loaded.
+    fn is_source_phase_import(&self, site: &ImportSite) -> bool {
+        matches!(site.kind, ImportSiteKind::Import(import)
+            if self.hir[import].phase == hir::ImportPhase::Source)
     }
 
     fn leave_site_to_loader(
@@ -971,7 +980,11 @@ fn diagnostic_node(hir: &hir::File<'_>, site: &ImportSite) -> NodeData {
 pub(super) fn import_phase(hir: &hir::File<'_>, import: ImportId) -> ImportPhase {
     match hir[import].phase {
         hir::ImportPhase::Evaluation => ImportPhase::Evaluation,
-        hir::ImportPhase::Defer | hir::ImportPhase::Source => ImportPhase::Defer,
+        hir::ImportPhase::Defer => ImportPhase::Defer,
+        hir::ImportPhase::Source => {
+            debug_assert!(false, "the scan erases a source phase import");
+            ImportPhase::Defer
+        }
     }
 }
 

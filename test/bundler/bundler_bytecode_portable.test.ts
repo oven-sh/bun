@@ -440,8 +440,8 @@ describe("bytecode cache portability", () => {
     expectOutputs(outputs);
   });
 
-  // Last moved on every platform at once by a new operand of op_new_promise (the sources with an async function or a
-  // top-level await), and by import() passing its phase as a number (the sources with an import()).
+  // Last moved on every platform at once by a new operand of op_new_promise, which every async function has now, also
+  // one without an await. Only the sources with an async function or a top-level await.
   function expectOutputs(outputs: Record<string, unknown>) {
     expect(
       outputs,

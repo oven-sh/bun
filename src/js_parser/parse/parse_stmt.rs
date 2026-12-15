@@ -18,7 +18,7 @@ use crate::parser::{
     Ref, StatementScope, StmtList,
 };
 use crate::typescript;
-use bun_ast::{ImportKind, ImportRecordFlags, ImportRecordTag};
+use bun_ast::{ImportKind, ImportPhase, ImportRecordFlags, ImportRecordTag};
 use js_ast::expr::EFlags;
 
 type Result<T> = crate::CrateResult<T>;
@@ -1553,7 +1553,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         namespace_ref: p.store_name_in_ref(p.lexer.identifier),
                         star_name_loc: p.lexer.loc(),
                         import_record_index: u32::MAX,
-                        phase_defer: true,
                         ..Default::default()
                     };
                     p.lexer.expect(T::TIdentifier)?;
@@ -1561,38 +1560,52 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                     let path = p.parse_path()?;
                     p.lexer.expect_or_insert_semicolon()?;
-                    return Ok(p.process_import_statement(stmt, path, loc, false));
+                    return Ok(p.process_import_statement(
+                        stmt,
+                        path,
+                        ImportPhase::Defer,
+                        loc,
+                        false,
+                    ));
                 }
 
-                // "import source x from 'path'", but not "import source from 'path'"
-                // https://tc39.es/proposal-source-phase-imports/
+                // "import source foo from 'path'", but not "import source from 'path'"
                 if default_name_raw == b"source"
                     && p.lexer.token == T::TIdentifier
                     && !opts.is_export()
-                    && (p.lexer.raw() != b"from"
-                        || p.next_token_matches(|p| p.lexer.token == T::TIdentifier))
+                    && opts.allows_esm_import_export()
+                    && (!p.lexer.is_contextual_keyword(b"from")
+                        || p.next_token_matches(|p| p.lexer.is_contextual_keyword(b"from")))
                 {
-                    if !opts.allows_esm_import_export() {
-                        p.lexer.unexpected()?;
-                        return Err(crate::Error::SyntaxError);
+                    // JavaScriptCore rejects a binding that module code cannot declare.
+                    if p.lexer.identifier == b"await"
+                        || crate::parser::is_eval_or_arguments(p.lexer.identifier)
+                        || js_lexer::is_strict_mode_reserved_word(p.lexer.identifier)
+                    {
+                        p.log().add_range_error_fmt(
+                            Some(p.source),
+                            p.lexer.range(),
+                            format_args!(
+                                "Cannot use \"{}\" as an identifier here",
+                                bstr::BStr::new(p.lexer.identifier)
+                            ),
+                        );
                     }
-                    p.check_source_phase_import(loc);
                     stmt.default_name = Some(LocRef {
                         loc: p.lexer.loc(),
                         ref_: p.store_name_in_ref(p.lexer.identifier),
                     });
                     p.lexer.next()?;
                     p.lexer.expect_contextual_keyword(b"from")?;
-
                     let path = p.parse_path()?;
                     p.lexer.expect_or_insert_semicolon()?;
-                    let stmt = p.process_import_statement(stmt, path, loc, false);
-                    if let js_ast::StmtData::SImport(import) = stmt.data {
-                        p.import_records.items_mut()[import.import_record_index as usize]
-                            .flags
-                            .insert(bun_ast::ImportRecordFlags::PHASE_SOURCE);
-                    }
-                    return Ok(stmt);
+                    return Ok(p.process_import_statement(
+                        stmt,
+                        path,
+                        ImportPhase::Source,
+                        loc,
+                        false,
+                    ));
                 }
 
                 if Self::IS_TYPESCRIPT_ENABLED {
@@ -1715,7 +1728,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let path = p.parse_path()?;
         p.lexer.expect_or_insert_semicolon()?;
 
-        Ok(p.process_import_statement(stmt, path, loc, was_originally_bare_import))
+        Ok(p.process_import_statement(
+            stmt,
+            path,
+            ImportPhase::Evaluation,
+            loc,
+            was_originally_bare_import,
+        ))
     }
 
     /// Out-of-line tail for the (uncommon) `label: stmt` form reached from

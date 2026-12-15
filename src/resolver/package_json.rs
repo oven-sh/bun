@@ -27,10 +27,11 @@ use bun_parsers::json_parser;
 // all install-tier value types are the canonical `bun_install_types` shapes.
 
 use ::bun_install_types::resolver_hooks::Behavior as DependencyBehavior;
+use ::bun_install_types::resolver_hooks::OptionalPackageID;
+pub use ::bun_install_types::resolver_hooks::PackageID;
 pub use ::bun_install_types::resolver_hooks::{
     Dependency, DependencyGroup, DependencyVersion, DependencyVersionTag,
 };
-pub use ::bun_install_types::resolver_hooks::{INVALID_PACKAGE_ID, PackageID};
 // Deliberately a bare alias rather than `bun_collections::StringMap` (which
 // wraps the same `StringArrayHashMap<Box<[u8]>>` with a `dupe_keys` flag the
 // resolver never needs); callers here use the map API directly.
@@ -80,6 +81,7 @@ fn slice_in_source_buf<'a>(
 type DependencyHashMap =
     ArrayHashMap<SemverString, Dependency /* , SemverString::ArrayHashContext */>;
 
+#[derive(Default)]
 pub struct PackageJSON {
     pub name: Box<[u8]>,
     pub source: bun_ast::Source<'static>,
@@ -98,7 +100,7 @@ pub struct PackageJSON {
     // Values borrow the source buffer (lifetime-erased; owned by `source_contents`).
     pub config: Option<Box<StringArrayHashMap<&'static [u8]>>>,
 
-    pub(crate) package_manager_package_id: PackageID,
+    pub(crate) package_manager_package_id: OptionalPackageID,
     pub dependencies: DependencyMap,
     /// Used instead of `dependencies` for a package in node_modules, so that auto-install only
     /// parses the row it looks up. Each range is where a group's rows are in `json_tape`.
@@ -138,34 +140,6 @@ pub struct PackageJSON {
     pub(crate) imports: Option<ExportsMap>,
 }
 
-// hand-rolled `Default` because `#[derive(Default)]` would zero
-// `package_manager_package_id` (a valid lockfile id — typically the root
-// package). The field defaults to `Install.invalid_package_id` (= `u32::MAX`);
-// `node_fallbacks.rs` relies on `..Default::default()` matching that. Likewise
-// `arch`/`os` default to `*::all()`.
-impl Default for PackageJSON {
-    fn default() -> Self {
-        PackageJSON {
-            name: Box::default(),
-            source: bun_ast::Source::default(),
-            source_contents: Box::default(),
-            json_tape: None,
-            main_fields: MainFieldMap::default(),
-            module_type: ModuleType::default(),
-            version: Box::default(),
-            scripts: None,
-            config: None,
-            package_manager_package_id: INVALID_PACKAGE_ID,
-            dependencies: DependencyMap::default(),
-            installed_dependency_rows: Default::default(),
-            side_effects: SideEffects::default(),
-            browser_map: BrowserMap::default(),
-            exports: None,
-            imports: None,
-        }
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum IncludeScripts {
     IgnoreScripts,
@@ -192,7 +166,7 @@ impl PackageJSON {
     /// package.json.
     pub(crate) fn lists_dependencies(&self) -> bool {
         self.dependencies.map.count() > 0
-            || self.package_manager_package_id != INVALID_PACKAGE_ID
+            || self.package_manager_package_id.is_some()
             || self
                 .installed_dependency_rows
                 .iter()
@@ -459,7 +433,7 @@ impl PackageJSON {
             main_fields: MainFieldMap::default(),
             scripts: None,
             config: None,
-            package_manager_package_id: INVALID_PACKAGE_ID,
+            package_manager_package_id: OptionalPackageID::NONE,
             dependencies: DependencyMap::default(),
             installed_dependency_rows: Default::default(),
             side_effects: SideEffects::Unspecified,
@@ -722,7 +696,7 @@ impl PackageJSON {
         {
             'update_dependencies: {
                 if let Some(pkg) = package_id {
-                    package_json.package_manager_package_id = pkg;
+                    package_json.package_manager_package_id = pkg.into();
                     break 'update_dependencies;
                 }
 
@@ -750,8 +724,8 @@ impl PackageJSON {
                                         &dependency_version,
                                         &package_json.version,
                                     ) {
-                                        package_json.package_manager_package_id = resolved;
-                                        if resolved > 0 {
+                                        package_json.package_manager_package_id = resolved.into();
+                                        if resolved > PackageID::ROOT {
                                             break 'update_dependencies;
                                         }
                                     }

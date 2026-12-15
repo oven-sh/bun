@@ -5,20 +5,12 @@
 #include "JavaScriptCore/VM.h"
 #include "JavaScriptCore/VMTraps.h"
 #include "JavaScriptCore/VMTrapsInlines.h"
-#include "JavaScriptCore/LazyClassStructure.h"
-#include "JavaScriptCore/LazyClassStructureInlines.h"
 #include "JavaScriptCore/TypeError.h"
 #include "BunClientData.h"
 
 namespace Bun {
 
 using namespace JSC;
-
-void GlobalScope::finishCreation(JSC::VM& vm)
-{
-    Base::finishCreation(vm);
-    ASSERT(inherits(info()));
-}
 
 bool GlobalScope::setPrototype(JSObject* object, JSGlobalObject* globalObject, JSValue prototype, bool shouldThrowIfCantSet)
 {

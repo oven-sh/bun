@@ -44,17 +44,17 @@ function runEval(source: string, blobURL: string) {
   }
 
   const Module = require("node:module");
-  let importFromCwd;
-  function importModuleDynamically(specifier: string, _script: unknown, attributes: object) {
-    if (importFromCwd === undefined) {
+  const importFromCwd = { __proto__: null };
+  function importModuleDynamically(specifier: string, _script: unknown, attributes: object, phase = "evaluation") {
+    if (importFromCwd[phase] === undefined) {
       const importer = new Module(name);
       importer._compile(
-        "module.exports = (specifier, options) => import(specifier, options);",
+        `module.exports = (specifier, options) => import${phase === "evaluation" ? "" : "." + phase}(specifier, options);`,
         path.join(cwd, `${name}-wrapper`),
       );
-      importFromCwd = importer.exports;
+      importFromCwd[phase] = importer.exports;
     }
-    return importFromCwd(specifier, { with: attributes });
+    return importFromCwd[phase](specifier, { with: attributes });
   }
 
   let script;

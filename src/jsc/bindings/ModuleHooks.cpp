@@ -144,15 +144,18 @@ JSValue createEvaluateSourceBinding(Zig::GlobalObject* globalObject)
     return binding;
 }
 
-JSObject* moduleLoaderModuleSource(JSGlobalObject* globalObject, JSModuleLoader*, const Identifier& key, AbstractModuleRecord* record)
+JSObject* moduleSourceOfWrappedWasm(Zig::GlobalObject* globalObject, const String& key, AbstractModuleRecord* record)
 {
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
     MarkedArgumentBuffer args;
-    args.append(jsString(vm, StringView(key.impl()).toString()));
-    // A mock has live exports.
-    args.append(jsBoolean(record && !record->hasLiveExports()));
-    JSValue source = callExportOfInternalModule(static_cast<Zig::GlobalObject*>(globalObject), InternalModuleRegistry::InternalModulesEsmSourcePhase, "loadModuleSourceObject"_s, args);
+    args.append(jsString(vm, key));
+    if (auto* wrapper = dynamicDowncast<JSModuleRecord>(record); wrapper && wrapper->status() >= CyclicModuleRecord::Status::Evaluating) {
+        auto* moduleNamespace = wrapper->getModuleNamespace(globalObject);
+        RETURN_IF_EXCEPTION(scope, nullptr);
+        args.append(moduleNamespace);
+    }
+    JSValue source = callExportOfInternalModule(globalObject, InternalModuleRegistry::InternalModulesEsmSourcePhase, "loadModuleSourceObject"_s, args);
     RETURN_IF_EXCEPTION(scope, nullptr);
     return source.getObject();
 }
@@ -281,7 +284,7 @@ NEVER_INLINE JSValue resolveImportWithHooks(Zig::GlobalObject* globalObject, JSM
     RELEASE_AND_RETURN(scope, callHook(globalObject, "resolveImport"_s, args));
 }
 
-NEVER_INLINE JSValue resolveImportCallWithHooks(Zig::GlobalObject* globalObject, JSString* specifier, const String& referrer, ScriptFetchParameters* parameters)
+NEVER_INLINE JSValue resolveImportCallWithHooks(Zig::GlobalObject* globalObject, JSString* specifier, const String& referrer, ScriptFetchParameters* parameters, ModulePhase phase)
 {
     BUN_REMOVABLE_DEFINITION(NodeModuleHooks, resolveImportCallWithHooks);
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
@@ -291,6 +294,7 @@ NEVER_INLINE JSValue resolveImportCallWithHooks(Zig::GlobalObject* globalObject,
     args.append(specifier);
     args.append(jsString(globalObject->vm(), referrer));
     args.append(attributes);
+    args.append(jsNumber(static_cast<int>(phase)));
     RELEASE_AND_RETURN(scope, callHook(globalObject, "resolveImportCall"_s, args));
 }
 
@@ -472,7 +476,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionResolveRequireWithoutHooks, (JSGlobalObject *
     });
 }
 
-// (key, attributes)
+// (key, attributes, the phase that resolveImportCallWithHooks() passed)
 JSC_DEFINE_HOST_FUNCTION(jsFunctionImportModuleByKey, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
 {
     auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
@@ -501,7 +505,8 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionImportModuleByKey, (JSGlobalObject * lexicalG
         if (auto type = ScriptFetchParameters::parseType(typeName))
             parameters = *type == ScriptFetchParameters::Type::HostDefined ? ScriptFetchParameters::create(typeName) : ScriptFetchParameters::create(*type);
     }
-    RELEASE_AND_RETURN(scope, JSValue::encode(globalObject->moduleLoader()->requestImportModuleForKey(globalObject, key, Identifier(), WTF::move(parameters), nullptr)));
+    auto phase = callFrame->argument(2).isInt32() ? static_cast<ModulePhase>(callFrame->argument(2).asInt32()) : ModulePhase::Evaluation;
+    RELEASE_AND_RETURN(scope, JSValue::encode(globalObject->moduleLoader()->requestImportModuleForKey(globalObject, key, Identifier(), WTF::move(parameters), nullptr, phase)));
 }
 
 // (key, type attribute, what loadImportWithHooks() has waited for)

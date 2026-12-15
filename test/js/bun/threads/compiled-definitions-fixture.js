@@ -197,6 +197,18 @@ const cases = {
     Thread.restrict(object);
     new Stamp(toValue(object));
     const key = { toString: () => "0" };
+    const [nameOfField, nameOfOther, nameOfNothing] = ["first", "extra", "none"].map(text => ({
+      toString: () => text,
+    }));
+    const ask = name => [name in object, Object.hasOwn(object, name), Reflect.has(object, name)].join();
+    const valuesOf = text => text.replace(/\w+/g, name => object[name]);
+    for (let n = 0; n < 50; n++) {
+      same(
+        [nameOfField, nameOfOther, nameOfNothing].map(ask).join(),
+        "true,true,true,true,true,true,false,false,false",
+      );
+      same(valuesOf("first extra"), "0 0");
+    }
     new Thread(() => {
       for (const use of [
         () => object.lazy,
@@ -205,6 +217,15 @@ const cases = {
         () => toValue(object),
         () => object[key],
         () => key in object,
+        () => nameOfField in object,
+        () => nameOfOther in object,
+        () => nameOfNothing in object,
+        () => Object.hasOwn(object, nameOfField),
+        () => Object.hasOwn(object, nameOfOther),
+        () => Reflect.has(object, nameOfField),
+        () => Reflect.has(object, nameOfOther),
+        () => valuesOf("extra"),
+        () => valuesOf("first"),
         () => object[hidden("0")],
         () => (object[hidden("0")] = 1),
         () => Object.getOwnPropertyDescriptors(object),

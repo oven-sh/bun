@@ -2699,12 +2699,26 @@ pub(crate) mod __gated_printer {
                 .filter(|value| can_be_inlined && !value.is_anonymous_named())
         }
 
+        #[inline(never)]
         pub(crate) fn print_non_negative_float(&mut self, float: f64) {
-            if self.options.minify_whitespace
-                && self.dialect != Dialect::Json
-                && js_ast::number_literal::may_have_shorter_literal(float)
-                && let Some(text) = js_ast::number_literal::shortest_literal(&mut [0; 32], float)
-            {
+            use bun_core::fmt::{ItoaBuf, itoa};
+            use js_ast::number_literal::{as_decimal_integer, shortest_literal};
+
+            let minify = self.options.minify_whitespace && self.dialect != Dialect::Json;
+            // The first two cases print what `shortest_literal` would, in less time.
+            if minify && let Some(int) = as_decimal_integer(float) {
+                let mut buf = ItoaBuf::new();
+                let digits = itoa(&mut buf, int);
+                if int != 0 && int.is_multiple_of(1000) {
+                    let zeros = digits.iter().rev().take_while(|&&it| it == b'0').count();
+                    self.print(&digits[..digits.len() - zeros]);
+                    self.print(b"e");
+                    return self.print(itoa(&mut buf, zeros as u8));
+                }
+                self.print(digits);
+            } else if minify && float > 1.0 && float.fract() != 0.0 {
+                return self.print_readable_float(float);
+            } else if minify && let Some(text) = shortest_literal(&mut [0; _], float) {
                 self.print(text);
                 if !text.iter().all(u8::is_ascii_digit) {
                     return;

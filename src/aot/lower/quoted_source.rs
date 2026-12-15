@@ -502,7 +502,7 @@ impl Printer<'_, '_, '_, '_, '_> {
 
     fn non_negative_number(&mut self, number: f64) {
         if self.prints_functions()
-            && let Some(text) = bun_ast::number_literal::shortest_literal(&mut [0; 32], number)
+            && let Some(text) = bun_ast::number_literal::shortest_literal(&mut [0; _], number)
         {
             self.text.extend_from_slice(text);
             if !text.iter().all(u8::is_ascii_digit) {

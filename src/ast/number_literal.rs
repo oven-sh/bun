@@ -1,50 +1,49 @@
 use bun_core::fmt::{buf_print, digit_count};
 
-/// False for the integers that are shortest as plain digits.
+/// Room for the smallest number with all of its zeros, and then for its exponent.
+pub const BUFFER_LEN: usize = "0.".len() + 324 + "e-324".len();
+
+fn hex_len(int: u64) -> usize {
+    "0x".len() + (int | 1).ilog2() as usize / 4 + 1
+}
+
+/// A safe integer that is not shorter in hexadecimal.
 #[inline]
-pub fn may_have_shorter_literal(value: f64) -> bool {
-    let int = value as u32;
-    f64::from(int) != value || (int != 0 && int.is_multiple_of(1000))
+pub fn as_decimal_integer(value: f64) -> Option<u64> {
+    let int = value as i64 as u64 % (1 << f64::MANTISSA_DIGITS);
+    let is_decimal = u32::try_from(int).is_ok() || digit_count(int) <= hex_len(int);
+    (int as f64 == value && is_decimal).then_some(int)
 }
 
 /// The shortest literal for a finite number that is not negative.
-pub fn shortest_literal(buf: &mut [u8; 32], value: f64) -> Option<&[u8]> {
-    // "1.25e2"
-    let scientific = core::str::from_utf8(buf_print(buf, format_args!("{value:e}")).ok()?).ok()?;
-    let mut bytes = scientific.bytes();
-    let digits = (bytes.by_ref().take_while(|&byte| byte != b'e'))
-        .filter(u8::is_ascii_digit)
-        .fold(0u64, |digits, byte| digits * 10 + u64::from(byte - b'0'));
-    let magnitude: i32 = scientific
-        .get(scientific.len() - bytes.len()..)?
-        .parse()
-        .ok()?;
+pub fn shortest_literal(buf: &mut [u8; BUFFER_LEN], value: f64) -> Option<&[u8]> {
+    let len = buf_print(buf, format_args!("{value}")).ok()?.len();
 
     // The value is digits * 10 ** exponent
-    let count = digit_count(digits) as i32;
-    let exponent = magnitude + 1 - count;
-    let len_with_exponent = count + 1 + digit_count(exponent) as i32;
-    let plain_len = match exponent {
-        0.. => count + exponent,
-        _ => 1 + count.max(-exponent),
+    let is_zero = |digit: &&u8| **digit == b'0';
+    let (plain, digits, exponent) = match buf.get(..len)? {
+        [b'0', b'.', fraction @ ..] => {
+            let zeros = fraction.iter().take_while(is_zero).count();
+            (1..len, 2 + zeros..len, -(fraction.len() as i32))
+        }
+        text => {
+            let zeros = text.iter().rev().take_while(is_zero).count();
+            (0..len, 0..len - zeros, zeros as i32)
+        }
     };
+    let len_with_exponent = digits.len() + 1 + digit_count(exponent);
 
     let int = value as u64;
-    let text = if int < u64::MAX
+    if (1..u64::MAX).contains(&int)
         && int as f64 == value
-        && int
-            .checked_ilog(16)
-            .is_some_and(|log| (log as i32) + 3 < plain_len.min(len_with_exponent))
+        && hex_len(int) < plain.len().min(len_with_exponent)
     {
-        buf_print(buf, format_args!("{int:#x}"))
-    } else if len_with_exponent < plain_len {
-        buf_print(buf, format_args!("{digits}e{exponent}"))
+        buf_print(buf, format_args!("{int:#x}")).ok()
+    } else if len_with_exponent < plain.len() {
+        let suffix = buf_print(buf.get_mut(digits.end..)?, format_args!("e{exponent}")).ok()?;
+        let end = digits.end + suffix.len();
+        buf.get(digits.start..end)
     } else {
-        buf_print(buf, format_args!("{value}"))
-    };
-
-    Some(match text.ok()? {
-        [b'0', fraction @ ..] if fraction.starts_with(b".") => fraction,
-        text => text,
-    })
+        buf.get(plain)
+    }
 }

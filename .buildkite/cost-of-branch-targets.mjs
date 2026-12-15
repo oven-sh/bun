@@ -1,4 +1,4 @@
-// Not to land. Runs the same programs with this build and with one of the base commit, on the same machine.
+// Not to land. Runs the same programs with two builds that differ in the marks alone, on the same machine.
 import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -6,7 +6,8 @@ import { join, resolve } from "node:path";
 
 const name = "bun-linux-aarch64-hardened-malloc";
 const step = "linux-aarch64-hardened-malloc-build-bun";
-const buildOfBase = "01a27638-c50f-45e9-8d83-79312e2af0a7";
+const buildOfBase = "01a276a1-e3ac-4b83-bcdd-6ba6e943c7cf"; // 148536
+const buildOfHead = "01a2776a-a7cb-4c92-b170-2ff04c59e134"; // 148571
 const sources =
   "https://raw.githubusercontent.com/oven-sh/WebKit/df4cda4a0fa3bfb45ec22cc82a52a950df10592f/PerformanceTests/JetStream2";
 const { COST_BASE, COST_HEAD, COST_SOURCES, COST_PREFIX = "", COST_ROUNDS = "9", COST_SCALE = "1" } = process.env;
@@ -19,7 +20,10 @@ function download(into, ...args) {
   execFileSync("unzip", ["-q", "-j", join(dir, into, `${name}.zip`), "-d", join(dir, into)]);
   return join(dir, into, "bun");
 }
-const bun = { base: COST_BASE ?? download("base", "--build", buildOfBase), head: COST_HEAD ?? download("head") };
+const bun = {
+  base: COST_BASE ?? download("base", "--build", buildOfBase),
+  head: COST_HEAD ?? download("head", "--build", buildOfHead),
+};
 
 function run(command, env = {}) {
   const [program, ...args] = [...prefix, ...command];
@@ -104,6 +108,7 @@ const worstCases = {
   ),
 };
 
+writeFileSync(join(dir, "large.js"), await read("Octane/mandreel.js"));
 const files = [];
 for (const [program, parts] of Object.entries(programs)) {
   const text = (await Promise.all(parts.map(read)))
@@ -192,6 +197,26 @@ for (const side of ["base", "head"]) {
   console.log(`COST mappings of a compiled program (${side})\n${run([join(dir, `maps.${side}`)]).stdout}`);
 }
 
+// What the lane with compiled programs leaves out: does the base commit's build fail it too?
+for (const program of [
+  "allocations-near-a-full-heap/numbers-in-frames-are-no-references.js",
+  "texts-evaluated-in-turn/caches-of-sites-change-modes.cjs",
+  "what-hangs-on-an-option-a-text-or-a-store/a-handler-stored-by-a-later-operand.js",
+  "workers/how-a-worker-of-text-fails.js",
+]) {
+  for (const side of ["base", "head"]) {
+    const { status, stdout, stderr } = spawnSync(
+      bun[side],
+      ["test/aot/run-parallel.ts", `test/aot/parallel/${program}`],
+      {
+        env: { ...process.env, AOT_REAL_EXECUTABLES: "1" },
+        encoding: "utf8",
+      },
+    );
+    console.log(`COST left out | ${program} | ${side} | exit code ${status}\n${(stdout + stderr).slice(0, 500)}`);
+  }
+}
+
 console.log("COST group | program | base ms | head ms | median | min | spread");
 for (const [index, [program, text]] of files.entries()) {
   const kind = program in programs ? "" : " (worst cases)";
@@ -215,7 +240,6 @@ for (const side of ["base", "head"])
 compare("start", "bun empty.cjs", side => run([bun[side], "empty.cjs"]).wall, COST_ROUNDS * 40 + 1);
 compare("start", "compiled empty.cjs", side => run([join(dir, `empty.${side}`)]).wall, COST_ROUNDS * 40 + 1);
 
-writeFileSync(join(dir, "large.js"), await read("Octane/mandreel.js"));
 writeFileSync(
   join(dir, "native.cjs"),
   `const zlib = require("zlib"), fs = require("fs"), text = fs.readFileSync("large.js"), string = text.toString();

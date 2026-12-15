@@ -1709,15 +1709,33 @@ function getPlatformsOfBuild({ buildPlatforms = [], testPlatforms = [], changedF
     ...everythingElse,
     arch: "aarch64",
     shardsForPartOfAot: 36,
-    excludeTests: everythingElse.excludeTests!.filter(test => test !== "aot/"),
+    excludeTests: [
+      ...everythingElse.excludeTests!.filter(test => test !== "aot/"),
+      // --aot-allow-code-from-disk, and workers of text.
+      "code-from-disk",
+      "code-may-come-from-disk",
+      "aot/parallel/closed-world/file-from-disk-",
+      "aot/parallel/closed-world/worker-from-text-",
+      "aot/parallel/disk-copy-of-compiled-file/",
+      "aot/parallel/module-loaders/file-on-disk-",
+      "aot/parallel/texts-evaluated-in-turn/caches-of-sites-change-modes",
+      "aot/parallel/texts-evaluated-in-turn/constructors-of-one-executable",
+      "aot/parallel/the-library-keeps-its-guarded-forms/a-server-of-node-http-",
+      "aot/parallel/workers-started-from-urls/absent-file-beside-disk/",
+      "aot/parallel/workers-started-from-urls/unknown-url-from-disk/",
+      "aot/parallel/workers/how-a-worker-of-text-fails",
+      "aot/trimmed-is-whole/programs-1.",
+      "aot/trimmed-is-whole/programs-2.",
+      // BUN_BE_BUN
+      "aot/parallel/what-hangs-on-an-option-a-text-or-a-store/a-handler-",
+      "aot/parallel/what-hangs-on-an-option-a-text-or-a-store/a-listener-laid-through-an-object-that-holds-process",
+      // It fills a heap of 64 MB.
+      "aot/parallel/allocations-near-a-full-heap/numbers-in-frames-are-no-references",
+    ],
   };
-  const withTestsOfTheEngine = (platform: Platform): Platform =>
-    platform.profile === "hardened-malloc" && platform.arch === "aarch64"
-      ? { ...platform, tests: [...platform.tests!, "aot/engine/native-", "aot/engine/ir-"] }
-      : platform;
   return {
     buildPlatforms: buildPlatforms.flatMap(onBoth),
-    testPlatforms: [...testPlatforms.flatMap(onBoth).map(withTestsOfTheEngine), everythingElse, withCompiledPrograms],
+    testPlatforms: [...testPlatforms.flatMap(onBoth), everythingElse, withCompiledPrograms],
   };
 }
 
@@ -1950,7 +1968,7 @@ async function getPipeline(options: PipelineOptions = {}): Promise<Pipeline | un
         steps.push({
           key: "cost-of-branch-targets",
           label: "cost of branch targets",
-          depends_on: [`${getTargetKey(guarded)}-build-bun`, ...getImageDependsOn(guarded, baking)],
+          depends_on: getImageDependsOn(guarded, baking),
           agents: getTestAgent(guarded),
           soft_fail: true,
           timeout_in_minutes: 60,

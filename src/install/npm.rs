@@ -1036,8 +1036,9 @@ pub struct NpmPackage {
     pub(crate) last_modified: SemverString,
     pub(crate) etag: SemverString,
 
-    /// "modified" in the JSON
-    pub(crate) modified: SemverString,
+    /// Older builds wrote the manifest's top-level "modified" here, and nothing read it.
+    /// Remove the slot only together with a new cache version: it shifts every later field.
+    pub(crate) _reserved_modified: [u8; 8],
     pub(crate) public_max_age: u32,
     // Explicit, because `impl_pod!` below rejects implicit padding.
     pub(crate) _padding_after_max_age: [u8; 4],
@@ -1555,7 +1556,7 @@ pub mod package_manifest {
                 && pkg.dist_tags.versions.is_within(versions)
                 && pkg.versions_buf.is_within(versions)
                 && pkg.string_lists_buf.is_within(external_strings)
-                && [pkg.last_modified, pkg.etag, pkg.modified, pkg.name.value]
+                && [pkg.last_modified, pkg.etag, pkg.name.value]
                     .iter()
                     .all(string);
             if !is_in_bounds {
@@ -2343,8 +2344,9 @@ impl PackageManifest {
         };
 
         if PackageManager::verbose_install() {
-            if let Some(name_q) = json.as_property(b"name") {
-                let received_name = name_q.expr.as_utf8_string_literal()?;
+            if let Some(name_q) = json.as_property(b"name")
+                && let Some(received_name) = name_q.expr.as_utf8_string_literal()
+            {
                 // If this manifest is coming from the default registry, make sure it's the expected one. If it's not
                 // from the default registry we don't check because the registry might have a different name in the manifest.
                 // https://github.com/oven-sh/bun/issues/4925
@@ -2361,11 +2363,6 @@ impl PackageManifest {
         }
 
         string_builder.count(expected_name);
-
-        if let Some(name_q) = json.as_property(b"modified") {
-            let field = name_q.expr.as_utf8_string_literal()?;
-            string_builder.count(field);
-        }
 
         let mut release_versions_len: usize = 0;
         let mut pre_versions_len: usize = 0;
@@ -3215,11 +3212,6 @@ impl PackageManifest {
 
         if !etag.is_empty() {
             result.pkg.etag = string_builder.append::<SemverString>(etag);
-        }
-
-        if let Some(name_q) = json.as_property(b"modified") {
-            let field = name_q.expr.as_utf8_string_literal()?;
-            result.pkg.modified = string_builder.append::<SemverString>(field);
         }
 
         result.pkg.releases.keys = VersionSlice::init(

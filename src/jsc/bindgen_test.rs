@@ -19,8 +19,8 @@ use crate::generated_bindgen::bindgen_test::{
     js_TestRefCounted, js_TestRefCountedNote, js_TestShape, js_TestSquare,
 };
 use crate::{
-    JSArray, JSAtomString, JSGlobalObject, JSObject, JSString, JSValue, JsCell, JsClass, JsRef,
-    JsResult, WrapperGuard,
+    JSArray, JSAtomString, JSGlobalObject, JSObject, JSString, JSValue, JsClass, JsRef, JsResult,
+    WrapperGuard,
 };
 use bun_core::strings::CodeUnits;
 use bun_ptr::RefPtr;
@@ -568,7 +568,7 @@ pub(crate) struct TestRefCounted {
     ref_count: Cell<u32>,
     value: Cell<i32>,
     finalized: Cell<bool>,
-    pub(crate) this_value: JsCell<JsRef>,
+    pub(crate) this_value: JsRef,
 }
 
 impl Drop for TestRefCounted {
@@ -579,7 +579,7 @@ impl Drop for TestRefCounted {
 
 impl TestRefCounted {
     pub(crate) fn finalize(&self) {
-        self.finalized.set(self.this_value.get().is_finalized());
+        self.finalized.set(self.this_value.is_finalized());
     }
 
     pub(crate) fn constructor(value: i32) -> RefPtr<Self> {
@@ -588,7 +588,7 @@ impl TestRefCounted {
             ref_count: Cell::new(1),
             value: Cell::new(value),
             finalized: Cell::new(false),
-            this_value: JsCell::new(JsRef::empty()),
+            this_value: JsRef::empty(),
         })
     }
 
@@ -654,7 +654,7 @@ impl TestRefCounted {
     }
 
     pub(crate) fn kept_object(_: &JsHeap<'_>) -> JSValue {
-        KEPT.with_borrow(|kept| Some(kept.as_ref()?.this_value.get().get()))
+        KEPT.with_borrow(|kept| Some(kept.as_ref()?.this_value.get_or_undefined()))
             .unwrap_or(JSValue::NULL)
     }
 

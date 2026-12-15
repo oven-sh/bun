@@ -1,5 +1,3 @@
-use bun_alloc::AllocError;
-
 use crate::autolinks::is_list_bullet;
 use crate::compat;
 use crate::parser::{self, BlockHeader, Parser};
@@ -53,7 +51,7 @@ impl Parser<'_> {
         end.unwrap_or(0)
     }
 
-    pub(crate) fn push_container(&mut self, c: &Container) -> Result<(), AllocError> {
+    pub(crate) fn push_container(&mut self, c: &Container) {
         if (self.n_containers as usize) >= self.containers.len() {
             self.containers.push(*c);
         } else {
@@ -68,7 +66,6 @@ impl Parser<'_> {
         }
 
         self.n_containers += 1;
-        Ok(())
     }
 
     pub(crate) fn push_container_block(
@@ -115,7 +112,7 @@ impl Parser<'_> {
                 let label = self.normalize_label(
                     &self.text[mark.0 as usize + 2..(mark.1 as usize).saturating_sub(2)],
                 );
-                let _ = self.footnote_labels.insert(&label);
+                self.footnote_labels.insert(&label);
                 self.push_container_block(
                     BlockType::Quote,
                     0,

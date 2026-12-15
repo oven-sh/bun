@@ -1,6 +1,6 @@
 //! Publishes a `fetch()` to the `undici:*` channels of `node:diagnostics_channel`. See `internal/undici_channels.ts`.
 
-use core::cell::{Cell, OnceCell};
+use core::cell::OnceCell;
 use core::net::SocketAddr;
 use std::borrow::Cow;
 
@@ -42,7 +42,7 @@ pub(crate) struct FetchTrace {
 }
 
 struct TracedFailure {
-    error: Cell<StrongOptional>,
+    error: StrongOptional,
     is_abort: bool,
 }
 
@@ -105,7 +105,7 @@ impl FetchTrace {
     /// The first one counts.
     pub(crate) fn remember_error(&self, global: &JSGlobalObject, error: JSValue, is_abort: bool) {
         self.failure.get_or_init(|| TracedFailure {
-            error: Cell::new(StrongOptional::create(error, global)),
+            error: StrongOptional::create(error, global),
             is_abort,
         });
     }

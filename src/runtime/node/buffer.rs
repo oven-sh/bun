@@ -41,16 +41,13 @@ mod _impl {
             // `ALLOW_PARTIAL_WRITE = true`: Node's `Fill` (node_buffer.cc) copies
             // `min(encodedLength, fillLength)` raw bytes of the encoding, so the
             // repeat loop below always doubles a seed equal to the full encoding.
-            let result = match str.code_units() {
+            let written = match str.code_units() {
                 CodeUnits::U16(s) => dispatch_encoding!(encoding, {
                     Encoding::Ucs2 => encoder::write_u16::<{ Encoding::Utf16le as u8 }, true>(s, buf),
                 }, |E| encoder::write_u16::<E, true>(s, buf)),
                 CodeUnits::U8(s) => dispatch_encoding!(encoding, {
                     Encoding::Ucs2 => encoder::write_u8::<{ Encoding::Utf16le as u8 }, true>(s, buf),
                 }, |E| encoder::write_u8::<E, true>(s, buf)),
-            };
-            let Ok(written) = result else {
-                return false;
             };
 
             if written == 0 && !str.is_empty() {

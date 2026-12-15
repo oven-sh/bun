@@ -1,4 +1,3 @@
-use bun_alloc::AllocError;
 use bun_paths::{OSPath, OSPathSlice};
 #[cfg(not(windows))]
 use bun_sys::FdDirExt;
@@ -17,8 +16,8 @@ impl Hardlinker {
         src: OSPath,
         dest: OSPath,
         skip_dirnames: &[&OSPathSlice],
-    ) -> Result<Hardlinker, AllocError> {
-        Ok(Hardlinker {
+    ) -> Hardlinker {
+        Hardlinker {
             src,
             dest,
             walker: {
@@ -27,11 +26,11 @@ impl Hardlinker {
                     // bun.default_allocator dropped — global mimalloc
                     &[],
                     skip_dirnames,
-                )?;
+                );
                 w.resolve_unknown_entry_types = true;
                 w
             },
-        })
+        }
     }
 
     pub(crate) fn link(&mut self) -> sys::Result<()> {

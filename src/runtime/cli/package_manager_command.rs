@@ -153,7 +153,7 @@ impl PackageManagerCommand {
     }
 
     #[cold]
-    pub(crate) fn print_hash(log: &bun_ast::Log, file: &File) -> crate::Result<()> {
+    pub(crate) fn print_hash(log: &bun_ast::Log, file: &File) {
         let bytes = match file.read_to_end() {
             Ok(bytes) => bytes,
             Err(err) => {
@@ -169,7 +169,7 @@ impl PackageManagerCommand {
         Output::flush();
         {
             let _unbuffered = Output::disable_buffering_scope();
-            Output::writer().print(format_args!("{}", lockfile.fmt_meta_hash()))?;
+            Output::writer().print(format_args!("{}", lockfile.fmt_meta_hash()));
         }
         Global::exit(0);
     }
@@ -296,10 +296,10 @@ impl PackageManagerCommand {
         }
 
         if strings::eql_comptime(subcommand, b"scan") {
-            ScanCommand::exec_with_manager(pm, &cwd)?;
+            ScanCommand::exec_with_manager(pm, &cwd);
             Global::exit(0);
         } else if strings::eql_comptime(subcommand, b"pack") {
-            PackCommand::exec_with_manager(ctx, pm, &cwd)?;
+            PackCommand::exec_with_manager(ctx, pm, &cwd);
             Global::exit(0);
         } else if strings::eql_comptime(subcommand, b"whoami") {
             let username = match Npm::whoami(pm) {
@@ -376,12 +376,12 @@ impl PackageManagerCommand {
             if !strings::eql_comptime(subcommand, b"hash-print") {
                 let _ = pm
                     .lockfile
-                    .has_meta_hash_changed(print_string, pm.lockfile.packages.len())?;
+                    .has_meta_hash_changed(print_string, pm.lockfile.packages.len());
             }
             if !print_string {
                 Output::flush();
                 let _unbuffered = Output::disable_buffering_scope();
-                Output::writer().print(format_args!("{}", pm.lockfile.fmt_meta_hash()))?;
+                Output::writer().print(format_args!("{}", pm.lockfile.fmt_meta_hash()));
             }
             Global::exit(0);
         } else if strings::eql_comptime(subcommand, b"cache") {
@@ -415,7 +415,7 @@ impl PackageManagerCommand {
                 // `~/.bunfig.toml` is honored because a project can't write to it. `~/.npmrc`
                 // isn't, because its `cache` setting is npm's cache, which Bun shouldn't delete.
                 let mut process_env = bun_dotenv::Loader::init();
-                process_env.load_process()?;
+                process_env.load_process();
                 let user_cache_dir = match cli.cache_dir {
                     Some(_) => None,
                     None => (bun_bunfig::arguments::load_user_install_section().ok())
@@ -605,10 +605,10 @@ impl PackageManagerCommand {
                 Ok(p) => &p[..],
                 Err(err) => Self::crash_getting_cache_directory(err),
             };
-            let _ = Output::writer().write_all(outpath);
+            Output::writer().write_all(outpath);
             Global::exit(0);
         } else if strings::eql_comptime(subcommand, b"default-trusted") {
-            DefaultTrustedCommand::exec()?;
+            DefaultTrustedCommand::exec();
             Global::exit(0);
         } else if strings::eql_comptime(subcommand, b"untrusted") {
             UntrustedCommand::exec(pm)?;
@@ -691,7 +691,7 @@ impl PackageManagerCommand {
             let mut installed_count: usize = 0;
 
             let mut directories: Vec<NodeModulesFolder> = Vec::new();
-            while let Some(node_modules) = iterator.next(None) {
+            while let Some(node_modules) = iterator.next() {
                 let dir = node_modules.relative_path.as_bytes();
                 let mut dependencies = node_modules.dependencies.to_vec();
                 dependencies.retain(|&dep_id| {
@@ -839,7 +839,7 @@ impl PackageManagerCommand {
             PmDiffCommand::exec(pm, positionals, &cli.diff_args, diff_flags, &cwd)?;
             Global::exit(0);
         } else if strings::eql_comptime(subcommand, b"licenses") {
-            PmLicensesCommand::exec(pm, positionals, &cwd, licenses_flags)?;
+            PmLicensesCommand::exec(pm, positionals, &cwd, licenses_flags);
             Global::exit(0);
         } else if strings::eql_comptime(subcommand, b"pkg") {
             PmPkgCommand::exec(&&mut *ctx, pm, positionals, &cwd)?;

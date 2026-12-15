@@ -1,4 +1,4 @@
-use core::cell::Cell;
+use core::cell::{Cell, OnceCell};
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 use std::collections::VecDeque;
@@ -207,7 +207,7 @@ use crate::resolvers::folder_resolver::{
 use bun_install::lockfile::{self, Lockfile};
 use bun_install::{
     DependencyID, NetworkTask, PackageID, PackageManifestMap, PackageNameAndVersionHash,
-    PackageNameHash, PatchTask, PreinstallState, TaskCallbackContext, initialize_store,
+    PackageNameHash, PatchTask, TaskCallbackContext, initialize_store,
 };
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -554,8 +554,8 @@ pub struct PackageManager {
     pub(crate) git_tasks: VecDeque<Unique<Task::Task>>,
     /// Git tasks whose `git_runner::GitSubprocess` is alive.
     pub(crate) running_git_tasks: AtomicU32,
-    /// Set by the first git task.
-    pub(crate) git_env: bun_ptr::JsCell<Option<crate::repository::GitEnv>>,
+    /// Set when `GitEnv::CONFIG_QUERY` exits.
+    pub(crate) git_env: OnceCell<crate::repository::GitEnv>,
     pub(crate) appended_task_packages: AppendedTaskPackageMap,
 
     pub(crate) network_dedupe_map: crate::network_task::DedupeMap,
@@ -586,7 +586,7 @@ pub struct PackageManager {
     pub lockfile: Box<Lockfile>, // OWNED
 
     pub options: Options,
-    pub(crate) preinstall_state: Vec<PreinstallState>,
+    pub(crate) preinstall_state: package_manager_lifecycle::PreinstallStates,
     pub(crate) postinstall_optimizer: crate::postinstall_optimizer::List,
 
     pub(crate) global_link_dir: Option<bun_sys::Dir>,
@@ -1044,7 +1044,7 @@ impl PackageManager {
         Global::exit(1);
     }
 
-    pub(crate) fn crash(&mut self) -> ! {
+    pub(crate) fn crash(&self) -> ! {
         if self.options.log_level != package_manager_options::LogLevel::Silent {
             let _ = self.log.print(Output::error_writer());
         }
@@ -1060,12 +1060,11 @@ impl PackageManager {
         false
     }
 
-    pub(crate) fn configure_env_for_scripts(&mut self) -> Result<(), Error> {
+    pub(crate) fn configure_env_for_scripts(&mut self) {
         if !self.has_configured_env_for_scripts {
-            configure_env_for_scripts_run(self)?;
+            configure_env_for_scripts_run(self);
             self.has_configured_env_for_scripts = true;
         }
-        Ok(())
     }
 
     /// The proxy settings in the environment.
@@ -1122,10 +1121,14 @@ impl PackageManager {
                 parked.wait(wakes);
                 continue;
             }
-            // No task reads it. It lets `self` escape, because exit handlers write to the manager.
-            let ctx = core::ptr::from_mut(self).cast::<c_void>();
-            self.event_loop.tick(ctx);
+            self.tick();
         }
+    }
+
+    pub(crate) fn tick(&mut self) {
+        // No task reads it. It lets `self` escape, because exit handlers write to the manager.
+        let ctx = core::ptr::from_mut(self).cast::<c_void>();
+        self.event_loop.tick(ctx);
     }
 
     pub(crate) fn ensure_temp_node_gyp_script(&mut self) -> Result<(), Error> {
@@ -1169,21 +1172,19 @@ impl PackageManager {
 // run-once wrappers
 // ──────────────────────────────────────────────────────────────────────────
 
-fn configure_env_for_scripts_run(this: &mut PackageManager) -> Result<(), Error> {
+fn configure_env_for_scripts_run(this: &mut PackageManager) {
     RunCommand::seed_script_env(this.env_mut());
 
     // Overwritten like npm does: an outer `bun run` in another project may have left a stale value.
     (this.env_mut().map).put(
         b"npm_config_local_prefix",
         FileSystem::get().top_level_dir(),
-    )?;
+    );
 
-    let init_cwd_entry = this.env_mut().map.get_or_put_without_value(b"INIT_CWD")?;
-    if !init_cwd_entry.found_existing {
-        *init_cwd_entry.value_ptr = dot_env::HashTableValue {
-            value: Box::<[u8]>::from(without_trailing_sep(FileSystem::get().top_level_dir())),
-        };
-    }
+    this.env_mut().map.put_default(
+        b"INIT_CWD",
+        without_trailing_sep(FileSystem::get().top_level_dir()),
+    );
 
     // The resolver-tier
     // `FileSystem` mirrors `bun_paths::fs::FileSystem` for `top_level_dir`.
@@ -1199,16 +1200,14 @@ fn configure_env_for_scripts_run(this: &mut PackageManager) -> Result<(), Error>
             if !env.has(b"JOBS") {
                 let mut int_buf = bun_core::fmt::ItoaBuf::new();
                 let jobs_str = bun_core::fmt::itoa(&mut int_buf, thread_count);
-                env.map
-                    .put_alloc_value(b"JOBS", jobs_str)
-                    .expect("unreachable");
+                env.map.put_alloc_value(b"JOBS", jobs_str);
             }
         }
     }
 
     {
         if let Some(node_path) = this.env_mut().get_node_path(paths_fs) {
-            let _ = this.env_mut().load_node_js_config(paths_fs, &node_path)?;
+            let _ = this.env_mut().load_node_js_config(paths_fs, &node_path);
         } else {
             'brk: {
                 let current_path = this.env().get(b"PATH").unwrap_or(b"");
@@ -1220,14 +1219,13 @@ fn configure_env_for_scripts_run(this: &mut PackageManager) -> Result<(), Error>
                 {
                     break 'brk;
                 }
-                this.env_mut().map.put(b"PATH", &path_var)?;
-                let _ = this.env_mut().load_node_js_config(paths_fs, bun_path)?;
+                this.env_mut().map.put(b"PATH", &path_var);
+                let _ = this.env_mut().load_node_js_config(paths_fs, bun_path);
             }
         }
     }
 
-    package_manager_lifecycle::resolve_bin_dirs_in_path(this.env_mut())?;
-    Ok(())
+    package_manager_lifecycle::resolve_bin_dirs_in_path(this.env_mut());
 }
 
 static ENSURE_TEMP_NODE_GYP_SCRIPT_ONCE: AtomicBool = AtomicBool::new(false);
@@ -1347,16 +1345,16 @@ fn ensure_temp_node_gyp_script_run(manager: &mut PackageManager) -> Result<(), E
     let mut path_var: Vec<u8> =
         Vec::with_capacity(existing_path.len() + 1 + node_gyp_abs_dir.len());
     path_var.extend_from_slice(existing_path);
-    if !existing_path.is_empty() && existing_path[existing_path.len() - 1] != DELIMITER {
+    if existing_path.last().is_some_and(|&it| it != DELIMITER) {
         path_var.push(DELIMITER);
     }
     path_var.extend_from_slice(&node_gyp_abs_dir);
-    manager.env_mut().map.put(b"PATH", &path_var)?;
+    manager.env_mut().map.put(b"PATH", &path_var);
 
     manager
         .env_mut()
         .map
-        .put_alloc_key_and_value(b"BUN_WHICH_IGNORE_CWD", &node_gyp_abs_dir)?;
+        .put_alloc_key_and_value(b"BUN_WHICH_IGNORE_CWD", &node_gyp_abs_dir);
 
     Ok(())
 }
@@ -1502,7 +1500,7 @@ fn allocate_package_manager(
         wr!(git_commits, GitCommitMap::default());
         wr!(git_tasks, VecDeque::new());
         wr!(running_git_tasks, AtomicU32::new(0));
-        wr!(git_env, bun_ptr::JsCell::new(None));
+        wr!(git_env, OnceCell::new());
         wr!(appended_task_packages, AppendedTaskPackageMap::default());
         wr!(network_dedupe_map, Default::default());
         wr!(network_tarball_batch, Vec::new());
@@ -1516,7 +1514,7 @@ fn allocate_package_manager(
         wr!(has_configured_env_for_scripts, false);
         wr!(root_lifecycle_scripts, None);
         wr!(node_gyp_tempdir_name, Box::default());
-        wr!(preinstall_state, Vec::new());
+        wr!(preinstall_state, Default::default());
         wr!(postinstall_optimizer, Default::default());
         wr!(global_link_dir, None);
         wr!(global_dir, None);
@@ -1746,23 +1744,20 @@ fn env_ignores_scripts(env: &dot_env::Loader) -> bool {
 /// Returns true if the configuration makes `bun install` in `cwd`, the working directory, skip
 /// lifecycle scripts even without `--ignore-scripts`. This is for `bun create`, which has no
 /// `PackageManager`. It resets the AST store.
-pub fn config_ignores_scripts(
-    ctx: Command::Context,
-    env: &dot_env::Loader,
-    cwd: &[u8],
-) -> Result<bool, Error> {
+#[must_use]
+pub fn config_ignores_scripts(ctx: Command::Context, env: &dot_env::Loader, cwd: &[u8]) -> bool {
     bun_bunfig::arguments::load_config(
         bun_options_types::command_tag::Tag::InstallCommand,
         None,
         ctx,
-    )?;
+    );
     if env_ignores_scripts(env) {
-        return Ok(true);
+        return true;
     }
     let no_bunfig = Api::BunInstall::default();
     let bunfig = ctx.install.as_deref().unwrap_or(&no_bunfig);
     if let Some(ignore_scripts) = bunfig.ignore_scripts {
-        return Ok(ignore_scripts);
+        return ignore_scripts;
     }
     initialize_store();
     let npmrc = load_npmrc_files(
@@ -1772,7 +1767,7 @@ pub fn config_ignores_scripts(
         &mut core::iter::once(bun_core::zstr!(".npmrc")),
         ini::NpmrcDiagnostics::Discard,
     );
-    Ok(npmrc.ignore_scripts.unwrap_or(false))
+    npmrc.ignore_scripts.unwrap_or(false)
 }
 
 /// Returns the cache directory set in the user's own `.bunfig.toml`, or else in their `.npmrc`.
@@ -1893,7 +1888,7 @@ fn path_as_typed(dir: &[u8]) -> Option<&'static [u8]> {
     let pwd = bun_core::env_var::PWD.platform_get()?;
     let typed = without_trailing_sep(pwd).strip_suffix(below_dir)?;
     if typed == dir
-        || !(below_dir.is_empty() || below_dir[0] == b'/')
+        || !matches!(below_dir.first(), None | Some(b'/'))
         || !bun_paths::is_absolute(typed)
         || strings::split_any(&typed[1..], b"/").any(|part| matches!(part, b"" | b"." | b".."))
     {
@@ -2147,7 +2142,7 @@ pub fn init(
     env.quiet_loaded_files = !cli.log_level.is_verbose();
     if !cli.env_files.is_empty() {
         // Load these before the cwd changes, because their paths are relative to it.
-        env.load_process()?;
+        env.load_process();
         env.load(
             &dot_env::DirEntryKeys(Vec::new()),
             cli.env_files,
@@ -2161,7 +2156,7 @@ pub fn init(
     if cli.global {
         // `globalDir` is only read from the user's own bunfig or from the `--config` file.
         if cli.config.is_some() {
-            bun_bunfig::arguments::load_config(CONFIG_TAG, cli.config, ctx)?;
+            bun_bunfig::arguments::load_config(CONFIG_TAG, cli.config, ctx);
         } else {
             bun_bunfig::arguments::load_global_bunfig(CONFIG_TAG, ctx);
         }
@@ -2330,7 +2325,7 @@ pub fn init(
     // `loadConfig` was moved down into `bun_bunfig`
     // (MOVE_DOWN b0) so install can call it directly — no fn-pointer hook.
     if !(cli.global && cli.config.is_some()) {
-        bun_bunfig::arguments::load_config(CONFIG_TAG, cli.config, ctx)?;
+        bun_bunfig::arguments::load_config(CONFIG_TAG, cli.config, ctx);
     }
     // Not from the fd's real path, so that relative paths never cross drives.
     let root_package_json_path =
@@ -2348,7 +2343,7 @@ pub fn init(
     // `*EntriesOption` slot.
     let entries_option = fs.read_directory(top_level_dir, 0, true)?.try_entries()?;
 
-    env.load_process()?;
+    env.load_process();
     // This is read before the project's `.env` files are loaded, so they cannot set it.
     let env_ignores_scripts = env_ignores_scripts(env);
     if cli.env_files.is_empty() && !cli.no_env_file && !ctx.args.disable_default_env_files {
@@ -2457,7 +2452,7 @@ pub fn init(
                 abs_path: normalized.as_bytes().into(),
                 resolution: FolderResolution::PackageId(0),
             },
-        )?;
+        );
     }
 
     {

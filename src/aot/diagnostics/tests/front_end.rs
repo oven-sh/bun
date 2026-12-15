@@ -29,7 +29,7 @@ fn find_expr(hir: &File<'_>, is_wanted: impl Fn(&ExprKind) -> bool) -> ExprId {
 
 fn bind(files: &[(&str, &str)]) -> Log {
     with_loaded_build(files, &default_settings(), |build, loaded| {
-        assert!(build.bind_modules(loaded).is_ok());
+        build.bind_modules(loaded);
         written(take_diagnostics(build))
     })
 }

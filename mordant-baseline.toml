@@ -96,7 +96,7 @@
 "duplicate_body:src/js_parser/parse/parse_suffix.rs" = 3
 "enum_collapsed_to_bool:src/js_parser/scan/scan_imports.rs" = 1
 "field_valid_only_when:src/js_parser/p.rs" = 1
-"field_valid_only_when:src/js_parser/parser.rs" = 4
+"field_valid_only_when:src/js_parser/parser.rs" = 3
 
 [bun_js_printer]
 "bare_bool_args:src/js_printer/lib.rs" = 1
@@ -185,7 +185,6 @@
 [bun_sourcemap]
 "bound_checked_only_in_debug:src/sourcemap/Chunk.rs" = 3
 "bound_checked_only_in_debug:src/sourcemap/InternalSourceMap.rs" = 1
-"field_valid_only_when:src/sourcemap/Chunk.rs" = 1
 "field_valid_only_when:src/sourcemap/lib.rs" = 1
 
 [bun_spawn]

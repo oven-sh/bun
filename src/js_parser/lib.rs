@@ -5,6 +5,7 @@
 //! `StoreSlice<T>` / `StoreStr` here. A future refactor could thread a
 //! crate-wide `'bump` and rewrite these to `&'bump [T]` / `&'bump mut [T]`.
 
+#![forbid(unsafe_code)]
 #![feature(adt_const_params)]
 
 pub mod error;
@@ -476,21 +477,16 @@ pub mod defines {
             crate::defines_table::lookup_pure_global_identifier(name).map(|v| v.value())
         }
 
-        pub fn insert_from_iterator<'a, I>(&mut self, iter: I) -> Result<(), bun_alloc::AllocError>
+        pub fn insert_from_iterator<'a, I>(&mut self, iter: I)
         where
             I: Iterator<Item = (&'a [u8], &'a DefineData)>,
         {
             for (key, value) in iter {
-                self.insert(key, value.clone())?;
+                self.insert(key, value.clone());
             }
-            Ok(())
         }
 
-        pub fn insert(
-            &mut self,
-            key: &[u8],
-            value: DefineData,
-        ) -> Result<(), bun_alloc::AllocError> {
+        pub fn insert(&mut self, key: &[u8], value: DefineData) {
             // If it has a dot, then it's a DotDefine. e.g. process.env.NODE_ENV
             if let Some(last_dot) = strings::last_index_of_char(key, b'.') {
                 let tail = &key[last_dot + 1..key.len()];
@@ -507,11 +503,11 @@ pub mod defines {
                     for part in existing.iter_mut() {
                         if are_parts_equal(&part.parts, &parts) {
                             part.data = DefineData::merge(&part.data, value);
-                            return Ok(());
+                            return;
                         }
                     }
                     existing.push(DotDefine { data: value, parts });
-                    return Ok(());
+                    return;
                 }
 
                 self.dots
@@ -520,7 +516,6 @@ pub mod defines {
                 // e.g. IS_BROWSER
                 self.identifiers.put_assume_capacity(key, value);
             }
-            Ok(())
         }
     }
 

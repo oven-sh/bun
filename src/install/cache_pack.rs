@@ -417,7 +417,7 @@ fn pack_entry(
     w.hasher = Wyhash::init(0);
     w.hasher.update(name.as_bytes());
 
-    let mut walker = bun_core::handle_oom(walker_skippable::walk(dir.fd(), &[], &[]));
+    let mut walker = walker_skippable::walk(dir.fd(), &[], &[]);
     walker.resolve_unknown_entry_types = true;
     #[cfg(unix)]
     let mut target_buf = bun_paths::path_buffer_pool::get();

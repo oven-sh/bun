@@ -61,7 +61,7 @@ fn validate_protocols(protocols: &[BunString]) -> Result<(), Refusal> {
     }
     let mut seen = CaseInsensitiveAsciiStringArrayHashMap::<()>::default();
     for protocol in protocols {
-        if bun_core::handle_oom(seen.get_or_put(&protocol.to_utf8())).found_existing {
+        if seen.insert(&protocol.to_utf8(), ()).is_some() {
             let protocol = escape_protocol(protocol);
             return Err(format!(
                 "WebSocket protocols contain duplicates: '{protocol}'"

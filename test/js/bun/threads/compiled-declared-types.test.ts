@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { join } from "node:path";
+import { badSchedules, compiled, run as runWithSchedule } from "./schedules";
 
 const fixture = join(import.meta.dir, "compiled-declared-types-fixture.ts");
 
@@ -62,6 +63,26 @@ test.concurrent.each(["constructor", "getter"])(
   },
   120_000,
 );
+
+describe("no write is lost while a field leaves its slot", () => {
+  const command = compiled("compiled-declared-types-atomics-fixture.ts");
+
+  test.each(["compareExchange", "exchange", "add", "sub"])("by Atomics.%s() on an optional field", async name => {
+    const { stdout, stderr, exitCode } = await runWith({ BUN_JSC_logGC: "1" }, ...command(), name);
+    expect({ stdout, exitCode }).toEqual({ stdout: "done\n", exitCode: 0 });
+    // It stops the other threads, but only at first.
+    expect(stderr.split("one stopped the others").length - 1).toBeWithin(1, 400);
+  });
+
+  test.concurrent.each(["storesAtomically", "assigns", "defines", "assignsThroughProxy", "assignsThroughContext"])(
+    "in the var of a context that %s",
+    async name => {
+      const result = await runWithSchedule([...command(), name], badSchedules["on one core"]);
+      expect(result).toEqual({ stdout: "done\n", stderr: "", exitCode: 0 });
+    },
+    120_000,
+  );
+});
 
 describe.each([
   ["as analyzed", []],

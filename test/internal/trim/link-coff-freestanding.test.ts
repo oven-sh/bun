@@ -1,6 +1,6 @@
 import { trimExecutable } from "bun:internal-for-testing";
-import { describe, expect, setDefaultTimeout, test } from "bun:test";
-import { isCI, tempDir } from "harness";
+import { describe, expect, setDefaultTimeout, test, type TestContext } from "bun:test";
+import { isCI, isMusl, tempDir } from "harness";
 import { existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { BuildError } from "../../../scripts/build/error.ts";
@@ -91,6 +91,12 @@ for (const machine of machines) {
   if (reason !== undefined) skipNotice(testFile, `${reason}: the cases for ${machine} do not run`);
 }
 
+// For a case that finds only as it runs that it cannot go on: the runner reports it as skipped, not as passed.
+function skipCase(skip: TestContext["skip"], reason: string): never {
+  skipNotice(testFile, reason);
+  return skip(reason);
+}
+
 // A size is the compiler's: it reads # in what a link prints and in its review files. The minimum of a feature is the case's.
 const withoutSizes = (text: string) =>
   text.replace(/(?<= (?:Abort|Throw|Return\w+) )\d+|\d+(?= bytes\))|(?<!minimum of )\b\d+\.\d\d(?= MB)/g, "#");
@@ -159,6 +165,8 @@ const plainLink = async (folder: string, options: LinkOptions = {}) =>
 
 describe.concurrent.each(machines)("a trimmable link with lld-link and no library, for %s", machine => {
   const testLink = test.skipIf(freestandingSkipReasons[machine] !== undefined);
+  // Its callback gets the context of the test, for skipCase().
+  const testLinkWithContext = test.extend({}).skipIf(freestandingSkipReasons[machine] !== undefined);
   const optionsWith = (more: LinkOptions = {}): LinkOptions => ({ machine, isFreestanding: true, ...more });
   const sources = freestandingSources();
   // Where the size of the feature's code decides nothing.
@@ -1145,25 +1153,21 @@ __asm__(".section .rdata$note,\"dr\",associative,parent\n.quad feature_noted\n.t
       "asked_for.c": whatCoreAsksFor,
     });
 
-    async function compileRustInputs(folder: string): Promise<LinkOptions | undefined> {
+    async function compileRustInputs(folder: string, skip: TestContext["skip"]): Promise<LinkOptions> {
       const target = triple(machine);
       const crate = rustc === null ? undefined : await buildGuardCrate(folder, rustc, target);
       if (crate === undefined) {
-        skipNotice(
-          testFile,
-          `rustc is not on PATH or cannot build the guard crate for ${target}: the cases in Rust do not run`,
-        );
-        return undefined;
+        const reason = `rustc is not on PATH or cannot build the guard crate for ${target}`;
+        return skipCase(skip, `${reason}: the cases in Rust do not run`);
       }
       const library = await compileRust(folder, rustc!, crate, "toy.rs", { target });
       return optionsWith({ objects: ["feature_code", "embedder", "main", "asked_for"], inputs: [library] });
     }
 
-    testLink("mark the functions they call, and bring the one state", async () => {
+    testLinkWithContext("mark the functions they call, and bring the one state", async ({ skip }) => {
       using dir = tempDir("trim-coff-freestanding-rust", rustFiles(rustSource));
       const folder = String(dir);
-      const options = await compileRustInputs(folder);
-      if (options === undefined) return;
+      const options = await compileRustInputs(folder, skip);
       const { executable, symbols, featuresAt } = await linked(folder, options);
       expect(readPe(executable).sections.filter(({ name }) => name === ".bunfeat")).toHaveLength(1);
       for (const name of ["rust_aborts", "rust_defaults", "rust_throws"]) {
@@ -1173,17 +1177,16 @@ __asm__(".section .rdata$note,\"dr\",associative,parent\n.quad feature_noted\n.t
       }
     });
 
-    testLink("fail the link on an entry point that is always inlined", async () => {
+    testLinkWithContext("fail the link on an entry point that is always inlined", async ({ skip }) => {
       const alwaysInlined = rustSource.replace("#[inline(never)]\nfn rust_aborts", "#[inline(always)]\nfn rust_aborts");
       expect(alwaysInlined).not.toBe(rustSource);
       using dir = tempDir("trim-coff-freestanding-rust", rustFiles(alwaysInlined));
       const folder = String(dir);
-      const options = await compileRustInputs(folder);
-      if (options !== undefined)
-        expectLinkFailure(folder, output, await wrapped(folder, options), [
-          "GuardWithoutReference: the guard in rust_call_abort (",
-          `an entry point of ${Extra}: the compiler inlined it, so nothing can be cut`,
-        ]);
+      const options = await compileRustInputs(folder, skip);
+      expectLinkFailure(folder, output, await wrapped(folder, options), [
+        "GuardWithoutReference: the guard in rust_call_abort (",
+        `an entry point of ${Extra}: the compiler inlined it, so nothing can be cut`,
+      ]);
     });
   });
 
@@ -1278,9 +1281,9 @@ extern "C" int unreferenced(int x) { return GUARDED(Extra, entered, x); }
       expect(graph.isRoot[node]).toBe(1);
     });
 
-    testLink(
+    testLinkWithContext(
       "resolves the record of a dropped copy to the selected copy, counts a dead guard, and makes no node for a record",
-      async () => {
+      async ({ skip }) => {
         using dir = tempDir("trim-coff-freestanding-reader", inlineGuardFiles);
         const folder = String(dir);
         const command = await plainLink(folder, inlineGuardOptions);
@@ -1296,14 +1299,16 @@ extern "C" int unreferenced(int x) { return GUARDED(Extra, entered, x); }
         });
         expect(entryPoints).toHaveLength(1);
         if (objcopy === null)
-          return skipNotice(testFile, "llvm-objcopy is not on PATH: the link without records does not run");
+          return skipCase(skip, "llvm-objcopy is not on PATH: the link without records does not run");
         for (const name of inlineGuardOptions.objects!) {
           const removal = await run([objcopy, `--remove-section=${coffRecordSectionName}`, `${name}.obj`], folder);
           expect(removal).toEqual(cleanExit);
         }
-        // Without stderr: the clang-cl of Alpine warns there about a flag of its own configuration.
-        const { stdout, exitCode } = await run(command, folder);
-        expect({ stdout, exitCode }).toEqual({ stdout: "", exitCode: 0 });
+        const relinked = await run(command, folder);
+        // The clang-cl of Alpine warns about a flag of its own configuration.
+        const itsOwnFlag = /^clang-cl: warning: .*'-fstack-clash-protection'.*\n/;
+        const stderr = isMusl ? relinked.stderr.replace(itsOwnFlag, "") : relinked.stderr;
+        expect({ ...relinked, stderr }).toEqual(cleanExit);
         const withoutRecords = readLink(folder);
         expect(withoutRecords.recordSections).toEqual([]);
         expect(withoutRecords.graph.count).toBe(reading.graph.count);

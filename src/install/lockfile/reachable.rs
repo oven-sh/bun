@@ -204,7 +204,7 @@ pub(crate) struct PeerProviders {
     /// installed like one of the project's regular dependencies. An `npm:` alias of a package with
     /// a different name doesn't provide. See `enqueue::alias_of_every_dependent`.
     provides: Vec<(PackageNameHash, PackageID)>,
-    /// What the regular dependencies resolve to. Hoisting rebinds peers, so following them would
+    /// The packages that regular dependencies resolve to. Hoisting rebinds peers, so following them would
     /// make the result depend on when this is called.
     below: Vec<PackageID>,
     /// The part of `below` that belongs to each package.
@@ -241,9 +241,11 @@ impl PeerProviders {
                 let (dep, target) = (&deps[row], resolutions[row]);
                 let is_provider = if dep.behavior.is_peer() {
                     is_project && !dep.behavior.is_optional_peer()
-                } else {
+                } else if let Some(&name_hash) = names.get(target as usize) {
                     below.push(target);
-                    names.get(target as usize) == Some(&dep.name_hash)
+                    name_hash == dep.name_hash
+                } else {
+                    false
                 };
                 if is_provider {
                     provides.push((dep.name_hash, owner as PackageID));
@@ -288,7 +290,8 @@ impl PeerProviders {
     fn mark_below(&self, seen: &mut DynamicBitSet, stack: &mut Vec<PackageID>) {
         while let Some(id) = stack.pop() {
             for &target in self.below_of[id as usize].get(&self.below) {
-                if mark(seen, target) {
+                if !seen.is_set(target as usize) {
+                    seen.set(target as usize);
                     stack.push(target);
                 }
             }

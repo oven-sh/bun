@@ -910,10 +910,14 @@ fn for_each_edge(
 ) {
     let records = c.graph.ast.items_import_records()[source_index as usize].as_slice();
     let css = &c.parse_graph().css_asts;
-    if css[source_index as usize].is_some()
-        || c.parse_graph().input_files.items_loader()[source_index as usize] == Loader::Html
-    {
-        // A CSS or HTML file has no parts; every record counts.
+    let is_page = c.parse_graph().input_files.items_loader()[source_index as usize] == Loader::Html;
+    let calls_wrapper = || {
+        records
+            .iter()
+            .any(|script| c.wrapped_script(script).is_some())
+    };
+    if css[source_index as usize].is_some() || (is_page && !calls_wrapper()) {
+        // A CSS file has no parts, and those of a page print nothing but the calls; every record counts.
         for record in records {
             if record.source_index.is_valid() {
                 each(0, false, Edge::Import(record.source_index.get()));
@@ -930,7 +934,8 @@ fn for_each_edge(
         let part_index = part_index as u32;
         for &record_id in part.import_record_indices.slice() {
             let record: &ImportRecord = &records[record_id as usize];
-            let is_statement = record.kind == ImportKind::Stmt;
+            // Every record of a page counts.
+            let is_statement = record.kind == ImportKind::Stmt || is_page;
             if !record.source_index.is_valid() || !(is_statement || is_live) {
                 continue;
             }

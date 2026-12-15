@@ -5118,6 +5118,76 @@ test.concurrent("react-compiler leaves a string that grows long to the engine", 
   });
 });
 
+test.concurrent("react-compiler folds numbers as JavaScript computes them", async () => {
+  using dir = tempDir("react-compiler-numbers", {
+    "app.jsx": `
+      export function Bits({ n }) {
+        const big = 1e300, two63 = 2 ** 63, odd = -(2 ** 64 + 4096);
+        return <div v={[big | 0, big >>> 0, big ^ 1, 7 & big, 1 << big, two63 | 0, odd | 0, odd >>> 0, -1 >>> 0, 1 << 33]} n={n} />;
+      }
+      export function Power({ n }) {
+        const inf = 1 / 0;
+        return <div v={[1 ** inf, (-1) ** inf, 1 ** -inf, 1 ** (0 / 0), (0 / 0) ** 0, 2 ** 10, 1.05 ** 4]} n={n} />;
+      }
+      export function Text({ n }) {
+        const inf = 1 / 0;
+        return <div v={[inf == "infinity", inf == "inf", inf == "Infinity", 18446744073709552000 == "0x10000000000000000", 8 == " 0o10 ", 1 == "\\u00a01\\ufeff", 0 == "\\u2028", 1 == "\\uff11"]} n={n} />;
+      }
+      export function Join({ n }) {
+        let x, y;
+        if (n) {
+          x = -0;
+          y = 3;
+        } else {
+          x = 0;
+          y = 3;
+        }
+        return <div v={[1 / x, y]} n={n} />;
+      }
+    `,
+    "main.js": `
+      import { Bits, Power, Text, Join } from "./out.js";
+      console.log(Bits({ n: 1 }).v.join(" "));
+      console.log(Power({ n: 1 }).v.join(" "));
+      console.log(Text({ n: 1 }).v.join(" "));
+      console.log(Join({ n: 1 }).v.join(" "), Join({ n: 0 }).v.join(" "));
+    `,
+    "node_modules/react/package.json": `{"name":"react","main":"./index.js"}`,
+    "node_modules/react/compiler-runtime.js": `exports.c = n => new Array(n).fill(Symbol.for("react.memo_cache_sentinel"));`,
+    "node_modules/react/jsx-runtime.js": `exports.jsx = (type, props) => props;`,
+    "node_modules/react/jsx-dev-runtime.js": `exports.jsxDEV = (type, props) => props;`,
+  });
+  const run = async (...args: string[]) => {
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), ...args],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr, exitCode };
+  };
+
+  const build = await run(
+    "build",
+    "--react-compiler",
+    "--target=browser",
+    "--external=*",
+    "--outfile=out.js",
+    "app.jsx",
+  );
+  expect(build).toMatchObject({ stderr: "", exitCode: 0 });
+  const out = await Bun.file(join(String(dir), "out.js")).text();
+  expect(out.match(/ _c\(/g)).toHaveLength(4);
+  expect(await run("main.js")).toEqual({
+    stdout:
+      "0 0 1 0 1 0 -4096 4294963200 4294967295 2\nNaN NaN NaN NaN 1 1024 1.21550625\nfalse false true true true true true false\n-Infinity 3 Infinity 3\n",
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
 // Each default in a pattern is a join. EnterSSA made a phi at each join for each variable that is read after it, and
 // EliminateRedundantPhi took them out again: 1,000 defaults, half a million phis, 484 MB. Now 150 MB.
 // Not where the empty build takes 330 MB, which is more than either pattern does.

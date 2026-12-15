@@ -615,6 +615,8 @@ function getBuildBunStep(platform: Platform, options: PipelineOptions): CommandS
     cancel_on_build_failing: isMergeQueue(),
     timeout_in_minutes: 60,
     env: {
+      // Part of the key of the engine (scripts/build/engine-cache.ts).
+      BUN_CI_IMAGE: getImageName(buildHostPlatform),
       // ASAN runtime settings — unrelated to build config, affects the
       // linked binary's startup during the smoke test.
       ASAN_OPTIONS: "allow_user_segv_handler=1:disable_coredump=0:detect_leaks=0",

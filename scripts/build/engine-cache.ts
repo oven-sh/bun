@@ -44,7 +44,7 @@ function engineKey(n: Graph, cfg: Config, edges: Edge[], files: string[]): strin
   const parts = [
     cfg.jscHash,
     // The sysroots and the generators' interpreters. The name of a CI image is a hash of what is on it.
-    process.env.BUILDKITE_AGENT_META_DATA_IMAGE_NAME ?? hostname(),
+    process.env.BUN_CI_IMAGE ?? hostname(),
     JSON.stringify(cfg.darwin ? pins.macosSdk : cfg.windows ? pins.windowsSysroot : null),
     ...edges
       .filter(edge => edge.rule !== "phony")

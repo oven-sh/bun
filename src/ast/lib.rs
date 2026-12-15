@@ -2656,7 +2656,7 @@ pub use ast_result::{
     TopLevelSymbolToParts, TsEnumsMap,
 };
 pub use import_record::{
-    Flags as ImportRecordFlags, ImportAttributes, ImportRecord, Tag as ImportRecordTag,
+    Flags as ImportRecordFlags, ImportAttributes, ImportPhase, ImportRecord, Tag as ImportRecordTag,
 };
 pub use loader::{Loader, LoaderHashTable, SideEffects};
 pub use target::Target;

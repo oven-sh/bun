@@ -22,6 +22,7 @@ pub struct ImportRecord<'a> {
     pub range: Range,
     pub path: Path<'a>,
     pub kind: ImportKind,
+    pub phase: ImportPhase,
     pub tag: Tag,
     pub loader: Option<Loader>,
 
@@ -35,6 +36,18 @@ pub struct ImportRecord<'a> {
     /// Pack all boolean flags into 4 bytes to reduce padding overhead.
     /// Previously 15 separate bool fields caused ~14-16 bytes of padding waste.
     pub flags: Flags,
+}
+
+/// The numbers are `JSC::ModulePhase`.
+#[repr(u8)]
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Default, strum::FromRepr)]
+pub enum ImportPhase {
+    #[default]
+    Evaluation = 0,
+    /// <https://github.com/tc39/proposal-defer-import-eval>
+    Defer = 1,
+    /// <https://github.com/tc39/proposal-source-phase-imports>
+    Source = 2,
 }
 
 bitflags::bitflags! {
@@ -86,11 +99,6 @@ bitflags::bitflags! {
 
         const WRAP_WITH_TO_ESM = 1 << 12;
         const WRAP_WITH_TO_COMMONJS = 1 << 13;
-
-        /// "import defer * as ns from 'path'" — defer evaluation of the
-        /// imported module until a property on the namespace object is
-        /// accessed. Requires `CONTAINS_IMPORT_STAR`.
-        const PHASE_DEFER = 1 << 14;
 
         /// The linker pointed `path` at another output chunk (a split
         /// `import()` / `require()`): `text` is its path, `pretty` its id; `source_index` is cleared.

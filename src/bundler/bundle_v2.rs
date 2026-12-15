@@ -290,14 +290,10 @@ impl<'a> BundleV2<'a> {
             _ => (Target::Browser, Target::ServerComponentsSsr),
         };
         for other in [Some(ta), separate_ssr.then_some(tb)].into_iter().flatten() {
-            let row = self
-                .graph
+            self.graph
                 .path_to_source_index_map(other)
-                .get_or_put_keyed(path, key_loader)
-                .expect("oom");
-            if !row.found_existing {
-                *row.value_ptr = source_index;
-            }
+                .entry_ref_keyed(path, key_loader)
+                .or_insert(source_index);
         }
     }
 
@@ -535,7 +531,7 @@ pub mod bv2_impl {
 
             /// The `serverExports` of the `clientPages` router whose folder holds `path`: the
             /// deepest, when the folders of routers are nested.
-            pub(crate) fn client_page_server_exports(&self, path: &[u8]) -> Option<&[Box<[u8]>]> {
+            pub fn client_page_server_exports(&self, path: &[u8]) -> Option<&[Box<[u8]>]> {
                 self.client_page_dirs
                     .iter()
                     .filter(|cp| {
@@ -2410,11 +2406,11 @@ pub mod bv2_impl {
             let mut names: bun_collections::StringHashMap<(Loader, bool)> = Default::default();
             for (source, key_loader) in sources.iter().zip(key_loaders) {
                 let Some(loader) = *key_loader else { continue };
-                let name = names.get_or_put(source.path.pretty).expect("oom");
-                if !name.found_existing {
-                    *name.value_ptr = (loader, false);
-                } else if name.value_ptr.0 != loader {
-                    name.value_ptr.1 = true;
+                let name = names
+                    .entry_ref(source.path.pretty)
+                    .or_insert((loader, false));
+                if name.0 != loader {
+                    name.1 = true;
                 }
             }
             for (source, key_loader) in sources.iter().zip(key_loaders) {
@@ -3962,8 +3958,8 @@ pub mod bv2_impl {
                                 template.resolve_dir(&self.transpiler.options.root_dir);
                             }
                             let mut ext: &[u8] = pathname.ext;
-                            if !ext.is_empty() && ext[0] == b'.' {
-                                ext = &ext[1..];
+                            if let [b'.', rest @ ..] = ext {
+                                ext = rest;
                             }
                             template.placeholder.ext = ext.to_vec().into_boxed_slice();
                             template.placeholder.replace_backslashes();
@@ -4991,18 +4987,15 @@ pub mod bv2_impl {
                                     continue;
                                 }
 
-                                let gop = start
-                                    .css_entry_points
-                                    .get_or_put(record.source_index)
-                                    .expect("oom");
+                                let entry = start.css_entry_points.entry(record.source_index);
                                 if target != Target::Browser {
-                                    *gop.value_ptr = CssEntryPointMeta {
+                                    entry.insert(CssEntryPointMeta {
                                         imported_on_server: true,
-                                    };
-                                } else if !gop.found_existing {
-                                    *gop.value_ptr = CssEntryPointMeta {
+                                    });
+                                } else {
+                                    entry.or_insert(CssEntryPointMeta {
                                         imported_on_server: false,
-                                    };
+                                    });
                                 }
                             }
                         }
@@ -5230,16 +5223,10 @@ pub mod bv2_impl {
                     import_record
                         .flags
                         .insert(bun_ast::ImportRecordFlags::AT_ON_RESOLVE_PLUGINS);
-                    {
-                        let at_plugins = self
-                            .records_at_plugins
-                            .get_or_put(source_index)
-                            .expect("oom");
-                        if !at_plugins.found_existing {
-                            *at_plugins.value_ptr = Default::default();
-                        }
-                        at_plugins.value_ptr.pending += 1;
-                    }
+                    self.records_at_plugins
+                        .entry(source_index)
+                        .or_default()
+                        .pending += 1;
 
                     self.dispatch_resolve(jsc_api::JSBundler::MiniImportRecord {
                         kind: import_record.kind,
@@ -5826,24 +5813,19 @@ pub mod bv2_impl {
                 let (bake_graph, target) = if import_record.tag
                     == bun_ast::ImportRecordTag::BakeResolveToSsrGraph
                 {
-                    if self.framework.is_none() {
+                    let Some(framework) = self.framework.as_ref() else {
                         self.log_for_resolution_failures(source.path.text, ctx.target.bake_graph()).add_error_fmt(
                             Some(source),
                             import_record.range.loc,
                             format_args!("The 'bunBakeGraph' import attribute cannot be used outside of a Bun Bake bundle"),
                         );
                         continue;
-                    }
+                    };
 
-                    let is_supported = self.framework.as_ref().unwrap().server_components.is_some()
-                        && self
-                            .framework
-                            .as_ref()
-                            .unwrap()
-                            .server_components
-                            .as_ref()
-                            .unwrap()
-                            .separate_ssr_graph;
+                    let is_supported = framework
+                        .server_components
+                        .as_ref()
+                        .is_some_and(|sc| sc.separate_ssr_graph);
                     if !is_supported {
                         self.log_for_resolution_failures(source.path.text, ctx.target.bake_graph()).add_error_fmt(
                             Some(source),
@@ -6209,8 +6191,7 @@ pub mod bv2_impl {
                     'brk: {
                         let is_html_import = path.loader(&self.transpiler.options.loaders)
                             == Some(Loader::Html)
-                            && (import_record.loader.is_none()
-                                || import_record.loader.unwrap() == Loader::Html);
+                            && matches!(import_record.loader, None | Some(Loader::Html));
                         if is_html_import
                             && self.on_load_decides_html_import(&ctx.plugin_answer, path)
                         {
@@ -6875,15 +6856,14 @@ pub mod bv2_impl {
 
             let page_index = self.graph.input_files.len() as u32;
             {
-                let entry = self
+                let EntryRef::Vacant(entry) = self
                     .graph
                     .path_to_source_index_map(Target::Browser)
-                    .get_or_put_path(&path)
-                    .expect("oom");
-                if entry.found_existing {
+                    .entry_ref_keyed(&path, None)
+                else {
                     return false;
-                }
-                *entry.value_ptr = page_index;
+                };
+                entry.insert(page_index);
             }
             self.graph
                 .input_files
@@ -7685,7 +7665,7 @@ pub mod bv2_impl {
         Some(id)
     }
 
-    #[derive(Clone, Copy, Default)]
+    #[derive(Clone, Copy)]
     pub struct CssEntryPointMeta {
         /// When this is true, a stub file is added to the Server's IncrementalGraph
         pub imported_on_server: bool,

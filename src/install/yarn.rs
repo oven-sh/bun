@@ -263,7 +263,7 @@ impl<'a> YarnLock<'a> {
 
         while let Some(line_) = lines.next() {
             let line = bun_core::trim_right(line_, b" \r\t");
-            if line.is_empty() || line[0] == b'#' {
+            if matches!(line.first(), None | Some(b'#')) {
                 continue;
             }
 
@@ -430,7 +430,8 @@ impl<'a> YarnLock<'a> {
         .concat();
         let index = *self
             .entry_by_name_version
-            .get_or_put_value(&key, self.entries.len())?;
+            .entry_ref(&key)
+            .or_insert(self.entries.len());
         match self.entries.get_mut(index) {
             Some(existing_entry) => existing_entry.specs.extend_from_slice(&new_entry.specs),
             None => self.entries.push(new_entry),

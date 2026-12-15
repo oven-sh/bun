@@ -393,7 +393,7 @@ pub enum CacheEntryKind {
 
 impl CacheEntryKind {
     pub fn from_name(name: &[u8], kind: sys::EntryKind, in_scope: bool) -> CacheEntryKind {
-        if kind != sys::EntryKind::Directory || name.is_empty() || name[0] == b'.' {
+        if kind != sys::EntryKind::Directory || matches!(name.first(), None | Some(b'.')) {
             return CacheEntryKind::Other;
         }
         if name[0] == b'@' {
@@ -1002,7 +1002,7 @@ pub(crate) fn folder_in<'a>(
     strings::copy_z(buf, &path).ok_or(bun_paths::NameTooLong)
 }
 
-/// this is copy pasted from `installPackageWithNameAndResolution()`
+/// this is copy pasted from `install_package_with_name()`
 /// it's not great to do this
 pub fn compute_cache_dir_and_subpath<'a>(
     manager: &mut PackageManager,
@@ -1046,7 +1046,7 @@ pub fn compute_cache_dir_and_subpath<'a>(
             // Handle when a package depends on itself via file:
             // example:
             //   "mineflayer": "file:."
-            if folder.is_empty() || (folder.len() == 1 && folder[0] == b'.') {
+            if matches!(folder, [] | [b'.']) {
                 cache_dir_subpath = bun_core::zstr!(".");
             } else {
                 cache_dir_subpath =
@@ -1085,7 +1085,7 @@ pub fn compute_cache_dir_and_subpath<'a>(
             let buf = manager.lockfile.buffers.string_bytes.as_slice();
             let folder = workspace.slice(buf);
             // Handle when a package depends on itself
-            if folder.is_empty() || (folder.len() == 1 && folder[0] == b'.') {
+            if matches!(folder, [] | [b'.']) {
                 cache_dir_subpath = bun_core::zstr!(".");
             } else {
                 cache_dir_subpath =
@@ -1101,7 +1101,7 @@ pub fn compute_cache_dir_and_subpath<'a>(
                 .slice(manager.lockfile.buffers.string_bytes.as_slice())
                 .to_vec();
 
-            if folder.is_empty() || (folder.len() == 1 && folder[0] == b'.') {
+            if matches!(folder[..], [] | [b'.']) {
                 cache_dir_subpath = bun_core::zstr!(".");
                 cache_dir = Fd::cwd();
             } else {

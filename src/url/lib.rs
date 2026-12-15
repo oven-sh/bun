@@ -1723,7 +1723,7 @@ pub struct Scanner<'a> {
 
 impl<'a> Scanner<'a> {
     pub(crate) fn init(query_string: &'a [u8]) -> Scanner<'a> {
-        if !query_string.is_empty() && query_string[0] == b'?' {
+        if query_string.first() == Some(&b'?') {
             return Scanner {
                 query_string,
                 i: 1,

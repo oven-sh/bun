@@ -1,4 +1,4 @@
-use core::cell::Cell;
+use core::cell::{Cell, OnceCell};
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 use std::collections::VecDeque;
@@ -207,7 +207,7 @@ use crate::resolvers::folder_resolver::{
 use bun_install::lockfile::{self, Lockfile};
 use bun_install::{
     DependencyID, NetworkTask, PackageID, PackageManifestMap, PackageNameAndVersionHash,
-    PackageNameHash, PatchTask, PreinstallState, TaskCallbackContext, initialize_store,
+    PackageNameHash, PatchTask, TaskCallbackContext, initialize_store,
 };
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -554,8 +554,8 @@ pub struct PackageManager {
     pub(crate) git_tasks: VecDeque<Unique<Task::Task>>,
     /// Git tasks whose `git_runner::GitSubprocess` is alive.
     pub(crate) running_git_tasks: AtomicU32,
-    /// Set by the first git task.
-    pub(crate) git_env: bun_ptr::JsCell<Option<crate::repository::GitEnv>>,
+    /// Set when `GitEnv::CONFIG_QUERY` exits.
+    pub(crate) git_env: OnceCell<crate::repository::GitEnv>,
     pub(crate) appended_task_packages: AppendedTaskPackageMap,
 
     pub(crate) network_dedupe_map: crate::network_task::DedupeMap,
@@ -586,7 +586,7 @@ pub struct PackageManager {
     pub lockfile: Box<Lockfile>, // OWNED
 
     pub options: Options,
-    pub(crate) preinstall_state: Vec<PreinstallState>,
+    pub(crate) preinstall_state: package_manager_lifecycle::PreinstallStates,
     pub(crate) postinstall_optimizer: crate::postinstall_optimizer::List,
 
     pub(crate) global_link_dir: Option<bun_sys::Dir>,
@@ -1044,7 +1044,7 @@ impl PackageManager {
         Global::exit(1);
     }
 
-    pub(crate) fn crash(&mut self) -> ! {
+    pub(crate) fn crash(&self) -> ! {
         if self.options.log_level != package_manager_options::LogLevel::Silent {
             let _ = self.log.print(Output::error_writer());
         }
@@ -1122,10 +1122,14 @@ impl PackageManager {
                 parked.wait(wakes);
                 continue;
             }
-            // No task reads it. It lets `self` escape, because exit handlers write to the manager.
-            let ctx = core::ptr::from_mut(self).cast::<c_void>();
-            self.event_loop.tick(ctx);
+            self.tick();
         }
+    }
+
+    pub(crate) fn tick(&mut self) {
+        // No task reads it. It lets `self` escape, because exit handlers write to the manager.
+        let ctx = core::ptr::from_mut(self).cast::<c_void>();
+        self.event_loop.tick(ctx);
     }
 
     pub(crate) fn ensure_temp_node_gyp_script(&mut self) -> Result<(), Error> {
@@ -1178,12 +1182,10 @@ fn configure_env_for_scripts_run(this: &mut PackageManager) -> Result<(), Error>
         FileSystem::get().top_level_dir(),
     )?;
 
-    let init_cwd_entry = this.env_mut().map.get_or_put_without_value(b"INIT_CWD")?;
-    if !init_cwd_entry.found_existing {
-        *init_cwd_entry.value_ptr = dot_env::HashTableValue {
-            value: Box::<[u8]>::from(without_trailing_sep(FileSystem::get().top_level_dir())),
-        };
-    }
+    this.env_mut().map.put_default(
+        b"INIT_CWD",
+        without_trailing_sep(FileSystem::get().top_level_dir()),
+    )?;
 
     // The resolver-tier
     // `FileSystem` mirrors `bun_paths::fs::FileSystem` for `top_level_dir`.
@@ -1351,7 +1353,7 @@ fn ensure_temp_node_gyp_script_run(manager: &mut PackageManager) -> Result<(), E
     let mut path_var: Vec<u8> =
         Vec::with_capacity(existing_path.len() + 1 + node_gyp_abs_dir.len());
     path_var.extend_from_slice(existing_path);
-    if !existing_path.is_empty() && existing_path[existing_path.len() - 1] != DELIMITER {
+    if existing_path.last().is_some_and(|&it| it != DELIMITER) {
         path_var.push(DELIMITER);
     }
     path_var.extend_from_slice(&node_gyp_abs_dir);
@@ -1506,7 +1508,7 @@ fn allocate_package_manager(
         wr!(git_commits, GitCommitMap::default());
         wr!(git_tasks, VecDeque::new());
         wr!(running_git_tasks, AtomicU32::new(0));
-        wr!(git_env, bun_ptr::JsCell::new(None));
+        wr!(git_env, OnceCell::new());
         wr!(appended_task_packages, AppendedTaskPackageMap::default());
         wr!(network_dedupe_map, Default::default());
         wr!(network_tarball_batch, Vec::new());
@@ -1520,7 +1522,7 @@ fn allocate_package_manager(
         wr!(has_configured_env_for_scripts, false);
         wr!(root_lifecycle_scripts, None);
         wr!(node_gyp_tempdir_name, Box::default());
-        wr!(preinstall_state, Vec::new());
+        wr!(preinstall_state, Default::default());
         wr!(postinstall_optimizer, Default::default());
         wr!(global_link_dir, None);
         wr!(global_dir, None);
@@ -1897,7 +1899,7 @@ fn path_as_typed(dir: &[u8]) -> Option<&'static [u8]> {
     let pwd = bun_core::env_var::PWD.platform_get()?;
     let typed = without_trailing_sep(pwd).strip_suffix(below_dir)?;
     if typed == dir
-        || !(below_dir.is_empty() || below_dir[0] == b'/')
+        || !matches!(below_dir.first(), None | Some(b'/'))
         || !bun_paths::is_absolute(typed)
         || strings::split_any(&typed[1..], b"/").any(|part| matches!(part, b"" | b"." | b".."))
     {

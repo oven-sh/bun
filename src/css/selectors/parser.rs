@@ -440,20 +440,14 @@ fn compute_simple_selector_specificity<'bump, Impl: BunSelectorImpl<'bump>>(
             }
             specificity.add(Specificity::from_u32(max));
         }
-        C::Negation(_) | C::Is(_) | C::Any { .. } => {
+        C::Negation(selectors) | C::Is(selectors) | C::Any { selectors, .. } => {
             // https://drafts.csswg.org/selectors/#specificity-rules:
             //
             //     The specificity of an :is() pseudo-class is replaced by the
             //     specificity of the most specific complex selector in its
             //     selector list argument.
-            let list: &[GenericSelector<Impl>] = match simple_selector {
-                C::Negation(list) => list,
-                C::Is(list) => list,
-                C::Any { selectors, .. } => selectors,
-                _ => unreachable!(),
-            };
             let mut max: u32 = 0;
-            for selector in list {
+            for selector in selectors {
                 max = selector.specificity().max(max);
             }
             specificity.add(Specificity::from_u32(max));

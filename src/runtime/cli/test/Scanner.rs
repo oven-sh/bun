@@ -467,7 +467,7 @@ impl<'a> Scanner<'a> {
         self.has_iterated = true;
         match entry.kind(&self.fs().fs, false) {
             fs::EntryKind::Dir => {
-                if (!name.is_empty() && name[0] == b'.') || name == b"node_modules" {
+                if name.first() == Some(&b'.') || name == b"node_modules" {
                     return;
                 }
 

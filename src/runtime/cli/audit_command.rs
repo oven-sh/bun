@@ -307,9 +307,10 @@ fn build_dependency_tree(
 
             let resolved_name = pkg_names[resolved_pkg_id as usize].slice(buf);
 
-            // `StringHashMap::get_or_put` always boxes the key on miss.
-            let result = dependency_tree.get_or_put(resolved_name)?;
-            result.value_ptr.push(Box::<[u8]>::from(package_name));
+            dependency_tree
+                .entry_ref(resolved_name)
+                .or_default()
+                .push(Box::<[u8]>::from(package_name));
         }
     }
 

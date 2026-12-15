@@ -865,8 +865,8 @@ impl<'a> TablePrinter<'a> {
         s: &'static [u8],
         n: usize,
     ) -> bun_io::Result<()> {
-        if s.len() == 1 {
-            return writer.splat_byte_all(s[0], n);
+        if let &[only] = s {
+            return writer.splat_byte_all(only, n);
         }
         for _ in 0..n {
             writer.write_all(s)?;
@@ -4910,10 +4910,10 @@ pub mod formatter {
                     if let Some(children) = children_prop {
                         let tag = Tag::get(children, self.global_this)?;
 
-                        let print_children =
-                            matches!(tag.tag.tag(), Tag::String | Tag::JSX | Tag::Array);
-
-                        if print_children && !self.single_line {
+                        'children: {
+                            if self.single_line {
+                                break 'children;
+                            }
                             'print_children: {
                                 match tag.tag.tag() {
                                     Tag::String => {
@@ -5013,7 +5013,7 @@ pub mod formatter {
                                         write_indent_n(self.indent, writer.ctx)
                                             .expect("unreachable");
                                     }
-                                    _ => unreachable!(),
+                                    _ => break 'children,
                                 }
 
                                 writer.write_all(b"</");

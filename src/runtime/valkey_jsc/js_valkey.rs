@@ -482,10 +482,9 @@ impl JSValkeyClient {
         let protocol_utf8 = protocol_str.to_utf8();
         // Remove the trailing ':' from protocol (e.g., "redis:" -> "redis")
         let p = protocol_utf8.slice();
-        let protocol_slice = if !p.is_empty() && p[p.len() - 1] == b':' {
-            &p[..p.len() - 1]
-        } else {
-            p
+        let protocol_slice = match p {
+            [rest @ .., b':'] => rest,
+            _ => p,
         };
 
         let uri: valkey::Protocol = if !protocol_slice.is_empty() {

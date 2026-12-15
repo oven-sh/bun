@@ -1173,16 +1173,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // errors.
         if p.options.bundle
             && used_as.is_assigned_or_deleted()
-            && matches!(e_.target.data.tag(), Tag::EIdentifier)
-            && p.symbols[e_
-                .target
-                .data
-                .e_identifier()
-                .expect("infallible: variant checked")
-                .ref_
-                .inner_index() as usize]
-                .kind
-                == js_ast::symbol::Kind::Import
+            && let Data::EIdentifier(id) = &e_.target.data
+            && p.symbols[id.ref_.inner_index() as usize].kind == js_ast::symbol::Kind::Import
         {
             let r = js_lexer::range_of_identifier(p.source, e_.target.loc);
             p.log().add_range_error_fmt(
@@ -1190,16 +1182,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 r,
                 format_args!(
                     "Cannot assign to property on import \"{}\"",
-                    BStr::new(
-                        p.symbols[e_
-                            .target
-                            .data
-                            .e_identifier()
-                            .expect("infallible: variant checked")
-                            .ref_
-                            .inner_index() as usize]
-                            .original_name,
-                    )
+                    BStr::new(p.symbols[id.ref_.inner_index() as usize].original_name)
                 ),
             );
         }
@@ -1503,13 +1486,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if Self::ALLOW_MACROS {
                 if !p.options.features.is_macro_runtime {
                     if p.macro_call_count > 0
-                        && matches!(e_.target.data, Data::EObject(..))
-                        && e_
-                            .target
-                            .data
-                            .e_object()
-                            .expect("infallible: variant checked")
-                            .was_originally_macro
+                        && let Data::EObject(object) = e_.target.data
+                        && object.was_originally_macro
                     {
                         if let Some(obj) = e_.target.get(&e_.name) {
                             *e = obj;
@@ -1699,12 +1677,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     && !property.flags.contains(Flags::Property::WasShorthand)
                     && !property.flags.contains(Flags::Property::IsMethod)
                     && !used_as.is_assigned()
-                    && key.data.is_string_value()
-                    && key
-                        .data
-                        .e_string()
-                        .expect("infallible: variant checked")
-                        .eql_comptime(b"__proto__")
+                    && let Data::EString(key_str) = key.data
+                    && key_str.eql_comptime(b"__proto__")
                 {
                     if has_proto {
                         let r = js_lexer::range_of_identifier(p.source, key.loc);
@@ -1721,10 +1695,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
 
             // Extract the initializer for expressions like "({ a: b = c } = d)"
-            if used_as.is_assigned() && property.initializer.is_none() && property.value.is_some() {
-                if let Data::EBinary(bin) =
-                    &property.value.expect("infallible: prop has value").data
-                {
+            if used_as.is_assigned()
+                && property.initializer.is_none()
+                && let Some(value) = property.value
+            {
+                if let Data::EBinary(bin) = &value.data {
                     if bin.op == Op::BinAssign {
                         property.initializer = Some(bin.right);
                         property.value = Some(bin.left);
@@ -2089,7 +2064,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 _ => None,
             };
 
-            possible_macro_ref.is_some() && p.macro_.refs.contains_key(&possible_macro_ref.unwrap())
+            possible_macro_ref.is_some_and(|ref_| p.macro_.refs.contains_key(&ref_))
         } else {
             false
         };
@@ -2483,7 +2458,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             _ => None,
         };
 
-        if target_ref.is_none() || !target_ref.unwrap().eql(p.bundler_feature_flag_ref) {
+        if !target_ref.is_some_and(|ref_| ref_.eql(p.bundler_feature_flag_ref)) {
             return None;
         }
 
@@ -2505,19 +2480,18 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let arg = e_.args.slice()[0];
 
         // Validate: argument must be a string literal
-        if !matches!(arg.data, Data::EString(..)) {
+        let Data::EString(flag_string) = arg.data else {
             p.log().add_error(
                 Some(p.source),
                 arg.loc,
                 b"feature() argument must be a string literal",
             );
             return Some(p.new_expr(E::Boolean { value: false }, loc));
-        }
+        };
 
         // Check if the feature flag is enabled
         // Use the underlying string data directly without allocation.
         // Feature flag names should be ASCII identifiers, so UTF-16 is unexpected.
-        let flag_string = arg.data.e_string().expect("infallible: variant checked");
         if flag_string.is_utf16() {
             p.log().add_error(
                 Some(p.source),
@@ -2707,9 +2681,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             && p.options.bundle
             && !p.options.features.minify_keep_names
             && !p.current_scope.contains_direct_eval
-            && e_.func.name.is_some()
-            && !e_.func.name.unwrap().ref_.is_empty()
-            && p.symbols[e_.func.name.unwrap().ref_.inner_index() as usize].use_count_estimate == 0
+            && let Some(name) = e_.func.name
+            && !name.ref_.is_empty()
+            && p.symbols[name.ref_.inner_index() as usize].use_count_estimate == 0
         {
             e_.func.name = None;
         }
@@ -2784,9 +2758,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             && p.options.bundle
             && !p.options.features.minify_keep_names
             && !p.current_scope.contains_direct_eval
-            && e_.class_name.is_some()
-            && !e_.class_name.unwrap().ref_.is_empty()
-            && p.symbols[e_.class_name.unwrap().ref_.inner_index() as usize].use_count_estimate == 0
+            && let Some(name) = e_.class_name
+            && !name.ref_.is_empty()
+            && p.symbols[name.ref_.inner_index() as usize].use_count_estimate == 0
         {
             e_.class_name = None;
         }

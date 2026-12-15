@@ -1142,7 +1142,7 @@ pub fn js_decimal_literal_len(text: &[u8]) -> usize {
 pub fn js_array_index(name: &[u8]) -> Option<u32> {
     if name.is_empty()
         || name.len() > 10
-        || (name.len() > 1 && name[0] == b'0')
+        || matches!(name, [b'0', _, ..])
         || !name.iter().all(u8::is_ascii_digit)
     {
         return None;
@@ -2405,7 +2405,7 @@ impl Display for QuickAndDirtyJavaScriptSyntaxHighlighter<'_> {
 
                         // JSX
                         'jsx: {
-                            if text.len() > 1 && text[0] == b'/' {
+                            if matches!(text, [b'/', _, ..]) {
                                 i = 2;
                             }
                             prev_keyword = None;
@@ -2881,13 +2881,10 @@ pub const fn hex_pair_value(hi: u8, lo: u8) -> Option<u8> {
 /// the `strings` module note on caller-specific surrogate policy.
 #[inline]
 pub const fn parse_hex4(input: &[u8]) -> Option<u16> {
-    if input.len() < 4 {
+    let &[first, second, third, fourth, ..] = input else {
         return None;
-    }
-    match (
-        hex_pair_value(input[0], input[1]),
-        hex_pair_value(input[2], input[3]),
-    ) {
+    };
+    match (hex_pair_value(first, second), hex_pair_value(third, fourth)) {
         (Some(hi), Some(lo)) => Some(((hi as u16) << 8) | lo as u16),
         _ => None,
     }

@@ -415,13 +415,10 @@ impl DevServer {
             .current_bundle
             .as_mut()
             .expect("infallible: bundle active");
-        let gop = current_bundle
+        Ok(current_bundle
             .resolution_failure_entries
-            .get_or_put(owner)?;
-        if !gop.found_existing {
-            *gop.value_ptr = Log::init();
-        }
-        Ok(gop.value_ptr)
+            .entry(owner)
+            .or_insert_with(Log::init))
     }
 
     fn mark_all_route_children_failed(&mut self, route_index: router::RouteIndex) {

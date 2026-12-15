@@ -7,20 +7,27 @@
 mod affected;
 mod ahead;
 mod inputs;
+mod moved;
 mod state;
 
 use crate::{Diagnostic, Report, Request, global, host, sort_and_deduplicate_with};
 use affected::{Need, affected_files, needs};
 use ahead::declarations_to_infer;
 use bun_paths::Path;
+use bun_sema::check::Encounter;
 use bun_sema::config::Project;
+use bun_sema::json::Json;
 use bun_sema::program::surface::{Surface, hash_of, hash_of_bytes};
 use bun_sema::program::{FileId, Files, Sym};
-use bun_sema::resolve::{CaseSensitivity, Host, displayed_path, parent_directory, typescript_path};
+use bun_sema::resolve::{
+    CaseSensitivity, Host, basename, displayed_path, get_relative_path_from_directory, join,
+    parent_directory, typescript_path,
+};
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
 use bun_sys::{Fd, O};
 pub(crate) use inputs::Stamps;
 use inputs::{IncrementalHost, NO_STAMP, Queries, QueryKind, View};
+use moved::moved_files;
 use state::{
     Edge, File, HAS_INCLUDE_PROBLEMS, IS_CHECKED, IS_PENDING, IS_UNPARSED, NO_FILE,
     SEARCHES_PROGRAM, SHARES_ERRORS, SPECIFIES_ESM, State,
@@ -66,34 +73,79 @@ pub(crate) struct Found {
     pub(crate) declaration: Vec<Vec<Diagnostic>>,
     /// The checked files for which `Program::has_searched_program`.
     pub(crate) searching: Vec<FileId>,
+    /// `Program::take_variances_of_cycles`
+    pub(crate) variances: Vec<(FileId, [u64; 2])>,
     /// `Program::take_files_that_share_errors`
     pub(crate) sharing: Vec<FileId>,
     /// `Program::take_files_reporting_once`
     pub(crate) reporting_once: Vec<FileId>,
-    /// `Program::take_cycles_met`
-    pub(crate) cycles: Vec<(FileId, u64)>,
+    /// `Program::take_encounters`
+    pub(crate) encounters: Vec<Encounter>,
 }
 
 /// Hashes of a project's configuration.
 #[derive(Copy, Clone, Hash)]
 pub(crate) struct Fingerprint {
+    /// The same in a checkout at another path.
     options: u64,
     roots: u64,
 }
 
+/// An absolute path is hashed as the way to it from the project's directory.
+fn hash_in_project(project: &Project, text: &[u8]) -> u64 {
+    let directory = parent_directory(&project.config_path);
+    let path: Cow<'_, [u8]> = match text {
+        _ if directory.is_empty() => return hash_of(&(false, text)),
+        [b'/', ..] => text.into(),
+        // `paths` has displayed paths.
+        [b'a'..=b'z' | b'A'..=b'Z', b':', b'/' | b'\\', ..] => join(directory, text).into(),
+        _ => return hash_of(&(false, text)),
+    };
+    hash_of(&(
+        true,
+        get_relative_path_from_directory(directory, &path, CaseSensitivity::Sensitive),
+    ))
+}
+
 impl Fingerprint {
     pub(crate) fn of(project: &Project) -> Fingerprint {
-        let mut options = project.config_path.clone();
+        let mut options = hash_of_bytes(basename(&project.config_path));
         for (name, value) in &project.raw_compiler_options {
-            if !matches!(&name[..], b"pretty" | b"quiet") && !LISTING_OPTIONS.contains(&&name[..]) {
-                options.extend_from_slice(name);
-                value.stringify(&mut options);
+            if matches!(&name[..], b"pretty" | b"quiet" | b"tsBuildInfoFile")
+                || LISTING_OPTIONS.contains(&&name[..])
+            {
+                continue;
+            }
+            options = hash_of(&(options, name, value.as_array().map(<[Json]>::len)));
+            for item in value
+                .as_array()
+                .unwrap_or_else(|| std::slice::from_ref(value))
+            {
+                let item = match item {
+                    Json::String(it) => hash_in_project(project, it),
+                    _ => {
+                        let mut text = Vec::new();
+                        item.stringify(&mut text);
+                        hash_of_bytes(&text)
+                    }
+                };
+                options = hash_of(&(options, item));
+            }
+        }
+        // `raw_compiler_options` lacks `paths`.
+        for (pattern, substitutions) in project.options.paths.iter() {
+            options = hash_of(&(options, pattern, substitutions.len()));
+            for it in substitutions {
+                options = hash_of(&(options, hash_in_project(project, it)));
             }
         }
         Fingerprint {
-            // `raw_compiler_options` lacks `paths`.
-            options: hash_of(&(options, &project.options.paths)),
+            options: hash_of(&(
+                options,
+                hash_in_project(project, &project.options.paths_base_dir),
+            )),
             roots: hash_of(&(
+                &project.config_path,
                 &project.files,
                 &project.options.include_specs,
                 &project.options.file_specs,
@@ -154,7 +206,7 @@ pub(crate) fn check(context: &Context<'_>, project: Project) -> Report {
         let key = hash_of(&(
             (bun_core::Global::package_json_version_with_revision, built),
             (
-                request.cwd,
+                hash_in_project(&project, &host::from_native(request.cwd)),
                 request.threads,
                 host.case_sensitivity() == CaseSensitivity::Sensitive,
             ),
@@ -198,6 +250,13 @@ fn map_in_parallel<T: Send + Sync>(
 
 fn index_by_path<'a>(files: &'a [File]) -> FxHashMap<&'a [u8], u32> {
     files.iter().map(|it| &it.path[..]).zip(0..).collect()
+}
+
+/// For each of `Results::encounters`, the first file that has it.
+fn first_encounters(files: &[File]) -> FxHashMap<u64, usize> {
+    let files = files.iter().enumerate().rev();
+    (files.flat_map(|(index, file)| file.results.encounters.iter().map(move |&it| (it, index))))
+        .collect()
 }
 
 struct Check<'a> {
@@ -317,12 +376,16 @@ impl Check<'_> {
         let roots: Vec<u32> = self.project.files.iter().map(|it| index(it)).collect();
         let mut is_root = vec![false; files.len()];
         (roots.iter().filter(|&&it| it != NO_FILE)).for_each(|&it| is_root[it as usize] = true);
-        let needs = needs(&files, &is_affected, &|it| {
+        let mut needs = needs(&files, &is_affected, &|it| {
             let path = &files[it].path;
             is_root[it]
                 && (path.ends_with(b".ts") || path.ends_with(b".tsx"))
                 && bun_core::strings::index_of_any(path, b"\"\\\r\n").is_none()
         });
+        // `is_checked_first` has to be as in the whole program.
+        if let Some(need) = roots.first().and_then(|&it| needs.get_mut(it as usize)) {
+            *need = Need::Name.max(*need);
+        }
         let need_of = |index: u32| needs.get(index as usize).copied().unwrap_or(Need::All);
         let mut references: FxHashMap<u32, Vec<u8>> = FxHashMap::default();
         for (file, _) in files.iter().zip(&needs).filter(|it| *it.1 >= Need::Place) {
@@ -389,8 +452,20 @@ impl Check<'_> {
     /// `has_other_inputs`: see `affected_files`.
     fn check_program(&self, old: &State, has_other_inputs: bool) -> Option<Report> {
         let Context { host, stamps, .. } = *self.context;
+        let config_path = &self.project.config_path[..];
+        let moved: OnceLock<Vec<File>> = OnceLock::new();
         let selected = OnceLock::new();
         let mut select = |loaded: &Files<'_>, to_check: &[FileId]| {
+            let has_moved = !old.files.is_empty() && old.config_path != config_path;
+            let disputed = loaded.hash_of_disputed_synthetic_defaults(&|_| None);
+            // `moved_files` compares them by their former paths.
+            let has_same_disputes = has_moved || disputed == old.disputed;
+            let old: &[File] = match has_moved {
+                false => &old.files,
+                true => moved.get_or_init(|| {
+                    moved_files(host, loaded, old, config_path).unwrap_or_default()
+                }),
+            };
             let mut order = loaded.order.to_vec();
             let mut index_of = vec![NO_FILE; loaded.modules.len()];
             (order.iter().zip(0..)).for_each(|(id, index)| index_of[id.idx()] = index);
@@ -398,14 +473,14 @@ impl Check<'_> {
                 *index = order.len() as u32;
                 order.push(FileId(id));
             }
-            let by_path = index_by_path(&old.files);
+            let by_path = index_by_path(old);
             let in_old = order
                 .iter()
                 .map(|&id| by_path.get(loaded.module(id).file_name()));
             let in_old: Vec<u32> = in_old.map(|it| it.copied().unwrap_or(NO_FILE)).collect();
             let importers = loaded.first_importers();
             let mut files = map_in_parallel(host, order.len(), &|index| {
-                let (id, before) = (order[index], old.files.get(in_old[index] as usize));
+                let (id, before) = (order[index], old.get(in_old[index] as usize));
                 let mut file = describe(host, stamps, loaded, id, &index_of, before);
                 file.facts.first_importer =
                     importers[id.idx()].map_or(NO_FILE, |it| index_of[it.idx()]);
@@ -419,9 +494,8 @@ impl Check<'_> {
                 files.iter_mut().for_each(|it| it.set(flag, false));
                 (ids.iter()).for_each(|it| files[index_of[it.idx()] as usize].set(flag, true));
             }
-            let disputed = loaded.hash_of_disputed_synthetic_defaults;
-            let is_affected = (disputed == old.disputed)
-                .then(|| affected_files(&old.files, &files, &in_old, has_other_inputs))
+            let is_affected = has_same_disputes
+                .then(|| affected_files(old, &files, &in_old, has_other_inputs))
                 .flatten()
                 .unwrap_or_else(|| vec![true; files.len()]);
             let (_, is_affected, index_of, _) =
@@ -456,6 +530,7 @@ impl Check<'_> {
         });
         drop(sources);
         let state = State {
+            config_path,
             roots: self.roots,
             disputed,
             has_bun_types_installed: report.has_bun_types_installed,
@@ -483,11 +558,8 @@ impl Check<'_> {
         let reported_once: Vec<u64> = files.iter().map(|it| it.facts.reported_once).collect();
         let is_repeated = files.iter().any(|it| it.has(IS_PENDING));
         let is_partial = is_affected.contains(&false);
-        // A file that was skipped may get to the same types another way, in which they aren't circular.
-        let has_new_cycle = found.cycles.iter().any(|(id, cycle)| {
-            let file = files.get(index_of[id.idx()] as usize);
-            file.is_none_or(|it| !it.results.cycles.contains(cycle))
-        });
+        // If these change, a file that was skipped may be the first to get to the same types, and in another way.
+        let encounters = first_encounters(files);
         for (file, _) in files.iter_mut().zip(is_affected).filter(|it| *it.1) {
             (file.results, file.facts.reported_once) = Default::default();
             file.set(SEARCHES_PROGRAM | SHARES_ERRORS | IS_PENDING, false);
@@ -500,10 +572,14 @@ impl Check<'_> {
                 files.get_mut(index_of[id.idx()] as usize)?.set(flag, true);
             }
         }
-        for (id, cycle) in &found.cycles {
-            let cycles = &mut files.get_mut(index_of[id.idx()] as usize)?.results.cycles;
-            if !cycles.contains(cycle) {
-                cycles.push(*cycle);
+        let key = |it: &Encounter| (it.visited, it.file, it.hash);
+        let alike = found.encounters.chunk_by(|a, b| key(a) == key(b));
+        for (repeat, it) in alike.flat_map(|it| it.iter().enumerate()) {
+            let path = &files.get(index_of[it.file.idx()] as usize)?.path;
+            let hash = hash_of(&(hash_in_project(self.project, path), it.hash, repeat));
+            let results = &mut files.get_mut(index_of[it.visited.idx()] as usize)?.results;
+            if !results.encounters.contains(&hash) {
+                results.encounters.push(hash);
             }
         }
         for id in &found.reporting_once {
@@ -544,10 +620,25 @@ impl Check<'_> {
         for (file, _) in files.iter_mut().zip(is_affected).filter(|it| *it.1) {
             file.results.declaration_file = emitted.remove(&file.path[..]).map(Cow::Owned);
         }
-        let mut sharing = found.sharing.iter().map(|it| index_of[it.idx()] as usize);
-        let lacks_some = sharing.any(|it| !is_affected[it] && files[it].has(IS_CHECKED));
+        // They can depend on where the cycle is entered, and the files that were skipped were checked with the saved ones.
+        let (mut is_replaced, mut has_other_variances) = (is_affected.to_vec(), false);
+        if !is_partial {
+            files.iter_mut().for_each(|it| it.variances.clear());
+        }
+        for (id, measured) in &found.variances {
+            let index = index_of[id.idx()] as usize;
+            let saved = &mut files.get_mut(index)?.variances;
+            if !saved.contains(measured) {
+                has_other_variances |= saved.iter().any(|it| it[0] == measured[0]);
+                saved.push(*measured);
+                is_replaced[index] = true;
+            }
+        }
+        let mut sharing = (0..files.len()).filter(|&it| files[it].has(SHARES_ERRORS));
+        let lacks_some = !found.sharing.is_empty()
+            && sharing.any(|it| !is_affected[it] && files[it].has(IS_CHECKED));
         let takes_all = lacks_some && is_repeated
-            || is_partial && has_new_cycle
+            || is_partial && (has_other_variances || first_encounters(files) != encounters)
             || is_partial
                 && !files
                     .iter()
@@ -569,7 +660,7 @@ impl Check<'_> {
         let mut report = self.complete(report, &state)?;
         // With `-b` alone nobody asked for the file, so a read-only project can still be checked.
         if is_reusable
-            && self.append(&state, is_affected).is_none()
+            && self.append(&state, &is_replaced).is_none()
             && let Err(error) = self.save(&state)
             && self.project.options.is_incremental
         {
@@ -633,9 +724,9 @@ impl Check<'_> {
     }
 
     /// `None`: it takes `save`.
-    fn append(&self, state: &State, is_affected: &[bool]) -> Option<()> {
+    fn append(&self, state: &State, is_replaced: &[bool]) -> Option<()> {
         let (block, path) = (
-            state.encode_update(is_affected)?,
+            state.encode_update(is_replaced)?,
             host::to_native(&self.path),
         );
         let file = bun_sys::File::openat(Fd::cwd(), path, O::WRONLY | O::APPEND | O::NOFOLLOW, 0);
@@ -698,9 +789,10 @@ fn describe<'a>(
     file.set(SPECIFIES_ESM, module.specifies_esm);
     (file.facts.stamp, file.facts.text) = (stamp, text);
     (file.facts.format, file.facts.links) = (resolution.format, resolution.links);
-    let edge = |&(specifier, target, _): &(_, FileId, _)| Edge {
+    let edge = |&(specifier, target, _, mode): &(_, FileId, _, _)| Edge {
         specifier,
         target: index_of[target.idx()],
+        mode,
     };
     file.edges = resolution.imports.iter().map(edge).collect();
     let redirected = resolution.imports.iter().filter(|it| it.2);

@@ -9,7 +9,7 @@ use core::fmt;
 use bun_alloc::Arena as Bump;
 use bun_ast::Log;
 use bun_collections::bit_set::{ArrayBitSet, num_masks_for};
-use bun_collections::{ArrayHashMap, StringArrayHashMap, VecExt};
+use bun_collections::{ArrayHashMap, MapEntry, StringArrayHashMap, VecExt};
 use bun_core::{StackCheck, strings};
 
 // ───────────────────────────── re-exports ─────────────────────────────
@@ -1692,7 +1692,7 @@ mod rule_parsers {
                 AtRulePrelude::FontPaletteValues(name) => {
                     let rule = css_rules::font_palette_values::FontPaletteValuesRule::parse(
                         name, input, loc,
-                    )?;
+                    );
                     this.rules.v.push(CssRule::FontPaletteValues(rule));
                     Ok(())
                 }
@@ -2181,7 +2181,7 @@ pub struct ParserExtra<'bump> {
 
 /// Reference to a symbol in a stylesheet.
 #[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct CssRef(pub u32);
 
 bitflags::bitflags! {
@@ -2222,7 +2222,6 @@ impl CssRef {
     }
 }
 
-#[derive(Default)]
 pub struct LocalEntry {
     pub ref_: CssRef,
     pub loc: bun_ast::Loc,
@@ -2996,27 +2995,30 @@ impl<'a, 'bump> Parser<'a, 'bump> {
         let source_index = extra.source_index.get();
 
         // Borrowed probe so a repeated class/id name doesn't box a fresh key
-        // per selector; `StringArrayHashMap::get_or_put` boxes on miss only.
-        let gop = local_scope.get_or_put(name).expect("unreachable");
-        let entry = gop.value_ptr;
-        if gop.found_existing {
-            let prev_tag = entry.ref_.tag();
-            if !prev_tag.contains(CssRefTag::CLASS) && tag.contains(CssRefTag::CLASS) {
-                entry.loc = loc;
-                entry.ref_.set_tag(prev_tag | tag);
+        // per selector; `StringArrayHashMap::entry_ref` boxes on miss only.
+        let entry = match local_scope.entry_ref(name) {
+            MapEntry::Occupied(entry) => {
+                let entry = entry.into_mut();
+                let prev_tag = entry.ref_.tag();
+                if !prev_tag.contains(CssRefTag::CLASS) && tag.contains(CssRefTag::CLASS) {
+                    entry.loc = loc;
+                    entry.ref_.set_tag(prev_tag | tag);
+                }
+                entry
             }
-        } else {
-            let inner_index = u32::try_from(symbols.len()).unwrap();
-            symbols.push(bun_ast::Symbol {
-                kind: bun_ast::SymbolKind::LocalCss,
-                original_name: name,
-                ..Default::default()
-            });
-            *entry = LocalEntry {
-                ref_: CssRef::new(inner_index, tag),
-                loc,
-            };
-        }
+            MapEntry::Vacant(entry) => {
+                let inner_index = u32::try_from(symbols.len()).unwrap();
+                symbols.push(bun_ast::Symbol {
+                    kind: bun_ast::SymbolKind::LocalCss,
+                    original_name: name,
+                    ..Default::default()
+                });
+                entry.insert(LocalEntry {
+                    ref_: CssRef::new(inner_index, tag),
+                    loc,
+                })
+            }
+        };
 
         entry.ref_.to_real_ref(source_index)
     }

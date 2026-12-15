@@ -104,7 +104,7 @@ impl ErrorReportRequest {
         // HMR chunks use this too, but currently do not host their JS code.
         let mut parsed_source_maps: ArrayHashMap<SourceMapKey, Option<GetResult<'_>>> =
             ArrayHashMap::new();
-        bun_core::handle_oom(parsed_source_maps.ensure_total_capacity(4));
+        parsed_source_maps.ensure_total_capacity(4);
         // Note: `defer for (parsed_source_maps.values()) |*v| v.deinit()` deleted —
         // `GetResult` drops its owned `mappings` automatically.
 
@@ -123,24 +123,18 @@ impl ErrorReportRequest {
             };
 
             // Get and cache the parsed source map
-            let gop = bun_core::handle_oom(parsed_source_maps.get_or_put(id));
-            if !gop.found_existing {
-                match dev.source_maps.get_parsed_source_map(id) {
-                    None => {
-                        bun_core::debug_warn!(
-                            "Failed to find mapping for {}, {}",
-                            bstr::BStr::new(source_url),
-                            id.get()
-                        );
-                        *gop.value_ptr = None;
-                        continue;
-                    }
-                    Some(psm) => {
-                        *gop.value_ptr = Some(psm);
-                    }
+            let parsed = parsed_source_maps.entry(id).or_insert_with(|| {
+                let parsed = dev.source_maps.get_parsed_source_map(id);
+                if parsed.is_none() {
+                    bun_core::debug_warn!(
+                        "Failed to find mapping for {}, {}",
+                        bstr::BStr::new(source_url),
+                        id.get()
+                    );
                 }
-            }
-            let Some(result) = &*gop.value_ptr else {
+                parsed
+            });
+            let Some(result) = &*parsed else {
                 continue;
             };
 

@@ -691,7 +691,7 @@ impl PackageManagerCommand {
             let mut installed_count: usize = 0;
 
             let mut directories: Vec<NodeModulesFolder> = Vec::new();
-            while let Some(node_modules) = iterator.next(None) {
+            while let Some(node_modules) = iterator.next() {
                 let dir = node_modules.relative_path.as_bytes();
                 let mut dependencies = node_modules.dependencies.to_vec();
                 dependencies.retain(|&dep_id| {

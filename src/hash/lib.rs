@@ -20,6 +20,7 @@
 //!
 //! `wyhash` lives in `bun_wyhash`; `crc32` is provided by `bun_highway`.
 
+#![forbid(unsafe_code)]
 #![allow(clippy::many_single_char_names)]
 pub mod cityhash;
 mod fx;

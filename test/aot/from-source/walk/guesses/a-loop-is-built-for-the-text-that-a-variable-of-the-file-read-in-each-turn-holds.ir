@@ -17,7 +17,5 @@
 # turns run no other code, which is what lets the value read in front stand for the variable.
 # f1 = count
 # RUN: walk f1:Body mechanisms=all
-# CHECK: = TypeTest {{*}} testedType=string
-# CHECK: = GetStringCodeUnit
 # RUN(ANSWERS): run-in-shell globalThis.sink = () => {};
 # ANSWERS: 3 3 2

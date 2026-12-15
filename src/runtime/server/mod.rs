@@ -1120,7 +1120,9 @@ impl<const SSL: bool> NewServer<SSL> {
     pub(crate) fn stop(&self, connections: Connections) {
         if self.config.get().allow_hot && !self.config.get().id.is_empty() {
             if let Some(hot) = self.vm().hot_map() {
-                hot.remove(&self.config.get().id);
+                hot.remove(&bun_jsc::rare_data::HotKey::Server(
+                    self.config.get().id.clone(),
+                ));
             }
         }
 

@@ -143,7 +143,6 @@ pub(crate) fn init(options: Options) -> JsResult<Box<DevServer>> {
                 .broadcast_console_log_from_browser_to_server,
         },
     );
-    let dev_ptr: *mut DevServer = &raw mut *dev;
 
     let _unlock = dev.graph_safety_lock.guard();
 
@@ -156,7 +155,7 @@ pub(crate) fn init(options: Options) -> JsResult<Box<DevServer>> {
 
     let watcher = Some(Arc::clone(&dev.bun_watcher));
     for transpiler in dev.transpilers_mut() {
-        transpiler.options.dev_server = dev_ptr as *const ();
+        transpiler.options.has_dev_server = true;
         transpiler.resolver.watcher.clone_from(&watcher);
     }
 

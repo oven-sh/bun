@@ -5466,15 +5466,7 @@ pub(crate) mod __gated_printer {
                 }
                 self.print(b":");
                 self.print_space();
-                let print_value =
-                    |p: &mut Self| p.print_expr(*val, Level::Comma, ExprFlagSet::empty());
-                match val.data {
-                    // "({ key: target = initial } = x)"
-                    ExprData::EBinary(e) if e.op == Op::Code::BinAssign => {
-                        self.print_pattern_default(print_value)
-                    }
-                    _ => print_value(self),
-                }
+                self.print_expr(*val, Level::Comma, ExprFlagSet::empty());
             }
 
             if self.dialect == Dialect::Json {
@@ -5487,7 +5479,7 @@ pub(crate) mod __gated_printer {
         }
 
         fn print_property_initializer(&mut self, item: &G::Property, initial: Expr) {
-            // "({ target = initial } = x)"
+            // "({ key: target = initial } = x)"
             if let Some(target) = item.value {
                 return self.print_pattern_default(|p| {
                     p.propagate_name_of_target(&target, &initial);

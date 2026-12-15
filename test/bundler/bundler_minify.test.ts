@@ -724,6 +724,17 @@ describe("bundler", () => {
       run: { stdout: "inCycle\nfrozen replaced mine\ninCase\ninCase\ninDefault" },
     });
   }
+  itBundled("minify/KeepNamesOfAssignmentInObjectLiteral", {
+    files: {
+      "/entry.js": /* js */ `
+        function create(cache) { return { api: cache = (function () { return class LongName extends Error {}; })() }; }
+        console.log(create().api.name);
+      `,
+    },
+    keepNames: true,
+    minifyIdentifiers: true,
+    run: { stdout: "LongName" },
+  });
   itBundled("minify/KeepNamesDoesNotRenameLocals", {
     files: {
       "/entry.js": /* js */ `

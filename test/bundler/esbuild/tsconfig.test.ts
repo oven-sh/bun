@@ -1446,9 +1446,16 @@ describe("bundler", () => {
     });
 
     test.each([
-      ["shared", {}, "experimental"],
-      ["./base", {}, "experimental"],
-      [["./base.json"], {}, "experimental"],
+      ["shared", {}, "standard"],
+      ["./base", {}, "standard"],
+      [["./decorators.json", "./metadata.json"], {}, "standard"],
+      [["./metadata.json", "./decorators.json"], {}, "standard"],
+      [["./decorators.json"], {}, "experimental"],
+      [["shared", "./no-metadata.json"], {}, "experimental"],
+      ["shared", { emitDecoratorMetadata: false }, "experimental"],
+      ["./metadata", { experimentalDecorators: true }, "experimental"],
+      ["./middle.json", { experimentalDecorators: true }, "standard"],
+      ["./middle.json", metadata, "metadata"],
       ["shared", { experimentalDecorators: false }, "standard"],
       ["shared", { emitDecoratorMetadata: true }, "metadata"],
     ])("emitDecoratorMetadata in the shared base %j, then %j", async (name, derived, expected) => {
@@ -1456,6 +1463,10 @@ describe("bundler", () => {
         "entry.tsx": printsSettings,
         "tsconfig.json": { extends: name, ...options(derived) },
         "base.json": options(metadata),
+        "decorators.json": options({ experimentalDecorators: true }),
+        "metadata.json": options({ emitDecoratorMetadata: true }),
+        "no-metadata.json": options({ emitDecoratorMetadata: false }),
+        "middle.json": { extends: "shared" },
         "node_modules/shared/tsconfig.json": options(metadata),
       };
       await expectOutput({ ...files, ...jsxPackages }, [`${expected} define react`]);
@@ -1472,7 +1483,7 @@ describe("bundler", () => {
       const files = {
         "entry.ts": `import { User } from "./user"; console.log(typeof User);`,
         "user.ts": `import { Type } from "${path}"; export class User { @(() => {}) field: Type }`,
-        "tsconfig.json": { extends: "shared" },
+        "tsconfig.json": { extends: "shared", ...options({ experimentalDecorators: true }) },
         "node_modules/shared/tsconfig.json": options(metadata),
       };
       expect(await expectOutput({ ...files, ...others }, ["function"])).toEqual([]);

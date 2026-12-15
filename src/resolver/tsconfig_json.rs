@@ -317,6 +317,13 @@ impl TSConfigJSON {
             }
         }
 
+        if loader.origin == ConfigOrigin::Project {
+            let stated = get_property(json, b"compilerOptions")
+                .and_then(|it| it.value.as_object()?.get(b"experimentalDecorators"));
+            (loader.innermost_has_decorators)
+                .get_or_insert(matches!(stated, Some(JsonValue::Boolean(true))));
+        }
+
         Some(result)
     }
 
@@ -379,6 +386,8 @@ impl TSConfigJSON {
             JsonValue::Boolean(value) => Some(value),
             _ => None,
         };
+        let option = &mut loader.asks_for_metadata;
+        parse_option(json, b"emitDecoratorMetadata", option, get_bool);
         // It turns imports of types into real ones, which breaks projects that run without it.
         if loader.origin == ConfigOrigin::Project {
             let option = &mut settings.emit_decorator_metadata;

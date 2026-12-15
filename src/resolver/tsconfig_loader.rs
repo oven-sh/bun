@@ -40,6 +40,10 @@ pub struct TSConfigLoader<'a> {
     visited: Vec<Box<[u8]>>,
     /// Of the last of `visited`.
     pub(crate) origin: ConfigOrigin,
+    /// The latest "emitDecoratorMetadata", also of a shared base.
+    pub(crate) asks_for_metadata: Option<bool>,
+    /// Whether the project's innermost file, which is the first to be parsed in full, sets "experimentalDecorators" itself.
+    pub(crate) innermost_has_decorators: Option<bool>,
     base_count: usize,
 }
 
@@ -59,6 +63,8 @@ impl<'a> TSConfigLoader<'a> {
             follows: FollowedExtends::None,
             visited: Vec::new(),
             origin: ConfigOrigin::Project,
+            asks_for_metadata: None,
+            innermost_has_decorators: None,
             base_count: 0,
         }
     }
@@ -69,6 +75,13 @@ impl<'a> TSConfigLoader<'a> {
         let result = self.parse_tsconfig_from_source(file, contents);
         self.log.append_to(self.callers_log);
         let mut result = result?;
+        // Without the metadata they expect, experimental decorators silently skip injection and validation. As standard ones, they throw.
+        if self.asks_for_metadata == Some(true)
+            && result.settings.emit_decorator_metadata.is_none()
+            && self.innermost_has_decorators == Some(false)
+        {
+            result.settings.experimental_decorators = None;
+        }
         if !result.has_base_url() {
             result.remove_paths_that_need_base_url();
             self.warnings_without_base_url.append_to(self.callers_log);

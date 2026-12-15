@@ -268,6 +268,8 @@ impl ParsedConfig {
             Some((parse_paths(entries, config_dir), file_dir.to_vec()))
         });
         self.jsx.parse(options, loader);
+        let option = &mut loader.asks_for_metadata;
+        parse_option(options, b"emitDecoratorMetadata", option, Json::as_bool);
         if loader.is_plain_chain {
             let option = &mut self.emits_decorator_metadata;
             parse_option(options, b"emitDecoratorMetadata", option, Json::as_bool);
@@ -310,6 +312,9 @@ struct ConfigLoader<'a> {
     is_plain_chain: bool,
     /// The latest "jsx" of a plain chain, which "preserve" keeps.
     jsx_of_project: (Option<JsxRuntime>, Option<bool>),
+    /// See `TSConfigLoader` of `bun_resolver` for these two.
+    asks_for_metadata: Option<bool>,
+    innermost_has_decorators: Option<bool>,
     bases_left: usize,
 }
 
@@ -504,9 +509,17 @@ impl<'h> Resolver<'h> {
             visited: Vec::new(),
             is_plain_chain: true,
             jsx_of_project: (None, None),
+            asks_for_metadata: None,
+            innermost_has_decorators: None,
             bases_left: max_bases,
         };
         let mut config = self.parse_config(path, &mut loader)?;
+        if loader.asks_for_metadata == Some(true)
+            && config.emits_decorator_metadata.is_none()
+            && loader.innermost_has_decorators == Some(false)
+        {
+            config.experimental_decorators = None;
+        }
         if matches!(config.jsx.emit, Some((Some(JsxRuntime::Classic), _)))
             && !config.jsx.needs_classic_runtime()
         {
@@ -550,6 +563,11 @@ impl<'h> Resolver<'h> {
 
         if let Some(options) = get_first(&json, b"compilerOptions") {
             config.parse_compiler_options(options, parent_directory(path), loader);
+        }
+        if loader.is_plain_chain {
+            let stated = get_first(&json, b"compilerOptions")
+                .and_then(|it| get_first(it, b"experimentalDecorators")?.as_bool());
+            (loader.innermost_has_decorators).get_or_insert_with(|| stated == Some(true));
         }
         Some(config)
     }

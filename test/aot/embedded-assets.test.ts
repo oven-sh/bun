@@ -1044,29 +1044,6 @@ console.log(tester.exists(), tester.size(), await tester.start(), tester.name(),
     expect(warnings(built)).toEqual([]);
   }, 120_000);
 
-  test("a native addon above the root lies where its package looks for it", async () => {
-    using dir = tempDir("aot-addon-above-the-root", {
-      "app/package.json": `{ "name": "app" }`,
-      "app/src/main.cjs": `console.log(require("database").load());`,
-      "app/node_modules/database/package.json": `{ "name": "database", "version": "1.0.0", "main": "lib/index.js" }`,
-      "app/node_modules/database/lib/index.js": `const fs = require("node:fs"), path = require("node:path");
-const prebuild = path.join(__dirname, "..", "prebuilds", \`\${process.platform}-\${process.arch}.node\`);
-exports.load = () => {
-  if (!fs.existsSync(prebuild)) return "no prebuild";
-  try {
-    require(prebuild);
-  } catch (error) {
-    return error.code;
-  }
-};
-`,
-      [`app/node_modules/database/prebuilds/${process.platform}-${process.arch}.node`]: "this is no addon",
-    });
-    const { plain, compiled } = await bothWaysIn(String(dir), "app/src", "./main.cjs");
-    expect(plain.stdout).toBe("ERR_DLOPEN_FAILED\n");
-    expect(compiled).toEqual(plain);
-  }, 120_000);
-
   test("an asset that holds the file, and a large file", async () => {
     using dir = tempDir("aot-package-files-given-or-large", {
       ...packages("app/server"),

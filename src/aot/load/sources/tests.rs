@@ -903,6 +903,64 @@ fn diagnostics_of_a_payload_land_on_its_file_in_order() {
 }
 
 #[test]
+fn import_phases_without_a_form_are_refused_where_they_are_written() {
+    let main = "import source binary from './dep.ts';\n\
+                import defer * as later from './dep.ts';\n\
+                import { load } from 'pkg';\n\
+                export default [binary, later, load, import('./dep.ts')];";
+    let dependency = "export const first = await import.source('./leaf.ts');\n\
+                      export function never() { return import.defer('./leaf.ts', {}); }";
+    let files = [
+        ("main.ts", main),
+        ("dep.ts", dependency),
+        ("leaf.ts", "export {};"),
+        ("node_modules/pkg/package.json", r#"{ "name": "pkg" }"#),
+        (
+            "node_modules/pkg/index.js",
+            "export const load = () => import . defer('./leaf.js');",
+        ),
+        ("node_modules/pkg/leaf.js", "export {};"),
+    ];
+    with_freeze_input(&files, &LoadSetup::default(), |input| {
+        let diagnostics = freeze_sources(input, &run_serially).unwrap().diagnostics;
+        let mut reported: Vec<(Code, BString, BString, BString)> = diagnostics
+            .iter()
+            .map(|diagnostic| {
+                let span = diagnostic.span.expect("a refusal points at the import");
+                let text = &input.files.hir(span.file).text;
+                (
+                    diagnostic.code,
+                    BString::from(input.files.module(span.file).file_name()),
+                    BString::from(&text[span.start as usize..span.end as usize]),
+                    BString::from(&diagnostic.arguments[0][..]),
+                )
+            })
+            .collect();
+        reported.sort_by(|a, b| (&a.1, &a.2).cmp(&(&b.1, &b.2)));
+        let refused = |file: &str, written: &str, form: &str| {
+            let file = BString::from(project_path(file));
+            let code = Code::ImportPhaseNotSupported;
+            (code, file, BString::from(written), BString::from(form))
+        };
+        let expected = [
+            refused("dep.ts", "import.defer('./leaf.ts', {})", "import.defer()"),
+            refused("dep.ts", "import.source('./leaf.ts')", "import.source()"),
+            refused(
+                "main.ts",
+                "import source binary from './dep.ts';",
+                "an \"import source\" statement",
+            ),
+            refused(
+                "node_modules/pkg/index.js",
+                "import . defer('./leaf.js')",
+                "import.defer()",
+            ),
+        ];
+        assert_eq!(reported, expected);
+    });
+}
+
+#[test]
 fn web_assembly_file_is_listed() {
     let main = "import module from './a.wasm';\n\
                 import data from './data.json';\n\

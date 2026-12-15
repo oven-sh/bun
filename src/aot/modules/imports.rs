@@ -666,7 +666,7 @@ pub(super) fn find_modules_of_alternatives(
 }
 
 pub(super) enum ImportedItem {
-    Namespace(ImportPhase),
+    Namespace,
     Name {
         name: Atom,
         part: SitePart,
@@ -689,10 +689,8 @@ pub(super) fn imported_items(
         };
         (Decl::ImportDefault(id), item)
     });
-    let namespace = import.namespace.is_some().then(|| {
-        let item = ImportedItem::Namespace(import_phase(hir, id));
-        (Decl::ImportNamespace(id), item)
-    });
+    let namespace = (Decl::ImportNamespace(id), ImportedItem::Namespace);
+    let namespace = import.namespace.is_some().then_some(namespace);
     let named = (1..).zip(import.named.iter());
     let named = named.map(move |(position, specifier_id)| {
         let specifier = hir[specifier_id];
@@ -802,13 +800,19 @@ impl<'a, 's> FileBinder<'a, 's> {
         }
         let (files, file, scan) = (self.context.files, self.file, self.scan);
         let binding = match find_imported_value_site(files, file, scan, import, symbol) {
-            Some(site) => self.bind_item(site, item, symbol),
+            Some(site) => self.bind_item(site, import, item, symbol),
             None => UNUSED,
         };
         self.imports.bindings.push((symbol, binding));
     }
 
-    fn bind_item(&mut self, site: usize, item: ImportedItem, symbol: SymbolId) -> PendingBinding {
+    fn bind_item(
+        &mut self,
+        site: usize,
+        import: ImportId,
+        item: ImportedItem,
+        symbol: SymbolId,
+    ) -> PendingBinding {
         let scan = self.scan;
         if let (&ScannedSite::Module(exporter), &ImportedItem::Name { name, .. }) =
             (&scan.sites[site], &item)
@@ -817,7 +821,8 @@ impl<'a, 's> FileBinder<'a, 's> {
             return PendingBinding::Bound(binding);
         }
         match (&scan.sites[site], item) {
-            (&ScannedSite::Module(module), ImportedItem::Namespace(phase)) => {
+            (&ScannedSite::Module(module), ImportedItem::Namespace) => {
+                let phase = import_phase(self.hir, import);
                 match phase {
                     ImportPhase::Evaluation => self.imports.imported_namespaces.push(module),
                     ImportPhase::Defer => {

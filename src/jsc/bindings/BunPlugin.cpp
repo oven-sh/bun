@@ -961,6 +961,8 @@ struct ExportVariable {
     JSC::AbstractModuleRecord* record { nullptr };
     JSC::Identifier localName;
     JSC::ScopeOffset offset;
+    // Where the variable is: the module environment of `record`, or the environment of its module source for a re-exported `import source` binding.
+    JSC::JSModuleEnvironment* environment { nullptr };
 };
 
 static ExportVariable findExportVariable(JSC::JSGlobalObject* globalObject, JSC::JSModuleNamespaceObject* moduleNamespace, const JSC::Identifier& name)
@@ -971,13 +973,29 @@ static ExportVariable findExportVariable(JSC::JSGlobalObject* globalObject, JSC:
     RETURN_IF_EXCEPTION(scope, {});
     if (resolution.type != JSC::AbstractModuleRecord::Resolution::Type::Resolved)
         return {};
-    auto* environment = resolution.moduleRecord->moduleEnvironmentMayBeNull();
+    auto* environment = resolution.moduleRecord->environmentForBinding(resolution.localName);
     if (!environment)
         return {};
     JSC::SymbolTableEntry::Fast entry = environment->symbolTable()->get(resolution.localName.impl());
     if (entry.isNull())
         return {};
-    return { resolution.moduleRecord, resolution.localName, entry.scopeOffset() };
+    return { resolution.moduleRecord, resolution.localName, entry.scopeOffset(), environment };
+}
+
+// JSModuleNamespaceObject::overrideExportValue() only writes to a module environment, which does not have the variable of a re-exported `import source` binding.
+static void overrideModuleExport(JSC::JSGlobalObject* globalObject, JSC::JSModuleNamespaceObject* moduleNamespace, const JSC::Identifier& name, JSValue value)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    ExportVariable variable = findExportVariable(globalObject, moduleNamespace, name);
+    RETURN_IF_EXCEPTION(scope, );
+    if (variable.environment && variable.localName == vm.propertyNames->starSourcePrivateName) {
+        ASSERT(value);
+        variable.environment->variableAt(variable.offset).set(vm, variable.environment, value);
+        return;
+    }
+    scope.release();
+    moduleNamespace->overrideExportValue(globalObject, name, value);
 }
 
 static JSC::JSPromise* importModuleKey(Zig::GlobalObject* globalObject, const String& key)
@@ -1331,6 +1349,18 @@ static JSObject* loadedOriginalNamespace(Zig::GlobalObject*, const String& speci
 static String redirectedModuleKey(Zig::GlobalObject*, BunPlugin::OnLoad::RunningModuleMock&, const String& key, const String& mocked);
 static void returnTurn(Zig::GlobalObject*, JSModuleMock*);
 
+// Whether `importer` asks for `loaded` with source phase imports alone: a mock or an eviction of `loaded` changes nothing for it, as a module source is not an export. [[LoadedModules]] has one entry for all the phases of a specifier, with the phase of the request that filled it.
+static bool isSourcePhaseImportOnly(JSC::AbstractModuleRecord* importer, const JSC::AbstractModuleRecord::LoadedModuleRequest& loaded)
+{
+    if (loaded.m_phase != JSC::ModulePhase::Source) [[likely]]
+        return false;
+    for (auto& request : importer->requestedModulesToLink()) {
+        if (request.m_specifier.impl() == loaded.m_specifier.impl() && request.type() == loaded.type())
+            return false;
+    }
+    return true;
+}
+
 // Asks `functor` about the modules that evaluating `start` would evaluate too, or find in the middle of it, until it returns true.
 template<typename Functor>
 static bool anyUnevaluatedImport(JSC::AbstractModuleRecord* start, const Functor& functor)
@@ -1338,7 +1368,11 @@ static bool anyUnevaluatedImport(JSC::AbstractModuleRecord* start, const Functor
     HashSet<JSC::AbstractModuleRecord*> seen;
     Vector<JSC::AbstractModuleRecord*> work { start };
     while (!work.isEmpty()) {
-        for (auto& loaded : work.takeLast()->loadedModules().values()) {
+        auto* record = work.takeLast();
+        for (auto& loaded : record->loadedModules().values()) {
+            // A source phase import evaluates nothing.
+            if (isSourcePhaseImportOnly(record, loaded))
+                continue;
             auto* imported = dynamicDowncast<JSC::CyclicModuleRecord>(loaded.m_module.get());
             if (!imported || imported->isSCCEvaluated() || !seen.add(imported).isNewEntry)
                 continue;
@@ -2801,7 +2835,12 @@ __attribute__((noinline, minsize)) static void rankWaitingModuleMocks(Zig::Globa
 
     auto unfinishedRecord = [&](JSC::ModuleRegistryEntry* entry) -> JSC::CyclicModuleRecord* {
         auto* cyclic = dynamicDowncast<JSC::CyclicModuleRecord>(entry->record());
-        return cyclic && !cyclic->isSCCEvaluated() ? cyclic : nullptr;
+        if (!cyclic || cyclic->isSCCEvaluated())
+            return nullptr;
+        // While source phase imports alone have asked for a module, no load is under way for it. A load through its importer leaves requests on the record.
+        if (entry->isRequestedAtSourcePhaseOnly() && cyclic->status() == JSC::CyclicModuleRecord::Status::New && cyclic->resolvedRequests().isEmpty() && cyclic->loadedModules().isEmpty())
+            return nullptr;
+        return cyclic;
     };
     auto importOf = [&](JSC::AbstractModuleRecord* record, const JSC::AbstractModuleRecord::ModuleRequest& request) -> UniquedStringImpl* {
         JSC::ModuleMapKey key { request.m_specifier.impl(), request.type() };
@@ -3404,7 +3443,7 @@ __attribute__((minsize)) static void overrideLoadedModuleExports(Zig::GlobalObje
 #endif
                 if (!variable.record)
                     continue;
-                JSValue original = variable.record->moduleEnvironment()->readVariable(vm, variable.offset);
+                JSValue original = variable.environment->readVariable(vm, variable.offset);
                 overwritten->putDirectMayBeIndex(globalObject, name, original ? original : JSValue(overwritten));
                 RETURN_IF_EXCEPTION(scope, );
             }
@@ -3437,7 +3476,7 @@ __attribute__((minsize)) static void overrideLoadedModuleExports(Zig::GlobalObje
 #endif
         for (size_t i = 0; i < names.size(); ++i) {
             if (moduleNamespaceObject) {
-                moduleNamespaceObject->overrideExportValue(globalObject, names[i], values.at(i));
+                overrideModuleExport(globalObject, moduleNamespaceObject, names[i], values.at(i));
                 RETURN_IF_EXCEPTION(scope, );
             }
 #if ENABLE(AOT)
@@ -3597,11 +3636,12 @@ static void collectRegisteredImporters(JSC::VM& vm, JSC::JSModuleLoader* loader,
             add(String { resolved.get() });
         for (auto& loaded : record->loadedModules().values()) {
             auto* imported = loaded.m_module.get();
+            // An importer that has the module source keeps it. One that found none, as in a mock, has not linked and is loaded again with the module.
+            if (isSourcePhaseImportOnly(record, loaded) && imported->environmentForBinding(vm.propertyNames->starSourcePrivateName))
+                continue;
 #if ENABLE(AOT)
             if (!keys && vm.hasCompiledCode() && !registeredKeys.contains(imported) && JSC::AOT::isCompiledModuleRecord(imported))
                 add(imported->moduleKey().string());
-#else
-            UNUSED_PARAM(vm);
 #endif
             if (auto registered = registeredKeys.find(imported); registered != registeredKeys.end())
                 add(registered->value);
@@ -3866,6 +3906,9 @@ __attribute__((minsize)) static void evictModulesAndTheirImporters(Zig::GlobalOb
             continue;
         for (auto& loaded : record->loadedModules().values()) {
             auto* imported = loaded.m_module.get();
+            // An importer that has the module source keeps it. One that found none, as in a mock, has not linked and is loaded again with the module.
+            if (isSourcePhaseImportOnly(record, loaded) && imported->environmentForBinding(vm.propertyNames->starSourcePrivateName))
+                continue;
             if (imported->hasLiveExports() && !recordsWithLiveExports.contains(imported))
                 keys.append(key); // Linked to a mock's record that is no longer registered, e.g. after `delete require.cache[mocked]`.
         }
@@ -4226,7 +4269,7 @@ static void restoreOverwrittenExports(Zig::GlobalObject* globalObject, JSC::JSMo
         JSValue original = overwritten->get(globalObject, name);
         RETURN_IF_EXCEPTION(scope, );
         if (original != overwritten) {
-            moduleNamespace->overrideExportValue(globalObject, name, original);
+            overrideModuleExport(globalObject, moduleNamespace, name, original);
             RETURN_IF_EXCEPTION(scope, );
             continue;
         }
@@ -4970,7 +5013,7 @@ __attribute__((minsize)) static bool hasUnevaluatedImporter(Zig::GlobalObject* g
         if (key == running || isExternalizedByVitest(globalObject, key))
             continue;
         for (auto& loaded : importer->loadedModules().values()) {
-            if (loaded.m_module.get() == record)
+            if (loaded.m_module.get() == record && !isSourcePhaseImportOnly(importer, loaded))
                 return true;
         }
     }
@@ -5004,7 +5047,7 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsFunctionPatchedModuleDidRun, __attrib
                 continue;
             ExportVariable variable = findExportVariable(globalObject, loaded.esmNamespace, name);
             RETURN_IF_EXCEPTION(scope, {});
-            JSValue original = variable.record ? variable.record->moduleEnvironment()->readVariable(vm, variable.offset) : JSValue();
+            JSValue original = variable.record ? variable.environment->readVariable(vm, variable.offset) : JSValue();
             if (!original)
                 continue;
             overwritten->putDirectMayBeIndex(globalObject, name, original);

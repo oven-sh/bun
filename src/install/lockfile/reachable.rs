@@ -1,6 +1,6 @@
 use crate::dependency::{Behavior, Dependency};
-use crate::lockfile::DependencySlice;
 use crate::lockfile::package::{Meta, PackageColumns as _};
+use crate::lockfile::{DependencySlice, PackageIDSlice};
 use crate::lockfile_real::Lockfile;
 use crate::npm::{Architecture, Libc, OperatingSystem};
 use crate::package_manager::WorkspaceFilter;
@@ -196,102 +196,110 @@ pub(crate) fn required_without(
     required
 }
 
-// Out-of-range ids (invalid_package_id) are treated as already seen.
-/// Returns the dependency of `owner` that provides `name_hash` to the packages below it. Any regular
-/// dependency does. So does a peer dependency of the root or of a workspace, resolved or not,
-/// because it's installed like one of the project's regular dependencies. An `npm:` alias of a
-/// package with a different name doesn't provide. See `enqueue::alias_of_every_dependent`.
-pub(crate) fn peer_provider(
-    lockfile: &Lockfile,
-    resolutions: &[PackageID],
-    owner: PackageID,
-    name_hash: PackageNameHash,
-) -> Option<DependencyID> {
-    let deps = lockfile.buffers.dependencies.as_slice();
-    let packages = lockfile.packages.items_resolution();
-    let names = lockfile.packages.items_name_hash();
-    let is_project = matches!(
-        packages[owner as usize].tag,
-        ResolutionTag::Root | ResolutionTag::Workspace
-    );
-    let list = lockfile.packages.items_dependencies()[owner as usize];
-    (list.begin() as usize..list.end() as usize)
-        .filter(|&id| {
-            let dep = &deps[id];
-            dep.name_hash == name_hash
-                && if dep.behavior.is_peer() {
+/// What decides who gets a peer dependency from above, read out of the lockfile once for any number
+/// of names.
+pub(crate) struct PeerProviders {
+    /// The names that a package provides to the packages below it. Any regular dependency provides.
+    /// So does a peer dependency of the root or of a workspace, resolved or not, because it's
+    /// installed like one of the project's regular dependencies. An `npm:` alias of a package with
+    /// a different name doesn't provide. See `enqueue::alias_of_every_dependent`.
+    provides: Vec<(PackageNameHash, PackageID)>,
+    /// The packages that regular dependencies resolve to. Hoisting rebinds peers, so following them would
+    /// make the result depend on when this is called.
+    below: Vec<PackageID>,
+    /// The part of `below` that belongs to each package.
+    below_of: Vec<PackageIDSlice>,
+}
+
+/// The packages that lack a provider for a peer dependency on one name.
+pub(crate) struct PeerProvided {
+    /// They aren't a provider and aren't below one.
+    ///
+    /// pnpm decides this for each path to a package. bun.lock has one resolution per dependency and
+    /// the hoisted linker usually installs one copy of a package, so a provider on any path counts.
+    pub(crate) nowhere: DynamicBitSet,
+    /// They can be reached from the root without passing a provider.
+    pub(crate) not_everywhere: DynamicBitSet,
+}
+
+impl PeerProviders {
+    pub(crate) fn new(lockfile: &Lockfile, resolutions: &[PackageID]) -> PeerProviders {
+        let deps = lockfile.buffers.dependencies.as_slice();
+        let packages = lockfile.packages.items_resolution();
+        let names = lockfile.packages.items_name_hash();
+        let lists = lockfile.packages.items_dependencies();
+        let mut provides = Vec::with_capacity(deps.len());
+        let mut below = Vec::with_capacity(deps.len());
+        let mut below_of = Vec::with_capacity(lists.len());
+        for (owner, list) in lists.iter().enumerate() {
+            let is_project = matches!(
+                packages[owner].tag,
+                ResolutionTag::Root | ResolutionTag::Workspace
+            );
+            let start = below.len();
+            for row in list.begin() as usize..list.end() as usize {
+                let (dep, target) = (&deps[row], resolutions[row]);
+                let is_provider = if dep.behavior.is_peer() {
                     is_project && !dep.behavior.is_optional_peer()
+                } else if let Some(&name_hash) = names.get(target as usize) {
+                    below.push(target);
+                    name_hash == dep.name_hash
                 } else {
-                    names.get(resolutions[id] as usize) == Some(&name_hash)
+                    false
+                };
+                if is_provider {
+                    provides.push((dep.name_hash, owner as PackageID));
                 }
-        })
-        .min_by_key(|&id| deps[id].behavior.is_peer())
-        .map(|id| id as DependencyID)
-}
-
-/// Returns the packages that nothing provides a peer dependency on `name_hash` for: the ones that
-/// aren't a provider and aren't below one.
-///
-/// pnpm decides this for each path to a package. bun.lock has one resolution per dependency and the
-/// hoisted linker usually installs one copy of a package, so a provider on any path counts.
-pub(crate) fn packages_without_peer_provider(
-    lockfile: &Lockfile,
-    resolutions: &[PackageID],
-    name_hash: PackageNameHash,
-) -> DynamicBitSet {
-    let lists = lockfile.packages.items_dependencies();
-    let dependencies = lockfile.buffers.dependencies.as_slice();
-    let mut provided = DynamicBitSet::init_empty(lists.len()).unwrap_or_oom();
-    let mut stack: Vec<PackageID> = (0..lists.len() as PackageID)
-        .filter(|&id| peer_provider(lockfile, resolutions, id, name_hash).is_some())
-        .collect();
-    for &id in &stack {
-        provided.set(id as usize);
+            }
+            below_of.push(PackageIDSlice::new(
+                start as u32,
+                (below.len() - start) as u32,
+            ));
+        }
+        PeerProviders {
+            provides,
+            below,
+            below_of,
+        }
     }
-    while let Some(id) = stack.pop() {
-        let list = lists[id as usize];
-        for row in list.begin() as usize..list.end() as usize {
-            // Hoisting rebinds peers, so following them would make the result depend on when this
-            // is called.
-            if !dependencies[row].behavior.is_peer() && mark(&mut provided, resolutions[row]) {
-                stack.push(resolutions[row]);
+
+    pub(crate) fn of(&self, name_hash: PackageNameHash) -> PeerProvided {
+        let mut providers = DynamicBitSet::init_empty(self.below_of.len()).unwrap_or_oom();
+        let mut stack: Vec<PackageID> = (self.provides.iter())
+            .filter(|&&(name, id)| name == name_hash && mark(&mut providers, id))
+            .map(|&(_, id)| id)
+            .collect();
+        let mut nowhere = providers.clone().unwrap_or_oom();
+        self.mark_below(&mut nowhere, &mut stack);
+        nowhere.toggle_all();
+
+        let mut not_everywhere = providers.clone().unwrap_or_oom();
+        if mark(&mut not_everywhere, 0) {
+            stack.push(0);
+        }
+        self.mark_below(&mut not_everywhere, &mut stack);
+        not_everywhere.set_exclude(&providers);
+
+        PeerProvided {
+            nowhere,
+            not_everywhere,
+        }
+    }
+
+    /// Does not go on from a package that `seen` already has.
+    fn mark_below(&self, seen: &mut DynamicBitSet, stack: &mut Vec<PackageID>) {
+        while let Some(id) = stack.pop() {
+            for &target in self.below_of[id as usize].get(&self.below) {
+                if !seen.is_set(target as usize) {
+                    seen.set(target as usize);
+                    stack.push(target);
+                }
             }
         }
     }
-    provided.toggle_all();
-    provided
 }
 
-/// Returns the packages that nothing provides a peer dependency on `name_hash` for in at least one
-/// place where they're used: the ones that can be reached from the root without passing a provider.
-pub(crate) fn packages_reached_without_peer_provider(
-    lockfile: &Lockfile,
-    resolutions: &[PackageID],
-    name_hash: PackageNameHash,
-) -> DynamicBitSet {
-    let lists = lockfile.packages.items_dependencies();
-    let dependencies = lockfile.buffers.dependencies.as_slice();
-    let mut seen = DynamicBitSet::init_empty(lists.len()).unwrap_or_oom();
-    let mut reached = DynamicBitSet::init_empty(lists.len()).unwrap_or_oom();
-    let mut stack: Vec<PackageID> = Vec::new();
-    if mark(&mut seen, 0) {
-        stack.push(0);
-    }
-    while let Some(id) = stack.pop() {
-        if peer_provider(lockfile, resolutions, id, name_hash).is_some() {
-            continue;
-        }
-        reached.set(id as usize);
-        let list = lists[id as usize];
-        for row in list.begin() as usize..list.end() as usize {
-            if !dependencies[row].behavior.is_peer() && mark(&mut seen, resolutions[row]) {
-                stack.push(resolutions[row]);
-            }
-        }
-    }
-    reached
-}
-
+// Out-of-range ids (invalid_package_id) are treated as already seen.
 fn mark(seen: &mut DynamicBitSet, id: PackageID) -> bool {
     let index = id as usize;
     if seen.is_set_allow_out_of_bound(index, true) {

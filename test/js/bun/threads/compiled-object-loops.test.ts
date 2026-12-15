@@ -134,6 +134,10 @@ describe.each(owners)("a list that only %s uses is not read for code that a loop
     builtin: ["by?.(rows)[0][i] ?? 1", "Object", "null"],
     picked: ["typeof by === 'function' ? by(rows)[0][i] : 1", "Object", "{ other: 1 }"],
     stored: ["by ? ((by.last = rows), by.last[by.last.length - 1][i]) : 1", "{ last: own }", "null"],
+    key: ["by[0] ? ({ [by[0]]: rows }).k[0][i] : 1", '["k"]', "[0]"],
+    inherited: ["by[i].costOfHeir(heir, i)", four("new Reads()"), four("new Skips()")],
+    captured: ["by[i].costOfCapture(i)", four("new Reads()"), four("new Skips()")],
+    written: ["by[i].store(rows, i)", four("new Reads()"), four("new Skips()")],
     receiver: [
       "by.cost(i)",
       "{ rows: own, cost(i) { return this.rows[0][i]; } }",
@@ -150,22 +154,30 @@ describe.each(owners)("a list that only %s uses is not read for code that a loop
         const queue = [[0, 1, 2, 3]], own = [[0, 1, 2, 3]], turns = process.argv.length + 1;
         function first(rows, i) { return rows[0][i]; }
         function one() { return 1; }
+        const captured = (list => i => list[0][i])(queue);
         class Reads {
           cost(rows, i) { return rows[0][i]; }
           costOfQueue(i) { return queue[0][i]; }
+          costOfCapture(i) { return captured(i); }
+          costOfHeir(heir, i) { return heir.rows[0][i]; }
+          store(rows, i) { return (rows[0][i] = i + 0.5) - 0.5; }
           pick(rows) { return rows; }
         }
         class Skips {
           cost(rows, i) { return 1; }
           costOfQueue(i) { return 1; }
+          costOfCapture(i) { return 1; }
+          costOfHeir(heir, i) { return 1; }
+          store(rows, i) { return 1; }
         }
+        ${name === "inherited" ? "function Heir() {} Heir.prototype.rows = queue; const heir = new Heir();" : ""}
         function total(by, rows) {
           let sum = 0;
           for (let i = 0; i < turns; i++) sum += ${turn};
           return sum;
         }
         const reads = ${reads}, skips = ${skips}, before = total(reads, own) + total(reads, own);
-        export default function () { ${besideOwnerOfQueue(owner, "before + total(skips, queue)")} }`;
+        export default function () { ${besideOwnerOfQueue(owner, `before + total(skips, ${name === "inherited" ? "own" : "queue"})`)} }`;
       await Bun.write(join(String(dir), name + ".js"), text);
     }
     program = await compile("never-called.js", main);
@@ -174,4 +186,141 @@ describe.each(owners)("a list that only %s uses is not read for code that a loop
   test.each(Object.keys(loops))("%s", async name => {
     expect(await run({}, program, name)).toEqual({ stdout: "16\n", stderr: "", exitCode: 0 });
   });
+});
+
+const readsAndSkips = (cost: string) => `
+  const own = [[0, 1, 2, 3]], turns = (process.argv.length + 2) | 0;
+  class Reads { cost(rows, i) { return ${cost}; } }
+  class Skips { cost(rows, i) { return 1; } }
+  const reads = [new Reads(), new Reads(), new Reads(), new Reads()], skips = [new Skips(), new Skips(), new Skips(), new Skips()];`;
+
+test.each(["Error", "URL"])(
+  "a loop survives a test for %s that it never makes, of an object that the main thread adds to",
+  async name => {
+    const program = await compile(
+      "nuked.js",
+      `${readsAndSkips(`rows instanceof ${name} ? i : 2`)}
+      function total(by, rows) {
+        let sum = 0;
+        for (let i = 0; i < turns; i++) sum += by[i].cost(rows, i);
+        return sum;
+      }
+      let current = [1];
+      const before = total(reads, new ${name}("a:b")) + total(reads, globalThis.missing), end = Date.now() + 500;
+      const thread = new Thread(() => {
+        let sum = 0;
+        do for (let i = 0; i < 1000; i++) sum = total(skips, current); while (Date.now() < end);
+        return sum;
+      });
+      do {
+        for (let i = 0; i < 512; i++) {
+          const list = (current = [i]);
+          ${Array.from({ length: 20 }, (_, n) => `list.p${n} = i;`).join(" ")}
+        }
+      } while (Date.now() < end);
+      console.log(before, thread.join());`,
+    );
+    expect(await run({}, program)).toEqual({ stdout: "14 4\n", stderr: "", exitCode: 0 });
+  },
+  120_000,
+);
+
+test("a loop does not read another thread's list through a closure that has been through the library", async () => {
+  const program = await compile(
+    "escaped.js",
+    `import { EventEmitter } from "node:events";
+    ${readsAndSkips("rows[0][i]")}
+    const queue = [[0, 1, 2, 3]], make = (by, rows) => i => by[i | 0].cost(rows, i | 0);
+    const withOwn = make(reads, own), withQueue = make(skips, queue);
+    function total(turn) {
+      let sum = 0;
+      for (let i = 0; i < turns; i++) sum += turn(i);
+      return sum;
+    }
+    class Job {
+      #turn = withQueue;
+      run() { return total(this.#turn); }
+    }
+    const before = total(withOwn) + total(withOwn), bus = new EventEmitter();
+    let job;
+    bus.on("job", emitted => { job = emitted; });
+    bus.emit("job", new Job());
+    ${besideOwnerOfQueue(owners[1], "before + job.run()")}`,
+  );
+  expect(await run({}, program)).toEqual({ stdout: "16\n", stderr: "", exitCode: 0 });
+}, 120_000);
+
+test("a loop does not read a list that its own function has made and handed to a thread", async () => {
+  const program = await compile(
+    "handed.js",
+    `${readsAndSkips("rows[0][i]")}
+    function total(by, rows) {
+      let sum = 0;
+      for (let i = 0; i < turns; i++) sum += by[i].cost(rows, i);
+      return sum;
+    }
+    function write(queue, end) {
+      do {
+        for (let i = 0; i < 500; i++) queue.push([i, 1, 2, 3]);
+        while (queue.length) queue.shift();
+      } while (Date.now() < end);
+      return 0;
+    }
+    function main() {
+      const queue = [[0, 1, 2, turns - 1]], end = Date.now() + 500, before = total(reads, queue) + total(reads, queue);
+      const thread = new Thread(write, queue, end);
+      let sum = 0;
+      do for (let i = 0; i < 10; i++) sum = total(skips, queue); while (Date.now() < end);
+      return before + sum + thread.join();
+    }
+    console.log(new Thread(main).join());`,
+  );
+  expect(await run({}, program)).toEqual({ stdout: "16\n", stderr: "", exitCode: 0 });
+}, 120_000);
+
+// A race hardly ever shows these reads, so the tests count them.
+describe.concurrent("the way into a loop does not read what the main thread keeps to itself", () => {
+  async function count(statistic: string, text: string) {
+    const source = join(String(dir), `${Bun.hash(text)}.js`);
+    await Bun.write(source, text);
+    const built = await run({}, bunExe(), "compile", source, "--explain=statistics", "--outfile", source + ".exe");
+    expect(built).toMatchObject({ exitCode: 0 });
+    return Number((built.stdout + built.stderr).match(new RegExp(`^${statistic} (\\d+)`, "m"))![1]);
+  }
+
+  test("the storage of a list for a push", async () => {
+    const program = (rows: string) => `
+      const turns = process.argv.length + 2, queue = [turns, 1];
+      class Pushes { cost(rows, i) { return rows.push(i); } }
+      function total(by, rows, turns) {
+        let sum = 0;
+        for (let i = 0; i < turns; i++) sum += by.cost(rows, i);
+        return sum;
+      }
+      new Thread(() => { for (let i = 0; i < turns; i++) total(new Pushes(), [turns, 1], turns); });
+      new Thread(() => { for (let i = 0; i < turns; i++) total(null, ${rows}, turns - 4); });
+      queue.length = 0;`;
+    const [ofOwn, ofQueue] = await Promise.all(
+      ["[turns, 1]", "queue"].map(rows => count("ListStoragesCarried", program(rows))),
+    );
+    expect(ofOwn).toBeGreaterThan(0);
+    expect(ofQueue).toBe(0);
+  }, 120_000);
+
+  test("the size of a map", async () => {
+    const program = (key: string) => `
+      const turns = process.argv.length + 2, table = { k: new Map([[1, 1]]) };
+      function total(by) {
+        let sum = 0;
+        for (let i = 0; i < turns; i++) sum += by ? Reflect.get(table, by).size : 1;
+        return sum;
+      }
+      console.log(total("k") + total("k") + total(null));
+      new Thread(() => total(${key}));
+      table.k.has(1);`;
+    const [readByBoth, readByMain] = await Promise.all(
+      ['"k"', "null"].map(key => count("SiteCachedReadsHoisted", program(key))),
+    );
+    expect({ readByBoth, readByMain }).toEqual({ readByBoth: 2, readByMain: 0 });
+  }, 120_000);
 });

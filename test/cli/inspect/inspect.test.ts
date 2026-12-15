@@ -866,6 +866,52 @@ test("LifecycleReporter.getModuleGraph reports an empty argv when process.argv i
   webSocket.close();
 });
 
+test("LifecycleReporter.error truncates a long message", async () => {
+  await using child = spawn({
+    cmd: [
+      bunExe(),
+      "--inspect-wait=ws://127.0.0.1:0/",
+      "-e",
+      `setInterval(() => {}, 1000); reportError(new Error(Buffer.alloc(2 * 1024 * 1024, "a").toString()));`,
+    ],
+    env: bunEnv,
+    stdout: "ignore",
+    stderr: "pipe",
+  });
+
+  const url = Promise.withResolvers<string>();
+  const drained = (async () => {
+    let stderr = "";
+    const decoder = new TextDecoder();
+    for await (const chunk of child.stderr as ReadableStream) {
+      if (stderr.length < 1024) stderr += decoder.decode(chunk);
+      const match = stderr.match(/(ws:\/\/\S+)\s/);
+      if (match) url.resolve(match[1]);
+    }
+    url.reject(new Error(`Unable to find the inspector URL in:\n${stderr}`));
+  })();
+
+  const reported = Promise.withResolvers<{ message: string; name: string }>();
+  const webSocket = new WebSocket(await url.promise);
+  webSocket.addEventListener("open", () => {
+    webSocket.send(JSON.stringify({ id: 1, method: "LifecycleReporter.enable" }));
+    webSocket.send(JSON.stringify({ id: 2, method: "Inspector.initialized" }));
+  });
+  webSocket.addEventListener("close", () => reported.reject(new Error("the inspector closed the socket")));
+  webSocket.addEventListener("error", () => reported.reject(new Error("the inspector socket failed")));
+  webSocket.addEventListener("message", ({ data }) => {
+    const { method, params } = JSON.parse(data.toString());
+    if (method === "LifecycleReporter.error") reported.resolve(params);
+  });
+
+  const { message, name } = await reported.promise;
+  expect({ length: message.length, name }).toEqual({ length: 1024 * 1024, name: "Error" });
+
+  webSocket.close();
+  child.kill();
+  await drained;
+});
+
 test("--hot --inspect-wait runs the entry point with what was saved before the client was ready", async () => {
   using dir = tempDir("inspect-wait-hot", {
     "main.mjs": `import version from "./version.mjs";\nconsole.log(version);\nprocess.exit();`,

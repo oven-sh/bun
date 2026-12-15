@@ -86,27 +86,34 @@ Protocol::ErrorStringOr<void> InspectorLifecycleAgent::disable()
     return {};
 }
 
+// The event is sent as one JSON string, which has to stay below String::MaxLength.
+static String toTruncatedString(const Bun::OwnedString& string)
+{
+    constexpr unsigned maxLength = 1024 * 1024;
+    return string.toWTFString().left(maxLength);
+}
+
 void InspectorLifecycleAgent::reportError(ZigException& exception)
 {
     if (!m_enabled)
         return;
 
-    String message = exception.message.toWTFString();
-    String name = exception.name.toWTFString();
+    String message = toTruncatedString(exception.message);
+    String name = toTruncatedString(exception.name);
 
     Ref<JSON::ArrayOf<String>> urls = JSON::ArrayOf<String>::create();
     Ref<JSON::ArrayOf<int>> lineColumns = JSON::ArrayOf<int>::create();
     Ref<JSON::ArrayOf<String>> sourceLines = JSON::ArrayOf<String>::create();
 
     for (size_t i = 0; i < exception.stack.source_lines_len; i++) {
-        sourceLines->addItem(exception.stack.source_lines_ptr[i].toWTFString());
+        sourceLines->addItem(toTruncatedString(exception.stack.source_lines_ptr[i]));
     }
 
     for (size_t i = 0; i < exception.stack.frames_len; i++) {
         ZigStackFrame* frame = &exception.stack.frames_ptr[i];
         lineColumns->addItem(frame->position.line_zero_based + 1);
         lineColumns->addItem(frame->position.column_zero_based + 1);
-        urls->addItem(frame->source_url.toWTFString());
+        urls->addItem(toTruncatedString(frame->source_url));
     }
 
     // error(const String& message, const String& name, Ref<JSON::ArrayOf<String>>&& urls, Ref<JSON::ArrayOf<int>>&& lineColumns, Ref<JSON::ArrayOf<String>>&& sourceLines);

@@ -8,6 +8,7 @@
 #include "FormatStackTraceForJS.h"
 #include "GeneratedDomContext.h"
 #include "ModuleGraph.h"
+#include "SharedNative.h"
 #include "headers-handwritten.h"
 #include <JavaScriptCore/ErrorInstanceInlines.h>
 #include <JavaScriptCore/JSNativeStdFunction.h>
@@ -359,6 +360,17 @@ class ThreadHost final : public ThreadScheduler::Client {
         Bun__VmHandle__postTask(WebCore::clientData(vm)->vmHandle.get(), new WebCore::EventLoopTask([&vm, function](WebCore::ScriptExecutionContext&) {
             function(vm);
         }));
+    }
+
+    void willTakeTasks(VM& vm) final
+    {
+        ThreadScheduler::willUseEventLoop(vm);
+    }
+
+    bool tryPostToOwner(VM& vm, uint64_t owner, Function<void()>&& task) final
+    {
+        postToOwner({ vm, owner }, WTF::move(task));
+        return true;
     }
 
     void reportUncaughtException(JSGlobalObject* realm, JSC::Exception* exception) final

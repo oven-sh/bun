@@ -791,6 +791,44 @@ describe("uncaught errors", () => {
   );
 });
 
+describe("WebAssembly that waits for a promise which another thread settles", () => {
+  // (func (export "g") (param i32) (result i32) (call $after (call $wait (local.get 0))))
+  const suspend = `
+    const wasm = new WebAssembly.Module(Buffer.from("0061736d0100000001060160017f017f020d0201650177000001650161000003020100070501016700020a0a0108002000100010010b", "hex"));
+    const suspend = (promise, after) =>
+      WebAssembly.promising(new WebAssembly.Instance(wasm, { e: { w: new WebAssembly.Suspending(() => promise), a: after } }).exports.g)(0);`;
+
+  prints(
+    "goes on in its own thread and async context",
+    `${suspend}
+     const storage = new (require("node:async_hooks").AsyncLocalStorage)();
+     async function wait(how) {
+       using keepAlive = setInterval(() => {}, 60_000);
+       const { current } = Thread, deferred = Promise.withResolvers();
+       const result = storage.run(40, suspend, deferred.promise, value => value + storage.getStore());
+       new Thread(() => storage.run(0, deferred[how], 2)).join();
+       Bun.gc(true);
+       console.log(await result.catch(error => "caught " + error), Thread.current === current);
+     }
+     for (const how of ["resolve", "reject"]) {
+       await wait(how);
+       await new Thread(wait, how).asyncJoin();
+     }`,
+    ["42 true", "42 true", "caught 2 true", "caught 2 true"],
+  );
+
+  prints(
+    "goes on after its thread has ended",
+    `${suspend}
+     const { promise, resolve } = Promise.withResolvers(), main = Thread.current;
+     const results = [1, 2, 3].flatMap(i => new Thread(() => [suspend(promise, value => (Thread.current === main ? -1 : value + i))]).join());
+     Bun.gc(true);
+     resolve(10);
+     console.log(...(await Promise.all(results)));`,
+    ["11 12 13"],
+  );
+});
+
 describe("Workers", () => {
   const parent = `
     const worker = new (require("node:worker_threads").Worker)("./worker.js");

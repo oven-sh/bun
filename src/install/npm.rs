@@ -1488,7 +1488,7 @@ pub mod package_manifest {
             let file_id = Wyhash11::hash(0, this.name());
             let out_path = Self::manifest_file_name(file_id, registry.url_hash);
             if let Changed::Expiry = changed
-                && !temp_dir.cache.copies_on_open_for_writing()
+                && temp_dir.cache.edits_in_place_are_faster()
                 && Self::write_expiry(this, registry, temp_dir.cache.handle.fd(), &out_path)
             {
                 return Ok(());

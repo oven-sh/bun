@@ -356,7 +356,8 @@ const cases: Record<string, () => unknown> = {
     const other = new Thread(() => {
       Atomics.add(counter, "hits", 1);
       while (mail.asked >= 0) {
-        if (mail.asked <= mail.answered) continue;
+        // On ARM64 the plain store to `asked` can arrive before the 1, which would then replace the 2.
+        if (mail.asked <= mail.answered || words.lastIndex !== 1) continue;
         words.lastIndex = 2;
         Atomics.add(mail, "answered", 1);
       }

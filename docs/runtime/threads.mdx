@@ -136,6 +136,8 @@ As with an unhandled rejection, you have until the next turn of the event loop. 
 
 The exception waits for the main thread's event loop. While the main thread is busy, or blocked in `join()` on another thread or in a wait, no listener runs and the process doesn't exit.
 
+If the program stalls meanwhile, Bun prints the error as a warning, and you can still join the thread and catch it. That takes about a second when every thread waits with no timeout, and about five when the main thread is in a timed wait or in its event loop. There's no warning while any thread is running, or while a `Thread` has a timer, a timed wait or I/O pending.
+
 ```ts
 // In time: the event loop doesn't turn before every thread is joined.
 for (const thread of threads) thread.join();

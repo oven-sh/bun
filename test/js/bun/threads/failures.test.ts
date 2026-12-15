@@ -62,6 +62,54 @@ describe.concurrent.each([
     )("%s", async (name, lines) => {
       expect(await spawn(...cmd, name)).toEqual(prints(...lines));
     });
+
+    const warning =
+      /^warn: Thread \d+ has failed, and the thread that would report it is blocked:\r?\nRangeError: nothing to produce\s+at produce .*\r?\n( +at .*\r?\n)*$/;
+    async function runUntilWarning(name: string, then: "kill" | "end input") {
+      await using proc = Bun.spawn({
+        cmd: [...cmd, name],
+        env: bunEnv,
+        stdin: "pipe",
+        stderr: "pipe",
+        timeout: 25_000,
+      });
+      let stderr = "";
+      for await (const chunk of proc.stderr) {
+        stderr += Buffer.from(chunk);
+        if (warning.test(stderr)) then === "kill" ? proc.kill() : proc.stdin.end();
+      }
+      expect(stderr).toMatch(warning);
+      return { stdout: (await proc.stdout.text()).trim(), exitCode: await proc.exited };
+    }
+
+    test.each([
+      ["the main thread waits on a Condition", "join the error"],
+      ["the main thread waits on a typed array", ""],
+      ["the main thread repeats a timed wait", ""],
+      ["the main thread joins a consumer", ""],
+      ["the main thread joins a starter that waits", ""],
+    ])(
+      "is printed while %s",
+      async (name, stdout) => expect(await runUntilWarning(name, "kill")).toMatchObject({ stdout }),
+      30_000,
+    );
+
+    test("can still be caught after it has been printed", async () => {
+      expect(await runUntilWarning("a starter waits for the main thread's input", "end input")).toEqual({
+        stdout: "join RangeError: nothing to produce",
+        exitCode: 0,
+      });
+    }, 30_000);
+
+    test.each([
+      "an earlier thread computes",
+      "an earlier thread is in a timed wait",
+      "an earlier thread has a timer",
+      "an earlier thread is in a system call",
+      "the main thread is in a timed wait",
+    ])("is not printed before a join while %s", async name => {
+      expect(await spawn(...cmd, name)).toEqual(prints("join the error"));
+    });
   });
 
   test.each([

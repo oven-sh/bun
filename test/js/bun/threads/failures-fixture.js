@@ -50,6 +50,18 @@ function failedThread(fn = fail) {
   return thread;
 }
 
+function produce() {
+  throw new RangeError("nothing to produce");
+}
+
+// Longer than it takes to warn of a failed thread.
+const aWhile = 1200;
+const pause = () => void Atomics.wait(new Latch(), "isOpen", false, aWhile);
+
+function joinInOrder(first) {
+  for (const thread of [new Thread(first), failedThread()]) join(thread);
+}
+
 function startWorker(name) {
   return new Worker(new URL("./failures-fixture.js", import.meta.url), { workerData: name })
     .on("error", thrown => console.log("worker error", thrown.message))
@@ -102,6 +114,52 @@ function stallWithFinalizers(afterCollection) {
 }
 
 const scenarios = {
+  "the main thread waits on a Condition"() {
+    listen();
+    Error.prepareStackTrace = () => console.log("prepareStackTrace");
+    join(failedThread());
+    const lock = new Lock();
+    new Thread(produce);
+    lock.hold(() => new Condition().wait(lock));
+  },
+  "the main thread waits on a typed array"() {
+    new Thread(async () => (await turn(), produce()));
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+  },
+  "the main thread repeats a timed wait"() {
+    new Thread(produce);
+    for (;;) pause();
+  },
+  "the main thread joins a consumer"() {
+    const consumer = new Thread(() => new Latch().wait());
+    new Thread(produce);
+    consumer.join();
+  },
+  "the main thread joins a starter that waits"() {
+    new Thread(() => (new Thread(produce), new Latch().wait())).join();
+  },
+  async "a starter waits for the main thread's input"() {
+    const hasInput = new Latch();
+    new Thread(() => {
+      const producer = new Thread(produce);
+      hasInput.wait();
+      join(producer);
+    });
+    await Bun.stdin.text();
+    hasInput.open();
+  },
+  "an earlier thread computes": () =>
+    joinInOrder(() => {
+      for (const end = performance.now() + aWhile; performance.now() < end; );
+    }),
+  "an earlier thread is in a timed wait": () => joinInOrder(pause),
+  "an earlier thread has a timer": () => joinInOrder(() => void setTimeout(() => {}, aWhile)),
+  "an earlier thread is in a system call": () => joinInOrder(() => Bun.sleepSync(aWhile)),
+  "the main thread is in a timed wait"() {
+    const thread = failedThread();
+    pause();
+    join(thread);
+  },
   "no listener"() {
     new Thread(() => new Latch().wait());
     new Thread(fail);

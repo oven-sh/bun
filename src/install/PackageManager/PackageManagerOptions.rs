@@ -288,7 +288,7 @@ impl Options {
     /// `pm.lockfile` can disjointly borrow `pm.options` instead of needing the
     /// whole `&PackageManager`.
     pub fn scope_for_package_name(&self, name: &[u8]) -> &Npm::registry::Scope {
-        if name.is_empty() || name[0] != b'@' {
+        if name.first() != Some(&b'@') {
             return &self.scope;
         }
         let scope_name = Npm::registry::Scope::get_name(name);

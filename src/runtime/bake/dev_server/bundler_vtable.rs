@@ -60,18 +60,12 @@ bun_bundler::link_impl_DevServerHandle! {
             finalized
         },
         register_barrel_with_deferrals(path) => {
-            let _ = (*this)
-                .barrel_files_with_deferrals
-                .get_or_put(path)
-                .map_err(|_| bun_alloc::out_of_memory());
+            (*this).barrel_files_with_deferrals.insert(path, ());
             Ok(())
         },
         register_barrel_export(barrel_path, alias) => {
-            // Silently drop on alloc failure.
-            let Ok(gop) = (*this).barrel_needed_exports.get_or_put(barrel_path) else {
-                return;
-            };
-            let _ = gop.value_ptr.get_or_put(alias);
+            let needed = (*this).barrel_needed_exports.entry_ref(barrel_path).or_default();
+            needed.fetch_put(alias, ());
         },
     }
 }

@@ -674,8 +674,8 @@ impl Location {
                 namespace,
                 line: usize2loc(data.line_count).start,
                 column: usize2loc(data.column_count).start,
-                length: if r.len > -1 {
-                    u32::try_from(r.len).expect("int cast") as usize
+                length: if let Ok(len) = u32::try_from(r.len) {
+                    len as usize
                 } else {
                     1
                 },

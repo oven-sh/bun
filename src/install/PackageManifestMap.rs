@@ -160,18 +160,11 @@ impl PackageManifestMap {
                         return None;
                     }
                 }
-                // Compute the demote decision first without holding a borrow
-                // that escapes the fn.
-                let demote = matches!(
-                    value_ptr,
-                    Value::Manifest(m)
-                        if needs_extended_manifest && !m.pkg.has_extended_manifest()
-                );
-                if demote {
-                    let Value::Manifest(m) = core::mem::replace(value_ptr, Value::NotFound) else {
-                        unreachable!()
-                    };
-                    *value_ptr = Value::Expired(m);
+                if let Value::Manifest(m) = value_ptr
+                    && needs_extended_manifest
+                    && !m.pkg.has_extended_manifest()
+                {
+                    *value_ptr = Value::Expired(core::mem::take(m));
                 }
                 value_ptr.with_freshness()
             }

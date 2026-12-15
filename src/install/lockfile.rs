@@ -7,6 +7,7 @@ use std::io::Write as _;
 
 use crate::Error as BunError;
 use bun_alloc::AllocError;
+use bun_collections::zig_hash_map::MapEntry;
 use bun_collections::{
     ArrayHashMap, ArrayIdentityContext, ArrayIdentityContextU64, DynamicBitSet,
     HashMap as BunHashMap, IdentityContext, LinearFifo, StringHashMap, index_sort,
@@ -2597,12 +2598,12 @@ impl Lockfile {
         &mut self,
         pkg: &mut Package,
     ) -> Result<PackageID, AllocError> {
-        let entry = self.package_index.get_or_put(pkg.name_hash)?;
+        let entry = self.package_index.entry(pkg.name_hash);
         let buf = self.buffers.string_bytes.as_slice();
 
-        if entry.found_existing {
+        if let MapEntry::Occupied(same_name) = &entry {
             let resolutions = self.packages.items_resolution();
-            if let Some(&existing_id) = (entry.value_ptr.as_slice().iter())
+            if let Some(&existing_id) = (same_name.get().as_slice().iter())
                 .find(|&&id| pkg.resolution.eql(&resolutions[id as usize], buf, buf))
             {
                 pkg.meta.id = existing_id;
@@ -2613,10 +2614,13 @@ impl Lockfile {
         let new_id: PackageID = PackageID::try_from(self.packages.len()).expect("int cast");
         pkg.meta.id = new_id;
         self.packages.append(*pkg)?;
-        if entry.found_existing {
-            (entry.value_ptr).insert(new_id, self.packages.items_resolution(), buf);
-        } else {
-            *entry.value_ptr = PackageIndexEntry::Id(new_id);
+        match entry {
+            MapEntry::Occupied(entry) => {
+                (entry.into_mut()).insert(new_id, self.packages.items_resolution(), buf);
+            }
+            MapEntry::Vacant(entry) => {
+                entry.insert(PackageIndexEntry::Id(new_id));
+            }
         }
         Ok(new_id)
     }
@@ -2626,15 +2630,15 @@ impl Lockfile {
         id: PackageID,
         name_hash: PackageNameHash,
     ) -> Result<(), AllocError> {
-        let gpe = self.package_index.get_or_put(name_hash)?;
-        if gpe.found_existing {
-            gpe.value_ptr.insert(
+        match self.package_index.entry(name_hash) {
+            MapEntry::Occupied(entry) => entry.into_mut().insert(
                 id,
                 self.packages.items_resolution(),
                 self.buffers.string_bytes.as_slice(),
-            );
-        } else {
-            *gpe.value_ptr = PackageIndexEntry::Id(id);
+            ),
+            MapEntry::Vacant(entry) => {
+                entry.insert(PackageIndexEntry::Id(id));
+            }
         }
         Ok(())
     }
@@ -3050,15 +3054,6 @@ pub mod package_index {
             }
         }
     }
-
-    impl Default for Entry {
-        /// `HashMap::get_or_put` needs a `Default` to fill the value slot before
-        /// the caller writes the real `Entry::Id(..)` / `Entry::Ids(..)`.
-        #[inline]
-        fn default() -> Self {
-            Entry::Id(0)
-        }
-    }
 }
 
 pub use package_index::Entry as PackageIndexEntry;
@@ -3319,7 +3314,7 @@ impl Lockfile {
         let [converted, as_stored] = self.converted_rows.as_deref()?;
         let mut missing = StringHashMap::<usize>::default();
         for row in strings::split(rows, b"\n") {
-            *missing.get_or_put_value(row, 0).unwrap_or_oom() += 1;
+            *missing.entry_ref(row).or_default() += 1;
         }
         let mut found = Vec::new();
         for (row, stored) in strings::split(converted, b"\n").zip(strings::split(as_stored, b"\n"))

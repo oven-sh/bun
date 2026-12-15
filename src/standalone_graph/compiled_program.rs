@@ -816,7 +816,7 @@ fn add_ancestor_directories(dirs: &mut StringArrayHashMap<()>, path: &[u8]) {
     let mut rest = path;
     while let Some(separator) = strings::last_index_of_char(rest, b'/') {
         rest = &rest[..separator];
-        if rest.len() <= root_length || dirs.get_or_put(rest).is_ok_and(|dir| dir.found_existing) {
+        if rest.len() <= root_length || dirs.insert(rest, ()).is_some() {
             return;
         }
     }
@@ -876,7 +876,7 @@ fn record_removed_path(key: &[u8]) {
 
 fn is_at_or_below(path: &[u8], ancestor: &[u8]) -> bool {
     let below = path.strip_prefix(ancestor);
-    below.is_some_and(|it| it.is_empty() || it[0] == b'/')
+    below.is_some_and(|it| matches!(it.first(), None | Some(b'/')))
 }
 
 /// A file that nobody asked the build to embed, which the program has written on the disk.

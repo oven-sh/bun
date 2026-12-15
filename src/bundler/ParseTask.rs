@@ -1102,7 +1102,6 @@ pub mod parse_worker {
                 // Reuse existing code for creating the AST
                 // because it handles the various Ref and other structs we
                 // need in order to print code later.
-                let import_records_len = import_records.len();
                 let output_format = opts.output_format;
                 let mut ast = js_parser::new_lazy_export_ast(
                     bump,
@@ -1114,7 +1113,6 @@ pub mod parse_worker {
                     b"",
                 )?
                 .ok_or(AnyError::ParserError)?;
-                ast.import_records = bun_alloc::vec_from_iter_in(import_records, bump);
 
                 // We're banning import default of html loader files for now.
                 //
@@ -1129,20 +1127,19 @@ pub mod parse_worker {
                 // Liveness for this synthetic part is seeded in
                 // `tree_shaking_and_code_splitting` (the per-part bitset
                 // does not exist at parse time).
-                ast.parts.as_mut_slice()[1] = Part {
-                    stmts: ast::StoreSlice::EMPTY,
-                    import_record_indices: {
-                        // Generate a single part that depends on all the import records.
-                        // This is to ensure that we generate a JavaScript bundle containing all the user's code.
-                        let mut import_record_indices = ast::PartImportRecordIndices::init_capacity(
-                            import_records_len as usize,
-                        );
-                        import_record_indices
-                            .extend(0..u32::try_from(import_records_len).expect("int cast"));
-                        import_record_indices
-                    },
-                    ..Default::default()
-                };
+                // The parts depend on all the import records, so that we generate a JavaScript bundle containing all the
+                // user's code. Each script starts a part, which calls its wrapper, if it has one, ahead of the next script.
+                ast.parts.as_mut_slice()[1] = Part::default();
+                for (index, record) in import_records.iter().enumerate() {
+                    if record.kind == ast::ImportKind::Stmt {
+                        ast.parts.push(Part::default());
+                    }
+                    let last = ast.parts.len() - 1;
+                    ast.parts.as_mut_slice()[last]
+                        .import_record_indices
+                        .push(index as u32);
+                }
+                ast.import_records = bun_alloc::vec_from_iter_in(import_records, bump);
 
                 // Try to avoid generating unnecessary ESM <> CJS wrapper code.
                 if output_format == js_parser::options::Format::Esm
@@ -2041,15 +2038,9 @@ pub mod parse_worker {
 
         let transpiler_target = if (use_directive == UseDirective::Client
         && task.known_target != options::Target::ServerComponentsSsr
-        && worker_ctx.framework.is_some()
-        && worker_ctx
-            .framework
-            .as_ref()
-            .unwrap()
-            .server_components
-            .as_ref()
-            .unwrap()
-            .separate_ssr_graph)
+        && worker_ctx.framework.as_ref().is_some_and(|framework| {
+            framework.server_components.as_ref().unwrap().separate_ssr_graph
+        }))
         ||
         // set the target to the client when bundling client-side files
         ((topts.server_components || topts.has_dev_server)
@@ -2366,7 +2357,7 @@ pub mod parse_worker {
         if ast.parts.len() <= 1
             && !(ast.trivia.legal_comments.iter().copied()).any(bun_ast::trivia::is_marked_comment)
             && stylesheet.is_none()
-            && (task.loader.is_none() || task.loader.unwrap() != Loader::Html)
+            && task.loader.is_none_or(|loader| loader != Loader::Html)
         {
             task.side_effects = bun_ast::SideEffects::NoSideEffectsEmptyAst;
         }

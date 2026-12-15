@@ -1792,9 +1792,9 @@ pub fn has_prefix_with_word_boundary(input: &[u8], prefix: &'static [u8]) -> boo
         let next = &input[prefix.len()..];
         let bytes: [u8; 4] = [
             next[0],
-            if next.len() > 1 { next[1] } else { 0 },
-            if next.len() > 2 { next[2] } else { 0 },
-            if next.len() > 3 { next[3] } else { 0 },
+            next.get(1).copied().unwrap_or(0),
+            next.get(2).copied().unwrap_or(0),
+            next.get(3).copied().unwrap_or(0),
         ];
 
         let cp = decode_wtf8_rune_t::<i32>(bytes, wtf8_byte_sequence_length(next[0]), -1);

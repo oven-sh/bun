@@ -201,10 +201,9 @@ impl Loader {
 
     /// Also gives a file whose extension is the name of a loader that loader.
     pub fn from_string(slice_: &[u8]) -> Option<Loader> {
-        let slice = if !slice_.is_empty() && slice_[0] == b'.' {
-            &slice_[1..]
-        } else {
-            slice_
+        let slice = match slice_ {
+            [b'.', rest @ ..] => rest,
+            _ => slice_,
         };
         Self::NAMES.get(slice).copied().or_else(|| {
             // Exact match missed; retry case-insensitively (keys are lowercase).

@@ -1042,12 +1042,7 @@ pub fn generate_markdown(metafile_json: &[u8]) -> crate::Result<Box<[u8]>> {
                         if let Some(bio) = mi_obj.get(b"bytesInOutput") {
                             if let JsonValue::Integer(bio_int) = bio {
                                 let bytes_val: u64 = u64::try_from(*bio_int).expect("int cast");
-                                let gop = bytes_in_output.get_or_put(module_path)?;
-                                if gop.found_existing {
-                                    *gop.value_ptr += bytes_val;
-                                } else {
-                                    *gop.value_ptr = bytes_val;
-                                }
+                                *bytes_in_output.entry_ref(module_path).or_default() += bytes_val;
                             }
                         }
                     }
@@ -1148,11 +1143,7 @@ pub fn generate_markdown(metafile_json: &[u8]) -> crate::Result<Box<[u8]>> {
                                 }
 
                                 if let Some(key) = matched_key {
-                                    let gop = imported_by.get_or_put(key)?;
-                                    if !gop.found_existing {
-                                        *gop.value_ptr = Vec::new();
-                                    }
-                                    gop.value_ptr.push(path);
+                                    imported_by.entry_ref(key).or_default().push(path);
                                 }
                             }
                         }

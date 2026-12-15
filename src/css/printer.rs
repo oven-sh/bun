@@ -544,13 +544,12 @@ impl<'a> Printer<'a> {
     /// is added.
     pub(crate) fn write_ident(&mut self, ident: &[u8], handle_css_module: bool) -> PrintResult<()> {
         if handle_css_module {
-            if self.css_module.is_some() {
+            if let Some(m) = &self.css_module {
                 // Copy the `'a`-lifetime references out of `css_module` up front so
                 // the closure can hold the sole `&mut self`.
                 let source_index = self.loc.source_index as usize;
                 let arena = self.arena;
                 let (config, hash, source): (&'a css::css_modules::Config, &'a [u8], &'a [u8]) = {
-                    let m = self.css_module.as_ref().unwrap();
                     let sources: &'a Vec<Box<[u8]>> = m.sources;
                     (
                         m.config,

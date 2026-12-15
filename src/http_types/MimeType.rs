@@ -308,7 +308,7 @@ impl MimeType {
         if let Some(slash) = strings::index_of_char_usize(str, b'/') {
             let category_ = &str[0..slash];
 
-            if category_.is_empty() || category_[0] == b'*' || str.len() <= slash + 1 {
+            if matches!(category_.first(), None | Some(b'*')) || str.len() <= slash + 1 {
                 return OTHER;
             }
 

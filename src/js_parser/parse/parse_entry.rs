@@ -852,7 +852,7 @@ fn lower_one_date_time_literal<'a>(
     work: &mut Vec<DateTimeLowerContainer>,
 ) -> Result<(), Error> {
     match expr.data {
-        js_ast::ExprData::EString(str) if str.toml_datetime().is_some() => {
+        js_ast::ExprData::EString(str) if let Some(kind) = str.toml_datetime() => {
             let ref_ = match *temporal_ref {
                 Some(ref_) => ref_,
                 None => {
@@ -864,7 +864,6 @@ fn lower_one_date_time_literal<'a>(
             };
             let (class, text) = {
                 let str = str.get();
-                let kind = str.toml_datetime().expect("infallible: guard checked");
                 (kind.temporal_class(), str.slice8())
             };
             let loc = expr.loc;

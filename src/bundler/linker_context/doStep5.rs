@@ -241,10 +241,7 @@ impl LinkerContext<'_, '_> {
                     .get(ref_)
                     .unwrap();
                 // The parser drops the entry if a replaced macro call was the last plain use.
-                let use_: &mut SymbolUse = symbol_uses
-                    .get_or_put_value(*ref_, SymbolUse::default())
-                    .expect("OOM")
-                    .value_ptr;
+                let use_: &mut SymbolUse = symbol_uses.entry(*ref_).or_default();
 
                 // Rare path: this import is a TypeScript enum
                 if let Some(import_data) = our_imports_to_bind.get(ref_) {
@@ -343,11 +340,9 @@ impl LinkerContext<'_, '_> {
                 };
 
                 for &other_part_index in other_parts {
-                    let local = local_dependencies
-                        .get_or_put(other_part_index)
-                        .expect("unreachable");
-                    if !local.found_existing || *local.value_ptr != part_index_u32 {
-                        *local.value_ptr = part_index_u32;
+                    if local_dependencies.insert(other_part_index, part_index_u32)
+                        != Some(part_index_u32)
+                    {
                         // note: if we crash on append, it is due to threadlocal heaps in mimalloc
                         dependencies.push(Dependency {
                             source_index: bun_ast::Index::source(source_index as usize),

@@ -202,8 +202,9 @@ impl OutputFileList {
     }
 
     fn index_for_sourcemap_or_bytecode(&mut self) -> Option<u32> {
-        let result = self.index_for_sourcemaps_and_bytecode?;
-        *self.index_for_sourcemaps_and_bytecode.as_mut().unwrap() += 1;
+        let index = self.index_for_sourcemaps_and_bytecode.as_mut()?;
+        let result = *index;
+        *index += 1;
         Some(result)
     }
 }

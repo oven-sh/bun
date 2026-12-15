@@ -2,37 +2,40 @@
 
 use super::*;
 use crate::js::utils::conditional::Branch;
+use crate::js::utils::operators::Precedence;
 
-pub(super) fn precedence(op: T) -> u8 {
+pub(super) fn precedence(op: T) -> Precedence {
     match op {
-        T::QuestionQuestion => 1,
-        T::BarBar => 2,
-        T::AmpAmp => 3,
-        T::Bar => 4,
-        T::Caret => 5,
-        T::Amp => 6,
-        T::EqEq | T::BangEq | T::EqEqEq | T::BangEqEq => EQUALS,
-        T::Shl | T::Shr | T::UShr => SHIFT,
-        T::Plus | T::Minus => ADD,
-        T::Star | T::Slash | T::Percent => MULTIPLY,
-        T::StarStar => EXPONENT,
-        _ => 8,
+        T::QuestionQuestion => Precedence::NullishCoalescing,
+        T::BarBar => Precedence::LogicalOr,
+        T::AmpAmp => Precedence::LogicalAnd,
+        T::Bar => Precedence::BitwiseOr,
+        T::Caret => Precedence::BitwiseXor,
+        T::Amp => Precedence::BitwiseAnd,
+        T::EqEq | T::BangEq | T::EqEqEq | T::BangEqEq => Precedence::Equals,
+        T::Shl | T::Shr | T::UShr => Precedence::Shift,
+        T::Plus | T::Minus => Precedence::Add,
+        T::Star | T::Slash | T::Percent => Precedence::Multiply,
+        T::StarStar => Precedence::Exponentiation,
+        _ => Precedence::Compare,
     }
 }
-
-const EQUALS: u8 = 7;
-pub(super) const SHIFT: u8 = 9;
-pub(super) const ADD: u8 = 10;
-const MULTIPLY: u8 = 11;
-const EXPONENT: u8 = 12;
 
 pub(super) fn should_flatten(parent: T, op: T) -> bool {
     let level = precedence(op);
     precedence(parent) == level
         && match level {
-            EXPONENT | EQUALS | SHIFT => false,
-            MULTIPLY => parent == op && op != T::Percent,
-            _ => true,
+            Precedence::Exponentiation | Precedence::Equals | Precedence::Shift => false,
+            Precedence::Multiply => parent == op && op != T::Percent,
+            Precedence::Comma
+            | Precedence::NullishCoalescing
+            | Precedence::LogicalOr
+            | Precedence::LogicalAnd
+            | Precedence::BitwiseOr
+            | Precedence::BitwiseXor
+            | Precedence::BitwiseAnd
+            | Precedence::Compare
+            | Precedence::Add => true,
         }
 }
 

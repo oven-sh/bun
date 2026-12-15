@@ -490,10 +490,9 @@ pub mod fs {
 
         #[inline]
         pub fn ext_without_leading_dot(&self) -> &'a [u8] {
-            if !self.ext.is_empty() && self.ext[0] == b'.' {
-                &self.ext[1..]
-            } else {
-                self.ext
+            match self.ext {
+                [b'.', rest @ ..] => rest,
+                ext => ext,
             }
         }
 

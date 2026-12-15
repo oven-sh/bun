@@ -507,13 +507,12 @@ impl ReadOrder {
                     }
                     continue;
                 }
-                let entry = bun_core::handle_oom(node_of_part.get_or_put(dependent));
-                if !entry.found_existing {
-                    *entry.value_ptr = edges.len() as u32;
-                    pending.push((*entry.value_ptr, dependent));
+                let reader = *node_of_part.entry(dependent).or_insert_with(|| {
+                    let reader = edges.len() as u32;
+                    pending.push((reader, dependent));
                     edges.push(Vec::new());
-                }
-                let reader = *entry.value_ptr;
+                    reader
+                });
                 edges[node as usize].push(reader);
             }
         }
@@ -910,9 +909,15 @@ fn for_each_edge(
     mut each: impl FnMut(u32, bool, Edge),
 ) {
     let records = c.graph.ast.items_import_records()[source_index as usize].as_slice();
-    if c.parse_graph().input_files.items_loader()[source_index as usize] == Loader::Html {
-        let css = &c.parse_graph().css_asts;
-        // An HTML file has no parts; every record counts.
+    let css = &c.parse_graph().css_asts;
+    let is_page = c.parse_graph().input_files.items_loader()[source_index as usize] == Loader::Html;
+    let calls_wrapper = || {
+        records
+            .iter()
+            .any(|script| c.wrapped_script(script).is_some())
+    };
+    if is_page && !calls_wrapper() {
+        // The parts of a page print nothing but the calls; every record but a stylesheet counts.
         for record in records {
             if record.source_index.is_valid() && css[record.source_index.get() as usize].is_none() {
                 each(0, false, Edge::Import(record.source_index.get()));
@@ -929,8 +934,12 @@ fn for_each_edge(
         let part_index = part_index as u32;
         for &record_id in part.import_record_indices.slice() {
             let record: &ImportRecord = &records[record_id as usize];
-            let is_statement = record.kind == ImportKind::Stmt;
-            if !record.source_index.is_valid() || !(is_statement || is_live) {
+            // Every record of a page counts, except for a stylesheet.
+            let is_statement = record.kind == ImportKind::Stmt || is_page;
+            if !record.source_index.is_valid()
+                || !(is_statement || is_live)
+                || (is_page && css[record.source_index.get() as usize].is_some())
+            {
                 continue;
             }
             each(

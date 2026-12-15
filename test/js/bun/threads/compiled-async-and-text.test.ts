@@ -17,6 +17,15 @@ const fixtures = Object.entries({
     "a store follows its continuation",
     "a store ends with a job in which another thread made the first one",
   ],
+  "compiled-errors-fixture.js": [
+    "threads list the async callers of another thread's errors",
+    "errors are made in a function while other threads begin to await it",
+    "errors are made in a function whose caller goes on on another thread",
+    "captureStackTrace() replaces frames that other threads are reading",
+    "the properties of an error outgrow its cell",
+    "the then of an awaited object comes and goes",
+    "jobs that throw keep the stores of each thread apart",
+  ],
   "compiled-text-fixture.js": [
     "a rope is read while another thread resolves it",
     "threads add to one growing text",

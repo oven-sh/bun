@@ -2718,7 +2718,16 @@ pub mod formatter {
         pub(crate) writer: &'a mut dyn bun_io::Write,
         pub(crate) i: usize,
         pub(crate) layout: PropertyLayout,
+        /// The `Err` of the property that ended the walk.
+        pub(crate) result: JsResult<()>,
         pub(crate) parent: JSValue,
+    }
+
+    impl<const C: bool> jsc::PropertyWalk for PropertyIteratorCtx<'_, '_, C> {
+        #[inline]
+        fn result(&self) -> JsResult<()> {
+            self.result
+        }
     }
 
     impl<'a, 'b, const C: bool> PropertyIteratorCtx<'a, 'b, C> {
@@ -2844,7 +2853,8 @@ pub mod formatter {
         /// the property value. Outlined so the recursive frame in `for_each`
         /// itself carries only `ctx` + the returned `TagResult`, not the
         /// dozen-plus locals (and their ASAN redzones) needed to write the
-        /// key/comma/indent. Returns `None` to skip the property.
+        /// key/comma/indent. Returns `None` to skip the property, and also
+        /// after a failure that ends the walk (see `fail`).
         #[inline(never)]
         fn for_each_prelude(
             ctx: &mut Self,
@@ -2869,13 +2879,20 @@ pub mod formatter {
             if disable_inspect_custom {
                 opts |= TagOptions::DISABLE_INSPECT_CUSTOM;
             }
-            let tag = Tag::get_advanced(value, global_this, opts).ok()?;
+            let tag = match Tag::get_advanced(value, global_this, opts) {
+                Ok(tag) => tag,
+                Err(err) => {
+                    ctx.fail(err);
+                    return None;
+                }
+            };
             if tag.cell.is_hidden() {
                 return None;
             }
 
             if ctx.i == 0 {
-                if ctx.handle_first_property(global_this, ctx.parent).is_err() {
+                if let Err(err) = ctx.handle_first_property(global_this, ctx.parent) {
+                    ctx.fail(err);
                     return None;
                 }
             }
@@ -2920,6 +2937,12 @@ pub mod formatter {
             Some(tag)
         }
 
+        /// Keeps the `Err` that ends the walk, for the walker to return.
+        #[cold]
+        fn fail(&mut self, err: jsc::JsError) {
+            self.result = Err(err);
+        }
+
         pub(crate) extern "C" fn for_each(
             global_this: &JSGlobalObject,
             ctx: &mut Self,
@@ -2927,29 +2950,34 @@ pub mod formatter {
             value: JSValue,
             is_symbol: bool,
             is_private_symbol: bool,
-        ) {
+        ) -> bool {
             let key_kind = match (is_symbol, is_private_symbol) {
                 (false, _) => PropertyKeyKind::String,
                 (true, false) => PropertyKeyKind::Symbol,
                 (true, true) => PropertyKeyKind::PrivateSymbol,
             };
             let Some(tag) = Self::for_each_prelude(ctx, global_this, key, value, key_kind) else {
-                return;
+                return ctx.result.is_ok();
             };
 
             // `format` requires a `&'b JSGlobalObject`; the anonymous-lifetime
             // `global_this` parameter cannot satisfy that, so reuse the
             // formatter's own handle (same pointer in practice).
             let format_global = ctx.formatter.global_this;
-            let _ = ctx
+            if let Err(err) = ctx
                 .formatter
-                .format::<C>(tag, &mut *ctx.writer, value, format_global);
+                .format::<C>(tag, &mut *ctx.writer, value, format_global)
+            {
+                ctx.fail(err);
+                return false;
+            }
 
             if C && tag.cell.is_string_like() {
                 if ctx.writer.write_all(pfmt!("<r>", true).as_bytes()).is_err() {
                     ctx.formatter.failed = true;
                 }
             }
+            true
         }
     }
 
@@ -3657,9 +3685,7 @@ pub mod formatter {
                 return Ok(());
             }
 
-            let vm = VirtualMachine::get();
-            vm.print_errorlike_object(value, None, None, self, writer_, C, false);
-            Ok(())
+            VirtualMachine::get().format_errorlike_object(value, self, writer_, C)
         }
 
         #[inline(never)]
@@ -4237,12 +4263,17 @@ pub mod formatter {
                 }
 
                 if !js_type.is_arguments() {
-                    let layout = this.property_layout();
                     let global_this = this.global_this;
+                    // `print_error` returns `Ok` over what a value of the Error threw. The walk cannot start over it.
+                    if global_this.has_exception() {
+                        return Err(jsc::JsError::Thrown);
+                    }
+                    let layout = this.property_layout();
                     let mut iter = PropertyIteratorCtx::<C> {
                         formatter: this,
                         writer: writer_,
                         layout,
+                        result: Ok(()),
                         parent: value,
                         i: i as usize,
                     };
@@ -5036,6 +5067,7 @@ pub mod formatter {
                 formatter: &mut quoted,
                 writer: writer_,
                 layout,
+                result: Ok(()),
                 parent: value,
                 i: 0,
             };

@@ -1863,27 +1863,261 @@ describe("a Map or Set entry that fails while it prints", () => {
       stderr: "ignore",
     });
     const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-    const { "a Map in an object": nested, ...uncaught } = JSON.parse(stdout);
-    // The entry exits the worker while the value is its uncaught exception. Nothing is left to report.
-    expect({ uncaught, exitCode }).toEqual({
+    // The entry exits the worker while the value is its uncaught exception. Nothing is left to report,
+    // also when an object holds the Map: the print of the object ends with the print of the Map.
+    expect({ uncaught: JSON.parse(stdout), exitCode }).toEqual({
       uncaught: {
         "a Map key": { errors: [], code: 0 },
         "a Map value": { errors: [], code: 0 },
         "a Set member": { errors: [], code: 0 },
         "a value of a Map iterator": { errors: [], code: 0 },
         "a value of a Set iterator": { errors: [], code: 0 },
+        "a Map in an object": { errors: [], code: 0 },
       },
       exitCode: 0,
     });
-    // The object around the Map still reports. The Map in it stops at the entry: "b" is not printed.
-    const start = "{\n  map: Map(2) {\n";
+  });
+});
+
+describe("a property that fails while it prints", () => {
+  // `exits` ends the worker from inside the printer of its uncaught value, and `later` prints after it.
+  // A printer that carries on runs the hooks of `later` and of `proxy` on a worker that has exited.
+  const holders = {
+    "a property": `{ k: exits, later }`,
+    "a property of a nested object": `{ o: { k: exits }, later }`,
+    "an element of an array in an object": `{ a: [exits], later }`,
+    "a property of an object in an array": `[{ k: exits }, later]`,
+    "a named property of an array": `Object.assign([1], { k: exits, later })`,
+    "a field of a class instance": `new (class Point { k = exits; later = later; })()`,
+    "a property of an object with no prototype": `Object.assign(Object.create(null), { k: exits, later })`,
+    "a property of an object whose prototype is a Proxy": `Object.assign(Object.create(proxy), { k: exits })`,
+    "a Map in an object": `{ map: new Map([[exits, 1]]), later }`,
+    "a Set in an object": `{ set: new Set([exits]), later }`,
+    "a property of an Error": `Object.assign(new Error("x"), { k: exits, later })`,
+    "a property of an object in a property of an Error": `Object.assign(new Error("x"), { k: { n: exits }, later })`,
+    "a property of an Error in an object": `{ e: Object.assign(new Error("x"), { k: { n: exits } }), later }`,
+    "a property of an object that is an AggregateError member": `new AggregateError([{ k: exits }, later])`,
+    "a property of an AggregateError member": `new AggregateError([
+      Object.assign(new Error("first"), { k: { n: exits } }),
+      Object.assign(new Error("second"), { later }),
+    ])`,
+  };
+  // Both kinds of worker report an uncaught value through the same printer.
+  const runs = [
+    ...Object.keys(holders).map(holder => ({ holder, kind: "web", code: 0 })),
+    ...["a property", "a Map in an object", "a property of an Error", "a property of an AggregateError member"].map(
+      holder => ({ holder, kind: "node:worker_threads", code: 3 }),
+    ),
+  ];
+
+  it.concurrent("a worker that exits while its uncaught value prints reports nothing and runs no later hook", async () => {
+    using dir = tempDir("inspect-property-exits-worker", {
+      "worker.js": `
+        const fs = require("node:fs");
+        let exited = false;
+        const ran = hook => {
+          if (exited) fs.appendFileSync(process.env.RAN, hook + "\\n");
+        };
+        const exits = {
+          get $$typeof() {
+            exited = true;
+            process.exit(Number(process.env.CODE));
+          },
+        };
+        const later = {
+          get $$typeof() {
+            ran("$$typeof");
+          },
+          get [Symbol.for("nodejs.util.inspect.custom")]() {
+            ran("nodejs.util.inspect.custom");
+          },
+        };
+        const proxy = new Proxy({}, {
+          ownKeys(target) {
+            ran("ownKeys");
+            return Reflect.ownKeys(target);
+          },
+          getPrototypeOf(target) {
+            ran("getPrototypeOf");
+            return Reflect.getPrototypeOf(target);
+          },
+        });
+        const holders = {
+          ${Object.entries(holders)
+            .map(([name, holder]) => `${JSON.stringify(name)}: () => (${holder}),`)
+            .join("\n          ")}
+        };
+        throw holders[process.env.HOLDER]();
+      `,
+      "main.js": `
+        const fs = require("node:fs");
+        const path = require("node:path");
+        const worker_threads = require("node:worker_threads");
+        const file = path.join(__dirname, "worker.js");
+
+        function report({ holder, kind, code }, index) {
+          const { promise, resolve } = Promise.withResolvers();
+          const ranFile = path.join(__dirname, index + ".ran");
+          const env = { ...process.env, HOLDER: holder, CODE: String(code), RAN: ranFile };
+          const errors = [];
+          const done = code => {
+            const ran = fs.existsSync(ranFile) ? fs.readFileSync(ranFile, "utf8").trim().split("\\n") : [];
+            resolve({ errors, code, ran });
+          };
+          if (kind === "web") {
+            const worker = new Worker(file, { env });
+            worker.addEventListener("error", event => {
+              event.preventDefault();
+              errors.push(String(event.message));
+            });
+            worker.addEventListener("close", event => done(event.code));
+          } else {
+            const worker = new worker_threads.Worker(file, { env });
+            worker.on("error", error => errors.push(String(error?.message ?? error)));
+            worker.on("exit", done);
+          }
+          return promise;
+        }
+
+        const runs = JSON.parse(process.argv[2]);
+        const results = [];
+        // A few workers at a time: each one is a VM.
+        for (let i = 0; i < runs.length; i += 6) {
+          results.push(...(await Promise.all(runs.slice(i, i + 6).map((run, j) => report(run, i + j)))));
+        }
+        console.log(JSON.stringify(results));
+      `,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "main.js", JSON.stringify(runs)],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "ignore",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    const results = JSON.parse(stdout);
     expect({
-      ...nested,
-      errors: nested.errors.map(message => ({
-        start: message.slice(0, start.length),
-        printsB: message.includes('"b"'),
-      })),
-    }).toEqual({ errors: [{ start, printsB: false }], code: 0 });
+      results: Object.fromEntries(runs.map(({ holder, kind }, i) => [`${kind}: ${holder}`, results[i]])),
+      exitCode,
+    }).toEqual({
+      results: Object.fromEntries(
+        runs.map(({ holder, kind, code }) => [`${kind}: ${holder}`, { errors: [], code, ran: [] }]),
+      ),
+      exitCode: 0,
+    });
+  });
+});
+
+describe("an AggregateError member that fails while it prints", () => {
+  // A value inside a property of the member throws. Bun.inspect() of the member alone throws that error.
+  const member = () =>
+    Object.assign(new Error("inner"), {
+      prop: {
+        nested: {
+          get $$typeof() {
+            throw new Error("boom");
+          },
+        },
+      },
+    });
+  const aggregate = () => new AggregateError([member(), new Error("second")], "outer");
+  const holders = {
+    "itself": value => value,
+    "the first property": value => ({ value, b: 2 }),
+    "the second property": value => ({ a: 1, value }),
+    "the first element": value => [value, 2],
+    "the last element": value => [1, value],
+    "a Map key": value => new Map([[value, 1]]),
+    "a Map value": value => new Map([["a", value]]),
+    "a Set member": value => new Set([value]),
+    "a member of an AggregateError": value => new AggregateError([value, new Error("third")], "outermost"),
+  };
+
+  it.each(Object.keys(holders))("Bun.inspect() throws the error: %s", holder => {
+    expect(() => Bun.inspect(holders[holder](aggregate()))).toThrow("boom");
+    expect(() => Bun.inspect(holders[holder](aggregate()), { compact: true })).toThrow("boom");
+    expect(() => Bun.inspect(holders[holder](aggregate()), { sorted: true })).toThrow("boom");
+    expect(Bun.inspect({ a: 1 })).toBe("{\n  a: 1,\n}");
+  });
+
+  it("Bun.inspect() throws the error of a property of the AggregateError when its members are past the depth", () => {
+    const value = () => Object.assign(aggregate(), { prop: member().prop });
+    expect(() => Bun.inspect(value(), { depth: 0 })).toThrow("boom");
+    expect(() => Bun.inspect({ value: value() }, { depth: 0 })).toThrow("boom");
+  });
+
+  it("a member that prints goes on to the next member", () => {
+    const { stackTraceLimit } = Error;
+    Error.stackTraceLimit = 0;
+    try {
+      // The printer of an Error clears what its own read of a property value throws, for a member as for a lone Error.
+      const unreadable = () => ({
+        get $$typeof() {
+          throw new Error("boom");
+        },
+      });
+      expect(Bun.inspect(Object.assign(new Error("inner"), { prop: unreadable() }))).toBe("error: inner\n prop: ");
+      expect(
+        Bun.inspect(new AggregateError([Object.assign(new Error("inner"), { prop: unreadable() }), new Error("second")])),
+      ).toBe("error: inner\n prop: error: second\n");
+      // A member that is not an Error prints a marker in place of what throws.
+      expect(Bun.inspect(new AggregateError([{ nested: unreadable() }, new Error("second")]))).toBe(
+        "error\n[threw while printing]\nerror: second\n",
+      );
+    } finally {
+      Error.stackTraceLimit = stackTraceLimit;
+    }
+  });
+
+  it.concurrent("console.log() stops at the member and throws its error", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `Error.stackTraceLimit = 0;
+        const member = () => Object.assign(new Error("inner"), { prop: { nested: { get $$typeof() { throw new Error("boom"); } } } });
+        const aggregate = () => new AggregateError([member(), new Error("second")], "outer");
+        for (const make of [aggregate, () => ({ value: aggregate(), b: 2 }), () => [1, aggregate()], () => [1, member()]]) {
+          try {
+            console.log(make());
+            process.stdout.write("\\nreturned\\n");
+          } catch (error) {
+            process.stdout.write("[" + error.message + "]\\n");
+          }
+        }`,
+      ],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "ignore",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    const cut = "error: inner\n prop: [boom]\n";
+    expect({ stdout, exitCode }).toEqual({
+      stdout: cut + "{\n  value: " + cut + "[ 1, " + cut + "[ 1, " + cut,
+      exitCode: 0,
+    });
+  });
+
+  it.concurrent("the report of an uncaught AggregateError prints every member", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `Error.stackTraceLimit = 0;
+        const member = Object.assign(new Error("inner"), { prop: { nested: { get $$typeof() { throw new Error("boom"); } } } });
+        throw new AggregateError([member, new Error("second")], "outer");`,
+      ],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, members: stderr.match(/^error: .*$/gm), exitCode }).toEqual({
+      stdout: "",
+      members: ["error: inner", "error: second"],
+      exitCode: 1,
+    });
   });
 });
 

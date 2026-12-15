@@ -2100,9 +2100,8 @@ pub enum SerializeFor {
 pub type ForEachCallback<Ctx> =
     extern "C" fn(vm: *mut crate::VM, global: &JSGlobalObject, ctx: &mut Ctx, next: JSValue);
 
-/// Callback signature for [`JSValue::for_each_property`] /
-/// [`JSValue::for_each_property_non_indexed`].
-/// C++ passes the address of a stack `EncodedSlice` as `key`.
+/// Callback signature for [`JSValue::for_each_property`] and the five walkers beside it.
+/// C++ passes the address of a stack `EncodedSlice` as `key`. `false` ends the walk.
 pub(crate) type ForEachPropertyCallback<Ctx> = extern "C" fn(
     global: &JSGlobalObject,
     ctx: &mut Ctx,
@@ -2110,7 +2109,13 @@ pub(crate) type ForEachPropertyCallback<Ctx> = extern "C" fn(
     value: JSValue,
     is_symbol: bool,
     is_private_symbol: bool,
-);
+) -> bool;
+
+/// The context of a property walk. Its callback returns no `JsResult` to C++: it keeps the `Err` here and returns `false`.
+pub trait PropertyWalk {
+    /// What the walker returns after the walk.
+    fn result(&self) -> JsResult<()>;
+}
 
 /// `JSValue.StringFormatter` — `Display` adapter that
 /// coerces the value via `toBunString` at format time.
@@ -2367,7 +2372,7 @@ macro_rules! for_each_property_methods {
     ($($(#[$meta:meta])* $vis:vis fn $name:ident = $import:ident -> $result:ty;)+) => {
         impl JSValue {$(
             $(#[$meta])*
-            $vis fn $name<Ctx>(
+            $vis fn $name<Ctx: PropertyWalk>(
                 self,
                 global: &JSGlobalObject,
                 ctx: &mut Ctx,
@@ -2381,11 +2386,12 @@ macro_rules! for_each_property_methods {
                         callback: *const c_void,
                     ) -> $result;
                 }
-                let ctx = core::ptr::from_mut(ctx).cast();
+                let erased = core::ptr::from_mut(ctx).cast();
                 crate::top_scope!(scope, global);
                 // SAFETY: C++ calls `callback` by this signature and with `ctx`, one call at a time, and keeps neither.
-                let result = unsafe { $import(self, global, ctx, callback as *const c_void) };
-                scope.return_if_exception().map(|()| result)
+                let result = unsafe { $import(self, global, erased, callback as *const c_void) };
+                scope.return_if_exception()?;
+                ctx.result().map(|()| result)
             }
         )+}
     };

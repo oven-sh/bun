@@ -4859,7 +4859,6 @@ impl VirtualMachine {
         exception: &Exception,
         exception_list: Option<&mut ExceptionList>,
         writer: &mut dyn bun_io::Write,
-        allow_side_effects: bool,
     ) {
         let mut formatter = crate::console_object::Formatter::new(self.global());
         let colors = bun_core::Output::enable_ansi_colors_stderr();
@@ -4870,7 +4869,6 @@ impl VirtualMachine {
             &mut formatter,
             writer,
             colors,
-            allow_side_effects,
         );
         // `defer formatter.deinit()` → Drop.
     }
@@ -5303,7 +5301,60 @@ impl VirtualMachine {
         self.run_error_handler(value, None);
     }
 
+    /// Whether an error from inside the error printer ends the print and goes to the caller. It does for the
+    /// console formatter when the error left nothing pending (`Terminated`, `OutOfMemory`): no read of the VM
+    /// finds such an error again. A reporter of uncaught errors (`allow_side_effects`) prints on.
+    #[inline]
+    fn ends_print(err: jsc::JsError, allow_side_effects: bool) -> bool {
+        !allow_side_effects && err != jsc::JsError::Thrown
+    }
+
+    /// Prints an error-like value for a reporter of uncaught errors, which clears what the print throws and prints on.
     pub fn print_errorlike_object(
+        &self,
+        value: JSValue,
+        exception: Option<&Exception>,
+        exception_list: Option<&mut ExceptionList>,
+        formatter: &mut crate::console_object::Formatter,
+        writer: &mut dyn bun_io::Write,
+        allow_ansi_color: bool,
+    ) {
+        // With side effects allowed no error ends the print.
+        let _ = self.print_errorlike_object_impl(
+            value,
+            exception,
+            exception_list,
+            formatter,
+            writer,
+            allow_ansi_color,
+            true,
+        );
+    }
+
+    /// Prints an error-like value for the console formatter. `Err` is the failure of an AggregateError member,
+    /// or an error that left nothing pending (see [`Self::ends_print`]). What a value of a plain Error throws stays
+    /// pending behind `Ok`.
+    // No frame of its own: Errors nest through here down to the stack limit.
+    #[inline(always)]
+    pub(crate) fn format_errorlike_object(
+        &self,
+        value: JSValue,
+        formatter: &mut crate::console_object::Formatter,
+        writer: &mut dyn bun_io::Write,
+        allow_ansi_color: bool,
+    ) -> JsResult<()> {
+        self.print_errorlike_object_impl(
+            value,
+            None,
+            None,
+            formatter,
+            writer,
+            allow_ansi_color,
+            false,
+        )
+    }
+
+    fn print_errorlike_object_impl(
         &self,
         value: JSValue,
         exception: Option<&Exception>,
@@ -5312,16 +5363,16 @@ impl VirtualMachine {
         writer: &mut dyn bun_io::Write,
         allow_ansi_color: bool,
         allow_side_effects: bool,
-    ) {
-        // Note: the post-print stack/exception_list block is handled at the
-        // tail instead of via a drop guard (the body has no early-`?` returns
-        // once the AggregateError branch is taken).
+    ) -> JsResult<()> {
         let global_ref = self.global();
 
         let errors = if value.is_aggregate_error(global_ref) {
             match value.fast_get(global_ref, jsc::BuiltinName::errors) {
                 Ok(errors) => errors,
-                Err(_) => {
+                Err(err) => {
+                    if Self::ends_print(err, allow_side_effects) {
+                        return Err(err);
+                    }
                     global_ref.clear_exception();
                     None
                 }
@@ -5340,35 +5391,24 @@ impl VirtualMachine {
                     writer,
                     allow_ansi_color,
                     allow_side_effects,
-                );
+                )?;
+                // What a value of the AggregateError threw is pending. The members cannot be walked over it.
+                if !allow_side_effects && global_ref.has_exception() {
+                    return Err(jsc::JsError::Thrown);
+                }
             }
-            // Note: `JSValue::for_each` takes a C-ABI fn
-            // pointer + ctx, so thread the captures through a struct.
-            struct AggCtx<'c, 'a> {
-                formatter: &'c mut crate::console_object::Formatter<'a>,
-                writer: &'c mut dyn bun_io::Write,
-                exception_list: Option<&'c mut ExceptionList>,
-                allow_ansi_color: bool,
-                allow_side_effects: bool,
-                printed_member: bool,
-            }
-            extern "C" fn agg_iter(
-                _vm: *mut crate::VM,
-                _global: &JSGlobalObject,
-                ctx: &mut AggCtx<'_, '_>,
-                next_value: JSValue,
-            ) {
-                let vm = VirtualMachine::get();
-                let depth = ctx.formatter.depth.saturating_add(1);
-                let mut deeper = SetForScope::new(&mut *ctx.formatter, |f| &mut f.depth, depth);
+            let mut printed_member = false;
+            let mut member_failed = false;
+            let walked = errors.try_for_each(global_ref, |next_value| {
+                let depth = formatter.depth.saturating_add(1);
+                let mut deeper = SetForScope::new(&mut *formatter, |f| &mut f.depth, depth);
                 let formatter = &mut *deeper;
-                let writer = &mut *ctx.writer;
-                ctx.printed_member = true;
+                printed_member = true;
                 if next_value.is_cell()
                     && next_value.js_type() == crate::JSType::ErrorInstance
                     && formatter.visited_contains(next_value)
                 {
-                    let _ = if ctx.allow_ansi_color {
+                    let _ = if allow_ansi_color {
                         writer.write_all(
                             bun_core::pretty_fmt!("<r><cyan>[Circular]<r>\n", true).as_bytes(),
                         )
@@ -5380,7 +5420,7 @@ impl VirtualMachine {
                 } else if formatter.depth > formatter.error_chain_max_depth()
                     || !formatter.stack_check.is_safe_to_recurse()
                 {
-                    let _ = if ctx.allow_ansi_color {
+                    let _ = if allow_ansi_color {
                         writer.write_all(
                             bun_core::pretty_fmt!("<r><cyan>[Error ...]<r>\n", true).as_bytes(),
                         )
@@ -5390,30 +5430,35 @@ impl VirtualMachine {
                         )
                     };
                 } else {
-                    vm.print_errorlike_object(
+                    let printed = self.print_errorlike_object_impl(
                         next_value,
                         None,
-                        ctx.exception_list.as_deref_mut(),
+                        exception_list.as_deref_mut(),
                         formatter,
                         writer,
-                        ctx.allow_ansi_color,
-                        ctx.allow_side_effects,
+                        allow_ansi_color,
+                        allow_side_effects,
                     );
+                    // A member that is a plain Error leaves what its value threw pending behind `Ok`.
+                    if !allow_side_effects && global_ref.has_exception() {
+                        member_failed = true;
+                        return Err(jsc::JsError::Thrown);
+                    }
+                    member_failed = printed.is_err();
+                    return printed;
                 }
-            }
-            let mut ctx = AggCtx {
-                formatter: &mut *formatter,
-                writer: &mut *writer,
-                exception_list: exception_list.as_deref_mut(),
-                allow_ansi_color,
-                allow_side_effects,
-                printed_member: false,
-            };
-            if errors.for_each(global_ref, &mut ctx, agg_iter).is_err() {
+                Ok(())
+            });
+            if let Err(err) = walked {
+                // The failure of a member is the caller's. What the iteration itself threw is cleared: the
+                // AggregateError prints in place of its members.
+                if member_failed || Self::ends_print(err, allow_side_effects) {
+                    return Err(err);
+                }
                 global_ref.clear_exception();
             }
-            if ctx.printed_member || members_past_cap {
-                return;
+            if printed_member || members_past_cap {
+                return Ok(());
             }
             // `errors` is empty or not iterable: print the AggregateError itself.
         }
@@ -5425,7 +5470,7 @@ impl VirtualMachine {
             writer,
             allow_ansi_color,
             allow_side_effects,
-        );
+        )?;
 
         if was_internal {
             if let Some(exception_) = exception {
@@ -5440,6 +5485,7 @@ impl VirtualMachine {
                 }
             }
         }
+        Ok(())
     }
 
     fn print_error_from_maybe_private_data(
@@ -5450,7 +5496,7 @@ impl VirtualMachine {
         writer: &mut dyn bun_io::Write,
         allow_ansi_color: bool,
         allow_side_effects: bool,
-    ) -> bool {
+    ) -> JsResult<bool> {
         macro_rules! write_msg {
             ($msg:expr, $w:expr, $color:expr) => {
                 if $color {
@@ -5477,7 +5523,7 @@ impl VirtualMachine {
                     self.log.add_msg(build_error.msg.clone());
                 }
                 bun_core::Output::flush();
-                return true;
+                return Ok(true);
             } else if let Some(resolve_error) = value.as_class_ref::<crate::ResolveMessage>() {
                 if !resolve_error.logged.get() {
                     if self.had_errors.get() {
@@ -5493,7 +5539,7 @@ impl VirtualMachine {
                     self.log.add_msg(resolve_error.msg.clone());
                 }
                 bun_core::Output::flush();
-                return true;
+                return Ok(true);
             }
         }
 
@@ -5505,6 +5551,18 @@ impl VirtualMachine {
             allow_ansi_color,
             allow_side_effects,
         ) {
+            // The two errors that leave nothing pending come back as what they were: `From<CrateError>` would
+            // make each a `Thrown`.
+            let without_exception = match err {
+                crate::CrateError::WorkerTerminated => Some(jsc::JsError::Terminated),
+                crate::CrateError::Alloc(_) => Some(jsc::JsError::OutOfMemory),
+                _ => None,
+            };
+            if let Some(err) = without_exception
+                && Self::ends_print(err, allow_side_effects)
+            {
+                return Err(err);
+            }
             if err == crate::CrateError::JSError {
                 self.global().clear_exception();
             } else {
@@ -5518,7 +5576,7 @@ impl VirtualMachine {
                 }
             }
         }
-        false
+        Ok(false)
     }
 
     pub(crate) fn print_stack_trace(
@@ -6419,11 +6477,16 @@ impl VirtualMachine {
                         global_ref,
                         TagOptions::DISABLE_INSPECT_CUSTOM | TagOptions::HIDE_GLOBAL,
                     )?;
-                    let _ = if allow_ansi_color {
+                    let printed = if allow_ansi_color {
                         formatter.format::<true>(tag, writer, value, global_ref)
                     } else {
                         formatter.format::<false>(tag, writer, value, global_ref)
                     };
+                    if let Err(err) = printed
+                        && Self::ends_print(err, allow_side_effects)
+                    {
+                        return Err(err.into());
+                    }
 
                     if allow_side_effects {
                         if global_ref.has_exception() {
@@ -6482,12 +6545,17 @@ impl VirtualMachine {
                 // Nested values skip custom inspect too, like an Error's properties.
                 let prev_disable_inspect_custom = formatter.disable_inspect_custom;
                 formatter.disable_inspect_custom = true;
-                let _ = if allow_ansi_color {
+                let printed = if allow_ansi_color {
                     formatter.format::<true>(tag, writer, error_instance, global_ref)
                 } else {
                     formatter.format::<false>(tag, writer, error_instance, global_ref)
                 };
                 formatter.disable_inspect_custom = prev_disable_inspect_custom;
+                if let Err(err) = printed
+                    && Self::ends_print(err, allow_side_effects)
+                {
+                    return Err(err.into());
+                }
                 // An exception thrown while printing must not replace the one being reported.
                 if global_ref.has_exception() && global_ref.clear_exception_except_termination() {
                     pretty_write!(writer, "<r><d>[threw while printing]<r>")?;

@@ -919,7 +919,18 @@ pub(crate) struct PropertyIterator<'a, 'f, W: bun_io::Write, const ENABLE_ANSI_C
     pub(crate) writer: &'a mut W,
     pub(crate) i: usize,
     pub(crate) always_newline: bool,
+    /// The `Err` of the property that ended the walk.
+    pub(crate) result: JsResult<()>,
     pub(crate) parent: JSValue,
+}
+
+impl<W: bun_io::Write, const ENABLE_ANSI_COLORS: bool> jsc::PropertyWalk
+    for PropertyIterator<'_, '_, W, ENABLE_ANSI_COLORS>
+{
+    #[inline]
+    fn result(&self) -> JsResult<()> {
+        self.result
+    }
 }
 
 impl<'a, 'f, W: bun_io::Write, const ENABLE_ANSI_COLORS: bool>
@@ -969,33 +980,45 @@ impl<'a, 'f, W: bun_io::Write, const ENABLE_ANSI_COLORS: bool>
         value: JSValue,
         is_symbol: bool,
         is_private_symbol: bool,
-    ) {
+    ) -> bool {
+        ctx.result = Self::print_property(ctx, global_this, key, value, is_symbol, is_private_symbol);
+        ctx.result.is_ok()
+    }
+
+    // No frame of its own: nested values print through here.
+    #[inline(always)]
+    fn print_property(
+        ctx: &mut Self,
+        global_this: &JSGlobalObject,
+        key: &EncodedSlice,
+        value: JSValue,
+        is_symbol: bool,
+        is_private_symbol: bool,
+    ) -> JsResult<()> {
         if is_private_symbol {
-            return;
+            return Ok(());
         }
 
         if key.eq_ascii(b"constructor") {
-            return;
+            return Ok(());
         }
 
         if ctx.formatter.failed {
-            return;
+            return Ok(());
         }
 
-        let Ok(tag) = Tag::get(value, global_this) else { return };
+        let tag = Tag::get(value, global_this)?;
 
         if tag.cell.is_hidden() {
-            return;
+            return Ok(());
         }
         // reshaped for borrowck — `handle_first_property` needs `&mut *ctx`,
         // so the split borrows of `ctx.formatter`/`ctx.writer` are taken *after* it.
         if ctx.i == 0 {
             let parent = ctx.parent;
-            if Self::handle_first_property(ctx, global_this, parent).is_err() {
-                return;
-            }
+            Self::handle_first_property(ctx, global_this, parent)?;
         } else if ctx.formatter.print_comma::<W, ENABLE_ANSI_COLORS>(&mut *ctx.writer).is_err() {
-            return;
+            return Ok(());
         }
 
         let this = &mut *ctx.formatter;
@@ -1007,7 +1030,7 @@ impl<'a, 'f, W: bun_io::Write, const ENABLE_ANSI_COLORS: bool>
                 writer.write_all(b"\n");
                 if this.write_indent(writer.ctx).is_err() {
                     ctx.i += 1;
-                    return;
+                    return Ok(());
                 }
                 this.reset_line();
             } else {
@@ -1077,13 +1100,9 @@ impl<'a, 'f, W: bun_io::Write, const ENABLE_ANSI_COLORS: bool>
         }
 
         let global_ref = this.global_this;
-        if this
-            .format::<W, ENABLE_ANSI_COLORS>(tag, writer.ctx, value, global_ref)
-            .is_err()
-        {
-            ctx.i += 1;
-            return;
-        }
+        let printed = this.format::<W, ENABLE_ANSI_COLORS>(tag, writer.ctx, value, global_ref);
+        ctx.i += 1;
+        printed?;
 
         if tag.cell.is_string_like() {
             if ENABLE_ANSI_COLORS {
@@ -1091,7 +1110,7 @@ impl<'a, 'f, W: bun_io::Write, const ENABLE_ANSI_COLORS: bool>
             }
         }
 
-        ctx.i += 1;
+        Ok(())
     }
 }
 
@@ -2229,6 +2248,7 @@ impl<'a> Formatter<'a> {
                         writer: writer.ctx,
                         i: 0,
                         always_newline,
+                        result: Ok(()),
                         parent: value,
                     };
 

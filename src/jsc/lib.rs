@@ -180,7 +180,7 @@ pub mod uuid;
 pub mod weak;
 
 pub use self::js_value::{
-    CoerceTo, ComparisonResult, ForEachCallback, FromAny, FromJsEnum, JSValue,
+    CoerceTo, ComparisonResult, ForEachCallback, FromAny, FromJsEnum, JSValue, PropertyWalk,
     Protected as ProtectedJSValue, ProxyField, SerializeFor, TemporalType,
 };
 

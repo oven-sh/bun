@@ -62,6 +62,12 @@ describe.concurrent.each([
         "rejected by another thread": [uncaught],
         "rejected after a join": ["unhandledRejection the error"],
         "the rejection has a handler": ["catch the error"],
+        "handled in the turn of the function": ["catch the error"],
+        "handled in the turn of a timer that rejects": ["catch the error"],
+        "handled in the turn of another thread that rejects": ["catch the error"],
+        "handled in the turn of the function, while another thread rejects": ["catch the error"],
+        "handled in the turn of the main thread, which rejects": ["catch the error"],
+        "the next turn of a rejected thread blocks": [uncaught],
         "its starter is busy while the main thread is not": ["join the error"],
         "its starter joins too late": ["join the error", uncaught],
         "its starter has ended": [uncaught],
@@ -119,6 +125,12 @@ describe.concurrent.each([
       async name => expect(await runUntilWarning(name, "kill", ofWaitingJoin)).toMatchObject({ stdout: "" }),
       30_000,
     );
+
+    test("is printed if the turn of the rejection does not end", async () => {
+      const either = new RegExp(`${ofBlockedReporter.source}|${ofWaitingJoin.source}`);
+      const name = "a microtask of the rejected thread blocks";
+      expect(await runUntilWarning(name, "kill", either)).toMatchObject({ stdout: "" });
+    }, 30_000);
 
     test("still goes to the joiner if the thread ends after it has been printed", async () => {
       expect(await runUntilWarning("it waits for the main thread's input", "end input", ofWaitingJoin)).toEqual({

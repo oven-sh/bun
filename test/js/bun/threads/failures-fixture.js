@@ -54,6 +54,24 @@ function produce() {
   throw new RangeError("nothing to produce");
 }
 
+// Nobody joins it. The handler comes at the end of a checkpoint, after the starter's event loop has turned.
+async function handleAtEndOfTurn(run) {
+  const [isRejected, hasTurned] = [new Latch(), new Latch()];
+  const { promise, reject } = Promise.withResolvers();
+  async function handle(first = () => {}) {
+    await null;
+    first();
+    await new Promise(resolve => process.nextTick(resolve));
+    isRejected.open();
+    hasTurned.wait();
+    promise.catch(thrown => console.log("catch", nameOf(thrown)));
+  }
+  run(promise, () => reject(error), handle);
+  await isRejected.asyncWait();
+  await turn().then(turn);
+  hasTurned.open();
+}
+
 // Longer than it takes to warn of a failed thread.
 const aWhile = 1200;
 const pause = () => void Atomics.wait(new Latch(), "isOpen", false, aWhile);
@@ -397,6 +415,40 @@ const scenarios = {
     failedThread(() => promise);
     promise.catch(thrown => console.log("catch", nameOf(thrown)));
     reject(error);
+  },
+  "handled in the turn of the function": () =>
+    handleAtEndOfTurn((promise, reject, handle) => new Thread(() => (reject(), handle(), promise))),
+  "handled in the turn of a timer that rejects": () =>
+    handleAtEndOfTurn((promise, reject, handle) => new Thread(() => (setTimeout(handle, 1, reject), promise))),
+  "handled in the turn of another thread that rejects": () =>
+    handleAtEndOfTurn((promise, reject, handle) => (failedThread(() => promise), new Thread(handle, reject))),
+  "handled in the turn of the function, while another thread rejects": () =>
+    handleAtEndOfTurn(
+      (promise, reject, handle) => new Thread(() => (handle(() => new Thread(reject).join()), promise)),
+    ),
+  async "handled in the turn of the main thread, which rejects"() {
+    const hasStarted = new Latch();
+    let rejectAndHandle;
+    new Thread(handleAtEndOfTurn, (promise, reject, handle) => {
+      failedThread(() => promise);
+      rejectAndHandle = () => handle(reject);
+      hasStarted.open();
+    });
+    await hasStarted.asyncWait();
+    rejectAndHandle();
+  },
+  "the next turn of a rejected thread blocks"() {
+    const isReported = new Latch();
+    listen(() => isReported.open());
+    new Thread(async () => {
+      const first = turn();
+      setImmediate(() => Atomics.wait(isReported, "isOpen", false, 20_000) === "timed-out" && console.log("stalled"));
+      await first;
+      fail();
+    });
+  },
+  "a microtask of the rejected thread blocks"() {
+    new Thread(async () => (queueMicrotask(() => new Latch().wait()), produce()));
   },
   async "its starter is busy while the main thread is not"() {
     listen();

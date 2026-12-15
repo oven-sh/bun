@@ -258,7 +258,7 @@ feature Threads "Thread, Lock, Condition and ThreadLocal"
   cxx-function KeptCommonJSText (^|\s)Bun::KeptCommonJSText::(create|addModuleAgain|~KeptCommonJSText)\(
   cxx-function Modules (^|\s)JSC::AOT::Modules::(claimEvaluation|keyOfCycle|(wait|wouldWait)ForOtherThreads|didRequireOnThisThread|evaluateFilesInPlaceOfLoader|rejectImportsOfFailedRecord|(steps|takeStep)OfDirectLoad|loadFileDirectly|isInLoadOfOtherThread|waitForImportsOnOtherThreads)\(
   cxx-function VMGroup (^|\s)JSC::VMGroup::((acquire|release)Access|(pace|report)Allocation|(stop|resume|waitFor)\w*|actAsEachVM|requestCollection|runWithOtherThreadsStopped|sweepWhileIdle|willDestroyAllVMs|~VMGroup)\(
-  cxx-function ThreadScheduler (^|\s)JSC::ThreadScheduler::((destroy|shutDown|terminate)Threads|checkFailedThread|lookAtFailuresIfAsked|tryRunElsewhere|visitAggregate|willPrintFatalError)\(
+  cxx-function ThreadScheduler (^|\s)JSC::ThreadScheduler::((destroy|shutDown|terminate)Threads|checkFailedThread|didPerformCheckpoint|lookAtFailuresIfAsked|tryRunElsewhere|visitAggregate|willPrintFatalError)\(
   cxx-function ThreadScheduler (^|\s)JSC::ThreadScheduler::ThreadScheduler\(
   cxx-function ThreadCarrier (^|\s)JSC::ThreadCarrier::(clearModuleMarksOfThread|preempt|ringEventLoop|scanOtherStacks|waitFor(Events|Unpark)|will(Block|Wait)|didWait|yield(InNativeCode)?)\(
   cxx-function ThreadCarrierPool (^|\s)JSC::ThreadCarrierPool::(shutDown|terminateThreads)\(

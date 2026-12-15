@@ -153,6 +153,8 @@ An exception that `fn` throws, or rejects with, goes to whoever joins the thread
 
 As with an unhandled rejection, you have until the next turn of the event loop. Once a thread has failed, the thread that started it checks whether anybody has called `join()` or `asyncJoin()`. If the starter has finished, the main thread checks. A later `join()` still throws the exception.
 
+If `fn` returns a promise, a handler on that promise also prevents the report. So the check waits for the microtasks and `process.nextTick()` callbacks that follow `fn`, and for those that follow the rejection. If one of them never returns, the error can only be printed as a warning. A handler that you add in a later turn, such as in a timer, can be too late.
+
 The exception waits for the main thread's event loop. While the main thread is busy, or blocked in `join()` on another thread or in a wait, no listener runs and the process doesn't exit.
 
 If the program stalls meanwhile, Bun prints the error as a warning, and you can still join the thread and catch it. That takes about a second when every thread waits with no timeout, and about five when the main thread is in a timed wait or in its event loop. There's no warning while any `Thread` is running or has a timer, a timed wait or I/O pending.

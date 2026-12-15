@@ -3721,8 +3721,10 @@ ALWAYS_INLINE uint8_t GlobalObject::drainMicrotasksImpl()
     auto& vm = this->vm();
     auto didEndJob = makeScopeExit([&] {
         // With script on the stack, as of drainMicrotasks() of bun:jsc, the job goes on.
-        if (threadsEnabled() && !vm.entryScope)
+        if (threadsEnabled() && !vm.entryScope) {
             Bun__JSThreads__didEndJob();
+            ThreadScheduler::didPerformCheckpoint(vm);
+        }
     });
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
 

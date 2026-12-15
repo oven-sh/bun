@@ -4247,7 +4247,7 @@ fn is_tmpdir_mounted_noexec() -> bool {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
 fn is_tmpdir_mounted_noexec() -> bool {
     false
 }

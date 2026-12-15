@@ -63,7 +63,9 @@ impl ReferencePass<'_, '_> {
         let is_seen = match found.binding {
             Binding::Free => false,
             Binding::CommonJs(CommonJsVariable::Require) => !in_place.is_in_bundle,
-            Binding::Symbol(_) | Binding::Arguments(_) | Binding::CommonJs(_) => true,
+            Binding::Symbol(_) | Binding::Arguments(_) | Binding::CommonJs(_) => {
+                !in_place.is_in_bundle || in_place.is_one_name || found.scope != ScopeId(0)
+            }
         };
         is_seen.then_some(found)
     }

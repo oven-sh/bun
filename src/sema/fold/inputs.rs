@@ -52,6 +52,7 @@ pub struct DefineOfParser<'s> {
 pub struct PathInPlace<'s> {
     pub path: DefinePath<'s>,
     pub first_name: Atom,
+    pub is_one_name: bool,
     pub is_in_bundle: bool,
 }
 

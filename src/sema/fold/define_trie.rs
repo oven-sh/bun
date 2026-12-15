@@ -42,9 +42,10 @@ impl<'s> FoldInputs<'s> {
         });
         let names_in_place: Vec<PathInPlace<'s>> = (options.defines.iter())
             .filter_map(|define| match define.value {
-                DefineValue::GlobalPath(&[first_name, ..]) => Some(PathInPlace {
+                DefineValue::GlobalPath(&[first_name, ref rest @ ..]) => Some(PathInPlace {
                     path: define.path,
                     first_name,
+                    is_one_name: rest.is_empty(),
                     is_in_bundle: false,
                 }),
                 _ => None,

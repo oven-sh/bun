@@ -336,6 +336,26 @@ describe.concurrent("bun update rewrites bun.lock together with package.json", (
     await expectInSync(dir);
   });
 
+  test.each([
+    ["--latest -r", "2.0.0"],
+    ["--latest --filter pkg*", "2.0.0"],
+    ["-r", "1.0.1"],
+  ])("bun update <name> %s with a workspace that only has an alias of it", async (flags, version) => {
+    const dir = await setup(
+      WORKSPACES(
+        {},
+        {
+          pkg1: { dependencies: { aliased: "npm:no-deps@~1.0.0" } },
+          pkg2: { dependencies: { "no-deps": "~1.0.0" } },
+        },
+      ),
+    );
+    await run(dir, "update", "no-deps", ...flags.split(" "));
+    expect((await pkg(dir, PKG1)).dependencies).toStrictEqual({ aliased: `npm:no-deps@~${version}` });
+    expect((await pkg(dir, PKG2)).dependencies).toStrictEqual({ "no-deps": `~${version}` });
+    await expectInSync(dir, [PKG1, PKG2]);
+  });
+
   test("bun update <name>@<range>", async () => {
     const dir = await setup({ "package.json": root({ dependencies: { "no-deps": "~1.0.0" } }) });
     expect((await run(dir, "update", "no-deps@^1.0.0")).stderr).toBe(SAVED);

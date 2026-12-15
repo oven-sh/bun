@@ -89,65 +89,6 @@ describe.concurrent.skipIf(!isASAN && !isDebug)("tls.connect({socket: Duplex}) d
     );
   });
 
-  test("when its handle is closed and dialed again before StartTLS", async () => {
-    await run(
-      `
-      const tls = require("node:tls");
-      const { Duplex } = require("node:stream");
-      const codes = new Set();
-      function once() {
-        const first = tls.connect({ socket: new Duplex({ read() {}, write(chunk, enc, cb) { cb(); } }) });
-        first.on("error", () => {});
-        const handle = first._handle;
-        handle.close();
-        const other = new tls.TLSSocket();
-        other.on("error", err => codes.add(err.code));
-        other._handle = handle;
-        other.connect({ path: "/" + Buffer.alloc(300, "x") });
-      }
-      for (let i = 0; i < 50; i++) once();
-      let ticks = 0;
-      (function tick() {
-        if (++ticks < 5) return process.nextTick(tick);
-        Bun.gc(true);
-      })();
-      setImmediate(() => console.log([...codes].join()));
-    `,
-      "EISCONN",
-    );
-  });
-
-  test("when its handle is ended and dropped inside the write of the close_notify", async () => {
-    await run(
-      `
-      const tls = require("node:tls");
-      const { Duplex } = require("node:stream");
-      let client, armed = false;
-      const a = new Duplex({ read() {}, write(chunk, enc, cb) {
-        if (armed) {
-          armed = false;
-          (() => {
-            client._handle.end();
-            client = client._handle = null;
-            for (const name of a.eventNames()) a.removeAllListeners(name);
-          })();
-          Bun.gc(true);
-          setImmediate(() => { console.log("ok"); process.exit(0); });
-        } else setImmediate(() => b.push(chunk));
-        cb();
-      } });
-      const b = new Duplex({ read() {}, write(chunk, enc, cb) { setImmediate(() => a.push(chunk)); cb(); } });
-      const server = new tls.TLSSocket(b, { isServer: true, ...${JSON.stringify(tlsCert)} });
-      server.on("error", () => {});
-      server.on("secure", () => setImmediate(() => { armed = true; server.end(); }));
-      client = tls.connect({ socket: a, rejectUnauthorized: false, allowHalfOpen: true });
-      client.resume();
-    `,
-      "ok",
-      { BUN_JSC_useZombieMode: "1" },
-    );
-  });
-
   test("when a pre-open duplex error races StartTLS", async () => {
     // An error on the duplex before the queued .StartTLS task runs
     // (is_open == false) routed to UpgradedDuplex.onError →

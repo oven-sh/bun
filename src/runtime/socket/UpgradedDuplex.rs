@@ -18,7 +18,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::virtual_machine::{ErrorOrigin, VirtualMachine};
-use bun_jsc::{GlobalRef, JSGlobalObject, JSValue, JsResult, Strong, StrongCell, host_fn};
+use bun_jsc::{GlobalRef, JSGlobalObject, JSValue, JsResult, host_fn};
 use bun_ptr::{AliasableBox, OptionCellExt as _, RefPtr, VecCellExt as _};
 use bun_uws::ssl_wrapper::{self, SSLWrapper};
 use bun_uws::{
@@ -57,10 +57,10 @@ pub(crate) struct UpgradedDuplex {
     context: bun_jsc::ContextId,
     /// Set by `start_tls` and freed with `self`: a `handle_traffic` frame can be on the stack when the connection closes.
     wrapper: OnceCell<SSLWrapper>,
-    /// The owning `JSTLSSocket` wrapper, until `teardown`. Its `internalFields` root `origin` and
+    /// The owning `JSTLSSocket` wrapper. Its `internalFields` root `origin` and
     /// the three listener thunks; the `JSValue` fields below are read-side
     /// shadows of those slots.
-    js_wrapper: StrongCell,
+    pub js_wrapper: JSValue,
     pub origin: Cell<JSValue>, // any duplex
     // JSC_BORROW per LIFETIMES.tsv.
     pub global: GlobalRef,
@@ -221,6 +221,12 @@ impl ssl_wrapper::Handler for &UpgradedDuplex {
 impl UpgradedDuplex {
     fn finish_close(&self) {
         let _keep_alive = self.keep_alive();
+        // Keep the wrapper (and so its visited `duplex*` slots) reachable
+        // across `TLSSocket::on_close`, which downgrades the socket's own strong
+        // self-reference and re-enters JS.
+        let js_wrapper = self.js_wrapper;
+        js_wrapper.ensure_still_alive();
+
         // Taken first: a throw from `duplex.end()` below must not reach the closed socket.
         if let Some(tls) = self.tls.take() {
             fold(tls.on_close(self.socket(), 0));
@@ -235,6 +241,7 @@ impl UpgradedDuplex {
 
         // Early teardown (a task drops the struct later).
         self.teardown();
+        js_wrapper.ensure_still_alive();
     }
 
     /// `origin[name]()`. A throw goes to `on_error`. False when the call did not complete.
@@ -475,7 +482,7 @@ impl UpgradedDuplex {
             abort_handle: bun_jsc::AbortHandle::for_owner::<Self>(),
             context: context.id(),
             vm: global.bun_vm(),
-            js_wrapper: Some(Strong::create(js_wrapper, global)).into(),
+            js_wrapper,
             origin: Cell::new(origin),
             global: GlobalRef::from(global),
             wrapper: OnceCell::new(),
@@ -507,7 +514,7 @@ impl UpgradedDuplex {
         array.ensure_still_alive();
 
         let this_ptr = std::ptr::from_ref(self).cast_mut().cast::<c_void>();
-        let js_wrapper = self.js_wrapper.get().expect("called right after upgrade");
+        let js_wrapper = self.js_wrapper;
         array.put_index(
             global,
             0,
@@ -571,7 +578,6 @@ impl UpgradedDuplex {
         self.pending_data.set(Vec::new());
         self.pending_close.set(false);
         self.pending_shutdown.set(false);
-        self.js_wrapper.clear();
     }
 }
 

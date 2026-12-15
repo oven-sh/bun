@@ -304,11 +304,11 @@ impl PatchTask {
             let pkg_id = state.pkg_id;
             let dep_id = state.dependency_id;
 
-            let pkg: Package = *manager.lockfile.packages.get(pkg_id as usize);
+            let pkg: Package = *manager.lockfile.packages.get(pkg_id.index());
             let pkg_meta_id = pkg.meta.id;
             let pkg_name = pkg.name;
             let name_and_version_hash = calc_hash.name_and_version_hash;
-            let dep_behavior = manager.lockfile.buffers.dependencies[dep_id as usize].behavior;
+            let dep_behavior = manager.lockfile.buffers.dependencies[dep_id].behavior;
 
             let mut out_name_and_version_hash: Option<u64> = None;
             let mut out_patchfile_hash: Option<u64> = None;
@@ -613,7 +613,7 @@ impl PatchTask {
         patch_hash: u64,
         name_and_version_hash: u64,
     ) -> Box<PatchTask> {
-        let pkg_name = pkg_manager.lockfile.packages.items_name()[pkg_id as usize];
+        let pkg_name = pkg_manager.lockfile.packages.items_name()[pkg_id];
 
         // Borrowck — `compute_cache_dir_and_subpath` borrows `&mut PackageManager`
         // while `pkg_name.slice(..)` and `resolution` borrow `pkg_manager.lockfile` immutably.
@@ -623,9 +623,8 @@ impl PatchTask {
             .to_vec();
         // `Resolution` and `Integrity` are `Copy`; copy out so the lockfile borrow ends
         // before `compute_cache_dir_and_subpath` reborrows `pkg_manager` mutably.
-        let resolution_clone: Resolution =
-            pkg_manager.lockfile.packages.items_resolution()[pkg_id as usize];
-        let integrity = pkg_manager.lockfile.packages.items_meta()[pkg_id as usize].integrity;
+        let resolution_clone: Resolution = pkg_manager.lockfile.packages.items_resolution()[pkg_id];
+        let integrity = pkg_manager.lockfile.packages.items_meta()[pkg_id].integrity;
 
         let mut folder_path_buf = bun_paths::path_buffer_pool::get();
         let stuff = package_manager::compute_cache_dir_and_subpath(

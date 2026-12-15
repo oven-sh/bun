@@ -1140,6 +1140,54 @@ devTest("importing bun on the client", {
     });
   },
 });
+// The dev server loads a module at the evaluation phase only. A call without an import record would be printed as written, which a browser may not parse.
+for (const [name, code, errors] of [
+  [
+    "import source is a build error",
+    `
+      import source mod from "./add.wasm";
+      console.log(mod);
+    `,
+    ["index.ts:1:24: error: Bundling source phase imports is not supported in the development server"],
+  ],
+  [
+    "import.source() and import.defer() of a string are build errors",
+    `
+      import.source("./add.wasm").then(console.log);
+      import.defer("./dep.ts").then(console.log);
+    `,
+    [
+      "index.ts:1:15: error: Bundling source phase imports is not supported in the development server",
+      "index.ts:2:14: error: Bundling deferred imports is not supported in the development server",
+    ],
+  ],
+  [
+    "import.source() and import.defer() of a specifier that is not a string are build errors",
+    `
+      const specifier = (name: string) => "./" + name;
+      import.source(specifier("add.wasm")).then(console.log);
+      import.defer(specifier("dep.ts")).then(console.log);
+    `,
+    [
+      "index.ts:2:1: error: Bundling source phase imports is not supported in the development server",
+      "index.ts:3:1: error: Bundling deferred imports is not supported in the development server",
+    ],
+  ],
+] as const) {
+  devTest(name, {
+    files: {
+      "index.html": emptyHtmlFile({
+        styles: [],
+        scripts: ["index.ts"],
+      }),
+      "index.ts": code,
+      "dep.ts": `export const value = 1;`,
+    },
+    async test(dev) {
+      await using c = await dev.client("/", { errors: [...errors] });
+    },
+  });
+}
 devTest("import.meta.main", {
   files: {
     "index.html": emptyHtmlFile({

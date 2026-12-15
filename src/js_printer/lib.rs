@@ -18,7 +18,7 @@ use bun_collections::VecExt;
 
 use core::ptr::NonNull;
 
-use bun_ast::{ImportKind, ImportRecord};
+use bun_ast::{ImportKind, ImportPhase, ImportRecord};
 use bun_core::MutableString;
 use bun_core::Output;
 use bun_core::strings;
@@ -76,18 +76,21 @@ pub mod analyze_transpiled_module {
     use bun_ast::Loader;
     use bun_collections::HashMap;
 
+    /// The phase of a requested module. The numbers are `JSC::ModulePhase`.
+    pub use bun_ast::ImportPhase as ModulePhase;
+
     /// Every record kind carries one trailing bitcast-`FetchParameters` slot
     /// after its `StringID` payload.
     #[repr(u8)]
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub enum RecordKind {
-        /// module_name, import_name, local_name, fetch_parameters
+        /// module_name, import_name, local_name, fetch_parameters. `import_name = STAR_SOURCE` is `import source local_name from "mod"`.
         ImportInfoSingle,
         /// module_name, import_name, local_name, fetch_parameters
         ImportInfoSingleTypeScript,
         /// module_name, import_name = '*', local_name, fetch_parameters
         ImportInfoNamespace,
-        /// export_name, import_name, module_name, fetch_parameters
+        /// export_name, import_name, module_name, fetch_parameters. `import_name = STAR_NAMESPACE` / `STAR_SOURCE` is `export { x }` of a namespace import / of a source phase import.
         ExportInfoIndirect,
         /// export_name, local_name, padding, fetch_parameters (for local => indirect conversion)
         ExportInfoLocal,
@@ -135,13 +138,15 @@ pub mod analyze_transpiled_module {
         }
     }
 
-    /// Index into `ModuleInfo`'s interned-string table. Two reserved sentinels.
+    /// Index into `ModuleInfo`'s interned-string table. Three reserved sentinels.
     #[repr(transparent)]
     #[derive(Clone, Copy, PartialEq, Eq, Hash)]
     pub struct StringID(pub u32);
     impl StringID {
         pub const STAR_DEFAULT: Self = Self(u32::MAX);
         pub const STAR_NAMESPACE: Self = Self(u32::MAX - 1);
+        /// The import name of a source phase import (JSC's `*source*`).
+        pub const STAR_SOURCE: Self = Self(u32::MAX - 2);
     }
 
     /// Open `u32` range — non-reserved values bitcast to `StringID`.
@@ -174,15 +179,8 @@ pub mod analyze_transpiled_module {
         }
     }
 
-    /// `AbstractModuleRecord::ModulePhase` — only `Evaluation` and `Defer`
-    /// exist. Stored as a `u8` parallel to `requested_modules_keys` so the
-    /// serialized format stays dense.
-    #[repr(u8)]
-    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-    pub enum ModulePhase {
-        Evaluation = 0,
-        Defer = 1,
-    }
+    /// The layout that `serialize_body` writes. An executable can hold a body that another Bun wrote, so every change of the layout gets a new number.
+    pub const BODY_VERSION: u8 = 1;
 
     /// Borrowing view over a finalized/serialized `ModuleInfo`.
     /// Built on demand
@@ -289,11 +287,10 @@ pub mod analyze_transpiled_module {
         ///
         /// ```text
         /// u8   flags
-        /// u8   id width W ∈ {1,2,4}, sized for table_count + 2 sentinels
-        /// u8   0, 0
+        /// u8   id width W ∈ {1,2,4}, sized for table_count + 3 sentinels; u8 BODY_VERSION; u8 0
         /// u32  requested-module count, u32 record count
         /// u8   × records:    kind | fetch-kind << 3 | same-name << 6
-        /// u8   × requested:  phase | fetch-kind << 1
+        /// u8   × requested:  phase | fetch-kind << 2
         /// uW…  per requested module: specifier [, host-defined type]
         /// uW…  per record: its string ids [, host-defined type]
         /// ```
@@ -304,15 +301,16 @@ pub mod analyze_transpiled_module {
         /// (`*` for a namespace import, `ExportInfoLocal`'s padding, the fetch
         /// parameter itself) are not written; `same-name` elides an import's
         /// local name when it equals the import name.
+        /// phase is a `ModulePhase` in two bits and `STAR_SOURCE` is written as `table_count + 2`; version 0 had one bit for the phase and no `STAR_SOURCE`.
         /// `bun_bundler::analyze_transpiled_module` (`Body` / `IdCursor`) reads
-        /// this in place when building the `JSModuleRecord`.
+        /// this in place when building the `JSModuleRecord`, and declines a body of another version.
         pub fn serialize_body<W: std::io::Write>(
             &self,
             w: &mut W,
             table_count: u32,
             table_id: impl Fn(u32) -> u32,
         ) -> std::io::Result<()> {
-            let id_width = int_width(table_count + 1);
+            let id_width = int_width(table_count + 2);
             let id = |w: &mut W, s: StringID| {
                 put(
                     w,
@@ -320,6 +318,7 @@ pub mod analyze_transpiled_module {
                     match s {
                         StringID::STAR_NAMESPACE => table_count,
                         StringID::STAR_DEFAULT => table_count + 1,
+                        StringID::STAR_SOURCE => table_count + 2,
                         s => table_id(s.0),
                     },
                 )
@@ -363,7 +362,7 @@ pub mod analyze_transpiled_module {
                 })
             };
 
-            w.write_all(&[self.flags.to_byte(), id_width, 0, 0])?;
+            w.write_all(&[self.flags.to_byte(), id_width, BODY_VERSION, 0])?;
             w.write_all(
                 &u32::try_from(self.requested_modules_keys.len())
                     .unwrap()
@@ -383,7 +382,7 @@ pub mod analyze_transpiled_module {
                 .iter()
                 .zip(self.requested_modules_phases)
             {
-                w.write_all(&[(phase as u8) | (fetch_kind(value) << 1)])?;
+                w.write_all(&[(phase as u8) | (fetch_kind(value) << 2)])?;
             }
             for (&key, &value) in self
                 .requested_modules_keys
@@ -420,7 +419,8 @@ pub mod analyze_transpiled_module {
         keys: Vec<StringID>,
         values: Vec<FetchParameters>,
         phases: Vec<ModulePhase>,
-        index: HashMap<(StringID, u8, ModulePhase), usize>,
+        /// (specifier, `ScriptFetchParameters::Type`, phase)
+        index: HashMap<(StringID, u8, u8), usize>,
     }
     impl RequestedModules {
         fn keys(&self) -> &[StringID] {
@@ -439,11 +439,11 @@ pub mod analyze_transpiled_module {
             value: FetchParameters,
             phase: ModulePhase,
         ) -> bool {
-            let type_key = value.to_script_fetch_parameters_type();
-            if self.index.contains_key(&(key, type_key, phase)) {
+            let index_key = (key, value.to_script_fetch_parameters_type(), phase as u8);
+            if self.index.contains_key(&index_key) {
                 return true;
             }
-            self.index.insert((key, type_key, phase), self.keys.len());
+            self.index.insert(index_key, self.keys.len());
             self.keys.push(key);
             self.values.push(value);
             self.phases.push(phase);
@@ -556,6 +556,23 @@ pub mod analyze_transpiled_module {
                 &[
                     module_name,
                     StringID::STAR_NAMESPACE,
+                    local_name,
+                    StringID(fetch_parameters.0),
+                ],
+            );
+        }
+        /// `import source local_name from "module_name"`.
+        pub(crate) fn add_import_info_source(
+            &mut self,
+            module_name: StringID,
+            local_name: StringID,
+            fetch_parameters: FetchParameters,
+        ) {
+            self.add_record(
+                RecordKind::ImportInfoSingle,
+                &[
+                    module_name,
+                    StringID::STAR_SOURCE,
                     local_name,
                     StringID(fetch_parameters.0),
                 ],
@@ -775,6 +792,7 @@ pub mod analyze_transpiled_module {
             #[derive(Clone, Copy)]
             enum Imported {
                 Namespace,
+                Source,
                 Single {
                     name: StringID,
                     record_kinds_idx: usize,
@@ -799,9 +817,13 @@ pub mod analyze_transpiled_module {
                             LocalImport {
                                 module_name: self.buffer[i],
                                 fetch_parameters: self.buffer[i + 3],
-                                imported: Imported::Single {
-                                    name: self.buffer[i + 1],
-                                    record_kinds_idx: idx,
+                                imported: if self.buffer[i + 1] == StringID::STAR_SOURCE {
+                                    Imported::Source
+                                } else {
+                                    Imported::Single {
+                                        name: self.buffer[i + 1],
+                                        record_kinds_idx: idx,
+                                    }
                                 },
                             },
                         );
@@ -835,6 +857,7 @@ pub mod analyze_transpiled_module {
                             *k = RecordKind::ExportInfoIndirect;
                             self.buffer[i + 1] = match ip.imported {
                                 Imported::Namespace => StringID::STAR_NAMESPACE,
+                                Imported::Source => StringID::STAR_SOURCE,
                                 Imported::Single { name, .. } => name,
                             };
                             self.buffer[i + 2] = ip.module_name;
@@ -2656,7 +2679,8 @@ pub(crate) mod __gated_printer {
                 //      const bar = globalThis.Bun
                 //
                 if record.tag == ImportRecordTag::Bun {
-                    if record.kind == ImportKind::Dynamic {
+                    if record.kind == ImportKind::Dynamic && record.phase == ImportPhase::Evaluation
+                    {
                         self.print_space_before_identifier();
                         self.print(b"Promise.resolve(globalThis.Bun)");
                         if wrap {
@@ -2932,8 +2956,10 @@ pub(crate) mod __gated_printer {
             let wrap_with_to_esm = record.flags.contains(ImportRecordFlags::WRAP_WITH_TO_ESM);
 
             // Allow it to fail at runtime, if it should
-            if module_type != bundle_opts::Format::InternalBakeDev {
-                self.print(b"import(");
+            if module_type != bundle_opts::Format::InternalBakeDev
+                || record.phase != ImportPhase::Evaluation
+            {
+                self.print_import_call_start(record.phase);
                 self.print_import_record_path(record);
             } else {
                 self.print_symbol(self.options.hmr_ref);
@@ -2966,6 +2992,14 @@ pub(crate) mod __gated_printer {
 
             if wrap || wrap_preload {
                 self.print(b")");
+            }
+        }
+
+        fn print_import_call_start(&mut self, phase: ImportPhase) {
+            match phase {
+                ImportPhase::Evaluation => self.print(b"import("),
+                ImportPhase::Defer => self.print(b"import.defer("),
+                ImportPhase::Source => self.print(b"import.source("),
             }
         }
 
@@ -3142,12 +3176,24 @@ pub(crate) mod __gated_printer {
                         }
                     }
                     _ => {
+                        let mut is_line_continuation = false;
                         if is_ascii {
-                            self.print(&bytes[ascii_start..(cursor.i as usize)]);
+                            let mut ascii = &bytes[ascii_start..(cursor.i as usize)];
+                            let backslashes = ascii
+                                .iter()
+                                .rev()
+                                .take_while(|&&byte| byte == b'\\')
+                                .count();
+                            if backslashes % 2 == 1 {
+                                ascii = &ascii[..ascii.len() - 1];
+                                is_line_continuation = matches!(cursor.c, 0x2028 | 0x2029);
+                            }
+                            self.print(ascii);
                             is_ascii = false;
                         }
 
                         match cursor.c as u32 {
+                            _ if is_line_continuation => {}
                             c @ 0..=0xFFFF => self.print(&bmp_escape(c)[..]),
                             _ => {
                                 self.print(b"\\u{");
@@ -3570,7 +3616,7 @@ pub(crate) mod __gated_printer {
                 }
                 ExprData::EImport(e) => {
                     // Handle non-string expressions
-                    if e.is_import_record_null() {
+                    if let Some(phase) = e.phase_without_record() {
                         let wrap = level.gte(Level::New) || flags.contains(ExprFlag::ForbidCall);
                         if wrap {
                             self.print(b"(");
@@ -3578,11 +3624,13 @@ pub(crate) mod __gated_printer {
 
                         self.print_space_before_identifier();
                         self.add_source_mapping(expr.loc);
-                        if self.options.module_type == bundle_opts::Format::InternalBakeDev {
+                        if self.options.module_type == bundle_opts::Format::InternalBakeDev
+                            && phase == ImportPhase::Evaluation
+                        {
                             self.print_symbol(self.options.hmr_ref);
                             self.print(b".dynamicImport(");
                         } else {
-                            self.print(b"import(");
+                            self.print_import_call_start(phase);
                         }
                         // TODO: leading_interior_comments
                         self.print_expr(e.expr, Level::Comma, ExprFlag::none());
@@ -5983,7 +6031,9 @@ pub(crate) mod __gated_printer {
                     self.add_source_mapping(stmt.loc);
 
                     if self.dialect == Dialect::BunJs {
-                        if record.tag == ImportRecordTag::Bun {
+                        // `import source x from "bun"` is printed as written: "bun" has no module source, and the engine says so.
+                        if record.tag == ImportRecordTag::Bun && record.phase != ImportPhase::Source
+                        {
                             self.print_global_bun_import_statement(s);
                             self.prev_stmt_tag = new_tag;
                             return;
@@ -6056,18 +6106,10 @@ pub(crate) mod __gated_printer {
 
                     self.print(b"import");
 
-                    // `import defer` grammatically requires `* as ns`; if a
-                    // later pass stripped the star binding (or disabled it on
-                    // the record) the statement can no longer be printed as a
-                    // phase import, so drop the `defer` token rather than emit
-                    // `import defer"./x";`. scan_imports preserves the binding
-                    // for `phase_defer` imports, so this is belt-and-suspenders.
-                    let phase_defer = record.flags.contains(ImportRecordFlags::PHASE_DEFER)
-                        && record
-                            .flags
-                            .contains(ImportRecordFlags::CONTAINS_IMPORT_STAR);
-                    if phase_defer {
-                        self.print(b" defer");
+                    match record.phase {
+                        ImportPhase::Evaluation => {}
+                        ImportPhase::Defer => self.print(b" defer"),
+                        ImportPhase::Source => self.print(b" source"),
                     }
 
                     let mut item_count: usize = 0;
@@ -6259,12 +6301,7 @@ pub(crate) mod __gated_printer {
                             } else {
                                 FP::None
                             };
-                            let phase = if phase_defer {
-                                analyze_transpiled_module::ModulePhase::Defer
-                            } else {
-                                analyze_transpiled_module::ModulePhase::Evaluation
-                            };
-                            mi.request_module_with_phase(irp_id, fetch_parameters, phase);
+                            mi.request_module_with_phase(irp_id, fetch_parameters, record.phase);
                             (irp_id, fetch_parameters)
                         };
 
@@ -6272,14 +6309,19 @@ pub(crate) mod __gated_printer {
                             let local_name = self.name_for_symbol(name.ref_);
                             let mi = self.module_info().expect("infallible: module_info enabled");
                             let local_name_id = mi.str(local_name);
-                            let default_id = mi.str(b"default");
-                            mi.add_import_info_single(
-                                irp_id,
-                                default_id,
-                                local_name_id,
-                                fetch_parameters,
-                                false,
-                            );
+                            if record.phase == ImportPhase::Source {
+                                // `import source x from "mod"` binds the module source, not the default export.
+                                mi.add_import_info_source(irp_id, local_name_id, fetch_parameters);
+                            } else {
+                                let default_id = mi.str(b"default");
+                                mi.add_import_info_single(
+                                    irp_id,
+                                    default_id,
+                                    local_name_id,
+                                    fetch_parameters,
+                                    false,
+                                );
+                            }
                         }
 
                         for item in slice_of(s.items).iter() {
@@ -6303,7 +6345,7 @@ pub(crate) mod __gated_printer {
                             let local_name = self.name_for_symbol(s.namespace_ref);
                             let mi = self.module_info().expect("infallible: module_info enabled");
                             let local_name_id = mi.str(local_name);
-                            if phase_defer {
+                            if record.phase == ImportPhase::Defer {
                                 mi.add_import_info_namespace_defer(
                                     irp_id,
                                     local_name_id,

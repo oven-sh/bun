@@ -2098,7 +2098,7 @@ impl<const SSL: bool> NewServer<SSL> {
         if self.development.is_development()
             && !self.config.get().has_idle_timeout
             && !IDLE_TIMEOUT_WARNED.load(core::sync::atomic::Ordering::Relaxed)
-            && !self.vm().transpiler.get().options.cli_args().silent
+            && !self.vm().transpiler.cli_args().silent
         {
             resp.on_timeout(
                 |_: *mut c_void, _| warn_about_idle_timeout_once(),

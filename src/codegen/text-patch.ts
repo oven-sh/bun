@@ -14,7 +14,8 @@ function findLongestMatch(base: string, target: string, position: number) {
 
 /**
  * How to make `target` out of `base`, both ASCII. applyTextPatch() in InternalModuleRegistry.cpp reads it. Each step is three varints and
- * some bytes: the offset and the length of a part of `base`, then the length of a text that follows that part, and the text.
+ * some bytes: the offset and the length of a part to copy, then the length of a text that follows that part, and the text. An offset
+ * behind the end of `base` goes on in what the earlier steps have made.
  */
 export function encodeTextPatch(base: string, target: string): number[] {
   const bytes: number[] = [];
@@ -34,8 +35,15 @@ export function encodeTextPatch(base: string, target: string): number[] {
     inserted = "";
   };
 
+  const prefixesSeen = new Set<string>();
   for (let position = 0; position < target.length;) {
-    const { offset, length } = findLongestMatch(base, target, position);
+    let { offset, length } = findLongestMatch(base, target, position);
+    const prefix = target.slice(position, position + shortestCopy);
+    if (prefixesSeen.has(prefix)) {
+      const repeated = findLongestMatch(target.slice(0, position), target, position);
+      if (repeated.length > length) [offset, length] = [base.length + repeated.offset, repeated.length];
+    }
+    prefixesSeen.add(prefix);
     if (length < shortestCopy) {
       inserted += target[position++];
       continue;

@@ -23,12 +23,16 @@
 
 #include "ErrorCode.h"
 
+#include "FormatStackTraceForJS.h"
 #include "GeneratedDOMException.h"
 #include "JSDOMExceptionHandling.h"
 #include "JSDOMOperation.h"
 #include "JSDOMPromiseDeferred.h"
+#include "JSDOMPrototype.h"
 
 #include <JavaScriptCore/ErrorHandlingScope.h>
+#include <JavaScriptCore/ErrorPrototype.h>
+#include <wtf/text/MakeString.h>
 #include <JavaScriptCore/Exception.h>
 #include <JavaScriptCore/ExceptionHelpers.h>
 #include <JavaScriptCore/ScriptCallStack.h>
@@ -36,6 +40,139 @@
 #include "headers.h"
 
 #include "CachedScript.h"
+
+template<> const JSC::ClassInfo WebCore::JSDOMPrototype<Bun::Bindgen::Generated::JSDOMException>::s_info;
+
+namespace Bun::Bindgen {
+using namespace JSC;
+
+void DOMExceptionBase::finishCreation(VM& vm)
+{
+    Base::finishCreationForEmbedderError(vm);
+
+    // Even an empty trace needs a header computed at first read.
+    auto* trace = stackTrace();
+    if (!trace || trace->isEmpty()) {
+        auto* realm = defaultGlobalObject(globalObject());
+        putDirectCustomAccessor(vm, vm.propertyNames->stack, realm->m_lazyStackCustomGetterSetter.get(realm), PropertyAttribute::DontEnum | PropertyAttribute::CustomAccessor);
+    }
+}
+
+void Generated::JSDOMException::setClonedStack(JSValue stack)
+{
+    auto& vm = this->vm();
+    setStackFrames(vm, {});
+    putDirect(vm, vm.propertyNames->stack, stack, static_cast<unsigned>(PropertyAttribute::DontEnum));
+}
+
+void DOMExceptionBase::willMaterializeErrorInfo(JSGlobalObject* globalObject, ErrorInstance* error)
+{
+    if (auto* domException = dynamicDowncast<Generated::JSDOMException>(error))
+        domException->prependStackHeaderIfFramesOnly(globalObject);
+}
+
+// A collection formats the frames alone once one of them dies.
+void DOMExceptionBase::prependStackHeaderIfFramesOnly(JSGlobalObject* globalObject)
+{
+    if (!m_stackStringIsFramesOnly || m_errorInfoMaterialized) [[likely]]
+        return;
+    String header = displayHeader(globalObject);
+    if (globalObject->vm().hasPendingTerminationException()) [[unlikely]]
+        return;
+    String stack = tryMakeString(header, m_stackString);
+    Locker locker { cellLock() };
+    m_stackString = stack.isNull() ? WTF::move(header) : WTF::move(stack);
+    m_stackStringIsFramesOnly = false;
+}
+
+void DOMExceptionBase::prepareProperty(JSCell* cell, JSGlobalObject* globalObject, PropertyName propertyName)
+{
+    if (isLazilyMaterialized(globalObject->vm(), propertyName)) [[unlikely]]
+        uncheckedDowncast<Generated::JSDOMException>(cell)->prependStackHeaderIfFramesOnly(globalObject);
+}
+
+bool DOMExceptionBase::getOwnPropertySlot(JSObject* object, JSGlobalObject* globalObject, PropertyName propertyName, PropertySlot& slot)
+{
+    prepareProperty(object, globalObject, propertyName);
+    return Base::getOwnPropertySlot(object, globalObject, propertyName, slot);
+}
+
+void DOMExceptionBase::getOwnSpecialPropertyNames(JSObject* object, JSGlobalObject* globalObject, PropertyNameArrayBuilder& propertyNames, DontEnumPropertiesMode mode)
+{
+    if (mode == DontEnumPropertiesMode::Include)
+        uncheckedDowncast<Generated::JSDOMException>(object)->prependStackHeaderIfFramesOnly(globalObject);
+    Base::getOwnSpecialPropertyNames(object, globalObject, propertyNames, mode);
+}
+
+bool DOMExceptionBase::defineOwnProperty(JSObject* object, JSGlobalObject* globalObject, PropertyName propertyName, const PropertyDescriptor& descriptor, bool shouldThrow)
+{
+    prepareProperty(object, globalObject, propertyName);
+    return Base::defineOwnProperty(object, globalObject, propertyName, descriptor, shouldThrow);
+}
+
+bool DOMExceptionBase::put(JSCell* cell, JSGlobalObject* globalObject, PropertyName propertyName, JSValue value, PutPropertySlot& slot)
+{
+    prepareProperty(cell, globalObject, propertyName);
+    return Base::put(cell, globalObject, propertyName, value, slot);
+}
+
+bool DOMExceptionBase::deleteProperty(JSCell* cell, JSGlobalObject* globalObject, PropertyName propertyName, DeletePropertySlot& slot)
+{
+    prepareProperty(cell, globalObject, propertyName);
+    return Base::deleteProperty(cell, globalObject, propertyName, slot);
+}
+
+String DOMExceptionBase::displayHeader(JSGlobalObject* globalObject)
+{
+    auto name = displayName(globalObject);
+    if (globalObject->vm().hasPendingTerminationException()) [[unlikely]]
+        return {};
+    return Bun::stackTraceHeaderOnly(name, displayMessage(globalObject));
+}
+
+// Read data properties and the DOM attributes without invoking user code.
+String DOMExceptionBase::headerPart(JSGlobalObject* globalObject, PropertyName propertyName, JSString* implValue, ASCIILiteral absent)
+{
+    VM& vm = globalObject->vm();
+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+    JSValue value;
+    for (JSObject* object = this; object; object = object->getPrototypeDirect().getObject()) {
+        if (object->type() == ProxyObjectType)
+            return implValue->tryGetValue().data;
+        PropertySlot slot(object, PropertySlot::InternalMethodType::VMInquiry, &vm);
+        bool found = object->methodTable()->getOwnPropertySlot(object, globalObject, propertyName, slot);
+        if (scope.exception()) [[unlikely]]
+            break;
+        if (!found)
+            continue;
+        if (slot.isValue()) {
+            value = slot.getValue(globalObject, propertyName);
+            break;
+        }
+        if (dynamicDowncast<WebCore::JSDOMPrototype<Generated::JSDOMException>>(object))
+            return implValue->tryGetValue().data;
+    }
+    String string;
+    if (!scope.exception() && value && value.isPrimitive() && !value.isUndefined() && !value.isSymbol())
+        string = value.toWTFString(globalObject);
+    if (scope.exception()) [[unlikely]] {
+        (void)scope.tryClearException();
+        return absent;
+    }
+    return string.isNull() ? String(absent) : WTF::move(string);
+}
+
+String DOMExceptionBase::displayName(JSGlobalObject* globalObject)
+{
+    return headerPart(globalObject, globalObject->vm().propertyNames->name, static_cast<Generated::JSDOMException*>(this)->m_name.get(), "Error"_s);
+}
+
+String DOMExceptionBase::displayMessage(JSGlobalObject* globalObject)
+{
+    return headerPart(globalObject, globalObject->vm().propertyNames->message, static_cast<Generated::JSDOMException*>(this)->m_message.get(), ""_s);
+}
+
+} // namespace Bun::Bindgen
 
 namespace WebCore {
 using namespace JSC;
@@ -130,7 +267,9 @@ String retrieveErrorMessage(JSGlobalObject& lexicalGlobalObject, VM& vm, JSValue
     // FIXME: <http://webkit.org/b/115087> Web Inspector: WebCore::reportException should not evaluate JavaScript handling exceptions
     // If this is a custom exception object, call toString on it to try and get a nice string representation for the exception.
     String errorMessage;
-    if (auto* error = dynamicDowncast<ErrorInstance>(exception))
+    if (auto* error = dynamicDowncast<Bun::Bindgen::Generated::JSDOMException>(exception))
+        errorMessage = error->displayHeader(&lexicalGlobalObject);
+    else if (auto* error = dynamicDowncast<ErrorInstance>(exception))
         errorMessage = error->sanitizedToString(&lexicalGlobalObject);
     else
         errorMessage = exception.toWTFString(&lexicalGlobalObject);

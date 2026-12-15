@@ -95,7 +95,12 @@ impl<'a> Class<'a> {
         if object.to_js().is_date() {
             return Self::Date(object.to_js().get_unix_timestamp());
         }
-        (object.downcast().map(Self::Error)).unwrap_or_else(|| Self::of_uncommon(object))
+        if let Some(error) = object.downcast::<ErrorInstance>() {
+            return object
+                .as_wrapper()
+                .map_or(Self::Error(error), Self::DomException);
+        }
+        Self::of_uncommon(object)
     }
 
     #[inline(never)]
@@ -104,7 +109,6 @@ impl<'a> Class<'a> {
         let boxed = boxed.map(JsLocal::internal_value);
         (boxed.filter(|it| !it.to_js().is_symbol()).map(Self::Boxed))
             .or_else(|| object.as_wrapper().map(Self::Port))
-            .or_else(|| object.as_wrapper().map(Self::DomException))
             .or_else(|| object.downcast().map(Self::CryptoKey))
             .or_else(|| object.downcast().map(Self::KeyObject))
             .or_else(|| object.downcast().map(Self::Certificate))

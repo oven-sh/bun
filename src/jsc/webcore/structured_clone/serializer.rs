@@ -537,6 +537,7 @@ impl<'a> World<'_, 'a> {
 
 struct Output<'s, 'a> {
     writer: Writer,
+    has_version: bool,
     dialect: Dialect,
     strings: &'s mut Strings,
     /// What keeps the addresses in `strings.recent` from being reused.
@@ -587,12 +588,13 @@ pub(super) fn serialize<'a>(
     let mut scratch = kept.take()?;
     let mut writer = Writer::new(&mut scratch.allocation);
     if has_version {
-        writer.u32(format::VERSION);
+        writer.u32(format::BASE_VERSION);
     }
     let result = Rooted::scope(|rooted| {
         let mut serializer = Serializer {
             out: Output {
                 writer,
+                has_version,
                 dialect,
                 strings: &mut scratch.strings,
                 recent: rooted.recent,
@@ -2074,11 +2076,24 @@ impl<'a> Serializer<'_, 'a> {
             }
             Class::DomException(exception) => {
                 if self.record(object) {
+                    let cx = self.world.script()?;
+                    let stack = object.get(cx, BuiltinName::stack)?;
+                    let stack = stack
+                        .as_string()
+                        .map(|s| s.to_js().to_bun_string(cx.global()))
+                        .transpose()?;
+                    // Keep payloads without DOMExceptions readable by version 14.
+                    if self.out.has_version {
+                        self.out
+                            .writer
+                            .patch_u32(0, format::FIRST_VERSION_WITH_DOM_EXCEPTION_STACK);
+                    }
                     self.out.writer.u8(tag::DOM_EXCEPTION);
                     let heap = self.world.heap();
                     for part in [DOMException::message, DOMException::name] {
                         (self.out).untagged_string(heap, &*part(exception, heap).resolve(heap)?);
                     }
+                    self.out.nullable_string(heap, stack);
                 }
             }
             Class::Certificate(certificate) => {

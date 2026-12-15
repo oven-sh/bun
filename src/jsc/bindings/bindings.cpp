@@ -153,6 +153,7 @@
 #include <string_view>
 #include <bun-usockets/src/internal/internal.h>
 #include "JSDOMBinding.h"
+#include "GeneratedDOMException.h"
 #include "JSDOMExceptionHandling.h"
 #include "JSDOMGlobalObjectInlines.h"
 #include "JSDOMOperation.h"
@@ -1917,8 +1918,10 @@ static std::optional<bool> specialObjectsDequalSlow(const DeepEqualsMode& mode, 
             }
 
             // check arbitrary enumerable properties. `.stack` is not checked.
+            Bun::Bindgen::Generated::JSDOMException::willMaterializeErrorInfo(globalObject, left);
             left->materializeErrorInfoIfNeeded(vm);
             RETURN_IF_EXCEPTION(scope, {});
+            Bun::Bindgen::Generated::JSDOMException::willMaterializeErrorInfo(globalObject, right);
             right->materializeErrorInfoIfNeeded(vm);
             RETURN_IF_EXCEPTION(scope, {});
             JSC::PropertyNameArrayBuilder a1(vm, PropertyNameMode::StringsAndSymbols, PrivateSymbolMode::Exclude);

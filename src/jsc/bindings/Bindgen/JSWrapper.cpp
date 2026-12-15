@@ -1,5 +1,6 @@
 #include "root.h"
 #include "Bindgen/JSWrapper.h"
+#include "GeneratedDOMException.h"
 #include <JavaScriptCore/FunctionPrototype.h>
 #include <JavaScriptCore/HeapAnalyzer.h>
 #include <JavaScriptCore/JSCInlines.h>
@@ -14,14 +15,19 @@ static_assert(Counts::maxCellSize <= MarkedSpace::largeCutoff);
 
 NEVER_INLINE GCClient::IsoSubspace* createSubspaceForClass(VM& vm, unsigned classIndex, size_t cellSize)
 {
+    WebCore::SubspaceSlots slots {
+        OBJECT_OFFSETOF(WebCore::ExtendedDOMClientIsoSubspaces, m_clientSubspaceForBindgenClass) + classIndex * sizeof(GCClient::IsoSubspace*),
+        OBJECT_OFFSETOF(WebCore::ExtendedDOMIsoSubspaces, m_subspaceForBindgenClass) + classIndex * sizeof(IsoSubspace*),
+    };
+    if (classIndex == Generated::JSDOMException::classIndex) {
+        auto init = WebCore::subspaceForInit<Generated::JSDOMException, WebCore::UseCustomHeapCellType::Yes>;
+        init.cellSize = static_cast<unsigned>(cellSize);
+        return WebCore::subspaceForImplSlow(vm, init, slots, WebCore::customHeapCellType<Generated::JSDOMException>);
+    }
     return WebCore::subspaceForImplSlow(
         vm,
         WebCore::SubspaceForInit { static_cast<unsigned>(cellSize), JSDestructibleObject::numberOfLowerTierPreciseCells, WebCore::SubspaceForInit::CellType::Destructible, false },
-        WebCore::SubspaceSlots {
-            OBJECT_OFFSETOF(WebCore::ExtendedDOMClientIsoSubspaces, m_clientSubspaceForBindgenClass) + classIndex * sizeof(GCClient::IsoSubspace*),
-            OBJECT_OFFSETOF(WebCore::ExtendedDOMIsoSubspaces, m_subspaceForBindgenClass) + classIndex * sizeof(IsoSubspace*),
-        },
-        nullptr);
+        slots, nullptr);
 }
 
 void analyzeInternalField(JSCell* cell, HeapAnalyzer& analyzer, JSValue field, ASCIILiteral name)

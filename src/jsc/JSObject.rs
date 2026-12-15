@@ -362,7 +362,6 @@ unsafe extern "C" {
         value: JsLocal<'_>,
         enumerable: Enumerable,
     );
-    safe fn JSC__JSObject__addErrorInfo(object: JsLocal<'_, JSObject>, heap: &JsHeap<'_>);
     safe fn JSC__JSObject__getOwnDataByBuiltinName<'a>(
         object: JsLocal<'a, JSObject>,
         global: &JSGlobalObject,
@@ -617,11 +616,6 @@ impl<'a> JsLocal<'a, JSObject> {
         enumerable: Enumerable,
     ) {
         JSC__JSObject__putDirectByBuiltinName(self, heap, key, value.as_value(), enumerable);
-    }
-
-    /// `line`, `column`, `sourceURL` and `stack`, from the frames that are running. Aborts as `define` does.
-    pub fn add_error_info(self, heap: &JsHeap<'a>) {
-        JSC__JSObject__addErrorInfo(self, heap);
     }
 
     /// The value of an own data property.

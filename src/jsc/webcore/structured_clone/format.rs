@@ -1,4 +1,5 @@
-//! The bytes are WebKit's, at its version 14. All numbers are little-endian.
+//! WebKit version 14, extended in version 15 with a nullable stack after a DOMException's name.
+//! All numbers are little-endian.
 //!
 //! ```text
 //! Bytes      := version:u32 Value
@@ -27,7 +28,9 @@ use crate::{JSType, JSValue};
 
 const _: () = assert!(cfg!(target_endian = "little"));
 
-pub(super) const VERSION: u32 = 14;
+pub(super) const BASE_VERSION: u32 = 14;
+pub(super) const FIRST_VERSION_WITH_DOM_EXCEPTION_STACK: u32 = 15;
+pub(super) const VERSION: u32 = FIRST_VERSION_WITH_DOM_EXCEPTION_STACK;
 pub(super) const FIRST_VERSION_WITH_64BIT_LENGTHS: u32 = 10;
 /// Before it, a reference could not be to a `Date`, a `RegExp`, an `Error` or a platform object.
 pub(super) const FIRST_VERSION_WITH_ALL_OBJECTS_POOLED: u32 = 14;

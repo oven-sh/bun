@@ -11,12 +11,6 @@ static_assert(std::ranges::equal(std::array { ErrorType::Error, ErrorType::EvalE
 
 extern "C" void JSC__ErrorInstance__materialize(ErrorInstance* error, JSGlobalObject* globalObject) { error->materializeErrorInfoIfNeeded(globalObject->vm()); }
 
-extern "C" void JSC__JSObject__addErrorInfo(JSObject* object, JSGlobalObject* globalObject)
-{
-    RELEASE_ASSERT(object->type() != WebAssemblyGCObjectType);
-    addErrorInfo(globalObject, object, true);
-}
-
 extern "C" ErrorInstance* JSC__ErrorInstance__createFromParts(JSGlobalObject* globalObject, ErrorType type, JSString* message, uint32_t line, uint32_t column, JSString* sourceURL, JSString* stack)
 {
     auto valueOf = [](JSString* stringOrNull) { return stringOrNull ? stringOrNull->tryGetValue().data : String(); };

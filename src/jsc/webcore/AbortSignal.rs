@@ -719,11 +719,13 @@ impl AbortSignalRef {
     pub(crate) fn abort<'a>(heap: &JsHeap<'a>, reason: JsLocal<'a>) -> Object<'a> {
         let signal = AbortSignal::in_context(WeakDomContext::current(heap));
         signal.is_aborted.store(true, Ordering::Relaxed);
-        if reason.is_undefined() {
+        let reason = if reason.is_undefined() {
             signal.common_reason.set(Some(CommonAbortReason::UserAbort));
+            create_common_reason(heap, CommonAbortReason::UserAbort)
         } else {
-            signal.set_reason(heap, reason);
-        }
+            reason
+        };
+        signal.set_reason(heap, reason);
         signal.object_in(heap)
     }
 

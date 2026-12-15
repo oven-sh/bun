@@ -1,6 +1,7 @@
 #include "root.h"
 
 #include "BunClientData.h"
+#include "GeneratedDOMException.h"
 #include "WebCoreJSBuiltins.h"
 
 #include "ExtendedDOMClientIsoSubspaces.h"
@@ -268,9 +269,18 @@ DOMClientIsoSubspaces::~DOMClientIsoSubspaces()
     deleteSubspaceTable<JSC::GCClient::IsoSubspace>(this);
 }
 
-void JSVMClientData::reconcileWeakReferencesAtGCEnd(JSC::VM& vm, JSC::CollectionScope)
+void JSVMClientData::reconcileWeakReferencesAtGCEnd(JSC::VM& vm, JSC::CollectionScope scope)
 {
     Bun::JSCTaskScheduler::cancelWorkOfDeadRealms(this, vm);
+
+    // JSC reconciles weak stack frames only in its own ErrorInstance subspace.
+    using DOMException = Bun::Bindgen::Generated::JSDOMException;
+    if (auto* space = m_heapData->subspaces().m_subspaceForBindgenClass[DOMException::classIndex]) {
+        space->forEachMarkedCell([&](JSC::HeapCell* cell, JSC::HeapCell::Kind kind) {
+            RELEASE_ASSERT(kind == JSC::HeapCell::Kind::JSCell);
+            static_cast<DOMException*>(cell)->reconcileWeakReferencesAtGCEnd(vm, scope);
+        });
+    }
 }
 
 void JSVMClientData::setDecoderStringTable(std::span<const uint8_t> bytes)

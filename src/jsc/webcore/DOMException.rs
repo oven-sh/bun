@@ -73,17 +73,22 @@ impl DOMException {
         this
     }
 
-    /// `new DOMException(message, name)`. Neither is a rope.
-    pub(crate) fn create<'a>(
+    pub(crate) fn from_clone<'a>(
         heap: &JsHeap<'a>,
         message: Text<'a>,
         name: Text<'a>,
+        stack: Option<Text<'a>>,
     ) -> JsWrapper<'a, Self> {
         let this = Self::named(heap, name).into_js(heap);
-        Self::describe(this, heap, message, name)
+        Self::describe(this, heap, message, name);
+        js::set_cloned_stack(
+            this.to_js(),
+            stack.map_or(JsLocal::UNDEFINED, JsLocal::as_value).to_js(),
+        );
+        this
     }
 
-    /// One that native code throws, which has a `stack`. An empty `message` is the usual one.
+    /// An empty message selects the default for the code.
     pub(crate) fn create_with_code<'a>(
         heap: &JsHeap<'a>,
         code: u8,
@@ -98,9 +103,7 @@ impl DOMException {
         };
         let name = heap.create_latin1_string(name.as_bytes());
         let this = Self { legacy_code }.into_js(heap);
-        Self::describe(this, heap, message, name);
-        this.as_value().add_error_info(heap);
-        this
+        Self::describe(this, heap, message, name)
     }
 
     pub(crate) fn message<'a>(this: JsWrapper<'a, Self>, heap: &JsHeap<'a>) -> Text<'a> {

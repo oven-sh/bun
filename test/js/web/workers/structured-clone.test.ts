@@ -1336,14 +1336,14 @@ describe("string constant pool entries survive GC during deserialization", () =>
   });
 });
 
-// Files and other versions of Bun have these bytes. They are as Bun 1.4.4 writes and reads them.
+// The version 14 fixtures are bytes that Bun 1.4.4 writes and reads.
 describe("the bytes of serialize()", () => {
   const toHex = (value: unknown) => Buffer.from(serialize(value)).toString("hex");
   const fromHex = (hex: string) => deserialize(Buffer.from(hex.replaceAll(" ", ""), "hex"));
   const located = <T extends Error>(error: T) =>
     Object.assign(error, { stack: "s", line: 1, column: 2, sourceURL: "u" });
   const [date, regExp, boxed, view, blob] = [new Date(1), /a/, Object("a"), new Uint8Array(1), new Blob(["a"])];
-  const [error, exception] = [located(new Error("m")), new DOMException("m", "AbortError")];
+  const error = located(new Error("m"));
   const [map, set] = [new Map(), new Set()];
   map.set(map, map);
   set.add(set);
@@ -1416,7 +1416,6 @@ describe("the bytes of serialize()", () => {
       () => new Uint16Array(new ArrayBuffer(2, { maxByteLength: 4 })),
       "16050000000000000000ffffffffffffffff36020000000000000004000000000000000000",
     ],
-    [() => new DOMException("m", "AbortError"), "33010000806d0a00008041626f72744572726f72"],
     [() => [shared, shared], "01020000000000000002010000807307ffffffff010000001301ffffffff"],
     [() => cyc, "02010000806e070400008073656c661300ffffffff"],
     [
@@ -1533,7 +1532,6 @@ describe("the bytes of serialize()", () => {
       () => [error, error],
       "010200000000000000370000000000010000806d0100000002000000000000000100008075000000000100008073010000001301ffffffff",
     ],
-    [() => [exception, exception], "01020000000000000033010000806d0a00008041626f72744572726f72010000001301ffffffff"],
     [
       () => [blob, blob],
       "010200000000000000fe040000000000000000000000000001010000006100000000000000000000000000010000001301ffffffff",
@@ -1558,9 +1556,7 @@ describe("the bytes of serialize()", () => {
       () => [located(new Error("s")), "s", "u"],
       "0103000000000000003700000000000100008073010000000200000000000000010000807500000000feffffff000100000010feffffff000200000010feffffff01ffffffff",
     ],
-    [() => [new DOMException("a", "a"), "a"], "010200000000000000330100008061feffffff000100000010feffffff00ffffffff"],
     [() => [Object("a"), "a"], "0102000000000000001a01000080610100000010feffffff00ffffffff"],
-    [() => new DOMException(), "3300000080050000804572726f72"],
     [() => new Blob([]), "fe040000000000000000000000000002000000000000000000"],
     [
       () => new Blob(["ab"], { type: "text/x" }),
@@ -1605,6 +1601,37 @@ describe("the bytes of serialize()", () => {
   // Bun 1.4.4 reads this, and not what it writes itself.
   test("the index that is also the marker for named properties is a name", () => {
     expectBytes(Object.assign([], { 0xfffffffd: 1 }), "01fefffffffdffffff0a0000803432393439363732393307ffffffff");
+  });
+
+  const withStack = (message = "", name = "Error") => Object.assign(new DOMException(message, name), { stack: "s" });
+  const exception = withStack("m", "AbortError");
+  const domExceptions: [() => unknown, string, string][] = [
+    [() => exception, "33010000806d0a00008041626f72744572726f72", ""],
+    [
+      () => [exception, exception],
+      "01020000000000000033010000806d0a00008041626f72744572726f72",
+      "010000001301ffffffff",
+    ],
+    [() => [withStack("a", "a"), "a"], "010200000000000000330100008061feffffff00", "0100000010feffffff00ffffffff"],
+    [() => withStack(), "3300000080050000804572726f72", ""],
+  ];
+
+  test.each(domExceptions)("DOMException records before and after version 15 %s %s", (make, prefix, suffix) => {
+    const current = "0f000000" + prefix + "000000000100008073" + suffix;
+    expect(toHex(make())).toBe(current);
+    expect(toHex(fromHex(current))).toBe(current);
+    const old = fromHex("0e000000" + prefix + suffix);
+    const error = Array.isArray(old) ? old[0] : old;
+    expect(error).toBeInstanceOf(DOMException);
+    expect(error.stack).toBeUndefined();
+    expect(toHex(old)).toBe("0f000000" + prefix + "01000000" + suffix);
+  });
+
+  test("a malformed DOMException stack flag is rejected instead of read past", () => {
+    const bytes = toHex(Object.assign(new DOMException("m", "n"), { stack: undefined }));
+    expect(bytes).toBe("0f00000033010000806d010000806e01000000");
+    const malformed = bytes.slice(0, -8) + "02000000" + "02ffffffff";
+    expect(() => fromHex(malformed)).toThrow(new TypeError("Unable to deserialize data."));
   });
 
   test("an error without a stack", () => {
@@ -1818,15 +1845,15 @@ describe("the bytes of serialize()", () => {
     expect(fromHex("0e000000" + hex)).toStrictEqual(value);
   });
 
-  test("every version up to 14 is read, with lengths of 32 bits before version 10", () => {
-    for (let version = 0; version <= 14; version++) {
+  test("every version up to 15 is read, with lengths of 32 bits before version 10", () => {
+    for (let version = 0; version <= 15; version++) {
       const [head, high] = [version.toString(16).padStart(2, "0") + "000000", version < 10 ? "" : "00000000"];
       const buffer = `15 02000000${high} 0102`;
       expect(fromHex(`${head} 02 0100008061 07 ffffffff`)).toStrictEqual({ a: 1 });
       expect(fromHex(`${head} ${buffer}`)).toStrictEqual(new Uint8Array([1, 2]).buffer);
       expect(fromHex(`${head} 16 02 01000000${high} 01000000${high} ${buffer}`)).toStrictEqual(new Uint8Array([2]));
     }
-    expect(() => fromHex("0f000000 06")).toThrow("Unable to deserialize data.");
+    expect(() => fromHex("10000000 06")).toThrow("Unable to deserialize data.");
   });
 
   test("every version of the record of a CryptoKey up to 2 is read", () => {
@@ -1854,7 +1881,11 @@ describe("the bytes of serialize()", () => {
   });
 
   test("no other tag is read", () => {
-    const written = new Set([...table.map(([, hex]) => parseInt(hex.slice(0, 2), 16)), 0x21, 0xfd]);
+    const written = new Set([
+      ...[...table, ...domExceptions].map(([, hex]) => parseInt(hex.slice(0, 2), 16)),
+      0x21,
+      0xfd,
+    ]);
     expect([...written].sort((a, b) => a - b)).toEqual([
       1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 16, 17, 18, 21, 22, 24, 25, 26, 27, 28, 29, 30, 33, 47, 48, 51, 54, 55, 252,
       253, 254,

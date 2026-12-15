@@ -57,6 +57,8 @@ namespace Bun {
 // Constants
 constexpr size_t DEFAULT_ERROR_STACK_TRACE_LIMIT = 10;
 
+WTF::String stackTraceHeaderOnly(const WTF::String& name, const WTF::String& message);
+
 // Main stack trace formatting function
 WTF::String formatStackTrace(
     JSC::VM& vm,

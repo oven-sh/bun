@@ -13,7 +13,6 @@ use crate::bindgen::{
 };
 use crate::js_final_object::{InlineSlots, Listing, Shape};
 use crate::js_map::JSMapOrSetIterator;
-use crate::webcore::DOMException;
 use crate::{
     JSArray, JSArrayBuffer, JSArrayBufferView, JSFinalObject, JSObject, JSString, JSValue,
     MarkedList, MarkedValues,
@@ -398,11 +397,8 @@ impl<'h, 'a> Copier<'_, 'h, 'a> {
                 self.check_cloneable(source)?;
                 let copy = match Class::of(source) {
                     Class::Date(time) => heap.create_date(time),
-                    Class::DomException(exception) => {
-                        let message = DOMException::message(exception, heap);
-                        let name = DOMException::name(exception, heap);
-                        (DOMException::create(heap, message, name).as_value()).as_value()
-                    }
+                    // Reading stack can run JavaScript.
+                    Class::DomException(_) | Class::Error(_) => return Err(GAVE_UP),
                     Class::Boxed(value) => self.copy_value(value)?.to_object(heap)?.as_value(),
                     _ => return Err(GAVE_UP),
                 };

@@ -305,10 +305,18 @@ impl<'a, 's, 'i, 't> Parser<'a, 's, 'i, 't> {
         if p == 0 {
             return true;
         }
-        match self.contents[p - 1] {
-            b'\n' | b'\r' => true,
-            _ => self.newline_in_gap_before(p),
+        if matches!(self.contents[p - 1], b'\n' | b'\r') {
+            return true;
         }
+        // At most one byte lies between the tokens, and it was just tested.
+        if let Some(previous) = self.cursor.checked_sub(1)
+            && let q = self.pos_at(previous)
+            && p - q <= 2
+            && matches!(self.contents[q], b'"' | b',' | b'{' | b'}' | b'[' | b']')
+        {
+            return false;
+        }
+        self.newline_in_gap_before(p)
     }
 
     fn newline_in_gap_before(&mut self, p: usize) -> bool {

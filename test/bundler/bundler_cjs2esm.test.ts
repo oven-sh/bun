@@ -2252,7 +2252,7 @@ describe("bundler", () => {
     },
     cjs2esm: true,
     onAfterBundle(api) {
-      expect(api.readFile("/out.js").match(/__toESM\(exports_lib, 1\)/g)).toHaveLength(1);
+      expect(api.readFile("/out.js").match(/__toESMSetters\(exports_lib\)/g)).toHaveLength(1);
     },
     run: {
       stdout: "true true 1 1 default,a,b,setA",
@@ -2405,23 +2405,47 @@ describe("bundler", () => {
       stdout: "default,a,b object true",
     },
   });
-  // A write through a held namespace throws, as a write to a module namespace
-  // does. A write through the default import assigns the binding.
-  itBundled("cjs2esm/HeldImportStarIsReadOnly", {
-    files: {
-      "/entry.mjs": /* js */ `
-        import lib, * as ns from "./lib.cjs";
-        const held = ns;
-        let threw = false;
-        try { held.a = 5; } catch (e) { threw = e instanceof TypeError; }
-        lib.b = 7;
-        console.log(threw, held.a, held.b);
-      `,
-      ...heldLib,
-    },
+  // A write through a held namespace assigns the binding, as a write through
+  // the default import does: every reader sees it. A name the module does not
+  // export lands on the namespace. With getter-only namespace objects the
+  // write throws, as a write to a module namespace does.
+  const writeThroughHeldNamespace = {
+    "/entry.mjs": /* js */ `
+      import lib, * as ns from "./lib.cjs";
+      import { a } from "./lib.cjs";
+      import { Lib } from "./mid.mjs";
+      const held = ns;
+      const result = [];
+      for (const write of [() => { held.a = 5; }, () => { Lib.b = 6; }, () => { held.extra = 1; }]) {
+        try { write(); result.push("ok"); } catch (e) { result.push(e.constructor.name); }
+      }
+      lib.setA = 7;
+      console.log(result.join(","), a, lib.a, held.a, ns.b, held.setA, Object.keys(held).join(","));
+    `,
+    "/mid.mjs": /* js */ `
+      export * as Lib from "./lib.cjs";
+    `,
+    ...heldLib,
+  };
+  itBundled("cjs2esm/WriteThroughHeldImportStarAssignsBinding", {
+    files: writeThroughHeldNamespace,
     cjs2esm: true,
+    onAfterBundle(api) {
+      expect(api.readFile("/out.js").match(/__toESMSetters\(exports_lib\)/g)).toHaveLength(1);
+    },
     run: {
-      stdout: "true 1 7",
+      stdout: "ok,ok,ok 5 5 5 6 7 default,a,b,setA,extra",
+    },
+  });
+  itBundled("cjs2esm/WriteThroughHeldImportStarWithoutNamespaceSetters", {
+    files: writeThroughHeldNamespace,
+    deprecatedNamespaceObjectSetters: false,
+    cjs2esm: true,
+    onAfterBundle(api) {
+      expect(api.readFile("/out.js").match(/__toESM\(exports_lib, 1\)/g)).toHaveLength(1);
+    },
+    run: {
+      stdout: "TypeError,TypeError,ok 1 1 1 2 7 default,a,b,setA,extra",
     },
   });
   // Each form reads a member and does not keep the namespace as a value: the
@@ -2529,7 +2553,7 @@ describe("bundler", () => {
     cjs2esm: true,
     onAfterBundle(api) {
       const out = api.readFile("/out.js");
-      expect(out).toContain("__toESM(exports_lib, 1)");
+      expect(out).toContain("__toESMSetters(exports_lib)");
       expect(out).toContain("exports_lib.setA(3) === exports_lib");
     },
     run: {

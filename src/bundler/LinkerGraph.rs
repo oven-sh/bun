@@ -255,9 +255,10 @@ pub struct LinkerGraph<'a> {
     pub(crate) html_source_indices: Vec<u32>,
 }
 
-/// `var import_foo = __toESM(exports_foo, 1)` in a CommonJS module whose `exports.x = ...` became ES module exports:
-/// what an `import * as ns` that keeps `ns` as a value binds to. `exports_foo`, the exports object, stands in for
-/// `module.exports` and has no `default`.
+/// `var import_foo = __toESMSetters(exports_foo)` in a CommonJS module whose `exports.x = ...` became ES module
+/// exports: what an `import * as ns` that keeps `ns` as a value binds to. `exports_foo`, the exports object, stands
+/// in for `module.exports` and has no `default`. Without `deprecatedNamespaceObjectSetters` it is
+/// `__toESM(exports_foo, 1)`, which has getters only.
 #[derive(Clone, Copy)]
 pub(crate) struct LiftedNamespace {
     pub(crate) ref_: Ref,

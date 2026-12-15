@@ -4338,7 +4338,13 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         let id = source_index as usize;
         let arena = self.arena();
         let exports_ref = self.graph.ast.items_exports_ref()[id];
-        let to_esm_ref = self.runtime_function(b"__toESM");
+        // A namespace object takes writes unless the option says that it has getters only.
+        let takes_writes = self.options.deprecated_namespace_object_setters;
+        let to_esm_ref = self.runtime_function(if takes_writes {
+            b"__toESMSetters"
+        } else {
+            b"__toESM"
+        });
         let loc = Loc::EMPTY;
 
         let mut name = bun_alloc::ArenaString::new_in(arena);
@@ -4357,14 +4363,17 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         );
 
         // One cache of `__toESM` for every importer: `default` is `module.exports` whatever `__esModule` says.
+        let exports = Expr::init_identifier(exports_ref, loc);
+        let node_mode = Expr::allocate(arena, E::Number::new(1.0), loc);
         let value = Expr::allocate(
             arena,
             E::Call {
                 target: Expr::init_identifier(to_esm_ref, loc),
-                args: bun_ast::ExprNodeList::from_slice(&[
-                    Expr::init_identifier(exports_ref, loc),
-                    Expr::allocate(arena, E::Number::new(1.0), loc),
-                ]),
+                args: if takes_writes {
+                    bun_ast::ExprNodeList::from_slice(&[exports])
+                } else {
+                    bun_ast::ExprNodeList::from_slice(&[exports, node_mode])
+                },
                 ..Default::default()
             },
             loc,

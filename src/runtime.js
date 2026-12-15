@@ -372,3 +372,23 @@ export var __exportCjs = /* @__PURE__ */ (target, getters, setters) => {
       configurable: true,
     });
 };
+
+// What an `import *` of such a module that keeps the namespace as a value binds to, with
+// `deprecatedNamespaceObjectSetters`: `default` is the exports object, and a write through a name assigns the
+// binding. `__toESM(exports, 1)` returns this object afterwards.
+function __assignProp(key, value) {
+  this[key] = value;
+}
+export var __toESMSetters = exports => {
+  var to = { default: exports };
+  for (let key of __getOwnPropNames(exports))
+    if (key !== "default")
+      __defProp(to, key, {
+        get: __accessProp.bind(exports, key),
+        set: __assignProp.bind(exports, key),
+        enumerable: true,
+        configurable: true,
+      });
+  (__toESMCache_node ??= new WeakMap()).set(exports, to);
+  return to;
+};

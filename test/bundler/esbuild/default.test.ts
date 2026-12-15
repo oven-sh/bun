@@ -4945,6 +4945,19 @@ describe.concurrent("bundler", () => {
     target: "browser",
     run: { stdout: "compiled\na 1" },
   });
+  itBundled("default/DefineMatchesInlinedVariableNoBundle", {
+    files: {
+      "/entry.js": /* js */ `
+        function once() { const env = app.env; return env.MODE + "!" }
+        function twice() { const env = app.env; const mode = env.MODE; return mode + "!" }
+        console.log(once(), twice());
+      `,
+    },
+    define: { "app.env.MODE": '"a"' },
+    bundling: false,
+    minifySyntax: true,
+    run: { stdout: "a! a!" },
+  });
   itBundled("default/DefineValueNamesModuleOfOutput", {
     files: {
       "/entry.js": /* js */ `

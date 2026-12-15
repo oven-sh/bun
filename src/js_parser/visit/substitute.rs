@@ -292,11 +292,11 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
                     _ => None,
                 };
             }
-            _ if !self.options.bundle => return None,
             ExprData::EDot(e) => e.name.slice(),
             ExprData::EIndex(e) => e.index.data.e_string()?.slice(self.arena),
             ExprData::EImport(e)
-                if matches!(e.expr.data, ExprData::EString(_) | ExprData::EIf(_))
+                if self.options.bundle
+                    && matches!(e.expr.data, ExprData::EString(_) | ExprData::EIf(_))
                     && self.expr_can_be_removed_if_unused(&e.options) =>
             {
                 let state = TransposeState {
@@ -390,7 +390,7 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
             ExprData::EIdentifier(_) if self.is_use_of(expr, sub.ref_) => {
                 self.ignore_usage(sub.ref_);
                 *expr = sub.replacement;
-                if sub.resolves && self.options.bundle && !is_operator(*expr) {
+                if sub.resolves && !is_operator(*expr) {
                     self.resolve_inlined_operand(expr);
                 }
                 return SUCCESS;

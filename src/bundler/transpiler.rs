@@ -2128,12 +2128,6 @@ impl<'a> Transpiler<'a> {
         let top_level_dir = Fs::FileSystem::get().top_level_dir();
         let absolute = bun_resolver::resolve_keeping_sep(&[top_level_dir, _entry]);
 
-        // If the absolutized path does not exist on disk, return the original
-        // input unchanged so bare specifiers (`react`) and URLs are left alone.
-        if !bun_sys::exists_z(&absolute) {
-            return crate::linker::dupe(_entry);
-        }
-
         let mut entry = bun_paths::Path::relative(top_level_dir, &absolute);
         // `src/` can be `src.js`, and `js/` cannot be `js.js`.
         if entry.len() <= 2 && entry.as_bytes() != b".." {
@@ -2154,6 +2148,12 @@ impl<'a> Transpiler<'a> {
             // example, it may be a URL. So only insert a leading "./" when the path
             // is an exact match for an existing file.
             entry.prepend(b"./");
+        }
+
+        // If the absolutized path does not exist on disk, return the original
+        // input unchanged so bare specifiers (`react`) and URLs are left alone.
+        if entry.as_bytes() != _entry && !bun_sys::exists_z(&absolute) {
+            return crate::linker::dupe(_entry);
         }
         crate::linker::dupe(&entry)
     }

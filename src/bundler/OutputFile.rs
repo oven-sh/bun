@@ -247,8 +247,13 @@ impl OutputFile {
                 // already written to disk
             }
             Value::Buffer { bytes } => {
-                self.make_parent_dir(root_dir)?;
-                write(root_dir, &self.dest_path, bytes, self.is_executable)?;
+                let open = || create(root_dir, &self.dest_path, self.is_executable);
+                // Only the first file in a directory has to make it.
+                let file = open().or_else(|_| {
+                    self.make_parent_dir(root_dir)?;
+                    open()
+                })?;
+                file.write_all(bytes)?;
             }
             Value::Copy => self.copy_to(root_dir)?,
         }

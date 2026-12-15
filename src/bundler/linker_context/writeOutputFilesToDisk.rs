@@ -175,7 +175,7 @@ pub(crate) fn write_output_files_to_disk(
         let _trace2 = bun_core::perf::trace("Bundler.writeChunkToDisk");
 
         let rel_parent = paths::dirname_or_root(&chunk.final_rel_path);
-        if !rel_parent.is_empty() {
+        if !matches!(rel_parent, b"" | b".") {
             if let Err(e) = root_dir.make_path(rel_parent) {
                 log.add_error_fmt(
                     None,

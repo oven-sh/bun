@@ -41,5 +41,8 @@ unsafe extern "C" {
 #[test]
 fn probe_of_the_cargo_test_annotations_does_not_link() {
     // SAFETY: the symbol has no definition. The probe is of the error of the linker.
-    assert_eq!(unsafe { probe_of_the_cargo_test_annotations_on_windows() }, 0);
+    assert_eq!(
+        unsafe { probe_of_the_cargo_test_annotations_on_windows() },
+        0
+    );
 }

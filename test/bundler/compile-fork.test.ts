@@ -4,6 +4,7 @@ import { rm } from "node:fs/promises";
 import { availableParallelism } from "os";
 import { join } from "path";
 import { unsupported } from "../aot/harness/compiler";
+import { canTrim } from "./compile-trim-features";
 
 const TIMEOUT = 120_000;
 
@@ -348,7 +349,7 @@ child.on("exit", code => console.log("exit", code));
   TIMEOUT,
 );
 
-test.concurrent.each(unsupported ? [[]] : [[], ["--aot"]])(
+test.concurrent.each([[], ...(unsupported ? [] : [["--aot"]]), ...(canTrim ? [["--trim"]] : [])])(
   "fork() in an executable prefers a script that it can run to an embedded file whose path ends the same %p",
   async (...flags: string[]) => {
     const kid = (name: string) => `console.log(${JSON.stringify(name)});\nprocess.disconnect();\n`;
@@ -381,7 +382,7 @@ for (const [script, cwd] of [
     if (code !== 0) throw new Error(built + warned);
     await using proc = Bun.spawn({ cmd: [executable], cwd: String(dir), env: bunEnv, stdout: "pipe", stderr: "pipe" });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    const started = flags.includes("--aot") ? Array(5).fill("embedded") : ["js", "js", "ts", "ts", "embedded"];
+    const started = flags.length > 0 ? Array(5).fill("embedded") : ["js", "js", "ts", "ts", "embedded"];
     expect({ stdout, stderr, exitCode }).toEqual({ stdout: started.join("\n") + "\n", stderr: "", exitCode: 0 });
   },
   TIMEOUT,

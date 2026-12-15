@@ -7,6 +7,7 @@ use bun_jsc::bindgen::{self, JsHeap, JsLocal};
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{JSValue, bun_string_jsc};
 use bun_paths::Path;
+use bun_removable_features::{Feature, is_removed};
 use bun_resolver::StandaloneModuleGraph as _;
 use bun_resolver::resolver::rewritten_file_extensions;
 use bun_sys::UV_E;
@@ -136,8 +137,9 @@ pub(crate) fn module_to_fork_in_executable(path: &[u8], cwd: Option<&[u8]>) -> O
             if bun_sys::exists(absolute) {
                 return None;
             }
-            // A program compiled ahead of time can't run the script on disk.
-            if program.is_none() && exists_with_script_extension(absolute) {
+            let can_run_script_on_disk =
+                program.is_none() && !is_removed(Feature::Tools) && !cfg!(bun_locked_environment);
+            if can_run_script_on_disk && exists_with_script_extension(absolute) {
                 return None;
             }
             let absolute = bun_paths::to_portable(absolute);

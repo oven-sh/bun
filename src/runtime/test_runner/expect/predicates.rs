@@ -27,7 +27,7 @@ predicates! {
     to_be_falsy, "toBeFalsy", |v| !v.to_boolean();
     to_be_finite, "toBeFinite", |v| v.get_number().is_some_and(f64::is_finite);
     to_be_function, "toBeFunction", |v| v.is_callable();
-    to_be_integer, "toBeInteger", |v| v.is_any_int();
+    to_be_integer, "toBeInteger", |v| v.is_integer();
     to_be_nan, "toBeNaN", |v| v.get_number().is_some_and(f64::is_nan);
     to_be_negative, "toBeNegative", |v| v.get_number().is_some_and(|n| n.is_finite() && n.round() < 0.0);
     to_be_nil, "toBeNil", |v| v.is_undefined_or_null();

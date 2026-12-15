@@ -430,7 +430,7 @@ When a thread rejects a promise that another thread created, the report of an un
 
 ### A thread pool
 
-This pool hands each result back with `Atomics.waitAsync()`, so the caller continues on its own thread. Its workers block between jobs, so the jobs must be synchronous, and their [timers](#unrefd-timers) don't fire while the pool is open.
+This pool hands each result back with `Atomics.waitAsync()`, so the caller continues on its own thread. Its workers block between jobs, so the jobs must be synchronous, and their [timers](#unrefd-timers) don't fire while the pool is open. Don't settle the caller's promise inside a job: its handlers don't run while the worker blocks, so a rejection can go unreported.
 
 ```ts pool.ts icon="/icons/typescript.svg"
 class Pool {

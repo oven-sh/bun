@@ -612,7 +612,7 @@ declare module "bun" {
      * }
      * ```
      */
-    stream(): ReadableStream<Uint8Array<ArrayBuffer>>;
+    stream(chunkSize?: number): ReadableStream<Uint8Array<ArrayBuffer>>;
 
     /**
      * The name or path of the file in the bucket.

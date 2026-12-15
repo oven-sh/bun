@@ -1735,8 +1735,10 @@ interface Blob {
 
   /**
    * Returns a readable stream of the blob's contents
+   *
+   * @param chunkSize the number of bytes to read at a time
    */
-  stream(): ReadableStream<Uint8Array<ArrayBuffer>>;
+  stream(chunkSize?: number): ReadableStream<Uint8Array<ArrayBuffer>>;
 }
 
 declare var Blob: Bun.__internal.UseLibDomIfAvailable<

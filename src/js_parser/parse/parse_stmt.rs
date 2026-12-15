@@ -8,7 +8,7 @@ use crate::p::P;
 use bun_ast as js_ast;
 
 use js_ast::op::Level;
-use js_ast::{Expr, G, LocRef, S, Stmt};
+use js_ast::{E, Expr, G, LocRef, S, Stmt};
 use js_lexer::T;
 
 use crate::parser::fs;
@@ -554,6 +554,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
             let init_loc = p.lexer.loc();
             let mut is_var = false;
+            let is_async_name = is_for_await
+                && p.lexer.is_contextual_keyword(b"async")
+                && p.next_token_matches(|p| p.lexer.is_contextual_keyword(b"of"));
             match p.lexer.token {
                 // for (var )
                 T::TVar => {
@@ -588,6 +591,24 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 }
                 // for (;)
                 T::TSemicolon => {}
+                _ if is_async_name => {
+                    let async_ref = p.store_name_in_ref(b"async");
+                    p.lexer.next()?;
+                    let value = p.new_expr(
+                        E::Identifier {
+                            ref_: async_ref,
+                            ..Default::default()
+                        },
+                        init_loc,
+                    );
+                    init_ = Some(p.s(
+                        S::SExpr {
+                            value,
+                            ..Default::default()
+                        },
+                        init_loc,
+                    ));
+                }
                 _ => {
                     let mut stmt_opts = ParseStatementOptions {
                         lexical_decl: LexicalDecl::AllowAll,
@@ -1745,12 +1766,22 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         label_loc: bun_ast::Loc,
         label_ref: Ref,
     ) -> Result<Stmt> {
+        p.lexer.next()?;
+
+        if opts.lexical_decl == LexicalDecl::AllowAll
+            && p.lexer.token == T::TFunction
+            && !p.is_strict_mode()
+            && p.esm_import_keyword.len == 0
+            && p.esm_export_keyword.len == 0
+            && !p.next_token_matches(|p| p.lexer.token == T::TAsterisk)
+        {
+            p.unlabeled_functions.push(p.lexer.range());
+            return p.parse_stmt(opts);
+        }
+
         p.push_scope_for_parse_pass(js_ast::scope::Kind::Label, loc);
         // Pop after parsing the labeled body; done explicitly so we can keep
         // `p` exclusively borrowed.
-
-        // Parse a labeled statement
-        p.lexer.next()?;
 
         let _name = LocRef {
             loc: label_loc,

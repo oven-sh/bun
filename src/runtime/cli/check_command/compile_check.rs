@@ -54,6 +54,7 @@ pub(super) fn check_arguments(command_line: &CommandLine) {
     }
 }
 
+#[inline(never)]
 pub(super) fn exec(ctx: &mut ContextData, options: &Options) -> ! {
     let cwd = working_directory();
     set_compile_context(ctx, options, &cwd);

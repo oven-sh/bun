@@ -147,6 +147,17 @@ pub trait SourceProvider: Sync {
 
     fn resolve(&self, request: &ResolveRequest<'_>, log: &mut Log) -> Result<Resolution, Failed>;
 
+    fn resolve_all(
+        &self,
+        requests: &[ResolveRequest<'_>],
+    ) -> Vec<(Result<Resolution, Failed>, Log)> {
+        let resolutions = requests.iter().map(|request| {
+            let mut log = Log::init();
+            (self.resolve(request, &mut log), log)
+        });
+        resolutions.collect()
+    }
+
     fn find_file(&self, host: &dyn Host, search: &FileSearch<'_>) -> FoundCode {
         find_file_plainly(host, search)
     }

@@ -16,7 +16,6 @@
 "bool_cluster:src/ast/g.rs" = 1
 "bound_checked_only_in_debug:src/ast/lib.rs" = 1
 "bound_checked_only_in_debug:src/ast/nodes.rs" = 2
-"reimplemented_helper:src/ast/lib.rs" = 1
 "safe_fn_returns_shared_mut:src/ast/nodes.rs" = 1
 
 [bun_brotli]
@@ -162,9 +161,6 @@
 "reimplemented_helper:src/runtime/cli/pm_licenses_command.rs" = 1
 "reimplemented_helper:src/runtime/node/node_fs.rs" = 1
 "unchecked_construction:src/runtime/server/server_body.rs" = 5
-
-[bun_s3_signing]
-"const_param_copies_code:src/s3_signing/credentials.rs" = 1
 
 [bun_sema]
 "bool_picks_one_of_two:src/sema/import_sites/jsx.rs" = 1

@@ -628,7 +628,7 @@ declare module "bun:sqlite" {
      *     try {
      *       db3.run("insert into test (name) values ('foo')");
      *       throw new Error("Expected error");
-     *     } catch (e) {
+     *     } catch (e: any) {
      *       expect(e.message).toBe("attempt to write a readonly database");
      *     }
      * });
@@ -698,7 +698,7 @@ declare module "bun:sqlite" {
      *     try {
      *       db3.run("insert into test (name) values ($foo)", { foo: "baz" });
      *       throw new Error("Expected error");
-     *     } catch (e) {
+     *     } catch (e: any) {
      *       expect(e.message).toBe("attempt to write a readonly database");
      *     }
      * });

@@ -326,7 +326,8 @@ serve({
 
       async DELETE(req) {
         // Handle DELETE requests
-        await deleteUser(req.params.id);
+        const { id } = await req.json();
+        await deleteUser(id);
         return new Response(null, { status: 204 });
       },
     },
@@ -357,7 +358,7 @@ serve({
 
     // Wildcard routes
     "/api/files/*": async req => {
-      const filePath = req.params["*"];
+      const filePath = new URL(req.url).pathname.slice("/api/files/".length);
       const file = await getFile(filePath);
       return new Response(file);
     },
@@ -370,7 +371,7 @@ serve({
 ```ts title="src/backend.ts" icon="/icons/typescript.svg"
 serve({
   routes: {
-    "/api/data": {
+    "/api/data/:id": {
       async POST(req) {
         // Parse JSON body
         const body = await req.json();

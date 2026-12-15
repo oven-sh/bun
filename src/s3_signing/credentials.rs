@@ -266,6 +266,15 @@ impl S3Credentials {
         sign_options: &SignOptions<'_>,
         sign_query_option: Option<SignQueryOptions>,
     ) -> Result<SignResult, SignError> {
+        self.sign(sign_options, sign_query_option, ALLOW_EMPTY_PATH)
+    }
+
+    fn sign(
+        &self,
+        sign_options: &SignOptions<'_>,
+        sign_query_option: Option<SignQueryOptions>,
+        allow_empty_path: bool,
+    ) -> Result<SignResult, SignError> {
         let method = sign_options.method;
         let request_path = sign_options.path;
         let content_hash = sign_options.content_hash;
@@ -351,7 +360,7 @@ impl S3Credentials {
         let bucket = normalize_name(bucket);
 
         // if we allow path.len == 0 it will list the bucket for now we disallow
-        if !ALLOW_EMPTY_PATH && path.is_empty() {
+        if !allow_empty_path && path.is_empty() {
             return Err(SignError::InvalidPath);
         }
 

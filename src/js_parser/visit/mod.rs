@@ -90,6 +90,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             ..Default::default()
         };
 
+        self.fn_only_data_visit.is_this_possibly_uninitialized =
+            self.derived_constructor.take() == Some(open_parens_loc);
+        self.fn_only_data_visit.is_async_generator = func.flags.contains(flags::Function::IsAsync)
+            && func.flags.contains(flags::Function::IsGenerator);
+
         let entered = self.while_loading.enter_function(open_parens_loc);
 
         if let Some(name) = func.name {
@@ -266,6 +271,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
             if let Some(mut val) = decl.value {
                 let was_anonymous_named_expr = val.is_anonymous_named();
+                let was_function_or_class = val.is_function_or_class();
 
                 let prev_require_to_convert_count = self.imports_to_convert_from_require.len();
                 let prev_macro_call_count = self.macro_call_count;
@@ -534,7 +540,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 self.visit_decl(
                     decl,
                     VisitDeclOpts {
-                        was_anonymous_named_expr,
+                        was_function_or_class,
                         could_be_const_value: was_const && !is_after,
                         could_be_macro: if Self::ALLOW_MACROS {
                             prev_macro_call_count != self.macro_call_count
@@ -555,7 +561,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         self.visit_decl(
                             decl,
                             VisitDeclOpts {
-                                was_anonymous_named_expr: false,
+                                was_function_or_class: true,
                                 could_be_const_value: was_const && !is_after,
                                 could_be_macro: false,
                             },
@@ -648,7 +654,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
     pub(crate) fn visit_decl(&mut self, decl: &mut G::Decl, opts: VisitDeclOpts) {
         let VisitDeclOpts {
-            was_anonymous_named_expr,
+            was_function_or_class,
             could_be_const_value,
             could_be_macro,
         } = opts;
@@ -669,7 +675,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 decl.value = Some(self.maybe_keep_expr_symbol_name(
                     decl.value.unwrap(),
                     original_name,
-                    was_anonymous_named_expr,
+                    was_function_or_class,
                 ));
             }
             BData::BObject(_) | BData::BArray(_) => {
@@ -698,7 +704,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 for dec in st.decls.slice_mut() {
                     self.visit_binding(dec.binding, None);
                     if let Some(val) = dec.value.as_mut() {
+                        let was_function_or_class = val.is_function_or_class();
                         self.visit_expr(val);
+                        if let BData::BIdentifier(id) = dec.binding.data {
+                            let name = self.symbols[id.r#ref.inner_index() as usize].original_name;
+                            *val =
+                                self.maybe_keep_expr_symbol_name(*val, name, was_function_or_class);
+                        }
                     }
                 }
                 st.kind = self.select_local_kind(st.kind);
@@ -780,6 +792,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     self.visit_binding(item.binding, duplicate_arg_check.as_deref_mut());
                     if let Some(default_value) = &mut item.default_value {
                         let was_anonymous_named_expr = default_value.is_anonymous_named();
+                        let was_function_or_class = default_value.is_function_or_class();
                         let prev_decorator_class_name2 = self.decorator_class_name;
                         if was_anonymous_named_expr {
                             if let ExprData::EClass(e_class) = &default_value.data {
@@ -802,7 +815,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             *default_value = self.maybe_keep_expr_symbol_name(
                                 *default_value,
                                 name,
-                                was_anonymous_named_expr,
+                                was_function_or_class,
                             );
                         }
                     }
@@ -818,6 +831,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     self.visit_binding(property.value, duplicate_arg_check.as_deref_mut());
                     if let Some(default_value) = &mut property.default_value {
                         let was_anonymous_named_expr = default_value.is_anonymous_named();
+                        let was_function_or_class = default_value.is_function_or_class();
                         let prev_decorator_class_name3 = self.decorator_class_name;
                         if was_anonymous_named_expr {
                             if let ExprData::EClass(e_class) = &default_value.data {
@@ -840,7 +854,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             *default_value = self.maybe_keep_expr_symbol_name(
                                 *default_value,
                                 name,
-                                was_anonymous_named_expr,
+                                was_function_or_class,
                             );
                         }
                     }
@@ -1107,9 +1121,21 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     }
                 }
 
+                if class.extends.is_some()
+                    && property.flags.contains(flags::Property::IsMethod)
+                    && !property.flags.contains(flags::Property::IsStatic)
+                    && !property.flags.contains(flags::Property::IsComputed)
+                    && let (Some(value), Some(key)) = (property.value, property.key)
+                    && let (ExprData::EFunction(e_func), ExprData::EString(e_str)) =
+                        (value.data, key.data)
+                    && e_str.eql_comptime(b"constructor")
+                {
+                    self.derived_constructor = Some(e_func.func.open_parens_loc);
+                }
+
                 if let Some(val) = property.value {
                     if let Some(name) = name_to_keep {
-                        let was_anon = val.is_anonymous_named();
+                        let was_function_or_class = val.is_function_or_class();
                         let prev_dcn = self.decorator_class_name;
                         if let ExprData::EClass(e_class) = &val.data {
                             if e_class.class_name.is_none()
@@ -1120,8 +1146,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         }
                         let mut visited = val;
                         self.visit_expr(&mut visited);
-                        property.value =
-                            Some(self.maybe_keep_expr_symbol_name(visited, name, was_anon));
+                        property.value = Some(self.maybe_keep_expr_symbol_name(
+                            visited,
+                            name,
+                            was_function_or_class,
+                        ));
                         self.decorator_class_name = prev_dcn;
                     } else {
                         self.visit_expr(property.value.as_mut().unwrap());
@@ -1142,7 +1171,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     let class_body = self.current_scope.visit_span[0];
                     self.field_init_class_bodies.push(class_body);
                     if let Some(name) = name_to_keep {
-                        let was_anon = val.is_anonymous_named();
+                        let was_function_or_class = val.is_function_or_class();
                         let prev_dcn2 = self.decorator_class_name;
                         if let ExprData::EClass(e_class) = &val.data {
                             if e_class.class_name.is_none()
@@ -1153,8 +1182,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         }
                         let mut visited = val;
                         self.visit_expr(&mut visited);
-                        property.initializer =
-                            Some(self.maybe_keep_expr_symbol_name(visited, name, was_anon));
+                        property.initializer = Some(self.maybe_keep_expr_symbol_name(
+                            visited,
+                            name,
+                            was_function_or_class,
+                        ));
                         self.decorator_class_name = prev_dcn2;
                     } else {
                         self.visit_expr(property.initializer.as_mut().unwrap());
@@ -1502,6 +1534,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
             'stmt_loop: for stmt in stmts.iter_mut() {
                 let mut hoisted_start = None;
+                let mut function_in_switch: Option<LocRef> = None;
                 let list: &mut ListManaged<'a, Stmt> = 'list_getter: {
                     match stmt.data {
                         StmtData::SExportEquals(_) => {
@@ -1519,7 +1552,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 && p.symbols[data.func.name.unwrap().ref_.inner_index() as usize]
                                     .kind
                                     == SymbolKind::HoistedFunction
+                                && (p.is_strict_mode() || p.will_use_renamer())
                             {
+                                if kind == StmtsKind::SwitchStmt {
+                                    function_in_switch = data.func.name;
+                                    break 'list_getter &mut visited;
+                                }
                                 hoisted_start = Some(visited.len());
                             }
                         }
@@ -1541,6 +1579,40 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 {
                     before.extend_from_slice(&visited[start..]);
                     visited.truncate(start);
+                }
+                if let Some(name) = function_in_switch
+                    && let Some(&hoisted_ref) =
+                        p.hoisted_ref_for_sloppy_mode_block_fn.get(&name.ref_)
+                {
+                    if p.current_scope.contains_direct_eval {
+                        p.symbols[hoisted_ref.inner_index() as usize]
+                            .link
+                            .set(name.ref_);
+                    } else {
+                        p.record_usage(name.ref_);
+                        p.record_scope_use(hoisted_ref);
+                        let value = Expr::init_identifier(name.ref_, name.loc);
+                        let binding = p.b(B::Identifier { r#ref: hoisted_ref }, name.loc);
+                        let mut decls: ListManaged<'a, G::Decl> = ListManaged::new_in(p.arena);
+                        decls.push(G::Decl {
+                            binding,
+                            value: Some(value),
+                        });
+                        let relocated =
+                            p.maybe_relocate_vars_to_top_level(&decls, RelocateVarsMode::Normal);
+                        if relocated.ok {
+                            visited.extend(relocated.stmt);
+                        } else {
+                            visited.push(p.s(
+                                S::Local {
+                                    kind: LocalKind::KVar,
+                                    decls: G::DeclList::from_bump_vec(decls),
+                                    ..Default::default()
+                                },
+                                name.loc,
+                            ));
+                        }
+                    }
                 }
                 // Outlined functions can use variables from this scope, so they can't go at the end of the module.
                 if p.react_compiler_outlined_from_nested.len() > outlined_around {
@@ -1603,6 +1675,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                     p.hoisted_ref_for_sloppy_mode_block_fn.get(&name_ref)
                                 {
                                     p.record_usage(name_ref);
+                                    p.record_scope_use(hoisted_ref);
                                     let value = p.new_expr(
                                         E::Identifier {
                                             ref_: name_ref,

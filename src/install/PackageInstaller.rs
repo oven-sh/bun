@@ -1217,6 +1217,7 @@ impl PackageInstaller<'_> {
 
     pub(crate) fn take_deferred_links(
         &mut self,
+        manager: &mut PackageManager,
     ) -> Option<(package_install::LinkBatch, Vec<(usize, DeferredEvent)>)> {
         let deferred = self.deferred.as_mut()?;
         if deferred.jobs.is_empty() {
@@ -1229,6 +1230,7 @@ impl PackageInstaller<'_> {
             .mode();
         let batch = package_install::LinkBatch {
             jobs: core::mem::take(&mut deferred.jobs),
+            cache: manager.get_cache_directory(),
             staging,
             next: Default::default(),
             remaining: Default::default(),
@@ -2133,7 +2135,7 @@ impl PackageInstaller<'_> {
                             && cache.is_some_and(|cache| {
                                 !package_manager::node_can_import_from(&cache.path)
                             }));
-                    if let Some(cache) = cache
+                    if cache.is_some()
                         && can_defer_link.unwrap_or_else(|| {
                             self.can_defer_link(
                                 manager,
@@ -2150,7 +2152,6 @@ impl PackageInstaller<'_> {
                             tree_dir: destination_fd,
                             #[cfg(windows)]
                             tree_path: self.node_modules.path.as_slice().into(),
-                            cache,
                             cache_dir_subpath: installer.cache_dir_subpath.to_zbox(),
                             destination_dir_subpath: bun_core::ZBox::from_bytes(
                                 alias.slice(string_buf!()),

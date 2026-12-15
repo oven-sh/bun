@@ -6,7 +6,9 @@ use super::{
     StringBuffer, Tree, tree,
 };
 use crate::package_manager_real::package_manager_options::Options as PackageManagerOptions;
-use crate::{Aligner, DependencyID, OptionalPackageID, PackageID, dependency};
+use crate::{
+    Aligner, DependencyID, OptionalDependencyID, OptionalPackageID, PackageID, dependency,
+};
 use bun_collections::{IdSlice, IdVec};
 use bun_core::Unaligned;
 use bun_io::Write as _;
@@ -337,16 +339,17 @@ fn upgrade_legacy_trees(
     use tree::External;
 
     // Each mention of a package is the next dependency that resolves to it.
-    let mut first: IdVec<PackageID, Option<DependencyID>> = IdVec::from_elem(None, packages_len);
-    let mut next: IdVec<DependencyID, Option<DependencyID>> =
-        IdVec::from_elem(None, buffers.resolutions.len());
+    let mut first: IdVec<PackageID, OptionalDependencyID> =
+        IdVec::from_elem(OptionalDependencyID::NONE, packages_len);
+    let mut next: IdVec<DependencyID, OptionalDependencyID> =
+        IdVec::from_elem(OptionalDependencyID::NONE, buffers.resolutions.len());
     for (dependency_id, &package_id) in buffers.resolutions.iter_enumerated().rev() {
         if let Some(head) = first.get_mut(package_id) {
-            next[dependency_id] = head.replace(dependency_id);
+            next[dependency_id] = core::mem::replace(head, dependency_id.into());
         }
     }
     let take =
-        |heads: &mut IdSlice<PackageID, Option<DependencyID>>, number: u32| -> crate::Result<u32> {
+        |heads: &mut IdSlice<PackageID, OptionalDependencyID>, number: u32| -> crate::Result<u32> {
             if number == External::NONE {
                 return Ok(number);
             }
@@ -355,7 +358,7 @@ fn upgrade_legacy_trees(
                 package_id => {
                     let missing = || crate::Error::LockfileIsMissingResolutionData;
                     let head = heads.get_mut(package_id).ok_or_else(missing)?;
-                    let id = head.ok_or_else(missing)?;
+                    let id = head.get().ok_or_else(missing)?;
                     *head = next[id];
                     Ok(id.get())
                 }

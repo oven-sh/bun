@@ -44,6 +44,9 @@ bun_collections::define_optional_id! {
     /// What a dependency resolved to.
     pub struct OptionalPackageID(PackageID);
 }
+bun_collections::define_optional_id! {
+    pub struct OptionalDependencyID(DependencyID);
+}
 impl PackageID {
     pub const ROOT: Self = Self::new(0);
 }

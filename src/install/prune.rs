@@ -31,8 +31,8 @@ use crate::package_manager::WorkspaceFilter;
 use crate::package_manager::patch_package::{isolated_store_folders, package_for_folder};
 use crate::package_manager::workspace_selection::{self, RootSelection};
 use crate::{
-    DependencyID, Features, OptionalPackageID, PackageID, PackageManager, ResolutionKind,
-    ResolutionTag,
+    DependencyID, Features, OptionalDependencyID, OptionalPackageID, PackageID, PackageManager,
+    ResolutionKind, ResolutionTag,
 };
 
 const STORE_DIR: &[u8] = b"node_modules/.bun";
@@ -608,7 +608,7 @@ pub(crate) fn exit_unless_lockfile_matches_package_json(
         Features::main(),
     );
     let summary = parsed.and_then(|()| {
-        let mut mapping = vec![None; to_root.dependencies.len as usize];
+        let mut mapping = vec![OptionalDependencyID::NONE; to_root.dependencies.len as usize];
         Diff::generate(
             manager,
             log,

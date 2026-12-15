@@ -93,7 +93,7 @@ fn link_deferred(
     installer: &mut PackageInstaller<'_>,
     log_level: package_manager::Options::LogLevel,
 ) -> crate::Result<()> {
-    while let Some((links, events)) = installer.take_deferred_links() {
+    while let Some((links, events)) = installer.take_deferred_links(manager) {
         // Tasks that were already started keep running while the pool links.
         let mut ran_tasks = Ok(());
         links.run(&mut |until| {

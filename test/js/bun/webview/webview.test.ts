@@ -154,6 +154,10 @@ it("navigate + evaluate round-trip", async () => {
 // host now shares one WKProcessPool across all views. Sequential on
 // purpose: the cap is on lifetime instances, not concurrent ones.
 it("survives more than 64 lifetime create/navigate/close cycles", async () => {
+  // WebKit's networking process exits with the last view, and each start of it takes about a second.
+  await using keepsNetworking = new Bun.WebView({ width: 64, height: 64, backend: "webkit", dataStore: "ephemeral" });
+  await keepsNetworking.navigate(html("<p>open</p>"));
+
   for (let i = 1; i <= 70; i++) {
     const view = new Bun.WebView({ width: 64, height: 64, backend: "webkit", dataStore: "ephemeral" });
     let watchdog: ReturnType<typeof setTimeout> | undefined;

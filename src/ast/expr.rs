@@ -5,11 +5,11 @@
 use core::fmt;
 
 use crate::Loc;
-use bun_alloc::{AllocError, Arena as Bump};
+use bun_alloc::Arena as Bump;
 use bun_collections::VecExt;
 use bun_core::{self};
 
-use crate::{DebugOnlyDisabler, E, G, Op, Ref};
+use crate::{DebugOnlyDisabler, E, G, Op, Ref, Symbol};
 use bun_alloc::ArenaVecExt as _;
 // Re-export so downstream crates can name `ast::expr::StoreRef` (some callers
 // route through `expr::`).
@@ -333,19 +333,19 @@ impl Expr {
         None
     }
 
-    #[inline]
+    #[inline(never)]
     pub fn as_string<'b>(&self, bump: &'b Bump) -> Option<&'b [u8]> {
         match &self.data {
-            Data::EString(str) => Some(str.string(bump).expect("OOM")),
+            Data::EString(str) => Some(str.string(bump)),
             _ => None,
         }
     }
 
     #[inline]
-    pub fn as_string_cloned<'b>(&self, bump: &'b Bump) -> Result<Option<&'b [u8]>, AllocError> {
+    pub fn as_string_cloned<'b>(&self, bump: &'b Bump) -> Option<&'b [u8]> {
         match &self.data {
-            Data::EString(str) => Ok(Some(str.string_cloned(bump)?)),
-            _ => Ok(None),
+            Data::EString(str) => Some(str.string_cloned(bump)),
+            _ => None,
         }
     }
 
@@ -403,7 +403,7 @@ impl Expr {
     /// Don't use this if you care about performance.
     ///
     /// Sets the value of a property, creating it if it doesn't exist.
-    pub fn set(&mut self, _bump: &Bump, name: &[u8], value: Expr) -> Result<(), AllocError> {
+    pub fn set(&mut self, _bump: &Bump, name: &[u8], value: Expr) {
         debug_assert!(matches!(self.data, Data::EObject(_)));
         let Data::EObject(obj) = &mut self.data else {
             unreachable!()
@@ -416,7 +416,7 @@ impl Expr {
             };
             if key_str.eql_bytes(name) {
                 prop.value = Some(value);
-                return Ok(());
+                return;
             }
         }
 
@@ -434,18 +434,12 @@ impl Expr {
                 ..Default::default()
             },
         );
-        Ok(())
     }
 
     /// Don't use this if you care about performance.
     ///
     /// Sets the value of a property to a string, creating it if it doesn't exist.
-    pub fn set_string(
-        expr: &mut Expr,
-        _bump: &Bump,
-        name: &[u8],
-        value: &[u8],
-    ) -> Result<(), AllocError> {
+    pub fn set_string(expr: &mut Expr, _bump: &Bump, name: &[u8], value: &[u8]) {
         debug_assert!(matches!(expr.data, Data::EObject(_)));
         let Data::EObject(obj) = &mut expr.data else {
             unreachable!()
@@ -464,7 +458,7 @@ impl Expr {
                     },
                     Loc::EMPTY,
                 ));
-                return Ok(());
+                return;
             }
         }
 
@@ -488,7 +482,6 @@ impl Expr {
                 ..Default::default()
             },
         );
-        Ok(())
     }
 
     pub fn get_number(&self, name: &[u8]) -> Option<(f64, Loc)> {
@@ -500,14 +493,10 @@ impl Expr {
         None
     }
 
-    pub fn get_string_cloned<'b>(
-        &self,
-        bump: &'b Bump,
-        name: &[u8],
-    ) -> Result<Option<&'b [u8]>, AllocError> {
+    pub fn get_string_cloned<'b>(&self, bump: &'b Bump, name: &[u8]) -> Option<&'b [u8]> {
         match self.as_property(name) {
             Some(q) => q.expr.as_string_cloned(bump),
-            None => Ok(None),
+            None => None,
         }
     }
 
@@ -569,19 +558,16 @@ impl Expr {
         let Data::EString(s) = &self.data else {
             return None;
         };
-        s.string(bump).ok()
+        Some(s.string(bump))
     }
 
     /// `as_string_hash` for JSON-parsed trees (always UTF-8, no rope) where no
     /// `Bump` is in scope. Debug-asserts the UTF-8 invariant; release falls
     /// back to a transient arena for the UTF-16 path.
     #[inline]
-    pub fn as_string_hash_utf8(
-        &self,
-        hash_fn: fn(&[u8]) -> u64,
-    ) -> Result<Option<u64>, AllocError> {
+    pub fn as_string_hash_utf8(&self, hash_fn: fn(&[u8]) -> u64) -> Option<u64> {
         match &self.data {
-            Data::EString(str) if str.is_utf8() => Ok(Some(hash_fn(&str.data))),
+            Data::EString(str) if str.is_utf8() => Some(hash_fn(&str.data)),
             Data::EString(_) => {
                 debug_assert!(
                     false,
@@ -590,26 +576,22 @@ impl Expr {
                 let bump = Bump::new();
                 self.as_string_hash(&bump, hash_fn)
             }
-            _ => Ok(None),
+            _ => None,
         }
     }
 
     #[inline]
-    pub(crate) fn as_string_hash(
-        &self,
-        bump: &Bump,
-        hash_fn: fn(&[u8]) -> u64,
-    ) -> Result<Option<u64>, AllocError> {
+    pub(crate) fn as_string_hash(&self, bump: &Bump, hash_fn: fn(&[u8]) -> u64) -> Option<u64> {
         match &self.data {
             Data::EString(str) => {
                 if str.is_utf8() {
-                    return Ok(Some(hash_fn(&str.data)));
+                    return Some(hash_fn(&str.data));
                 }
-                let utf8_str = str.string(bump)?;
+                let utf8_str = str.string(bump);
                 // bump-allocated, freed on reset
-                Ok(Some(hash_fn(utf8_str)))
+                Some(hash_fn(utf8_str))
             }
-            _ => Ok(None),
+            _ => None,
         }
     }
 }
@@ -1493,12 +1475,6 @@ impl Data {
     /// Panics if not an object — callers gate with `is_object()` /
     /// `is_e_object()` first.
     #[inline]
-    pub fn as_e_object(&self) -> StoreRef<E::Object> {
-        self.e_object()
-            .expect("ExprData::as_e_object on non-object")
-    }
-    /// Mutable counterpart of `as_e_object()`; panics if not an object.
-    #[inline]
     pub fn as_e_object_mut(&mut self) -> &mut E::Object {
         self.e_object_mut()
             .expect("ExprData::as_e_object_mut on non-object")
@@ -2043,8 +2019,7 @@ impl Data {
                     next: el.next,
                     end: el.end,
                     rope_len: el.rope_len,
-                    is_utf16: el.is_utf16,
-                    toml_datetime: el.toml_datetime,
+                    content: el.content,
                 });
                 Ok(Data::EString(StoreRef::from_bump(item)))
             }
@@ -2067,22 +2042,20 @@ impl Data {
     /// Hashes each scalar individually so the output is deterministic — no
     /// padding bytes are fed to the hasher (this is only consumed by React
     /// Refresh signature generation; only stability is required).
-    pub fn write_to_hasher<H, S>(&self, hasher: &mut H, symbol_table: &mut S)
+    pub fn write_to_hasher<H>(&self, hasher: &mut H, symbol_table: &[Symbol])
     where
         H: bun_core::Hasher + ?Sized,
-        S: crate::base::SymbolTable + ?Sized,
     {
         self.write_to_hasher_with_check(hasher, symbol_table, bun_core::StackCheck::init());
     }
 
-    fn write_to_hasher_with_check<H, S>(
+    fn write_to_hasher_with_check<H>(
         &self,
         hasher: &mut H,
-        symbol_table: &mut S,
+        symbol_table: &[Symbol],
         stack_check: bun_core::StackCheck,
     ) where
         H: bun_core::Hasher + ?Sized,
-        S: crate::base::SymbolTable + ?Sized,
     {
         if !stack_check.is_safe_to_recurse() {
             return;
@@ -2090,15 +2063,8 @@ impl Data {
 
         use bun_core::write_any_to_hasher as raw;
         #[inline(always)]
-        fn name_of<H: bun_core::Hasher + ?Sized, S: crate::base::SymbolTable + ?Sized>(
-            h: &mut H,
-            symbol_table: &mut S,
-            r: Ref,
-        ) {
-            let sym = r.get_symbol(symbol_table);
-            // SAFETY: `original_name` is an arena-owned slice valid for the
-            // parser/AST arena that `symbol_table` borrows from.
-            h.update(sym.original_name.slice());
+        fn name_of<H: bun_core::Hasher + ?Sized>(h: &mut H, symbol_table: &[Symbol], r: Ref) {
+            h.update(symbol_table[r.inner_index() as usize].original_name);
         }
 
         raw(hasher, self.tag() as u8);
@@ -2600,11 +2566,6 @@ impl Data {
     }
 
     // toJS alias deleted — see `bun_js_parser_jsc::expr_jsc::DataJsc` extension trait.
-
-    #[inline]
-    pub fn is_string_value(&self) -> bool {
-        matches!(self, Data::EString(_))
-    }
 }
 
 // ───────────────────────────────────────────────────────────────────────────

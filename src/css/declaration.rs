@@ -81,6 +81,12 @@ impl<'bump> DeclarationBlock<'bump> {
                 let handled = hndlr.handle_property(prop, ctx);
 
                 if !handled {
+                    if prop.is_all() {
+                        hndlr.finalize(ctx);
+                        if prop.resets_all() {
+                            ctx.remove_logical_rules();
+                        }
+                    }
                     // Move the value out and overwrite the slot with a
                     // non-allocating placeholder so the source list's drop is a
                     // no-op.
@@ -108,6 +114,11 @@ impl<'bump> DeclarationBlock<'bump> {
         self.important_declarations =
             core::mem::replace(&mut important_handler.decls, DeclarationList::new_in(bump));
         self.declarations = core::mem::replace(&mut handler.decls, DeclarationList::new_in(bump));
+        context.stage_supports_rules(self);
+        handler.fallback.remove_overridden(&mut self.declarations);
+        important_handler
+            .fallback
+            .remove_overridden(&mut self.important_declarations);
     }
 }
 

@@ -75,8 +75,6 @@ pub mod api {
         pub preserve_symlinks: Option<bool>,
         /// entry_points
         pub entry_points: Vec<Box<[u8]>>,
-        /// inject
-        pub inject: Vec<Box<[u8]>>,
         /// output_dir
         pub output_dir: Option<Box<[u8]>>,
         /// external
@@ -87,18 +85,12 @@ pub mod api {
         pub main_fields: Vec<Box<[u8]>>,
         /// target
         pub target: Option<Target>,
-        /// serve
-        pub serve: Option<bool>,
         /// env_files
         pub env_files: Vec<Box<[u8]>>,
         /// disable_default_env_files
         pub disable_default_env_files: bool,
         /// extension_order
         pub extension_order: Vec<Box<[u8]>>,
-        /// no_summary
-        pub no_summary: Option<bool>,
-        /// disable_hmr
-        pub disable_hmr: bool,
         /// port
         pub port: Option<u16>,
         /// logLevel
@@ -131,6 +123,10 @@ pub mod api {
         pub allow_ffi_cc: Option<bool>,
         /// from `--unhandled-rejections`; default is `Bun`.
         pub unhandled_rejections: Option<UnhandledRejections>,
+        /// from `--console-depth` or `console.depth` in bunfig.toml.
+        pub console_depth: Option<u16>,
+        /// from `--silent` or `run.silent` in bunfig.toml.
+        pub silent: bool,
 
         pub bunfig_path: Box<[u8]>,
     }
@@ -258,8 +254,6 @@ pub mod api {
         pub cache_directory: Option<Box<[u8]>>,
         /// dry_run
         pub dry_run: Option<bool>,
-        /// force
-        pub force: Option<bool>,
         /// save_dev
         pub save_dev: Option<bool>,
         /// save_optional

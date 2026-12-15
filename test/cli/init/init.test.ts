@@ -3,6 +3,7 @@ import fs, { readdirSync } from "fs";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import path from "path";
 import { installEnv, TestRegistry } from "registry";
+import { npmAtOneMoment } from "../../_util/npm-at-one-moment";
 
 // Whether `bun init` emits CLAUDE.md depends on a `claude` binary being on
 // PATH, which varies by CI machine — disable the detection so the directory
@@ -158,6 +159,35 @@ afterAll(() => {
     expect(output).not.toContain("EndOfStream");
     expect(exitCode).toBe(0);
     expect(fs.existsSync(path.join(temp, "package.json"))).toBe(false);
+  });
+
+  test.skipIf(isWindows)("bun init marks the selection without color and confirms a pick by number", async () => {
+    await using temp = tempDir("bun-init-menu", {});
+
+    const decoder = new TextDecoder();
+    let output = "";
+    const menu = Promise.withResolvers<void>();
+    const namePrompt = Promise.withResolvers<void>();
+    await using terminal = new Bun.Terminal({
+      data(_, chunk: Uint8Array) {
+        output += decoder.decode(chunk, { stream: true });
+        if (output.includes("Library")) menu.resolve();
+        if (output.includes("package name")) namePrompt.resolve();
+      },
+    });
+    await using proc = Bun.spawn({ cmd: [bunExe(), "init"], cwd: temp, env: initEnv, terminal });
+
+    await Promise.race([menu.promise, proc.exited]);
+    terminal.write("3");
+    await Promise.race([namePrompt.promise, proc.exited]);
+
+    expect(Bun.stripANSI(output).trim().split(/\r?\n/).slice(0, -1)).toEqual([
+      "? Select a project template - Press return to submit.",
+      ">   Blank",
+      "    React",
+      "    Library",
+      "✓ Select a project template: Library",
+    ]);
   });
 
   test("bun init in folder", async () => {
@@ -473,7 +503,7 @@ afterAll(() => {
         cmd: [bunExe(), "init", flag],
         cwd: temp,
         stdio: ["ignore", "pipe", "pipe"],
-        env: realInstallEnv,
+        env: { ...realInstallEnv, ...npmAtOneMoment() },
       });
       const [initStdout, initStderr, initExited] = await Promise.all([
         init.stdout.text(),

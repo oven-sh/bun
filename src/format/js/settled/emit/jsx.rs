@@ -2,24 +2,30 @@ use super::*;
 use crate::js::print::jsx::child_list::{Child, ChildNode, Children, Item, Part, Separator};
 use crate::js::utils::jsx::{is_jsx_whitespace, is_meaningful_jsx_text};
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum JsxNodeKind {
+    Container,
+    Tag,
+    SelfClosingTag,
+}
+
 #[derive(Copy, Clone)]
 struct JsxNode {
     id: Id,
-    is_tag: bool,
-    is_self_closing: bool,
+    kind: JsxNodeKind,
 }
 
 impl ChildNode for JsxNode {
     fn is_tag(self) -> bool {
-        self.is_tag
+        self.kind != JsxNodeKind::Container
     }
 
     fn is_self_closing_element(self) -> bool {
-        self.is_self_closing
+        self.kind == JsxNodeKind::SelfClosingTag
     }
 
     fn is_expression_container(self) -> bool {
-        !self.is_tag
+        self.kind == JsxNodeKind::Container
     }
 }
 
@@ -99,12 +105,12 @@ impl<'a> Emitter<'a, '_> {
                 self.give_up();
             }
         }
-        let is_tag = node.kind == K::Jsx;
-        Child::Node(JsxNode {
-            id,
-            is_tag,
-            is_self_closing: is_tag && self.node(node.a).has(flag::SELF_CLOSING),
-        })
+        let kind = match node.kind {
+            K::Jsx if self.node(node.a).has(flag::SELF_CLOSING) => JsxNodeKind::SelfClosingTag,
+            K::Jsx => JsxNodeKind::Tag,
+            _ => JsxNodeKind::Container,
+        };
+        Child::Node(JsxNode { id, kind })
     }
 
     fn jsx_tags_and_children(&mut self, id: Id) {
@@ -146,7 +152,7 @@ impl<'a> Emitter<'a, '_> {
                 e.jsx_closing(node);
             });
         }
-        if self.flat.is_on {
+        if self.flat.is_on() {
             return self.follow_jsx(node, &children, forced_break);
         }
         let opening = self.capture(|e| e.jsx_opening(node.a));
@@ -226,9 +232,9 @@ impl<'a> Emitter<'a, '_> {
 
     fn jsx_item(&mut self, item: Item<'a, JsxNode>) {
         match item {
-            Item::Word(word) if self.flat.is_on => self.text(word),
+            Item::Word(word) if self.flat.is_on() => self.text(word),
             Item::Word(word) => text_without_whitespace(word).fmt(self.f),
-            Item::Node(node) if node.is_tag => self.expr(node.id),
+            Item::Node(node) if node.is_tag() => self.expr(node.id),
             Item::Node(node) => self.jsx_container(node.id),
         }
     }

@@ -133,7 +133,7 @@ fn function_declaration_allows_empty_return(function_node: Func) -> bool {
 fn can_fix<'a>(target_node: Expr<'a>, function_node: Option<Func<'a>>) -> bool {
     // tsgolint doesn't check the function's declared return type.
     is_void_like_at(target_node)
-        && (target_node.file().language().is_oxlint
+        && (target_node.file().language().is_oxlint()
             || function_node.is_some_and(function_declaration_allows_empty_return))
 }
 
@@ -141,9 +141,9 @@ fn includes_void(ty: Type) -> bool {
     union_constituents(ty).iter().any(is_intrinsic_void_type)
 }
 
-fn is_function_return_type_includes_void(function_type: Type, is_oxlint: bool) -> bool {
+fn is_function_return_type_includes_void(function_type: Type, tool: Tool) -> bool {
     // tsgolint asks the checker, which returns the signatures of every constituent of an intersection.
-    if is_oxlint {
+    if tool == Tool::Oxlint {
         return function_type
             .get_call_signatures()
             .iter()
@@ -161,11 +161,11 @@ fn is_void_returning_function_node(function_node: Func) -> bool {
     // Declarations and methods have no contextual type.
     match (function_node.kind(), function_node.owner()) {
         (FnKind::Arrow | FnKind::Expr, Node::Expr(expression)) => {
-            let is_oxlint = expression.file().language().is_oxlint;
+            let tool = expression.file().language().tool();
             expression.ts_node().get_contextual_type().is_some_and(|function_type| {
                 union_constituents(function_type)
                     .iter()
-                    .any(|part| is_function_return_type_includes_void(part, is_oxlint))
+                    .any(|part| is_function_return_type_includes_void(part, tool))
             })
         }
         _ => false,
@@ -185,7 +185,7 @@ impl NoConfusingVoidExpression {
                     ExprKind::Binary { op: BinOp::Comma, right, .. } => {
                         // For tsgolint every comma's right operand is invalid, even in the middle of a sequence.
                         let is_invalid = right == node
-                            && (node.file().language().is_oxlint || utils::is_sequence_root(parent));
+                            && (node.file().language().is_oxlint() || utils::is_sequence_root(parent));
                         return is_invalid.then_some(InvalidAncestor::Other);
                     }
                     ExprKind::Binary { op: BinOp::And | BinOp::Or | BinOp::Nullish, right, .. }
@@ -234,7 +234,7 @@ impl NoConfusingVoidExpression {
             let (body, whole) = (body.span(), arrow_function.estree_span());
             // For tsgolint a node begins where the previous token ends.
             let file = fixer.file();
-            if file.language().is_oxlint {
+            if file.language().is_oxlint() {
                 let text = file.slice(Span::new(file.end_of_token_before(body.start), body.end));
                 return Some(vec![fixer.replace(Span::after(arrow_token, whole.end), [&b"{ "[..], text, b"; }"].concat())]);
             }
@@ -265,10 +265,10 @@ impl NoConfusingVoidExpression {
             // Remove the `return` keyword.
             cx.report(node, INVALID_VOID_EXPR_RETURN_LAST).fix(|fixer| {
                 can_fix(return_value, get_parent_function_node(statement)).then(|| {
-                    match fixer.file().language().is_oxlint {
+                    match fixer.file().language().tool() {
                         // tsgolint only touches the keyword, so another rule's fix to the rest still applies.
-                        true => fixer.replace(keyword_of(statement), tsgolint_prefix(return_value)),
-                        false => fixer.replace(statement, new_return_stmt_text(return_value, ";")),
+                        Tool::Oxlint => fixer.replace(keyword_of(statement), tsgolint_prefix(return_value)),
+                        Tool::Eslint => fixer.replace(statement, new_return_stmt_text(return_value, ";")),
                     }
                 })
             });
@@ -276,9 +276,9 @@ impl NoConfusingVoidExpression {
         }
         // Move it before the `return` keyword.
         cx.report(node, INVALID_VOID_EXPR_RETURN).fix(|fixer| {
-            let mut new_return_stmt_text = match fixer.file().language().is_oxlint {
-                true => tsgolint_return_stmt_text(statement, return_value, "; return;"),
-                false => new_return_stmt_text(return_value, "; return;"),
+            let mut new_return_stmt_text = match fixer.file().language().tool() {
+                Tool::Oxlint => tsgolint_return_stmt_text(statement, return_value, "; return;"),
+                Tool::Eslint => new_return_stmt_text(return_value, "; return;"),
             };
             if !is_in_block_statement(statement) {
                 // `if (cond) return console.error();`

@@ -290,12 +290,10 @@ impl OutdatedCommand {
             }
 
             let scope = manager.options.scope_for_package_name(package_name).clone();
-            let mut expired = false;
-            let Some(manifest) = manager.manifests.by_name_allow_expired(
+            let Some((manifest, _)) = manager.manifests.by_name_allow_expired(
                 cache_ctx,
                 &scope,
                 package_name,
-                Some(&mut expired),
                 needs_extended,
             ) else {
                 continue;
@@ -395,7 +393,6 @@ impl OutdatedCommand {
         let table = Table::<COLUMN_LEFT_PAD, COLUMN_RIGHT_PAD, ENABLE_ANSI_COLORS>::init(
             &COLUMN_NAMES[..columns],
             &outdated.column_inside_lengths[..columns],
-            "blue",
         );
         let symbols = TableSymbols {
             enable_ansi_colors: ENABLE_ANSI_COLORS,
@@ -438,12 +435,10 @@ impl OutdatedCommand {
                 let resolution = manager.lockfile.packages.items_resolution()[package_id as usize];
 
                 let scope = manager.options.scope_for_package_name(package_name).clone();
-                let mut expired = false;
-                let Some(manifest) = manager.manifests.by_name_allow_expired(
+                let Some((manifest, _)) = manager.manifests.by_name_allow_expired(
                     cache_ctx,
                     &scope,
                     package_name,
-                    Some(&mut expired),
                     needs_extended,
                 ) else {
                     continue;

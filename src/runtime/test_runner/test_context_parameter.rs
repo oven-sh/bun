@@ -96,8 +96,8 @@ impl ContextParameter {
         options.features.no_macros = true;
         options.suppress_warnings_about_weird_code = true;
         let define = bun_js_parser::Define::default();
-        let mut log = bun_ast::Log::init();
-        bun_js_parser::Parser::init(options, &mut log, &source, &define, &arena)
+        let log = bun_ast::Log::init();
+        bun_js_parser::Parser::init(options, &log, &source, &define, &arena)
             .and_then(|parser| {
                 parser.parse_only(|parsed| {
                     let [Stmt { data: StmtData::SExpr(only), .. }] = parsed.stmts else {
@@ -156,9 +156,8 @@ impl ContextParameter {
             }
             match &property.key.data {
                 Data::EString(name) => {
-                    if let Ok(name) = name.string(arena) {
-                        names.push(name.into());
-                    }
+                    let name = name.string(arena);
+                    names.push(name.into());
                 }
                 // `({ 0: first }) => {}`
                 Data::ENumber(index)

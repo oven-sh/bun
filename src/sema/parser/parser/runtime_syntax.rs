@@ -43,7 +43,7 @@ pub(super) fn pragma_error_kind(
     }
 }
 
-impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
+impl<const GENERAL: bool> Parser<'_, GENERAL> {
     #[inline(always)]
     pub(super) fn flags_of(&self, kind: &ExprKind) -> ExprFlags {
         match *kind {
@@ -123,7 +123,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         }) = self.f.stmts.get(statement.idx())
         else {
             return (is_of_file || self.options.compiles)
-                && !self.f.is_js
+                && !self.f.is_js()
                 && self.f.is_erased_statement(statement);
         };
         let is_transpiled = self.options.compiles && find_transpiled_mark(self.lx.src).is_none();
@@ -173,26 +173,32 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         Some(self.atom(text.unwrap_or_default()))
     }
 
-    pub(super) fn is_strict_body(&self, body: FnBody) -> bool {
-        self.has_context(ctx::STRICT)
+    pub(super) fn strictness_of_body(&self, body: FnBody) -> Strictness {
+        if self.has_context(ctx::STRICT)
             || self.options.compiles
                 && self.f.rare_syntax & rare::DIRECTIVE_IN_FUNCTION != 0
                 && self.f.has_use_strict_directive(body)
+        {
+            Strictness::BySyntax
+        } else {
+            Strictness::Sloppy
+        }
     }
 
     pub(super) fn is_module_declaration(&self, statement: StmtId) -> bool {
         let is_import = |it: &Stmt| matches!(it.kind, StmtKind::Import(_));
         self.f.is_export_declaration(statement)
-            || self.f.is_js && self.f.stmts.get(statement.idx()).is_some_and(is_import)
+            || self.f.is_js() && self.f.stmts.get(statement.idx()).is_some_and(is_import)
     }
 
     pub(super) fn set_file_strictness(&mut self, has_module_declaration: bool) {
         if has_module_declaration {
             return self.f.set_strict_by_syntax();
         }
-        let is_strict = self.has_context(ctx::STRICT);
-        self.f.is_strict = is_strict;
-        self.f.is_strict_by_syntax = is_strict;
+        self.f.strictness = match self.has_context(ctx::STRICT) {
+            true => Strictness::BySyntax,
+            false => Strictness::Sloppy,
+        };
     }
 
     pub(super) fn sort_runtime_side_tables(&mut self) {

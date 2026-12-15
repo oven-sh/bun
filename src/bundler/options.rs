@@ -8,8 +8,7 @@ use bun_dotenv as DotEnv;
 use bun_js_parser::parser::Runtime;
 use bun_options_types::schema::api;
 use bun_resolver::fs as Fs;
-use bun_resolver::fs::PathResolverExt as _;
-use bun_resolver::package_json::{MacroMap as MacroRemap, PackageJSON};
+use bun_resolver::package_json::MacroMap as MacroRemap;
 use enum_map::EnumMap;
 use std::borrow::Cow;
 
@@ -103,6 +102,12 @@ pub(crate) fn is_node_builtin(str: &[u8]) -> bool {
     bun_resolve_builtins::Alias::has(str, bun_ast::Target::Node, Default::default())
 }
 
+/// Whether `--external` names `specifier`, which `init_external_modules` adds the modules of Node.js to.
+pub fn is_marked_external(external: &ExternalModules, specifier: &[u8]) -> bool {
+    let package = external.package_of(specifier);
+    external.matches_pattern(specifier) || package.is_some_and(|it| !is_node_builtin(it))
+}
+
 pub(crate) const DEFAULT_WILDCARD_PATTERNS: &[(&[u8], &[u8])] = &[
     (b"/bun:", b""),
     // (b"/src:", b""),
@@ -125,7 +130,7 @@ fn default_wildcard_patterns() -> Vec<WildcardPattern> {
 pub(crate) fn init_external_modules(
     cwd: &[u8],
     externals: &[&[u8]],
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     target: Target,
 ) -> ExternalModules {
     let mut result = ExternalModules {
@@ -137,12 +142,12 @@ pub(crate) fn init_external_modules(
     match target {
         Target::Node => {
             // TODO: fix this stupid copy
-            let _ = result
+            result
                 .node_modules
                 .map
                 .ensure_total_capacity(NODE_BUILTIN_PATTERNS.len());
             for pattern in NODE_BUILTIN_PATTERNS {
-                result.node_modules.insert(pattern).expect("unreachable");
+                result.node_modules.insert(pattern);
             }
         }
         Target::Bun => {}
@@ -177,7 +182,7 @@ pub(crate) fn init_external_modules(
                 suffix: Box::from(&external[i + 1..]),
             });
         } else if bun_paths::is_package_path(external) {
-            result.node_modules.insert(external).expect("unreachable");
+            result.node_modules.insert(external);
         } else {
             // On POSIX `import` reads `\` as `/`, and `require()` does not.
             let mut imported = path.to_vec();
@@ -186,7 +191,7 @@ pub(crate) fn init_external_modules(
             strings::replace_char_in_place(&mut imported[start..], b'\\', bun_paths::SEP);
             for spelling in [path, &imported] {
                 let normalized = bun_resolver::resolve_keeping_sep(&[cwd, spelling]);
-                result.abs_paths.insert(&normalized).expect("unreachable");
+                result.abs_paths.insert(&normalized);
             }
         }
     }
@@ -316,19 +321,17 @@ impl TargetExt for Target {
         ];
 
         if self == Target::Node {
-            exts.ensure_total_capacity(OUT_EXTENSIONS_LIST.len() * 2)
-                .expect("OOM");
+            exts.ensure_total_capacity(OUT_EXTENSIONS_LIST.len() * 2);
             for &ext in OUT_EXTENSIONS_LIST {
-                exts.put_static_key(ext, b".mjs").expect("OOM");
+                exts.put_static_key(ext, b".mjs");
             }
         } else {
-            exts.ensure_total_capacity(OUT_EXTENSIONS_LIST.len() + 1)
-                .expect("OOM");
-            exts.put_static_key(b".mjs", b".js").expect("OOM");
+            exts.ensure_total_capacity(OUT_EXTENSIONS_LIST.len() + 1);
+            exts.put_static_key(b".mjs", b".js");
         }
 
         for &ext in OUT_EXTENSIONS_LIST {
-            exts.put_static_key(ext, b".js").expect("OOM");
+            exts.put_static_key(ext, b".js");
         }
 
         exts
@@ -418,70 +421,6 @@ impl LoaderExt for Loader {
             Loader::Tsx
         }
     }
-}
-
-// ──────────────────────────────────────────────────────────────────────────
-// CYCLEBREAK: jsc::VirtualMachine / jsc::WebCore::Blob are T6 GENUINE deps.
-// `normalize_specifier` and `get_loader_and_virtual_source` reach into VM
-// internals (origin, module_loader, ObjectURLRegistry) and are only called
-// from the runtime side. They take an opaque vtable now; runtime supplies the
-// static VmLoaderVTable instance (move-in pass).
-// ──────────────────────────────────────────────────────────────────────────
-
-/// Opaque erased blob handle. SAFETY: erased jsc::WebCore::Blob; bundler only
-/// stores/drops via vtable, never dereferences.
-pub type OpaqueBlob = *mut ();
-
-pub use crate::{VmLoaderCtx, VmLoaderCtxKind};
-
-pub(crate) fn normalize_specifier<'a>(
-    jsc_vm: &VmLoaderCtx,
-    slice_: &'a [u8],
-) -> (&'a [u8], &'a [u8], &'a [u8]) {
-    let mut slice = slice_;
-    if slice.is_empty() {
-        return (slice, slice, b"");
-    }
-
-    let host = jsc_vm.origin_host();
-    let opath = jsc_vm.origin_path();
-    if slice.starts_with(host) {
-        slice = &slice[host.len()..];
-    }
-
-    if opath.len() > 1 {
-        if slice.starts_with(opath) {
-            slice = &slice[opath.len()..];
-        }
-    }
-
-    let specifier = slice;
-    let mut query: &[u8] = b"";
-
-    if let Some(i) = strings::index_of_char(slice, b'?') {
-        let i = i as usize;
-        query = &slice[i..];
-        slice = &slice[..i];
-    }
-
-    (slice, specifier, query)
-}
-
-#[derive(Debug, thiserror::Error, strum::IntoStaticStr)]
-pub enum GetLoaderAndVirtualSourceErr {
-    #[error("BlobNotFound")]
-    BlobNotFound,
-}
-
-pub struct LoaderResult<'a> {
-    pub loader: Option<Loader>,
-    pub virtual_source: Option<&'a bun_ast::Source<'a>>,
-    pub path: Fs::Path<'a>,
-    pub is_main: bool,
-    pub specifier: &'a [u8],
-    /// NOTE: This is always `null` for non-js-like loaders since it's not
-    /// needed for them.
-    pub package_json: Option<&'a PackageJSON>,
 }
 
 /// Vite's import path suffixes, as in `./icon.svg?raw`.
@@ -583,99 +522,6 @@ impl ImportSuffix {
             contents.into_bytes(),
         ))
     }
-}
-
-pub fn get_loader_and_virtual_source<'a>(
-    specifier_str: &'a [u8],
-    jsc_vm: &'a VmLoaderCtx,
-    virtual_source_to_use: &'a mut Option<bun_ast::Source<'a>>,
-    blob_to_deinit: &mut Option<OpaqueBlob>,
-    type_attribute_str: Option<&[u8]>,
-) -> Result<LoaderResult<'a>, GetLoaderAndVirtualSourceErr> {
-    let (normalized_file_path_from_specifier, specifier, query) =
-        normalize_specifier(jsc_vm, specifier_str);
-    let mut path = Fs::Path::init(normalized_file_path_from_specifier);
-
-    // SAFETY: loaders() returns a borrow tied to jsc_vm.owner
-    let mut loader: Option<Loader> = path.loader(unsafe { &*jsc_vm.loaders() });
-    let mut virtual_source: Option<&'a bun_ast::Source<'a>> = None;
-    let attribute_loader = type_attribute_str.and_then(Loader::from_string);
-    let suffix = match attribute_loader {
-        Some(_) => None,
-        None => ImportSuffix::find(query, loader),
-    };
-
-    if let Some(eval_source) = jsc_vm.eval_source() {
-        // SAFETY: eval_source outlives jsc_vm
-        let eval_source: &'a bun_ast::Source<'a> = unsafe { &*eval_source };
-        const EVAL_SUFFIX: &[u8] = bun_paths::path_literal!("/[eval]").as_bytes();
-        const STDIN_SUFFIX: &[u8] = bun_paths::path_literal!("/[stdin]").as_bytes();
-        if strings::ends_with(specifier, EVAL_SUFFIX) {
-            virtual_source = Some(eval_source);
-            loader = Some(Loader::Tsx);
-        }
-        if strings::ends_with(specifier, STDIN_SUFFIX) {
-            virtual_source = Some(eval_source);
-            loader = Some(Loader::Tsx);
-        }
-    }
-
-    if jsc_vm.is_blob_url(specifier) {
-        if let Some(blob) = jsc_vm.resolve_blob(&specifier[b"blob:".len()..]) {
-            *blob_to_deinit = Some(blob);
-            loader = jsc_vm.blob_loader(blob);
-
-            // "file:" loader makes no sense for blobs
-            // so let's default to tsx.
-            if let Some(filename) = jsc_vm.blob_store_path(blob) {
-                let current_path = Fs::Path::init(filename);
-
-                // Only treat it as a file if is a Bun.file()
-                if jsc_vm.blob_needs_read_file(blob) {
-                    path = current_path;
-                }
-            }
-
-            if !jsc_vm.blob_needs_read_file(blob) {
-                virtual_source = Some(virtual_source_to_use.insert(
-                    bun_ast::Source::init_path_string(path.text, jsc_vm.blob_shared_view(blob)),
-                ));
-            }
-        } else {
-            return Err(GetLoaderAndVirtualSourceErr::BlobNotFound);
-        }
-    } else if let Some(module) = suffix.and_then(|suffix| suffix.module(path.text, specifier)) {
-        *virtual_source_to_use = Some(module);
-        virtual_source = virtual_source_to_use.as_ref();
-        path = Fs::Path::init(specifier);
-    }
-
-    loader = attribute_loader
-        .or_else(|| suffix.map(ImportSuffix::loader))
-        .or(loader);
-
-    let is_main = jsc_vm
-        .main()
-        .is_some_and(|main| strings::eql_long(specifier, main));
-
-    let dir = path.name().dir;
-    // NOTE: we cannot trust `path.isFile()` since it's not always correct
-    // NOTE: assume we may need a package.json when no loader is specified
-    let is_js_like = loader.map(|l| l.is_js_like()).unwrap_or(true);
-    let package_json: Option<&PackageJSON> = if is_js_like && bun_paths::is_absolute(dir) {
-        jsc_vm.read_dir_info_package_json(dir)
-    } else {
-        None
-    };
-
-    Ok(LoaderResult {
-        loader,
-        virtual_source,
-        path,
-        is_main,
-        specifier,
-        package_json,
-    })
 }
 
 #[cfg(test)]
@@ -819,21 +665,19 @@ pub struct ESMConditions {
 }
 
 impl ESMConditions {
-    pub fn init(
-        defaults: &[&[u8]],
-        allow_addons: bool,
-        conditions: &[&[u8]],
-    ) -> Result<ESMConditions, bun_alloc::AllocError> {
+    pub fn init(defaults: &[&[u8]], allow_addons: bool, conditions: &[&[u8]]) -> ESMConditions {
         let mut default_condition_amp = ConditionsMap::default();
 
         let mut import_condition_map = ConditionsMap::default();
         let mut require_condition_map = ConditionsMap::default();
         let mut style_condition_map = ConditionsMap::default();
 
-        let addon_extra = if allow_addons { 1 } else { 0 };
-        default_condition_amp.reserve(defaults.len() + 2 + addon_extra + conditions.len());
-        import_condition_map.reserve(defaults.len() + 2 + addon_extra + conditions.len());
-        require_condition_map.reserve(defaults.len() + 2 + addon_extra + conditions.len());
+        // "module-sync" goes with "node": the file is an ES module that `require()` can load.
+        let module_sync = defaults.contains(&b"node".as_slice());
+        let extra = usize::from(allow_addons) + usize::from(module_sync);
+        default_condition_amp.reserve(defaults.len() + 2 + extra + conditions.len());
+        import_condition_map.reserve(defaults.len() + 2 + extra + conditions.len());
+        require_condition_map.reserve(defaults.len() + 2 + extra + conditions.len());
         style_condition_map.reserve(defaults.len() + 2 + conditions.len());
 
         import_condition_map.insert(b"import".as_slice(), ());
@@ -853,6 +697,12 @@ impl ESMConditions {
             style_condition_map.insert(*default, ());
         }
 
+        if module_sync {
+            default_condition_amp.insert(b"module-sync".as_slice(), ());
+            import_condition_map.insert(b"module-sync".as_slice(), ());
+            require_condition_map.insert(b"module-sync".as_slice(), ());
+        }
+
         if allow_addons {
             default_condition_amp.insert(b"node-addons".as_slice(), ());
             import_condition_map.insert(b"node-addons".as_slice(), ());
@@ -866,15 +716,15 @@ impl ESMConditions {
         require_condition_map.insert(b"default".as_slice(), ());
         style_condition_map.insert(b"default".as_slice(), ());
 
-        Ok(ESMConditions {
+        ESMConditions {
             default: default_condition_amp,
             import: import_condition_map,
             require: require_condition_map,
             style: style_condition_map,
-        })
+        }
     }
 
-    pub fn append_slice(&mut self, conditions: &[&[u8]]) -> Result<(), bun_alloc::AllocError> {
+    pub fn append_slice(&mut self, conditions: &[&[u8]]) {
         self.default.reserve(conditions.len());
         self.import.reserve(conditions.len());
         self.require.reserve(conditions.len());
@@ -886,7 +736,6 @@ impl ESMConditions {
             self.require.insert(*condition, ());
             self.style.insert(*condition, ());
         }
-        Ok(())
     }
 }
 
@@ -910,7 +759,7 @@ pub(crate) mod default_user_defines {
 }
 
 pub(crate) fn defines_from_transform_options(
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     // PERF: borrowed, not owned — the caller (`load_defines`) holds
     // `transform_options` behind an `Arc`, so taking the `StringMap` by value
     // forced a full deep clone of the `--define` map *every* VM init even though
@@ -964,7 +813,7 @@ pub(crate) fn defines_from_transform_options(
             behavior,
             &framework.prefix,
             bump,
-        )?;
+        );
     }
 
     if behavior != api::DotEnvBehavior::LoadAllWithoutInlining {
@@ -998,8 +847,8 @@ pub(crate) fn defines_from_transform_options(
             Box::from(b"\"development\"".as_slice())
         };
 
-        user_defines.get_or_put_value(b"process.env.NODE_ENV", quoted_node_env.clone())?;
-        user_defines.get_or_put_value(b"process.env.BUN_ENV", quoted_node_env)?;
+        user_defines.get_or_put_value(b"process.env.NODE_ENV", quoted_node_env.clone());
+        user_defines.get_or_put_value(b"process.env.BUN_ENV", quoted_node_env);
 
         // Automatically set `process.browser` to `true` for browsers and false for node+js
         // This enables some extra dead code elimination
@@ -1007,7 +856,7 @@ pub(crate) fn defines_from_transform_options(
             user_defines.get_or_put_value(
                 default_user_defines::process_browser_define::KEY,
                 Box::from(value.as_bytes()),
-            )?;
+            );
         }
     }
 
@@ -1021,7 +870,7 @@ pub(crate) fn defines_from_transform_options(
                     value: defines::DefineValue::EUndefined(Default::default()),
                     ..Default::default()
                 }),
-            )?;
+            );
         }
     }
 
@@ -1114,7 +963,7 @@ impl Default for ResolveFileExtensionsGroup {
 pub fn loaders_from_transform_options(
     loaders: Option<&api::LoaderMap>,
     target: Target,
-) -> Result<StringArrayHashMap<Loader>, bun_alloc::AllocError> {
+) -> StringArrayHashMap<Loader> {
     // Borrow the caller's `LoaderMap` (a `Vec<u8>` + `Vec<Box<[u8]>>`); this fn
     // only reads from it, so there's no need to clone it on every call.
     let empty = api::LoaderMap::default();
@@ -1169,7 +1018,7 @@ pub fn loaders_from_transform_options(
         }
     }
 
-    Ok(loaders)
+    loaders
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1292,11 +1141,35 @@ pub struct TypeChecked<'a, 'i> {
     /// The path, the text and the loader of each JavaScript, TypeScript and JSON file of the
     /// bundle, which the type checker takes instead of reading the file again.
     pub sources: &'i mut dyn Iterator<Item = (&'a [u8], &'a [u8], Loader)>,
+    /// With `is_library`: the path of each entry point that is data, and JSON that has the type of its value.
+    pub values: &'i [(&'a [u8], Vec<u8>)],
+    /// The `Bun.build` that this is for, which its VM may cancel during the check.
+    pub completion: Option<crate::bundle_v2::dispatch::CompletionHandle<'a>>,
+    /// `output_dir`
+    pub outdir: &'a [u8],
+    /// `None`: nothing is bundled.
+    pub root_dir: Option<&'a [u8]>,
+    /// Of a module specifier. `None`: only types are imported, and no option names it.
+    pub linkage_of: &'i (dyn Fn(&[u8]) -> Option<bun_sema::check::Linkage> + Sync),
+    /// For the check to fill, if it emits declaration files.
+    pub declared_exports: &'i mut Vec<DeclaredExports>,
+}
+
+/// The values that `import` gets from the declaration file of an entry point. The linker names them in its output
+/// where the entry point's own exports are only known at run time.
+pub struct DeclaredExports {
+    /// One of `TypeChecked::entry_points`.
+    pub entry_point: Box<[u8]>,
+    pub names: Vec<Box<[u8]>>,
+    /// Their uses are inlined, so they can be values without code.
+    pub const_enums: Vec<Box<[u8]>>,
+    /// `export default`, which can be a type.
+    pub has_default_member: bool,
 }
 
 /// `BundleOptions::type_check`. Errors are added to `log`, or reported in another way. Returns
 /// whether the build goes on.
-pub type TypeCheck = fn(checked: TypeChecked<'_, '_>, log: &mut bun_ast::Log) -> bool;
+pub type TypeCheck = fn(checked: TypeChecked<'_, '_>, log: &bun_ast::Log) -> bool;
 
 /// BundleOptions is effectively webpack + babel
 pub struct BundleOptions<'a> {
@@ -1345,12 +1218,6 @@ pub struct BundleOptions<'a> {
     pub(crate) tsconfig_override: Option<Box<[u8]>>,
     pub target: Target,
     pub(crate) main_fields: Box<[Box<[u8]>]>,
-    /// TODO: remove this in favor accessing bundler.log
-    /// raw `*mut` (not `&'a mut`) — the same `*Log` is aliased
-    /// into `Transpiler.log` / `Resolver.log` / `Linker.log`. A stored
-    /// `&'a mut` here would assert uniqueness for `'a` and make every access
-    /// through those sibling raw pointers UB under stacked borrows.
-    pub log: *mut bun_ast::Log,
     pub(crate) external: ExternalModules,
     pub allow_unresolved: AllowUnresolved,
     pub entry_points: Box<[Box<[u8]>]>,
@@ -1374,6 +1241,8 @@ pub struct BundleOptions<'a> {
     /// pointer-clone instead of a deep clone of the (large) struct —
     /// workers never mutate it.
     pub transform_options: std::sync::Arc<api::TransformOptions>,
+    /// `None` if `transform_options` are the command's arguments.
+    pub cli_args: Option<std::sync::Arc<api::TransformOptions>>,
     pub(crate) polyfill_node_globals: bool,
     pub transform_only: bool,
     pub load_tsconfig_json: bool,
@@ -1405,14 +1274,6 @@ pub struct BundleOptions<'a> {
 
     pub global_cache: GlobalCache,
     pub install_preference: OfflineMode,
-    /// Stored as a raw
-    /// `NonNull` (not `Option<&'a _>`) because every CLI caller borrows the
-    /// process-lifetime `ctx.install: Box<BunInstall>` whose lifetime is
-    /// unrelated to `'a`; a typed reference forced an `unsafe { &*(p as *const _) }`
-    /// lifetime-extension cast at every call site (PORTING.md §Forbidden).
-    /// The sole consumer (`PackageManager::init_with_runtime` via the resolver's
-    /// `BundleOptions.install`) only reads through it.
-    pub install: Option<core::ptr::NonNull<api::BunInstall>>,
 
     pub inlining: bool,
     pub inline_entrypoint_import_meta_main: bool,
@@ -1477,9 +1338,7 @@ pub struct BundleOptions<'a> {
     pub metafile_markdown_path: Box<[u8]>,
 
     /// Set when bake.DevServer is bundling.
-    // SAFETY: erased bun_runtime::bake::DevServer (T6). bundler never dereferences fields
-    // directly — all access goes through crate::dispatch::DevServerVTable.
-    pub dev_server: *const (),
+    pub has_dev_server: bool,
     /// Set when Bake is bundling. Affects module resolution.
     pub framework: Option<std::sync::Arc<crate::bake_types::Framework>>,
 
@@ -1524,7 +1383,7 @@ pub use bun_options_types::ForceNodeEnv;
 fn clone_macro_remap(src: &MacroRemap) -> MacroRemap {
     let mut out = MacroRemap::default();
     for (k, v) in src.iter() {
-        bun_core::handle_oom(out.put(k, bun_core::handle_oom(v.clone())));
+        out.put(k, bun_core::handle_oom(v.clone()));
     }
     out
 }
@@ -1606,7 +1465,6 @@ impl<'a> BundleOptions<'a> {
             tsconfig_override: self.tsconfig_override.clone(),
             target: self.target,
             main_fields: self.main_fields.clone(),
-            log: self.log,
             external: self.external.clone(),
             allow_unresolved: self.allow_unresolved.clone(),
             entry_points: self.entry_points.clone(),
@@ -1622,6 +1480,7 @@ impl<'a> BundleOptions<'a> {
             defines_loaded: self.defines_loaded,
             env: self.env.clone(),
             transform_options: std::sync::Arc::clone(&self.transform_options),
+            cli_args: self.cli_args.clone(),
             polyfill_node_globals: self.polyfill_node_globals,
             transform_only: self.transform_only,
             load_tsconfig_json: self.load_tsconfig_json,
@@ -1647,7 +1506,6 @@ impl<'a> BundleOptions<'a> {
             disable_transpilation: self.disable_transpilation,
             global_cache: self.global_cache,
             install_preference: self.install_preference,
-            install: self.install,
             inlining: self.inlining,
             inline_entrypoint_import_meta_main: self.inline_entrypoint_import_meta_main,
             minify_whitespace: self.minify_whitespace,
@@ -1679,7 +1537,7 @@ impl<'a> BundleOptions<'a> {
             metafile: self.metafile,
             metafile_json_path: self.metafile_json_path.clone(),
             metafile_markdown_path: self.metafile_markdown_path.clone(),
-            dev_server: self.dev_server,
+            has_dev_server: self.has_dev_server,
             framework: self.framework.clone(),
             serve_plugins: self.serve_plugins.clone(),
             bunfig_path: self.bunfig_path.clone(),
@@ -1689,45 +1547,6 @@ impl<'a> BundleOptions<'a> {
             ignore_module_resolution_errors: self.ignore_module_resolution_errors,
             optimize_imports: self.optimize_imports,
         }
-    }
-
-    /// Shared-borrow the per-Transpiler `Log`.
-    ///
-    /// SAFETY: `self.log` is non-null: `Transpiler::init` validates
-    /// the pointer via `NonNull::new(log).expect(..)` before storing it and
-    /// before calling `from_api`.
-    /// The pointee is the caller-owned arena `Log` which outlives `self`. The
-    /// same allocation is aliased into `Transpiler.log` / `Resolver.log` /
-    /// `Linker.log` as raw `*mut`; a `&` here is sound so long as no caller
-    /// holds a live `&mut Log` from one of those aliases concurrently.
-    #[inline]
-    pub(crate) fn log(&self) -> &bun_ast::Log {
-        // SAFETY: `self.log` is non-null after `from_api` and the caller-owned
-        // arena `Log` it points to outlives `self`; see method doc.
-        unsafe { &*self.log }
-    }
-
-    /// Reborrow the per-Transpiler `Log` mutably. `&self` receiver (not
-    /// `&mut self`) so call sites can pass other `self.*` fields alongside the
-    /// result without a borrowck conflict — mirrors `Transpiler::log_mut`.
-    ///
-    /// SAFETY: see [`BundleOptions::log`]. Callers must not hold two results
-    /// live at once, nor hold a result across a `Resolver` / `Linker` call
-    /// that itself writes through the aliased `*mut Log`.
-    #[inline]
-    #[allow(clippy::mut_from_ref)]
-    pub(crate) fn log_mut(&self) -> &mut bun_ast::Log {
-        // SAFETY: `self.log` is non-null and outlives `self`; caller upholds
-        // the no-alias contract documented on this method.
-        unsafe { &mut *self.log }
-    }
-
-    /// Whether `bake.DevServer` is driving this bundle. The stored pointer is
-    /// erased (`*const ()` — runtime type lives behind `dispatch::DevServerVTable`),
-    /// so no `&T` accessor is possible; bundler code only ever tests presence.
-    #[inline]
-    pub(crate) fn has_dev_server(&self) -> bool {
-        !self.dev_server.is_null()
     }
 
     pub(crate) const DEFAULT_UNWRAP_COMMONJS_PACKAGES: &'static [&'static [u8]] = &[
@@ -1742,6 +1561,7 @@ impl<'a> BundleOptions<'a> {
 
     pub(crate) fn load_defines(
         &mut self,
+        log: &bun_ast::Log,
         arena: &bun_alloc::Arena,
         loader_: Option<&mut DotEnv::Loader>,
     ) -> Result<(), crate::Error> {
@@ -1780,11 +1600,8 @@ impl<'a> BundleOptions<'a> {
 
             Some(Cow::Borrowed(b"\"development\"".as_slice()))
         };
-        // reshaped for borrowck — node_env computed before passing self.log
         self.define = defines_from_transform_options(
-            // No other `&mut Log` is live across this call (see `log_mut`
-            // caller contract).
-            self.log_mut(),
+            log,
             self.transform_options.define.as_ref(),
             self.target,
             loader_,
@@ -1804,10 +1621,15 @@ impl<'a> BundleOptions<'a> {
         self.loaders.get(ext).copied().unwrap_or(Loader::File)
     }
 
+    /// `ContextData::args` of the command that started the process.
+    pub fn cli_args(&self) -> &std::sync::Arc<api::TransformOptions> {
+        self.cli_args.as_ref().unwrap_or(&self.transform_options)
+    }
+
     pub(crate) fn from_api(
-        log: *mut bun_ast::Log,
+        log: &bun_ast::Log,
         transform: api::TransformOptions,
-    ) -> Result<BundleOptions<'a>, crate::Error> {
+    ) -> BundleOptions<'a> {
         use core::sync::atomic::Ordering;
 
         // Keep `transform` behind an `Arc` so stashing it in `transform_options`
@@ -1817,7 +1639,7 @@ impl<'a> BundleOptions<'a> {
         let transform = std::sync::Arc::new(transform);
 
         let target = <Target as bun_options_types::TargetExt>::from_api(transform.target);
-        let loaders = loaders_from_transform_options(transform.loaders.as_ref(), target)?;
+        let loaders = loaders_from_transform_options(transform.loaders.as_ref(), target);
         let bundler_feature_flags = Runtime::Features::init_bundler_feature_flags(
             &transform
                 .feature_flags
@@ -1829,7 +1651,6 @@ impl<'a> BundleOptions<'a> {
         let mut opts = BundleOptions {
             footer: Cow::Borrowed(b""),
             banner: Cow::Borrowed(b""),
-            log,
             // `define` is filled by `load_defines` later;
             // initialize empty so the struct is well-formed before `load_defines` runs.
             define: Box::new(defines::Define::default()),
@@ -1841,6 +1662,7 @@ impl<'a> BundleOptions<'a> {
             out_extensions: StringHashMap::default(), // filled below
             env: Env::default(),
             transform_options: std::sync::Arc::clone(&transform),
+            cli_args: None,
             css_chunking: false,
             min_chunk_size: None,
             fold_chunks: true,
@@ -1908,7 +1730,6 @@ impl<'a> BundleOptions<'a> {
             disable_transpilation: false,
             global_cache: GlobalCache::disable,
             install_preference: OfflineMode::Online,
-            install: None,
             inlining: false,
             inline_entrypoint_import_meta_main: false,
             minify_whitespace: false,
@@ -1934,7 +1755,7 @@ impl<'a> BundleOptions<'a> {
             metafile: false,
             metafile_json_path: Box::default(),
             metafile_markdown_path: Box::default(),
-            dev_server: core::ptr::null(),
+            has_dev_server: false,
             framework: None,
             serve_plugins: None,
             bunfig_path: Box::default(),
@@ -1990,8 +1811,9 @@ impl<'a> BundleOptions<'a> {
         {
             // conditions:
             // 1. defaults
-            // 2. node-addons
-            // 3. user conditions
+            // 2. module-sync
+            // 3. node-addons
+            // 4. user conditions
             opts.conditions = ESMConditions::init(
                 Target::default_conditions_map()[opts.target],
                 transform.allow_addons.unwrap_or(true),
@@ -2000,7 +1822,7 @@ impl<'a> BundleOptions<'a> {
                     .iter()
                     .map(|s| &**s)
                     .collect::<Vec<&[u8]>>(),
-            )?;
+            );
         }
 
         match opts.target {
@@ -2042,8 +1864,6 @@ impl<'a> BundleOptions<'a> {
                 .collect();
         }
 
-        // Reborrow the raw `*mut Log`
-        // for the duration of this call only.
         opts.external = init_external_modules(
             Fs::FileSystem::get().top_level_dir(),
             &transform
@@ -2051,8 +1871,7 @@ impl<'a> BundleOptions<'a> {
                 .iter()
                 .map(|s| s.as_ref())
                 .collect::<Vec<&[u8]>>(),
-            // sole live `&mut` for this call (struct not yet returned).
-            opts.log_mut(),
+            log,
             opts.target,
         );
         opts.out_extensions = opts.target.out_extensions();
@@ -2087,7 +1906,7 @@ impl<'a> BundleOptions<'a> {
                 Ordering::Relaxed,
             );
         }
-        Ok(opts)
+        opts
     }
 }
 
@@ -2123,7 +1942,7 @@ pub mod bundle_options_defaults {
     }
 }
 
-pub use crate::output_file::OutputFile;
+pub use crate::output_file::{BundleExports, OutputFile};
 
 #[derive(Default)]
 pub struct TransformResult {
@@ -2136,20 +1955,19 @@ impl TransformResult {
     pub(crate) fn init(
         outbase: Box<[u8]>,
         output_files: Box<[OutputFile]>,
-        log: &mut bun_ast::Log,
-    ) -> Result<TransformResult, crate::Error> {
-        let mut errors: Vec<bun_ast::Msg> = Vec::with_capacity(log.errors as usize);
-        for msg in log.msgs.iter() {
-            if msg.kind == bun_ast::Kind::Err {
-                errors.push(msg.clone());
-            }
-        }
+        log: &bun_ast::Log,
+    ) -> TransformResult {
+        let mut errors: Vec<bun_ast::Msg> = Vec::with_capacity(log.errors.get() as usize);
+        log.msgs.with_taken(|msgs| {
+            let msgs = msgs.iter().filter(|msg| msg.kind == bun_ast::Kind::Err);
+            errors.extend(msgs.cloned());
+        });
 
-        Ok(TransformResult {
+        TransformResult {
             outbase,
             output_files,
             errors: errors.into_boxed_slice(),
-        })
+        }
     }
 }
 
@@ -2577,7 +2395,7 @@ impl PathTemplate {
     /// Logs an error and returns `false` when `output_path` exceeds `MAX_OUTPUT_PATH_LEN`.
     pub(crate) fn check_output_path(
         &self,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         input: &[u8],
         output_path: &[u8],
     ) -> bool {

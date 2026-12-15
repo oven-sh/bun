@@ -2,13 +2,15 @@ use core::fmt;
 
 use bstr::BStr;
 use bun_collections::HashMap;
-use bun_core::{Global, Output, UnwrapOrOom as _};
+use bun_core::{Global, Output};
 use bun_semver as Semver;
 
 use crate::dependency::{
     Behavior, Tag as DependencyTag, Value as DependencyValue, Version as DependencyVersion,
 };
-use crate::lockfile::package::{PackageColumns as _, folder_relative_to_top_level_dir};
+use crate::lockfile::package::{
+    PackageColumns as _, PackageKind, folder_relative_to_top_level_dir,
+};
 use crate::lockfile::{self, DependencySlice, Lockfile, Package};
 use crate::npm::{FindResult, FindVersionResult, MinimumReleaseAgeExcludes, PackageManifest};
 use crate::{
@@ -17,7 +19,9 @@ use crate::{
 };
 
 use super::PackageManager;
-use super::add_remove_with_filter::{WorkspaceTarget, fetch_entry, root_package_json_path};
+use super::add_remove_with_filter::{
+    WorkspaceTarget, fetch_entry, fetch_entry_in, root_package_json_path,
+};
 use super::workspace_package_json_cache::GetJSONOptions;
 use super::workspace_selection::WorkspaceGraph;
 
@@ -39,7 +43,7 @@ impl ScratchManifests {
     }
 
     /// Must run first: it fills `lockfile.workspace_paths`, which `workspace:` rows in every file resolve through.
-    /// `features` must include `workspaces` for that, and `is_main` for the catalogs.
+    /// `features` must include `workspaces` for that.
     pub(crate) fn parse_root(
         &mut self,
         manager: &mut PackageManager,
@@ -51,13 +55,15 @@ impl ScratchManifests {
             (entry.source.clone(), entry.root)
         };
         let mut resolver: () = ();
+        let (root_ctx, ctx) = manager.root_parse_context();
         self.root.parse_with_json(
             &mut self.lockfile,
-            manager,
-            &mut self.log,
+            ctx,
+            &self.log,
             &root_source,
             root_json,
             &mut resolver,
+            PackageKind::Main(root_ctx),
             features,
         )?;
         self.fail_on_logged_errors()
@@ -76,7 +82,7 @@ impl ScratchManifests {
             .zip(installed.workspace_paths.values())
         {
             let path = builder.append::<Semver::String>(path.slice(buf));
-            scratch.workspace_paths.put(*name_hash, path)?;
+            scratch.workspace_paths.put(*name_hash, path);
         }
 
         self.parse_root(
@@ -98,7 +104,7 @@ impl ScratchManifests {
         manager
             .workspace_package_json_cache
             .get_with_path(
-                &mut bun_ast::Log::init(),
+                &bun_ast::Log::init(),
                 &target.package_json_path,
                 GetJSONOptions {
                     init_reset_store: false,
@@ -134,20 +140,19 @@ impl ScratchManifests {
         target: &WorkspaceTarget,
         features: Features,
     ) -> crate::Result<Package> {
-        let (source, json) = {
-            let entry = fetch_entry(manager, target);
-            (bun_ptr::ParentRef::new(&entry.source), entry.root)
-        };
+        let log = manager.log;
+        let (_, root_ctx, ctx) = manager.parse_context_split();
+        let entry = fetch_entry_in(root_ctx.json_cache, log, target);
         let mut resolver: () = ();
         let mut pkg = Package::default();
-        // Unlike the root's workspaces walk, a `Features::WORKSPACE` parse never grows the cache, so the entry stays put.
         pkg.parse_with_json(
             &mut self.lockfile,
-            manager,
-            &mut self.log,
-            source.get(),
-            json,
+            ctx,
+            &self.log,
+            &entry.source,
+            entry.root,
             &mut resolver,
+            PackageKind::Workspace,
             features,
         )?;
         self.fail_on_logged_errors()?;
@@ -211,7 +216,7 @@ impl DeclaredDependencies {
         };
         if let Err(err) = root {
             crash(
-                &mut scratch.log,
+                &scratch.log,
                 err,
                 format_args!("failed to read package.json"),
             );
@@ -230,7 +235,7 @@ impl DeclaredDependencies {
                     BrokenMember::Fatal => match scratch.parse_member(manager, &target) {
                         Ok(pkg) => pkg,
                         Err(err) => crash(
-                            &mut scratch.log,
+                            &scratch.log,
                             err,
                             format_args!(
                                 "failed to read package.json for workspace '{}'",
@@ -367,9 +372,9 @@ pub struct WorkspaceManifests {
 impl WorkspaceManifests {
     /// Exits with `bun install`'s errors when the root package.json or a workspace does not parse.
     pub fn load(manager: &mut PackageManager) -> WorkspaceManifests {
-        Self::try_load(manager).unwrap_or_else(|(mut log, err)| {
+        Self::try_load(manager).unwrap_or_else(|(log, err)| {
             crash(
-                &mut log,
+                &log,
                 err,
                 format_args!("failed to read workspace package.json files"),
             )
@@ -383,7 +388,6 @@ impl WorkspaceManifests {
         // Only what pack reads. The checks that `bun install` runs on the root's lists don't fail a
         // pack.
         let features = Features {
-            is_main: true,
             workspaces: true,
             dependencies: false,
             peer_dependencies: false,
@@ -399,21 +403,19 @@ impl WorkspaceManifests {
         if root_name_hash != 0 && !lockfile.workspace_paths.contains(&root_name_hash) {
             lockfile
                 .workspace_paths
-                .put(root_name_hash, Semver::String::from(b"."))
-                .unwrap_or_oom();
+                .put(root_name_hash, Semver::String::from(b"."));
             let version = fetch_entry(manager, &WorkspaceTarget::root())
                 .root
                 .get(b"version");
             if let Some(version) = version.as_ref().and_then(|v| v.as_utf8_string_literal()) {
-                let version = lockfile.string_buf().append(version).unwrap_or_oom();
+                let version = lockfile.string_buf().append(version);
                 let parsed = Semver::Version::parse(
                     version.sliced(lockfile.buffers.string_bytes.as_slice()),
                 );
-                if parsed.valid && parsed.wildcard == Semver::query::token::Wildcard::None {
+                if parsed.is_valid() && parsed.wildcard == Semver::query::token::Wildcard::None {
                     lockfile
                         .workspace_versions
-                        .put(root_name_hash, parsed.version.min())
-                        .unwrap_or_oom();
+                        .put(root_name_hash, parsed.version.min());
                 }
             }
         }
@@ -489,7 +491,7 @@ pub(crate) fn relation_graph(
 ) -> WorkspaceGraph {
     let mut scratch = ScratchManifests::new();
     if let Err(err) = scratch.parse_root(manager, Features::main()) {
-        crash_for_filter(&mut scratch.log, pattern, err);
+        crash_for_filter(&scratch.log, pattern, err);
     }
 
     let mut parsed: Vec<(u32, Package)> = Vec::with_capacity(targets.len());
@@ -500,7 +502,7 @@ pub(crate) fn relation_graph(
         }
         match scratch.parse_member(manager, target) {
             Ok(pkg) => parsed.push((i as u32, pkg)),
-            Err(err) => crash_for_filter(&mut scratch.log, pattern, err),
+            Err(err) => crash_for_filter(&scratch.log, pattern, err),
         }
     }
 
@@ -560,13 +562,7 @@ pub fn selected_in_dependency_order(
     manager: &mut PackageManager,
     original_cwd: &[u8],
 ) -> Vec<Box<[u8]>> {
-    let targets = match super::add_remove_with_filter::select_targets(manager, original_cwd) {
-        Ok(targets) => targets,
-        Err(err) => {
-            Output::err_generic("failed to select workspaces: {}", (err.name(),));
-            Global::crash();
-        }
-    };
+    let targets = super::add_remove_with_filter::select_targets(manager, original_cwd);
     let pattern = manager.options.filter_patterns.first().copied();
     let graph = relation_graph(
         manager,
@@ -580,7 +576,7 @@ pub fn selected_in_dependency_order(
         .collect()
 }
 
-fn crash_for_filter(log: &mut bun_ast::Log, pattern: &[u8], err: crate::Error) -> ! {
+fn crash_for_filter(log: &bun_ast::Log, pattern: &[u8], err: crate::Error) -> ! {
     crash(
         log,
         err,
@@ -592,7 +588,7 @@ fn crash_for_filter(log: &mut bun_ast::Log, pattern: &[u8], err: crate::Error) -
 }
 
 /// If there are parse errors, they explain the failure. `what` and `err` are the fallback.
-fn crash(log: &mut bun_ast::Log, err: crate::Error, what: fmt::Arguments<'_>) -> ! {
+fn crash(log: &bun_ast::Log, err: crate::Error, what: fmt::Arguments<'_>) -> ! {
     if log.has_errors() {
         let _ = log.print(Output::error_writer());
     } else {

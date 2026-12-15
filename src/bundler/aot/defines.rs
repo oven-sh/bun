@@ -279,7 +279,7 @@ mod tests {
             arena,
             atoms,
         );
-        assert_eq!(log.errors, 0);
+        assert_eq!(log.errors.get(), 0);
         options
     }
 
@@ -417,7 +417,7 @@ mod tests {
     fn unusable_value_is_reported_and_left_out() {
         let session = Session::new();
         let atoms = Interner::new_in(&session);
-        let (options, log) = fold_configured(
+        let (options, mut log) = fold_configured(
             |options, scratch| {
                 let mut table = create_table(&[("LEVEL", "41")], &[], scratch);
                 let call = Expr::init(E::Call::default(), Loc::EMPTY);
@@ -425,17 +425,15 @@ mod tests {
                     value: call.data,
                     ..Default::default()
                 };
-                table
-                    .insert(b"config.BAD", unusable)
-                    .expect("the table grows");
+                table.insert(b"config.BAD", unusable);
                 options.define = table;
             },
             session.arena(),
             &atoms,
         );
-        assert_eq!(log.errors, 1);
+        assert_eq!(log.errors.get(), 1);
         assert_eq!(
-            &*log.msgs[0].data.text,
+            &*log.msgs.get_mut()[0].data.text,
             b"the --define value of \"config.BAD\" is not a plain value"
         );
         let config = DefineRoot::Global(atoms.intern(b"config"));
@@ -452,7 +450,7 @@ mod tests {
             |options, _| {
                 let mut flags = StringSet::new();
                 for name in [&b"SECOND"[..], b"FIRST"] {
-                    flags.insert(name).expect("the set grows");
+                    flags.insert(name);
                 }
                 options.bundler_feature_flags = Some(Box::new(flags));
             },

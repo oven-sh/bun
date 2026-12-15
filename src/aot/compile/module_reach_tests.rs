@@ -68,9 +68,7 @@ fn describe(files: &[(&str, &str)]) -> Vec<String> {
 fn describe_with_options(files: &[(&str, &str)], aot: AotOptions) -> Vec<String> {
     let settings = default_settings();
     let mut lines = with_loaded_build_and_options(files, &settings, aot, |build, loaded| {
-        let Ok(bound) = build.bind_modules(loaded) else {
-            panic!("the modules were not bound");
-        };
+        let bound = build.bind_modules(loaded);
         describe_project(loaded, &bound.projects.application)
     });
     lines.sort_by_key(|line| {
@@ -871,9 +869,7 @@ fn files_that_hand_a_value_of_a_json_file_on_run_for_whoever_reads_it() {
 
 fn describe_unused_classes(files: &[(&str, &str)]) -> Vec<String> {
     with_loaded_build(files, &default_settings(), |build, loaded| {
-        let Ok(bound) = build.bind_modules(loaded) else {
-            panic!("the modules were not bound");
-        };
+        let bound = build.bind_modules(loaded);
         let files = loaded.project(ProjectId::Application).loaded.files();
         let file = files.by_path.get(b"/project/main.mjs").unwrap();
         let hir = files.hir(file);
@@ -1076,9 +1072,7 @@ fn describe_checks(
     checks_what_is_written: bool,
 ) -> (Vec<String>, Option<(String, String)>) {
     with_loaded_build(files, &default_settings(), |build, loaded| {
-        let Ok(mut bound) = build.bind_modules(loaded) else {
-            panic!("the modules were not bound");
-        };
+        let mut bound = build.bind_modules(loaded);
         let graph = &mut bound.projects.application.graph;
         if checks_what_is_written {
             graph.check_every_written_importer();
@@ -1135,9 +1129,7 @@ fn check_of_a_copy_that_nothing_stores_is_found() {
 
 fn describe_imports(files: &[(&str, &str)]) -> Vec<String> {
     with_loaded_build(files, &default_settings(), |build, loaded| {
-        let Ok(bound) = build.bind_modules(loaded) else {
-            panic!("the modules were not bound");
-        };
+        let bound = build.bind_modules(loaded);
         let graph = &bound.projects.application.graph;
         let files = loaded.project(ProjectId::Application).loaded.files();
         let name_of = |file: FileId| {
@@ -1150,7 +1142,7 @@ fn describe_imports(files: &[(&str, &str)]) -> Vec<String> {
         let mut lines = Vec::new();
         for &file in graph.record_files() {
             let imports = graph.requests(file).iter();
-            let imports = imports.filter(|it| it.kind == ModuleRequestKind::Import);
+            let imports = imports.filter(|it| it.kind() == ModuleRequestKind::Import);
             let names: Vec<String> = imports
                 .filter_map(|it| match it.target {
                     ModuleRef::File(target) => Some(name_of(target)),
@@ -1177,7 +1169,10 @@ const UNREAD_NAME_OF_AN_INDEX: [(&str, &str); 5] = [
         "p/index.mjs",
         "export * from './owner.cjs'; export { w } from './owner.cjs';",
     ),
-    ("p/owner.cjs", "module.exports = { w: 1, z: 2 };"),
+    (
+        "p/owner.cjs",
+        "console.log(); module.exports = { w: 1, z: 2 };",
+    ),
 ];
 
 #[test]
@@ -1189,6 +1184,16 @@ fn unread_import_stays_where_the_link_looks_its_name_up() {
             "p/index.mjs: p/owner.cjs",
             "page.mjs: p/index.mjs"
         ]
+    );
+}
+
+#[test]
+fn unread_import_goes_where_its_name_is_always_there() {
+    let mut files = UNREAD_NAME_OF_AN_INDEX;
+    files[4].1 = "module.exports = { w: 1, z: 2 };";
+    assert_eq!(
+        describe_imports(&files),
+        ["main.mjs: page.mjs", "p/index.mjs: p/owner.cjs"]
     );
 }
 

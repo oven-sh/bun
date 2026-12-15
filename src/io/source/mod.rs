@@ -249,6 +249,12 @@ impl WriteSource {
         }
     }
 
+    pub(crate) fn shutdown_pipe(&self) {
+        if let Source::Pipe(pipe) = &self.0 {
+            pipe.shutdown();
+        }
+    }
+
     /// Like `write`, but returns `buffer` and reports no event if the write completed synchronously.
     pub(crate) fn try_write(&self, buffer: Vec<u8>) -> sys::Result<Option<Vec<u8>>> {
         match &self.0 {

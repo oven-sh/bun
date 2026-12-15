@@ -286,23 +286,18 @@ pub(crate) fn append_mapping_to_buffer(
         ),
     ];
 
-    // Count exactly how many bytes we need to write
-    let total_len =
-        vlqs[0].len as usize + vlqs[1].len as usize + vlqs[2].len as usize + vlqs[3].len as usize;
-
-    // Instead of updating .len 5 times, we only need to update it once.
-    buffer
-        .grow_if_needed(total_len + needs_comma as usize)
-        .expect("unreachable");
-    bun_core::vec::append_with(&mut buffer.list, usize::MAX, |mut out| {
-        // Put commas in between mappings
-        if needs_comma {
-            out.append(b",");
-        }
-        for item in &vlqs {
-            out.append(item.slice());
-        }
-    });
+    // More than a comma and four of the longest take.
+    const ROOM: usize = 4 * size_of::<VLQ>();
+    let start = buffer.list.len();
+    buffer.list.extend_from_slice(&[b','; ROOM]);
+    let room = &mut buffer.list[start..][..ROOM];
+    let mut len = usize::from(needs_comma);
+    for item in &vlqs {
+        let bytes = item.padded();
+        room[len..len + bytes.len()].copy_from_slice(bytes);
+        len += usize::from(item.len);
+    }
+    buffer.list.truncate(start + len);
 }
 
 /// https://github.com/getsentry/rfcs/blob/main/text/0081-sourcemap-debugid.md
@@ -691,15 +686,12 @@ impl SourceMapPieces {
         SourceMapPieces::default()
     }
 
-    pub fn finalize(
-        &mut self,
-        shifts_: &[SourceMapShifts],
-    ) -> Result<Box<[u8]>, bun_alloc::AllocError> {
+    pub fn finalize(&mut self, shifts_: &[SourceMapShifts]) -> Box<[u8]> {
         // Nothing to splice: avoid re-joining (and re-allocating) the entire
         // source-map JSON when there are no mappings or suffix to merge in.
         if self.mappings.is_empty() && self.suffix.is_empty() {
             debug_assert!(self.prefix.first() == Some(&b'{')); // invalid json
-            return Ok(core::mem::take(&mut self.prefix).into_boxed_slice());
+            return core::mem::take(&mut self.prefix).into_boxed_slice();
         }
 
         let mut shifts = shifts_;
@@ -782,9 +774,9 @@ impl SourceMapPieces {
 
         j.push_static(&mappings[start_of_run..]);
 
-        let str = j.done_with_end(&self.suffix)?;
+        let str = j.done_with_end(&self.suffix);
         debug_assert!(str[0] == b'{'); // invalid json
-        Ok(str)
+        str
     }
 }
 
@@ -853,7 +845,7 @@ pub(crate) fn parse_json(source: &[u8], hint: ParseUrlResultHint) -> crate::Resu
     use std::sync::Arc;
 
     let json_src = bun_ast::Source::init_path_string("sourcemap.json", source);
-    let mut log = bun_ast::Log::init();
+    let log = bun_ast::Log::init();
     // `defer log.deinit()` → Drop
 
     // the allocator given to the JS parser is not respected for all parts
@@ -863,7 +855,7 @@ pub(crate) fn parse_json(source: &[u8], hint: ParseUrlResultHint) -> crate::Resu
     bun_ast::initialize_store();
     let _store_scope = DataStoreScope::new();
     bun_core::scoped_log!(SourceMapLog, "parse (JSON, {} bytes)", source.len());
-    let parsed = match bun_parsers::json::ParsedJson::parse_json(&json_src, &mut log) {
+    let parsed = match bun_parsers::json::ParsedJson::parse_json(&json_src, &log) {
         Ok(p) => p,
         Err(_) => return Err(crate::Error::InvalidJSON),
     };
@@ -965,7 +957,7 @@ pub(crate) fn parse_json(source: &[u8], hint: ParseUrlResultHint) -> crate::Resu
                             names_list.push(bun_semver::String::init_append_if_needed(
                                 &mut names_buffer,
                                 str,
-                            )?);
+                            ));
                         }
 
                         map_data.mappings.names = names_list.into_boxed_slice();
@@ -976,7 +968,7 @@ pub(crate) fn parse_json(source: &[u8], hint: ParseUrlResultHint) -> crate::Resu
         }
 
         let mut psm = map_data;
-        psm.external_source_names = source_paths_slice.unwrap();
+        psm.external_source_names = source_paths_slice.unwrap().into_boxed_slice();
         Some(Arc::new(psm))
     } else {
         None
@@ -1038,7 +1030,7 @@ pub fn append_source_map_chunk<'a>(
     prev_end_state_: SourceMapState,
     start_state_: SourceMapState,
     source_map_: &'a [u8],
-) -> crate::Result<()> {
+) {
     let mut prev_end_state = prev_end_state_;
     let mut start_state = start_state_;
     // Handle line breaks in between this mapping and the previous one
@@ -1046,7 +1038,7 @@ pub fn append_source_map_chunk<'a>(
         j.push_owned(bun_core::strings::repeating_alloc(
             usize::try_from(start_state.generated_line).expect("int cast"),
             b';',
-        )?);
+        ));
         prev_end_state.generated_column = 0;
     }
 
@@ -1091,7 +1083,6 @@ pub fn append_source_map_chunk<'a>(
 
     // Then append everything after that without modification.
     j.push_static(source_map);
-    Ok(())
 }
 
 /// Always returns UTF-8.

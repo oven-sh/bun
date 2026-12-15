@@ -31,7 +31,7 @@ export function canWriteProgram(bun: string, env: Record<string, string | undefi
   }
 }
 
-/** Why no script of this folder can be started with these, in words for whoever reads the log. `unsupported`: why that Bun has no compiler. */
+/** Why no script of this folder can be started with these, in words for whoever reads the log. `unsupported`: why that Bun refuses `--aot`. */
 export const whyNoScriptStarts = (
   bun: string,
   unsupported: string | undefined,

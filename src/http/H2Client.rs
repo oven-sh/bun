@@ -6,7 +6,7 @@
 //! SETTINGS — and a map of active `Stream`s, each bound to one `HTTPClient`.
 //! Response frames are parsed into per-stream buffers and then handed to the
 //! same `Response` / `handleResponseBody` machinery the HTTP/1.1
-//! path uses, so redirects, decompression and the result callback are shared.
+//! path uses, so redirects, decompression and result delivery are shared.
 
 use core::sync::atomic::AtomicI32;
 
@@ -24,7 +24,7 @@ pub(crate) const LOCAL_MAX_HEADER_LIST_SIZE: u32 = 256 * 1024;
 
 /// CONTINUATION frames allowed per header block. Matches nghttp2's
 /// `NGHTTP2_DEFAULT_MAX_CONTINUATIONS` (CVE-2024-28182).
-pub(crate) const LOCAL_MAX_CONTINUATIONS: u8 = 8;
+pub(crate) const LOCAL_MAX_CONTINUATIONS: u32 = 8;
 
 /// `write_buffer` high-water mark. `writeDataWindowed` stops queueing once the
 /// userland send buffer crosses this even if flow-control window remains, so a

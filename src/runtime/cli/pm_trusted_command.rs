@@ -29,7 +29,7 @@ type TrustedDependenciesSet =
 /// Trust comes from what the package.json files say now, like for an install. Returns what the
 /// lockfile had recorded.
 pub(crate) fn read_trusted_dependencies(pm: &mut PackageManager) -> Option<TrustedDependenciesSet> {
-    let log = pm.log_mut();
+    let log = pm.log;
     match pm
         .lockfile
         .read_trusted_dependencies_from_manifests(&mut pm.workspace_package_json_cache, log)
@@ -101,7 +101,7 @@ impl Blocked {
 
         let mut scripts = packages.items_scripts()[package_id];
         // Pass `true` to get the scripts that will run once the package is trusted.
-        match scripts.get_list(pm.log_mut(), folder, alias, resolution, true) {
+        match scripts.get_list(pm.log, folder, alias, resolution, true) {
             Ok(list) => Ok(list.filter(|list| list.total > 0)),
             Err(bun_install::Error::Sys(bun_errno::SystemErrno::ENOENT)) => Ok(None),
             Err(e) => Err(e.into()),
@@ -167,7 +167,7 @@ impl Blocked {
 
         let mut tree_iterator =
             tree::Iterator::<{ tree::IteratorPathStyle::NodeModules }>::init(lockfile);
-        while let Some(node_modules) = tree_iterator.next(None) {
+        while let Some(node_modules) = tree_iterator.next() {
             let mut path = top_level_dir.push_scoped(node_modules.relative_path);
             if !bun_sys::exists_z(&path) {
                 continue;
@@ -262,7 +262,7 @@ impl Blocked {
 pub(crate) struct DefaultTrustedCommand;
 
 impl DefaultTrustedCommand {
-    pub(crate) fn exec() -> crate::Result<()> {
+    pub(crate) fn exec() {
         Output::print(format_args!(
             "Default trusted dependencies ({}):\n",
             DEFAULT_TRUSTED_DEPENDENCIES_LIST.len()
@@ -270,8 +270,6 @@ impl DefaultTrustedCommand {
         for name in DEFAULT_TRUSTED_DEPENDENCIES_LIST.iter() {
             bun_core::pretty!(" <d>-<r> {}\n", bstr::BStr::new(name));
         }
-
-        Ok(())
     }
 }
 
@@ -289,7 +287,7 @@ impl UntrustedCommand {
         let load_lockfile = pm.load_lockfile_from_cwd::<true>();
         PackageManagerCommand::handle_load_lockfile_errors_for(&load_lockfile, log_level, "list");
         let linker = load_lockfile.node_linker(&pm.lockfile, pm.options.node_linker);
-        update_lockfile_if_needed(pm, &load_lockfile)?;
+        update_lockfile_if_needed(pm, &load_lockfile);
 
         read_trusted_dependencies(pm);
 
@@ -433,7 +431,7 @@ impl TrustCommand {
         let load_lockfile = pm.load_lockfile_from_cwd::<true>();
         PackageManagerCommand::handle_load_lockfile_errors_for(&load_lockfile, log_level, "trust");
         let linker = load_lockfile.node_linker(&pm.lockfile, pm.options.node_linker);
-        update_lockfile_if_needed(pm, &load_lockfile)?;
+        update_lockfile_if_needed(pm, &load_lockfile);
         let recorded = read_trusted_dependencies(pm);
 
         let mut blocked = Blocked::find_all(pm, linker)?;
@@ -456,15 +454,15 @@ impl TrustCommand {
             let (alias, trusted_name) = info.names(lockfile);
             if !trust_all && !named(trusted_name) {
                 if trusted_name != alias && named(alias) {
-                    aliased_args.put(alias, Box::<[u8]>::from(trusted_name))?;
+                    aliased_args.put(alias, Box::<[u8]>::from(trusted_name));
                 }
                 continue;
             }
             if !info.can_trust(lockfile) {
-                undeclared_args.put(trusted_name, ())?;
+                undeclared_args.put(trusted_name, ());
                 continue;
             }
-            package_names_to_add.put(trusted_name, ())?;
+            package_names_to_add.put(trusted_name, ());
             if info.in_global_store {
                 info.action = Action::Defer;
             } else {
@@ -581,20 +579,16 @@ impl TrustCommand {
         );
 
         let bump = Bump::new();
-        // SAFETY: `ctx.log` set by `Command::init`, non-null for the command.
-        let mut package_json: bun_ast::Expr = match bun_parsers::json::parse_utf8(
-            &package_json_source,
-            unsafe { ctx.log_mut() },
-            &bump,
-        ) {
-            Ok(v) => v,
-            Err(err) => {
-                let _ = ctx.log_ref().print(Output::error_writer());
+        let mut package_json: bun_ast::Expr =
+            match bun_parsers::json::parse_utf8(&package_json_source, ctx.log, &bump) {
+                Ok(v) => v,
+                Err(err) => {
+                    let _ = ctx.log.print(Output::error_writer());
 
-                Output::err_generic("failed to parse package.json: {s}", (err.name(),));
-                Global::crash();
-            }
-        };
+                    Output::err_generic("failed to parse package.json: {s}", (err.name(),));
+                    Global::crash();
+                }
+            };
 
         let mut total_scripts_ran: usize = 0;
         let mut total_packages_with_scripts: usize = 0;
@@ -619,7 +613,7 @@ impl TrustCommand {
                         bun_semver::string::Builder::string_hash(trusted_name)
                             as install::TruncatedPackageNameHash,
                         Box::<[u8]>::from(trusted_name),
-                    )?;
+                    );
                 }
             }
             info.print(
@@ -635,7 +629,7 @@ impl TrustCommand {
         PackageJSONEditor::edit_trusted_dependencies(
             &mut package_json,
             package_names_to_add.keys_mut(),
-        )?;
+        );
 
         if total_scripts_ran > 0 {
             pm.lockfile.trusted_dependencies = Some(ran);
@@ -646,8 +640,7 @@ impl TrustCommand {
         buffer_writer.buffer.list.reserve(
             (package_json_contents.len() + 1).saturating_sub(buffer_writer.buffer.list.len()),
         );
-        buffer_writer.append_newline = !package_json_contents.is_empty()
-            && package_json_contents[package_json_contents.len() - 1] == b'\n';
+        buffer_writer.append_newline = package_json_contents.last() == Some(&b'\n');
         let mut package_json_writer = bun_js_printer::BufferPrinter::init(buffer_writer);
 
         if let Err(err) = bun_js_printer::print_json(

@@ -8,17 +8,15 @@
 import * as numeric from "_util/numeric.ts";
 import { gc as bunGC, sleepSync, spawnSync, unsafe, which } from "bun";
 import { generateHeapSnapshotForDebugging, heapStats } from "bun:jsc";
-import { beforeAll, describe, expect, test } from "bun:test";
+import { afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { execSync } from "child_process";
 import { readdir, writeFile } from "fs/promises";
 import fs, { closeSync, openSync } from "node:fs";
 import os from "node:os";
-import { dirname, isAbsolute, join, sep } from "path";
+import { delimiter, dirname, isAbsolute, join, sep } from "path";
 import { locksEnvironment } from "./aot/hardened";
 import { ownTemporaryFolder } from "./aot/harness/temporary-folders";
 import { temporaryFolderThatInstalls } from "./aot/harness/without-installing-packages";
-
-export const BREAKING_CHANGES_BUN_1_2 = false;
 
 export const isMacOS = process.platform === "darwin";
 export const isLinux = process.platform === "linux";
@@ -54,7 +52,6 @@ export const libcFamily: "glibc" | "musl" =
 export const isMusl = isLinux && libcFamily === "musl";
 export const isGlibc = isLinux && libcFamily === "glibc";
 export const isBuildKite = process.env.BUILDKITE === "true";
-export const isVerbose = process.env.DEBUG === "1";
 
 // Use these to mark a test as flaky or broken.
 // This will help us keep track of these tests.
@@ -260,7 +257,33 @@ export function nodeExeAtLeast(version: string): string | null {
   }
 }
 
+let openProcess: ((access: number, inherit: number, pid: number) => bigint) | undefined;
+
+/**
+ * For processes that are running now, and that the test signals or asks for after they may have ended. Windows gives the
+ * pid to another process as soon as no handle to the old one is open. This opens one, for the life of this process.
+ */
+export function reservePids(...pids: number[]) {
+  if (!isWindows) return;
+  openProcess ??= require("bun:ffi").dlopen("kernel32.dll", {
+    OpenProcess: { args: ["u32", "i32", "u32"], returns: "i64" },
+  }).symbols.OpenProcess;
+  for (const pid of pids) {
+    if (!openProcess!(0x100000 /* SYNCHRONIZE */, 0, pid)) throw new Error(`Process ${pid} is gone`);
+  }
+}
+
 let abiMatchingNode: Promise<string> | undefined;
+
+/**
+ * PATH with git itself in front. The `git` on the PATH of Windows is a launcher, and on CI a shim of Scoop's starts the
+ * launcher: three processes for each command.
+ */
+export function pathWithGit(): string | undefined {
+  if (!isWindows || !which("git")) return bunEnv.PATH;
+  const { stdout } = spawnSync({ cmd: ["git", "--exec-path"], env: bunEnv });
+  return stdout.toString().trim() + delimiter + bunEnv.PATH;
+}
 
 /**
  * Path to a Node.js executable whose native-addon ABI (NODE_MODULE_VERSION,
@@ -1491,9 +1514,27 @@ export function toBeWorkspaceLink(actual: any, expectedLinkPath: string) {
   return { pass, message };
 }
 
+function listFDs(): string[] {
+  if (isMacOS) return fs.readdirSync("/dev/fd");
+  // Not what another thread has open for a moment: libc asks /sys how many processors there are.
+  const open = new Set(
+    fs.readdirSync("/proc/self/fd").filter(fd => {
+      try {
+        return !fs.readlinkSync(`/proc/self/fd/${fd}`).startsWith("/sys/");
+      } catch {
+        return false;
+      }
+    }),
+  );
+  // That of the listing itself, so that getMaxFD() sees the gaps fill up.
+  let lowestFree = 0;
+  while (open.has(String(lowestFree))) lowestFree++;
+  return [...open, String(lowestFree)];
+}
+
 export function getFDCount(): number {
   if (isMacOS || isLinux) {
-    return fs.readdirSync(isMacOS ? "/dev/fd" : "/proc/self/fd").length;
+    return listFDs().length;
   }
 
   const maxFD = openSync("/dev/null", "r");
@@ -1505,7 +1546,7 @@ export function getMaxFD(): number {
   if (isMacOS || isLinux) {
     let max = -1;
     // https://github.com/python/cpython/commit/e21a7a976a7e3368dc1eba0895e15c47cb06c810
-    for (let entry of fs.readdirSync(isMacOS ? "/dev/fd" : "/proc/self/fd")) {
+    for (let entry of listFDs()) {
       const fd = parseInt(entry.trim(), 10);
       if (Number.isSafeInteger(fd) && fd >= 0) {
         max = Math.max(max, fd);
@@ -2203,6 +2244,23 @@ export function forceGuardMalloc(env) {
 }
 
 /**
+ * Inside a `describe.concurrent`: no more than `count` of its tests are under way. A test takes its slot in
+ * `beforeEach`, where its own timeout is not running yet.
+ */
+export function testsAtOnce(count: number): void {
+  const waiting: (() => void)[] = [];
+  beforeEach(async () => {
+    if (count > 0) count--;
+    else await new Promise<void>(resolve => waiting.push(resolve));
+  }, Infinity);
+  afterEach(() => {
+    const next = waiting.shift();
+    if (next) next();
+    else count++;
+  });
+}
+
+/**
  * Gets a secret from the environment.
  *
  * In Buildkite, secrets must be retrieved using the `buildkite-agent secret get` command
@@ -2282,10 +2340,12 @@ export function waitForFileToExist(path: string, interval_ms: number) {
 /** Linux only. `state` is the third field of `/proc/<pid>/task/<tid>/stat`: "T" is stopped, "Z" is a zombie. */
 export async function untilEveryThreadIs(state: string, pid: number) {
   const states = () =>
-    fs.readdirSync(`/proc/${pid}/task`).map(tid => {
+    fs.readdirSync(`/proc/${pid}/task`).map((tid, _, listed) => {
       try {
         const stat = fs.readFileSync(`/proc/${pid}/task/${tid}/stat`, "utf8");
-        return stat[stat.lastIndexOf(")") + 2];
+        const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+        // The listing ends early at a thread that goes away meanwhile.
+        return Number(fields[17]) === listed.length ? fields[0] : "?";
       } catch {
         return "X";
       }
@@ -2387,7 +2447,7 @@ export async function hostedGitRepository(cloneUrls: string[], files: Record<str
     return stdout.trim();
   };
   await git("-c", "init.defaultBranch=main", "init", "--quiet");
-  await git("add", "-A");
+  await git("add", "-A", "--force");
   await git("-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "init");
   const key = `url.${Bun.pathToFileURL(String(dir)).href}.insteadOf`;
   const config: Record<string, string> = { GIT_ALLOW_PROTOCOL: "file", GIT_CONFIG_COUNT: `${cloneUrls.length}` };
@@ -2532,7 +2592,6 @@ export function normalizeBunSnapshot(snapshot: string, optionalDir?: string) {
       // This needs to come before the other version replacements
       .replace(/Bun v[\d.]+(?:-[\w.]+)?(?:\+[\w]+)?(?:\s+\([^)]+\))?/g, "Bun v<bun-version>")
       .replaceAll(Bun.version_with_sha, "<version> (<revision>)")
-      .replaceAll(Bun.version, "<bun-version>")
       .replaceAll(Bun.revision, "<revision>")
       .trim()
   );
@@ -2828,4 +2887,39 @@ export function integersThatNeedRounding(): [string, bigint][] {
   add("0x", Buffer.alloc(100, "0").toString() + "b3c8bf81fdf2247");
   add("0x", "b3c8_bf81_fdf2_247");
   return cases;
+}
+
+/**
+ * For what a timeout of `node:vm` does to a callback. `run` spawns a script that starts with `prelude`, in which
+ * `withTimeout(f)` calls `f` and prints the code of the error, and `hang()` waits for the timeout.
+ * A timeout that comes before `hang()` proves nothing, so `run` is called again with a longer one.
+ */
+export async function withVmTimeout<T extends { exitCode: number }>(run: (prelude: string) => Promise<T>): Promise<T> {
+  const tooEarly = 75;
+  for (let timeout = 100; ; timeout *= 4) {
+    const result = await run(`
+      const vm = require("node:vm");
+      let deadline, hangs;
+      const withTimeout = f => {
+        const [script, context] = [new vm.Script("f()"), vm.createContext({ f })];
+        [deadline, hangs] = [performance.now() + ${timeout}, false];
+        try {
+          script.runInContext(context, { timeout: ${timeout} });
+        } catch (error) {
+          if (error.code !== "ERR_SCRIPT_EXECUTION_TIMEOUT") throw error;
+          if (!hangs) process.exit(${tooEarly});
+          console.log(error.code);
+        } finally {
+          deadline = undefined;
+        }
+      };
+      const hang = () => {
+        if (deadline === undefined) throw new Error("hang() outside of withTimeout()");
+        if (performance.now() >= deadline) process.exit(${tooEarly});
+        hangs = true;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+      };
+    `);
+    if (result.exitCode !== tooEarly || timeout > 5000) return result;
+  }
 }

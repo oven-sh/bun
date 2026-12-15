@@ -77,6 +77,9 @@ fn write_stmt(w: &mut impl Write, s: &Stmt<'_>) -> fmt::Result {
 }
 
 fn write_expr(w: &mut impl Write, e: &Expr<'_>) -> fmt::Result {
+    if !bun_core::StackCheck::init().is_safe_to_recurse() {
+        return Err(fmt::Error);
+    }
     // union(enum) → {"tag":payload}
     match e {
         Expr::Assign(a) => {

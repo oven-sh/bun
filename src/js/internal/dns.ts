@@ -24,6 +24,7 @@ const internalErrorName: (err: number) => string = $bindgen("node_util_binding.b
 const getRuntimeDefaultResultOrderOption = $bindgen("dns_internals.bind.ts", "getRuntimeDefaultResultOrderOption");
 const globalChannel = $bindgen("dns_internals.bind.ts", "globalChannel");
 const preferAsyncStack = $bindgen("dns_internals.bind.ts", "preferAsyncStack");
+const setConnectResultOrder = $bindgen("dns_internals.bind.ts", "setConnectResultOrder");
 
 type Callback = (this: ReqWrap, err: Error | null, result?: any, second?: any) => void;
 type Query = (this: ResolverBase, name: string, ...args: any[]) => unknown;
@@ -258,6 +259,8 @@ let dnsOrder: string | undefined;
 function setDefaultResultOrder(value: string) {
   validateOneOf(value, "dnsOrder", validDnsOrders);
   dnsOrder = value;
+  // fetch() and Bun.connect() resolve through the native DNS cache, not dns.lookup(). No-op in a Worker.
+  setConnectResultOrder(value);
 }
 
 function getDefaultResultOrder(): string {

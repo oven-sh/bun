@@ -1,12 +1,12 @@
 use crate::lockfile::package::PackageColumns as _;
 use core::sync::atomic::Ordering;
-use std::io::Write as _;
 
 use bstr::BStr;
 
 use bun_collections::ArrayHashMap;
 use bun_core::fmt::PathSep;
-use bun_core::{Output, ZBox, fmt as bun_fmt, handle_oom};
+use bun_core::fmt::PushFmt as _;
+use bun_core::{Output, ZBox, fmt as bun_fmt};
 use bun_core::{ZStr, strings};
 use bun_paths::{EnvPath, Path};
 use bun_semver::string::Builder as SemverStringBuilder;
@@ -21,38 +21,41 @@ use crate::lifecycle_script_runner::{
     InstallCtx, LifecycleScriptSubprocess as RealLifecycleScriptSubprocess,
 };
 use crate::lockfile_real::package::scripts::List as ScriptsList;
-use crate::resolution_real::Tag as ResolutionTag;
+use crate::resolution_real::{Kind as ResolutionKind, Tag as ResolutionTag};
 use bun_install::lockfile::{Lockfile, Package};
 use bun_install::{Behavior, PackageID, PackageManager, PreinstallState, invalid_package_id};
 
-impl PackageManager {
-    pub(crate) fn ensure_preinstall_state_list_capacity(&mut self, count: usize) {
-        if self.preinstall_state.len() >= count {
+/// Indexed by package id.
+#[derive(Default)]
+pub(crate) struct PreinstallStates(pub(crate) Vec<PreinstallState>);
+
+impl PreinstallStates {
+    pub(crate) fn ensure_len(&mut self, count: usize) {
+        if self.0.len() >= count {
             return;
         }
 
-        self.preinstall_state
-            .reserve(count - self.preinstall_state.len());
-        self.preinstall_state
-            .resize(self.preinstall_state.capacity(), PreinstallState::Unknown);
+        self.0.reserve(count - self.0.len());
+        self.0.resize(self.0.capacity(), PreinstallState::Unknown);
     }
 
-    /// A separate `lockfile` parameter would only feed `lockfile.packages.len` into
-    /// `ensurePreinstallStateListCapacity`. Every caller passes
-    /// `self.lockfile` (or an alias of it), which would alias `&mut self`;
-    /// `self.lockfile` is read directly instead to keep
-    /// borrowck happy.
+    pub(crate) fn set(&mut self, lockfile: &Lockfile, id: PackageID, value: PreinstallState) {
+        self.ensure_len(lockfile.packages.len());
+        self.0[id as usize] = value;
+    }
+
+    pub(crate) fn get(&self, id: PackageID) -> PreinstallState {
+        (self.0.get(id as usize).copied()).unwrap_or(PreinstallState::Unknown)
+    }
+}
+
+impl PackageManager {
     pub(crate) fn set_preinstall_state(&mut self, package_id: PackageID, value: PreinstallState) {
-        let count = self.lockfile.packages.len();
-        self.ensure_preinstall_state_list_capacity(count);
-        self.preinstall_state[package_id as usize] = value;
+        self.preinstall_state.set(&self.lockfile, package_id, value);
     }
 
     pub(crate) fn get_preinstall_state(&self, package_id: PackageID) -> PreinstallState {
-        if (package_id as usize) >= self.preinstall_state.len() {
-            return PreinstallState::Unknown;
-        }
-        self.preinstall_state[package_id as usize]
+        self.preinstall_state.get(package_id)
     }
 
     /// A separate `lockfile` parameter would always be `manager.lockfile` at every call
@@ -91,8 +94,7 @@ impl PackageManager {
                         break 'brk None;
                     }
                     let mut name_and_version: Vec<u8> = Vec::new();
-                    write!(
-                        &mut name_and_version,
+                    name_and_version.push_fmt(format_args!(
                         "{}@{}",
                         BStr::new(
                             pkg.name
@@ -102,8 +104,7 @@ impl PackageManager {
                             self.lockfile.buffers.string_bytes.as_slice(),
                             PathSep::Posix
                         ),
-                    )
-                    .expect("unreachable");
+                    ));
                     let name_and_version_hash = SemverStringBuilder::string_hash(&name_and_version);
                     let Some(patched_dep) = self
                         .lockfile
@@ -113,32 +114,26 @@ impl PackageManager {
                     else {
                         break 'brk None;
                     };
-                    // `*out_name_and_version_hash` is set on every exit path after this point.
-                    if patched_dep.patchfile_hash_is_null {
-                        *out_name_and_version_hash = Some(name_and_version_hash);
+                    *out_name_and_version_hash = Some(name_and_version_hash);
+                    let Some(patchfile_hash) = patched_dep.patchfile_hash() else {
                         self.set_preinstall_state(pkg.meta.id, PreinstallState::CalcPatchHash);
                         return PreinstallState::CalcPatchHash;
-                    }
-                    *out_patchfile_hash = Some(patched_dep.patchfile_hash().unwrap());
-                    *out_name_and_version_hash = Some(name_and_version_hash);
-                    break 'brk Some(patched_dep.patchfile_hash().unwrap());
+                    };
+                    *out_patchfile_hash = Some(patchfile_hash);
+                    break 'brk Some(patchfile_hash);
                 };
 
                 let mut buf = bun_paths::path_buffer_pool::get();
-                let folder_path: &ZStr = match pkg.resolution.tag {
-                    ResolutionTag::Git => directories::cached_git_folder_name_print_auto(
-                        self,
-                        &mut buf,
-                        pkg.resolution.git(),
-                        patch_hash,
+                let folder_path: &ZStr = match pkg.resolution.kind() {
+                    ResolutionKind::Git(git) => directories::cached_git_folder_name_print_auto(
+                        self, &mut buf, git, patch_hash,
                     ),
-                    ResolutionTag::Github => directories::cached_github_folder_name_print_auto(
-                        self,
-                        &mut buf,
-                        pkg.resolution.github(),
-                        patch_hash,
-                    ),
-                    ResolutionTag::Npm => {
+                    ResolutionKind::Github(github) => {
+                        directories::cached_github_folder_name_print_auto(
+                            self, &mut buf, github, patch_hash,
+                        )
+                    }
+                    ResolutionKind::Npm(npm) => {
                         let name = pkg
                             .name
                             .slice(self.lockfile.buffers.string_bytes.as_slice());
@@ -146,11 +141,11 @@ impl PackageManager {
                             self,
                             &mut buf,
                             name,
-                            pkg.resolution.npm().version,
+                            npm.version,
                             patch_hash,
                         )
                     }
-                    ResolutionTag::LocalTarball | ResolutionTag::RemoteTarball => {
+                    ResolutionKind::LocalTarball(_) | ResolutionKind::RemoteTarball(_) => {
                         directories::cached_tarball_folder_name(
                             self,
                             &mut buf,
@@ -324,7 +319,7 @@ impl PackageManager {
         if cwd.len() + "/node_modules/.bin".len() >= bun_paths::MAX_PATH_BYTES {
             return Err(crate::Error::Sys(bun_errno::SystemErrno::ENAMETOOLONG));
         }
-        self.configure_env_for_scripts()?;
+        self.configure_env_for_scripts();
 
         let mut script_env = self.env().map.clone_with_allocator()?;
 
@@ -334,13 +329,13 @@ impl PackageManager {
 
         let mut path = EnvPath::init_capacity(
             original_path.len() + 1 + b"node_modules/.bin".len() + cwd.len() + 1,
-        )?;
+        );
 
         // An untrusted package can link a `node` or `sh` into a shared `.bin`, so that directory is
         // searched last.
-        let mut env_path = EnvPath::init_capacity(original_path.len())?;
+        let mut env_path = EnvPath::init_capacity(original_path.len());
         if list.is_dependency {
-            append_path_without_ancestor_bins(&mut env_path, &original_path, cwd)?;
+            append_path_without_ancestor_bins(&mut env_path, &original_path, cwd);
         }
         crate::bin::link_conflicting_bins(
             &self.lockfile,
@@ -354,19 +349,19 @@ impl PackageManager {
         for (depth, dir) in bun_paths::ancestors(cwd).enumerate() {
             if depth > 0 && !strings::contains(dir, store_entry) {
                 if let Some(inherited) = inherited_path.take() {
-                    path.append(inherited)?;
+                    path.append(inherited);
                 }
             }
 
-            path.append(&Path::from_parts(&[dir, b"node_modules/.bin"]))?;
+            path.append(&Path::from_parts(&[dir, b"node_modules/.bin"]));
         }
 
         match inherited_path {
-            Some(inherited) => path.append(inherited)?,
+            Some(inherited) => path.append(inherited),
             None if list.is_dependency => {}
-            None => path.append(original_path.as_slice())?,
+            None => path.append(original_path.as_slice()),
         }
-        script_env.put(b"PATH", path.slice())?;
+        script_env.put(b"PATH", path.slice());
 
         put_npm_package_env(&mut script_env, cwd, &list.package_name)?;
 
@@ -439,8 +434,8 @@ fn put_npm_package_env(
         .retain(|key, _| !key.starts_with(b"npm_package_") && !key.starts_with(b"npm_lifecycle_"));
 
     let package_json_path = Path::join(&[package_dir, b"package.json"]);
-    script_env.put(b"npm_package_json", package_json_path.as_bytes())?;
-    script_env.put(b"npm_package_name", package_name)?;
+    script_env.put(b"npm_package_json", package_json_path.as_bytes());
+    script_env.put(b"npm_package_name", package_name);
 
     let Ok(json_buf) = Syscall::File::read_from(Syscall::Fd::cwd(), package_json_path.as_bytes())
     else {
@@ -448,11 +443,11 @@ fn put_npm_package_env(
     };
     let json_src =
         bun_ast::Source::init_path_string(package_json_path.as_bytes(), json_buf.as_slice());
-    let mut log = bun_ast::Log::init();
+    let log = bun_ast::Log::init();
 
     initialize_store();
 
-    let Ok(parsed) = bun_json::ParsedJson::parse_package_json(&json_src, &mut log) else {
+    let Ok(parsed) = bun_json::ParsedJson::parse_package_json(&json_src, &log) else {
         return Ok(());
     };
     let own: [(&[u8], &[u8]); 2] = [
@@ -462,7 +457,7 @@ fn put_npm_package_env(
     for (variable, property) in own {
         if let Some(value) = parsed.root.get(property) {
             if let Some(value) = value.as_utf8_string_literal() {
-                script_env.put(variable, value)?;
+                script_env.put(variable, value);
             }
         }
     }
@@ -470,25 +465,25 @@ fn put_npm_package_env(
         return Ok(());
     };
 
-    config.try_for_each_property(|key, _, value| match value.as_utf8_string_literal() {
-        Some(value) if !key.is_empty() && !value.is_empty() => {
-            script_env.put(&strings::concat(&[b"npm_package_config_", key]), value)
+    config.for_each_property(|key, _, value| {
+        if let Some(value) = value.as_utf8_string_literal()
+            && !key.is_empty()
+            && !value.is_empty()
+        {
+            script_env.put(&strings::concat(&[b"npm_package_config_", key]), value);
         }
-        _ => Ok(()),
-    })?;
+    });
     Ok(())
 }
 
 /// Rewrites the `node_modules/.bin` entries of `PATH` to their real paths. A script's `cwd` is a
 /// real path too, so `append_path_without_ancestor_bins` can then compare the two.
-pub(crate) fn resolve_bin_dirs_in_path(
-    env: &mut bun_dotenv::Loader,
-) -> Result<(), bun_alloc::AllocError> {
+pub(crate) fn resolve_bin_dirs_in_path(env: &mut bun_dotenv::Loader) {
     let bin = bun_paths::path_literal!("/node_modules/.bin").as_bytes();
     // On Windows, an entry may be written with either `\` or `/`.
     let spellings: [&[u8]; 2] = [bin, b"/node_modules/.bin"];
     let Some(inherited) = env.get(b"PATH") else {
-        return Ok(());
+        return;
     };
     let mut real_dir = bun_paths::path_buffer_pool::get();
     let mut path: Vec<u8> = Vec::with_capacity(inherited.len());
@@ -512,11 +507,7 @@ pub(crate) fn resolve_bin_dirs_in_path(
 }
 
 /// Without the `node_modules/.bin` of `cwd` and its ancestors that a `bun run` above put in front.
-fn append_path_without_ancestor_bins(
-    path: &mut EnvPath,
-    inherited: &[u8],
-    cwd: &[u8],
-) -> Result<(), bun_alloc::AllocError> {
+fn append_path_without_ancestor_bins(path: &mut EnvPath, inherited: &[u8], cwd: &[u8]) {
     let bin = bun_paths::path_literal!("/node_modules/.bin").as_bytes();
     for entry in strings::split(inherited, &[bun_paths::DELIMITER]) {
         let is_ancestor_bin = bun_paths::without_trailing_sep(entry)
@@ -526,10 +517,9 @@ fn append_path_without_ancestor_bins(
                     .is_some_and(|rest| rest.first().is_none_or(|&c| c == bun_paths::SEP))
             });
         if !is_ancestor_bin {
-            path.append(entry)?;
+            path.append(entry);
         }
     }
-    Ok(())
 }
 
 fn add_package_to_set(
@@ -537,7 +527,7 @@ fn add_package_to_set(
     lockfile: &Lockfile,
     package_id: PackageID,
 ) {
-    if handle_oom(set.get_or_put(package_id)).found_existing {
+    if set.insert(package_id, ()).is_some() {
         return;
     }
     let mut visited = vec![false; lockfile.packages.len()];
@@ -560,7 +550,7 @@ fn add_package_to_set(
                 lockfile.str(&lockfile.buffers.dependencies[dep_id as usize].name),
                 &lockfile.packages.items_resolution()[dep_package_id as usize],
             ) {
-                let _ = handle_oom(set.get_or_put(dep_package_id));
+                set.insert(dep_package_id, ());
             }
         }
     }

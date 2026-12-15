@@ -1,4 +1,4 @@
-import type { SSLMode } from "./options";
+import type { DefinedPostgresOrMySQLOptions, SSLMode } from "./options";
 import type { Query as QueryType } from "./query";
 import type { ArrayType, DatabaseAdapter, SQLArrayParameter, TransactionCommands } from "./shared";
 
@@ -45,7 +45,7 @@ export type NativeCreateConnection<ConnectionHandle> = (
   password: string,
   database: string,
   sslmode: SSLMode,
-  tls: Bun.TLSOptions | true | null, // true: an empty TLSOptions
+  tls: Bun.TLSOptions | null,
   query: string,
   path: string,
   onConnected: (err: Error | null, connection: ConnectionHandle) => void,
@@ -390,7 +390,7 @@ function tryOtherPassword(login: Login, err: Error | null, connection: Pick<Nati
  */
 async function createPooledConnectionHandle<ConnectionHandle extends NativeConnection>(
   adapter: BaseSQLAdapter<ConnectionHandle, any>,
-  options: Bun.SQL.__internal.DefinedPostgresOrMySQLOptions,
+  options: DefinedPostgresOrMySQLOptions,
   onConnected: (err: Error | null, connection: ConnectionHandle) => void,
   onClose: (err: Error | null) => void,
   onRetire: (() => void) | undefined,
@@ -445,7 +445,7 @@ async function createPooledConnectionHandle<ConnectionHandle extends NativeConne
       password,
       database || "",
       sslMode,
-      (tls || null) as Bun.TLSOptions | true | null,
+      (tls || null) as Bun.TLSOptions | null,
       query || "",
       path || "",
       onConnected,
@@ -486,7 +486,7 @@ abstract class BaseSQLAdapter<ConnectionHandle extends NativeConnection, QueryHa
   extends SQLDialect
   implements DatabaseAdapter<PooledConnection, ConnectionHandle, QueryHandle>
 {
-  public readonly connectionInfo: Bun.SQL.__internal.DefinedPostgresOrMySQLOptions;
+  public readonly connectionInfo: DefinedPostgresOrMySQLOptions;
   public readonly supportsReservedConnections = true;
 
   abstract readonly createNativeConnection: NativeCreateConnection<ConnectionHandle>;
@@ -566,7 +566,7 @@ abstract class BaseSQLAdapter<ConnectionHandle extends NativeConnection, QueryHa
     }
   }
 
-  constructor(connectionInfo: Bun.SQL.__internal.DefinedPostgresOrMySQLOptions) {
+  constructor(connectionInfo: DefinedPostgresOrMySQLOptions) {
     super();
     this.connectionInfo = connectionInfo;
     this.ownerGraphFrame = AsyncContextFrame.currentGraphFrame();

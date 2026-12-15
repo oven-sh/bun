@@ -12,8 +12,8 @@ use crate::dependency::Behavior;
 use crate::lockfile::package::PackageColumns as _;
 use crate::lockfile::{Lockfile, reachable};
 use crate::package_manager::Options::LogLevel;
-use crate::package_manager::UpdateTargetWorkspace;
 use crate::package_manager::workspace_selection::{self, RootSelection};
+use crate::package_manager::{Importer, UpdateTargetWorkspace};
 use crate::package_manager_real::command_line_arguments::UpdateGroups;
 use crate::package_manager_real::install_with_manager::loaded_lockfile_name;
 use crate::resolution::Tag as ResolutionTag;
@@ -103,11 +103,11 @@ impl UpdateScope<'_> {
             .filter(|&id| {
                 let tag = pkg_res[id].tag;
                 matches!(tag, ResolutionTag::Root | ResolutionTag::Workspace)
-                    && self.contains_workspace(
-                        tag == ResolutionTag::Root,
+                    && self.contains_workspace(Importer::new(
+                        tag,
                         name_hashes[id],
                         names[id].slice(buf),
-                    )
+                    ))
             })
             .map(|id| id as PackageID)
             .collect();
@@ -116,22 +116,17 @@ impl UpdateScope<'_> {
             lockfile,
             lockfile.buffers.resolutions.as_slice(),
             &roots,
-            false,
+            reachable::Skip::WorkspaceEdges,
             reachable::Options::all(0),
         )
     }
 
-    pub fn contains_workspace(
-        &self,
-        is_root: bool,
-        name_hash: PackageNameHash,
-        name: &[u8],
-    ) -> bool {
+    pub fn contains_workspace(&self, importer: Importer<'_>) -> bool {
         match self.targets {
-            Some(targets) => targets.iter().any(|t| t.matches(is_root, name_hash, name)),
-            None => match self.invoking {
-                None => is_root,
-                Some(hash) => !is_root && hash == name_hash,
+            Some(targets) => targets.iter().any(|t| t.matches(importer)),
+            None => match importer {
+                Importer::Root => self.invoking.is_none(),
+                Importer::Member { name_hash, .. } => self.invoking == Some(name_hash),
             },
         }
     }
@@ -139,11 +134,14 @@ impl UpdateScope<'_> {
     fn contains_package(&self, lockfile: &Lockfile, id: usize) -> bool {
         let tag = lockfile.packages.items_resolution()[id].tag;
         match tag {
-            ResolutionTag::Root | ResolutionTag::Workspace => self.contains_workspace(
-                tag == ResolutionTag::Root,
-                lockfile.packages.items_name_hash()[id],
-                lockfile.packages.items_name()[id].slice(lockfile.buffers.string_bytes.as_slice()),
-            ),
+            ResolutionTag::Root | ResolutionTag::Workspace => {
+                self.contains_workspace(Importer::new(
+                    tag,
+                    lockfile.packages.items_name_hash()[id],
+                    lockfile.packages.items_name()[id]
+                        .slice(lockfile.buffers.string_bytes.as_slice()),
+                ))
+            }
             // Packages appended after the walk (ids past its end) count as in scope.
             _ => {
                 !self.direct_only
@@ -206,9 +204,13 @@ fn is_pattern(arg: &[u8]) -> bool {
 
 struct Pattern {
     raw: &'static [u8],
-    negated: bool,
     glob: bun_glob::Prepared<&'static [u8]>,
-    hit: bool,
+    kind: PatternKind,
+}
+
+enum PatternKind {
+    Negated,
+    Positive { hit: bool },
 }
 
 impl Pattern {
@@ -221,9 +223,12 @@ impl Pattern {
         }
         Pattern {
             raw,
-            negated,
             glob: bun_glob::Prepared::new(glob),
-            hit: false,
+            kind: if negated {
+                PatternKind::Negated
+            } else {
+                PatternKind::Positive { hit: false }
+            },
         }
     }
 }
@@ -310,7 +315,7 @@ fn exit_on_lockfile_load_failure(manager: &mut PackageManager, subject: &[u8]) -
         crate::lockfile::LoadResult::NotFound => missing(silent, subject),
         crate::lockfile::LoadResult::Err(cause) => {
             if !silent {
-                cause.report(manager.log_mut());
+                cause.report(manager.log);
             }
             Global::exit(1);
         }
@@ -386,10 +391,12 @@ pub fn expand_positionals(manager: &mut PackageManager, original_cwd: &[u8], gro
         selected
             .ids
             .into_iter()
-            .map(|id| UpdateTargetWorkspace {
-                is_root: resolutions[id as usize].tag == ResolutionTag::Root,
-                name_hash: name_hashes[id as usize],
-                name: Box::from(names[id as usize].slice(buf)),
+            .map(|id| {
+                UpdateTargetWorkspace::from(Importer::new(
+                    resolutions[id as usize].tag,
+                    name_hashes[id as usize],
+                    names[id as usize].slice(buf),
+                ))
             })
             .collect()
     });
@@ -450,7 +457,9 @@ pub fn expand_positionals(manager: &mut PackageManager, original_cwd: &[u8], gro
                 }
                 let real = pkg_names[target as usize].slice(buf);
                 let alias = dep.name.slice(buf);
-                let mut positive_hit = patterns.iter().all(|p| p.negated);
+                let mut positive_hit = patterns
+                    .iter()
+                    .all(|p| matches!(p.kind, PatternKind::Negated));
                 let mut excluded = false;
                 for pattern in patterns.iter_mut() {
                     if !matches(&pattern.glob, real)
@@ -458,11 +467,12 @@ pub fn expand_positionals(manager: &mut PackageManager, original_cwd: &[u8], gro
                     {
                         continue;
                     }
-                    if pattern.negated {
-                        excluded = true;
-                    } else {
-                        pattern.hit = true;
-                        positive_hit = true;
+                    match &mut pattern.kind {
+                        PatternKind::Negated => excluded = true,
+                        PatternKind::Positive { hit } => {
+                            *hit = true;
+                            positive_hit = true;
+                        }
                     }
                 }
                 if positive_hit
@@ -479,7 +489,10 @@ pub fn expand_positionals(manager: &mut PackageManager, original_cwd: &[u8], gro
     }
 
     let mut failed = false;
-    for pattern in patterns.iter().filter(|p| !p.negated && !p.hit) {
+    for pattern in patterns
+        .iter()
+        .filter(|p| matches!(p.kind, PatternKind::Positive { hit: false }))
+    {
         failed = true;
         if !groups.is_default() {
             Output::err_generic(
@@ -529,7 +542,7 @@ pub fn expand_positionals(manager: &mut PackageManager, original_cwd: &[u8], gro
         Global::exit(0);
     }
 
-    index_sort::sort_vec_unstable_by(&mut names, |a, b| a.cmp(b));
+    index_sort::sort_slice_unstable_by(&mut names, |a, b| a.cmp(b));
     static EXPANDED_NAMES: OnceLock<Vec<Box<[u8]>>> = OnceLock::new();
     static EXPANDED_POSITIONALS: OnceLock<Vec<&'static [u8]>> = OnceLock::new();
     let expanded = EXPANDED_NAMES.get_or_init(|| names);

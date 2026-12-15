@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isWindows, makeTree, tempDirWithFiles } from "harness";
 import { readFileSync } from "node:fs";
 import path from "node:path";
+import { npmAtOneMoment } from "../_util/npm-at-one-moment";
 import goodSource from "./uv-stub-stuff/good_plugin.c";
 import source from "./uv-stub-stuff/plugin.c";
 
@@ -95,7 +96,9 @@ describe("uv stubs", () => {
     await Bun.$`cp -R ${libuvDir} ${path.join(tempdir, "libuv")}`;
     // node-gyp copies the flags that node was built with, and MSVC rejects the ones for clang-cl.
     const flags = isWindows ? ["--bun"] : [];
-    await Bun.$`${bunExe()} i --ignore-scripts && ${bunExe()} ${flags} build:napi`.env(bunEnv).cwd(tempdir);
+    await Bun.$`${bunExe()} i --ignore-scripts && ${bunExe()} ${flags} build:napi`
+      .env({ ...bunEnv, ...npmAtOneMoment() })
+      .cwd(tempdir);
     console.log("tempdir:", tempdir);
   });
 

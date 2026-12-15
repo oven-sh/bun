@@ -114,7 +114,9 @@ impl Strong {
     /// Borrow the GC-rooted `JSPromise` cell. Panics if the strong slot is
     /// empty (use [`has_value`] to check first).
     pub fn get(&self) -> &JSPromise {
-        self.strong.as_ref().and_then(JSValue::as_promise).unwrap()
+        // SAFETY: `strong` roots the cell until a `&mut self` method releases it.
+        // After `swap`, the reference on the stack is a conservative GC root.
+        unsafe { detach_lifetime_ref(self.value_or_empty().as_promise().unwrap()) }
     }
 
     pub fn value(&self) -> JSValue {
@@ -130,15 +132,36 @@ impl Strong {
     }
 
     pub fn swap(&mut self) -> &JSPromise {
-        // SAFETY: without the root, the reference keeps the cell alive from the stack.
-        let prom = unsafe { detach_lifetime_ref(self.strong.swap().as_promise().unwrap()) };
-        // Release the handle slot now.
-        self.strong = JscStrong::empty();
+        let prom = self.get();
+        // `clear` does not free the slot during VM shutdown, and the slot must not root the promise then.
+        self.strong.clear_without_deallocation();
+        self.strong.clear();
         prom
     }
+}
 
-    pub fn take(&mut self) -> Self {
-        core::mem::replace(self, Self::empty())
+/// A [`Strong`] with interior mutability. `take` moves the root out through `&self`, so no method returns a reference.
+#[derive(Default)]
+pub struct StrongCell(JscStrong);
+
+impl StrongCell {
+    pub fn has_value(&self) -> bool {
+        self.0.has()
+    }
+
+    /// Creates the promise if there is none.
+    pub fn value_or_init(&self, global: &JSGlobalObject) -> JSValue {
+        self.0.get().unwrap_or_else(|| {
+            let promise = JSPromise::create(global).to_js();
+            self.0.set(global, promise);
+            promise
+        })
+    }
+
+    pub fn take(&self) -> Strong {
+        Strong {
+            strong: self.0.take(),
+        }
     }
 }
 
@@ -181,24 +204,6 @@ impl JSPromise {
         // exception that can be pending here is the termination; it stays pending and unwinds.
         scope.assert_no_exception_except_termination()?;
         Ok(promise)
-    }
-
-    pub fn wrap_value(global: &JSGlobalObject, value: JSValue) -> JSValue {
-        if value.is_empty() {
-            return Self::resolved_promise_value(global, JSValue::UNDEFINED);
-        } else if value.is_empty_or_undefined_or_null() || !value.is_cell() {
-            return Self::resolved_promise_value(global, value);
-        }
-
-        if value.js_type() == crate::JSType::JSPromise {
-            return value;
-        }
-
-        if let Some(err) = value.to_error() {
-            return Self::rejected_promise(global, err).to_js();
-        }
-
-        Self::resolved_promise_value(global, value)
     }
 
     pub fn status(&self) -> Status {

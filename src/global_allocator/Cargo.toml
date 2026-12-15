@@ -13,4 +13,7 @@ doctest = false
 workspace = true
 
 [dependencies]
-bun_alloc.workspace = true
+bun_malloc.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

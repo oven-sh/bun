@@ -9,6 +9,7 @@ use crate::cli::test::parallel::runner as ParallelRunner;
 use crate::cli::test::scanner::{self, Scanner};
 use crate::cli::test::timings::Timings;
 use bun_collections::BoundedArray;
+use bun_core::UnwrapOrOom as _;
 use bun_core::{self as bun, Global, Output, env_var, fmt as bun_fmt};
 use bun_core::{EncodedSlice, strings};
 use bun_core::{pretty_error, pretty_errorln};
@@ -32,15 +33,6 @@ mod coverage {
     pub(super) use bun_sourcemap_jsc::code_coverage::{
         ByteRangeMapping, Fraction, Report as CodeCoverageReport, lcov, text,
     };
-
-    /// Less-than predicate adapted to the `Ordering` shape `sort_by` wants.
-    #[inline]
-    pub(super) fn is_less_than_cmp(
-        a: &&mut ByteRangeMapping,
-        b: &&mut ByteRangeMapping,
-    ) -> core::cmp::Ordering {
-        bun_core::order(a.source_url.slice(), b.source_url.slice())
-    }
 
     pub(super) fn is_ignored(
         ignore_patterns: &[bun_glob::Prepared<&[u8]>],
@@ -311,7 +303,7 @@ fn add_files_below(root: &[u8], start: &[u8], end: &[u8], found: &mut Vec<Box<[u
             // Without the slash in front.
             let written = &below[1..];
             let may_match = written.starts_with(start) || start.starts_with(written);
-            match entry.kind {
+            match entry.kind() {
                 bun_sys::EntryKind::Directory
                     if name != b"node_modules"
                         && !name.starts_with(b".")
@@ -387,18 +379,11 @@ fn find_all_that_is_reached_from(
     const EXTENSIONS: [&[u8]; 8] = [
         b".ts", b".tsx", b".js", b".jsx", b".mjs", b".cjs", b".mts", b".cts",
     ];
-    let mut unread_log = bun_ast::Log::init();
-    // SAFETY: the resolver and `unread_log` outlive the guard.
-    let _log_scope = unsafe {
-        bun_resolver::Resolver::scoped_log(
-            &raw mut (*vm.transpiler.as_ptr()).resolver,
-            core::ptr::NonNull::from(&mut unread_log),
-        )
-    };
+    let _unread_log = vm.log.set_for_scope(bun_ast::Log::init());
     let mut position_of = bun_collections::StringHashMap::<u32>::default();
     let mut paths = roots;
     for (position, path) in paths.iter().enumerate() {
-        let _ = position_of.put(path, position as u32);
+        position_of.put(path, position as u32);
     }
     let mut imports: Vec<Vec<u32>> = Vec::new();
     let mut sizes: Vec<u64> = Vec::new();
@@ -421,7 +406,7 @@ fn find_all_that_is_reached_from(
                 Some(&position) => position,
                 None => {
                     let position = paths.len() as u32;
-                    let _ = position_of.put(&path, position);
+                    position_of.put(&path, position);
                     paths.push(path);
                     position
                 }
@@ -454,7 +439,7 @@ fn find_all_that_is_reached_from(
                         && EXTENSIONS.iter().any(|extension| path.ends_with(extension))
                 };
                 let position = path.filter(is_code).map(|path| place(Box::from(path)));
-                let _ = resolved.put(&asked, position);
+                resolved.put(&asked, position);
                 loaded.extend(position);
             }
             let mut imported: Vec<u32> = Vec::new();
@@ -578,14 +563,7 @@ fn select_shard_by_reach(
 
 // A preload is named as it was written: "./test/preload.ts", "dotenv/config". Whoever looks for what it imports needs its file.
 fn find_files_of_preloads(vm: &VirtualMachine, preloads: &[Box<[u8]>]) -> Vec<Box<[u8]>> {
-    let mut unread_log = bun_ast::Log::init();
-    // SAFETY: the resolver and `unread_log` outlive the guard.
-    let _log_scope = unsafe {
-        bun_resolver::Resolver::scoped_log(
-            &raw mut (*vm.transpiler.as_ptr()).resolver,
-            core::ptr::NonNull::from(&mut unread_log),
-        )
-    };
+    let _unread_log = vm.log.set_for_scope(bun_ast::Log::init());
     let top = FileSystem::get().top_level_dir();
     let file_of = |name: &[u8]| -> Box<[u8]> {
         let kind = bun_ast::ImportKind::Stmt;
@@ -765,11 +743,11 @@ pub(crate) fn escape_xml(str_: &[u8], writer: &mut impl bun_io::Write) -> crate:
     while i < len {
         let c = str_[i];
         match c {
-            b'&' | b'<' | b'>' | b'"' | b'\'' => {
+            _ if let Some(entity) = bun_core::strings::xml_escape_entity(c) => {
                 if i > last {
                     writer.write_all(&str_[last..i])?;
                 }
-                writer.write_all(bun_core::strings::xml_escape_entity(c).unwrap())?;
+                writer.write_all(entity)?;
                 last = i + 1;
             }
             b'\t' | b'\n' | b'\r' => {
@@ -807,27 +785,24 @@ pub(crate) fn escape_xml(str_: &[u8], writer: &mut impl bun_io::Write) -> crate:
     Ok(())
 }
 
-fn fmt_status_text_line(
-    status: bun_test::Execution::Result,
-    emoji_or_color: bool,
-) -> Output::PrettyBuf {
+fn fmt_status_text_line(status: bun_test::Execution::Result, emoji_or_color: bool) -> &'static str {
     // emoji and color might be split into two different options in the future
     // some terminals support color, but not emoji.
     // For now, they are the same.
     match emoji_or_color {
         true => match status.basic_result() {
-            bun_test::BasicResult::Pending => Output::pretty_fmt::<true>("<r><d>…<r>"),
-            bun_test::BasicResult::Pass => Output::pretty_fmt::<true>("<r><green>✓<r>"),
-            bun_test::BasicResult::Fail => Output::pretty_fmt::<true>("<r><red>✗<r>"),
-            bun_test::BasicResult::Skip => Output::pretty_fmt::<true>("<r><yellow>»<d>"),
-            bun_test::BasicResult::Todo => Output::pretty_fmt::<true>("<r><magenta>✎<r>"),
+            bun_test::BasicResult::Pending => bun_core::pretty_fmt!("<r><d>…<r>", true),
+            bun_test::BasicResult::Pass => bun_core::pretty_fmt!("<r><green>✓<r>", true),
+            bun_test::BasicResult::Fail => bun_core::pretty_fmt!("<r><red>✗<r>", true),
+            bun_test::BasicResult::Skip => bun_core::pretty_fmt!("<r><yellow>»<d>", true),
+            bun_test::BasicResult::Todo => bun_core::pretty_fmt!("<r><magenta>✎<r>", true),
         },
         false => match status.basic_result() {
-            bun_test::BasicResult::Pending => Output::pretty_fmt::<false>("<r><d>(pending)<r>"),
-            bun_test::BasicResult::Pass => Output::pretty_fmt::<false>("<r><green>(pass)<r>"),
-            bun_test::BasicResult::Fail => Output::pretty_fmt::<false>("<r><red>(fail)<r>"),
-            bun_test::BasicResult::Skip => Output::pretty_fmt::<false>("<r><yellow>(skip)<d>"),
-            bun_test::BasicResult::Todo => Output::pretty_fmt::<false>("<r><magenta>(todo)<r>"),
+            bun_test::BasicResult::Pending => bun_core::pretty_fmt!("<r><d>(pending)<r>", false),
+            bun_test::BasicResult::Pass => bun_core::pretty_fmt!("<r><green>(pass)<r>", false),
+            bun_test::BasicResult::Fail => bun_core::pretty_fmt!("<r><red>(fail)<r>", false),
+            bun_test::BasicResult::Skip => bun_core::pretty_fmt!("<r><yellow>(skip)<d>", false),
+            bun_test::BasicResult::Todo => bun_core::pretty_fmt!("<r><magenta>(todo)<r>", false),
         },
     }
 }
@@ -938,16 +913,20 @@ pub(crate) struct JunitReporter {
     pub(crate) hostname_value: Option<Box<[u8]>>,
 }
 
-#[derive(Default)]
 pub(crate) struct SuiteInfo {
     pub name: Box<[u8]>,
     pub(crate) offset_of_attributes: usize,
     pub(crate) metrics: Metrics,
-    pub(crate) is_file_suite: bool,
-    pub(crate) started_ns: u64,
+    pub(crate) kind: SuiteKind,
 }
 
-// We dupe the name unconditionally in begin_test_suite_with_line, so the
+#[derive(Copy, Clone)]
+pub(crate) enum SuiteKind {
+    File { started_ns: u64 },
+    Describe { line: u32 },
+}
+
+// We dupe the name unconditionally in begin_test_suite_of_kind, so the
 // unconditional drop is correct.
 
 #[derive(Default, Clone, Copy)]
@@ -1258,15 +1237,15 @@ impl JunitReporter {
     }
 
     pub(crate) fn begin_test_suite(&mut self, name: &[u8]) -> crate::Result<()> {
-        self.begin_test_suite_with_line(name, 0, true)
+        let started_ns = self.file_start_ns;
+        self.begin_test_suite_of_kind(name, SuiteKind::File { started_ns })
     }
 
     #[optimize(size)]
-    pub(crate) fn begin_test_suite_with_line(
+    pub(crate) fn begin_test_suite_of_kind(
         &mut self,
         name: &[u8],
-        line_number: u32,
-        is_file_suite: bool,
+        kind: SuiteKind,
     ) -> crate::Result<()> {
         self.start_document();
 
@@ -1276,7 +1255,7 @@ impl JunitReporter {
         escape_xml(name, &mut self.contents)?;
         self.contents.extend_from_slice(b"\"");
 
-        if is_file_suite {
+        if let SuiteKind::File { .. } = kind {
             self.contents.extend_from_slice(b" file=\"");
             escape_xml(name, &mut self.contents)?;
             self.contents.extend_from_slice(b"\"");
@@ -1288,16 +1267,18 @@ impl JunitReporter {
             self.contents.extend_from_slice(b"\"");
         }
 
-        if line_number > 0 {
+        if let SuiteKind::Describe { line } = kind
+            && line > 0
+        {
             // Std::io::Write removed; bun_io::Write (top-level) provides write_fmt.
-            let _ = write!(&mut self.contents, " line=\"{}\"", line_number);
+            let _ = write!(&mut self.contents, " line=\"{}\"", line);
         }
 
         self.contents.extend_from_slice(b" ");
         let offset_of_attributes = self.contents.len();
         self.contents.extend_from_slice(b">\n");
 
-        if is_file_suite {
+        if let SuiteKind::File { .. } = kind {
             if self.properties_list_to_repeat_in_every_test_suite.is_none() {
                 self.generate_properties_list()?;
             }
@@ -1313,12 +1294,11 @@ impl JunitReporter {
             name: Box::<[u8]>::from(name),
             offset_of_attributes,
             metrics: Metrics::default(),
-            is_file_suite,
-            started_ns: if is_file_suite { self.file_start_ns } else { 0 },
+            kind,
         });
 
         self.current_depth += 1;
-        if is_file_suite {
+        if let SuiteKind::File { .. } = kind {
             self.current_file = Box::<[u8]>::from(name);
         }
         Ok(())
@@ -1340,29 +1320,31 @@ impl JunitReporter {
             self.begin_test_suite(file)?;
         }
         while !self.suite_stack.is_empty() {
-            self.end_test_suite(elapsed_ns)?;
+            self.end_test_suite(elapsed_ns);
         }
         self.current_file = Box::default();
         Ok(())
     }
 
     #[optimize(size)]
-    fn end_test_suite(&mut self, file_elapsed_ns: Option<u64>) -> crate::Result<()> {
+    fn end_test_suite(&mut self, file_elapsed_ns: Option<u64>) {
         if self.suite_stack.is_empty() {
-            return Ok(());
+            return;
         }
 
         self.current_depth -= 1;
         let suite_info = self.suite_stack.swap_remove(self.suite_stack.len() - 1);
 
-        let elapsed_time_seconds = if suite_info.is_file_suite
+        let elapsed_time_seconds = if let SuiteKind::File { .. } = suite_info.kind
             && let Some(ns) = file_elapsed_ns
         {
             ns as f64 / bun::time::NS_PER_S as f64
-        } else if suite_info.is_file_suite && suite_info.started_ns > 0 {
+        } else if let SuiteKind::File { started_ns } = suite_info.kind
+            && started_ns > 0
+        {
             bun::Timespec::now(bun::TimespecMockMode::ForceRealTime)
                 .ns()
-                .saturating_sub(suite_info.started_ns) as f64
+                .saturating_sub(started_ns) as f64
                 / bun::time::NS_PER_S as f64
         } else {
             suite_info.metrics.elapsed_time as f64 / bun::time::MS_PER_S as f64
@@ -1404,7 +1386,6 @@ impl JunitReporter {
         } else {
             self.total_metrics.add(&suite_info.metrics);
         }
-        Ok(())
     }
 
     /// Open/close `<testsuite>` elements so the stack matches `t.file` and
@@ -1413,12 +1394,12 @@ impl JunitReporter {
     pub(crate) fn record_test_case(&mut self, t: &TestCaseReport<'_>) -> crate::Result<()> {
         if !strings::eql(&self.current_file, t.file) {
             while let Some(top) = self.suite_stack.last()
-                && !top.is_file_suite
+                && let SuiteKind::Describe { .. } = top.kind
             {
-                self.end_test_suite(None)?;
+                self.end_test_suite(None);
             }
             if !self.current_file.is_empty() {
-                self.end_test_suite(None)?;
+                self.end_test_suite(None);
             }
             self.begin_test_suite(t.file)?;
         }
@@ -1446,10 +1427,10 @@ impl JunitReporter {
             .take_while(|(suite, (name, _))| strings::eql(&suite.name, name))
             .count();
         for _ in keep..open.len() {
-            self.end_test_suite(None)?;
+            self.end_test_suite(None);
         }
         for &(name, line) in &scopes[keep..] {
-            self.begin_test_suite_with_line(name, line, false)?;
+            self.begin_test_suite_of_kind(name, SuiteKind::Describe { line })?;
         }
 
         // Innermost scope first, matching what the serial reporter always did.
@@ -1724,7 +1705,7 @@ pub(crate) fn react_compiler_filter(
         let matches = |entry: &ReactCompilerEntry| {
             // A folder matches everything inside it.
             path.strip_prefix(&*entry.absolute)
-                .is_some_and(|rest| rest.is_empty() || rest[0] == b'/')
+                .is_some_and(|rest| matches!(rest.first(), None | Some(b'/')))
                 || bun_glob::r#match(&entry.written, &relative).matches()
                 || bun_glob::r#match(&entry.absolute, &path).matches()
         };
@@ -1820,7 +1801,10 @@ impl CommandLineReporter {
                     };
                     Output::err(
                         crate::Error::AssertionError,
-                        "expected <green>{} assertion{}<r>, but test ended with <red>{} assertion{}<r>\n",
+                        bun_core::pretty_str!(
+                            stderr,
+                            "expected <green>{} assertion{}<r>, but test ended with <red>{} assertion{}<r>\n"
+                        ),
                         (
                             expected_count,
                             if expected_count == 1 { "" } else { "s" },
@@ -1837,7 +1821,10 @@ impl CommandLineReporter {
                 bun_test::Execution::Result::FailBecauseExpectedHasAssertions => {
                     Output::err(
                         crate::Error::AssertionError,
-                        "received <red>0 assertions<r>, but expected <green>at least one assertion<r> to be called\n",
+                        bun_core::pretty_str!(
+                            stderr,
+                            "received <red>0 assertions<r>, but expected <green>at least one assertion<r> to be called\n"
+                        ),
                         (),
                     );
                     Output::flush();
@@ -1868,13 +1855,13 @@ impl CommandLineReporter {
                     let _ = writer.write_all(b" ");
 
                     let prefix = if DIM {
-                        Output::pretty_fmt::<true>("<r><d>")
+                        bun_core::pretty_fmt!("<r><d>", true)
                     } else {
-                        Output::pretty_fmt::<true>("<r>")
+                        bun_core::pretty_fmt!("<r>", true)
                     };
-                    let _ = writer.write_all(&prefix);
+                    let _ = writer.write_all(prefix.as_bytes());
                     let _ = writer.write_all(name);
-                    let _ = writer.write_all(&Output::pretty_fmt::<true>("<d>"));
+                    let _ = writer.write_all(bun_core::pretty_fmt!("<d>", true).as_bytes());
                     let _ = writer.write_all(b" >");
                 }
             } else {
@@ -1892,13 +1879,13 @@ impl CommandLineReporter {
 
             if Output::enable_ansi_colors_stderr() {
                 let label_prefix = if DIM {
-                    Output::pretty_fmt::<true>("<r><d> ")
+                    bun_core::pretty_fmt!("<r><d> ", true)
                 } else {
-                    Output::pretty_fmt::<true>("<r><b> ")
+                    bun_core::pretty_fmt!("<r><b> ", true)
                 };
-                let _ = writer.write_all(&label_prefix);
+                let _ = writer.write_all(label_prefix.as_bytes());
                 let _ = writer.write_all(display_label);
-                let _ = writer.write_all(&Output::pretty_fmt::<true>("<r>"));
+                let _ = writer.write_all(bun_core::pretty_fmt!("<r>", true).as_bytes());
             } else {
                 let _ = writer.write_all(b" ");
                 let _ = writer.write_all(display_label);
@@ -2129,9 +2116,9 @@ impl CommandLineReporter {
                 this.jest.bun_test_root.on_before_print();
 
                 if Output::enable_ansi_colors_stderr() {
-                    let _ = writer.write_all(&fmt_status_text_line(result, true));
+                    let _ = writer.write_all(fmt_status_text_line(result, true).as_bytes());
                 } else {
-                    let _ = writer.write_all(&fmt_status_text_line(result, false));
+                    let _ = writer.write_all(fmt_status_text_line(result, false).as_bytes());
                 }
                 let dim = match basic {
                     bun_test::BasicResult::Todo => !this.jest.run_todo,
@@ -2164,7 +2151,7 @@ impl CommandLineReporter {
         if let Some(worker) = this.worker.get() {
             ParallelRunner::worker_emit_test_done(worker, formatted_line, report.as_ref());
         } else {
-            let _ = Output::error_writer().write_all(formatted_line);
+            Output::error_writer().write_all(formatted_line);
             if let Some(report) = &report {
                 this.with_junit(|junit| junit.record_test_case(report).expect("oom"));
             }
@@ -2319,33 +2306,34 @@ impl CommandLineReporter {
         opts: &CodeCoverageOptions,
         mut each: impl FnMut(CodeCoverageReport<'_>),
     ) {
-        let Some(map) = ByteRangeMapping::map() else {
-            return;
-        };
-        // SAFETY: thread-local Box pinned for the thread; sole `&mut` for the
-        // collection loop below (single-threaded CLI report path).
-        let map = unsafe { &mut *map.as_ptr() };
-        let relative_dir = FileSystem::get().top_level_dir();
-        let ignore_patterns: Vec<bun_glob::Prepared<&[u8]>> = (opts
-            .ignore_patterns
-            .iter()
-            .map(|it| bun_glob::Prepared::new(&**it)))
-        .collect();
-        let mut byte_ranges: Vec<&mut ByteRangeMapping> = Vec::with_capacity(map.len());
-        for entry in map.values_mut() {
-            if !coverage::is_ignored(&ignore_patterns, relative_dir, entry.source_url.slice()) {
-                byte_ranges.push(entry);
+        ByteRangeMapping::with_map(|map| {
+            if map.is_empty() {
+                return;
             }
-        }
-        index_sort::sort_slice_by(&mut byte_ranges, coverage::is_less_than_cmp);
+            let relative_dir = FileSystem::get().top_level_dir();
+            let ignore_patterns: Vec<bun_glob::Prepared<&[u8]>> = (opts
+                .ignore_patterns
+                .iter()
+                .map(|it| bun_glob::Prepared::new(&**it)))
+            .collect();
+            let mut byte_ranges: Vec<&ByteRangeMapping> = Vec::with_capacity(map.len());
+            for entry in map.values() {
+                if !coverage::is_ignored(&ignore_patterns, relative_dir, entry.source_url.slice()) {
+                    byte_ranges.push(entry);
+                }
+            }
+            index_sort::sort_slice_by(&mut byte_ranges, |a, b| {
+                bun_core::order(a.source_url.slice(), b.source_url.slice())
+            });
 
-        for entry in byte_ranges {
-            if let Some(report) =
-                CodeCoverageReport::generate(vm.global(), entry, opts.ignore_sourcemap)
-            {
-                each(report);
+            for entry in byte_ranges {
+                if let Some(report) =
+                    CodeCoverageReport::generate(vm.global(), entry, opts.ignore_sourcemap)
+                {
+                    each(report);
+                }
             }
-        }
+        });
     }
 
     /// Returns false if `lcov.info` could not be written.
@@ -2356,10 +2344,7 @@ impl CommandLineReporter {
     ) -> bool {
         let _trace = bun::perf::trace("TestCommand.printCodeCoverage");
         Self::add_compiled_files_to_coverage(vm);
-        if ByteRangeMapping::map().is_none_or(|m| {
-            // SAFETY: see `for_each_coverage_report`.
-            unsafe { m.as_ref() }.is_empty()
-        }) {
+        if ByteRangeMapping::with_map(|map| map.is_empty()) {
             return true;
         }
         let mut reports: Vec<CodeCoverageReport<'static>> = Vec::new();
@@ -2485,7 +2470,7 @@ fn print_coverage_table<const COLORS: bool>(
     separator(&mut out);
 
     // A closed stderr is not a reason to fail the run.
-    let _ = Output::error_writer().write_all(&out);
+    Output::error_writer().write_all(&out);
     Output::flush();
 }
 
@@ -2544,6 +2529,13 @@ fn write_lcov_report(
 
 #[unsafe(no_mangle)]
 extern "C" fn BunTest__shouldGenerateCodeCoverage(test_name_str: &bun_core::String) -> bool {
+    use bun_removable_features::{Feature, is_removed, removable_body_behind_value};
+    // `node:inspector` turns the profiler on too.
+    !is_removed(Feature::CodeCoverage)
+        && removable_body_behind_value!(CodeCoverage, { is_covered(test_name_str) })
+}
+
+fn is_covered(test_name_str: &bun_core::String) -> bool {
     let zig_slice = test_name_str.to_utf8();
     // In this particular case, we don't actually care about non-ascii latin1 characters.
     // so we skip the ascii check
@@ -2609,31 +2601,24 @@ impl TestCommand {
             // print the version so you know its doing stuff if it takes a sec
             let w = Output::writer();
             let colors = Output::enable_ansi_colors_stdout();
-            let _ = w.write_all(&if colors {
-                Output::pretty_fmt::<true>(const_format::concatcp!(
-                    "<r><b>bun test <r><d>v",
-                    Global::package_json_version_with_sha,
-                    "<r>"
-                ))
-            } else {
-                Output::pretty_fmt::<false>(const_format::concatcp!(
-                    "<r><b>bun test <r><d>v",
-                    Global::package_json_version_with_sha,
-                    "<r>"
-                ))
-            });
+            bun_core::write_pretty!(
+                w,
+                colors,
+                "<r><b>bun test <r><d>v{}<r>",
+                Global::package_json_version_with_sha
+            );
             if ctx.test_options.parallel > 0 {
                 if colors {
-                    let _ = write!(
+                    write!(
                         w,
                         " \x1b[1;2m{}\u{00d7} PARALLEL\x1b[0m",
                         ctx.test_options.parallel
                     );
                 } else {
-                    let _ = write!(w, " {}x PARALLEL", ctx.test_options.parallel);
+                    write!(w, " {}x PARALLEL", ctx.test_options.parallel);
                 }
             }
-            let _ = w.write_all(b"\n");
+            w.write_all(b"\n");
             Output::flush();
         }
 
@@ -2701,11 +2686,7 @@ impl TestCommand {
                 environment: ctx.test_options.environment,
                 coverage_skips_test_files: ctx.test_options.coverage.skip_test_files,
                 reports_to_junit: ctx.test_options.reporters.junit,
-                // SAFETY: only `Arguments` stores it, from `RegularExpression::init`, and nothing frees it.
-                filter_regex: ctx
-                    .test_options
-                    .test_filter_regex()
-                    .map(|p| unsafe { p.cast::<jsc::RegularExpression>().as_ref() }),
+                filter_regex: ctx.test_options.test_filter_regex.take(),
                 snapshots: RefCell::new(Snapshots::init(ctx.test_options.update_snapshots)),
                 bun_test_root: bun_test::BunTestRoot::init(),
                 current_file: jest::CurrentFile::default(),
@@ -2764,7 +2745,7 @@ impl TestCommand {
             debugger: core::mem::take(&mut ctx.runtime_options.debugger),
             env_loader: core::ptr::NonNull::new(&raw mut *env_loader),
             smol: ctx.runtime_options.smol,
-            is_main_thread: true,
+            thread: jsc::virtual_machine::VmThread::Main,
             graph: run_compiled::graph(),
             ..Default::default()
         };
@@ -2774,6 +2755,7 @@ impl TestCommand {
             .set(Some(&reporter.jest));
         // Clone (not take): build_worker_argv reads ctx.preloads to forward --preload.
         vm.preload.set(ctx.preloads.clone());
+        vm.dns_result_order.set(bun_dns::Order::for_connect() as u8);
         if reporter.jest.reports_to_junit {
             vm.on_print_error_zig_exception
                 .set(Some(bun_test::BunTest::record_printed_error));
@@ -2785,7 +2767,7 @@ impl TestCommand {
                 t.options.react_compiler = bun_ast::runtime::ReactCompilerMode::Client;
                 t.options.react_compiler_filter = Some(react_compiler_filter(
                     scope,
-                    FileSystem::instance().top_level_dir(),
+                    FileSystem::get().top_level_dir(),
                 ));
             }
             t.options.env.behavior = bun_bundler::options::EnvBehavior::LoadAllWithoutInlining;
@@ -2799,13 +2781,7 @@ impl TestCommand {
             core::sync::atomic::Ordering::Relaxed,
         );
 
-        let node_env_entry = env_loader.map.get_or_put_without_value(b"NODE_ENV")?;
-        if !node_env_entry.found_existing {
-            *node_env_entry.key_ptr = Box::<[u8]>::from(&**node_env_entry.key_ptr);
-            *node_env_entry.value_ptr = DotEnv::HashTableValue {
-                value: Box::<[u8]>::from(b"test" as &[u8]),
-            };
-        }
+        env_loader.map.put_default(b"NODE_ENV", b"test");
 
         vm.transpiler.with_mut(|t| t.configure_defines())?;
         if run_compiled::is_requested(ctx) {
@@ -2834,7 +2810,9 @@ impl TestCommand {
                 t.options.minify_whitespace = false;
                 t.options.dead_code_elimination = false;
             });
-            vm.global().vm().enable_control_flow_profiler();
+            bun_removable_features::removable_body!(CodeCoverage, Abort, {
+                vm.global().vm().enable_control_flow_profiler();
+            });
         }
 
         // For tests, we default to UTC time zone
@@ -2872,7 +2850,7 @@ impl TestCommand {
 
         // Start the debugger before we scan for files
         // But, don't block the main thread waiting if they used --inspect-wait.
-        vm.ensure_debugger(false)?;
+        vm.ensure_debugger(false);
 
         // `scanner` borrows these, so they are declared before it.
         let path_ignore_patterns: Vec<bun_glob::Prepared<&[u8]>> = ctx
@@ -2884,7 +2862,7 @@ impl TestCommand {
         #[cfg(windows)]
         let filter_names_normalized: Vec<Box<[u8]>>;
 
-        let mut scanner = Scanner::init(vm.transpiler.get(), ctx.positionals.len()).expect("oom");
+        let mut scanner = Scanner::init(vm.transpiler.get(), ctx.positionals.len());
         scanner.path_ignore_patterns = &path_ignore_patterns;
         if (ctx.positionals.iter()).any(|arg| super::Arguments::reads_as_path_of_tests(arg)) {
             // One of the files is a filepath. Instead of treating the
@@ -2911,7 +2889,7 @@ impl TestCommand {
                                 );
                             }
                             vm.exit_handler.exit_code.set(1);
-                            vm.is_shutting_down.set(true);
+                            vm.begin_shutdown();
                             vm.run_with_api_lock(|| vm.global_exit());
                         }
                     }
@@ -2962,13 +2940,13 @@ impl TestCommand {
                         );
                     }
                     vm.exit_handler.exit_code.set(1);
-                    vm.is_shutting_down.set(true);
+                    vm.begin_shutdown();
                     vm.run_with_api_lock(|| vm.global_exit());
                 }
             }
         }
 
-        let mut all_test_files = scanner.take_found_test_files().expect("oom");
+        let mut all_test_files = scanner.take_found_test_files();
         run_compiled::log_step_of_test_run(format_args!(
             "{} test files are found",
             all_test_files.len()
@@ -2995,18 +2973,8 @@ impl TestCommand {
                 if all_test_files.is_empty() {
                     break 'brk &mut all_test_files[..];
                 }
-                let result = match ChangedFilesFilter::filter(
-                    &ctx,
-                    vm,
-                    &mut all_test_files[..],
-                    changed_since,
-                ) {
-                    Ok(r) => r,
-                    Err(err) => {
-                        Output::err(err, "--changed: unable to determine affected tests", ());
-                        Global::exit(1);
-                    }
-                };
+                let result =
+                    ChangedFilesFilter::filter(&ctx, vm, &mut all_test_files[..], changed_since);
                 changed_module_graph_files = result.module_graph_files;
                 if result.test_files.is_empty() && result.changed_count == 0 {
                     pretty_error!("<r><d>--changed:<r> no changed files, nothing to run\n");
@@ -3141,7 +3109,7 @@ impl TestCommand {
         let has_type_errors = ctx.runtime_options.check && {
             use crate::cli::check_command::{EntryPoint, check_before, watching};
             let paths = test_files.iter().map(|path| EntryPoint::file(path));
-            !check_before(&paths.collect::<Vec<_>>(), watching(vm))
+            !check_before(&ctx.args, &paths.collect::<Vec<_>>(), watching(vm))
         };
         if has_type_errors {
             // No test is run.
@@ -3228,7 +3196,7 @@ impl TestCommand {
                 Output::flush();
 
                 let error_writer = Output::error_writer();
-                let _ = error_writer.write_all(&reporter.skips_to_repeat_buf.take());
+                error_writer.write_all(&reporter.skips_to_repeat_buf.take());
             }
 
             if reporter.summary().todo > 0 {
@@ -3240,7 +3208,7 @@ impl TestCommand {
                 Output::flush();
 
                 let error_writer = Output::error_writer();
-                let _ = error_writer.write_all(&reporter.todos_to_repeat_buf.take());
+                error_writer.write_all(&reporter.todos_to_repeat_buf.take());
             }
 
             if reporter.summary().fail > 0 {
@@ -3252,7 +3220,7 @@ impl TestCommand {
                 Output::flush();
 
                 let error_writer = Output::error_writer();
-                let _ = error_writer.write_all(&reporter.failures_to_repeat_buf.take());
+                error_writer.write_all(&reporter.failures_to_repeat_buf.take());
             }
         }
 
@@ -3684,6 +3652,7 @@ impl TestCommand {
                                 .bun_test_root
                                 .reset_preload_for_test_isolation();
                             crate::test_runner::Expect::reset_for_test_isolation(vm.global());
+                            crate::dns_jsc::Resolver::reset_for_test_isolation(vm);
                         }
                     }
                 }
@@ -3705,7 +3674,6 @@ impl TestCommand {
             }
         }
 
-        vm_.event_loop().ensure_waker();
         vm_.run_with_api_lock(|| {
             Context {
                 reporter: reporter_,
@@ -3728,7 +3696,7 @@ impl TestCommand {
         Ok(FileSystem::get()
             .filename_store
             .append_slice(resolution.path_pair.primary.text)
-            .expect("oom"))
+            .unwrap_or_oom())
     }
 
     fn never_settled<'a>(
@@ -3814,7 +3782,7 @@ impl TestCommand {
         file_name: &[u8],
         first_last: bun_test::FirstLast,
     ) -> crate::Result<()> {
-        let _print_log = PrintLogAfterFile(vm.log.get());
+        let _print_log = PrintLogAfterFile(vm.log);
 
         let file_path = Self::resolve_test_file(vm, file_name)?;
         vm.clear_entry_point()?;
@@ -3944,7 +3912,7 @@ impl TestCommand {
 
                 let mut prev_unhandled_count = vm.unhandled_error_counter.get();
                 while buntest.phase.get() != bun_test::Phase::Done {
-                    // `RunTestsTask` leaves results queued when it fires in an event loop nested under JS.
+                    // A step that throws ends `BunTest::run` with the other results still queued.
                     if buntest.has_queued_results() {
                         bun_test::BunTest::run_next_tick(
                             &std::rc::Rc::downgrade(&buntest),
@@ -3971,9 +3939,6 @@ impl TestCommand {
                         continue;
                     }
                     vm.event_loop().auto_tick_asleep();
-                    if buntest.phase.get() == bun_test::Phase::Done {
-                        break;
-                    }
                     vm.event_loop().tick();
 
                     while prev_unhandled_count < vm.unhandled_error_counter.get() {
@@ -4012,11 +3977,14 @@ impl TestCommand {
                 // It has no test to list under "N tests failed:".
                 if !reporter.reporters.dots && !reporter.reporters.only_failures {
                     let mut failures = reporter.failures_to_repeat_buf.take();
-                    failures.extend_from_slice(&fmt_status_text_line(
-                        bun_test::Execution::Result::Fail,
-                        Output::enable_ansi_colors_stderr(),
-                    ));
-                    let top_level_dir = FileSystem::instance().top_level_dir();
+                    failures.extend_from_slice(
+                        fmt_status_text_line(
+                            bun_test::Execution::Result::Fail,
+                            Output::enable_ansi_colors_stderr(),
+                        )
+                        .as_bytes(),
+                    );
+                    let top_level_dir = FileSystem::get().top_level_dir();
                     let title = Path::relative(top_level_dir, file_path);
                     let _ = writeln!(failures, " {}", bstr::BStr::new(title.as_bytes()));
                     reporter.failures_to_repeat_buf.set(failures);
@@ -4072,21 +4040,18 @@ impl TestCommand {
     }
 }
 
-struct PrintLogAfterFile(Option<core::ptr::NonNull<bun_ast::Log>>);
+struct PrintLogAfterFile<'a>(&'a bun_ast::Log);
 
-impl Drop for PrintLogAfterFile {
+impl Drop for PrintLogAfterFile<'_> {
     fn drop(&mut self) {
         bun_ast::Expr::data_store_reset();
         bun_ast::Stmt::data_store_reset();
 
-        if let Some(log) = self.0 {
-            // SAFETY: the VM owns the Log and outlives `TestCommand::run`.
-            let log = unsafe { &mut *log.as_ptr() };
-            if log.errors > 0 {
-                let _ = log.print(Output::error_writer());
-                log.msgs.clear();
-                log.errors = 0;
-            }
+        let log = self.0;
+        if log.has_errors() {
+            let _ = log.print(Output::error_writer());
+            log.msgs.clear();
+            log.errors.set(0);
         }
 
         Output::flush();

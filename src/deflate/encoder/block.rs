@@ -23,10 +23,19 @@ pub struct Block {
     frequencies: Vec<Frequencies>,
     /// If they are known.
     estimates: [Option<u32>; 2],
+    /// Not all tokens have been looked at.
+    are_rough: [bool; 2],
     is_counted: bool,
     /// The one before it.
     was_counted: bool,
     pub(super) was_fixed: bool,
+}
+
+/// What a block may be written with.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum AllowedCodes {
+    Fixed,
+    FixedOrDynamic,
 }
 
 /// About what the symbols of a block take, in 256ths of a bit.
@@ -36,6 +45,8 @@ pub(super) struct Estimate {
     pub(super) high_bytes: u32,
     pub(super) matches: u32,
     pub(super) shortest_matches: u32,
+    /// Short or near ones, which samples miss.
+    pub(super) elusive_matches: u32,
     pub(super) literal_cost: u32,
     /// Without the extra bits.
     pub(super) match_cost: u32,
@@ -53,6 +64,10 @@ impl Estimate {
             high_bytes: frequencies[128..256].iter().sum::<u16>().into(),
             matches: distances.symbols,
             shortest_matches: frequencies[FIRST_LENGTH_SYMBOL].into(),
+            elusive_matches: (frequencies[FIRST_LENGTH_SYMBOL..FIRST_LENGTH_SYMBOL + 5].iter())
+                .chain(&frequencies[LITLEN_SYMBOLS..LITLEN_SYMBOLS + 3])
+                .sum::<u16>()
+                .into(),
             literal_cost: cost(literals, either),
             match_cost: cost(lengths, either) + cost(distances, distances.symbols),
             header_cost: 256 * (100 + 4 * different),
@@ -62,6 +77,23 @@ impl Estimate {
     fn cost(self) -> u32 {
         self.literal_cost + self.match_cost + self.header_cost
     }
+}
+
+/// Looks at a quarter of the tokens. All symbols that may be among the others count as used.
+fn count_roughly(tokens: &[Token], input: &[u8], frequencies: &mut Frequencies) -> Option<()> {
+    let mut some = [[*tokens.first()?; 12]; max_tokens(MAX_BATCH + MAX_OVERRUN) / 49];
+    let groups = tokens.as_chunks::<49>().0;
+    for (to, group) in some.iter_mut().zip(groups) {
+        *to = *group.first_chunk()?;
+    }
+    count(some.get(..groups.len())?.as_flattened(), frequencies);
+    frequencies.iter_mut().for_each(|it| *it = (4 * *it).max(1));
+    frequencies[LITLEN_SYMBOLS - RESERVED_SYMBOLS..LITLEN_SYMBOLS].fill(0);
+    *frequencies.last_chunk_mut()? = [0; RESERVED_SYMBOLS];
+    if input.is_ascii() {
+        frequencies[128..256].fill(0);
+    }
+    Some(())
 }
 
 /// So that no symbol is used 32768 times.
@@ -87,7 +119,7 @@ impl Block {
         self.tokens.clear();
         self.len = 0;
         self.was_counted = take(&mut self.is_counted);
-        self.estimates = [None; _];
+        (self.estimates, self.are_rough) = Default::default();
     }
 
     pub fn is_empty(&self) -> bool {
@@ -146,10 +178,15 @@ impl Block {
         self.len = self.tokens.len();
     }
 
-    /// After tokens have been added. Returns the estimate for these.
-    pub(super) fn take_in_or_end(&mut self) -> Option<Estimate> {
+    /// After tokens have been added, with what they stand for if time is short. Returns the estimate for these.
+    pub(super) fn take_in_or_end(&mut self, input: Option<&[u8]>) -> Option<Estimate> {
         let [frequencies, _, added] = self.frequencies.first_chunk_mut()?;
-        count(self.tokens.get(self.len..)?, added);
+        let tokens = self.tokens.get(self.len..)?;
+        let input = input.filter(|_| tokens.len() >= 1200);
+        match input {
+            Some(input) => count_roughly(tokens, input, added)?,
+            None => count(tokens, added),
+        }
         let latest = Estimate::new(added);
         if !replace(&mut self.is_counted, true) {
             *frequencies = *added;
@@ -161,29 +198,49 @@ impl Block {
             }
             let before = self.estimates[0].unwrap_or_else(|| Estimate::new(frequencies).cost());
             let together = Estimate::new(&both).cost();
-            if self.len != 0 && before + latest.cost() < together {
+            // The fewer have been looked at, the more differs by chance.
+            let chance = if input.is_some() { 256 * 500 } else { 0 };
+            if self.len != 0 && before + latest.cost() + chance < together {
                 self.estimates[1] = Some(latest.cost());
+                self.are_rough[1] = input.is_some();
                 return Some(latest);
             }
             *frequencies = both;
             self.estimates[0] = Some(together);
         }
+        self.are_rough[0] |= input.is_some();
         self.len = self.tokens.len();
         Some(latest)
     }
 
+    /// What a plan has on top of the likely number of bits.
+    pub fn margin(&self) -> u32 {
+        u32::from(self.are_rough[0]) * (self.len as u32 / 2 + 2048)
+    }
+
+    /// After a plan has failed. `false` if that is not why.
+    pub fn count_exactly(&mut self) -> bool {
+        if let (Some(tokens), Some(frequencies)) =
+            (self.tokens.get(..self.len), self.frequencies.first_mut())
+        {
+            count(tokens, frequencies);
+        }
+        take(&mut self.are_rough[0])
+    }
+
     /// The shorter way to write it.
-    pub fn plan<'a>(&mut self, only_fixed: bool, scratch: &'a mut Scratch) -> Plan<'a> {
+    pub fn plan<'a>(&mut self, codes: AllowedCodes, scratch: &'a mut Scratch) -> Plan<'a> {
+        let margin = self.margin();
         let Some(frequencies) = self.frequencies.first_mut() else {
             return Plan::default();
         };
         self.was_fixed = true;
         if !self.is_counted {
-            if only_fixed || self.len < 32 {
+            if codes == AllowedCodes::Fixed || self.len < 32 {
                 let (bits, dynamic) = (3 + FIXED.bits(&self.tokens) + 7, None);
                 let middle = self.tokens.get(self.len / 2..);
                 let is_uniform = matches!(middle, Some([a, b, c, ..]) if a == b && b == c);
-                if only_fixed || bits < if is_uniform { 140 } else { 280 } {
+                if codes == AllowedCodes::Fixed || bits < if is_uniform { 140 } else { 280 } {
                     return Plan { bits, dynamic };
                 }
             }
@@ -191,14 +248,14 @@ impl Block {
             self.is_counted = true;
         }
         frequencies[END_OF_BLOCK] = 1;
-        let extra_bits = 3 + extra_bits(frequencies);
+        let extra_bits = 3 + extra_bits(frequencies) + margin;
         let fixed = Plan {
             bits: extra_bits + fixed_bits(frequencies),
             dynamic: None,
         };
         let may_header_pay = fixed.bits >= 2000
             || extra_bits + Estimate::new(frequencies).cost() / 256 + 16 <= fixed.bits;
-        if only_fixed || !may_header_pay {
+        if codes == AllowedCodes::Fixed || !may_header_pay {
             return fixed;
         }
         let bits = extra_bits + scratch.dynamic.make(frequencies);
@@ -212,7 +269,7 @@ impl Block {
         }
     }
 
-    /// `false` if there is no room for it and 8 bytes more.
+    /// `false`, and nothing is written, if there is no room for it and 8 bytes more, or if it is longer than planned.
     pub fn write(
         &self,
         Plan { bits: len, dynamic }: Plan<'_>,
@@ -220,21 +277,34 @@ impl Block {
         mut out: BorrowedCursor<'_, u8>,
         bits: &mut Bits,
     ) -> bool {
-        if out.capacity() < (bits.count + len as usize) / 8 + 8 {
+        let room = (bits.count + len as usize) / 8 + 8;
+        if out.capacity() < room {
             return false;
         }
+        let (value, count) = (bits.value, bits.count);
         let kind = if dynamic.is_some() { DYNAMIC } else { STATIC };
-        bits.value |= u64::from(kind << 1 | u32::from(is_last)) << bits.count;
+        bits.value |= u64::from(kind << 1 | u32::from(is_last)) << count;
         bits.count += 3;
-        let codes = match dynamic {
-            None => &FIXED,
-            Some(Scratch { dynamic, codes, .. }) => {
-                out.append(dynamic.start_block(codes, bits));
-                codes
-            }
-        };
-        let tokens = self.tokens.get(..self.len).unwrap_or_default();
-        write(tokens, codes, out, bits)
+        out.with_unfilled_buf(
+            #[inline(always)]
+            move |out| {
+                let codes = match dynamic {
+                    None => &FIXED,
+                    Some(Scratch { dynamic, codes, .. }) => {
+                        out.unfilled().append(dynamic.start_block(codes, bits));
+                        codes
+                    }
+                };
+                let tokens = self.tokens.get(..self.len).unwrap_or_default();
+                let is_written =
+                    write(tokens, codes, out.unfilled(), bits) && out.len() + 8 <= room;
+                if !is_written {
+                    out.clear();
+                    *bits = Bits { value, count };
+                }
+                is_written
+            },
+        )
     }
 
     /// When it has been written.
@@ -246,12 +316,13 @@ impl Block {
         self.len = self.tokens.len();
         self.frequencies.copy_within(2.., 0);
         self.estimates[0] = self.estimates[1].take();
+        self.are_rough[0] = self.are_rough[1];
     }
 }
 
 #[derive(Default)]
 pub struct Plan<'a> {
-    /// Of the whole block.
+    /// Of the whole block, or a limit if it has been counted roughly.
     pub bits: u32,
     dynamic: Option<&'a mut Scratch>,
 }

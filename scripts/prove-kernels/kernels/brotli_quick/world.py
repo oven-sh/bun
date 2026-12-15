@@ -33,8 +33,11 @@ from prover.values import Value, formula
 
 from .. import highway
 
+SOURCE = "src/jsc/bindings/highway_brotli_quick.cpp"
 BITS, CHUNK, PATH, PATH_END, ROUNDS, WORD, NO_DISTANCE = 19, 4096, 2400, 2384, 704, 1 << 31, 575
-MAX_ROOM, MAX_WORD_ADDRESS = 48000 + 8704 + 128, 121 << 11
+MAX_ROOM, MAX_WORD_ADDRESS, MANY = 48000 + 8832 + 128, 121 << 11, 1 << 19
+# Where the commands start in `codes`, and how many positions get picked at the most.
+FIRST_COMMAND, PICKS = 2056, 2064
 # How far in front of the chunk most matches end at the least, and from which length one stays whatever happens.
 MARGIN, LONG = 288, 4416
 # Offset, size, and that of a cell unless the content does not matter.
@@ -49,16 +52,17 @@ for members in [
     dict.fromkeys(["at_start", "at_end", "cost", "base", "best"], (16768, 4)),
     {"seconds": (9600, 4), "equal": (9600, 4), "other": (9600, 4), "promising": (308, 0)},
     {"keys": (16768, 4), "results": (8256, 4), "around": (33024, 4), "stops": (8256, 4)},
+    dict.fromkeys(["picks", "steps", "here", "there"], (8384, 4)),
     {"inserts": (9600, 4), "recent": (38400, 4)},
 ]:
     start = 120640
     for name, (size, cell) in members.items():
         SCRATCH[name], start = (start, size, cell), start + size
-WRITING = {"by_context": (0, 32768, 2), "tallies": (32768, 8192, 4), "literal_codes": (40960, 16384, 8)}
-WRITING |= {"command_codes": (57344, 5632, 8), "distance_codes": (62976, 4608, 8)}
+WRITING = {"by_context": (0, 32768, 2), "tallies": (32768, 8192, 4)}
+WRITING |= {"command_codes": (40960, 5632, 8), "distance_codes": (46592, 4608, 8)}
 USUAL = ("valid", "starts", "ends", "distances", "list", "first", "previous", *PATHS, "listed")
-# Bytes for each literal there is room for, and the size of a cell.
-SYMBOLS = {"commands": (4, 8), "codes": (4, 8), "literal_ends": (1, 2), "literals": (4, 4)}
+# Bytes for each literal there is room for, the size of a cell, and further bytes.
+SYMBOLS = {"codes": (8, 8, 8 * FIRST_COMMAND), "literal_ends": (1, 2, 0), "literals": (4, 4, 0), "items": (2, 2, 0)}
 NAMESPACES = ("N_AVX2", "N_SSSE3", "N_NEON_WITHOUT_AES")
 TABLES = ("landmarks", "seams", "tables0", "tables1", "tables2")
 MARK, MATCH = ("commands", "literals", "covered"), ("start", "end", "distance")
@@ -70,6 +74,8 @@ up, down = lambda name: lambda s: ~s[name], lambda name: lambda s: s[name]
 order = lambda *it: And([ULE(a, b) for a, b in zip(it, it[1:])])
 symbol = lambda it: resized(it) & 0xFFFF
 weight = lambda state: state.now_literals + 2 * state.now_commands
+has_items = lambda state: state.flags & 16 != 0
+two_items = lambda command: (FIRST_COMMAND + 2 * command) * 0x10001 - 1
 log2 = lambda it: 31 - zeros_in_front(bits_of(it)[::-1])
 
 
@@ -84,7 +90,7 @@ class Table(Hostile):
     bits = 64
 
     def __init__(self, bits, special=0, is_fine=lambda _: True):
-        super().__init__(0, wide((4 << bits) + 64), True, 4)
+        super().__init__(0, wide((4 << bits) + 128), True, 4)
         self.special, self.is_fine = wide((4 << bits) + 4 * special), is_fine
 
     def initialized(self, s):
@@ -103,11 +109,6 @@ class Table(Hostile):
         for it in range(self.cells(s, pointer.offset, len(value))):
             is_special = simplify(pointer.offset + 4 * it == self.special)
             s.require(f"the special cell of {self.name}", Implies(is_special, self.is_fine(value.lanes(4)[it])))
-        if s.frame.function.source_name == "IndexAll":
-            self.note(s, is_special)
-
-    def note(self, s, is_special):
-        s.ghosts[f"special {self.name}"] = Value.of(If(is_special, 1, s[f"special {self.name}"]))
 
     def fill(self, s, offset, size, is_clean, source=None, cell=None):
         super().fill(s, offset, size, is_clean)
@@ -115,7 +116,7 @@ class Table(Hostile):
         s.require("whole cells", (word(offset) | size) & 3 == 0)
         s.require(f"the special cell of {self.name}", Implies(is_special, cell is not None and self.is_fine(cell)))
         s.ghosts[self.name] = Value.of(If(ULE(offset, wide(ready)), most(resized(offset + size), ready), ready))
-        self.note(s, is_special)
+        s.ghosts[f"special {self.name}"] = Value.of(If(is_special, 1, s[f"special {self.name}"]))
 
     def fill_with(self, s, offset, size, byte):
         self.fill(s, offset, size, lambda _: Not(formula(byte.poison)), cell=RepeatBitVec(4, byte.term))
@@ -186,14 +187,14 @@ class Memory(World):
                 setattr(self, field, BitVec(field, 64 if field == "base" else 32))
                 self.fixed[f"{struct}.{field}"] = getattr(self, field)
         self.fixed |= {f"given.{it}": getattr(self, it) for it in self.structs["given"][2]}
-        for it in ("grams0", "grams1", "grams2", "sparsity"):
+        for it in ("grams0", "grams1", "grams2"):
             del self.fixed[f"settings.{it}"]
         others = {"landmarks": Table(self.landmark_bits), "seams": Table(self.seam_bits, 1, lambda it: ULE(it, 4))}
         for it in range(3):
-            table = others[f"tables{it}"] = Table(self.array("table_bits")[it], 0, lambda it: it == 0)
+            table = others[f"tables{it}"] = Table(self.array("table_bits")[it], 31, lambda it: it == 0)
             table.stop = If(ULT(it, self.table_count), table.stop, 0)
-        others |= {a: Cells(0, b * MAX_ROOM, c, None) for a, (b, c) in SYMBOLS.items()}
-        others |= {"packed": Partial(0, 2 * wide(self.room), 0), "bytes": Hostile(0, wide(self.size))}
+        others |= {a: Cells(0, b * MAX_ROOM + d, c, None) for a, (b, c, d) in SYMBOLS.items()}
+        others["bytes"] = Hostile(0, wide(self.size))
         # From the byte in which it starts.
         others["output"] = Output(0, wide(self.space), 0)
         others |= {
@@ -203,7 +204,8 @@ class Memory(World):
         for name, part in others.items():
             Region(name, part, align=64 if name in SYMBOLS else 4 if name in TABLES else 1)
             if name in SYMBOLS:
-                part.region.high, part.check = SYMBOLS[name][0] * wide(self.room), partial(in_room, part, part.check)
+                part.region.high = SYMBOLS[name][0] * wide(self.room) + SYMBOLS[name][2]
+                part.check = partial(in_room, part, part.check)
         cells = {"packed": (2, lambda it: Or(it & 31 == 0, ULE((it & 31) - 4, 20)))}
         cells |= dict.fromkeys(["transforms", "omit_last"], (1, lambda it: ULT(it, 121)))
         words = {a: Hostile(b, b + c, False, *cells.get(a, ()), name=a) for a, (b, c) in layout("Words")[2].items()}
@@ -212,7 +214,7 @@ class Memory(World):
         for it in self.parts.values():
             it.bits = BITS if isinstance(it, Cells) else 64
         targets = {f"memory.{it}": it for it in self.structs["memory"][2]}
-        targets |= {"memory.distances": "codes", "memory.words": "words.first_four", "input.bytes": "bytes"}
+        targets |= {"memory.words": "words.first_four", "input.bytes": "bytes"}
         targets |= {"path": "path.starts", "out": "out.starts"}
         self.fixed |= dict.fromkeys([*targets, "scratch", "both"], number(0))
         self.targets = {a: self.parts[b] for a, b in (targets | {"bytes": "bytes", "chunk": "bytes"}).items()}
@@ -252,12 +254,18 @@ class Memory(World):
 
     def facts(self, a):
         below = lambda limit, *all_: And([ULE(it, limit) for it in all_])
+        is_plain = below(0, *self.array("postfix_bits"), self.direct_codes)
         facts = {
             "input": And(ULT(self.size, WORD), below(self.size, self.origin), ULE(self.stream_offset, 1 << 30)),
             "tables": And(ULT(self.table_count - 1, 3), ULE(self.position_bits - 12, 18)),
             "bits": below(24, *self.array("table_bits"), self.landmark_bits, self.seam_bits),
-            "grams": And(ULE(self.grams0 - 3, 5), *(order(self.grams0, it, 24) for it in self.array("grams"))),
-            "sparsity": Or(self.sparsity == 0, ULE(self.sparsity - 3, 2)),
+            "grams": And(ULE(self.grams0 - 3, 5), order(self.grams0, self.grams2, 24), order(3, self.grams1, 24)),
+            "radius": Or(self.radius == 0, And(ULE(self.table_bits0, 20), UGE(self.max_backward, 1 << 13))),
+            "hasty": If(
+                self.shortcuts == 2,
+                And(order(1, self.radius, 3), ULE(self.grams1, 8), is_plain),
+                And(ULE(self.radius, 3), ULE(self.grams0, self.grams1)),
+            ),
             "window": order(512, self.max_backward, (1 << 30) - 1),
             "codes": And(below(3, *self.array("postfix_bits")), ULE(self.direct_codes, 120)),
             "symbols": And(below(544, *self.array("distance_symbols")), below(11, *self.array("distance_symbol_bits"))),
@@ -266,7 +274,6 @@ class Memory(World):
         }
         if it := getattr(a, "settings", None):
             facts["adapted grams"] = And(ULE(it.grams0 - 3, 5), ULE(it.grams1 - 3, 21), ULE(it.grams2 - 3, 21))
-            facts["adapted sparsity"] = Or(it.sparsity == 0, it.sparsity == self.sparsity)
         if it := getattr(a, "state", None):
             facts["state"] = And(below(1, it.is_binary, it.is_barren), ULE(it.kind, 2), ULE(it.leniency, 3))
         for name, it in self.fixed.items():
@@ -330,12 +337,16 @@ class Memory(World):
     def stopped(self, s, length):
         return self.all_(s, "valid", length + 128, lambda at, it: Or(ULT(at, length), it == 255))
 
+    def is_sparse(self, state):
+        return And(self.radius != 0, state.flags & 6 == 0)
+
     def tables(self, a, state):
         """`a` has the ghosts."""
         ghost, facts = vars(a), {}
         for it, bits in enumerate(self.array("table_bits")):
             is_ready = UGE(ghost[f"tables{it}"], 4 << least(state.table_bits, bits))
             facts[f"table {it}"] = Implies(ULT(it, self.table_count), And(is_ready, ghost[f"special tables{it}"] != 0))
+        facts["whole"] = Or(self.radius == 0, UGE(a.tables0, (4 << self.table_bits0) + 128))
         facts["landmarks"] = UGE(a.landmarks, 4 << self.landmark_bits)
         has_seams = And(UGE(a.seams, (4 << self.seam_bits) + 64), ghost["special seams"] != 0)
         return facts | {"seams": Implies(state.flags & 8 != 0, has_seams), "size": order(12, state.table_bits, 25)}
@@ -410,14 +421,28 @@ class Memory(World):
     def is_code(self, state, it):
         return Or(ULT(symbol(it), self.of_kind("distance_symbols", state)), symbol(it) == NO_DISTANCE)
 
-    def coded(self, s, state, count):
-        facts = self.all_(s, "commands", count, lambda _, it: ULT(symbol(it), 704))
-        return facts | self.all_(s, "codes", count, lambda _, it: self.is_code(state, it))
+    def pairs(self, s, is_in, is_command, is_distance, title=""):
+        """`is_in` is for the number of the command."""
+        number_ = lambda at: LShR(at - FIRST_COMMAND, 1)
+        holds = lambda at, it: If(at & 1 == 0, is_command(number_(at), it), is_distance(number_(at), it))
+        return self.all_(s, "codes", lambda at: is_in(number_(at)), holds, title)
+
+    def coded(self, s, state, count, first=0):
+        is_in, is_command = lambda it: And(ULE(first, it), ULT(it, count)), lambda _, it: ULT(symbol(it), 704)
+        return self.pairs(s, is_in, is_command, lambda _, it: self.is_code(state, it))
+
+    def is_item(self, it, commands, trees=1):
+        return Or(ULT(it, 256 * trees), ULE(it - (FIRST_COMMAND - 1), 2 * commands))
+
+    def itemized(self, s, count, *limits):
+        return self.all_(s, "items", count, lambda _, it: self.is_item(it, *limits))
 
     def gathered(self, s, state, count, literals):
         def is_end(it, end):
             before, middle = If(it == 0, 0, self.get(s, "literal_ends", it - 1)), state.settled_literals
-            return And(order(before, end, literals), If(ULT(it, state.settled_commands), end <= middle, end >= middle))
+            is_last = And(Or(it + 1 != count, end == literals), Or(it + 1 != state.settled_commands, end == middle))
+            is_aside = If(ULT(it, state.settled_commands), end <= middle, end >= middle)
+            return And(order(before, end, literals), is_aside, is_last)
 
         return self.all_(s, "literal_ends", count, is_end) | self.all_(s, "literals", literals)
 
@@ -446,8 +471,11 @@ class Memory(World):
             "literals so far": order(state.settled_literals, state.now_literals, self.room - 40),
             "none": And(Or(now != 0, state.now_literals == 0), Or(settled != 0, state.settled_literals == 0)),
             "all": Or(now != settled, state.now_literals == state.settled_literals),
+            "weight so far": ULE(weight(state), self.room - 40),
+            "one piece": Implies(has_items(state), settled == If(state.is_ready == 0, 0, now)),
         }
-        facts |= self.coded(s, state, now) | self.gathered(s, state, now, state.now_literals)
+        facts |= self.coded(s, state, now) | provided(has_items(state), self.itemized(s, weight(state), now))
+        facts |= provided(Not(has_items(state)), self.gathered(s, state, now, state.now_literals))
         return facts | self.tallied(s, state)
 
     def ahead(self, state):
@@ -466,13 +494,12 @@ class Memory(World):
         is_short = And(
             ULE(covered, self.limit), ULE(weight(state) + (self.limit - covered), self.room - 128 + 2 * slack)
         )
-        literals = state.now_literals + at + 80 - covered - If(holds, end - state.held_start, 0)
-        fits = And(ULE(literals, MAX_ROOM - 40), ULE(state.now_commands + If(holds, number(2), 0), 26402 + slack))
+        most_ = weight(state) + at + 80 - covered - If(holds, end - state.held_start - 4, 0)
         return self.symbols(s, state) | {
             "parsed": And(order(32, at, WORD - 1), ULE(self.limit, WORD), ULE(state.is_ready, 1)),
             "covered": And(self.ahead(state), ULE(covered, at + 80)),
             "held": And(self.is_held(state), Implies(holds, And(ULE(end, at + 48), UGT(end + 256, at)))),
-            "room": Or(is_short, And(self.room == MAX_ROOM, fits)),
+            "room": Or(is_short, And(self.room == MAX_ROOM, ULE(most_, MAX_ROOM - 44 + 2 * slack))),
             "credit": Or(state.word_credit == 0, self.tries_words),
             "tables": Or(state.table_bits == 0, And(*self.tables(a, state).values())),
         }
@@ -538,7 +565,7 @@ class Step(Stage):
         world.targets = world.targets | {a: world.parts[b] for a, b in self.pointers.items()}
         super().__init__(world, function)
         self.w, self.lanes = world, 8 if "AVX2" in function.name else 4
-        self.template = [int(it) for it in re.findall(r"IL[bm](\d+)E", function.name)]
+        self.template = [int(it) for it in re.findall(r"(?<=[IE])L[bm](\d+)(?=E)", function.name)]
         self.changes = dict.fromkeys([*self.writes, *overlapping(self.writes)])
 
     def call(self, s, it, values):
@@ -663,7 +690,7 @@ def shrx(s, it, arguments):
 
 @lru_cache(None)
 def module_for(arch):
-    return clang_module(arch, "src/jsc/bindings/highway_brotli_quick.cpp")
+    return clang_module(arch, SOURCE)
 
 
 def steps(kinds, world, module, namespace):

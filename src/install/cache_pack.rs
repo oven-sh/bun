@@ -108,27 +108,10 @@ impl fmt::Display for Error {
 
 /// Win32 drops trailing dots and spaces, and takes `NUL.txt` for a device and `a:b` for a stream.
 fn is_safe_windows_component(component: &[u8]) -> bool {
-    if strings::contains_any(component, b":<>\"|?*")
+    !(strings::contains_any(component, b":<>\"|?*")
         || dependency::contains_control_character(component)
         || matches!(component[component.len() - 1], b'.' | b' ')
-    {
-        return false;
-    }
-    let stem_len = strings::index_of_char_usize(component, b'.').unwrap_or(component.len());
-    let stem = strings::trim_right(&component[..stem_len], b" ");
-    let is = |name: &[u8]| strings::eql_case_insensitive_ascii_check_length(stem, name);
-    if is(b"CON") || is(b"PRN") || is(b"AUX") || is(b"NUL") || is(b"CONIN$") || is(b"CONOUT$") {
-        return false;
-    }
-    // COM0-COM9, LPT0-LPT9 and their superscript forms (U+00B9, U+00B2, U+00B3)
-    let is_port = strings::has_prefix_case_insensitive(stem, b"COM")
-        || strings::has_prefix_case_insensitive(stem, b"LPT");
-    !(is_port
-        && match &stem[3..] {
-            [digit] => digit.is_ascii_digit(),
-            [0xC2, superscript] => matches!(superscript, 0xB9 | 0xB2 | 0xB3),
-            _ => false,
-        })
+        || bun_paths::portable::names_windows_device(component))
 }
 
 /// The check that every path in a pack goes through: joined to a directory, the path has to stay
@@ -434,7 +417,7 @@ fn pack_entry(
     w.hasher = Wyhash::init(0);
     w.hasher.update(name.as_bytes());
 
-    let mut walker = bun_core::handle_oom(walker_skippable::walk(dir.fd(), &[], &[]));
+    let mut walker = walker_skippable::walk(dir.fd(), &[], &[]);
     walker.resolve_unknown_entry_types = true;
     #[cfg(unix)]
     let mut target_buf = bun_paths::path_buffer_pool::get();
@@ -933,11 +916,21 @@ fn plural(n: u64) -> &'static str {
     if n == 1 { "" } else { "s" }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CacheCommand {
+    Unpack,
+    Pack,
+}
+
 /// `positionals` is `["cache", "pack" | "unpack", ...]`. For `pack`, the lockfile is already
 /// loaded.
 pub fn exec(pm: &mut PackageManager, original_cwd: &[u8]) -> ! {
     let verb = bstr::BStr::new(pm.options.positionals[1]);
-    let is_pack = pm.options.positionals[1] == b"pack";
+    let command = if pm.options.positionals[1] == b"pack" {
+        CacheCommand::Pack
+    } else {
+        CacheCommand::Unpack
+    };
     let file: &[u8] = match pm.options.positionals[2..] {
         [file] if !file.is_empty() => file,
         _ => {
@@ -949,9 +942,11 @@ pub fn exec(pm: &mut PackageManager, original_cwd: &[u8]) -> ! {
         }
     };
     // `PackageManager::init` has changed directory since it was typed.
-    let spelling = match is_pack {
-        true => bun_sys::converted_spelling(file, bun_paths::from_portable),
-        false => bun_sys::typed_spelling(original_cwd, file, bun_paths::from_portable),
+    let spelling = match command {
+        CacheCommand::Pack => bun_sys::converted_spelling(file, bun_paths::from_portable),
+        CacheCommand::Unpack => {
+            bun_sys::typed_spelling(original_cwd, file, bun_paths::from_portable)
+        }
     };
     let mut abs_file = bun_paths::Path::resolve(&[original_cwd, &spelling]);
     abs_file.copy_trailing_sep_from(file);
@@ -963,7 +958,7 @@ pub fn exec(pm: &mut PackageManager, original_cwd: &[u8]) -> ! {
     let quiet = pm.options.log_level == LogLevel::Silent;
     let dry_run = pm.options.dry_run;
     let timer = bun_core::time::Timer::start();
-    let result = if is_pack {
+    let result = if command == CacheCommand::Pack {
         pack(pm, &abs_file).map(|summary| {
             if !quiet {
                 bun_core::prettyln!(

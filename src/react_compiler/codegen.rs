@@ -2178,7 +2178,7 @@ fn codegen_base_instruction_value(
             let arg = codegen_place_to_expression(cx, lvalue)?;
             Ok(Expr::init(
                 E::Unary {
-                    op: convert_update_operator(*operation, false),
+                    op: convert_postfix_update_operator(*operation),
                     value: arg,
                     flags: E::UnaryFlags::empty(),
                 },
@@ -2191,7 +2191,7 @@ fn codegen_base_instruction_value(
             let arg = codegen_place_to_expression(cx, lvalue)?;
             Ok(Expr::init(
                 E::Unary {
-                    op: convert_update_operator(*operation, true),
+                    op: convert_prefix_update_operator(*operation),
                     value: arg,
                     flags: E::UnaryFlags::empty(),
                 },
@@ -2594,7 +2594,7 @@ fn name_matches_ref(cx: &Context, key: &E::EString, value: Expr) -> bool {
     let idx = id.ref_.inner_index() as usize;
     symbols
         .get(idx)
-        .is_some_and(|s| s.original_name.slice() == key.data.slice())
+        .is_some_and(|s| s.original_name == key.data.slice())
 }
 
 fn codegen_object_property_key(
@@ -3271,13 +3271,19 @@ fn convert_logical_operator(op: LogicalOperator) -> OpCode {
     }
 }
 
-fn convert_update_operator(op: crate::hir::UpdateOperator, prefix: bool) -> OpCode {
+fn convert_prefix_update_operator(op: crate::hir::UpdateOperator) -> OpCode {
     use crate::hir::UpdateOperator as U;
-    match (op, prefix) {
-        (U::Increment, true) => OpCode::UnPreInc,
-        (U::Increment, false) => OpCode::UnPostInc,
-        (U::Decrement, true) => OpCode::UnPreDec,
-        (U::Decrement, false) => OpCode::UnPostDec,
+    match op {
+        U::Increment => OpCode::UnPreInc,
+        U::Decrement => OpCode::UnPreDec,
+    }
+}
+
+fn convert_postfix_update_operator(op: crate::hir::UpdateOperator) -> OpCode {
+    use crate::hir::UpdateOperator as U;
+    match op {
+        U::Increment => OpCode::UnPostInc,
+        U::Decrement => OpCode::UnPostDec,
     }
 }
 

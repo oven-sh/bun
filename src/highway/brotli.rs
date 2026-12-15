@@ -12,12 +12,7 @@ unsafe extern "C" {
         bits: *mut [u16; 2],
     );
 
-    fn highway_brotli_sort_leaves(
-        leaves: *const u64,
-        count: usize,
-        like_shell_sort: bool,
-        sorted: *mut u64,
-    ) -> bool;
+    fn highway_brotli_sort_leaves(leaves: *const u64, count: usize, sorted: *mut u64) -> bool;
 
     fn highway_brotli_short_codes(
         bytes: *const u8,
@@ -92,9 +87,45 @@ unsafe extern "C" {
         // No count has other bits. `0x7FFF` saves time.
         mask: u32,
         products: &mut [u32; 8],
-        // Of the products and of the counts that are not zero, and the largest count.
-        sums: &mut [[u32; 8]; 3],
+        sums: &mut Sums,
     );
+
+    /// For the next counts of one histogram, each of which goes to another lane.
+    #[link_name = "highway_brotli_sum_up"]
+    pub safe fn sum_up(counts: &[u32; 8], mask: u32, sums: &mut Sums);
+
+    /// Replaces `costs`, which are in sixteenths of a bit. See [`tally`].
+    #[link_name = "highway_brotli_reprice"]
+    pub safe fn reprice(
+        sums: &mut Sums,
+        // For the total.
+        more: u32,
+        more_eights: u32,
+        description: &Description,
+        signs: &[u32; 8],
+        mask: u32,
+        costs: &mut [i32; 8],
+        added: &mut [i32; 8],
+    );
+
+    /// From 1 to 24 bits, with 5 after the point, but at least `absent` for a count of zero.
+    #[link_name = "highway_brotli_block_costs"]
+    pub safe fn block_costs(
+        counts: &[u32; 8],
+        priors: &[u32; 8],
+        // To the left for the counts, and to the right for the priors.
+        shifts: &[u32; 2],
+        log2_total: i32,
+        absent: i32,
+        costs: &mut [i32; 8],
+    );
+
+    #[link_name = "highway_brotli_fill"]
+    pub safe fn fill(costs: &mut [i32; 64], cost: i32);
+
+    /// A bit for each of `""`, `" "`, `"."`, `"e "`, `"s "`, `", "`, `" the "` and `".com/"`, if `starts` has it after that.
+    #[link_name = "highway_brotli_mark_prefixes"]
+    pub safe fn mark_prefixes(bytes: &[u8; 68], starts: &[u8; 69], prefixes: &mut [u8; 64]);
 
     /// Returns two bits for each that stays the same.
     #[link_name = "highway_brotli_replace_matches"]
@@ -107,6 +138,93 @@ unsafe extern "C" {
     /// Copies `values`, after `first` if it `is_new`.
     #[link_name = "highway_brotli_push_front"]
     pub safe fn push_front(values: &[i32; 4], first: i32, is_new: bool, to: &mut [i32; 4]);
+}
+
+#[cfg(any(miri, feature = "test_support"))]
+mod plain;
+#[cfg(any(miri, feature = "test_support"))]
+pub use plain::*;
+
+// Costs have 15 bits after the point, the low 11 of which are zero.
+#[cfg(not(any(miri, feature = "test_support")))]
+unsafe extern "C" {
+    /// From 1 to 13 bits for `counts + priors * factors`, plus `extra`, in two rows.
+    #[link_name = "highway_brotli_symbol_costs"]
+    pub safe fn symbol_costs(
+        counts: &[f32; 8],
+        priors: &[f32; 8],
+        factors: &[f32; 2],
+        log2_totals: &[i32; 4],
+        extra: &[i32; 2],
+        costs: &mut [i32; 8],
+    );
+
+    /// With the extra bits, from what the symbols for the 24 copy codes cost.
+    #[link_name = "highway_brotli_copy_costs"]
+    pub safe fn copy_costs(
+        low: &[i32; 8],
+        middle: &[i32; 8],
+        high: &[i32; 8],
+        // For all, and for `high`.
+        extra: &[i32; 2],
+        by_code: &mut [i32; 24],
+        // From 2 on.
+        by_length: &mut [i32; 128],
+    );
+
+    #[link_name = "highway_brotli_sum_of_counts"]
+    pub safe fn sum_of_counts(counts: &[u16; 256]) -> u32;
+
+    /// Scales `2 * (counts + ahead) + floor`. `counts` lose a quarter if `faded` has all bits.
+    #[link_name = "highway_brotli_literal_priors"]
+    pub safe fn literal_priors(
+        counts: &mut [u16; 256],
+        ahead: &[u32; 256],
+        floor: u32,
+        shift: u32,
+        scale: u16,
+        faded: u16,
+        priors: &mut [u16; 256],
+    );
+
+    /// In sixteenths, in the top 8 bits.
+    #[link_name = "highway_brotli_log2_totals"]
+    pub safe fn log2_totals(totals: &[u32; 64], more: u32, bias: i32, logs: &mut [u32; 64]);
+
+    /// From 1 to 12 bits, in place of one of [`log2_totals`] plus a count with 9 bits after the point.
+    #[link_name = "highway_brotli_literal_costs"]
+    pub safe fn literal_costs(costs: &mut [i32; 8], sums: &mut [i32; 8]);
+
+    /// Of the sequences in UTF-8 that start in the first 48 bytes, but for control characters. Surrogates count.
+    #[link_name = "highway_brotli_text_length"]
+    pub safe fn text_length(bytes: &[u8; 51]) -> u32;
+}
+
+/// What the costs of histograms depend on.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Sums {
+    pub total: [u32; 8],
+    pub products: [u32; 8],
+    pub used: [u32; 8],
+    pub largest: [u32; 8],
+    /// A bit for each eight literals, if there ever was one of them.
+    pub eights: [u32; 8],
+}
+
+/// What the description of a prefix code costs, with 12 bits after the point.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Description {
+    pub fixed: u32,
+    pub per_symbol: u32,
+    /// Also per symbol, times the logarithms of the share of the alphabet and of the average count.
+    pub sparse: u32,
+    pub uneven: u32,
+    /// Plus 127, with 8 bits after the point.
+    pub log2_size: u32,
+    /// The alphabet counts as so much more than the eights that are in use.
+    pub nearby: u32,
 }
 
 /// Adds up what `symbols` cost in each histogram. After each `stride`, one can take over the sum of the cheapest for `switch_cost`.
@@ -144,20 +262,14 @@ const MAX_SYMBOLS: usize = 704;
 /// How many elements after the leaves the kernel may copy to the same index: `kLeafGroup` in highway_brotli.cpp.
 pub const LEAF_SLACK: usize = 16;
 
-/// Sorts the first `count` of `leaves` by their high halves, unless one is above 32766 or a slice is too short.
+/// Stably sorts the first `count` of `leaves` by their high halves, unless one is above 32766 or a slice is too short.
 #[inline(always)]
-pub fn sort_leaves(
-    leaves: &[u64],
-    count: usize,
-    // With the gaps 132, 57, 23, 10, 4 and 1. Otherwise, ties keep their order.
-    like_shell_sort: bool,
-    sorted: &mut [u64],
-) -> bool {
+pub fn sort_leaves(leaves: &[u64], count: usize, sorted: &mut [u64]) -> bool {
     count <= MAX_SYMBOLS
         && count + LEAF_SLACK <= leaves.len().min(sorted.len())
         // SAFETY: the kernel has room for `count` leaves, and limits its indices to `count + LEAF_SLACK - 1`.
         && unsafe {
-            highway_brotli_sort_leaves(leaves.as_ptr(), count, like_shell_sort, sorted.as_mut_ptr())
+            highway_brotli_sort_leaves(leaves.as_ptr(), count, sorted.as_mut_ptr())
         }
 }
 

@@ -1,9 +1,15 @@
 use bun_lint::prelude::*;
 use std::borrow::Cow;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Always,
+    Never,
+}
+
 /// Require function names to match the name of the variable or property to which they are assigned.
 pub struct FuncNameMatching {
-    is_never: bool,
+    mode: Mode,
     consider_property_descriptor: bool,
     include_module_exports: bool,
 }
@@ -60,7 +66,7 @@ impl FuncNameMatching {
     /// ESLint's `shouldWarn`.
     #[inline]
     fn should_warn(&self, x: &[u8], y: &[u8]) -> bool {
-        (x == y) == self.is_never
+        (x == y) == (self.mode == Mode::Never)
     }
 
     fn report<'a>(
@@ -71,14 +77,14 @@ impl FuncNameMatching {
         func_name: Ident<'a>,
         is_prop: bool,
     ) {
-        let message = match (self.is_never, is_prop) {
-            (false, true) => MATCH_PROPERTY,
-            (false, false) => MATCH_VARIABLE,
-            (true, true) => NOT_MATCH_PROPERTY,
-            (true, false) => NOT_MATCH_VARIABLE,
+        let message = match (self.mode, is_prop) {
+            (Mode::Always, true) => MATCH_PROPERTY,
+            (Mode::Always, false) => MATCH_VARIABLE,
+            (Mode::Never, true) => NOT_MATCH_PROPERTY,
+            (Mode::Never, false) => NOT_MATCH_VARIABLE,
         };
         // oxlint reports at the function's name.
-        let report_span = if cx.language().is_oxlint { func_name.span() } else { node.span() };
+        let report_span = if cx.language().is_oxlint() { func_name.span() } else { node.span() };
         cx.report(report_span, message).data("name", name).data("funcName", func_name);
     }
 
@@ -162,7 +168,7 @@ impl FuncNameMatching {
                             self.report(cx, node, name, func_name, true);
                         }
                     }
-                    Some(KeyKind::String(_) | KeyKind::Number(_)) if !self.is_never => {
+                    Some(KeyKind::String(_) | KeyKind::Number(_)) if self.mode == Mode::Always => {
                         self.report(cx, node, "undefined", func_name, true);
                     }
                     _ => {}
@@ -184,7 +190,7 @@ impl Rule for FuncNameMatching {
     fn new(options: &Options) -> Self {
         let object = options.first_object();
         FuncNameMatching {
-            is_never: options.str(0) == Some("never"),
+            mode: if options.str(0) == Some("never") { Mode::Never } else { Mode::Always },
             consider_property_descriptor: object.bool_or("considerPropertyDescriptor", false),
             include_module_exports: object.bool_or("includeCommonJSModuleExports", false),
         }

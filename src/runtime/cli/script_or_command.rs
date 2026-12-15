@@ -4,7 +4,7 @@
 //! A `package.json` that names the script and can't be parsed stops `bun lint` and `bun fmt`, which can write files.
 
 use bun_core::strings::without_trailing_slash;
-use bun_core::{Global, UnwrapOrOom, env_var};
+use bun_core::{Global, env_var};
 
 use super::check_command::working_directory;
 use super::command::Tag;
@@ -146,6 +146,14 @@ pub(crate) fn count_before_command(positionals: &[&[u8]]) -> usize {
     let command = place_of_first_word(&args).map(|at| args[at]);
     let is_command = |it: &&[u8]| command.is_some_and(|command| core::ptr::eq(command, *it));
     positionals.iter().position(is_command).unwrap_or(0)
+}
+
+/// Whether `long`, a part of an argument of this process, is a flag of `bun` before the command, as in `bun --smol compile`.
+pub(crate) fn is_flag_of_bun_before_command(long: &[u8]) -> bool {
+    let args: Vec<&[u8]> = bun_core::argv().into_iter().collect();
+    let mut before = args[..place_of_first_word(&args).unwrap_or(0)].iter();
+    values_of(&|names| names.matches_long(long)).is_some()
+        && before.any(|arg| arg.as_ptr_range().contains(&long.as_ptr()))
 }
 
 /// `bun --cwd <dir> lint`: the command, which comes after the flags of `bun` and their values.
@@ -380,8 +388,8 @@ fn has_script(name: &[u8], path: &[u8], contents: &[u8]) -> Result<bool, Unparsa
     }
     bun_ast::initialize_store();
     let source = bun_ast::Source::init_path_string(path, contents);
-    let (mut log, bump) = (bun_ast::Log::init(), bun_alloc::Arena::new());
-    match bun_parsers::json::parse_package_json_utf8(&source, &mut log, &bump) {
+    let (log, bump) = (bun_ast::Log::init(), bun_alloc::Arena::new());
+    match bun_parsers::json::parse_package_json_utf8(&source, &log, &bump) {
         Ok(json) => Ok((json.as_property(b"scripts"))
             .and_then(|scripts| scripts.expr.as_property(name))
             .is_some_and(|script| matches!(script.expr.data, bun_ast::ExprData::EString(_)))),
@@ -548,8 +556,6 @@ fn package_of_inherited_script(command: &[u8]) -> Option<Vec<u8>> {
 pub(crate) fn note_package_script(env: &mut bun_dotenv::Loader, name: &[u8], dir: &[u8]) {
     use std::io::Write;
     let key = b"BUN_INTERNAL_SCRIPTS_OF_COMMANDS";
-    // As `runs` finds it, wherever in the package the script is started.
-    let dir = without_trailing_slash(nearest_package_json(dir).map_or(dir, |it| it.0));
     let mut running = env.get(key).unwrap_or_default().to_vec();
     let mut note = |command: &[u8], dir: &[u8]| {
         if !running_package_scripts(&running).any(|it| it == (command, dir)) {
@@ -565,10 +571,12 @@ pub(crate) fn note_package_script(env: &mut bun_dotenv::Loader, name: &[u8], dir
         }
     }
     if let Some(command) = command_of_script(name) {
+        // As `runs` finds it, wherever in the package the script is started.
+        let dir = without_trailing_slash(nearest_package_json(dir).map_or(dir, |it| it.0));
         note(command, dir);
     }
     if !running.is_empty() {
-        env.map.put(key, &running).unwrap_or_oom();
+        env.map.put(key, &running);
     }
 }
 
@@ -591,7 +599,7 @@ pub(crate) fn with_package_script<R>(
     note_package_script(env, name, dir);
     let result = with(env);
     match before {
-        Some(before) => env.map.put(key, &before).unwrap_or_oom(),
+        Some(before) => env.map.put(key, &before),
         None => env.map.remove(key),
     }
     result

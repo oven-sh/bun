@@ -226,8 +226,8 @@ export function runSetupFunction(
       namespace = "file";
     }
 
-    if (!/^([/$a-zA-Z0-9_\\-]+)$/.test(namespace)) {
-      throw new TypeError('namespace can only contain letters, digits, "/", "$", "_" and "-"');
+    if (!/^([/@a-zA-Z0-9_\\-]+)$/.test(namespace)) {
+      throw new TypeError('namespace can only contain letters, digits, "/", "@", "_" and "-"');
     }
 
     var callbacks = map.$get(namespace);

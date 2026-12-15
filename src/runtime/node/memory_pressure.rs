@@ -84,19 +84,22 @@ mod posix {
     use bun_io::OwnedFilePoll;
     use bun_io::posix_event_loop::FlagsSet;
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
-    use bun_io::{Owner, PollFlag as Flags, PollTag};
+    use bun_io::{Owner, PollKind, PollTag};
     use bun_jsc::JSGlobalObject;
     use bun_jsc::virtual_machine::VirtualMachine;
 
     use super::slot;
 
-    /// `poll` is `None` without an OS backend: `isInstalled` still reflects listener presence.
-    #[derive(Default)]
+    /// `os` is `None` without an OS backend: `isInstalled` still reflects listener presence.
     pub(crate) struct MemoryPressureWatcher {
-        poll: Option<OwnedFilePoll>,
-        /// After `poll`, which watches it.
+        os: Option<OsWatch>,
+    }
+
+    struct OsWatch {
+        _poll: OwnedFilePoll,
+        /// After `_poll`, which watches it.
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        psi: Option<bun_sys::CloseOnDrop>,
+        psi: bun_sys::CloseOnDrop,
         /// PSI `some total=` at arm time, then at the last emitted event.
         #[cfg(any(target_os = "linux", target_os = "android"))]
         psi_some_total: u64,
@@ -202,7 +205,7 @@ mod posix {
         None
     }
 
-    fn register_os_watch(global: &JSGlobalObject) -> Option<MemoryPressureWatcher> {
+    fn register_os_watch(global: &JSGlobalObject) -> Option<OsWatch> {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let (psi, psi_some_total) = open_psi_file()?;
         #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -219,11 +222,11 @@ mod posix {
             let owner = Owner::new(PollTag::MemoryPressure, core::ptr::null_mut());
             // SAFETY: this tag has no pointee.
             let poll = unsafe { OwnedFilePoll::new(global.bun_vm().loop_ctx(), fd, owner) };
-            poll.register(Flags::MemoryPressure, false).ok()?;
-            Some(MemoryPressureWatcher {
-                poll: Some(poll),
+            poll.register(PollKind::MemoryPressure, false).ok()?;
+            Some(OsWatch {
+                _poll: poll,
                 #[cfg(any(target_os = "linux", target_os = "android"))]
-                psi: Some(psi),
+                psi,
                 #[cfg(any(target_os = "linux", target_os = "android"))]
                 psi_some_total,
             })
@@ -235,7 +238,9 @@ mod posix {
         if slot(vm).get().is_some() {
             return;
         }
-        slot(vm).set(Some(register_os_watch(global).unwrap_or_default()));
+        slot(vm).set(Some(MemoryPressureWatcher {
+            os: register_os_watch(global),
+        }));
     }
 
     /// Whether the installed watcher holds a live OS source. `install` still
@@ -243,7 +248,7 @@ mod posix {
     /// alone cannot tell the two apart.
     pub(super) fn has_os_backend(global: &JSGlobalObject) -> bool {
         let watcher = slot(global.bun_vm()).get().as_ref();
-        watcher.is_some_and(|watcher| watcher.poll.is_some())
+        watcher.is_some_and(|watcher| watcher.os.is_some())
     }
 
     pub(super) fn uninstall(global: &JSGlobalObject) {
@@ -259,24 +264,20 @@ mod posix {
         // the cgroup was removed). kernfs reports that permanently, so tear
         // the watch down instead of emitting to avoid a level-triggered spin.
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        if flags.contains(Flags::Eof) || flags.contains(Flags::Hup) {
+        if flags.contains(bun_io::PollFlag::Eof) || flags.contains(bun_io::PollFlag::Hup) {
             slot(vm).set(None);
             return;
         }
 
         #[cfg(any(target_os = "linux", target_os = "android"))]
         if !slot(vm).with_mut(|watcher| {
-            let Some(MemoryPressureWatcher {
-                psi: Some(psi),
-                psi_some_total,
-                ..
-            }) = watcher
-            else {
+            let Some(MemoryPressureWatcher { os: Some(os) }) = watcher else {
                 return false;
             };
             let mut buf = [0u8; 256];
-            read_psi_file(psi, &mut buf)
-                .is_none_or(|contents| psi_growth_reached_threshold(psi_some_total, contents))
+            read_psi_file(&os.psi, &mut buf).is_none_or(|contents| {
+                psi_growth_reached_threshold(&mut os.psi_some_total, contents)
+            })
         }) {
             return;
         }
@@ -353,7 +354,7 @@ mod windows {
             }
             let lvl = super::level::CRITICAL;
             if let bun_jsc::vm_handle::Posted::Refused(_) =
-                vm.post::<super::MemoryPressureTask>(bun_jsc::LoopKind::Regular, lvl)
+                vm.post::<super::MemoryPressureTask>(lvl)
             {
                 // VM torn down: drop the notification.
                 break;

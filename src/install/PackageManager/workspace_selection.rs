@@ -11,7 +11,7 @@ use crate::bun_fs::FileSystem;
 use crate::dependency::Behavior;
 use crate::lockfile::Lockfile;
 use crate::lockfile::package::PackageColumns as _;
-use crate::resolution::Tag as ResolutionTag;
+use crate::resolution::{Kind as ResolutionKind, Tag as ResolutionTag};
 use crate::{PackageID, PackageNameHash};
 
 pub struct Candidate<'a> {
@@ -566,8 +566,8 @@ pub fn select_lockfile_workspaces(
         .iter()
         .map(|&pkg_id| {
             let res = &pkg_resolutions[pkg_id as usize];
-            let rel: &[u8] = match res.tag {
-                ResolutionTag::Workspace => res.workspace().slice(string_buf),
+            let rel: &[u8] = match res.kind() {
+                ResolutionKind::Workspace(workspace) => workspace.slice(string_buf),
                 _ => b".",
             };
             abs_posix_dir(top_level_dir, rel)
@@ -653,7 +653,7 @@ impl LinkTargets {
         importers: impl Iterator<Item = Option<PackageNameHash>>,
     ) -> LinkTargets {
         let mut importers: Vec<Option<PackageNameHash>> = importers.collect();
-        index_sort::sort_vec_unstable_by(&mut importers, |a, b| a.cmp(b));
+        index_sort::sort_slice_unstable_by(&mut importers, |a, b| a.cmp(b));
         importers.dedup();
         LinkTargets {
             importers: importers.into_boxed_slice(),

@@ -32,7 +32,7 @@ from . import zstd_sequences_exact as exact
 from .zstd_rust import for_all_processors
 from .zstd_rust_sequences import FILE, Sequences, data
 from .zstd_rust_tables import FILE as TABLES, setters
-from .zstd_sequences import KINDS, bits, wide
+from .zstd_sequences import KINDS, wide
 
 STARTS, WORDS = ["literals_at", "out_at"], Words("src")
 # With zeros around the source: 8 bytes by the index of the first, and so many bits by that of the lowest.
@@ -295,21 +295,21 @@ class Exact(Sequences):
 
 def tables(arch, kind):
     w, d = setters(arch, kind, constant_array), data(arch, exact.X64, exact.Arm64)
-    w.coarse, w.specs, shift = w.specs, {}, d.constants["NEXT_SHIFT"]
+    w.coarse, w.specs = w.specs, {}
     first, address = w.anchor + w.rows[kind].start, wide(Extract(15, 0, w.anchor + w.rows[kind].start))
     row = lambda code, rank, log, address: d.row(code, *rfc.transition(rank, wide(log)), address)
-    rank_in = lambda ranked, log: wide(bits(ranked, shift, 16) & (2 << log) - 1)
-    finished = lambda ranked, log, address: row(ranked & ~(0xFFFF << shift), rank_in(ranked, log), log, address)
+    logs = lambda c: [(it, wide(c["ranked"]) - (2 << it)) for it in range(1, 10)]
+    finished = lambda c, log, rank: row(c["code"], rank, BitVecVal(log, 32), wide(c["address"]))
     w.specify(
         Spec(
             "finished_row",
             w.function(TABLES, "finished_row"),
             {},
+            lambda c: {"table": c["address"] & 4095 == 0},
             lambda c: {
-                "rank": rank_in(c["ranked"], c["log"]) != 0,
-                "table": And(ULE(c["log"], 9), c["address"] & 4095 == 0),
+                f"exact/{log}": Implies(ULT(rank - 1, (2 << log) - 1), c.result.term == finished(c, log, rank))
+                for log, rank in logs(c)
             },
-            lambda c: {"exact": c.result.term == finished(c["ranked"], c["log"], wide(c["address"]))},
         )
     )
     # By symbol: how many of the states in front of a state have it.
@@ -334,25 +334,23 @@ def tables(arch, kind):
         it = symbol(state := LShR(at, 3))
         return select(it, c.old["codes"]["rows"]), select(it, counts(c)) + select(it, before(state))
 
-    def is_ranked(c, at, it):
-        code, rank = ranked(c, at)
-        return And(it & ~(1024 << shift) == code | rank << shift, rank != 0, ULT(rank, 2 * size(c)))
+    def are_exact(s, c, *applies):
+        return w.all_rows(s, kind, lambda at, it, _: it == row(*ranked(c, at), c["log"], address), *applies)
 
     def spreading(s, c):
-        start, left = s.lanes("rest", 8)
-        done, codes = s["done"], c.old["codes"]["rows"]
+        (start, left), done = s.lanes("rest", 8), s["done"]
         is_done = lambda at: Or(ULT(at, 8 * done), UGE(at, 8 * (done + left)))
-        are = lambda name, more, state: And(
-            [a | b + n + more << shift == it for it, a, b, n in zip(s.lanes(name, 8), codes, counts(c), before(state))]
+        are = lambda name, state: And(
+            [2 * size(c) + a + b == wide(it) for it, a, b in zip(s.lanes(name, 2), counts(c), before(state))]
         )
         return {
             "from both ends": And(
                 start == first + 8 * done, ULE(done, size(c)), ULE(left, size(c)), left == size(c) - 2 * done
             ),
             "index": low(s["index"]) == low(done) * low(c["_5.1"]),
-            "upwards": are("upwards", 0, done),
-            "downwards": are("downwards", 1023, size(c) - done),
-            "ranked": w.all_rows(s, kind, lambda at, it, _: is_ranked(c, at, it), is_done),
+            "upwards": are("upwards", done),
+            "downwards": are("downwards", size(c) - done),
+            "exact": are_exact(s, c, is_done),
         }
 
     def counting(s, c):
@@ -365,23 +363,18 @@ def tables(arch, kind):
         s.ghosts["state"] = Value.of(size(c) - s["done"])
         return w.symbols.read(s, place)
 
-    def finishing(s, c, done):
-        holds = lambda at, it, _: If(ULT(at, done), it == row(*ranked(c, at), c["log"], address), is_ranked(c, at, it))
-        return {"within": And(done & 7 == 0, ULE(done, 8 * size(c))), "exact": w.all_rows(s, kind, holds)}
-
     def cuts(c):
-        (a, b), w.symbols.load = w.coarse["Tables::fill"].cuts(c), partial(load_symbol, c)
+        [loop], w.symbols.load = w.coarse["Tables::fill"].cuts(c), partial(load_symbol, c)
         return [
-            Note("let mask = ", note=lambda s: {"done": BitVecVal(0, 64)}),
-            replace(a, invariant=partial(spreading, c=c), note=partial(counting, c=c)),
-            replace(b, invariant=lambda s: finishing(s, c, s.lanes("for", 8)[0] - first)),
+            Note("let (mask, mut index) = ", note=lambda s: {"done": BitVecVal(0, 64)}),
+            replace(loop, invariant=partial(spreading, c=c), note=partial(counting, c=c)),
         ]
 
     w.coarse["Tables::fill"].postcondition = lambda c: {}
     w.refine(
         "Tables::fill",
         lambda c: {"counts": And([And(a == b, ULE(a, size(c))) for a, b in zip(counts(c), before(size(c)))])},
-        lambda c: finishing(c.state, c, 8 * size(c)),
+        lambda c: {"exact": are_exact(c.state, c)},
         cuts=cuts,
         uses=["finished_row"],
         given=lambda c: earlier(0) == 0,

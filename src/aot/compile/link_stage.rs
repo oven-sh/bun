@@ -18,7 +18,7 @@ use crate::load::installed_packages::InstalledPackages;
 use crate::load::runtime_roots::{StartOfRun, builtins_used_at_start};
 use crate::load::{ProgramFile, ProjectId};
 use crate::module_keys::{path_without_form, stamp_of_file};
-use crate::modules::Shape;
+use crate::modules::{ModuleRef, Shape};
 use crate::statistics::{Stage, StatisticId, StepClock};
 use bun_options_types::aot_options::ExplainSet;
 use bun_sema::erasure::PackedTypeRanges;
@@ -94,11 +94,9 @@ impl Build<'_> {
         }
         let (mut with_names, mut with_value, mut facades) = (0, 0, 0);
         for &module in &modules {
-            let (project, own) = match module {
-                ProgramModule::File(_) | ProgramModule::Inner { .. } => module
-                    .in_own_project()
-                    .expect("the module has its text in a file"),
-                ProgramModule::Facade(_) => {
+            let (project, own) = match module.in_own_project() {
+                Some(found @ (_, ModuleRef::File(_) | ModuleRef::Inner { .. })) => found,
+                Some((_, ModuleRef::Facade(_))) => {
                     facades += 1;
                     continue;
                 }
@@ -293,8 +291,9 @@ impl Build<'_> {
                         debug_assert_eq!(entry_points.len(), program.entries.len());
                         steps.end("link stage: built-ins that are replaced, names, stamps");
                         let listed_modules = (self.options.lists_modules).then(|| {
-                            let mut listed =
-                                collect_module_list(&loaded, &bound, &modules, runs_tests);
+                            let mut listed = collect_module_list(
+                                &loaded, &bound, &program, &modules, runs_tests,
+                            );
                             let embedded = self.provider.list_files_embedded_implicitly();
                             listed.add_embedded_files(&embedded, &self.options.load.project_root);
                             listed

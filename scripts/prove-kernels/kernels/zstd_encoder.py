@@ -103,7 +103,7 @@ def estimate_counts(kernel, best):
         Cut("const size_t shift = weight > 1", clean("tables")),
         Loop("for (size_t turn = 0;", lambda s: is_near(s) | {"turn": Or(s["shift"] == 7, s["turn"] == 0)}, up("at")),
         Loop("for (; weight == 1 && at < len;", variant=up("at")),
-        Cut("if (weight == 1 || Signs(", forget={"seen": 1, "largest": 4, "last_byte": 4}),
+        Cut("if (weight == 1 || Bits(", forget={"seen": 1, "largest": 4, "last_byte": 4}),
         Loop("for (at = 0; at < len; at += 64)", is_near, up("at")),
         Loop("for (uint64_t missed =", variant=lambda s: s["missed"]),
     ]
@@ -177,7 +177,8 @@ def write_literals(kernel, best):
 class States:
     """`Codes` and `Cells`."""
 
-    def __init__(self, rows=Pointers, **options):
+    def __init__(self, best, rows=Pointers, **options):
+        self.shift = 4 if best else 6
         self.codes = Struct("codes", (32, 8, {"next": (0, 8), "ranges": (8, 8), "logs": (16, 12)}), {"logs": 4})
         self.next, self.ranges = noise("next", 4096, 2), noise("ranges", 768, 2)
         self.cells = Cells(6144, 3 * 4160 + 64, 1, False, name="cells", **options)
@@ -191,7 +192,7 @@ class States:
         s.set_field(self.codes, "ranges", self.ranges.region.anchor)
 
     def is_cell(self, kind, it):
-        return And(LShR(it, select(kind, self.logs) + 4) == 1, ULE(it & 15, 9))
+        return And(LShR(it, select(kind, self.logs) + self.shift) == 1, ULE(it & (1 << self.shift) - 1, 9))
 
     def leads_on(self, s, row, cell, end):
         """To a cell in front of `end`."""
@@ -203,7 +204,7 @@ class States:
 
 
 def fill(kernel, best):
-    states, (row, cell) = States(), BitVecs("row cell", 32)
+    states, (row, cell) = States(best), BitVecs("row cell", 32)
     Region("all", states.rows, states.cells, align=8)
     offset = lambda s, name: s.offset(name, states.cells) - 6144
     leads_on = lambda s, rows, end: {"row": Implies(ULT(row, resized(rows)), states.leads_on(s, row, cell, end))}
@@ -232,7 +233,7 @@ def fill(kernel, best):
     def storing(s, done):
         is_it = row == resized(320 * s["kind"] + s["code"])
         holds = leads_on(s, 256 * s["kind"] + 256, If(is_it, offset(s, "unused"), offset(s, "start")))["row"]
-        is_due = And(is_it, UGE(LShR(cell, s["bits"] + 4) - s["len"], resized(done)))
+        is_due = And(is_it, UGE(LShR(cell, s["bits"] + states.shift) - s["len"], resized(done)))
         return {"at": ULT(s["at"], 1024), "row": Or(is_due, holds)}
 
     cuts = [
@@ -251,7 +252,7 @@ def write_sequences(kernel, best):
     class Rows(Pointers):
         def load(self, s, pointer, *rest):
             row = resized(LShR(self.index(pointer.offset), 3))
-            cell = select(LShR(row, 8), s.lanes("cells", 4))
+            cell = select(LShR(row, 8), list(map(resized, s.lanes("cells", cell_size))))
             is_due = And(is_filled, ULT(row, 768), states.is_cell(LShR(row, 8), cell))
             s.assume(Implies(is_due, states.leads_on(s, row, cell, 3 * 4160)))
             return super().load(s, pointer, *rest)
@@ -263,7 +264,7 @@ def write_sequences(kernel, best):
         s.assume(Implies(is_filled, And([ULE(it, 9) for it in states.logs])))
         return wrapped(is_filled)
 
-    states, is_filled, (count, room) = States(Rows, is_writable=False), Bool("is_filled"), BitVecs("count room", 64)
+    states, is_filled, (count, room) = States(best, Rows, is_writable=False), Bool("is_filled"), BitVecs("count room", 64)
     sequences, out = noise("sequences", 12 * count), noise("out", room, 1, True)
     fields = {"position": (0, 8), "bits": (8, 8), "bit_count": (16, 4), "states": (20, 12)}
     progress = Struct("progress", (32, 8, fields), {"states": 4}, True)
@@ -279,7 +280,11 @@ def write_sequences(kernel, best):
         to = s.offset("to", out)
         return {"to": And(ULT(s["bit_count"], 8), ULE(to, room), ULE(8 * to + s["bit_count"] + bits + 57, 8 * room))}
 
-    cells = lambda s: {"cells": And([states.is_cell(BitVecVal(a, 8), b) for a, b in enumerate(s.lanes("cells", 4))])}
+    cell_size = 4 if best else 8
+
+    def cells(s):
+        all_ = enumerate(s.lanes("cells", cell_size))
+        return {"cells": And([And(ULT(b, 1 << 16), states.is_cell(BitVecVal(a, 8), resized(b))) for a, b in all_])}
 
     def filed(s, first, is_count):
         """The states from `first` on, and what is to be written."""
@@ -321,6 +326,20 @@ def write_sequences(kernel, best):
         Note("for (size_t at = kBatch; at--;)", note=lambda s: {"each": BitVecVal(0, 64)}),
         Loop("kBatch : 0; at--;)", flushing, lambda s: s["at"]),
     ]
+    if not best:
+        fits = lambda s, due: And(ULT(s["bit_count"], 8), ULE(s.offset("to", out), room - 32 * due), ULE(32 * due, room))
+        some = lambda s: {"left": ULE(s["left"], count), "to": fits(s, word(0))} | cells(s)
+
+        def each(s):
+            facts = {"from": s.offset("from", sequences) == 12 * (s["left"] + s["due"]), "due": ULE(s["due"], s["some"])}
+            return facts | {"to": fits(s, s["due"])} | cells(s)
+
+        cuts = [
+            Loop("for (size_t some;", some, lambda s: s["left"], defined=["cells"]),
+            Note("left -= some;", note=lambda s: {"due": s["some"]}),
+            Loop("from != end;)", each, lambda s: s["due"], defined=["cells"]),
+            Note("const uint64_t extra_count =", note=lambda s: {"due": s["due"] - 1}),
+        ]
     variables = {"WriteSequences.all": lambda: [states.rows, states.cells], "batch": lambda: [batch]}
 
     def postcondition(s):

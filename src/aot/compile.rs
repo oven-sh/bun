@@ -14,6 +14,7 @@ mod lower_stage;
 mod module_list;
 #[cfg(test)]
 mod module_reach_tests;
+mod order_names;
 #[cfg(test)]
 mod paths;
 mod program_reach;
@@ -120,6 +121,8 @@ pub(crate) struct StartedWorkers {
     pub root_folders_spelled: Vec<u8>,
     pub levels_above_root: usize,
     pub program_files: Vec<EntryPointPaths>,
+    /// What `encode_prefixed_form` makes of each.
+    pub prefixed_forms: Vec<u8>,
     pub code: CodeOfWorkers,
     pub names: Vec<EntryPointPaths>,
     pub followed_at: Vec<(Vec<u8>, u32)>,
@@ -189,14 +192,21 @@ pub(crate) struct LoadedProject<'b, 's> {
     pub sources: Sources,
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(crate) enum CodeLoadedAtRunTime {
+    None,
+    /// An option or an import of uncompiled code tells of it.
+    Announced,
+    ByUnknownNamesAlone,
+}
+
 pub(crate) struct LoadedBuild<'b, 's> {
     pub projects: PerProject<LoadedProject<'b, 's>>,
     pub atoms: Interner<'s>,
     pub messages: &'b LoadMessages,
     pub builtin_names: &'b BuiltinNames,
     pub contents: &'b ProgramContents,
-    pub can_load_code_at_run_time: bool,
-    pub loads_code_by_unknown_names_alone: bool,
+    pub code_loaded_at_run_time: CodeLoadedAtRunTime,
     pub keeps_library_code_without_names: bool,
     pub holds_what_unseen_code_finds: bool,
     pub holds_it_for_uses_of_files_alone: bool,
@@ -219,7 +229,8 @@ pub(crate) struct BoundBuild {
 fn fill_function_sources(program: &mut Program, texts: &SourceTexts) {
     for (index, module) in program.modules.iter_mut().enumerate() {
         if let Some(source) = texts.get(ModuleId::new(index)) {
-            module.function_source = source.function_source();
+            module.function_source = vec![0; source.function_source_len()];
+            texts.copy_function_source_to(source, &mut module.function_source);
         }
     }
 }
@@ -281,6 +292,10 @@ impl<'s> LoadedProject<'_, 's> {
 impl<'b, 's> LoadedBuild<'b, 's> {
     pub(crate) fn project(&self, project: ProjectId) -> &LoadedProject<'b, 's> {
         self.projects.get(project)
+    }
+
+    pub(crate) fn can_load_code_at_run_time(&self) -> bool {
+        self.code_loaded_at_run_time != CodeLoadedAtRunTime::None
     }
 }
 
@@ -410,13 +425,13 @@ pub fn compile(
     build.hands_code_over_beside_program = options.aot.ir_output_path.is_none();
     let output = match build.run_front_end() {
         Ok(output) => output,
-        Err(stage) => return Err(build.finish::<()>(Err(stage), log).unwrap_err()),
+        Err(stage) => return Err(build.fail_at(stage, log)),
     };
     #[cfg(not(test))]
     let names_added_to_builtins = collect_names_added_to_builtins(&output.program);
-    let (bytes, output) = match build.emit(output) {
+    let (bytes, mut output) = match build.emit(output) {
         Ok(emitted) => emitted,
-        Err(stage) => return Err(build.finish::<()>(Err(stage), log).unwrap_err()),
+        Err(stage) => return Err(build.fail_at(stage, log)),
     };
     if options.aot.checks_only {
         engine_options.check_only();
@@ -426,9 +441,9 @@ pub fn compile(
     }
     engine_options.limit_threads(build.threads_of_engine(&bytes));
     if let Err(stage) = build.write_program_file(&bytes, &engine_options) {
-        return Err(build.finish::<()>(Err(stage), log).unwrap_err());
+        return Err(build.fail_at(stage, log));
     }
-    let engine = build.run_engine(bytes, &engine_options, &output);
+    let engine = build.run_engine(bytes, &engine_options, &mut output);
     build.finish_started_workers(&engine, &output);
     let has_errors = build.diagnostics.has_errors();
     let is_internal_error = build.diagnostics.has_internal_errors();
@@ -525,7 +540,7 @@ impl<'a> Build<'a> {
         let mut steps_behind_link = None;
         let output = self.load_in_new_sessions(AssetReads::FinishedLater, &mut |build, loaded| {
             build.keeps_library_code_without_names = loaded.keeps_library_code_without_names;
-            let bound = build.bind_modules(&loaded)?;
+            let bound = build.bind_modules(&loaded);
             build.stop_if_errors(Stage::BindModules)?;
             let units = build.check_and_lower(&loaded, &bound);
             (loaded.finish_asset_reads)();
@@ -645,7 +660,7 @@ impl<'a> Build<'a> {
         &mut self,
         bytes: ProgramBytes,
         engine_options: &EngineOptions,
-        output: &FrontEndOutput,
+        output: &mut FrontEndOutput,
     ) -> EngineResult {
         if self.options.aot.thread_count.is_none() {
             bun_sema_driver::allow_threads(self.threads_of_engine(&bytes));
@@ -653,6 +668,11 @@ impl<'a> Build<'a> {
         let leftovers = core::mem::take(&mut self.leftovers);
         let beside = self.beside_runner();
         let order_files = self.options.aot.order_files.as_slice();
+        let order_files = if order_files.is_empty() {
+            Vec::new()
+        } else {
+            order_names::put_listed_names(order_files, &output.texts)
+        };
         let clock = &mut self.clock;
         let provider = self.provider;
         let paths = PathsOfProgram {
@@ -669,7 +689,8 @@ impl<'a> Build<'a> {
             || {
                 clock.stop();
                 let entered = Instant::now();
-                let engine = engine::compile(bytes, engine_options, &output.texts, order_files);
+                let engine =
+                    engine::compile(bytes, engine_options, &mut output.texts, &order_files);
                 (engine, entered.elapsed())
             },
         );
@@ -767,7 +788,7 @@ impl<'a> Build<'a> {
 
     fn finish_started_workers(&mut self, engine: &EngineResult, output: &FrontEndOutput) {
         let options = self.options;
-        if options.load.runs_tests {
+        if options.load.runs_tests() {
             return;
         }
         if starts_workers_out_of_sight(engine) {
@@ -847,13 +868,18 @@ impl<'a> Build<'a> {
         result: Result<T, Stage>,
         log: &mut Log,
     ) -> Result<(T, Statistics), BuildFailed> {
-        self.clock.add_to(&mut self.statistics);
         match result {
             Ok(value) => {
+                self.clock.add_to(&mut self.statistics);
                 self.diagnostics.write_to(log);
                 Ok((value, self.statistics))
             }
-            Err(stage) => Err(fail(stage, self.diagnostics, self.statistics, log)),
+            Err(stage) => Err(self.fail_at(stage, log)),
         }
+    }
+
+    fn fail_at(mut self, stage: Stage, log: &mut Log) -> BuildFailed {
+        self.clock.add_to(&mut self.statistics);
+        fail(stage, self.diagnostics, self.statistics, log)
     }
 }

@@ -5,7 +5,7 @@ description: "The errors you're most likely to hit when you first build a progra
 
 <Warning>Ahead-of-time compilation is experimental.</Warning>
 
-Find your message in one of the tables. They show the part of each message that doesn't change.
+Look for your error message in the tables below. They show the part of each message that stays the same.
 
 ## The build stops at a type error
 
@@ -29,11 +29,11 @@ error: TS2322: Type 'string' is not assignable to type 'number'.
 
 The errors are TypeScript 7's, whichever version of `typescript` you have installed. [Coming from TypeScript 5](/runtime/check#coming-from-typescript-5) lists what changed.
 
-The build reports type errors in your own files only. If a package has type errors in the TypeScript that gets compiled, `bun check --aot ./port.ts` says so in one warning, and `bun check --aot --all ./port.ts` lists them.
+The build only reports type errors in your own files. If a package ships TypeScript with type errors, `bun check --aot ./port.ts` prints one warning, and `bun check --aot --all ./port.ts` lists them.
 
 ## Other messages from the build
 
-An `error` stops the build. After a `warn` you still get an executable, but the line it points at may fail when it runs.
+An `error` stops the build. After a `warn`, you still get an executable, but the line it points at may fail at runtime. [Build warnings](/compiler/compatibility#build-warnings) lists more codes.
 
 | Message                                         | What to do                                                                                                                                                                    |
 | ----------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -59,12 +59,12 @@ const plugin = require(pluginPath);
 const found = Bun.resolveSync("./plugin.js", import.meta.dir); // bun-ignore TS100099 only under bun run
 ```
 
-- Any text after the codes is yours, so say why.
-- To silence several warnings on one line, list their codes: `// bun-ignore TS100064, TS100099`. No form silences every warning.
-- It silences the compiler's own warnings and notes, `TS100000` to `TS100999`. It never silences a type error, an error that stops the build, or a warning that isn't about a line, such as `TS100308`.
-- A comment that silences nothing gets a warning of its own, `TS100073`, so stale comments don't pile up. A comment in code that this build leaves out, such as a function it never calls, isn't stale: another build of the same file may need it. A build that stops at an error calls no comment stale.
-- It works in `.js`, `.ts`, `.jsx` and `.tsx` files, and in dependencies. Between JSX elements, write `{/* bun-ignore TS100064 */}`.
-- `--explain` still lists each warning that a comment silenced.
+- Use the text after the code to say why.
+- To silence several warnings on one line, list their codes: `// bun-ignore TS100064, TS100099`.
+- Between JSX elements, write `{/* bun-ignore TS100064 */}`. Between attributes, use a `//` comment.
+- The comment works for warnings and notes from `TS100000` to `TS100999` that point at a line, in dependencies too. It can't silence errors or type errors.
+- A comment that silences nothing gets its own warning, `TS100073`, unless it's in code that the build left out.
+- `--explain` still lists every warning that a comment silenced.
 
 ## Errors when the program runs
 
@@ -85,14 +85,14 @@ Built with `--no-compile-function-source`, [a message that quotes your code says
 Look for these causes, in this order.
 
 1. Your hot code is untyped. [`bun compile --explain`](/compiler/explain) lists the code that compiled to a slow path, worst first, with a fix for each.
-2. A value doesn't match its declared type in hot code. Nothing is printed, because nothing goes wrong. [Testing and debugging](/compiler/debugging) shows how to find it.
-3. A library generates code at run time, and [Bun interprets it](/compiler/compatibility#code-from-strings).
-4. The program runs [WebAssembly that it downloads or assembles at run time](/compiler/compatibility#webassembly).
-5. Code is loaded from disk, with `--aot-allow-code-from-disk`. Bun interprets that too.
+2. A value in hot code doesn't match its declared type. The program still works, so you get no error. [Find the guards that fail](/compiler/debugging#find-the-guards-that-fail).
+3. A library generates code at runtime, and [Bun interprets it](/compiler/compatibility#code-from-strings).
+4. The program runs [WebAssembly that the build didn't compile](/compiler/compatibility#webassembly).
+5. The program loads code from disk with `--aot-allow-code-from-disk` or `--external`. Bun interprets that code too.
 
 ## The executable is too large
 
-[`--trim`](/compiler/size) removes the Bun and Node.js APIs that your code never calls. If that changes little, something in your program could reach any API, usually `eval` or a dynamic `require()`. `--explain=trim` says what. `--no-compile-function-source` leaves out the source text of your functions.
+[`--trim`](/compiler/size) removes the Bun and Node.js APIs that your code never calls. If the file barely shrinks, something like `eval` or a dynamic `require()` is [blocking `--trim`](/compiler/size#what-blocks---trim). Run with `--explain=trim` to find it. `--no-compile-function-source` also leaves out the source text of your functions.
 
 ## Something else
 

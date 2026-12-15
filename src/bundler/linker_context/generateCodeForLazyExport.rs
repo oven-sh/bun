@@ -16,7 +16,7 @@ type SymbolList<'a> = bun_ast::symbol::List<'a>;
 
 pub(crate) fn generate_code_for_lazy_export(
     this: &mut LinkerContext,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     source_index: IndexInt,
 ) -> Result<(), AllocError> {
     let mut exports_kind = this.graph.ast.items_exports_kind()[source_index as usize];
@@ -137,9 +137,8 @@ pub(crate) fn generate_code_for_lazy_export(
                     )
                 };
 
-                // `Symbol.original_name: StoreStr` — arena-owned for the link pass.
-                let key: &[u8] = symbols[ref_.inner_index() as usize].original_name.slice();
-                exports.put(arena, key, value)?;
+                let key = symbols[ref_.inner_index() as usize].original_name;
+                exports.put(arena, key, value);
             }
 
             if let StmtData::SLazyExport(mut slot) = stmts[0].data {
@@ -184,7 +183,7 @@ pub(crate) fn generate_code_for_lazy_export(
                 module_ref,
                 1,
                 Index::init(source_index),
-            )?;
+            );
 
             if calls_runtime_require {
                 this.graph.generate_runtime_symbol_import_and_use(
@@ -192,7 +191,7 @@ pub(crate) fn generate_code_for_lazy_export(
                     Index::part(1u32),
                     b"__require",
                     1,
-                )?;
+                );
             }
         }
         _ => {
@@ -213,7 +212,7 @@ pub(crate) fn generate_code_for_lazy_export(
                     }
 
                     let alloc = this.arena();
-                    let name: &[u8] = bun_core::handle_oom(key_str.flattened(alloc).string(alloc));
+                    let name: &[u8] = key_str.flattened(alloc).string(alloc);
 
                     // TODO: support non-identifier names
                     if !js_lexer::is_identifier(name) {
@@ -289,7 +288,7 @@ pub(crate) fn generate_code_for_lazy_export(
                         Index::part(generated.1),
                         b"__require",
                         1,
-                    )?;
+                    );
                 }
             }
         }

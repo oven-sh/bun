@@ -523,7 +523,7 @@ extern "C" EncodedJSValue SQL__createStatementDescription(JSC::JSGlobalObject* g
     return JSValue::encode(statement);
 }
 
-extern "C" uint32_t JSC__JSObject__maxInlineCapacity = JSC::JSFinalObject::maxInlineCapacity;
+extern "C" const uint32_t JSC__JSObject__maxInlineCapacity = JSC::JSFinalObject::maxInlineCapacity;
 
 // For ColumnIdentifier::init in bun_sql, which cannot see JSC. UINT32_MAX: not an array index.
 static_assert(MAX_ARRAY_INDEX < std::numeric_limits<uint32_t>::max());

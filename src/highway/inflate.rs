@@ -7,6 +7,8 @@ use core::marker::PhantomData;
 use core::mem::MaybeUninit;
 use core::ops::Range;
 
+use bun_alloc::{ApartBox, try_apart_zeroed};
+
 use crate::zlib::{MATCH_SPAN, copy_cells};
 
 /// `kLanes` and so on in highway_inflate.cpp.
@@ -78,6 +80,7 @@ struct RawSheet {
 
 unsafe extern "C" {
     safe fn highway_inflate_is_supported() -> bool;
+    safe fn highway_inflate_precode(lens: u64, columns: &mut MaybeUninit<Precode>) -> bool;
     fn highway_inflate_build(
         litlens: &Litlens,
         distances: &Distances,
@@ -110,6 +113,16 @@ unsafe extern "C" {
     );
     fn highway_inflate_literals(row: *const u32, groups: usize, to: &mut *mut u8) -> usize;
     fn highway_inflate_write(segments: *const RawSegment, sheet: &mut RawSheet);
+}
+
+/// By the next 7 bits: how many a symbol for code lengths takes with and without extra bits, how often it repeats at least, and which length, with 16 for the last.
+pub type Precode = [u8; 4 * 128];
+
+/// From the lengths of the codewords as they are in a header, if they make a complete code.
+#[inline(always)]
+pub fn build_precode(lens: u64, room: &mut MaybeUninit<Precode>) -> Option<&Precode> {
+    // SAFETY: it has set all.
+    highway_inflate_precode(lens, room).then(|| unsafe { room.assume_init_ref() })
 }
 
 /// Where a lane goes on.
@@ -200,7 +213,7 @@ pub struct Tables {
     links: [u16; ENTRIES],
 }
 
-/// Only where the CPU is up to the kernels.
+/// Only where the CPU is up to the kernels. Its tokens hold input, so it has an [`ApartBox`].
 #[repr(C)]
 pub struct Scratch<T> {
     pub tables: Tables,
@@ -212,7 +225,7 @@ pub struct Scratch<T> {
 pub struct Tokens([Lane; LANES]);
 
 impl<T: Default> Scratch<T> {
-    pub fn new() -> Option<Box<Self>> {
+    pub fn new() -> Option<ApartBox<Self>> {
         #[cfg(all(target_arch = "x86_64", not(miri)))]
         if !is_x86_feature_detected!("avx2")
             || !is_x86_feature_detected!("bmi1")
@@ -224,7 +237,7 @@ impl<T: Default> Scratch<T> {
         if !highway_inflate_is_supported() {
             return None;
         }
-        let mut scratch = Box::<Self>::try_new_zeroed().ok()?;
+        let mut scratch = try_apart_zeroed::<Self>()?;
         // SAFETY: all else is numbers.
         unsafe {
             (&raw mut (*scratch.as_mut_ptr()).rest).write(T::default());

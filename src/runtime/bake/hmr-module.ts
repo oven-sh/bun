@@ -879,6 +879,7 @@ class AsyncImportError extends Error {
 
 /** See `runtime.js`'s `__toCommonJS`. This omits the cache. */
 function toCommonJS(from: any) {
+  if (from && Object.prototype.hasOwnProperty.call(from, "module.exports")) return from["module.exports"];
   var desc,
     entry = Object.defineProperty({}, "__esModule", { value: true });
   if ((from && typeof from === "object") || typeof from === "function")

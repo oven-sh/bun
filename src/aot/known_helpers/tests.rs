@@ -1,10 +1,11 @@
 use super::canonical::{CanonicalInput, canonical_function};
 use super::find::{
-    BindingValues, Certainty, FileHelpers, FindInput, KnownReference, find, find_global,
+    BindingValues, Certainty, FileHelpers, FindInput, KnownReference, find, find_candidates,
+    find_global,
 };
 use super::published::{Helper, PUBLISHED_FUNCTIONS, Shape};
 use super::resolve::{KnownCallee, ResolveInput, resolve_callee, resolve_reference};
-use super::table::{Table, analyze, find_published_function};
+use super::table::{Signatures, Table, analyze, find_published_function};
 use super::{KnownHelpers, Reference, is_made_behind};
 use crate::ir::run_serially;
 use crate::modules::testing::{file_named, with_graph};
@@ -133,7 +134,11 @@ fn with_file<R>(path: &str, source: &str, then: impl FnOnce(&FindInput<'_, '_>) 
 }
 
 fn find_in(path: &str, source: &str) -> FileHelpers {
-    with_file(path, source, |input| find(input))
+    with_file(path, source, |input| {
+        let signatures = Signatures::of_published_functions();
+        let candidates = find_candidates(input.hir, &signatures);
+        find(input, &Table::get(&signatures), &candidates)
+    })
 }
 
 fn shapes_in(path: &str, source: &str) -> Vec<Shape> {
@@ -237,7 +242,7 @@ fn replace_each(source: &str, changes: &[(&str, &str)]) -> String {
 
 #[test]
 fn every_published_function_is_read() {
-    let (_, rejected) = Table::read(PUBLISHED_FUNCTIONS);
+    let (_, rejected) = Table::read(&|_| true);
     let rejected: Vec<(Shape, &str)> = rejected
         .iter()
         .map(|&index| {
@@ -252,7 +257,7 @@ fn every_published_function_is_read() {
 
 #[test]
 fn no_tree_is_published_twice() {
-    let (table, _) = Table::read(PUBLISHED_FUNCTIONS);
+    let (table, _) = Table::read(&|_| true);
     let message = "two published texts are one tree";
     assert_eq!(table.entries.len(), PUBLISHED_FUNCTIONS.len(), "{message}");
 }
@@ -512,6 +517,14 @@ fn forms_that_mean_the_same_are_one_tree() {
             r#"function (a) { return typeof a == "object" || "function" != typeof a; }"#,
             r#"function (a) { return typeof a === "object" || "function" !== typeof a; }"#,
         ),
+        (
+            r#"function (a) { return "object" == a || null !== a && void 0 === a(); }"#,
+            r#"function (a) { return a == "object" || a !== null && a() === undefined; }"#,
+        ),
+        (
+            "function (a) { return !0 === a || -1 !== a(); }",
+            "function (a) { return a === true || a() !== -1; }",
+        ),
     ];
     for (one, other) in pairs {
         assert!(tree_of(one) == tree_of(other), "{one} | {other}");
@@ -548,6 +561,18 @@ fn forms_that_mean_something_else_are_two_trees() {
         (
             "function (a, b) { return typeof a == b; }",
             "function (a, b) { return typeof a === b; }",
+        ),
+        (
+            "function (a, b) { return a == b; }",
+            "function (a, b) { return b == a; }",
+        ),
+        (
+            "function (a) { return 1 < a; }",
+            "function (a) { return a < 1; }",
+        ),
+        (
+            "function (a, undefined) { return undefined === a; }",
+            "function (a, undefined) { return a === undefined; }",
         ),
     ];
     for (one, other) in pairs {
@@ -589,6 +614,54 @@ fn what_another_printer_makes_of_a_helper_is_recognized() {
         ],
     );
     assert_eq!(shapes_in("/a.cjs", &printed_again), ESBUILD_MODULE_SHAPES);
+}
+
+#[test]
+fn a_helper_whose_comparisons_are_turned_around_is_recognized() {
+    let to_property_key = r#"
+function _toPrimitive(t, r) {
+  if ("object" != _typeof(t) || !t) return t;
+  var e = t[Symbol.toPrimitive];
+  if (void 0 !== e) {
+    var i = e.call(t, r || "default");
+    if ("object" != _typeof(i)) return i;
+    throw new TypeError("@@toPrimitive must return a primitive value.");
+  }
+  return ("string" === r ? String : Number)(t);
+}
+function _toPropertyKey(t) {
+  var i = _toPrimitive(t, "string");
+  return "symbol" == _typeof(i) ? i : i + "";
+}"#;
+    let as_written = format!("{TYPEOF}{to_property_key}");
+    let turned = replace_each(
+        &as_written,
+        &[
+            (
+                r#""function" == typeof Symbol"#,
+                r#"typeof Symbol == "function""#,
+            ),
+            (
+                r#""symbol" == typeof Symbol.iterator"#,
+                r#"typeof Symbol.iterator == "symbol""#,
+            ),
+            (r#""object" != _typeof(t)"#, r#"_typeof(t) != "object""#),
+            ("void 0 !== e", "e !== void 0"),
+            (r#""object" != _typeof(i)"#, r#"_typeof(i) != "object""#),
+            (r#""string" === r"#, r#"r === "string""#),
+            (r#""symbol" == _typeof(i)"#, r#"_typeof(i) == "symbol""#),
+        ],
+    );
+    for text in [as_written, turned] {
+        assert_eq!(
+            shapes_in("/a.cjs", &text),
+            [
+                Shape::TypeofAnswersSymbolForSymbols,
+                Shape::ToPrimitiveAsksMethodOfObject,
+                Shape::ToPropertyKeyAnswersSymbolOrText,
+            ]
+        );
+    }
 }
 
 #[test]

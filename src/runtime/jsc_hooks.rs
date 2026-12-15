@@ -3068,7 +3068,7 @@ fn __bun_fetch_builtin_module(
     // A WebAssembly file is no module of the graph (`is_module_of_graph`): the loader of its path reads it from the executable (`contents_in_executable`).
     if let Some(file) = bun_standalone_graph::Graph::get_ref()
         .and_then(|graph| graph_file_of_key(graph, spec))
-        .filter(|file| is_module_of_graph(file, &jsc_vm.transpiler.get().options.loaders))
+        .filter(|file| is_module_of_graph(file, configured_loaders(jsc_vm)))
     {
         use bun_standalone_graph::StandaloneModuleGraph::ModuleFormat;
 
@@ -3279,21 +3279,34 @@ fn graph_file_of_key(
 /// Whether `__bun_fetch_builtin_module` serves a file of the executable's graph. The loader of a WebAssembly file reads it, as it reads a file on disk.
 fn is_module_of_graph(
     file: &bun_standalone_graph::File,
-    loaders: &bun_ast::LoaderHashTable,
+    loaders: Option<&bun_ast::LoaderHashTable>,
 ) -> bool {
     match file.loader {
         Loader::Wasm => false,
         // What `type: "file"` or `--asset` embedded is a WebAssembly file by its name.
-        Loader::File => loader_for_path(&Fs::Path::init(file.name), loaders) != Some(Loader::Wasm),
+        Loader::File => {
+            let path = Fs::Path::init(file.name);
+            let loader = match loaders {
+                Some(loaders) => loader_for_path(&path, loaders),
+                None => Loader::from_string(path.name().ext),
+            };
+            loader != Some(Loader::Wasm)
+        }
         _ => true,
     }
+}
+
+/// `None` when nothing has needed the transpiler yet: reading them doesn't make it.
+fn configured_loaders(jsc_vm: &VirtualMachine) -> Option<&bun_ast::LoaderHashTable> {
+    let transpiler = jsc_vm.transpiler.get_if_made()?;
+    Some(&transpiler.options.loaders)
 }
 
 /// The contents of the file at `path` where the executable holds them, for `loader` to read. `None`: the file is on disk.
 fn contents_in_executable(
     path: &[u8],
     loader: Option<Loader>,
-    loaders: &bun_ast::LoaderHashTable,
+    loaders: Option<&bun_ast::LoaderHashTable>,
 ) -> Option<(std::borrow::Cow<'static, [u8]>, Contents)> {
     let written = match loader {
         Some(
@@ -3413,7 +3426,7 @@ fn get_loader_and_virtual_source<'a>(
             attribute_loader
                 .or_else(|| suffix.map(options::ImportSuffix::loader))
                 .or(loader),
-            &jsc_vm.transpiler.get().options.loaders,
+            Some(&jsc_vm.transpiler.get().options.loaders),
         )
     {
         *virtual_source_to_use = Some(bun_ast::Source {
@@ -4249,8 +4262,7 @@ fn compile_web_assembly_module_source(
             }
         }
         Some(ModuleSourceBytes::InFile) => {
-            let loaders = &vm.transpiler.get().options.loaders;
-            match contents_in_executable(path, Some(Loader::Wasm), loaders) {
+            match contents_in_executable(path, Some(Loader::Wasm), configured_loaders(vm)) {
                 Some((contents, _)) => contents,
                 None => match bun_sys::File::read_from(bun_sys::Fd::cwd(), path) {
                     Ok(contents) => Cow::Owned(contents),

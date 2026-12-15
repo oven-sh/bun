@@ -1043,3 +1043,28 @@ test.each([true, false, 1, "gzip"])(
     }
   },
 );
+
+test.each([
+  [undefined, true],
+  [true, true],
+  [false, false],
+  [0, false],
+])("node-fetch with { compress: %p } decompresses the response: %p", async (compress, decompresses) => {
+  const text = "hello ".repeat(100);
+  const zipped = Bun.gzipSync(text);
+  let acceptEncoding;
+  using server = Bun.serve({
+    port: 0,
+    fetch(req) {
+      acceptEncoding = req.headers.get("accept-encoding");
+      return new Response(zipped, { headers: { "content-encoding": "gzip" } });
+    },
+  });
+  for (const impl of [fetch, fetch2]) {
+    const response = await impl(server.url.href, { compress });
+    const body = Buffer.from(await response.arrayBuffer());
+    expect(body.equals(decompresses ? Buffer.from(text) : zipped)).toBe(true);
+    expect(acceptEncoding !== null).toBe(decompresses);
+    expect(response.headers.get("content-encoding")).toBe("gzip");
+  }
+});

@@ -762,10 +762,10 @@ test("an HTTP/3 sessionTicket resumes", async () => {
       },
     } as SessionOptions,
   );
-  const rejectOnClose = (target: { closed: Promise<unknown> }, reject: (error: unknown) => void) =>
-    target.closed.then(() => reject(new Error("closed early")), reject);
+  const rejectOnClose = (sessionOrStream: { closed: Promise<unknown> }, reject: (error: unknown) => void) =>
+    sessionOrStream.closed.then(() => reject(new Error("closed early")), reject);
 
-  const ticket = Promise.withResolvers<ArrayBufferView>();
+  const ticket = Promise.withResolvers<NodeJS.ArrayBufferView>();
   await using issuer = await connect(server.address!, {
     ...trusted,
     onsessionticket: ticket.resolve,
@@ -773,18 +773,18 @@ test("an HTTP/3 sessionTicket resumes", async () => {
   rejectOnClose(issuer, ticket.reject);
   const [sessionTicket] = await Promise.all([ticket.promise, issuer.opened]);
 
-  await using session = await connect(server.address!, { ...trusted, sessionTicket } as SessionOptions);
-  const response = Promise.withResolvers<Record<string, string>>();
+  await using session = await connect(server.address!, { ...trusted, sessionTicket });
+  const response = Promise.withResolvers<NodeJS.Dict<string | string[]>>();
   const request = await session.createBidirectionalStream({
     headers: { ":method": "GET", ":path": "/early", ":scheme": "https", ":authority": "localhost" },
-    onheaders: (headers: Record<string, string>) => response.resolve({ ...headers }),
-  } as any);
+    onheaders: headers => response.resolve({ ...headers }),
+  });
   rejectOnClose(session, response.reject);
   rejectOnClose(request, response.reject);
-  const [{ protocol, earlyDataAccepted }, headers]: any[] = await Promise.all([session.opened, response.promise]);
-  expect({ protocol, earlyDataAccepted, headers }).toEqual({
+  const [{ protocol, earlyDataAccepted }, responseHeaders] = await Promise.all([session.opened, response.promise]);
+  expect({ protocol, earlyDataAccepted, responseHeaders }).toEqual({
     protocol: "h3",
     earlyDataAccepted: true,
-    headers: { ":status": "200", "x-path": "/early" },
+    responseHeaders: { ":status": "200", "x-path": "/early" },
   });
 });

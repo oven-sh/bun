@@ -1677,7 +1677,8 @@ impl QuicEndpoint {
                 .map(|buf| buf.byte_slice().to_vec())
                 .filter(|blob| {
                     SessionTicket::parse(blob).is_some_and(|ticket| {
-                        tls.can_resume(&ticket) && (!engine.is_http || ticket.allows_http3())
+                        tls.can_resume(&ticket)
+                            && (!engine.is_http || ticket.has_enough_streams_for_http3())
                     })
                 })
                 .unwrap_or_default()

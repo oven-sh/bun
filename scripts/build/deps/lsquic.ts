@@ -242,18 +242,18 @@ export const lsquic: Dependency = {
     // until the connection ended. Applies on top of node-quic-accessors.
     "patches/lsquic/stop-sending-after-fin.patch",
     // A client connection is LSCONN_NEVER_TICKABLE while it is being created.
-    "patches/lsquic/client-new-never-tickable.patch",
-    // process_handshake_done_frame() calls ignore_init() first, as process_ack() does.
-    "patches/lsquic/handshake-done-ignore-init.patch",
+    "patches/lsquic/client-not-tickable-until-created.patch",
+    // HANDSHAKE_DONE calls ignore_init() first, as process_ack() does.
+    "patches/lsquic/handshake-done-ignores-initial-packets.patch",
     // lsquic_http1x_if.c includes the header of ls-hpack, a submodule for gQUIC,
     // only for the lsxpack_header.h behind it.
     "patches/lsquic/http1x-lsxpack-include.patch",
-    // From lsquic 4.12.1: lsquic_engine_add_conn_to_attq() honors LSCONN_NEVER_TICKABLE.
-    "patches/lsquic/attq-never-tickable.patch",
-    // From lsquic 4.13.0: read_data_frames() checks HQFI_FLAG_ERROR in both branches.
-    "patches/lsquic/read-data-frames-filter-error.patch",
-    // ci_destroy() marks the non-critical streams done before it destroys any of them.
-    "patches/lsquic/destroy-marks-streams-done.patch",
+    // From 4.12.1: the Advisory Tick Time Queue honors LSCONN_NEVER_TICKABLE.
+    "patches/lsquic/advisory-tick-queue-never-tickable.patch",
+    // From 4.13.0: read_data_frames() checks HQFI_FLAG_ERROR in both branches.
+    "patches/lsquic/read-stops-on-filter-error.patch",
+    // ci_destroy() marks the non-critical streams done before it destroys any.
+    "patches/lsquic/streams-done-before-destroy.patch",
   ],
 
   fetchDeps: ["lsqpack", "boringssl"],

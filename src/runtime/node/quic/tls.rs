@@ -457,7 +457,7 @@ impl TlsContext {
 
     /// Whether a client with the same options got `ticket`.
     pub(super) fn can_resume(&self, ticket: &SessionTicket<'_>) -> bool {
-        let session = ssl::OwnedSslSession::from_der(ticket.session);
+        let session = ssl::OwnedSslSession::from_der(ticket.tls_session);
         ssl::ERR_clear_error();
         match &self.side {
             Side::Server { .. } => false,
@@ -468,77 +468,81 @@ impl TlsContext {
     }
 }
 
+/// lsquic's `SESS_RESUME_VERSION`.
+const TICKET_FORMAT_VERSION: u32 = 1;
+/// RFC 9000 §18.2.
+const TRANSPORT_PARAM_ID_INITIAL_MAX_STREAMS_UNI: u64 = 0x09;
+/// The control stream and the two QPACK streams (RFC 9114 §6.2).
+const MIN_HTTP3_UNIDIRECTIONAL_STREAMS: u64 = 3;
+
 /// What `iquic_ssl_sess_to_resume_info` in lsquic_enc_sess_ietf.c writes.
 pub(super) struct SessionTicket<'a> {
-    session: &'a [u8],
+    tls_session: &'a [u8],
     transport_params: &'a [u8],
 }
 
 impl<'a> SessionTicket<'a> {
-    /// lsquic's `SESS_RESUME_VERSION`.
-    const FORMAT_VERSION: u32 = 1;
-    /// RFC 9000 §18.2.
-    const INITIAL_MAX_STREAMS_UNI: u64 = 0x09;
-    /// The control stream and the two QPACK streams (RFC 9114 §6.2).
-    const HTTP3_STREAMS_UNI: u64 = 3;
-
-    pub(super) fn parse(blob: &'a [u8]) -> Option<Self> {
-        let (quic_version, rest) = split_u32(blob)?;
-        let (format_version, rest) = split_u32(rest)?;
-        if !matches!(quic_version, QUIC_VERSION_1 | QUIC_VERSION_2)
-            || format_version != Self::FORMAT_VERSION
-        {
-            return None;
-        }
-        let (len, rest) = split_u32(rest)?;
-        let (session, rest) = rest.split_at_checked(len as usize)?;
-        let (len, transport_params) = split_u32(rest)?;
-        (transport_params.len() == len as usize).then_some(Self {
-            session,
+    pub(super) fn parse(mut blob: &'a [u8]) -> Option<Self> {
+        let quic_version = take_u32_be(&mut blob)?;
+        let format_version = take_u32_be(&mut blob)?;
+        let tls_session = take_length_prefixed(&mut blob)?;
+        let transport_params = take_length_prefixed(&mut blob)?;
+        let is_supported = matches!(quic_version, QUIC_VERSION_1 | QUIC_VERSION_2)
+            && format_version == TICKET_FORMAT_VERSION
+            && blob.is_empty();
+        is_supported.then_some(Self {
+            tls_session,
             transport_params,
         })
     }
 
-    pub(super) fn allows_http3(&self) -> bool {
+    pub(super) fn has_enough_streams_for_http3(&self) -> bool {
         self.initial_max_streams_uni()
-            .is_some_and(|streams| streams >= Self::HTTP3_STREAMS_UNI)
+            .is_some_and(|max_streams| max_streams >= MIN_HTTP3_UNIDIRECTIONAL_STREAMS)
     }
 
     /// `None` unless the parameters are well-formed and have it exactly once.
     fn initial_max_streams_uni(&self) -> Option<u64> {
-        let mut found = None;
-        let mut params = self.transport_params;
-        while !params.is_empty() {
-            let (id, rest) = split_varint(params)?;
-            let (len, rest) = split_varint(rest)?;
-            let (value, rest) = rest.split_at_checked(usize::try_from(len).ok()?)?;
-            if id == Self::INITIAL_MAX_STREAMS_UNI {
-                let (streams, []) = split_varint(value)? else {
-                    return None;
-                };
-                if found.replace(streams).is_some() {
+        let mut unread_params = self.transport_params;
+        let mut max_streams = None;
+        while !unread_params.is_empty() {
+            let param_id = take_varint(&mut unread_params)?;
+            let value_len = usize::try_from(take_varint(&mut unread_params)?).ok()?;
+            let mut value = unread_params.split_off(..value_len)?;
+            if param_id == TRANSPORT_PARAM_ID_INITIAL_MAX_STREAMS_UNI {
+                let is_duplicate = max_streams.is_some();
+                max_streams = Some(take_varint(&mut value)?);
+                if is_duplicate || !value.is_empty() {
                     return None;
                 }
             }
-            params = rest;
         }
-        found
+        max_streams
     }
 }
 
-fn split_u32(bytes: &[u8]) -> Option<(u32, &[u8])> {
-    let (head, rest) = bytes.split_first_chunk()?;
-    Some((u32::from_be_bytes(*head), rest))
+fn take_u32_be(bytes: &mut &[u8]) -> Option<u32> {
+    let (number, rest) = bytes.split_first_chunk()?;
+    *bytes = rest;
+    Some(u32::from_be_bytes(*number))
 }
 
-/// RFC 9000 §16.
-fn split_varint(bytes: &[u8]) -> Option<(u64, &[u8])> {
-    let (&first, rest) = bytes.split_first()?;
-    let (tail, rest) = rest.split_at_checked((1 << (first >> 6)) - 1)?;
-    let value = tail.iter().fold(u64::from(first & 0x3f), |value, &byte| {
-        value << 8 | u64::from(byte)
-    });
-    Some((value, rest))
+fn take_length_prefixed<'a>(bytes: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let len = take_u32_be(bytes)?;
+    bytes.split_off(..len as usize)
+}
+
+/// RFC 9000 §16: the top two bits of the first byte are the log2 of the encoded length.
+fn take_varint(bytes: &mut &[u8]) -> Option<u64> {
+    const LENGTH_SHIFT: u8 = 6;
+    const VALUE_MASK: u8 = (1 << LENGTH_SHIFT) - 1;
+    let first_byte = *bytes.split_off_first()?;
+    let encoded_len = 1usize << (first_byte >> LENGTH_SHIFT);
+    let mut value = u64::from(first_byte & VALUE_MASK);
+    for &byte in bytes.split_off(..encoded_len - 1)? {
+        value = (value << u8::BITS) | u64::from(byte);
+    }
+    Some(value)
 }
 
 pub(super) fn negotiated_alpn(ssl: &ssl::SSL) -> Option<Vec<u8>> {

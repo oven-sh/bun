@@ -917,7 +917,8 @@ pub fn install_with_manager(
             && if load_result.loaded_from_text_lockfile() && save_format == lockfile::Format::Text {
                 !manager.lockfile.eql(
                     &lockfile_before_clean,
-lockfile_before_clean . loaded_package_count . index ( ) )
+                    lockfile_before_clean.loaded_package_count.index(),
+                )
             } else {
                 manager.lockfile.has_meta_hash_changed(
                     PackageManager::verbose_install() || manager.options.do_.print_meta_hash_string(),

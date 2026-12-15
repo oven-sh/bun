@@ -141,7 +141,7 @@ it("version", () => {
   }
 });
 
-it("userInfo", () => {
+it("userInfo", async () => {
   const info = os.userInfo();
 
   if (process.platform === "win32") {
@@ -165,8 +165,10 @@ it("userInfo", () => {
   // The environment can't change what the passwd file says.
   const env = { ...bunEnv, HOME: "/elsewhere", USER: "somebody", SHELL: "/bin/other" };
   const script = "const os = require('os'); console.log(JSON.stringify([os.homedir(), os.userInfo()]))";
-  const { stdout } = Bun.spawnSync({ cmd: [bunExe(), "-e", script], env });
-  const [homedir, seen] = JSON.parse(stdout.toString());
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env, stdout: "pipe", stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+  const [homedir, seen] = JSON.parse(stdout);
   expect(homedir).toBe("/elsewhere");
   if (entry) expect(seen).toEqual(info);
 });

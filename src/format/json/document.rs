@@ -182,7 +182,7 @@ impl Builder<'_> {
     /// A node with a `prettier-ignore` comment, copied from the source. To Prettier that's a string like any other: its
     /// line breaks don't break the groups around it, and all of it counts toward the line's width.
     fn ignored(&mut self, start: u32, end: u32) {
-        let (text, line_ending) = (self.text, self.config.line_ending);
+        let (text, line_ending) = (self.text, self.config.line_ending.as_bytes());
         let source = text.get(start as usize..end as usize).unwrap_or_default();
         self.built(|out| {
             for (index, line) in bun_core::strings::split(source, b"\n").enumerate() {

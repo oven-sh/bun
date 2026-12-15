@@ -679,6 +679,8 @@ Every thread can use the `node:` modules, and they all get the same module objec
 
 **One for each thread.** The queue of `process.nextTick()`, the connections of an `http.Agent` (so `maxSockets` counts for each thread), the connections of `Bun.sql`, the watchers of `fs.watchFile()` and the active domain.
 
+If a thread uses `process.nextTick()` before the main thread has, as a write to `process.stdout` can, the ticks that the entry point queues run after its promise callbacks instead of before them. To keep the usual order, call `process.nextTick(() => {})` before you start the first thread.
+
 **Kept to one thread.** Streams, sockets, listening servers, HTTP requests and responses, child processes and `new SQL()` clients run on the event loop of the thread that created them. Any other thread that uses one, or calls a callback that a stream handed out, gets a `ConcurrentAccessError`. Pass the data to the thread instead, and wait with `asyncJoin()`, which continues on your thread:
 
 ```ts

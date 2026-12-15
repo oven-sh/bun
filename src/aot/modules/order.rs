@@ -1277,7 +1277,7 @@ pub(super) fn compute_order(
     let mut is_half: Vec<bool> = is_half
         .map(|(&on_cycle, (&exposed, &lets_others_run))| on_cycle || (exposed && lets_others_run))
         .collect();
-    if !known_helpers::imports_drain_microtasks(files) {
+    if !input.may_use_threads && !known_helpers::imports_drain_microtasks(files) {
         // An import() call runs no file before the body around it has ended, and the body of a CommonJS module never waits.
         let loads_at_once = collect_edges(scans, modules, &numbers, &planned, &|file_sites| {
             &file_sites.required_candidates

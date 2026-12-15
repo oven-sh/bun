@@ -18,7 +18,7 @@ import { constants as osConstants } from "node:os";
 import path from "path";
 import { hasHardenedMalloc } from "../../aot/hardened-malloc";
 import { without } from "../../aot/harness/capabilities";
-import { withoutCoreDump } from "../../aot/harness/commands";
+import { withoutCoreDump, withoutCrashReport } from "../../aot/harness/commands";
 import { unsupported } from "../../aot/harness/compiler";
 import { run } from "../../aot/harness/run";
 const { getMachOImageZeroOffset } = crash_handler;
@@ -177,8 +177,9 @@ CFunction({ ptr: (start + words.indexOf(RET) * words.BYTES_PER_ELEMENT) as never
     }, 60_000);
     afterAll(() => dir?.[Symbol.dispose]());
 
+    const env = { ...bunEnv, ...withoutCrashReport };
     const runApp = (...args: string[]) =>
-      run(withoutCoreDump([path.join(String(dir), "app"), ...args]), String(dir), noReportEnv, 20_000);
+      run(withoutCoreDump([path.join(String(dir), "app"), ...args]), String(dir), env, 20_000);
 
     test.each(["runtime", "compiled"])("raises SIGILL in %s code", async code => {
       expect((await runApp(code)).exitCode).toBe(128 + osConstants.signals.SIGILL);

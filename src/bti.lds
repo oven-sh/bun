@@ -2,6 +2,13 @@
 SECTIONS {
   /* WebKit's jsc.cpp reads both symbols. */
   HIDDEN(jsc_bti_text_begin = ADDR(.text));
+  /* Where -z keep-text-section-prefix makes these, lld would put them behind .fini. */
+  .text.hot : { }
+  .text.unknown : { }
+  .text.unlikely : { }
+  .text.startup : { }
+  .text.exit : { }
+  .text.split : { }
   .text.nobti : ALIGN(CONSTANT(MAXPAGESIZE)) {
     HIDDEN(jsc_bti_text_end = .);
     */Scrt1.o (.text .text.*)

@@ -1844,7 +1844,7 @@ export function usesBranchProtection(cfg: Pick<Config, "hardened" | "hardenedMal
   return cfg.hardened && cfg.hardenedMalloc && cfg.arm64;
 }
 
-function btiScriptPath(cfg: Pick<Config, "cwd">): string {
+export function btiScriptPath(cfg: Pick<Config, "cwd">): string {
   return join(cfg.cwd, "src", "bti.lds");
 }
 
@@ -1874,7 +1874,6 @@ export function linkDepends(cfg: Config): string[] {
       ? [join(cfg.cwd, "src/symbols.txt")]
       : [exportListPath(cfg), ...versionScriptPaths(cfg)];
   if (usesOrderFile(cfg)) depends.push(orderFilePath(cfg));
-  if (usesBranchProtection(cfg)) depends.push(btiScriptPath(cfg));
   return depends;
 }
 

@@ -797,15 +797,20 @@ describe("bundler", () => {
     },
     run: true,
   });
-  for (const [name, prefix, stdout] of [
+  for (const [name, prefix, stdout, file = "in.js"] of [
     ["Script", ``, "true false"],
     ["ScriptWithHelper", `{ using a = null }`, "true false"],
     ["Import", `import 'node:fs'`, "false false"],
     ["Export", `export {}`, "false false"],
+    ["Await", `await 0`, "false false"],
+    ["Exports", `exports.a = 1`, "false false"],
+    ["ModuleExports", `module.exports = 1`, "false false"],
+    ["Require", `require('node:fs')`, "false false"],
+    ["Extension", ``, "false false", "in.mjs"],
   ]) {
     itBundled(`extra/MinifyTopLevelNamesNoBundle${name}`, {
       files: {
-        "in.js": `
+        [file]: `
           ${prefix}
           function outer() { function inner() {} return inner }
           console.log(outer.name === 'outer', outer().name === 'inner')

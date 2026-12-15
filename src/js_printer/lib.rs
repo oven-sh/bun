@@ -7822,13 +7822,21 @@ pub fn print_ast<'a>(
     let module_scope = &tree.module_scope;
     let stable_source_indices = [source.index.0];
     let renamer = if opts.minify_identifiers {
-        // A file without imports or exports may be a script, whose top-level names are globals.
-        let has_import_or_export = !tree.export_keyword.is_empty()
+        // Any other file may be a script, whose top-level names are globals.
+        let is_module = !tree.export_keyword.is_empty()
+            || !tree.top_level_await_keyword.is_empty()
+            || tree.uses_exports_ref
+            || tree.uses_module_ref
+            || tree.uses_require_ref
+            || matches!(
+                source.path.name().ext,
+                b".mjs" | b".mts" | b".cjs" | b".cts"
+            )
             || (tree.parts.iter())
                 .filter(|part| part.tag != js_ast::PartTag::Runtime)
                 .flat_map(|part| part.stmts.iter())
                 .any(|stmt| matches!(stmt.data, js_ast::StmtData::SImport(_)));
-        let globals = (module_scope.members.values()).filter(|_| !has_import_or_export);
+        let globals = (module_scope.members.values()).filter(|_| !is_module);
 
         // Pinned before the reserved names are computed so no slot takes one of these names.
         let dont_break_the_code = [tree.module_ref, tree.exports_ref, tree.require_ref]

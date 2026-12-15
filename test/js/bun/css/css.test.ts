@@ -230,20 +230,34 @@ describe("css tests", () => {
       ["100% / 12 * 7", "calc(700%/12)"],
       ["11 * (100% / 12)", "calc(1100%/12)"],
       ["100% / 3 / 2", "calc(100%/6)"],
-      ["(100% - 20px) / 3", "calc((100% - 20px)/3)"],
+      ["(100% - 20px) / 3", "calc(100%/3 - 20px/3)"],
+      ["(100% - 30px) / 3", "calc(100%/3 - 10px)"],
       ["100% / 3 - 1em", "calc(100%/3 - 1em)"],
-      ["100vw / -7", "calc(100vw/-7)"],
+      ["100vw / -7", "calc(-100vw/7)"],
       ["100% / 12 * 3", "25%"],
       ["90% / 3", "30%"],
       ["100% / 8", "12.5%"],
       ["0.3em / 3", ".1em"],
-      [Array(8).fill("1px/3").join(" + "), `calc(${Array(8).fill("1px/3").join(" + ")})`],
+      ["1px / 3 + 1em + 2px / 3", "calc(1px + 1em)"],
+      ["round(100px / 3, 1px)", "33px"],
       [Array(12).fill("1px/3").join(" + "), "4px"],
       [Array(12).fill("(1px/3)").join(" + "), "4px"],
     ]) {
       minify_test(`a{left:calc(${source})}`, `a{left:${expected}}`);
     }
     minify_test("a{color:rgb(calc(100% / 3) 0% 0%)}", "a{color:#500}");
+  });
+
+  describe("calc has one term for each unit", () => {
+    for (const [source, expected] of [
+      ["(1px + 2%) + (3px + 4%)", "calc(4px + 6%)"],
+      ["1em - (2px + 3%)", "calc(1em - 2px - 3%)"],
+      ["-1px - 2em + 3%", "calc(3% - 1px - 2em)"],
+      ["1px + min(1px, 1%) + 2em - 1px + 3em + 4px", "calc(min(1px,1%) + 5em + 4px)"],
+      ["1px + 1% - 1px", "1%"],
+    ]) {
+      minify_test(`a{left:calc(${source})}`, `a{left:${expected}}`);
+    }
   });
 
   describe("calc stack overflow", () => {
@@ -254,8 +268,9 @@ describe("css tests", () => {
 
     test("a long sum of functions", () => {
       const term = "min(1px,1em) + ";
-      const css = `a{width:calc(${Buffer.alloc(term.length * 30_000, term)}1px)}`;
-      expect(minify_test_with_options(css, css)).toBe(css);
+      const css = `a{width:calc(${Buffer.alloc((term.length + 6) * 30_000, term + "1px + ")}1em)}`;
+      const expected = `a{width:calc(${term}30000px + ${Buffer.alloc(term.length * 29_999, term)}1em)}`;
+      expect(minify_test_with_options(css, expected)).toBe(expected);
     });
 
     // https://github.com/oven-sh/bun/issues/20128
@@ -8585,7 +8600,7 @@ describe("math functions", () => {
     minify_test("a{width:round(100px,1rem)}", "a{width:round(100px,1rem)}");
     minify_test("a{width:mod(100px,1rem)}", "a{width:mod(100px,1rem)}");
     minify_test("a{width:hypot(1px,2vw)}", "a{width:hypot(1px,2vw)}");
-    minify_test("a{width:hypot(100px/3)}", "a{width:calc(100px/3)}");
+    minify_test("a{width:hypot(1em + 2px)}", "a{width:calc(1em + 2px)}");
     minify_test("a{width:round(1in,10px)}", "a{width:round(1in,10px)}");
     minify_test("a{rotate:atan2(1px,1em)}", "a{rotate:atan2(1px,1em)}");
     minify_test("a{rotate:atan2(1in,10px)}", "a{rotate:1.467rad}");
@@ -8610,7 +8625,7 @@ describe("math functions", () => {
     minify_test("a{width:min(1em + 2px)}", "a{width:calc(1em + 2px)}");
     minify_test("a{width:max(2 * min(1em,2px))}", "a{width:calc(2*min(1em,2px))}");
     minify_test("a{margin:min(1px + 10%) auto}", "a{margin:calc(1px + 10%) auto}");
-    minify_test("a{width:calc(10px + min(1em + 2px))}", "a{width:calc(1em + 12px)}");
+    minify_test("a{width:calc(10px + min(1em + 2px))}", "a{width:calc(12px + 1em)}");
   });
 
   describe("a result below zero is zero where the range is [0,∞]", () => {

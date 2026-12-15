@@ -3588,7 +3588,7 @@ declare module "bun" {
      *
      * Equivalent CLI flag: `--development`
      *
-     * @default false
+     * @default false, unless `define` sets `process.env.NODE_ENV` to `"development"`
      */
     development?: boolean;
 

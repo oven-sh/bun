@@ -14,7 +14,7 @@ use bun_resolver::fs as Fs;
 use bun_resolver::{self as resolver, Resolver};
 
 use crate::defines::{DefineData, DefineDataExt as _};
-use crate::options;
+use crate::options::{self, RequestedNodeEnv};
 
 /// Keyed by source path hash.
 pub(crate) type ResolveResults = HashMap<u64, ()>;
@@ -378,32 +378,33 @@ impl<'a> Transpiler<'a> {
         Err(crate::Error::ResolveMessage)
     }
 
-    /// For a process that has loaded no `.env` file yet: the mode also chooses those.
-    pub fn set_node_env_of_process(&mut self, node_env: options::ForceNodeEnv) {
-        if node_env == options::ForceNodeEnv::Unspecified {
-            return;
-        }
-        self.options.env.node_env = self.defined_node_env().unwrap_or(node_env);
-        if let Some(value) = self.options.env.node_env.value() {
-            self.env_mut().set_node_env(value);
-        }
+    pub fn set_node_env(&mut self, requested: RequestedNodeEnv) {
+        self.options.env.node_env = match requested {
+            RequestedNodeEnv::Unspecified => options::ForceNodeEnv::Unspecified,
+            RequestedNodeEnv::Development => options::ForceNodeEnv::Development,
+            RequestedNodeEnv::Production => options::ForceNodeEnv::Production,
+            RequestedNodeEnv::ProductionByDefault => match self.defined_node_env() {
+                Some(it) if it.eql_comptime(b"development") => options::ForceNodeEnv::Development,
+                _ => options::ForceNodeEnv::Production,
+            },
+        };
     }
 
-    /// The mode that a define of `process.env.NODE_ENV` names.
-    fn defined_node_env(&self) -> Option<options::ForceNodeEnv> {
+    fn defined_node_env(&self) -> Option<bun_ast::StoreRef<bun_ast::E::String>> {
         let key = options::default_user_defines::node_env::KEY;
         let define = self.options.transform_options.define.as_ref()?;
         let text = &define.values[define.keys.iter().rposition(|it| &**it == key)?];
         // `configure_defines` reports what is wrong with the text.
         let log = bun_ast::Log::init();
         let data = DefineData::parse(key, text, false, false, &log, self.arena).ok()?;
-        let value = data.value.e_string()?;
-        if value.eql_comptime(b"production") {
-            Some(options::ForceNodeEnv::Production)
-        } else if value.eql_comptime(b"development") {
-            Some(options::ForceNodeEnv::Development)
-        } else {
-            None
+        data.value.e_string()
+    }
+
+    /// For a process that has loaded no `.env` file yet: the mode also chooses those.
+    pub fn set_node_env_of_process(&mut self, requested: RequestedNodeEnv) {
+        self.set_node_env(requested);
+        if let Some(value) = self.options.env.node_env.value() {
+            self.env_mut().set_node_env(value);
         }
     }
 

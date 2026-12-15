@@ -71,12 +71,13 @@ console.log(result.success, result.logs.filter(log => String(log.message).includ
 test.concurrent.skipIf(!!unsupported).each([
   [[], false],
   [["--development"], true],
+  [["--define", 'process.env.NODE_ENV="development"'], true],
 ])(
   "bun check --aot %j of an error that only a development build has",
   async (flags, isReported) => {
     using dir = tempDir("aot-check-development", {
       "a.ts": `declare const process: { env: Record<string, string> };
-if (process.env.NODE_ENV !== "production") console.log(<number>"text");
+if (process.env.NODE_ENV !== "production" && process.env.BUN_ENV !== "production") console.log(<number>"text");
 `,
       "tsconfig.json": tsconfig,
     });

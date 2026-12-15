@@ -97,7 +97,8 @@ describe.concurrent("compile/aot/what an executable is where nobody says", () =>
   if (unsupported) return void test.skip(unsupported, () => {});
   const files = {
     "build/main.jsx": `function named() {}
-console.log(process.env.NODE_ENV, <a />, named.name, process.env.PUBLIC_MODE, Bun.env.FROM_FILE ?? "no .env");
+console.log(process.env.NODE_ENV, process.env.BUN_ENV);
+console.log(<a />, named.name, process.env.PUBLIC_MODE, Bun.env.FROM_FILE ?? "no .env");
 console.log({ a: { b: { c: 1 } } });
 `,
     "build/tsconfig.json": `{ "compilerOptions": { "jsx": "react-jsxdev", "jsxImportSource": "tiny" } }`,
@@ -107,6 +108,7 @@ console.log({ a: { b: { c: 1 } } });
     "build/.env": "NODE_ENV=development\nBUN_ENV=development\n",
     "build/.env.development": "PUBLIC_MODE=.env.development\n",
     "build/.env.production": "PUBLIC_MODE=.env.$BUN_ENV\n",
+    "build/development.toml": `[define]\n"process.env.NODE_ENV" = "'development'"\n`,
     "build/api.ts": `await Bun.build({ entrypoints: ["main.jsx"], ...JSON.parse(process.argv[2]) });`,
     "run/.env": "FROM_FILE=.env\n",
     "run/named.env": "FROM_FILE=named.env\n",
@@ -114,10 +116,12 @@ console.log({ a: { b: { c: 1 } } });
   };
   const withBunfig = "{\n  a: {\n    b: [Object ...],\n  },\n}\n";
   const withoutBunfig = "{\n  a: {\n    b: {\n      c: 1,\n    },\n  },\n}\n";
-  const shipped = "production jsx named undefined no .env\n" + withoutBunfig;
-  const development = "development jsxDEV named undefined no .env\n" + withoutBunfig;
-  const readsBoth = "production jsx named undefined .env\n" + withBunfig;
+  const shipped = "production production\njsx named undefined no .env\n" + withoutBunfig;
+  const development = "development development\njsxDEV named undefined no .env\n" + withoutBunfig;
+  const definedOverProduction = development.replace(" development", " production");
+  const readsBoth = "production production\njsx named undefined .env\n" + withBunfig;
   const inlining = (stdout: string, file: string) => stdout.replace("undefined", file);
+  const define = (value: string) => `--define=process.env.NODE_ENV="${value}"`;
 
   async function printed(env: Record<string, string>, command: (executable: string) => string[]) {
     using dir = tempDir("aot-defaults", files);
@@ -134,8 +138,15 @@ console.log({ a: { b: { c: 1 } } });
     [{ NODE_ENV: "test" }, ["--env=inline"], inlining(shipped, ".env.production")],
     [{}, ["--development"], development],
     [{ NODE_ENV: "production" }, ["--development", "--env=inline"], inlining(development, ".env.development")],
-    [{}, ["--env=inline", '--define=process.env.NODE_ENV="development"'], inlining(development, ".env.development")],
-    [{}, ["--development", '--define=process.env.NODE_ENV="production"'], shipped],
+    [{ NODE_ENV: "production" }, ["--env=inline", define("development")], inlining(development, ".env.development")],
+    [{ NODE_ENV: "production" }, ["--config=development.toml"], development],
+    [{}, [define("development"), define("production")], shipped],
+    [{}, ["--development", define("production")], shipped.replace(" production", " development")],
+    [
+      {},
+      ["--production", "--keep-names", "--env=inline", define("development")],
+      inlining(definedOverProduction, ".env.production"),
+    ],
     [{}, ['--define=process.env.APP.NODE_ENV="development"'], shipped],
     [{}, ["--compile-exec-argv=--env-file=named.env"], shipped.replace("no .env", "named.env")],
     [{}, ["--compile-autoload-dotenv", "--compile-autoload-bunfig"], readsBoth],
@@ -148,10 +159,13 @@ console.log({ a: { b: { c: 1 } } });
     }),
   );
 
+  const defined = { "process.env.NODE_ENV": '"development"' };
   // `env` inlines what the script has, as it does without `aot`.
   test.each([
     [{}, { compile: { aot: true }, env: "inline" }, inlining(shipped, ".env.development")],
     [{ NODE_ENV: "production" }, { compile: { aot: true }, development: true }, development],
+    [{ NODE_ENV: "production" }, { compile: { aot: true }, define: defined }, development],
+    [{}, { compile: { aot: true }, define: defined, development: false }, definedOverProduction],
     [{}, { compile: { aot: true, autoloadDotenv: true, autoloadBunfig: true } }, readsBoth],
     [{}, { compile: {}, development: false }, readsBoth],
     [{}, { compile: {} }, readsBoth],

@@ -113,7 +113,7 @@ pub(crate) mod js_bundler {
         pub(crate) tsconfig_override: OwnedString,
         pub(crate) jsx: api::Jsx,
         pub(crate) force_node_env: options::ForceNodeEnv,
-        pub(crate) node_env: options::ForceNodeEnv,
+        pub(crate) node_env: options::RequestedNodeEnv,
         pub(crate) code_splitting: bool,
         pub(crate) split_require: bool,
         pub(crate) minify: Minify,
@@ -191,7 +191,7 @@ pub(crate) mod js_bundler {
                     ..Default::default()
                 },
                 force_node_env: options::ForceNodeEnv::Unspecified,
-                node_env: options::ForceNodeEnv::Unspecified,
+                node_env: options::RequestedNodeEnv::Unspecified,
                 code_splitting: false,
                 split_require: true,
                 minify: Minify::default(),
@@ -1721,8 +1721,9 @@ pub(crate) mod js_bundler {
             }
 
             this.node_env = match config.get_boolean_loose(global_this, "development")? {
-                Some(true) => options::ForceNodeEnv::Development,
-                Some(false) | None => options::ForceNodeEnv::Production,
+                Some(true) => options::RequestedNodeEnv::Development,
+                Some(false) => options::RequestedNodeEnv::Production,
+                None => options::RequestedNodeEnv::ProductionByDefault,
             };
 
             if let Some(compile) = this.compile.as_mut() {

@@ -5,7 +5,7 @@ use bun_aot::engine::{self, RejectedOptionWord, StoredStringsForm};
 use bun_clap as clap;
 use bun_core::{CodeGenerationFromStrings, Global, strings};
 use bun_options_types::aot_options::{AotOptions, ExplainSet, HeapSize};
-use bun_options_types::bundle_enums::{ForceNodeEnv, Format};
+use bun_options_types::bundle_enums::{Format, RequestedNodeEnv};
 use bun_options_types::compile_target::CompileTarget;
 use bun_options_types::context::{Debugger, HotReload};
 use bun_options_types::schema::api;
@@ -1088,9 +1088,12 @@ pub(crate) fn parse_build_flags(cmd: Tag, args: &clap::Args<clap::Help>, ctx: Co
     if !settings.reads_dotenv_by_default() && !args.flag(b"--compile-autoload-dotenv") {
         options.compile_autoload_dotenv = false;
     }
-    options.node_env = match args.flag(b"--development") {
-        true => ForceNodeEnv::Development,
-        false => ForceNodeEnv::Production,
+    options.node_env = if args.flag(b"--development") {
+        RequestedNodeEnv::Development
+    } else if args.flag(b"--production") {
+        RequestedNodeEnv::Production
+    } else {
+        RequestedNodeEnv::ProductionByDefault
     };
     options.aot = settings.aot;
     options.trim = settings.trim;

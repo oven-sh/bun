@@ -94,7 +94,7 @@ struct Http3Response {
             wantWrite();
             return false;
         }
-        int w = us_quic_stream_write((us_quic_stream_t *) this, data.data(), (unsigned) data.length());
+        int w = us_quic_stream_write((us_quic_stream_t *) this, data.data(), data.length());
         if (w < 0) {
             failStream();
             if (writtenPtr) *writtenPtr = 0;
@@ -225,7 +225,7 @@ struct Http3Response {
         }
         while (d->backpressure.length() != 0) {
             int w = us_quic_stream_write((us_quic_stream_t *) this,
-                d->backpressure.data(), (unsigned) d->backpressure.length());
+                d->backpressure.data(), d->backpressure.length());
             if (w < 0) {
                 failStream();
                 return true;
@@ -318,7 +318,7 @@ private:
         }
 
         int w = data.empty() ? 0
-            : us_quic_stream_write((us_quic_stream_t *) this, data.data(), (unsigned) data.length());
+            : us_quic_stream_write((us_quic_stream_t *) this, data.data(), data.length());
         if (w < 0) {
             failStream();
             if (optional) return false;

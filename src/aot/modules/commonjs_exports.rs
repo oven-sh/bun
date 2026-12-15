@@ -48,11 +48,12 @@ use bun_sema::hir::{
 };
 use bun_sema::import_sites::ImportSiteKind;
 use bun_sema::module_format::ThisPositions;
-use bun_sema::program::{FileId, Files, Sym};
+use bun_sema::program::{FileId, Sym};
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
 use bun_sort::SortByNumber;
 use smallvec::{SmallVec, smallvec};
 use std::cell::OnceCell;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(super) struct CommonJsInput<'a, 'b, 's> {
     pub bind: &'a BindInput<'b, 's>,
@@ -1132,18 +1133,10 @@ impl TakenObjects {
     }
 }
 
-fn find_taken_objects(
-    text: &Text<'_, '_>,
-    scan: &FileScan,
-    commonjs_file_may_be_main: bool,
-    find_open_marker: &dyn Fn(ModuleRef) -> Option<bool>,
-    is_linked_by_star: &dyn Fn(ExprId) -> bool,
-) -> TakenObjects {
-    let (hir, bound, decisions) = (text.hir, text.bound, text.decisions);
-    let mut taken = TakenObjects::default();
+fn reaches_module_objects(text: &Text<'_, '_>, commonjs_file_may_be_main: bool) -> bool {
     let mentions = text.builtins.module_object_mentions().iter();
     let mut mentions = mentions.map(|mention| (mention.owner, mention.object_use));
-    taken.reaches_module_objects = mentions.any(|mention| match mention {
+    mentions.any(|mention| match mention {
         (ModuleObjectOwner::EntryPoint, _) if !commonjs_file_may_be_main => false,
         (_, ModuleObjectUse::Tested) => false,
         (ModuleObjectOwner::EntryPoint, _) => true,
@@ -1154,8 +1147,21 @@ fn find_taken_objects(
                 | ModuleObjectUse::Escaped
                 | ModuleObjectUse::HolderEscaped
         ),
-    });
-    taken.reaches_module_objects |= text.bind.runs_tests && text.builtins.reaches_module_cache();
+    }) || text.bind.runs_tests && text.builtins.reaches_module_cache()
+}
+
+fn find_taken_objects(
+    text: &Text<'_, '_>,
+    scan: &FileScan,
+    commonjs_file_may_be_main: bool,
+    find_open_marker: &dyn Fn(ModuleRef) -> Option<bool>,
+    is_linked_by_star: &dyn Fn(ExprId) -> bool,
+) -> TakenObjects {
+    let (hir, bound, decisions) = (text.hir, text.bound, text.decisions);
+    let mut taken = TakenObjects {
+        reaches_module_objects: reaches_module_objects(text, commonjs_file_may_be_main),
+        ..TakenObjects::default()
+    };
     let mut holders = Vec::new();
     let mut distinct_candidates: Option<Vec<ModuleRef>> = None;
     for (site, answer) in text.analysis.import_sites.iter().zip(&scan.sites) {
@@ -3118,6 +3124,7 @@ pub(super) fn scan_commonjs_modules(input: &CommonJsInput<'_, '_, '_>) -> Common
             parsed_source(files, file)
                 .is_some_and(|source| source.builtins.may_store_path_of_main_module())
         });
+    let is_any_module_object_reached = AtomicBool::new(false);
     let compiled_files = modules.compiled_files.iter();
     let mut scanned: Vec<(FileId, Vec<ModuleText>)> =
         compiled_files.map(|&file| (file, Vec::new())).collect();
@@ -3126,6 +3133,12 @@ pub(super) fn scan_commonjs_modules(input: &CommonJsInput<'_, '_, '_>) -> Common
         let Some(text) = Text::new(bind, &modules.wrapped, file) else {
             return;
         };
+        if sources.kind(file) == SourceKind::Program
+            && !is_library[file.idx()]
+            && reaches_module_objects(&text, commonjs_file_may_be_main)
+        {
+            is_any_module_object_reached.store(true, Ordering::Relaxed);
+        }
         let scan = scans.of(file);
         let certain_helper = |callee: ExprId| {
             let own = bind.known_helpers.certain_callee(files, file, callee);
@@ -3192,6 +3205,11 @@ pub(super) fn scan_commonjs_modules(input: &CommonJsInput<'_, '_, '_>) -> Common
                 None => texts.index.files[file.idx()] = number,
             }
             texts.modules.push(found);
+        }
+    }
+    if is_any_module_object_reached.into_inner() {
+        for text in &mut texts.modules {
+            text.first_exports_are_unread = false;
         }
     }
     let inner_modules = &mut texts.index.inner_modules;
@@ -3561,47 +3579,6 @@ impl CommonJsTexts {
         let number = self.index.find(ModuleRef::File(file));
         let text = number.map(|number| &self.modules[number]);
         text.is_some_and(|text| text.has_names && text.holders_in_erased_getters.contains(&holder))
-    }
-
-    /// The only function that the statements of `module` export under `name`, once they have run.
-    pub(super) fn find_function_exported(
-        &self,
-        files: &Files<'_>,
-        module: ModuleRef,
-        name: Atom,
-    ) -> Option<(FileId, FnId)> {
-        let text = &self.modules[self.index.find(module)?];
-        if !text.has_names
-            || text.is_half
-            || text.is_replaced_late
-            || text.alias_of(name).is_some()
-            || text.fixed_getter_of(name).is_some()
-        {
-            return None;
-        }
-        let (hir, bound) = (files.hir(text.file), files.bound(text.file));
-        let mut function = None;
-        for creation in text.creations_of(name) {
-            let value = hir.skip_type_assertions(creation.value_node.some()?);
-            let found = match hir[value].kind {
-                ExprKind::Unary { op: UnOp::Void, .. } => continue,
-                ExprKind::Fn(function) => function,
-                ExprKind::Ident(_) => match bound.binding(value) {
-                    Binding::Symbol(symbol) if bound.is_stable_binding(symbol) => {
-                        match bound.binding_initializer(hir, symbol) {
-                            BindingInitializer::Function(function) => function,
-                            _ => return None,
-                        }
-                    }
-                    _ => return None,
-                },
-                _ => return None,
-            };
-            if !creation.is_in_order() || function.replace(found).is_some() {
-                return None;
-            }
-        }
-        Some((text.file, function?))
     }
 
     pub(super) fn is_required_by_star(&self, file: FileId, required: ExprId) -> bool {

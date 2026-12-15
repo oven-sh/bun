@@ -1189,7 +1189,6 @@ impl<'a> Transpiler<'a> {
                     keep_directives: false,
                     preserve_unused_imports_ts: false,
                     use_define_for_class_fields: this_parse.use_define_for_class_fields,
-                    suppress_warnings_about_weird_code: true,
                     features: js_ast::RuntimeFeatures::default(),
                     replace_exports: this_parse.replace_exports.filter(|it| !it.is_empty()),
                     tree_shaking: self.options.tree_shaking,

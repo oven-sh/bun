@@ -183,6 +183,7 @@ function pipelineImpl(streams, callback, opts?) {
   if (streams.length < 2) {
     throw $ERR_MISSING_ARGS("streams");
   }
+  if (USES_THREADS) require("internal/threads").checkPipeline(streams, opts?.end !== false);
 
   const ac = new AbortController();
   const signal = ac.signal;

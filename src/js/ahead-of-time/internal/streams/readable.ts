@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/readable.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 9a794c10c79b737522a61c90de2f74bf359921acb86d2f14ad1d42ad38327e21.
+// Written against that file with the SHA-256 8957688bf24b01b08388a846cda437135dc8d5800dd1da5fe8bfd0efa0680efa.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 "use strict";
@@ -1168,6 +1168,7 @@ Readable.prototype._read = function (this: $Node.Readable, _n: number) {
 
 Readable.prototype.pipe = function (this: $Node.Readable, destination: $Node.Stream, pipeOpts?: $Node.PipeOptions) {
   if (USES_THREADS) checkOwner(this, "A stream");
+  if (USES_THREADS) require("internal/threads").checkPipedStream(destination, true);
   const dest: $Node.AnyStream = destination;
   const src = this;
   const state: ReadableState =

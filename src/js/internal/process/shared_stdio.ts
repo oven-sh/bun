@@ -154,6 +154,7 @@ function createStreamOfWorker(
     removeEventListener: () => port.removeEventListener("message", onAck),
   });
   takeOwnership(stream);
+  require("internal/threads").allowPipesOfEveryThread(stream);
   const prototype = Object.getPrototypeOf(stream);
   const { write, _write, _writev, _writableState: state, [kFlushSync]: completeWrite } = stream as any;
 

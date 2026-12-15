@@ -1823,6 +1823,37 @@ const cases = {
     await kept.asyncJoin();
   },
 
+  async "pipe() and pipeline() refuse the stream of another thread before they connect anything"() {
+    const { PassThrough, Readable, Stream, compose, pipeline, promises } = require("node:stream");
+    const [ofMain, webSink, webTransform] = [new PassThrough(), new WritableStream(), new TransformStream()];
+    const listenedTo = ofMain.eventNames();
+    const written = [];
+    const legacy = Object.assign(new Stream(), { writable: true, write: chunk => written.push(chunk) });
+    async function* copy(chunks) {
+      yield* chunks;
+    }
+    await new Thread(async () => {
+      const [source, sink] = [Readable.from(["a"]), new PassThrough()];
+      assert.throws(() => source.pipe(ofMain), ConcurrentAccessError);
+      assert.throws(() => compose(source, ofMain), ConcurrentAccessError);
+      for (const streams of [
+        [source, ofMain],
+        [source, copy, ofMain],
+        [source, ofMain, sink],
+        [ofMain, copy, sink],
+        [source, webSink],
+        [source, webTransform, sink],
+      ]) {
+        assert.throws(() => pipeline(...streams, assert.fail), ConcurrentAccessError);
+        for (const end of [true, false])
+          await assert.rejects(promises.pipeline(streams, { end }), ConcurrentAccessError);
+      }
+      await promises.pipeline(source, new TransformStream(), legacy, { end: false });
+    }).asyncJoin();
+    assert.deepStrictEqual([written, ofMain.eventNames()], [["a"], listenedTo]);
+    assert.strictEqual(await text(ofMain.end("b")), "b");
+  },
+
   async "node:domain"() {
     await race(() => {
       const domain = require("node:domain");

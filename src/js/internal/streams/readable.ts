@@ -846,6 +846,7 @@ Readable.prototype._read = function (_n) {
 
 Readable.prototype.pipe = function (dest, pipeOpts) {
   if (USES_THREADS) require("internal/threads").checkOwner(this, "A stream");
+  if (USES_THREADS) require("internal/threads").checkPipedStream(dest, true);
   const src = this;
   const state = this._readableState;
 

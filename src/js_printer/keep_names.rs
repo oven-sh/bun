@@ -26,6 +26,9 @@ const MINIFIED_NAME_LEN: usize = "ab".len();
 /// A script can declare them, and a module cannot.
 const SCRIPT_ONLY_NAMES: [&[u8]; 3] = [b"arguments", b"await", b"eval"];
 
+/// The printer writes these without a symbol, and `compute_initial_reserved_names` may not have them.
+const PRINTED_GLOBALS: [&[u8]; 4] = [b"Error", b"globalThis", b"module", b"require"];
+
 fn is_helper_shorter(calls: usize) -> bool {
     HELPER_DECLARATION_LEN + calls * HELPER_CALL_LEN < calls * INLINE_CALL_LEN
 }
@@ -97,6 +100,7 @@ impl MinifyRenamer {
                     && is_better_unrenamed(symbol, functions)
                     && name != PLUGIN_FRAME
                     && !SCRIPT_ONLY_NAMES.contains(&name)
+                    && !PRINTED_GLOBALS.contains(&name)
                     && !self.reserved_names.contains_key(name)
                     && !enclosing.iter().any(is_taken_in)
                 {

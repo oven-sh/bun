@@ -769,6 +769,19 @@ describe("bundler", () => {
     minifyIdentifiers: true,
     run: { stdout: "true" },
   });
+  itBundled("minify/KeepNamesRenamesGlobalsOfGeneratedCode", {
+    files: {
+      "/entry.js": /* js */ `
+        function missing() { class Error {} try { require("missing"); } catch (e) { return [Error.name, typeof e.message]; } }
+        async function builtin() { function globalThis() {} return [globalThis.name, typeof (await import("bun"))]; }
+        console.log(...missing(), ...(await builtin()));
+      `,
+    },
+    target: "bun",
+    keepNames: true,
+    minifyIdentifiers: true,
+    run: { stdout: "Error string globalThis object" },
+  });
   itBundled("minify/KeepNamesRenamesWhatWouldClash", {
     files: {
       "/entry.cjs": /* js */ `

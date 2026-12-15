@@ -858,7 +858,7 @@ impl Expect {
             indent,
             flavor,
         };
-        runner.with_snapshots(|snapshots| snapshots.add_inline_snapshot_to_write(buntest.file, to_write))?;
+        runner.with_snapshots(|snapshots| snapshots.add_inline_snapshot_to_write(buntest.file, to_write));
         m.pass()
     }
 
@@ -2137,26 +2137,26 @@ impl ExpectMatcherUtils {
         value: JSValue,
         color_or_null: Option<&'static str>,
     ) -> JsResult<JSValue> {
-        let mut mutable_string = bun_core::MutableString::init_2048()?;
+        let mut mutable_string = bun_core::MutableString::init_2048();
 
         if let Some(color) = color_or_null {
             if Output::enable_ansi_colors_stderr() {
-                let _ = mutable_string.write_all(color.as_bytes());
+                mutable_string.write_all(color.as_bytes());
             }
         }
 
         if value.is_error() {
             // Like Jest, print `[Error: message]` without the source frame and stack.
-            let _ = mutable_string.write_all(b"[");
-            let _ = mutable_string.write_all(value.to_bun_string(global_this)?.to_utf8().slice());
-            let _ = mutable_string.write_all(b"]");
+            mutable_string.write_all(b"[");
+            mutable_string.write_all(value.to_bun_string(global_this)?.to_utf8().slice());
+            mutable_string.write_all(b"]");
         } else {
             make_formatter(global_this).format_value::<false>(value, &mut mutable_string)?;
         }
 
         if color_or_null.is_some() {
             if Output::enable_ansi_colors_stderr() {
-                let _ = mutable_string.write_all(bun_core::pretty_fmt!("<r>", true).as_bytes());
+                mutable_string.write_all(bun_core::pretty_fmt!("<r>", true).as_bytes());
             }
         }
 

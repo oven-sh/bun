@@ -262,9 +262,9 @@ fn edit_after_resolve_slow(manager: &mut PackageManager) -> crate::Result<Synced
     let cwd = edited.iter().position(|e| e.received_requests);
 
     let result = if let Some(mut pending) = manager.pending_filtered_write.take() {
-        let result = pending.edit_entries(manager, &mut updates);
+        pending.edit_entries(manager, &mut updates);
         manager.pending_filtered_write = Some(pending);
-        result
+        Ok(())
     } else if let Some(targets) = manager.update_target_workspaces.take() {
         let result = edit_update_targets(manager, &targets, &mut edited, exact);
         manager.update_target_workspaces = Some(targets);
@@ -349,7 +349,7 @@ fn edit_update_targets(
                 &mut ast,
                 options,
                 &|_, _| true,
-            )?;
+            );
         }
         store_entry(manager, &target, ast);
         push(edited, target, false);
@@ -383,7 +383,7 @@ fn edit_cwd(
     let mut ast = fetch_entry_root(manager, &cwd_target);
     if updates.is_empty() {
         if manager.subcommand == Subcommand::Update {
-            PackageJSONEditor::edit_update_no_args(manager, &mut ast, options)?;
+            PackageJSONEditor::edit_update_no_args(manager, &mut ast, options);
         }
         if in_root && !manager.updating_catalogs.is_empty() {
             PackageJSONEditor::edit_catalogs_after_update(manager, &ast)?;
@@ -391,11 +391,11 @@ fn edit_cwd(
     } else {
         let dependency_list = manager.options.update;
         let mut slice: &mut [UpdateRequest] = &mut updates[..];
-        add_catalog::edit_target(manager, &mut slice, &mut ast, dependency_list, options)?;
+        add_catalog::edit_target(manager, &mut slice, &mut ast, dependency_list, options);
     }
     let catalog_mode = manager.options.add_catalog.is_some();
     if catalog_mode && in_root {
-        add_catalog::edit_root_after_install(manager, &ast)?;
+        add_catalog::edit_root_after_install(manager, &ast);
     }
     store_entry(manager, &cwd_target, ast);
     if in_root {
@@ -409,7 +409,7 @@ fn edit_cwd(
         changed |= PackageJSONEditor::edit_catalogs_after_update(manager, &root_ast)?;
     }
     if catalog_mode {
-        add_catalog::edit_root_after_install(manager, &root_ast)?;
+        add_catalog::edit_root_after_install(manager, &root_ast);
     }
     if changed {
         store_entry(manager, &root, root_ast);
@@ -609,11 +609,11 @@ fn unchanged_on_disk(manager: &mut PackageManager, target: &WorkspaceTarget) -> 
 }
 
 /// Phase 2 (after bun.lock is saved): add `trustedDependencies` learned during the install and write every edited entry whose bytes differ from disk.
-pub(crate) fn flush(manager: &mut PackageManager) -> Result<(), crate::Error> {
+pub(crate) fn flush(manager: &mut PackageManager) {
     if manager.edited_package_jsons.is_empty()
         || !manager.options.do_.contains(Do::WRITE_PACKAGE_JSON)
     {
-        return Ok(());
+        return;
     }
     let edited = core::mem::take(&mut manager.edited_package_jsons);
     let mut trusted: Vec<Box<[u8]>> = if manager
@@ -630,7 +630,7 @@ pub(crate) fn flush(manager: &mut PackageManager) -> Result<(), crate::Error> {
     for e in &edited {
         if e.received_requests && !trusted.is_empty() {
             let mut root = fetch_entry_root(manager, &e.target);
-            PackageJSONEditor::edit_trusted_dependencies(&mut root, &mut trusted)?;
+            PackageJSONEditor::edit_trusted_dependencies(&mut root, &mut trusted);
             // The new nodes live in the AST store and their strings in `trusted`.
             store_entry(manager, &e.target, root);
         }
@@ -646,5 +646,4 @@ pub(crate) fn flush(manager: &mut PackageManager) -> Result<(), crate::Error> {
     if any_failed {
         Global::exit(1);
     }
-    Ok(())
 }

@@ -1648,9 +1648,7 @@ impl<const SSL: bool> NewServer<SSL> {
                         // SAFETY: `dev` is the live `*mut DevServer` snapshotted
                         // from `self.dev_server` above; no other `&mut` to it
                         // is live in this loop.
-                        bun_core::handle_oom(
-                            unsafe { &mut *dev }.html_router.put(&entry.path, r.clone()),
-                        );
+                        unsafe { &mut *dev }.html_router.put(&entry.path, r.clone());
                     }
                     needs_plugins = true;
                 }
@@ -1696,8 +1694,7 @@ impl<const SSL: bool> NewServer<SSL> {
             // dev.setRoutes might register its own "/*" HTTP handler
             // SAFETY: `dev` is the live `*mut DevServer` snapshotted from
             // `self.dev_server` above; no other `&mut` to it is live.
-            let has_dev_server_for_star_path =
-                bun_core::handle_oom(unsafe { &mut *dev }.set_routes(self, app));
+            let has_dev_server_for_star_path = unsafe { &mut *dev }.set_routes(self, app);
             if has_dev_server_for_star_path {
                 // Assume dev server "/*" covers all methods if it exists
                 has_any_method_route_for_star_path = true;
@@ -2739,15 +2736,12 @@ impl AnyServer {
         resp: uws::AnyResponse,
         global: &jsc::JSGlobalObject,
         method: Option<bun_http::Method>,
-    ) -> jsc::JsResult<Option<SavedRequest>> {
-        Ok(any_server_dispatch!(self, |s| {
-            let Some((request, ctx)) =
-                s.prepare_js_request_context::<false>(req.into(), resp, method, None)
-            else {
-                return Ok(None);
-            };
+    ) -> Option<SavedRequest> {
+        any_server_dispatch!(self, |s| {
+            let (request, ctx) =
+                s.prepare_js_request_context::<false>(req.into(), resp, method, None)?;
             Some(DispatchedRequest(request.wrap_for_bake(global)).save(&ctx, global, req, resp))
-        }))
+        })
     }
 
     /// Invoke the user's route handler for a request that

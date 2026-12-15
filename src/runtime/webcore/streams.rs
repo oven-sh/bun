@@ -1262,9 +1262,9 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
         bun_sys::Result::Ok(())
     }
 
-    fn flush_from_js_no_wait(&self) -> bun_sys::Result<JSValue> {
+    fn flush_from_js_no_wait(&self) -> JSValue {
         bun_core::scoped_log!(HTTPServerWritableLog, "flushFromJSNoWait");
-        bun_sys::Result::Ok(JSValue::from(self.flush_no_wait()))
+        JSValue::from(self.flush_no_wait())
     }
 
     pub(crate) fn flush_no_wait(&self) -> usize {
@@ -1293,7 +1293,7 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
         self.unregister_auto_flusher();
 
         if !wait {
-            return self.flush_from_js_no_wait();
+            return Ok(self.flush_from_js_no_wait());
         }
 
         if let Some(prom) = self.pending_flush() {
@@ -1452,7 +1452,8 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
 
     /// `controller.close()`: flush and end like `controller.end()`; the owner awaits any parked `pending_flush`.
     pub(crate) fn end(&self, _err: Option<SysError>) -> bun_sys::Result<()> {
-        self.finish(&self.global_this.get()).map(|_| ())
+        self.finish(&self.global_this.get());
+        Ok(())
     }
 
     /// The source failed (`close(error)`, an errored pump): drop what is buffered and finish the sink; the owner closes the response as incomplete.
@@ -1470,15 +1471,15 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
         self.finalize();
     }
 
-    pub(crate) fn end_from_js(&self, cx: &bun_jsc::JsThread<'_>) -> bun_sys::Result<JSValue> {
+    pub(crate) fn end_from_js(&self, cx: &bun_jsc::JsThread<'_>) -> JSValue {
         self.finish(cx.global())
     }
 
-    fn finish(&self, global_this: &JSGlobalObject) -> bun_sys::Result<JSValue> {
+    fn finish(&self, global_this: &JSGlobalObject) -> JSValue {
         bun_core::scoped_log!(HTTPServerWritableLog, "endFromJS()");
 
         if self.requested_end() {
-            return bun_sys::Result::Ok(JSValue::from(0i32));
+            return JSValue::from(0i32);
         }
 
         if self.is_done() || self.res.get().is_none_or(|res| res.has_responded()) {
@@ -1486,7 +1487,7 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
             self.source.get().close(None);
             self.mark_done();
             self.finalize();
-            return bun_sys::Result::Ok(JSValue::from(0i32));
+            return JSValue::from(0i32);
         }
 
         self.response_end.set(ResponseEnd::Requested);
@@ -1495,7 +1496,7 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
 
         if readable_len > 0 {
             if !self.send_readable(0) {
-                return bun_sys::Result::Ok(self.park_pending_flush(global_this));
+                return self.park_pending_flush(global_this);
             }
         } else if let Some(res) = self.res.get() {
             res.end(b"", false);
@@ -1508,7 +1509,7 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
         self.source.get().close(None);
         self.finalize();
 
-        bun_sys::Result::Ok(JSValue::from(self.wrote.get()))
+        JSValue::from(self.wrote.get())
     }
 
     /// The response is gone, so this sink never writes again.
@@ -1693,7 +1694,7 @@ impl<const SSL: bool> crate::webcore::sink::JsSinkType for HTTPServerWritable<SS
     crate::impl_js_sink_forwarders!();
 
     fn end_from_js(&self, cx: &bun_jsc::JsThread<'_>) -> bun_sys::Result<JSValue> {
-        Self::end_from_js(self, cx)
+        Ok(Self::end_from_js(self, cx))
     }
 }
 

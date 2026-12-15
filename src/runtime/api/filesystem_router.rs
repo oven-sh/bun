@@ -82,9 +82,9 @@ fn load_router(
         }
     };
 
-    let mut router = Router::Router::init(config).expect("unreachable");
+    let mut router = Router::Router::init(config);
     let config_dir = router.config.dir.clone();
-    let loaded = transpiler.with_mut(|t| {
+    transpiler.with_mut(|t| {
         router.load_routes(
             vm.log,
             root_dir_info,
@@ -93,7 +93,7 @@ fn load_router(
         )
     });
     let log = log.end();
-    if loaded.is_err() || (load == Load::Cached && log.has_any()) {
+    if load == Load::Cached && log.has_any() {
         let error = log.to_js(global, format_args!("loading routes"))?;
         return Err(global.throw_value(error));
     }
@@ -239,7 +239,7 @@ impl FileSystemRouter {
         let mut path: Utf8Bytes<'static> = match input {
             Routable::Path(path) => path.into_utf8(),
             Routable::Request(req) => {
-                req.ensure_url().expect("unreachable");
+                req.ensure_url();
                 req.url.get().clone().into_utf8()
             }
             Routable::Response(resp) => resp.url().clone().into_utf8(),
@@ -409,7 +409,7 @@ impl MatchedRoute {
 
         let map = match self.param_map.get() {
             Some(map) => Some(map),
-            None => QueryStringMap::init_with_scanner(self.scanner(b""))?
+            None => QueryStringMap::init_with_scanner(self.scanner(b""))
                 .map(|map| self.param_map.get_or_init(|| map)),
         };
         Self::create_query_object(heap, map)
@@ -426,9 +426,9 @@ impl MatchedRoute {
         }
 
         let map = if self.params_list.is_empty() {
-            QueryStringMap::init(query_string)?
+            QueryStringMap::init(query_string)
         } else {
-            QueryStringMap::init_with_scanner(self.scanner(query_string))?
+            QueryStringMap::init_with_scanner(self.scanner(query_string))
         };
         Self::create_query_object(heap, map.as_ref())
     }

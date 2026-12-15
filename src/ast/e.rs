@@ -5,7 +5,6 @@ use core::fmt;
 
 use bun_alloc::Arena as Bump;
 
-use bun_alloc::AllocError;
 use bun_collections::{VecExt, index_sort};
 use bun_core::strings;
 
@@ -62,9 +61,8 @@ impl Default for Array {
 impl Array {
     /// `Vec::append` uses the global arena; `_bump` is kept
     /// for call-site shape parity and the eventual bump-arena Vec.
-    pub fn push(&mut self, _bump: &Bump, item: Expr) -> Result<(), AllocError> {
+    pub fn push(&mut self, _bump: &Bump, item: Expr) {
         VecExt::append(&mut self.items, item);
-        Ok(())
     }
 
     #[inline]
@@ -78,7 +76,7 @@ impl Array {
         &mut self,
         _bump: &Bump,
         estimated_count: usize,
-    ) -> Result<ExprNodeList, AllocError> {
+    ) -> ExprNodeList {
         // This over-allocates a little but it's fine
         // `Expr.data` is an enum (validity invariant), so an
         // expand-to-capacity + index-walk pattern would form `&mut [Expr]`
@@ -112,7 +110,7 @@ impl Array {
 
             out.push(item);
         }
-        Ok(out)
+        out
     }
 
     // `toJS` lives in the `js_parser_jsc` crate's extension trait.
@@ -1396,7 +1394,7 @@ impl Object {
         false
     }
 
-    pub fn put(&mut self, bump: &Bump, key: &[u8], expr: Expr) -> Result<(), AllocError> {
+    pub fn put(&mut self, bump: &Bump, key: &[u8], expr: Expr) {
         if let Some(q) = self.as_property(key) {
             self.properties.slice_mut()[q.i as usize].value = Some(expr);
         } else {
@@ -1411,10 +1409,9 @@ impl Object {
                 },
             );
         }
-        Ok(())
     }
 
-    pub fn put_string(&mut self, bump: &Bump, key: &[u8], value: &[u8]) -> Result<(), AllocError> {
+    pub fn put_string(&mut self, bump: &Bump, key: &[u8], value: &[u8]) {
         self.put(
             bump,
             key,
@@ -1759,14 +1756,13 @@ impl EString {
         }
     }
     /// Ensure `data` is UTF-8 (transcode from UTF-16 rope if needed).
-    pub fn to_utf8(&mut self, bump: &Bump) -> Result<(), AllocError> {
+    pub fn to_utf8(&mut self, bump: &Bump) {
         if !self.is_utf16() {
-            return Ok(());
+            return;
         }
         let v = strings::to_utf8_alloc(self.slice16());
         self.data = Str::new(bump.alloc_slice_copy(&v));
         self.content = StringContent::Utf8;
-        Ok(())
     }
 }
 
@@ -1796,7 +1792,7 @@ impl EString {
     /// Resolves the rope into the bump arena, then transcodes if UTF-16.
     pub fn slice<'b>(&mut self, bump: &'b Bump) -> &'b [u8] {
         self.resolve_rope_if_needed(bump);
-        self.string(bump).expect("OOM")
+        self.string(bump)
     }
 
     pub fn eql_bytes(&self, other: &[u8]) -> bool {
@@ -1869,23 +1865,23 @@ impl EString {
 
     /// Return UTF-8 bytes, transcoding if UTF-16.
     /// The transcode allocates via the global arena then copies into `bump`.
-    pub fn string<'b>(&self, bump: &'b Bump) -> Result<&'b [u8], AllocError> {
+    pub fn string<'b>(&self, bump: &'b Bump) -> &'b [u8] {
         if self.is_utf8() {
             // `self.data` is arena-owned with the same lifetime as `bump`;
             // StoreStr re-borrows under that contract.
-            Ok(self.data.slice())
+            self.data.slice()
         } else {
             let v = strings::to_utf8_alloc(self.slice16());
-            Ok(bump.alloc_slice_copy(&v))
+            bump.alloc_slice_copy(&v)
         }
     }
 
-    pub(crate) fn string_cloned<'b>(&self, bump: &'b Bump) -> Result<&'b [u8], AllocError> {
+    pub(crate) fn string_cloned<'b>(&self, bump: &'b Bump) -> &'b [u8] {
         if self.is_utf8() {
-            Ok(bump.alloc_slice_copy(&self.data))
+            bump.alloc_slice_copy(&self.data)
         } else {
             let v = strings::to_utf8_alloc(self.slice16());
-            Ok(bump.alloc_slice_copy(&v))
+            bump.alloc_slice_copy(&v)
         }
     }
 

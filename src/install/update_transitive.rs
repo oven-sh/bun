@@ -3,7 +3,7 @@ use std::io::Write as _;
 
 use bstr::BStr;
 use bun_collections::bit_set::Range as BitRange;
-use bun_collections::{DynamicBitSet, index_sort};
+use bun_collections::{DynamicBitSet, MapEntry, index_sort};
 use bun_core::{Output, UnwrapOrOom as _, pretty, prettyln, strings};
 use bun_semver as Semver;
 
@@ -313,7 +313,7 @@ impl TransitiveUpdate {
             edges
         };
         let (pins, moved) = plan_edges(manager, &edges, direct)?;
-        register_moved(manager, &moved)?;
+        register_moved(manager, &moved);
         Ok(TransitiveUpdate { pins })
     }
 
@@ -425,7 +425,7 @@ pub(crate) fn refresh_children_of(
         edges
     };
     let (pins, moved) = plan_edges(manager, &edges, &DirectDependencies::default())?;
-    register_moved(manager, &moved)?;
+    register_moved(manager, &moved);
     let update = TransitiveUpdate { pins };
     update.enqueue(manager)?;
     Ok(update
@@ -466,7 +466,8 @@ pub(crate) fn enqueue_peer_rows(
     let mut from: Vec<PackageID> = moved.iter().map(|&(_, from)| from).collect();
     index_sort::sort_indices_unstable(&mut from, &mut |a, b| a.cmp(&b));
     from.dedup();
-    register_moved(manager, &from)
+    register_moved(manager, &from);
+    Ok(())
 }
 
 /// Pending log lines go to stderr; `--silent` drops everything but errors. An error among them fails the install here, because the reset below hides it from `install_with_manager`.
@@ -545,12 +546,9 @@ struct Row {
 }
 
 /// Registers each npm package of `moved` (pre-clean ids) like a `bun update <name>` request so the install summary prints its update row; a name with several moving instances keeps its lowest original.
-pub(crate) fn register_moved(
-    manager: &mut PackageManager,
-    moved: &[PackageID],
-) -> crate::Result<()> {
+pub(crate) fn register_moved(manager: &mut PackageManager, moved: &[PackageID]) {
     if moved.is_empty() {
-        return Ok(());
+        return;
     }
     let lockfile: &Lockfile = &manager.lockfile;
     let updating = &mut manager.updating_packages;
@@ -562,9 +560,9 @@ pub(crate) fn register_moved(
             continue;
         };
         let current = npm.version;
-        let entry = updating.get_or_put(names[pkg_id as usize].slice(buf))?;
-        if entry.found_existing {
-            let info = &*entry.value_ptr;
+        let entry = updating.entry_ref(names[pkg_id as usize].slice(buf));
+        if let MapEntry::Occupied(existing) = &entry {
+            let info = existing.get();
             let keep = !info.original_version_literal.is_empty()
                 || info.original_version.is_some_and(|original| {
                     original.order(current, &info.original_version_string_buf, buf)
@@ -574,10 +572,10 @@ pub(crate) fn register_moved(
                 continue;
             }
         }
-        *entry.value_ptr = PackageUpdateInfo::default();
-        entry.value_ptr.set_original_version(current, buf);
+        entry
+            .insert(PackageUpdateInfo::default())
+            .set_original_version(current, buf);
     }
-    Ok(())
 }
 
 fn text(value: impl core::fmt::Display) -> Box<[u8]> {
@@ -1321,7 +1319,7 @@ fn plan_edges(
         let pre = manager
             .lockfile
             .string_buf()
-            .append_external_with_hash(&pre, hash)?;
+            .append_external_with_hash(&pre, hash);
         for pin in &mut pins[range] {
             if let Some(to) = pin.to.as_mut() {
                 to.tag.pre = pre;

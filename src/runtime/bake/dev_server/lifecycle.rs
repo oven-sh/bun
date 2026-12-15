@@ -351,10 +351,10 @@ pub(crate) fn init(options: Options) -> JsResult<Box<DevServer>> {
             dev.graphs.add_route_of_file(
                 server_file,
                 RouteIndexAndRecurseFlag::new(router::Type::root_route_index(type_index), true),
-            )?;
+            );
         }
 
-        break 'router FrameworkRouter::init_empty(&dev.graphs.root, types.into_boxed_slice())?;
+        break 'router FrameworkRouter::init_empty(&dev.graphs.root, types.into_boxed_slice());
     };
 
     // TODO: move scanning to be one tick after server startup. this way the
@@ -596,11 +596,12 @@ impl DevServer {
 
     /// Returns true if a catch-all handler was attached.
     #[inline(never)] // --trim cuts the routes of the development server at this call.
+    #[must_use]
     pub(crate) fn set_routes<const SSL: bool>(
         &mut self,
         server: &crate::server::NewServer<SSL>,
         router: Router<'_, uws::NewApp<SSL>>,
-    ) -> crate::Result<bool> {
+    ) -> bool {
         // TODO: all paths here must be prefixed with publicPath if set.
         self.server = Some(AnyServer::from(server));
         // The server has its routes now; the scan of the pages ran before it had them.
@@ -655,9 +656,9 @@ impl DevServer {
                 // Reports a pending exception from bundling for a framework request handler.
                 crate::dispatch::fold(result)
             });
-            Ok(true)
+            true
         } else {
-            Ok(false)
+            false
         }
     }
 }

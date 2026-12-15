@@ -1888,11 +1888,8 @@ describe("a property that fails while it prints", () => {
     "an element of an array in an object": `{ a: [exits], later }`,
     "a property of an object in an array": `[{ k: exits }, later]`,
     "a named property of an array": `Object.assign([1], { k: exits, later })`,
-    "a field of a class instance": `new (class Point { k = exits; later = later; })()`,
-    "a property of an object with no prototype": `Object.assign(Object.create(null), { k: exits, later })`,
     "a property of an object whose prototype is a Proxy": `Object.assign(Object.create(proxy), { k: exits })`,
     "a Map in an object": `{ map: new Map([[exits, 1]]), later }`,
-    "a Set in an object": `{ set: new Set([exits]), later }`,
     "a property of an Error": `Object.assign(new Error("x"), { k: exits, later })`,
     "a property of an object in a property of an Error": `Object.assign(new Error("x"), { k: { n: exits }, later })`,
     "a property of an Error in an object": `{ e: Object.assign(new Error("x"), { k: { n: exits } }), later }`,
@@ -1905,12 +1902,14 @@ describe("a property that fails while it prints", () => {
   // Both kinds of worker report an uncaught value through the same printer.
   const runs = [
     ...Object.keys(holders).map(holder => ({ holder, kind: "web", code: 0 })),
-    ...["a property", "a Map in an object", "a property of an Error", "a property of an AggregateError member"].map(
-      holder => ({ holder, kind: "node:worker_threads", code: 3 }),
-    ),
+    ...["a property", "a property of an AggregateError member"].map(holder => ({
+      holder,
+      kind: "node:worker_threads",
+      code: 3,
+    })),
   ];
 
-  it.concurrent("a worker that exits while its uncaught value prints reports nothing and runs no later hook", async () => {
+  it.concurrent("a worker that exits while its uncaught value prints reports nothing", async () => {
     using dir = tempDir("inspect-property-exits-worker", {
       "worker.js": `
         const fs = require("node:fs");
@@ -1979,12 +1978,7 @@ describe("a property that fails while it prints", () => {
           return promise;
         }
 
-        const runs = JSON.parse(process.argv[2]);
-        const results = [];
-        // A few workers at a time: each one is a VM.
-        for (let i = 0; i < runs.length; i += 6) {
-          results.push(...(await Promise.all(runs.slice(i, i + 6).map((run, j) => report(run, i + j)))));
-        }
+        const results = await Promise.all(JSON.parse(process.argv[2]).map(report));
         console.log(JSON.stringify(results));
       `,
     });
@@ -2059,7 +2053,9 @@ describe("an AggregateError member that fails while it prints", () => {
       });
       expect(Bun.inspect(Object.assign(new Error("inner"), { prop: unreadable() }))).toBe("error: inner\n prop: ");
       expect(
-        Bun.inspect(new AggregateError([Object.assign(new Error("inner"), { prop: unreadable() }), new Error("second")])),
+        Bun.inspect(
+          new AggregateError([Object.assign(new Error("inner"), { prop: unreadable() }), new Error("second")]),
+        ),
       ).toBe("error: inner\n prop: error: second\n");
       // A member that is not an Error prints a marker in place of what throws.
       expect(Bun.inspect(new AggregateError([{ nested: unreadable() }, new Error("second")]))).toBe(

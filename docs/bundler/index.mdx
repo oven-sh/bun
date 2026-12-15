@@ -684,7 +684,7 @@ Builds are for production by default. Pass `development` for a development build
 | `"development"` export condition | Off               | On                  |
 
 - Setting `NODE_ENV` or passing `--watch` doesn't change the mode.
-- A [`define`](#define) of `process.env.NODE_ENV` wins. Use it for a value like `"staging"`.
+- A [`define`](#define) of `process.env.NODE_ENV` as `"development"` or `"production"` picks the mode. Another value, like `"staging"`, only replaces that expression.
 - [`minify`](#minify) and [`sourcemap`](#sourcemap) are off in both modes until you turn them on.
 - [`external`](#external) packages read `NODE_ENV` when the bundle runs. Set it to `production` there, or React's packages don't match.
 - Passing `--env=disable` to the CLI leaves `process.env.NODE_ENV` in the bundle. Bun and Node.js read it at runtime, and a browser throws.

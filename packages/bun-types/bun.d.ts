@@ -3866,7 +3866,7 @@ declare module "bun" {
       factory?: string;
       fragment?: string;
       sideEffects?: boolean;
-      /** Pass `false` to use `jsx` instead of `jsxDEV` in a development build. A production build always uses `jsx`. */
+      /** Pass `false` to use `jsx` instead of `jsxDEV` in a development build. It can't turn `jsxDEV` on in a production build. */
       development?: boolean;
     };
 

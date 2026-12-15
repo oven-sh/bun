@@ -13,6 +13,7 @@ use bun_js_parser::lower::defer_requires::is_in_known_package;
 use bun_resolver::fs as Fs;
 use bun_resolver::{self as resolver, Resolver};
 
+use crate::defines::{DefineData, DefineDataExt as _};
 use crate::options;
 
 /// Keyed by source path hash.
@@ -379,9 +380,30 @@ impl<'a> Transpiler<'a> {
 
     /// For a process that has loaded no `.env` file yet: the mode also chooses those.
     pub fn set_node_env_of_process(&mut self, node_env: options::ForceNodeEnv) {
-        self.options.env.node_env = node_env;
-        if let Some(value) = node_env.value() {
+        if node_env == options::ForceNodeEnv::Unspecified {
+            return;
+        }
+        self.options.env.node_env = self.defined_node_env().unwrap_or(node_env);
+        if let Some(value) = self.options.env.node_env.value() {
             self.env_mut().set_node_env(value);
+        }
+    }
+
+    /// The mode that a define of `process.env.NODE_ENV` names.
+    fn defined_node_env(&self) -> Option<options::ForceNodeEnv> {
+        let key = options::default_user_defines::node_env::KEY;
+        let define = self.options.transform_options.define.as_ref()?;
+        let text = &define.values[define.keys.iter().rposition(|it| &**it == key)?];
+        // `configure_defines` reports what is wrong with the text.
+        let log = bun_ast::Log::init();
+        let data = DefineData::parse(key, text, false, false, &log, self.arena).ok()?;
+        let value = data.value.e_string()?;
+        if value.eql_comptime(b"production") {
+            Some(options::ForceNodeEnv::Production)
+        } else if value.eql_comptime(b"development") {
+            Some(options::ForceNodeEnv::Development)
+        } else {
+            None
         }
     }
 

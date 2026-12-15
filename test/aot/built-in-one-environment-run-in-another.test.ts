@@ -134,7 +134,7 @@ console.log({ a: { b: { c: 1 } } });
     [{ NODE_ENV: "test" }, ["--env=inline"], inlining(shipped, ".env.production")],
     [{}, ["--development"], development],
     [{ NODE_ENV: "production" }, ["--development", "--env=inline"], inlining(development, ".env.development")],
-    [{}, ["--env=inline", '--define=process.env.NODE_ENV="development"'], inlining(development, ".env.production")],
+    [{}, ["--env=inline", '--define=process.env.NODE_ENV="development"'], inlining(development, ".env.development")],
     [{}, ["--development", '--define=process.env.NODE_ENV="production"'], shipped],
     [{}, ['--define=process.env.APP.NODE_ENV="development"'], shipped],
     [{}, ["--compile-exec-argv=--env-file=named.env"], shipped.replace("no .env", "named.env")],

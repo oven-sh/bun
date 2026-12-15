@@ -5855,6 +5855,14 @@ describe.concurrent("bundler", () => {
     minifySyntax: true,
   });
   for (const format of ["esm", "cjs", "iife"] as const) {
+    itBundled(`default/TypeofExportsBesideTypeExport-${format}`, {
+      files: {
+        "/entry.js": `console.log(require("./lib.ts").a)`,
+        "/lib.ts": `export interface A {} if (typeof exports === "object") exports.a = 1`,
+      },
+      format,
+      run: { stdout: "1" },
+    });
     itBundled(`default/NoExportsOrModuleInESM-${format}`, {
       files: {
         "/entry.js": /* js */ `

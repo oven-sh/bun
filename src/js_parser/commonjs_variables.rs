@@ -60,7 +60,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
     /// "typeof exports" => "typeof undefined" in a bundled ES module, and the same for "module"
     pub(crate) fn fold_commonjs_check_in_esm(&mut self, operand: &mut Expr) {
-        if self.options.bundle
+        // CommonJS that is written in TypeScript has "export" too, if only for its types.
+        if !TYPESCRIPT
+            && self.options.bundle
             && let ExprData::EIdentifier(id) = operand.data
             && (id.ref_.eql(self.exports_ref) || id.ref_.eql(self.module_ref))
             && self.why_es_module().is_some()
@@ -115,7 +117,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
     /// "module.exports = ...", "exports.foo = ..." and "module.exports.foo = ..."
     pub(crate) fn warn_about_commonjs_export_in_esm(&mut self, assign_target: Expr) {
-        if let ExprData::EDot(dot) = assign_target.data
+        if !TYPESCRIPT
+            && let ExprData::EDot(dot) = assign_target.data
             && !self.is_control_flow_dead
             && !self.did_warn_about_commonjs_in_esm
             && let Some((why, keyword)) = self.why_es_module()

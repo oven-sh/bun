@@ -108,7 +108,10 @@ enum AsyncArm {
     Callback,
 }
 
+// `run_async` is compiled once for each operation, so what doesn't depend on the operation is not inlined into it.
+
 /// The arguments of the operation, and the callback for [`AsyncArm::Callback`].
+#[inline(never)]
 fn split_callback<'a>(
     global: &JSGlobalObject,
     args: &'a [JsLocal<'_>],
@@ -145,8 +148,13 @@ fn run_async<A: FsArgument>(
         ParsedAsyncArgs::Rejected(error) => return reject_before_schedule(global, callback, error),
     };
     let vm: &VirtualMachine = global.bun_vm();
-    move_waiting_descriptors();
+    move_waiting_descriptors_of_process();
     Ok(schedule(&cx, args, vm, callback))
+}
+
+#[inline(never)]
+fn move_waiting_descriptors_of_process() {
+    move_waiting_descriptors();
 }
 
 enum ParsedAsyncArgs<A> {
@@ -162,7 +170,14 @@ fn parse_async_args<A: FsArgument>(
 ) -> JsResult<ParsedAsyncArgs<A>> {
     let vm: &VirtualMachine = global.bun_vm();
     let mut slice = ArgumentsSlice::init(vm, arguments);
-    let args = A::from_js_async(global, &mut slice)?;
+    let args = match A::from_js_async(global, &mut slice) {
+        Ok(args) => args,
+        Err(error) => {
+            drop_arguments(slice);
+            return Err(error);
+        }
+    };
+    let error = take_deferred_error(global, slice);
 
     if A::HAVE_ABORT_SIGNAL {
         if let Some(abort_error) = args
@@ -172,16 +187,29 @@ fn parse_async_args<A: FsArgument>(
             return Ok(ParsedAsyncArgs::Rejected(abort_error));
         }
     }
-    if let bun_jsc::CallKind::Async {
-        deferred_error: Some(err),
-    } = slice.call
-    {
-        return Ok(ParsedAsyncArgs::Rejected((*err).to_error_instance(global)));
+    if let Some(error) = error {
+        return Ok(ParsedAsyncArgs::Rejected(error));
     }
     Ok(ParsedAsyncArgs::Args(args))
 }
 
+#[inline(never)]
+fn take_deferred_error(global: &JSGlobalObject, slice: ArgumentsSlice<'_>) -> Option<JSValue> {
+    match slice.call {
+        bun_jsc::CallKind::Async {
+            deferred_error: Some(err),
+        } => Some((*err).to_error_instance(global)),
+        _ => None,
+    }
+}
+
+#[inline(never)]
+fn drop_arguments(slice: ArgumentsSlice<'_>) {
+    drop(slice);
+}
+
 /// An error found before scheduling.
+#[inline(never)]
 fn reject_before_schedule(
     global: &JSGlobalObject,
     callback: Option<JSValue>,

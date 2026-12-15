@@ -4809,24 +4809,26 @@ impl VirtualMachine {
                 Bun__throwForRemovedFeature(global, feature.index());
                 Err(crate::JsError::Thrown)
             },
-            Self::resolve_with_resolver::<IS_A_FILE_PATH>,
+            Self::resolve_with_resolver,
             global,
             specifier_utf8.slice(),
             source_utf8.slice(),
             query_string,
             mode,
             global_cache,
+            IS_A_FILE_PATH,
         )
     }
 
     #[inline(never)]
-    fn resolve_with_resolver<const IS_A_FILE_PATH: bool>(
+    fn resolve_with_resolver(
         global: &JSGlobalObject,
         specifier: &[u8],
         source: &[u8],
         query_string: Option<&mut bun_core::String>,
         mode: ResolveMode,
         global_cache: Option<bun_resolver::GlobalCache>,
+        is_a_file_path: bool,
     ) -> JsResult<Result<bun_core::String, JSValue>> {
         let mut result = ResolveFunctionResult::default();
         let jsc_vm = global.bun_vm();
@@ -4849,7 +4851,7 @@ impl VirtualMachine {
             } else {
                 ModuleSystem::CommonJs
             },
-            IS_A_FILE_PATH,
+            is_a_file_path,
             global_cache,
         );
         if mode == ResolveMode::Esm {
@@ -4891,7 +4893,7 @@ impl VirtualMachine {
             }
             // The message is that of `bun run`, which finds the file beside the importer. What helps here is another thing.
             let importer = normalize_source(source);
-            let folder = match IS_A_FILE_PATH {
+            let folder = match is_a_file_path {
                 true => bun_resolver::fs::PathName::init(importer).dir_with_trailing_slash(),
                 false => importer,
             };

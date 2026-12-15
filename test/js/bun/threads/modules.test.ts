@@ -1354,6 +1354,29 @@ prints(
 );
 
 prints(
+  "import.source() in a script gets its module from another thread",
+  {
+    "main.mjs": `
+      import vm from "node:vm";
+      const create = () => new vm.SourceTextModule("");
+      function load(give) {
+        const { promise, resolve } = Promise.withResolvers();
+        const loaded = new vm.Script('import.source("x")', { importModuleDynamically: () => promise }).runInThisContext();
+        const outcome = loaded.catch(error => error.code ?? error.name);
+        return new Thread(() => resolve(give())).asyncJoin().then(() => outcome);
+      }
+      const loadAll = (own = create()) => Promise.all([() => own, create, () => 1, () => Promise.reject(new RangeError())].map(load));
+      print(await Promise.all([loadAll(), new Thread(loadAll).asyncJoin()]));`,
+  },
+  Array(2).fill([
+    "ERR_SOURCE_PHASE_NOT_DEFINED",
+    "ERR_SOURCE_PHASE_NOT_DEFINED",
+    "ERR_VM_MODULE_NOT_MODULE",
+    "RangeError",
+  ]),
+);
+
+prints(
   "import.source() in a context rejects an object that another thread is changing",
   {
     "main.mjs": `

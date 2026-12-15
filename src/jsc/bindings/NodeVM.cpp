@@ -73,6 +73,7 @@
 #include "JavaScriptCore/MicrotaskQueueInlines.h"
 #include "JavaScriptCore/AOTModuleHost.h"
 #include "BunCompiledModules.h"
+#include "SharedNative.h"
 
 namespace Bun {
 using namespace WebCore;
@@ -366,14 +367,14 @@ JSPromise* importModule(JSGlobalObject* globalObject, JSString* moduleName, RefP
     RELEASE_AND_RETURN(scope, importModuleInner(globalObject, moduleName, WTF::move(parameters), sourceOrigin, dynamicImportCallback, fetcher->owner(), phase));
 }
 
-// Whether `object` is a vm.Module, as isModule() of node:vm tells: its constructor gives it its native module as an own property.
-static bool isVMModule(VM& vm, JSObject* object)
+// Null unless `object` is a vm.Module, as isModule() of node:vm tells: its constructor gives it its native module as an own property.
+static NodeVMModule* nativeOfVMModule(VM& vm, JSObject* object)
 {
-    bool found = false;
+    NodeVMModule* found = nullptr;
     JSC::SharedCellLocker locker { object };
     object->structure()->forEachProperty(vm, [&](const auto& entry) {
         auto* native = entry.key()->isSymbol() ? dynamicDowncast<NodeVMModule>(object->getDirect(entry.offset())) : nullptr;
-        found = native && native->moduleWrapper() == object;
+        found = native && native->moduleWrapper() == object ? native : nullptr;
         return !found;
     });
     return found;
@@ -386,7 +387,7 @@ static JSC::EncodedJSValue throwModuleSourceIsNotDefined(JSGlobalObject* globalO
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     JSObject* object = module.getObject();
-    if (!object || !isVMModule(vm, object)) {
+    if (!object || !nativeOfVMModule(vm, object)) {
         throwException(globalObject, scope, createError(globalObject, ErrorCode::ERR_VM_MODULE_NOT_MODULE, "Provided module is not an instance of Module"_s));
         return {};
     }
@@ -413,6 +414,28 @@ static JSC::EncodedJSValue throwModuleSourceIsNotDefined(JSGlobalObject* globalO
     message.append("Source phase import object is not defined for module '"_s, identifierString, "'"_s);
     throwException(globalObject, scope, createError(globalObject, ErrorCode::ERR_SOURCE_PHASE_NOT_DEFINED, message));
     return {};
+}
+
+// As with here() in importModuleDynamicallyWrap() of node:vm, a module that this thread cannot use goes back to the thread of `handler`.
+static bool mustReturnToThreadOf(VM& vm, JSObject* handler, JSValue module)
+{
+    NodeVMModule* native = module.isObject() ? nativeOfVMModule(vm, asObject(module)) : nullptr;
+    return native && belongsToAnotherThread(native) && !Bindgen::isCurrentThread(vm, Bindgen::ownerOf(handler));
+}
+
+static JSC::EncodedJSValue rejectOnThreadOf(JSGlobalObject* globalObject, JSObject* handler, JSValue module)
+{
+    VM& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    auto* reject = JSNativeStdFunction::create(vm, globalObject, 0, {}, [](JSGlobalObject* globalObject, CallFrame* callFrame) {
+        return throwModuleSourceIsNotDefined(globalObject, callFrame->thisValue());
+    });
+    auto* result = JSPromise::create(vm, globalObject->promiseStructure());
+    // It can be rejected before this thread has followed it.
+    result->markAsHandled();
+    callOnThreadOf(handler, globalObject, reject, module, {}, result);
+    RETURN_IF_EXCEPTION(scope, {});
+    return JSValue::encode(result);
 }
 
 static JSPromise* importModuleInner(JSGlobalObject* globalObject, JSString* moduleName, RefPtr<JSC::ScriptFetchParameters> parameters, const SourceOrigin& sourceOrigin, JSValue dynamicImportCallback, JSValue owner, JSC::ModulePhase phase)
@@ -461,9 +484,14 @@ static JSPromise* importModuleInner(JSGlobalObject* globalObject, JSString* modu
 
     JSNativeStdFunction* transformer = nullptr;
     if (isSourcePhase) {
-        transformer = JSNativeStdFunction::create(vm, globalObject, 1, {}, [](JSGlobalObject* globalObject, CallFrame* callFrame) -> JSC::EncodedJSValue {
+        bool mayRunElsewhere = JSC::threadsEnabled() && promise->status() == JSPromise::Status::Pending;
+        transformer = JSNativeStdFunction::create(vm, globalObject, 1, {}, [mayRunElsewhere](JSGlobalObject* globalObject, CallFrame* callFrame) -> JSC::EncodedJSValue {
+            if (mayRunElsewhere && mustReturnToThreadOf(globalObject->vm(), callFrame->jsCallee(), callFrame->argument(0))) [[unlikely]]
+                return rejectOnThreadOf(globalObject, callFrame->jsCallee(), callFrame->argument(0));
             return throwModuleSourceIsNotDefined(globalObject, callFrame->argument(0));
         });
+        if (mayRunElsewhere) [[unlikely]]
+            markAsOfThisThread(globalObject, transformer);
     } else {
         transformer = JSNativeStdFunction::create(vm, globalObject, 1, {}, [](JSGlobalObject* globalObject, CallFrame* callFrame) -> JSC::EncodedJSValue {
             VM& vm = globalObject->vm();

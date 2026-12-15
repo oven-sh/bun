@@ -848,7 +848,7 @@ impl BigInt {
     /// one character is a radix literal.
     #[inline]
     pub(crate) fn has_radix(v: &[u8]) -> bool {
-        v.len() >= 2 && v[0] == b'0'
+        matches!(v, [b'0', _, ..])
     }
 
     /// `Some(equal)` when the comparison is decidable from the source text, or

@@ -330,7 +330,7 @@ pub(crate) fn view(
         Ok::<(), bun_alloc::AllocError>(())
     })?;
 
-    if !fields.is_empty() {
+    if let Some(&first) = fields.first() {
         let mut found: StringArrayHashMap<ast::Expr> = StringArrayHashMap::new();
         for &field in fields {
             match PmPkgCommand::query(manifest, field, &mut found) {
@@ -352,7 +352,7 @@ pub(crate) fn view(
             // A field that does not exist is skipped unless there is nothing else to print.
             ([], _) => {
                 if json_output {
-                    print_json_error("Property not found", spec_, Some(fields[0]));
+                    print_json_error("Property not found", spec_, Some(first));
                 } else {
                     for &field in fields {
                         Output::err_generic(

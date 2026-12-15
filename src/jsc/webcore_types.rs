@@ -789,8 +789,8 @@ pub mod store {
             // normalize start and ending
             if bun_core::strings::ends_with(path_name, b"/") {
                 path_name = &path_name[0..path_name.len()];
-            } else if bun_core::strings::ends_with(path_name, b"\\") {
-                path_name = &path_name[0..path_name.len() - 1];
+            } else if let Some(rest) = path_name.strip_suffix(b"\\") {
+                path_name = rest;
             }
             if bun_core::strings::starts_with(path_name, b"/")
                 || bun_core::strings::starts_with(path_name, b"\\")

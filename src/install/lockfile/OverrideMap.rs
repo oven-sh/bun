@@ -1306,7 +1306,7 @@ fn parse_override_value(
 /// First string-valued entry for `name` across the four dependency sections of a package.json object.
 fn declared_dependency(root: &Expr, name: &[u8]) -> Option<Expr> {
     DependencyGroup::FOUR.iter().find_map(|group| {
-        root.get(group.prop)
+        root.get(group.prop())
             .and_then(|deps| deps.get(name))
             .filter(|value| value.as_utf8_string_literal().is_some())
     })

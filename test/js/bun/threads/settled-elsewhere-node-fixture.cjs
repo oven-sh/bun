@@ -47,6 +47,40 @@ function slowReadable(chunks = ["a", "b"], options) {
   });
 }
 
+/** Another thread gets to the end of a stream just as this one emits 'close'. `consume` is given what that thread settles. */
+async function raceWithClose(consume) {
+  const spin = turns => {
+    for (const counter = { turns }; Atomics.sub(counter, "turns", 1) > 0;);
+  };
+  let delay = 0;
+  for (let round = 0, end = Date.now() + 1000; round < 2000 && Date.now() < end; round++) {
+    const { promise, resolve } = Promise.withResolvers();
+    const state = { arrived: 0, finisher: undefined };
+    const meet = () => {
+      Atomics.add(state, "arrived", 1);
+      while (Atomics.load(state, "arrived") < 2);
+    };
+    const source = new Readable({ objectMode: true, read: noop });
+    const settler = new Promise(didStart =>
+      source.on("close", () => {
+        // The iterator reads it just before it decides to wait.
+        Object.defineProperty(source, "destroyed", { get: () => (Thread.current.id && (meet(), spin(delay)), true) });
+        didStart(new Thread(resolve, "a"));
+        meet();
+      }),
+    );
+    source.push({ [iter?.toAsyncStreamable]: () => promise });
+    consume(source, promise).then(() => (state.finisher = Thread.current.id));
+    setImmediate(() => (source.push(null), source.read()));
+    await (await settler).asyncJoin();
+    await new Promise(setImmediate);
+    assert.notStrictEqual(state.finisher, undefined);
+    // Towards the moment at which either thread can finish.
+    delay += (state.finisher === 0 ? 1 : -1) * (1 + (delay >> 5));
+    delay = Math.min(Math.max(delay, 0), 1e5);
+  }
+}
+
 function webStream(elsewhere, ...values) {
   return new ReadableStream({
     pull(controller) {
@@ -199,6 +233,9 @@ const rows = {
   async "readable.reduce: the reducer"(elsewhere) {
     assert.equal(await slowReadable().reduce((all, chunk) => elsewhere(all + chunk), ""), "ab");
   },
+  async "readable.reduce: the last step, while the stream closes"() {
+    await raceWithClose((source, promise) => source.reduce(() => promise, ""));
+  },
   async "readable.reduce: the reducer rejects"(elsewhere) {
     const source = slowReadable();
     await assert.rejects(
@@ -306,6 +343,9 @@ const rows = {
     const [first, second] = [batches.next(), batches.next()];
     here(first).then(() => readable.push(null));
     assert.ok((await second).done);
+  },
+  async "iter.fromReadable: the last chunk, while the stream closes"() {
+    await raceWithClose(source => iter.text(iter.fromReadable(source)));
   },
   async "iter.fromReadable: a chunk that rejects"(elsewhere) {
     const readable = new Readable({ objectMode: true, read: noop });

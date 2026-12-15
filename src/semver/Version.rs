@@ -15,36 +15,32 @@ pub type Version = VersionType<u64>;
 // from its integer parameter. Only u32 and u64 are instantiated.
 // ──────────────────────────────────────────────────────────────────────────
 
-pub trait VersionInt: Copy + Default + Eq + Ord + fmt::Display + 'static {
+pub trait VersionInt: Copy + Default + Eq + Ord + fmt::Display + TryFrom<u64> + 'static {
     const ZERO: Self;
     const MAX: Self;
     /// Explicit zeroed
     /// padding so lockfile byte-serialization is deterministic.
     type TagPadding: Copy + Default + 'static;
-    fn parse_ascii(s: &[u8]) -> Option<Self>;
 }
 
 impl VersionInt for u64 {
     const ZERO: Self = 0;
     const MAX: Self = u64::MAX;
     type TagPadding = [u8; 0];
-    #[inline]
-    fn parse_ascii(s: &[u8]) -> Option<Self> {
-        // None for empty, any non-[0-9] byte, or overflow. Callers rely on
-        // the non-digit None case for pre-release identifier ordering
-        // (semver identifiers are `[0-9A-Za-z-]+`, so `_` never appears).
-        bun_core::parse_unsigned::<u64>(s, 10).ok()
-    }
 }
 
 impl VersionInt for u32 {
     const ZERO: Self = 0;
     const MAX: Self = u32::MAX;
     type TagPadding = [u8; 4];
-    #[inline]
-    fn parse_ascii(s: &[u8]) -> Option<Self> {
-        bun_core::parse_unsigned::<u32>(s, 10).ok()
-    }
+}
+
+/// None for empty, any non-[0-9] byte, or overflow. Callers rely on
+/// the non-digit None case for pre-release identifier ordering
+/// (semver identifiers are `[0-9A-Za-z-]+`, so `_` never appears).
+#[inline]
+fn parse_u64(s: &[u8]) -> Option<u64> {
+    bun_core::parse_unsigned::<u64>(s, 10).ok()
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -129,7 +125,7 @@ impl VersionType<u64> {
             if matches!(digits, [b'0', _, ..]) {
                 return None;
             }
-            u64::parse_ascii(digits).filter(|it| *it <= MAX_SAFE_INTEGER)
+            parse_u64(digits).filter(|it| *it <= MAX_SAFE_INTEGER)
         }
         let mut rest = text;
         loop {
@@ -718,7 +714,10 @@ impl<T: VersionInt> VersionType<T> {
         // Callers slice `input` from the first digit to the first non-digit,
         // so every byte is already `b'0'..=b'9'` and the slice is non-empty.
         debug_assert!(!input.is_empty() && input.iter().all(u8::is_ascii_digit));
-        T::parse_ascii(input)
+        let number = input.iter().try_fold(0u64, |number, digit| {
+            number.checked_mul(10)?.checked_add(u64::from(digit - b'0'))
+        })?;
+        T::try_from(number).ok()
     }
 }
 
@@ -1027,8 +1026,8 @@ impl Tag {
                 (None, Some(_)) => return Ordering::Less,
             };
 
-            let lhs_uint: Option<u64> = u64::parse_ascii(lhs_part);
-            let rhs_uint: Option<u64> = u64::parse_ascii(rhs_part);
+            let lhs_uint: Option<u64> = parse_u64(lhs_part);
+            let rhs_uint: Option<u64> = parse_u64(rhs_part);
 
             // a part that doesn't parse as an integer is greater than a part that does
             // https://github.com/npm/node-semver/blob/816c7b2cbfcb1986958a290f941eddfd0441139e/internal/identifiers.js#L12

@@ -2066,6 +2066,37 @@ describe.concurrent("--interactive", () => {
     interactiveTimeout,
   );
 
+  // The REPL's import callback loads at the phase of the call. A WebAssembly.Module is no vm.Module, which is what node:vm wants from a callback.
+  test(
+    "import.defer() gives a deferred namespace, and import.source() runs the loader",
+    async () => {
+      using dir = tempDir("interactive-import-phases", {
+        // (module (func (export "add") (param i32 i32) (result i32) local.get 0 local.get 1 i32.add))
+        "add.wasm": Buffer.from("AGFzbQEAAAABBwFgAn9/AX8DAgEABwcBA2FkZAAACgkBBwAgACABags=", "base64"),
+        "dep.mjs": `globalThis.depRan = (globalThis.depRan ?? 0) + 1; export const value = 1;`,
+      });
+      // The REPL's own parser for top-level await does not know the calls yet, as in Node.js, so they are in a line without await.
+      const { stdout, stderr, exitCode } = await runInteractive(
+        [],
+        [
+          `globalThis.results = Promise.all([` +
+            `import.defer("./dep.mjs").then(ns => [Object.prototype.toString.call(ns), globalThis.depRan, ns.value, globalThis.depRan]), ` +
+            `import.source("./missing.wasm").catch(error => error.code), ` +
+            `import.source("./add.wasm").catch(error => error.code)]); 0`,
+          `JSON.stringify(await globalThis.results)`,
+          "",
+        ].join("\n"),
+        { cwd: String(dir) },
+      );
+      expect(stdout).toContain(
+        `> '[["[object Deferred Module]",null,1,1],"ERR_MODULE_NOT_FOUND","ERR_VM_MODULE_NOT_MODULE"]'\n`,
+      );
+      expect(stderr).not.toContain("error");
+      expect(exitCode).toBe(0);
+    },
+    interactiveTimeout,
+  );
+
   // Node silently ignores `-i` when a script positional is present.
   test(
     "with a script positional runs the script and does not enter the REPL",

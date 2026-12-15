@@ -139,18 +139,29 @@ const extensionFormatMap = {
 
 // ---- internal/modules/esm/loader ----------------------------------------------
 
+const phasedImports: Record<string, (specifier: string) => Promise<unknown>> = { __proto__: null } as any;
+
+// The engine compiles `import.source()` and `import.defer()` here: the Bun that bundles this file may not parse them yet.
+function importAtPhase(phase: string, specifier: string) {
+  const vm = require("node:vm");
+  phasedImports[phase] ??= new vm.Script(`specifier => import.${phase}(specifier)`, {
+    importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER,
+  }).runInThisContext();
+  return phasedImports[phase](specifier);
+}
+
 const cascadedLoader = {
   kEvaluationPhase: "evaluation",
   kSourcePhase: "source",
+  kDeferPhase: "defer",
   import(specifier: string, parentURL?: string, _importAttributes?: object, phase?: string) {
-    // node:vm rejects `import.source()` with ERR_VM_MODULE_NOT_MODULE for what is not a vm.Module, and the source phase evaluates nothing.
-    if (phase === cascadedLoader.kSourcePhase) {
-      return undefined;
-    }
     // Relative specifiers resolve against the referrer the REPL threads
     // through (cwd/repl), not against this bundled module.
     if (parentURL && (specifier.startsWith("./") || specifier.startsWith("../"))) {
-      return import(new URL(specifier, parentURL).href);
+      specifier = new URL(specifier, parentURL).href;
+    }
+    if (phase === cascadedLoader.kSourcePhase || phase === cascadedLoader.kDeferPhase) {
+      return importAtPhase(phase, specifier);
     }
     return import(specifier);
   },

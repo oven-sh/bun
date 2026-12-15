@@ -8,6 +8,7 @@ use super::written_members::holder_of;
 use crate::builtins::table::{self, BuiltinId};
 use bun_sema::atom::Atom;
 use bun_sema::bind::{AssignmentTarget, Binding, Parent};
+use bun_sema::fold::Decision;
 use bun_sema::hir::{BinOp, CallId, ExprId, ExprKind, MemberKey, PatId, PropKey};
 use bun_sema::node::NodeData;
 
@@ -102,6 +103,7 @@ impl Resolver<'_, '_> {
             }
             self.output.mentions_that_observe_threads.push(Some(expr));
             if GLOBALS[position] != BuiltinId::Thread {
+                self.note_use_of_other_class(expr, GLOBALS[position]);
                 if GLOBALS[position] != BuiltinId::Atomics && self.may_be_created_by_store(expr) {
                     self.output.thread_globals.stored |= 1 << position;
                 }
@@ -131,8 +133,29 @@ impl Resolver<'_, '_> {
             && self.is_always_global_object(object, MOST_STEPS_TO_GLOBAL_OBJECT)
         {
             self.output.thread_globals.used_indirectly = true;
-            self.output.uses_of_thread.push(NodeData::Expr(member));
+            self.output
+                .uses_of_thread_classes
+                .push((NodeData::Expr(member), BuiltinId::Thread));
             self.output.mentions_that_observe_threads.push(Some(member));
+        }
+    }
+
+    /// `Lock`, `Condition` and `ThreadLocal` take no arguments.
+    #[inline(never)]
+    #[optimize(size)]
+    fn note_use_of_other_class(&mut self, class: ExprId, id: BuiltinId) {
+        let (hir, bound) = (self.input.hir, self.input.bound);
+        let is_used = match self.find_construction_of(class) {
+            Some(call) => hir[call].args.is_empty(),
+            None => matches!(bound.parent_of_expr(class), Parent::ClassExtends(_)),
+        };
+        if is_used
+            && matches!(self.input.decisions.decision(class), Decision::Unknown)
+            && bound.dynamic_lookup_scope(NodeData::Expr(class)).is_none()
+        {
+            self.output
+                .uses_of_thread_classes
+                .push((NodeData::Expr(class), id));
         }
     }
 
@@ -252,6 +275,8 @@ impl Resolver<'_, '_> {
 
     fn note_use_of_thread(&mut self, node: NodeData) {
         self.output.thread_globals.used = true;
-        self.output.uses_of_thread.push(node);
+        self.output
+            .uses_of_thread_classes
+            .push((node, BuiltinId::Thread));
     }
 }

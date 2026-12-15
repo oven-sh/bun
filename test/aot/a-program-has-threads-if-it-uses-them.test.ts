@@ -243,6 +243,48 @@ describe("a dependency that may define Thread", () => {
   ])("is not if %s", async (_, main, flags) => expect(await warningsOf(main, flags)).toEqual([]));
 });
 
+describe("a class that needs threads", () => {
+  const warningsOf = (main: string, other = "", flags: string[] = []) =>
+    slot(async () => {
+      const files = { "main.js": `import "other";\n${main}`, "node_modules/other/index.js": other };
+      using dir = tempDir("aot-has-threads", files);
+      const result = await compile(String(dir), files, { flags: ["--aot-testing=NoExecutable", ...flags] });
+      built(result);
+      return result.stderr.match(/^warn: .*|\w+\.js:\d+/gm) ?? [];
+    });
+
+  test.concurrent.each([
+    [`new Lock();\nnew Lock();`, `new Lock();`, "Lock", "main.js:2"],
+    [`new globalThis.Condition();`, `exports.Condition = Map;`, "Condition", "main.js:2"],
+    [``, `new (class extends ThreadLocal {})();`, "ThreadLocal", "index.js:1"],
+  ])("is named in a warning: %j and %j", async (main, other, name, place) => {
+    expect(await warningsOf(main, other)).toEqual([
+      `warn: TS100701: ${name} is not defined, because this program is compiled without threads. To turn threads on, add --useJSThreads to --compile-exec-argv, or pass it to bun run or bun test`,
+      place,
+    ]);
+  });
+
+  test.concurrent.each([
+    `new Thread(() => new Lock());`,
+    `new Lock("name");`,
+    `if (typeof Lock === "function") new Lock();`,
+    `if ("Thread" in globalThis) new Lock();`,
+    `function unused() { new Lock(); }`,
+    `new Lock(); // bun-ignore TS100701`,
+  ])("is not in %s", async main => expect(await warningsOf(main)).toEqual([]));
+
+  test.concurrent.each([
+    `module.exports = {}; Lock = Map;`,
+    `module.exports = {}; (function () { this.Lock = Map; })();`,
+    `Object.assign(globalThis, { Lock: Map });`,
+    `for (const name of ["Lock"]) global[name] ??= Map;`,
+  ])("is not beside %s", async other => expect(await warningsOf(`new Lock();`, other)).toEqual([]));
+
+  test.concurrent.each(["--compile-exec-argv=--useJSThreads", "--define=Lock=Map"])("is not with %s", async flag => {
+    expect(await warningsOf(`new Lock();`, "", [flag])).toEqual([]);
+  });
+});
+
 test.concurrent.each([
   [["--debug-aot", "plain.js"], "false"],
   [["--debug-aot", "--useJSThreads", "plain.js"], "true"],

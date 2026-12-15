@@ -4736,6 +4736,10 @@ maybe(() => { return f; });
             ["(a + b) as unknown as number * c", "(a + b) * c"],
             ["-a as unknown as number ** 2", "(-a) ** 2"],
             ["(a) as unknown as number * c", "a * c"],
+            ["c * <number>(a + b as unknown)", "c * (a + b)"],
+            ["-<number>(a + b as unknown)", "-(a + b)"],
+            ["-<number>(-a as unknown)", "-(-a)"],
+            ["<number>(a + b as unknown) * c", "(a + b) * c"],
           ];
           const file = (expressions: string[]) =>
             [

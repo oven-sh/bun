@@ -1182,7 +1182,9 @@ impl NoUnnecessaryTypeAssertion {
                 if original_expr.tag() == ExprTag::Object && is_body_of_arrow_function {
                     return fixer.replace(node, [&b"("[..], text, b")"].concat());
                 }
-                if original_expr.is_parenthesized() && get_precedence(original_expr) <= UNARY_PRECEDENCE {
+                // In `-<T>(a + b as U)` the parentheses are around the inner assertion.
+                let is_grouped = original_expr.is_parenthesized() || node.is_angle_bracket_assertion();
+                if is_grouped && get_precedence(original_expr) <= UNARY_PRECEDENCE {
                     return fixer.replace(node, [&b"("[..], text, b")"].concat());
                 }
                 match operand_needs_parentheses(node, original_expr) {

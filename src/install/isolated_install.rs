@@ -23,6 +23,7 @@ pub use store::Store;
 pub use store::entry::Id as EntryId;
 
 use crate::lockfile::package::PackageColumns as _;
+use std::cell::LazyCell;
 use std::io::Write as _;
 use std::sync::atomic::Ordering;
 
@@ -1021,15 +1022,17 @@ fn build_store(
                 // are deduplicated only if their package id and their transitive peer package
                 // ids are equal.
                 let peer_dep = &dependencies[peer_dep_id];
-                let best_version = (peer_ranges.shared_version(entry.pkg_id, peer_dep))
-                    .map_or(resolutions[peer_dep_id], OptionalPackageID::some);
-                let best_version = if is_omitted_peer(peer_dep)
-                    || nested_folders.is_set_allow_out_of_bound(best_version, false)
-                {
-                    None
-                } else {
-                    best_version.get()
-                };
+                let best_version = LazyCell::new(|| {
+                    let best_version = (peer_ranges.shared_version(entry.pkg_id, peer_dep))
+                        .map_or(resolutions[peer_dep_id], OptionalPackageID::some);
+                    if is_omitted_peer(peer_dep)
+                        || nested_folders.is_set_allow_out_of_bound(best_version, false)
+                    {
+                        None
+                    } else {
+                        best_version.get()
+                    }
+                });
 
                 // TODO: double check this
                 // Start with the current package. A package
@@ -1060,7 +1063,8 @@ fn build_store(
                         // As in `hoist_dependency`, no other package stands in for an overridden
                         // peer.
                         if curr_id != node_id
-                            && let Some(best_version) = best_version
+                            && lockfile.overrides.has_rule_for_name(peer_dep.name_hash)
+                            && let Some(best_version) = *best_version
                             && pkgs.items_name_hash()[ids.pkg_id]
                                 != pkgs.items_name_hash()[best_version]
                             && lockfile.is_overridden_dependency(peer_dep_id)
@@ -1093,7 +1097,7 @@ fn build_store(
                         // version. Only mark all parents if resolution is
                         // different from this transitive peer.
 
-                        let Some(best_version) = best_version else {
+                        let Some(best_version) = *best_version else {
                             break 'resolved_pkg_id (None, true);
                         };
 
@@ -1119,7 +1123,7 @@ fn build_store(
                 }
 
                 // choose the current best version
-                break 'resolved_pkg_id (best_version, true);
+                break 'resolved_pkg_id (*best_version, true);
             };
 
             let Some(resolved_pkg_id) = resolved_pkg_id else {

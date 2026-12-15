@@ -3,7 +3,7 @@
 // The top-level functions assume the arguments are already validated
 
 use bun_core::strings;
-use core::ffi::{c_char, c_int, c_uint};
+use core::ffi::{c_int, c_uint};
 #[cfg(not(windows))]
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1429,7 +1429,6 @@ mod _async_tasks {
     }
 
     /// How an async fs operation reports its result: a promise, or the `node:fs` callback, called from the completion.
-    #[derive(bun_jsc::JsAffine)]
     pub(crate) enum FsCompletion {
         Promise(JSPromiseStrong),
         Callback(bun_jsc::Strong),
@@ -1542,7 +1541,6 @@ mod _async_tasks {
     }
 
     /// The JS-thread half of an async fs operation.
-    #[derive(bun_jsc::JsAffine)]
     pub(crate) struct AsyncFSJs {
         pub(crate) completion: FsCompletion,
         pub(crate) tracker: AsyncTaskTracker,
@@ -2327,13 +2325,10 @@ mod _async_tasks {
         pub task: WorkPoolTask,
     }
 
-    bun_threading::owned_task!(ReaddirSubtask, task);
+    bun_threading::intrusive_work_task!(ReaddirSubtask, task);
 
-    impl ReaddirSubtask {
-        // `owned_task!` requires `fn run_owned(self: Box<Self>)`; clippy::boxed_local
-        // is a false positive on this macro contract.
-        #[allow(clippy::boxed_local)]
-        fn run_owned(self: Box<Self>) {
+    impl OwnedTask for ReaddirSubtask {
+        fn run(self: Box<Self>) {
             let scan = self.readdir_task;
             scan.perform_work(Some(&self.basename));
             // No `&self` here: another thread can free `scan` after this. `AcqRel` publishes every subtask's results to the last.
@@ -8338,17 +8333,13 @@ fn map_rm_errno_narrow(e: E) -> E {
     }
 }
 
-/// # Safety
-/// `path` must point to a valid NUL-terminated C string.
 #[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn Bun__mkdirp(
+pub(crate) extern "C" fn Bun__mkdirp(
     global_this: &JSGlobalObject,
-    path: *const c_char,
+    path: bun_core::CStrRef<'_>,
 ) -> bool {
-    // SAFETY: caller passes a NUL-terminated C string
-    let path_bytes = unsafe { bun_core::ffi::cstr(path) }.to_bytes();
     let args = args::Mkdir {
-        path: PathLike::borrowed(path_bytes),
+        path: PathLike::borrowed(path.to_cstr().to_bytes()),
         recursive: true,
         ..Default::default()
     };

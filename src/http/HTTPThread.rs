@@ -385,7 +385,7 @@ impl HttpThread {
         let now = self.timer_read();
         let config: *const SSLConfig = tls.get();
         if !custom_ssl_context_map().contains(&config) {
-            let _ = custom_ssl_context_map().put(
+            custom_ssl_context_map().put(
                 config,
                 SslContextCacheEntry {
                     tcp: None,

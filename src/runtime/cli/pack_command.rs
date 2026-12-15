@@ -17,6 +17,7 @@ use bun_install::PackageManager;
 use bun_install::package_manager::LogLevel;
 use bun_install::package_manager::workspace_manifests::WorkspaceManifests;
 use bun_install::package_manager::workspace_package_json_cache as WorkspacePackageJSONCache;
+use bun_install_types::DependencyGroup;
 use bun_js_printer as js_printer;
 use bun_parsers::json as JSON;
 use bun_paths::{self as path, Path, without_trailing_sep};
@@ -99,7 +100,7 @@ impl PackCommand {
         ctx: Command::Context<'_>,
         manager: &mut PackageManager,
         original_cwd: &[u8],
-    ) -> crate::Result<()> {
+    ) {
         if manager.options.log_level != LogLevel::Silent
             && manager.options.log_level != LogLevel::Quiet
         {
@@ -175,7 +176,6 @@ impl PackCommand {
                 PackError::RestrictedUnscopedPackage | PackError::PrivatePackage => unreachable!(),
             }
         }
-        Ok(())
     }
 }
 
@@ -277,12 +277,11 @@ pub(crate) struct PackQueue {
 }
 impl PackQueue {
     /// Drops a path that's already queued, so that no file is packed twice.
-    fn add(&mut self, item: PackQueueItem) -> Result<(), AllocError> {
-        if self.seen.get_or_put(item.path.as_bytes())?.found_existing {
-            return Ok(());
+    fn add(&mut self, item: PackQueueItem) {
+        if self.seen.get_or_put(item.path.as_bytes()).found_existing {
+            return;
         }
         self.heap.push(item);
-        Ok(())
     }
     fn count(&self) -> usize {
         self.heap.len()
@@ -321,7 +320,7 @@ fn iterate_included_project_tree(
     root_dir: &Dir,
     root_path: &[u8],
     log_level: LogLevel,
-) -> Result<(), AllocError> {
+) {
     #[derive(PartialEq)]
     enum Inclusion {
         Excluded,
@@ -346,7 +345,7 @@ fn iterate_included_project_tree(
             }
 
             let entry_name = entry.name.slice_u8();
-            let entry_subpath = entry_subpath(&dir_subpath, entry_name)?;
+            let entry_subpath = entry_subpath(&dir_subpath, entry_name);
 
             let mut inclusion = Inclusion::Excluded;
 
@@ -405,7 +404,7 @@ fn iterate_included_project_tree(
                 {
                     pack_queue.add(PackQueueItem {
                         path: entry_subpath,
-                    })?;
+                    });
                 }
                 continue;
             }
@@ -432,10 +431,8 @@ fn iterate_included_project_tree(
             included_dir_info,
             (root_path, 0),
             log_level,
-        )?;
+        );
     }
-
-    Ok(())
 }
 
 fn print_ignored(
@@ -548,11 +545,9 @@ fn fail_read_dir(err: bun_sys::Error, dir_subpath: &[u8]) -> ! {
     Global::crash();
 }
 
-fn entry_subpath(dir_subpath: &[u8], entry_name: &[u8]) -> Result<ZBox, AllocError> {
+fn entry_subpath(dir_subpath: &[u8], entry_name: &[u8]) -> ZBox {
     let sep: &[u8] = if dir_subpath.is_empty() { b"" } else { b"/" };
-    Ok(ZBox::from_vec_with_nul(
-        [dir_subpath, sep, entry_name, b"\0"].concat(),
-    ))
+    ZBox::from_vec_with_nul([dir_subpath, sep, entry_name, b"\0"].concat())
 }
 
 /// A package that is packed into one of the tarball's `node_modules` folders.
@@ -600,22 +595,17 @@ impl Bundle {
         }
     }
 
-    fn place(
-        &mut self,
-        parent: Option<usize>,
-        name: &[u8],
-        real_path: Box<[u8]>,
-    ) -> Result<usize, AllocError> {
+    fn place(&mut self, parent: Option<usize>, name: &[u8], real_path: Box<[u8]>) -> usize {
         let subpath = self.subpath_in(parent, name);
         let index = self.packages.len();
-        self.placed.put(&subpath, index)?;
+        self.placed.put(&subpath, index);
         self.packages.push(BundledPackage {
             name_start: subpath.len() - name.len(),
             subpath: subpath.into_boxed_slice(),
             real_path,
             parent,
         });
-        Ok(index)
+        index
     }
 
     /// The package that `require(name)` in the bundled package `from` resolves to once the tarball
@@ -713,7 +703,7 @@ fn iterate_bundled_deps(
         };
         let subpath = bundle.subpath_in(None, &dep.name);
         if !bundle.placed.contains_key(subpath.as_slice()) {
-            bundle.place(None, &dep.name, real_path)?;
+            bundle.place(None, &dep.name, real_path);
         }
         bundled_deps.push(dep);
     }
@@ -797,7 +787,7 @@ fn add_bundled_dep(
     }
 
     if let Some(json) = &json {
-        find_dependencies_to_bundle(bundle, index, json, root_path)?;
+        find_dependencies_to_bundle(bundle, index, json, root_path);
     }
     if is_own_package {
         return add_own_package(
@@ -825,7 +815,7 @@ fn add_bundled_dep(
             }
 
             let entry_name = entry.name.slice_u8();
-            let entry_subpath_ = entry_subpath(&dir_subpath, entry_name)?;
+            let entry_subpath_ = entry_subpath(&dir_subpath, entry_name);
 
             if dir_depth == PACKAGE_DEPTH && entry_name == b"node_modules" {
                 continue;
@@ -841,7 +831,7 @@ fn add_bundled_dep(
             if entry.kind() == bun_sys::FileKind::File {
                 let in_package = &entry_subpath_.as_bytes()[subpath.len() + 1..];
                 bundle.files.push(BundledFile {
-                    source: entry_subpath(&real_path, in_package)?,
+                    source: entry_subpath(&real_path, in_package),
                     path: entry_subpath_,
                     edited: None,
                 });
@@ -873,8 +863,8 @@ fn add_own_package(
 ) -> Result<(), AllocError> {
     let mut add_file = |file: &[u8], edited: Option<Box<[u8]>>| -> Result<(), AllocError> {
         bundle.files.push(BundledFile {
-            path: entry_subpath(subpath, file)?,
-            source: entry_subpath(real_path, file)?,
+            path: entry_subpath(subpath, file),
+            source: entry_subpath(real_path, file),
             edited,
         });
         Ok(())
@@ -910,7 +900,7 @@ fn add_own_package(
                     DirInfo(dir, subpath.into(), depth),
                     (real_path, subpath.len()),
                     log_level,
-                )?;
+                );
                 for file in files.into_paths() {
                     add_file(&file.as_bytes()[subpath.len() + 1..], None)?;
                 }
@@ -925,7 +915,7 @@ fn add_own_package(
             }
         },
     };
-    let (published, _) = published_files(&dir, real_path, &json, cli_arena(), log_level)?;
+    let (published, _) = published_files(&dir, real_path, &json, cli_arena(), log_level);
     for file in published.into_paths() {
         add_file(file.as_bytes(), None)?;
     }
@@ -934,12 +924,7 @@ fn add_own_package(
 
 /// Gives each dependency of the bundled package `index` a place in the tarball, chosen so that the
 /// unpacked package resolves the same copy of the dependency as it does on disk.
-fn find_dependencies_to_bundle(
-    bundle: &mut Bundle,
-    index: usize,
-    json: &Expr,
-    root_path: &[u8],
-) -> Result<(), AllocError> {
+fn find_dependencies_to_bundle(bundle: &mut Bundle, index: usize, json: &Expr, root_path: &[u8]) {
     for dependency_group in [
         b"dependencies".as_slice(),
         b"optionalDependencies".as_slice(),
@@ -999,12 +984,10 @@ fn find_dependencies_to_bundle(
                 );
                 Global::crash();
             }
-            let placed = bundle.place(parent, dep_name, real_path)?;
+            let placed = bundle.place(parent, dep_name, real_path);
             bundle.pending.push(placed);
         }
     }
-
-    Ok(())
 }
 
 /// `files_excludes` is set when `root_dir` is a directory that is packed whole: one that `"files"`
@@ -1017,7 +1000,7 @@ fn iterate_project_tree(
     // Where the package is on disk, and the length of its own subpath.
     (package_path, package_subpath_len): (&[u8], usize),
     log_level: LogLevel,
-) -> Result<(), AllocError> {
+) {
     let root_depth = root_dir.2;
     let mut ignores: Vec<IgnorePatterns<'_>> = Vec::new();
 
@@ -1056,7 +1039,7 @@ fn iterate_project_tree(
             }
 
             let entry_name = entry.name.slice_u8();
-            let entry_subpath_ = entry_subpath(&dir_subpath, entry_name)?;
+            let entry_subpath_ = entry_subpath(&dir_subpath, entry_name);
 
             if dir_depth == 1 {
                 // The root package.json and the bundled dependencies are handled separately.
@@ -1087,7 +1070,7 @@ fn iterate_project_tree(
                 if !is_listed_bin(bins, BinType::File, &entry_subpath_) {
                     pack_queue.add(PackQueueItem {
                         path: entry_subpath_,
-                    })?;
+                    });
                 }
             } else if !is_listed_bin(bins, BinType::Dir, &entry_subpath_) {
                 let subdir = open_subdir(dir, entry_name, &entry_subpath_);
@@ -1098,8 +1081,6 @@ fn iterate_project_tree(
             }
         }
     }
-
-    Ok(())
 }
 
 /// JS truthiness of `private`, like npm's `if (manifest.private)` check.
@@ -1434,7 +1415,7 @@ pub(crate) fn published_files(
     json_root: &Expr,
     bump: &bun_alloc::Arena,
     log_level: LogLevel,
-) -> Result<(PackQueue, Vec<BinInfo>), AllocError> {
+) -> (PackQueue, Vec<BinInfo>) {
     let mut pack_queue = PackQueue::default();
     let bins = get_package_bins(json_root);
 
@@ -1444,7 +1425,7 @@ pub(crate) fn published_files(
             BinType::File if kind == bun_sys::FileKind::File => {
                 pack_queue.add(PackQueueItem {
                     path: bin.path.to_zbox(),
-                })?;
+                });
             }
             BinType::Dir if kind == bun_sys::FileKind::Directory => {
                 if let Some(bin_dir) = open_dir_if_present(root_dir, &bin.path) {
@@ -1455,7 +1436,7 @@ pub(crate) fn published_files(
                         DirInfo(bin_dir, bin.path.as_bytes().into(), 2),
                         (root_path, 0),
                         log_level,
-                    )?;
+                    );
                 }
             }
             _ => {}
@@ -1470,8 +1451,8 @@ pub(crate) fn published_files(
             DirInfo(Dir::from_fd(root_dir.fd), Box::default(), 1),
             (root_path, 0),
             log_level,
-        )?;
-        return Ok((pack_queue, bins));
+        );
+        return (pack_queue, bins);
     };
 
     #[cold]
@@ -1503,8 +1484,8 @@ pub(crate) fn published_files(
         root_dir,
         root_path,
         log_level,
-    )?;
-    Ok((pack_queue, bins))
+    );
+    (pack_queue, bins)
 }
 
 /// Reads it through the manager's cache. Exits if it can't be read or parsed.
@@ -1556,7 +1537,7 @@ pub(crate) fn drop_shadowed_properties(json: Expr) {
     let mut is_last: Vec<bool> = (object.properties.slice().iter().rev())
         .map(|property| {
             let key = property.key.as_ref().and_then(Expr::as_utf8_string_literal);
-            key.is_none_or(|key| !bun_core::handle_oom(seen.get_or_put(key)).found_existing)
+            key.is_none_or(|key| !seen.get_or_put(key).found_existing)
         })
         .collect();
     object.properties.retain(|_| is_last.pop().unwrap_or(true));
@@ -1590,7 +1571,7 @@ fn name_and_version(package_json: &Expr) -> Result<(&'static [u8], &'static [u8]
     let field =
         |name: &[u8], missing: PackError, invalid: PackError| -> Result<&'static [u8], PackError> {
             let value = (package_json.get(name).ok_or(missing)?)
-                .as_string_cloned(cli_arena())?
+                .as_string_cloned(cli_arena())
                 .ok_or(invalid)?;
             if value.is_empty() || has_unsafe_tarball_filename_part(value) {
                 return Err(invalid);
@@ -1663,11 +1644,11 @@ pub(crate) fn pack(
     let abs_workspace_path =
         path::without_trailing_sep(path::dirname_or_root(abs_package_json_path.as_bytes()));
     let script_env = &mut ctx.manager.env_mut().map;
-    script_env.put(b"npm_command", b"pack")?;
+    script_env.put(b"npm_command", b"pack");
     // `configure_env_for_run` described the workspace root's package.json, not the one packed.
-    script_env.put(b"npm_package_json", abs_package_json_path.as_bytes())?;
-    script_env.put(b"npm_package_name", package_name)?;
-    script_env.put(b"npm_package_version", package_version)?;
+    script_env.put(b"npm_package_json", abs_package_json_path.as_bytes());
+    script_env.put(b"npm_package_name", package_name);
+    script_env.put(b"npm_package_version", package_version);
 
     let mut ran_scripts = false;
     let mut postpack_script: Option<Box<[u8]>> = None;
@@ -1702,7 +1683,7 @@ pub(crate) fn pack(
         json = package_json_entry(ctx.manager, abs_package_json_path).root;
         (package_name, package_version) = name_and_version(&json)?;
         if let Some(target_before) = &target_before {
-            ctx.manager.options.set_publish_target(target_before)?;
+            ctx.manager.options.set_publish_target(target_before);
             published_name = Some(apply_publish_config(ctx.manager, &json, package_name)?);
         }
     }
@@ -1739,7 +1720,7 @@ pub(crate) fn pack(
         .flatten();
 
     let (mut pack_queue, bins) =
-        published_files(&root_dir, abs_workspace_path, &json, bump, log_level)?;
+        published_files(&root_dir, abs_workspace_path, &json, bump, log_level);
 
     let bundled_files = iterate_bundled_deps(
         &mut ctx.bundled_deps,
@@ -2452,23 +2433,22 @@ impl<'a> Substitution<'a> {
 /// Section order is the order errors get reported in.
 pub(crate) fn for_each_dependency(
     package_json: Expr,
-    mut f: impl FnMut(&'static [u8], &mut bun_ast::G::Property),
+    mut f: impl FnMut(DependencyGroup, &mut bun_ast::G::Property),
 ) {
-    use bun_install_types::DependencyGroup;
     for group in [
-        DependencyGroup::DEPENDENCIES,
-        DependencyGroup::DEV,
-        DependencyGroup::PEER,
-        DependencyGroup::OPTIONAL,
+        DependencyGroup::Dependencies,
+        DependencyGroup::Dev,
+        DependencyGroup::Peer,
+        DependencyGroup::Optional,
     ] {
-        let Some(section) = package_json.get(group.prop) else {
+        let Some(section) = package_json.get(group.prop()) else {
             continue;
         };
         let ExprData::EObject(mut dependencies) = section.data else {
             continue;
         };
         for dependency in dependencies.properties.slice_mut() {
-            f(group.prop, dependency);
+            f(group, dependency);
         }
     }
 }
@@ -2593,7 +2573,7 @@ fn edit_root_package_json(
         let Some(dependency_name) = name.as_utf8_string_literal() else {
             Output::err_generic(
                 "expected string value for dependency name in \"{}\"",
-                format_args!("{}", bstr::BStr::new(dependency_group)),
+                format_args!("{}", bstr::BStr::new(dependency_group.prop())),
             );
             Global::crash();
         };
@@ -2610,7 +2590,7 @@ fn edit_root_package_json(
                     (
                         what,
                         bstr::BStr::new(dependency_name),
-                        bstr::BStr::new(dependency_group),
+                        bstr::BStr::new(dependency_group.prop()),
                         why,
                     ),
                 );
@@ -2920,8 +2900,7 @@ fn is_special_file_or_variant(filename: &[u8], name: &'static [u8]) -> bool {
     let Some((stem, extension)) = filename.split_at_checked(name.len()) else {
         return false;
     };
-    strings_eql(stem, name)
-        && (extension.is_empty() || (extension.len() > 1 && extension[0] == b'.'))
+    strings_eql(stem, name) && matches!(extension, [] | [b'.', _, ..])
 }
 
 pub(crate) mod bindings {

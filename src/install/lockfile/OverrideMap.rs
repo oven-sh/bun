@@ -586,7 +586,7 @@ impl OverrideMap {
         new_builder: &mut StringBuilder,
     ) -> Result<OverrideMap, Error> {
         let mut new = OverrideMap::default();
-        new.map.ensure_total_capacity(self.map.count())?;
+        new.map.ensure_total_capacity(self.map.count());
 
         for (k, v) in self.map.keys().iter().zip(self.map.values()) {
             new.map
@@ -596,7 +596,7 @@ impl OverrideMap {
         if !self.scoped.is_empty() {
             new.scoped = Vec::with_capacity(self.scoped.len());
             new.scoped_names
-                .ensure_total_capacity(self.scoped_names.count())?;
+                .ensure_total_capacity(self.scoped_names.count());
             for rule in &self.scoped {
                 let parent = match &rule.parent {
                     None => None,
@@ -653,7 +653,8 @@ impl OverrideMap {
         self.scoped.push(rule);
     }
 
-    /// Row constructor for bun.lock / pnpm-lock.yaml; `Ok(false)` when `value`, the parent range or the target range does not parse.
+    /// Row constructor for bun.lock / pnpm-lock.yaml; `false` when `value`, the parent range or the target range does not parse.
+    #[must_use]
     pub(crate) fn put_lockfile_rule(
         &mut self,
         parent: Option<PackageSelector<'_>>,
@@ -661,9 +662,9 @@ impl OverrideMap {
         value: &[u8],
         buf: &mut bun_semver::string::Buf<'_>,
         log: &bun_ast::Log,
-    ) -> Result<bool, Error> {
+    ) -> bool {
         let name_hash = SemverBuilder::string_hash(target.name);
-        let name = buf.append_with_hash(target.name, name_hash)?;
+        let name = buf.append_with_hash(target.name, name_hash);
         let Some(target_range) = lockfile_range(
             name,
             name_hash,
@@ -671,16 +672,15 @@ impl OverrideMap {
             SelectorRole::Target,
             buf,
             log,
-        )?
-        else {
-            return Ok(false);
+        ) else {
+            return false;
         };
 
         let parent = match parent {
             None => None,
             Some(selector) => {
                 let parent_name_hash = SemverBuilder::string_hash(selector.name);
-                let parent_name = buf.append_with_hash(selector.name, parent_name_hash)?;
+                let parent_name = buf.append_with_hash(selector.name, parent_name_hash);
                 let Some(version) = lockfile_range(
                     parent_name,
                     parent_name_hash,
@@ -688,9 +688,8 @@ impl OverrideMap {
                     SelectorRole::Parent,
                     buf,
                     log,
-                )?
-                else {
-                    return Ok(false);
+                ) else {
+                    return false;
                 };
                 Some(Dependency {
                     name: parent_name,
@@ -702,11 +701,11 @@ impl OverrideMap {
         };
 
         let is_flat = parent.is_none() && target_range.tag() == VersionTag::Uninitialized;
-        let value = buf.append(value)?;
+        let value = buf.append(value);
         let sliced = value.sliced(buf.bytes.as_slice());
         let Some(version) = dependency::parse(name, name_hash, sliced.slice, &sliced, log, None)
         else {
-            return Ok(false);
+            return false;
         };
         let dep = Dependency {
             name,
@@ -716,7 +715,7 @@ impl OverrideMap {
         };
 
         if is_flat {
-            self.map.put(name_hash, dep)?;
+            self.map.put(name_hash, dep);
         } else {
             self.push_scoped(
                 ScopedOverride {
@@ -727,7 +726,7 @@ impl OverrideMap {
                 buf.bytes.as_slice(),
             );
         }
-        Ok(true)
+        true
     }
 
     // the rest of this struct is expression parsing code:
@@ -780,7 +779,7 @@ impl OverrideMap {
             return Err(not_an_object(ctx, expr.loc));
         }
 
-        self.map.ensure_unused_capacity(expr.property_count())?;
+        self.map.ensure_unused_capacity(expr.property_count());
 
         expr.try_for_each_property(|k, key_loc, value_expr| {
             if k.is_empty() {
@@ -798,7 +797,8 @@ impl OverrideMap {
             let value_loc =
                 crate::bun_json::value_loc_of_property(&ctx.source.contents, key_loc, &value_expr);
             if let Some(value) = value_expr.as_utf8_string_literal() {
-                return self.parse_string_rule(ctx, k, key_loc, value, value_loc);
+                self.parse_string_rule(ctx, k, key_loc, value, value_loc);
+                return Ok(());
             }
             if !value_expr.is_object() {
                 ctx.log.add_warning_fmt(
@@ -849,7 +849,7 @@ impl OverrideMap {
                 };
 
                 if child_key == b"." {
-                    return self.put_rule(
+                    self.put_rule(
                         ctx,
                         None,
                         &parent_selector,
@@ -857,6 +857,7 @@ impl OverrideMap {
                         child_value,
                         child_value_loc,
                     );
+                    return Ok(());
                 }
 
                 let target = match parse_selector(child_key) {
@@ -882,7 +883,8 @@ impl OverrideMap {
                     child_key_loc,
                     child_value,
                     child_value_loc,
-                )
+                );
+                Ok(())
             })
         })
     }
@@ -897,7 +899,7 @@ impl OverrideMap {
         if !expr.is_object() {
             return Err(not_an_object(ctx, expr.loc));
         }
-        self.map.ensure_unused_capacity(expr.property_count())?;
+        self.map.ensure_unused_capacity(expr.property_count());
         expr.try_for_each_property(|k, key_loc, value_expr| {
             if k.is_empty() {
                 ctx.log.add_warning_fmt(
@@ -923,7 +925,8 @@ impl OverrideMap {
                 );
                 return Ok(());
             };
-            self.parse_string_rule(ctx, k, key_loc, value, value_loc)
+            self.parse_string_rule(ctx, k, key_loc, value, value_loc);
+            Ok(())
         })
     }
 
@@ -934,19 +937,19 @@ impl OverrideMap {
         key_loc: bun_ast::Loc,
         value: &[u8],
         value_loc: bun_ast::Loc,
-    ) -> Result<(), Error> {
+    ) {
         let Selector { parent, target } = match parse_selector(key) {
             Ok(selector) => selector,
             Err(err) => {
                 warn_selector_error(ctx, key, key_loc, err);
-                return Ok(());
+                return;
             }
         };
         let parent = match parent {
             None => None,
             Some(selector) => match parse_parent(ctx, key_loc, &selector) {
                 Some(parent) => Some(parent),
-                None => return Ok(()),
+                None => return,
             },
         };
         self.put_rule(ctx, parent.as_ref(), &target, key_loc, value, value_loc)
@@ -960,7 +963,7 @@ impl OverrideMap {
         key_loc: bun_ast::Loc,
         value: &[u8],
         value_loc: bun_ast::Loc,
-    ) -> Result<(), Error> {
+    ) {
         if value.starts_with(b"patch:") {
             // TODO(dylan-conway): apply .patch files to packages
             ctx.log.add_warning_fmt(
@@ -971,15 +974,15 @@ impl OverrideMap {
                     ctx.field.json_name()
                 ),
             );
-            return Ok(());
+            return;
         }
 
         let name_hash = SemverBuilder::string_hash(target.name);
         let is_flat = parent.is_none() && target.range.is_empty();
         let Some(dep) =
-            parse_override_value(ctx, value_loc, target.name, name_hash, value, is_flat)?
+            parse_override_value(ctx, value_loc, target.name, name_hash, value, is_flat)
         else {
-            return Ok(());
+            return;
         };
         let Some(target_range) = parse_range(
             ctx,
@@ -989,7 +992,7 @@ impl OverrideMap {
             target.range,
             SelectorRole::Target,
         ) else {
-            return Ok(());
+            return;
         };
         if is_flat {
             self.map.put_assume_capacity(dep.name_hash, dep);
@@ -1003,7 +1006,6 @@ impl OverrideMap {
                 ctx.builder.string_bytes.as_slice(),
             );
         }
-        Ok(())
     }
 }
 
@@ -1039,18 +1041,16 @@ fn lockfile_range(
     role: SelectorRole,
     buf: &mut bun_semver::string::Buf<'_>,
     log: &bun_ast::Log,
-) -> Result<Option<dependency::Version>, Error> {
+) -> Option<dependency::Version> {
     if range.is_empty() {
-        return Ok(Some(dependency::Version::default()));
+        return Some(dependency::Version::default());
     }
-    let range = buf.append(range)?;
+    let range = buf.append(range);
     let sliced = range.sliced(buf.bytes.as_slice());
-    Ok(
-        match dependency::parse(name, name_hash, sliced.slice, &sliced, log, None) {
-            Some(version) if is_selector_range(&version, role) => Some(version),
-            _ => None,
-        },
-    )
+    match dependency::parse(name, name_hash, sliced.slice, &sliced, log, None) {
+        Some(version) if is_selector_range(&version, role) => Some(version),
+        _ => None,
+    }
 }
 
 /// Re-parses like `Dependency::clone_in` so a prerelease comparator does not keep pointing into the old buffer.
@@ -1191,7 +1191,7 @@ fn parse_override_value(
     name_hash: PackageNameHash,
     value: &[u8],
     register_aliases: bool,
-) -> Result<Option<Dependency>, Error> {
+) -> Option<Dependency> {
     let field = ctx.field.label();
     if value.is_empty() {
         ctx.log.add_warning_fmt(
@@ -1199,7 +1199,7 @@ fn parse_override_value(
             loc,
             format_args!("Missing {} value", field),
         );
-        return Ok(None);
+        return None;
     }
     if value == b"-" {
         ctx.log.add_warning_fmt(
@@ -1210,7 +1210,7 @@ fn parse_override_value(
                 bun_core::fmt::escape_control_chars(key)
             ),
         );
-        return Ok(None);
+        return None;
     }
 
     let name = ctx.builder.append::<SemverString>(key);
@@ -1253,7 +1253,7 @@ fn parse_override_value(
                             bun_core::fmt::escape_control_chars(ref_name),
                         ),
                     );
-                    return Ok(None);
+                    return None;
                 }
                 Err(Ambiguous) => {
                     ctx.log.add_warning_fmt(
@@ -1265,7 +1265,7 @@ fn parse_override_value(
                             bun_core::fmt::escape_control_chars(ref_name),
                         ),
                     );
-                    return Ok(None);
+                    return None;
                 }
             },
         }
@@ -1292,21 +1292,21 @@ fn parse_override_value(
                 bun_core::fmt::escape_control_chars(value)
             ),
         );
-        return Ok(None);
+        return None;
     };
 
-    Ok(Some(Dependency {
+    Some(Dependency {
         name,
         name_hash,
         version,
         behavior: Behavior::default(),
-    }))
+    })
 }
 
 /// First string-valued entry for `name` across the four dependency sections of a package.json object.
 fn declared_dependency(root: &Expr, name: &[u8]) -> Option<Expr> {
     DependencyGroup::FOUR.iter().find_map(|group| {
-        root.get(group.prop)
+        root.get(group.prop())
             .and_then(|deps| deps.get(name))
             .filter(|value| value.as_utf8_string_literal().is_some())
     })

@@ -187,7 +187,7 @@ impl Environment {
                 Err(err) => return rejected(vm, err).map(Some),
             };
             vm.set_main(Some(path));
-            let _ = vm.ensure_debugger(true);
+            vm.ensure_debugger(true);
             let hooks = runtime_hooks();
             (hooks.start_telemetry)();
             let load = (hooks.load_preloads)(vm, bun_jsc::virtual_machine::AfterPreloads::Nothing)?;

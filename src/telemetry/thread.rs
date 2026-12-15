@@ -49,7 +49,7 @@ impl OnDemandThread {
             return true;
         }
         if WorkPool::get().has_workers() {
-            bun_core::handle_oom(WorkPool::go(self, |this| this.run(Duration::ZERO)));
+            WorkPool::go(self, |this| this.run(Duration::ZERO));
             return true;
         }
         self.state.lock().is_running = false;

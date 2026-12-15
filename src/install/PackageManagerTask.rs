@@ -144,20 +144,6 @@ impl Task {
         }
     }
 
-    pub(crate) fn request_git_clone(&self) -> &GitCloneRequest {
-        match &self.job {
-            Job::GitClone { request } => request,
-            _ => unreachable!("not a clone task"),
-        }
-    }
-
-    pub(crate) fn request_git_commit(&self) -> &GitCommitRequest {
-        match &self.job {
-            Job::GitCommit { request, .. } => request,
-            _ => unreachable!("not a commit task"),
-        }
-    }
-
     pub(crate) fn request_git_checkout(&self) -> &GitCheckoutRequest {
         match &self.job {
             Job::GitCheckout { request, .. } => request,
@@ -329,7 +315,7 @@ impl Task {
         if let (Status::Success, Job::GitCheckout { request, .. }) = (this.status, &mut this.job) {
             if let Some(mut pt) = request.apply_patch_task.take() {
                 // `defer pt.deinit()` → Box<PatchTask> drops at end of this block
-                bun_core::handle_oom(pt.apply());
+                pt.apply();
                 // `defer pt.callback.apply.logger.deinit()` → `Log` drops with `pt`.
                 let _ = (pt.callback.apply_mut().logger).print(Output::error_writer());
             }

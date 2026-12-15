@@ -28,14 +28,13 @@ use core::ptr::NonNull;
 use bun_core::{from_field_ptr, heap};
 use bun_event_loop::ConcurrentTask::ConcurrentTask;
 use bun_event_loop::{Task, Taskable};
-use bun_io::{JsKeepAlive, KeepAlive};
+use bun_io::JsKeepAlive;
 #[cfg(windows)]
 use bun_iocp::blocking::CancelToken;
 use bun_threading::ThreadPool;
 use bun_threading::work_pool::{Batch, Task as WorkPoolTask, WorkPool};
 
 use crate::StopReason;
-use crate::debugger::AsyncTaskTracker;
 use crate::virtual_machine::VirtualMachine;
 use crate::vm_handle::Ticket;
 use crate::{JSGlobalObject, JsResult};
@@ -90,59 +89,6 @@ impl JSGlobalObject {
     }
 }
 
-// ── JsAffine ──────────────────────────────────────────────────────────────
-
-/// A value that may only be used and dropped on its VM's JS thread: GC
-/// handles, keep-alives, wrapper back-pointers, pins, GC protection, and
-/// anything built from them. In a job it lives on the [`Js`](JobContext::Js)
-/// side, which the carrier only touches there. Derive it
-/// (`#[derive(bun_jsc::JsAffine)]`) for aggregates; the derive checks every
-/// field.
-///
-/// # Safety
-/// Implement only for types whose every use and whose `Drop` are sound on the
-/// owning JS thread with the heap alive (and need not be sound elsewhere).
-pub unsafe trait JsAffine {}
-
-// SAFETY (each below): a GC/loop handle or plain data — used and dropped only
-// on the owning JS thread by construction of `Job`.
-// SAFETY: see the group note above.
-unsafe impl JsAffine for crate::Strong {}
-// SAFETY: see the group note above.
-unsafe impl JsAffine for crate::StrongOptional {}
-// SAFETY: see the group note above.
-unsafe impl JsAffine for crate::JSPromiseStrong {}
-// SAFETY: see the group note above.
-unsafe impl<T> JsAffine for crate::Weak<T> {}
-// SAFETY: see the group note above.
-unsafe impl JsAffine for crate::JsRef {}
-// SAFETY: see the group note above.
-unsafe impl JsAffine for crate::JSValue {}
-// SAFETY: see the group note above.
-unsafe impl JsAffine for crate::GlobalRef {}
-// SAFETY: see the group note above.
-unsafe impl JsAffine for bun_ptr::BackRef<JSGlobalObject> {}
-// SAFETY: see the group note above.
-unsafe impl JsAffine for KeepAlive {}
-// SAFETY: see the group note above.
-unsafe impl JsAffine for AsyncTaskTracker {}
-// SAFETY: see the group note above.
-unsafe impl JsAffine for () {}
-// SAFETY: see the group note above.
-unsafe impl JsAffine for bool {}
-// SAFETY: see the group note above.
-unsafe impl<T: JsAffine> JsAffine for Option<T> {}
-// SAFETY: see the group note above.
-unsafe impl<T: JsAffine> JsAffine for Box<T> {}
-// SAFETY: see the group note above.
-unsafe impl<A: JsAffine, B: JsAffine> JsAffine for (A, B) {}
-// SAFETY: see the group note above.
-unsafe impl<A: JsAffine, B: JsAffine, C: JsAffine> JsAffine for (A, B, C) {}
-// SAFETY: see the group note above.
-unsafe impl<T: ?Sized> JsAffine for JsPtr<T> {}
-// SAFETY: see the group note above.
-unsafe impl JsAffine for crate::ProtectedJSValue {}
-
 /// A pointer into JS-owned memory (an ArrayBuffer's bytes, a pinned cell, the
 /// creating global) that a job carries off-thread. It can be *passed around*
 /// anywhere but dereferenced only with proof the VM is alive: the job's
@@ -189,7 +135,7 @@ impl<T: ?Sized> JsPtr<T> {
 /// What a particular kind of job does.
 pub trait JobContext: Sized + 'static {
     type OffThread: Send;
-    type Js: JsAffine;
+    type Js;
 
     /// Whether the job is queued under `ContextId::NONE`: [`then`](Self::then) also runs after the scheduling context stops or `bun test --isolate` moves on.
     const OUTLIVES_SCRIPT: bool = false;
@@ -219,7 +165,7 @@ pub trait JobContext: Sized + 'static {
 /// something external; [`JobContext`] is the short form for the others.
 pub trait OwnedJob: Sized + 'static {
     type OffThread: Send;
-    type Js: JsAffine;
+    type Js;
     type Shared: Shared;
     /// What a job keeps while it is [`Suspended`].
     type Resume: Send;
@@ -625,6 +571,7 @@ impl<S, R> Suspended<S, R> {
 /// thread again. The job is live, and the JS thread touches only `header` and `shared`.
 struct Unfinished<T>(*mut T);
 // SAFETY: `off` and `next_turn` are `Send`, `shared` is `Sync`, and the tasks go to thread-safe queues.
+// `js` is not accessed through this handle.
 unsafe impl<C: OwnedJob> Send for Unfinished<Job<C>> {}
 impl<T> Unfinished<T> {
     /// The caller passes the job on, so the Drop check must not run.

@@ -4,16 +4,16 @@ use core::marker::PhantomData;
 use core::sync::atomic::Ordering;
 use std::sync::Arc;
 
+use crate::JsCell;
 use crate::bindgen::JsHeap;
 use crate::spawn_sync_event_loop::SpawnSyncEventLoop;
 use crate::strong::Optional as Strong;
 use crate::virtual_machine::VirtualMachine;
 use crate::webcore_types::store::{Data, File, Store};
-use crate::{JSGlobalObject, JsCell};
 use bun_boringssl::c as boring;
-use bun_collections::StringArrayHashMap;
 use bun_core::strings;
 use bun_core::{Mutex, Output};
+use bun_hash::FxHashMap;
 use bun_paths::MAX_PATH_BYTES;
 use bun_ptr::{OptionCellExt as _, RefPtr, VecCellExt as _};
 use bun_sys::{self as syscall, Fd, Mode, Stdio};
@@ -49,8 +49,18 @@ use super::uuid::UUID;
 // and casts `ptr` itself.
 // ──────────────────────────────────────────────────────────────────────────
 
+/// What the next `--hot` run finds a server by.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub enum HotKey {
+    /// The `id` of a `Bun.serve()`.
+    Server(Box<[u8]>),
+    /// The address of a `Bun.listen()`.
+    Host(Box<[u8]>, u16),
+    Unix(Box<[u8]>),
+}
+
 pub struct HotMap {
-    _map: JsCell<StringArrayHashMap<HotMapEntry>>,
+    _map: JsCell<FxHashMap<HotKey, HotMapEntry>>,
     _not_send: PhantomData<*mut ()>,
 }
 
@@ -60,51 +70,28 @@ pub struct HotMapEntry {
     pub tag: u8,
     pub ptr: *mut (),
 }
-impl Default for HotMapEntry {
-    fn default() -> Self {
-        Self {
-            tag: 0,
-            ptr: core::ptr::null_mut(),
-        }
-    }
-}
 
 impl HotMap {
     pub(crate) fn init() -> HotMap {
         HotMap {
-            _map: JsCell::new(StringArrayHashMap::new()),
+            _map: JsCell::new(FxHashMap::default()),
             _not_send: PhantomData,
         }
     }
 
-    pub fn get_entry(&self, key: &[u8]) -> Option<HotMapEntry> {
+    pub fn get_entry(&self, key: &HotKey) -> Option<HotMapEntry> {
         self._map.get().get(key).copied()
     }
 
     /// Untyped insert — typed `insert<T>` lives in `bun_runtime` where the
     /// `TaggedPointerUnion` payload list is named.
-    pub fn insert_raw(&self, key: &[u8], entry: HotMapEntry) {
-        self._map.with_mut(|map| {
-            let gop = bun_core::handle_oom(map.get_or_put(key));
-            if gop.found_existing {
-                panic!("HotMap already contains key");
-            }
-            // `get_or_put` already boxed the key; the map owns its keys.
-            *gop.value_ptr = entry;
-        });
+    pub fn insert_raw(&self, key: HotKey, entry: HotMapEntry) {
+        let previous = self._map.with_mut(|map| map.insert(key, entry));
+        assert!(previous.is_none(), "HotMap already contains key");
     }
 
-    pub fn remove(&self, key: &[u8]) {
-        // The map owns the Box<[u8]> key and `swap_remove` drops it. The
-        // aliasing assert below means the caller must not pass the map's own
-        // key storage. Ordering doesn't matter for HotMap consumers.
-        let Some(i) = self._map.get().get_index(key) else {
-            return;
-        };
-        let stored = &self._map.get().keys()[i];
-        let is_same_slice = stored.as_ptr() == key.as_ptr() && stored.len() == key.len();
-        debug_assert!(!is_same_slice);
-        self._map.with_mut(|map| map.swap_remove(key));
+    pub fn remove(&self, key: &HotKey) {
+        self._map.with_mut(|map| map.remove(key));
     }
 }
 
@@ -150,27 +137,9 @@ impl EntropyCache {
 pub(crate) type CleanupHookFunction = unsafe extern "C" fn(*mut c_void);
 
 #[derive(Clone, Copy)]
-pub struct CleanupHook {
+pub(crate) struct CleanupHook {
     pub(crate) ctx: *mut c_void,
     pub(crate) func: CleanupHookFunction,
-    // Conceptually a borrow of the JSGlobalObject (JSC_BORROW per
-    // LIFETIMES.tsv); a raw ptr avoids threading a lifetime param through
-    // `RareData`.
-    pub global_this: *const JSGlobalObject,
-}
-
-impl CleanupHook {
-    fn from(
-        global_this: &JSGlobalObject,
-        ctx: *mut c_void,
-        func: CleanupHookFunction,
-    ) -> CleanupHook {
-        CleanupHook {
-            ctx,
-            func,
-            global_this: std::ptr::from_ref(global_this),
-        }
-    }
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -448,7 +417,7 @@ impl ProxyEnvSlots {
     pub(crate) fn sync_into(&self, map: &mut bun_dotenv::Map) {
         for (key, value) in PROXY_ENV_KEYS.iter().zip(&self.0) {
             if let Some(value) = value {
-                bun_core::handle_oom(map.put(key, &value.bytes));
+                map.put(key, &value.bytes);
             }
         }
     }
@@ -460,7 +429,7 @@ impl ProxyEnvSlots {
         self.0 = Default::default();
         for (key, value) in &snapshot.entries {
             match value {
-                Some(value) => bun_core::handle_oom(map.put(key, value)),
+                Some(value) => map.put(key, value),
                 None => map.remove(key),
             }
         }
@@ -801,26 +770,20 @@ impl RareData {
 
     /// # Safety
     /// `func` takes `ctx`, once, when the VM exits.
-    pub unsafe fn push_cleanup_hook(
-        &self,
-        global_this: &JSGlobalObject,
-        ctx: *mut c_void,
-        func: CleanupHookFunction,
-    ) {
+    pub unsafe fn push_cleanup_hook(&self, ctx: *mut c_void, func: CleanupHookFunction) {
         self.cleanup_hooks
-            .with_mut(|hooks| hooks.push(CleanupHook::from(global_this, ctx, func)));
+            .with_mut(|hooks| hooks.push(CleanupHook { ctx, func }));
     }
 
     /// # Safety
     /// As [`Self::push_cleanup_hook`].
     pub unsafe fn push_cleanup_hook_after_teardown_wait(
         &self,
-        global_this: &JSGlobalObject,
         ctx: *mut c_void,
         func: CleanupHookFunction,
     ) {
         self.cleanup_hooks_after_teardown_wait
-            .extend_from_slice(&[CleanupHook::from(global_this, ctx, func)]);
+            .extend_from_slice(&[CleanupHook { ctx, func }]);
     }
 
     /// `None` if the loop cannot be created; nothing is cached, so a later call retries.

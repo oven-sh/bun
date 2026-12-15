@@ -236,7 +236,7 @@ impl Parser<'_> {
         let close = self.slice(close);
         Strip {
             open: self.slice(open).get(2) == Some(&b'~'),
-            close: close.len() >= 3 && close[close.len() - 3] == b'~',
+            close: matches!(close, [.., b'~', _, _]),
         }
     }
 

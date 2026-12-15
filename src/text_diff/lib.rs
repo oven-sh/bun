@@ -19,6 +19,8 @@
 // diff-match-patch is Copyright 2018 The diff-match-patch Authors,
 // licensed under the Apache License, Version 2.0.
 
+#![cfg_attr(not(test), forbid(unsafe_code))]
+
 mod bit_rows;
 mod bits;
 mod lines;

@@ -383,7 +383,7 @@ pub(crate) fn watch_loop_cycle(this: &Watcher, thread: &mut WatcherThread) -> bu
                 if item_idx == 0 {
                     break;
                 }
-                process_watch_event_batch(this, thread, event_id)?;
+                process_watch_event_batch(this, thread, event_id);
                 event_id = 0;
             }
         }
@@ -391,19 +391,15 @@ pub(crate) fn watch_loop_cycle(this: &Watcher, thread: &mut WatcherThread) -> bu
 
     // Process any remaining events in the final batch
     if event_id > 0 {
-        process_watch_event_batch(this, thread, event_id)?;
+        process_watch_event_batch(this, thread, event_id);
     }
 
     Ok(())
 }
 
-fn process_watch_event_batch(
-    this: &Watcher,
-    thread: &mut WatcherThread,
-    event_count: usize,
-) -> bun_sys::Result<()> {
+fn process_watch_event_batch(this: &Watcher, thread: &mut WatcherThread, event_count: usize) {
     if event_count == 0 {
-        return Ok(());
+        return;
     }
 
     // log("event_count: {d}\n", .{event_count});
@@ -425,7 +421,7 @@ fn process_watch_event_batch(
         last_event_id = all_events[i].index;
     }
     if all_events.is_empty() {
-        return Ok(());
+        return;
     }
 
     bun_core::scoped_log!(
@@ -435,7 +431,6 @@ fn process_watch_event_batch(
     );
 
     this.dispatch_file_updates(thread, last_event_index + 1, &[]);
-    Ok(())
 }
 
 fn create_watch_event(action: Action, index: WatchItemIndex) -> WatchEvent {

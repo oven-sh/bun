@@ -55,7 +55,7 @@ struct OriginalClientState<'a> {
 
 bun_core::intrusive_field!(AsyncHTTP<'static>, next: bun_threading::Link<Self>);
 
-// SAFETY: the fields that only the HTTP thread may use are `None` outside a request attempt, `signals` points
+// SAFETY: the fields that only the HTTP thread may use are `None` or empty outside a request attempt, `signals` points
 // to atomics, and the owner is `Send`.
 unsafe impl Send for AsyncHTTP<'static> {}
 
@@ -536,7 +536,7 @@ impl InFlightRequest {
     pub(crate) fn start(http: Box<AsyncHTTP<'static>>) {
         let mut this = Self::new(http.into());
         let in_flight = &mut crate::http_thread().in_flight;
-        bun_core::handle_oom(in_flight.put(this.async_http_id, this.http.as_non_null()));
+        in_flight.put(this.async_http_id, this.http.as_non_null());
         this.http.on_start();
         this.connect();
     }
@@ -577,7 +577,7 @@ impl InFlightRequest {
     /// Until the next resume.
     pub(crate) fn hold(self) {
         debug_assert!(matches!(self.carrier, crate::Carrier::None));
-        bun_core::handle_oom(crate::http_thread().held.put(self.async_http_id, self));
+        crate::http_thread().held.put(self.async_http_id, self);
     }
 
     pub(crate) fn take_held(async_http_id: u64) -> Self {

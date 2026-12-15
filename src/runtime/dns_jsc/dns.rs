@@ -216,8 +216,6 @@ mod lib_c {
 
     /// The query a [`LibcLookup`] completes. If the VM tears down first, nothing is settled.
     struct LibcRequest(Option<PendingQuery>);
-    // SAFETY: only the JS thread touches the query.
-    unsafe impl bun_jsc::job::JsAffine for LibcRequest {}
     impl Drop for LibcRequest {
         fn drop(&mut self) {
             drop(self.0.take().map(PendingQuery::into_waiters));
@@ -339,7 +337,6 @@ impl bun_jsc::JobContext for ServiceLookup {
 // ──────────────────────────────────────────────────────────────────────────
 
 /// What `node:dns` passes as `req`.
-#[derive(bun_jsc::JsAffine)]
 struct NodeRequest {
     req: Strong,
     oncomplete: Strong,

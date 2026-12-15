@@ -68,7 +68,7 @@ struct ChangedPaths {
 impl ChangedPaths {
     fn record(&mut self, path: &[u8]) {
         if self.trigger_file.is_some() && !path.is_empty() {
-            bun_core::handle_oom(self.paths.insert(path));
+            self.paths.insert(path);
         }
     }
 
@@ -340,7 +340,7 @@ impl HotReloader {
 
     #[cfg(not(windows))]
     fn put_tombstone(&mut self, key: &[u8], value: BackRef<Fs::EntriesOption>) {
-        self.tombstones.put(key, value).expect("unreachable");
+        self.tombstones.put(key, value);
     }
 
     #[cfg(not(windows))]
@@ -558,10 +558,7 @@ impl bun_watcher::WatcherContext for HotReloader {
                                 bun_watcher::HashType::MAX;
 
                             for &changed_name in affected {
-                                if changed_name.is_empty()
-                                    || changed_name[0] == b'~'
-                                    || changed_name[0] == b'.'
-                                {
+                                if matches!(changed_name.first(), None | Some(b'~' | b'.')) {
                                     continue;
                                 }
 

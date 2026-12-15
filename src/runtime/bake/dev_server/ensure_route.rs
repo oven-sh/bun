@@ -11,18 +11,14 @@ pub(super) struct RequestEnsureRouteBundledCtx<'a> {
 }
 
 impl RequestEnsureRouteBundledCtx<'_> {
-    fn on_defer(
-        &mut self,
-        dev: &mut DevServer,
-        bundle_field: BundleQueueType,
-    ) -> JsResult<Deferral> {
-        Ok(dev.defer_request(
+    fn on_defer(&mut self, dev: &mut DevServer, bundle_field: BundleQueueType) -> Deferral {
+        dev.defer_request(
             bundle_field,
             self.route_bundle_index,
             self.kind,
             self.req,
             self.resp,
-        )?)
+        )
     }
 
     fn on_loaded(&mut self, dev: &mut DevServer) -> JsResult<()> {
@@ -39,10 +35,9 @@ impl RequestEnsureRouteBundledCtx<'_> {
         }
     }
 
-    fn on_plugin_error(&mut self) -> JsResult<()> {
+    fn on_plugin_error(&mut self) {
         self.resp.write_status(b"500 Internal Server Error");
         self.resp.end(b"Plugin Error", false);
-        Ok(())
     }
 
     fn to_dev_response(&mut self) -> AnyResponse<'_> {
@@ -77,10 +72,10 @@ pub(super) fn ensure_route_is_bundled(
             route_bundle::State::Unqueued => {
                 // We already are bundling something, defer the request
                 if dev.current_bundle.is_some() {
-                    if ctx.on_defer(dev, BundleQueueType::NextBundle)? == Deferral::Answered {
+                    if ctx.on_defer(dev, BundleQueueType::NextBundle) == Deferral::Answered {
                         return Ok(());
                     }
-                    dev.next_bundle.route_queue.put(route_bundle_index, ())?;
+                    dev.next_bundle.route_queue.put(route_bundle_index, ());
                     dev.route_bundle_ptr(route_bundle_index).server_state =
                         route_bundle::State::DeferredToNextBundle;
                     return Ok(());
@@ -143,18 +138,18 @@ pub(super) fn ensure_route_is_bundled(
                             break 'plugin;
                         }
                         PluginState::Pending => {
-                            if ctx.on_defer(dev, BundleQueueType::NextBundle)? == Deferral::Answered
+                            if ctx.on_defer(dev, BundleQueueType::NextBundle) == Deferral::Answered
                             {
                                 return Ok(());
                             }
-                            dev.next_bundle.route_queue.put(route_bundle_index, ())?;
+                            dev.next_bundle.route_queue.put(route_bundle_index, ());
                             dev.route_bundle_ptr(route_bundle_index).server_state =
                                 route_bundle::State::DeferredToNextBundle;
                             return Ok(());
                         }
                         PluginState::Err => {
                             // TODO: render plugin error page
-                            ctx.on_plugin_error()?;
+                            ctx.on_plugin_error();
                             return Ok(());
                         }
                         PluginState::Loaded => break 'plugin,
@@ -163,7 +158,7 @@ pub(super) fn ensure_route_is_bundled(
 
                 // Prepare a bundle with just this route.
                 let mut entry_points = EntryPointList::empty();
-                dev.append_route_entry_points_if_not_stale(&mut entry_points, route_bundle_index)?;
+                dev.append_route_entry_points_if_not_stale(&mut entry_points, route_bundle_index);
 
                 // If all files were already bundled (possible with layouts),
                 // then no entry points will be queued up here. That does
@@ -183,10 +178,10 @@ pub(super) fn ensure_route_is_bundled(
                 }
 
                 // A bundle moves a route out of `Bundling` only through the requests that wait for it.
-                if ctx.on_defer(dev, BundleQueueType::NextBundle)? == Deferral::Answered {
+                if ctx.on_defer(dev, BundleQueueType::NextBundle) == Deferral::Answered {
                     return Ok(());
                 }
-                dev.next_bundle.route_queue.put(route_bundle_index, ())?;
+                dev.next_bundle.route_queue.put(route_bundle_index, ());
                 dev.route_bundle_ptr(route_bundle_index).server_state =
                     route_bundle::State::Bundling;
 
@@ -201,12 +196,12 @@ pub(super) fn ensure_route_is_bundled(
                         .get(&route_bundle_index)
                         .is_some()
                 );
-                ctx.on_defer(dev, BundleQueueType::NextBundle)?;
+                ctx.on_defer(dev, BundleQueueType::NextBundle);
                 return Ok(());
             }
             route_bundle::State::Bundling => {
                 debug_assert!(dev.current_bundle.is_some());
-                ctx.on_defer(dev, BundleQueueType::CurrentBundle)?;
+                ctx.on_defer(dev, BundleQueueType::CurrentBundle);
                 return Ok(());
             }
             route_bundle::State::PossibleBundlingFailures => {
@@ -236,6 +231,7 @@ pub(super) fn ensure_route_is_bundled(
 }
 
 impl DevServer {
+    #[must_use]
     fn defer_request(
         &mut self,
         bundle_field: BundleQueueType,
@@ -243,10 +239,10 @@ impl DevServer {
         kind: deferred_request::HandlerKind,
         req: &Request,
         resp: AnyResponse,
-    ) -> crate::Result<Deferral> {
+    ) -> Deferral {
         // An abort callback that is registered after the connection has closed is never called.
         if resp.is_closed() {
-            return Ok(Deferral::Answered);
+            return Deferral::Answered;
         }
         let method = Method::which(req.method()).unwrap_or(Method::GET);
 
@@ -274,9 +270,9 @@ impl DevServer {
                     .server
                     .as_ref()
                     .unwrap()
-                    .prepare_and_save_js_request_context(req, resp, global, Some(method))?
+                    .prepare_and_save_js_request_context(req, resp, global, Some(method))
                 else {
-                    return Ok(Deferral::Answered);
+                    return Deferral::Answered;
                 };
                 let ctx = *saved.ctx;
                 let handler = Handler::ServerHandler(saved);
@@ -284,7 +280,7 @@ impl DevServer {
                 ctx.set_deferred_request(deferred.clone());
             }
         }
-        Ok(Deferral::Queued)
+        Deferral::Queued
     }
 }
 
@@ -302,11 +298,11 @@ pub(super) fn trace_route_failures(
     let _lock_guard = dev.graph_safety_lock.guard();
     match &dev.route_bundles[route_bundle_index.get() as usize].data {
         route_bundle::Data::Framework(fw) => {
-            dev.trace_all_route_imports(fw.route_index, &mut gts, TraceImportGoal::FindErrors)?
+            dev.trace_all_route_imports(fw.route_index, &mut gts, TraceImportGoal::FindErrors)
         }
         route_bundle::Data::Html(html) => {
             dev.graphs
-                .trace_imports(html.bundled_file, &mut gts, TraceImportGoal::FindErrors)?
+                .trace_imports(html.bundled_file, &mut gts, TraceImportGoal::FindErrors)
         }
     }
     Ok(gts)
@@ -338,7 +334,7 @@ fn check_route_failures(
             return Ok(CheckResult::Rebuild);
         }
 
-        dev.send_serialized_failures(resp, &gts.failures, None)?;
+        dev.send_serialized_failures(resp, &gts.failures, None);
         Ok(CheckResult::Stop)
     } else {
         // Failures are unreachable by this route, so it is OK to load.
@@ -497,17 +493,12 @@ impl HTMLRouter {
         self.map.get(path).or(self.fallback.as_ref()).cloned()
     }
 
-    pub(crate) fn put(
-        &mut self,
-        path: &[u8],
-        route: bun_ptr::RefPtr<HTMLBundleRoute>,
-    ) -> crate::Result<()> {
+    pub(crate) fn put(&mut self, path: &[u8], route: bun_ptr::RefPtr<HTMLBundleRoute>) {
         if path == b"/*" {
             self.fallback = Some(route);
         } else {
-            self.map.put(path, route)?;
+            self.map.put(path, route);
         }
-        Ok(())
     }
 
     pub(crate) fn clear(&mut self) {

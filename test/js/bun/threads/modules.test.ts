@@ -1316,3 +1316,64 @@ prints(
   },
   true,
 );
+
+prints(
+  "threads that import the source of a module at once get the same WebAssembly.Module",
+  {
+    "main.mjs": `
+      const bytes = "0061736d0100000001070160027f7f017f030201000707010361646400000a09010700200020016a0b";
+      require("node:fs").writeFileSync("add.wasm", Buffer.from(bytes, "hex"));
+      const seen = new Set();
+      for (let round = 1; round <= 20; round++) {
+        const threads = start(async i => {
+          until("all", 4 * round);
+          const source = await import.source("./add.wasm?" + round);
+          const code = await import.source("./dep.mjs?" + round).catch(error => error.code);
+          return { source, code, sum: new WebAssembly.Instance(source).exports.add(i, 1) };
+        });
+        const results = await Promise.all(threads.map(thread => thread.asyncJoin()));
+        const distinct = key => [...new Set(results.map(result => result[key]))];
+        seen.add([distinct("source").length, distinct("sum"), distinct("code")].join(" "));
+      }
+      print([...seen, runs]);`,
+    "dep.mjs": `ran("dep");`,
+  },
+  ["1 1,2,3,4 ERR_SOURCE_PHASE_NOT_DEFINED", {}],
+);
+
+prints(
+  "threads that call import.defer() at once evaluate the module once, at the first read",
+  {
+    "main.mjs": `
+      const threads = start(() => (until("all", 4), import.defer("./dep.mjs")));
+      const namespaces = await Promise.all(threads.map(thread => thread.asyncJoin()));
+      print([new Set(namespaces).size, { ...runs }, inParallel(i => namespaces[i].value), runs]);`,
+    "dep.mjs": `ran("dep"); until("all", 8); export const value = 42;`,
+  },
+  [1, {}, [42, 42, 42, 42], { dep: 1 }],
+);
+
+prints(
+  "import.source() in a context rejects an object that another thread is changing",
+  {
+    "main.mjs": `
+      import vm from "node:vm";
+      const keys = Array.from({ length: 300 }, () => Symbol()), state = { object: {}, done: 0 }, codes = new Set();
+      const thread = new Thread(() => {
+        signal("started");
+        while (!Atomics.load(state, "done")) {
+          const object = (state.object = {});
+          for (const key of keys) object[key] = state;
+          for (const key of keys) delete object[key];
+        }
+      });
+      until("started");
+      const options = { importModuleDynamically: () => state.object };
+      const load = vm.compileFunction('return import.source("x")', [], options);
+      for (let i = 0; i < ${isASAN || isDebug ? 500 : 20_000}; i++) codes.add(await load().catch(error => error.code));
+      Atomics.store(state, "done", 1);
+      thread.join();
+      print([...codes]);`,
+  },
+  ["ERR_VM_MODULE_NOT_MODULE"],
+);

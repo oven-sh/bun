@@ -370,6 +370,7 @@ JSPromise* importModule(JSGlobalObject* globalObject, JSString* moduleName, RefP
 static bool isVMModule(VM& vm, JSObject* object)
 {
     bool found = false;
+    JSC::SharedCellLocker locker { object };
     object->structure()->forEachProperty(vm, [&](const auto& entry) {
         auto* native = entry.key()->isSymbol() ? dynamicDowncast<NodeVMModule>(object->getDirect(entry.offset())) : nullptr;
         found = native && native->moduleWrapper() == object;

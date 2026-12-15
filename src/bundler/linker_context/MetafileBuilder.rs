@@ -410,11 +410,13 @@ pub(crate) fn generate(c: &LinkerContext, chunks: &[Chunk]) -> crate::Result<Box
         }
     }
 
-    // Write inputs
-    for source_index in 0..sources.len() as u32 {
+    // Write inputs, entry points first. The order of source indices varies between builds.
+    let inputs = (parse_graph.entry_points.iter()).chain(c.graph.reachable_files.iter());
+    for source_index in inputs.map(|index| index.get()) {
         if !seen_sources.is_set(source_index as usize) {
             continue;
         }
+        seen_sources.unset(source_index as usize);
 
         let Some(path) = input_path(c, source_index) else {
             continue;

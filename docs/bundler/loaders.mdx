@@ -21,7 +21,7 @@ const { default: my_toml } = await import("./my_file", { with: { type: "toml" } 
 export { default as config } from "./my_file" with { type: "toml" };
 ```
 
-A static import that is not bundled keeps `type: "json"` and `type: "css"` in the output. The type of another loader, such as `"text"` or `"file"`, stays only with `target: "bun"`. Bun removes other attributes, and prints the deprecated `assert` keyword as `with`.
+A static import that is not bundled keeps `type: "json"` and `type: "css"` in the output. The type of another loader, such as `"text"` or `"file"`, stays only with `target: "bun"`. Bun removes other attributes, and prints the deprecated `assert` keyword as `with`. For targets other than `"bun"`, an external import whose path a plugin rewrites loses its attribute if the new path has a `?query` or lacks the extension of that type.
 
 <Note>
   With TypeScript 7.1 or newer, `@types/bun` types these imports from the `type` attribute: a `type: "text"` import is a

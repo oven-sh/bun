@@ -3079,7 +3079,6 @@ declare module "bun" {
       experimentalDecorators?: boolean;
       emitDecoratorMetadata?: boolean;
       useDefineForClassFields?: boolean;
-      /** Only `bun build --no-bundle` keeps unused imports for this */
       importsNotUsedAsValues?: "remove" | "preserve" | "error";
       /** moduleSuffixes is not supported yet */
       moduleSuffixes?: any;

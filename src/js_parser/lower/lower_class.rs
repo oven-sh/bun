@@ -380,7 +380,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         class: &G::Class,
         form: Form,
     ) -> Option<ClassLoweringInfo> {
-        // Unlike in tsc, only a class with plain fields assigns them: that throws over an inherited read-only property.
+        // Unlike in tsc, standard decorators and their `accessor` define fields: assigning throws over an inherited read-only property.
         let use_define_for_class_fields = !TYPESCRIPT
             || p.options.use_define_for_class_fields
             || class.should_lower_standard_decorators
@@ -666,8 +666,8 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         assignments
     }
 
-    /// Computed keys and the lists of standard decorators are evaluated once and in source
-    /// order, so a list goes into the next key:
+    /// The lists of standard decorators are evaluated in source order with the computed keys,
+    /// so a list goes into the next key:
     ///
     ///   class Foo { @a #x = 1; [b()]() {} }
     ///   class Foo { #x = 1; [(_dec = [a], b())]() {} }
@@ -902,7 +902,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         }
     }
 
-    /// `accessor x = 1` => `#x = 1; get x() { return this.#x } set x(_) { this.#x = _ }`
+    /// `accessor x = 1` => `#x = 1; get x() { return this.#x } set x(_val) { this.#x = _val }`
     #[optimize(size)]
     fn rewrite_auto_accessor_to_get_set(
         &mut self,
@@ -961,7 +961,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         });
     }
 
-    /// `set key(_) { set(_) }`, with the key and the modifiers of `like`.
+    /// `set key(_val) { set(_val) }`, with the key and the modifiers of `like`.
     fn push_setter(
         &mut self,
         p: &mut P<'a, '_, TYPESCRIPT>,
@@ -1213,7 +1213,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
     }
 
     /// `__decorateElement` reaches a `#private` member through the methods of a `WeakMap`:
-    /// `{ has: o => #x in o, get: o => o.#x, set: (o, v) => o.#x = v }`
+    /// `{ has: _obj => #x in _obj, get: _obj => _obj.#x, set: (_obj, _val) => _obj.#x = _val }`
     #[optimize(size)]
     fn private_access(
         p: &mut P<'a, '_, TYPESCRIPT>,

@@ -944,12 +944,12 @@ describe("bundler", () => {
     itBundled(`ts/ClassLoweringNameCollisions${minify ? "Minified" : ""}`, {
       files: {
         "/entry.ts": /* ts */ `// @ts-nocheck
-          let [args, _, _Foo, key] = ['args', '_', '_Foo', 'key']
+          let [args, _val, _Foo, key] = ['args', '_val', '_Foo', 'key']
           const replace = Class => class extends Class { static replaced = true }
           @replace
           class Foo extends class {} {
             @(() => {}) static names = () => [_Foo, Foo.replaced];
-            [key] = [args, _, ...Foo.names()]
+            [key] = [args, _val, ...Foo.names()]
             #a = 1
             accessor a = 2
             constructor(public __super, _computedKey, _Foo2) {
@@ -965,7 +965,7 @@ describe("bundler", () => {
       useDefineForClassFields: false,
       minifyIdentifiers: minify,
       minifySyntax: minify,
-      run: { stdout: `{"key":["args","_","_Foo",true],"__super":3} 12` },
+      run: { stdout: `{"key":["args","_val","_Foo",true],"__super":3} 12` },
     });
   }
   itBundled("ts/InvalidDecorators", {

@@ -53,6 +53,17 @@ async function runCompiled(sources: Record<string, string>, variables: typeof of
   return await spawn([path.join(String(dir), executable)], String(dir), off);
 }
 
+async function runWithReusedDecimals(source: string, inAtLeast: number) {
+  const sources = { "main.js": source };
+  using dir = tempDir("decimal-executable", sources);
+  const cmd = [bunExe(), "build", "--compile", "--aot", "--explain=statistics", "main.js", "--outfile", executable];
+  const { stderr, exitCode } = await spawn(cmd, String(dir));
+  expect({ stderr: exitCode ? stderr : "", exitCode }).toEqual({ stderr: "", exitCode: 0 });
+  expect(Number(stderr.match(/^DecimalsReused (\d+)/m)?.[1])).toBeGreaterThanOrEqual(inAtLeast);
+  if (isMacOS) return await runCompiled(sources, env);
+  return await spawn([path.join(String(dir), executable)], String(dir), off);
+}
+
 const featureOfDecimal = model.features.find(feature => feature.name === "Decimal")!.index;
 const lacksDecimal = (cwd: string) => readRemovedFeatures(path.join(cwd, executable))!.includes(featureOfDecimal);
 
@@ -330,20 +341,72 @@ describe.concurrent("an executable", () => {
         show([await unseen(untilRefused)(broken, Boolean), await unseen(untilRefused)(broken, amount => amount.isNaN())]);
         console.log(fresh.every((value, index) => value.toString() === String(index)));
       `;
-    const sources = { "main.js": suspends };
-    using dir = tempDir("decimal-executable", sources);
-    const cmd = [bunExe(), "build", "--compile", "--aot", "--explain=statistics", "main.js", "--outfile", executable];
-    const built = await spawn(cmd, String(dir));
-    expect({ stderr: built.exitCode ? built.stderr : "", exitCode: built.exitCode }).toEqual({
+    expect(await runWithReusedDecimals(suspends, 4)).toEqual({
+      stdout: ["5,10,15,5.5,10.5,15.5 6", "1,5 2", "5,10 2", "1,1 2", "true", ""].join("\n"),
       stderr: "",
       exitCode: 0,
     });
-    expect(Number(built.stderr.match(/^DecimalsReused (\d+)/m)?.[1])).toBeGreaterThan(3);
-    const result = isMacOS
-      ? await runCompiled(sources, env)
-      : await spawn([path.join(String(dir), executable)], String(dir), off);
-    expect(result).toEqual({
-      stdout: ["5,10,15,5.5,10.5,15.5 6", "1,5 2", "5,10 2", "1,1 2", "true", ""].join("\n"),
+  });
+
+  test.skipIf(!!unsupported)("--aot takes callbacks into the methods of what it takes for lists", async () => {
+    const folds = `
+        const unseen = Reflect.get(globalThis, process.argv[9] ?? "Object");
+        const amounts = Array.from({ length: 40 }, (_, index) => new Decimal(index % 2 ? "0.15" : "0.1"));
+        const zero = new Decimal(0);
+        const kept = [];
+        const show = list => console.log(list.join(), new Set(list).size);
+        const add = (total, amount) => total.add(amount);
+        function addTwice(total, amount) {
+          return add(total, amount).add(amount);
+        }
+        function keep(total, amount) {
+          if (kept.length < 3) kept.push(total);
+          return total.add(amount);
+        }
+        class Doubled extends Array {
+          reduce(callback, start) {
+            return super.reduce(callback, super.reduce(callback, start));
+          }
+        }
+        const folds = [
+          list => list.reduce(add, zero),
+          list => list.reduce((total, amount) => addTwice(total, amount), zero),
+          list => list.reduce(keep, zero),
+          list => list.reduce((total, amount) => list.reduce(add, total).subtract(amount), zero),
+          list => {
+            let total = zero;
+            try {
+              list.forEach(amount => {
+                total = total.add(amount);
+              });
+            } catch {
+              Bun.gc(true);
+            }
+            return total;
+          },
+        ].map(fold => unseen(fold));
+        const withHole = [...amounts];
+        delete withHole[0];
+        const record = { reduce: (callback, start) => callback(start, new Decimal(7)), forEach() {} };
+        for (const list of [amounts, [], withHole, Doubled.from(amounts), new Proxy(amounts, {}), record])
+          show(folds.map(fold => fold(list)));
+        show(kept);
+        show([folds[4](amounts.with(2, null)), amounts.reduce(add, zero), amounts.reduceRight(add, zero), zero]);
+        show(await unseen(async list => [list.reduce(add, zero), await 0, list.reduce(addTwice, zero)])(amounts));
+      `;
+    expect(await runWithReusedDecimals(folds, 5)).toEqual({
+      stdout: [
+        "5,10,5,195,5 5",
+        "0,0,0,0,0 1",
+        "4.9,9.8,4.9,186.2,4.9 5",
+        "10,20,10,790,5 5",
+        "5,10,5,195,5 5",
+        "7,14,7,0,0 5",
+        "0,0.1,0.25 3",
+        "0.25,5,5,0 4",
+        "5,0,10 3",
+        "",
+      ].join("\n"),
       stderr: "",
       exitCode: 0,
     });

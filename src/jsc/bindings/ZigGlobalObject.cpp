@@ -396,6 +396,7 @@ extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(F
             JSC::Options::useAwaitDictionary() = true;
             JSC::Options::useExplicitResourceManagement() = true;
             JSC::Options::useImportDefer() = true;
+            JSC::Options::useSourcePhaseImports() = true;
             JSC::Options::useTemporal() = true;
             JSC::Options::useAOT() = runsCompiledCode;
             // Upstream enabled Wasm Memory64 by default (0d0080ea539d); keep
@@ -4175,13 +4176,21 @@ JSC::JSPromise* GlobalObject::importModuleWithLoader(Zig::GlobalObject* globalOb
     return result;
 }
 
+JSC::JSPromise* GlobalObject::rejectSourcePhaseImport(JSGlobalObject* globalObject)
+{
+    return JSC::JSPromise::rejectedPromise(globalObject, createSyntaxError(globalObject, "Source phase imports are not supported"_s));
+}
+
 JSC::JSPromise* GlobalObject::moduleLoaderImportModule(JSGlobalObject* jsGlobalObject,
     JSModuleLoader* loader,
     JSString* moduleNameValue,
     RefPtr<JSC::ScriptFetchParameters> parameters,
     const SourceOrigin& sourceOrigin,
-    JSC::ModulePhase)
+    JSC::ModulePhase phase)
 {
+    if (phase == JSC::ModulePhase::Source) [[unlikely]]
+        return rejectSourcePhaseImport(jsGlobalObject);
+
     auto* globalObject = static_cast<Zig::GlobalObject*>(jsGlobalObject);
 
     VM& vm = JSC::getVM(globalObject);

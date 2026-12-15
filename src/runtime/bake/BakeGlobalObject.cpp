@@ -19,8 +19,11 @@ bakeModuleLoaderImportModule(JSC::JSGlobalObject* global,
     JSC::JSModuleLoader* moduleLoader, JSC::JSString* moduleNameValue,
     RefPtr<JSC::ScriptFetchParameters> parameters,
     const JSC::SourceOrigin& sourceOrigin,
-    JSC::ModulePhase)
+    JSC::ModulePhase phase)
 {
+    if (phase == JSC::ModulePhase::Source) [[unlikely]]
+        return Zig::GlobalObject::rejectSourcePhaseImport(global);
+
     auto& vm = JSC::getVM(global);
     auto scope = DECLARE_THROW_SCOPE(vm);
 

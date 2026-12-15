@@ -177,6 +177,12 @@ JSModuleRecord* NodeVMSourceTextModule::analyzeSourceText(JSGlobalObject* global
         throwError(globalObject, scope, ErrorCode::ERR_VM_MODULE_LINK_FAILURE, message);
         return nullptr;
     }
+    for (const auto& request : (*result)->requestedModules()) {
+        if (request.m_phase == ModulePhase::Source) [[unlikely]] {
+            throwSyntaxError(globalObject, scope, "Source phase imports are not supported"_s);
+            return nullptr;
+        }
+    }
     return *result;
 }
 

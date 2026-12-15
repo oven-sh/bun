@@ -1210,6 +1210,8 @@ await Bun.build({
   Restructuring changes what `fn.toString()` returns. Some libraries read that text to decide how to call a function, and can behave differently without reporting an error. For that reason, `--minify`, `minify: true` and `--production` do not enable it.
 </Warning>
 
+Restructuring inlines more variables, so `--define` and `--env` can also replace a read like `env.KEY` after `const env = process.env`. It treats a `--define` value like `api.method` as a plain variable, without a getter or a `this`.
+
 ### Conditions
 
 Turns `if` statements into expressions, and shortens conditional expressions.

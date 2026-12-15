@@ -4931,6 +4931,17 @@ describe.concurrent("bundler", () => {
     minifySyntax: true,
     run: { stdout: "36 36" },
   });
+  itBundled("default/DefinePathDoesNotNameClass", {
+    files: {
+      "/entry.js": /* js */ `
+        function d() {}
+        SLOT ??= @d class {};
+        console.log(JSON.stringify(globalThis.slot.name));
+      `,
+    },
+    define: { SLOT: "globalThis.slot" },
+    run: { stdout: '""' },
+  });
   itBundled("default/DefinePathReachesParameterOfCompiledHook", {
     files: {
       "/entry.jsx": /* jsx */ `

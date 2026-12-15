@@ -5157,7 +5157,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
     #[inline]
     fn propagate_name_of_variable(&mut self, value: &Expr, variable: impl Fn() -> Option<Ref>) {
-        self.propagate_name(value, |p| Some(p.load_name_from_ref(variable()?)));
+        // An `opaque_path` stands for a property, which names nothing.
+        self.propagate_name(value, |p| {
+            Some(p.load_name_from_ref(variable()?))
+                .filter(|name| !bun_core::strings::contains_char(name, b'.'))
+        });
         if self.options.features.minify_keep_names
             && value.is_anonymous_named()
             && let Some(ref_) = variable().filter(|it| it.is_symbol())

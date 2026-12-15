@@ -80,7 +80,7 @@
 "bare_bool_args:src/js_parser/parse/parse_entry.rs" = 1
 "bool_cluster:src/js_parser/p.rs" = 1
 "bool_cluster:src/js_parser/parse/parse_entry.rs" = 1
-"bool_cluster:src/js_parser/parser.rs" = 1
+"bool_cluster:src/js_parser/parser.rs" = 2
 "bool_picks_one_of_two:src/js_parser/p.rs" = 1
 "bool_picks_one_of_two:src/js_parser/react_compiler_host.rs" = 1
 "bool_tags_result:src/js_parser/visit/visit_stmt.rs" = 1

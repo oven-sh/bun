@@ -1997,6 +1997,14 @@ impl StandaloneModuleGraph {
             let folders = path.as_chunks::<5>().0.iter();
             let levels = folders.take_while(|&it| it == b"_.._/").count();
             let written = [root, &b"../".repeat(levels)[..], &path[5 * levels..]].concat();
+            let is_folder = |folder: &[u8]| {
+                Self::key_under_own_root(program, folder).is_some_and(|key| self.find_dir(&key))
+            };
+            let mut folders_left = split_at_parent_steps(&written).skip(levels);
+            let leaves_file = !cfg!(windows) && !folders_left.all(is_folder);
+            if requests_directory(name) || leaves_file {
+                return None;
+            }
             return Self::key_under_own_root(program, &written);
         }
         if below_root.is_some() && is_normalized_posix_path(name) {
@@ -3231,6 +3239,7 @@ pub(crate) mod tests {
                 b"/$bunfs/root/../lib/./data.txt",
                 b"/$bunfs/root/../lib//data.txt",
                 b"/$bunfs/root/../lib/../lib/data.txt",
+                b"/$bunfs/root/_.._/lib/../lib/data.txt",
             ] {
                 let file = graph.find_ref(untidy);
                 let shown = String::from_utf8_lossy(untidy);
@@ -3242,6 +3251,11 @@ pub(crate) mod tests {
                     .is_none()
             );
             assert!(graph.find_ref(b"/$bunfs/root/../lib/data.txt/").is_none());
+            let climbs = &b"/$bunfs/root/_.._/none/../lib/data.txt"[..];
+            assert!(graph.find_ref(climbs).is_none());
+            let climbs = &b"/$bunfs/root/_.._/lib/data.txt/../data.txt"[..];
+            assert!(graph.find_ref(climbs).is_none());
+            assert!(graph.find_ref(b"/$bunfs/root/_.._/lib/data.txt/").is_none());
             let folder = &key[..key.len() - b"/data.txt".len()];
             let listed = graph.readdir(folder, false).unwrap();
             assert_eq!(

@@ -3022,9 +3022,8 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
         }
 
         // The default import of a lifted CommonJS module is `module.exports`,
-        // which is its namespace: bind it like `import * as X`. `ns.default` on
-        // `import * as ns` (a generated item) reads the namespace object's own
-        // `default` key when the module exports one.
+        // so its exports object. `ns.default` on `import * as ns` (a generated
+        // item) reads that object's own `default` key when the module exports one.
         if is_import_stmt
             && !alias_is_star
             && flags.contains(AstFlags::COMMONJS_LIFTED_TO_ESM)
@@ -3054,13 +3053,14 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
 
         // Match this import star with an export star from the imported file
         if alias_is_star {
-            if let Some(namespace) = self.lifted_namespaces.get(other_id)
-                && star_import_holds_namespace(self.symbols, tracker.import_ref, is_exported)
+            if let Some(namespace_ref) = self
+                .lifted_namespaces
+                .held_by(other_id, tracker.import_ref)
             {
                 return ImportTrackerIterator {
                     value: ImportTracker {
                         source_index: crate::Index::init(other_source_index),
-                        import_ref: namespace.ref_,
+                        import_ref: namespace_ref,
                         ..Default::default()
                     },
                     status: ImportTrackerStatus::Found,
@@ -3621,6 +3621,8 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
                 .symbols
                 .get_const(ref_)
                 .is_some_and(|symbol| symbol.call_ignores_this())
+            // `X.default` of a module with no `default` export is its exports object. No call of that reads `this`.
+            && !self.is_esm_namespace_ref(source_index, ref_)
     }
 
     /// `ns.name()` for `import * as ns`. An unbound item prints as `ns.name`.
@@ -3781,7 +3783,8 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
     }
 }
 
-/// Is `ref_` the `exports` object, so the namespace, of ES module `source_index`, or its `LiftedNamespace`?
+/// Is `ref_` what an `import *` of ES module `source_index` binds to: its `exports` object, or the
+/// `LiftedNamespace` of a lifted CommonJS module?
 fn is_esm_namespace_ref(
     ast: &MultiArrayList<JSAst<'_>>,
     meta_flags: &[crate::js_meta::Flags],
@@ -3800,19 +3803,6 @@ fn is_esm_namespace_ref(
                 | ExportsKind::EsmWithDynamicFallbackFromCjs
         )
         && meta_flags[id].wrap != WrapKind::Cjs
-}
-
-/// Does the `import * as ns` of `import_ref` keep `ns` as a value: a use that is not `ns.a`, or an export?
-/// The symbol of a `require()` that the parser turned into `import * as ns` is not an import. It is `module.exports`.
-pub(crate) fn star_import_holds_namespace(
-    symbols: &bun_ast::symbol::Map<'_>,
-    import_ref: Ref,
-    is_exported: bool,
-) -> bool {
-    is_exported
-        || symbols.get_const(import_ref).is_some_and(|symbol| {
-            symbol.kind == bun_ast::symbol::Kind::Import && symbol.use_count_estimate > 0
-        })
 }
 
 impl<'l, 'a> LinkerContext<'l, 'a> {
@@ -3930,7 +3920,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         false
     }
 
-    /// The chunk of a lifted CommonJS module exports its namespace object as `default`.
+    /// The chunk of a lifted CommonJS module exports its exports object as `default`.
     pub(crate) fn chunk_default_export_is_namespace(
         meta_flags: crate::js_meta::Flags,
         ast_flags: AstFlags,

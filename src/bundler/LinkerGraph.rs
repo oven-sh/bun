@@ -158,7 +158,7 @@ pub mod js_meta {
         pub cjs_export_copies: CjsExportCopies,
         pub wrapper_part_index: Index,
         pub dynamic_import_referenced_aliases: DynamicImportReferencedAliases,
-        /// The parameter of the setters on a lifted CommonJS module's namespace
+        /// The parameter of the setters on a lifted CommonJS module's exports
         /// object (`set: (value) => $foo = value`). `Ref::NONE` for other files.
         pub lifted_setter_param: Ref,
         pub flags: Flags,
@@ -256,7 +256,8 @@ pub struct LinkerGraph<'a> {
 }
 
 /// `var import_foo = __toESM(exports_foo, 1)` in a CommonJS module whose `exports.x = ...` became ES module exports:
-/// what an `import * as ns` that keeps `ns` as a value binds to. `exports_foo` is `module.exports` and has no `default`.
+/// what an `import * as ns` that keeps `ns` as a value binds to. `exports_foo`, the exports object, stands in for
+/// `module.exports` and has no `default`.
 #[derive(Clone, Copy)]
 pub(crate) struct LiftedNamespace {
     pub(crate) ref_: Ref,
@@ -264,17 +265,21 @@ pub(crate) struct LiftedNamespace {
     pub(crate) part_index: u32,
 }
 
-/// By source index. Only the modules that some `import *` holds have an entry.
 #[derive(Default)]
-pub(crate) struct LiftedNamespaces(bun_collections::HashMap<u32, LiftedNamespace>);
+pub(crate) struct LiftedNamespaces {
+    /// By source index. Only the modules that some `import *` holds have an entry.
+    by_source: bun_collections::HashMap<u32, LiftedNamespace>,
+    /// The `import * as ns` and `export * as ns` symbols that bind to one: some live code keeps `ns` as a value.
+    holders: bun_collections::HashMap<Ref, ()>,
+}
 
 impl LiftedNamespaces {
     #[inline]
     pub(crate) fn get(&self, source_index: u32) -> Option<LiftedNamespace> {
-        if self.0.is_empty() {
+        if self.by_source.is_empty() {
             return None;
         }
-        self.0.get(&source_index).copied()
+        self.by_source.get(&source_index).copied()
     }
 
     pub(crate) fn is_namespace_ref(&self, source_index: u32, ref_: Ref) -> bool {
@@ -282,14 +287,26 @@ impl LiftedNamespaces {
             .is_some_and(|namespace| namespace.ref_ == ref_)
     }
 
+    /// What the star import `import_ref` of `source_index` binds to, if it is not the exports object.
+    pub(crate) fn held_by(&self, source_index: u32, import_ref: Ref) -> Option<Ref> {
+        let namespace = self.get(source_index)?;
+        self.holders
+            .contains_key(&import_ref)
+            .then_some(namespace.ref_)
+    }
+
     pub(crate) fn iter(&self) -> impl Iterator<Item = (u32, LiftedNamespace)> + '_ {
-        self.0
+        self.by_source
             .iter()
             .map(|(&source_index, &namespace)| (source_index, namespace))
     }
 
     pub(crate) fn insert(&mut self, source_index: u32, namespace: LiftedNamespace) {
-        self.0.insert(source_index, namespace);
+        self.by_source.insert(source_index, namespace);
+    }
+
+    pub(crate) fn add_holder(&mut self, import_ref: Ref) {
+        self.holders.insert(import_ref, ());
     }
 }
 

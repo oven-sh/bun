@@ -1548,7 +1548,7 @@ Unlike a call through an ES module namespace, `React.fn()` passes `React` as `th
 
 When code uses `React` itself as a value (`fn(React)`, `Object.keys(React)`, `const R = React`, a re-export) or deletes one of its properties, the module keeps its CommonJS wrapper, and the default import is the real `module.exports` object. So does a module that sets both `exports.__esModule` and `exports.default`, unless the importer is an ES module by type (`.mjs`, `.mts` or `"type": "module"`), because its default import then depends on that flag at run time.
 
-`import * as React from "react"` binds members the same way. When code uses that namespace itself as a value (`fn(React)`, `Object.keys(React)`, `React[key]`, `const { useState } = React`, `export * as React`), it is an object of its own whose `default` property is `module.exports`, as in Node.js, and the module stays lifted. The object has getters only, so a write through it throws. `React.fn()` still passes `module.exports` as `this`. A module that assigns `exports.default` has that key already: its namespace is the stand-in for `module.exports`.
+`import * as React from "react"` binds members the same way. When code uses that namespace itself as a value (`fn(React)`, `Object.keys(React)`, `React[key]`, `const { useState } = React`, `export * as React`), it is an object of its own whose `default` property is `module.exports`, as in Node.js, and the module stays lifted. The object has getters only, so a write through it throws. `React.fn()` still passes `module.exports` as `this`. One difference from Node.js remains: the namespace of a module that assigns `exports.default` is its exports object, so `default` is that value and not `module.exports`.
 
 ### deprecatedNamespaceObjectSetters
 

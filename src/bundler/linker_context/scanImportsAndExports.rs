@@ -15,7 +15,7 @@ use crate::{
 use bun_ast::symbol::{self, Kind as SymbolKind};
 use bun_ast::{Dependency, ExportsKind, Ref};
 
-use crate::linker_context_mod::{LinkerCtx, star_import_holds_namespace};
+use crate::linker_context_mod::LinkerCtx;
 use crate::linker_graph::{
     SymbolUseColumns, add_part_to_file, is_external_dynamic_import, top_level_symbol_to_parts,
 };
@@ -71,8 +71,8 @@ pub(crate) fn scan_imports_and_exports(
     let input_files: &[Source] = this.parse_graph().input_files.items_source();
     let loaders: &[Loader] = this.parse_graph().input_files.items_loader();
 
-    // The lifted CommonJS modules that some `import *` holds as a value. One entry for each such import.
-    let mut held_lifted_modules: Vec<u32> = Vec::new();
+    // Each `import * as ns` of a lifted CommonJS module that keeps `ns` as a value, with the module.
+    let mut held_lifted_stars: Vec<(u32, Ref)> = Vec::new();
 
     {
         let css_asts = &this.parse_graph().css_asts;
@@ -142,12 +142,23 @@ pub(crate) fn scan_imports_and_exports(
                 }
                 if ast.flags[other].contains(AstFlags::COMMONJS_LIFTED_TO_ESM) {
                     if ni.alias_is_star {
-                        if star_import_holds_namespace(
-                            &this.graph.symbols,
-                            *import_ref,
-                            ni.is_exported,
-                        ) {
-                            held_lifted_modules.push(other as u32);
+                        // `ns.a` is a use of the item `a`, not of `ns`. A `require()` that the parser turned into
+                        // `import * as ns` is `module.exports`.
+                        let holds = ni.is_exported
+                            || (ast.parts[id].as_slice().iter().any(|part| {
+                                part.symbol_uses
+                                    .get(import_ref)
+                                    .is_some_and(|symbol_use| symbol_use.count_estimate() > 0)
+                            }) && !ast.top_level_symbols_to_parts[id]
+                                .get(import_ref)
+                                .is_some_and(|declaring| {
+                                    declaring.iter().any(|&part| {
+                                        ast.parts[id].as_slice()[part as usize].tag
+                                            == bun_ast::PartTag::ImportToConvertFromRequire
+                                    })
+                                }));
+                        if holds {
+                            held_lifted_stars.push((other as u32, *import_ref));
                         }
                     // `Object.freeze`, `defineProperty` and `delete` on a held default import need the real `module.exports`.
                     } else if ni.alias.is_some_and(|alias| alias.slice() == b"default")
@@ -168,7 +179,7 @@ pub(crate) fn scan_imports_and_exports(
                 if ast.exports_kind[other] != ExportsKind::Esm {
                     continue;
                 }
-                // The default import of a lifted CommonJS module is its namespace.
+                // The default import of a lifted CommonJS module is its exports object.
                 if ni.alias_is_star
                     || (ast.flags[other].contains(AstFlags::COMMONJS_LIFTED_TO_ESM)
                         && ni.alias.is_some_and(|alias| alias.slice() == b"default"))
@@ -222,7 +233,7 @@ pub(crate) fn scan_imports_and_exports(
                             match ast.dynamic_import_aliases[id].get(&(import_record_index as u32))
                             {
                                 None => dyn_ref_aliases[other_file].merge_all(),
-                                // `default` of a lifted CommonJS module is its namespace.
+                                // `default` of a lifted CommonJS module is its exports object.
                                 Some(dynamic_use)
                                     if record.kind == ImportKind::Dynamic
                                         && other_flags
@@ -293,7 +304,7 @@ pub(crate) fn scan_imports_and_exports(
                         }
 
                         // A default import of a lifted CommonJS module binds to its
-                        // namespace (`advance_import_tracker`) unless `__esModule`
+                        // exports object (`advance_import_tracker`) unless `__esModule`
                         // has to be checked at run time.
                         if record
                             .flags
@@ -506,7 +517,8 @@ pub(crate) fn scan_imports_and_exports(
 
             // A held `import *` of a lifted CommonJS module needs an object with `default`. A module that exports
             // `default` itself already has that key. The wrapper of a CommonJS module gives `__toESM` the real object.
-            for &source_index in &held_lifted_modules {
+            for &(source_index, import_ref) in &held_lifted_stars {
+                this.graph.lifted_namespaces.add_holder(import_ref);
                 let id = source_index as usize;
                 if output_format != Format::InternalBakeDev
                     && this.graph.ast.items_exports_kind()[id] != ExportsKind::Cjs
@@ -1190,7 +1202,7 @@ pub(crate) fn scan_imports_and_exports(
                         // This is an ES6 import of a CommonJS module, so it needs the
                         // "__toESM" wrapper as long as it's not a bare "require()".
                         // A same-chunk `import()` of a lifted CommonJS module needs it
-                        // too, so that `default` is `module.exports` (the namespace).
+                        // too, so that `default` is `module.exports` (the exports object).
                         if kind != ImportKind::Require
                             && (other_export_kind == ExportsKind::Cjs
                                 || (kind == ImportKind::Dynamic

@@ -414,15 +414,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     let target: Expr = if runtime == options::JSX::Runtime::Classic {
                         p.jsx_classic_member_expression(expr.loc, |jsx| &jsx.factory)
                     } else {
-                        // jsxStringsToMemberExpression(factory) must run
-                        // unconditionally before the runtime check; it has the side-effect of
-                        // findSymbol(loc, factory[0]) which records usage of the factory ident.
-                        // The full helper is Pragma-shape-blocked, so replicate the side-effect
-                        // for the Automatic + key-after-spread path and discard the result.
-                        if let Some(first) = p.options.jsx.factory.first() {
-                            let name: &'a [u8] = p.arena.alloc_slice_copy(first);
-                            let _ = p.find_symbol(expr.loc, name).expect("unreachable");
-                        }
                         p.jsx_import(JSXImport::CreateElement, expr.loc)
                     };
 

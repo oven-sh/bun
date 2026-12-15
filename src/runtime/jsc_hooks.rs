@@ -1077,6 +1077,10 @@ mod without_on_load_plugins {
             return (slice, slice, b"");
         }
 
+        if slice.starts_with(b"data:") {
+            return (slice, slice, b"");
+        }
+
         let host = jsc_vm.origin.host;
         let opath = jsc_vm.origin.path;
         if let Some(rest) = slice.strip_prefix(host) {
@@ -1109,10 +1113,18 @@ mod without_on_load_plugins {
     ) -> bun_jsc::CrateResult<LoaderResult<'a>> {
         let (normalized_file_path_from_specifier, specifier, query) =
             normalize_specifier(jsc_vm, specifier_str);
-        let mut path = Fs::Path::init(normalized_file_path_from_specifier);
+        let mut path = if normalized_file_path_from_specifier.starts_with(b"data:") {
+            Fs::Path::init_with_namespace(normalized_file_path_from_specifier, b"dataurl")
+        } else {
+            Fs::Path::init(normalized_file_path_from_specifier)
+        };
 
-        // SAFETY: this runs on the JS thread, and the borrow of `loaders` ends with this statement.
-        let mut loader = path.loader(unsafe { &(*jsc_vm.transpiler.as_ptr()).options.loaders });
+        let mut loader = if path.is_data_url() {
+            Some(bun_bundler::options::data_url_loader(path.text))
+        } else {
+            // SAFETY: this runs on the JS thread, and the borrow of `loaders` ends with this statement.
+            path.loader(unsafe { &(*jsc_vm.transpiler.as_ptr()).options.loaders })
+        };
         let mut virtual_source: Option<&'a bun_ast::Source<'a>> = None;
         let suffix = ImportSuffix::find(query, loader);
 
@@ -3191,7 +3203,7 @@ pub(crate) fn loader_for_path(
     loaders: &bun_ast::LoaderHashTable,
 ) -> Option<Loader> {
     if path.is_data_url() {
-        return Some(Loader::Dataurl);
+        return Some(bun_bundler::options::data_url_loader(path.text));
     }
     let name = path.name();
     let ext = name.ext;
@@ -3353,11 +3365,15 @@ fn get_loader_and_virtual_source<'a>(
 ) -> crate::Result<LoaderResult<'a>> {
     let (normalized_file_path_from_specifier, specifier, query) =
         normalize_specifier_for_loader(&jsc_vm.origin, specifier_str);
-    let mut path = Fs::Path::init(normalized_file_path_from_specifier);
+    let mut path = if normalized_file_path_from_specifier.starts_with(b"data:") {
+        Fs::Path::init_with_namespace(normalized_file_path_from_specifier, b"dataurl")
+    } else {
+        Fs::Path::init(normalized_file_path_from_specifier)
+    };
 
     // A `data:` URL has no file name. What follows its last "." is part of the module's text.
-    let mut loader: Option<Loader> = if path.text.starts_with(b"data:") {
-        None
+    let mut loader: Option<Loader> = if path.is_data_url() {
+        Some(bun_bundler::options::data_url_loader(path.text))
     } else {
         loader_for_path(&path, &jsc_vm.transpiler.get().options.loaders)
     };

@@ -2531,3 +2531,11 @@ pub fn default_min_chunk_size(target: Target) -> u64 {
     let _ = target;
     0
 }
+
+/// Runtime loader for a `data:` URL, whose MIME type is its type authority.
+pub fn data_url_loader(text: &[u8]) -> Loader {
+    bun_resolver::DataURL::parse_without_check(text)
+        .ok()
+        .and_then(|data_url| data_url.loader())
+        .unwrap_or(Loader::Tsx)
+}

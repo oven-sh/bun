@@ -1102,7 +1102,9 @@ impl<'a> Transpiler<'a> {
                         return None;
                     }
                 };
-                break 'brk bun_ast::Source::init_path_string(path.text, &**body);
+                let mut source = bun_ast::Source::init_path_string(path.text, &**body);
+                source.path.namespace = path.namespace;
+                break 'brk source;
             }
 
             // Thread

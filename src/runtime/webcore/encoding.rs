@@ -626,21 +626,13 @@ fn construct_from_u8<const ENCODING: u8>(input: &[u8]) -> Vec<u8> {
                 Alphabet::Standard
             };
             let outlen = bun_base64::decode_lenient_len(slice.len());
-            // Decode into uninitialized spare capacity: the decoder only ever
-            // writes to the destination, and only the `wrote` bytes it
-            // initialized are committed below. This buffer becomes the
-            // Buffer's storage, so a zero-fill would be pure overhead for
-            // large inputs.
-            let mut to: Vec<u8> = Vec::new();
-            // SAFETY: the returned spare bytes are write-only until committed.
-            let dest = unsafe { bun_core::vec::reserve_spare_bytes(&mut to, outlen) };
-            let wrote = bun_base64::decode_lenient(&mut dest[..outlen], slice, alphabet);
-            if wrote == 0 {
+            let mut to: Vec<u8> = Vec::with_capacity(outlen);
+            bun_core::vec::append_with(&mut to, outlen, |spare| {
+                bun_base64::decode_lenient_buf(spare, slice, alphabet)
+            });
+            if to.is_empty() {
                 return Vec::new();
             }
-            // SAFETY: the decoder initialized the first `wrote` bytes
-            // (`wrote <= outlen <= capacity`).
-            unsafe { bun_core::vec::commit_spare(&mut to, wrote) };
             to
         }
     }
@@ -690,15 +682,13 @@ fn construct_from_hex<Char: strings::HexChar>(input: &[Char]) -> Vec<u8> {
         return Vec::new();
     }
 
-    let mut to: Vec<u8> = Vec::new();
-    // SAFETY: the returned spare bytes are write-only until committed.
-    let dest = unsafe { bun_core::vec::reserve_spare_bytes(&mut to, outlen) };
-    let wrote = strings::decode_hex_to_bytes_truncate(&mut dest[..outlen], input);
-    if wrote == 0 {
+    let mut to: Vec<u8> = Vec::with_capacity(outlen);
+    bun_core::vec::append_with(&mut to, outlen, |spare| {
+        strings::decode_hex_to_bytes_truncate_buf(spare, input)
+    });
+    if to.is_empty() {
         return Vec::new();
     }
-    // SAFETY: the decoder initialized the first `wrote` bytes (`wrote <= outlen <= capacity`).
-    unsafe { bun_core::vec::commit_spare(&mut to, wrote) };
     to
 }
 

@@ -58,6 +58,8 @@ struct Links {
     listeners_to_remove: RefCell<Ordered<ListenerToRemove, 1>>,
     algorithms: RefCell<Ordered<Algorithm, 0>>,
     is_dependent: Cell<bool>,
+    /// Another thread has aborted it, and a task is to do so here.
+    is_in_backlog: Cell<bool>,
     /// Each with the id of this signal among its `dependents`.
     sources: RefCell<Vec<(Weak<AbortSignal>, u64)>>,
     live_sources: Cell<usize>,
@@ -266,8 +268,8 @@ impl AbortSignal {
         if let Some(reason) = reason {
             js::set_reason(object, heap, reason);
         }
-        if js_threads::enabled() && self.aborted() {
-            across_threads::publish(heap, object, self.reason(heap));
+        if js_threads::enabled() {
+            across_threads::did_create_object(heap, self, object);
         }
         self.did_gain_observer();
         object
@@ -291,7 +293,7 @@ impl AbortSignal {
         if self.has_listener() && (is_pending || links.live_sources.get() > 0) {
             return true;
         }
-        links.timeout.borrow().is_some()
+        (links.timeout.borrow().is_some() || links.is_in_backlog.get())
             && (is_pending
                 || self.has_listener()
                 || !links.listeners_to_remove.borrow().is_empty()

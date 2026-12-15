@@ -1,4 +1,6 @@
 # Where a compiled test run differs from `bun test` in the identity of mocked modules. See harness/module-identity.ts.
+# What resetModules() makes load again runs from source in the interpreter, and the run says so. In a `reset` case with a `needless notice` the answer is right, and that is what was said.
+# `other:kept.again` below: a file that a preload has loaded is mocked, and a module above it, loaded again after resetModules(), is kept on globalThis. Once the test file with the mock has ended, the module reads the real file. Under `bun test` it goes on reading the mock.
 held | rerun-each-without-mock barrel-without-body collected cold | silent | late.run2:first | 14
 held | rerun-each-without-mock barrel-without-body collected warm | silent | late.run2:first | 14
 held | rerun-each-without-mock barrel-without-body kept cold | silent | late.run2:first | 14

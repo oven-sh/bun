@@ -1130,7 +1130,7 @@ impl PackageInstaller<'_> {
         }
 
         for dep_id in deferred {
-            tree.binaries.add(dep_id, &ctx).unwrap_or_oom();
+            tree.binaries.add(dep_id, &ctx);
         }
     }
 
@@ -1145,7 +1145,7 @@ impl PackageInstaller<'_> {
                 direct_packages: &self.direct_packages,
             };
             let tree = &mut self.trees[self.node_modules.tree_id as usize];
-            tree.binaries.add(dep_id, &ctx).unwrap_or_oom();
+            tree.binaries.add(dep_id, &ctx);
         }
     }
 
@@ -1185,7 +1185,7 @@ impl PackageInstaller<'_> {
         let mut queued = false;
         for tree in self.trees.iter_mut() {
             for dep_id in core::mem::take(&mut tree.bins_after_scripts) {
-                tree.binaries.add(dep_id, &ctx).unwrap_or_oom();
+                tree.binaries.add(dep_id, &ctx);
                 queued = true;
             }
         }
@@ -2820,13 +2820,9 @@ impl PackageInstaller<'_> {
                         }
                         let dependencies = manager.lockfile.buffers.dependencies.as_slice();
                         let name_hash = dependencies[dependency_id as usize].name_hash;
-                        let entry = (self.summary.packages_with_blocked_scripts)
-                            .get_or_put(name_hash as TruncatedPackageNameHash)
-                            .unwrap_or_oom();
-                        if !entry.found_existing {
-                            *entry.value_ptr = 0;
-                        }
-                        *entry.value_ptr += count;
+                        *(self.summary.packages_with_blocked_scripts)
+                            .entry(name_hash as TruncatedPackageNameHash)
+                            .or_default() += count;
                     }
                 }
 
@@ -3017,8 +3013,7 @@ impl PackageInstaller<'_> {
             lockfile
                 .trusted_dependencies
                 .get_or_insert_with(Default::default)
-                .put(trusted_name_hash, Box::<[u8]>::from(trusted_name))
-                .unwrap_or_oom();
+                .put(trusted_name_hash, Box::<[u8]>::from(trusted_name));
         }
     }
 

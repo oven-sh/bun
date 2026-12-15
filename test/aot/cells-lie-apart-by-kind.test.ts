@@ -98,6 +98,10 @@ testHere("an address that held cells of one kind holds cells of no other kind", 
       strings: i => "text " + i + "!",
       numbers: i => new Number(i + 0.5),
       functions: i => () => i,
+      typedArrays: () => new Uint8Array(1),
+      maps: () => new Map(),
+      hashers: i => new Bun.SHA512().update("input " + i),
+      headers: () => new Headers(),
       largeBigInts: i => 1n << BigInt(200_000 + i % 64),
     };
     const size = 16384;

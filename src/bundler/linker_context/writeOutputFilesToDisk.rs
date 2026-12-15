@@ -248,12 +248,7 @@ pub(crate) fn write_output_files_to_disk(
 
         match chunk.content.sourcemap(c.options.source_maps) {
             tag @ (SourceMapOption::External | SourceMapOption::Linked) => {
-                let output_source_map = output
-                    .source_map
-                    .finalize(&code_result.shifts)
-                    .unwrap_or_else(|_| {
-                        panic!("Failed to allocate memory for external source map")
-                    });
+                let output_source_map = output.source_map.finalize(&code_result.shifts);
                 let source_map_final_rel_path = strings::concat(&[&chunk.final_rel_path, b".map"]);
 
                 if tag == SourceMapOption::Linked {
@@ -318,12 +313,7 @@ pub(crate) fn write_output_files_to_disk(
                 }));
             }
             SourceMapOption::Inline => {
-                let output_source_map = output
-                    .source_map
-                    .finalize(&code_result.shifts)
-                    .unwrap_or_else(|_| {
-                        panic!("Failed to allocate memory for external source map")
-                    });
+                let output_source_map = output.source_map.finalize(&code_result.shifts);
                 let encode_len = bun_base64::encode_len(&output_source_map);
 
                 let source_map_start = b"//# sourceMappingURL=data:application/json;base64,";

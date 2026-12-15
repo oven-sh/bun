@@ -440,20 +440,14 @@ fn compute_simple_selector_specificity<'bump, Impl: BunSelectorImpl<'bump>>(
             }
             specificity.add(Specificity::from_u32(max));
         }
-        C::Negation(_) | C::Is(_) | C::Any { .. } => {
+        C::Negation(selectors) | C::Is(selectors) | C::Any { selectors, .. } => {
             // https://drafts.csswg.org/selectors/#specificity-rules:
             //
             //     The specificity of an :is() pseudo-class is replaced by the
             //     specificity of the most specific complex selector in its
             //     selector list argument.
-            let list: &[GenericSelector<Impl>] = match simple_selector {
-                C::Negation(list) => list,
-                C::Is(list) => list,
-                C::Any { selectors, .. } => selectors,
-                _ => unreachable!(),
-            };
             let mut max: u32 = 0;
-            for selector in list {
+            for selector in selectors {
                 max = selector.specificity().max(max);
             }
             specificity.add(Specificity::from_u32(max));
@@ -1390,17 +1384,15 @@ impl<'a> SelectorParser<'a> {
         &mut self,
         loc: css::SourceLocation,
         name: &'bump [u8],
-    ) -> CResult<'bump, PseudoElement<'bump>> {
-        let pseudo_element = lookup_pseudo_element(name).unwrap_or_else(|| {
+    ) -> PseudoElement<'bump> {
+        lookup_pseudo_element(name).unwrap_or_else(|| {
             if !strings::starts_with_char(name, b'-') {
                 self.options.warn(&loc.new_custom_error(
                     SelectorParseErrorKind::UnsupportedPseudoClassOrElement(name),
                 ));
             }
             PseudoElement::Custom { name }
-        });
-
-        Ok(pseudo_element)
+        })
     }
 }
 
@@ -3278,7 +3270,7 @@ pub(crate) fn parse_one_simple_selector<'bump, Impl: BunSelectorImpl<'bump>>(
                         parser.parse_functional_pseudo_element(name, i)
                     })?
                 } else {
-                    parser.parse_pseudo_element(location, name)?
+                    parser.parse_pseudo_element(location, name)
                 };
 
                 if state.contains(SelectorParsingState::AFTER_ELEMENT_BACKED)

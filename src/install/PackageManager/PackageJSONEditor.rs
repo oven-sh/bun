@@ -1,4 +1,4 @@
-use bun_collections::{StringArrayHashMap, VecExt};
+use bun_collections::{MapEntry, StringArrayHashMap, VecExt};
 
 use bun_ast as js_ast;
 use bun_ast::{E, Expr, G, StoreRef};
@@ -185,7 +185,7 @@ pub(crate) fn edit_patched_dependencies(
     package_json: &mut Expr,
     patch_key: &[u8],
     patchfile_path: &[u8],
-) -> Result<(), bun_alloc::AllocError> {
+) {
     let arena = &manager.ast_arena;
     // const pkg_to_patch = manager.
     let mut patched_dependencies = E::Object::default();
@@ -209,20 +209,16 @@ pub(crate) fn edit_patched_dependencies(
         bun_ast::Loc::EMPTY,
     );
 
-    patched_dependencies.put(arena, arena_dup(arena, patch_key), patchfile_expr)?;
+    patched_dependencies.put(arena, arena_dup(arena, patch_key), patchfile_expr);
 
     package_json.data.e_object_mut().unwrap().put(
         arena,
         b"patchedDependencies",
         Expr::init(patched_dependencies, bun_ast::Loc::EMPTY),
-    )?;
-    Ok(())
+    );
 }
 
-pub fn edit_trusted_dependencies(
-    package_json: &mut Expr,
-    names_to_add: &mut [Box<[u8]>],
-) -> Result<(), bun_alloc::AllocError> {
+pub fn edit_trusted_dependencies(package_json: &mut Expr, names_to_add: &mut [Box<[u8]>]) {
     let mut len = names_to_add.len();
 
     let query = package_json.as_property(TRUSTED_DEPENDENCIES_STRING);
@@ -292,7 +288,6 @@ pub fn edit_trusted_dependencies(
             bun_ast::Loc::EMPTY,
         );
     }
-    Ok(())
 }
 
 /// When `bun update` is called without package names, all dependencies are updated.
@@ -302,7 +297,7 @@ pub(crate) fn edit_update_no_args(
     manager: &mut PackageManager,
     current_package_json: &mut Expr,
     options: EditOptions,
-) -> Result<bool, bun_alloc::AllocError> {
+) -> bool {
     edit_update_entries(
         &manager.lockfile,
         &manager.ast_arena,
@@ -316,12 +311,13 @@ pub(crate) fn edit_update_no_args(
 }
 
 /// `bun update <name>`: entries declared as `<key>: npm:<name>@…` move like every entry of a bare update does.
+#[must_use]
 fn edit_update_aliases_of_requests(
     manager: &mut PackageManager,
     updates: &[UpdateRequest],
     current_package_json: &mut Expr,
     options: EditOptions,
-) -> Result<bool, bun_alloc::AllocError> {
+) -> bool {
     let is_request = |name: &[u8]| updates.iter().any(|r| r.is_aliased() && r.name == name);
     let is_alias_of_request = |key: &[u8], literal: &[u8]| {
         split_npm_alias(literal).is_some_and(|(alias, _)| is_request(&alias[b"npm:".len()..]))
@@ -367,7 +363,7 @@ pub(crate) fn edit_update_entries(
     current_package_json: &mut Expr,
     options: EditOptions,
     selected: &dyn Fn(&[u8], &[u8]) -> bool,
-) -> Result<bool, bun_alloc::AllocError> {
+) -> bool {
     // using data store is going to result in undefined memory issues as
     // the store is cleared in some workspace situations. the solution
     // is to always avoid the store
@@ -396,17 +392,13 @@ pub(crate) fn edit_update_entries(
                 {
                     continue;
                 }
-                let entry = updating_packages.get_or_put(key_str)?;
-
                 // The first of `dependency_groups` wins, as when picking the installed version.
-                if entry.found_existing {
-                    continue;
-                }
-
-                *entry.value_ptr = PackageUpdateInfo {
-                    original_version_literal: Box::from(version_literal),
-                    ..Default::default()
-                };
+                updating_packages
+                    .entry_ref(key_str)
+                    .or_insert_with(|| PackageUpdateInfo {
+                        original_version_literal: Box::from(version_literal),
+                        ..Default::default()
+                    });
             }
             continue;
         }
@@ -498,7 +490,7 @@ pub(crate) fn edit_update_entries(
             ));
         }
     }
-    Ok(changed)
+    changed
 }
 
 /// Calls `f(catalog_name, entries_object)` for each catalog in the root
@@ -655,7 +647,8 @@ pub(crate) fn steer_used_catalogs_to_latest(
                     &mut string_buf,
                     strings::trim(catalog_name, &strings::WHITESPACE_CHARS),
                     name,
-                )
+                );
+                Ok(())
             })?;
         }
     }
@@ -664,14 +657,12 @@ pub(crate) fn steer_used_catalogs_to_latest(
 
 /// Runs on the loaded lockfile, before the differ, so that the summary can print a catalog entry's
 /// change as an update.
-pub(crate) fn record_catalog_originals(
-    manager: &mut PackageManager,
-) -> Result<(), bun_alloc::AllocError> {
+pub(crate) fn record_catalog_originals(manager: &mut PackageManager) {
     let infos: &[CatalogUpdateInfo] = &manager.updating_catalogs;
     if infos.is_empty() {
-        return Ok(());
+        return;
     }
-    let by_name = CatalogInfoIndex::init(infos)?;
+    let by_name = CatalogInfoIndex::init(infos);
     let lockfile: &Lockfile = &manager.lockfile;
     let updating_packages = &mut manager.updating_packages;
     let string_buf = lockfile.buffers.string_bytes.as_slice();
@@ -695,19 +686,16 @@ pub(crate) fn record_catalog_originals(
             continue;
         };
         let key = PackageUpdateInfo::catalog_row_key(dep_name, catalog_name);
-        let entry = updating_packages.get_or_put(&key)?;
-        if entry.found_existing {
+        let MapEntry::Vacant(entry) = updating_packages.entry_ref(&key) else {
             continue;
-        }
-        *entry.value_ptr = PackageUpdateInfo {
-            original_version_literal: info.original_version_literal.clone(),
-            ..Default::default()
         };
         entry
-            .value_ptr
+            .insert(PackageUpdateInfo {
+                original_version_literal: info.original_version_literal.clone(),
+                ..Default::default()
+            })
             .set_original_version(resolution.npm().version, string_buf);
     }
-    Ok(())
 }
 
 /// Writes the literal that each recorded catalog entry resolved to into the root AST. Returns true
@@ -723,7 +711,7 @@ pub(crate) fn edit_catalogs_after_update(
     if infos.is_empty() {
         return Ok(false);
     }
-    let index = CatalogInfoIndex::init(&infos)?;
+    let index = CatalogInfoIndex::init(&infos);
     resolve_catalog_literals(
         &manager.lockfile,
         &mut infos,
@@ -769,12 +757,12 @@ pub(crate) fn edit_catalogs_after_update(
 struct CatalogInfoIndex(StringArrayHashMap<Vec<usize>>);
 
 impl CatalogInfoIndex {
-    fn init(infos: &[CatalogUpdateInfo]) -> Result<CatalogInfoIndex, bun_alloc::AllocError> {
+    fn init(infos: &[CatalogUpdateInfo]) -> CatalogInfoIndex {
         let mut map = StringArrayHashMap::<Vec<usize>>::with_capacity(infos.len());
         for (i, info) in infos.iter().enumerate() {
-            map.get_or_put(&info.dep_name)?.value_ptr.push(i);
+            map.entry_ref(&info.dep_name).or_default().push(i);
         }
-        Ok(CatalogInfoIndex(map))
+        CatalogInfoIndex(map)
     }
 
     /// An entry spelled exactly like `catalog_name` wins over the `catalog:` / `catalog:default` equivalence.
@@ -962,7 +950,7 @@ pub(crate) fn edit(
     current_package_json: &mut Expr,
     dependency_list: DependencyGroup,
     options: EditOptions,
-) -> Result<bool, bun_alloc::AllocError> {
+) -> bool {
     // using data store is going to result in undefined memory issues as
     // the store is cleared in some workspace situations. the solution
     // is to always avoid the store
@@ -987,7 +975,7 @@ pub(crate) fn edit(
         }
     }
     let mut changed = manager.subcommand == Subcommand::Update
-        && edit_update_aliases_of_requests(manager, &**updates, current_package_json, options)?;
+        && edit_update_aliases_of_requests(manager, &**updates, current_package_json, options);
 
     // `arena` is a disjoint-field borrow held across the `&mut manager.updating_packages` accesses below.
     let arena = &manager.ast_arena;
@@ -1140,18 +1128,17 @@ pub(crate) fn edit(
                                                 // `manager.updating_packages` mutably.
                                                 let version_literal_owned =
                                                     Box::<[u8]>::from(version_literal);
-                                                let entry =
-                                                    manager.updating_packages.get_or_put(name)?;
-
                                                 // first come, first serve
-                                                if entry.found_existing {
+                                                let MapEntry::Vacant(entry) =
+                                                    manager.updating_packages.entry_ref(name)
+                                                else {
                                                     break 'add_packages_to_update;
-                                                }
+                                                };
 
-                                                *entry.value_ptr = PackageUpdateInfo {
+                                                entry.insert(PackageUpdateInfo {
                                                     original_version_literal: version_literal_owned,
                                                     ..Default::default()
-                                                };
+                                                });
                                             }
                                         }
                                         if !only_add_missing {
@@ -1567,7 +1554,7 @@ pub(crate) fn edit(
             other.data = slot.data;
         }
     }
-    Ok(changed)
+    changed
 }
 
 const TRUSTED_DEPENDENCIES_STRING: &[u8] = b"trustedDependencies";

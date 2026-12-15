@@ -376,7 +376,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         self.written_of_mapped_member(
             mapped,
             |queries, _| match queries.c.synthetic_origin(mapped, prop) {
-                Some(origin) => queries.written_of_source(origin),
+                Some((origin, _)) => queries.written_of_source(origin),
                 None => WrittenType::Unwritten,
             },
             |queries| queries.type_without_optional_undefined(prop, outer),

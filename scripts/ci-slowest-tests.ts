@@ -147,8 +147,12 @@ export async function fetchLog(
     writeFileSync(partial, log);
     renameSync(partial, path);
   } catch (error) {
-    rmSync(partial, { force: true });
     console.error(`  failed to cache ${path}: ${(error as Error).message}`);
+    try {
+      rmSync(partial, { force: true });
+    } catch {
+      // No run reads a partial file, so one that stays does no harm.
+    }
   }
   return log;
 }

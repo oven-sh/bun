@@ -280,7 +280,7 @@ describe("scripts/ci-slowest-tests.ts fetchLog", () => {
       deadlineMs = 180_000,
       files = {},
       cacheDir = "",
-    }: { deadlineMs?: number; files?: Record<string, string>; cacheDir?: string } = {},
+    }: { deadlineMs?: number; files?: Parameters<typeof tempDir>[1]; cacheDir?: string } = {},
   ) {
     let requests = 0;
     const server = createServer(socket => {
@@ -317,7 +317,9 @@ describe("scripts/ci-slowest-tests.ts fetchLog", () => {
         waitedMs: Date.now() - start,
         waits: lines,
         cached: Object.fromEntries(
-          (existsSync(cache) ? readdirSync(cache) : []).map(name => [name, readFileSync(join(cache, name), "utf8")]),
+          (existsSync(cache) ? readdirSync(cache, { withFileTypes: true }) : [])
+            .filter(entry => entry.isFile())
+            .map(entry => [entry.name, readFileSync(join(cache, entry.name), "utf8")]),
         ),
       };
     } finally {
@@ -426,12 +428,24 @@ describe("scripts/ci-slowest-tests.ts fetchLog", () => {
     });
   });
 
-  test("a cache that cannot be written costs a warning, not the log", async () => {
-    expect(await download([theLog], { cacheDir: "no-such-folder" })).toEqual({
+  test.each<[string, Parameters<typeof download>[1], RegExp]>([
+    [
+      "a cache that cannot be written",
+      { cacheDir: "no-such-folder" },
+      /^  failed to cache <cache>[\\/]a\.log: ENOENT\b/,
+    ],
+    [
+      // A folder is where the log is written first, so the write fails, and so does the removal of what it left.
+      "a cache write that cannot be undone",
+      { files: { [`a.log.${process.pid}.partial`]: { "in-the-way": "" } } },
+      /^  failed to cache <cache>[\\/]a\.log: E[A-Z]+\b/,
+    ],
+  ])("%s costs a warning, not the log", async (_, options, warning) => {
+    expect(await download([theLog], options)).toEqual({
       log: "the log",
       requests: 1,
       waitedMs: 0,
-      waits: [expect.stringMatching(/^  failed to cache <cache>[\\/]a\.log: ENOENT\b/)],
+      waits: [expect.stringMatching(warning)],
       cached: {},
     });
   });

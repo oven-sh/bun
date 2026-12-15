@@ -2135,6 +2135,7 @@ impl<'f, 's> Binder<'f, 's> {
                 && b.symbols[local.idx()].flags.intersects(SymFlags::VALUE)
             {
                 cold_path();
+                self.has_signature_that_names_a_local.set(true);
                 return Some(SymbolId::NONE);
             }
             // `meaning&ast.SymbolFlagsType`: a class's or interface's type parameter shares one

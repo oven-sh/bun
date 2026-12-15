@@ -606,6 +606,8 @@ impl<'p, 's> Checker<'p, 's> {
         self.last_call_outcome = CallOutcome::Chosen;
         self.resolutions_with_unused_result += u32::from(is_assigned);
         let cycles = self.cycles;
+        let (start, end) = (self.hir(file)[call].pos, self.hir(file)[call].end);
+        let outer_call = self.types().enter_call(CallSpan { file, start, end });
         let resolved = self.resolve_signature(file, call);
         // `resolveUntypedCall`
         let is_untyped_in_cycle =
@@ -621,6 +623,7 @@ impl<'p, 's> Checker<'p, 's> {
             self.calls_with_own_instantiation.push((file, call));
         }
         let resolved = self.with_return_type_of_call(file, call, resolved);
+        self.types().leave_call(outer_call);
         self.calls_with_own_instantiation.truncate(marked);
         self.pop_resolved_meanwhile();
         // `getResolvedSignature`: `links.resolvedSignature != c.resolvingSignature`, "this inner
@@ -3251,6 +3254,7 @@ impl<'p, 's> Checker<'p, 's> {
             context: None,
         });
         let outer = self.suspend_recheck();
+        self.reset_instantiation_count();
         let ty = self.check_expression_again(file, e);
         self.end_recheck(outer);
         self.inference_contexts.pop();

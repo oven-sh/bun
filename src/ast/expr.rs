@@ -1500,12 +1500,6 @@ impl Data {
     /// Panics if not an object — callers gate with `is_object()` /
     /// `is_e_object()` first.
     #[inline]
-    pub fn as_e_object(&self) -> StoreRef<E::Object> {
-        self.e_object()
-            .expect("ExprData::as_e_object on non-object")
-    }
-    /// Mutable counterpart of `as_e_object()`; panics if not an object.
-    #[inline]
     pub fn as_e_object_mut(&mut self) -> &mut E::Object {
         self.e_object_mut()
             .expect("ExprData::as_e_object_mut on non-object")

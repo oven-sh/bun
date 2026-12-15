@@ -1923,10 +1923,10 @@ impl Ordinal {
         debug_assert!(int >= 0);
         Self(int)
     }
+    /// `None` if `int` is zero or negative.
     #[inline]
-    pub const fn from_one_based(int: core::ffi::c_int) -> Self {
-        debug_assert!(int > 0);
-        Self(int - 1)
+    pub const fn try_from_one_based(int: core::ffi::c_int) -> Option<Self> {
+        if int > 0 { Some(Self(int - 1)) } else { None }
     }
     #[inline]
     pub const fn zero_based(self) -> core::ffi::c_int {

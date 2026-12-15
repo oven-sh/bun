@@ -2783,13 +2783,7 @@ impl TestCommand {
             core::sync::atomic::Ordering::Relaxed,
         );
 
-        let node_env_entry = env_loader.map.get_or_put_without_value(b"NODE_ENV")?;
-        if !node_env_entry.found_existing {
-            *node_env_entry.key_ptr = Box::<[u8]>::from(&**node_env_entry.key_ptr);
-            *node_env_entry.value_ptr = DotEnv::HashTableValue {
-                value: Box::<[u8]>::from(b"test" as &[u8]),
-            };
-        }
+        env_loader.map.put_default(b"NODE_ENV", b"test")?;
 
         vm.transpiler.with_mut(|t| t.configure_defines())?;
         if run_compiled::is_requested(ctx) {

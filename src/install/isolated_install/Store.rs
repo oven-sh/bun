@@ -55,12 +55,6 @@ impl<T> core::hash::Hash for NewId<T> {
         self.0.hash(state);
     }
 }
-impl<T> Default for NewId<T> {
-    // Pick the sentinel so accidental use trips the debug_assert in `get()`.
-    fn default() -> Self {
-        Self::INVALID
-    }
-}
 impl<T> fmt::Debug for NewId<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.0 == Self::MAX {

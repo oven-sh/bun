@@ -175,6 +175,8 @@ struct ProcessSlot {
     start_time: Instant,
     /// Set together with `status` when the exit arrives.
     end_time: Option<Instant>,
+    /// Counted out of `remaining_scripts`.
+    finished: bool,
 }
 
 pub(crate) struct ProcessHandle<'a> {
@@ -186,9 +188,6 @@ pub(crate) struct ProcessHandle<'a> {
 
     process: Option<ProcessSlot>,
     options: SpawnOptions<'static>,
-
-    /// Counted out of `remaining_scripts`.
-    finished: bool,
 }
 
 impl<'a> ProcessHandle<'a> {
@@ -241,6 +240,7 @@ impl<'a> ProcessHandle<'a> {
             status: Status::Running,
             start_time,
             end_time: None,
+            finished: false,
         });
         let self_ptr = std::ptr::from_mut::<Self>(self);
         let process = &self.process.as_ref().unwrap().process;
@@ -333,11 +333,13 @@ impl<'a> State<'a> {
 
     fn maybe_finish(&mut self, index: usize) -> Result<(), Error> {
         let handle = &mut self.handles[index];
-        let exited = matches!(&handle.process, Some(p) if !matches!(p.status, Status::Running));
-        if handle.finished || !exited {
+        let Some(slot) = &mut handle.process else {
+            return Ok(());
+        };
+        if slot.finished || matches!(slot.status, Status::Running) {
             return Ok(());
         }
-        handle.finished = true;
+        slot.finished = true;
         self.remaining_scripts -= 1;
 
         // Aborted runs finish on exit alone; their pending output is dropped.
@@ -354,7 +356,6 @@ impl<'a> State<'a> {
         let writer = Output::error_writer();
         self.shared.write_prefix(handle.config, writer)?;
 
-        let slot = handle.process.as_ref().unwrap();
         match &slot.status {
             Status::Exited(exited) => {
                 if exited.code != 0 {
@@ -938,7 +939,6 @@ pub(crate) fn run(ctx: &mut Command::ContextData) -> Result<core::convert::Infal
             stdout_reader: PipeReader::new(&shared, config, Destination::Stdout),
             stderr_reader: PipeReader::new(&shared, config, Destination::Stderr),
             process: None,
-            finished: false,
             options: SpawnOptions {
                 stdin: spawn::Stdio::Ignore,
                 stdout: spawn::Stdio::Buffer,

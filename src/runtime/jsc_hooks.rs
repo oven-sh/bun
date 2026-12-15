@@ -2175,16 +2175,15 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                 }
 
                 // disable_transpiling: return raw source.
-                if disable_transpilying {
-                    let source_code = match args.flags {
-                        FetchFlags::PrintSource => bun_core::String::clone_utf8(&source.contents),
-                        FetchFlags::Transpile => unreachable!(),
-                    };
-                    return Ok(ResolvedSource {
-                        source_code,
-                        source_url: input_specifier.create_if_different(path.text),
-                        ..Default::default()
-                    });
+                match args.flags {
+                    FetchFlags::PrintSource => {
+                        return Ok(ResolvedSource {
+                            source_code: bun_core::String::clone_utf8(&source.contents),
+                            source_url: input_specifier.create_if_different(path.text),
+                            ..Default::default()
+                        });
+                    }
+                    FetchFlags::Transpile => {}
                 }
 
                 if matches!(loader, L::Text)

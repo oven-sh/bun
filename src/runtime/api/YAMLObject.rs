@@ -2,6 +2,8 @@ use bun_collections::VecExt;
 use core::ffi::c_void;
 
 use bun_ast::{Expr, expr::Data as ExprData};
+use bun_collections::string_hash_map::EntryRef;
+use bun_collections::zig_hash_map::MapEntry;
 use bun_collections::{HashMap, StringHashMap};
 use bun_core::StackCheck;
 use bun_core::String as BunString;
@@ -111,19 +113,6 @@ pub(crate) struct AnchorAlias {
     anchored: bool,
     used: bool,
     name: AnchorAliasName,
-}
-
-impl Default for AnchorAlias {
-    fn default() -> Self {
-        // Exists only because `HashMap::get_or_put` requires `V: Default` to
-        // fill the freshly-inserted slot; the value is immediately overwritten
-        // by the caller (see `find_anchors_and_aliases`).
-        AnchorAlias {
-            anchored: false,
-            used: false,
-            name: AnchorAliasName::Root,
-        }
-    }
 }
 
 impl AnchorAlias {
@@ -256,18 +245,19 @@ impl<'a> Stringifier<'a> {
 
         debug_assert!(unwrapped.is_object());
 
-        let object_entry = self.known_collections.get_or_put(unwrapped)?;
-        if object_entry.found_existing {
+        let object_entry = self.known_collections.entry(unwrapped);
+        if let MapEntry::Occupied(known) = object_entry {
+            let known = known.into_mut();
             // this will become an alias. increment counters here because
             // now the anchor/alias is confirmed used.
 
-            if object_entry.value_ptr.used {
+            if known.used {
                 return Ok(());
             }
 
-            object_entry.value_ptr.used = true;
+            known.used = true;
 
-            match &mut object_entry.value_ptr.name {
+            match &mut known.name {
                 AnchorAliasName::Root => {
                     // only one possible
                 }
@@ -283,20 +273,19 @@ impl<'a> Stringifier<'a> {
                     } else {
                         b"value"
                     };
-                    let name_entry = self.prop_names.get_or_put(key)?;
-                    if name_entry.found_existing {
-                        *name_entry.value_ptr += 1;
-                    } else {
-                        *name_entry.value_ptr = 0;
-                    }
-
-                    *counter = *name_entry.value_ptr;
+                    *counter = match self.prop_names.entry_ref(key) {
+                        EntryRef::Occupied(uses) => {
+                            *uses += 1;
+                            *uses
+                        }
+                        EntryRef::Vacant(uses) => *uses.insert(0),
+                    };
                 }
             }
             return Ok(());
         }
 
-        *object_entry.value_ptr = AnchorAlias::init(origin);
+        object_entry.insert(AnchorAlias::init(origin));
         self.known_collection_roots.append(unwrapped);
 
         if unwrapped.is_array() {

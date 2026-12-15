@@ -11,7 +11,7 @@
 use core::ops::ControlFlow;
 use std::io::Write as _;
 
-use bun_collections::{ArrayHashMap, StringArrayHashMap, bit_set::DynamicBitSet};
+use bun_collections::{ArrayHashMap, MapEntry, StringArrayHashMap, bit_set::DynamicBitSet};
 use bun_core::strings;
 
 use super::{
@@ -564,14 +564,11 @@ impl<const SIDE: bake::Side> IncrementalGraph<SIDE> {
             }
         }
 
-        let gop = self.bundled_files.get_or_put(key)?;
-        let file_index = FileIndex::<SIDE>::init(gop.index as u32);
-        let found_existing = gop.found_existing;
-        if !found_existing {
-            *gop.key_ptr = Box::<[u8]>::from(key);
-        }
-        // Note: drop `gop` borrow before pushing to other Vecs / re-borrowing.
-        if !found_existing {
+        let entry = self.bundled_files.entry_ref(key);
+        let file_index = FileIndex::<SIDE>::init(entry.index() as u32);
+        let found_existing = matches!(entry, MapEntry::Occupied(_));
+        if let MapEntry::Vacant(entry) = entry {
+            entry.insert(File::default());
             self.edge_lists.push(EdgeLists::default());
         }
 
@@ -1423,18 +1420,19 @@ impl Graphs {
             Side::Server => bake_graph != bake::Graph::Client,
         });
         let graph = self.as_mut();
-        let gop = graph.bundled_files.get_or_put(abs_path)?;
-        let idx = gop.index;
-        let found_existing = gop.found_existing;
-        if found_existing {
-            if matches!(SIDE, Side::Server) && route == RouteKind::Route {
-                gop.value_ptr.route = RouteKind::Route;
+        let entry = graph.bundled_files.entry_ref(abs_path);
+        let idx = entry.index();
+        let found_existing = matches!(entry, MapEntry::Occupied(_));
+        match entry {
+            MapEntry::Occupied(file) => {
+                if matches!(SIDE, Side::Server) && route == RouteKind::Route {
+                    file.into_mut().route = RouteKind::Route;
+                }
             }
-        } else {
-            *gop.key_ptr = Box::<[u8]>::from(abs_path);
-        }
-        if !found_existing {
-            graph.edge_lists.push(EdgeLists::default());
+            MapEntry::Vacant(file) => {
+                file.insert(File::default());
+                graph.edge_lists.push(EdgeLists::default());
+            }
         }
         graph.ensure_stale_bit_capacity(true)?;
         graph.stale_files.set(idx);
@@ -1476,11 +1474,10 @@ impl<const SIDE: bake::Side> IncrementalGraph<SIDE> {
         abs_path: &[u8],
         kind: FileKind,
     ) -> Result<FileIndex<SIDE>, bun_alloc::AllocError> {
-        let gop = self.bundled_files.get_or_put(abs_path)?;
-        let idx = gop.index;
-        if !gop.found_existing {
-            *gop.key_ptr = Box::<[u8]>::from(abs_path);
-            *gop.value_ptr = match SIDE {
+        let entry = self.bundled_files.entry_ref(abs_path);
+        let idx = entry.index();
+        if let MapEntry::Vacant(entry) = entry {
+            entry.insert(match SIDE {
                 Side::Client => File {
                     kind,
                     content: match kind {
@@ -1495,7 +1492,7 @@ impl<const SIDE: bake::Side> IncrementalGraph<SIDE> {
                     kind,
                     ..Default::default()
                 },
-            };
+            });
             self.edge_lists.push(EdgeLists::default());
             self.ensure_stale_bit_capacity(true)?;
             self.stale_files.set(idx);
@@ -1513,16 +1510,13 @@ impl<const SIDE: bake::Side> IncrementalGraph<SIDE> {
         abs_path: &[u8],
     ) -> Result<(), crate::Error> {
         debug_assert!(matches!(SIDE, Side::Server));
-        let gop = self.bundled_files.get_or_put(abs_path)?;
-        let file_index = FileIndex::<SIDE>::init(gop.index as u32);
-        let found_existing = gop.found_existing;
-        if !found_existing {
-            *gop.key_ptr = Box::<[u8]>::from(abs_path);
-        }
-        *gop.value_ptr = File {
+        let entry = self.bundled_files.entry_ref(abs_path);
+        let file_index = FileIndex::<SIDE>::init(entry.index() as u32);
+        let found_existing = matches!(entry, MapEntry::Occupied(_));
+        entry.insert(File {
             kind: FileKind::Css,
             ..Default::default()
-        };
+        });
         if !found_existing {
             self.edge_lists.push(EdgeLists::default());
         }
@@ -1555,12 +1549,10 @@ impl Graphs {
         let graph = self.as_mut();
         let (idx, parsed_for) = match key {
             InsertFailureKey::AbsPath(abs_path, bake_graph) => {
-                let gop = graph.bundled_files.get_or_put(abs_path)?;
-                if !gop.found_existing {
-                    *gop.key_ptr = Box::<[u8]>::from(abs_path);
-                }
-                let (i, fe) = (gop.index, gop.found_existing);
-                if !fe {
+                let entry = graph.bundled_files.entry_ref(abs_path);
+                let i = entry.index();
+                if let MapEntry::Vacant(entry) = entry {
+                    entry.insert(File::default());
                     graph.edge_lists.push(EdgeLists::default());
                 }
                 (i, Some(bake_graph))
@@ -1607,14 +1599,9 @@ impl Graphs {
                 SerializedFailure::init_from_log(owner, owner_display_name, msgs)
             })?
         };
-        let fail_gop = self.bundling_failures.get_or_put(fail_owner)?;
         self.incremental_result.failures_added.push(failure.clone());
-        if fail_gop.found_existing {
-            self.incremental_result
-                .failures_removed
-                .push(core::mem::replace(fail_gop.value_ptr, failure));
-        } else {
-            *fail_gop.value_ptr = failure;
+        if let Some(replaced) = self.bundling_failures.insert(fail_owner, failure) {
+            self.incremental_result.failures_removed.push(replaced);
         }
         Ok(())
     }

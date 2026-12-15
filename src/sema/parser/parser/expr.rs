@@ -2858,7 +2858,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             self.next();
             let value = self.assignment_expression();
             let pos = self.first_operand_pos(value);
-            return self.s.props.push(Prop {
+            return self.push_property(Prop {
                 kind: PropKind::Spread,
                 key: PropKey::None,
                 name_kind: NameKind::Identifier,
@@ -3021,6 +3021,11 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         if self.options.language.is_javascript() && is_function {
             self.check_js_object_method(&prop, modifiers);
         }
+        self.push_property(prop);
+    }
+
+    #[inline(always)]
+    fn push_property(&mut self, prop: Prop) {
         let prop = match self.reads_jsdoc() {
             true => self.property_jsdoc(prop),
             false => prop,

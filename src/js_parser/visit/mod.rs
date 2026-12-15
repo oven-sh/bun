@@ -1608,6 +1608,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 let mut var_decls: ListManaged<'a, G::Decl> = ListManaged::new_in(p.arena);
                 let mut non_fn_stmts: ListManaged<'a, Stmt> = ListManaged::new_in(p.arena);
                 let mut fn_stmts: HashMap<Ref, (bool, u32)> = HashMap::default();
+                let mut copies: ListManaged<'a, G::Decl> = ListManaged::new_in(p.arena);
 
                 for stmt in before.iter().copied() {
                     match stmt.data {
@@ -1637,27 +1638,32 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             }
 
                             let gpe = fn_stmts.get_or_put(name_ref).expect("oom");
-                            let (mut is_hoisted_alone, mut index) = *gpe.value_ptr;
+                            let (mut is_made_hoisted, mut index) = *gpe.value_ptr;
                             if !gpe.found_existing {
                                 let hoisted_ref = p
                                     .hoisted_ref_for_sloppy_mode_block_fn
                                     .get(&name_ref)
                                     .copied();
                                 // The variable in the block is renamed, and the function would take its new name.
-                                is_hoisted_alone = hoisted_ref.is_some()
-                                    && p.options.features.minify_keep_names
-                                    && p.symbols[name_ref.inner_index() as usize]
-                                        .use_count_estimate
-                                        == 0;
-                                let decls = if is_hoisted_alone {
+                                let is_used = p.symbols[name_ref.inner_index() as usize]
+                                    .use_count_estimate
+                                    > 0;
+                                is_made_hoisted = p.options.features.minify_keep_names
+                                    && hoisted_ref.is_some_and(|it| {
+                                        // Inside a `with`, the hoisted name may belong to its object.
+                                        !is_used
+                                            || !p.symbols[it.inner_index() as usize]
+                                                .must_not_be_renamed()
+                                    });
+                                let decls = if is_made_hoisted {
                                     &mut var_decls
                                 } else {
                                     &mut let_decls
                                 };
                                 index = u32::try_from(decls.len()).expect("int cast");
-                                *gpe.value_ptr = (is_hoisted_alone, index);
+                                *gpe.value_ptr = (is_made_hoisted, index);
                                 let declared = match hoisted_ref {
-                                    Some(hoisted_ref) if is_hoisted_alone => hoisted_ref,
+                                    Some(hoisted_ref) if is_made_hoisted => hoisted_ref,
                                     _ => name_ref,
                                 };
                                 decls.push(G::Decl {
@@ -1666,8 +1672,23 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 });
 
                                 // Also write the function to the hoisted sibling symbol if applicable
-                                if is_hoisted_alone {
+                                if is_made_hoisted {
                                     p.record_scope_use(declared);
+                                    if is_used {
+                                        p.record_usage(declared);
+                                        let value = p.new_expr(
+                                            E::Identifier {
+                                                ref_: declared,
+                                                ..Default::default()
+                                            },
+                                            name.loc,
+                                        );
+                                        copies.push(G::Decl {
+                                            binding: p
+                                                .b(B::Identifier { r#ref: name_ref }, name.loc),
+                                            value: Some(value),
+                                        });
+                                    }
                                 } else if let Some(hoisted_ref) = hoisted_ref {
                                     p.record_usage(name_ref);
                                     p.record_scope_use(hoisted_ref);
@@ -1689,7 +1710,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             // The last function statement for a given symbol wins
                             data.func.name = None;
                             let value = p.new_expr(E::Function { func: data.func }, stmt.loc);
-                            let decls = if is_hoisted_alone {
+                            let decls = if is_made_hoisted {
                                 &mut var_decls
                             } else {
                                 &mut let_decls
@@ -1706,6 +1727,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 before.reserve(
                     usize::from(let_decls.len() > 0)
                         + usize::from(var_decls.len() > 0)
+                        + usize::from(copies.len() > 0)
                         + non_fn_stmts.len(),
                 );
 
@@ -1741,6 +1763,19 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             loc,
                         ));
                     }
+                }
+
+                if copies.len() > 0 {
+                    let decls = G::DeclList::from_bump_vec(copies);
+                    let loc = decls.at(0).value.unwrap().loc;
+                    before.push(p.s(
+                        S::Local {
+                            kind: LocalKind::KLet,
+                            decls,
+                            ..Default::default()
+                        },
+                        loc,
+                    ));
                 }
 
                 before.extend_from_slice(&non_fn_stmts);

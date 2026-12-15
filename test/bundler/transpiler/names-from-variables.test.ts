@@ -47,11 +47,21 @@ if (1) { function f() {} }
 if (1) { function twice() { return 1; } function twice() { return 2; } }
 if (1) { function called() { return 3; } globalThis.answer = called(); }
 function inFunction() { if (1) { function g() {} } return g.name; }
+if (1) { function own() { return own; } }
+if (1) { function replaced() { return 4; } replaced = () => 5; globalThis.inner = replaced(); }
+const perTurn = [];
+for (const turn of [0, 1]) { function made() { return turn; } perTurn.push(() => made()); }
 console.log(f.name, twice.name, twice(), globalThis.answer, inFunction());
+console.log(called.name, own.name, own() === own, replaced.name, replaced(), globalThis.inner);
+console.log(made.name, perTurn.map(it => it()).join());
 `,
     });
     const built = await run(String(dir), "build", "--target=bun", ...flags, "main.js", "--outfile=out.js");
     expect(built.exitCode, built.stderr).toBe(0);
-    expect(await run(String(dir), "out.js")).toEqual({ stdout: "f twice 2 3 g\n", stderr: "", exitCode: 0 });
+    expect(await run(String(dir), "out.js")).toEqual({
+      stdout: "f twice 2 3 g\ncalled own true replaced 4 5\nmade 0,1\n",
+      stderr: "",
+      exitCode: 0,
+    });
   },
 );

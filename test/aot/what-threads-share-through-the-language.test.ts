@@ -451,6 +451,13 @@ inBothModes("it is found to be shared", flags => {
       const first = generator.next(); // shared
       new Thread(() => resolve(true)).join();
       console.log((await first).value);`,
+    "a step of an untracked async generator before the first thread": `
+      const { promise, resolve } = Promise.withResolvers();
+      async function* later() { yield await promise; }
+      const generator = ${unknown("later()")};
+      const first = generator.next(); // shared
+      new Thread(() => resolve(true)).join();
+      console.log((await first).value);`,
     "what a getter of `then` hands over during asyncJoin()": `
       let current, handed;
       const result = { get then() { handed = current; } };

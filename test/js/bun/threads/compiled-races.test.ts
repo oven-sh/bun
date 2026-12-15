@@ -1588,6 +1588,41 @@ test("a function is used as a key while another thread changes Object.prototype"
   await expectCompiledRaceToPrint({ "main.mjs": text }, "0,0,0\n");
 }, 120_000);
 
+test("no next() is lost beside a step of an untracked async generator from before the first thread", async () => {
+  const text = `
+    const count = ${isDebug || isASAN ? 500 : 10_000};
+    const arrived = new Int32Array(count), answers = new Int32Array(2), gates = [], generators = [];
+    async function* later(gate) { await gate; yield 1; yield 2; }
+    /** @param {AsyncGenerator<number>} generator */
+    async function consume(generator) {
+      const { value } = await generator.next();
+      Atomics.add(answers, 0, +(value === 1));
+    }
+    for (let i = 0; i < count; i++) {
+      generators.push(later(new Promise(resolve => void gates.push(resolve))));
+      consume(new CustomEvent("", { detail: generators[i] }).detail);
+    }
+    async function inStep(act) {
+      for (let i = 0; i < count; i++) {
+        Atomics.add(arrived, i, 1);
+        for (let spins = 0; spins < 20000 && Atomics.load(arrived, i) < 2; spins++);
+        act(i);
+        for (let jobs = 0; jobs < 4; jobs++) await null;
+      }
+    }
+    const threads = [
+      new Thread(inStep, i => gates[i]()),
+      new Thread(inStep, i => {
+        for (let delay = (i * 7) & 4095; delay--; ) Atomics.load(arrived, i);
+        generators[i].next().then(({ value }) => Atomics.add(answers, 1, +(value === 2)));
+      }),
+    ];
+    for (const thread of threads) thread.join();
+    console.log(count - answers[0], count - answers[1]);
+  `;
+  expect(await compileAndRun(text)).toEqual({ stdout: "0 0\n", stderr: "", exitCode: 0 });
+}, 120_000);
+
 test("Threads of a node:vm context that share a VM each have their own RegExp.$1", async () => {
   const text = `
     const OtherThread = require("node:vm").runInNewContext("Thread");

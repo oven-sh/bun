@@ -21,8 +21,8 @@ use super::services::is_at_or_below;
 use crate::bun_fs::PathName;
 use crate::bundle_v2::FileMap;
 use crate::options::{
-    AllowUnresolved, BundleOptions, DEFAULT_WILDCARD_PATTERNS, Format, PackagesOption,
-    PathTemplate, PlaceholderField, Target, jsx,
+    AllowUnresolved, BundleOptions, DEFAULT_WILDCARD_PATTERNS, Format, NO_SCRIPT_TO_START,
+    PackagesOption, PathTemplate, PlaceholderField, Target, jsx,
 };
 
 pub(crate) struct OptionsInput<'r, 'i, 'a> {
@@ -503,7 +503,7 @@ fn start_with_first_script(
         !matches!(loader, Loader::Css | Loader::Html)
     };
     let Some(first) = entry_points.iter().position(is_script) else {
-        log.add_error_fmt(None, Loc::EMPTY, format_args!("No output files to bundle"));
+        log.add_error_fmt(None, Loc::EMPTY, format_args!("{NO_SCRIPT_TO_START}"));
         return None;
     };
     entry_points[..=first].rotate_right(1);

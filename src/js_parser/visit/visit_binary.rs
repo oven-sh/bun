@@ -123,6 +123,7 @@ impl BinaryExpressionVisitor {
             .is_some_and(|it| core::ptr::eq(it.as_ptr(), e_ptr));
         let was_anonymous_named_expr =
             e_.op == Op::Code::BinAssign && e_.right.is_anonymous_named();
+        let was_function_or_class = e_.right.is_function_or_class();
         let prev_decorator_class_name = p.decorator_class_name;
 
         // Propagate name for anonymous decorated class expressions in assignments
@@ -688,11 +689,20 @@ impl BinaryExpressionVisitor {
                 // Optionally preserve the name
                 if let ExprData::EIdentifier(ident) = e_.left.data {
                     let name = p.symbols[ident.ref_.inner_index() as usize].original_name;
-                    e_.right =
-                        p.maybe_keep_expr_symbol_name(e_.right, name, was_anonymous_named_expr);
+                    e_.right = p.maybe_keep_expr_symbol_name(e_.right, name, was_function_or_class);
+                }
+            }
+            Op::Code::BinLogicalAndAssign => {
+                if let ExprData::EIdentifier(ident) = e_.left.data {
+                    let name = p.symbols[ident.ref_.inner_index() as usize].original_name;
+                    e_.right = p.maybe_keep_expr_symbol_name(e_.right, name, was_function_or_class);
                 }
             }
             Op::Code::BinNullishCoalescingAssign | Op::Code::BinLogicalOrAssign => {
+                if let ExprData::EIdentifier(ident) = e_.left.data {
+                    let name = p.symbols[ident.ref_.inner_index() as usize].original_name;
+                    e_.right = p.maybe_keep_expr_symbol_name(e_.right, name, was_function_or_class);
+                }
                 // Special case `{}.field ??= value` to minify to `value`
                 // This optimization is specifically to target this pattern in HMR:
                 //    `import.meta.hot.data.etc ??= init()`

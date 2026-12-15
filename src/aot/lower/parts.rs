@@ -353,6 +353,8 @@ pub(super) fn plan_parts(
         && kind_of_source == SourceKind::Program
         && !bound.has_loop_types_that_depend_on_order
         && !modules.has_instances(file)
+        && modules.load_failure(file).is_none()
+        && !modules.is_placeholder(file)
         && matches!(
             modules.kind(file),
             ModuleKind::SourceText | ModuleKind::CommonJs

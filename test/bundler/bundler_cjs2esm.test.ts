@@ -33,6 +33,29 @@ describe("bundler", () => {
       stdout: "foo",
     },
   });
+  for (const exported of ["module.exports", "exports"]) {
+    itBundled(`cjs2esm/ConstantUsedOnceByAssignmentTo-${exported}`, {
+      files: {
+        "/entry.js": /* js */ `
+          import { sum, quick } from "./lib.js";
+          console.log(sum, quick);
+        `,
+        "/lib.js": /* js */ `
+          function add(a, b) { return a + b; }
+          if (add(1, 1) === 2) {
+            const sum = add(1, 2);
+            ${exported}.sum = sum;
+            const quick = add(sum, 1);
+            ${exported}.quick = quick;
+          }
+        `,
+      },
+      minifySyntax: true,
+      run: {
+        stdout: "3 4",
+      },
+    });
+  }
   itBundled("cjs2esm/ImportNamedFromExportStarCJSModuleRef", {
     files: {
       "/entry.js": /* js */ `

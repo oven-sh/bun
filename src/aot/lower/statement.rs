@@ -166,6 +166,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         }
         self.set_position(stmt.start);
         match stmt.kind {
+            _ if self.try_lower_loop_by_case(statement) => {}
             StmtKind::Empty
             | StmtKind::Debugger
             | StmtKind::Directive { .. }
@@ -280,6 +281,13 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 .file
                 .reads_only_what_bun_run_leaves_out_of_empty_if(test)
         {
+            return;
+        }
+        if let Some(answer) = self.find_answer_of_case(test) {
+            let taken = if answer { yes } else { no };
+            if taken.is_some() {
+                self.lower_statement(taken);
+            }
             return;
         }
         let decisions = self.file.decisions();

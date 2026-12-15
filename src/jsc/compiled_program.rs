@@ -50,6 +50,7 @@ unsafe extern "C" {
     /// Not `safe fn`: past the header check it reads a C++ `bool` from the bytes unvalidated.
     fn Bun__AOT__omitsFunctionSource(image: FfiSlice<'_>) -> bool;
     fn Bun__AOT__useNoImageOnThisThread(specifier: FfiSlice<'_>) -> bool;
+    safe fn Bun__AOT__recordWorkerRunFromSource(global: &JSGlobalObject, path: &bun_core::String);
     safe fn Bun__AOT__imageCode() -> Bytes;
     safe fn Bun__AOT__takePagesForTablesOfFirstThread();
     safe fn Bun__isCompiledProgramFile(path: &bun_core::String) -> bool;
@@ -160,9 +161,15 @@ pub extern "C" fn Bun__AOT__resolveWithPlugins(
         _ => return THROWN,
     };
     let mut query_of_found = bun_core::String::EMPTY;
-    let Some(found_without_plugins) =
-        find_without_plugins(global, name, importer, &mut query_of_found)
-    else {
+    let Some(found_without_plugins) = bun_removable_features::call_removable!(
+        FileResolution,
+        ReturnDefault,
+        find_without_plugins,
+        global,
+        name,
+        importer,
+        &mut query_of_found,
+    ) else {
         return ANSWERED;
     };
     *found = bun_core::String::clone_utf8(found_without_plugins.to_utf8().slice());
@@ -172,6 +179,7 @@ pub extern "C" fn Bun__AOT__resolveWithPlugins(
     ANSWERED
 }
 
+#[inline(never)]
 fn find_without_plugins(
     global: &JSGlobalObject,
     name: &bun_core::String,
@@ -213,7 +221,15 @@ pub extern "C" fn Bun__AOT__resolveWithoutPlugins(
     importer: &bun_core::String,
 ) -> bun_core::String {
     let mut query = bun_core::String::EMPTY;
-    match find_without_plugins(global, name, importer, &mut query) {
+    match bun_removable_features::call_removable!(
+        FileResolution,
+        ReturnDefault,
+        find_without_plugins,
+        global,
+        name,
+        importer,
+        &mut query,
+    ) {
         Some(found) => bun_core::String::clone_utf8(found.to_utf8().slice()),
         None => bun_core::String::DEAD,
     }
@@ -1009,8 +1025,15 @@ pub extern "C" fn Bun__AOT__setResolvesForCodeFromDisk(
     global: &JSGlobalObject,
     value: bool,
 ) -> bool {
-    (global.bun_vm().transpiler)
-        .with_mut(|t| core::mem::replace(&mut t.resolver.resolves_for_code_from_disk, value))
+    let transpiler = &global.bun_vm().transpiler;
+    if !value && transpiler.get_if_made().is_none() {
+        return false;
+    }
+    // An executable that allows no code from the disk doesn't come here.
+    bun_removable_features::removable_body!(FileResolution, ReturnDefault, {
+        transpiler
+            .with_mut(|t| core::mem::replace(&mut t.resolver.resolves_for_code_from_disk, value))
+    })
 }
 
 /// BunCompiledModules.cpp
@@ -1074,6 +1097,10 @@ impl Drop for PagesOfThread {
 
 pub(crate) fn did_start_thread() {
     Bun__AOT__didStartThread();
+}
+
+pub(crate) fn record_worker_run_from_source(global: &JSGlobalObject, path: &[u8]) {
+    Bun__AOT__recordWorkerRunFromSource(global, &bun_core::String::clone_utf8(path));
 }
 
 /// On the thread of a Worker that starts from text, before its VM is created. Nothing where this Bun runs nothing but compiled code.

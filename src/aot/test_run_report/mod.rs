@@ -150,8 +150,7 @@ pub(crate) fn say_reloadable_files(es_modules: usize, commonjs_files: usize, com
 #[derive(Default)]
 pub(crate) struct CodeOutsideRun {
     pub files: usize,
-    pub parsed_at_first: usize,
-    pub parsed_later: usize,
+    pub parsed: usize,
     pub import_what_is_sought: usize,
     pub take_from_test_runner: usize,
 }
@@ -159,13 +158,12 @@ pub(crate) struct CodeOutsideRun {
 fn line_of_code_outside_run(asked: usize, counts: &CodeOutsideRun) -> String {
     let CodeOutsideRun {
         files,
-        parsed_at_first,
-        parsed_later,
+        parsed,
         import_what_is_sought,
         take_from_test_runner,
     } = counts;
     format!(
-        "AOT test run | files on disk that the run does not reach {files}, asked about {asked} files of the run | parsed because they write the last word of one {parsed_at_first}, later {parsed_later} | of those parsed {take_from_test_runner} take from the test runner | {import_what_is_sought} take nothing from it and import what is sought"
+        "AOT test run | files on disk that the run does not reach {files}, asked about {asked} files of the run | parsed {parsed} | of those {take_from_test_runner} take from the test runner | {import_what_is_sought} take nothing from it and import what is sought"
     )
 }
 

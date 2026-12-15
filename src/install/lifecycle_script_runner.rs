@@ -820,8 +820,7 @@ impl<'a> LifecycleScriptSubprocess<'a> {
                 {
                     // preinstall
                     if self.current_script_index == 0 {
-                        let previous_step = installer.store.entries.items_step()
-                            [entry_id.get() as usize]
+                        let previous_step = installer.store.entries.items_step()[entry_id]
                             .swap(Step::Binaries as u32, Ordering::Release);
                         debug_assert!(previous_step == Step::RunPreinstall as u32);
                         installer.start_task(entry_id);
@@ -849,8 +848,7 @@ impl<'a> LifecycleScriptSubprocess<'a> {
                 if let Some((entry_id, installer)) =
                     self.ctx.as_ref().and_then(InstallCtx::isolated)
                 {
-                    let previous_step = installer.store.entries.items_step()
-                        [entry_id.get() as usize]
+                    let previous_step = installer.store.entries.items_step()[entry_id]
                         .swap(Step::Done as u32, Ordering::Release);
                     if bun_core::Environment::CI_ASSERT {
                         debug_assert!(self.current_script_index != 0);

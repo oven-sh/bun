@@ -63,6 +63,7 @@ pub(crate) struct FunctionLowering<'f, 'a, 'c, 'p, 's> {
     pub(in crate::lower) loose_loops: Vec<crate::lower::statement::LooseLoop>,
     pub(in crate::lower) self_tail_loop: Option<SelfTailLoop>,
     pub(in crate::lower) suspending_arm: Option<super::super::statement::SuspendingArm>,
+    pub(in crate::lower) known_case: Option<super::super::switch::KnownCase>,
     pub(in crate::lower) check_of_class: Option<CheckOfClass>,
     /// Variables declared by `var type = typeof value` in the statement lists around the current statement, and before it.
     pub(in crate::lower) typeof_variables: smallvec::SmallVec<[TypeofVariable; 4]>,
@@ -118,6 +119,7 @@ impl<'f, 'a, 'c, 'p, 's> FunctionLowering<'f, 'a, 'c, 'p, 's> {
             loose_loops: Vec::new(),
             self_tail_loop: None,
             suspending_arm: None,
+            known_case: None,
             check_of_class: None,
             typeof_variables: smallvec::SmallVec::new(),
             appended_pieces: smallvec::SmallVec::new(),

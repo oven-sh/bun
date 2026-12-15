@@ -40,20 +40,20 @@ function evalScript(name: string, source: string, print: boolean, mayBeTypeScrip
   module.filename = cwd.endsWith(separator) ? cwd + name : cwd + separator + name;
   module.paths = Module._nodeModulePaths(cwd);
 
-  let importFromCwd;
+  const importFromCwd = { __proto__: null };
   const compile = (body: string) =>
     new Script(body, {
       filename: name,
-      importModuleDynamically(specifier, _, attributes) {
-        if (importFromCwd === undefined) {
+      importModuleDynamically(specifier, _, attributes, phase = "evaluation") {
+        if (importFromCwd[phase] === undefined) {
           const importer = new Module(name);
           importer._compile(
-            "module.exports = (specifier, options) => import(specifier, options);",
+            `module.exports = (specifier, options) => import${phase === "evaluation" ? "" : "." + phase}(specifier, options);`,
             `${module.filename}-wrapper`,
           );
-          importFromCwd = importer.exports;
+          importFromCwd[phase] = importer.exports;
         }
-        return importFromCwd(specifier, { with: attributes });
+        return importFromCwd[phase](specifier, { with: attributes });
       },
     });
   const compileScript = (body: string) =>

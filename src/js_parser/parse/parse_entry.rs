@@ -296,6 +296,7 @@ impl Options<'_, '_> {
 
         if pretends_to_be_node() {
             hasher.update(b"node");
+            hasher.update(&[self.module_type as u8]);
         }
 
         if self.ignore_dce_annotations {
@@ -1597,7 +1598,6 @@ impl<'a, 'log> Parser<'a, 'log> {
                             default_name: None,
                             items: bun_ast::StoreSlice::EMPTY,
                             is_single_line: false,
-                            phase_defer: false,
                         },
                         ns_loc,
                     );
@@ -2027,7 +2027,8 @@ impl<'a, 'log> Parser<'a, 'log> {
                         || (p.options.features.commonjs_at_runtime
                             && !p.has_es_module_syntax
                             && !p.has_import_meta
-                            && pretends_to_be_node())
+                            && pretends_to_be_node()
+                            && !p.source.path.text.starts_with(b"data:"))
                         || (!p.options.bundle
                             && p.module_scope().strict_mode
                                 == bun_ast::StrictModeKind::ExplicitStrictMode)
@@ -2347,7 +2348,6 @@ impl<'a, 'log> Parser<'a, 'log> {
                         default_name: None,
                         star_name_loc: bun_ast::Loc::EMPTY,
                         is_single_line: false,
-                        phase_defer: false,
                     },
                     bun_ast::Loc::EMPTY,
                 );
@@ -2620,13 +2620,19 @@ impl<'a, 'log> Parser<'a, 'log> {
             if let Some(record) = import_record {
                 let mut notes = BumpVec::<bun_ast::Data>::new_in(p.arena);
 
+                // `require()` gives the value of the evaluation phase, which is also what a deferred namespace holds.
+                let replacement = match record.phase {
+                    bun_ast::ImportPhase::Evaluation | bun_ast::ImportPhase::Defer => "require",
+                    bun_ast::ImportPhase::Source => "import.source",
+                };
                 notes.push(bun_ast::Data {
                     text: {
                         use std::io::Write;
                         let mut v = Vec::<u8>::new();
                         let _ = write!(
                             &mut v,
-                            "Try require({}) instead",
+                            "Try {}({}) instead",
+                            replacement,
                             bun_core::fmt::QuotedFormatter {
                                 text: record.path.text
                             }

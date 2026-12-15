@@ -820,13 +820,12 @@ pub(crate) fn initialize_mini_store() {
 
 // MOVE_DOWN: identity/sentinel scalar aliases live in `bun_install_types::resolver_hooks`
 // (single canonical definition shared with `bun_resolver`). Re-exported here so existing
-// `bun_install::PackageID` / `INVALID_PACKAGE_ID` / etc. paths continue to resolve.
+// `bun_install::PackageID` / `INVALID_DEPENDENCY_ID` / etc. paths continue to resolve.
 pub use bun_install_types::{
-    DependencyID, INVALID_DEPENDENCY_ID, INVALID_PACKAGE_ID, PackageID, PackageNameHash,
+    DependencyID, INVALID_DEPENDENCY_ID, OptionalPackageID, PackageID, PackageNameHash,
     TruncatedPackageNameHash,
 };
 // Phase-A drafts use the field-style lowercase names; alias both spellings.
-pub(crate) const invalid_package_id: PackageID = INVALID_PACKAGE_ID;
 pub(crate) const invalid_dependency_id: DependencyID = INVALID_DEPENDENCY_ID;
 pub(crate) const bun_hash_tag: &[u8] = BUN_HASH_TAG;
 

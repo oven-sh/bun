@@ -1102,6 +1102,47 @@ describe.concurrent("module.*", () => {
     ]);
   });
 
+  test("import.source() and import.defer()", async () => {
+    using dir = tempDir("dc-import-phases", {
+      // (module (func (export "add") (param i32 i32) (result i32) local.get 0 local.get 1 i32.add))
+      "add.wasm": Buffer.from("AGFzbQEAAAABBwFgAn9/AX8DAgEABwcBA2FkZAAACgkBBwAgACABags=", "base64"),
+      "dep.mjs": `globalThis.depRan = true;`,
+    });
+    expect(
+      await run(
+        `
+          ${trace("module.import", "[message.url, Object.prototype.toString.call(message.result)]")}
+          let traced;
+          dc.subscribe("tracing:module.import:asyncEnd", message => (traced = message.result));
+          import.source("./add.wasm")
+            .then(mod => console.log("resolved", mod === traced))
+            .then(() => import.source("./dep.mjs"))
+            .catch(error => console.log("rejected", error.code, globalThis.depRan))
+            .then(() => import.defer("./dep.mjs"))
+            .then(ns => console.log("resolved", ns === traced, globalThis.depRan));
+        `,
+        { cwd: String(dir) },
+      ).then(lines => lines.map(line => line.trimEnd())),
+    ).toEqual([
+      "start add.wasm [object Undefined]",
+      "end add.wasm [object Undefined]",
+      "asyncStart add.wasm [object WebAssembly.Module]",
+      "asyncEnd add.wasm [object WebAssembly.Module]",
+      "resolved true",
+      "start dep.mjs [object Undefined]",
+      "end dep.mjs [object Undefined]",
+      "error dep.mjs [object Undefined] ERR_SOURCE_PHASE_NOT_DEFINED",
+      "asyncStart dep.mjs [object Undefined] ERR_SOURCE_PHASE_NOT_DEFINED",
+      "asyncEnd dep.mjs [object Undefined] ERR_SOURCE_PHASE_NOT_DEFINED",
+      "rejected ERR_SOURCE_PHASE_NOT_DEFINED undefined",
+      "start dep.mjs [object Undefined]",
+      "end dep.mjs [object Undefined]",
+      "asyncStart dep.mjs [object Deferred Module]",
+      "asyncEnd dep.mjs [object Deferred Module]",
+      "resolved true undefined",
+    ]);
+  });
+
   test("an import() that fails is as unhandled as without a subscriber", async () => {
     expect(
       await run(`

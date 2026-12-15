@@ -1,9 +1,10 @@
-// `import source x from ".."` and `import.source(..)`: `bun run` reports a syntax error and runs nothing, and so does the build.
-import source text from "node:path";
-console.log("never printed", typeof text);
-const later = await import.source("node:fs");
-console.log(typeof later);
+// `import source x from ".."`, `import.source(..)` and `import.defer(..)`: `bun run` runs each. The build has no form for them yet, so it stops and names each.
+import source module from "../webassembly/module-facts/m.wasm";
+const again = await import.source("../webassembly/module-facts/m.wasm");
+const later = await import.defer("node:path");
+console.log(module instanceof WebAssembly.Module, module === again, typeof later.join);
 /* Build errors:
-error: TS1005: 'from' expected.
-error: TS17012: 'source' is not a valid meta-property for keyword 'import'. Did you mean 'meta'?
+error: TS100309: --aot does not support an "import source" statement yet
+error: TS100309: --aot does not support import.source() yet
+error: TS100309: --aot does not support import.defer() yet
 */

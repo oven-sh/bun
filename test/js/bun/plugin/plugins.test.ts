@@ -5271,10 +5271,7 @@ describe.concurrent("AsyncLocalStorage in what an import() loads", () => {
     ],
     [
       "import.defer()",
-      // The transpiler does not take import.defer(). The engine does. The promise is resolved with the namespace, which
-      // is asked for then(): that runs the modules.
-      `const importDefer = new Function("specifier", "return import.defer(specifier)");
-       await storage.run("A", () => importDefer("virt:deferred"));
+      `await storage.run("A", async () => Object.keys(await import.defer("virt:deferred")));
        report();`,
       graph("A", ["deferred", "below-deferred"]),
     ],

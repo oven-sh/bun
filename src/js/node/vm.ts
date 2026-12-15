@@ -616,22 +616,7 @@ class SourceTextModule extends Module {
   }
 
   #link(moduleNatives: $Node.NodeVMModule[]) {
-    const keys = this.#requestKeys;
-    const firstIndexes = new Map<string, number>();
-    for (let idx = 0; idx < keys.length; idx++) {
-      const first = firstIndexes.$get(keys[idx]);
-      if (first === undefined) {
-        firstIndexes.$set(keys[idx], idx);
-      } else if (moduleNatives[first] !== moduleNatives[idx]) {
-        const { specifier, attributes } = this.#moduleRequests[idx];
-        let text = "";
-        for (const name in attributes) text += `${text ? ", " : ", {"}${name}: ${attributes[name]}`;
-        throw $ERR_MODULE_LINK_MISMATCH(
-          `Module request 'ModuleCacheKey("${specifier}"${text}${text && "}"})' at index ${idx} must be linked to the same module requested at index ${first}`,
-        );
-      }
-    }
-    this[kNative].link(keys, moduleNatives, 0);
+    this[kNative].link(this.#requestKeys, moduleNatives, 0);
   }
 
   instantiate() {
@@ -766,6 +751,7 @@ function importModuleDynamicallyWrap(this: unknown, importModuleDynamically: Imp
     attributes: object,
     phase?: string,
   ) => {
+    // The 4th argument is the name of the phase: "source" for `import.source()`, "defer" for `import.defer()`, "evaluation" for `import()`.
     const m: unknown = await importModuleDynamically.$call(
       this,
       specifier,
@@ -773,8 +759,12 @@ function importModuleDynamicallyWrap(this: unknown, importModuleDynamically: Imp
       attributes,
       phase ?? "evaluation",
     );
+    const isSourcePhase = phase === "source";
     if (isModuleNamespaceObject(m)) {
-      if (phase === "source") throw $ERR_VM_MODULE_NOT_MODULE();
+      // Only a module has a source, and a namespace does not say which module it is of.
+      if (isSourcePhase) {
+        throw $ERR_VM_MODULE_NOT_MODULE();
+      }
       return m;
     }
     if (!isModule(m)) {
@@ -783,7 +773,8 @@ function importModuleDynamicallyWrap(this: unknown, importModuleDynamically: Imp
     if (m.status === "errored") {
       throw m.error;
     }
-    if (phase === "source") {
+    if (isSourcePhase) {
+      // Neither a SourceTextModule nor a SyntheticModule has a module source object.
       throw $ERR_SOURCE_PHASE_NOT_DEFINED(`Source phase import object is not defined for module '${m.identifier}'`);
     }
     return m.namespace;

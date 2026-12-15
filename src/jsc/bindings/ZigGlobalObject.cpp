@@ -89,6 +89,7 @@
 #include "GeneratedResponse.h"
 #include "GeneratedTextDecoder.h"
 #include "GeneratedURLPattern.h"
+#include "BunModuleSource.h"
 #include "BunPlugin.h"
 #include "BunProcess.h"
 #include "PathInlines.h"
@@ -4398,7 +4399,7 @@ JSC::JSPromise* GlobalObject::importModuleWithLoader(Zig::GlobalObject* globalOb
         if (sourceURL.protocolIsFile() && !isAbsolutePath(sourceOriginStringHolder))
             referrerKey = makeString('/', makeStringByReplacingAll(sourceOriginStringHolder, '\\', '/'), sourceURL.queryWithLeadingQuestionMark());
 #endif
-        JSValue resolved = Bun::resolveImportCallWithHooks(globalObject, moduleNameValue, referrerKey, parameters.get());
+        JSValue resolved = Bun::resolveImportCallWithHooks(globalObject, moduleNameValue, referrerKey, parameters.get(), phase);
         if (scope.exception()) [[unlikely]]
             return JSC::JSPromise::rejectedPromiseWithCaughtException(globalObject, scope);
         if (auto* imported = resolved ? dynamicDowncast<JSC::JSPromise>(resolved) : nullptr)
@@ -4419,6 +4420,7 @@ JSC::JSPromise* GlobalObject::importModuleWithLoader(Zig::GlobalObject* globalOb
     if (scope.exception()) [[unlikely]]
         return JSC::JSPromise::rejectedPromiseWithCaughtException(globalObject, scope);
 
+    // A compiled module is imported without the loader, and that import has no phase. Only code that the program loads uncompiled has one.
     if (Bun::hasCompiledModules() && !Bun::moduleGraphOfLoader(globalObject, loader) && phase == JSC::ModulePhase::Evaluation) [[unlikely]] {
         Bun::willRequire(globalObject, moduleNameValue, JSC::AOT::LoadKind::Import);
         if (scope.exception()) [[unlikely]]
@@ -4472,9 +4474,6 @@ JSC::JSPromise* GlobalObject::moduleLoaderImportModule(JSGlobalObject* jsGlobalO
     const SourceOrigin& sourceOrigin,
     JSC::ModulePhase phase)
 {
-    // import.defer() is not implemented.
-    if (phase == JSC::ModulePhase::Defer)
-        phase = JSC::ModulePhase::Evaluation;
     auto* globalObject = static_cast<Zig::GlobalObject*>(jsGlobalObject);
 
     VM& vm = JSC::getVM(globalObject);
@@ -4911,6 +4910,9 @@ extern "C" JSModuleRecord* Bun__createPrelinkedModuleRecordForPipeline(Zig::Glob
         return record;
     }
     loader->setPrelinkedRecord(vm, moduleIndex, record);
+    // Only source phase imports have asked for this module, and they load none of its imports. JSC's walk loads those when another import asks.
+    if (auto* entry = loader->getRegisteredMayBeNull(key, ScriptFetchParameters::Type::JavaScript); entry && entry->isRequestedAtSourcePhaseOnly())
+        return record;
     registerPrelinkedSubgraph(globalObject, loader, *graph, record, nullptr);
     RETURN_IF_EXCEPTION(scope, nullptr);
     return record;
@@ -4946,6 +4948,11 @@ static void collectStandaloneClosure(Zig::GlobalObject* globalObject, JSModuleLo
         for (size_t i = 0; i < requests.size(); ++i) {
             auto& request = requests[i];
             if (request.m_attributes && request.m_attributes->type() != ScriptFetchParameters::Type::JavaScript) {
+                closure.complete = false;
+                continue;
+            }
+            // A source phase import loads none of the imports of its module. JSC's pipeline makes that record: it knows which modules no other import asked for.
+            if (request.m_phase == JSC::ModulePhase::Source) {
                 closure.complete = false;
                 continue;
             }

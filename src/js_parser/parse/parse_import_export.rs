@@ -9,17 +9,6 @@ use bun_ast::op::Level;
 use bun_ast::{ClauseItem, E, Expr, LocRef, Ref};
 
 impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
-    pub(crate) fn check_source_phase_import(&mut self, loc: bun_ast::Loc) {
-        if self.options.bundle {
-            let r = js_lexer::range_of_identifier(self.source, loc);
-            self.log().add_range_error(
-                Some(self.source),
-                r,
-                b"Source phase imports cannot be bundled yet",
-            );
-        }
-    }
-
     /// Note: The caller has already parsed the "import" keyword
     pub(crate) fn parse_import_expr(
         &mut self,
@@ -27,21 +16,21 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         level: Level,
     ) -> Result<Expr, Error> {
         let p = self;
-        let mut phase_source = false;
+        let mut phase = bun_ast::ImportPhase::Evaluation;
         // Parse an "import.meta" expression
         if p.lexer.token == T::TDot {
-            let old_esm_import_keyword = p.esm_import_keyword;
-            p.esm_import_keyword = js_lexer::range_of_identifier(p.source, loc);
             p.lexer.next()?;
             if p.lexer.is_contextual_keyword(b"meta") {
+                p.esm_import_keyword = js_lexer::range_of_identifier(p.source, loc);
                 p.lexer.next()?;
                 p.has_import_meta = true;
                 return Ok(p.new_expr(E::ImportMeta {}, loc));
-            } else if p.lexer.is_contextual_keyword(b"source") {
+            } else if p.lexer.is_contextual_keyword(b"defer") {
+                phase = bun_ast::ImportPhase::Defer;
                 p.lexer.next()?;
-                p.esm_import_keyword = old_esm_import_keyword;
-                p.check_source_phase_import(loc);
-                phase_source = true;
+            } else if p.lexer.is_contextual_keyword(b"source") {
+                phase = bun_ast::ImportPhase::Source;
+                p.lexer.next()?;
             } else {
                 p.lexer.expected_string(b"\"meta\"")?;
             }
@@ -105,13 +94,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if let Some(slice) = slice_opt {
                 let import_record_index =
                     p.add_import_record(bun_ast::ImportKind::Dynamic, value.loc, slice);
+                p.import_records.items_mut()[import_record_index as usize].phase = phase;
                 return Ok(p.new_expr(
                     E::Import {
                         expr: value,
                         import_record_index,
                         options: import_options,
                         namespace_ref: Ref::NONE,
-                        phase_source: false,
                     },
                     loc,
                 ));
@@ -124,10 +113,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             E::Import {
                 expr: value,
                 // .leading_interior_comments = comments,
-                import_record_index: u32::MAX,
+                import_record_index: E::Import::no_record(phase),
                 options: import_options,
                 namespace_ref: Ref::NONE,
-                phase_source,
             },
             loc,
         ))

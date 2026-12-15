@@ -13,7 +13,7 @@ namespace Bun {
 // Each answers an empty value without an exception if the hooks leave the request to the loader.
 JSValue resolveImportWithHooks(Zig::GlobalObject*, JSC::JSModuleLoader*, JSValue specifier, JSValue referrer);
 // The key of the module, or the promise that import() returns.
-JSValue resolveImportCallWithHooks(Zig::GlobalObject*, JSString* specifier, const WTF::String& referrer, JSC::ScriptFetchParameters*);
+JSValue resolveImportCallWithHooks(Zig::GlobalObject*, JSString* specifier, const WTF::String& referrer, JSC::ScriptFetchParameters*, JSC::ModulePhase);
 JSValue resolveImportMetaWithHooks(Zig::GlobalObject*, const WTF::String& specifier, const WTF::String& parentURL);
 JSValue resolveRequireWithHooks(Zig::GlobalObject*, JSC::CallFrame*);
 // What codeOfLoadResult() reads or, for an import that may wait, a promise for it.
@@ -34,8 +34,8 @@ JSValue createEvaluateSourceBinding(Zig::GlobalObject*);
 JSValue callExportOfInternalModule(JSC::JSGlobalObject*, InternalModuleRegistry::Field, ASCIILiteral name, const JSC::ArgList&);
 JSValue callExportForCommandLine(JSC::JSGlobalObject*, InternalModuleRegistry::Field, ASCIILiteral name, const JSC::ArgList&);
 
-// What `import source` binds.
-JSObject* moduleLoaderModuleSource(JSGlobalObject*, JSModuleLoader*, const Identifier& key, AbstractModuleRecord*);
+// What `import source` binds for a module that wrapWasmModule() made. Null for another.
+JSObject* moduleSourceOfWrappedWasm(Zig::GlobalObject*, const WTF::String& key, JSC::AbstractModuleRecord*);
 // In the shape of what loadImportWithHooks() answers.
 JSValue wrapWasmModule(Zig::GlobalObject*, JSString* key, JSValue source = JSC::jsUndefined());
 void initializeImportMetaOfWasmWrapper(Zig::GlobalObject*, JSValue key, JSObject* importMeta, JSC::JSModuleRecord*);

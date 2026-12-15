@@ -52,7 +52,7 @@ const resolveRequireWithoutHooks: (...args: unknown[]) => string = $newCppFuncti
   "Bun::jsFunctionResolveRequireWithoutHooks",
   8,
 );
-const importModuleByKey: (key: string, attributes: object) => Promise<any> = $newCppFunction(
+const importModuleByKey: (key: string, attributes: object, phase?: number) => Promise<any> = $newCppFunction(
   "ModuleHooks.cpp",
   "Bun::jsFunctionImportModuleByKey",
   2,
@@ -463,25 +463,25 @@ function resolveImport(specifier: string, referrer: string, attributes, mayWait:
   }
 }
 
-function importOnThreadOfHooks(specifier: string, parentURL: string, attributes) {
+function importOnThreadOfHooks(specifier: string, parentURL: string, attributes, phase?: number) {
   return hooksOfThisThread!
     .resolve(specifier, parentURL, attributes)
-    .then(resolution => importModuleByKey(remember(resolution, attributes.type), attributes));
+    .then(resolution => importModuleByKey(remember(resolution, attributes.type), attributes, phase));
 }
 
-function resolveImportCall(specifier: string, referrer: string, attributes) {
+function resolveImportCall(specifier: string, referrer: string, attributes, phase: number) {
   if (isInternalKey(specifier)) return undefined;
   const parentURL = referrer === "." ? getCWDURL() : keyToURL(referrer);
   if (!URL.canParse(parentURL)) return undefined;
   if (!hasUserHooks() && !virtualFiles.concernsImport(specifier, parentURL)) return undefined;
-  if (hooksOfThisThread) return importOnThreadOfHooks(specifier, parentURL, attributes);
+  if (hooksOfThisThread) return importOnThreadOfHooks(specifier, parentURL, attributes, phase);
   try {
     const { type: requestedType } = attributes;
     const resolution = resolveImportSync(specifier, parentURL, attributes, true);
     if (!resolution.importAttributes) return remember(resolution, requestedType);
     const { type } = resolution.importAttributes as { type?: string };
     const key = remember(resolution, type);
-    return type === requestedType ? key : importModuleByKey(key, type === undefined ? {} : { type });
+    return type === requestedType ? key : importModuleByKey(key, type === undefined ? {} : { type }, phase);
   } catch (error) {
     if (isNeverSettling(error)) return abandonImport();
     throw error;

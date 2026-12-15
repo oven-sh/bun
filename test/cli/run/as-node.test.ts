@@ -1157,6 +1157,48 @@ throw error;`,
     expect(await node({ [name]: source }, [name])).toEqual({ stdout, stderr: "", exitCode: 0 });
   });
 
+  test.each([{}, { type: "commonjs" }, { type: "module" }])(
+    "the extension of an imported file outranks %j",
+    async json => {
+      const names = ["b.mjs", "b.mts", "b.cjs", "b.cts"];
+      const files = {
+        "package.json": JSON.stringify(json),
+        "a.mjs": names.map(name => `await import("./${name}");`).join(""),
+        ...Object.fromEntries(names.map(name => [name, `console.log(${sloppyThis})`])),
+      };
+      expect(await node(files, ["a.mjs"])).toEqual({
+        stdout: "undefined\nundefined\nobject\nobject\n",
+        stderr: "",
+        exitCode: 0,
+      });
+    },
+  );
+
+  test("a data: URL is an ES module", async () => {
+    const files = { "a.mjs": `import "data:text/javascript,${encodeURIComponent(`console.log(${sloppyThis})`)}";` };
+    expect(await node(files, ["a.mjs"])).toEqual({ stdout: "undefined\n", stderr: "", exitCode: 0 });
+  });
+
+  test("the transpiler cache tells the same text in two module systems apart", async () => {
+    const text = `console.log(${sloppyThis}); //` + Buffer.alloc(64 * 1024, "x");
+    using dir = tempDir("as-node-cache", {
+      "a.mjs": `await import("./b.mjs"); await import("./b.js");`,
+      "b.mjs": text,
+      "b.js": text,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "a.mjs"],
+      argv0: "node",
+      cwd: String(dir),
+      env: {
+        ...bunEnv,
+        BUN_RUNTIME_TRANSPILER_CACHE_PATH: `${dir}/cache`,
+        BUN_DEBUG_ENABLE_RESTORE_FROM_TRANSPILER_CACHE: "1",
+      },
+    });
+    expect(await Promise.all([proc.stdout.text(), proc.exited])).toEqual(["undefined\nobject\n", 0]);
+  });
+
   describe("modules", () => {
     const attempt = (code: string) => `try { console.log(${code}); } catch (e) { console.log(e.code); }`;
     const esmPackage = (json: object) => ({

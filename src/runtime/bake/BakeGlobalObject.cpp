@@ -21,9 +21,6 @@ bakeModuleLoaderImportModule(JSC::JSGlobalObject* global,
     const JSC::SourceOrigin& sourceOrigin,
     JSC::ModulePhase phase)
 {
-    // import.defer() is not implemented.
-    if (phase == JSC::ModulePhase::Defer)
-        phase = JSC::ModulePhase::Evaluation;
     auto& vm = JSC::getVM(global);
     auto scope = DECLARE_THROW_SCOPE(vm);
 

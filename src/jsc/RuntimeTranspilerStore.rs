@@ -609,7 +609,11 @@ impl TranspilerJob {
         let is_main = vm_main
             .is_some_and(|vm_main| vm_main_hash == hash && strings::eql_long(vm_main, path.text));
 
+        let by_extension =
+            bun_core::node_module_flags::pretends_to_be_node() && !path.text.starts_with(b"data:");
         let module_type: ModuleType = match this_tag {
+            _ if by_extension && matches!(path.name().ext, b".mjs" | b".mts") => ModuleType::Esm,
+            _ if by_extension && path.name().ext == b".cts" => ModuleType::Cjs,
             ResolvedSourceTag::PackageJsonTypeCommonjs => ModuleType::Cjs,
             ResolvedSourceTag::PackageJsonTypeModule => ModuleType::Esm,
             _ => ModuleType::Unknown,

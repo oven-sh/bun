@@ -34,7 +34,7 @@ use crate::lockfile;
 use crate::package_manager::package_manager_directories as directories;
 use crate::package_manager::package_manager_enqueue as enqueue;
 use crate::resolution;
-use crate::{PackageID, PackageManager, PreinstallState};
+use crate::{OptionalPackageID, PackageID, PackageManager, PreinstallState};
 
 // ─── Static layout asserts (Resolution overlay) ───────────────────────────
 // `resolution::ResolutionType<u64>` and `hooks::Resolution` are distinct
@@ -175,7 +175,7 @@ impl hooks::AutoInstaller for PackageManager {
     // ── Lockfile reads ────────────────────────────────────────────────────
 
     fn lockfile_package_dependencies(&self, id: PackageID) -> hooks::DependencySlice {
-        let s = self.lockfile.packages.get(id as usize).dependencies;
+        let s = self.lockfile.packages.get(id.index()).dependencies;
         // `lockfile::DependencySlice` and `hooks::DependencySlice` are both
         // `ExternalSlice<Dependency>` (same `Dependency` after MOVE_DOWN), so
         // this is a no-op; spelled via `new` for nominal-type clarity.
@@ -183,12 +183,12 @@ impl hooks::AutoInstaller for PackageManager {
     }
 
     fn lockfile_package_resolutions(&self, id: PackageID) -> hooks::ResolutionSlice {
-        let s = self.lockfile.packages.get(id as usize).resolutions;
+        let s = self.lockfile.packages.get(id.index()).resolutions;
         hooks::ResolutionSlice::new(s.off, s.len)
     }
 
     fn lockfile_package_resolution(&self, id: PackageID) -> hooks::Resolution {
-        resolution_to_hooks(&self.lockfile.packages.get(id as usize).resolution)
+        resolution_to_hooks(&self.lockfile.packages.get(id.index()).resolution)
     }
 
     fn lockfile_dependencies_buf(&self) -> &[hooks::Dependency] {
@@ -196,7 +196,7 @@ impl hooks::AutoInstaller for PackageManager {
         self.lockfile.buffers.dependencies.as_slice()
     }
 
-    fn lockfile_resolutions_buf(&self) -> &[PackageID] {
+    fn lockfile_resolutions_buf(&self) -> &[OptionalPackageID] {
         self.lockfile.buffers.resolutions.as_slice()
     }
 
@@ -300,7 +300,7 @@ impl hooks::AutoInstaller for PackageManager {
                     bun_core::fmt::escape_control_chars(
                         self.lockfile
                             .packages
-                            .get(package_id as usize)
+                            .get(package_id.index())
                             .name
                             .slice(buf)
                     ),

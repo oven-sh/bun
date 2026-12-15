@@ -2355,8 +2355,6 @@ pub struct Import {
     /// linker can tree-shake unused exports of the importee. `Ref::NONE` when
     /// not bundling or the specifier is non-constant.
     pub namespace_ref: Ref,
-    /// `import.source(...)`. Never has an import record.
-    pub phase_source: bool,
     // TODO:
     // Comments inside "import()" expressions have special meaning for Webpack.
     // Preserving comments inside these expressions makes it possible to use
@@ -2368,8 +2366,17 @@ pub struct Import {
     // leading_interior_comments: []G.Comment = &([_]G.Comment{}),
 }
 impl Import {
+    /// The `import_record_index` of a call that has no record to keep its phase on.
+    pub const fn no_record(phase: crate::ImportPhase) -> u32 {
+        u32::MAX - phase as u32
+    }
+
+    pub fn phase_without_record(&self) -> Option<crate::ImportPhase> {
+        crate::ImportPhase::from_repr(u8::try_from(u32::MAX - self.import_record_index).ok()?)
+    }
+
     pub fn is_import_record_null(&self) -> bool {
-        self.import_record_index == u32::MAX
+        self.phase_without_record().is_some()
     }
 
     pub fn import_record_loader(&self) -> Option<crate::Loader> {

@@ -1083,6 +1083,11 @@ pub enum CompileTargetBuiltins {
     None,
 }
 
+/// Why `--compile` refuses entry points that are all pages and stylesheets.
+pub const NO_SCRIPT_TO_START: &str = "An executable needs a script that it starts with. \
+     To serve an HTML file, build a script that imports it and gives it to Bun.serve(). \
+     To bundle it into one HTML file instead, use --target=browser";
+
 /// What `--compile` resolved to for this bundle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CompileMode {

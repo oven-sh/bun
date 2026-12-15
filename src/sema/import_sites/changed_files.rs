@@ -602,13 +602,6 @@ pub(super) fn find_value_of_export(
     declarations.find_map(|&declaration| value_of(declaration))
 }
 
-/// What the specifier of a load may be, where it may be something else too.
-pub(super) struct KnownLoadNames {
-    pub names: SmallVec<[Atom; 2]>,
-    /// The start and the end of a path below the file's own folder.
-    pub patterns: SmallVec<[(Atom, Atom); 1]>,
-}
-
 pub(super) struct ModuleRelativeReads {
     pub(super) paths: SmallVec<[Atom; 2]>,
     /// The start and the end of each path that is not known in between.
@@ -1022,10 +1015,9 @@ impl<'a, 's> TextsOfFile<'a, 's> {
     }
 
     /// `value` is the specifier of a load. A string that does not start at a folder is resolved as by `require()`.
-    pub(super) fn find_known_load_names(&self, value: ExprId) -> KnownLoadNames {
+    pub(super) fn find_known_load_names(&self, value: ExprId) -> SmallVec<[Atom; 2]> {
         let (names, asked) = (&self.written_names, &self.asked);
         let mut load_names: SmallVec<[Atom; 2]> = SmallVec::new();
-        let mut patterns: SmallVec<[(Atom, Atom); 1]> = SmallVec::new();
         for found in find_known_load_names(&self.inputs, names, asked, value, &self.findings) {
             if found.form != FoundForm::Written {
                 load_names.extend(self.to_module_relative_paths(&found));
@@ -1035,25 +1027,11 @@ impl<'a, 's> TextsOfFile<'a, 's> {
                     _ => None,
                 }));
             }
-            patterns.extend(found.alternatives.iter().filter_map(|it| match *it {
-                ImportSpecifier::Pattern { prefix, suffix }
-                    if self.starts_at_own_folder(&found, prefix) =>
-                {
-                    Some((prefix, suffix))
-                }
-                _ => None,
-            }));
         }
         let atoms = self.inputs.atoms;
-        let text = |atom: Atom| atoms.bytes(atom);
-        load_names.shared_sort_unstable_by(|a, b| text(*a).cmp(text(*b)));
+        load_names.shared_sort_unstable_by(|a, b| atoms.bytes(*a).cmp(atoms.bytes(*b)));
         load_names.dedup();
-        patterns.shared_sort_unstable_by_key(|it| (text(it.0), text(it.1)));
-        patterns.dedup();
-        KnownLoadNames {
-            names: load_names,
-            patterns,
-        }
+        load_names
     }
 
     /// The name of the function that has the parameter.

@@ -1240,7 +1240,7 @@ pub(super) fn find_worker_names(
     find_alternatives_with(&mut follower, argument)
 }
 
-/// Returns the names that `argument` of a load can be resolved to. A binding with a value of its own that is assigned again is not followed: the assignment may replace a default that the load never sees.
+/// Returns the names that `argument` of a load can be resolved to. A binding that is assigned again is not followed: the assignment may replace a default that the load never sees.
 pub(super) fn find_known_load_names(
     inputs: &ScanInputs<'_, '_>,
     written_names: &WrittenNames,
@@ -1706,11 +1706,8 @@ impl Follower<'_, '_, '_> {
 
     fn values_apart_from_itself(&mut self, e: ExprId) -> Option<Values> {
         let is_itself = |value: &Held| matches!(value, Held::Itself(_) | Held::BelowItself(_));
-        // Where what is unknown is skipped, nothing may be left.
-        let skips_unknown = self.skips_reassigned_bindings;
-        let is_unknown = |values: &Values| skips_unknown && values.is_empty();
         self.values_of(e)
-            .filter(|values| !is_unknown(values) && !values.iter().any(is_itself))
+            .filter(|values| !values.iter().any(is_itself))
     }
 
     fn is_dead(&self, e: ExprId) -> bool {
@@ -3243,23 +3240,13 @@ impl Follower<'_, '_, '_> {
         bound.stores_to(symbol).len() + usize::from(is_initialized) == 1
     }
 
-    /// `let file;` gives a load nothing that an assignment could replace.
-    fn is_declared_empty(&self, symbol: SymbolId) -> bool {
-        let &ScanInputs { hir, bound, .. } = self.inputs;
-        let &[Decl::Var(pattern)] = bound.symbol(symbol).decls else {
-            return false;
-        };
-        bound.pat_parent[pattern.idx()].initializer(hir).is_none()
-    }
-
     fn values_of_variable(&mut self, symbol: SymbolId) -> Option<Values> {
         let &ScanInputs { hir, bound, .. } = self.inputs;
         let is_followed = match bound.binding_stability(symbol) {
             BindingStability::Stable => true,
             BindingStability::Stored | BindingStability::NotInitializedOnce => {
                 !self.skips_reassigned_bindings
-                    || self.follows_bindings_assigned_once
-                        && (self.is_assigned_once(symbol) || self.is_declared_empty(symbol))
+                    || self.follows_bindings_assigned_once && self.is_assigned_once(symbol)
             }
             BindingStability::VisibleToEval => {
                 self.follows_bindings_assigned_once && self.is_assigned_once(symbol)
@@ -3311,9 +3298,7 @@ impl Follower<'_, '_, '_> {
             add(&mut values, Held::Primitive(Constant::Undefined));
         }
         // A load sees what its path is made of, not what was there before.
-        if self.follows_bindings_assigned_once
-            && (self.is_assigned_once(symbol) || self.is_declared_empty(symbol))
-        {
+        if self.follows_bindings_assigned_once && self.is_assigned_once(symbol) {
             let held = values.all.into_iter();
             let held = held.filter(|it| *it != Held::Primitive(Constant::Undefined));
             values = Distinct::from(held.collect::<Values>());
@@ -7766,32 +7751,10 @@ impl Follower<'_, '_, '_> {
                 if text.starts_at_own_directory() || index > 0 && may_step_back(text) {
                     return None;
                 }
-                if index == 0 {
-                    joined.push(text);
-                    continue;
+                if index > 0 {
+                    joined.push(&Text::whole(b"/"));
                 }
-                // `path.join()` leaves out the slashes that a part begins with, and `path.resolve()` starts anew.
-                let below = strings::trim_leading_char(&text.start, b'/');
-                if function == PathFunction::Resolve && below.len() != text.start.len() {
-                    return None;
-                }
-                let end = joined.end.as_deref().unwrap_or_default();
-                if !text.start.is_empty() || text.end.is_some() {
-                    if !end.ends_with(b"/") {
-                        joined.push(&Text::whole(b"/"));
-                    }
-                    joined.push(&Text {
-                        start: below.to_vec(),
-                        ..text.clone()
-                    });
-                }
-            }
-            if function == PathFunction::Resolve
-                && let Some(end) = &mut joined.end
-            {
-                while end.ends_with(b"/") {
-                    end.pop();
-                }
+                joined.push(text);
             }
             add(&mut values, Held::Text(joined));
         }

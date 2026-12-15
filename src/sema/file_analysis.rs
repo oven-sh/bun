@@ -73,8 +73,6 @@ pub struct FileAnalysis<'s> {
     pub own_folder_arguments: &'s [(ExprId, Option<ExprId>)],
     /// Loads whose name is partly unknown, as in `require(path.join(process.argv[2] ?? __dirname, "a.json"))`: the argument and each name it is known to take. Sorted by argument.
     pub known_load_names: &'s [(ExprId, Atom)],
-    /// Loads whose name is unknown, but may be a path below the file's own folder: the argument, and how such a path starts and ends. Sorted by argument.
-    pub known_load_patterns: &'s [(ExprId, Atom, Atom)],
     pub own_url_arguments: &'s [OwnUrlArgument],
     pub exported_file_changers: &'s [ExportedFileChanger],
     pub other_file_queries: &'s [(Atom, Atom)],
@@ -118,13 +116,6 @@ impl FileAnalysis<'_> {
         let names = &names[names.partition_point(|it| it.0 < argument)..];
         let names = names.iter().take_while(move |it| it.0 == argument);
         names.map(|it| it.1)
-    }
-
-    pub fn known_load_patterns_at(&self, argument: ExprId) -> impl Iterator<Item = (Atom, Atom)> {
-        let patterns = self.known_load_patterns;
-        let patterns = &patterns[patterns.partition_point(|it| it.0 < argument)..];
-        let patterns = patterns.iter().take_while(move |it| it.0 == argument);
-        patterns.map(|it| (it.1, it.2))
     }
 
     pub fn alternatives_of<'a>(&'a self, specifier: &'a ImportSpecifier) -> &'a [ImportSpecifier] {

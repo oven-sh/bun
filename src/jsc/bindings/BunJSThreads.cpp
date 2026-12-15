@@ -343,6 +343,11 @@ class ThreadHost final : public ThreadScheduler::Client {
         return Bun__JSThreads__ownerOfSeat();
     }
 
+    void didJoinRejectedPromise(VM&, JSPromise* promise) final
+    {
+        Bindgen::takeOverRejection(promise);
+    }
+
     bool dropsWorkOf(JSGlobalObject* realm, JSValue asyncContext) final
     {
         return !realm->vm().isThreadVM() && shouldDropCallbackOfStoppedModuleGraph(defaultGlobalObject(realm), asyncContext);

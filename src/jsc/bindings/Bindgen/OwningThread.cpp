@@ -129,6 +129,19 @@ static JSC::JSWeakMap* standInsOfThisThread(JSC::VM& vm, JSC::JSGlobalObject* re
     return uncheckedDowncast<JSC::JSWeakMap>(standIns.get());
 }
 
+void takeOverRejection(JSC::JSObject* promise)
+{
+    JSC::VM& vm = promise->vm();
+    // The sharing analysis counts on the root to report the promises that it has made.
+    if (promise->owningVM().isThreadVM())
+        standInsOfThisThread(vm, promise->realm())->set(vm, promise, JSC::jsBoolean(true));
+}
+
+NEVER_INLINE bool hasTakenOverRejection(JSC::JSObject* promise)
+{
+    return promise->owningVM().isThreadVM() && standInsOfThisThread(promise->vm(), promise->realm())->get(promise).isTrue();
+}
+
 // Each thread has its own connection behind Bun.redis. A pointer, so that a program without it links none of its code.
 using CreateStandIn = JSC::JSCell* (*)(JSC::JSGlobalObject*);
 static std::atomic<CreateStandIn> createDefaultRedisClient;

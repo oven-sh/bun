@@ -90,15 +90,27 @@ test("the main thread races with the report of a rejection, if a joined thread m
   expect(result).toMatchObject({ stderr: expect.stringContaining("error: 0 lost"), exitCode: 1 });
 }, 120_000);
 
-test("a late handler changes the reason of a joined promise while that is being reported", async () => {
-  const { stderr, exitCode } = await compileAndRun(`
+test.each([
+  ["the main thread", "join()"],
+  ["another thread", "handOver(join)"],
+])(
+  "a late handler changes the reason of a joined promise while %s reports it",
+  async (_, promise) => {
+    const { stderr, exitCode } = await compileAndRun(`
     const isPrinting = new Int32Array(1);
-    const promise = new Thread(() => {
+    function handOver(make) {
+      const box = { made: null };
+      new Thread(() => void Atomics.store(box, "made", make()));
+      while (!Atomics.load(box, "made"));
+      return box.made;
+    }
+    const join = () => new Thread(() => {
       const queue = [], rows = {};
       for (let i = 0; i < 40; i++) queue.push("s");
       for (let i = 0; i < 2000; i++) rows[i] = queue;
       return Promise.reject({ get message() { Atomics.store(isPrinting, 0, 1); return "late"; }, queue, rows });
     }).join();
+    const promise = ${promise};
     function churn({ queue }) {
       for (const end = performance.now() + 500; performance.now() < end; ) {
         for (let i = 0; i < 38; i++) queue.shift();
@@ -107,8 +119,10 @@ test("a late handler changes the reason of a joined promise while that is being 
     }
     const poll = () => (Atomics.load(isPrinting, 0) ? promise.catch(churn) : setImmediate(poll));
     poll();`);
-  expect({ isReported: stderr.includes("error: late"), exitCode }).toEqual({ isReported: true, exitCode: 1 });
-}, 120_000);
+    expect({ isReported: stderr.includes("error: late"), exitCode }).toEqual({ isReported: true, exitCode: 1 });
+  },
+  120_000,
+);
 
 describe("rare paths of owners and bursts", () => {
   const printing = (line: string) => ({ stdout: line + "\n", stderr: "", exitCode: 0, signalCode: null });

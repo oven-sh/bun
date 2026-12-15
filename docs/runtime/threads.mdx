@@ -145,6 +145,8 @@ await Promise.all(threads.map(thread => thread.asyncJoin()));
 for (const thread of threads) await thread.asyncJoin();
 ```
 
+If `fn` is async, `join()` returns its promise and doesn't throw. If that promise has rejected and you don't `await` or handle it, it's an unhandled rejection of the thread that called `join()`.
+
 ### Exiting
 
 A thread ends the process when it calls `process.exit()`, or when one of its callbacks throws and nothing handles the error. Inside a `Worker` it ends only that `Worker`, and under `--hot`, `--watch` and `bun test` the process outlives the error. The exiting thread runs every `"exit"` listener.

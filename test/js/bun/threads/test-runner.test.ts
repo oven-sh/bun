@@ -15,6 +15,33 @@ test.concurrent("the test runner waits for promises that other threads settle", 
   expect(exitCode).toBe(0);
 });
 
+async function expectOnlyItsTestToFail(callback: string) {
+  using dir = tempDir("threads-test-runner", {
+    "one.test.js": `
+      import { expect, test } from "bun:test";
+      const fail = () => expect(1).toBe(2), turn = () => new Promise(setImmediate);
+      test("first", ${callback});
+      test("innocent", turn);
+      test("last", ${callback});`,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "test", "--useJSThreads"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "ignore",
+    stderr: "pipe",
+  });
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  expect({ failures: stderr.match(/^\(fail\) \w+|Unhandled error/gm), exitCode }).toEqual({
+    failures: ["(fail) first", "(fail) last"],
+    exitCode: 1,
+  });
+}
+
+test.concurrent("a test fails if it drops the rejected promise that join() returns", () =>
+  expectOnlyItsTestToFail(`() => void new Thread(async () => fail(await turn())).join()`),
+);
+
 // Not concurrent: beside the compilations below, its eight busy threads take seconds to start.
 test("the coverage report is made while threads call functions for the first time", async () => {
   const branches = Array.from(

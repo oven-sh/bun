@@ -50,6 +50,23 @@ function failedThread(fn = fail) {
   return thread;
 }
 
+const failLater = async () => fail(await turn());
+
+function listenOnJoiner() {
+  const { id } = Thread.current;
+  for (const event of ["unhandledRejection", "rejectionHandled"])
+    process.on(event, () => console.log(event, Thread.current.id === id ? "on the joiner" : "elsewhere"));
+}
+
+async function joinAndHandleLate(fn) {
+  listenOnJoiner();
+  const promise = new Thread(fn).join();
+  await turn();
+  await turn();
+  console.log("later");
+  promise.catch(() => {});
+}
+
 function startWorker(name) {
   return new Worker(new URL("./failures-fixture.js", import.meta.url), { workerData: name })
     .on("error", thrown => console.log("worker error", thrown.message))
@@ -176,6 +193,37 @@ const scenarios = {
     const { promise, reject } = Promise.withResolvers();
     new Thread(() => promise).join();
     reject(error);
+  },
+  "the main thread joins": () => joinAndHandleLate(failLater),
+  "a thread joins": () => new Thread(joinAndHandleLate, failLater),
+  "a joiner returns it": () => joinAndHandleLate(() => new Thread(failLater).join()),
+  "the thread that rejected it is still in its turn"() {
+    const [hasRejected, mayGoOn] = [new Latch(), new Latch()];
+    const joiner = new Thread(() => {
+      listenOnJoiner();
+      new Thread(() => {
+        const { promise, reject } = Promise.withResolvers();
+        new Thread(() => (reject(error), hasRejected.open(), mayGoOn.wait()));
+        hasRejected.wait();
+        return promise;
+      }).join();
+    });
+    joiner.join();
+    mayGoOn.open();
+  },
+  async "joined and handled in time"() {
+    listenOnJoiner();
+    await new Thread(failLater).join().catch(thrown => console.log("catch", nameOf(thrown)));
+  },
+  async "joined before another thread gets busy"() {
+    new Thread(failLater).join();
+    const hasStarted = new Latch();
+    new Thread(() => {
+      for (hasStarted.open(); ;);
+    });
+    hasStarted.wait();
+    for (let turns = 0; turns < 20; turns++) await Bun.sleep(1);
+    process.exit(2);
   },
   "the rejection has a handler"() {
     listen();

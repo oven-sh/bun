@@ -64,6 +64,30 @@ describe.concurrent.each([
     });
   });
 
+  describe("the rejection of a promise that join() returns", () => {
+    const reported = "unhandledRejection on the joiner";
+    const handledLate = [reported, "later", "rejectionHandled on the joiner"];
+    test.each(
+      Object.entries({
+        "the main thread joins": handledLate,
+        "a thread joins": handledLate,
+        "a joiner returns it": handledLate,
+        "the thread that rejected it is still in its turn": [reported],
+        "joined and handled in time": ["catch the error"],
+      }),
+    )("%s", async (name, lines) => {
+      expect(await spawn(...cmd, name)).toEqual(prints(...lines));
+    });
+
+    test("does not wait for later threads", async () => {
+      const { stderr, exitCode } = await spawn(...cmd, "joined before another thread gets busy");
+      expect({ errors: stderr.match(/^error: .*/gm), exitCode }).toEqual({
+        errors: ["error: from the thread"],
+        exitCode: 1,
+      });
+    });
+  });
+
   test.each([
     "a thread waits where a termination is deferred",
     "callbacks join a thread",

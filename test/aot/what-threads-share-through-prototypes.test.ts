@@ -546,6 +546,21 @@ inBothModes("becoming a prototype is a write", flags => {
   });
 });
 
+inBothModes("a store on a prototype races with", flags => {
+  test.each(["new Base()", "new Derived()", "(class extends Base {})"])("%s", async inherit => {
+    const program = `
+      function Base() {}
+      function Derived() {}
+      const { prototype } = Base;
+      Derived.prototype = Object.create(prototype);
+      new Base();
+      const thread = new Thread(() => void ${inherit});
+      prototype.added = 1; // shared
+      console.log(!thread.join());`;
+    expect(await analyze(program, ...flags)).toMatchObject({ missed: [], run: passed });
+  });
+});
+
 test.concurrent.each(["Math.max", "Math", "Date", "TextEncoder"])(
   "a store on %s races with its becoming a prototype",
   async it => {

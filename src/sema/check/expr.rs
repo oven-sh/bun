@@ -1838,9 +1838,6 @@ impl<'p, 's> Checker<'p, 's> {
             // The error type isn't narrowed.
             return (TypeId::ERROR, may_short_circuit);
         };
-        if self.types().is_module_object(apparent) {
-            self.check_access_to_module_clone(file, e, apparent, name);
-        }
         let prop = match how {
             Found::ByIndex => {
                 cold_path();

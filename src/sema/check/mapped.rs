@@ -464,7 +464,7 @@ impl<'p, 's> Checker<'p, 's> {
             let name = match name_type {
                 Some((param, declared)) => {
                     let with_key = self.mapper_with_pair(mapper, param, key);
-                    self.instantiate_name_type(declared, with_key)
+                    self.instantiate(declared, with_key)
                 }
                 None => key,
             };

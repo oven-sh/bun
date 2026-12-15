@@ -124,9 +124,22 @@ impl Program<'_> {
         self.files_reporting_once.lock().drain().collect()
     }
 
-    /// The file and a hash of each circularity error that a committed task has met, even if it isn't reported. In no order.
-    pub fn take_cycles_met(&self) -> Vec<(FileId, u64)> {
-        std::mem::take(&mut *self.cycles_met.lock())
+    /// For each of `variances_of_cycles`: its file, and hashes of its name and of its variances. In no order.
+    pub fn take_variances_of_cycles(&self) -> Vec<(FileId, [u64; 2])> {
+        let all = std::mem::take(&mut *self.variances_of_cycles.lock());
+        let serial = self.serial_variances.lock();
+        let hashes = |(sym, name): (Sym, u64)| {
+            Some((sym.file, [name, crate::util::fx_hash(serial.get(&sym)?)]))
+        };
+        all.into_iter().filter_map(hashes).collect()
+    }
+
+    /// Those of the tasks that have committed. Sorted, and distinct.
+    pub fn take_encounters(&self) -> Vec<Encounter> {
+        let mut all = std::mem::take(&mut *self.encounters.lock());
+        all.shared_sort_unstable();
+        all.dedup();
+        all
     }
 
     /// Call when a task commits. The first file in program order that got to a name decides.
@@ -1898,8 +1911,12 @@ impl Checker<'_, '_> {
             self.note_error_in(file);
             // `checkWithStatement` doesn't check the body, so that file's `check_file` only evaluates `e` if it's told.
             if hir.is_in_with(hir[e].pos) {
+                self.note_effect_on_errors_of(file);
+                self.note_encounter((file, hir[e].pos, hir[e].end), 0);
                 (self.p.deferred_nodes).insert(&self.task, (file, e), (), Stored::new());
             }
+        } else if self.serialization_level >= MAX_SERIALIZATION_LEVEL {
+            self.note_encounter((file, hir[e].pos, hir[e].end), 0);
         }
         self.unresolved_identifiers.push((file, e, name));
         // Inside two messages, the errors of the aliases would be discarded.

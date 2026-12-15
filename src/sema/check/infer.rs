@@ -344,7 +344,6 @@ impl<'p, 's> Checker<'p, 's> {
             && n.candidates
                 .iter()
                 .all(|c| c.fixed.is_some() || c.priority < priority)
-            && !self.decides_what_instantiation_count_cuts()
         {
             return;
         }

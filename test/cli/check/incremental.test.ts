@@ -87,6 +87,66 @@ const disagreeing: Files = {
   "user1.ts": all("./b"),
   "user2.ts": all("./equals"),
 };
+const assignedFields = { "tsconfig.json": config({ useDefineForClassFields: false }) };
+/** Like `viaNamespace`, but only `F` has a `this` parameter. */
+const asserting = (body: string): Files => ({
+  ...viaNamespace(`type F = (this: { y: 1 }, ...rest: any[]) => void; ${body}`),
+  "a.ts": `export const y = 1;\nexport function f<T>(): void {}`,
+});
+/** The declaration file of `user.ts` has to name the type of `x`. */
+const naming: Files = {
+  "tsconfig.json": config({ declaration: true }),
+  "user.ts": `import { x } from "./a";\nexport const v = x;`,
+};
+const nested = "./node_modules/one/node_modules/dep";
+/** Only `a.ts`, from which `user.ts` imports no name, can give the type of `x` a portable name. */
+const namedThrough = (a: string): Files => ({
+  "tsconfig.json": config({ declaration: true, paths: { short: ["./a"] } }),
+  "node_modules/one/node_modules/dep/index.d.ts": `export interface T { t: 1 }\nexport interface U {}`,
+  "node_modules/one/index.d.ts": `export const x: import("dep").T;`,
+  "a.ts": a,
+  "user.ts": `import "short";\nimport { x } from "one";\nexport const v = x;`,
+});
+/** `S` is circular, and accepts anything, as long as `b.ts` gets to it before `c.ts` gets to `C`. */
+const enteredFirst: Files = {
+  "tsconfig.json": config({ skipLibCheck: true }),
+  "t.d.ts": `export interface C { [k: string]: S }\nexport type S = keyof C;`,
+  "a.ts": `import "./t";`,
+  "b.ts": `import type { S } from "./t";\nlet s: S;`,
+  "c.ts": `import type { C, S } from "./t";\ndeclare const c: C;\nc.x;\nconst s: S = true;`,
+};
+/** Whether `b.ts` has an error depends on which of the two interfaces is the first to be compared. */
+const measuredFirst: Files = {
+  "t.ts": `export interface Source<T> { set: (x: T) => void; sink: () => Sink<T> }
+export interface Sink<T> { value: T; pipe(x: () => T): () => Source<(x: T) => void> }`,
+  "a.ts": `import type { Source } from "./t";\nfunction f(it: Source<any>): Source<string> { return null!; }`,
+  "b.ts": `import type { Sink } from "./t";\nfunction f(it: Sink<"">): Sink<string> { return it; }`,
+};
+/** Unless `b.ts` is checked first, its message is printed inside that of `a.ts`, and the errors of `expression` are discarded. */
+const printedTwoDeep = (expression: string): Files => ({
+  "a.ts": `import { g } from "./b";
+const o = { m() { return ${expression}; } };
+export const f = (a: typeof o) => o;
+export const shown: never = [g()];`,
+  "b.ts": `import { f } from "./a";\nexport function g() { return () => [1].map(f)[0]; }`,
+});
+/** Only the first to await `u` gets an error. */
+const awaiting = (a: string, b = "await u;"): Files => ({
+  "tsconfig.json": config({ lib: ["es2018"] }),
+  "t.ts": `export declare const u: { then(): void } | string, v: { then(): void } | string;`,
+  "a.ts": `import { u } from "./t";\nasync function* f() {\n${a}\n}`,
+  "b.ts": `import { u } from "./t";\nasync function* f() {\n${b}\n}`,
+});
+/** Only the first `deep(true)` gets an error. */
+const tooDeep = (a: string): Files => ({
+  "t.ts": `type Deep<T, A = 0> = T extends A ? 1 : Deep<T, [A]>;\nexport declare function deep<T>(t: T): Deep<T>;`,
+  "a.ts": `import { deep } from "./t";\n${a}`,
+  "b.ts": `import { deep } from "./t";\ndeep(true);`,
+});
+/** In the first file, `flat(rows)` is a string only after something has asked for the iterator of a `string[]`. */
+const flattens = `/// <reference lib="es2015.iterable" />
+declare function flat<T>(rows: Iterable<Iterable<T>>): T;
+declare const rows: string[][];`;
 
 describe.concurrent("an edit that changes the errors of other files", () => {
   // prettier-ignore
@@ -101,16 +161,23 @@ describe.concurrent("an edit that changes the errors of other files", () => {
     ["a name that no longer hides a global", watched(`const NaN = "";\nexport const x = NaN;`), { "a.ts": [`const NaN = "";`, ""] }],
     ["a merged interface", watched(`interface I { a: 1 }\nexport declare const x: I;\ninterface I { b: 1 }`, "x.b"), { "a.ts": ["b: 1", "b: 2"] }],
     ["a property that the constructor assigns", watched(`export class x { p; constructor() { this.p = 1; } }`, "new x().p"), { "a.ts": ["1", `""`] }],
+    ["a local of the constructor that a property names", { ...watched(`const y = 1;\nexport class x { p = y; constructor() { let y; } }`, "new x().p"), ...assignedFields }, { "a.ts": ["let y;", ""] }],
+    ["a class in the constructor that a property's type names", { ...watched(`type T = 1;\nexport class x { p!: T; constructor() { class T {} } }`, "new x().p"), ...assignedFields }, { "a.ts": ["class T {}", ""] }],
     ["a property assigned to a function", watched(`export function x(): void {}\nx.p = 1;`, "x.p"), { "a.ts": ["1", `""`] }],
+    ["a property that a body assigns to a function of its namespace", watched(`declare const g: any;\nexport function x(): void { g.p = 1; }\nexport namespace x { export function g() {} }`, "x.g.p"), { "a.ts": ["1", `""`] }],
     ["a narrowing at the top level", watched(`declare const y: 1 | 2;\nif (y === 1) throw 0;\nexport const x = y;`), { "a.ts": ["===", "!=="] }],
     ["an assignment in an annotated function", watched(`let y: 1 | 2 = 1;\nexport const x = () => y;\nfunction f(): void { y; }`), { "a.ts": ["{ y; }", "{ y = 2; }"] }],
+    ["a variable that a namespace exports", watched(`let y: 1 | 2 = 1;\nexport const x = () => y;\ndeclare namespace N {}`), { "a.ts": ["{}", "{ export { y }; }"] }],
     ["the order of overloads", watched(`export declare function x(): 1;\nexport declare function x(): 2;\n`, "x()"), { "a.ts": `export declare function x(): 2;\nexport declare function x(): 1;\n` }],
     ["a statement before an implementation", watched(`export function x(): 1;\nexport function x(): any {}`), { "a.ts": ["\n", "\ntype T = 1;\n"] }],
+    ["a statement before an implementation without a name", { ...watched(`export { default as x } from "./b";`), "b.ts": `export default function f(): 1;\nexport default function (): any {}` }, { "b.ts": ["\n", "\ntype T = 1;\n"] }],
     ["an export that is removed", watched(`export const x = 1, y = 1;`), { "a.ts": ["x = 1, ", ""] }],
     ["`export *`", { ...watched(`export * from "./b";`), "b.ts": `export const x = 1;` }, { "b.ts": ["1", "2"] }],
     ["`export type *`", { ...watched(`export * from "./b";`), "b.ts": `export const x = 1;` }, { "a.ts": ["*", "type *"] }],
     ["a member of a namespace import", { ...watched(`import * as b from "./b";\nexport const x = b.y;`), "b.ts": `export const y = 1;` }, { "b.ts": ["1", "2"] }],
     ["a module that is passed as `this`", { ...watched(`import * as b from "./b";\nexport const x = b.f().y;`), "b.ts": `export declare function f<T>(this: T): T;\nexport const y = 1;` }, { "b.ts": ["1", "2"] }],
+    ["a module that an assertion makes `this`", { ...watched(`import * as b from "./b";\nexport const x = (b.f as <T>(this: T) => T)().y;`), "b.ts": `export function f() {}\nexport const y = 1;` }, { "b.ts": ["1", "2"] }],
+    ["a namespace import that has another declaration", { ...watched(`import * as b from "./b";\nnamespace b.c {}\nexport const x = b.y;`), "b.ts": `export const y = 1;` }, { "b.ts": ["1", "2"] }],
     ["a member that only a body uses", viaNamespace(`ns.y satisfies 1;`), { "a.ts": ["1", "2"] }],
     ["a type that only a body uses", viaNamespace(`1 satisfies ns.T;`), { "a.ts": ["T = 1", "T = 2"] }],
     ["a namespace that a body destructures", viaNamespace(`const { y } = ns; y satisfies 1;`), { "a.ts": ["1", "2"] }],
@@ -118,14 +185,27 @@ describe.concurrent("an edit that changes the errors of other files", () => {
     ["a namespace with an escape", viaNamespace(`n\\u0073.y satisfies 1;`), { "a.ts": ["1", "2"] }],
     ["a namespace that a body passes as `this`", viaNamespace(`(ns.f!) /**/ ();`), { "a.ts": ["1", "2"] }],
     ["a namespace that a tagged template passes as `this`", viaNamespace("ns.f``;"), { "a.ts": ["1", "2"] }],
+    ["a namespace that an assertion in a body makes `this`", asserting(`(ns.f<1> as F)();`), { "a.ts": ["1", "2"] }],
+    ["a namespace that `as` makes a decorator's `this`", asserting(`@(ns.f as F) class C {}`), { "a.ts": ["1", "2"] }],
+    ["a namespace that `<T>` makes a decorator's `this`", asserting(`@(<F>ns.f) class C {}`), { "a.ts": ["1", "2"] }],
     ["a member to suggest", viaNamespace(`ns.value;`), { "a.ts": ["const y", "const valeu"] }],
     ["a namespace that only JSX uses", { "tsconfig.json": config({ jsx: "react" }), "a.ts": `export declare const createElement: any;\nexport namespace JSX { export interface IntrinsicElements { p: { id: 1 } } }`, "user.tsx": `import * as React from "./a";\n<p id={1} />;` }, { "a.ts": ["1", "2"] }],
     ["a missing member whose error prints the others", { "tsconfig.json": config({ module: "nodenext" }), "b.cts": `export const z = 1;`, "a.cts": `import { z } from "./b.cjs";\nexport const x = 0;\nexport const y = z;`, "user.mts": `import * as ns from "./a.cjs";\nns.x;` }, { "user.mts": ["ns.x", "ns.missing"] }],
     ["a member that only the declaration file uses", { "tsconfig.json": config({ declaration: true }), "node_modules/one/node_modules/dep/index.d.ts": `export interface T { t: 1 }\nexport interface U {}`, "node_modules/one/index.d.ts": `export const x: import("dep").T;`, "a.ts": `export { x } from "one";\nexport type { T } from "./node_modules/one/node_modules/dep";`, "user.ts": `import * as ns from "./a";\nexport const v = ns.x;` }, { "a.ts": ["T", "U"] }],
+    ["`export {}` in a declaration file", { ...naming, "a.d.ts": `interface I {}\nexport const x: I;` }, { "a.d.ts": ["I;", "I;\nexport {};"] }],
+    ["an alias that an exported alias leads through", { ...naming, "a.ts": `namespace N { export class C { private p = 1 } }\nnamespace O { export class C {} }\nexport declare const x: N.C;\nimport D = N.C;\nexport { D };` }, { "a.ts": ["= N", "= O"] }],
+    ["an alias in a namespace that an exported alias leads through", { ...naming, "a.ts": `interface I {}\ninterface K {}\nexport declare const x: I;\ndeclare namespace N { export { I as J }; }\nexport import J = N.J;` }, { "a.ts": ["I as", "K as"] }],
+    ["the import that a module exports a type by", namedThrough(`import type { T } from "${nested}";\nexport type { T };`), { "a.ts": ["T", "U as T"] }],
+    ["a declaration that hides such an import", namedThrough(`import { T } from "${nested}";\nexport { T as V };`), { "a.ts": ["\n", "\nconst T = 1;\n"] }],
+    ["an alias in another file that a module exports a type by", { ...namedThrough(`import { N } from "./b";\nexport import T = N.T;`), "b.ts": `import * as dep from "${nested}";\nexport namespace N { export import T = dep.T; }` }, { "b.ts": ["dep.T", "dep.U"] }],
     ["a misplaced export", watched(`export function x(): void { 1; }`), { "a.ts": ["1;", "export = 1;"] }],
+    ["a misplaced import", watched(`namespace N { export type T = 1; }\nnamespace O { export type T = 2; }\nexport function x(): N.T { import N = O; throw 0; }`, "x()"), { "a.ts": ["import N = O;", ""] }],
     ["a circular default that an earlier file enters", { "a.ts": `import type { B } from "./b";\nexport interface A<T = B> { a: T }`, "b.ts": `import type { A } from "./a";\nexport interface B<U = A> { b: U }` }, { "a.ts": ["import", "\nimport"] }],
     ["an alias that is circular only if a later file enters it", { "a.ts": `export interface C { [k: string]: S }\nexport type S = keyof C;`, "b.ts": `import type { S } from "./a";\nexport const k: S = true;` }, { "b.ts": ["import", "\nimport"] }],
     ["such an alias in a file that isn't checked", { "tsconfig.json": config({ skipLibCheck: true }), "t.d.ts": `export interface C { [k: string]: S }\nexport type S = keyof C;`, "a.ts": `import type { C } from "./t";\ndeclare const c: C;\nc.x;`, "b.ts": `import type { S } from "./t";\nexport const k: S = true;` }, { "b.ts": ["import", "\nimport"] }],
+    ["such an alias that is no longer entered first", enteredFirst, { "b.ts": ["let s: S;", ""] }],
+    ["a deleted file that entered such an alias first", enteredFirst, { "b.ts": null }],
+    ["a comparison that enters a cycle of variances elsewhere", measuredFirst, { "a.ts": ["return null!", "return it"] }],
     ["an import type", { ...watched(`export declare const x: import("./b").T;`), "b.ts": `export type T = 1;` }, { "b.ts": ["1", "2"] }],
     ["an import cycle", { ...watched(`import { z } from "./b";\nexport const y = 1;\nexport const x = z;`), "b.ts": `import { y } from "./a";\nexport const z = y;` }, { "a.ts": ["1", "2"] }],
     ["another import", { ...watched(`export { x } from "./b";`), "b.ts": `export const x = 1;`, "c.ts": `export const x = 2;` }, { "a.ts": ["./b", "./c"] }],
@@ -137,12 +217,15 @@ describe.concurrent("an edit that changes the errors of other files", () => {
     ["a JSON file", { ...watched(`import b from "./b.json";\nexport const x = b.p;`), "b.json": `{ "p": 1 }` }, { "b.json": ["1", "true"] }],
     ["a JSDoc comment", { "tsconfig.json": config({ allowJs: true }), "a.js": `/** @type {1} */\nexport let x;`, "user.ts": prints() }, { "a.js": ["1", "2"] }],
     ["a component that can return null", { ...jsx, "a.tsx": `export function x(a: 1) { return <p />; }`, "user.ts": prints() }, { "a.tsx": ["return", "if (a) return null; return"] }],
+    ["an enum that hides the namespace of a component's elements", { ...jsx, "a.tsx": `declare namespace React.JSX { interface Element { e: 2 } interface IntrinsicElements { p: {} } }\nexport function x() { return <p />; }`, "user.ts": prints("x().e") }, { "a.tsx": ["return", "enum React {} return"] }],
     ["a file that was missing", watched(`export { x } from "./b";`), { "b.ts": `export const x = 1;` }],
     ["a deleted file", { ...watched(`export { x } from "./b";`), "b.ts": `export const x = 1;` }, { "b.ts": null }],
     ["a file that hides a directory", { "tsconfig.json": config({}, { files: ["user.ts"] }), "a/index.ts": `export const x = 1;`, "user.ts": prints() }, { "a.ts": `export const x = 2;` }],
     ["an installed package", { "user.ts": prints("x", "dep") }, dependency],
     ["a file of a package", dependency, { "node_modules/dep/one.d.ts": ["1", "3"] }],
     ["the package.json of a package", dependency, { "node_modules/dep/package.json": ["one", "two"] }],
+    ["the only condition that a package exports a file for", { ...dependency, ...watched(`export { x } from "dep";\nimport("dep");`), "tsconfig.json": config({ module: "nodenext", lib: ["es5", "es2015.promise"] }), "node_modules/dep/package.json": `{ "exports": { "require": "./one.js" } }` }, { "node_modules/dep/package.json": ["require", "import"] }],
+    ["a file of a package that becomes a root", { "tsconfig.json": config({ rewriteRelativeImportExtensions: true }, { files: ["user.ts"] }), "node_modules/dep/a.ts": `export const x = 1;`, "user.ts": `export { x } from "dep/a.ts";` }, { "tsconfig.json": [`"user.ts"`, `"user.ts", "node_modules/dep/a.ts"`] }],
     ["the type of the project's package", { ...watched(`export const x = 1;`), "tsconfig.json": config({ module: "nodenext" }), "package.json": "{}" }, { "package.json": `{ "type": "module" }` }],
     ["an extended configuration", { "tsconfig.json": config({}, { extends: "./base.json" }), "base.json": "{}", "a.ts": `export function f(a) {}` }, { "base.json": `{ "compilerOptions": { "strict": false } }` }],
     ["`paths` of an extended configuration", { "tsconfig.json": config({}, { extends: "./base.json" }), "base.json": `{ "compilerOptions": { "paths": { "it": ["./one"] } } }`, "one.ts": `export const x = 1;`, "two.ts": `export const x = 2;`, "user.ts": prints("x", "it") }, { "base.json": ["one", "two"] }],
@@ -151,9 +234,22 @@ describe.concurrent("an edit that changes the errors of other files", () => {
     ["the place of related information", watched(`export function x(a: 1): void {}`, "x()"), { "a.ts": ["export", "\n\nexport"] }],
     ["a name to suggest", { "a.ts": `export const other = 1;`, "b.ts": `export { value } from "./a";` }, { "a.ts": ["other", "valeu"] }],
     ["an error that an earlier file reports", { "a.ts": `class B { f = () => {}; }\nclass D extends B {}`, "b.ts": `interface D { f(): void }` }, { "b.ts": ["interface", "\ninterface"] }],
+    ["`@ts-nocheck` in the file of such an error", { "0.ts": ";", "a.ts": `enum E { a }`, "b.ts": `// @ts-nocheck\nenum E { b }` }, { "b.ts": ["@ts-nocheck", ""] }],
+    ["a name in an import type that only an earlier file resolves", { "t.ts": `export type Id<T> = T;`, "a.ts": `export function f(): void { 1; }`, "b.ts": `type G<T> = import("./t").Id<{ a: Missing; t: T }>;` }, { "a.ts": ["1;", "let g: G<1>;"] }],
+    ["the last use of a name in an import type", { "tsconfig.json": config({ noUnusedLocals: true }), "t.ts": `export type Id<T> = T;`, "a.ts": `import "./b";\ninterface I {}\nexport type G = import("./t").Id<{ a: I }>;`, "b.ts": `import type { G } from "./a";\nexport function f(g: G): void { g.a; }` }, { "b.ts": ["g.a", "g"] }],
+    ["a name in a `with` that only an earlier file resolves", { "a.ts": `export function f(): void { 1; }`, "b.ts": `with ({}) { var v = missing; }` }, { "a.ts": ["1", "v"] }],
+    ["an error that a message in a message would lead to", printedTwoDeep("Math.abs(null)"), { "a.ts": ["import", "\nimport"] }],
+    ["a name that a message in a message would lead to", printedTwoDeep("missing"), { "a.ts": ["import", "\nimport"] }],
     ["an error that is reported once", { "a.ts": `type A = { [K in "a"]: B[K & keyof B] };\ndeclare const a: A;\na.a;`, "b.ts": `type B = { [K in "a"]: A[K & keyof A] };\ndeclare const b: B;\nb.a;` }, { "a.ts": ["a.a;", ""] }],
     ["an awaited union that another file awaits too", { "t.ts": `export declare const u: { then(): void } | string;`, "a.ts": `import { u } from "./t";\nexport async function f() { await u; }`, "b.ts": `import { u } from "./t";\nexport async function g() { await u; }` }, { "a.ts": ["await u", "u"] }],
     ["an error that a directive suppresses in the file that reports it", { "t.ts": `export type A = { [K in "a"]: B[K & keyof B] };\nexport type B = { [K in "a"]: A[K & keyof A] };`, "a.ts": `import type { A } from "./t";\ndeclare const a: A;\n// @ts-ignore\na.a;`, "b.ts": `import type { A } from "./t";\ndeclare const b: A;\nb.a;` }, { "a.ts": ["\na.a;", ""] }],
+    ["a union that another file yields too", awaiting("yield u;", "yield u;"), { "a.ts": ["yield u", "u"] }],
+    ["a union that is awaited without an error", awaiting(`(async () => "") satisfies () => Promise<typeof u>;`), { "a.ts": ["Promise<typeof u>", "unknown"] }],
+    ["another union under a directive", awaiting("// @ts-ignore\nawait u;"), { "a.ts": ["{ u }", "{ v as u }"] }],
+    ["one of two limits under directives", tooDeep(`// @ts-ignore\ndeep("");\n// @ts-ignore\ndeep(true);`), { "a.ts": ["deep(true);", ""] }],
+    ["a limit that another type reaches", tooDeep("deep(true);"), { "a.ts": ["true", `""`] }],
+    ["a body that decides an inference in the first file", watched(`${flattens}\nfunction f(): void { rows[0][Symbol.iterator](); }\nexport const x = flat(rows);`), { "a.ts": ["[Symbol.iterator]()", ""] }],
+    ["a user that would decide an inference in the first file", { "a.ts": `${flattens}\nexport const x = flat(rows);`, "user.ts": `import { x } from "./a";\n[""][Symbol.iterator]();\nx;` }, { "user.ts": ["x;", "x.length;"] }],
     ["a file that a reference names", { "tsconfig.json": config({ composite: true }), "a.ts": `/// <reference path="./b.ts" />\nexport const a = 1;`, "b.ts": `export const b = 1;`, "c.ts": `export const c = 1;` }, { "a.ts": ["a = 1", "a: string = 1"] }],
     ["a file outside the list of a composite project", { "tsconfig.json": config({ composite: true }, { files: ["a.ts"] }), "a.ts": `export const a = 1;`, "b.ts": `export const b = 1;` }, { "a.ts": `import "./b";\nexport const a = 1;` }],
     ["a second copy of a package", { "node_modules/one/node_modules/dep/package.json": `{ "name": "dep", "version": "1.0.0" }`, "node_modules/one/node_modules/dep/index.d.ts": `export const x: 1;`, "node_modules/one/index.d.ts": `export { x } from "dep";`, "node_modules/two/node_modules/dep/package.json": `{ "name": "dep", "version": "1.0.0" }`, "node_modules/two/node_modules/dep/index.d.ts": `export const x: 1;`, "node_modules/two/index.d.ts": `export { x } from "dep";`, "user.ts": `import { x as a } from "one";\nimport { x as b } from "two";\nexport const shown: never = [a, b];` }, { "node_modules/one/node_modules/dep/index.d.ts": ["1", "2"] }],
@@ -178,6 +274,19 @@ describe.concurrent("an edit that changes the errors of other files", () => {
     expect(full.output.stdout).not.toBe(before.output.stdout);
     expect(after.output).toEqual(full.output);
   });
+
+  test("the last import through a link", async () => {
+    using it = project({
+      ...naming,
+      "node_modules/.store/node_modules/dep/index.d.ts": `export interface T { t: 1 }`,
+      "a.ts": `export declare const x: import("./node_modules/.store/node_modules/dep").T;`,
+      "b.ts": `import "dep";`,
+    });
+    symlinkSync(join(it.cwd, "node_modules/.store/node_modules/dep"), join(it.cwd, "node_modules/dep"), "junction");
+    expect((await it.check()).codes).toEqual([]);
+    it.edit({ "b.ts": ["dep", "./node_modules/.store/node_modules/dep"] });
+    expect((await it.check()).codes).toEqual(["TS2883"]);
+  });
 });
 
 describe.concurrent("an edit that no other file is checked for", () => {
@@ -186,6 +295,8 @@ describe.concurrent("an edit that no other file is checked for", () => {
     ["an annotated function", `export function x(): number { return 1; }`, ["1", "missing"]],
     ["a method that returns nothing", `export class x { m() { 1; } }`, ["1", "missing"]],
     ["a constructor", `export class x { p: number; constructor() { this.p = 1; } }`, ["1", "missing"]],
+    ["a constructor with a local that has a property's name", `export class x { p = 0; constructor() { const p = 1; } }`, ["1", "missing"]],
+    ["a body that assigns a property to its own function", `export function x(): void { const f = () => {}; f.p = 1; }`, ["1", "missing"]],
     ["a component", `export const x = () => { return <p id="" />; };`, [`""`, "{missing}"]],
     ["another export", `export const x = 0;\nexport const y = 1;`, ["1", "missing"]],
     ["a new export", `export const x = 0;`, [";", ";\nexport const y = missing;"]],
@@ -474,6 +585,13 @@ describe.concurrent("the saved state", () => {
     expect(output.stdout).toContain("TS7023");
     it.edit({ "b.ts": ["r(1)", "r(2)"] });
     expect(await it.check()).toMatchObject({ output, checked: 1 });
+  });
+
+  test("a limit that the last check reached doesn't take a full check", async () => {
+    using it = project(tooDeep("// @ts-expect-error\ndeep(true);"));
+    expect((await it.check()).codes).toEqual([]);
+    it.edit({ "a.ts": ["import", "\nimport"] });
+    expect(await it.check()).toMatchObject({ codes: [], checked: 1 });
   });
 
   test("what only another export or an importer leads to isn't loaded", async () => {

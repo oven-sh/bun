@@ -8987,7 +8987,7 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `getPropertyOfTypeEx`: true if `ty` is the object type of a module that has `name` only
     /// through `export type *`. It's listed among the properties, but a lookup doesn't find it, and
-    /// nothing substitutes for it. For a clone of the module, see `check_access_to_module_clone`.
+    /// nothing substitutes for it.
     #[inline(always)]
     pub(super) fn is_type_only_member(&self, ty: TypeId, name: Atom) -> bool {
         self.types().is_module_object(ty) && self.is_type_only_member_of_module(ty, name)
@@ -8995,7 +8995,7 @@ impl<'p, 's> Checker<'p, 's> {
 
     #[inline(never)]
     fn is_type_only_member_of_module(&self, ty: TypeId, name: Atom) -> bool {
-        matches!(*self.data(ty), TypeData::Anon { origin: Origin::Module(module), .. } if self.files().is_type_only_star_export(module, name))
+        matches!(*self.data(ty), TypeData::Anon { origin: Origin::Module(module) | Origin::Namespace { module, .. }, .. } if self.files().is_type_only_star_export(module, name))
     }
 
     /// `getSymbolOfDeclaration(member)`. A late-bound symbol is identified by the symbol the binder

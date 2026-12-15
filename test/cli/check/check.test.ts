@@ -7126,7 +7126,7 @@ export class Unlisted { static [regular] = 1; static method() { this[fresh] = 2;
       expect(exitCode).toBe(1);
     });
 
-    test("a namespace import of a module with a default export has what `export type *` exports until a type is named in it", async () => {
+    test("a value that `export type *` hides in both module types isn't a missing property", async () => {
       using dir = project({
         "config.ts": `export interface Options {}
 export const value = 1;
@@ -7139,11 +7139,10 @@ export default 1;
         "a.ts": `import * as core from "./core";
 import * as plain from "./plain";
 export const whole: typeof import("./core") = core;
-export const deferred = () => { core.value; };
+export const make = (): core.Options => ({});
 core.value;
+export const { value } = core;
 plain.value;
-export let options: core.Options;
-core.value;
 export let queried: typeof core.value;
 export const hiddenInBoth: typeof plain = await import("./core");
 export const hiddenInSource: { value: 1 } = plain;
@@ -7151,10 +7150,10 @@ export const hiddenInSource: { value: 1 } = plain;
       });
       const { stdout, exitCode } = await check(dir);
       expect(stdout).toMatchInlineSnapshot(`
-        "a.ts(4,38): error TS2339: Property 'value' does not exist on type 'typeof import("<dir>/core")'.
-        a.ts(6,7): error TS2339: Property 'value' does not exist on type 'typeof import("<dir>/plain")'.
-        a.ts(8,6): error TS2339: Property 'value' does not exist on type 'typeof import("<dir>/core")'.
-        a.ts(11,14): error TS2741: Property 'value' is missing in type 'typeof import("<dir>/plain")' but required in type '{ value: 1; }'."
+        "a.ts(5,6): error TS2339: Property 'value' does not exist on type 'typeof import("<dir>/core")'.
+        a.ts(6,16): error TS2339: Property 'value' does not exist on type 'typeof import("<dir>/core")'.
+        a.ts(7,7): error TS2339: Property 'value' does not exist on type 'typeof import("<dir>/plain")'.
+        a.ts(10,14): error TS2741: Property 'value' is missing in type 'typeof import("<dir>/plain")' but required in type '{ value: 1; }'."
       `);
       expect(exitCode).toBe(1);
     });

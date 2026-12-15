@@ -7,10 +7,6 @@ use crate::check::services::SignatureKind;
 use bun_sort::{SharedSort, SortByNumber};
 use smallvec::SmallVec;
 
-/// After this many instantiations for one statement, its results wait for the commit. If it gets to the limit of 5,000,000,
-/// they're discarded with the task. The last round would find them, and get twice as far as tsc.
-const INSTANTIATIONS_SHARED_RIGHT_AWAY: u32 = 250_000;
-
 /// See `Checker::end_height`. Nearly every evaluation nests fewer instantiations.
 const LEAST_HEIGHT_ALWAYS_SHARED: u32 = 16;
 
@@ -442,7 +438,7 @@ impl<'p, 's> Checker<'p, 's> {
     fn instantiates_only_type_parameters(&self, pairs: &[(TypeId, TypeId)]) -> bool {
         let types = self.types();
         self.instantiation_depth < 100
-            && self.instantiation_count < 5_000_000
+            && self.instantiation_count as usize + pairs.len() < 5_000_000
             && pairs.iter().all(|pair| {
                 matches!(
                     types.instantiation_class(pair.1),
@@ -795,25 +791,6 @@ impl<'p, 's> Checker<'p, 's> {
         let instantiated = self.instantiate(ty, mapper);
         self.active_mappers.pop();
         instantiated
-    }
-
-    /// `instantiateType(nameType, appendTypeMapping(..))` in `getIndexTypeForMappedType`. tsgo caches nothing there, and
-    /// `keyof` of a union of intersections gets to the same mapped type in member after member. So the type arguments of
-    /// a conditional type count even on a hit in `recent_instantiations`.
-    pub(super) fn instantiate_name_type(&mut self, name_type: TypeId, mapper: MapperId) -> TypeId {
-        let (count, computed) = (self.instantiation_count, self.instantiations_computed);
-        let name = self.instantiate(name_type, mapper);
-        if (self.instantiation_count, self.instantiations_computed) == (count + 1, computed)
-            && let TypeData::Cond { mapper: own, .. } = *self.data(name_type)
-        {
-            let pairs = self.types().mapping(own);
-            for (at, &(param, value)) in pairs.iter().enumerate() {
-                let is_new = pairs[..at].iter().all(|earlier| earlier.1 != value);
-                self.instantiation_count +=
-                    u32::from(value != param && is_new && !self.is_closed_type(value));
-            }
-        }
-        name
     }
 
     /// `c.instantiationStack = append(c.instantiationStack, t)`
@@ -1361,16 +1338,6 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    /// True if `ty` is a function type whose instantiation only looks up type parameters.
-    #[inline]
-    fn is_function_as_declared(&self, ty: TypeId) -> bool {
-        let TypeData::Fns { mapper, .. } = *self.data(ty) else {
-            return false;
-        };
-        self.stored_alias(ty).is_none()
-            && (self.types().mapping(mapper).iter()).all(|(param, value)| param == value)
-    }
-
     /// `type_of_instantiated_symbol` for a caller that has no use for a function type: counts the instantiation and
     /// creates nothing. Returns false, and does nothing, unless `declared` is a function type whose instantiation only
     /// looks up type parameters, and so neither resolves another type nor fails at a limit.
@@ -1379,16 +1346,17 @@ impl<'p, 's> Checker<'p, 's> {
         declared: TypeId,
         mapper: MapperId,
     ) -> bool {
-        if !matches!(self.data(declared), TypeData::Fns { .. }) {
+        let TypeData::Fns { mapper: own, .. } = *self.data(declared) else {
             return false;
-        }
+        };
         if self.skipped_instantiations.contains(declared, mapper) {
             return true;
         }
         if mapper == MapperId::IDENTITY
             || self.instantiation_depth >= 100
             || self.instantiation_count >= 5_000_000
-            || !self.is_function_as_declared(declared)
+            || self.stored_alias(declared).is_some()
+            || (self.types().mapping(own).iter()).any(|(param, value)| param != value)
         {
             return false;
         }
@@ -1447,13 +1415,6 @@ impl<'p, 's> Checker<'p, 's> {
             }
         } else if self.instantiations_computed == computed {
             self.instantiation_count = count;
-        } else if count > INSTANTIATIONS_SHARED_RIGHT_AWAY
-            && self.instantiation_depth < 100
-            && self.is_function_as_declared(declared)
-        {
-            cold_path();
-            // Such a statement requests more methods than `recent_instantiations` holds. Each counts only once.
-            self.skipped_instantiations.insert(declared, mapper);
         }
         ty
     }
@@ -1664,10 +1625,6 @@ impl<'p, 's> Checker<'p, 's> {
         let scope = self.begin_scope();
 
         self.instantiations_computed += 1;
-        if self.instantiation_count > INSTANTIATIONS_SHARED_RIGHT_AWAY {
-            cold_path();
-            self.task.stop_writing_immediately();
-        }
         // See `instantiations_in_progress`. A call that stores nothing in the table doesn't need to be listed.
         let is_listed = !skips_table && self.task.writes_immediately();
         let is_inner = is_listed && self.instantiations_in_progress.contains(&(ty, mapper));
@@ -2478,9 +2435,10 @@ impl<'p, 's> Checker<'p, 's> {
                 let params = params.iter().enumerate().map(|(i, p)| match original {
                     Some((original, instantiated))
                         if self.could_contain_type_variables(p.ty)
-                            && self.sig_params(original).get(i) == Some(p) =>
+                            && self.sig_params(original).get(i) == Some(p)
+                            && let Some(&param) = self.sig_params(instantiated).get(i) =>
                     {
-                        self.sig_params(instantiated)[i]
+                        param
                     }
                     _ => SigParam {
                         ty: self.instantiate(p.ty, mapper),
@@ -2600,7 +2558,7 @@ impl<'p, 's> Checker<'p, 's> {
         // The pairs of `own` for which `is_distributed_pair`.
         let mut distributed: SmallVec<[(TypeId, TypeId); 2]> = SmallVec::new();
         if second != MapperId::IDENTITY && self.instantiates_only_type_parameters(stored) {
-            // tsgo only combines the mappers, which adds nothing to `instantiationCount`.
+            let active = self.active_mappers.find(second);
             for &(param, value) in stored {
                 if !type_params.is_empty() && self.is_declared_among(param, file, type_params) {
                     continue;
@@ -2611,6 +2569,10 @@ impl<'p, 's> Checker<'p, 's> {
                 }
                 let mut new = value;
                 if types.instantiation_class(value) != InstantiationClass::Unchanged {
+                    let seen = active.map(|at| &mut self.active_mappers.activations[at].params);
+                    if seen.is_none_or(|seen| seen.insert(value)) {
+                        self.instantiation_count += 1;
+                    }
                     new = types.map(second, value).unwrap_or(value);
                     if new != value && self.is_this_of_thisless_interface(value) {
                         new = value;

@@ -119,7 +119,7 @@ pub use regexp_scanner::get_spelling_suggestion;
 use regexp_scanner::spelling_suggestion;
 use shape::members_among;
 use sink::{Arg, Deferred, NonexistentProperty, Reported, TypeNotIterable};
-pub use sink::{is_circularity_error, is_reported_once};
+pub use sink::{Encounter, is_circularity_error, is_reported_once};
 use spans::end_of_brackets;
 use spans::is_identifier_part;
 use spans::skip_trivia;
@@ -374,8 +374,8 @@ pub struct Program<'s> {
     /// symbol. Written at a commit and by `share_variances`, read on a cache miss in `variances_worker`. Any thread
     /// can add to this map, so it's on the regular heap. See `release`.
     serial_variances: Guarded<FxHashMap<Sym, &'s [u8]>>,
-    /// The symbols whose variances were measured in a cycle of several symbols.
-    variances_of_cycles: Guarded<crate::util::FxHashSet<Sym>>,
+    /// The symbols whose variances were measured in a cycle of several symbols, each with a hash of its name.
+    variances_of_cycles: Guarded<FxHashMap<Sym, u64>>,
     /// See `Checker::measures_again`.
     variances_of_discarded_visits: Guarded<FxHashMap<Sym, FileId>>,
     /// See `commit`.
@@ -401,8 +401,8 @@ pub struct Program<'s> {
     pub infers_ahead: std::sync::atomic::AtomicBool,
     /// See `Checker::note_reported_once`.
     files_reporting_once: Guarded<crate::util::FxHashSet<FileId>>,
-    /// See `Program::take_cycles_met`.
-    cycles_met: Guarded<Vec<(FileId, u64)>>,
+    /// See `Program::take_encounters`.
+    encounters: Guarded<Vec<Encounter>>,
     /// The unions that the check of a file has awaited and that have a member which can't be awaited: the rank of the first
     /// such file. See `Checker::was_union_awaited`.
     unions_awaited: Guarded<FxHashMap<TypeId, u32>>,
@@ -500,8 +500,6 @@ pub struct Program<'s> {
         ByKey<(Sym, MapperId), TypeId, buffered!(instantiated_symbol_types), &'s Session>,
     /// True if there have been any `instantiated_symbol_types`.
     has_instantiated_symbol_types: std::sync::atomic::AtomicBool,
-    /// True if a statement has taken 5,000,000 instantiations.
-    has_exhausted_instantiation_count: std::sync::atomic::AtomicBool,
     /// True if there have been any `accesses_of_any_in_cycles`.
     has_accesses_of_any_in_cycles: std::sync::atomic::AtomicBool,
     /// References whose control flow walk reached depth 2000 (2563). `getTypeAtFlowNode`
@@ -927,7 +925,7 @@ impl<'s> Program<'s> {
             files_that_share_errors: Default::default(),
             infers_ahead: Default::default(),
             files_reporting_once: Default::default(),
-            cycles_met: Default::default(),
+            encounters: Default::default(),
             unions_awaited: Default::default(),
             orders_clones_as_created: Default::default(),
             generators_compared: Default::default(),
@@ -962,7 +960,6 @@ impl<'s> Program<'s> {
             has_accesses_of_any_in_cycles: Default::default(),
             instantiated_symbol_types: ByKey::new_in(session),
             has_instantiated_symbol_types: Default::default(),
-            has_exhausted_instantiation_count: Default::default(),
             flows_too_deep: ByNode::new_in(&exprs, session),
             effects_signatures: ByNode::new_in(&exprs, session),
             resolved_effects_signatures: ByNode::new_in(&exprs, session),
@@ -1064,7 +1061,7 @@ impl<'s> Program<'s> {
         *self.files_that_search_program.get_mut() = Default::default();
         *self.files_that_share_errors.get_mut() = Default::default();
         *self.files_reporting_once.get_mut() = Default::default();
-        *self.cycles_met.get_mut() = Vec::new();
+        *self.encounters.get_mut() = Vec::new();
         *self.unions_awaited.get_mut() = FxHashMap::default();
         *self.generators_compared.get_mut() = FxHashMap::default();
         *self.nodes_deferred_by_later_files.get_mut() = FxHashMap::default();
@@ -1286,7 +1283,7 @@ impl<'s> Program<'s> {
             keeps_bodies_private: false,
             visited_file_without_exports: None,
             file_with_known_order: None,
-            cycles_met: Vec::new(),
+            encounters: Vec::new(),
             awaits_evaluations: false,
             is_ahead: false,
             evaluations: Vec::new(),
@@ -2868,8 +2865,8 @@ pub struct Checker<'p, 's> {
     errors_met_in_later_files: FxHashMap<(FileId, u32), (u32, bool)>,
     /// What the task adds to `Program::unions_awaited` when it commits.
     unions_awaited: FxHashMap<TypeId, u32>,
-    /// What the task adds to `Program::cycles_met` when it commits.
-    cycles_met: Vec<(FileId, u64)>,
+    /// What the task adds to `Program::encounters` when it commits.
+    encounters: Vec<Encounter>,
     /// The clones of type parameters that the walk of the visited file has met: which of the types that
     /// `note_signatures_resolved` has noted has them, by number.
     clones_created: FxHashMap<TypeId, u32>,
@@ -2999,8 +2996,7 @@ pub struct Checker<'p, 's> {
     rechecks_at: usize,
     /// How many instantiations missed every cache.
     instantiations_computed: u64,
-    /// Functions whose instantiation `instantiation_count` has counted, and that `recent_instantiations` may lack. See
-    /// `skip_instantiation_of_function` and `type_of_instantiated_symbol`.
+    /// What `skip_instantiation_of_function` has added to `instantiation_count`.
     skipped_instantiations: instantiate::SkippedInstantiations,
     /// See `keep_bodies_private`.
     keeps_bodies_private: bool,
@@ -6975,10 +6971,6 @@ impl<'p, 's> Checker<'p, 's> {
         {
             self.refused_instantiations.push(middle);
         }
-        if self.instantiation_count >= 5_000_000 && !self.task.was_discarded() {
-            (self.p.has_exhausted_instantiation_count)
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-        }
         self.note_gave_up();
         self.instantiation_limit_hits += 1;
         // Nothing the task does from now on is kept. With every instantiation at the limit, it gets to the end of the
@@ -7009,13 +7001,6 @@ impl<'p, 's> Checker<'p, 's> {
         let args = self.stringify_args(&[Arg::Bytes(&names)]);
         self.report_at_current_node(code, args);
         TypeId::ERROR
-    }
-
-    /// True in a last round that rechecks a statement with 5,000,000 instantiations. Later statements find the types that
-    /// it cuts short, so it has to spend them on what tsgo spends them on, even on work without a result.
-    pub(super) fn decides_what_instantiation_count_cuts(&self) -> bool {
-        self.task.is_trusted()
-            && (self.p.has_exhausted_instantiation_count).load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// `getCircularTypeNames`: the names of the types that are being instantiated three times or more.

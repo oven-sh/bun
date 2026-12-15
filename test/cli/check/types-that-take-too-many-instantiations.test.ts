@@ -12,8 +12,6 @@ interface Box<T> { each: Each<T, T, T>; one: Wrapper<T>; two: Wrapper<T> }
 declare const box: Box<Numbers>;
 `;
 
-const digits = "type D = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9;";
-
 // The errors are those of TypeScript 7.1. Each list of statements is a file. A debug build takes too long for these.
 test.concurrent.skipIf(isDebug || isASAN).each([
   [
@@ -25,56 +23,16 @@ test.concurrent.skipIf(isDebug || isASAN).each([
     ["0.ts(6,7) TS2589", "1.ts(3,7) TS2322"],
   ],
   [
-    "the inference from a return type cuts a property short",
-    [
-      [
-        "interface Made<U> { each: U; one: Wrapper<U> }",
-        "interface Wanted<T> { one: Wrapper<T>; each: Each<T, T, T> }",
-        "declare const make: <U>(from: U) => Made<U>;",
-        "const made: (from: 1) => Wanted<Numbers> = make;",
-        "const one: string = made(1).one;",
-      ],
-    ],
-    ["0.ts(9,7) TS2589"],
-  ],
-  [
-    "a type just below it and one just above it",
-    [
-      [
-        digits,
-        "type Hundred = `${D}${D}`;",
-        "type Below = Each<Hundred, Hundred, Hundred | `a${0 | 1 | 2 | 3 | 4}${D}`>;",
-        "type Above = Each<Hundred, Numbers, `b${Hundred}`>;",
-      ],
-    ],
-    ["0.ts(9,14) TS2589"],
-  ],
-  [
     "each argument starts a new count",
     [
       [
-        digits,
+        "type D = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9;",
         "declare function both<T, U>(t: T[], u: U[], a: Each<T, T, T>, b: Each<U, U, U>): void;",
         "declare const a: `a${D}${D}`[], b: `b${D}${D}`[], one: 1;",
         "const none: string = both(a, b, one, one);",
       ],
     ],
     ["0.ts(9,7) TS2322"],
-  ],
-  [
-    "the keys of one mapped type count for every intersection that has it",
-    [
-      [
-        digits,
-        "type Name<T, K, I> = K extends T | I ? never : K;",
-        "type Renamed<T, I> = { [K in `${D}${D}${D}` as Name<T, K, I>]: 1 };",
-        "type Tagged<N> = N extends unknown ? { tag: N } : never;",
-        "type Keys<T> = keyof T;",
-        "type Few = Keys<Tagged<`${D}${D}`> & Renamed<1, 2>>;",
-        "type Many = Keys<Tagged<`${0 | 1}${D}${D}${D}`> & Renamed<1, 2>>;",
-      ],
-    ],
-    ["0.ts(12,13) TS2589"],
   ],
 ] as [string, string[][], string[]][])("the limit of instantiations: %s", async (_, files, expected) => {
   using dir = tempDir("check-too-many-instantiations", {

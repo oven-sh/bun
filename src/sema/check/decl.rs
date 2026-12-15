@@ -1308,6 +1308,7 @@ impl<'p, 's> Checker<'p, 's> {
                 self.mark_tainted_from(0);
             }
         } else if self.is_checked_no_later_than(visited, file) {
+            self.note_effect_on_errors_of(file);
             self.task.commit_after_file_only();
         } else if self.reports_semantic_errors(file) {
             let end = super::commit::end_of_check(file);

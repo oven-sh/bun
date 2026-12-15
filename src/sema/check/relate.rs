@@ -3442,7 +3442,7 @@ impl<'p, 's> Checker<'p, 's> {
     #[cold]
     #[inline(never)]
     fn discard_task_if_measured_in_cycle(&mut self, sym: Sym) {
-        if self.task.was_discarded() || !self.p.variances_of_cycles.lock().contains(&sym) {
+        if self.task.was_discarded() || !self.p.variances_of_cycles.lock().contains_key(&sym) {
             return;
         }
         self.task.discard_unless_first(|| false);
@@ -3478,7 +3478,7 @@ impl<'p, 's> Checker<'p, 's> {
     fn take_shared_variances(&mut self, sym: Sym, variances: &'s [u8]) -> &'s [u8] {
         // Those of a cycle are published by the file that decides them, together with the comparisons that they come from.
         // If this task committed them first, a file in between might not see them (`View::hides`).
-        if self.p.variances_of_cycles.lock().contains(&sym) {
+        if self.p.variances_of_cycles.lock().contains_key(&sym) {
             self.variances_taken_of_cycles.insert(sym, variances);
             return variances;
         }
@@ -3581,7 +3581,11 @@ impl<'p, 's> Checker<'p, 's> {
         let measured = &self.variances_measured[..];
         if has_crossed {
             let in_cycles = measured[self.measured_before_crossing..].iter();
-            (self.p.variances_of_cycles.lock()).extend(in_cycles.map(|it| it.0));
+            let name = |sym: Sym| {
+                let name = self.files().symbol(sym).name;
+                crate::util::fx_hash(&name.is_some().then(|| self.atoms().bytes(name)))
+            };
+            (self.p.variances_of_cycles.lock()).extend(in_cycles.map(|it| (it.0, name(it.0))));
         }
         let may_share = reason.is_none();
         // What was measured inside can be complete even if the outermost result isn't.

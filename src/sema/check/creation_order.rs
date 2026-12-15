@@ -73,6 +73,13 @@ impl Checker<'_, '_> {
         let is_in_first_file = self.are_type_errors_read()
             && matches!(call, Some(&Query::Call(file, _)) if is_checked_first(self.files(), file));
         if self.knows_order_of_creation() || n.is_of_call && is_in_first_file {
+            // Any statement of that file can decide where the inference ends, and with that the type of an export.
+            if let Some(&Query::Call(file, e)) = call
+                && !self.knows_order_of_creation()
+            {
+                let call = &self.hir(file)[e];
+                self.note_encounter((file, call.pos, call.end), n.source_stack.len() as u64);
+            }
             return true;
         }
         if n.sig.is_none() {
@@ -265,7 +272,10 @@ impl Checker<'_, '_> {
     fn has_checked_type_node(&self, target: TypeId, type_params: &[TypeId]) -> bool {
         let is_checked = |part: TypeId| {
             let (file, mapper) = match self.data(part) {
-                TypeData::Fns { decls, mapper } => (decls[0].0, *mapper),
+                TypeData::Fns { decls, mapper } => match decls.first() {
+                    Some(first) => (first.0, *mapper),
+                    None => return false,
+                },
                 &TypeData::Anon {
                     origin: Origin::TypeLiteral(file, _) | Origin::Mapped(file, _),
                     mapper,

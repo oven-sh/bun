@@ -945,66 +945,6 @@ impl<'p> Checker<'p, '_> {
         );
     }
 
-    /// The symbol that `cloneTypeAsModuleType` creates for `import * as ns` has a `typeOnlyExportStarMap` of its own. It's empty,
-    /// so a lookup finds what `export type *` exports, until a type reference like `ns.T` calls `getExportsOfModule`. Here only
-    /// the error of an access in that file follows this order. A type that did would depend on unrelated statements, which
-    /// neither other tasks nor an incremental check look at.
-    #[inline(never)]
-    pub(super) fn check_access_to_module_clone(
-        &mut self,
-        file: FileId,
-        access: ExprId,
-        containing: TypeId,
-        name: Atom,
-    ) {
-        let TypeData::Anon {
-            origin:
-                Origin::Namespace {
-                    module,
-                    originating_import,
-                    ..
-                },
-            ..
-        } = *self.data(containing)
-        else {
-            return;
-        };
-        if originating_import.file != file
-            || !self.files().is_type_only_star_export(module, name)
-            || self.bound(file).is_in_type_query(access)
-        {
-            return;
-        }
-        let (hir, ns) = (self.hir(file), self.files().symbol(originating_import).name);
-        // `checkNodeDeferred`
-        let is_deferred = |&node: &Node| match hir.kind(node) {
-            Kind::FunctionExpression | Kind::ArrowFunction | Kind::ClassExpression => true,
-            Kind::MethodDeclaration | Kind::GetAccessor | Kind::SetAccessor => {
-                hir.kind(hir.parent(node)) == Kind::ObjectLiteralExpression
-            }
-            _ => false,
-        };
-        let order = |node: Node| {
-            let parent = |&it: &Node| Some(hir.parent(it)).filter(|it| it.is_some());
-            let ancestors = std::iter::successors(Some(node), parent);
-            (ancestors.filter(is_deferred).count(), hir.start(node))
-        };
-        let now = order(hir.node(access));
-        let has_exports = (0..).map(TypeNodeId).zip(hir.types.iter()).any(|(id, node)| {
-            matches!(node.kind, TypeNodeKind::Ref { name, .. } if name.len() > 1 && hir[name.at(0)].text == ns)
-                && order(hir.node(id)) < now
-        });
-        if has_exports {
-            let missing = NonexistentProperty {
-                access,
-                name,
-                containing,
-                is_unchecked_js: false,
-            };
-            self.report_nonexistent_property_later((file, hir.name_pos(access)), missing);
-        }
-    }
-
     /// The `addDeferredDiagnostic` call in `checkPropertyAccessExpressionOrQualifiedName`: printing the containing type
     /// resolves all of it, which could report a circularity that isn't one. `at` is the start of the name.
     pub(super) fn report_nonexistent_property_later(

@@ -6335,6 +6335,10 @@ impl<'p, 's> Checker<'p, 's> {
         }
         self.task.commit_only_between_files();
         let visited = self.task.file;
+        // Only the first of the files that await it can get the error.
+        if !self.discard_if_ahead() {
+            self.p.files_that_share_errors.lock().extend(visited);
+        }
         self.task.discard_unless_first(|| {
             visited.is_some_and(|file| self.files().module(file).is_closed())
                 && (!reports && self.stack.iter().all(|q| q.syntax() == visited)

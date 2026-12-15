@@ -30,11 +30,10 @@ const bun = path.resolve(options.bun);
 const secondsUntilHang = 180;
 const maxMegabytes = 8192;
 const withoutRounds = ["lazy-imports.ts", "settings.mjs", "test-suite.ts"];
-const unsteady = {
-  // What stays open depends on where the last burst ran. It has a bound of its own.
-  "bursts.mjs": { tolerance: 0.4 },
-  // It takes minutes to warm up, and is never at rest for a sample.
-  "together.ts": { timesAsLong: 10, tolerance: 0.15 },
+const tolerance = 0.03;
+const settings = {
+  // It takes minutes to warm up. It has about 180 Threads at most, and a pool that has filled up no longer grows.
+  "together.ts": { timesAsLong: 10, maxNativeThreads: 256 + 4 * os.availableParallelism() },
 };
 const otherEntryPoints = { "messaging.ts": ["lib/worker.ts"] };
 
@@ -48,8 +47,10 @@ const allowances = {
 };
 
 /** The first quarter is for warming up. Only a leak raises the lowest sample of both the third and the fourth. */
-function judge(samples, tolerance) {
+function judge(samples, maxNativeThreads) {
   if (samples.length < 12) return { problem: `only ${samples.length} samples: raise --seconds` };
+  const { nativeThreads } = samples.at(-1);
+  if (nativeThreads > maxNativeThreads) return { problem: `${nativeThreads} native threads` };
   const quarters = [1, 2, 3].map(i => samples.slice((samples.length * i) / 4, (samples.length * (i + 1)) / 4));
   const floorsOf = key => quarters.map(quarter => Math.min(...quarter.map(sample => sample[key])));
   const threads = floorsOf("nativeThreads");
@@ -103,7 +104,7 @@ async function execute([command, ...args], scratch, expectedSeconds = 0) {
 }
 
 async function run(name, mode, scratch) {
-  const { timesAsLong = 1, tolerance = 0.03 } = unsteady[name] ?? {};
+  const { timesAsLong = 1, maxNativeThreads = Infinity } = settings[name] ?? {};
   const seconds = options.seconds * timesAsLong;
   const isTest = name === "test-suite.ts";
   let command = [bun, "--useJSThreads", name, String(seconds)];
@@ -132,7 +133,7 @@ async function run(name, mode, scratch) {
     }
     if (!isOver) return { output, problem: "ended early" };
     const samples = lines.map(line => JSON.parse(line.slice("sample ".length)));
-    return { output, ...judge(samples, tolerance) };
+    return { output, ...judge(samples, maxNativeThreads) };
   }
 }
 

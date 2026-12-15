@@ -90,7 +90,10 @@ for await (const r of rounds()) {
         ws.close();
         const u = dgram.createSocket("udp4");
         u.send(path, ports[5], host);
+        // A busy machine drops some, and another process with reusePort can get the same port.
+        const again = setInterval(() => u.send(path, ports[5], host), 5000);
         eq(String((await once(u, "message"))[0]), path);
+        clearInterval(again);
         u.close();
         eq((await dns.lookup("localhost", 4)).address, host);
       }),

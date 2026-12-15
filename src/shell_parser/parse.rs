@@ -1252,11 +1252,12 @@ impl<'bump> Parser<'bump> {
                 kind.closing_tok(),
             ]),
         } {
-            if let Some(assign) = self.parse_assign()? {
-                assigns.push(assign);
-            } else {
+            let Some((label, txt_value)) = self.peek_assign() else {
                 break;
-            }
+            };
+            let _ = self.expect(TokenTag::Text);
+            let value = self.parse_assign_value(txt_value)?;
+            assigns.push(ast::Assign { label, value });
         }
 
         let at_end = if let Some(subshell) = self.inside_subshell {
@@ -1336,83 +1337,38 @@ impl<'bump> Parser<'bump> {
 
     /// Try to parse an assignment. If no assignment could be parsed then return
     /// None and backtrack the parser state
-    fn parse_assign(&mut self) -> ParseResult<Option<ast::Assign<'bump>>> {
-        match self.peek() {
-            Token::Text(txtrng) => {
-                let start_idx = self.current;
-                let _ = self.expect(TokenTag::Text);
-                let txt = self.text(txtrng);
-                let var_decl: Option<ast::Assign<'bump>> = 'var_decl: {
-                    if let Some(eq_idx) = has_eq_sign(txt) {
-                        // If it starts with = then it's not valid assignment (e.g. `=FOO`)
-                        if eq_idx == 0 {
-                            break 'var_decl None;
-                        }
-                        // An `=` that came from an interpolated JS value is data, not
-                        // shell syntax — it must not turn the word into an env
-                        // assignment (e.g. interpolating "LD_PRELOAD=/evil.so").
-                        if self.is_interpolated_position(txtrng.start + eq_idx) {
-                            break 'var_decl None;
-                        }
-                        let label = &txt[..eq_idx as usize];
-                        if !is_valid_var_name(label) {
-                            break 'var_decl None;
-                        }
-
-                        if eq_idx as usize == txt.len() - 1 {
-                            if self.delimits(self.peek()) {
-                                let _ = self.expect_delimit();
-                                break 'var_decl Some(ast::Assign {
-                                    label,
-                                    value: ast::Atom::Simple(ast::SimpleAtom::Text(b"")),
-                                });
-                            }
-                            let atom = match self.parse_atom()? {
-                                Some(a) => a,
-                                None => {
-                                    self.add_error(format_args!("Expected an atom"));
-                                    return Err(ParseError::Expected.into());
-                                }
-                            };
-                            break 'var_decl Some(ast::Assign { label, value: atom });
-                        }
-
-                        let txt_value = &txt[eq_idx as usize + 1..];
-                        if self.delimits(self.peek()) {
-                            let _ = self.expect_delimit();
-                            break 'var_decl Some(ast::Assign {
-                                label,
-                                value: ast::Atom::Simple(ast::SimpleAtom::Text(txt_value)),
-                            });
-                        }
-
-                        let right = match self.parse_atom()? {
-                            Some(a) => a,
-                            None => {
-                                self.add_error(format_args!("Expected an atom"));
-                                return Err(ParseError::Expected.into());
-                            }
-                        };
-                        let left = ast::Atom::Simple(ast::SimpleAtom::Text(txt_value));
-                        let merged = left.merge(&right, self.alloc);
-                        break 'var_decl Some(ast::Assign {
-                            label,
-                            value: merged,
-                        });
-                    }
-                    None
-                };
-
-                if let Some(vd) = var_decl {
-                    return Ok(Some(vd));
-                }
-
-                // Rollback
-                self.current = start_idx;
-                Ok(None)
-            }
-            _ => Ok(None),
+    /// The name and the text after the `=`, if the next token starts an assignment.
+    fn peek_assign(&self) -> Option<(&'bump [u8], &'bump [u8])> {
+        let Token::Text(txtrng) = self.peek() else {
+            return None;
+        };
+        let txt = self.text(txtrng);
+        let eq_idx = has_eq_sign(txt)?;
+        let (label, txt_value) = (&txt[..eq_idx as usize], &txt[eq_idx as usize + 1..]);
+        // An `=` that came from an interpolated JS value is data, not
+        // shell syntax — it must not turn the word into an env
+        // assignment (e.g. interpolating "LD_PRELOAD=/evil.so").
+        if self.is_interpolated_position(txtrng.start + eq_idx) || !is_valid_var_name(label) {
+            return None;
         }
+        Some((label, txt_value))
+    }
+
+    /// The rest of the word that starts with `txt_value`.
+    fn parse_assign_value(&mut self, txt_value: &'bump [u8]) -> ParseResult<ast::Atom<'bump>> {
+        let left = ast::Atom::Simple(ast::SimpleAtom::Text(txt_value));
+        if self.delimits(self.peek()) {
+            let _ = self.expect_delimit();
+            return Ok(left);
+        }
+        let Some(right) = self.parse_atom()? else {
+            self.add_error(format_args!("Expected an atom"));
+            return Err(ParseError::Expected.into());
+        };
+        Ok(match txt_value {
+            [] => right,
+            _ => left.merge(&right, self.alloc),
+        })
     }
 
     fn parse_atom(&mut self) -> ParseResult<Option<ast::Atom<'bump>>> {

@@ -1228,14 +1228,7 @@ describe("bundler", () => {
         }],
         TopLevelMistake: ["none", { "app/tsconfig.json": bad.compilerOptions }],
       });
-      expect(warnings).toEqual([
-        `Base config file "./tsconfig" forms cycle`,
-        `Cannot find base config file "../"`,
-        `Cannot find base config file "./"`,
-        `Cannot find base config file "./base.json"`,
-        `Cannot find base config file "./missing"`,
-        `Expected the "paths" option to be nested inside a "compilerOptions" object`,
-      ]);
+      expect(warnings).toEqual([]);
     });
 
     test("a package", async () => {
@@ -1273,7 +1266,7 @@ describe("bundler", () => {
           "node_modules/bar/tsconfig.json": good,
         }],
       });
-      expect(warnings).toEqual([`Cannot find base config file "foo"`]);
+      expect(warnings).toEqual([]);
     });
 
     test("paths and baseUrl", async () => {
@@ -1306,7 +1299,7 @@ describe("bundler", () => {
           "app/lib/which.js": found,
         }],
       });
-      expect(warnings).toEqual([nonRelativePath("lib/*")]);
+      expect(warnings).toEqual([]);
     });
 
     test.each(["bundle", "external"])("a package's baseUrl and --packages=%s", async packages => {
@@ -1361,29 +1354,21 @@ describe("bundler", () => {
       expect((await bun(dir, "build", "./entry.ts", "--packages=external")).stdout).toContain(`from "pkg"`);
     });
 
-    test("only a build warns about a base, and not about one behind a symlink", async () => {
-      const files = {
-        "entry.ts": `import "./link/a.ts";`,
-        "tsconfig.json": { extends: "./base" },
-        "base.json": options({ paths: { a: ["lib/a"] } }),
-        "link": { linkTo: "packages/real" },
-        "packages/real/a.ts": `console.log("a");`,
-        "packages/real/tsconfig.json": { extends: "../shared.json" },
-        "packages/shared.json": {},
-      };
-      expect(await expectOutput(files, ["a"])).toEqual([nonRelativePath("lib/a")]);
-    });
-
-    test.each(["// empty", `{ "a": 1 "b": 2 }`])("a package's base that is %p does not fail the build", async base => {
+    test.each([
+      "// empty",
+      `{ "a": 1 "b": 2 }`,
+      `{ "compilerOptions": { "strict": true, "strict": true } }`,
+      `{ "compilerOptions": { "moduleSuffixes": [".ios", ""], "paths": { "a": ["lib/a"] } } }`,
+    ])("a shared base that is %p does not fail the build or warn", async base => {
       const files = {
         "entry.ts": `console.log("ran");`,
-        "tsconfig.json": { extends: ["./missing", "shared"] },
-        "node_modules/shared/tsconfig.json": base,
+        "tsconfig.json": { extends: ["./missing", "installed", "linked", "./base.json"] },
+        "node_modules/installed/tsconfig.json": base,
+        "node_modules/linked": { linkTo: "../packages/linked" },
+        "packages/linked/tsconfig.json": base,
+        "base.json": base,
       };
-      expect(await expectOutput(files, ["ran"])).toEqual([
-        `Cannot find base config file "./missing"`,
-        `Cannot parse base config file "shared"`,
-      ]);
+      expect(await expectOutput(files, ["ran"])).toEqual([]);
     });
 
     test("neither does a syntax error in a file that a package's base extends", async () => {
@@ -1396,14 +1381,14 @@ describe("bundler", () => {
         "packages/linked/tsconfig.json": { extends: "./b.json" },
         "packages/linked/b.json": `{ "a": 1 "b": 2 }`,
       };
-      expect(await expectOutput(files, ["false"])).toEqual([`Cannot parse base config file "./b.json"`]);
+      expect(await expectOutput(files, ["false"])).toEqual([]);
     });
 
     test("arrays that double at every level", async () => {
       const files: Files = app("./0", good.compilerOptions);
       for (let i = 0; i < 40; i++) files[`app/${i}.json`] = { extends: [`./${i + 1}`, `./${i + 1}`] };
       const warnings = await expectWhich({ Doubling: ["good", { ...files, "app/40.json": bad }] });
-      expect(warnings).toContain(`Too many base config files to read "./1"`);
+      expect(warnings).toEqual([]);
     });
 
     const classic = { jsx: "react", jsxFactory: "base", jsxFragmentFactory: "baseFragment" };
@@ -1471,9 +1456,7 @@ describe("bundler", () => {
         "other/tsconfig.json": options({ paths: { foo: ["./foo-good.ts"] } }),
         "other/config-for-ts.json": { extends: [".", "./missing"] },
       };
-      expect(await expectOutput(files, ["good"], ["--tsconfig-override=other/config-for-ts.json"])).toEqual([
-        `Cannot find base config file "./missing"`,
-      ]);
+      expect(await expectOutput(files, ["good"], ["--tsconfig-override=other/config-for-ts.json"])).toEqual([]);
     });
 
     const override = options({
@@ -1628,9 +1611,7 @@ describe("bundler", () => {
         "node_modules/baz/tsconfig.json": `{ <%= template %> }`,
         "node_modules/baz/index.js": `console.log("baz");`,
       };
-      expect(await expectOutput(files, ["foo", "bar", "baz"])).toEqual([
-        `Cannot find base config file "extends for foo"`,
-      ]);
+      expect(await expectOutput(files, ["foo", "bar", "baz"])).toEqual([]);
     });
   });
 

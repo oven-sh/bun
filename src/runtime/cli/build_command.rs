@@ -618,7 +618,6 @@ impl BuildCommand {
             unsafe { (*this_transpiler.env).map.put(b"NODE_ENV", b"production") };
         }
 
-        this_transpiler.resolver.warns_about_tsconfig = true;
         this_transpiler.configure_defines()?;
         this_transpiler.configure_from_tsconfig();
 

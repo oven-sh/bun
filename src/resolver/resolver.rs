@@ -372,8 +372,6 @@ pub struct Resolver<'a> {
 
     pub care_about_bin_folder: bool,
     pub care_about_scripts: bool,
-    /// A build warns about more in a tsconfig.json than the runtime does.
-    pub warns_about_tsconfig: bool,
     /// Fill in what package.json and tsconfig.json say of the resolved file? The runtime only reads the path.
     pub care_about_path_attributes: bool,
 
@@ -511,7 +509,6 @@ impl<'a> Resolver<'a> {
             timer: Timer::start(),
             care_about_bin_folder: from.care_about_bin_folder,
             care_about_scripts: from.care_about_scripts,
-            warns_about_tsconfig: from.warns_about_tsconfig,
             care_about_path_attributes: from.care_about_path_attributes,
             care_about_browser_field: from.care_about_browser_field,
             // `DebugLogs` owns Vecs — per-worker fresh.
@@ -715,7 +712,6 @@ impl<'a> Resolver<'a> {
             care_about_browser_field,
             care_about_bin_folder: false,
             care_about_scripts: false,
-            warns_about_tsconfig: false,
             care_about_path_attributes: true,
             debug_logs: None,
             elapsed: 0,
@@ -5423,13 +5419,11 @@ impl<'a> Resolver<'a> {
                 // one that reads another in its place.
                 let is_ignored = is_of_dependency || self.opts.overrides_tsconfig();
                 let _ignored = is_ignored.then(|| self.log.set_for_scope(bun_ast::Log::init()));
-                // Behind a symlink, "../base.json" leads elsewhere. The real directory is read too.
-                let warns = self.warns_about_tsconfig && info.abs_real_path.is_empty();
                 let follows = match is_of_dependency {
                     true => FollowedExtends::PlainChain,
                     false => FollowedExtends::All,
                 };
-                let tsconfig = self.parse_tsconfig(tsconfigpath, fd, follows, warns);
+                let tsconfig = self.parse_tsconfig(tsconfigpath, fd, follows);
                 // A leaked Box, interned into DirInfo: it outlives the resolver.
                 info.tsconfig_json = tsconfig.map(|it| &*Box::leak(it));
                 info.enclosing_tsconfig_json = info.tsconfig_json;
@@ -5459,14 +5453,12 @@ impl<'a> Resolver<'a> {
         file: &[u8],
         dirname_fd: FD,
         follows: FollowedExtends,
-        warns: bool,
     ) -> Option<Box<TSConfigJSON>> {
         let pretty = bun_core::fmt::quote(file);
         match crate::cache::Fs::read_file_and_close(file, dirname_fd) {
             Ok(contents) => {
                 let mut loader = TSConfigLoader::new(self.log, &mut self.caches.json);
                 loader.follows = follows;
-                loader.warns = warns;
                 return loader.load(file, &contents);
             }
             Err(crate::Error::Sys(bun_errno::SystemErrno::EISDIR)) => {}
@@ -5503,7 +5495,6 @@ impl<'a> Resolver<'a> {
                 bun_paths::Path::from_parts(&[bun_core::top_level_dir(), b"<tsconfig.json>"]);
             let mut loader = TSConfigLoader::new(self.log, &mut self.caches.json);
             loader.follows = FollowedExtends::All;
-            loader.warns = self.warns_about_tsconfig;
             return loader.load(&path, raw);
         }
         let mut path = bun_paths::Path::from(self.opts.tsconfig_override.as_deref()?);
@@ -5511,12 +5502,7 @@ impl<'a> Resolver<'a> {
         if bun_sys::directory_exists_at(FD::cwd(), &path).unwrap_or(false) {
             path.resolve_in_place(&[b"tsconfig.json"]);
         }
-        self.parse_tsconfig(
-            &path,
-            FD::INVALID,
-            FollowedExtends::All,
-            self.warns_about_tsconfig,
-        )
+        self.parse_tsconfig(&path, FD::INVALID, FollowedExtends::All)
     }
 
     /// The `compilerOptions` that decide how the TypeScript file at `path` becomes JavaScript, if it is in a package with

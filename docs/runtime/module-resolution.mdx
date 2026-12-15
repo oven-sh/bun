@@ -331,7 +331,7 @@ Bun supports import path re-mapping through TypeScript's [`compilerOptions.paths
 }
 ```
 
-A `tsconfig.json` inherits `paths` and its other options through [`extends`](https://www.typescriptlang.org/tsconfig#extends), which takes a path, a package name, or an array of them. If a base config is missing, `bun build` warns and `bun run` continues without it.
+A `tsconfig.json` inherits `paths` and its other options through [`extends`](https://www.typescriptlang.org/tsconfig#extends), which takes a path, a package name, or an array of them. If a base config is missing, Bun continues without it.
 
 A _shared base_ is one that `extends` names by a package, in an array, or without `.json`. Some of its options are weaker than the project's own:
 

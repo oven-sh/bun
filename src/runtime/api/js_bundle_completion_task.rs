@@ -1057,7 +1057,6 @@ impl JSBundleCompletionTask {
             transpiler.options.emit_dce_annotations = false;
         }
 
-        transpiler.resolver.warns_about_tsconfig = true;
         transpiler.configure_from_tsconfig();
         transpiler.configure_defines()?;
 

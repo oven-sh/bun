@@ -272,7 +272,12 @@ impl TSConfigJSON {
         // emulation of what the TypeScript compiler does (e.g. string escape
         // behavior may also be different).
 
-        let parsed = loader.json_cache.parse_tsconfig(&loader.log, source)?;
+        let ignored = bun_ast::Log::init();
+        let log = match loader.origin {
+            ConfigOrigin::Project => &loader.log,
+            ConfigOrigin::SharedBase => &ignored,
+        };
+        let parsed = loader.json_cache.parse_tsconfig(log, source)?;
 
         bun_analytics::features::tsconfig.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
 
@@ -300,19 +305,6 @@ impl TSConfigJSON {
             if let Some(compiler_options) = compiler_options.value.as_object() {
                 result.parse_compiler_options(loader, source, compiler_options);
             }
-        }
-
-        if let Some(misplaced) =
-            (json.properties().iter()).find(|it| is_compiler_option(it.key.slice()))
-        {
-            loader.warn(
-                source,
-                misplaced.key_loc,
-                format_args!(
-                    "Expected the \"{}\" option to be nested inside a \"compilerOptions\" object",
-                    bstr::BStr::new(misplaced.key.slice())
-                ),
-            );
         }
 
         Some(result)
@@ -467,8 +459,8 @@ impl TSConfigJSON {
                     continue;
                 }
                 if warns_without_base_url && !is_valid_tsconfig_path_no_base_url_pattern(&value)
-                    // `bun run` says nothing about the shortest ones, such as "*".
-                    && (loader.warns || value.len() > 2)
+                    // Nothing is said about the shortest ones, such as "*".
+                    && value.len() > 2
                 {
                     loader.warnings_without_base_url.add_range_warning_fmt(
                         Some(source),
@@ -567,23 +559,6 @@ fn is_valid_tsconfig_path_no_base_url_pattern(text: &[u8]) -> bool {
         [b'a'..=b'z' | b'A'..=b'Z', b':', next, ..] | [next, ..] => portable::is_sep(next),
         [] => false,
     }
-}
-
-fn is_compiler_option(name: &[u8]) -> bool {
-    matches!(
-        name,
-        b"baseUrl"
-            | b"emitDecoratorMetadata"
-            | b"experimentalDecorators"
-            | b"importsNotUsedAsValues"
-            | b"jsx"
-            | b"jsxFactory"
-            | b"jsxFragmentFactory"
-            | b"jsxImportSource"
-            | b"paths"
-            | b"preserveValueImports"
-            | b"useDefineForClassFields"
-    )
 }
 
 fn get_property<'a>(json: &'a ObjectJSON, name: &[u8]) -> Option<&'a PropertyJSON> {

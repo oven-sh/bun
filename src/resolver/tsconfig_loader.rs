@@ -36,12 +36,8 @@ pub struct TSConfigLoader<'a> {
     /// What is wrong with the latest "paths" unless a file that is still to come sets "baseUrl".
     pub(crate) warnings_without_base_url: Log,
     pub(crate) follows: FollowedExtends,
-    /// `Resolver::warns_about_tsconfig`
-    pub(crate) warns: bool,
     /// The files that are being parsed, each extending the next.
     visited: Vec<Box<[u8]>>,
-    /// One of `visited` was found by the name of a package.
-    is_in_package: bool,
     /// Of the last of `visited`.
     pub(crate) origin: ConfigOrigin,
     /// The latest "jsx" of a plain chain. Projects rely on "preserve" keeping this one and no other.
@@ -63,9 +59,7 @@ impl<'a> TSConfigLoader<'a> {
             config_dir: b"",
             warnings_without_base_url: new_log(),
             follows: FollowedExtends::None,
-            warns: false,
             visited: Vec::new(),
-            is_in_package: false,
             origin: ConfigOrigin::Project,
             jsx_of_project: TSJSX::Preserve,
             base_count: 0,
@@ -96,7 +90,7 @@ impl<'a> TSConfigLoader<'a> {
         result
     }
 
-    /// The base config that `source` names at `loc`.
+    /// The base config that `source` names at `loc`. Programs are often built and deployed without theirs, so only a debug message says why not.
     pub(crate) fn extends(
         &mut self,
         source: &Source,
@@ -105,13 +99,12 @@ impl<'a> TSConfigLoader<'a> {
         is_in_array: bool,
     ) -> Option<Box<TSConfigJSON>> {
         let name = BStr::new(extends);
+        let skip = |log: &Log, reason: &str| {
+            log.add_debug_fmt(Some(source), loc, format_args!("{reason} \"{name}\""));
+            None
+        };
         if self.base_count == MAX_BASE_CONFIGS || !StackCheck::init().is_safe_to_recurse() {
-            self.warn(
-                source,
-                loc,
-                format_args!("Too many base config files to read \"{name}\""),
-            );
-            return None;
+            return skip(&self.log, "Too many base config files to read");
         }
         self.base_count += 1;
 
@@ -119,76 +112,37 @@ impl<'a> TSConfigLoader<'a> {
         let extends = &*bun_sys::converted_spelling(extends, from_portable_rooted);
         let exact_path = (!is_in_array && !source.path.is_node_module())
             .then(|| resolve_keeping_sep(&[file_dir, extends]));
-        let (file, is_in_package) = if self.follows == FollowedExtends::PlainChain {
-            (Path::from(exact_path.as_ref()?.as_bytes()), false)
-        } else if let Some(file) = find_base_config_by_name(file_dir, extends) {
-            (file, true)
+        let file = if self.follows == FollowedExtends::PlainChain {
+            Path::from(exact_path.as_ref()?.as_bytes())
         } else {
             // Unlike tsc, Bun also takes a name that is no package's, such as "base.json", for a relative path.
-            (
-                find_base_config_by_path(file_dir, extends),
-                self.is_in_package,
-            )
+            find_base_config_by_name(file_dir, extends)
+                .unwrap_or_else(|| find_base_config_by_path(file_dir, extends))
         };
         if self.visited.iter().any(|it| **it == *file.as_bytes()) {
-            self.warn(
-                source,
-                loc,
-                format_args!("Base config file \"{name}\" forms cycle"),
-            );
-            return None;
+            return skip(&self.log, "Cycle through base config file");
         }
-        match read_file(&file) {
-            Ok(contents) => {
-                self.log.append_to(self.callers_log);
-                let was_in_package = core::mem::replace(&mut self.is_in_package, is_in_package);
-                let outer_origin = self.origin;
-                if exact_path.is_none_or(|it| it.as_bytes() != file.as_bytes()) {
-                    self.origin = ConfigOrigin::SharedBase;
-                }
-                let base = self.parse_tsconfig_from_source(&file, &contents);
-                self.origin = outer_origin;
-                self.is_in_package = was_in_package;
-                if is_in_package && self.log.has_errors() {
-                    self.log.reset();
-                    self.warn(
-                        source,
-                        loc,
-                        format_args!("Cannot parse base config file \"{name}\""),
-                    );
-                    return None;
-                }
-                self.log.append_to(self.callers_log);
-                return base;
-            }
+        let contents = match read_file(&file) {
+            Ok(contents) => contents,
             Err(crate::Error::Sys(SystemErrno::ENOENT | SystemErrno::ENOTDIR)) => {
-                self.warn(
-                    source,
-                    loc,
-                    format_args!("Cannot find base config file \"{name}\""),
-                );
+                return skip(&self.log, "Cannot find base config file");
             }
-            Err(err) => self.warn(
-                source,
-                loc,
-                format_args!("Cannot read base config file \"{name}\": {}", err.name()),
-            ),
+            Err(_) => return skip(&self.log, "Cannot read base config file"),
+        };
+
+        self.log.append_to(self.callers_log);
+        let outer_origin = self.origin;
+        if exact_path.is_none_or(|it| it.as_bytes() != file.as_bytes()) {
+            self.origin = ConfigOrigin::SharedBase;
         }
-        None
+        let base = self.parse_tsconfig_from_source(&file, &contents);
+        self.origin = outer_origin;
+        self.log.append_to(self.callers_log);
+        base.or_else(|| skip(&self.log, "Cannot parse base config file"))
     }
 
     pub(crate) fn warns_about_options_in(&self, source: &Source) -> bool {
-        let is_base = self.visited.len() > 1;
-        (self.warns || !is_base) && !source.path.is_node_module()
-    }
-
-    /// A warning in a build, otherwise a debug message: programs are often deployed without their base configs.
-    pub(crate) fn warn(&self, source: &Source, loc: Loc, text: core::fmt::Arguments<'_>) {
-        if self.warns && !source.path.is_node_module() {
-            (self.log).add_range_warning_fmt(Some(source), source.range_of_string(loc), text);
-        } else {
-            self.log.add_debug_fmt(Some(source), loc, text);
-        }
+        self.origin == ConfigOrigin::Project && !source.path.is_node_module()
     }
 }
 

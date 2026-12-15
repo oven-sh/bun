@@ -6551,8 +6551,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             bun_ast::ts::Metadata::MDot(refs) => refs.first().copied(),
             _ => None,
         };
-        root.and_then(|ref_| self.symbol_in_scope(self.load_name_from_ref(ref_)))
-            .is_some_and(|symbol| symbol.kind != js_ast::symbol::Kind::Unbound)
+        root.is_some_and(|ref_| {
+            let name = self.load_name_from_ref(ref_);
+            let mut namespaces = self.open_scopes().filter_map(|it| it.ts_namespace.as_ref());
+            (self.symbol_in_scope(name))
+                .is_some_and(|symbol| symbol.kind != js_ast::symbol::Kind::Unbound)
+                || namespaces.any(|it| it.exported_members.contains(name))
+        })
     }
 
     /// Unlike `find_symbol`, this has no side effects.

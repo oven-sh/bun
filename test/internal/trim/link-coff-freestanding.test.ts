@@ -29,11 +29,11 @@ import {
   freestandingSkipReasons,
   freestandingSources,
   guardObjects,
-  linked,
+  linked as linkedCompilingAll,
   moreObjects,
   objcopy,
   output,
-  plainLink,
+  plainLink as plainLinkCompilingAll,
   pointerRelocationType,
   recordRelocationTypes,
   rustc,
@@ -41,7 +41,7 @@ import {
   targetSource,
   thinLtoFlags,
   triple,
-  wrapped,
+  wrapped as wrappedCompilingAll,
   type LinkedProgram,
   type LinkOptions,
   type Machine,
@@ -51,6 +51,7 @@ import {
   buildGuardCrate,
   builtinUsing,
   callAll,
+  cleanExit,
   compileRust,
   embedderSource,
   entryCalling,
@@ -77,6 +78,7 @@ import {
   spellingsStubs,
   start,
   writeLinkInputs,
+  type ProcessResult,
 } from "./toy-program.ts";
 
 // CI has a limit of its own.
@@ -88,6 +90,72 @@ for (const machine of machines) {
   const reason = freestandingSkipReasons[machine];
   if (reason !== undefined) skipNotice(testFile, `${reason}: the cases for ${machine} do not run`);
 }
+
+// A size is the compiler's: it reads # in what a link prints and in its review files. The minimum of a feature is the case's.
+const withoutSizes = (text: string) =>
+  text.replace(/(?<= (?:Abort|Throw|Return\w+) )\d+|\d+(?= bytes\))|(?<!minimum of )\b\d+\.\d\d(?= MB)/g, "#");
+
+// What a link prints before it fails over its graph: the model names functions that no toy program has. The names are cut.
+const noticesOfTheFirstLink =
+  "trim: these c-function names are not in the first link\n" +
+  "trim: these cxx-function patterns match nothing in the first link\n";
+
+// The link fails: stderr has this failure and nothing else, and stdout only the notices.
+function expectOnlyFailure(
+  folder: string,
+  linkResult: ProcessResult,
+  failure: string,
+  notices: string = noticesOfTheFirstLink,
+) {
+  const { stdout, stderr, exitCode } = linkResult;
+  expect({ stdout: stdout.replace(/ link: .*/g, " link"), stderr: withoutSizes(stderr), exitCode }).toEqual({
+    stdout: notices,
+    stderr: `trim: ${failure}\n`,
+    exitCode: 1,
+  });
+  expectLinkFailure(folder, output, linkResult, []);
+}
+
+// clang takes longer over the feature's code than over all else of a case, so a machine compiles each text of it once: a case that names no flags for it has clang check its syntax, and takes a copy of the object.
+const featureCodeObjects = new Map<string, Promise<Buffer>>();
+
+// Compiled with the flags of the cases. The support compiles only what it links, so a main that does nothing is linked with it.
+async function compileFeatureCode(text: string, { machine, isFreestanding }: LinkOptions) {
+  const files = { "feature_code.c": text, "main.c": "int main(void) { return 0; }\n" };
+  using dir = tempDir("trim-coff-freestanding-feature-code", files);
+  await plainLinkCompilingAll(String(dir), { machine, isFreestanding, objects: ["feature_code", "main"] });
+  return readFileSync(join(String(dir), "feature_code.obj"));
+}
+
+async function withSharedFeatureCode<Options extends LinkOptions>(folder: string, options: Options): Promise<Options> {
+  const { machine, isFreestanding, objects = defaultObjects, compileFlags = {} } = options;
+  if (!objects.includes("feature_code") || compileFlags.feature_code !== undefined) return options;
+  const text = readFileSync(join(folder, "feature_code.c"), "utf8");
+  const key = `${machine} ${isFreestanding} ${text}`;
+  let compiled = featureCodeObjects.get(key);
+  if (compiled === undefined) {
+    featureCodeObjects.set(key, (compiled = compileFeatureCode(text, options)));
+    // A compile that fails is not kept: the next case with this text compiles again.
+    compiled.catch(() => featureCodeObjects.delete(key));
+  }
+  const object = await compiled;
+  return {
+    ...options,
+    // -c is unused then, which clang is not to warn about.
+    compileFlags: { ...compileFlags, feature_code: ["-fsyntax-only", "-Qunused-arguments"] },
+    afterCompile() {
+      writeFileSync(join(folder, "feature_code.obj"), object);
+      options.afterCompile?.(folder);
+    },
+  };
+}
+
+const linked = async (folder: string, options: Parameters<typeof linkedCompilingAll>[1] = {}) =>
+  linkedCompilingAll(folder, await withSharedFeatureCode(folder, options));
+const wrapped = async (folder: string, options: LinkOptions = {}) =>
+  wrappedCompilingAll(folder, await withSharedFeatureCode(folder, options));
+const plainLink = async (folder: string, options: LinkOptions = {}) =>
+  plainLinkCompilingAll(folder, await withSharedFeatureCode(folder, options));
 
 describe.concurrent.each(machines)("a trimmable link with lld-link and no library, for %s", machine => {
   const testLink = test.skipIf(freestandingSkipReasons[machine] !== undefined);
@@ -201,11 +269,10 @@ describe.concurrent.each(machines)("a trimmable link with lld-link and no librar
     const asBitcode = (names: string[]) => Object.fromEntries(names.map(name => [name, thinLtoFlags]));
     const compilesAgain = "the second link compiles the bitcode again";
 
-    test.each([
+    testLink.each([
       ["a member of an archive", { "shelf.lib": aliasedObjects }],
       ["a file of its own", {}],
     ])("where %s refers to a weak alias, which what is compiled from it does not define", async (_, archives) => {
-      if (freestandingSkipReasons[machine] !== undefined) return;
       using dir = tempDir("trim-coff-freestanding", aliasedSources);
       const folder = String(dir);
       const { addressOf, featuresOf, summary } = await linked(
@@ -230,7 +297,7 @@ describe.concurrent.each(machines)("a trimmable link with lld-link and no librar
         "main.c": mainReturning("int native_step(int);", "native_step(argc)"),
       });
       const folder = String(dir);
-      const { addressOf, summary } = await linked(
+      const { featuresOf, summary } = await linked(
         folder,
         optionsWith({
           objects: [...defaultObjects, "native_step", "bitcode_step"],
@@ -238,7 +305,7 @@ describe.concurrent.each(machines)("a trimmable link with lld-link and no librar
           compileFlags: asBitcode(["bitcode_step"]),
         }),
       );
-      expect(["shared_words", "bitcode_step"].map(addressOf)).toEqual([expect.any(Number), expect.any(Number)]);
+      expect(["shared_words", "bitcode_step"].map(featuresOf)).toEqual([undefined, undefined]);
       expect(summary.removed).toContain(Extra);
       expect(existsSync(join(folder, "work", "aliases.s"))).toBe(false);
     });
@@ -275,7 +342,7 @@ describe.concurrent.each(machines)("a trimmable link with lld-link and no librar
         [`${native}.c`]: `int from_native(int x) { return x * 7; }`,
         "main.c": mainReturning("int from_bitcode(int);", "from_bitcode(argc)"),
       });
-      const { addressOf } = await linked(
+      const { featuresOf } = await linked(
         String(dir),
         optionsWith({
           objects: [...defaultObjects, bitcode, native],
@@ -283,7 +350,7 @@ describe.concurrent.each(machines)("a trimmable link with lld-link and no librar
           compileFlags: asBitcode([bitcode]),
         }),
       );
-      expect(["from_bitcode", "from_native"].map(addressOf)).toEqual([expect.any(Number), expect.any(Number)]);
+      expect(["from_bitcode", "from_native"].map(featuresOf)).toEqual([undefined, undefined]);
     });
 
     // lld-link writes what it compiled from both to one file name, the second over the first.
@@ -311,16 +378,14 @@ describe.concurrent.each(machines)("a trimmable link with lld-link and no librar
     using dir = tempDir("trim-coff-freestanding", sources);
     const folder = String(dir);
     const { executable, table } = await linked(folder, optionsWith());
-    expect(reviewFiles(folder, output)).toEqual([
-      "entry-points.txt",
-      "groups.txt",
-      "needs.txt",
-      "requires.txt",
-      "retained-by.txt",
-    ]);
-    const entryPoints = entryPointsText(folder, output).trimEnd().split("\n");
-    expect(entryPoints).toHaveLength(1);
-    expect(entryPoints[0]).toStartWith(`${Extra} Abort `);
+    const reviewFile = (name: string) => withoutSizes(readFileSync(join(folder, `${output}.trim`, name), "utf8"));
+    expect(Object.fromEntries(reviewFiles(folder, output).map(name => [name, reviewFile(name)]))).toEqual({
+      "entry-points.txt": `${Extra} Abort # entered (entry.obj, # bytes) <- main (main.obj, # bytes)\n`,
+      "groups.txt": `0 # MB ${Extra}\n\n${Extra} # MB\n`,
+      "needs.txt": "\n",
+      "requires.txt": "\n",
+      "retained-by.txt": "\n",
+    });
     expect(table.sets).toEqual([[indexOf(Extra)]]);
     expect(table.edges).toEqual([]);
     expect(sectionInFile(executable, ".buntrim")).toBeDefined();
@@ -342,8 +407,19 @@ describe.concurrent.each(machines)("a trimmable link with lld-link and no librar
   testLink("writes the same bytes in another folder", async () => {
     using first = tempDir("trim-coff-freestanding-first", smallSources);
     using second = tempDir("trim-coff-freestanding-second", smallSources);
-    const linkResults = await Promise.all([first, second].map(dir => wrapped(String(dir), optionsWith())));
-    expect(linkResults.map(({ exitCode }) => exitCode)).toEqual([0, 0]);
+    // The second folder compiles the feature's code itself: the copy that the first one takes links to the same bytes.
+    const linkResults = await Promise.all([
+      wrapped(String(first), optionsWith()),
+      wrappedCompilingAll(String(second), optionsWith()),
+    ]);
+    // Of what a link prints, only the time that it took differs from one folder to the other.
+    const printed = linkResults.map(({ stdout, stderr, exitCode }) => ({
+      stdout: stdout.replace(/^the trimmable link took .*$/m, ""),
+      stderr,
+      exitCode,
+    }));
+    const succeeded = { stdout: printed[0]!.stdout, stderr: "", exitCode: 0 };
+    expect(printed).toEqual([succeeded, succeeded]);
     expect(readFileSync(join(String(first), output)).equals(readFileSync(join(String(second), output)))).toBe(true);
   });
 
@@ -431,8 +507,9 @@ describe.concurrent.each(machines)("a trimmable link with lld-link and no librar
     expect(table.edges).toEqual([
       { from: indexOf(Extra), to: indexOf(Other), strength: "Reference", isFollowed: true },
     ]);
-    expect(readFileSync(join(folder, `${output}.trim`, "requires.txt"), "utf8")).toStartWith(
-      `${Extra} requires ${Other}: 1 references`,
+    expect(withoutSizes(readFileSync(join(folder, `${output}.trim`, "requires.txt"), "utf8"))).toBe(
+      `${Extra} requires ${Other}: 1 references\n` +
+        `    entry_of_other (other.obj, # bytes) <- entered (entry.obj, # bytes)\n`,
     );
     expect(featuresOf("entry_of_other")).toEqual([Other]);
   });
@@ -642,10 +719,13 @@ describe.concurrent.each(machines)("a trimmable link with lld-link and no librar
       using dir = tempDir("trim-coff-freestanding", files);
       const folder = String(dir);
       const builtins = [builtinUsing(spelledBuiltin, "toy.extra", Extra)];
-      expectLinkFailure(folder, output, await wrapped(folder, optionsWith({ objects: twoFeatureObjects, builtins })), [
-        "UndeclaredUse: toy.extra (entered (entry.obj, ",
-        `reaches a guard of ${Other}, and its table entry has no "uses ${Other}"`,
-      ]);
+      expectOnlyFailure(
+        folder,
+        await wrapped(folder, optionsWith({ objects: twoFeatureObjects, builtins })),
+        `UndeclaredUse: toy.extra (entered (entry.obj, # bytes)) reaches a guard of ${Other}, ` +
+          `and its table entry has no "uses ${Other}": a program that calls it would lose ${Other} under --trim\n` +
+          `      -> entry_of_other (other.obj, # bytes)`,
+      );
     });
   });
 
@@ -1100,7 +1180,10 @@ __asm__(".section .rdata$note,\"dr\",associative,parent\n.quad feature_noted\n.t
       const folder = String(dir);
       const options = await compileRustInputs(folder);
       if (options !== undefined)
-        expectLinkFailure(folder, output, await wrapped(folder, options), ["GuardWithoutReference"]);
+        expectLinkFailure(folder, output, await wrapped(folder, options), [
+          "GuardWithoutReference: the guard in rust_call_abort (",
+          `an entry point of ${Extra}: the compiler inlined it, so nothing can be cut`,
+        ]);
     });
   });
 
@@ -1216,9 +1299,11 @@ extern "C" int unreferenced(int x) { return GUARDED(Extra, entered, x); }
           return skipNotice(testFile, "llvm-objcopy is not on PATH: the link without records does not run");
         for (const name of inlineGuardOptions.objects!) {
           const removal = await run([objcopy, `--remove-section=${coffRecordSectionName}`, `${name}.obj`], folder);
-          expect(removal.exitCode).toBe(0);
+          expect(removal).toEqual(cleanExit);
         }
-        expect((await run(command, folder)).exitCode).toBe(0);
+        // Without stderr: the clang-cl of Alpine warns there about a flag of its own configuration.
+        const { stdout, exitCode } = await run(command, folder);
+        expect({ stdout, exitCode }).toEqual({ stdout: "", exitCode: 0 });
         const withoutRecords = readLink(folder);
         expect(withoutRecords.recordSections).toEqual([]);
         expect(withoutRecords.graph.count).toBe(reading.graph.count);
@@ -1247,9 +1332,9 @@ extern "C" int unreferenced(int x) { return GUARDED(Extra, entered, x); }
       const lines = readFileSync(symbolMap, "latin1").split("\n");
       const isListed = (line: string) => line.split(/\s+/).includes("feature_code_7");
       writeFileSync(symbolMap, lines.filter(line => !isListed(line)).join("\n"), "latin1");
-      expect(readLink(folder).failures).toContainEqual(
-        expect.objectContaining({ kind: "UnresolvedReference", target: "feature_code_7" }),
-      );
+      expect(readLink(folder).failures).toEqual([
+        { kind: "UnresolvedReference", object: join(folder, "main.obj"), section: ".text", target: "feature_code_7" },
+      ]);
     });
 
     testLink("does not report a name that only sections outside the image refer to", async () => {
@@ -1296,11 +1381,9 @@ extern "C" int unreferenced(int x) { return GUARDED(Extra, entered, x); }
       const folder = String(dir);
       await plainLink(folder, optionsWith({ objects: moreObjects }));
       rmSync(join(folder, "more.obj"));
-      expect(readLink(folder).failures).toContainEqual({
-        kind: "UnreadInput",
-        object: join(folder, "more.obj"),
-        reason: "NotFound",
-      });
+      expect(readLink(folder).failures).toEqual([
+        { kind: "UnreadInput", object: join(folder, "more.obj"), reason: "NotFound" },
+      ]);
     });
 
     testLink("reports two archive members with the same name", async () => {
@@ -1314,9 +1397,9 @@ extern "C" int unreferenced(int x) { return GUARDED(Extra, entered, x); }
       const objects = [...guardObjects, "a/same", "b/same"];
       const archives = { "a/shelf.lib": ["a/same"], "b/shelf.lib": ["b/same"] };
       await plainLink(folder, optionsWith({ objects, archives }));
-      expect(readLink(folder).failures).toContainEqual(
-        expect.objectContaining({ kind: "UnreadInput", reason: "AmbiguousArchiveMember" }),
-      );
+      expect(readLink(folder).failures).toEqual([
+        { kind: "UnreadInput", object: "same.obj", reason: "AmbiguousArchiveMember" },
+      ]);
     });
 
     testLink("cannot write a table into an executable without the section reserved for it", async () => {
@@ -1325,7 +1408,9 @@ extern "C" int unreferenced(int x) { return GUARDED(Extra, entered, x); }
       const command = await plainLink(folder, optionsWith());
       const { features, builtinUses } = writeLinkInputs(folder);
       const words = ["bun", "link.ts", join(folder, "work"), features, builtinUses, "--", ...command];
-      expect(() => coff(createLinker(parseArguments(words)).linker).writeTable(Buffer.alloc(8))).toThrow(BuildError);
+      const writeTable = () => coff(createLinker(parseArguments(words)).linker).writeTable(Buffer.alloc(8));
+      expect(writeTable).toThrow(BuildError);
+      expect(writeTable).toThrow(new BuildError(`${join(folder, output)} has no section .buntrim`));
     });
   });
 
@@ -1402,12 +1487,14 @@ extern "C" int unreferenced(int x) { return GUARDED(Extra, entered, x); }
     });
     const folder = String(dir);
     const objects = ["feature_code", "entry", "embedder", "main"];
-    expectLinkFailure(folder, output, await wrapped(folder, optionsWith({ objects })), [
-      "EntryPointReferencedByRetainedCode",
-      "calls_directly",
-      "entered",
-      "main",
-    ]);
+    expectOnlyFailure(
+      folder,
+      await wrapped(folder, optionsWith({ objects })),
+      `EntryPointReferencedByRetainedCode: calls_directly (main.obj, # bytes) refers to entered (entry.obj, # bytes), ` +
+        `an entry point of ${Extra}, and is not one of its guards\n` +
+        `  calls_directly (main.obj, # bytes)\n` +
+        `      <- main (main.obj, # bytes)`,
+    );
   });
 
   testLink("fails on retained code that calls an entry point by a name that the link command defines", async () => {
@@ -1420,11 +1507,14 @@ extern "C" int unreferenced(int x) { return GUARDED(Extra, entered, x); }
     });
     const folder = String(dir);
     const options = optionsWith({ objects: guardObjects, linkFlags: ["/alternatename:another_name=entered"] });
-    expectLinkFailure(folder, output, await wrapped(folder, options), [
-      "EntryPointReferencedByRetainedCode",
-      "calls_alias",
-      "entered",
-    ]);
+    expectOnlyFailure(
+      folder,
+      await wrapped(folder, options),
+      `EntryPointReferencedByRetainedCode: calls_alias (main.obj, # bytes) refers to entered (entry.obj, # bytes), ` +
+        `an entry point of ${Extra}, and is not one of its guards\n` +
+        `  calls_alias (main.obj, # bytes)\n` +
+        `      <- main (main.obj, # bytes)`,
+    );
   });
 
   testLink("fails on an entry point that runs before main", async () => {
@@ -1438,11 +1528,13 @@ extern "C" int unreferenced(int x) { return GUARDED(Extra, entered, x); }
       `,
     });
     const folder = String(dir);
-    expectLinkFailure(folder, output, await wrapped(folder, optionsWith({ objects: guardObjects })), [
-      "EntryPointReferencedByRetainedCode",
-      ".CRT$XCU",
-      "entered_early",
-    ]);
+    expectOnlyFailure(
+      folder,
+      await wrapped(folder, optionsWith({ objects: guardObjects })),
+      `EntryPointReferencedByRetainedCode: .CRT$XCU (entry.obj, # bytes) refers to ` +
+        `entered_early (entry.obj, # bytes), an entry point of ${Extra}, and is not one of its guards\n` +
+        `  .CRT$XCU (entry.obj, # bytes)`,
+    );
   });
 
   testLink("fails on a record written with 32-bit image-relative words", async () => {
@@ -1452,7 +1544,13 @@ extern "C" int unreferenced(int x) { return GUARDED(Extra, entered, x); }
       "main.c": `${smallSources["main.c"]}\n${record}\n`,
     });
     const folder = String(dir);
-    expectLinkFailure(folder, output, await wrapped(folder, optionsWith()), ["UnreadInput", "UnsupportedRelocations"]);
+    // It fails over what it reads, before it looks for the names of the model.
+    expectOnlyFailure(
+      folder,
+      await wrapped(folder, optionsWith()),
+      "UnreadInput: main.obj could not be read (UnsupportedRelocations), so what it refers to is unknown",
+      "",
+    );
   });
 
   testLink("names what retains the rest of a feature below its minimum size", async () => {
@@ -1462,20 +1560,28 @@ extern "C" int unreferenced(int x) { return GUARDED(Extra, entered, x); }
     });
     const folder = String(dir);
     const options = optionsWith({ objects: guardObjects, minimums: { [Extra]: 1_000_000 } });
-    expectLinkFailure(folder, output, await wrapped(folder, options), [
-      "FeatureBelowMinimum",
-      "feature_code_5",
-      "main",
-    ]);
+    expectOnlyFailure(
+      folder,
+      await wrapped(folder, options),
+      `FeatureBelowMinimum: # MB can be removed with ${Extra}, below its minimum of 1.00 MB: ` +
+        `retained code refers to the rest\n` +
+        `  # MB in 1 sections are reached from its entry points, from at most one other feature's, ` +
+        `and from retained code; where retained code first reaches them:\n` +
+        `  # MB feature_code_5 (feature_code.obj, # bytes)\n` +
+        `      <- main (main.obj, # bytes)`,
+    );
   });
 
   testLink("fails on a feature below its minimum size", async () => {
     using dir = tempDir("trim-coff-freestanding", sources);
     const folder = String(dir);
-    expectLinkFailure(folder, output, await wrapped(folder, optionsWith({ minimums: { [Extra]: 10_000_000 } })), [
-      "FeatureBelowMinimum",
-      Extra,
-    ]);
+    const linkResult = await wrapped(folder, optionsWith({ minimums: { [Extra]: 10_000_000 } }));
+    expectLinkFailure(folder, output, linkResult, []);
+    // What follows names one of two tables that the linker folds into one.
+    expect(withoutSizes(linkResult.stderr)).toStartWith(
+      `trim: FeatureBelowMinimum: # MB can be removed with ${Extra}, below its minimum of 10.00 MB: ` +
+        `retained code refers to the rest\n`,
+    );
   });
 
   testLink("names an entry point folded with retained code where its feature is below its minimum", async () => {
@@ -1491,7 +1597,10 @@ extern "C" int unreferenced(int x) { return GUARDED(Extra, entered, x); }
     const folder = String(dir);
     const options = optionsWith({ objects: ["entry", "embedder", "main"], minimums: { [Extra]: 1 } });
     const linkResult = await wrapped(folder, options);
-    expectLinkFailure(folder, output, linkResult, ["FeatureBelowMinimum"]);
+    expectLinkFailure(folder, output, linkResult, [
+      `trim: FeatureBelowMinimum: 0.00 MB can be removed with ${Extra}, below its minimum of 0.00 MB: ` +
+        `retained code refers to the rest\n`,
+    ]);
     expect(linkResult.stderr).toMatch(
       /\n  its entry point (entered|retained_equal) \(\w+\.obj, \d+ bytes\) is folded with other code, so it stays: (entered|retained_equal)\n/,
     );
@@ -1500,9 +1609,11 @@ extern "C" int unreferenced(int x) { return GUARDED(Extra, entered, x); }
   testLink("fails when nothing can ever mark a guarded feature as used", async () => {
     using dir = tempDir("trim-coff-freestanding", sources);
     const folder = String(dir);
-    expectLinkFailure(folder, output, await wrapped(folder, optionsWith({ builtins: [] })), [
-      "GuardWithoutUser: main (main.obj, ",
-      `an entry point of ${Extra}, and no table entry uses ${Extra} and no feature's code enters it`,
-    ]);
+    expectOnlyFailure(
+      folder,
+      await wrapped(folder, optionsWith({ builtins: [] })),
+      `GuardWithoutUser: main (main.obj, # bytes) enters entered (entry.obj, # bytes), an entry point of ${Extra}, ` +
+        `and no table entry uses ${Extra} and no feature's code enters it: --trim would always remove it`,
+    );
   });
 });

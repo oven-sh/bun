@@ -970,6 +970,18 @@ class LargePiecesOfMalloc {
 public:
     LargePiecesOfMalloc()
     {
+#if BUSE(HARDENED_MALLOC)
+        // Small pieces are still to be had. No heap takes them from a page of another, so each gets a page of each size first.
+        for (size_t size = 16; size <= 8 * KB; size += std::max<size_t>(16, size / 8)) {
+            auto keep = [&](void* block) {
+                AOT_TEST_CHECK(block);
+                *static_cast<void**>(block) = std::exchange(m_taken, block);
+            };
+            keep(tryDomainMalloc(MallocDomain::Storage, size));
+            for (unsigned which = 0; which < bmalloc::MimallocDomains::numberOfHeaps; ++which)
+                keep(bmalloc::MimallocDomains::tryMalloc(static_cast<bmalloc::MimallocHeap>(which), size));
+        }
+#endif
         // The lists and tables that must not grow are Storage, and what is made beside them needs its typed heaps.
         takeAllOfSize(64 * MB, TakesFromTypedHeaps::No, m_taken);
         for (size_t size = MB; size >= 64 * KB; size -= 8 * KB)
@@ -1223,7 +1235,11 @@ static void checkDirectoryTakesNoBlockThatItsListHasNoRoomFor()
     DeferGCForAWhile deferGC(vm);
     LargePiecesOfMalloc pieces;
     AOT_TEST_CHECK(!JSBigInt::tryCreateWithLength(vm, lengthOfKept));
-    AOT_TEST_CHECK(numberOfBlocks(*directory) == capacityOfLargeListOfBlocks && numberOfBlocks(*directoryOfDropped) == blocksOfDropped);
+    AOT_TEST_CHECK(numberOfBlocks(*directory) == capacityOfLargeListOfBlocks);
+#if !BUSE(HARDENED_MALLOC)
+    // With HARDENED_MALLOC no block is stolen, and an empty one of any directory retires (LocalAllocator::tryAllocateWithoutCollecting()).
+    AOT_TEST_CHECK(numberOfBlocks(*directoryOfDropped) == blocksOfDropped);
+#endif
 
     pieces.giveBack();
     AOT_TEST_CHECK(JSBigInt::tryCreateWithLength(vm, lengthOfKept));

@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isArm64, isASAN, isDebug, isLinux, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isArm64, isASAN, isDebug, isLinux, isWindows, libcPathForDlopen, tempDir } from "harness";
 import { statSync } from "node:fs";
 import { join } from "node:path";
 import { dependsOnLoad } from "../../../../scripts/ci-retries";
@@ -52,6 +52,12 @@ describe.concurrent.each(["useGC", "collectContinuously", "verifyGC"])("with %s"
   test.each(names)("%s stay alive", async name => {
     expect(await run([executable, name], { ["BUN_JSC_" + option]: "1" })).toEqual(printing(0, 0, 0, 0));
   });
+  if (option === "verifyGC") {
+    test.each(names)("%s stay alive when they are marked by plans", async name => {
+      const env = { BUN_JSC_verifyGC: "1", BUN_JSC_verifySoloMarking: "1" };
+      expect(await run([executable, name], env)).toEqual(printing(0, 0, 0, 0));
+    });
+  }
   test.each(names)("%s stay alive when they are marked in batches", async name => {
     const env = { ["BUN_JSC_" + option]: "1", BUN_JSC_minBytesToMarkInBatches: "0" };
     expect(await run([executable, name], env)).toEqual(printing(0, 0, 0, 0));
@@ -102,6 +108,23 @@ test.concurrent("threads may allocate less during marking if most of their first
   }
   const [survives, dies] = await Promise.all(["first cycle survives", "first cycle dies"].map(headroomAfter));
   expect(survives).toBeLessThan(dies / 2);
+});
+
+test.skipIf(!isLinux || isASAN)("without huge pages, a thread on one core faults in its own heap", async () => {
+  const withoutHugePages = `
+    const [, libc, ...cmd] = process.argv, PR_SET_THP_DISABLE = 41;
+    const { symbols } = require("bun:ffi").dlopen(libc, { prctl: { args: Array(5).fill("usize"), returns: "i32" } });
+    if (symbols.prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0)) throw new Error("prctl failed");
+    process.exit(Bun.spawnSync({ cmd, stdout: "inherit", stderr: "inherit" }).exitCode ?? 1);`;
+  const cmd = [bunExe(), "-e", withoutHugePages, libcPathForDlopen(), executable, "part of page faults"];
+  async function ownPartOn(cores: number) {
+    const { stdout, stderr, exitCode } = await run(cmd, { WTF_numberOfProcessorCores: `${cores}`, BUN_JSC_useGC: "0" });
+    expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    return JSON.parse(stdout)[0];
+  }
+  expect(await ownPartOn(1)).toBeGreaterThan(0.9);
+  // Nothing is faulted in ahead where pages are larger than 4 KB.
+  if (!isArm64 && !hasHardenedMalloc) expect(await ownPartOn(2), dependsOnLoad).toBeLessThan(0.9);
 });
 
 describe.concurrent("out of memory", () => {

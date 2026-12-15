@@ -5,10 +5,10 @@
 //! on each, and runs the event loop only for one that has started something on it.
 
 use core::cell::Cell;
-use core::ffi::c_void;
+use core::ffi::{c_int, c_void};
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering, fence};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use bun_collections::HiveArrayFallback;
@@ -29,6 +29,7 @@ use crate::webcore::DomContext;
 use crate::{ContextId, JSGlobalObject, JSPromise, JSValue, JsResult, Ticket, VM, VmHandle};
 
 unsafe extern "C" {
+    safe fn WTF__numberOfProcessorCores() -> c_int;
     fn Bun__JSThreads__call(function: *const c_void);
     safe fn Bun__JSThreads__terminate(vm: &VM);
     safe fn Bun__JSThreads__areTerminating(vm: &VM) -> bool;
@@ -495,6 +496,16 @@ unsafe extern "C" fn Bun__JSThreads__didFinishThread(group: *const c_void) {
     group.root_handle.add_keep_alive(-1);
 }
 
+fn huge_pages_are_off() -> bool {
+    let says = |path: &[u8], text: &[u8]| {
+        bun_sys::File::read_from(bun_sys::Fd::cwd(), path)
+            .is_ok_and(|it| bun_core::strings::contains(&it, text))
+    };
+    cfg!(target_os = "linux")
+        && (says(b"/sys/kernel/mm/transparent_hugepage/enabled", b"[never]")
+            || says(b"/proc/self/status", b"THP_enabled:\t0"))
+}
+
 /// Returns without calling `body` if the thread cannot have an event loop.
 ///
 /// # Safety
@@ -508,7 +519,12 @@ unsafe extern "C" fn Bun__JSThreads__runNativeThread(group: *const c_void, body:
     // Threads that fault in neighboring small pages wait for one lock of the kernel.
     // A smaller heap reuses its blocks, and the pages in front of it would be much of its memory.
     const HUGE_PAGES_FROM_KIB: isize = 64 << 10;
-    bun_alloc::mimalloc::Opt::HugePagesFrom.set_default(HUGE_PAGES_FROM_KIB);
+    // With small pages the scavenger only moves the faults, which takes another core to pay.
+    static PAYS: LazyLock<bool> =
+        LazyLock::new(|| WTF__numberOfProcessorCores() > 1 || !huge_pages_are_off());
+    if *PAYS {
+        bun_alloc::mimalloc::Opt::HugePagesFrom.set_default(HUGE_PAGES_FROM_KIB);
+    }
     if group.root_runs_no_compiled_program {
         bun_core::run_no_compiled_program_on_this_thread();
     }

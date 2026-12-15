@@ -1,4 +1,5 @@
 import { edenGC, fullGC, releaseWeakRefs } from "bun:jsc";
+import { readFileSync } from "node:fs";
 
 const numberOfThreads = 4;
 // Not a constant, so that no recursion is folded or unrolled.
@@ -454,6 +455,13 @@ function collectTwiceAfterFirstCycle(survives: boolean) {
   return lists.map(list => list.length);
 }
 
+function growAndCountPageFaults() {
+  const faultsOf = (task: string) => Number(readFileSync(`/proc/${task}/stat`, "utf8").split(") ")[1].split(" ")[7]);
+  const [own, all] = ["thread-self", "self"].map(faultsOf);
+  const size = sizeOf(makeTree(22));
+  return [(faultsOf("thread-self") - own) / (faultsOf("self") - all), size];
+}
+
 function run() {
   switch (process.argv[2]) {
     case "stop":
@@ -482,6 +490,8 @@ function run() {
       return collectTwiceAfterFirstCycle(true);
     case "first cycle dies":
       return collectTwiceAfterFirstCycle(false);
+    case "part of page faults":
+      return new Thread(growAndCountPageFaults).join();
     case "all fill the cage":
       return fillCageTogether();
     case "fills in a row":

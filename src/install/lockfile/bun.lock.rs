@@ -42,7 +42,7 @@ use super::{
     PackageIndexMap, PatchedDep, TrustedDependenciesSet, VersionHashMap, tree,
 };
 
-use bun_io::AsFmt;
+use bun_io::{AsFmt, Write as _};
 
 /// `Bin::to_json` indent callback typed against `AsFmt`.
 fn write_indent_fmt(w: &mut AsFmt<'_>, indent: &mut u32) -> core::fmt::Result {
@@ -77,8 +77,7 @@ macro_rules! sbuf {
     };
 }
 
-// Dyn dispatch for now — the trait shape is unsettled.
-type Writer = dyn bun_io::Write;
+type Writer = Vec<u8>;
 // `bun_io::Write` returns `core::result::Result<_, crate::Error>` (see
 // `bun_io::write::Result`), so the writer error is just the global `crate::Error`.
 type WriteError = crate::Error;
@@ -141,6 +140,27 @@ fn sort_by_name(dep_ids: &mut [DependencyID], deps_buf: &[Dependency], string_bu
             deps_buf[r as usize].name.slice(string_buf),
         )
     });
+}
+
+/// `text` as the inside of a JSON string.
+fn write_escaped(writer: &mut Writer, text: &[u8]) -> Result<(), WriteError> {
+    if strings::index_of_needs_escape_for_java_script_string(text, b'"').is_none() {
+        writer.extend_from_slice(text);
+        return Ok(());
+    }
+    let options = bun_core::fmt::JSONFormatterUTF8Options { quote: false };
+    let escaped = bun_core::fmt::format_json_string_utf8(text, options);
+    Ok(write!(writer, "{escaped}")?)
+}
+
+/// `"name": "value"`
+fn write_property(writer: &mut Writer, name: &[u8], value: &[u8]) -> Result<(), WriteError> {
+    writer.push(b'"');
+    write_escaped(writer, name)?;
+    writer.extend_from_slice(b"\": \"");
+    write_escaped(writer, value)?;
+    writer.push(b'"');
+    Ok(())
 }
 
 /// The slot order every existing bun.lock has its `trustedDependencies` and
@@ -343,16 +363,13 @@ impl Stringifier {
 
                     // clobber, there isn't data
                     let mut key: Vec<u8> = Vec::new();
-                    {
-                        use std::io::Write;
-                        let _ = write!(
-                            &mut key,
-                            "{}{}{}",
-                            bstr::BStr::new(node.relative_path),
-                            if node.depth == 0 { "" } else { "/" },
-                            bstr::BStr::new(dep.name.slice(buf)),
-                        );
-                    }
+                    let _ = write!(
+                        &mut key,
+                        "{}{}{}",
+                        bstr::BStr::new(node.relative_path),
+                        if node.depth == 0 { "" } else { "/" },
+                        bstr::BStr::new(dep.name.slice(buf)),
+                    );
                     pkg_map.put(&key, ());
                 }
             }
@@ -451,7 +468,6 @@ impl Stringifier {
                     let dep = &deps_buf[dep_id as usize];
 
                     if lockfile.patched_dependencies.count() > 0 {
-                        use std::io::Write;
                         let _ = write!(&mut temp_buf, "{}@", bstr::BStr::new(pkg_name.slice(buf)));
                         match res.tag {
                             ResolutionTag::Workspace => {
@@ -666,14 +682,7 @@ impl Stringifier {
 
                     writer.write_byte(b'"')?;
                     // relative_path is empty string for root resolutions
-                    write!(
-                        writer,
-                        "{}",
-                        bun_core::fmt::format_json_string_utf8(
-                            relative_path,
-                            bun_core::fmt::JSONFormatterUTF8Options { quote: false }
-                        ),
-                    )?;
+                    write_escaped(writer, relative_path)?;
 
                     if *depth != 0 {
                         writer.write_byte(b'/')?;
@@ -692,14 +701,8 @@ impl Stringifier {
                     }
                     let pkg_key: &[u8] = &pkg_key_buf;
 
-                    write!(
-                        writer,
-                        "{}\": ",
-                        bun_core::fmt::format_json_string_utf8(
-                            dep_name,
-                            bun_core::fmt::JSONFormatterUTF8Options { quote: false }
-                        ),
-                    )?;
+                    write_escaped(writer, dep_name)?;
+                    writer.write_all(b"\": ")?;
 
                     let pkg_name = pkg_names[pkg_id as usize];
                     let pkg_meta = &pkg_metas[pkg_id as usize];
@@ -813,31 +816,16 @@ impl Stringifier {
                             }
                         }
                         ResolutionKind::Npm(npm) => {
-                            write!(
-                                writer,
-                                "[\"{}@{}\", ",
-                                pkg_name.fmt_json(buf, JsonOpts { quote: false }),
-                                npm.version.fmt(buf),
-                            )?;
+                            writer.write_all(b"[\"")?;
+                            write_escaped(writer, pkg_name.slice(buf))?;
+                            write!(writer, "@{}\", \"", npm.version.fmt(buf))?;
 
                             // only write the registry if it's not the default. empty string means default registry
-                            let url = npm.url;
-                            let url_slice = url.slice(buf);
-                            write!(
-                                writer,
-                                "\"{}\", ",
-                                bun_core::fmt::format_json_string_utf8(
-                                    if url_is_under_registry(
-                                        url_slice,
-                                        Npm::Registry::DEFAULT_URL.as_bytes(),
-                                    ) {
-                                        b"" as &[u8]
-                                    } else {
-                                        url_slice
-                                    },
-                                    bun_core::fmt::JSONFormatterUTF8Options { quote: false }
-                                ),
-                            )?;
+                            let url = npm.url.slice(buf);
+                            if !url_is_under_registry(url, Npm::Registry::DEFAULT_URL.as_bytes()) {
+                                write_escaped(writer, url)?;
+                            }
+                            writer.write_all(b"\", ")?;
 
                             write_info!();
 
@@ -857,10 +845,7 @@ impl Stringifier {
                             } else {
                                 "github:"
                             };
-                            {
-                                use std::io::Write;
-                                let _ = write!(&mut temp_buf, "{}", repo.fmt(prefix, buf));
-                            }
+                            let _ = write!(&mut temp_buf, "{}", repo.fmt(prefix, buf));
                             write!(
                                 writer,
                                 "[\"{}@{}\", ",
@@ -970,15 +955,7 @@ impl Stringifier {
                     writer.write_all(b", ")?;
                 }
 
-                write!(
-                    writer,
-                    "{}: {}",
-                    bun_core::fmt::format_json_string_utf8(dep.name.slice(buf), Default::default()),
-                    bun_core::fmt::format_json_string_utf8(
-                        dep.version.literal.slice(buf),
-                        Default::default()
-                    ),
-                )?;
+                write_property(writer, dep.name.slice(buf), dep.version.literal.slice(buf))?;
 
                 if dep.behavior.contains(Behavior::PEER)
                     && !dep.behavior.contains(Behavior::OPTIONAL)
@@ -1211,15 +1188,7 @@ impl Stringifier {
                     Self::write_indent(writer, *indent)?;
                 }
 
-                let name = dep.name.slice(buf);
-                let version = dep.version.literal.slice(buf);
-
-                write!(
-                    writer,
-                    "{}: {}",
-                    bun_core::fmt::format_json_string_utf8(name, Default::default()),
-                    bun_core::fmt::format_json_string_utf8(version, Default::default()),
-                )?;
+                write_property(writer, dep.name.slice(buf), dep.version.literal.slice(buf))?;
             }
 
             if !first {

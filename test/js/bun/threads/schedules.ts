@@ -19,7 +19,13 @@ export const badSchedules: Record<string, Schedule> = {
     },
   },
   "collecting": {
-    env: { BUN_JSC_collectContinuously: "1", BUN_JSC_verifyGC: "1", BUN_JSC_scribbleFreeCells: "1" },
+    env: {
+      BUN_JSC_collectContinuously: "1",
+      BUN_JSC_verifyGC: "1",
+      // Without this, verifyGC turns off the marker of compiled programs.
+      BUN_JSC_verifySoloMarking: "1",
+      BUN_JSC_scribbleFreeCells: "1",
+    },
   },
   // The kernel stops a thread between any two instructions, and the others run for milliseconds meanwhile. For that each needs a carrier.
   ...(hasAffinity && { "on one core": { env: { BUN_JSC_jsThreadCarriers: "8" }, isOnOneCore: true } }),

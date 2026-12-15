@@ -549,7 +549,7 @@ impl NetworkTask {
             header_buf.as_bytes().into()
         };
 
-        self.response_buffer = MutableString::init(0)?;
+        self.response_buffer = MutableString::init(0);
 
         let mut request = AsyncHTTP::init(
             http::Method::GET,

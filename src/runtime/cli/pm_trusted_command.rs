@@ -262,7 +262,7 @@ impl Blocked {
 pub(crate) struct DefaultTrustedCommand;
 
 impl DefaultTrustedCommand {
-    pub(crate) fn exec() -> crate::Result<()> {
+    pub(crate) fn exec() {
         Output::print(format_args!(
             "Default trusted dependencies ({}):\n",
             DEFAULT_TRUSTED_DEPENDENCIES_LIST.len()
@@ -270,8 +270,6 @@ impl DefaultTrustedCommand {
         for name in DEFAULT_TRUSTED_DEPENDENCIES_LIST.iter() {
             bun_core::pretty!(" <d>-<r> {}\n", bstr::BStr::new(name));
         }
-
-        Ok(())
     }
 }
 
@@ -289,7 +287,7 @@ impl UntrustedCommand {
         let load_lockfile = pm.load_lockfile_from_cwd::<true>();
         PackageManagerCommand::handle_load_lockfile_errors_for(&load_lockfile, log_level, "list");
         let linker = load_lockfile.node_linker(&pm.lockfile, pm.options.node_linker);
-        update_lockfile_if_needed(pm, &load_lockfile)?;
+        update_lockfile_if_needed(pm, &load_lockfile);
 
         read_trusted_dependencies(pm);
 
@@ -433,7 +431,7 @@ impl TrustCommand {
         let load_lockfile = pm.load_lockfile_from_cwd::<true>();
         PackageManagerCommand::handle_load_lockfile_errors_for(&load_lockfile, log_level, "trust");
         let linker = load_lockfile.node_linker(&pm.lockfile, pm.options.node_linker);
-        update_lockfile_if_needed(pm, &load_lockfile)?;
+        update_lockfile_if_needed(pm, &load_lockfile);
         let recorded = read_trusted_dependencies(pm);
 
         let mut blocked = Blocked::find_all(pm, linker)?;
@@ -456,15 +454,15 @@ impl TrustCommand {
             let (alias, trusted_name) = info.names(lockfile);
             if !trust_all && !named(trusted_name) {
                 if trusted_name != alias && named(alias) {
-                    aliased_args.put(alias, Box::<[u8]>::from(trusted_name))?;
+                    aliased_args.put(alias, Box::<[u8]>::from(trusted_name));
                 }
                 continue;
             }
             if !info.can_trust(lockfile) {
-                undeclared_args.put(trusted_name, ())?;
+                undeclared_args.put(trusted_name, ());
                 continue;
             }
-            package_names_to_add.put(trusted_name, ())?;
+            package_names_to_add.put(trusted_name, ());
             if info.in_global_store {
                 info.action = Action::Defer;
             } else {
@@ -610,7 +608,7 @@ impl TrustCommand {
                         bun_semver::string::Builder::string_hash(trusted_name)
                             as install::TruncatedPackageNameHash,
                         Box::<[u8]>::from(trusted_name),
-                    )?;
+                    );
                 }
             }
             info.print(
@@ -626,7 +624,7 @@ impl TrustCommand {
         PackageJSONEditor::edit_trusted_dependencies(
             &mut package_json,
             package_names_to_add.keys_mut(),
-        )?;
+        );
 
         if total_scripts_ran > 0 {
             pm.lockfile.trusted_dependencies = Some(ran);

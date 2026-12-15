@@ -391,7 +391,7 @@ impl<'a> Installer<'a> {
                 return Ok(());
             }
         }
-        bun_core::handle_oom(patch_task.apply());
+        patch_task.apply();
 
         if let crate::patch_install::Callback::Apply(apply) = &mut patch_task.callback {
             if apply.logger.has_errors() {
@@ -1544,8 +1544,7 @@ impl<'a> Installer<'a> {
             let src = long_os_path(&abs_path);
             let dest = OSPath::from(&copy);
 
-            let mut hardlinker =
-                bun_core::handle_oom(Hardlinker::init(folder_dir.fd(), src, dest, skip_dirnames));
+            let mut hardlinker = Hardlinker::init(folder_dir.fd(), src, dest, skip_dirnames);
             match hardlinker.link() {
                 Ok(()) => true,
                 Err(err) if needs_copy(&err) => false,
@@ -1566,12 +1565,12 @@ impl<'a> Installer<'a> {
             #[cfg(not(windows))]
             sys::set_file_offset(folder_dir.fd(), 0)?;
 
-            let mut file_copier = bun_core::handle_oom(FileCopier::init(
+            let mut file_copier = FileCopier::init(
                 folder_dir.fd(),
                 long_os_path(&abs_path),
                 OSPath::from(&copy),
                 skip_dirnames,
-            ));
+            );
             if let Err(err) = file_copier.copy() {
                 print_link_error(
                     "copy package",
@@ -1720,12 +1719,12 @@ impl<'a> Installer<'a> {
                             }
                         };
 
-                        let mut hardlinker = bun_core::handle_oom(Hardlinker::init(
+                        let mut hardlinker = Hardlinker::init(
                             dir.fd(),
                             long_os_path(&Path::join(&[cache_dir_path, &subpath])),
                             dest_subpath,
                             &[],
-                        ));
+                        );
                         let Err(err) = hardlinker.link() else {
                             break 'backend Ok(());
                         };
@@ -1755,12 +1754,12 @@ impl<'a> Installer<'a> {
                             })
                             .map_err(TaskError::LinkPackage)?;
 
-                        let mut file_copier = bun_core::handle_oom(FileCopier::init(
+                        let mut file_copier = FileCopier::init(
                             dir.fd(),
                             OSPath::from_parts(&[cache_dir_path, &subpath]),
                             dest_subpath,
                             &[],
-                        ));
+                        );
                         let Err(err) = file_copier.copy() else {
                             break 'backend Ok(());
                         };

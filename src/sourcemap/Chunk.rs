@@ -88,18 +88,18 @@ fn print_source_map_contents_json<const ASCII_ONLY: bool>(
                 + 20,
         )
         .expect("unreachable");
-    mutable.append(b"{\n  \"version\":3,\n  \"sources\": [")?;
+    mutable.append(b"{\n  \"version\":3,\n  \"sources\": [");
 
     bun_core::quote_for_json(filename, mutable, ASCII_ONLY)?;
 
     if include_sources_contents {
-        mutable.append(b"],\n  \"sourcesContent\": [")?;
+        mutable.append(b"],\n  \"sourcesContent\": [");
         bun_core::quote_for_json(source.contents(), mutable, ASCII_ONLY)?;
     }
 
-    mutable.append(b"],\n  \"mappings\": ")?;
+    mutable.append(b"],\n  \"mappings\": ");
     bun_core::quote_for_json(mappings, mutable, ASCII_ONLY)?;
-    mutable.append(b", \"names\": []\n}")?;
+    mutable.append(b", \"names\": []\n}");
     Ok(())
 }
 
@@ -209,7 +209,7 @@ impl SourceMapFormatCtx for VLQSourceMap {
             b.append_line_separator();
             return Ok(());
         }
-        self.data.append_char(b';')?;
+        self.data.append_char(b';');
         Ok(())
     }
 

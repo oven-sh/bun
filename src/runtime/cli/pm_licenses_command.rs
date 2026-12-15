@@ -66,7 +66,7 @@ impl PmLicensesCommand {
         positionals: &[&[u8]],
         original_cwd: &[u8],
         flags: LicensesFlags,
-    ) -> crate::Result<()> {
+    ) {
         let log_level = pm.options.log_level;
         let not_silent = log_level != LogLevel::Silent;
 
@@ -324,7 +324,6 @@ impl PmLicensesCommand {
             bun_core::note!("run 'bun install' first");
             Output::flush();
         }
-        Ok(())
     }
 }
 
@@ -604,7 +603,7 @@ impl DiskIndex {
             if let (Some(name), Some(version)) = (&info.name, &info.version) {
                 let key = disk_key(name, version);
                 if !out.contains_key(&key[..]) {
-                    let _ = out.put(&key, info);
+                    out.put(&key, info);
                 }
             }
         }
@@ -702,7 +701,7 @@ fn print_json(entries: &[Entry]) {
 
     if entries.is_empty() {
         out.extend_from_slice(b"{}\n");
-        let _ = Output::writer().write_all(&out);
+        Output::writer().write_all(&out);
         return;
     }
 
@@ -772,5 +771,5 @@ fn print_json(entries: &[Entry]) {
     }
     out.extend_from_slice(b"\n}\n");
 
-    let _ = Output::writer().write_all(&out);
+    Output::writer().write_all(&out);
 }

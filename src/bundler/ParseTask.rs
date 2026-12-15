@@ -637,7 +637,7 @@ pub mod parse_worker {
         *stylesheet = Some(Box::new(bun_css::BundlerStyleSheet::empty()));
         let root = Expr::init(E::Object::default(), Loc { start: 0 });
         Ok(JSAst::init(
-            js_parser::new_lazy_export_ast(bump, define, opts, log, root, source, b"")?
+            js_parser::new_lazy_export_ast(bump, define, opts, log, root, source, b"")
                 .ok_or(AnyError::ParserError)?,
         ))
     }
@@ -651,7 +651,7 @@ pub mod parse_worker {
     ) -> core::result::Result<JSAst<'static>, AnyError> {
         let root = Expr::init(RootType::default(), Loc::EMPTY);
         Ok(JSAst::init(
-            js_parser::new_lazy_export_ast(bump, define, opts, log, root, source, b"")?
+            js_parser::new_lazy_export_ast(bump, define, opts, log, root, source, b"")
                 .ok_or(AnyError::ParserError)?,
         ))
     }
@@ -790,8 +790,8 @@ pub mod parse_worker {
                 // field drift is a hard error) before the move.
                 let fallback_opts = opts.clone_for_lazy_export();
                 let module_type = opts.module_type;
-                return if let Some(res) = (crate::cache::JavaScript {})
-                    .parse(bump, opts, define, log, source, host, None)?
+                return if let Some(res) =
+                    (crate::cache::JavaScript {}).parse(bump, opts, define, log, source, host, None)
                 {
                     // `Cached`/`AlreadyBundled` are runtime-loader
                     // states that never reach the bundler's `getAST`, so unwrap.
@@ -816,10 +816,10 @@ pub mod parse_worker {
                     bun_resolver::tsconfig_json::JsonMode::Json
                 };
                 let root: Expr = (host.resolver.caches.json)
-                    .parse_json(log, source, mode)?
+                    .parse_json(log, source, mode)
                     .unwrap_or_else(|| Expr::init(E::Object::default(), Loc::EMPTY));
                 return Ok(JSAst::init(
-                    js_parser::new_lazy_export_ast(bump, define, opts, log, root, source, b"")?
+                    js_parser::new_lazy_export_ast(bump, define, opts, log, root, source, b"")
                         .ok_or(AnyError::ParserError)?,
                 ));
             }
@@ -833,7 +833,7 @@ pub mod parse_worker {
                     Ok(JSAst::init(
                         js_parser::new_lazy_export_ast(
                             bump, define, opts, &temp_log, root, source, b"",
-                        )?
+                        )
                         .ok_or(AnyError::ParserError)?,
                     ))
                 })();
@@ -853,7 +853,7 @@ pub mod parse_worker {
                     Ok(JSAst::init(
                         js_parser::new_lazy_export_ast(
                             bump, define, opts, &temp_log, root, source, b"",
-                        )?
+                        )
                         .ok_or(AnyError::ParserError)?,
                     ))
                 })();
@@ -869,7 +869,7 @@ pub mod parse_worker {
                     Ok(JSAst::init(
                         js_parser::new_lazy_export_ast(
                             bump, define, opts, &temp_log, root, source, b"",
-                        )?
+                        )
                         .ok_or(AnyError::ParserError)?,
                     ))
                 })();
@@ -894,7 +894,7 @@ pub mod parse_worker {
                     Ok(JSAst::init(
                         js_parser::new_lazy_export_ast(
                             bump, define, opts, &temp_log, root, source, b"",
-                        )?
+                        )
                         .ok_or(AnyError::ParserError)?,
                     ))
                 })();
@@ -923,7 +923,7 @@ pub mod parse_worker {
                     )
                 };
                 let mut ast = JSAst::init(
-                    js_parser::new_lazy_export_ast(bump, define, opts, log, root, source, b"")?
+                    js_parser::new_lazy_export_ast(bump, define, opts, log, root, source, b"")
                         .ok_or(AnyError::ParserError)?,
                 );
                 ast.add_url_for_css(
@@ -956,7 +956,7 @@ pub mod parse_worker {
                     Loc { start: 0 },
                 );
                 let mut ast = JSAst::init(
-                    js_parser::new_lazy_export_ast(bump, define, opts, log, root, source, b"")?
+                    js_parser::new_lazy_export_ast(bump, define, opts, log, root, source, b"")
                         .ok_or(AnyError::ParserError)?,
                 );
                 ast.add_url_for_css(
@@ -1058,7 +1058,7 @@ pub mod parse_worker {
                 );
 
                 return Ok(JSAst::init(
-                    js_parser::new_lazy_export_ast(bump, define, opts, log, root, source, b"")?
+                    js_parser::new_lazy_export_ast(bump, define, opts, log, root, source, b"")
                         .ok_or(AnyError::ParserError)?,
                 ));
             }
@@ -1085,7 +1085,7 @@ pub mod parse_worker {
                     unique_key_for_additional_file,
                 ));
                 return Ok(JSAst::init(
-                    js_parser::new_lazy_export_ast(bump, define, opts, log, root, source, b"")?
+                    js_parser::new_lazy_export_ast(bump, define, opts, log, root, source, b"")
                         .ok_or(AnyError::ParserError)?,
                 ));
             }
@@ -1104,7 +1104,7 @@ pub mod parse_worker {
                     Expr::init(E::Missing {}, Loc::EMPTY),
                     source,
                     b"",
-                )?
+                )
                 .ok_or(AnyError::ParserError)?;
 
                 // We're banning import default of html loader files for now.
@@ -1214,7 +1214,7 @@ pub mod parse_worker {
                     bump, define, opts, &temp_log, root, source, b"", symbols,
                 );
                 temp_log.append_to(log);
-                let mut ast = JSAst::init(lazy?.ok_or(AnyError::ParserError)?);
+                let mut ast = JSAst::init(lazy.ok_or(AnyError::ParserError)?);
                 *stylesheet = Some(Box::new(css_ast));
                 ast.import_records = bun_alloc::vec_from_iter_in(import_records, bump);
                 return Ok(ast);
@@ -1273,7 +1273,7 @@ pub mod parse_worker {
                     content_hash,
                 };
                 let mut ast = JSAst::init(
-                    js_parser::new_lazy_export_ast(bump, define, opts, log, root, source, b"")?
+                    js_parser::new_lazy_export_ast(bump, define, opts, log, root, source, b"")
                         .ok_or(AnyError::ParserError)?,
                 );
                 ast.add_url_for_css(
@@ -2236,9 +2236,7 @@ pub mod parse_worker {
             .filter(|names| !names.is_empty())
         {
             for name in server_exports {
-                bun_core::handle_oom(
-                    replace_exports.put(name, bun_ast::runtime::ReplaceableExport::Delete),
-                );
+                replace_exports.put(name, bun_ast::runtime::ReplaceableExport::Delete);
             }
             opts.replace_exports = Some(&replace_exports);
         }

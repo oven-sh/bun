@@ -3,7 +3,7 @@
 from z3 import And, BitVec, UGE, ULT
 
 from prover import x64
-from prover.build import Site, rust_image
+from prover.build import Probe, Site, rust_image
 from prover.engine import Cut, Kernel
 from prover.memory import Field, Hostile, Struct
 
@@ -36,5 +36,5 @@ def with_avx2(image, code, source=Hostile):
 
 
 def kernels(with_avx2=with_avx2):
-    image = rust_image("x64", [])
+    image = rust_image("x64", [Probe(FILE, {})])
     yield from (with_avx2(image, it) for it in image.asm_blocks(f"{FILE}:with_avx2"))

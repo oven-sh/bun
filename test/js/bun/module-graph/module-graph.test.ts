@@ -2775,11 +2775,34 @@ describe("Bun.ModuleGraph — shared code and file changes", () => {
     const later = await ModuleGraph({ env: { T: "2" } })
       .import(join(dir, "gone.mjs"))
       .then(m => "v=" + m.v, described);
-    expect([first.v, later]).toEqual(["1", `BuildMessage [undefined]: ENOENT reading "${join(dir, "gone.mjs")}"`]);
+    expect([first.v, later]).toEqual([
+      "1",
+      `BuildMessage [undefined]: Could not read "${join(dir, "gone.mjs")}": No such file or directory (ENOENT)`,
+    ]);
   });
 });
 
 describe("Bun.ModuleGraph — scale", () => {
+  test("a long chain of graphs, each made by the one before, is disposed with the first", async () => {
+    const chain = `
+      const graphs = [new Bun.ModuleGraph()];
+      while (graphs.length < ${isDebug ? 12_000 : 30_000}) graphs.push(graphs.at(-1).run(() => new Bun.ModuleGraph()));
+      graphs[0].dispose();
+      try {
+        graphs.at(-1).run(() => {});
+      } catch (error) {
+        console.log(error.code);
+      }`;
+    // A worker has the smaller stack.
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", `new (require("worker_threads").Worker)(${JSON.stringify(chain)}, { eval: true });`],
+      env: bunEnv,
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "ERR_INVALID_STATE\n", stderr: "", exitCode: 0 });
+  }, 30_000);
+
   test("a graph of hundreds of modules instantiates into 5 graphs; each graph's cost is a small fraction of the first load's", async () => {
     const files: Record<string, string> = {};
     // Every load is tens of times slower on a debug or ASAN build.

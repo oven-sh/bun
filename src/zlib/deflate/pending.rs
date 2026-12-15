@@ -111,7 +111,11 @@ impl Pending {
     fn put(&mut self, value: u64, count: usize, out: &mut Out<'_>) {
         let all = self.bits.value | value << self.bits.count;
         let count = self.bits.count + count;
-        self.append(all.to_le_bytes().get(..count / 8).unwrap_or_default(), out);
+        match all.to_le_bytes() {
+            // A copy of a length that is known takes no call.
+            [bytes @ .., _, _, _] if count == 40 && out.capacity() >= 5 => out.append(&bytes),
+            bytes => self.append(bytes.get(..count / 8).unwrap_or_default(), out),
+        }
         self.bits = Bits {
             value: all >> (count & !7),
             count: count % 8,

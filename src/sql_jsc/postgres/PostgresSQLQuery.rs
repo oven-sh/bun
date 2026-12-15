@@ -30,7 +30,7 @@ pub struct PostgresSQLQuery {
     pub(crate) query: BunString,
     undescribed: JsCell<Undescribed<ResultDescription>>,
 
-    pub(crate) this_value: JsCell<JsRef>,
+    pub(crate) this_value: JsRef,
 
     ref_count: Cell<u32>,
 
@@ -81,7 +81,7 @@ impl PostgresSQLQuery {
         global_object: &JSGlobalObject,
         clean_target: bool,
     ) -> Option<JSValue> {
-        let this_value = self.this_value.get().try_get()?;
+        let this_value = self.this_value.try_get()?;
         let target = js::target_get_cached(this_value)?;
         if clean_target {
             js::target_set_cached(this_value, global_object, JSValue::ZERO);
@@ -91,33 +91,27 @@ impl PostgresSQLQuery {
 
     /// In the place of the rows, until `ReadyForQuery`.
     pub(crate) fn keep_error(&self, err: JSValue, global_object: &JSGlobalObject) {
-        if let Some(this_value) = self.this_value.get().try_get() {
+        if let Some(this_value) = self.this_value.try_get() {
             js::pending_value_set_cached(this_value, global_object, err);
         }
     }
 
     pub(crate) fn kept_error(&self) -> Option<JSValue> {
-        js::pending_value_get_cached(self.this_value.get().try_get()?)
+        js::pending_value_get_cached(self.this_value.try_get()?)
     }
 
     /// Does nothing a second time.
     pub(crate) fn reject(self: RefPtr<Self>, err: JSValue, global_object: &JSGlobalObject) {
-        let Some(this_value) = self.this_value.get().try_get() else {
+        let Some(this_value) = self.this_value.try_get() else {
             return;
         };
-        let _downgrade = scopeguard::guard((), |_| self.this_value.with_mut(|r| r.downgrade()));
+        let _downgrade = scopeguard::guard((), |_| self.this_value.downgrade());
         let Some(target_value) = self.get_target(global_object, true) else {
             return;
         };
 
         let vm = crate::jsc::VirtualMachine::get();
-        let Some(function) = vm
-            .sql_state()
-            .postgresql_context
-            .get()
-            .on_query_reject_fn
-            .get()
-        else {
+        let Some(function) = vm.sql_state().postgresql_context.on_query_reject_fn.get() else {
             return;
         };
         let event_loop = vm.event_loop();
@@ -165,13 +159,13 @@ impl PostgresSQLQuery {
             None => JSValue::NULL,
         };
 
-        let Some(this_value) = self.this_value.get().try_get() else {
+        let Some(this_value) = self.this_value.try_get() else {
             return Ok(());
         };
         let _last = scopeguard::guard((), |_| {
             if is_last {
                 Self::allow_gc(this_value, global_object);
-                self.this_value.with_mut(|r| r.downgrade());
+                self.this_value.downgrade();
             }
         });
         let Some(target_value) = self.get_target(global_object, is_last) else {
@@ -179,13 +173,7 @@ impl PostgresSQLQuery {
         };
 
         let vm = crate::jsc::VirtualMachine::get();
-        let Some(function) = vm
-            .sql_state()
-            .postgresql_context
-            .get()
-            .on_query_resolve_fn
-            .get()
-        else {
+        let Some(function) = vm.sql_state().postgresql_context.on_query_resolve_fn.get() else {
             return Ok(());
         };
         let event_loop = vm.event_loop();
@@ -240,7 +228,7 @@ impl PostgresSQLQuery {
             place: JsCell::new(Place::New),
             query,
             undescribed: JsCell::default(),
-            this_value: JsCell::new(JsRef::empty()),
+            this_value: JsRef::empty(),
             ref_count: Cell::new(1),
             bigint,
             simple,
@@ -349,7 +337,7 @@ impl PostgresSQLQuery {
         self.place.set(Place::Queued(seat));
         // Request is enqueued: keep the event loop alive until the server responds.
         connection.poll_ref.ref_(bun_io::js_vm_ctx());
-        self.this_value.with_mut(|r| r.upgrade(global_object));
+        self.this_value.upgrade(global_object);
         js::target_set_cached(this_value, global_object, query);
 
         connection.advance();

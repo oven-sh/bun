@@ -1,8 +1,8 @@
 import { expect } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
-import { readFileSync, statSync, symlinkSync } from "node:fs";
+import { readFileSync, rmSync, statSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
-import { afterAll, test } from "./harness/default-timeout";
+import { afterAll, afterEach, test } from "./harness/default-timeout";
 import { run } from "./harness/run";
 
 const programOf = (load: string) => `
@@ -165,6 +165,24 @@ function build(program: Program, form: Form = "closed") {
   if (!builds.has(executable)) builds.set(executable, start());
   return builds.get(executable)!;
 }
+// The other programs belong to one case each, and their executables go with it: each is as large as Bun.
+const inSeveralCases = new Set<Program>([
+  "a-folder",
+  "nothing",
+  "nothing-but-an-end",
+  "nothing-but-a-type",
+  "nothing-but-the-type-of-text",
+  "nothing-imported",
+  "the-folder-above",
+  "the-start-of-a-name-with-a-dot",
+]);
+afterEach(() => {
+  for (const executable of builds.keys()) {
+    if ([...inSeveralCases].some(program => executable.startsWith(join(directory, program, "bin")))) continue;
+    builds.delete(executable);
+    rmSync(executable, { force: true });
+  }
+});
 const dataHeldBy = (executable: string) => {
   const bytes = readFileSync(executable);
   return [...data, ...dataOfSomePrograms].sort().filter(file => bytes.includes(`made-up mark of tool: ${file}`));
@@ -212,7 +230,7 @@ test.each([
       const { executable, said } = await build(program, form);
       expect({ form, held: dataHeldBy(executable) }).toEqual({ form, held: [...held] });
       expect(said).toContain(`TS100088: `);
-      expect(said).toContain(`These aren't code: ${held.join(", ")}\n`);
+      expect(said).toContain(`These files aren't code: ${held.join(", ")}\n`);
       for (const name of names) {
         const plain = await plainAnswer(program, name);
         expect(plain).toStartWith("made-up mark of tool: ");
@@ -249,7 +267,7 @@ test.each([
     const brought = [...held, "main.cjs", "part.cjs", "src/above.cjs", "src/part.cjs"];
     const sizes = brought.map(file => statSync(join(directory, program, "tool", file)).size);
     const warning = said.split("\n").find(line => line.includes("TS100179: "));
-    expect(warning).toContain(`\`type: "${type}"\` reads files of any kind: ${names}. Write the folder`);
+    expect(warning).toContain(`\`type: "${type}"\` accepts files of any kind: ${names}. Include the folder`);
     expect(warning).toContain(`The executable embeds ${brought.length} files (`);
     const [, size, unit] = /files \(([\d.]+) (bytes|KB)\) for this path\./.exec(warning!)!;
     const total = Number(size) * (unit === "KB" ? 1000 : 1);
@@ -323,7 +341,7 @@ test("a start that names nothing, written in an installed package: the code and 
     const { executable, said } = await build(program, form);
     const held = ["node_modules/installed/rows/table.json", "node_modules/installed/table.json"];
     expect({ form, held: dataHeldBy(executable) }).toEqual({ form, held });
-    expect(said).toContain(`These aren't code: node_modules/installed/package.json, ${held.join(", ")}\n`);
+    expect(said).toContain(`These files aren't code: node_modules/installed/package.json, ${held.join(", ")}\n`);
     expect(said).not.toContain("TS100089");
     for (const name of ["table", "rows/table.json"]) {
       const plain = await plainAnswer(program, name);

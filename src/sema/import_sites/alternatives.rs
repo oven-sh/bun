@@ -1,8 +1,8 @@
 use super::call_sites::{expr_kind, is_free_common_js, is_free_name, is_process};
 use super::changed_files::{find_list_iterated_by_read, find_name_resolved_at_run_time};
 use super::made_requires::{
-    find_imported_export, find_mentions_of, follow_settled_bindings, may_be_modified,
-    names_own_file, settled_symbol,
+    find_imported_export, find_mentions_of, follow_settled_bindings, is_declared_or_assigned,
+    may_be_modified, names_own_file, settled_symbol,
 };
 use super::parameters::{
     ExportedNames, find_name_of, find_only_name_of, find_parameter_key_path, find_parameter_place,
@@ -21,19 +21,19 @@ use crate::bind::{
     UNREACHABLE,
 };
 use crate::fold::{
-    Constant, FoldedValue, MembersBehindNames, Passes, PathBelowFolder, PathEnd, apply_binary,
-    apply_template, find_export_of_module_with, outermost_cast, trim_lead_surrogate_at_end,
-    trim_to_last_segment, trim_trail_surrogate_at_start,
+    Constant, FoldedValue, MembersBehindNames, Passes, PathBelowFolder, PathEnd, PathFunction,
+    apply_binary, apply_template, find_export_of_module_with, outermost_cast,
+    trim_lead_surrogate_at_end, trim_to_last_segment, trim_trail_surrogate_at_start,
 };
 use crate::hir::{
-    BinOp, Branches, Call, Chain, ClassId, ExprId, ExprKind, File, Flags, FnBody, FnId, IdList,
-    MemberId, MemberKey, MemberKind, NodeData, PatElemId, PatId, PatKind, PropId, PropKey,
+    BinOp, Branches, Call, Chain, ClassId, ClassSide, ExprId, ExprKind, File, Flags, FnBody, FnId,
+    IdList, MemberId, MemberKey, MemberKind, NodeData, PatElemId, PatId, PatKind, PropId, PropKey,
     PropKind, StmtId, StmtKind, TextOfOtherFile, UnOp, is_proto_setter,
 };
 use crate::hir::{CallId, FnKind};
 use crate::util::{FxBuild, FxHashMap, FxHashSet, SharedSort};
 use bun_core::strings;
-use bun_sort_by_number::SortByNumber;
+use bun_sort::SortByNumber;
 use smallvec::SmallVec;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::hash_map::Entry;
@@ -72,12 +72,20 @@ fn max_revisited_expressions(hir: &File<'_>, run_outs: u32) -> u32 {
 
 const PATH_MODULES: [&[u8]; 4] = [b"path", b"node:path", b"path/posix", b"node:path/posix"];
 
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+enum TextOrigin {
+    Written,
+    /// A path that starts at the directory of the file.
+    OwnDirectory,
+    /// The `file:` URL of such a path.
+    OwnDirectoryUrl,
+}
+
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 struct Text {
     start: Vec<u8>,
     end: Option<Vec<u8>>,
-    starts_at_own_directory: bool,
-    is_file_url: bool,
+    origin: TextOrigin,
 }
 
 impl Text {
@@ -85,8 +93,7 @@ impl Text {
         Text {
             start: text.to_vec(),
             end: None,
-            starts_at_own_directory: false,
-            is_file_url: false,
+            origin: TextOrigin::Written,
         }
     }
 
@@ -94,9 +101,12 @@ impl Text {
         Text {
             start: Vec::new(),
             end: Some(Vec::new()),
-            starts_at_own_directory: false,
-            is_file_url: false,
+            origin: TextOrigin::Written,
         }
+    }
+
+    fn starts_at_own_directory(&self) -> bool {
+        self.origin != TextOrigin::Written
     }
 
     fn push(&mut self, next: &Text) {
@@ -104,16 +114,13 @@ impl Text {
             self.clone_from(next);
             return;
         }
-        if self.end.is_none()
-            && self.start == b"file://"
-            && next.starts_at_own_directory
-            && !next.is_file_url
+        if self.end.is_none() && self.start == b"file://" && next.origin == TextOrigin::OwnDirectory
         {
             self.clone_from(next);
-            self.is_file_url = true;
+            self.origin = TextOrigin::OwnDirectoryUrl;
             return;
         }
-        let next = match next.starts_at_own_directory {
+        let next = match next.starts_at_own_directory() {
             true => &Text::unknown(),
             false => next,
         };
@@ -155,12 +162,19 @@ enum Held {
     },
     Data {
         specifier: Atom,
-        path: Vec<u8>,
-        is_namespace: bool,
+        place: DataPlace,
     },
     Other,
     Itself(Place),
     BelowItself(Place),
+}
+
+/// What a `Held::Data` is of its file.
+#[derive(Clone, PartialEq, Hash, Debug)]
+enum DataPlace {
+    Namespace,
+    /// The keys that lead to it, separated by NUL.
+    Path(Vec<u8>),
 }
 
 impl Held {
@@ -194,11 +208,7 @@ impl Hash for Held {
             Held::Function(function) => function.hash(state),
             Held::FunctionOfOs(name) => name.hash(state),
             Held::PlainPattern { letters, is_at_end } => (letters, is_at_end).hash(state),
-            Held::Data {
-                specifier,
-                path,
-                is_namespace,
-            } => (specifier, path, is_namespace).hash(state),
+            Held::Data { specifier, place } => (specifier, place).hash(state),
             Held::Itself(place) | Held::BelowItself(place) => place.hash(state),
             Held::Process | Held::ImportMeta | Held::Os | Held::Other => {}
         }
@@ -206,6 +216,29 @@ impl Hash for Held {
 }
 
 type Values = Vec<Held>;
+
+/// The object that a field is read from.
+#[derive(Copy, Clone)]
+enum FieldOwner {
+    This,
+    /// A class of this file, as its family.
+    Class(ClassId),
+    /// The variable and the family of an instance.
+    Instance(SymbolId, ClassId),
+    AnyObject,
+}
+
+/// The name by which an object's function is called.
+enum MemberFunction {
+    Method(Atom),
+    Setter(Atom),
+}
+
+/// How the folder that a relative URL is below is known.
+enum UrlBase {
+    Written,
+    Resolved,
+}
 
 /// What an `if` tests.
 #[derive(Copy, Clone, PartialEq, Eq, Hash)]
@@ -761,6 +794,7 @@ struct FollowerMode {
     follows_key: bool,
     keeps_known_alternatives: bool,
     skips_reassigned_bindings: bool,
+    follows_bindings_assigned_once: bool,
     trusts_import_meta: bool,
     follows_fields: bool,
     reads_other_files: bool,
@@ -826,6 +860,7 @@ struct Follower<'i, 'a, 's> {
     takes_all_as_written: bool,
     keeps_known_alternatives: bool,
     skips_reassigned_bindings: bool,
+    follows_bindings_assigned_once: bool,
     trusts_import_meta: bool,
     follows_fields: bool,
     /// The argument is a list, and what is asked for is what it holds.
@@ -867,8 +902,7 @@ struct Follower<'i, 'a, 's> {
     follows_key: bool,
     folder: Folder,
     open_parameters: Vec<OpenParameter>,
-    stand_in: Option<SymbolId>,
-    stand_in_property: Option<Atom>,
+    stand_in: Option<StandIn>,
     asked_who_takes: FxHashMap<(ExprId, u32), bool>,
     asked_while_open: Vec<(ExprId, u32)>,
     shallowest_being_asked: FxHashMap<ExprId, u32>,
@@ -883,6 +917,12 @@ struct CallsUnderName {
 
 const STAND_IN: &[u8] = b"\0";
 
+#[derive(Copy, Clone)]
+struct StandIn {
+    parameter: SymbolId,
+    property: Option<Atom>,
+}
+
 #[derive(Copy, Clone, PartialEq, Eq, Hash)]
 pub(super) enum Folder {
     OfFile,
@@ -890,14 +930,21 @@ pub(super) enum Folder {
     OfCaller,
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(super) enum FoundForm {
+    Written,
+    FromOwnDirectory,
+    Resolved(ResolvedForm),
+}
+
 pub(super) struct Found {
     pub(super) alternatives: Vec<ImportSpecifier>,
-    pub(super) start_at_own_directory: bool,
-    pub(super) resolved_form: Option<ResolvedForm>,
+    pub(super) form: FoundForm,
     pub(super) is_from_data_file: bool,
 }
 
 impl<'i, 'a, 's> Follower<'i, 'a, 's> {
+    #[inline(never)]
     fn new(
         inputs: &'i ScanInputs<'a, 's>,
         written_names: &'i WrittenNames,
@@ -915,6 +962,7 @@ impl<'i, 'a, 's> Follower<'i, 'a, 's> {
             takes_all_as_written: false,
             keeps_known_alternatives: false,
             skips_reassigned_bindings: false,
+            follows_bindings_assigned_once: false,
             trusts_import_meta: false,
             follows_fields: false,
             needs_elements: false,
@@ -951,7 +999,6 @@ impl<'i, 'a, 's> Follower<'i, 'a, 's> {
             folder,
             open_parameters: Vec::new(),
             stand_in: None,
-            stand_in_property: None,
             asked_who_takes: FxHashMap::default(),
             asked_while_open: Vec::new(),
             shallowest_being_asked: FxHashMap::default(),
@@ -980,7 +1027,7 @@ pub(super) fn find_texts_of_key(
     let mut texts: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::with_capacity(values.len());
     for value in values {
         let mut text = match value {
-            Held::Text(text) if text.is_file_url => return None,
+            Held::Text(text) if text.origin == TextOrigin::OwnDirectoryUrl => return None,
             Held::Text(text) | Held::Resolved(text, _) | Held::Url(text) => text,
             Held::Primitive(_) => continue,
             _ => return None,
@@ -1178,13 +1225,20 @@ pub(super) fn find_known_load_names(
     data_file_queries: &AskedOfDataFiles,
     argument: ExprId,
     findings_of_file: &FindingsOfFile,
-) -> Option<Found> {
-    let folder = Folder::OfFile;
-    let mut follower = Follower::new(inputs, written_names, data_file_queries, false, folder);
-    follower.keeps_known_alternatives = true;
-    follower.skips_reassigned_bindings = true;
-    follower.findings_of_file = Some(findings_of_file);
-    find_alternatives_with(&mut follower, argument)
+) -> Vec<Found> {
+    let find_names = |follows_bindings_assigned_once| {
+        let folder = Folder::OfFile;
+        let mut follower = Follower::new(inputs, written_names, data_file_queries, false, folder);
+        follower.keeps_known_alternatives = true;
+        follower.skips_reassigned_bindings = true;
+        follower.follows_bindings_assigned_once = follows_bindings_assigned_once;
+        follower.findings_of_file = Some(findings_of_file);
+        find_alternatives_apart(&mut follower, argument)
+    };
+    // What such a binding holds may make the rest unknown: `path.join(folder ?? __dirname, "a.js")`.
+    let mut found = find_names(true);
+    found.extend(find_names(false));
+    found
 }
 
 /// `mention` names a parameter. What `argument` is where that, or its `property`, holds the `import.meta.url` of the file that calls: the own directory is that file's.
@@ -1207,8 +1261,10 @@ pub(super) fn find_caller_relative_alternatives(
     if let Some(findings) = findings_of_file.0.borrow().get(&of_any_caller.mode()) {
         (follower.findings.kept_as_written).clone_from(&findings.kept_as_written);
     }
-    follower.stand_in = Some(parameter);
-    follower.stand_in_property = property;
+    follower.stand_in = Some(StandIn {
+        parameter,
+        property,
+    });
     follower.keeps_known_alternatives = true;
     find_alternatives_with(&mut follower, argument)
 }
@@ -1290,13 +1346,17 @@ pub(super) fn find_path_around_parameter(
         return None;
     };
     let mut follower = Follower::new(inputs, written_names, &asked, false, Folder::OfFile);
-    follower.stand_in = Some(parameter);
+    follower.stand_in = Some(StandIn {
+        parameter,
+        property: None,
+    });
     let found = find_alternatives_with(&mut follower, path)?;
-    let (&[ImportSpecifier::Constant(text)], None, false) = (
-        &found.alternatives[..],
-        found.resolved_form,
-        found.is_from_data_file,
-    ) else {
+    let (
+        &[ImportSpecifier::Constant(text)],
+        FoundForm::Written | FoundForm::FromOwnDirectory,
+        false,
+    ) = (&found.alternatives[..], found.form, found.is_from_data_file)
+    else {
         return None;
     };
     let text = inputs.atoms.bytes(text);
@@ -1309,7 +1369,7 @@ pub(super) fn find_path_around_parameter(
         mention,
         start: start.to_vec(),
         end: end.to_vec(),
-        starts_at_own_directory: found.start_at_own_directory,
+        starts_at_own_directory: found.form == FoundForm::FromOwnDirectory,
     })
 }
 
@@ -1337,7 +1397,7 @@ fn find_alternatives_among(
     let mut forms: Vec<Option<ResolvedForm>> = Vec::with_capacity(values.len());
     for value in values {
         let (text, form) = match value {
-            Held::Text(text) if text.is_file_url => {
+            Held::Text(text) if text.origin == TextOrigin::OwnDirectoryUrl => {
                 let is_plain = |part: &[u8]| !part.iter().any(|byte| b"%?#".contains(byte));
                 if !is_plain(&text.start) || !text.end.as_deref().is_none_or(is_plain) {
                     return None;
@@ -1357,23 +1417,29 @@ fn find_alternatives_among(
     if forms.iter().any(|&form| form != resolved_form) {
         return None;
     }
-    let start_at_own_directory = match resolved_form {
-        Some(_) => false,
-        None => texts.first()?.starts_at_own_directory,
+    let form = match resolved_form {
+        Some(form) => FoundForm::Resolved(form),
+        None if texts.first()?.starts_at_own_directory() => FoundForm::FromOwnDirectory,
+        None => FoundForm::Written,
     };
-    if inputs.decisions.is_path_from_own_directory(argument) && !start_at_own_directory {
+    if inputs.decisions.is_path_from_own_directory(argument) && form != FoundForm::FromOwnDirectory
+    {
         return None;
     }
     let mut alternatives: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::with_capacity(texts.len());
     for mut text in texts {
         let is_below_folder =
             text.start.starts_with(b"./") || text.end.is_none() && text.start == b".";
-        if resolved_form.is_none() && text.starts_at_own_directory != start_at_own_directory
-            || text.starts_at_own_directory && !is_below_folder
-        {
+        let starts_unlike_first = match form {
+            FoundForm::Written => text.starts_at_own_directory(),
+            FoundForm::FromOwnDirectory => !text.starts_at_own_directory(),
+            FoundForm::Resolved(_) => false,
+        };
+        if starts_unlike_first || text.starts_at_own_directory() && !is_below_folder {
             return None;
         }
-        let is_asked_of_resolver = resolved_form.is_some() && !inputs.hir.runs_beside_loader;
+        let is_asked_of_resolver =
+            matches!(form, FoundForm::Resolved(_)) && !inputs.hir.runs_beside_loader;
         if is_asked_of_resolver && text.start.starts_with(b"./../") {
             text.start.drain(..2);
         }
@@ -1401,8 +1467,7 @@ fn find_alternatives_among(
     });
     Some(Found {
         alternatives: alternatives.collect(),
-        start_at_own_directory,
-        resolved_form,
+        form,
         is_from_data_file: follower.has_read_data_file.get(),
     })
 }
@@ -1414,6 +1479,7 @@ impl Follower<'_, '_, '_> {
             follows_key: self.follows_key,
             keeps_known_alternatives: self.keeps_known_alternatives,
             skips_reassigned_bindings: self.skips_reassigned_bindings,
+            follows_bindings_assigned_once: self.follows_bindings_assigned_once,
             trusts_import_meta: self.trusts_import_meta,
             follows_fields: self.follows_fields,
             reads_other_files: self.other_file_queries.is_some(),
@@ -1545,8 +1611,10 @@ impl Follower<'_, '_, '_> {
                 Some(Text {
                     start,
                     end: None,
-                    starts_at_own_directory: true,
-                    is_file_url: *form != ResolvedForm::Path,
+                    origin: match form {
+                        ResolvedForm::Path => TextOrigin::OwnDirectory,
+                        ResolvedForm::Url | ResolvedForm::UrlObject => TextOrigin::OwnDirectoryUrl,
+                    },
                 })
             }
             _ => {
@@ -1606,8 +1674,10 @@ impl Follower<'_, '_, '_> {
         let known = answers[at.ok()?];
         self.data_file_queries.0.borrow_mut().push(asked);
         Some(Held::Text(Text {
-            starts_at_own_directory: true,
-            is_file_url: form == ResolvedForm::Url,
+            origin: match form {
+                ResolvedForm::Url => TextOrigin::OwnDirectoryUrl,
+                ResolvedForm::Path | ResolvedForm::UrlObject => TextOrigin::OwnDirectory,
+            },
             ..Text::whole(atoms.bytes(known.text))
         }))
     }
@@ -1876,7 +1946,7 @@ impl Follower<'_, '_, '_> {
         }
         if self.names_own_directory(e) {
             return Some(Held::Text(Text {
-                starts_at_own_directory: true,
+                origin: TextOrigin::OwnDirectory,
                 ..Text::whole(b".")
             }));
         }
@@ -2076,15 +2146,21 @@ impl Follower<'_, '_, '_> {
             Folder::OfCaller => return false,
         }
         if is_free_common_js(hir, bound, e, CommonJsVariable::Dirname) {
-            return !may_be_modified(hir, bound, CommonJsVariable::Dirname);
+            return !self.may_be_modified(CommonJsVariable::Dirname);
         }
         if let Some(ExprKind::Call(call)) = expr_kind(hir, e) {
             let call = hir[call];
-            return call.args.len() == 1
-                && self.find_export_of(call.callee, &[b"path", b"node:path"])
-                    == Some(known::meta_dirname)
-                && (names_own_file(hir, bound, hir.id_at(call.args, 0))
-                    || self.names_own_module_by(hir.id_at(call.args, 0), known::meta_filename));
+            if call.args.len() != 1
+                || self.find_export_of(call.callee, &[b"path", b"node:path"])
+                    != Some(known::meta_dirname)
+            {
+                return false;
+            }
+            let file = hir.id_at(call.args, 0);
+            return names_own_file(hir, bound, file)
+                || self.names_own_module_by(file, known::meta_filename)
+                || is_free_common_js(hir, bound, file, CommonJsVariable::Filename)
+                    && !self.may_be_modified(CommonJsVariable::Filename);
         }
         if self.names_own_module_by(e, known::path) {
             return true;
@@ -2115,18 +2191,26 @@ impl Follower<'_, '_, '_> {
             && matches!(expr_kind(hir, hir.skip_type_assertions(e)), Some(ExprKind::Dot { obj, name, chain: Chain::No, .. })
                 if name == property
                     && is_free_common_js(hir, bound, hir.skip_type_assertions(obj), CommonJsVariable::Module))
-            && !may_be_modified(hir, bound, CommonJsVariable::Module)
+            && !self.may_be_modified(CommonJsVariable::Module)
+    }
+
+    fn may_be_modified(&self, variable: CommonJsVariable) -> bool {
+        let &ScanInputs { hir, bound, .. } = self.inputs;
+        match self.follows_bindings_assigned_once {
+            true => is_declared_or_assigned(bound, variable),
+            false => may_be_modified(hir, bound, variable),
+        }
     }
 
     fn find_own_file(&self, e: ExprId) -> Option<Text> {
         let &ScanInputs { hir, bound, .. } = self.inputs;
-        let is_file_url = if is_free_common_js(hir, bound, e, CommonJsVariable::Filename) {
-            if may_be_modified(hir, bound, CommonJsVariable::Filename) {
+        let origin = if is_free_common_js(hir, bound, e, CommonJsVariable::Filename) {
+            if self.may_be_modified(CommonJsVariable::Filename) {
                 return None;
             }
-            false
+            TextOrigin::OwnDirectory
         } else if self.names_own_module_by(e, known::meta_filename) {
-            false
+            TextOrigin::OwnDirectory
         } else {
             let Some(ExprKind::Dot {
                 obj,
@@ -2146,11 +2230,13 @@ impl Follower<'_, '_, '_> {
             if !is_of_import_meta || !is_own_file || self.import_meta_may_be_modified() {
                 return None;
             }
-            name == known::url
+            match name {
+                known::url => TextOrigin::OwnDirectoryUrl,
+                _ => TextOrigin::OwnDirectory,
+            }
         };
         Some(Text {
-            starts_at_own_directory: true,
-            is_file_url,
+            origin,
             ..Text::whole(&self.spell_own_file()?)
         })
     }
@@ -2480,7 +2566,7 @@ impl Follower<'_, '_, '_> {
                     _ => None,
                 })
                 .collect();
-            mentions.sort_unstable();
+            mentions.sort_numbers();
             mentions
         });
         let first = mentions.partition_point(|it| it.0 < symbol);
@@ -2497,15 +2583,17 @@ impl Follower<'_, '_, '_> {
         let Binding::Symbol(symbol) = bound.binding(name) else {
             return None;
         };
-        if bound.dynamic_lookup_scope(NodeData::Expr(name)).is_some()
-            || bound.is_visible_to_eval(symbol)
-        {
+        // What a direct eval stores is unknown. A load of something else fails as it does without the file.
+        let is_unknown = bound.is_visible_to_eval(symbol) && !self.follows_bindings_assigned_once;
+        if bound.dynamic_lookup_scope(NodeData::Expr(name)).is_some() || is_unknown {
             return None;
         }
-        if self.stand_in == Some(symbol) {
+        if let Some(stand_in) = self.stand_in
+            && stand_in.parameter == symbol
+        {
             let text = match self.folder {
                 Folder::OfFile | Folder::WorkingDirectory => Text::whole(STAND_IN),
-                Folder::OfCaller if self.stand_in_property.is_some() => return None,
+                Folder::OfCaller if stand_in.property.is_some() => return None,
                 Folder::OfCaller => caller_url_placeholder(),
             };
             return Some(vec![Held::Text(text)]);
@@ -2649,16 +2737,12 @@ impl Follower<'_, '_, '_> {
                     Some(vec![Held::FunctionOfOs(export)])
                 }
                 Some((specifier, export)) => {
-                    let namespace = (specifier, &[][..], true);
+                    let place = DataPlace::Namespace;
                     Some(vec![match export {
                         Some(export) => {
-                            self.read_data_file(namespace, self.inputs.atoms.bytes(export))
+                            self.read_data_file(specifier, &place, self.inputs.atoms.bytes(export))
                         }
-                        None => Held::Data {
-                            specifier,
-                            path: Vec::new(),
-                            is_namespace: true,
-                        },
+                        None => Held::Data { specifier, place },
                     }])
                 }
                 _ => None,
@@ -2883,32 +2967,33 @@ impl Follower<'_, '_, '_> {
         all.all
     }
 
-    /// The name by which an object's `function` is called, and whether it is a setter.
-    fn find_member_name_of(&self, function: FnId) -> Option<(Atom, bool)> {
+    fn find_member_name_of(&self, function: FnId) -> Option<MemberFunction> {
         let &ScanInputs { hir, bound, .. } = self.inputs;
         match bound.fns[function.idx()].owner {
             FnOwner::Member(member) => match (hir[member].kind, hir[member].key) {
-                (MemberKind::Method, PropKey::Name(name)) => Some((name, false)),
-                (MemberKind::Setter, PropKey::Name(name)) => Some((name, true)),
+                (MemberKind::Method, PropKey::Name(name)) => Some(MemberFunction::Method(name)),
+                (MemberKind::Setter, PropKey::Name(name)) => Some(MemberFunction::Setter(name)),
                 _ => None,
             },
             FnOwner::Expr(written) => match bound.parent_of_expr(self.outermost_cast(written)) {
                 Parent::Prop(id) => match (hir[id].kind, hir.runtime_property_key(id)) {
-                    (PropKind::Init | PropKind::Method, PropKey::Name(name)) => Some((name, false)),
-                    (PropKind::Setter, PropKey::Name(name)) => Some((name, true)),
+                    (PropKind::Init | PropKind::Method, PropKey::Name(name)) => {
+                        Some(MemberFunction::Method(name))
+                    }
+                    (PropKind::Setter, PropKey::Name(name)) => Some(MemberFunction::Setter(name)),
                     _ => None,
                 },
                 Parent::Expr(assignment) => match hir[assignment].kind {
                     ExprKind::Assign {
                         op: None, target, ..
                     } => match hir.member_key(hir.skip_type_assertions(target))? {
-                        (_, MemberKey::Name(name)) => Some((name, false)),
+                        (_, MemberKey::Name(name)) => Some(MemberFunction::Method(name)),
                         _ => None,
                     },
                     _ => None,
                 },
                 Parent::MemberInit(member) => match hir[member].key {
-                    PropKey::Name(name) => Some((name, false)),
+                    PropKey::Name(name) => Some(MemberFunction::Method(name)),
                     _ => None,
                 },
                 _ => None,
@@ -2923,10 +3008,9 @@ impl Follower<'_, '_, '_> {
             return None;
         }
         let (function, place, path) = self.find_followed_parameter(name)?;
-        let (member, is_setter) = self.find_member_name_of(function)?;
-        let place = match is_setter {
-            true => None,
-            false => Some(u32::try_from(place).ok()?),
+        let (member, place) = match self.find_member_name_of(function)? {
+            MemberFunction::Setter(member) => (member, None),
+            MemberFunction::Method(member) => (member, Some(u32::try_from(place).ok()?)),
         };
         let calls = std::mem::take(&mut self.calls_in_progress);
         let passed = self.follow_once((0, FollowedKey::Passed(member, place)), name);
@@ -3125,12 +3209,25 @@ impl Follower<'_, '_, '_> {
         })
     }
 
+    fn is_assigned_once(&self, symbol: SymbolId) -> bool {
+        let &ScanInputs { hir, bound, .. } = self.inputs;
+        let &[Decl::Var(pattern)] = bound.symbol(symbol).decls else {
+            return false;
+        };
+        let is_initialized = bound.pat_parent[pattern.idx()].initializer(hir).is_some();
+        bound.stores_to(symbol).len() + usize::from(is_initialized) == 1
+    }
+
     fn values_of_variable(&mut self, symbol: SymbolId) -> Option<Values> {
         let &ScanInputs { hir, bound, .. } = self.inputs;
         let is_followed = match bound.binding_stability(symbol) {
             BindingStability::Stable => true,
             BindingStability::Stored | BindingStability::NotInitializedOnce => {
                 !self.skips_reassigned_bindings
+                    || self.follows_bindings_assigned_once && self.is_assigned_once(symbol)
+            }
+            BindingStability::VisibleToEval => {
+                self.follows_bindings_assigned_once && self.is_assigned_once(symbol)
             }
             _ => false,
         };
@@ -3177,6 +3274,12 @@ impl Follower<'_, '_, '_> {
         }
         if bound.binding_kind(symbol) == BindingKind::Var && overwriting.is_none() {
             add(&mut values, Held::Primitive(Constant::Undefined));
+        }
+        // A load sees what its path is made of, not what was there before.
+        if self.follows_bindings_assigned_once && self.is_assigned_once(symbol) {
+            let held = values.all.into_iter();
+            let held = held.filter(|it| *it != Held::Primitive(Constant::Undefined));
+            values = Distinct::from(held.collect::<Values>());
         }
         let mut appended: Vec<(ExprId, ExprId)> = Vec::new();
         for store in bound.stores_to(symbol) {
@@ -3335,9 +3438,9 @@ impl Follower<'_, '_, '_> {
         else {
             return None;
         };
-        if let (Some(parameter), &[name]) = (self.stand_in, &path[..])
-            && self.stand_in_property == Some(name)
-            && bound.binding(source) == Binding::Symbol(parameter)
+        if let (Some(stand_in), &[name]) = (self.stand_in, &path[..])
+            && stand_in.property == Some(name)
+            && bound.binding(source) == Binding::Symbol(stand_in.parameter)
             && bound.stores_to(symbol).is_empty()
         {
             return Some(vec![Held::Text(caller_url_placeholder())]);
@@ -4654,8 +4757,7 @@ impl Follower<'_, '_, '_> {
             return false;
         };
         let name = atoms.bytes(name);
-        let mut parts = name.rsplit(|&it| it == b'/' || it == b'\\');
-        let last = parts.next().unwrap_or(name);
+        let last = strings::after_last_char(strings::after_last_char(name, b'/'), b'\\');
         let stem = file.own_name.rsplitn(2, |&it| it == b'.').last();
         let stem = stem.unwrap_or(file.own_name);
         !file.own_name.is_empty()
@@ -5085,11 +5187,11 @@ impl Follower<'_, '_, '_> {
             atoms,
             ..
         } = self.inputs;
-        let (class, is_static) = match expr_kind(hir, hir.skip_type_assertions(object))? {
-            ExprKind::Class(class) => (class, true),
+        let (class, side) = match expr_kind(hir, hir.skip_type_assertions(object))? {
+            ExprKind::Class(class) => (class, ClassSide::Static),
             ExprKind::New(call) if hir[call].args.is_empty() => {
                 match expr_kind(hir, hir.skip_type_assertions(hir[call].callee))? {
-                    ExprKind::Class(class) => (class, false),
+                    ExprKind::Class(class) => (class, ClassSide::Instance),
                     _ => return None,
                 }
             }
@@ -5108,8 +5210,7 @@ impl Follower<'_, '_, '_> {
             let PropKey::Name(name) = member.key else {
                 return None;
             };
-            let is_asked_for =
-                atoms.bytes(name) == &key[..] && member.flags.contains(Flags::STATIC) == is_static;
+            let is_asked_for = atoms.bytes(name) == &key[..] && ClassSide::of(member.flags) == side;
             let constant = match member.kind {
                 MemberKind::Method if !is_asked_for => continue,
                 MemberKind::Property if member.init.is_none() => Constant::Undefined,
@@ -5205,9 +5306,9 @@ impl Follower<'_, '_, '_> {
 
     fn values_of_member(&mut self, member: ExprId, chain: Chain) -> Option<Values> {
         let (object, key) = self.inputs.hir.member_key(member)?;
-        if let (Some(parameter), MemberKey::Name(name)) = (self.stand_in, key)
-            && self.stand_in_property == Some(name)
-            && self.inputs.bound.binding(object) == Binding::Symbol(parameter)
+        if let (Some(stand_in), MemberKey::Name(name)) = (self.stand_in, key)
+            && stand_in.property == Some(name)
+            && self.inputs.bound.binding(object) == Binding::Symbol(stand_in.parameter)
         {
             return Some(vec![Held::Text(caller_url_placeholder())]);
         }
@@ -5308,26 +5409,28 @@ impl Follower<'_, '_, '_> {
         };
         let members = self.written_names.members(hir, bound);
         let object = hir.skip_type_assertions(object);
-        let is_this = matches!(expr_kind(hir, object)?, ExprKind::This);
-        let class_named = match (expr_kind(hir, object), bound.binding(object)) {
-            (Some(ExprKind::Ident(_)), Binding::Symbol(it)) => match bound.symbol(it).decls {
-                [Decl::Class(class)] => Some(members.families_of_classes[class.idx()]),
-                _ => None,
+        let mut owner = match (expr_kind(hir, object)?, bound.binding(object)) {
+            (ExprKind::This, _) => FieldOwner::This,
+            (ExprKind::Ident(_), Binding::Symbol(it)) => match bound.symbol(it).decls {
+                [Decl::Class(class)] => FieldOwner::Class(members.families_of_classes[class.idx()]),
+                _ => FieldOwner::AnyObject,
             },
-            _ => None,
+            _ => FieldOwner::AnyObject,
         };
-        let is_of_class_here = is_this || class_named.is_some();
-        let mut instance = None;
-        if !is_of_class_here && private.is_none() && self.keeps_known_alternatives {
-            instance = (self.find_instance_family(object))
-                .filter(|it| members.by_name.contains_key(&(name, Some(it.1))));
+        if matches!(owner, FieldOwner::AnyObject)
+            && private.is_none()
+            && self.keeps_known_alternatives
+            && let Some((variable, family)) = self.find_instance_family(object)
+            && members.by_name.contains_key(&(name, Some(family)))
+        {
+            owner = FieldOwner::Instance(variable, family);
         }
-        let family = match (is_this, instance) {
-            (true, _) => members.find_family_at(hir[member].pos),
-            (false, Some((_, family))) => Some(family),
-            (false, None) => class_named,
+        let (family, has_family_alone) = match owner {
+            FieldOwner::This => (members.find_family_at(hir[member].pos), private.is_none()),
+            FieldOwner::Class(family) => (Some(family), private.is_none()),
+            FieldOwner::Instance(_, family) => (Some(family), true),
+            FieldOwner::AnyObject => (None, false),
         };
-        let has_family_alone = is_of_class_here && private.is_none() || instance.is_some();
         let families = match (has_family_alone, family) {
             (true, Some(_)) => &[family, None][..],
             (true, None) => &[None][..],
@@ -5341,9 +5444,9 @@ impl Follower<'_, '_, '_> {
             return None;
         }
         let around = |it: &&MembersUnderName| it.in_literals.around(hir[member].pos).next();
-        let around = match is_this {
-            true => written.iter().find_map(around),
-            false => None,
+        let around = match owner {
+            FieldOwner::This => written.iter().find_map(around),
+            FieldOwner::Class(_) | FieldOwner::Instance(..) | FieldOwner::AnyObject => None,
         };
         let place = Place::Field(name, family, around);
         let mut in_progress = self.places_in_progress.iter();
@@ -5352,8 +5455,7 @@ impl Follower<'_, '_, '_> {
             return Some(vec![Held::Itself(place)]);
         }
         self.enter_place(place, Values::new());
-        let is_of_class_here = is_of_class_here || private.is_some();
-        let values = self.values_of_members(member, is_this, &written, is_of_class_here, instance);
+        let values = self.values_of_members(member, owner, &written);
         self.leave_place();
         let mut values = values?;
         if let Some(closed) = close_over_itself(place, values.clone()) {
@@ -5401,17 +5503,16 @@ impl Follower<'_, '_, '_> {
         })
     }
 
-    /// `is_of_class_here` is false for a member of any object.
     fn values_of_members(
         &mut self,
         member: ExprId,
-        is_this: bool,
+        owner: FieldOwner,
         written: &[&MembersUnderName],
-        is_of_class_here: bool,
-        instance: Option<(SymbolId, ClassId)>,
     ) -> Option<Values> {
         let &ScanInputs { hir, bound, .. } = self.inputs;
         let private = bound.private_name_of_reference(member);
+        let is_of_class_here =
+            matches!(owner, FieldOwner::This | FieldOwner::Class(_)) || private.is_some();
         let mut values = Distinct::new();
         let mut is_only_written_here = is_of_class_here;
         let is_kept =
@@ -5451,7 +5552,8 @@ impl Follower<'_, '_, '_> {
         }
         for &store in written.iter().flat_map(|it| &it.stores) {
             if self.is_dead(store)
-                || instance.is_some_and(|it| self.stores_to_another_object(store, it))
+                || matches!(owner, FieldOwner::Instance(variable, family)
+                    if self.stores_to_another_object(store, (variable, family)))
             {
                 continue;
             }
@@ -5472,7 +5574,7 @@ impl Follower<'_, '_, '_> {
             let stored = self.values_of_alternative(value)?;
             stored.into_iter().for_each(|it| add(&mut values, it));
         }
-        if is_this && self.keeps_known_alternatives {
+        if matches!(owner, FieldOwner::This) && self.keeps_known_alternatives {
             let place = hir[member].pos;
             for value in written.iter().flat_map(|it| it.in_literals.around(place)) {
                 let is_method = matches!(bound.parent_of_expr(value), Parent::Prop(id)
@@ -5752,17 +5854,15 @@ impl Follower<'_, '_, '_> {
                     [key] => self.read_import_meta_path(self.inputs.atoms.intern(key))?,
                     _ => return None,
                 },
-                Held::Data {
-                    specifier,
-                    path,
-                    is_namespace,
-                } => match keys? {
-                    [key] => vec![self.read_data_file((*specifier, path, *is_namespace), key)],
+                Held::Data { specifier, place } => match keys? {
+                    [key] => vec![self.read_data_file(*specifier, place, key)],
                     _ => return None,
                 },
                 Held::Url(name) => match keys? {
                     [key] if key == b"href" => vec![Held::Text(href_of(name))],
-                    [key] if key == b"pathname" => vec![Held::Text(name.clone())],
+                    [key] if key == b"pathname" && !has_escapes_in_url(name) => {
+                        vec![Held::Text(name.clone())]
+                    }
                     _ => return None,
                 },
                 Held::Resolved(name, ResolvedForm::UrlObject) => match keys? {
@@ -5801,21 +5901,14 @@ impl Follower<'_, '_, '_> {
         Some(values.all)
     }
 
-    fn read_data_file(
-        &self,
-        (specifier, path, is_namespace): (Atom, &[u8], bool),
-        key: &[u8],
-    ) -> Held {
-        if is_namespace && key == b"default" {
-            return Held::Data {
-                specifier,
-                path: path.to_vec(),
-                is_namespace: false,
-            };
-        }
-        let path = match path {
-            [] => key.to_vec(),
-            _ => [path, b"\0", key].concat(),
+    fn read_data_file(&self, specifier: Atom, place: &DataPlace, key: &[u8]) -> Held {
+        let path = match place {
+            DataPlace::Namespace if key == b"default" => {
+                let place = DataPlace::Path(Vec::new());
+                return Held::Data { specifier, place };
+            }
+            DataPlace::Path(path) if !path.is_empty() => [path, &b"\0"[..], key].concat(),
+            DataPlace::Namespace | DataPlace::Path(_) => key.to_vec(),
         };
         let &ScanInputs { hir, atoms, .. } = self.inputs;
         let name = atoms.intern(&path);
@@ -5831,7 +5924,10 @@ impl Follower<'_, '_, '_> {
                 && (self.folder == Folder::OfFile || !known.starts_at_own_directory)
             {
                 return Held::Text(Text {
-                    starts_at_own_directory: known.starts_at_own_directory,
+                    origin: match known.starts_at_own_directory {
+                        true => TextOrigin::OwnDirectory,
+                        false => TextOrigin::Written,
+                    },
                     ..Text::whole(atoms.bytes(known.text))
                 });
             }
@@ -5848,8 +5944,7 @@ impl Follower<'_, '_, '_> {
             }
             None => Held::Data {
                 specifier,
-                path,
-                is_namespace: false,
+                place: DataPlace::Path(path),
             },
         }
     }
@@ -5857,20 +5952,14 @@ impl Follower<'_, '_, '_> {
     fn read_import_meta_path(&self, key: Atom) -> Option<Values> {
         let text = match key {
             known::meta_dir | known::meta_dirname => Text::whole(b"."),
-            known::url | known::meta_filename | known::path => {
-                let path = Text::whole(&self.spell_own_file()?);
-                let is_file_url = key == known::url;
-                Text {
-                    is_file_url,
-                    ..path
-                }
-            }
+            known::url | known::meta_filename | known::path => Text::whole(&self.spell_own_file()?),
             _ => return None,
         };
-        Some(vec![Held::Text(Text {
-            starts_at_own_directory: true,
-            ..text
-        })])
+        let origin = match key {
+            known::url => TextOrigin::OwnDirectoryUrl,
+            _ => TextOrigin::OwnDirectory,
+        };
+        Some(vec![Held::Text(Text { origin, ..text })])
     }
 
     fn read_member_of_process(&self, keys: &[Vec<u8>]) -> Option<Values> {
@@ -6677,8 +6766,7 @@ impl Follower<'_, '_, '_> {
                 false if self.is_os_module(module) => Held::Os,
                 false => Held::Data {
                     specifier: module,
-                    path: Vec::new(),
-                    is_namespace: false,
+                    place: DataPlace::Path(Vec::new()),
                 },
             }]);
         }
@@ -6709,18 +6797,18 @@ impl Follower<'_, '_, '_> {
         {
             return Some(values);
         }
-        if let Some((is_join, passed)) = self.find_bound_path_function(callee) {
+        if let Some((function, passed)) = self.find_bound_path_function(callee) {
             let passed = hir.ids(passed).skip(1).chain(hir.ids(call.args));
             let parts = passed.map(PartOfPath::Written).collect();
-            return self.join_parts_below_folder(parts, is_join);
+            return self.join_parts_below_folder(parts, function);
         }
         if let Some(function) = self.find_path_joining_function(callee) {
             let takes_one_path = function != known::join && function != known::resolve;
             if takes_one_path && call.args.len() != 1 {
                 return None;
             }
-            let is_join = function != known::resolve;
-            let below_folder = self.values_of_path_below_folder(call.args, is_join);
+            let function = PathFunction::of(function);
+            let below_folder = self.values_of_path_below_folder(call.args, function);
             return match below_folder {
                 None if self.follows_key => self.values_of_path_below_some_folder(call.args),
                 below_folder => below_folder,
@@ -6767,8 +6855,8 @@ impl Follower<'_, '_, '_> {
         Some(values.all)
     }
 
-    /// `path.join.bind(path, a)`: whether it joins, and what is bound.
-    fn find_bound_path_function(&self, callee: ExprId) -> Option<(bool, IdList<ExprId>)> {
+    /// `path.join.bind(path, a)`: the function, and what is bound.
+    fn find_bound_path_function(&self, callee: ExprId) -> Option<(PathFunction, IdList<ExprId>)> {
         let &ScanInputs {
             hir, bound, atoms, ..
         } = self.inputs;
@@ -6789,7 +6877,7 @@ impl Follower<'_, '_, '_> {
         let function = self.find_path_joining_function(hir.skip_type_assertions(function))?;
         let is_spread = |it: ExprId| matches!(expr_kind(hir, it), Some(ExprKind::Spread(_)));
         (!hir.ids(hir[call].args).any(is_spread))
-            .then(|| (function != known::resolve, hir[call].args))
+            .then(|| (PathFunction::of(function), hir[call].args))
     }
 
     /// `path.dirname(a)`, and `path.format({ dir: a, base: b })`.
@@ -6836,7 +6924,9 @@ impl Follower<'_, '_, '_> {
                 let mut names = Vec::new();
                 for held in self.values_of(base)? {
                     match held {
-                        Held::Text(text) if text.end.is_none() && !text.starts_at_own_directory => {
+                        Held::Text(text)
+                            if text.end.is_none() && !text.starts_at_own_directory() =>
+                        {
                             names.push(text.start);
                         }
                         _ => return None,
@@ -6867,7 +6957,7 @@ impl Follower<'_, '_, '_> {
                 return None;
             }
             let parts = vec![PartOfPath::Written(folder), PartOfPath::Held(names)];
-            return self.join_parts_below_folder(parts, true);
+            return self.join_parts_below_folder(parts, PathFunction::Join);
         }
         let (buffer, MemberKey::Name(method)) = hir.member_key(callee)? else {
             return None;
@@ -6884,7 +6974,7 @@ impl Follower<'_, '_, '_> {
             return None;
         }
         let mut texts = self.values_of(hir.id_at(args, 0))?;
-        texts.retain(|it| matches!(it, Held::Text(text) if text.starts_at_own_directory));
+        texts.retain(|it| matches!(it, Held::Text(text) if text.starts_at_own_directory()));
         (!texts.is_empty()).then_some(texts)
     }
 
@@ -6961,7 +7051,7 @@ impl Follower<'_, '_, '_> {
         let mut values = Distinct::new();
         for held in folders {
             let from_own_folder = match &held {
-                Held::Text(text) if text.starts_at_own_directory && !text.is_file_url => Some(text),
+                Held::Text(text) if text.origin == TextOrigin::OwnDirectory => Some(text),
                 // The file that is found lies in the folder that is asked for.
                 Held::Resolved(text, _) if text.start.starts_with(b"./") => Some(text),
                 _ => None,
@@ -6975,15 +7065,16 @@ impl Follower<'_, '_, '_> {
             let start = text.start.strip_prefix(b".").unwrap_or(&text.start);
             for name in names {
                 let mut path = PathBelowFolder::default();
-                path.push(start.strip_prefix(b"/").unwrap_or(start), true)?;
-                path.push(name, true)?;
+                let function = PathFunction::Join;
+                path.push(start.strip_prefix(b"/").unwrap_or(start), function)?;
+                path.push(name, function)?;
                 let written = path.write(PathEnd {
-                    is_join: true,
+                    function,
                     is_followed: false,
                 });
                 let start = [b".", &written[..]].concat();
                 let below = Text {
-                    starts_at_own_directory: true,
+                    origin: TextOrigin::OwnDirectory,
                     ..Text::whole(&start)
                 };
                 add(&mut values, Held::Text(below));
@@ -7010,7 +7101,7 @@ impl Follower<'_, '_, '_> {
             || self.find_own_file(argument).is_some();
         (names_own_file && self.folder == Folder::OfFile).then(|| {
             vec![Held::Text(Text {
-                starts_at_own_directory: true,
+                origin: TextOrigin::OwnDirectory,
                 ..Text::whole(b".")
             })]
         })
@@ -7166,6 +7257,7 @@ impl Follower<'_, '_, '_> {
         let passes = Passes {
             awaited_imports: false,
             wrappers,
+            variables_assigned_once: wrappers && self.follows_bindings_assigned_once,
         };
         find_export_of_module_with(
             hir,
@@ -7214,19 +7306,20 @@ impl Follower<'_, '_, '_> {
             return urls.collect();
         };
         let folders = match self.names_own_url(base) {
-            true => vec![(b"./".to_vec(), !hir.runs_beside_loader)],
+            true if hir.runs_beside_loader => vec![(b"./".to_vec(), UrlBase::Resolved)],
+            true => vec![(b"./".to_vec(), UrlBase::Written)],
             false => self.folders_of_urls(base)?,
         };
         self.pay_for_pairs(folders.len(), written.len())?;
         let urls = folders
             .iter()
             .flat_map(|folder| written.iter().map(move |value| (folder, value)));
-        let urls = urls.map(|((folder, is_written), value)| match value {
+        let urls = urls.map(|((folder, base), value)| match value {
             Held::Text(text) => {
                 let name = name_from_url_of_folder(folder, text)?;
-                Some(match is_written {
-                    true => Held::Url(from_own_directory(name)),
-                    false => as_object(&name),
+                Some(match base {
+                    UrlBase::Written => Held::Url(from_own_directory(name)),
+                    UrlBase::Resolved => as_object(&name),
                 })
             }
             Held::Url(_) => Some(value.clone()),
@@ -7238,23 +7331,27 @@ impl Follower<'_, '_, '_> {
         urls.collect()
     }
 
-    fn folders_of_urls(&mut self, base: ExprId) -> Option<Vec<(Vec<u8>, bool)>> {
+    fn folders_of_urls(&mut self, base: ExprId) -> Option<Vec<(Vec<u8>, UrlBase)>> {
         let runs_beside_loader = self.inputs.hir.runs_beside_loader;
         // A relative URL without a base throws.
         let is_missing =
             |value: &Held| matches!(value, Held::Primitive(Constant::Undefined | Constant::Null));
         let bases = self.values_of(base)?.into_iter();
         let folders = bases.filter(|base| !is_missing(base)).map(|value| {
-            let (name, is_written) = match value {
-                Held::Resolved(name, ResolvedForm::Url | ResolvedForm::UrlObject) => (name, false),
-                Held::Url(name) => (name, true),
-                Held::Text(text) if !runs_beside_loader => (path_in_own_url(&text)?, true),
+            let (name, base) = match value {
+                Held::Resolved(name, ResolvedForm::Url | ResolvedForm::UrlObject) => {
+                    (name, UrlBase::Resolved)
+                }
+                Held::Url(name) => (name, UrlBase::Written),
+                Held::Text(text) if !runs_beside_loader => {
+                    (path_in_own_url(&text)?, UrlBase::Written)
+                }
                 _ => return None,
             };
             let end = strings::last_index_of_char(&name.start, b'/')?;
             name.end
                 .is_none()
-                .then(|| (name.start[..=end].to_vec(), is_written))
+                .then(|| (name.start[..=end].to_vec(), base))
         });
         match self.keeps_known_alternatives {
             true => Some(folders.flatten().collect()),
@@ -7337,7 +7434,7 @@ impl Follower<'_, '_, '_> {
                 add(&mut values, Held::Text(text));
                 continue;
             }
-            if text.starts_at_own_directory {
+            if text.starts_at_own_directory() {
                 add(
                     &mut values,
                     Held::Text(call_method_of_path_below_own_directory(
@@ -7428,7 +7525,7 @@ impl Follower<'_, '_, '_> {
             },
             (true, b"pathToFileURL") => |value| match value {
                 Held::Resolved(name, Path) => Some(Held::Resolved(name, UrlObject)),
-                Held::Text(name) if name.starts_at_own_directory && !name.is_file_url => {
+                Held::Text(name) if name.origin == TextOrigin::OwnDirectory => {
                     Some(Held::Url(name))
                 }
                 _ => None,
@@ -7496,21 +7593,25 @@ impl Follower<'_, '_, '_> {
     fn values_of_path_below_folder(
         &mut self,
         args: IdList<ExprId>,
-        is_join: bool,
+        function: PathFunction,
     ) -> Option<Values> {
         let mut paths = self.parts_of_path(args);
         if paths.len() == 1 {
-            return self.join_parts_below_folder(paths.pop()?, is_join);
+            return self.join_parts_below_folder(paths.pop()?, function);
         }
         let mut values = Distinct::new();
         for parts in paths {
-            let below = self.join_parts_below_folder(parts, is_join);
+            let below = self.join_parts_below_folder(parts, function);
             (below.unwrap_or_default().into_iter()).for_each(|it| add(&mut values, it));
         }
         (!values.is_empty()).then_some(values.all)
     }
 
-    fn join_parts_below_folder(&mut self, parts: Vec<PartOfPath>, is_join: bool) -> Option<Values> {
+    fn join_parts_below_folder(
+        &mut self,
+        parts: Vec<PartOfPath>,
+        function: PathFunction,
+    ) -> Option<Values> {
         let mut arguments = parts.into_iter();
         let mut folders = match arguments.next()? {
             PartOfPath::Written(folder) => self.values_of(folder)?,
@@ -7525,7 +7626,7 @@ impl Follower<'_, '_, '_> {
             _ => true,
         });
         let own_directory = Text {
-            starts_at_own_directory: true,
+            origin: TextOrigin::OwnDirectory,
             ..Text::whole(b".")
         };
         let mut paths: Vec<Vec<Text>> = Vec::with_capacity(folders.len());
@@ -7538,7 +7639,7 @@ impl Follower<'_, '_, '_> {
                 }
                 return None;
             };
-            if !folder.starts_at_own_directory || folder.is_file_url {
+            if folder.origin != TextOrigin::OwnDirectory {
                 if skips_unknown_folders {
                     continue;
                 }
@@ -7550,8 +7651,7 @@ impl Follower<'_, '_, '_> {
                     start => start.strip_prefix(b"./")?.to_vec(),
                 },
                 end: folder.end.clone(),
-                starts_at_own_directory: false,
-                is_file_url: false,
+                origin: TextOrigin::Written,
             }]);
         }
         let has_folder = !paths.is_empty();
@@ -7596,21 +7696,25 @@ impl Follower<'_, '_, '_> {
             let (whole, rest) = texts.split_at(whole);
             let mut path = PathBelowFolder::default();
             for (index, text) in whole.iter().enumerate() {
-                if text.starts_at_own_directory {
+                if text.starts_at_own_directory() {
                     return None;
                 }
-                path.push(&text.start, is_join || index == 0)?;
+                let pushed_by = match index {
+                    0 => PathFunction::Join,
+                    _ => function,
+                };
+                path.push(&text.start, pushed_by)?;
             }
             if self.inputs.hir.runs_beside_loader && !rest.is_empty() && path.leaves_folder() {
                 return None;
             }
             let mut joined = own_directory.clone();
             joined.start.extend(path.write(PathEnd {
-                is_join,
+                function,
                 is_followed: !rest.is_empty(),
             }));
             for (index, text) in rest.iter().enumerate() {
-                if text.starts_at_own_directory || index > 0 && may_step_back(text) {
+                if text.starts_at_own_directory() || index > 0 && may_step_back(text) {
                     return None;
                 }
                 if index > 0 {
@@ -7640,8 +7744,7 @@ impl Follower<'_, '_, '_> {
                 Held::Text(Text {
                     start: Vec::new(),
                     end: Some(end),
-                    starts_at_own_directory: false,
-                    is_file_url: false,
+                    origin: TextOrigin::Written,
                 }),
             );
         }
@@ -7806,11 +7909,11 @@ fn texts_of_answers(values: &Values) -> Option<Values> {
 }
 
 fn folder_of_path(path: &Text) -> Option<Text> {
-    let is_whole_path = path.starts_at_own_directory && !path.is_file_url && path.end.is_none();
+    let is_whole_path = path.origin == TextOrigin::OwnDirectory && path.end.is_none();
     let slash = strings::last_index_of_char(&path.start, b'/')?;
     let is_name = !matches!(&path.start[slash + 1..], b"" | b"." | b"..");
     (is_whole_path && is_name).then(|| Text {
-        starts_at_own_directory: true,
+        origin: TextOrigin::OwnDirectory,
         ..Text::whole(&path.start[..slash])
     })
 }
@@ -7833,14 +7936,14 @@ fn caller_url_placeholder() -> Text {
 
 fn href_of(path: &Text) -> Text {
     Text {
-        is_file_url: true,
+        origin: TextOrigin::OwnDirectoryUrl,
         ..path.clone()
     }
 }
 
 fn path_in_own_url(url: &Text) -> Option<Text> {
-    (url.is_file_url && url.starts_at_own_directory).then(|| Text {
-        is_file_url: false,
+    (url.origin == TextOrigin::OwnDirectoryUrl).then(|| Text {
+        origin: TextOrigin::OwnDirectory,
         ..url.clone()
     })
 }
@@ -7849,7 +7952,7 @@ fn from_own_directory(mut name: Text) -> Text {
     if name.start.starts_with(b"../") {
         name.start.splice(0..0, *b"./");
     }
-    name.starts_at_own_directory = true;
+    name.origin = TextOrigin::OwnDirectory;
     name
 }
 
@@ -7880,7 +7983,7 @@ fn may_step_back(text: &Text) -> bool {
 }
 
 fn whole_ascii(text: &Text) -> Option<&[u8]> {
-    let is_whole = text.end.is_none() && !text.starts_at_own_directory;
+    let is_whole = text.end.is_none() && !text.starts_at_own_directory();
     (is_whole && text.start.is_ascii()).then_some(&text.start[..])
 }
 
@@ -8040,21 +8143,56 @@ fn is_changed_by_trim(text: &Text) -> bool {
     !is_kept(text.start.first()) || !(is_kept(last) || text.end.as_ref().is_some_and(Vec::is_empty))
 }
 
+/// Whether the URL parser escapes the byte where it stands in a path.
+pub fn is_escaped_in_url(byte: u8) -> bool {
+    !byte.is_ascii_graphic() || strings::contains_char(b"\"<>^`{}", byte)
+}
+
+fn has_escapes_in_url(path: &Text) -> bool {
+    let mut known = path.start.iter().chain(path.end.iter().flatten());
+    known.any(|&byte| is_escaped_in_url(byte))
+}
+
+/// What a piece of a relative URL is in the path of the file, unless it may be syntax of the URL.
+fn decode_piece_of_url(mut rest: &[u8]) -> Option<Vec<u8>> {
+    let mut path = Vec::with_capacity(rest.len());
+    while let [byte, following @ ..] = rest {
+        let (byte, following) = match (*byte, following) {
+            (b'%', [high, low, following @ ..]) => {
+                // A load compares URLs as texts, so only an escape that the URL parser writes too is followed.
+                let digit = |digit: u8| strings::index_of_char_usize(b"0123456789ABCDEF", digit);
+                let decoded = (digit(*high)? * 16 + digit(*low)?) as u8;
+                if !is_escaped_in_url(decoded) {
+                    return None;
+                }
+                (decoded, following)
+            }
+            as_written => as_written,
+        };
+        if matches!(byte, b'%' | b'?' | b'#' | b'\\' | b':' | b'|') || byte.is_ascii_control() {
+            return None;
+        }
+        path.push(byte);
+        rest = following;
+    }
+    strings::is_valid_utf8(&path).then_some(path)
+}
+
 fn name_from_url_of_folder(folder: &[u8], text: &Text) -> Option<Text> {
-    let is_kept = |byte: &u8| {
-        byte.is_ascii_alphanumeric()
-            || matches!(byte, b'.' | b'/' | b'-' | b'_' | b'~' | b'@' | b'+')
-    };
-    let mut bytes = text.start.iter().chain(text.end.iter().flatten());
-    if text.starts_at_own_directory || text.start.starts_with(b"/") || !bytes.all(is_kept) {
+    let is_trimmed =
+        text.start.starts_with(b" ") || text.end.as_ref().unwrap_or(&text.start).ends_with(b" ");
+    if text.starts_at_own_directory() || text.start.starts_with(b"/") || is_trimmed {
         return None;
     }
     if text.start.is_empty() && folder == b"./" {
         return None;
     }
     let mut name = text.clone();
-    let last = name.start.rsplit(|&byte| byte == b'/').next();
-    if name.end.is_none() && matches!(last, Some(b"." | b"..")) {
+    for piece in std::iter::once(&mut name.start).chain(&mut name.end) {
+        *piece = decode_piece_of_url(piece)?;
+    }
+    let last = strings::after_last_char(&name.start, b'/');
+    if name.end.is_none() && matches!(last, b"." | b"..") {
         name.start.push(b'/');
     }
     if folder == b"./" && name.start.starts_with(b"../") {

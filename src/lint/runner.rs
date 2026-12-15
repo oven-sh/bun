@@ -12,6 +12,7 @@ use crate::span::Span;
 use bun_sema::atom::Atom;
 use bun_sema::bind::{ClassOwner, FnOwner, MemberOwner, kind_counts};
 use bun_sema::hir;
+use bun_sort::SortByNumber;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use std::cell::{Cell, OnceCell};
@@ -204,7 +205,7 @@ impl Exprs {
                         [grouped.starts[strings + 1] as usize..grouped.starts[templates] as usize],
                 );
                 let mut all_templates = [grouped.of(templates), &moved[..]].concat();
-                all_templates.sort_unstable();
+                all_templates.sort_numbers();
                 rest.extend_from_slice(&all_templates);
                 grouped.ids.get_mut(start..end)?.copy_from_slice(&rest);
                 for first in &mut grouped.starts[strings + 1..=templates] {
@@ -426,7 +427,7 @@ impl ByName {
             });
         }
         if count > 1 {
-            found.sort_unstable();
+            found.sort_numbers();
         }
         for found_item in found.iter_mut() {
             *found_item = all.get(*found_item as usize).map_or(u32::MAX, |&id| id);
@@ -1103,7 +1104,7 @@ pub trait Starts: Send + Sync {
 #[inline(never)]
 pub fn start<'r, 'a: 'r, R: Rule>(rule: &'r R, start: Start<'a>) -> Option<Box<Later<'r, 'a, R>>> {
     let file = start.file;
-    if R::META.requires_types && file.types.is_none() {
+    if R::META.needs_types() && file.types.is_none() {
         return None;
     }
     let on = R::ON.and(&rule.narrow(file));
@@ -1445,7 +1446,7 @@ pub(crate) fn in_walk_order(
         .zip(0u64..)
         .map(|(start, list_index)| u64::from(start) << 32 | list_index)
         .collect();
-    order.sort();
+    order.sort_numbers();
     let mut together: Vec<u128> = Vec::new();
     let (mut first, mut previous) = (0, u64::MAX);
     for at in 0..=order.len() {
@@ -1461,7 +1462,7 @@ pub(crate) fn in_walk_order(
                 let (end, rank) = rest(key as u32);
                 Span::new(0, end).sort_key(u16::from(rank), key as u32 as usize)
             }));
-            together.sort();
+            together.sort_numbers();
             for (key, sorted) in run.iter_mut().zip(&together) {
                 *key = previous << 32 | u64::from(*sorted as u32);
             }
@@ -1620,13 +1621,14 @@ impl<S: Starts> Copy for Enabled<'_, S> {}
 pub(crate) fn run<'a, S: RuleSet>(
     file: &'a File<'a>,
     rules: &[Enabled<'_, S>],
+    missing_in_oxlint: &RuleBits,
     wants_fixes: bool,
 ) -> Vec<Diagnostic> {
     file.sink.wants_fixes.set(wants_fixes);
     file.sink.thrown.take();
     match file.language().rules_missing_in_oxlint.is_empty() {
-        true => run_rules::<S, false>(file, rules),
-        false => run_rules::<S, true>(file, rules),
+        true => run_rules::<S, false>(file, rules, missing_in_oxlint),
+        false => run_rules::<S, true>(file, rules, missing_in_oxlint),
     }
     file.sink.diagnostics.take()
 }
@@ -1664,7 +1666,7 @@ pub(crate) fn sorted(diagnostics: &[Diagnostic], when: &[When]) -> Vec<u32> {
     let mut order: Vec<u64> = starts
         .map(|(it, at)| (u64::from(it.span.start) << 32) | at)
         .collect();
-    order.sort_unstable();
+    order.sort_numbers();
     let mut same_start: Vec<u128> = Vec::new();
     for tied in order.chunk_by_mut(|a, b| a >> 32 == b >> 32) {
         if tied.len() < 2 {
@@ -1675,7 +1677,7 @@ pub(crate) fn sorted(diagnostics: &[Diagnostic], when: &[When]) -> Vec<u32> {
             let it = diagnostics.get(packed_index as u32 as usize)?;
             Some((u128::from(within_start(it)) << 32) | u128::from(packed_index as u32))
         }));
-        same_start.sort();
+        same_start.sort_numbers();
         for (packed_index, sorted) in tied.iter_mut().zip(&same_start) {
             *packed_index = u64::from(*sorted as u32);
         }
@@ -1882,21 +1884,15 @@ impl Listeners {
 fn run_rules<'r, 'a: 'r, S: RuleSet, const MIXED: bool>(
     file: &'a File<'a>,
     rules: &'r [Enabled<'r, S>],
+    missing_in_oxlint: &RuleBits,
 ) {
     let mut running: Vec<S::Run<'r, 'a>> = Vec::with_capacity(rules.len());
     let mut sees_eslint_scopes: Vec<bool> = Vec::new();
-    let is_lacking = |rule: &S| {
-        let lacking = &file.language().rules_missing_in_oxlint;
-        let meta = S::METAS.get(rule.number() as usize).copied().flatten();
-        meta.is_some_and(|meta| {
-            (lacking.iter()).any(|it| it.plugin == meta.plugin && it.name == meta.name)
-        })
-    };
     for (i, enabled) in rules.iter().enumerate() {
         if enabled.severity == Severity::Off {
             continue;
         }
-        let uses_eslint_scopes = MIXED && is_lacking(enabled.rule);
+        let uses_eslint_scopes = MIXED && missing_in_oxlint.has(enabled.rule.number());
         if MIXED {
             file.use_eslint_scopes(uses_eslint_scopes);
         }

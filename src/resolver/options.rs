@@ -25,6 +25,28 @@ pub struct ExternalModules {
     pub abs_paths: StringSet,
     pub node_modules: StringSet,
 }
+impl ExternalModules {
+    pub fn matches_pattern(&self, import_path: &[u8]) -> bool {
+        self.patterns.iter().any(|pattern| {
+            import_path.len() >= pattern.prefix.len() + pattern.suffix.len()
+                && import_path.starts_with(&pattern.prefix)
+                && import_path.ends_with(&pattern.suffix)
+        })
+    }
+
+    /// If the module "foo" has been marked as external, paths into that module such as "foo/bar" are external too.
+    pub fn package_of<'p>(&self, import_path: &'p [u8]) -> Option<&'p [u8]> {
+        // Imports like "process/" need to resolve to the filesystem, not a builtin
+        if self.node_modules.count() == 0 || import_path.ends_with(b"/") {
+            return None;
+        }
+        let mut query = import_path;
+        while !self.node_modules.contains(query) {
+            query = &query[..bun_core::strings::last_index_of_char(query, b'/')?];
+        }
+        Some(query)
+    }
+}
 impl Clone for ExternalModules {
     fn clone(&self) -> Self {
         // `StringSet::clone` is an inherent fallible method (returns
@@ -179,10 +201,6 @@ pub struct BundleOptions {
     pub extra_cjs_extensions: Box<[Box<[u8]>]>,
     pub framework: Option<Framework>,
     pub global_cache: bun_options_types::global_cache::GlobalCache,
-    // The bundler
-    // projects this from its own `Option<NonNull<api::BunInstall>>` field
-    // (CLI-owned `Box<BunInstall>`, process-lifetime).
-    pub install: Option<core::ptr::NonNull<bun_options_types::schema::api::BunInstall>>,
     pub load_package_json: bool,
     pub load_tsconfig_json: bool,
     pub main_field_extension_order: Box<[Box<[u8]>]>,
@@ -211,7 +229,6 @@ pub struct BundleOptions {
     pub compile: bool,
     pub supports_multiple_outputs: bool,
     pub tree_shaking: bool,
-    pub allow_runtime: bool,
 }
 
 impl BundleOptions {

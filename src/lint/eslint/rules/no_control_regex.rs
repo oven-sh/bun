@@ -156,16 +156,16 @@ impl Rule for NoControlRegex {
 
     fn narrow<'a>(&self, file: &'a File<'a>) -> On {
         let on = On::new().exprs(&[ExprTag::Regex]);
-        match (file.mentions("RegExp"), file.language().is_oxlint) {
+        match (file.mentions("RegExp"), file.language().tool()) {
             (false, _) => on,
             // `window.RegExp()`
-            (true, true) => on.exprs(&[ExprTag::New]).calls_named(&["RegExp"]),
-            (true, false) => on.exprs(&[ExprTag::New]).function_calls(&["RegExp"]),
+            (true, Tool::Oxlint) => on.exprs(&[ExprTag::New]).calls_named(&["RegExp"]),
+            (true, Tool::Eslint) => on.exprs(&[ExprTag::New]).function_calls(&["RegExp"]),
         }
     }
 
     fn expr<'a>(&self, e: Expr<'a>, cx: &mut Cx<'a, Self>) {
-        if cx.language().is_oxlint {
+        if cx.language().is_oxlint() {
             return check_as_oxlint(e, cx);
         }
         match e.tag() {

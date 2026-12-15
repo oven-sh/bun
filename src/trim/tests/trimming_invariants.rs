@@ -55,7 +55,8 @@ const PE_X86_64: Target = Target {
     format: ExecutableFormat::Pe,
     architecture: Architecture::X86_64,
 };
-const ALWAYS_ENTERED: [Feature; 4] = [
+const ALWAYS_ENTERED: [Feature; 5] = [
+    Feature::BundledRootCerts,
     Feature::Bunfig,
     Feature::CliOptions,
     Feature::CrashReport,

@@ -50,7 +50,7 @@ function mockToolchain(): Toolchain {
 test("the feature files load", () => {
   expect(featureNamed(model, "JIT").index).toBe(0);
   expect(featureNamed(model, "Tools").index).toBe(128);
-  expect(model.trimFeatures.length).toBe(74);
+  expect(model.trimFeatures.length).toBe(85);
   expect(model.trimFeatures.slice(0, 2).map(trimFeature => trimFeature.name)).toEqual(["cli", "lint"]);
   const classes = new Set<string>(icuItemClasses);
   expect(model.icuData.map(line => line.itemClass).filter(itemClass => !classes.has(itemClass))).toEqual([]);
@@ -143,13 +143,13 @@ test("every trim feature has a description that ends with a period, and the size
 
 const neverOffered: Record<string, string> = {
   "part of the language: a dependency may use it without the program naming it":
-    "RegExp RegExpUnicodeProperties RegExpFromString Atomics WeakReferences DataView Int8Array Uint8ClampedArray Int16Array Uint16Array Int32Array Uint32Array Float16Array Float32Array Float64Array BigInt64Array BigUint64Array TypedArraySort Uint8ArrayBase64 RareArrayMethods SetMethods MapGetOrInsert PromiseAll PromiseAllSettled PromiseAny PromiseRace JSONRawJSON MathSumPrecise NumberPrecisionMethods LegacyAccessors EscapeUnescape URICoding StringLocaleCase StringNormalize StringPadding StringRepeat StringHTML StringWellFormed StringLastIndexOf ShadowRealm",
+    "RegExp RegExpUnicodeProperties RegExpFromString Atomics WeakReferences DataView Int8Array Uint8ClampedArray Int16Array Uint16Array Int32Array Uint32Array Float16Array Float32Array Float64Array BigInt64Array BigUint64Array TypedArraySort Uint8ArrayBase64 RareArrayMethods SetMethods MapGetOrInsert PromiseAll PromiseAllSettled PromiseAny PromiseRace JSONRawJSON MathSumPrecise NumberPrecisionMethods LegacyAccessors EscapeUnescape URICoding StringLocaleCase StringNormalize StringPadding StringRepeat StringHTML StringWellFormed StringLastIndexOf",
   "Bun's own modules depend on it":
-    "Url Events AbortSignal Headers FormData FsStats WebStreams TextDecoderStream Bodies BunFile Buffer NodeBufferModule NodeEvents FileSink TextDecoder TextEncoder Base64Globals StructuredClone ExternalSerializedValues NodeFs NodeOs NodePath NodeValidators NodeUtil NodeSmallModules NodeUrl StringDecoder CryptoObject CryptoGlobal PackageFiles NodeHttp HttpParser NetAddresses",
+    "Url Events AbortSignal Headers FormData FsStats WebStreams TextDecoderStream Bodies BunFile Buffer NodeBufferModule NodeEvents FileSink TextDecoder TextEncoder Base64Globals StructuredClone NodeFs NodeOs NodePath NodeValidators NodeUtil NodeSmallModules NodeUrl StringDecoder CryptoObject CryptoGlobal PackageFiles NodeHttp HttpParser NetAddresses",
   "too small to be worth a name":
-    "Unsafe Ansi EscapeHtml Uuid NodeAssert ModuleGraph NodeV8 DeepEquals ParseArgs ConsoleTable ProcessBinding ProcessExecArgv ProcessUsage ProcessInformation ProcessControl ProcessStdout ProcessOutputStreams ProcessStdin ProcessOpenStdin ConsoleConstructor BunUtilities StringWidth NodeRepl NodeFetch Undici",
+    "Unsafe Ansi EscapeHtml Uuid NodeAssert NodeV8 DeepEquals ParseArgs ConsoleTable ProcessBinding ProcessExecArgv ProcessUsage ProcessInformation ProcessControl ProcessStdout ProcessOutputStreams ProcessStdin ProcessOpenStdin ConsoleConstructor BunUtilities StringWidth NodeRepl NodeFetch Undici",
   "it has no name yet":
-    "NodeWorker Bunfig CliOptions CompressionFunctions BunZstdCompress BunDeflate CompressionStreams CompressionStream DecompressionStream Histogram LegacyEncodings LibdeflateCompressor MessageChannel NodeZlib NodeZlibBrotli NodeZlibZstd PerformanceTimeline PerformanceMarks PostMessage Tls TlsSockets X509 ZstdCompressor",
+    "NodeWorker Bunfig CliOptions CompressionFunctions BunZstdCompress BunDeflate CompressionStreams CompressionStream DecompressionStream Histogram LegacyEncodings LibdeflateCompressor MessageChannel NodeZlib NodeZlibZip NodeZlibZstd PerformanceTimeline PerformanceMarks PostMessage Tls TlsSockets X509 ZstdCompressor",
   "its built-ins still work when the features used with it are removed":
     "ElementsToLocaleString ProcessListeners ProcessListenerRemoval",
   "--aot-record-order alone asks for it": "OrderRecorder",

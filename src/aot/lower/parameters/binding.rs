@@ -3,6 +3,7 @@ use bun_sema::bind::{
 };
 use bun_sema::hir::{self, FnId, FnKind, ParamId, PatId, PatKind};
 use bun_sema::util::SharedSort;
+use bun_sort::SortByNumber;
 use smallvec::SmallVec;
 
 use crate::ir::generated::FunctionFlags;
@@ -166,7 +167,7 @@ pub(in crate::lower) fn parameter_symbols(
             }
         }
     }
-    symbols.sort_unstable();
+    symbols.sort_numbers();
     symbols
 }
 

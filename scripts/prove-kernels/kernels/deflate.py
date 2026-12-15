@@ -4,9 +4,9 @@ from functools import cache
 
 from z3 import And, BitVec, BitVecs, If, Implies, LShR, Not, Or, ULE, ULT
 
-from prover.engine import NoProof
 from prover.ir.engine import Loop
 from prover.ir.memory import Cells, ForAll, Partial, Region, Struct
+from prover.ir.staged import resized
 from prover.values import formula
 
 from . import highway
@@ -48,7 +48,7 @@ extern "C" fn prove_replay(it: &mut Replay) {
 }
 
 #[repr(C)]
-struct ReplayParse([MaybeUninit<u8>; LADDER_LEN], [MaybeUninit<u8>; SCRATCH_LEN], [[u32; 256]; 2], [Token; 400], [u16; 1032], Frequencies, [u8; 4], [u8; 900]);
+struct ReplayParse([MaybeUninit<u8>; LADDER_LEN], [MaybeUninit<u8>; SCRATCH_LEN], [[u32; 256]; 2], [Token; 400], [u16; 1032], Frequencies, [u8; 4], [u8; 1028]);
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn prove_replay_parse(it: &mut ReplayParse) {
@@ -61,7 +61,7 @@ unsafe extern "C" fn prove_replay_parse(it: &mut ReplayParse) {
     let end = if *kind == 5 { 330 } else { 804 };
     let batch = Batch {
         bytes, hashed: 128..end - 14, parsed: 131..end - 24, end, ends_input: *d & 1 != 0, expects_few_matches: false,
-        were_tokens_few: true, is_hasty: *d & 2 != 0, max_distance: 700, stamp: 9000,
+        were_tokens_few: true, is_hasty: *d & 2 != 0, is_dense: *d & 2 != 0, max_distance: 700, stamp: 9000,
     };
     let costs = Costs { distances: [40; 16], short: [0; 16], long: [0; 16] };
     let known = (*d & 1 != 0).then_some(&*known);
@@ -143,49 +143,68 @@ def write(kernel, best):
 
     def in_pairs(s):
         progress = s.offset("tokens", tokens) + 4 * s["some"] > s["start"]
-        return {"some": ULE(s["some"], 64)} | between(s, s["some"]) | {"progress": progress}
+        return {"some": ULE(s["some"], 256)} | between(s, s["some"]) | {"progress": progress}
+
+    def each(s, name, count, holds=lambda _: True):
+        part = s.part(name)
+        is_fine = lambda it: And(Not(formula(it.poison)), holds(it.term))
+        return {name: ForAll(part, lambda at: Implies(ULT(resized(at, 64), count), is_fine(part.read(s, at))))}
 
     def in_groups(s):
-        group, last, (end, *copies) = s.offset("group", s.slot("staged")), s["last"], s.lanes("end", 8)
-        if not hasattr(group, "as_long"):
-            raise NoProof("the group is not known")
-        done, staged = group.as_long() // 96 - 2, s.value("staged")[group.as_long() - 192 : group.as_long()]
-        staged, fits = staged[32:96] + staged[128:], And([ULE(it, 50) for it in s.lanes("longest", 8)])
-        starts = (
-            staged[32:64].lanes(8) + staged[96:].lanes(8) + [If(ULT(LShR(end, 3), last + 8), LShR(end, 3), last + 8)]
-        )
-        before = is_written(s)
+        group, last, (end, *copies) = s["group"], s["last"], s.lanes("end", 8)
+        staged = lambda part: [part.read(s, part.index(32 * group + it)) for it in range(0, 64, 8)]
+        words, places, fits = staged(s.part("words")), staged(s.part("places")), s.lanes("longest", 8)
+        starts = [it.term for it in places] + [If(ULT(LShR(end, 3), last + 8), LShR(end, 3), last + 8)]
+        before, fits = is_written(s), And([ULE(it, 50) for it in fits])
         return {
-            "groups": And(s["groups"] == LShR(s["some"], 3) - done, ULE(done, LShR(s["some"], 3))),
-            "tokens": s.offset("tokens", tokens) == s["start"] + 32 * done,
-            "end": And(ULE(end, (1 << 34) + 8 + 512 * done), *(it == end for it in copies)),
+            "group": ULE(group, s["groups"]),
+            "tokens": s.offset("tokens", tokens) == s["start"] + 32 * If(group == s["groups"], group - 1, group),
+            "end": And(ULE(end, (1 << 34) + 8 + 512 * group), *(it == end for it in copies)),
+            "lens": And([ULE(it, 124) for it in s.lanes("lens", 8)]),
             "longest": And([ULT(it, 256) for it in s.lanes("longest", 8)]),
-            "defined": And([Not(formula(it)) for it in staged.poisons]),
+            "defined": And([Not(formula(it.poison)) for it in words + places]),
             "starts": And([ULE(it, last) for it in starts[:-1]]),
             "no gaps": And([Implies(fits, ULE(b, a + 8)) for a, b in zip(starts, starts[1:])]),
             "written": ForAll(out, lambda at: Or(before(at), And(fits, at < starts[0]))),
         }
 
-    group = lambda s: s.offset("group", s.slot("staged"))
+    def in_fours(s):
+        next_, to, pending = s.offset("tokens", tokens), s.offset("to", out), -s["pending"]
+        left = s.offset("end", tokens) - next_
+        return {
+            "tokens": And(left & 15 == 0, ULE(s["start"], next_), ULE(next_, s.offset("end", tokens))),
+            "to": And(ULE(pending, 8), ULE(to, s["Write.last"]), ULE(left, s["Write.last"] - to)),
+            "written": ForAll(out, lambda at: at < to + LShR(pending, 3)),
+        }
+
     cuts = [
         Loop(
             "for (const uint32_t* end = tokens + count;",
             between,
             lambda s: ~s.offset("tokens", tokens),
             note=lambda s: {"start": s.offset("tokens", tokens)},
+            defined=["held", "position"],
         ),
-        Loop("for (; some >= 2; some -= 2", in_pairs, lambda s: s["some"]),
+        Loop("for (; some >= 2; some -= 2", in_pairs, lambda s: s["some"], defined=["held", "position"]),
     ]
     if best == AVX2:
-        forget = {"staged": [range(at + 32, at + 96, 8) for at in range(0, 960, 96)], "longest": 8, "group": 8}
-        cases = lambda s: [group(s) == 96 * it for it in range(2, 11)]
-        cuts.append(Loop("for (; groups != 0; groups--", in_groups, lambda s: ~group(s), cases, forget))
+        listing = lambda s: {"i": ULE(s["i"], s["groups"])} | each(s, "indices", 32 * s["i"], lambda it: ULT(it, 512))
+        vectors = dict(forget={"longest": 8, "lens": 8}, defined="first second bits lens before end".split())
+        cuts.append(Loop("i < groups; i++)", listing, lambda s: ~s["i"]))
+        cuts.append(Loop("group != groups; group++)", in_groups, lambda s: ~s["group"], **vectors))
+    if best == 0:
+        is_short = lambda it: it & 0xFFFFFFE0 == 0
+        widening = lambda s: {"i": And(s["i"] & 3 == 0, ULE(s["i"], 1024))} | each(s, "wide", 8 * s["i"], is_short)
+        cuts.append(Loop("i < 1024 && isWorthIt;", widening, lambda s: ~s["i"]))
+        cuts.append(Loop("for (uint64_t four[2];", in_fours, cuts[0].variant, defined=["Write.held", "pending", "to"]))
     enter = lambda s: s.call(tokens, count, codes, out, out.stop, bits) or facts
     postcondition = lambda s: {
         "len": ULE(s.result.term, out.stop),
         "written": ForAll(out, lambda at: at < s.result.term),
     }
-    return kernel("write", [tokens, codes, out, bits], enter, cuts, postcondition)
+    arrays = {"indices": (1088, 2), "words": (1088, 8), "places": (1088, 8)} if best == AVX2 else {"wide": (8192, 8)}
+    arrays = {a: lambda b=b: [Cells(0, *b, False)] for a, b in arrays.items()}
+    return kernel("write", [tokens, codes, out, bits], enter, cuts, postcondition, variables=arrays)
 
 
 def functions():

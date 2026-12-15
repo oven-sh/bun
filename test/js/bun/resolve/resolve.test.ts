@@ -873,7 +873,7 @@ describe.concurrent("an absolute specifier about as long as a path buffer", () =
         ${specifiers}
         const { success, logs } = await Bun.build({ entrypoints: specifiers, throw: false });
         const notFound = specifiers.filter(specifier =>
-          logs.some(log => log.message === 'ModuleNotFound resolving "' + specifier + '" (entry point)'),
+          logs.some(log => log.message === 'Could not find the entry point "' + specifier + '"'),
         );
         console.log(success, notFound.length === specifiers.length);
       `,
@@ -2272,7 +2272,7 @@ it.skipIf(isWindows)("does not find a file whose folder fits a path buffer and w
         () => require(folder),
         () => new Bun.FileSystemRouter({ dir: root, style: "nextjs" }),
       ]) {
-        try { load(); console.log("loaded"); } catch (e) { console.log(e.code ?? e.message.slice(0, 27)); }
+        try { load(); console.log("loaded"); } catch (e) { console.log(e.code ?? e.message.slice(e.message.lastIndexOf(": ") + 2)); }
       }`,
     ],
     env: bunEnv,
@@ -2281,7 +2281,7 @@ it.skipIf(isWindows)("does not find a file whose folder fits a path buffer and w
     stderr: "pipe",
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect(stdout).toBe("MODULE_NOT_FOUND\nMODULE_NOT_FOUND\nENAMETOOLONG opening route:\n");
+  expect(stdout).toBe("MODULE_NOT_FOUND\nMODULE_NOT_FOUND\nthe path is too long (ENAMETOOLONG)\n");
   expect(exitCode).toBe(0);
 });
 
@@ -3141,3 +3141,42 @@ test.concurrent(
     expect(await bunRun(join(String(dir), "entry.js"))).toSpawn("missing\nfound");
   },
 );
+
+test("workers concurrently resolve the same files through a symlinked directory", async () => {
+  const symlinkCount = isDebug || isASAN ? 5 : 150;
+  const fileCount = 200;
+  using dir = tempDir("resolve-workers-symlink", {
+    ...Object.fromEntries(Array.from({ length: fileCount }, (_, file) => [`real/${file}.js`, ""])),
+    "entry.cjs": `
+      const { Worker, isMainThread, workerData } = require("node:worker_threads");
+      const workerCount = 4;
+      if (isMainThread) {
+        const arrivals = new SharedArrayBuffer(4);
+        for (let i = 0; i < workerCount; i++) new Worker(__filename, { workerData: arrivals });
+        process.on("exit", () => console.log(new Int32Array(arrivals)[0] / workerCount));
+      } else {
+        const arrivals = new Int32Array(workerData);
+        let round = 0;
+        // Only the first resolve of a file writes its real path, so the workers have to reach it together.
+        function waitForAllWorkers() {
+          const expected = workerCount * ++round;
+          if (Atomics.add(arrivals, 0, 1) + 1 === expected) return Atomics.notify(arrivals, 0);
+          for (let spins = 0, current; (current = Atomics.load(arrivals, 0)) < expected; spins++) {
+            if (spins > 2000) Atomics.wait(arrivals, 0, current);
+          }
+        }
+        for (let symlink = 0; symlink < ${symlinkCount}; symlink++) {
+          for (let file = 0; file < ${fileCount}; file++) {
+            if (file % 2 === 0) waitForAllWorkers();
+            const resolved = Bun.resolveSync("./symlink" + symlink + "/" + file + ".js", __dirname);
+            if (resolved !== require("node:path").join(__dirname, "real", file + ".js")) console.log(resolved);
+          }
+        }
+      }
+    `,
+  });
+  for (let symlink = 0; symlink < symlinkCount; symlink++) {
+    symlinkSync(join(String(dir), "real"), join(String(dir), `symlink${symlink}`), "junction");
+  }
+  expect(await bunRun(join(String(dir), "entry.cjs"))).toSpawn(String((symlinkCount * fileCount) / 2));
+});

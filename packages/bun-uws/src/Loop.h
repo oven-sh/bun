@@ -71,9 +71,8 @@ private:
     static Loop *create() {
         Loop *loop = (Loop *) us_create_loop(preCb, postCb, sizeof(LoopData));
         if (!loop) {
-            /* The per-thread loop is not recoverable; every caller of get()
-             * dereferences it. Only Bun.spawnSync's isolated loop (created
-             * through the Rust uws::Loop::create) surfaces this as an error. */
+            /* Every caller of get() dereferences the loop. A thread that can do
+             * without one calls tryGet() first. */
 #ifndef _WIN32
             Bun__loopInitFailed(errno);
 #else
@@ -94,6 +93,19 @@ public:
     static Loop *get() {
         if (!getLazyLoop()) {
             getLazyLoop() = create();
+        }
+
+        return getLazyLoop();
+    }
+
+    /* Like get(), but null with errno set if the loop cannot be created. */
+    static Loop *tryGet() {
+        if (!getLazyLoop()) {
+            Loop *loop = (Loop *) us_create_loop(preCb, postCb, sizeof(LoopData));
+            if (!loop) {
+                return nullptr;
+            }
+            getLazyLoop() = loop->init();
         }
 
         return getLazyLoop();

@@ -697,6 +697,7 @@ describe.concurrent("bun run", () => {
     ["pnpx", "x"],
   ];
   describe("should handle run case", () => {
+    const yarn = "node_modules/.bin/yarn" + (isWindows ? ".cmd" : "");
     for (const ccase of cases) {
       it(ccase[0], async () => {
         using dir = tempDir("test", {
@@ -706,7 +707,9 @@ describe.concurrent("bun run", () => {
               "target_script%": "   echo target_script    ",
             },
           }),
+          [yarn]: isWindows ? "" : `#!/bin/sh\necho yarn "$@"`,
         });
+        chmodSync(join(String(dir), yarn), 0o755);
         {
           await using proc = Bun.spawn({
             cmd: [bunExe(), "root_script"],
@@ -729,6 +732,10 @@ describe.concurrent("bun run", () => {
             expect(exitCode).toBe(1);
           } else {
             expect(stderr).toStartWith(`$    ${ccase[0]} target_script%    \n`);
+            // The shell does not pass a "%" to a batch file.
+            if (isWindows) expect(stderr).toContain("to a batch file: target_script%");
+            else expect(stdout).toBe(`${ccase[0]} target_script%\n`);
+            expect(exitCode).toBe(isWindows ? 1 : 0);
           }
         }
       });
@@ -1131,7 +1138,7 @@ describe.concurrent("bun run", () => {
 
       if (stderr.includes("myscript.ts") && stderr.includes("EACCES")) {
         // for some reason on musl, the run_here folder is in $PATH
-        // 'error: Failed to run "myscript.ts" due to:\nEACCES: run_here/myscript.ts: Permission denied (posix_spawn())'
+        // 'error: Failed to run "myscript.ts":\nEACCES: run_here/myscript.ts: Permission denied (posix_spawn())'
       } else {
         expect(stderr).toBe('error: Module not found "myscript.ts"\n');
       }

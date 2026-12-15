@@ -130,10 +130,7 @@ pub fn strip_bin_dirs(path: &[u8]) -> Vec<u8> {
 /// fault-around windows the startup/dot benches page in (belt-and-suspenders
 /// alongside `startup.order` regen — survives mangling-hash drift).
 #[cold]
-pub fn replace_package_manager_run(
-    copy_script: &mut Vec<u8>,
-    script: &[u8],
-) -> Result<(), crate::Error> {
+pub fn replace_package_manager_run(copy_script: &mut Vec<u8>, script: &[u8]) {
     use bun_core::strings;
 
     #[inline]
@@ -157,8 +154,7 @@ pub fn replace_package_manager_run(
             b'y' => {
                 if delimiter > 0 {
                     let remainder = &script[start..];
-                    if strings::has_prefix_comptime(remainder, b"yarn ") {
-                        let next = &remainder[b"yarn ".len()..];
+                    if let Some(next) = remainder.strip_prefix(b"yarn ") {
                         // We have yarn
                         // Find the next space
                         if let Some(space) = strings::index_of_char(next, b' ') {
@@ -257,8 +253,6 @@ pub fn replace_package_manager_run(
         copy_script.push(script[entry_i]);
         entry_i += 1;
     }
-
-    Ok(())
 }
 
 /// npm takes `-w` / `--workspaces` anywhere, `bun run` only in front. Returns the `args` consumed.
@@ -308,8 +302,7 @@ fn append_npm_run_in_workspaces(out: &mut Vec<u8>, args: &[u8]) -> usize {
         };
         // It must not be the next flag, or a word with a redirect attached to it.
         let Some(workspace) = workspace.filter(|workspace| {
-            !workspace.is_empty()
-                && workspace[0] != b'-'
+            workspace.first().is_some_and(|&it| it != b'-')
                 && strings::index_of_any(workspace, b"<>").is_none()
         }) else {
             return 0;
@@ -361,7 +354,7 @@ pub struct LifecycleScriptSubprocess<'a> {
     pub(crate) package_name: Box<[u8]>,
 
     pub(crate) scripts: ScriptsList,
-    pub(crate) current_script_index: u8,
+    pub(crate) current_script_index: usize,
 
     pub(crate) remaining_fds: i8,
     /// `None` between scripts (`reset_polls`).
@@ -466,8 +459,8 @@ impl<'a> LifecycleScriptSubprocess<'a> {
     }
 
     pub(crate) fn script_name(&self) -> &'static [u8] {
-        debug_assert!((self.current_script_index as usize) < LockfileScripts::NAMES.len());
-        LockfileScripts::NAMES[self.current_script_index as usize].as_bytes()
+        debug_assert!(self.current_script_index < LockfileScripts::NAMES.len());
+        LockfileScripts::NAMES[self.current_script_index].as_bytes()
     }
 
     fn event_loop(&self) -> bun_event_loop::EventLoopHandle {
@@ -481,7 +474,7 @@ impl<'a> LifecycleScriptSubprocess<'a> {
             ReadResult::Done => {}
             ReadResult::Err(err) => {
                 bun_core::pretty_errorln!(
-                    "<r><red>error<r>: Failed to read <b>{}<r> script output from \"<b>{}<r>\" due to error <b>{} {}<r>",
+                    "<r><red>error<r>: Failed to read the output of the <b>{}<r> script of \"<b>{}<r>\": <b>{} {}<r>",
                     bstr::BStr::new(self.script_name()),
                     bstr::BStr::new(&self.package_name),
                     err.errno,
@@ -565,7 +558,7 @@ impl<'a> LifecycleScriptSubprocess<'a> {
 
     /// Used to be called from multiple threads during isolated installs; now single-threaded
     /// TODO: re-evaluate whether some variables still need to be atomic
-    fn spawn_next_script(mut self: Box<Self>, next_script_index: u8) {
+    fn spawn_next_script(mut self: Box<Self>, next_script_index: usize) {
         bun_core::analytics::Features::LIFECYCLE_SCRIPTS.fetch_add(1, Ordering::Relaxed);
         // Relaxed is enough, because it's only read and written on the main thread.
         let _ = ALIVE_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -579,7 +572,7 @@ impl<'a> LifecycleScriptSubprocess<'a> {
 
     fn exit_with_error(&self, err: crate::Error) -> ! {
         Output::err_generic(
-            "Failed to run script <b>{}<r> due to error <b>{}<r>",
+            bun_core::pretty_str!(stderr, "Failed to run script <b>{}<r>: <b>{}<r>"),
             (bstr::BStr::new(self.script_name()), err.name()),
         );
         self.discard_packages_with_unfinished_scripts();
@@ -587,12 +580,12 @@ impl<'a> LifecycleScriptSubprocess<'a> {
     }
 
     fn spawn(&mut self) -> Result<SpawnResult, crate::Error> {
-        let original_script = self.scripts.items[self.current_script_index as usize]
+        let original_script = self.scripts.items[self.current_script_index]
             .as_ref()
             .expect("script present");
 
         let mut copy_script: Vec<u8> = Vec::with_capacity(original_script.len() + 1);
-        replace_package_manager_run(&mut copy_script, original_script)?;
+        replace_package_manager_run(&mut copy_script, original_script);
         copy_script.push(0);
 
         let combined_script: &ZStr = ZStr::from_slice_with_nul(&copy_script);
@@ -753,16 +746,16 @@ impl<'a> LifecycleScriptSubprocess<'a> {
             if stdout_len > 0 {
                 let stdout = self.stdout.final_buffer();
                 // Write the raw bytes. Formatting them would replace invalid UTF-8 with U+FFFD.
-                let _ = Output::error_writer().write_all(stdout.as_slice());
-                let _ = Output::error_writer().write_all(b"\n");
+                Output::error_writer().write_all(stdout.as_slice());
+                Output::error_writer().write_all(b"\n");
                 stdout.clear();
                 stdout.shrink_to_fit();
             }
 
             if stderr_len > 0 {
                 let stderr = self.stderr.final_buffer();
-                let _ = Output::error_writer().write_all(stderr.as_slice());
-                let _ = Output::error_writer().write_all(b"\n");
+                Output::error_writer().write_all(stderr.as_slice());
+                Output::error_writer().write_all(b"\n");
                 stderr.clear();
                 stderr.shrink_to_fit();
             }
@@ -837,11 +830,11 @@ impl<'a> LifecycleScriptSubprocess<'a> {
                 }
 
                 for new_script_index in
-                    (self.current_script_index as usize + 1)..LockfileScripts::NAMES.len()
+                    (self.current_script_index + 1)..LockfileScripts::NAMES.len()
                 {
                     if self.scripts.items[new_script_index].is_some() {
                         self.reset_polls();
-                        self.spawn_next_script(u8::try_from(new_script_index).expect("int cast"));
+                        self.spawn_next_script(new_script_index);
                         return;
                     }
                 }
@@ -892,7 +885,7 @@ impl<'a> LifecycleScriptSubprocess<'a> {
                 }
 
                 bun_core::pretty_errorln!(
-                    "<r><red>error<r>: Failed to run <b>{}<r> script from \"<b>{}<r>\" due to\n{}",
+                    "<r><red>error<r>: Failed to run the <b>{}<r> script of \"<b>{}<r>\":\n{}",
                     bstr::BStr::new(self.script_name()),
                     bstr::BStr::new(&self.package_name),
                     err,
@@ -904,7 +897,7 @@ impl<'a> LifecycleScriptSubprocess<'a> {
             }
             _ => {
                 Output::panic(format_args!(
-                    "error: Failed to run {} script from \"{}\" due to unexpected status\n{}",
+                    "error: Failed to run the {} script of \"{}\": unexpected status\n{}",
                     bstr::BStr::new(self.script_name()),
                     bstr::BStr::new(&self.package_name),
                     status,

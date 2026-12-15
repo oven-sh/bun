@@ -1,8 +1,10 @@
+use bun_sort::SharedSort;
 use core::ops::Range;
 
 use core::mem::offset_of;
 
 use bun_exe_format::builtins::Image;
+use bun_exe_format::cut_model::Contents;
 use bun_exe_format::image::KnownSection;
 use bun_exe_format::section::find_known_section;
 use bun_removable_features::{
@@ -136,7 +138,7 @@ fn edges_and_needs_of_builtins(table: &TrimTable) -> FeatureEdges {
             }
         }
     }
-    needs.sort_unstable();
+    needs.shared_sort();
     needs.dedup();
     table.edges.clone().with_needs_of_builtins(needs)
 }
@@ -161,7 +163,7 @@ pub(crate) fn plan_table(
         .filter_map(|text| {
             Some(PlannedRange {
                 range: text.range,
-                is_code: false,
+                contents: Contents::Data,
                 can_be_cut: text.can_be_cut,
                 can_be_filled: text.can_be_filled,
                 named_feature: find_named_feature(&table.sets[usize::from(text.set.0)])?,
@@ -174,7 +176,11 @@ pub(crate) fn plan_table(
         .filter_map(|range| {
             Some(PlannedRange {
                 range: range.range,
-                is_code: range.is_code,
+                contents: if range.is_code {
+                    Contents::Code
+                } else {
+                    Contents::Data
+                },
                 can_be_cut: range.can_be_cut,
                 can_be_filled: range.can_be_filled,
                 named_feature: find_named_feature(&table.sets[usize::from(range.set.0)])?,
@@ -307,6 +313,7 @@ fn plan_icu_package(
 #[cfg(test)]
 #[allow(clippy::single_range_in_vec_init)]
 mod tests {
+    use bun_exe_format::cut_model::Contents;
     use bun_exe_format::image::AddressRange;
     use bun_options_types::trim::TrimRequest;
     use bun_removable_features::{FEATURES_HASH, Removal, TrimFeature};
@@ -520,7 +527,7 @@ mod tests {
         let both = plan_encoded_table(&table, &removing_internal(&[Feature::Jit, Feature::Ffi]));
         let expected = PlannedRange {
             range: address_range(0x10, 0x20),
-            is_code: true,
+            contents: Contents::Code,
             can_be_cut: true,
             can_be_filled: true,
             named_feature: Feature::Jit,
@@ -707,8 +714,13 @@ mod tests {
             ..table_with_sets(&[&[Feature::Jit]])
         };
         let planned = plan_encoded_table(&table, &removing_internal(&[Feature::Jit]));
-        let flags_of =
-            |range: &PlannedRange| (range.is_code, range.can_be_cut, range.can_be_filled);
+        let flags_of = |range: &PlannedRange| {
+            (
+                range.contents == Contents::Code,
+                range.can_be_cut,
+                range.can_be_filled,
+            )
+        };
         assert_eq!(
             planned.ranges.iter().map(flags_of).collect::<Vec<_>>(),
             flags
@@ -1071,7 +1083,7 @@ mod tests {
         assert_eq!(planned.removal_of(Feature::Interpreter), Removal::Present);
         let expected = PlannedRange {
             range: address_range(0x100, 0x10),
-            is_code: false,
+            contents: Contents::Data,
             can_be_cut: true,
             can_be_filled: true,
             named_feature: Feature::Interpreter,

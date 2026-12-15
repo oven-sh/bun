@@ -72,7 +72,6 @@ impl Grams {
         self.shortest = min_len.max(match different {
             ..6 => 8,
             6..20 => 6,
-            20..70 if min_len == 5 => 6,
             20..32 => 5 - u8::from(is_short),
             _ if !is_binary => 4,
             _ => 3,

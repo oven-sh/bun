@@ -263,7 +263,6 @@ describe("dns", () => {
 
     test("triple with missing port (undefined) should not crash", () => {
       // undefined port coerces to 0, which is a valid int32
-      // @ts-expect-error
       expect(() => dns.setServers([[4, "8.8.8.8"]])).not.toThrow();
     });
 
@@ -286,7 +285,6 @@ describe("dns", () => {
       new TextDecoder("utf-16le").decode(new Uint8Array([...s].flatMap(c => [c.charCodeAt(0), 0])));
 
     test("lookupService() with a UTF-16 invalid address throws TypeError", () => {
-      // @ts-expect-error
       expect(() => Bun.dns.lookupService(utf16("1,2,3"), 443)).toThrow(
         `The "address" argument is invalid. Received type string ('1,2,3')`,
       );
@@ -295,7 +293,6 @@ describe("dns", () => {
     test("lookupService() with a UTF-16 valid address does not crash", async () => {
       // The reverse lookup result is environment-dependent; the assertion is
       // that the address parses (no synchronous throw) and nothing panics.
-      // @ts-expect-error
       await Bun.dns.lookupService(utf16("127.0.0.1"), 443).catch(() => {});
     });
 
@@ -309,7 +306,7 @@ describe("dns", () => {
     test("resolve() with a UTF-16 invalid record type throws TypeError", () => {
       // @ts-expect-error
       expect(() => Bun.dns.resolve("localhost", utf16("BOGUS"))).toThrow(
-        `The property "record" is invalid. Expected one of: A, AAAA, ANY, CAA, CNAME, MX, NAPTR, NS, PTR, SOA, SRV, TXT, received type string ('BOGUS')`,
+        `The property "record" is invalid. Expected one of: A, AAAA, ANY, CAA, CNAME, MX, NAPTR, NS, PTR, SOA, SRV, TLSA, TXT, received type string ('BOGUS')`,
       );
     });
   });
@@ -322,21 +319,34 @@ describe("dns", () => {
           typedef unsigned short wchar;
           static int (*original)(const wchar *, const wchar *, void *, void *);
           static unsigned (*current_thread)(void);
+          static void (*sleep_ms)(unsigned);
           static unsigned main_thread;
           static int main_thread_calls;
+          static volatile char waiting[8], released;
           static int hook(const wchar *name, const wchar *service, void *hints, void *result) {
             static const wchar loopback[] = {'1', '2', '7', '.', '0', '.', '0', '.', '1', 0};
             if (current_thread() == main_thread) main_thread_calls++;
             if (name[0] == 'a') return 11002; /* WSATRY_AGAIN */
+            if (name[0] == 'w' && name[1] >= '0' && name[1] <= '7') {
+              waiting[name[1] - '0'] = 1;
+              while (!released) sleep_ms(1);
+            }
             return original(loopback, service, hints, result);
           }
-          void install(void **slot, void *function, void *get_current_thread) {
+          void install(void **slot, void *function, void *get_current_thread, void *sleep) {
             original = function;
             current_thread = get_current_thread;
+            sleep_ms = sleep;
             main_thread = current_thread();
             *slot = hook;
           }
           int calls_on_main_thread(void) { return main_thread_calls; }
+          int waiting_calls(void) {
+            int count = 0;
+            for (int i = 0; i < 8; i++) count += waiting[i];
+            return count;
+          }
+          void release(void) { released = 1; }
         `,
         "main.js": `
           const { cc, dlopen, read, CString } = require("bun:ffi");
@@ -344,13 +354,16 @@ describe("dns", () => {
             GetModuleHandleW: { args: ["ptr"], returns: "ptr" },
             VirtualProtect: { args: ["ptr", "usize", "u32", "ptr"], returns: "i32" },
             GetCurrentThreadId: { returns: "u32" },
+            Sleep: { args: ["u32"] },
           }).symbols;
           const { GetAddrInfoW } = dlopen("ws2_32.dll", { GetAddrInfoW: {} }).symbols;
           const hook = cc({
             source: "hook.c",
             symbols: {
-              install: { args: ["ptr", "ptr", "ptr"] },
+              install: { args: ["ptr", "ptr", "ptr", "ptr"] },
               calls_on_main_thread: { returns: "i32" },
+              waiting_calls: { returns: "i32" },
+              release: {},
             },
           }).symbols;
           const image = k32.GetModuleHandleW(null);
@@ -362,7 +375,7 @@ describe("dns", () => {
                 if (name >> 63n || String(new CString(image + Number(name) + 2)) !== "GetAddrInfoW") continue;
                 const slot = image + read.u32(library, slots) + i;
                 k32.VirtualProtect(slot, 8, 4 /* PAGE_READWRITE */, new Uint32Array(1));
-                hook.install(slot, GetAddrInfoW.ptr, k32.GetCurrentThreadId.ptr);
+                hook.install(slot, GetAddrInfoW.ptr, k32.GetCurrentThreadId.ptr, k32.Sleep.ptr);
               }
             }
           }
@@ -379,7 +392,7 @@ describe("dns", () => {
       });
       await using proc = Bun.spawn({
         cmd: [bunExe(), "main.js"],
-        env: bunEnv,
+        env: { ...bunEnv, HTTP_PROXY: undefined, http_proxy: undefined, UV_THREADPOOL_SIZE: "2" },
         cwd: String(dir),
         stdout: "pipe",
         stderr: "inherit",
@@ -400,6 +413,25 @@ describe("dns", () => {
         result: "EAI_AGAIN",
         exitCode: 0,
       });
+    });
+
+    test.each([
+      ["lookup", "127.0.0.1"],
+      ["fetch", "served"],
+      ["connect", "open"],
+    ])("files can be read while %s waits", async (way, answer) => {
+      const script = `
+        let settled = 0;
+        const answers = Array.from({ length: 8 }, (_, i) =>
+          ways.${way}("w" + i + ".invalid").catch(error => error.code).finally(() => settled++),
+        );
+        while (!settled && hook.waiting_calls() < 2) await new Promise(setImmediate);
+        await require("fs").promises.readFile("hook.c");
+        const settledBeforeRelease = settled;
+        hook.release();
+        return [settledBeforeRelease, ...new Set(await Promise.all(answers))];
+      `;
+      expect(await run(script)).toEqual({ result: [0, answer], exitCode: 0 });
     });
   });
 

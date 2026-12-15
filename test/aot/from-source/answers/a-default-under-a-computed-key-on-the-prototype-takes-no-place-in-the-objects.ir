@@ -1,0 +1,41 @@
+# -- source: main.mjs
+# const kPending = Symbol("pending");
+# const kWaiting = "waiting";
+# const kParked = Symbol("parked");
+# const kLate = "late";
+# const sum = object => object.status + object.callbacks.length;
+# function Reply(status) { this.status = status; this.callbacks = []; }
+# Reply.prototype[kPending] = undefined;
+# Reply.prototype.hold = function (callback) { this[kPending] = callback; };
+# Reply.prototype.close = function () { return this[kPending] === undefined ? sum(this) : this[kPending](this.status); };
+# function Request(status) { this.status = status; this.callbacks = []; }
+# Request.prototype[kWaiting] = undefined;
+# Request.prototype.hold = function (callback) { this[kWaiting] = callback; };
+# Request.prototype.close = function () { return this.waiting === undefined ? sum(this) : this.waiting(this.status); };
+# function Socket(status) { this.status = status; this.callbacks = []; }
+# Socket.prototype = {
+#   [kParked]: undefined,
+#   [kLate]: undefined,
+#   hold: function (callback) { this[kParked] = callback; this.late = true; },
+#   close: function () { return this[kParked] === undefined ? sum(this) : this[kParked](this.status) + (this.late ? 1 : 0); },
+# };
+# for (const Kind of [Reply, Request, Socket]) {
+#   let total = 0;
+#   for (let i = 0; i < 100; i++) total += new Kind(i).close();
+#   const held = new Kind(7);
+#   held.hold(status => status * 2);
+#   print(total, held.close(), Object.keys(held).join());
+# }
+# -- end of source
+# A default on the prototype keeps a field that only a method stores out of the constructor's, however its name is written there: a symbol, a constant, a key of the literal that becomes the prototype. The field is at most appended.
+# RUN(FIELD): link fields mechanisms=all
+# FIELD: field L0.1 "callbacks"
+# FIELD-NOT: symbol("pending")@m0:0 proven
+# FIELD-NOT: "waiting" proven
+# FIELD-NOT: symbol("parked")@m0:1 proven
+# FIELD-NOT: "late" proven
+# RUN(ANSWER): run-in-shell
+# ANSWER: 4950 14 status,callbacks
+# ANSWER-NEXT: 4950 14 status,callbacks,waiting
+# ANSWER-NEXT: 4950 15 status,callbacks,late
+# ANSWER-NEXT: exited with 0

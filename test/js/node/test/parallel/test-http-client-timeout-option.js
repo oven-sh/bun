@@ -30,10 +30,11 @@ server.listen(0, options.host, common.mustCall(function() {
 
   let timeout_events = 0;
   req.on('timeout', common.mustCall(() => timeout_events += 1));
-  setTimeout(common.mustCall(() => {
+  // Bun: counted from the last use of the socket, which puts the timeout off.
+  req.once('finish', () => setTimeout(common.mustCall(() => {
     req.destroy();
     assert.strictEqual(timeout_events, 1);
-  }), common.platformTimeout(100));
+  }), common.platformTimeout(100)));
   setTimeout(function() {
     req.end();
   }, common.platformTimeout(10));

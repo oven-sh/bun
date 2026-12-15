@@ -14,8 +14,6 @@
 #ifndef HEADERS_HANDWRITTEN
 #define HEADERS_HANDWRITTEN
 typedef struct VirtualMachine VirtualMachine;
-// exists to make headers.h happy
-typedef struct CppWebSocket CppWebSocket;
 
 namespace WTF {
 class String;
@@ -76,13 +74,16 @@ enum class BunErrorKind : uint8_t {
     RangeError = 3,
 };
 
-/// Mirrors `ResponseKind` in src/uws/lib.rs.
-enum class UWSResponseKind : int32_t {
-    TCP = 0,
-    SSL = 1,
-    H2 = 2,
-    H3 = 3,
+// `bun_core::ffi::FfiSlice`. An argument for Rust is `{}`, or aligned and not written or freed during the call.
+template<typename T>
+struct FfiSlice {
+    const T* ptr;
+    size_t len;
+
+    std::span<const T> span() const { return { ptr, len }; }
 };
+static_assert(sizeof(FfiSlice<uint8_t>) == 2 * sizeof(void*) && alignof(FfiSlice<uint8_t>) == alignof(void*));
+static_assert(std::is_aggregate_v<FfiSlice<uint8_t>> && std::is_trivially_copyable_v<FfiSlice<uint8_t>>);
 #endif
 
 typedef struct BunString {
@@ -143,7 +144,7 @@ public:
 
     static OwnedString adopt(BunString string) { return OwnedString { string }; }
     [[nodiscard]] BunString leak() { return std::exchange<BunString>(*this, {}); }
-    const BunString& get() const { return *this; }
+    const BunString& get() const LIFETIME_BOUND { return *this; }
 
     WTF::String transferToWTFString();
     JSC::JSValue transferToJS(JSC::JSGlobalObject*);
@@ -384,19 +385,6 @@ inline constexpr Encoding Encoding__base64url = 6;
 inline constexpr Encoding Encoding__hex = 7;
 inline constexpr Encoding Encoding__buffer = 8;
 
-#ifndef STRING_POINTER
-#define STRING_POINTER
-typedef struct StringPointer {
-    uint32_t off;
-    uint32_t len;
-} StringPointer;
-#endif
-
-typedef void WebSocketHTTPClient;
-typedef void WebSocketHTTPSClient;
-typedef void WebSocketClient;
-typedef void WebSocketClientTLS;
-
 #ifndef __cplusplus
 typedef struct Bun__ArrayBuffer Bun__ArrayBuffer;
 typedef struct JSC::JSUint8Array JSC::JSUint8Array;
@@ -412,16 +400,16 @@ namespace Bun {
 JSC::JSString* toJS(JSC::JSGlobalObject*, BunString);
 // Returns the empty identifier for a zero-length string with any tag.
 JSC::Identifier toIdentifier(JSC::VM&, const BunString&);
-BunString toString(WTF::String& wtfString);
-BunString toString(const WTF::String& wtfString);
-BunString toString(WTF::StringImpl* wtfString);
+BunString toString(WTF::String& wtfString LIFETIME_BOUND);
+BunString toString(const WTF::String& wtfString LIFETIME_BOUND);
+BunString toString(WTF::StringImpl* wtfString LIFETIME_BOUND);
 
 OwnedString toStringRef(JSC::JSGlobalObject* globalObject, JSC::JSValue value);
 OwnedString toStringRef(WTF::String wtfString);
 
 // This creates a detached string view, which cannot be ref/unref.
 // Be very careful using this, and ensure the memory owner does not get destroyed.
-BunString toStringView(WTF::StringView view);
+BunString toStringView(WTF::StringView view LIFETIME_BOUND);
 }
 
 typedef struct {

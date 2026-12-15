@@ -380,7 +380,7 @@ impl Framework {
 
             let len = array.get_length(global)?;
             let mut files: StringArrayHashMap<BuiltInModule> = StringArrayHashMap::new();
-            bun_core::handle_oom(files.ensure_total_capacity(len as usize));
+            files.ensure_total_capacity(len as usize);
 
             let mut it = array.array_iterator(global)?;
             let mut i: usize = 0;
@@ -473,7 +473,7 @@ impl Framework {
                 // `clientPages: true`, or `clientPages: { serverExports: [...] }`.
                 let (client_pages, server_exports) = match fsr_opts.get(global, "clientPages")? {
                     None => (false, Vec::new()),
-                    Some(v) if v.is_boolean() => (v.as_boolean(), Vec::new()),
+                    Some(v) if let Some(enabled) = v.get_boolean() => (enabled, Vec::new()),
                     Some(v) if v.is_object() => {
                         let not_a_list = || {
                             global.throw_invalid_arguments(format_args!(

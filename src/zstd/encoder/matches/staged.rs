@@ -86,6 +86,9 @@ impl Staged {
                 (0, 0, short, short - old_short),
             ];
             for (from, to, log, shift) in tables {
+                if (from, shift) == (to, 0) {
+                    continue;
+                }
                 for at in (0..1usize << log).rev() {
                     let entry = memory.entries.get(from + (at >> shift)).copied();
                     if let Some((to, entry)) = memory.entries.get_mut(to + at).zip(entry) {
@@ -139,7 +142,9 @@ impl Staged {
     /// For what precedes the input.
     pub(crate) fn load(&mut self, memory: &mut Memory, earlier: &[u8]) -> Result<()> {
         let stages = stages_for(self.level, 1 << self.window_log);
-        let start = earlier.len().saturating_sub(8 << stages.logs[0]);
+        let ([effort, _], [long, short]) = (stages.efforts, stages.logs);
+        let log = if effort.is_hasty { short } else { long };
+        let start = earlier.len().saturating_sub(8 << log);
         let (searcher, start) = self.searcher(memory, earlier, start, &stages)?;
         searcher.index(start).ok_or(Error::Internal)
     }

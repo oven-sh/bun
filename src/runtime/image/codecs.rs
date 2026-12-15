@@ -3,6 +3,7 @@
 //! told to emit RGBA, encoders are fed RGBA, so Image.rs never branches on
 //! channel layout.
 
+use bun_core::bytes_at;
 use core::ffi::c_int;
 
 // Per-format implementations live in their own files; codecs.rs is the
@@ -110,16 +111,16 @@ pub(crate) enum Format {
 
 impl Format {
     pub(crate) fn sniff(bytes: &[u8]) -> Option<Format> {
-        if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        if matches!(bytes, [0xFF, 0xD8, 0xFF, ..]) {
             return Some(Format::Jpeg);
         }
-        if bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
+        if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
             return Some(Format::Png);
         }
         if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
             return Some(Format::Webp);
         }
-        if bytes.len() >= 2 && bytes[0] == b'B' && bytes[1] == b'M' {
+        if matches!(bytes, [b'B', b'M', ..]) {
             return Some(Format::Bmp);
         }
         if bytes.len() >= 4 && (&bytes[0..4] == b"II*\x00" || &bytes[0..4] == b"MM\x00*") {
@@ -134,9 +135,9 @@ impl Format {
         // brands that appear in BOTH, so they can't decide on first sight —
         // scan the whole brand list and let a codec-specific brand win.
         if bytes.len() >= 16 && &bytes[4..8] == b"ftyp" {
-            let box_: usize = bytes.len().min(16usize.max(u32::from_be_bytes(
-                bytes[0..4].try_into().expect("infallible: size matches"),
-            ) as usize));
+            let box_: usize = bytes
+                .len()
+                .min(16usize.max(u32::from_be_bytes(bytes_at(bytes, 0)) as usize));
             let mut miaf = false;
             let mut off: usize = 8;
             while off + 4 <= box_ {
@@ -345,8 +346,8 @@ pub(crate) fn probe(bytes: &[u8], max_pixels: u64) -> Result<Probe, Error> {
             if bytes.len() < 24 {
                 return Err(Error::DecodeFailed);
             }
-            w = u32::from_be_bytes(bytes[16..20].try_into().expect("infallible: size matches"));
-            h = u32::from_be_bytes(bytes[20..24].try_into().expect("infallible: size matches"));
+            w = u32::from_be_bytes(bytes_at(bytes, 16));
+            h = u32::from_be_bytes(bytes_at(bytes, 20));
         }
         Format::Jpeg => (w, h) = jpeg::dimensions(bytes)?,
         Format::Webp => (w, h) = webp::dimensions(bytes)?,
@@ -367,10 +368,8 @@ pub(crate) fn probe(bytes: &[u8], max_pixels: u64) -> Result<Probe, Error> {
                 if bytes.len() < 10 {
                     return Err(Error::DecodeFailed);
                 }
-                w = u16::from_le_bytes(bytes[6..8].try_into().expect("infallible: size matches"))
-                    as u32;
-                h = u16::from_le_bytes(bytes[8..10].try_into().expect("infallible: size matches"))
-                    as u32;
+                w = u16::from_le_bytes(bytes_at(bytes, 6)) as u32;
+                h = u16::from_le_bytes(bytes_at(bytes, 8)) as u32;
             }
         },
         Format::Tiff | Format::Heic | Format::Avif => {
@@ -425,6 +424,8 @@ pub(crate) struct EncodeOptions {
     pub(crate) dither: bool,
     /// JPEG only: emit a progressive scan script (coarse-to-fine render).
     pub(crate) progressive: bool,
+    /// JPEG only: lower the quality from `quality` to fit this size.
+    pub(crate) max_bytes: Option<u64>,
 }
 
 impl Default for EncodeOptions {
@@ -438,8 +439,15 @@ impl Default for EncodeOptions {
             colors: 256,
             dither: false,
             progressive: false,
+            max_bytes: None,
         }
     }
+}
+
+/// Whether an ICC profile has a header, and that is of gray, CMYK or anything else that is not RGB (ICC.1:2022, 7.2).
+fn is_for_other_than_rgb(icc_profile: &[u8]) -> bool {
+    let (color_space, signature) = (icc_profile.get(16..20), icc_profile.get(36..40));
+    signature == Some(b"acsp") && color_space != Some(b"RGB ")
 }
 
 /// `icc` is the ICC profile to embed in the output container (JPEG APP2, PNG
@@ -454,8 +462,16 @@ pub(crate) fn encode(
     opts: EncodeOptions,
     icc: Option<&[u8]>,
 ) -> Result<Vec<u8>, Error> {
+    // Every encoder writes RGB.
+    let icc = icc.filter(|profile| !is_for_other_than_rgb(profile));
     match opts.format {
-        Format::Jpeg => jpeg::encode(rgba, width, height, opts.quality, opts.progressive, icc),
+        Format::Jpeg => {
+            let at = |quality| jpeg::encode(rgba, width, height, quality, opts.progressive, icc);
+            match opts.max_bytes {
+                Some(max_bytes) => jpeg::encode_within(max_bytes, opts.quality, at),
+                None => at(opts.quality),
+            }
+        }
         // PNG carries iCCP on both truecolour and indexed images — quantise
         // operates on raw RGB numbers without converting colour spaces, so
         // the palette entries are still in the source space and need the
@@ -597,23 +613,18 @@ pub(crate) fn resize(
     // C++; mimalloc here is faster than libc, and the over-allocation rounds
     // into the same size class as the row buffer alone.
     let out_sz: usize = (dw as usize) * (dh as usize) * 4;
-    let scratch_sz = bun_image_resize_scratch_size(
-        i32::try_from(sw).expect("int cast"),
-        i32::try_from(sh).expect("int cast"),
-        i32::try_from(dw).expect("int cast"),
-        i32::try_from(dh).expect("int cast"),
-        f as i32,
-    );
+    let [sw, sh, dw, dh] = [sw, sh, dw, dh].map(|side| i32::try_from(side).expect("int cast"));
+    let scratch_sz = bun_image_resize_scratch_size(sw, sh, dw, dh, f as i32);
     let mut block = try_with_capacity(out_sz + scratch_sz)?;
     // SAFETY: capacity = dst [0..out_sz) + scratch; the kernel fills scratch before reading it.
     let rc = unsafe {
         bun_image_resize_rgba8(
             src.as_ptr(),
-            i32::try_from(sw).expect("int cast"),
-            i32::try_from(sh).expect("int cast"),
+            sw,
+            sh,
             block.as_mut_ptr(),
-            i32::try_from(dw).expect("int cast"),
-            i32::try_from(dh).expect("int cast"),
+            dw,
+            dh,
             f as i32,
             block.as_mut_ptr().add(out_sz),
         )
@@ -630,7 +641,7 @@ pub(crate) fn resize(
     Ok(block)
 }
 
-pub(crate) fn rotate(src: &[u8], w: u32, h: u32, degrees: u32) -> Result<Decoded, Error> {
+pub(crate) fn rotate(src: &[u8], w: u32, h: u32, degrees: u16) -> Result<Decoded, Error> {
     let (dw, dh): (u32, u32) = if degrees == 90 || degrees == 270 {
         (h, w)
     } else {
@@ -638,7 +649,12 @@ pub(crate) fn rotate(src: &[u8], w: u32, h: u32, degrees: u32) -> Result<Decoded
     };
     #[cfg(target_os = "macos")]
     if use_system() {
-        match system_backend::BackendError::split(system_backend::rotate(src, w, h, degrees / 90)) {
+        match system_backend::BackendError::split(system_backend::rotate(
+            src,
+            w,
+            h,
+            u32::from(degrees / 90),
+        )) {
             Ok(Some(out)) => {
                 return Ok(Decoded {
                     rgba: out,
@@ -660,7 +676,7 @@ pub(crate) fn rotate(src: &[u8], w: u32, h: u32, degrees: u32) -> Result<Decoded
             i32::try_from(w).expect("int cast"),
             i32::try_from(h).expect("int cast"),
             out.as_mut_ptr(),
-            i32::try_from(degrees).expect("int cast"),
+            i32::from(degrees),
         )
     };
     // SAFETY: the rotate kernel is a permutation that stores every one of the dw*dh dst pixels.
@@ -673,10 +689,18 @@ pub(crate) fn rotate(src: &[u8], w: u32, h: u32, degrees: u32) -> Result<Decoded
     })
 }
 
-pub(crate) fn flip(src: &[u8], w: u32, h: u32, horizontal: bool) -> Result<Vec<u8>, Error> {
+/// The values are the `horizontal` argument of the kernels.
+#[repr(i32)]
+#[derive(Copy, Clone)]
+pub(crate) enum Mirror {
+    Vertical = 0,
+    Horizontal = 1,
+}
+
+pub(crate) fn flip(src: &[u8], w: u32, h: u32, mirror: Mirror) -> Result<Vec<u8>, Error> {
     #[cfg(target_os = "macos")]
     if use_system() {
-        match system_backend::BackendError::split(system_backend::flip(src, w, h, horizontal)) {
+        match system_backend::BackendError::split(system_backend::flip(src, w, h, mirror)) {
             Ok(Some(out)) => return Ok(out),
             Ok(None) => {} // BackendUnavailable → fall through
             Err(e) => return Err(e),
@@ -691,7 +715,7 @@ pub(crate) fn flip(src: &[u8], w: u32, h: u32, horizontal: bool) -> Result<Vec<u
             i32::try_from(w).expect("int cast"),
             i32::try_from(h).expect("int cast"),
             out.as_mut_ptr(),
-            horizontal as i32,
+            mirror as i32,
         )
     };
     // SAFETY: the flip kernel is a permutation that stores every one of the w*h dst pixels.

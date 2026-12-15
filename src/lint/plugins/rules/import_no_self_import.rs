@@ -14,10 +14,10 @@ const IMPORTS_ITSELF: &Message = &Message::new("", "Module imports itself.");
 const OXLINT: &Message = &Message::new("", "A module importing itself is not allowed");
 
 /// oxlint doesn't check `require`.
-fn visitor(is_oxlint: bool) -> Visitor {
+fn visitor(tool: Tool) -> Visitor {
     Visitor::of(Systems {
         esmodule: true,
-        commonjs: !is_oxlint,
+        commonjs: tool == Tool::Eslint,
         amd: false,
     })
 }
@@ -34,19 +34,19 @@ impl Rule for NoSelfImport {
     }
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<()> {
-        let is_oxlint = file.language().is_oxlint;
+        let tool = file.language().tool();
         // oxlint only knows about modules it has already read.
-        if is_oxlint && is_waiting_for_modules(file) {
+        if tool == Tool::Oxlint && is_waiting_for_modules(file) {
             return None;
         }
         let is_on_the_disk = file.modules().is_some() && file.path() != b"<text>";
-        (is_on_the_disk && visitor(is_oxlint).may_visit(file)).then_some(())
+        (is_on_the_disk && visitor(tool).may_visit(file)).then_some(())
     }
 
     fn finish(&self, cx: &mut Cx<'_, Self>) {
         let file = cx.file();
-        let is_oxlint = file.language().is_oxlint;
-        if is_oxlint {
+        let tool = file.language().tool();
+        if tool == Tool::Oxlint {
             // oxlint only has the top-level declarations, uses its own resolver, and reports the specifier.
             let Some(me) = file.modules().and_then(|it| it.find(file.path())) else {
                 return;
@@ -60,13 +60,13 @@ impl Rule for NoSelfImport {
             }
             return;
         }
-        let visited = visitor(is_oxlint).visit(file);
+        let visited = visitor(tool).visit(file);
         let Some(resolvers) = Resolvers::of(file.settings()) else {
             return;
         };
         let file_path = paths::portable(file.path(), file.path());
         for it in visited {
-            if resolvers.resolve(file, it.specifier, it.is_require).file() == Some(&file_path[..]) {
+            if resolvers.resolve(file, it.specifier, it.module_system).file() == Some(&file_path[..]) {
                 cx.report(it.importer, IMPORTS_ITSELF);
             }
         }

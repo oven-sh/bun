@@ -164,8 +164,13 @@ impl HuffmanTable {
             return false;
         }
         let log = counts.len() as u8;
-        for (length, weight) in self.lengths_by_symbol.iter_mut().zip(weights) {
-            *length = (log + 1).wrapping_sub(*weight);
+        let (tops, unused) = (0x8080_8080_8080_8080, [(log + 1) | 0x80; 8]);
+        let lengths = self.lengths_by_symbol.as_chunks_mut().0;
+        for (lengths, weights) in lengths.iter_mut().zip(weights.as_chunks().0) {
+            // No byte borrows from the next.
+            let weights = u64::from_ne_bytes(*weights);
+            let rest = u64::from_ne_bytes(unused).wrapping_sub(weights & !tops);
+            *lengths = (rest ^ (!weights & tops)).to_ne_bytes();
         }
         let mut to = self.rows.as_mut_ptr();
         for ((&count, &start), shorter_by) in counts.iter().zip(&starts[1..]).zip(0..) {
@@ -181,7 +186,10 @@ impl HuffmanTable {
                     _ => {
                         for index in 0..count << (shorter_by - 4) {
                             let symbol = *from.add(index >> (shorter_by - 4));
-                            (to.cast::<Fill>().add(index)).write([[length, symbol]; FILL]);
+                            let code = u16::from_ne_bytes([length, symbol]);
+                            let four = u64::from(code).wrapping_mul(u64::MAX / 0xFFFF);
+                            let to = to.cast::<Fill>().add(index);
+                            to.cast::<[u64; FILL / 4]>().write_unaligned([four; _]);
                         }
                     }
                 }
@@ -201,14 +209,11 @@ impl HuffmanTable {
         if (1..=log).contains(&self.log)
             && count.saturating_sub(len * per_byte / 16) > 300 + (per_row << log) / 4
         {
-            crate::with_avx2(
-                #[inline(always)]
-                || self.fill_pairs(log),
-            );
+            self.fill_pairs(log);
         }
     }
 
-    #[inline(always)]
+    #[inline(never)]
     fn fill_pairs(&mut self, log: u32) {
         let is_unused = |&length| u32::from(length) > self.log;
         let Some(filler) = self.lengths_by_symbol.iter().position(is_unused) else {

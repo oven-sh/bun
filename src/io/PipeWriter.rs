@@ -11,7 +11,7 @@ use bun_sys::{self as sys, Fd, MaybeOwnedFile};
 
 use crate::{EventLoopHandle, IoEvent, Owner};
 #[cfg(unix)]
-use crate::{FilePoll, FilePollFlag};
+use crate::{FilePoll, FilePollFlag, PollKind};
 
 #[cfg(unix)]
 use crate::pipes::{FileType, PipeHandle};
@@ -195,7 +195,7 @@ impl PosixPipeWriter {
     }
 
     fn register_poll(&self) -> sys::Result<()> {
-        self.handle.register(FilePollFlag::Writable)
+        self.handle.register(PollKind::Writable)
     }
 
     fn start_polling(&self, ev: EventLoopHandle, file: MaybeOwnedFile) -> sys::Result<()> {
@@ -1009,6 +1009,10 @@ impl StreamBuffer {
         }
     }
 
+    pub fn memory_cost(&self) -> usize {
+        self.list.capacity()
+    }
+
     pub fn size(&self) -> usize {
         self.list.len() - self.cursor
     }
@@ -1021,8 +1025,17 @@ impl StreamBuffer {
         self.size() > 0
     }
 
-    pub fn write(&mut self, buffer: &[u8]) -> Result<(), OOM> {
+    pub fn write(&mut self, buffer: &[u8]) {
         self.compact();
+        self.list.extend_from_slice(buffer);
+    }
+
+    /// `write` aborts without memory.
+    pub fn try_write(&mut self, buffer: &[u8]) -> Result<(), OOM> {
+        self.compact();
+        self.list
+            .try_reserve(buffer.len())
+            .map_err(|_| bun_core::AllocError)?;
         self.list.extend_from_slice(buffer);
         Ok(())
     }
@@ -1044,10 +1057,9 @@ impl StreamBuffer {
         self.list.extend_from_slice(buffer);
     }
 
-    pub fn ensure_unused_capacity(&mut self, capacity: usize) -> Result<(), OOM> {
+    pub fn ensure_unused_capacity(&mut self, capacity: usize) {
         self.compact();
         self.list.reserve(capacity);
-        Ok(())
     }
 
     pub fn write_type_as_bytes_assume_capacity<T: bun_core::NoUninit>(&mut self, data: T) {
@@ -1513,6 +1525,12 @@ impl WindowsStreamingWriter {
 
     pub fn close(&self, handler: &impl WriteHandler) {
         self.base.close(handler, true);
+    }
+
+    /// For an idle writer whose pipe has a reader too, which gets `Eof` once the peer has had time to reply.
+    pub fn shutdown_pipe(&self) {
+        debug_assert!(!self.has_pending_data());
+        self.base.with_source(WriteSource::shutdown_pipe);
     }
 
     pub fn close_without_reporting(&self, handler: &impl WriteHandler) {

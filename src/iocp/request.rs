@@ -497,6 +497,7 @@ enum Operation {
     Read,
     Write,
     Listen,
+    FlushPipe,
     WaitForInstance,
     ReadChanges { filter: u32, is_recursive: bool },
 }
@@ -656,6 +657,23 @@ impl OverlappedFile {
         )
     }
 
+    /// `FlushFileBuffers` on a pipe: completes once the peer has read what was written.
+    pub fn flush_pipe(
+        &self,
+        done: impl FnOnce(Completion) + 'static,
+    ) -> Result<Request, Completion> {
+        let buffer = IoBuffer::Destination {
+            buffer: Vec::new(),
+            max_len: 0,
+        };
+        self.submit(
+            Operation::FlushPipe,
+            buffer,
+            SyncCompletion::Post,
+            Box::new(done),
+        )
+    }
+
     /// `WaitNamedPipeW`, on the root of the named pipe file system. `buffer` is a `FILE_PIPE_WAIT_FOR_BUFFER`.
     pub fn wait_for_instance(
         &self,
@@ -805,15 +823,19 @@ impl OverlappedFile {
                     &0,
                     ptr::null(),
                 ),
-                Operation::Listen => {
+                Operation::Listen | Operation::FlushPipe => {
                     const FSCTL_PIPE_LISTEN: ULONG = 0x0011_0008;
+                    const FSCTL_PIPE_FLUSH: ULONG = 0x0011_8040;
                     ntdll::NtFsControlFile(
                         file,
                         event_handle,
                         null,
                         apc_context,
                         status_block,
-                        FSCTL_PIPE_LISTEN,
+                        match operation {
+                            Operation::Listen => FSCTL_PIPE_LISTEN,
+                            _ => FSCTL_PIPE_FLUSH,
+                        },
                         null,
                         0,
                         null,

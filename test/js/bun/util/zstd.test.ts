@@ -573,6 +573,64 @@ describe.skipIf(!isASAN)("a failed allocation is an error, not a crash", () => {
     expect(results).toEqual({ write: "ENOMEM" });
   });
 
+  it.concurrent.each(["tcp", "tls"])("a socket end(data) whose rest cannot be kept (%s)", async transport => {
+    const results = await runCapped(
+      { key: Buffer.from(tls.key), cert: Buffer.from(tls.cert) },
+      /* js */ `
+        const isTls = ${transport === "tls"};
+        const closed = Promise.withResolvers();
+        const peerClosed = Promise.withResolvers();
+        const end = socket => {
+          results.end = socket.end(Buffer.alloc(32 * 1024 * 1024));
+          results.countsAll = socket.bytesWritten >= 32 * 1024 * 1024;
+        };
+        using server = Bun.listen({
+          port: 0,
+          hostname: "127.0.0.1",
+          tls: isTls && { key: inputs.key, cert: inputs.cert },
+          socket: { data() {}, [isTls ? "handshake" : "open"]: end, close: (_, error) => closed.resolve(error?.code) },
+        });
+        await Bun.connect({
+          port: server.port,
+          hostname: "127.0.0.1",
+          tls: isTls && { rejectUnauthorized: false },
+          socket: { data() {}, close: (_, error) => peerClosed.resolve(error?.code) },
+        });
+        results.close = await closed.promise;
+        results.peerClose = await peerClosed.promise;
+      `,
+    );
+    expect(results).toEqual({ end: -1, countsAll: false, close: "ENOMEM", peerClose: "ECONNRESET" });
+  });
+
+  it.concurrent.each([
+    ["no body", ""],
+    ["a body that came later", "hello"],
+  ])("a write whose rest cannot be kept, on the socket of an upgrade request with %s", async (_, body) => {
+    const results = await runCapped(
+      {},
+      /* js */ `
+        import { once } from "node:events";
+        import { createServer } from "node:http";
+        import { connect } from "node:net";
+        const { promise, resolve } = Promise.withResolvers();
+        const server = createServer().on("upgrade", (request, socket) => {
+          let code;
+          socket.on("error", error => (code = error.code)).on("close", () => resolve(code));
+          request.resume().on("end", () => setImmediate(() => socket.write(Buffer.alloc(32 * 1024 * 1024))));
+          client.write("${body}");
+        });
+        await once(server.listen(0, "127.0.0.1"), "listening");
+        const client = connect(server.address().port, "127.0.0.1").on("error", () => {}).pause();
+        client.write("POST / HTTP/1.1\\r\\nHost: a\\r\\nConnection: Upgrade\\r\\nUpgrade: a\\r\\nContent-Length: ${body.length}\\r\\n\\r\\n");
+        results.write = await promise;
+        client.destroy();
+        server.close();
+      `,
+    );
+    expect(results).toEqual({ write: "ENOMEM" });
+  });
+
   it.concurrent("response bodies without a length", async () => {
     const results = await runCapped(
       { zstd: zstdCompressSync(Buffer.alloc(11 * MiB)) },
@@ -583,6 +641,10 @@ describe.skipIf(!isASAN)("a failed allocation is an error, not a crash", () => {
         const pieces = Array(11).fill(Buffer.alloc(1024 * 1024));
         const server = createServer(socket =>
           socket.on("error", () => {}).once("data", request => {
+            if (request.includes("/chunked")) {
+              socket.write("HTTP/1.1 200 OK\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n" + (11 * 1024 * 1024).toString(16) + "\\r\\n");
+              return Readable.from(pieces).pipe(socket, { end: false });
+            }
             const isPlain = request.includes("/plain");
             const status = request.includes("/error") ? "500 Error" : "200 OK";
             socket.write("HTTP/1.1 " + status + "\\r\\n" + (isPlain ? "" : "Content-Encoding: zstd\\r\\n") + "\\r\\n");
@@ -596,6 +658,7 @@ describe.skipIf(!isASAN)("a failed allocation is an error, not a crash", () => {
         results.plain = await (await fetch(endpoint + "/plain")).bytes().then(bytes => bytes.length, e => e.code);
         results.zstd = await (await fetch(endpoint + "/zstd")).bytes().then(bytes => bytes.length, e => e.code);
         results.s3 = await s3.file("zstd").bytes().then(bytes => bytes.length, e => e.code);
+        results.s3Chunked = await s3.file("chunked").bytes().then(bytes => bytes.length, e => e.code);
         results.s3Error = await s3.file("error").stream().getReader().read().catch(e => e.code);
         for (const [name, stream] of [
           ["plainStream", (await fetch(endpoint + "/plain")).body],
@@ -611,6 +674,7 @@ describe.skipIf(!isASAN)("a failed allocation is an error, not a crash", () => {
       plain: "OutOfMemory",
       zstd: "OutOfMemory",
       s3: "OutOfMemory",
+      s3Chunked: "OutOfMemory",
       s3Error: "OutOfMemory",
       plainStream: outOfMemory,
       zstdStream: outOfMemory,
@@ -738,15 +802,15 @@ describe("literals compress to the same bytes on every CPU", () => {
     40_000,
   ];
   it.each<[string, Parameters<typeof generate>[1], string]>([
-    ["below 64", below => below(1 + below(64)), "82ac7d99"],
+    ["below 64", below => below(1 + below(64)), "9e16bfa8"],
     ["from 64", below => 64 + below(1 + below(64)), "69fb7288"],
-    ["from 128", below => 128 + below(1 + below(64)), "23a6e89"],
-    ["from 192", below => 255 - below(1 + below(64)), "818c509e"],
+    ["from 128", below => 128 + below(1 + below(64)), "65b24856"],
+    ["from 192", below => 255 - below(1 + below(64)), "ee68972"],
     ["below 128", below => below(1 + below(128)), "3153d744"],
-    ["seldom from 64", below => (below(200) ? below(1 + below(64)) : 64 + below(192)), "f32999f2"],
-    ["seldom from 128", below => (below(200) ? 32 + below(1 + below(95)) : 128 + below(128)), "14db9f2d"],
-    ["long codes", below => below(1 + below(1 + below(256))), "b54cb29"],
-    ["a code of 1 bit", below => (below(16) < 9 ? 200 : below(256)), "e58dfbb0"],
+    ["seldom from 64", below => (below(200) ? below(1 + below(64)) : 64 + below(192)), "9be55c96"],
+    ["seldom from 128", below => (below(200) ? 32 + below(1 + below(95)) : 128 + below(128)), "b8dd43ab"],
+    ["long codes", below => below(1 + below(1 + below(256))), "7d0ac514"],
+    ["a code of 1 bit", below => (below(16) < 9 ? 200 : below(256)), "54f03807"],
     ["nothing to gain, and no room left", below => (below(140) ? below(256) : 200), "404d578e"],
   ])("%s", (_, byte, expected) => {
     // Short codes where the streams start and end.
@@ -765,7 +829,7 @@ describe("literals compress to the same bytes on every CPU", () => {
 
   it("a byte that only the last batch has", () => {
     const bytes = generate(3 * 3712 + 1, below => below(1 + below(64))).fill(255, -1);
-    expect(summary([3712, 0].map(less => zstdCompressSync(bytes.subarray(less), { level: 1 })))).toBe("756f7cbb");
+    expect(summary([3712, 0].map(less => zstdCompressSync(bytes.subarray(less), { level: 1 })))).toBe("a110c272");
   });
 
   it("where a block is split, before anything is known about matches", () => {

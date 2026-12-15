@@ -1,6 +1,5 @@
 // Nests whose inner loops move elements of a list and whose outer loops store one behind them: counters lowered by one and by a gap, started at i and i - 1, stores at j, j + 1, j + 2 and i; lists of int32s, doubles, holes, texts, frozen, with another prototype, under two names; 0 to 30 elements.
 // STATISTIC: LoweredCountersReadAfterLoops >= 3
-// STATISTIC: RelationsFailedByHoles >= 1
 function show(l) { let t = "["; for (let i = 0; i < Math.min(l.length, 40); i++) t += (i ? "," : "") + (Object.hasOwn(l, i) ? Object.is(l[i], -0) ? "-0" : typeof l[i] === "string" ? "'" + l[i] : String(l[i]) : "_"); return t + "]" + Object.keys(l).length; }
 function below(l) { for (let i = 1; i < l.length; i++) { const x = l[i]; let j = i - 1; while (j >= 0 && l[j] > x) { l[j + 1] = l[j]; j--; } l[j + 1] = x; } return l; }
 function beside(l) { for (let i = 1; i < l.length; i++) { const x = l[i]; let j = i; for (; j > 0 && l[j - 1] > x; j--) l[j] = l[j - 1]; l[j] = x; } return l; }

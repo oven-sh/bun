@@ -162,8 +162,7 @@ impl<'h> InstalledPackages<'h> {
     pub(crate) fn name_of_package_with(&self, path: &[u8]) -> Option<Name> {
         let path = path_on_disk(path);
         let folders = self.folders_around(&path);
-        let has_manifest = |folder: &[u8]| self.host.is_file(&inside(folder, b"package.json"));
-        let package = find_package(&folders, has_manifest)?;
+        let package = find_package(&folders, |it| self.has_manifest(it))?;
         let below = &folders[..folders.partition_point(|it| it.len() > package.folder.len())];
         let name_below = || below.iter().rev().find_map(|it| self.name_in_manifest(it));
         if self.holds_project(package.folder) && name_below().is_some() {
@@ -185,6 +184,27 @@ impl<'h> InstalledPackages<'h> {
         Some(in_manifest.unwrap_or_else(|| printable(in_path)))
     }
 
+    /// The package with `path` has a manifest, and none of the other files.
+    pub(crate) fn is_installed_apart_from<'p>(
+        &self,
+        path: &[u8],
+        mut others: impl Iterator<Item = &'p [u8]>,
+    ) -> bool {
+        let path = path_on_disk(path);
+        let folders = self.folders_around(&path);
+        let Some(package) = find_package(&folders, |it| self.has_manifest(it)) else {
+            return false;
+        };
+        let inside = &folders[..folders.partition_point(|it| it.len() >= package.folder.len())];
+        let case_sensitivity = self.host.case_sensitivity();
+        inside.iter().rev().any(|it| self.has_manifest(it))
+            && !others.any(|it| contains_path(package.folder, &path_on_disk(it), case_sensitivity))
+    }
+
+    fn has_manifest(&self, folder: &[u8]) -> bool {
+        self.host.is_file(&inside(folder, b"package.json"))
+    }
+
     pub(crate) fn name_of_linked_package_with(&self, path: &[u8]) -> Option<Name> {
         let path = path_on_disk(path);
         let folders = self.folders_around(&path);
@@ -193,12 +213,12 @@ impl<'h> InstalledPackages<'h> {
     }
 
     fn holds_project(&self, folder: &[u8]) -> bool {
-        contains_path(folder, &self.project_root, self.host.is_case_sensitive())
+        contains_path(folder, &self.project_root, self.host.case_sensitivity())
     }
 
     /// What is above the project says nothing about a file in it.
     fn folders_around<'p>(&self, path: &'p [u8]) -> Folders<'p> {
-        let is_in_project = contains_path(&self.project_root, path, self.host.is_case_sensitive());
+        let is_in_project = contains_path(&self.project_root, path, self.host.case_sensitivity());
         ancestors(parent_directory(path))
             .take_while(|folder| !is_in_project || !self.holds_project(folder))
             .collect()

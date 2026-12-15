@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::VecDeque;
 
 use bstr::BStr;
-use bun_collections::{DynamicBitSet, HashMap, index_sort};
+use bun_collections::{DynamicBitSet, HashMap, IdVec, index_sort};
 use bun_core::{Global, Output, UnwrapOrOom as _, strings};
 use bun_glob::Prepared;
 use bun_paths::{MAX_PATH_BYTES, Path, from_portable, to_portable};
@@ -11,7 +11,7 @@ use crate::bun_fs::FileSystem;
 use crate::dependency::Behavior;
 use crate::lockfile::Lockfile;
 use crate::lockfile::package::PackageColumns as _;
-use crate::resolution::Tag as ResolutionTag;
+use crate::resolution::{Kind as ResolutionKind, Tag as ResolutionTag};
 use crate::{PackageID, PackageNameHash};
 
 pub struct Candidate<'a> {
@@ -414,7 +414,7 @@ impl WorkspaceGraph {
         let resolutions = lockfile.buffers.resolutions.as_slice();
         let dependencies = lockfile.buffers.dependencies.as_slice();
 
-        let candidate_of: Vec<u32> = pkg_resolutions
+        let candidate_of: IdVec<PackageID, u32> = pkg_resolutions
             .iter()
             .zip(name_hashes)
             .map(|(res, name_hash)| match res.tag {
@@ -428,7 +428,7 @@ impl WorkspaceGraph {
             dependencies: vec![Vec::new(); n],
             dependents: vec![Vec::new(); n],
         };
-        for (pkg_id, &from) in candidate_of.iter().enumerate() {
+        for (pkg_id, &from) in candidate_of.iter_enumerated() {
             if from == u32::MAX {
                 continue;
             }
@@ -438,7 +438,7 @@ impl WorkspaceGraph {
                 if dep.behavior == Behavior::WORKSPACE {
                     continue;
                 }
-                let Some(&to) = candidate_of.get(dep_pkg as usize) else {
+                let Some(&to) = candidate_of.get(dep_pkg) else {
                     continue;
                 };
                 if to == u32::MAX || to == from {
@@ -544,10 +544,9 @@ pub fn select_lockfile_workspaces(
     let pkg_resolutions = lockfile.packages.items_resolution();
 
     let ids: Vec<PackageID> = pkg_resolutions
-        .iter()
-        .enumerate()
+        .iter_enumerated()
         .filter(|(_, res)| matches!(res.tag, ResolutionTag::Root | ResolutionTag::Workspace))
-        .map(|(pkg_id, _)| pkg_id as PackageID)
+        .map(|(pkg_id, _)| pkg_id)
         .collect();
 
     if patterns.is_empty() {
@@ -565,9 +564,9 @@ pub fn select_lockfile_workspaces(
     let dirs: Vec<Box<[u8]>> = ids
         .iter()
         .map(|&pkg_id| {
-            let res = &pkg_resolutions[pkg_id as usize];
-            let rel: &[u8] = match res.tag {
-                ResolutionTag::Workspace => res.workspace().slice(string_buf),
+            let res = &pkg_resolutions[pkg_id];
+            let rel: &[u8] = match res.kind() {
+                ResolutionKind::Workspace(workspace) => workspace.slice(string_buf),
                 _ => b".",
             };
             abs_posix_dir(top_level_dir, rel)
@@ -578,9 +577,9 @@ pub fn select_lockfile_workspaces(
         .iter()
         .zip(&dirs)
         .map(|(&pkg_id, dir)| Candidate {
-            name: pkg_names[pkg_id as usize].slice(string_buf),
+            name: pkg_names[pkg_id].slice(string_buf),
             abs_posix_dir: dir,
-            is_root: pkg_resolutions[pkg_id as usize].tag == ResolutionTag::Root,
+            is_root: pkg_resolutions[pkg_id].tag == ResolutionTag::Root,
         })
         .collect();
 
@@ -588,7 +587,7 @@ pub fn select_lockfile_workspaces(
         let hashes: Vec<Option<PackageNameHash>> = candidates
             .iter()
             .zip(&ids)
-            .map(|(c, &pkg_id)| (!c.is_root).then(|| name_hashes[pkg_id as usize]))
+            .map(|(c, &pkg_id)| (!c.is_root).then(|| name_hashes[pkg_id]))
             .collect();
         WorkspaceGraph::from_lockfile(lockfile, &hashes)
     });
@@ -653,7 +652,7 @@ impl LinkTargets {
         importers: impl Iterator<Item = Option<PackageNameHash>>,
     ) -> LinkTargets {
         let mut importers: Vec<Option<PackageNameHash>> = importers.collect();
-        index_sort::sort_vec_unstable_by(&mut importers, |a, b| a.cmp(b));
+        index_sort::sort_slice_unstable_by(&mut importers, |a, b| a.cmp(b));
         importers.dedup();
         LinkTargets {
             importers: importers.into_boxed_slice(),
@@ -663,7 +662,7 @@ impl LinkTargets {
     pub(crate) fn package_ids(&self, lockfile: &Lockfile) -> Vec<PackageID> {
         let tags = lockfile.packages.items_resolution();
         let name_hashes = lockfile.packages.items_name_hash();
-        (0..tags.len())
+        tags.ids()
             .filter(|&i| match tags[i].tag {
                 ResolutionTag::Root => self.importers.binary_search(&None).is_ok(),
                 ResolutionTag::Workspace => {
@@ -671,7 +670,6 @@ impl LinkTargets {
                 }
                 _ => false,
             })
-            .map(|i| i as PackageID)
             .collect()
     }
 }

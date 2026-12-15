@@ -5,10 +5,11 @@
 //!
 //! Mirrors `checkClassLikeDeclaration`, `checkBaseTypeAccessibility`, `checkMembersForOverrideModifier`,
 //! `checkMemberForOverrideModifier`, `isValidBaseType`, `checkInterfaceDeclaration` and `checkConstructorDeclaration`
-//! in TypeScript 7.0.2's checker.go.
+//! in TypeScript 7.1's checker.go.
 
 use super::*;
 use crate::bind::MemberOwner;
+use crate::check::services::SignatureKind;
 
 /// The results of `getBaseConstructorTypeOfClass` and `getBaseTypes` for a class with an `extends` clause.
 #[derive(Copy, Clone)]
@@ -46,6 +47,15 @@ fn js_override_code(code: u32) -> u32 {
     }
 }
 
+/// The declarations of a property of a base class. Of several properties, the greatest counts.
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum BaseDeclarations {
+    Undeclared,
+    Concrete,
+    /// One of them is `abstract`.
+    Abstract,
+}
+
 impl<'p> Checker<'p, '_> {
     // ───────────────────────────── heritage clauses of a class ─────────────────────────────
 
@@ -55,18 +65,19 @@ impl<'p> Checker<'p, '_> {
         let class = &hir[c];
         let base = self.base_of_class(file, c, sym);
         if let ClassBase::Is { constructor, base } = base {
+            self.check_jsdoc_augments_tag_matches_extends(file, c, base);
             let static_base_type = self.apparent_type(constructor);
             self.check_base_type_accessibility(file, c, static_base_type);
             if self.is_type_variable(constructor) {
                 let static_type = self.type_of_symbol(sym);
-                let own = self.signatures(static_type, true);
+                let own = self.signatures(static_type, SignatureKind::Construct);
                 let (start, end) = self.error_range_of_class(file, c);
                 let at = (file, start, end);
                 if !self.is_mixin_constructor_type(&own) {
                     self.error_at(at, 2545, &[]);
                 } else if !class.flags.contains(Flags::ABSTRACT)
                     && self
-                        .signatures(constructor, true)
+                        .signatures(constructor, SignatureKind::Construct)
                         .iter()
                         .any(|&sig| self.is_abstract_signature(sig))
                 {
@@ -112,6 +123,46 @@ impl<'p> Checker<'p, '_> {
         }
     }
 
+    /// `checkJSDocAugmentsTagMatchesExtends`
+    fn check_jsdoc_augments_tag_matches_extends(&mut self, file: FileId, c: ClassId, base: TypeId) {
+        let hir = self.hir(file);
+        let extends = hir[c].extends;
+        for tag in hir.augments_tags_of(c) {
+            let tagged = self.type_from_node(file, tag.class_name);
+            let TypeNodeKind::Ref { name, .. } = hir[tag.class_name].kind else {
+                continue;
+            };
+            let Some(source_name) = name.iter().last().map(|last| &hir[last]) else {
+                continue;
+            };
+            let target: &[u8] = if hir::is_entity_name_expression(hir, extends) {
+                if self.is_identical(tagged, base) {
+                    continue;
+                }
+                // `getIdentifierFromEntityNameExpression`
+                match hir[extends].kind {
+                    ExprKind::Ident(name) | ExprKind::Dot { name, .. } => self.atoms().bytes(name),
+                    _ => b"",
+                }
+            } else if self.is_assignable(base, tagged) {
+                continue;
+            } else {
+                let (_, start, end) = self.span_of_parenthesized_expr(file, extends);
+                hir.text
+                    .get(start as usize..end as usize)
+                    .unwrap_or_default()
+            };
+            let start = source_name.pos();
+            let end = self.end_of_identifier_at(file, source_name.text, start);
+            let names = [
+                Arg::Atom(tag.tag_name),
+                Arg::Atom(source_name.text),
+                Arg::Bytes(target),
+            ];
+            self.error_at((file, start, end), 8023, &names);
+        }
+    }
+
     /// `getBaseConstructorTypeOfClass` and `getBaseTypes(classType)[0]` for the class `c` of `sym`.
     fn base_of_class(&mut self, file: FileId, c: ClassId, sym: Sym) -> ClassBase {
         let class = &self.hir(file)[c];
@@ -136,20 +187,12 @@ impl<'p> Checker<'p, '_> {
     /// `checkBaseTypeAccessibility`: TS2675. A class with a private constructor can only be extended inside its own
     /// declaration.
     fn check_base_type_accessibility(&mut self, file: FileId, c: ClassId, apparent: TypeId) {
-        let Some(&first) = self.signatures(apparent, true).first() else {
-            return;
-        };
-        let declared = self.declared_sig(first);
+        let sigs = self.signatures(apparent, SignatureKind::Construct);
         let hir = self.hir(file);
-        if let Some((declared_in, func, _)) = self.sig_decl(declared)
-            && self.hir(declared_in)[func].flags.contains(Flags::PRIVATE)
-            // `t.symbol`. tsgo dereferences nil for a type that has none.
-            && let Some(symbol) = self.symbol_of_type(apparent).and_then(|it| it.as_binder_symbol())
-            // `GetClassLikeDeclarationOfSymbol(t.symbol)` is nil for an interface.
-            && !(self.enclosing_classes(file, hir[c].extends).into_iter())
-                .any(|enclosing_class| self.class_sym(file, enclosing_class) == symbol)
+        if let Some((_, class)) =
+            self.constructor_accessibility_error(file, hir[c].extends, &sigs, Flags::PRIVATE)
         {
-            let name = super::errors_names_and_exports::fully_qualified_name(self, symbol, None);
+            let name = super::errors_names_and_exports::fully_qualified_name(self, class, None);
             self.error(
                 file,
                 hir.node(c).with(Part::Base),
@@ -238,11 +281,11 @@ impl<'p> Checker<'p, '_> {
         let visits_all = self.module_options(file).no_implicit_override;
         for m in class.members.iter() {
             let member = &hir[m];
-            // `ModifierFlags()`: the modifiers written before `static { }` are only in its list.
-            let flags = match member.kind {
-                MemberKind::StaticBlock => member.flags | hir.modifiers_to_flags(member.modifiers),
-                _ => member.flags,
-            };
+            // `getSymbolOfDeclaration(member) == nil`
+            if member.kind == MemberKind::StaticBlock {
+                continue;
+            }
+            let flags = member.flags;
             if !visits_all
                 && !flags.contains(Flags::OVERRIDE)
                 && (member.kind != MemberKind::Constructor
@@ -301,10 +344,21 @@ impl<'p> Checker<'p, '_> {
         base: ClassBase,
         member: Overrider,
     ) {
-        let is_js = self.hir(file).is_js;
+        let is_js = self.hir(file).is_js();
         let code = |code: u32| if is_js { js_override_code(code) } else { code };
         let has_override = member.flags.contains(Flags::OVERRIDE);
         let no_implicit_override = self.module_options(file).no_implicit_override;
+        if matches!(base, ClassBase::Unknown) {
+            return;
+        }
+        if has_override
+            && let PropKey::Computed(name) = member.key
+            && self.is_non_bindable_dynamic_name(file, name)
+        {
+            let at = self.span_of_overrider(file, member);
+            self.error_at(at, code(4127), &[]);
+            return;
+        }
         let (constructor, base) = match base {
             ClassBase::Unknown => return,
             ClassBase::Nothing => {
@@ -317,14 +371,6 @@ impl<'p> Checker<'p, '_> {
             }
             ClassBase::Is { constructor, base } => (constructor, base),
         };
-        if has_override
-            && let PropKey::Computed(name) = member.key
-            && self.is_non_bindable_dynamic_name(file, name)
-        {
-            let at = self.span_of_overrider(file, member);
-            self.error_at(at, code(4127), &[]);
-            return;
-        }
         if !has_override && !no_implicit_override {
             return;
         }
@@ -351,6 +397,7 @@ impl<'p> Checker<'p, '_> {
         let Some(base_prop) = base_prop else {
             if has_override && !self.stands_below_undeclared_class(sym) {
                 let at = self.span_of_overrider(file, member);
+                let base = self.base_type_with_this(sym, base);
                 match self.suggested_member(base_type, name) {
                     Some(suggestion) => {
                         let suggestion = self.prop_to_string(suggestion);
@@ -367,16 +414,25 @@ impl<'p> Checker<'p, '_> {
         if has_override || self.hir(file)[c].flags.contains(Flags::AMBIENT) {
             return;
         }
-        let Some((true, is_abstract)) = self.declarations_of_base_property(base_prop) else {
+        let Some(declarations @ (BaseDeclarations::Concrete | BaseDeclarations::Abstract)) =
+            self.declarations_of_base_property(base_prop)
+        else {
             return;
         };
         let at = self.span_of_overrider(file, member);
-        if !is_abstract {
+        let base = self.base_type_with_this(sym, base);
+        if declarations == BaseDeclarations::Concrete {
             let must = if member.param.is_some() { 4115 } else { 4114 };
             self.error_at(at, code(must), &[Arg::Type(base)]);
         } else if member.flags.contains(Flags::ABSTRACT) {
             self.error_at(at, 4116, &[Arg::Type(base)]);
         }
+    }
+
+    /// `baseWithThis` of `checkClassLikeDeclaration`
+    fn base_type_with_this(&mut self, sym: Sym, base: TypeId) -> TypeId {
+        let this_argument = self.this_argument_for_base_type(sym, base);
+        self.type_with_this_argument(base, this_argument)
     }
 
     /// `GetErrorRangeForNode` for the argument of `checkMemberForOverrideModifier`.
@@ -440,9 +496,8 @@ impl<'p> Checker<'p, '_> {
             .map(|found| found.2)
     }
 
-    /// Returns whether `prop` has any declarations, and whether one of them is `abstract`. `None` if its origin isn't
-    /// recorded.
-    fn declarations_of_base_property(&self, prop: &Prop) -> Option<(bool, bool)> {
+    /// `None` if the origin of `prop` isn't recorded.
+    fn declarations_of_base_property(&self, prop: &Prop) -> Option<BaseDeclarations> {
         match &prop.source {
             PropSource::Symbol(sym) => {
                 use crate::bind::Decl;
@@ -451,9 +506,12 @@ impl<'p> Checker<'p, '_> {
                     Decl::ParameterProperty(p) => self.hir(f)[p].flags.contains(Flags::ABSTRACT),
                     _ => false,
                 };
-                Some((true, self.files().decls_of(*sym).iter().any(is_abstract)))
+                Some(match self.files().decls_of(*sym).iter().any(is_abstract) {
+                    true => BaseDeclarations::Abstract,
+                    false => BaseDeclarations::Concrete,
+                })
             }
-            PropSource::Literal(..) => Some((true, false)),
+            PropSource::Literal(..) => Some(BaseDeclarations::Concrete),
             // `addMemberForKeyTypeWorker`: `prop.Declarations = modifiersProp.Declarations`
             PropSource::Intersected(..)
             | PropSource::Copy(..)
@@ -465,16 +523,16 @@ impl<'p> Checker<'p, '_> {
                     | PropSource::ReverseMapped(_, parts) => &parts[..],
                     _ => prop.declared_by_modifiers_property(),
                 };
-                let (mut is_declared, mut is_abstract) = (false, false);
+                let mut declarations = BaseDeclarations::Undeclared;
                 for part in parts {
-                    let (declared, abstract_) = self.declarations_of_base_property(part)?;
-                    is_declared |= declared;
-                    is_abstract |= abstract_;
+                    declarations = declarations.max(self.declarations_of_base_property(part)?);
                 }
-                Some((is_declared, is_abstract))
+                Some(declarations)
             }
             // A class's `prototype` is synthesized.
-            PropSource::Type(_) if prop.name == known::prototype => Some((false, false)),
+            PropSource::Type(_) if prop.name == known::prototype => {
+                Some(BaseDeclarations::Undeclared)
+            }
             _ => None,
         }
     }

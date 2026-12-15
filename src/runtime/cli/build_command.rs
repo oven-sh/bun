@@ -1,5 +1,6 @@
 use std::io::Write as _;
 
+use crate::cli::check_command::check_and_emit_declarations_for_build_command;
 use crate::cli::command::{Context, HotReload};
 use bun_bundler::bundle_v2::{self, BundleV2};
 use bun_bundler::linker_context::metafile_builder as MetafileBuilder;
@@ -28,6 +29,14 @@ pub(crate) fn has_only_html_entry_points(entry_points: &[Box<[u8]>]) -> bool {
 
 pub(crate) struct BuildCommand;
 
+pub(crate) struct DependenciesScanner<'s> {
+    pub(crate) analyze: &'s mut dyn FnMut(
+        Context<'_>,
+        &mut bundle_v2::DependenciesScannerResult<'_, '_>,
+    ) -> Result<(), bun_bundler::Error>,
+    pub(crate) entry_points: Box<[Box<[u8]>]>,
+}
+
 impl BuildCommand {
     /// `bun build` subcommand entry point.
     ///
@@ -41,18 +50,14 @@ impl BuildCommand {
     #[inline(never)]
     pub(crate) fn exec(
         ctx: Context,
-        fetcher: Option<&mut bundle_v2::DependenciesScanner<'_>>,
+        fetcher: Option<DependenciesScanner<'_>>,
     ) -> Result<(), crate::Error> {
         Global::configure_allocator(Global::AllocatorConfiguration {
             long_running: true,
             ..Default::default()
         });
         let log = ctx.log;
-        // SAFETY: `ctx.log` is a long-lived `*mut Log` set up during CLI init
-        // and never freed for the duration of the command body.
-        let log_ref: &mut bun_ast::Log = unsafe { &mut *log };
-        let user_requested_browser_target =
-            ctx.args.target.is_some() && ctx.args.target.unwrap() == api::Target::Browser;
+        let user_requested_browser_target = ctx.args.target == Some(api::Target::Browser);
         if ctx.bundler_options.compile || ctx.bundler_options.bytecode {
             // set this early so that externals are set up correctly and define is right
             ctx.args.target = Some(api::Target::Bun);
@@ -117,9 +122,12 @@ impl BuildCommand {
         // so use the shared CLI arena instead of allocating a fresh one.
         let arena: &'static bun_alloc::Arena = crate::cli::cli_arena();
         // In the arena: `exec` diverges, so it is never dropped.
-        let this_transpiler: &mut transpiler::Transpiler<'static> = arena.alloc(
-            transpiler::Transpiler::init(arena, log, ctx.args.clone(), None)?,
-        );
+        let this_transpiler = arena.alloc(transpiler::Transpiler::init(
+            arena,
+            log,
+            ctx.args.clone(),
+            None,
+        )?);
         bun_core::asan::register_root_region(
             std::ptr::from_ref::<transpiler::Transpiler>(this_transpiler).cast(),
             core::mem::size_of::<transpiler::Transpiler>(),
@@ -142,6 +150,27 @@ impl BuildCommand {
                 (),
             );
             Global::exit(1);
+        }
+
+        let (module, extension) = match ctx.bundler_options.output_format {
+            options::Format::Cjs => ("a CommonJS", ".cjs"),
+            _ => ("an ES", ".mjs"),
+        };
+        for (flag, naming) in [
+            ("--entry-naming", &ctx.bundler_options.entry_naming),
+            ("--chunk-naming", &ctx.bundler_options.chunk_naming),
+        ] {
+            let is_named = |it: &&str| bun_paths::extension(naming) == it.as_bytes();
+            if ctx.bundler_options.library && !["", ".js", ".[ext]", extension].iter().any(is_named)
+            {
+                let naming = bun_fmt::quote(bun_paths::without_leading_dot_slash(naming));
+                Output::err_generic(
+                    "Invalid {}: {}. Node.js can't import {} module with this extension",
+                    (flag, naming, module),
+                );
+                bun_core::note!("End it with .[ext], .js or {}", extension);
+                Global::exit(1);
+            }
         }
 
         // Note: clone the first entry point so `outfile` can borrow owned
@@ -183,8 +212,10 @@ impl BuildCommand {
         let writes_typed_files = ctx.bundler_options.dts
             && has_typescript_entry_point
             && skips_typed_files_for.is_none();
-        let type_check: Option<options::TypeCheck> = if ctx.bundler_options.dts {
-            Some(crate::cli::check_command::check_and_emit_declarations)
+        let type_check: Option<options::TypeCheck> = if ctx.bundler_options.library {
+            Some(|checked, log| check_and_emit_declarations_for_build_command(checked, log, true))
+        } else if ctx.bundler_options.dts {
+            Some(|checked, log| check_and_emit_declarations_for_build_command(checked, log, false))
         } else if ctx.bundler_options.check {
             Some(crate::cli::check_command::check_for_build_command)
         } else {
@@ -196,6 +227,8 @@ impl BuildCommand {
         {
             // Nothing is bundled, so nothing has been resolved or read.
             let entry_points = this_transpiler.options.entry_points.iter();
+            let external = &this_transpiler.resolver.opts.external;
+            let are_packages_external = ctx.args.packages == Some(api::PackagesMode::External);
             let checked = options::TypeChecked {
                 cwd: bun_resolver::fs::FileSystem::get().top_level_dir(),
                 tsconfig: ctx.args.tsconfig_override.as_deref(),
@@ -203,9 +236,18 @@ impl BuildCommand {
                 loaders: &this_transpiler.options.loaders,
                 entry_points: &mut entry_points.map(|path| &**path),
                 sources: &mut core::iter::empty(),
+                values: &[],
+                completion: None,
+                outdir: &ctx.bundler_options.outdir,
+                root_dir: None,
+                linkage_of: &|it| {
+                    (are_packages_external || options::is_marked_external(external, it))
+                        .then_some(bun_sema::check::Linkage::External)
+                },
+                declared_exports: &mut Vec::new(),
             };
-            if !type_check(checked, log_ref) {
-                log_ref.print(Output::error_writer())?;
+            if !type_check(checked, log) {
+                log.print(Output::error_writer())?;
                 Output::flush();
                 exit_or_watch(1, ctx.debug.hot_reload == HotReload::Watch);
             }
@@ -237,7 +279,8 @@ impl BuildCommand {
             Global::exit(1);
         }
 
-        let mut outfile: &[u8] = &ctx.bundler_options.outfile;
+        let outfile = core::mem::take(&mut ctx.bundler_options.outfile);
+        let mut outfile: &[u8] = &outfile;
         let output_to_stdout = !ctx.bundler_options.compile
             && outfile.is_empty()
             && ctx.bundler_options.outdir.is_empty();
@@ -482,9 +525,9 @@ impl BuildCommand {
                 Ok(d) => bun_sys::Dir { fd: d },
                 Err(err) => {
                     bun_core::pretty_errorln!(
-                        "<r><red>{}<r> opening root directory {}",
-                        bstr::BStr::new(err.name()),
+                        "<r><red>error<r><d>:<r> could not open the root directory {}: {}",
                         bun_fmt::quote(path),
+                        bstr::BStr::new(err.name()),
                     );
                     Global::exit(1);
                 }
@@ -494,15 +537,19 @@ impl BuildCommand {
                 Ok(p) => p,
                 Err(err) => {
                     bun_core::pretty_errorln!(
-                        "<r><red>{}<r> resolving root directory {}",
-                        bstr::BStr::new(err.name()),
+                        "<r><red>error<r><d>:<r> could not resolve the root directory {}: {}",
                         bun_fmt::quote(path),
+                        bstr::BStr::new(err.name()),
                     );
                     Global::exit(1);
                 }
             };
             break 'brk1 &*result;
         };
+
+        if ctx.bundler_options.library {
+            super::compile_command::check_names_of_entry_points(ctx, src_root_dir);
+        }
 
         this_transpiler.options.root_dir = src_root_dir.into();
         this_transpiler.options.code_splitting = ctx.bundler_options.code_splitting;
@@ -517,11 +564,11 @@ impl BuildCommand {
 
         if ctx.bundler_options.production {
             // SAFETY: `env` is a process-lifetime singleton set in `Transpiler::init`.
-            unsafe { (*this_transpiler.env).map.put(b"NODE_ENV", b"production")? };
+            unsafe { (*this_transpiler.env).map.put(b"NODE_ENV", b"production") };
         }
 
         this_transpiler.configure_defines()?;
-        this_transpiler.configure_linker();
+        this_transpiler.configure_from_tsconfig();
 
         // After configure_defines(): downloading the target reads proxy/TLS settings from the loaded env.
         this_transpiler.options.compile_target_builtins = if ctx.bundler_options.compile
@@ -550,7 +597,7 @@ impl BuildCommand {
             this_transpiler
                 .options
                 .conditions
-                .append_slice(&[b"development" as &[u8]])?;
+                .append_slice(&[b"development" as &[u8]]);
         }
 
         // Note: `resolver.opts` is the canonical
@@ -595,7 +642,7 @@ impl BuildCommand {
         let mut input_code_length: u64 = 0;
 
         // Note: `BundleV2::generate_from_cli` takes `&'a mut Transpiler<'a>`,
-        // which (with `'a = 'static` from the leaked arena) borrows
+        // which borrows
         // `this_transpiler` for the rest of its life. Snapshot every options
         // field read after that point so the borrow checker is satisfied.
         let opt_output_dir: Box<[u8]> = this_transpiler.options.output_dir.clone();
@@ -615,13 +662,12 @@ impl BuildCommand {
             if ctx.bundler_options.transform_only {
                 this_transpiler.options.import_path_format = options::ImportPathFormat::Relative;
                 this_transpiler.options.allow_runtime = false;
-                this_transpiler.resolver.opts.allow_runtime = false;
 
                 // TODO: refactor this .transform function
-                let result = this_transpiler.transform(ctx.log, ctx.args.clone())?;
+                let result = this_transpiler.transform(ctx.args.clone())?;
 
-                if log_ref.has_errors() {
-                    log_ref.print(Output::error_writer())?;
+                if log.has_errors() {
+                    log.print(Output::error_writer())?;
 
                     if !result.errors.is_empty() || result.output_files.is_empty() {
                         Output::flush();
@@ -646,8 +692,7 @@ impl BuildCommand {
             }
 
             // Stack-owned Mini event loop so its tasks/concurrent_tasks queues
-            // drop at scope exit; the arena bulk-free skips Drop. Outlives the
-            // BACKREF passed to `generate_from_cli`.
+            // drop at scope exit; the arena bulk-free skips Drop.
             let event_loop = bun_event_loop::AnyEventLoop::init();
 
             if ctx.debug.hot_reload == HotReload::Watch {
@@ -655,21 +700,27 @@ impl BuildCommand {
                     bun_jsc::hot_reloader::enable_hot_module_reloading_for_bundler(this_transpiler);
             }
 
+            let analyze = fetcher.map(|it| {
+                let ctx = &mut *ctx;
+                move |result: &mut bundle_v2::DependenciesScannerResult<'_, '_>| {
+                    (it.analyze)(ctx, result)
+                }
+            });
             let build_result = match BundleV2::generate_from_cli(
                 this_transpiler,
                 arena,
-                Some(core::ptr::NonNull::from(&event_loop)),
+                &event_loop,
                 &mut reachable_file_count,
                 &mut minify_duration,
                 &mut input_code_length,
-                fetcher,
+                analyze,
             ) {
                 Ok(r) => r,
                 Err(err) => {
-                    if !log_ref.msgs.is_empty() {
-                        log_ref.print(Output::error_writer())?;
+                    if !log.msgs.is_empty() {
+                        log.print(Output::error_writer())?;
                     } else {
-                        write!(Output::error_writer(), "error: {}", err.name())?;
+                        write!(Output::error_writer(), "error: {}", err.name());
                     }
 
                     Output::flush();
@@ -768,20 +819,19 @@ impl BuildCommand {
             }
         }
 
+        let mut already_in_outdir = Vec::new();
         if ctx.bundler_options.dts {
-            if let Err(error) = super::compile_command::add_declaration_files(
+            already_in_outdir = super::compile_command::add_declaration_files(
                 crate::cli::check_command::take_declaration_files(),
                 src_root_dir,
-                !ctx.bundler_options.transform_only,
+                Some(&ctx.bundler_options.outdir),
+                (!ctx.bundler_options.transform_only).then_some(ctx.bundler_options.output_format),
+                ctx.bundler_options.library,
+                log,
                 &mut output_files,
-            ) {
-                let mut message = Vec::new();
-                error.write_message(&mut message);
-                Output::err_generic("{}", (bstr::BStr::new(&message),));
-                exit_or_watch(1, ctx.debug.hot_reload == HotReload::Watch);
-            }
+            );
             if let Some(option) = skips_typed_files_for {
-                crate::cli::check_command::warn_about_skipped_typed_files(option, log_ref);
+                crate::cli::check_command::warn_about_skipped_typed_files(option, log);
             }
         }
 
@@ -790,6 +840,7 @@ impl BuildCommand {
             let request = super::compile_command::TypedOutputs {
                 working_directory: bun_resolver::fs::FileSystem::get().top_level_dir(),
                 outdir: &ctx.bundler_options.outdir,
+                writes_to_outdir: true,
                 tsconfig: ctx.args.tsconfig_override.as_deref(),
                 conditions: &ctx.args.conditions,
                 loaders: &opt_loaders,
@@ -797,7 +848,7 @@ impl BuildCommand {
                 writes_package_json: ctx.bundler_options.library,
             };
             compiler_options =
-                super::compile_command::add_typed_files(&request, log_ref, &mut output_files);
+                super::compile_command::add_typed_files(&request, log, &mut output_files);
         }
 
         if ctx.bundler_options.library {
@@ -805,7 +856,8 @@ impl BuildCommand {
                 ctx,
                 src_root_dir,
                 &compiler_options,
-                log_ref,
+                &already_in_outdir,
+                log,
                 &mut output_files,
             );
         }
@@ -826,7 +878,10 @@ impl BuildCommand {
                 // https://github.com/oven-sh/bun/issues/8697
                 ctx.bundler_options.compile
                     || (output_files.len() == 1
-                        && matches!(output_files[0].value, options::OutputFileValue::Buffer { .. }));
+                        && matches!(
+                            output_files[0].value,
+                            options::OutputFileValue::Buffer { .. } | options::OutputFileValue::Copy
+                        ));
 
             if output_dir.is_empty() && !outfile.is_empty() && will_be_one_file {
                 output_dir = bun_paths::dirname(outfile).unwrap_or(b".");
@@ -842,8 +897,12 @@ impl BuildCommand {
                     && ctx.bundler_options.outdir.is_empty()
                 {
                     // if --no-bundle is passed, it won't have an output dir
-                    if let options::OutputFileValue::Buffer { bytes } = &output_files[0].value {
-                        writer.write_all(bytes)?;
+                    match &output_files[0].value {
+                        options::OutputFileValue::Buffer { bytes } => writer.write_all(bytes),
+                        options::OutputFileValue::Copy => writer.write_all(
+                            &bun_sys::File::read_from(Fd::cwd(), &output_files[0].src_path)?,
+                        ),
+                        options::OutputFileValue::Saved(_) | options::OutputFileValue::Noop => {}
                     }
                     Output::flush();
                     break 'dump;
@@ -898,6 +957,7 @@ impl BuildCommand {
 
                 Output::flush();
 
+                let compile_target = &ctx.bundler_options.compile_target;
                 let is_cross_compile = !compile_target.is_default();
 
                 outfile = compile_outfile(outfile);
@@ -930,7 +990,7 @@ impl BuildCommand {
                     );
                     if let Err(failure) = checked {
                         super::compile_command::exit_with_failure(
-                            log_ref,
+                            log,
                             super::compile_command::RequestOrigin::CompileCommand,
                             compile_target,
                             &failure,
@@ -969,7 +1029,7 @@ impl BuildCommand {
                 ) {
                     Ok(plan) => plan,
                     Err(failure) => super::compile_command::exit_with_failure(
-                        log_ref,
+                        log,
                         super::compile_command::RequestOrigin::BuildFlag,
                         compile_target,
                         &failure,
@@ -1127,7 +1187,7 @@ impl BuildCommand {
                 break 'dump;
             }
 
-            if log_ref.errors == 0 {
+            if log.errors.get() == 0 {
                 if opt_transform_only {
                     bun_core::prettyln!(
                         "<green>Transpiled file in {}ms<r>",
@@ -1154,6 +1214,13 @@ impl BuildCommand {
                 )));
             }
 
+            if let Err(err) =
+                bun_bundler::output_file::buffer_overwritten_sources(output_files, root_dir.fd)
+            {
+                Output::err(err, "failed to read an entry point", ());
+                exit_or_watch(1, ctx.debug.hot_reload == HotReload::Watch);
+            }
+
             for f in output_files.iter() {
                 use bun_io::Write as _;
 
@@ -1176,48 +1243,50 @@ impl BuildCommand {
                 writer.splat_byte_all(b' ', 2)?;
 
                 if Output::enable_ansi_colors_stdout() {
-                    writer.write_all(&Output::pretty_fmt::<true>(match f.output_kind {
-                        options::OutputKind::EntryPoint => "<blue>",
-                        options::OutputKind::Chunk => "<cyan>",
-                        options::OutputKind::Asset
-                            if super::compile_command::is_declaration_file(f) =>
-                        {
-                            "<d>"
+                    let color = match f.output_kind {
+                        options::OutputKind::EntryPoint => bun_core::pretty_fmt!("<blue>", true),
+                        options::OutputKind::Chunk => bun_core::pretty_fmt!("<cyan>", true),
+                        options::OutputKind::Declaration | options::OutputKind::AotSource => {
+                            bun_core::pretty_fmt!("<d>", true)
                         }
-                        options::OutputKind::Asset if super::compile_command::is_typed_file(f) => {
-                            "<d>"
-                        }
-                        options::OutputKind::Asset => "<magenta>",
-                        options::OutputKind::Sourcemap => "<d>",
-                        options::OutputKind::Bytecode => "<d>",
+                        options::OutputKind::Asset => bun_core::pretty_fmt!("<magenta>", true),
+                        options::OutputKind::Sourcemap => bun_core::pretty_fmt!("<d>", true),
+                        options::OutputKind::Bytecode => bun_core::pretty_fmt!("<d>", true),
                         options::OutputKind::ModuleInfo
                         | options::OutputKind::BuiltinBytecode
                         | options::OutputKind::BytecodeStringTable
                         | options::OutputKind::BytecodePayload
                         | options::OutputKind::ModuleInfoStringTable
-                        | options::OutputKind::PrelinkedModuleGraph => "<d>",
+                        | options::OutputKind::PrelinkedModuleGraph => {
+                            bun_core::pretty_fmt!("<d>", true)
+                        }
                         options::OutputKind::MetafileJson
-                        | options::OutputKind::MetafileMarkdown => "<green>",
-                    }))?;
+                        | options::OutputKind::MetafileMarkdown => {
+                            bun_core::pretty_fmt!("<green>", true)
+                        }
+                    };
+                    writer.write_all(color.as_bytes());
                 }
 
-                writer.write_all(rel_path)?;
+                writer.write_all(rel_path);
                 if Output::enable_ansi_colors_stdout() {
                     // highlight big files
                     let warn_threshold: usize = match f.output_kind {
                         options::OutputKind::EntryPoint | options::OutputKind::Chunk => 128 * 1024,
-                        options::OutputKind::Asset => 16 * 1024 * 1024,
+                        options::OutputKind::Asset
+                        | options::OutputKind::Declaration
+                        | options::OutputKind::AotSource => 16 * 1024 * 1024,
                         _ => usize::MAX,
                     };
                     if f.size > warn_threshold {
-                        writer.write_all(&Output::pretty_fmt::<true>("<yellow>"))?;
+                        writer.write_all(bun_core::pretty_fmt!("<yellow>", true).as_bytes());
                     } else {
-                        writer.write_all(b"\x1b[0m")?;
+                        writer.write_all(b"\x1b[0m");
                     }
                 }
 
                 writer.splat_byte_all(b' ', padding_count)?;
-                write!(writer, "{}  ", bun_fmt::size(f.size, Default::default()))?;
+                write!(writer, "{}  ", bun_fmt::size(f.size, Default::default()));
                 writer.splat_byte_all(
                     b' ',
                     size_padding
@@ -1228,7 +1297,7 @@ impl BuildCommand {
                 )?;
 
                 if Output::enable_ansi_colors_stdout() {
-                    writer.write_all(b"\x1b[2m")?;
+                    writer.write_all(b"\x1b[2m");
                 }
                 write!(
                     writer,
@@ -1236,14 +1305,8 @@ impl BuildCommand {
                     match f.output_kind {
                         options::OutputKind::EntryPoint => "entry point",
                         options::OutputKind::Chunk => "chunk",
-                        options::OutputKind::Asset
-                            if super::compile_command::is_declaration_file(f) =>
-                        {
-                            "declaration"
-                        }
-                        options::OutputKind::Asset if super::compile_command::is_typed_file(f) => {
-                            "aot source"
-                        }
+                        options::OutputKind::Declaration => "declaration",
+                        options::OutputKind::AotSource => "aot source",
                         options::OutputKind::Asset => "asset",
                         options::OutputKind::Sourcemap => "source map",
                         options::OutputKind::Bytecode => "bytecode",
@@ -1256,18 +1319,18 @@ impl BuildCommand {
                         options::OutputKind::MetafileJson => "metafile json",
                         options::OutputKind::MetafileMarkdown => "metafile markdown",
                     }
-                )?;
+                );
                 if Output::enable_ansi_colors_stdout() {
-                    writer.write_all(b"\x1b[0m")?;
+                    writer.write_all(b"\x1b[0m");
                 }
-                writer.write_all(b"\n")?;
+                writer.write_all(b"\n");
             }
 
             bun_core::prettyln!("\n");
             Output::flush();
         }
 
-        log_ref.print(Output::error_writer())?;
+        log.print(Output::error_writer())?;
         exit_or_watch(
             if had_err { 1 } else { 0 },
             ctx.debug.hot_reload == HotReload::Watch,
@@ -1345,21 +1408,19 @@ fn print_summary(
         // this isn't an exact size
         // we may inject sourcemaps or comments or import paths
         let delta: i64 = ((input_code_length as i128) - (output_size as i128)) as i64;
-        if delta > 1024 {
+        if let Ok(removed) = usize::try_from(delta)
+            && removed > 1024
+        {
             bun_core::prettyln!(
                 "  <green>minify<r>  -{} <d>(estimate)<r>",
-                bun_fmt::size(
-                    usize::try_from(delta).expect("int cast"),
-                    Default::default()
-                )
+                bun_fmt::size(removed, Default::default())
             );
-        } else if -delta > 1024 {
+        } else if let Ok(added) = usize::try_from(-delta)
+            && added > 1024
+        {
             bun_core::prettyln!(
                 "  <b>minify<r>   +{} <d>(estimate)<r>",
-                bun_fmt::size(
-                    usize::try_from(-delta).expect("int cast"),
-                    Default::default()
-                )
+                bun_fmt::size(added, Default::default())
             );
         } else {
             bun_core::prettyln!("  <b>minify<r>");
@@ -1405,7 +1466,7 @@ pub(crate) fn collect_compile_assets(
         if !f.output_kind.is_file_in_standalone_mode() {
             continue;
         }
-        let _ = seen.put(bun_paths::without_leading_dot_slash(&f.dest_path), ());
+        seen.put(bun_paths::without_leading_dot_slash(&f.dest_path), ());
     }
     let mut push =
         |out: &mut Vec<options::OutputFile>, asset: &[u8], dest: Vec<u8>, bytes: Vec<u8>| {
@@ -1417,7 +1478,7 @@ pub(crate) fn collect_compile_assets(
                     bun_fmt::quote(&dest),
                 ));
             }
-            let _ = seen.put(&dest, ());
+            seen.put(&dest, ());
             out.push(options::OutputFile {
                 loader: Loader::File,
                 input_loader: Loader::File,
@@ -1466,10 +1527,7 @@ pub(crate) fn collect_compile_assets(
                 Ok(d) => bun_sys::File::from_fd(d),
                 Err(e) => return fail(e.with_path(asset)),
             };
-            let mut walker = match bun_sys::walker_skippable::walk(dir.fd(), &[], &[]) {
-                Ok(w) => w,
-                Err(_) => bun_core::out_of_memory(),
-            };
+            let mut walker = bun_sys::walker_skippable::walk(dir.fd(), &[], &[]);
             walker.resolve_unknown_entry_types = true;
             loop {
                 let entry = match walker.next() {

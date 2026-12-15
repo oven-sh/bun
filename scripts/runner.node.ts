@@ -300,8 +300,8 @@ const buildsManyExecutables = (testPath: string) =>
     testPath.replaceAll("\\", "/"),
   );
 // Every test of the ahead-of-time compiler runs on every push, on x64 and on arm64. Two lanes share them, so that neither carries
-// all of it: Ubuntu runs the programs under test/aot/parallel and the test files that distroOfAotTest() names, which evens the two;
-// Debian runs the other test files. Nearly all that they cost is compiling,
+// all of it: Ubuntu runs the programs under test/aot/parallel and the test files that distroOfAotTest() names;
+// Debian runs the other test files. Their numbers of shards in .buildkite/ci.ts even the two. Nearly all that they cost is compiling,
 // and the compiler is deterministic. A test whose verdict hangs on what it makes of a program (listings, counts, pins, sizes,
 // reports, the errors of a build, the builds of frameworks and packages, what a program of the language alone prints) runs there
 // alone. What asks the system also runs on every lane with another system: musl, Windows, macOS. Debian and Ubuntu have one libc
@@ -2689,8 +2689,9 @@ async function spawnBunTest(
 
   const testArgs = ["test", ...args, `--timeout=${perTestTimeout}`, "--reporter=dots"];
   // A test holds the executables that it has built until it ends, and `bun test` has twenty tests under way. More of them than
-  // there are processors end no sooner: their executables only lie there together.
-  if (buildsManyExecutables(pathInTests)) testArgs.push(`--max-concurrency=${Math.min(20, availableParallelism())}`);
+  // there are processors end no sooner: their executables only lie there together. And macOS looks at new executables one at a
+  // time, so the files beside this one wait behind all that it starts.
+  if (waitsForChildProcesses(pathInTests)) testArgs.push(`--max-concurrency=${Math.min(20, availableParallelism())}`);
 
   // This will be set if a JUnit file is generated
   let junitFilePath: string | null = null;

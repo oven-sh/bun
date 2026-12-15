@@ -14,7 +14,7 @@ type Snippet = { code: string; stdout: string; env?: Record<string, string>; fil
 const snippets: Record<string, Snippet> = {
   "Bun.deepEquals with one argument": {
     code: `try { Bun.deepEquals(1); } catch (e) { console.log(e.constructor.name + ": " + e.message); }`,
-    stdout: "TypeError: Expected 2 values to compare",
+    stdout: "TypeError: Bun.deepEquals() expects 2 values to compare",
   },
   "process.umask with a rope string": {
     code: `const a = "0"; const b = "22"; const old = process.umask(a + b); process.umask(old); console.log(typeof old);`,

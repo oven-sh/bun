@@ -1,20 +1,21 @@
+use bun_sort::SortByNumber;
 use std::cell::RefCell;
 use std::rc::Rc;
 
 use bun_sema::atom::{Atom, Interner, known};
 use bun_sema::fold::Constant;
 use bun_sema::hir::{
-    BinOp, Call, CallId, Chain, ClassId, ExprId, ExprKind, File, Flags, FnBody, FnId, FnKind,
-    IdList, ImportId, ImportedName, MemberKind, PatId, PatKind, PropKey, PropKind, StmtId,
-    StmtKind, UnOp, VarKind,
+    BinOp, Call, CallId, Chain, ClassId, EvaluatingKind, ExprId, ExprKind, File, Flags, FnBody,
+    FnId, FnKind, IdList, ImportId, ImportedName, MemberKind, PatId, PatKind, PropKey, PropKind,
+    StmtId, StmtKind, UnOp, VarKind,
 };
 use bun_sema::resolve::parent_directory;
 use bun_sema_driver::host::from_argument;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::strings;
-use super::values::{EnvironmentId, Global, Matcher, Object, ObjectId, Value};
-use super::{CodeBeside, EvaluatingCall, EvaluatingKind};
+use super::values::{EnvironmentId, Global, Matcher, Object, ObjectId, ObjectKind, Value};
+use super::{CodeBeside, EvaluatingCall};
 
 const ALLOWANCE: u32 = 1 << 18;
 pub(super) const TEXT_PER_SOURCE: usize = 8;
@@ -317,7 +318,7 @@ impl<'a, 's> Evaluator<'a, 's> {
         let hir = self.hir;
         let methods = self.evaluating_methods.iter();
         let mut constructors: Vec<FnId> = methods.map(|it| it.0).collect();
-        constructors.sort_unstable_by_key(|it| it.0);
+        constructors.sort_by_number(|it| it.0);
         constructors.dedup();
         if constructors.is_empty() {
             return;
@@ -479,7 +480,8 @@ impl<'a, 's> Evaluator<'a, 's> {
         match value {
             Value::Object(id) => {
                 let object = &self.objects[id.0];
-                (object.is_array && !object.is_open).then(|| object.elements.clone())
+                (object.kind == ObjectKind::Array && !object.is_open)
+                    .then(|| object.elements.clone())
             }
             Value::String(text) if text.is_ascii() => {
                 Some(text.chunks(1).map(Value::string).collect())
@@ -763,7 +765,7 @@ impl<'a, 's> Evaluator<'a, 's> {
             return Value::Unknown;
         }
         let is_instance = match &receiver {
-            Value::Object(id) => self.objects[id.0].constructor.is_some(),
+            Value::Object(id) => matches!(self.objects[id.0].kind, ObjectKind::Instance(_)),
             _ => false,
         };
         if !args.is_empty() && !is_instance && !args.iter().any(Value::is_known) {
@@ -1537,7 +1539,7 @@ impl<'a, 's> Evaluator<'a, 's> {
     fn source_of(&mut self, function: FnId) -> Option<Rc<[u8]>> {
         let hir = self.hir;
         let end = *self.ends.get(&function)?;
-        let source = match hir.is_js {
+        let source = match hir.is_js() {
             true => hir
                 .text
                 .get(hir[function].text_start as usize..end as usize)?,
@@ -1574,11 +1576,11 @@ impl<'a, 's> Evaluator<'a, 's> {
         match object {
             Value::Object(id) => {
                 let object = &self.objects[id.0];
-                match (object.get(key), object.constructor, object.parent) {
-                    (Value::Undefined, Some(constructor), _) => {
+                match (object.get(key), object.kind, object.parent) {
+                    (Value::Undefined, ObjectKind::Instance(constructor), _) => {
                         self.property_of_prototype(constructor, key)
                     }
-                    (Value::Undefined, None, Some(parent)) if parent.0 < id.0 => {
+                    (Value::Undefined, _, Some(parent)) if parent.0 < id.0 => {
                         self.property(&Value::Object(parent), key)
                     }
                     (value, ..) => value,
@@ -2028,7 +2030,7 @@ impl<'a, 's> Evaluator<'a, 's> {
     fn call_method(&mut self, receiver: &Value, name: &[u8], args: &[Value]) -> Value {
         match receiver {
             Value::String(text) => self.call_string_method(text, name, args),
-            Value::Object(id) if self.objects[id.0].is_array => {
+            Value::Object(id) if self.objects[id.0].kind == ObjectKind::Array => {
                 self.call_array_method(*id, name, args)
             }
             Value::Matcher(matcher) if name == b"test" => match args {
@@ -2073,7 +2075,9 @@ impl<'a, 's> Evaluator<'a, 's> {
             }
             Value::Global(Global::Object) => self.call_static_of_object(name, args),
             Value::Global(Global::Array) if name == b"isArray" => match args.first() {
-                Some(Value::Object(id)) => Value::Boolean(self.objects[id.0].is_array),
+                Some(Value::Object(id)) => {
+                    Value::Boolean(self.objects[id.0].kind == ObjectKind::Array)
+                }
                 Some(Value::Unknown) => Value::Unknown,
                 _ => Value::Boolean(false),
             },
@@ -2247,7 +2251,9 @@ impl<'a, 's> Evaluator<'a, 's> {
                 for arg in args {
                     match (arg, self.elements_of(arg)) {
                         (Value::Object(_), Some(more)) => all.extend(more),
-                        (Value::Object(id), None) if !self.objects[id.0].is_array => {
+                        (Value::Object(id), None)
+                            if self.objects[id.0].kind != ObjectKind::Array =>
+                        {
                             all.push(arg.clone())
                         }
                         (Value::Unknown | Value::Object(_), _) => return Value::Unknown,

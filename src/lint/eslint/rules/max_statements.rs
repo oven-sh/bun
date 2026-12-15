@@ -34,10 +34,10 @@ impl MaxStatements {
     #[inline(never)]
     fn report<'a>(func: Func<'a>, count: usize, max: usize, cx: &Cx<'a, Self>) {
         // oxlint reports the whole function, and only uses the function's own name.
-        let (name, report_span) = match (cx.language().is_oxlint, func.name()) {
-            (true, Some(name)) => ([&b"function `"[..], name.bytes(), b"`"].concat(), func.estree_span()),
-            (true, None) => (b"function".to_vec(), func.estree_span()),
-            (false, _) => {
+        let (name, report_span) = match (cx.language().tool(), func.name()) {
+            (Tool::Oxlint, Some(name)) => ([&b"function `"[..], name.bytes(), b"`"].concat(), func.estree_span()),
+            (Tool::Oxlint, None) => (b"function".to_vec(), func.estree_span()),
+            (Tool::Eslint, _) => {
                 let name = ast_utils::get_function_name_with_kind(func);
                 // Before ESLint 10, the report covers the whole function.
                 let report_span = match cx.language().eslint_major < 10 {
@@ -99,9 +99,10 @@ impl Rule for MaxStatements {
         if !ast_utils::is_function_with_body(func) {
             return;
         }
-        let is_oxlint = cx.language().is_oxlint;
+        let tool = cx.language().tool();
         // For oxlint, code inside a class isn't at the top level either.
-        let encloses = |it: Node<'a>| matches!(it, Node::Func(_)) || is_oxlint && matches!(it, Node::Class(_));
+        let encloses =
+            |it: Node<'a>| matches!(it, Node::Func(_)) || tool == Tool::Oxlint && matches!(it, Node::Class(_));
         let is_top_level = self.ignore_top_level_functions
             && cx.state.enclosed.find(Node::Func(func), |_, it| encloses(it).then_some(())).is_none();
         if is_top_level {
@@ -113,9 +114,9 @@ impl Rule for MaxStatements {
         let in_blocks = cx.state.in_blocks.get(func.id().idx()).map_or(0, |it| *it as usize);
         let body = func.body_statements();
         // oxlint doesn't count directives.
-        let directives = match is_oxlint {
-            true => body.map_or(0, |it| it.iter().take_while(|it| it.directive().is_some()).count()),
-            false => 0,
+        let directives = match tool {
+            Tool::Oxlint => body.map_or(0, |it| it.iter().take_while(|it| it.directive().is_some()).count()),
+            Tool::Eslint => 0,
         };
         let count = body.map_or(0, List::len) - directives + in_blocks;
         if count <= max {
@@ -133,7 +134,7 @@ impl Rule for MaxStatements {
             return;
         };
         // oxlint counts the functions that have too many statements instead.
-        let count = if cx.language().is_oxlint { cx.state.exceeding.len() } else { cx.state.count };
+        let count = if cx.language().is_oxlint() { cx.state.exceeding.len() } else { cx.state.count };
         if count == 1 {
             return;
         }

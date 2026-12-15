@@ -6,7 +6,6 @@ use bun_jsc::{JSGlobalObject, JSUint8Array, JSValue, JsResult};
 use bun_simdutf_sys::simdutf;
 
 use crate::webcore::sink::ReadableSinkController;
-use crate::webcore::streams;
 
 bun_output::declare_scope!(TextEncoderStreamEncoder, visible);
 
@@ -143,7 +142,7 @@ impl TextEncoderStreamEncoder {
                     let converted = strings::utf16_codepoint_with_fffd(&[lead, maybe_trail]);
                     // shouldn't fail because `u16_is_trail` is true and `pending_lead_surrogate` is always
                     // a valid lead.
-                    debug_assert!(!converted.fail);
+                    debug_assert!(!converted.failed());
 
                     let sequence = strings::wtf8_sequence(converted.code_point);
 
@@ -285,14 +284,10 @@ pub(crate) extern "C" fn TextEncoderStreamEncoder__encodeIntoSink(
         return JSValue::UNDEFINED;
     }
     // The sink copies what it needs.
-    let handle = controller.sink_handle();
-    if handle.is_none() {
+    let Some(wrote) = controller.write_transformed(global, &buf) else {
         this.scratch.replace(buf);
         return JSValue::UNDEFINED;
-    }
-    let wrote = handle
-        .write(&streams::Result::Temporary(&buf))
-        .to_js(&global.js_thread_of_caller());
+    };
     if buf.capacity() <= SCRATCH_CAP {
         this.scratch.replace(buf);
     }
@@ -310,11 +305,7 @@ pub(crate) extern "C" fn TextEncoderStreamEncoder__flushIntoSink(
         return JSValue::UNDEFINED;
     }
     const REPLACEMENT: [u8; 3] = [0xef, 0xbf, 0xbd];
-    let handle = controller.sink_handle();
-    if handle.is_none() {
-        return JSValue::UNDEFINED;
-    }
-    handle
-        .write(&streams::Result::Temporary(&REPLACEMENT))
-        .to_js(&global.js_thread_of_caller())
+    controller
+        .write_transformed(global, &REPLACEMENT)
+        .unwrap_or(JSValue::UNDEFINED)
 }

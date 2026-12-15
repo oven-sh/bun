@@ -4,8 +4,7 @@ use core::marker::PhantomData;
 
 use bstr::BStr;
 
-use bun_alloc::AllocError;
-use bun_collections::{ArrayHashMap, MultiArrayList};
+use bun_collections::{ArrayHashMap, IdSlice, MultiArrayList};
 use bun_semver::String as SemverString;
 use bun_wyhash::Wyhash;
 
@@ -53,12 +52,6 @@ impl<T> Eq for NewId<T> {}
 impl<T> core::hash::Hash for NewId<T> {
     fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
         self.0.hash(state);
-    }
-}
-impl<T> Default for NewId<T> {
-    // Pick the sentinel so accidental use trips the debug_assert in `get()`.
-    fn default() -> Self {
-        Self::INVALID
     }
 }
 impl<T> fmt::Debug for NewId<T> {
@@ -133,7 +126,7 @@ impl Store {
             if parent_id == maybe_parent_id {
                 return true;
             }
-            let _ = parent_dedupe.put(parent_id, ()); // OOM-only Result
+            parent_dedupe.put(parent_id, ());
         }
 
         len = parent_dedupe.len();
@@ -147,7 +140,7 @@ impl Store {
                 if parent_id == maybe_parent_id {
                     return true;
                 }
-                let _ = parent_dedupe.put(parent_id, ()); // OOM-only Result
+                parent_dedupe.put(parent_id, ());
                 len = parent_dedupe.len();
             }
             i += 1;
@@ -190,11 +183,11 @@ impl<T> Default for OrderedArraySet<T> {
 impl<T> OrderedArraySet<T> {
     const EMPTY: Self = Self { list: Vec::new() };
 
-    pub(crate) fn init_capacity(n: usize) -> Result<Self, AllocError> {
+    pub(crate) fn init_capacity(n: usize) -> Self {
         // allocator param dropped — global mimalloc
-        Ok(Self {
+        Self {
             list: Vec::with_capacity(n),
-        })
+        }
     }
 
     // `deinit` → handled by `Drop` on `Vec<T>`; nothing to write.
@@ -224,17 +217,12 @@ impl<T: Copy> OrderedArraySet<T> {
         true
     }
 
-    pub(crate) fn insert(
-        &mut self,
-        new: T,
-        ctx: &impl OrderedArraySetCtx<T>,
-    ) -> Result<(), AllocError> {
+    pub(crate) fn insert(&mut self, new: T, ctx: &impl OrderedArraySetCtx<T>) {
         // allocator param dropped — global mimalloc
         let found = (self.list).binary_search_by(|&existing| ctx.order(existing, new));
         if let Err(i) = found {
             self.list.insert(i, new);
         }
-        Ok(())
     }
 }
 
@@ -324,7 +312,7 @@ pub mod entry {
     /// Longer resolutions become `<leading bytes>+<16 hex wyhash of the whole text>`, `MAX_RESOLUTION_LEN` bytes at most.
     const CUT_RESOLUTION_LEN: usize = MAX_RESOLUTION_LEN - "+".len() - 16;
 
-    /// The first `MAX_RESOLUTION_LEN` bytes written, plus the length and hash of all of them.
+    /// The first `MAX_RESOLUTION_LEN` bytes written, the length of all of them, and their hash if they are more.
     struct ResolutionSink {
         buf: [u8; MAX_RESOLUTION_LEN],
         len: usize,
@@ -334,12 +322,17 @@ pub mod entry {
     impl fmt::Write for ResolutionSink {
         fn write_str(&mut self, s: &str) -> fmt::Result {
             let bytes = s.as_bytes();
+            if self.len + bytes.len() > MAX_RESOLUTION_LEN {
+                if let Some(kept) = self.buf.get(..self.len) {
+                    self.hasher.update(kept);
+                }
+                self.hasher.update(bytes);
+            }
             if let Some(room) = self.buf.get_mut(self.len..) {
                 let n = bytes.len().min(room.len());
                 room[..n].copy_from_slice(&bytes[..n]);
             }
             self.len += bytes.len();
-            self.hasher.update(bytes);
             Ok(())
         }
     }
@@ -378,8 +371,8 @@ pub mod entry {
             let pkg_name = self.name;
             let pkg_res = self.resolution;
 
-            match pkg_res.tag {
-                crate::resolution::Tag::Root => {
+            match pkg_res.kind() {
+                crate::resolution::Kind::Root => {
                     if pkg_name.is_empty() {
                         write!(
                             f,
@@ -392,8 +385,7 @@ pub mod entry {
                         write!(f, "{}@root", pkg_name.fmt_store_path(string_buf))
                     }
                 }
-                crate::resolution::Tag::Folder => {
-                    let folder = *pkg_res.folder();
+                crate::resolution::Kind::Folder(folder) => {
                     write!(f, "{}@", pkg_name.fmt_store_path(string_buf))?;
                     write_resolution(
                         f,
@@ -434,8 +426,8 @@ pub mod entry {
                 f,
                 "{}",
                 fmt_store_key(
-                    pkgs.items_name()[pkg_id as usize],
-                    &pkgs.items_resolution()[pkg_id as usize],
+                    pkgs.items_name()[pkg_id],
+                    &pkgs.items_resolution()[pkg_id],
                     self.lockfile.buffers.string_bytes.as_slice(),
                 )
             )?;
@@ -497,7 +489,7 @@ pub mod entry {
 
     pub(crate) struct DependenciesOrderedArraySetCtx<'a> {
         pub string_buf: &'a [u8],
-        pub dependencies: &'a [Dependency],
+        pub dependencies: &'a IdSlice<DependencyID, Dependency>,
     }
 
     impl<'a> OrderedArraySetCtx<DependenciesItem> for DependenciesOrderedArraySetCtx<'a> {
@@ -507,16 +499,16 @@ pub mod entry {
             }
 
             let dependencies = self.dependencies;
-            let l_dep = &dependencies[l_item.dep_id as usize];
-            let r_dep = &dependencies[r_item.dep_id as usize];
+            let l_dep = &dependencies[l_item.dep_id];
+            let r_dep = &dependencies[r_item.dep_id];
 
             l_dep.name_hash == r_dep.name_hash
         }
 
         fn order(&self, l: DependenciesItem, r: DependenciesItem) -> Ordering {
             let dependencies = self.dependencies;
-            let l_dep = &dependencies[l.dep_id as usize];
-            let r_dep = &dependencies[r.dep_id as usize];
+            let l_dep = &dependencies[l.dep_id];
+            let r_dep = &dependencies[r.dep_id];
 
             if l.entry_id == r.entry_id && l_dep.name_hash == r_dep.name_hash {
                 return Ordering::Equal;
@@ -590,7 +582,7 @@ pub mod node {
         fn default() -> Self {
             Self {
                 dep_id: INVALID_DEPENDENCY_ID,
-                pkg_id: 0,
+                pkg_id: PackageID::ROOT,
                 parent_id: Id::INVALID,
                 dependencies: Vec::new(),
                 peers: Peers::EMPTY,
@@ -608,7 +600,7 @@ pub mod node {
 
     pub(crate) struct TransitivePeerOrderedArraySetCtx<'a> {
         pub(crate) string_buf: &'a [u8],
-        pub(crate) pkg_names: &'a [SemverString],
+        pub(crate) pkg_names: &'a IdSlice<PackageID, SemverString>,
     }
 
     impl<'a> OrderedArraySetCtx<TransitivePeer> for TransitivePeerOrderedArraySetCtx<'a> {
@@ -626,8 +618,8 @@ pub mod node {
 
             let string_buf = self.string_buf;
             let pkg_names = self.pkg_names;
-            let l_pkg_name = pkg_names[l_pkg_id as usize];
-            let r_pkg_name = pkg_names[r_pkg_id as usize];
+            let l_pkg_name = pkg_names[l_pkg_id];
+            let r_pkg_name = pkg_names[r_pkg_id];
 
             l_pkg_name.order(r_pkg_name, string_buf, string_buf)
         }

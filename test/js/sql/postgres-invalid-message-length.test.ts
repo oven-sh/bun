@@ -15,9 +15,6 @@ import { SQL } from "bun";
 import { afterAll, expect, test } from "bun:test";
 import { listeningServer, pgAuthenticationOk, pgCString, pgRaw, pgReadyForQuery } from "./wire-frames";
 
-// connectionTimeout (seconds) bounds the connect-retry budget; keep it short
-// in tests that expect the failure to surface.
-
 // One mock server for the file; each test sets `current` before connecting and
 // the accept handler latches it per connection. A per-test server flaked on
 // Windows CI with ERR_POSTGRES_CONNECTION_REFUSED (loopback SYN not retransmitted).
@@ -44,7 +41,7 @@ afterAll(() => new Promise<void>(r => server.close(() => r())));
  */
 async function connectError(frames: Buffer[]): Promise<any> {
   current = { atStartup: frames };
-  const db = new SQL({ url: `postgres://postgres@127.0.0.1:${port}/postgres`, max: 1, connectionTimeout: 1 });
+  const db = new SQL({ url: `postgres://postgres@127.0.0.1:${port}/postgres`, max: 1 });
   try {
     await db.connect();
     throw new Error("expected connect() to reject");
@@ -62,7 +59,7 @@ async function connectError(frames: Buffer[]): Promise<any> {
  */
 async function queryError(frames: Buffer[]): Promise<any> {
   current = { atStartup: [pgReadyForQuery()], atQuery: frames };
-  const db = new SQL({ url: `postgres://postgres@127.0.0.1:${port}/postgres`, max: 1, connectionTimeout: 1 });
+  const db = new SQL({ url: `postgres://postgres@127.0.0.1:${port}/postgres`, max: 1 });
   try {
     await db`select x`.simple();
     throw new Error("expected the query to reject");
@@ -122,7 +119,7 @@ test("postgres: ReadyForQuery with no body is a protocol error", async () => {
 
 test("postgres: ReadyForQuery before AuthenticationOk rejects the connection instead of marking it ready", async () => {
   current = { atStartup: [pgReadyForQuery()], authenticationOk: false };
-  const db = new SQL({ url: `postgres://postgres@127.0.0.1:${port}/postgres`, max: 1, connectionTimeout: 1 });
+  const db = new SQL({ url: `postgres://postgres@127.0.0.1:${port}/postgres`, max: 1 });
   try {
     let err: any;
     try {

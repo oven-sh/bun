@@ -1,13 +1,12 @@
 import { expect } from "bun:test";
 import { bunEnv, bunExe, tmpdirSync } from "harness";
 import { join } from "path";
+import { npmAtOneMoment } from "../../../../_util/npm-at-one-moment";
 
 const cwd = tmpdirSync();
 console.log([0, cwd]);
 
-// While a package is being published, the registry lists versions whose tarball or dependencies it doesn't serve yet.
-await Bun.write(join(cwd, ".bunfig.toml"), `[install]\nminimumReleaseAge = "1d"\n`);
-const env = { ...bunEnv, XDG_CONFIG_HOME: cwd };
+const env = { ...bunEnv, ...npmAtOneMoment() };
 
 let proc = Bun.spawn({
   // Pinned: rsbuild 2.0.x bundles mimalloc v3 inside @rspack/binding-win32-arm64-msvc.

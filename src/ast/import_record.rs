@@ -112,6 +112,16 @@ bitflags::bitflags! {
 
         /// The resolver made the import external. A module of the bundle can have the same path: it is not that module.
         const IS_EXTERNAL = 1 << 21;
+
+        /// `require()` of an ES module that has an export named "module.exports":
+        /// the call returns that export and not the namespace.
+        const RETURNS_MODULE_EXPORTS = 1 << 22;
+
+        /// Dev server: a stylesheet failed, and `path` got its path in place of the specifier.
+        const HAS_PATH_OF_FAILED_STYLESHEET = 1 << 23;
+
+        /// A page's `<link as="worker">`. If the file is bundled in a function, the page doesn't call it.
+        const IS_PRELOADED_WORKER = 1 << 24;
     }
 }
 

@@ -40,6 +40,7 @@ pub struct Span {
     pub start: u32,
     pub end: u32,
 }
+bun_sort::number_key! { Span: (FileId, u32, u32), |it| (it.file, it.start, it.end); }
 
 impl Span {
     pub fn of_node(hir: &File<'_>, file: FileId, node: NodeData) -> Span {
@@ -210,12 +211,12 @@ impl LoadMessages {
 
     pub(crate) fn hand_on_to(&self, heard: &LoadMessages) {
         let LoadMessageLists {
-            mut log,
+            log,
             mut internal_errors,
         } = std::mem::take(&mut *self.lists.lock());
         let mut heard = heard.lists.lock();
-        if !log.msgs.is_empty() || log.warnings != 0 || log.errors != 0 {
-            log.append_to(&mut heard.log);
+        if !log.msgs.is_empty() || log.warnings.get() != 0 || log.errors.get() != 0 {
+            log.append_to(&heard.log);
         }
         heard.internal_errors.append(&mut internal_errors);
     }
@@ -223,13 +224,13 @@ impl LoadMessages {
     pub(crate) fn with_log<R>(&self, call: impl FnOnce(&mut Log) -> R) -> R {
         let mut log = Log::init();
         let result = call(&mut log);
-        self.say(&mut log);
+        self.say(&log);
         result
     }
 
-    pub(crate) fn say(&self, log: &mut Log) {
-        if !log.msgs.is_empty() || log.warnings != 0 || log.errors != 0 {
-            log.append_to(&mut self.lists.lock().log);
+    pub(crate) fn say(&self, log: &Log) {
+        if !log.msgs.is_empty() || log.warnings.get() != 0 || log.errors.get() != 0 {
+            log.append_to(&self.lists.lock().log);
         }
     }
 }
@@ -306,6 +307,8 @@ pub(crate) fn new_driver_diagnostic(
         source_line: 0,
         related: Vec::new(),
         project: 0,
+        external_source: Box::default(),
+        found_at: None,
         class: COMPILER_DIAGNOSTIC_CLASS,
         subject: DiagnosticSubject::None,
         file: None,

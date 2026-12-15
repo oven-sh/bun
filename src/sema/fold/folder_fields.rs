@@ -8,6 +8,7 @@ use crate::hir::{
     StmtKind, UnOp,
 };
 use crate::util::FxHashMap;
+use bun_sort::SortByNumber;
 use smallvec::SmallVec;
 use std::cell::{OnceCell, RefCell};
 
@@ -215,7 +216,7 @@ impl Folder<'_, '_> {
                     Binding::CommonJs(_) | Binding::Arguments(_) | Binding::Free => None,
                 })
                 .collect();
-            names.sort_unstable_by_key(|it| (it.0.0, it.1.0));
+            names.sort_numbers();
             names
         });
         let start = names.partition_point(|it| it.0.0 < variable.0);

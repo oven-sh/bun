@@ -1342,7 +1342,8 @@ declare module "bun" {
      * contain (U+0000, other C0 controls except tab/newline/carriage return,
      * U+FFFE, U+FFFF, unpaired surrogates); for `--` inside a comment or `?>`
      * inside processing-instruction data; for an array at the root or inside
-     * another array; and for circular structures.
+     * another array; for anything but whitespace in the first 10 characters
+     * of a `space` string; and for circular structures.
      *
      * Strings, numbers, booleans and bigints become text via `String()`, a
      * `Date` its ISO string; `null` becomes an empty element (or leaves an
@@ -1360,8 +1361,10 @@ declare module "bun" {
      * @param replacer Reserved; must be `undefined` or `null`
      * @param space Indentation for element-only content, as in `JSON.stringify`:
      * a number of spaces (at most 10) or a string (its first 10 characters).
-     * An element with any text child is written on one line so character data
-     * is unchanged.
+     * Those characters are written between elements as is, so they can only
+     * be XML whitespace (space, tab, newline, carriage return); anything else
+     * throws. An element with any text child is written on one line so
+     * character data is unchanged.
      * @returns The XML, or `undefined` if `value` is `undefined`, a function, or a symbol
      *
      * @example
@@ -2591,24 +2594,144 @@ declare module "bun" {
          * situations, but it lacks support for mDNS (`*.local`,
          * `*.localhost` domains) along with some other advanced features. If
          * you run into issues using `c-ares`, try `system`. If the
-         * hostname ends with `.local` or `.localhost`, Bun automatically
-         * uses `system` instead of `c-ares`.
+         * hostname ends with `.local` or `.localhost`, or the system's
+         * configuration names no name server, Bun automatically uses
+         * `system` instead of `c-ares`.
          *
          * [`getaddrinfo`](https://man7.org/linux/man-pages/man3/getaddrinfo.3.html)
          * is the POSIX standard function for blocking DNS resolution. Bun runs
-         * it in Bun's thread pool, which is limited to `cpus / 2`, so many
-         * concurrent DNS lookups can pause other concurrent IO until the
-         * lookups finish.
+         * it on a limited number of threads of its own, so slow lookups can
+         * hold up other lookups, but not other I/O.
          *
          * On macOS, `"getaddrinfo"` shouldn't be necessary because
          * `"system"` uses the same API underneath (except non-blocking).
          *
-         * On Windows, `GetAddrInfoW` runs in the same thread pool. It is used by
+         * On Windows, `GetAddrInfoW` runs on the same threads. It is used by
          * default, and when specifying backends "system", "libc", or "getaddrinfo".
          */
         backend?: "libc" | "c-ares" | "system" | "getaddrinfo";
       },
     ): Promise<DNSLookup[]>;
+
+    interface TlsaRecord {
+      certUsage: number;
+      selector: number;
+      match: number;
+      data: ArrayBuffer;
+    }
+
+    /** What {@link dns.resolve} returns for each record type */
+    interface Records {
+      A: import("node:dns").RecordWithTtl[];
+      AAAA: import("node:dns").RecordWithTtl[];
+      ANY: Array<import("node:dns").AnyRecord | (TlsaRecord & { type: "TLSA" })>;
+      CAA: import("node:dns").CaaRecord[];
+      CNAME: string[];
+      MX: import("node:dns").MxRecord[];
+      NAPTR: import("node:dns").NaptrRecord[];
+      NS: string[];
+      PTR: string[];
+      SOA: import("node:dns").SoaRecord;
+      SRV: import("node:dns").SrvRecord[];
+      TLSA: TlsaRecord[];
+      /** The strings of each record, decoded as UTF-8 */
+      TXT: string[][];
+    }
+
+    /**
+     * Ask the name servers for the records of `hostname`
+     *
+     * The `code` of an error is that of `node:dns` with `DNS_` in front, such as `"DNS_ENOTFOUND"`.
+     *
+     * @param hostname The name to ask for
+     * @param rrtype The record type. Default is `"A"`.
+     *
+     * @example
+     * ```js
+     * import { dns } from 'bun';
+     * console.log(await dns.resolve('example.com', 'MX'));
+     * // [{ exchange: "mail.example.com", priority: 10 }]
+     * ```
+     */
+    function resolve<Type extends keyof Records = "A">(hostname: string, rrtype?: Type): Promise<Records[Type]>;
+
+    /**
+     * Ask the name servers for all records of `hostname`. Many servers answer with some of them or none.
+     * See {@link dns.resolve}.
+     */
+    function resolveAny(hostname: string): Promise<Records["ANY"]>;
+    /**
+     * Ask the name servers for the `CAA` records of `hostname`. See {@link dns.resolve}.
+     */
+    function resolveCaa(hostname: string): Promise<Records["CAA"]>;
+    /**
+     * Ask the name servers for the `CNAME` record of `hostname`. See {@link dns.resolve}.
+     */
+    function resolveCname(hostname: string): Promise<Records["CNAME"]>;
+    /**
+     * Ask the name servers for the `MX` records of `hostname`. See {@link dns.resolve}.
+     */
+    function resolveMx(hostname: string): Promise<Records["MX"]>;
+    /**
+     * Ask the name servers for the `NAPTR` records of `hostname`. See {@link dns.resolve}.
+     */
+    function resolveNaptr(hostname: string): Promise<Records["NAPTR"]>;
+    /**
+     * Ask the name servers for the `NS` records of `hostname`. See {@link dns.resolve}.
+     */
+    function resolveNs(hostname: string): Promise<Records["NS"]>;
+    /**
+     * Ask the name servers for the `PTR` records of `hostname`. See {@link dns.resolve}.
+     */
+    function resolvePtr(hostname: string): Promise<Records["PTR"]>;
+    /**
+     * Ask the name servers for the `SOA` record of `hostname`. See {@link dns.resolve}.
+     */
+    function resolveSoa(hostname: string): Promise<Records["SOA"]>;
+    /**
+     * Ask the name servers for the `SRV` records of `hostname`. See {@link dns.resolve}.
+     */
+    function resolveSrv(hostname: string): Promise<Records["SRV"]>;
+    /**
+     * Ask the name servers for the `TLSA` records of `hostname`. See {@link dns.resolve}.
+     */
+    function resolveTlsa(hostname: string): Promise<Records["TLSA"]>;
+    /**
+     * Ask the name servers for the `TXT` records of `hostname`. See {@link dns.resolve}.
+     */
+    function resolveTxt(hostname: string): Promise<Records["TXT"]>;
+
+    /**
+     * Look up the host names of an IPv4 or IPv6 address
+     */
+    function reverse(ip: string): Promise<string[]>;
+
+    /**
+     * Look up the host name of an address and the service name of a port, without blocking a thread
+     *
+     * @example
+     * ```js
+     * import { dns } from 'bun';
+     * console.log(await dns.lookupService('127.0.0.1', 22)); // ["localhost", "ssh"]
+     * ```
+     */
+    function lookupService(address: string, port: number): Promise<[hostname: string, service: string | undefined]>;
+
+    /**
+     * The name servers in use, such as `"1.1.1.1"` or `"[::1]:5353"`. `node:dns` uses the same ones.
+     */
+    function getServers(): string[];
+
+    /**
+     * Replace the name servers, for `node:dns` too
+     *
+     * @example
+     * ```js
+     * import { dns } from 'bun';
+     * dns.setServers([[4, '1.1.1.1', 53], [6, '2606:4700:4700::1111', 53]]);
+     * ```
+     */
+    function setServers(servers: ReadonlyArray<[family: 4 | 6, address: string, port?: number]>): void;
 
     /**
      * **Experimental API**
@@ -3118,7 +3241,7 @@ declare module "bun" {
      * Transpile code from TypeScript or JSX into valid JavaScript.
      * This function does not resolve imports.
      * @param code The code to transpile
-     * @param ctx An object to pass to macros
+     * @param ctx An object to pass to macros. They receive a copy, as if by `structuredClone()`
      */
     transformSync(code: Bun.StringOrBuffer, ctx: object): string;
 
@@ -3210,6 +3333,9 @@ declare module "bun" {
       | "upgrade"
       | "run"
       | "spawn"
+      | "execve"
+      | "reload"
+      | "open-in-editor"
       | "process-kill"
       | "process-report"
       | "dialogs"
@@ -3218,6 +3344,7 @@ declare module "bun" {
       | "jit"
       | "interpreter"
       | "bundler"
+      | "macros"
       | "test"
       | "inspector"
       | "profiler"
@@ -3236,10 +3363,12 @@ declare module "bun" {
       | "webview"
       | "fetch"
       | "serve"
+      | "bun-info"
       | "sockets"
       | "dns"
       | "http2"
       | "http3"
+      | "bundled-root-certs"
       | "websocket"
       | "udp"
       | "worker"
@@ -3252,6 +3381,11 @@ declare module "bun" {
       | "intl-segmenter"
       | "temporal"
       | "bun-jsc"
+      | "serialize"
+      | "shadow-realm"
+      | "module-graph"
+      | "mmap"
+      | "alloc-unsafe"
       | "plugin"
       | "fs-router"
       | "terminal"
@@ -3613,6 +3747,8 @@ declare module "bun" {
      * from the file that `tsconfig` names. The check also uses the `conditions`
      * and the `loader` of the build.
      *
+     * An object also turns the check on, and sets its options.
+     *
      * @default false
      *
      * @example
@@ -3629,7 +3765,34 @@ declare module "bun" {
      * }
      * ```
      */
-    check?: boolean;
+    check?:
+      | boolean
+      | {
+          /**
+           * Run the project's content mappers during the check. Equivalent to
+           * `--check --runExternalCode` in the CLI.
+           *
+           * A content mapper is a program from a package in `node_modules`
+           * that turns a file TypeScript cannot read, such as a `.vue` file,
+           * into TypeScript. `contentMappers` in `tsconfig.json` lists the
+           * packages, and the `package.json` of each package names the command.
+           *
+           * The programs run with the permissions of this process. Set this
+           * only for a project whose `tsconfig.json` and `node_modules` you
+           * trust.
+           *
+           * Each build starts the programs it needs, and they have exited when
+           * the returned promise settles.
+           *
+           * Without it no program starts, and a project that lists content
+           * mappers fails the check with TS18068. Bun reads it from this object
+           * only: the flags of the running process and `tsconfig.json` do not
+           * turn it on.
+           *
+           * @default false
+           */
+          runExternalCode?: boolean;
+        };
 
     /**
      * Write a TypeScript declaration file (`.d.ts`) for each source file, and each
@@ -3640,9 +3803,10 @@ declare module "bun" {
      * `bun compile` compiles a package from its `.aot.ts` files where the `"aot"`
      * condition in the `"exports"` of its `package.json` names them. Every other tool reads
      * `index.js` and `index.d.ts`. `"compilerOptions"` in the `package.json` says how strict they
-     * are. Without it they are checked as `strict`.
+     * are. Without it they are checked as `strict`. The `.aot.ts` files are experimental.
      *
-     * The files are in `outputs` with `kind: "asset"`. They are written to `outdir` if there is one.
+     * The files are in `outputs` with `kind: "declaration"` or `kind: "aot-source"`.
+     * They are written to `outdir` if there is one.
      * Can't be used with `compile`.
      *
      * @default false
@@ -3937,6 +4101,7 @@ declare module "bun" {
      * ```
      *
      * @default false
+     * @experimental
      */
     trim?: boolean | TrimOptions;
     outfile?: string;
@@ -3974,7 +4139,7 @@ declare module "bun" {
      *
      * @default false
      */
-    allowCodeFromDisk?: boolean;
+    aotAllowCodeFromDisk?: boolean;
     /**
      * Whether the standalone executable loads .env files when it runs
      *
@@ -4020,9 +4185,12 @@ declare module "bun" {
      * Requires a `target` that matches the platform and Bun version running the build. `format` has
      * no effect: each file keeps the module format it is written in.
      *
+     * With `aot`, `Bun.build` throws on a member of `compile` that it doesn't know.
+     *
      * Equivalent CLI flag: `--aot`
      *
      * @default false
+     * @experimental
      */
     aot?: boolean;
     /**
@@ -4061,7 +4229,7 @@ declare module "bun" {
      *
      * Equivalent CLI flag: `--explain`
      */
-    aotExplain?: AotReport | AotReport[];
+    explain?: AotReport | AotReport[] | false;
     /**
      * With `aot`: add run-time checks, so that a bug in the compiler is harder to turn into a memory
      * bug. Each name costs speed, and none is on unless it is listed here.
@@ -4069,7 +4237,7 @@ declare module "bun" {
      * - `"proof-checks"`: check the type that the compiler has proven of a value again at each read,
      *   and check again what the compiler remembers from earlier code. Objects stay on the heap, not
      *   on the stack. The build also runs the compiler's own verifier.
-     * - `"ignore-told-ranges"`: check every index against the length, where the index is used.
+     * - `"bounds-checks"`: check every index against the length, where the index is used.
      *
      * A check that fails aborts the process.
      *
@@ -4690,7 +4858,7 @@ declare module "bun" {
     path: string;
     loader: Loader;
     hash: string | null;
-    kind: "entry-point" | "chunk" | "asset" | "sourcemap" | "bytecode";
+    kind: "entry-point" | "chunk" | "asset" | "sourcemap" | "bytecode" | "declaration" | "aot-source";
     sourcemap: BuildArtifact | null;
   }
 
@@ -5123,7 +5291,8 @@ declare module "bun" {
     /**
      * Optionally override the trusted CA certificates. Default is to trust
      * the well-known CAs curated by Mozilla. Mozilla's CAs are completely
-     * replaced when CAs are explicitly specified using this option.
+     * replaced when CAs are explicitly specified using this option. An empty
+     * array trusts no CA.
      *
      * On a server these verify client certificates, which it requests only
      * with `requestCert: true`.
@@ -5164,6 +5333,21 @@ declare module "bun" {
      * bitmask of the SSL_OP_* options from OpenSSL Options
      */
     secureOptions?: number | undefined; // Value is a numeric bitmask of the `SSL_OP_*` options
+
+    /**
+     * The minimum TLS protocol version to allow, by the same names as `node:tls`.
+     *
+     * @default "TLSv1.2"
+     */
+    minVersion?: "TLSv1" | "TLSv1.1" | "TLSv1.2" | "TLSv1.3" | undefined;
+
+    /**
+     * The maximum TLS protocol version to allow. A `maxVersion` below
+     * `"TLSv1.2"` also needs a `minVersion`, because the default minimum is `"TLSv1.2"`.
+     *
+     * @default "TLSv1.3"
+     */
+    maxVersion?: "TLSv1" | "TLSv1.1" | "TLSv1.2" | "TLSv1.3" | undefined;
 
     ALPNProtocols?: string | BufferSource;
 
@@ -7399,10 +7583,13 @@ declare module "bun" {
      * The socket remains readable until the remote end also closes its write side or the connection is terminated.
      * This sends a TCP FIN packet after writing the data.
      *
+     * Unlike `write()`, `end(data)` accepts the whole chunk. Bytes the socket can't take right away are queued and sent
+     * before the FIN. If they can't be, the {@link SocketHandler.close `close`} handler gets the error.
+     *
      * @param data Optional final data to write before closing. Same types as `write()`.
      * @param byteOffset Optional offset for buffer data.
      * @param byteLength Optional length for buffer data.
-     * @returns The number of bytes written for the final chunk. Returns `-1` if the socket was already closed or shutting down.
+     * @returns The byte length of the final chunk. Returns `-1` if the socket was already closed or shutting down, or if sending or queueing the chunk failed.
      * @example
      * ```ts
      * // send some data and close the write side
@@ -7427,11 +7614,14 @@ declare module "bun" {
     ref(): void;
 
     /**
-     * Set a timeout until the socket automatically closes.
+     * Call the {@link SocketHandler.timeout `timeout`} handler once, `seconds` seconds from now.
      *
-     * To reset the timeout, call this function again.
+     * The socket stays open. Call {@link end `end()`} or {@link terminate `terminate()`} in the handler to close it.
+     * If the peer took none of the data an earlier `end(data)` queued in that time, Bun resets the connection after the handler.
      *
-     * When a timeout happens, the `timeout` callback is called and the socket is closed.
+     * Reads and writes don't restart the timer. To reset the timeout, call this function again. `0` cancels it.
+     *
+     * Bun checks socket timeouts every 4 seconds, so the handler can run up to 4 seconds late. It never runs early.
      */
     timeout(seconds: number): void;
 
@@ -7822,6 +8012,7 @@ declare module "bun" {
      * Closes the socket.
      *
      * This is a wrapper around `end()` and `shutdown()`.
+     * It resets the connection if data queued by `end(data)` isn't sent yet.
      *
      * @see {@link end}
      * @see {@link shutdown}
@@ -7845,6 +8036,11 @@ declare module "bun" {
 
   interface TLSUpgradeOptions<Data> {
     data?: Data;
+    /**
+     * TLS configuration for the upgraded socket.
+     *
+     * On a client socket, an object that sets no option, such as `{}`, is the same as `true`.
+     */
     tls: TLSOptions | boolean;
     socket: SocketHandler<Data>;
   }
@@ -7882,11 +8078,16 @@ declare module "bun" {
      * handler, this is called only after the handshake completes.
      */
     open?(socket: Socket<Data>): void | Promise<void>;
+    /**
+     * Called once the socket has closed. `error` is set when the connection
+     * failed: a read reported a reset (`syscall: "read"`), or the socket closed
+     * before the data queued by `end(data)` was sent (`syscall: "write"`).
+     */
     close?(socket: Socket<Data>, error?: Error): void | Promise<void>;
     /**
      * Called when a handler throws, and when an established TLS session fails
-     * (a record that does not decrypt, a fatal alert from the peer). After a
-     * TLS failure the socket closes, with or without this handler.
+     * (a record that does not decrypt, a fatal alert from the peer). After a TLS
+     * failure the socket closes, with or without this handler.
      */
     error?(socket: Socket<Data>, error: Error): void | Promise<void>;
     data?(socket: Socket<Data>, data: BinaryTypeList[DataBinaryType]): void | Promise<void>;
@@ -7921,7 +8122,8 @@ declare module "bun" {
     connectError?(socket: Socket<Data>, error: Error): void | Promise<void>;
 
     /**
-     * Called when a message times out.
+     * Called when the timeout set by {@link Socket.timeout `socket.timeout()`} expires. A socket accepted by
+     * `Bun.listen` starts with a 120 second timeout. The socket stays open.
      */
     timeout?(socket: Socket<Data>): void | Promise<void>;
     /**
@@ -7989,6 +8191,20 @@ declare module "bun" {
      */
     exclusive?: boolean;
     /**
+     * Set `SO_REUSEPORT` so multiple processes can bind to the same port, which is useful for load balancing.
+     *
+     * Ignored when {@link exclusive} is `true`.
+     *
+     * @default false
+     */
+    reusePort?: boolean;
+    /**
+     * Set `IPV6_V6ONLY` so a socket bound to an IPv6 address doesn't also accept IPv4 connections.
+     *
+     * @default false
+     */
+    ipv6Only?: boolean;
+    /**
      * Whether to allow half-open connections.
      *
      * A half-open connection occurs when one end of the connection has called `close()`
@@ -8016,22 +8232,24 @@ declare module "bun" {
      */
     port: number;
     /**
-     * TLS configuration with which to create the socket
+     * TLS configuration with which to create the socket.
+     *
+     * `true` or any options object connects with TLS. An object that sets no
+     * option, such as `{}`, is the same as `true`. Omit `tls` or pass `false`
+     * to connect without TLS.
      */
     tls?: TLSOptions | boolean;
     /**
-     * Whether to use exclusive mode.
-     *
-     * When set to `true`, the socket binds exclusively to the specified address:port
-     * combination, preventing other processes from binding to the same port.
-     *
-     * When `false` (default), other sockets may be able to bind to the same port
-     * depending on the operating system's socket sharing capabilities and settings.
-     *
-     * @default false
+     * @deprecated Has no effect on a client socket. This is a {@link Bun.listen} option (see {@link TCPSocketListenOptions}).
      */
     exclusive?: boolean;
+    /**
+     * @deprecated Has no effect on a client socket. This is a {@link Bun.listen} option (see {@link TCPSocketListenOptions}).
+     */
     reusePort?: boolean;
+    /**
+     * @deprecated Has no effect on a client socket. This is a {@link Bun.listen} option (see {@link TCPSocketListenOptions}).
+     */
     ipv6Only?: boolean;
   }
 
@@ -8042,14 +8260,20 @@ declare module "bun" {
     unix: string;
 
     /**
-     * TLS configuration with which to create the socket
+     * TLS configuration with which to create the socket.
+     *
+     * For {@link Bun.connect}, `true` or any options object connects with TLS.
+     * An object that sets no option, such as `{}`, is the same as `true`.
      */
     tls?: TLSOptions | boolean;
   }
 
   interface FdSocketOptions<Data = undefined> extends SocketOptions<Data> {
     /**
-     * TLS configuration with which to create the socket
+     * TLS configuration with which to create the socket.
+     *
+     * `true` or any options object connects with TLS. An object that sets no
+     * option, such as `{}`, is the same as `true`.
      */
     tls?: TLSOptions | boolean;
     /**
@@ -9680,12 +9904,10 @@ declare module "bun" {
       | boolean
       | {
           /**
-           * Seconds an idle connection stays in the pool before it is closed.
-           * The socket timer is coarse: it moves in 4 second steps up to four
-           * minutes, and in whole minutes beyond that. Bun rounds the value up
-           * to the timer, so a connection is never closed before `idleTimeout`,
-           * and it can stay open for up to two steps longer. The longest is
-           * 238 minutes (14280), and a larger value means that.
+           * Seconds an idle connection can be reused for, rounded up to a
+           * whole second. A server's `Keep-Alive: timeout=N` header can only
+           * shorten that. Bun checks socket timers every 4 seconds, so the
+           * connection itself can stay open up to 4 seconds longer.
            *
            * @default 300
            */
@@ -10109,7 +10331,8 @@ declare module "bun" {
    *
    * The source ICC colour profile (Display P3, Adobe RGB, Jpegli XYB, etc.)
    * is preserved through re-encode to JPEG, PNG, and WebP so non-sRGB
-   * images don't shift colour. Bun leaves out the profile of a PNG if it is
+   * images don't shift colour. Bun leaves out a profile that is not for RGB,
+   * such as that of a greyscale image, and the profile of a PNG if it is
    * damaged or inflates to more than a JPEG has room for (16,707,345 bytes).
    *
    * @example
@@ -10172,10 +10395,28 @@ declare module "bun" {
 
     /** Set output format to JPEG. */
     jpeg(options?: {
-      /** 1–100, default 80. */
+      /**
+       * 1–100, default 80.
+       *
+       * With `maxBytes`, this is the highest quality to use: a lower one is
+       * used if the image would be over the limit.
+       */
       quality?: number;
       /** Emit a progressive (multi-scan) JPEG. Default `false`. */
       progressive?: boolean;
+      /**
+       * The size to fit the encoded image into, in bytes (before any base64),
+       * by lowering `quality`. If `quality` itself does not fit, up to five
+       * lower qualities are tried, without decoding the source again.
+       *
+       * This is not a hard limit: if none of those fits, the result is the
+       * smallest of them, **which is over `maxBytes`**.
+       *
+       * As the body of a `Response` or `Request`, the image is encoded on the
+       * calling thread, every try included. Await `bytes()` or `blob()` first
+       * to keep that off the thread.
+       */
+      maxBytes?: number;
     }): this;
     /** Set output format to PNG. */
     png(options?: {
@@ -10789,21 +11030,45 @@ declare module "bun" {
   }
 
   /**
-   * Input data for creating an archive. Can be:
-   * - An object mapping paths to file contents (string, Blob, TypedArray, or ArrayBuffer)
-   * - A Blob containing existing archive data
-   * - A TypedArray or ArrayBuffer containing existing archive data
+   * The contents of an archive entry, with its permissions.
+   *
+   * @example
+   * ```ts
+   * new Bun.Archive({
+   *   "bin/run.sh": { data: "#!/bin/sh\necho hi\n", mode: 0o755 },
+   * });
+   * ```
    */
-  type ArchiveInput = Record<string, BlobPart> | Blob | ArrayBufferView | ArrayBufferLike;
+  interface ArchiveEntryInit {
+    /**
+     * The contents of the file. Empty for a directory, whose path ends with `/`.
+     */
+    data: BlobPart;
+    /**
+     * Unix permissions, such as `0o755`. The `mode` of `fs.stat()` works too: Bun ignores all but its lowest nine bits.
+     *
+     * Defaults to the permissions on disk for a {@link Bun.file}, to `0o755` for a directory in a zip archive,
+     * and to `0o644` otherwise.
+     */
+    mode?: number;
+  }
 
   /**
-   * Compression format for archive output.
+   * Input data for creating an archive. Can be:
+   * - An object mapping paths to file contents (string, Blob, {@link Bun.file}, TypedArray, ArrayBuffer, or {@link ArchiveEntryInit})
+   * - A Blob or {@link Bun.file} containing existing archive data
+   * - A TypedArray or ArrayBuffer containing existing archive data
+   */
+  type ArchiveInput = Record<string, BlobPart | ArchiveEntryInit> | Blob | ArrayBufferView | ArrayBufferLike;
+
+  /**
+   * Compression format for a tar archive.
    * Only `"gzip"` is supported.
    */
   type ArchiveCompression = "gzip";
 
   /**
-   * Options for creating an Archive instance.
+   * Options for creating an Archive instance. For a zip archive, see {@link ZipArchiveOptions}.
    *
    * By default, archives are not compressed. Use `{ compress: "gzip" }` to enable compression.
    *
@@ -10821,13 +11086,20 @@ declare module "bun" {
    */
   interface ArchiveOptions {
     /**
-     * Compression algorithm to use.
-     * Only `"gzip"` is supported.
+     * The format of the archive to create from an object. Defaults to `"tar"`,
+     * unless the path of {@link Archive.write} ends with `.zip`.
+     *
+     * Bun detects the format of existing archive data. If you set this option anyway, every method
+     * rejects when the data is not in that format. Bun does not convert between formats.
+     */
+    format?: "tar";
+    /**
+     * Compression algorithm to apply to the archive as a whole.
      * If not specified, no compression is applied.
      */
     compress?: ArchiveCompression;
     /**
-     * Compression level (1-12). Only applies when `compress` is set.
+     * Compression level (1-12). For a tarball, it only applies when `compress` is set.
      * - 1: Fastest compression, lowest ratio
      * - 6: Default balance of speed and ratio
      * - 12: Best compression ratio, slowest
@@ -10836,6 +11108,110 @@ declare module "bun" {
      */
     level?: number;
   }
+
+  /**
+   * Options for a zip archive.
+   *
+   * @example
+   * ```ts
+   * // Each file is deflated
+   * new Bun.Archive(data, { format: "zip" });
+   *
+   * // No compression
+   * new Bun.Archive(data, { format: "zip", compress: "store" });
+   * ```
+   */
+  interface ZipArchiveOptions {
+    /**
+     * The format of the archive to create from an object.
+     *
+     * Bun detects the format of existing archive data. If you set this option anyway, every method
+     * rejects when the data is not in that format. Bun does not convert between formats.
+     */
+    format: "zip";
+    /**
+     * Compression algorithm to apply to each file. `"store"` means no compression.
+     * A file of up to 1 MiB that would not get smaller is always stored.
+     *
+     * Every zip tool reads `"deflate"` and `"store"`. Many do not read `"zstd"`.
+     *
+     * The constructor throws if you set this option for existing archive data.
+     *
+     * @default "deflate"
+     */
+    compress?: "deflate" | "store" | "zstd";
+    /**
+     * Compression level. The lowest is fastest, and the highest gives the best ratio.
+     * - `"deflate"`: 1-12, and 6 by default
+     * - `"zstd"`: 1-22, and 3 by default
+     * - `"store"`: no effect
+     */
+    level?: number;
+  }
+
+  /**
+   * Options for reading an existing zip archive with {@link Archive.files} and {@link Archive.extract}.
+   *
+   * Both methods reject with `"ERR_INVALID_ARG_VALUE"` if you set `password` or `encoding` and the data
+   * is a tarball.
+   *
+   * @example
+   * ```ts
+   * const archive = new Bun.Archive(Bun.file("report.zip"), {
+   *   password: process.env.ZIP_PASSWORD,
+   *   encoding: "shift_jis",
+   * });
+   * ```
+   */
+  interface ZipArchiveReadOptions {
+    /**
+     * Bun detects the format. If you set this option anyway, every method rejects when the data is not a zip archive.
+     */
+    format?: "zip" | undefined;
+    /**
+     * The password of encrypted entries. Bun decrypts ZipCrypto and the AES encryption of WinZip (AE-1 and AE-2,
+     * with keys of 128, 192 and 256 bits). Entries that are not encrypted are read as usual.
+     *
+     * A string is encoded as UTF-8. For a password in another encoding, pass its bytes.
+     *
+     * The `code` of the error is `"ERR_ZIP_MISSING_PASSWORD"` without this option, and `"ERR_ZIP_INVALID_PASSWORD"`
+     * for the wrong password. ZipCrypto lets up to 1 in 128 wrong passwords pass its check. The `code` is
+     * `"ERR_ZIP_ENTRY_CORRUPT"` then.
+     *
+     * This option does not encrypt anything: `bytes()`, `blob()` and `Bun.write()` give the archive as it is.
+     */
+    password?: StringOrBuffer | ArrayBufferView | undefined;
+    /**
+     * The encoding of paths that the archive does not mark as UTF-8 and does not also have in Unicode.
+     * Windows writes them in the code page of the system, such as `"shift_jis"`, `"gbk"`, `"cp866"` or `"cp850"`.
+     *
+     * The `code` of the error is `"ERR_ENCODING_INVALID_ENCODED_DATA"` if a path is not valid in this encoding.
+     *
+     * By default, Bun takes each name in a path for UTF-8 if it is valid UTF-8, and for CP437 otherwise.
+     */
+    encoding?: ZipArchiveEncoding | undefined;
+  }
+
+  /**
+   * A label of `TextDecoder` other than those of UTF-16 and ISO-2022-JP, or a code page that Windows uses for zip archives.
+   */
+  type ZipArchiveEncoding =
+    | Exclude<
+        Encoding,
+        | "csiso2022jp"
+        | "iso-2022-jp"
+        | "unicodefffe"
+        | "utf-16be"
+        | "csunicode"
+        | "iso-10646-ucs-2"
+        | "ucs-2"
+        | "unicode"
+        | "unicodefeff"
+        | "utf-16"
+        | "utf-16le"
+      >
+    | `${"cp" | "ibm"}${437 | 720 | 737 | 775 | 850 | 852 | 855 | 857 | 862}`
+    | `cp${874 | 932 | 936 | 949 | 950}`;
 
   /**
    * Options for extracting archive contents.
@@ -10871,12 +11247,20 @@ declare module "bun" {
      * ```
      */
     glob?: string | readonly string[];
+
+    /**
+     * Whether files, directories and symlinks get the modification times in the archive.
+     * With `false`, they get the current time. A time that cannot be set is not an error.
+     *
+     * @default true
+     */
+    mtime?: boolean;
   }
 
   /**
-   * Create and extract tar archives, with optional gzip compression.
+   * Create and extract tar, tar.gz and zip archives.
    *
-   * `Bun.Archive` builds an archive from in-memory data, or wraps an existing
+   * `Bun.Archive` builds an archive from in-memory data or files on disk, or wraps an existing
    * archive so you can extract it to disk or memory.
    *
    * @example
@@ -10898,6 +11282,16 @@ declare module "bun" {
    *
    * // Or with a specific compression level (1-12)
    * const archive = new Bun.Archive(data, { compress: "gzip", level: 9 });
+   * ```
+   *
+   * @example
+   * **Create a zip archive from files on disk:**
+   * ```ts
+   * const archive = new Bun.Archive({
+   *   "photo.jpg": Bun.file("./photos/1.jpg"),
+   *   "notes.txt": "Hello, World!",
+   * }, { format: "zip" });
+   * await Bun.write("bundle.zip", archive);
    * ```
    *
    * @example
@@ -10929,16 +11323,31 @@ declare module "bun" {
    */
   export class Archive {
     /**
+     * Wrap an existing zip archive, with what it takes to read it.
+     *
+     * @param data - The zip archive
+     * @param options - The password and the encoding of paths
+     *
+     * @example
+     * ```ts
+     * const archive = new Bun.Archive(Bun.file("secret.zip"), { password: process.env.ZIP_PASSWORD });
+     * await archive.extract("./output");
+     * ```
+     */
+    constructor(data: Blob | ArrayBufferView | ArrayBufferLike, options: ZipArchiveReadOptions | undefined);
+    /**
      * Create an `Archive` instance from input data.
      *
-     * By default, archives are not compressed. Use `{ compress: "gzip" }` to enable compression.
+     * By default, the archive is an uncompressed tarball. Use `{ compress: "gzip" }` to compress it,
+     * or `{ format: "zip" }` for a zip archive.
      *
      * @param data - The input data for the archive:
-     *   - **Object**: Creates a new tarball with the object's keys as file paths and values as file contents
-     *   - **Blob/TypedArray/ArrayBuffer**: Wraps existing archive data (tar or tar.gz). If it was gzipped more
-     *     than once, `files()` and `extract()` reject once the inner layers decompress to more than 1,032 times
-     *     its size. Up to 64 MiB are always read.
-     * @param options - Archive options, including compression settings
+     *   - **Object**: Creates a new archive with the object's keys as file paths and values as file contents.
+     *     Strings and buffers are copied right away. A {@link Bun.file} is read each time a method is called.
+     *   - **Blob/TypedArray/ArrayBuffer**: Wraps existing archive data (tar, tar.gz or zip). `files()` and `extract()`
+     *     reject when the entries they select from a zip archive, or the inner layers of a tarball that was gzipped
+     *     more than once, decompress to more than 1,032 times its size. Up to 64 MiB are always read.
+     * @param options - Archive options, including format and compression settings
      *
      * @example
      * **From an object (creates uncompressed tarball):**
@@ -10967,18 +11376,27 @@ declare module "bun" {
      * const response = await fetch("https://example.com/package.tar.gz");
      * const archive = new Bun.Archive(await response.blob());
      * ```
+     *
+     * @example
+     * **From a zip file, which is not loaded into memory:**
+     * ```ts
+     * const archive = new Bun.Archive(Bun.file("large.zip"));
+     * ```
      */
-    constructor(data: ArchiveInput, options?: ArchiveOptions);
+    constructor(data: ArchiveInput, options?: ArchiveOptions | ZipArchiveOptions);
 
     /**
      * Create an archive and write it to disk in one operation.
      *
-     * The data streams directly to disk, which is more efficient than creating an
-     * archive and then writing it separately.
+     * If `data` is an object of files and `path` ends with `.zip`, in upper or lower case, `format` defaults to `"zip"`,
+     * unless `compress` is `"gzip"`. An `Archive` and existing archive data keep their format.
+     *
+     * A new zip archive, or a new tarball with {@link Bun.file} entries, streams to a temporary file next to `path`
+     * without being held in memory. Bun does not touch `path` until the archive is complete.
      *
      * @param path - The file path to write the archive to
      * @param data - The input data for the archive (same as `new Archive()`)
-     * @param options - Optional archive options including compression settings
+     * @param options - Optional archive options. `compress` overrides the compression of an `Archive` passed as `data`
      *
      * @returns A promise that resolves when the write is complete
      *
@@ -10996,22 +11414,41 @@ declare module "bun" {
      * ```ts
      * await Bun.Archive.write("output.tar.gz", files, { compress: "gzip" });
      * ```
+     *
+     * @example
+     * **Write zip archive:**
+     * ```ts
+     * await Bun.Archive.write("output.zip", files);
+     * await Bun.Archive.write("output.jar", files, { format: "zip" });
+     * ```
      */
-    static write(path: string, data: ArchiveInput | Archive, options?: ArchiveOptions): Promise<void>;
+    static write(
+      path: string,
+      data: ArchiveInput | Archive,
+      options?: ArchiveOptions | Partial<ZipArchiveOptions>,
+    ): Promise<void>;
 
     /**
      * Extract the archive contents to a directory on disk.
      *
      * Creates the target directory and any necessary parent directories if they don't exist.
-     * Existing files are overwritten.
+     * Existing files are replaced. Permissions and modification times are those in the archive.
+     *
+     * The promise rejects when a file or directory cannot be created or written. The error has the `code` of the
+     * system call, and its `path` is the path of the entry relative to the target directory.
      *
      * On Linux and macOS, nothing is written through a symlink in the target directory that is absolute or leads out of it.
-     * The promise rejects when a file entry needs such a symlink, unless `options.glob` is set, which skips the entry.
-     * The `code` of the error is `"EXDEV"`, and its `path` is the path of the entry relative to the target directory.
+     * The `code` of the error is `"EXDEV"`.
+     *
+     * The files of a zip archive are extracted on several threads, and each is checked against its CRC-32.
+     * The `code` of an error about the zip archive itself is `"ERR_ZIP_INVALID_ARCHIVE"`, `"ERR_ZIP_UNSUPPORTED_FEATURE"`,
+     * `"ERR_ZIP_ENTRY_CORRUPT"`, `"ERR_ZIP_ARCHIVE_TOO_LARGE"`, `"ERR_ZIP_MISSING_PASSWORD"` or
+     * `"ERR_ZIP_INVALID_PASSWORD"`.
      *
      * @param path - The directory path to extract to
      * @param options - Optional extraction options
      * @param options.glob - Glob pattern(s) to filter entries (positive patterns include, negative patterns starting with `!` exclude)
+     * @param options.mtime - Whether to restore modification times (default `true`)
      * @returns A promise that resolves with the number of entries extracted (files, directories, and symlinks)
      *
      * @example
@@ -11098,7 +11535,7 @@ declare module "bun" {
      * - `lastModified`: The file's modification time from the archive
      * - Standard Blob methods (`text()`, `arrayBuffer()`, `stream()`, etc.)
      *
-     * Only regular files are included; directories are not returned.
+     * Only regular files are included; directories and symlinks are not returned.
      * File contents are loaded into memory, so for large archives consider using `extract()` instead.
      * The promise rejects once the holes read from the archive's sparse files add up to more than 1,024 times
      * the size of the archive. Up to 64 MiB are always read, and never more than 1 GiB.

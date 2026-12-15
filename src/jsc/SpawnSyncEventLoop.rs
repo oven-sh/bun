@@ -4,7 +4,6 @@
 //! - JavaScript timers don't fire during spawnSync
 //! - stdin/stdout from the main process aren't affected
 //! - The subprocess runs in complete isolation
-//! - We don't recursively run the main event loop
 //!
 //! Implementation approach:
 //! - Creates a separate uws.Loop instance with its own kqueue/epoll fd (POSIX) or completion port (Windows)
@@ -54,7 +53,6 @@ pub struct SpawnSyncEventLoop {
     // Boxed: other threads post to it until `Drop`, which borrows `self` exclusively, closes its poster.
     event_loop: Box<EventLoop>,
 
-    /// Completely separate uws.Loop instance - critical for avoiding recursive event loop execution
     // FFI-owned handle created via `uws::Loop::create`, freed in Drop via
     // `Loop::deinit`. Kept as raw because `uws::Loop` is an opaque C type and its address is
     // stored back into `internal_loop_data` (self-referential w.r.t. `event_loop`).
@@ -72,10 +70,11 @@ impl SpawnSyncEventLoop {
 
         let this = Box::new(Self {
             uws_loop,
-            event_loop: Box::new(EventLoop::with_uws_loop(vm, loop_)),
+            event_loop: Box::new(EventLoop::new(NonNull::from(vm), loop_)),
         });
 
         let event_loop = this.event_loop();
+        event_loop.copy_global_from(vm);
         let _ = event_loop
             .isolated_poster
             .set(IsolatedPoster::new(event_loop));

@@ -93,9 +93,12 @@ impl BoundProgram<'_, '_, '_> {
 
     fn exported(&self, name: RequiredName, export_name: &str, specifier: &str) -> RequiredName {
         RequiredName {
-            asked_by: Some(ExportStatement {
-                export_name: self.atom(export_name),
-                specifier: self.atom(specifier),
+            asked_by: Some(AskingExport::Named {
+                statement: ExportStatement {
+                    export_name: self.atom(export_name),
+                    specifier: self.atom(specifier),
+                },
+                drops_if_absent: false,
             }),
             ..name
         }

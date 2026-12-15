@@ -12,6 +12,7 @@ mod runtime_json;
 mod tests;
 mod threads;
 
+use bun_sort::SortByNumber;
 pub use check::{
     PassCount, Passes, check_and_lower, check_and_lower_noting_commits, check_whole_files,
 };
@@ -22,8 +23,8 @@ pub use log_message::log_message;
 pub use parts::PartsOfVisit;
 pub use roles::{decide_roles, keep_verified_roles};
 pub use threads::{
-    drop_thread_caches, run_on_one_thread_while, run_on_region_thread, run_on_threads_while,
-    wake_idle_region_threads,
+    drop_on_region_thread, drop_thread_caches, run_on_one_thread_while, run_on_region_thread,
+    run_on_threads_while, wake_idle_region_threads,
 };
 
 use self::effects::ProgramOrigins;
@@ -102,7 +103,7 @@ pub(crate) struct WithoutBunTypes {
 unsafe impl Sync for LoadedProgram<'_> {}
 
 impl<'s> LoadedProgram<'s> {
-    pub fn program(&self) -> &Program<'s> {
+    fn program(&self) -> &Program<'s> {
         debug_assert!(!self.is_checker_freed.load(Ordering::Relaxed));
         // SAFETY: see `Sync`.
         unsafe { &*self.program.get() }
@@ -140,7 +141,7 @@ impl<'s> LoadedProgram<'s> {
     }
 
     pub fn leave_files_to_loader(&self, mut files: Vec<FileId>) {
-        files.sort_unstable();
+        files.sort_numbers();
         let _ = self.files_left_to_loader.set(files.into_boxed_slice());
     }
 
@@ -310,13 +311,18 @@ pub struct CheckedProgram<T> {
 pub(crate) type AfterFile<'a, 's> =
     dyn Fn(&mut Checker<'_, 's>, FileId, &PartsOfVisit<'_, 's>) + Sync + 'a;
 
+/// What a pass that asks about its files does beside checking them.
+pub(crate) struct Questions<'a, 's> {
+    pub after_file: &'a AfterFile<'a, 's>,
+    pub note_cycles_entered: Option<&'a (dyn Fn(FileId, CyclesEntered) + Sync)>,
+}
+
 pub(crate) struct FileWork<'a, 's> {
     pub requested: &'a (dyn Fn(FileId) -> Requested + Sync),
-    pub after_file: Option<&'a AfterFile<'a, 's>>,
+    pub questions: Option<Questions<'a, 's>>,
     pub after_commit: &'a (dyn Fn(FileId) + Sync),
     pub frees_tree: &'a (dyn Fn(FileId) -> bool + Sync),
     pub is_last_pass: &'a (dyn Fn() -> bool + Sync),
-    pub note_cycles_entered: Option<&'a (dyn Fn(FileId, CyclesEntered) + Sync)>,
     pub cycles_entered_before: &'a (dyn Fn() -> CyclesEntered + Sync),
     pub first_round: u32,
     pub left_out_bodies: Option<&'a LeftOutBodies>,

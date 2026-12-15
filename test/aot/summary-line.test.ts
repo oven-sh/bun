@@ -97,7 +97,7 @@ console.log(visits, visitor);
   },
   "parsed data that reaches a type": {
     hasUntyped: true,
-    firstEntry: "warn",
+    firstEntry: "note",
     files: {
       "stock.ts": stock,
       "main.ts": `import { Stock } from "./stock";
@@ -109,7 +109,7 @@ ${ends}`,
   },
   "parsed data cast to a type": {
     hasUntyped: true,
-    firstEntry: "warn",
+    firstEntry: "note",
     files: {
       "stock.ts": stock,
       "main.ts": `import { Stock, type Item } from "./stock";

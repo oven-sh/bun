@@ -311,7 +311,7 @@ describe.concurrent("bun pm version", () => {
         testDir4,
         false,
       );
-      expect(error4).toContain("Version not changed");
+      expect(error4).toContain("version not changed: package.json is already at 1.0.0");
       expect(code4).toBe(1);
 
       const { output: output5, code: code5 } = await runCommand(

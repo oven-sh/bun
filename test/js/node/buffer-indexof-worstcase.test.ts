@@ -87,11 +87,11 @@ describe("Buffer#indexOf / lastIndexOf adversarial worst case", () => {
       f();
       return performance.now() - s;
     };
-    // Of the best times so far. A busy machine gets more rounds.
+    // Of the best times, taken in turns: what else the machine does only adds.
     const ratio = (short: () => void, long: () => void) => {
       let bestShort = Infinity;
       let bestLong = Infinity;
-      for (let i = 0; i < 3 || (i < 30 && bestLong / Math.max(bestShort, 0.1) >= 4); i++) {
+      for (let i = 0; i < 10; i++) {
         bestShort = Math.min(bestShort, time(short));
         bestLong = Math.min(bestLong, time(long));
       }

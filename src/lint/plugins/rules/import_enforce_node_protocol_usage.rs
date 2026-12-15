@@ -5,9 +5,15 @@ use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
 use bun_lint::utils::node::{is_builtin_module, is_builtin_module_in};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Always,
+    Never,
+}
+
 /// Enforce either using, or omitting, the `node:` protocol when importing Node.js builtin modules.
 pub struct EnforceNodeProtocolUsage {
-    is_never: bool,
+    mode: Mode,
 }
 
 const REQUIRE_NODE_PROTOCOL: &Message = &Message::new("", "Prefer `node:{{moduleName}}` over `{{moduleName}}`.");
@@ -23,7 +29,7 @@ impl Rule for EnforceNodeProtocolUsage {
     type State<'a> = Option<[u32; 3]>;
 
     fn new(options: &Options) -> Self {
-        EnforceNodeProtocolUsage { is_never: options.str(0) == Some("never") }
+        EnforceNodeProtocolUsage { mode: if options.str(0) == Some("never") { Mode::Never } else { Mode::Always } }
     }
 
     fn narrow<'a>(&self, file: &'a File<'a>) -> On {
@@ -74,7 +80,7 @@ impl EnforceNodeProtocolUsage {
         };
         let first_character_index = src.start + 1;
         match module_name.strip_prefix(b"node:") {
-            Some(actual_module_name) if self.is_never && is_core_module(actual_module_name) => {
+            Some(actual_module_name) if self.mode == Mode::Never && is_core_module(actual_module_name) => {
                 cx.report(src, FORBID_NODE_PROTOCOL).data("moduleName", actual_module_name).fix(|fixer| {
                     // Upstream removes five characters of the source, whatever they are: `"\x6eode:fs"`.
                     let source_text = fixer.file().slice(Span::new(first_character_index, src.end));
@@ -82,7 +88,7 @@ impl EnforceNodeProtocolUsage {
                     fixer.remove(Span::new(first_character_index, first_character_index + length))
                 });
             }
-            None if !self.is_never
+            None if self.mode == Mode::Always
                 && is_core_module(module_name)
                 && is_core_module(&[&b"node:"[..], module_name].concat()) =>
             {

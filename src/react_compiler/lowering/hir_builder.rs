@@ -1,7 +1,7 @@
 //! Port of `react_compiler_lowering/hir_builder.rs` — see ../DESIGN.md.
 //!
 //! Upstream's `HirBuilder` carries `&ScopeInfo`; the Bun port carries
-//! `&dyn Host` (which exposes `symbols()/module_scope()/import_records()`)
+//! `&dyn Host` (which exposes `symbols()/module_members()/import_records()`)
 //! instead, since Bun's parser already resolved every reference to a `Ref`.
 
 use crate::collections::IndexMap;
@@ -292,14 +292,14 @@ pub(crate) struct HirBuilder<'h> {
     /// Flat instruction table being built up.
     instruction_table: HirVec<Instruction>,
     /// The scope of the function being compiled (for context identifier checks).
-    function_scope: &'h ast::Scope,
+    function_scope: &'h ast::scope::Members<'h>,
     /// The scope of the outermost component/hook function.
-    component_scope: &'h ast::Scope,
+    component_scope: &'h ast::scope::Members<'h>,
     /// Current lexical scope stack (top = innermost). Used by `resolve_ref` to
     /// resolve `RefTag::SourceContentsSlice` identifier references — this hook
     /// runs before the visit pass that would normally rewrite them to
     /// `RefTag::Symbol`.
-    scope_stack: Vec<&'h ast::Scope>,
+    scope_stack: Vec<&'h ast::scope::Members<'h>>,
     /// Set of `Ref`s for variables declared in scopes between component_scope
     /// and any inner function scope, that are referenced from an inner function scope.
     /// These need StoreContext/LoadContext instead of StoreLocal/LoadLocal.
@@ -321,8 +321,8 @@ impl<'h> HirBuilder<'h> {
     pub(crate) fn new(
         env: &'h mut Environment,
         host: &'h dyn Host,
-        function_scope: &'h ast::Scope,
-        component_scope: &'h ast::Scope,
+        function_scope: &'h ast::scope::Members<'h>,
+        component_scope: &'h ast::scope::Members<'h>,
         context_identifiers: Rc<RefSet>,
         bindings: Option<IndexMap<Ref, IdentifierId>>,
         import_bindings: &'h IndexMap<Ref, VariableBinding>,
@@ -387,11 +387,11 @@ impl<'h> HirBuilder<'h> {
         self.import_bindings
     }
 
-    pub(crate) fn function_scope(&self) -> &'h ast::Scope {
+    pub(crate) fn function_scope(&self) -> &'h ast::scope::Members<'h> {
         self.function_scope
     }
 
-    pub(crate) fn component_scope(&self) -> &'h ast::Scope {
+    pub(crate) fn component_scope(&self) -> &'h ast::scope::Members<'h> {
         self.component_scope
     }
 
@@ -404,7 +404,7 @@ impl<'h> HirBuilder<'h> {
     pub(crate) fn push_scope(&mut self, loc: Loc) {
         let next = self
             .host
-            .scope_for_loc(loc)
+            .members_for_loc(loc)
             .unwrap_or_else(|| self.current_scope());
         self.scope_stack.push(next);
     }
@@ -414,7 +414,7 @@ impl<'h> HirBuilder<'h> {
         self.scope_stack.pop();
     }
 
-    pub(crate) fn current_scope(&self) -> &'h ast::Scope {
+    pub(crate) fn current_scope(&self) -> &'h ast::scope::Members<'h> {
         *self.scope_stack.last().expect("scope_stack never empty")
     }
 
@@ -430,14 +430,9 @@ impl<'h> HirBuilder<'h> {
             return ref_;
         }
         let name = self.host.ref_name(ref_);
-        let mut scope = Some(self.current_scope());
-        while let Some(s) = scope {
-            if let Some(member) = s.members.get(name) {
-                return member.ref_;
-            }
-            scope = s.parent.as_deref();
-        }
-        ref_
+        self.current_scope()
+            .get(name)
+            .map_or(ref_, |member| member.ref_)
     }
 
     pub(crate) fn context(&self) -> &IndexMap<Ref, Option<SourceLocation>> {
@@ -830,7 +825,7 @@ impl<'h> HirBuilder<'h> {
     // M3: Binding resolution methods
     // -----------------------------------------------------------------------
 
-    fn symbol(&self, ref_: Ref) -> Option<&'h Symbol> {
+    fn symbol(&self, ref_: Ref) -> Option<&'h Symbol<'h>> {
         let ref_ = self.resolve_ref(ref_);
         if !ref_.is_symbol() {
             return None;
@@ -964,7 +959,7 @@ impl<'h> HirBuilder<'h> {
                 loc,
             ));
         };
-        let name = sym.original_name;
+        let name = StoreStr::new(sym.original_name);
 
         use symbol::Kind as Sk;
         match sym.kind {
@@ -1031,7 +1026,7 @@ impl<'h> HirBuilder<'h> {
         // and `import_bindings`. They are module-level imports, not locals —
         // classify them as Global so inference initializes them as Frozen instead
         // of tripping the "Expected value kind to be initialized" invariant.
-        if self.host.module_scope().generated.contains(&ref_) {
+        if self.host.module_generated().contains(&ref_) {
             return Ok(VariableBinding::Global { name });
         }
 

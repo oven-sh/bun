@@ -22,8 +22,9 @@ fn load(read_file: &dyn Fn() -> Option<Cow<'static, [u8]>>) -> Loaded {
 }
 
 fn assert_unsupported(log: &Log, feature: &[u8]) {
-    assert_eq!((log.msgs.len(), log.errors), (1, 1));
-    let message = &log.msgs[0];
+    assert_eq!((log.msgs.len(), log.errors.get()), (1, 1));
+    let msgs = log.msgs.with_taken(|it| it.clone());
+    let message = &msgs[0];
     assert_eq!(message.kind, Kind::Err);
     assert!(message.data.text.starts_with(b"TS100050: "));
     assert!(strings::contains(&message.data.text, feature));
@@ -34,14 +35,14 @@ fn load_returns_file_contents() {
     let Loaded::Source {
         contents,
         loader,
-        is_from_plugin,
+        origin,
     } = load(&|| Some(Cow::Borrowed(b"let a".as_slice())))
     else {
         panic!("expected Loaded::Source");
     };
     assert_eq!(&*contents, b"let a");
     assert_eq!(loader, Loader::Ts);
-    assert!(!is_from_plugin);
+    assert_eq!(origin, SourceOrigin::File);
 }
 
 #[test]
@@ -141,9 +142,10 @@ fn invalid_json_fails() {
     let mut log = Log::init();
     let result = WithoutServices.parse_data(&file, session.arena(), &atoms, &mut log);
     assert!(matches!(result, Err(DataFailure::InvalidText)));
-    assert_eq!((log.msgs.len(), log.errors), (1, 1));
+    assert_eq!((log.msgs.len(), log.errors.get()), (1, 1));
+    let msgs = log.msgs.take();
     assert_eq!(
-        &*log.msgs[0].data.text,
+        &*msgs[0].data.text,
         b"\"/project/broken.json\" is not valid JSON"
     );
 }

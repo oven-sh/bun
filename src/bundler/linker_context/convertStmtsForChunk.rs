@@ -54,7 +54,7 @@ pub(crate) fn convert_stmts_for_chunk(
     bump: &Bump,
     wrap: WrapKind,
     ast: &JSAst<'_>,
-) -> Result<(), crate::Error> {
+) {
     let should_extract_esm_stmts_for_wrap = wrap != WrapKind::None;
     let should_strip_exports = c.options.mode != LinkerOptionsMode::Passthrough
         || c.graph.files.items_entry_point_kind()[source_index as usize] != EntryPoint::Kind::None;
@@ -103,7 +103,7 @@ pub(crate) fn convert_stmts_for_chunk(
                         s.import_record_index,
                         bump,
                         ast,
-                    )? {
+                    ) {
                         continue 'stmt_loop;
                     }
 
@@ -123,7 +123,7 @@ pub(crate) fn convert_stmts_for_chunk(
                             s.import_record_index,
                             bump,
                             ast,
-                        )? {
+                        ) {
                             continue 'stmt_loop;
                         }
 
@@ -258,7 +258,7 @@ pub(crate) fn convert_stmts_for_chunk(
                                         ..Default::default()
                                     },
                                     stmt.loc,
-                                ))?;
+                                ));
 
                             // Make sure these don't end up in the wrapper closure
                             if should_extract_esm_stmts_for_wrap {
@@ -272,27 +272,18 @@ pub(crate) fn convert_stmts_for_chunk(
                             let flag = c.graph.meta.items_flags()[other_source_index];
                             let wrapper_ref = c.graph.ast.items_wrapper_ref()[other_source_index];
                             if flag.wrap == WrapKind::Esm && wrapper_ref.is_valid() {
-                                stmts
-                                    .inside_wrapper_prefix
-                                    .append_non_dependency(Stmt::alloc(
-                                        S::SExpr {
-                                            value: Expr::init(
-                                                E::Call {
-                                                    target: Expr::init(
-                                                        E::Identifier {
-                                                            ref_: wrapper_ref,
-                                                            ..Default::default()
-                                                        },
-                                                        stmt.loc,
-                                                    ),
-                                                    ..Default::default()
-                                                },
-                                                stmt.loc,
-                                            ),
-                                            ..Default::default()
-                                        },
-                                        stmt.loc,
-                                    ))?;
+                                let init_call = Expr::init(
+                                    E::Call {
+                                        target: Expr::init_identifier(wrapper_ref, stmt.loc),
+                                        ..Default::default()
+                                    },
+                                    stmt.loc,
+                                );
+                                stmts.inside_wrapper_prefix.append_dependency_in_order(
+                                    init_call,
+                                    flag.is_async_or_has_async_dependency,
+                                    c.promise_all_runtime_ref,
+                                );
                             }
                         }
 
@@ -385,7 +376,7 @@ pub(crate) fn convert_stmts_for_chunk(
                                         ..Default::default()
                                     },
                                     stmt.loc,
-                                ))?;
+                                ));
                         }
 
                         // Remove the export star statement
@@ -402,7 +393,7 @@ pub(crate) fn convert_stmts_for_chunk(
                         s.import_record_index,
                         bump,
                         ast,
-                    )? {
+                    ) {
                         continue 'stmt_loop;
                     }
 
@@ -620,8 +611,6 @@ pub(crate) fn convert_stmts_for_chunk(
 
         stmts.append(StmtListWhich::InsideWrapperSuffix, stmt);
     }
-
-    Ok(())
 }
 
 /// `module.exports = value;`

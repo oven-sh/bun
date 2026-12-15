@@ -1,6 +1,4 @@
 use core::cell::Cell;
-use core::ffi::c_char;
-use core::ptr::NonNull;
 
 use crate::ipc as IPC;
 #[cfg(not(windows))]
@@ -15,6 +13,7 @@ use bun_jsc::{
     SystemError,
 };
 use bun_jsc::{JsCell, SysErrorJsc as _};
+use bun_removable_features::{Feature, is_removed, removable_body_behind_value};
 #[cfg(unix)]
 use bun_sys::Fd;
 use bun_sys::UV_E;
@@ -33,6 +32,8 @@ use crate::api::bun_subprocess::{
 use crate::api::bun_terminal_body::{
     self as terminal_body, InitError as TerminalInitError, Options as TerminalOptions, Terminal,
 };
+use crate::node::types::Flavor;
+use crate::removed_feature::throw_for_removed_feature;
 use crate::webcore as WebCore;
 
 // ── local extension shims (real-body wrappers, not stubs) ───────────────────
@@ -42,7 +43,7 @@ trait JSValueSpawnExt {
 impl JSValueSpawnExt for JSValue {
     #[inline]
     fn is_finite(self) -> bool {
-        self.is_number() && self.as_number().is_finite()
+        self.get_number().is_some_and(f64::is_finite)
     }
 }
 
@@ -52,19 +53,7 @@ fn signal_code_from_js(val: JSValue, global: &JSGlobalObject) -> JsResult<Signal
     bun_sys_jsc::signal_code_jsc::from_js(val, global)
 }
 
-#[inline]
-fn subprocess_ipc_owner(ptr: *mut SubprocessT<'_>) -> Option<IPC::SendQueueOwner> {
-    core::ptr::NonNull::new(ptr.cast::<SubprocessT<'static>>()).map(IPC::SendQueueOwner::Subprocess)
-}
-
 bun_output::declare_scope!(Subprocess, hidden);
-
-// Reading the symbol address has no precondition (the value itself is a
-// rodata `const char*`); kept `safe` to match the identical declaration in
-// `runtime/shell/subproc.rs` so the two extern blocks don't diverge.
-unsafe extern "C" {
-    safe static BUN_DEFAULT_PATH_FOR_SPAWN: *const c_char;
-}
 
 struct Argv0Result {
     argv0: ZBox,
@@ -116,8 +105,9 @@ fn get_argv0(
         path
     } else if cfg!(unix) {
         // If the user explicitly passed an empty $PATH, we fallback to the OS-specific default (which libuv also does)
-        // SAFETY: BUN_DEFAULT_PATH_FOR_SPAWN is a NUL-terminated static C string.
-        unsafe { bun_core::ffi::cstr(BUN_DEFAULT_PATH_FOR_SPAWN) }.to_bytes()
+        bun_spawn::ffi::BUN_DEFAULT_PATH_FOR_SPAWN
+            .to_cstr()
+            .to_bytes()
     } else {
         b""
     };
@@ -153,23 +143,16 @@ fn get_argv(
 
     let mut cmds_array = args.array_iterator(global_this)?;
 
-    if cmds_array.len == 0 {
-        return Err(global_this.throw_invalid_arguments(format_args!("cmd must not be empty")));
-    }
-
     if cmds_array.len > u32::MAX - 2 {
         return Err(global_this.throw_invalid_arguments(format_args!("cmd array is too large")));
     }
 
     let mut argv = Vec::with_capacity(cmds_array.len as usize);
 
-    let argv0_result = get_argv0(
-        global_this,
-        path,
-        cwd,
-        pretend_argv0,
-        cmds_array.next()?.unwrap(),
-    )?;
+    let Some(first_cmd) = cmds_array.next()? else {
+        return Err(global_this.throw_invalid_arguments(format_args!("cmd must not be empty")));
+    };
+    let argv0_result = get_argv0(global_this, path, cwd, pretend_argv0, first_cmd)?;
 
     // See `bun_which::is_batch_file`.
     let is_batch_file = cfg!(windows) && bun_which::is_batch_file(argv0_result.argv0.as_bytes());
@@ -235,7 +218,7 @@ pub(crate) fn spawn(
     options: JsLocal<'_>,
 ) -> JsResult<JSValue> {
     spawn_maybe_sync(
-        false,
+        Flavor::Async,
         &cx.js_thread(),
         cmd_or_options.to_js(),
         options.to_js(),
@@ -252,7 +235,7 @@ pub(crate) fn spawn_sync(
     let cx = &cx.js_thread();
     let mut bun_test_deadline: Option<Timespec> = None;
     let result = spawn_maybe_sync(
-        true,
+        Flavor::Sync,
         cx,
         cmd_or_options.to_js(),
         options.to_js(),
@@ -263,14 +246,17 @@ pub(crate) fn spawn_sync(
         && result.is_ok()
         && !cx.global().has_exception()
         && let Some(runner) = crate::test_runner::jest::Jest::runner()
-        && let Some(active_file) = runner.bun_test_root.clone_active_file()
     {
-        runner.remove_active_timeout();
-        crate::test_runner::bun_test::BunTest::bun_test_timeout_callback(
-            &active_file,
-            &deadline,
-            cx.vm(),
-        );
+        removable_body_behind_value!(Test, {
+            if let Some(active_file) = runner.bun_test_root.clone_active_file() {
+                runner.remove_active_timeout();
+                crate::test_runner::bun_test::BunTest::bun_test_timeout_callback(
+                    &active_file,
+                    &deadline,
+                    cx.vm(),
+                );
+            }
+        });
         if cx.global().has_exception() {
             return Ok(JSValue::ZERO);
         }
@@ -293,9 +279,9 @@ impl Drop for SpawnedTerminal<'_> {
 
 /// Reports the exit of a child that could not be watched, once the rest of its `Subprocess` is set up. That runs
 /// `onExit`, so not with an exception pending.
-struct ReportUnwatchedExit(bun_ptr::BackRef<SubprocessT<'static>>);
+struct ReportUnwatchedExit<'a>(&'a SubprocessT);
 
-impl Drop for ReportUnwatchedExit {
+impl Drop for ReportUnwatchedExit<'_> {
     fn drop(&mut self) {
         let process = &self.0.process;
         let mut rusage = bun_core::ffi::zeroed::<Rusage>();
@@ -314,7 +300,7 @@ impl Drop for ReportUnwatchedExit {
 }
 
 /// Stands in for the JS wrapper, which a sync `Subprocess` does not get.
-struct SyncWrapper(bun_ptr::RefPtr<SubprocessT<'static>>);
+struct SyncWrapper(bun_ptr::RefPtr<SubprocessT>);
 
 impl Drop for SyncWrapper {
     fn drop(&mut self) {
@@ -323,17 +309,16 @@ impl Drop for SyncWrapper {
 }
 
 fn spawn_maybe_sync(
-    is_sync: bool,
+    flavor: Flavor,
     cx: &bun_jsc::JsThread<'_>,
     args_: JSValue,
     secondary_args_value: JSValue,
     bun_test_deadline: &mut Option<Timespec>,
 ) -> JsResult<JSValue> {
-    if is_sync {
+    if flavor == Flavor::Sync {
         // We skip this on Windows due to test failures.
         #[cfg(not(windows))]
         {
-            // Since the event loop is recursively called, we need to check if it's safe to recurse.
             if !StackCheck::init().is_safe_to_recurse() {
                 return Err(cx.global().throw_stack_overflow());
             }
@@ -349,7 +334,7 @@ fn spawn_maybe_sync(
 
     let mut stdio: [Stdio; 3] = [Stdio::Ignore, Stdio::Pipe, Stdio::Inherit];
 
-    if is_sync {
+    if flavor == Flavor::Sync {
         stdio[1] = Stdio::Pipe;
         stdio[2] = Stdio::Pipe;
     }
@@ -461,7 +446,7 @@ fn spawn_maybe_sync(
 
         if !args.is_empty() && args.is_object() {
             // Reject terminal option on spawnSync
-            if is_sync {
+            if flavor == Flavor::Sync {
                 if args.get_truthy(cx.global(), "terminal")?.is_some() {
                     return Err(cx.global().throw_invalid_arguments(format_args!(
                         "terminal option is only supported for Bun.spawn, not Bun.spawnSync",
@@ -470,7 +455,7 @@ fn spawn_maybe_sync(
             }
 
             // This must run before the stdio parsing happens
-            if !is_sync {
+            if flavor == Flavor::Async {
                 if let Some(val) = args.get_truthy(cx.global(), "ipc")? {
                     if val.is_cell() && val.is_callable() {
                         maybe_ipc_mode = Some('ipc_mode: {
@@ -516,6 +501,11 @@ fn spawn_maybe_sync(
                 }
             }
 
+            let in_async_context = |callback: JSValue| match flavor {
+                Flavor::Sync => callback,
+                Flavor::Async => callback.with_async_context_if_needed(cx.global()),
+            };
+
             if let Some(on_disconnect_) = args.get_truthy(cx.global(), "onDisconnect")? {
                 if !on_disconnect_.is_cell() || !on_disconnect_.is_callable() {
                     return Err(cx.global().throw_invalid_arguments(format_args!(
@@ -523,11 +513,7 @@ fn spawn_maybe_sync(
                     )));
                 }
 
-                on_disconnect_callback = if is_sync {
-                    on_disconnect_
-                } else {
-                    on_disconnect_.with_async_context_if_needed(cx.global())
-                };
+                on_disconnect_callback = in_async_context(on_disconnect_);
             }
 
             if let Some(on_exit_) = args.get_truthy(cx.global(), "onExit")? {
@@ -537,11 +523,7 @@ fn spawn_maybe_sync(
                     )));
                 }
 
-                on_exit_callback = if is_sync {
-                    on_exit_
-                } else {
-                    on_exit_.with_async_context_if_needed(cx.global())
-                };
+                on_exit_callback = in_async_context(on_exit_);
             }
 
             if let Some(env_arg) = args.get_truthy(cx.global(), "env")? {
@@ -564,7 +546,7 @@ fn spawn_maybe_sync(
                         let mut stdio_iter = stdio_val.array_iterator(cx.global())?;
                         let mut i: i32 = 0;
                         while let Some(value) = stdio_iter.next()? {
-                            Stdio::extract(&mut stdio[i as usize], cx, i, value, is_sync)?;
+                            Stdio::extract(&mut stdio[i as usize], cx, i, value, flavor)?;
                             if i == 2 {
                                 break;
                             }
@@ -576,7 +558,7 @@ fn spawn_maybe_sync(
                             // extract() leaves `out_stdio` untouched when `value` is undefined, so this
                             // must be initialized to a sane default instead of `undefined`.
                             let mut new_item: Stdio = Stdio::Ignore;
-                            Stdio::extract(&mut new_item, cx, i, value, is_sync)?;
+                            Stdio::extract(&mut new_item, cx, i, value, flavor)?;
 
                             let opt = match new_item.as_spawn_option(i) {
                                 stdio::ResultT::Result(opt) => opt,
@@ -599,29 +581,29 @@ fn spawn_maybe_sync(
                 }
             } else {
                 if let Some(value) = args.get(cx.global(), "stdin")? {
-                    Stdio::extract(&mut stdio[0], cx, 0, value, is_sync)?;
+                    Stdio::extract(&mut stdio[0], cx, 0, value, flavor)?;
                 }
 
                 if let Some(value) = args.get(cx.global(), "stderr")? {
-                    Stdio::extract(&mut stdio[2], cx, 2, value, is_sync)?;
+                    Stdio::extract(&mut stdio[2], cx, 2, value, flavor)?;
                 }
 
                 if let Some(value) = args.get(cx.global(), "stdout")? {
-                    Stdio::extract(&mut stdio[1], cx, 1, value, is_sync)?;
+                    Stdio::extract(&mut stdio[1], cx, 1, value, flavor)?;
                 }
             }
 
-            if !is_sync {
+            if flavor == Flavor::Async {
                 if let Some(lazy_val) = args.get(cx.global(), "lazy")? {
-                    if lazy_val.is_boolean() {
-                        lazy = lazy_val.to_boolean();
+                    if let Some(lazy_val) = lazy_val.get_boolean() {
+                        lazy = lazy_val;
                     }
                 }
             }
 
             if let Some(detached_val) = args.get(cx.global(), "detached")? {
-                if detached_val.is_boolean() {
-                    detached = detached_val.to_boolean();
+                if let Some(detached_val) = detached_val.get_boolean() {
+                    detached = detached_val;
                 }
             }
 
@@ -670,14 +652,14 @@ fn spawn_maybe_sync(
             #[cfg(windows)]
             {
                 if let Some(val) = args.get(cx.global(), "windowsHide")? {
-                    if val.is_boolean() {
-                        windows_hide = val.as_boolean();
+                    if let Some(val) = val.get_boolean() {
+                        windows_hide = val;
                     }
                 }
 
                 if let Some(val) = args.get(cx.global(), "windowsVerbatimArguments")? {
-                    if val.is_boolean() {
-                        windows_verbatim_arguments = val.as_boolean();
+                    if let Some(val) = val.get_boolean() {
+                        windows_verbatim_arguments = val;
                     }
                 }
             }
@@ -685,8 +667,7 @@ fn spawn_maybe_sync(
             if let Some(timeout_value) = args.get(cx.global(), "timeout")? {
                 'brk: {
                     if timeout_value != JSValue::NULL {
-                        if timeout_value.is_number() {
-                            let n = timeout_value.as_number();
+                        if let Some(n) = timeout_value.get_number() {
                             // +Infinity is accepted as "no timeout"; NaN is always a
                             // caller-side bug (validate_integer_range would map it to 0).
                             if n.is_nan() {
@@ -745,8 +726,11 @@ fn spawn_maybe_sync(
                 }
             }
 
-            if !is_sync {
+            if flavor == Flavor::Async {
                 if let Some(terminal_val) = args.get_truthy(cx.global(), "terminal")? {
+                    if is_removed(Feature::Terminal) {
+                        return Err(throw_for_removed_feature(cx.global(), Feature::Terminal));
+                    }
                     // Check if it's an existing Terminal object
                     terminal_slot = terminal_val;
                     if let Some(term) = terminal_body::js::from_js(&terminal_slot) {
@@ -862,7 +846,7 @@ fn spawn_maybe_sync(
 
     // "NODE_CHANNEL_FD=" is 16 bytes long, 15 bytes for the number, and 1 byte for the null terminator should be enough/safe
     let mut ipc_env_buf: [u8; 32] = [0; 32];
-    if !is_sync {
+    if flavor == Flavor::Async {
         if let Some(ipc_mode) = maybe_ipc_mode {
             // IPC is currently implemented in a very limited way.
             //
@@ -909,7 +893,7 @@ fn spawn_maybe_sync(
         }
     }
 
-    if is_sync {
+    if flavor == Flavor::Sync {
         for (i, io) in stdio.iter_mut().enumerate() {
             io.to_sync(i as u32);
         }
@@ -927,7 +911,7 @@ fn spawn_maybe_sync(
     // - No auto killer (for tests)
     // - No IPC
     // - No inspector (since they might want to press pause or step)
-    let can_block_entire_thread_to_reduce_cpu_usage_in_fast_path = is_sync
+    let can_block_entire_thread_to_reduce_cpu_usage_in_fast_path = flavor == Flavor::Sync
         && abort_signal.is_none()
         && timeout.is_none()
         && max_buffer.is_none()
@@ -943,15 +927,16 @@ fn spawn_maybe_sync(
 
     // For spawnSync, use an isolated event loop to prevent JavaScript timers from firing
     // and to avoid interfering with the main event loop.
-    let sync_loop = if is_sync {
-        let Some(sync_loop) = jsc_vm.rare_data().spawn_sync_event_loop(jsc_vm) else {
-            return Err(throw_spawn_sync_loop_init_failed(cx.global()));
-        };
-        Some(sync_loop.prepare())
-    } else {
-        None
+    let sync_loop = match flavor {
+        Flavor::Sync => {
+            let Some(sync_loop) = jsc_vm.rare_data().spawn_sync_event_loop(jsc_vm) else {
+                return Err(throw_spawn_sync_loop_init_failed(cx.global()));
+            };
+            Some(sync_loop.prepare())
+        }
+        Flavor::Async => None,
     };
-    // For is_sync, use the isolated loop's `event_loop` (created by
+    // For `Flavor::Sync`, use the isolated loop's `event_loop` (created by
     // `SpawnSyncEventLoop::init`) so stdio readers/writers register on it
     // instead of the main loop.
     let event_loop = match &sync_loop {
@@ -1056,7 +1041,7 @@ fn spawn_maybe_sync(
         Err(err) => {
             return Err(cx
                 .global()
-                .throw_error(crate::Error::from(err), ": failed to spawn process"));
+                .throw_error(crate::Error::from(err), "failed to spawn process"));
         }
         Ok(maybe) => match maybe {
             sys::Result::Err(err) => {
@@ -1101,7 +1086,7 @@ fn spawn_maybe_sync(
     let process = spawned.to_process_handle(loop_handle);
 
     #[cfg(unix)]
-    let posix_ipc_fd = if !is_sync && maybe_ipc_mode.is_some() {
+    let posix_ipc_fd = if flavor == Flavor::Async && maybe_ipc_mode.is_some() {
         spawned_extra_pipes[usize::try_from(ipc_channel).expect("int cast")].fd()
     } else {
         Fd::INVALID
@@ -1117,41 +1102,35 @@ fn spawn_maybe_sync(
         process,
         pid_rusage: Cell::new(None),
         // stdin/stdout/stderr are assigned immediately after this literal.
-        // `Writable.init()` writes to `subprocess.weak_file_sink_stdin_ptr`,
-        // `subprocess.flags` and `subprocess.stdin_sink_ref` for `.pipe` /
-        // `.readable_stream` stdin; if called from inside this aggregate
-        // initializer those writes are clobbered by the `ref_count`, `flags`,
-        // and default `weak_file_sink_stdin_ptr` initializers below.
+        // `Writable::init` needs the finished `Subprocess`.
         // stdout/stderr are deferred
         // so that if `Writable.init()` fails the catch block doesn't have to
         // tear down unstarted `PipeReader`s (whose `deinit()` asserts
         // `isDone()`).
         stdin: JsCell::new(Writable::Ignore),
-        stdin_sink_ref: Cell::new(None),
         stdout: JsCell::new(Readable::Ignore),
         stderr: JsCell::new(Readable::Ignore),
         ref_count: bun_ptr::RefCount::init(),
         stdio_pipes: JsCell::new(core::mem::take(&mut spawned_extra_pipes)),
         ipc_data: JsCell::new(None),
-        flags: Cell::new(if is_sync {
-            Subprocess::Flags::IS_SYNC
-        } else {
-            Subprocess::Flags::empty()
+        flags: Cell::new(match flavor {
+            Flavor::Sync => Subprocess::Flags::IS_SYNC,
+            Flavor::Async => Subprocess::Flags::empty(),
         }),
         kill_signal,
-        stderr_maxbuf: JsCell::new(None),
-        stdout_maxbuf: JsCell::new(None),
-        terminal: Cell::new(
-            existing_terminal
-                .as_ref()
-                .or(terminal_info.0.as_ref())
-                .and_then(|t| NonNull::new(t.as_ptr())),
-        ),
+        stderr_maxbuf: Cell::new(None),
+        stdout_maxbuf: Cell::new(None),
+        terminal_kind: if terminal_info.0.is_some() {
+            Subprocess::TerminalKind::Inline
+        } else if existing_terminal.is_some() {
+            Subprocess::TerminalKind::Existing
+        } else {
+            Subprocess::TerminalKind::None
+        },
         observable_getters: Default::default(),
         closed: Default::default(),
         this_value: Default::default(),
-        weak_file_sink_stdin_ptr: Cell::new(None),
-        abort_handle: bun_jsc::AbortHandle::for_owner::<SubprocessT<'static>>(),
+        abort_handle: bun_jsc::AbortHandle::for_owner::<SubprocessT>(),
         context: cx.context().id(),
         event_loop_timer_refd: Cell::new(false),
         event_loop_timer: crate::timer::EventLoopTimer::init_paused(
@@ -1161,26 +1140,16 @@ fn spawn_maybe_sync(
     });
     let subprocess_ptr = subprocess_ref.as_ptr();
     let subprocess = &*subprocess_ref;
-    let subprocess_nn = subprocess_ref.as_non_null();
 
     // Address-dependent fields, filled now that `subprocess` has a stable address.
-    if let Some(max_buffer) = max_buffer {
-        let owner = max_buf::Owner {
-            ptr: subprocess_nn.cast::<()>(),
-            on_overflow: SubprocessT::on_max_buffer,
-        };
-        // SAFETY: both refs are fields of the owner.
-        let new = |kind| Some(unsafe { max_buf::OwnerRef::new(max_buffer, kind, owner) });
-        subprocess.stderr_maxbuf.set(new(max_buf::Kind::Stderr));
-        subprocess.stdout_maxbuf.set(new(max_buf::Kind::Stdout));
-    }
-
     #[cfg(windows)]
-    if !is_sync {
+    if flavor == Flavor::Async {
         if let Some(ipc_mode) = maybe_ipc_mode {
             subprocess.ipc_data.set(Some(IPC::SendQueue::new(
                 ipc_mode,
-                subprocess_ipc_owner(subprocess_ptr),
+                Some(IPC::SendQueueOwner::Subprocess(
+                    subprocess_ref.as_non_null(),
+                )),
             )));
         }
     }
@@ -1188,7 +1157,7 @@ fn spawn_maybe_sync(
     let mut promise_for_stream: JSValue = JSValue::ZERO;
     let [stdin, stdout, stderr] = stdio;
     let stdin_stream = match &stdin {
-        Stdio::ReadableStream(stream) => Some(stream.value),
+        Stdio::ReadableStream(stream) => Some(stream.value()),
         _ => None,
     };
 
@@ -1218,20 +1187,29 @@ fn spawn_maybe_sync(
         }
     }
 
+    let owner = max_buf::Owner {
+        ptr: subprocess_ref.as_non_null().cast::<()>(),
+        on_overflow: SubprocessT::on_max_buffer,
+    };
+    // SAFETY: both refs become fields of the owner.
+    let new = |kind| max_buffer.map(|max| unsafe { max_buf::OwnerRef::new(max, kind, owner) });
+    let (stderr_maxbuf, stdout_maxbuf) = (new(max_buf::Kind::Stderr), new(max_buf::Kind::Stdout));
     subprocess.stdout.set(Readable::init(
         &stdout,
         event_loop,
-        subprocess_nn,
+        bun_ptr::ParentRef::new(subprocess),
         spawned_stdout,
-        subprocess.stdout_maxbuf.get().as_ref(),
+        stdout_maxbuf.as_ref(),
     ));
     subprocess.stderr.set(Readable::init(
         &stderr,
         event_loop,
-        subprocess_nn,
+        bun_ptr::ParentRef::new(subprocess),
         spawned_stderr,
-        subprocess.stderr_maxbuf.get().as_ref(),
+        stderr_maxbuf.as_ref(),
     ));
+    subprocess.stdout_maxbuf.set(stdout_maxbuf);
+    subprocess.stderr_maxbuf.set(stderr_maxbuf);
 
     // Inline terminals keep slave_fd until on_process_exit (BSD kernels flush
     // pty output on last slave close; see Terminal::drain_and_close_slave_fd).
@@ -1250,28 +1228,35 @@ fn spawn_maybe_sync(
             // down from on_process_exit.
             terminal.release_pseudoconsole_reference();
         }
-        subprocess.update_flags(|f| f.insert(Subprocess::Flags::OWNS_TERMINAL));
     }
     // existing_terminal: don't close slave_fd - user manages lifecycle and can reuse
 
     subprocess.process.set_exit_owner(&subprocess_ref);
 
     promise_for_stream.ensure_still_alive();
-    subprocess.update_flags(|f| {
-        f.set(
-            Subprocess::Flags::IS_STDIN_A_READABLE_STREAM,
-            promise_for_stream != JSValue::ZERO,
-        )
-    });
 
     #[cfg(unix)]
-    if !is_sync && let Some(mode) = maybe_ipc_mode {
-        let owner = subprocess_ipc_owner(subprocess_ptr);
-        (subprocess.ipc_data).set(IPC::SendQueue::open(mode, owner, jsc_vm, posix_ipc_fd));
+    let mut posix_ipc_err: Option<sys::Error> = None;
+    #[cfg(unix)]
+    if flavor == Flavor::Async
+        && let Some(mode) = maybe_ipc_mode
+    {
+        let owner = Some(IPC::SendQueueOwner::Subprocess(
+            subprocess_ref.as_non_null(),
+        ));
+        match IPC::SendQueue::open(mode, owner, jsc_vm, posix_ipc_fd) {
+            Ok(queue) => subprocess.ipc_data.set(Some(queue)),
+            Err(err) => {
+                posix_ipc_err = Some(err);
+                subprocess.stdio_pipes.with_mut(|v| {
+                    v[usize::try_from(ipc_channel).expect("int cast")] = ExtraPipe::Unavailable;
+                });
+            }
+        }
     }
 
     let (sync_wrapper, wrapper);
-    let (out, subprocess) = if is_sync {
+    let (out, subprocess) = if flavor == Flavor::Sync {
         sync_wrapper = SyncWrapper(subprocess_ref);
         (JSValue::ZERO, &*sync_wrapper.0)
     } else {
@@ -1308,23 +1293,18 @@ fn spawn_maybe_sync(
         }
     }
 
-    if matches!(subprocess.stdin.get(), Writable::Pipe(_)) && promise_for_stream == JSValue::ZERO {
-        // Store the whole-allocation `*mut Subprocess` so Writable::on_close can raw-project stdin.
-        // SAFETY: `subprocess_ptr` is the stable boxed Subprocess; stdin was just confirmed `Pipe`.
-        unsafe {
-            if let Writable::Pipe(pipe) = (*subprocess_ptr).stdin.get() {
-                (*pipe.as_ptr())
-                    .source
-                    .set(WebCore::streams::SourceHandle::Subprocess(
-                        bun_ptr::BackRef::from_raw(subprocess_ptr.cast::<SubprocessT<'static>>()),
-                    ));
-            }
-        }
+    if promise_for_stream == JSValue::ZERO
+        && let Writable::Pipe(pipe) = subprocess.stdin.get()
+    {
+        // SAFETY: before the subprocess is freed, `detach_stdin_source` clears `source` or `Writable::on_close` drops
+        // the pipe's last stored ref.
+        let source = unsafe { bun_ptr::BackRef::from_raw(subprocess_ptr) };
+        (pipe.source).set(WebCore::streams::SourceHandle::Subprocess(source));
     }
 
     let mut send_exit_notification = false;
 
-    if !is_sync {
+    if flavor == Flavor::Async {
         // This must go before other things happen so that the exit handler is
         // registered before onProcessExit can potentially be called.
         if let Some(timeout_val) = timeout {
@@ -1374,15 +1354,14 @@ fn spawn_maybe_sync(
         }
     }
 
-    let report_exit =
-        send_exit_notification.then(|| ReportUnwatchedExit(bun_ptr::BackRef::from(subprocess_nn)));
+    let report_exit = send_exit_notification.then(|| ReportUnwatchedExit(subprocess));
 
     // Start the readers before the Writable::Buffer stdin writer so that if
     // the writer's start() throws below, on_process_exit drains started readers.
     let pipes = [&subprocess.stdout, &subprocess.stderr].map(|out| out.get().pipe());
     for pipe in pipes.iter().flatten() {
-        pipe.start(!is_sync && lazy);
-        if !is_sync && !lazy {
+        pipe.start(flavor == Flavor::Async && lazy);
+        if flavor == Flavor::Async && !lazy {
             pipe.read_all();
         }
     }
@@ -1395,11 +1374,16 @@ fn spawn_maybe_sync(
         }
         _ => None,
     };
-    if let Some(err) = &setup_err {
+    #[cfg(unix)] // Windows adopts the pipe at create and start() cannot fail there.
+    if setup_err.is_some() {
         // A Buffer left here pins the wrapper.
         subprocess.close_stdin_buffer();
+    } else {
+        setup_err = posix_ipc_err;
+    }
+    if let Some(err) = &setup_err {
         // Only this call can reap a sync child: it is killed once watched, and the error thrown after the wait.
-        if !is_sync {
+        if flavor == Flavor::Async {
             // Not `kill_signal`, which the child may ignore: nobody is handed it to end it another way.
             let _ = subprocess.try_kill(SignalCode::SIGKILL);
             drop(report_exit);
@@ -1429,6 +1413,7 @@ fn spawn_maybe_sync(
     // Adding the abort listener may call the onAbortSignal callback immediately if it was already aborted
     // Therefore, we must do this at the very end.
     if let Some(signal) = abort_signal.take() {
+        subprocess.abort_handle.set_aborts_silently();
         // SAFETY: `subprocess_ptr` is live and heap-pinned.
         unsafe { bun_jsc::AbortHandle::follow_owner(subprocess_ptr, signal) };
     }
@@ -1530,7 +1515,7 @@ fn spawn_maybe_sync(
             let bun_test_timeout: Timespec = if bun_test_fired {
                 Timespec::EPOCH
             } else if let Some(runner) = crate::test_runner::jest::Jest::runner() {
-                runner.get_active_timeout()
+                removable_body_behind_value!(Test, { runner.get_active_timeout() })
             } else {
                 Timespec::EPOCH
             };
@@ -1583,11 +1568,13 @@ fn spawn_maybe_sync(
                     {
                         bun_test_fired = true;
                         *bun_test_deadline = Some(absolute_timespec);
-                        if let Some(active_file) =
-                            crate::test_runner::bun_test::clone_active_strong()
-                        {
-                            crate::test_runner::execution::Execution::kill_dangling_processes_on_timeout(&active_file, cx.global());
-                        }
+                        removable_body_behind_value!(Test, {
+                            if let Some(active_file) =
+                                crate::test_runner::bun_test::clone_active_strong()
+                            {
+                                crate::test_runner::execution::Execution::kill_dangling_processes_on_timeout(&active_file, cx.global());
+                            }
+                        });
                         let _ = subprocess.try_kill(subprocess.kill_signal);
                     }
                 }
@@ -1620,7 +1607,7 @@ fn spawn_maybe_sync(
     let stderr = subprocess
         .stderr
         .with_mut(|s| s.to_buffered_value(cx.global()))?;
-    let resource_usage = subprocess.create_resource_usage_object(cx.global())?;
+    let resource_usage = subprocess.create_resource_usage_object(cx.global());
     let exited_due_to_timeout = did_timeout;
     let exited_due_to_max_buffer = subprocess.exited_due_to_maxbuf.get();
     let result_pid = JSValue::js_number_from_int32(subprocess.pid());
@@ -1651,7 +1638,7 @@ fn spawn_maybe_sync(
     sync_value.put(
         cx.global(),
         b"success",
-        JSValue::from(exit_code.is_int32() && exit_code.as_int32() == 0),
+        JSValue::from(exit_code.get_int32() == Some(0)),
     );
     sync_value.put(cx.global(), b"resourceUsage", resource_usage);
     if timeout.is_some() {
@@ -1835,7 +1822,7 @@ impl CgroupTarget {
     }
 
     fn from_js(global: &JSGlobalObject, value: JSValue) -> JsResult<Self> {
-        if value.is_number() {
+        if let Some(number) = value.get_number() {
             // `validate_integer_range` maps NaN to the default; there is no default fd.
             let fd = global.validate_integer_range::<i32>(
                 value,
@@ -1849,7 +1836,7 @@ impl CgroupTarget {
             )?;
             if fd < 0 {
                 return Err(global.throw_range_error(
-                    value.as_number(),
+                    number,
                     bun_fmt::OutOfRangeOptions {
                         field_name: b"cgroup",
                         msg: b"an integer",

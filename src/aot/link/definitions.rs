@@ -6,7 +6,7 @@ mod library_base_tests;
 mod tests;
 
 use bun_sema::util::SharedSort;
-use bun_sort_by_number::number_of_pair;
+use bun_sort::{SortByNumber, number_of_pair};
 
 use super::beside::{Beside, run_steps_beside};
 use super::grouped::Grouped;
@@ -146,7 +146,7 @@ fn order_definitions_of_layout(
     if order.is_sorted() {
         return;
     }
-    order.sort_unstable();
+    order.shared_sort();
     let mut taken: SmallVec<[PackedLayout; 8]> = SmallVec::new();
     taken.extend(definitions.iter_mut().map(|it| core::mem::take(&mut it.1)));
     for (definition, &(.., from)) in definitions.iter_mut().zip(&order) {
@@ -392,7 +392,7 @@ fn choose_layouts_of_part(
             Some(_) => others.push((layout, site)),
         }
     }
-    others.sort_unstable();
+    others.sort_numbers();
     let chosen = chosen_definitions.iter();
     ChosenLayouts {
         sites: chosen.clone().map(|it| it.map(|it| it.site)).collect(),
@@ -584,7 +584,7 @@ fn merge_supertype_edges(merged: &Merged<'_>) -> Vec<(u32, u32)> {
     for (_, unit_edges) in &slots {
         edges.extend_from_slice(unit_edges);
     }
-    edges.sort_unstable();
+    edges.sort_numbers();
     edges.dedup();
     edges
 }
@@ -620,7 +620,7 @@ fn merge_function_type_edges(merged: &Merged<'_>) -> Vec<(u32, u32)> {
         edges
     });
     edges.extend(edges_of_keys.into_iter().flatten());
-    edges.sort_unstable();
+    edges.sort_numbers();
     edges.dedup();
     edges
 }
@@ -634,7 +634,7 @@ fn merge_builtin_members(merged: &Merged<'_>) -> Vec<(u32, BuiltinId)> {
                 .map(|&(function_type, builtin)| (merged.function(unit, function_type), builtin)),
         );
     }
-    members.sort_unstable();
+    members.sort_numbers();
     members.dedup();
     members
 }
@@ -646,7 +646,7 @@ fn collect_merged_layouts(
 ) -> SmallVec<[u32; 4]> {
     let layouts = layouts.iter().map(|&layout| merged.layout(unit, layout));
     let mut layouts: SmallVec<[u32; 4]> = layouts.collect();
-    layouts.sort_unstable();
+    layouts.sort_numbers();
     layouts
 }
 
@@ -815,7 +815,7 @@ fn close_families(
     }
     closer.spread_members_without_layout();
     supertypes.extend(closer.added_supertypes);
-    supertypes.sort_unstable();
+    supertypes.sort_numbers();
     supertypes.dedup();
     ClosedFamilies {
         supertypes: create_supertype_edges(layout_count, &supertypes),

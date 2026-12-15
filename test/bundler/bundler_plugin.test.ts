@@ -1514,7 +1514,7 @@ describe("bundler", () => {
 
     test.each([
       ["./a.json", "./b.json", `import"./b.json"with{type:"json"};`],
-      ["./a.json", "./a.json?v=1.2", `import"./a.json?v=1.2"with{type:"json"};`],
+      ["./a.json", "./a.json?module", `import"./a.json?module";`],
       ["./a.json", "./a.json#b", `import"./a.json#b"with{type:"json"};`],
       ["pkg/a", "./a.json", `import"./a.json"with{type:"json"};`],
       ["pkg/a", "pkg/a", `import"pkg/a"with{type:"json"};`],

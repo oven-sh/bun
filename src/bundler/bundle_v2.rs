@@ -4776,13 +4776,14 @@ pub mod bv2_impl {
                                     [resolve.import_record.importer_source_index as usize]
                                     .as_mut_slice()
                                     [resolve.import_record.import_record_index as usize];
-                            // Node.js and browsers reject `type: "json"` once "./a.json" is "./a.js".
+                            // Node.js and browsers reject `type: "json"` once "./a.json" is "./a.js" or "./a.json?module".
                             if !target.is_bun()
                                 && path.text != resolve.import_record.specifier
                                 && let Some(attribute) = import_record.attributes.find(b"type")
-                                && let Some(file) = strings::split_any(path.text, b"?#").next()
-                                && bun_paths::extension(file).strip_prefix(b".")
-                                    != Some(attribute.value)
+                                && let Some(url) = strings::split(path.text, b"#").next()
+                                && (strings::contains_char(url, b'?')
+                                    || bun_paths::extension(url).strip_prefix(b".")
+                                        != Some(attribute.value))
                             {
                                 import_record.set_attributes(Default::default());
                             }

@@ -215,6 +215,7 @@ pub(crate) struct ReadAhead {
 struct Upcoming {
     tree_id: tree::Id,
     dependency_id: DependencyID,
+    /// Relaxed: it is read after `ReadAhead::read` has joined the threads that write it.
     matches: AtomicBool,
 }
 
@@ -283,6 +284,7 @@ impl ReadAhead {
 
     /// Up to the first package that is not in place. Returns once every file is closed again.
     fn read(lockfile: &Lockfile, root_node_modules_folder: &Dir, upcoming: &[Upcoming]) {
+        // Relaxed: it only hands out indices.
         let next = AtomicUsize::new(0);
         let buffers = &lockfile.buffers;
         let names = lockfile.packages.items_name();

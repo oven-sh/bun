@@ -575,7 +575,7 @@ impl TranspilerJob {
         // a bytewise copy. SAFETY: `vm.transpiler` is read via
         // a raw pointer (only the JS thread may access the borrow flag); every internal raw pointer in the copy
         // still targets memory owned by `vm.transpiler` (resolver caches, define, env) which
-        // outlives this stack frame. Not enforced: the JS thread writes no field that the job reads.
+        // outlives this stack frame. Unchecked invariant: the JS thread writes no field that the job reads.
         // The by-value copy must not be deinitialized; `ManuallyDrop` suppresses Drop so owned
         // fields aren't double-freed against `vm.transpiler`.
         // The copy borrows the JS thread's log in two fields, which are replaced before the copy is used.

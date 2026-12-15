@@ -374,6 +374,33 @@ describe.concurrent("a member that is replaced out of sight", () => {
     expect(result).toMatchObject({ run: passed });
   });
 
+  test.each(["globalThis.gc?.()", "global.gc && global.gc()", "lose(globalThis)"])(
+    "is not Thread or Lock after %s",
+    async before => {
+      const result = await analyze(`${lose} ${before};
+      const fib = n => n < 2 ? n : fib(n - 1) + fib(n - 2);
+      console.log(new Thread(n => new Lock().hold(() => fib(n)), 10).join() === 55);`);
+      expect(result).toEqual(isExact);
+    },
+  );
+
+  test.each([
+    [`lose(globalThis)[atob("${btoa("Lock")}")]`, /^Cannot assign to Lock .* as in Lock = value/],
+    [`lose(globalThis)[atob("${btoa("Condition")}")]`, /^1\n$/],
+    [`lose(globalThis).Lock`, /^1\n$/],
+  ])("is refused only as a class of threads that the program uses: %s", async (place, printed) => {
+    const result = await analyzeAsIs(`${lose} new Thread(() => new Lock().hold(() => {})).join();
+      try { ${place} = 1; console.log(${place}); } catch (error) { console.log(error.message); }`);
+    expect(result.run).toEqual({ ...passed, stdout: expect.stringMatching(printed) });
+  });
+
+  test("can be a class of threads in a program that is not analyzed", async () => {
+    const program = `${lose} new Thread(() => new Lock().hold(() => {})).join();
+      lose(globalThis)[atob("${btoa("Lock")}")] = true;
+      console.log(Lock);`;
+    expect(await analyzeAsIs(program, "--aot-testing=ShareEverything")).toMatchObject({ run: passed });
+  });
+
   test("cannot be deleted from a constructor, to uncover what that inherits", async () => {
     const result = await analyze(`${head}
       const found = new Thread(() => Thread.current).join();

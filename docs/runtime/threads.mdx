@@ -56,7 +56,7 @@ An executable with threads has `Thread`, `Lock`, `Condition`, `ThreadLocal` and 
 
 In an executable with threads, storing an object, a string or a symbol in a typed array under the key `undefined`, `null`, `true` or `false` throws a `TypeError`. So does adding one of those keys to a built-in prototype. The same goes for an integer key that only a `BigInt` can spell, such as `9007199254740993n` or `"9007199254740993"`. Plain objects, arrays and maps accept all of these keys.
 
-Replacing a built-in that your program uses, such as `Date.now`, may throw a `TypeError` if the build didn't see the assignment. To allow it, spell out the object and the name, as in `Date.now = ...` or `Object.getPrototypeOf(timer).hasRef = ...`. Engine options such as `BUN_JSC_useTemporal=0` don't remove `Temporal`, `SharedArrayBuffer` or the disposable stacks from such an executable.
+Replacing a built-in that your program uses, such as `Date.now` or `Thread`, may throw a `TypeError` if the build didn't see the assignment. To allow it, spell out the object and the name, as in `Date.now = ...` or `Object.getPrototypeOf(timer).hasRef = ...`. Engine options such as `BUN_JSC_useTemporal=0` don't remove `Temporal`, `SharedArrayBuffer` or the disposable stacks from such an executable.
 
 The compiler works out which objects threads share. Data that stays on one thread, or that nothing writes once it's shared, usually compiles to the same code as without threads. Inheriting from an object, as `Object.create(object)` does, counts as writing to it. To list the reads and writes that can race, which are slower, run `bun compile --explain=sharing ./app.ts`.
 

@@ -1,3 +1,5 @@
+use bun_collections::string_hash_map::EntryRef;
+
 use super::entity as entity_mod;
 use super::types::{OFF, TextType};
 
@@ -465,19 +467,18 @@ pub(crate) fn generate_slug<'a>(
         out_len -= 1;
     }
 
-    // Deduplicate via slug_counts. `StringHashMap::get_or_put` probes
-    // once (the map owns its keys, value starts at 0 on miss).
-    let Ok(gop) = slug_counts.get_or_put(&text_buf[..out_len]) else {
-        return &text_buf[..out_len];
+    // Deduplicate via slug_counts.
+    let seen = match slug_counts.entry_ref(&text_buf[..out_len]) {
+        EntryRef::Occupied(seen) => seen,
+        EntryRef::Vacant(first) => {
+            first.insert(0);
+            return &text_buf[..out_len];
+        }
     };
-    if !gop.found_existing {
-        // First occurrence — value initialised to 0 by `get_or_put`.
-        return &text_buf[..out_len];
-    }
 
     // Already seen — append -N suffix
-    let count = *gop.value_ptr + 1;
-    *gop.value_ptr = count;
+    let count = *seen + 1;
+    *seen = count;
     text_buf.truncate(out_len);
     text_buf.push(b'-');
 

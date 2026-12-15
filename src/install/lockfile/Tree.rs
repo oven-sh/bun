@@ -3,7 +3,6 @@ use core::fmt::Write as _;
 use core::marker::ConstParamTy;
 use core::mem::MaybeUninit;
 
-use bun_alloc::AllocError;
 use bun_collections::{ArrayHashMap, DynamicBitSet, MultiArrayList, index_sort};
 use bun_core::ZStr;
 use bun_core::bytes_at;
@@ -1206,7 +1205,7 @@ impl LinkedRows<'_> {
 
 impl<'a, const METHOD: BuilderMethod> Builder<'a, METHOD> {
     /// Flatten the multi-dimensional ArrayList of package IDs into a single easily serializable array
-    pub(crate) fn clean(&mut self) -> Result<CleanResult, AllocError> {
+    pub(crate) fn clean(&mut self) -> CleanResult {
         let mut total: u32 = 0;
 
         let mut list = core::mem::take(&mut self.list);
@@ -1254,7 +1253,7 @@ impl<'a, const METHOD: BuilderMethod> Builder<'a, METHOD> {
             tree.dependencies.len = len;
         }
 
-        Ok(CleanResult { trees, dep_ids })
+        CleanResult { trees, dep_ids }
     }
 }
 
@@ -1638,12 +1637,11 @@ impl Tree {
                 HoistDependencyResult::ResolveLater => {
                     // an unresolved peer that deduplicated with another one. save it to resolve it
                     // later if it's possible to resolve it.
-                    let entry = builder.pending_peers.get_or_put(dependency.name_hash)?;
-                    if !entry.found_existing {
-                        *entry.value_ptr = ArrayHashMap::default();
-                    }
-
-                    entry.value_ptr.put(dep_id, ())?;
+                    builder
+                        .pending_peers
+                        .entry(dependency.name_hash)
+                        .or_default()
+                        .put(dep_id, ());
                 }
                 HoistDependencyResult::Placement { id, bundled } => {
                     // The package also lists this name as a regular dependency, and loads that copy
@@ -1696,10 +1694,10 @@ impl Tree {
                         continue 'dep;
                     }
                     builder.list.items_dependencies_mut()[id as usize].push(dep_id);
-                    let placed = builder.placed.get_or_put((id, dependency.name_hash))?;
-                    if !placed.found_existing {
-                        *placed.value_ptr = dep_id;
-                    }
+                    builder
+                        .placed
+                        .entry((id, dependency.name_hash))
+                        .or_insert(dep_id);
                     builder.list.items_tree_mut()[id as usize].dependencies.len += 1;
                     if METHOD == BuilderMethod::Filter && (shipped || bundled) {
                         builder.shipped_rows.insert((id, dep_id), ());

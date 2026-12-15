@@ -2,7 +2,7 @@
 
 use bun_alloc::AllocError;
 use bun_ast::{E, Expr, ExprData};
-use bun_collections::{StringArrayHashMap, VecExt};
+use bun_collections::{MapEntry, StringArrayHashMap, VecExt};
 use bun_core::strings;
 use bun_paths::{Path, from_portable, portable, without_trailing_sep};
 use bun_semver as semver;
@@ -81,25 +81,21 @@ pub(crate) fn scalar_text(source: &[u8], expr: &Expr) -> Option<&'static [u8]> {
 
 /// Returns a key that appears twice in a mapping. Yarn keeps the last value, and `Expr::get`
 /// returns the first.
-fn duplicate_key(
-    source: &[u8],
-    expr: &Expr,
-    depth: u8,
-) -> Result<Option<&'static [u8]>, AllocError> {
+fn duplicate_key(source: &[u8], expr: &Expr, depth: u8) -> Option<&'static [u8]> {
     let mut seen: StringArrayHashMap<()> = StringArrayHashMap::new();
     for (key, value) in props(expr) {
         if let Some(key) = scalar_text(source, key)
-            && seen.get_or_put(key)?.found_existing
+            && seen.insert(key, ()).is_some()
         {
-            return Ok(Some(key));
+            return Some(key);
         }
         if depth > 0
-            && let Some(key) = duplicate_key(source, value, depth - 1)?
+            && let Some(key) = duplicate_key(source, value, depth - 1)
         {
-            return Ok(Some(key));
+            return Some(key);
         }
     }
-    Ok(None)
+    None
 }
 
 /// Bun's YAML parser expands `<<` merge keys. Yarn reads them as ordinary keys and never writes
@@ -359,15 +355,11 @@ fn read_yarnrc_file(
             if !obj.is_object() {
                 return Ok(());
             }
-            let entry = out.catalogs.get_or_put(group)?;
-            if !entry.found_existing {
-                *entry.value_ptr = StringArrayHashMap::new();
-            }
-            let map = &mut *entry.value_ptr;
+            let map = out.catalogs.entry_ref(group).or_default();
             obj.try_for_each_property(|name, _, value| -> Result<(), AllocError> {
                 if let Some(range) = scalar_text(&data, &value) {
                     // Yarn allows `npm:^1.0.0` here. In a Bun catalog that would be an alias.
-                    map.put(name, Box::from(strip_npm_protocol(range)))?;
+                    map.put(name, Box::from(strip_npm_protocol(range)));
                 }
                 Ok(())
             })
@@ -425,7 +417,7 @@ fn read_yarnrc_file(
         if let (Some(scope), Some(url)) = (as_str(scope), registry_of(value))
             && !out.scope_registries.contains(scope)
         {
-            out.scope_registries.put(scope, url)?;
+            out.scope_registries.put(scope, url);
         }
     }
     Ok(())
@@ -626,7 +618,7 @@ pub(crate) fn migrate_yarn_berry_lockfile(
     if !matches!(version, b"4" | b"5" | b"6" | b"7" | b"8" | b"9" | b"10") {
         bail!(log, "yarn.lock version {} is not supported", shown(version));
     }
-    if let Some(key) = duplicate_key(data, &root, 3)? {
+    if let Some(key) = duplicate_key(data, &root, 3) {
         bail!(
             log,
             "yarn.lock has the key \"{}\" more than once in one mapping",
@@ -644,8 +636,8 @@ pub(crate) fn migrate_yarn_berry_lockfile(
         let group: &[u8] = group;
         for (dep_name_str, range) in names.iter() {
             let dep_name_str: &[u8] = dep_name_str;
-            let dep_name = sbuf!(this).append_external(dep_name_str)?;
-            let version = sbuf!(this).append(range)?;
+            let dep_name = sbuf!(this).append_external(dep_name_str);
+            let version = sbuf!(this).append(range);
             let sliced = version.sliced(string_bytes!(this));
             let Some(parsed) = Dependency::parse(
                 dep_name.value,
@@ -663,16 +655,19 @@ pub(crate) fn migrate_yarn_berry_lockfile(
                 version: parsed,
                 behavior: Behavior::default(),
             };
-            let group_str = sbuf!(this).append(group)?;
+            let group_str = sbuf!(this).append(group);
             let buf = this.buffers.string_bytes.as_slice();
-            let map = this.catalogs.get_or_put_group(buf, group_str)?;
+            let map = this.catalogs.get_or_put_group(buf, group_str);
             let ctx = semver::string::ArrayHashContext {
                 arg_buf: buf,
                 existing_buf: buf,
             };
-            let entry = map.get_or_put_adapted(&dep_name.value, &ctx)?;
-            *entry.key_ptr = dep_name.value;
-            *entry.value_ptr = dep;
+            map.put_assume_capacity_context(
+                dep_name.value,
+                dep,
+                |k| ctx.hash(*k),
+                |a, b, i| ctx.eql(*a, *b, i),
+            );
         }
     }
 
@@ -709,7 +704,7 @@ pub(crate) fn migrate_yarn_berry_lockfile(
         };
         let idx = entries.len();
         let kind = if let Some(path) = reference.strip_prefix(b"workspace:") {
-            lockfile_workspaces.put(path, idx)?;
+            lockfile_workspaces.put(path, idx);
             EntryKind::Workspace
         } else if reference.starts_with(b"patch:") {
             EntryKind::Patch
@@ -736,17 +731,16 @@ pub(crate) fn migrate_yarn_berry_lockfile(
             if desc.is_empty() {
                 continue;
             }
-            let e = descriptor_to_entry.get_or_put(desc)?;
-            if e.found_existing {
+            let MapEntry::Vacant(e) = descriptor_to_entry.entry_ref(desc) else {
                 bail!(
                     log,
                     "yarn.lock has more than one entry for \"{}\"",
                     shown(desc)
                 );
-            }
-            *e.value_ptr = idx;
+            };
+            e.insert(idx);
         }
-        locator_to_entry.put(&locator_key(name, reference), idx)?;
+        locator_to_entry.put(&locator_key(name, reference), idx);
     }
 
     let Some(&root_entry) = lockfile_workspaces.get(b".") else {
@@ -772,7 +766,7 @@ pub(crate) fn migrate_yarn_berry_lockfile(
 
     let mut workspaces: Vec<Workspace> = Vec::with_capacity(workspace_map.count());
     for (path, ws) in workspace_map.keys().iter().zip(workspace_map.values()) {
-        record_workspace(this, &ws.name, path, ws.version.as_deref())?;
+        record_workspace(this, &ws.name, path, ws.version.as_deref());
         workspaces.push(Workspace {
             path: path.clone(),
             name: ws.name.clone(),
@@ -835,7 +829,7 @@ pub(crate) fn migrate_yarn_berry_lockfile(
         let mut pkg = lockfile::Package::default();
         if let Some(name) = get_str(&root_manifest, b"name") {
             pkg.name_hash = string_hash(name);
-            pkg.name = sbuf!(this).append_with_hash(name, pkg.name_hash)?;
+            pkg.name = sbuf!(this).append_with_hash(name, pkg.name_hash);
         }
         append_manifest_dependencies(
             this,
@@ -846,7 +840,7 @@ pub(crate) fn migrate_yarn_berry_lockfile(
             &mut root_rewrites,
             &mut original_specs,
             &being_added,
-        )?;
+        );
         pkg.meta.id = 0;
         pkg.resolution = Resolution::init_root();
         if let Some(bin) = root_manifest.get(b"bin") {
@@ -854,7 +848,7 @@ pub(crate) fn migrate_yarn_berry_lockfile(
         }
         let hash = pkg.name_hash;
         this.packages.append(pkg)?;
-        this.get_or_put_id(0, hash)?;
+        this.get_or_put_id(0, hash);
         entries[root_entry].package_id = 0;
     }
 
@@ -863,9 +857,9 @@ pub(crate) fn migrate_yarn_berry_lockfile(
         let manifest = package_json(cache, log, &json_path, Default::default())?.root;
         let name_hash = string_hash(&ws.name);
         let mut pkg = lockfile::Package {
-            name: sbuf!(this).append_with_hash(&ws.name, name_hash)?,
+            name: sbuf!(this).append_with_hash(&ws.name, name_hash),
             name_hash,
-            resolution: Resolution::init(TaggedValue::Workspace(sbuf!(this).append(&ws.path)?)),
+            resolution: Resolution::init(TaggedValue::Workspace(sbuf!(this).append(&ws.path))),
             ..Default::default()
         };
         append_manifest_dependencies(
@@ -877,7 +871,7 @@ pub(crate) fn migrate_yarn_berry_lockfile(
             &mut ws.rewrites,
             &mut original_specs,
             &being_added,
-        )?;
+        );
         parse_manifest_bin(this, &mut pkg, &manifest)?;
         ws.package_id = this.append_package_dedupe(&mut pkg)?;
         if let Some(&idx) = lockfile_workspaces.get(&ws.path) {
@@ -899,7 +893,7 @@ pub(crate) fn migrate_yarn_berry_lockfile(
 
         let resolution: Resolution = if let Some(version) = head.strip_prefix(b"npm:") {
             // `resolution` always has the real package's name, never an alias.
-            let version_str = sbuf!(this).append(version)?;
+            let version_str = sbuf!(this).append(version);
             let parsed = semver::Version::parse(version_str.sliced(string_bytes!(this)));
             if !parsed.is_valid() || parsed.wildcard != semver::query::token::Wildcard::None {
                 bail!(
@@ -918,7 +912,7 @@ pub(crate) fn migrate_yarn_berry_lockfile(
                     if !lockfile::bun_lock::url_is_under_registry(url, &configured) {
                         registry_for(options, log, &yarnrc, name)?;
                     }
-                    sbuf!(this).append(url)?
+                    sbuf!(this).append(url)
                 }
                 None => {
                     let registry = registry_for(options, log, &yarnrc, name)?;
@@ -928,7 +922,7 @@ pub(crate) fn migrate_yarn_berry_lockfile(
                         version,
                         string_bytes!(this),
                     )?;
-                    sbuf!(this).append(url)?
+                    sbuf!(this).append(url)
                 }
             };
             Resolution::init(TaggedValue::Npm(VersionedURLType { version, url }))
@@ -945,11 +939,11 @@ pub(crate) fn migrate_yarn_berry_lockfile(
             let joined = join_folder(&base, path);
             if protocol == b"link:" {
                 Resolution::init_symlink(
-                    sbuf!(this).append(&dependency::link_path_for_lockfile(&joined))?,
+                    sbuf!(this).append(&dependency::link_path_for_lockfile(&joined)),
                 )
             } else if Dependency::is_tarball(&joined) {
                 let tarball = join_tarball(&base, path);
-                Resolution::init(TaggedValue::LocalTarball(sbuf!(this).append(&tarball)?))
+                Resolution::init(TaggedValue::LocalTarball(sbuf!(this).append(&tarball)))
             } else {
                 if protocol == b"portal:" && !silent {
                     bun_core::warn!(
@@ -959,12 +953,12 @@ pub(crate) fn migrate_yarn_berry_lockfile(
                         shown(&joined),
                     );
                 }
-                Resolution::init(TaggedValue::Folder(sbuf!(this).append(&joined)?))
+                Resolution::init(TaggedValue::Folder(sbuf!(this).append(&joined)))
             }
         } else if is_git_reference(head) {
             git_resolution(this, log, name, head)?
         } else if head.starts_with(b"https://") || head.starts_with(b"http://") {
-            Resolution::init(TaggedValue::RemoteTarball(sbuf!(this).append(head)?))
+            Resolution::init(TaggedValue::RemoteTarball(sbuf!(this).append(head)))
         } else {
             // exec:, custom protocols from plugins, ...
             bail!(
@@ -976,7 +970,7 @@ pub(crate) fn migrate_yarn_berry_lockfile(
         };
 
         let mut pkg = lockfile::Package {
-            name: sbuf!(this).append_with_hash(name, name_hash)?,
+            name: sbuf!(this).append_with_hash(name, name_hash),
             name_hash,
             resolution,
             ..Default::default()
@@ -1169,7 +1163,7 @@ pub(crate) fn migrate_yarn_berry_lockfile(
             // The range yarn installs for the name can be the `catalog:` of another group.
             let yarn_range = original_specs.by_dependency.get(&dep_id);
             let catalog = match yarn_range.and_then(|range| range.strip_prefix(b"catalog:")) {
-                Some(group) => Some(sbuf!(this).append(group)?),
+                Some(group) => Some(sbuf!(this).append(group)),
                 None if yarn_range.is_none()
                     && let dependency::Value::Catalog(catalog) = dep.version.value =>
                 {
@@ -1385,7 +1379,7 @@ pub(crate) fn migrate_yarn_berry_lockfile(
         true, // update_os_cpu
         true, // fill_integrity
         None,
-    )?;
+    );
     let this = &mut *manager.lockfile;
     let options = &manager.options;
     // Without an integrity, a tarball that an edge reaches would be installed unverified.
@@ -1419,9 +1413,9 @@ pub(crate) fn migrate_yarn_berry_lockfile(
 
     // -- 5. package.json edits ----------------------------------------------------
     for (key, path) in &patched {
-        let path = sbuf!(this).append(path)?;
+        let path = sbuf!(this).append(path);
         this.patched_dependencies
-            .put(string_hash(key), lockfile::PatchedDep::with_path(path))?;
+            .put(string_hash(key), lockfile::PatchedDep::with_path(path));
     }
     // The edits are made to the cached package.json trees, root first, which is also the order
     // they're written in.
@@ -1433,12 +1427,12 @@ pub(crate) fn migrate_yarn_berry_lockfile(
         &root_rewrites,
         &patched,
         Some(&yarnrc),
-    )? {
+    ) {
         edited.push((WorkspaceTarget::root(), changed));
     }
     for ws in &workspaces {
         let json_path = workspace_package_json_path(&ws.path);
-        if let Some(changed) = edit_package_json(manager, log, &json_path, &ws.rewrites, &[], None)?
+        if let Some(changed) = edit_package_json(manager, log, &json_path, &ws.rewrites, &[], None)
         {
             let target = WorkspaceTarget {
                 name: ws.name.clone(),
@@ -1573,21 +1567,21 @@ fn git_resolution(
         }
     }
     let repo = match url.strip_prefix(b"github:") {
-        Some(gh) => sbuf!(this).append(&[b"https://github.com/", gh, b".git"].concat())?,
-        None => sbuf!(this).append(url.strip_prefix(b"git+").unwrap_or(url))?,
+        Some(gh) => sbuf!(this).append(&[b"https://github.com/", gh, b".git"].concat()),
+        None => sbuf!(this).append(url.strip_prefix(b"git+").unwrap_or(url)),
     };
     // `resolved` is the checked-out commit. A branch or tag is left for the install to resolve.
     let is_sha = commit.len() == 40 && commit.iter().all(u8::is_ascii_hexdigit);
     Ok(Resolution::init(TaggedValue::Git(Repository {
         owner: String::default(),
         repo,
-        committish: sbuf!(this).append(commit)?,
+        committish: sbuf!(this).append(commit),
         resolved: if is_sha {
-            sbuf!(this).append(commit)?
+            sbuf!(this).append(commit)
         } else {
             String::default()
         },
-        package_name: sbuf!(this).append(name)?,
+        package_name: sbuf!(this).append(name),
     })))
 }
 
@@ -1748,7 +1742,7 @@ fn append_entry_dependencies(
                     behavior = Behavior::OPTIONAL;
                 }
             }
-            append_dependency(this, log, name, spec, behavior)?;
+            append_dependency(this, log, name, spec, behavior);
         }
     }
     let declares = |group: &[u8], name: &[u8]| -> bool {
@@ -1759,13 +1753,13 @@ fn append_entry_dependencies(
     // An extension only adds what the package doesn't declare itself.
     for &(name, range) in &extended.dependencies {
         if !declares(b"dependencies", name) {
-            append_dependency(this, log, name, range, Behavior::PROD)?;
+            append_dependency(this, log, name, range, Behavior::PROD);
             add(name, ExtensionKind::Dependency);
         }
     }
     for &(name, range) in &extended.builtin_dependencies {
         if !declares(b"dependencies", name) {
-            append_dependency(this, log, name, range, Behavior::PROD)?;
+            append_dependency(this, log, name, range, Behavior::PROD);
         }
     }
     for &(name, range) in &extended.peer_dependencies {
@@ -1774,7 +1768,7 @@ fn append_entry_dependencies(
             if optional_peers.contains(&name) {
                 behavior.insert(Behavior::OPTIONAL);
             }
-            append_dependency(this, log, name, range, behavior)?;
+            append_dependency(this, log, name, range, behavior);
             add(name, ExtensionKind::Peer);
         }
     }
@@ -1783,7 +1777,7 @@ fn append_entry_dependencies(
         if !declares(b"peerDependencies", name)
             && !extended.peer_dependencies.iter().any(|(n, _)| *n == name)
         {
-            append_dependency(this, log, name, b"*", Behavior::PEER | Behavior::OPTIONAL)?;
+            append_dependency(this, log, name, b"*", Behavior::PEER | Behavior::OPTIONAL);
             if i >= own_optional_peers {
                 add(name, ExtensionKind::Peer);
             }
@@ -1872,7 +1866,7 @@ fn append_manifest_dependencies(
     rewrites: &mut Rewrites,
     original_specs: &mut OriginalSpecs,
     being_added: &dyn Fn(&[u8], &[u8]) -> bool,
-) -> Result<(), Error> {
+) {
     let off = this.buffers.dependencies.len();
     let optional_peers = optional_names(b"", manifest, b"peerDependenciesMeta");
     let mut seen: StringArrayHashMap<usize> = StringArrayHashMap::new();
@@ -1905,25 +1899,27 @@ fn append_manifest_dependencies(
                     behavior.insert(Behavior::OPTIONAL);
                 }
             } else {
-                let e = seen.get_or_put(name)?;
-                if e.found_existing {
-                    // As in `Package::parse`: in the root, an optional dependency replaces the
-                    // first entry. In any other package it's a separate dependency.
-                    if is_root && behavior.is_optional() {
-                        replaces = Some(*e.value_ptr);
+                match seen.entry_ref(name) {
+                    MapEntry::Occupied(e) => {
+                        // As in `Package::parse`: in the root, an optional dependency replaces the
+                        // first entry. In any other package it's a separate dependency.
+                        if is_root && behavior.is_optional() {
+                            replaces = Some(*e.get());
+                        }
+                        if declared.get(name).is_some_and(|first| *first != spec) {
+                            several_ranges.put(name, ());
+                        }
                     }
-                    if declared.get(name).is_some_and(|first| *first != spec) {
-                        several_ranges.put(name, ())?;
+                    MapEntry::Vacant(e) => {
+                        e.insert(this.buffers.dependencies.len());
+                        declared.put(name, spec);
                     }
-                } else {
-                    *e.value_ptr = this.buffers.dependencies.len();
-                    declared.put(name, spec)?;
                 }
                 if behavior.is_dev() {
-                    in_dev.put(name, ())?;
-                    yarn_ranges.put(name, spec)?;
+                    in_dev.put(name, ());
+                    yarn_ranges.put(name, spec);
                 } else if !in_dev.contains(name) {
-                    yarn_ranges.put(name, spec)?;
+                    yarn_ranges.put(name, spec);
                 }
             }
             // package.json is rewritten to match after migration.
@@ -1932,7 +1928,7 @@ fn append_manifest_dependencies(
                 // Interned, because the dependency's literal points at it.
                 spec = bun_ast::data_store_dupe_str(&new_spec);
             }
-            append_dependency(this, log, name, spec, behavior)?;
+            append_dependency(this, log, name, spec, behavior);
             if let Some(existing) = replaces {
                 this.buffers.dependencies.swap_remove(existing);
             }
@@ -1944,11 +1940,11 @@ fn append_manifest_dependencies(
             .get(b"peerDependencies")
             .is_none_or(|peers| peers.get(name).is_none())
         {
-            append_dependency(this, log, name, b"*", Behavior::PEER | Behavior::OPTIONAL)?;
+            append_dependency(this, log, name, b"*", Behavior::PEER | Behavior::OPTIONAL);
         }
     }
     for ws in root_workspaces.into_iter().flatten() {
-        push_workspace_dependency(this, &ws.name, &ws.path)?;
+        push_workspace_dependency(this, &ws.name, &ws.path);
     }
     take_appended_dependencies(this, pkg, off);
     let bytes = this.buffers.string_bytes.as_slice();
@@ -1970,7 +1966,6 @@ fn append_manifest_dependencies(
             original_specs.in_several_groups.push(id);
         }
     }
-    Ok(())
 }
 
 /// Rewrites a range that only yarn understands into what a dependency called `name` would write for
@@ -2022,9 +2017,9 @@ fn append_dependency(
     name: &[u8],
     spec: &[u8],
     behavior: Behavior,
-) -> Result<(), Error> {
-    let name = sbuf!(this).append_external_with_hash(name, string_hash(name))?;
-    let spec = sbuf!(this).append(strip_npm_protocol(spec))?;
+) {
+    let name = sbuf!(this).append_external_with_hash(name, string_hash(name));
+    let spec = sbuf!(this).append(strip_npm_protocol(spec));
     let sliced = spec.sliced(string_bytes!(this));
     let mut version = Dependency::parse(
         name.value,
@@ -2042,7 +2037,6 @@ fn append_dependency(
         behavior,
         version,
     });
-    Ok(())
 }
 
 /// Interned into the store that backs the cached package.json tree.
@@ -2119,13 +2113,13 @@ fn edit_package_json(
     rewrites: &Rewrites,
     patched: &[(Vec<u8>, Vec<u8>)],
     yarnrc: Option<&YarnRc>,
-) -> Result<Option<Vec<&'static str>>, Error> {
+) -> Option<Vec<&'static str>> {
     let catalogs = yarnrc
         .map(|rc| &rc.catalogs)
         .filter(|c| c.iter().any(|(_, m)| m.count() > 0));
     let extensions: &[PackageExtension] = yarnrc.map_or(&[], |rc| rc.extensions.as_slice());
     if rewrites.is_empty() && patched.is_empty() && catalogs.is_none() && extensions.is_empty() {
-        return Ok(None);
+        return None;
     }
     let options = GetJsonOptions {
         guess_indentation: true,
@@ -2133,11 +2127,11 @@ fn edit_package_json(
     };
     let cache = &mut manager.workspace_package_json_cache;
     let Ok(entry) = package_json(cache, log, abs_path, options) else {
-        return Ok(None);
+        return None;
     };
     let mut json = entry.root;
     if !json.is_object() {
-        return Ok(None);
+        return None;
     }
     let bump = bun_alloc::Arena::new();
     let mut changed: Vec<&'static str> = Vec::new();
@@ -2189,12 +2183,12 @@ fn edit_package_json(
             let mut any = false;
             for (key, path) in patched {
                 if obj.get(key).is_none() {
-                    obj.put(&bump, bun_ast::data_store_dupe_str(key), string_expr(path))?;
+                    obj.put(&bump, bun_ast::data_store_dupe_str(key), string_expr(path));
                     any = true;
                 }
             }
             if existing.is_none() {
-                e_object_mut(&mut json).put(&bump, b"patchedDependencies", patches)?;
+                e_object_mut(&mut json).put(&bump, b"patchedDependencies", patches);
             }
             if any {
                 changed.push("added patchedDependencies");
@@ -2230,27 +2224,27 @@ fn edit_package_json(
             };
             let ws_obj = e_object_mut(&mut workspaces);
             if let (true, Some(default)) = (want_default, default) {
-                ws_obj.put(&bump, b"catalog", sorted_object(default))?;
+                ws_obj.put(&bump, b"catalog", sorted_object(default));
             }
             if want_named {
                 let groups =
                     (named.into_iter()).map(|(group, ranges)| (group, sorted_object(ranges)));
-                ws_obj.put(&bump, b"catalogs", object_expr(groups))?;
+                ws_obj.put(&bump, b"catalogs", object_expr(groups));
             }
-            e_object_mut(&mut json).put(&bump, b"workspaces", workspaces)?;
+            e_object_mut(&mut json).put(&bump, b"workspaces", workspaces);
             changed.push("copied .yarnrc.yml catalogs to workspaces");
         }
     }
 
     if !extensions.is_empty() && json.get(b"packageExtensions").is_none() {
-        e_object_mut(&mut json).put(&bump, b"packageExtensions", extensions_object(extensions))?;
+        e_object_mut(&mut json).put(&bump, b"packageExtensions", extensions_object(extensions));
         changed.push("copied .yarnrc.yml packageExtensions to packageExtensions");
     }
 
     if changed.is_empty() {
-        return Ok(None);
+        return None;
     }
     // The spliced-in nodes live in `bump` and the AST store: the cache entry must own its tree.
     save_entry(entry, json, log);
-    Ok(Some(changed))
+    Some(changed)
 }

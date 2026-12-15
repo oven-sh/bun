@@ -1006,13 +1006,19 @@ impl<'a> Parser<'a> {
 
     fn rule(&mut self, tokens: &mut Vec<Token>) -> Result<(), Rejected> {
         match self.syntax {
-            Syntax::Css => self.base_rule(tokens),
+            Syntax::Css => {
+                self.base_rule(tokens);
+                Ok(())
+            }
             Syntax::Scss => self.scss_rule(tokens),
-            Syntax::Less => self.less_rule(tokens),
+            Syntax::Less => {
+                self.less_rule(tokens);
+                Ok(())
+            }
         }
     }
 
-    fn base_rule(&mut self, tokens: &mut Vec<Token>) -> Result<(), Rejected> {
+    fn base_rule(&mut self, tokens: &mut Vec<Token>) {
         tokens.pop();
         let start = tokens.first().map_or(0, |token| token.start);
         let id = self.new_node(Kind::Rule, start);
@@ -1024,7 +1030,6 @@ impl<'a> Parser<'a> {
         node.selector = selector;
         node.clean_selector = clean_selector;
         self.open(id);
-        Ok(())
     }
 
     /// `colon`: returns the index of the first `:` outside of parentheses. Fails if no token comes before it.
@@ -1280,7 +1285,8 @@ impl<'a> Parser<'a> {
             || first_byte
                 .is_some_and(|b| matches!(b, b'#' | b':' | b'-') || b.is_ascii_alphabetic())
         {
-            return self.base_rule(tokens);
+            self.base_rule(tokens);
+            return Ok(());
         }
 
         tokens.pop();
@@ -1547,8 +1553,8 @@ impl<'a> Parser<'a> {
         Ok(is_interpolation)
     }
 
-    fn less_rule(&mut self, tokens: &mut Vec<Token>) -> Result<(), Rejected> {
-        self.base_rule(tokens)?;
+    fn less_rule(&mut self, tokens: &mut Vec<Token>) {
+        self.base_rule(tokens);
         let node = &mut self.nodes[self.last_node as usize];
         node.extend = has_extend(
             node.clean_selector
@@ -1556,7 +1562,6 @@ impl<'a> Parser<'a> {
                 .unwrap_or_else(|| self.texts.of(node.selector)),
             b":extend(",
         );
-        Ok(())
     }
 
     /// `isInlineComment`

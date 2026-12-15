@@ -380,7 +380,7 @@ impl Framework {
 
             let len = array.get_length(global)?;
             let mut files: StringArrayHashMap<BuiltInModule> = StringArrayHashMap::new();
-            bun_core::handle_oom(files.ensure_total_capacity(len as usize));
+            files.ensure_total_capacity(len as usize);
 
             let mut it = array.array_iterator(global)?;
             let mut i: usize = 0;

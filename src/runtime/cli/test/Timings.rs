@@ -120,7 +120,7 @@ impl Timings {
                     && number.is_finite()
                     && number >= 0.0
                 {
-                    let _ = into.put(key, number.round().min(u32::MAX as f64) as u32);
+                    into.put(key, number.round().min(u32::MAX as f64) as u32);
                 }
             });
         }
@@ -161,12 +161,12 @@ impl Timings {
 
     pub(crate) fn record(&mut self, abs_path: &[u8], ms: u32) {
         let key = Self::key_for(abs_path);
-        let _ = self.map.put(&key, ms);
-        let _ = self.measured.put(&key, ms);
+        self.map.put(&key, ms);
+        self.measured.put(&key, ms);
         if crate::cli::run_compiled::runs_compiled_code()
             && let Some(&megabytes) = self.growth.get(&key)
         {
-            let _ = self.measured_growth.put(&key, megabytes);
+            self.measured_growth.put(&key, megabytes);
         }
     }
 
@@ -182,8 +182,8 @@ impl Timings {
 
     pub(crate) fn record_growth(&mut self, abs_path: &[u8], megabytes: u32) {
         let key = Self::key_for(abs_path);
-        let _ = self.growth.put(&key, megabytes);
-        let _ = self.measured_growth.put(&key, megabytes);
+        self.growth.put(&key, megabytes);
+        self.measured_growth.put(&key, megabytes);
     }
 
     pub(crate) fn record_since(&mut self, abs_path: &[u8], started_ms: i64) {
@@ -197,10 +197,10 @@ impl Timings {
     pub(crate) fn keep(&mut self, abs_path: &[u8]) {
         let key = Self::key_for(abs_path);
         if let Some(&ms) = self.map.get(&key) {
-            let _ = self.measured.put(&key, ms);
+            self.measured.put(&key, ms);
         }
         if let Some(&megabytes) = self.growth.get(&key) {
-            let _ = self.measured_growth.put(&key, megabytes);
+            self.measured_growth.put(&key, megabytes);
         }
     }
 

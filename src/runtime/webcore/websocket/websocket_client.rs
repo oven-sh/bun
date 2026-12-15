@@ -1141,7 +1141,7 @@ impl<const SSL: bool> Client<SSL> {
                     // It's all ascii, we don't need to copy it an extra time.
                     latin1
                 } else {
-                    utf8_storage = bun_core::handle_oom(strings::allocate_latin1_into_utf8(latin1));
+                    utf8_storage = strings::allocate_latin1_into_utf8(latin1);
                     debug_assert_eq!(utf8_storage.len(), content_byte_len);
                     &utf8_storage
                 }

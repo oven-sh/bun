@@ -161,7 +161,7 @@ pub(super) fn affected_files(
     let count =
         |has: fn(&File) -> bool| [old, new].map(|files| files.iter().filter(|it| has(it)).count());
     let is_one_gone = |has| matches!(count(has), [before, now] if now < before);
-    if is_one_gone(|it| it.facts.reported_once != 0) {
+    if is_one_gone(|it| it.facts.reported_once != 0 || !it.results.encounters.is_empty()) {
         return None;
     }
     // The order of the files decides that of the members of unions, so it can change any type.
@@ -192,9 +192,11 @@ pub(super) fn affected_files(
             has_other_structure |= reached.surface.aliases != surface.aliases;
             edited.insert(hash_of_bytes(&file.path));
         }
-        let was = |it: &Edge| (it.specifier, it.target);
-        let is = |it: &Edge| (it.specifier, in_old[it.target as usize]);
+        let was = |it: &Edge| (it.specifier, it.mode, it.target);
+        let is = |it: &Edge| (it.specifier, it.mode, in_old[it.target as usize]);
         if !file.edges.iter().map(is).eq(before.edges.iter().map(was)) {
+            // The links that a specifier leads through give other files a way to name the module.
+            has_other_structure = true;
             let reached = reached.get_or_insert_with(|| Reached::new(file));
             for edge in file.edges.iter().chain(before.edges.iter()) {
                 let [now, then] = [file, before]

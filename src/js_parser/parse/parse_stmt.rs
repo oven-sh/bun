@@ -188,7 +188,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         p.lexer.expect_or_insert_semicolon()?;
 
         if !opts.is_typescript_declare {
-            p.require_initializers(js_ast::s::Kind::KConst, decls.slice())?;
+            p.require_initializers(js_ast::s::Kind::KConst, decls.slice());
         }
 
         Ok(p.s(
@@ -322,7 +322,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // Push a scope so we make sure to prevent any bare identifiers referenced
         // within the body from being renamed. Renaming them might change the
         // semantics of the code.
-        p.push_scope_for_parse_pass(js_ast::scope::Kind::With, body_loc)?;
+        p.push_scope_for_parse_pass(js_ast::scope::Kind::With, body_loc);
         let mut stmt_opts = ParseStatementOptions::default();
         let body = p.parse_stmt(&mut stmt_opts)?;
         p.pop_scope();
@@ -346,7 +346,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         p.lexer.expect(T::TCloseParen)?;
 
         let body_loc = p.lexer.loc();
-        p.push_scope_for_parse_pass(js_ast::scope::Kind::Block, body_loc)?;
+        p.push_scope_for_parse_pass(js_ast::scope::Kind::Block, body_loc);
         // Wrap the body in an inner closure so `pop_scope` runs once on
         // its `Result`, covering every `?` early-exit as well as explicit returns.
         let result: Result<Stmt> = (|| {
@@ -417,7 +417,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         p.lexer.next()?;
         let body_loc = p.lexer.loc();
         p.lexer.expect(T::TOpenBrace)?;
-        p.push_scope_for_parse_pass(js_ast::scope::Kind::Block, loc)?;
+        p.push_scope_for_parse_pass(js_ast::scope::Kind::Block, loc);
         let mut stmt_opts = ParseStatementOptions::default();
         let body = p.parse_stmts_up_to(T::TCloseBrace, &mut stmt_opts)?;
         p.pop_scope();
@@ -428,7 +428,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         if p.lexer.token == T::TCatch {
             let catch_loc = p.lexer.loc();
-            p.push_scope_for_parse_pass(js_ast::scope::Kind::CatchBinding, catch_loc)?;
+            p.push_scope_for_parse_pass(js_ast::scope::Kind::CatchBinding, catch_loc);
             p.lexer.next()?;
             let mut binding: Option<js_ast::Binding> = None;
 
@@ -450,14 +450,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     js_ast::b::B::BIdentifier(_) => js_ast::symbol::Kind::CatchIdentifier,
                     _ => js_ast::symbol::Kind::Other,
                 };
-                p.declare_binding(kind, &mut value, &stmt_opts)?;
+                p.declare_binding(kind, &mut value, &stmt_opts);
                 binding = Some(value);
             }
 
             let catch_body_loc = p.lexer.loc();
             p.lexer.expect(T::TOpenBrace)?;
 
-            p.push_scope_for_parse_pass(js_ast::scope::Kind::Block, catch_body_loc)?;
+            p.push_scope_for_parse_pass(js_ast::scope::Kind::Block, catch_body_loc);
             let stmts = p.parse_stmts_up_to(T::TCloseBrace, &mut stmt_opts)?;
             p.pop_scope();
             p.lexer.next()?;
@@ -472,7 +472,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         if p.lexer.token == T::TFinally || catch.is_none() {
             let finally_loc = p.lexer.loc();
-            p.push_scope_for_parse_pass(js_ast::scope::Kind::Block, finally_loc)?;
+            p.push_scope_for_parse_pass(js_ast::scope::Kind::Block, finally_loc);
             p.lexer.expect(T::TFinally)?;
             let finally_body_loc = p.lexer.loc();
             p.lexer.expect(T::TOpenBrace)?;
@@ -499,7 +499,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
     #[inline(never)]
     fn t_for(p: &mut Self, _: &mut ParseStatementOptions, loc: bun_ast::Loc) -> Result<Stmt> {
-        p.push_scope_for_parse_pass(js_ast::scope::Kind::Block, loc)?;
+        p.push_scope_for_parse_pass(js_ast::scope::Kind::Block, loc);
         // Wrap the body in an inner closure so `pop_scope` runs once on
         // its `Result`, covering every `?` early-exit as well as explicit returns.
         let result: Result<Stmt> = (|| {
@@ -658,7 +658,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     }
                 }
 
-                p.forbid_initializers(decls, "of", false)?;
+                p.forbid_initializers(decls, "of", false);
                 p.lexer.next()?;
                 let value = p.parse_expr(Level::Comma)?;
                 p.lexer.expect(T::TCloseParen)?;
@@ -677,7 +677,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
             // Detect for-in loops
             if p.lexer.token == T::TIn {
-                p.forbid_initializers(decls, "in", is_var)?;
+                p.forbid_initializers(decls, "in", is_var);
                 p.lexer.next()?;
                 let value = p.parse_expr(Level::Lowest)?;
                 p.lexer.expect(T::TCloseParen)?;
@@ -698,7 +698,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 match &init_stmt.data {
                     js_ast::StmtData::SLocal(local) => {
                         if local.kind == js_ast::s::Kind::KConst {
-                            p.require_initializers(js_ast::s::Kind::KConst, decls)?;
+                            p.require_initializers(js_ast::s::Kind::KConst, decls);
                         }
                     }
                     _ => {}
@@ -805,7 +805,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         _: &mut ParseStatementOptions,
         loc: bun_ast::Loc,
     ) -> Result<Stmt> {
-        p.push_scope_for_parse_pass(js_ast::scope::Kind::Block, loc)?;
+        p.push_scope_for_parse_pass(js_ast::scope::Kind::Block, loc);
         // Wrap the body in an inner closure so `pop_scope` runs once on
         // its `Result`, covering every `?` early-exit.
         let result: Result<Stmt> = (|| {
@@ -1549,7 +1549,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                     let path = p.parse_path()?;
                     p.lexer.expect_or_insert_semicolon()?;
-                    return p.process_import_statement(stmt, path, loc, false);
+                    return Ok(p.process_import_statement(stmt, path, loc, false));
                 }
 
                 if Self::IS_TYPESCRIPT_ENABLED {
@@ -1672,7 +1672,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let path = p.parse_path()?;
         p.lexer.expect_or_insert_semicolon()?;
 
-        p.process_import_statement(stmt, path, loc, was_originally_bare_import)
+        Ok(p.process_import_statement(stmt, path, loc, was_originally_bare_import))
     }
 
     /// Out-of-line tail for the (uncommon) `label: stmt` form reached from
@@ -1687,7 +1687,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         label_loc: bun_ast::Loc,
         label_ref: Ref,
     ) -> Result<Stmt> {
-        p.push_scope_for_parse_pass(js_ast::scope::Kind::Label, loc)?;
+        p.push_scope_for_parse_pass(js_ast::scope::Kind::Label, loc);
         // Pop after parsing the labeled body; done explicitly so we can keep
         // `p` exclusively borrowed.
 
@@ -1958,7 +1958,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 p.arena,
                             );
                             for decl in local.decls.slice() {
-                                Self::extract_decls_for_binding(decl.binding, &mut _decls)?;
+                                Self::extract_decls_for_binding(decl.binding, &mut _decls);
                             }
                             decls = G::DeclList::from_bump_vec(_decls);
                         }

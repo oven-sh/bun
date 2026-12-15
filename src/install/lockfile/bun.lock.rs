@@ -1,10 +1,13 @@
 //! Text lockfile (bun.lock) stringifier and parser.
 
+use core::cell::OnceCell;
 use core::fmt::Write as _;
+use std::alloc::Global;
 
 use crate::bun_json as JSON;
 use bun_ast::{Expr, expr::Data as ExprData};
-use bun_collections::{DynamicBitSet, HashContext, HashMap, StringHashMap, index_sort};
+use bun_collections::string_hash_map::EntryRef;
+use bun_collections::{DynamicBitSet, HashContext, HashMap, MapEntry, StringHashMap, index_sort};
 use bun_core::strings;
 use bun_core::{self};
 use bun_semver::semver_string::{
@@ -35,6 +38,7 @@ use super::PackageIDSlice;
 use super::override_map::ScopedOverride;
 use super::override_selector::{PackageSelector, parse_package_segment};
 use super::package::{Meta, PackageColumns as _, value_loc_of};
+use super::reachable::{PeerProvided, PeerProviders};
 use super::{
     CatalogMap, DependencySlice, LoadResult, Lockfile as BinaryLockfile, OverrideMap, Package,
     PackageIndexMap, PatchedDep, TrustedDependenciesSet, VersionHashMap, tree,
@@ -1539,14 +1543,8 @@ impl<T> PkgMap<T> {
         }
     }
 
-    fn get_or_put(
-        &mut self,
-        name: &[u8],
-    ) -> Result<bun_collections::string_hash_map::GetOrPutResult<'_, T>, bun_alloc::AllocError>
-    where
-        T: Default,
-    {
-        self.map.get_or_put(name)
+    fn entry<'k>(&mut self, name: &'k [u8]) -> EntryRef<'_, 'k, T, Global> {
+        self.map.entry_ref(name)
     }
 
     fn put(&mut self, name: impl AsRef<[u8]>, value: T) {
@@ -1709,7 +1707,7 @@ fn parse_bin(info: &Expr, lockfile: &mut BinaryLockfile) -> Result<Bin, ParseErr
             &mut lockfile.buffers.extern_strings,
         )?
     } else if let Some(bin_dir) = info.get(b"binDir") {
-        Bin::parse_append_from_directories(&bin_dir, &mut sbuf!(lockfile))?
+        Bin::parse_append_from_directories(&bin_dir, &mut sbuf!(lockfile))
     } else {
         Bin::default()
     })
@@ -1731,7 +1729,7 @@ fn parse_catalog(
         }
 
         let dep_name_hash = StringBuilder::string_hash(dep_name_str);
-        let dep_name = string_buf.append_with_hash(dep_name_str, dep_name_hash)?;
+        let dep_name = string_buf.append_with_hash(dep_name_str, dep_name_hash);
 
         let Some(version_str) = row.value.as_str() else {
             log.add_error(
@@ -1742,7 +1740,7 @@ fn parse_catalog(
             return Err(invalid);
         };
 
-        let version = string_buf.append(version_str)?;
+        let version = string_buf.append(version_str);
         let version_sliced = version.sliced(string_buf.bytes.as_slice());
 
         let Some(version) = dependency::parse(
@@ -1761,26 +1759,24 @@ fn parse_catalog(
             return Err(invalid);
         };
 
-        let entry = catalog.get_or_put_adapted(
+        let MapEntry::Vacant(entry) = catalog.entry_adapted(
             &dep_name,
             &bun_semver::string::ArrayHashContext {
                 arg_buf: string_buf.bytes.as_slice(),
                 existing_buf: string_buf.bytes.as_slice(),
             },
-        )?;
-
-        if entry.found_existing {
+            dep_name,
+        ) else {
             log.add_error(Some(source), row.key_loc, b"Duplicate catalog entry");
             return Err(invalid);
-        }
+        };
 
-        *entry.key_ptr = dep_name;
-        *entry.value_ptr = Dependency {
+        entry.insert(Dependency {
             name: dep_name,
             name_hash: dep_name_hash,
             version,
             ..Default::default()
-        };
+        });
     }
     Ok(())
 }
@@ -1909,7 +1905,7 @@ pub(crate) fn parse_into_binary_lockfile(
             lockfile.patched_dependencies.insert(
                 key_hash,
                 PatchedDep {
-                    path: sbuf!(lockfile).append(path_str)?,
+                    path: sbuf!(lockfile).append(path_str),
                     ..Default::default()
                 },
             );
@@ -1942,19 +1938,16 @@ pub(crate) fn parse_into_binary_lockfile(
             }
 
             if let Some(version_str) = row.value.as_str() {
-                let ok = lockfile
-                    .overrides
-                    .put_lockfile_rule(
-                        None,
-                        PackageSelector {
-                            name: name_str,
-                            range: b"",
-                        },
-                        version_str,
-                        &mut sbuf!(lockfile),
-                        log,
-                    )
-                    .map_err(|_| ParseError::OutOfMemory)?;
+                let ok = lockfile.overrides.put_lockfile_rule(
+                    None,
+                    PackageSelector {
+                        name: name_str,
+                        range: b"",
+                    },
+                    version_str,
+                    &mut sbuf!(lockfile),
+                    log,
+                );
                 if !ok {
                     fail!(
                         InvalidOverridesObject,
@@ -2004,16 +1997,13 @@ pub(crate) fn parse_into_binary_lockfile(
                     (Some(group_selector), target)
                 };
 
-                let ok = lockfile
-                    .overrides
-                    .put_lockfile_rule(
-                        rule_parent,
-                        rule_target,
-                        version_str,
-                        &mut sbuf!(lockfile),
-                        log,
-                    )
-                    .map_err(|_| ParseError::OutOfMemory)?;
+                let ok = lockfile.overrides.put_lockfile_rule(
+                    rule_parent,
+                    rule_target,
+                    version_str,
+                    &mut sbuf!(lockfile),
+                    log,
+                );
                 if !ok {
                     fail!(
                         InvalidOverridesObject,
@@ -2071,11 +2061,11 @@ pub(crate) fn parse_into_binary_lockfile(
                 );
             };
 
-            let catalog_name = sbuf!(lockfile).append(catalog_name_str)?;
+            let catalog_name = sbuf!(lockfile).append(catalog_name_str);
 
             let group = lockfile
                 .catalogs
-                .get_or_put_group(lockfile.buffers.string_bytes.as_slice(), catalog_name)?;
+                .get_or_put_group(lockfile.buffers.string_bytes.as_slice(), catalog_name);
 
             parse_catalog(
                 group,
@@ -2133,7 +2123,7 @@ pub(crate) fn parse_into_binary_lockfile(
             );
         };
 
-        let Some(name_hash) = name_expr.as_string_hash_utf8(StringBuilder::string_hash)? else {
+        let Some(name_hash) = name_expr.as_string_hash_utf8(StringBuilder::string_hash) else {
             fail!(
                 InvalidWorkspaceObject,
                 at_value(name_expr.loc),
@@ -2143,7 +2133,7 @@ pub(crate) fn parse_into_binary_lockfile(
 
         let listed_before = lockfile
             .workspace_paths
-            .insert(name_hash, sbuf!(lockfile).append(path)?);
+            .insert(name_hash, sbuf!(lockfile).append(path));
         match listed_before.and_then(|_| lockfile.workspace_paths.get_index(&name_hash)) {
             Some(index) => member_rows[index] = row,
             None => member_rows.push(row),
@@ -2159,7 +2149,7 @@ pub(crate) fn parse_into_binary_lockfile(
                 );
             };
 
-            let version_str = sbuf!(lockfile).append(version)?;
+            let version_str = sbuf!(lockfile).append(version);
 
             let parsed = Semver::Version::parse(
                 version_str.sliced(lockfile.buffers.string_bytes.as_slice()),
@@ -2225,7 +2215,7 @@ pub(crate) fn parse_into_binary_lockfile(
 
         if let Some(name) = maybe_name {
             let name_hash = StringBuilder::string_hash(name);
-            root_pkg.name = sbuf!(lockfile).append_with_hash(name, name_hash)?;
+            root_pkg.name = sbuf!(lockfile).append_with_hash(name, name_hash);
             root_pkg.name_hash = name_hash;
         }
 
@@ -2239,7 +2229,7 @@ pub(crate) fn parse_into_binary_lockfile(
         root_pkg.resolution = Resolution::init(crate::resolution::TaggedValue::Root);
         let root_name_hash = root_pkg.name_hash;
         lockfile.packages.append(root_pkg)?;
-        lockfile.get_or_put_id(0, root_name_hash)?;
+        lockfile.get_or_put_id(0, root_name_hash);
     }
 
     let mut pkg_map: PkgMap<PackageID> = PkgMap::init();
@@ -2254,7 +2244,7 @@ pub(crate) fn parse_into_binary_lockfile(
 
             let mut pkg = Package {
                 resolution: Resolution::init(crate::resolution::TaggedValue::Workspace(
-                    sbuf!(lockfile).append(row.key.slice())?,
+                    sbuf!(lockfile).append(row.key.slice()),
                 )),
                 ..Default::default()
             };
@@ -2265,7 +2255,7 @@ pub(crate) fn parse_into_binary_lockfile(
                 .expect("infallible: is_string checked");
             let name_hash = StringBuilder::string_hash(name);
 
-            pkg.name = sbuf!(lockfile).append_with_hash(name, name_hash)?;
+            pkg.name = sbuf!(lockfile).append_with_hash(name, name_hash);
             pkg.name_hash = name_hash;
 
             let (off, len) = parse_append_dependencies(
@@ -2395,7 +2385,7 @@ pub(crate) fn parse_into_binary_lockfile(
             }
 
             let name_hash = StringBuilder::string_hash(name_str);
-            let name = sbuf!(lockfile).append(name_str)?;
+            let name = sbuf!(lockfile).append(name_str);
 
             let mut res = match Resolution::from_text_lockfile(res_str, &mut sbuf!(lockfile)) {
                 Ok(r) => r,
@@ -2449,7 +2439,7 @@ pub(crate) fn parse_into_binary_lockfile(
                         lockfile.buffers.string_bytes.as_slice(),
                     )?;
 
-                    npm.url = sbuf!(lockfile).append(url)?;
+                    npm.url = sbuf!(lockfile).append(url);
                 } else {
                     npm_url_needs_integrity =
                         !url_is_under_registry(registry_str, configured_registry)
@@ -2457,18 +2447,17 @@ pub(crate) fn parse_into_binary_lockfile(
                                 registry_str,
                                 Npm::Registry::DEFAULT_URL.as_bytes(),
                             );
-                    npm.url = sbuf!(lockfile).append(registry_str)?;
+                    npm.url = sbuf!(lockfile).append(registry_str);
                 }
             }
 
             if lockfile_version != Version::V0 {
                 if let ResolutionKind::Workspace(workspace) = res.kind() {
-                    let entry = pkg_map.get_or_put(pkg_path)?;
-                    if entry.found_existing {
+                    let EntryRef::Vacant(entry) = pkg_map.entry(pkg_path) else {
                         // this workspace package is already in the package map, because
                         // it was added as a workspaceOnly package earlier
                         continue;
-                    }
+                    };
 
                     let pkgs = &lockfile.packages;
                     let pkg_resolutions = pkgs.items_resolution();
@@ -2505,7 +2494,7 @@ pub(crate) fn parse_into_binary_lockfile(
                             //   "pkg1": "workspace:packages/pkg1",
                             //   "another-pkg1": "workspaces:packages/pkg1",
                             // },
-                            *entry.value_ptr = workspace_pkg_id;
+                            entry.insert(workspace_pkg_id);
                             continue 'next_pkg_key;
                         }
                     }
@@ -2696,7 +2685,7 @@ pub(crate) fn parse_into_binary_lockfile(
                         );
                     }
 
-                    let resolved = sbuf!(lockfile).append(bun_tag_str)?;
+                    let resolved = sbuf!(lockfile).append(bun_tag_str);
                     if tag == ResolutionTag::Git {
                         res.git_mut().resolved = resolved;
                     } else {
@@ -2730,21 +2719,21 @@ pub(crate) fn parse_into_binary_lockfile(
                 lockfile.packages.items_bin_mut()[0] = pkg.bin;
             }
 
-            let entry = pkg_map.get_or_put(pkg_path)?;
+            let entry = pkg_map.entry(pkg_path);
             // Each workspace was registered under its name above. A root dependency of the same
             // name replaces it at that key, unless that dependency is a folder.
-            if entry.found_existing
+            if let EntryRef::Occupied(&mut existing) = entry
                 && !(res.tag != ResolutionTag::Folder
                     && (workspace_pkgs_off..workspace_pkgs_off + workspace_pkgs_len)
-                        .contains(&*entry.value_ptr)
-                    && lockfile.packages.items_name()[*entry.value_ptr as usize]
+                        .contains(&existing)
+                    && lockfile.packages.items_name()[existing as usize]
                         .slice(lockfile.buffers.string_bytes.as_slice())
                         == pkg_path)
             {
                 fail!(InvalidPackageKey, key_loc, b"Duplicate package path");
             }
 
-            *entry.value_ptr = pkg_id;
+            entry.insert(pkg_id);
         }
 
         lockfile.buffers.resolutions =
@@ -3068,26 +3057,31 @@ pub(crate) fn resolve_peer_dep_version_based(
     )
 }
 
-/// For each package name: the packages that have no provider for a peer dependency on that name, and
-/// the required peer dependencies on it that have no provider in at least one place, one per
-/// distinct range. Filled on demand.
-#[derive(Default)]
-pub(crate) struct PeerRangeCache(
-    core::cell::RefCell<HashMap<PackageNameHash, (DynamicBitSet, Box<[DependencyID]>)>>,
-);
-
 /// Finds the version that packages with a peer dependency on the same name can share.
-#[derive(Clone, Copy)]
 pub(crate) struct PeerRanges<'a> {
-    pub(crate) cache: &'a PeerRangeCache,
-    pub(crate) lockfile: &'a BinaryLockfile,
+    lockfile: &'a BinaryLockfile,
+    peers: OnceCell<Peers>,
+    /// `Peers::on`
+    by_name: HashMap<PackageNameHash, (DynamicBitSet, Box<[DependencyID]>)>,
 }
 
-impl PeerRanges<'_> {
+impl<'a> PeerRanges<'a> {
+    pub(crate) fn new(lockfile: &'a BinaryLockfile) -> Self {
+        Self {
+            lockfile,
+            peers: OnceCell::new(),
+            by_name: HashMap::default(),
+        }
+    }
+
     /// `peer` is a peer dependency of `owner`. If no package provides it, returns the highest
     /// installed version that satisfies it and every other required peer range on that name that no
     /// package provides. As in pnpm, those packages share one copy.
-    pub(crate) fn shared_version(self, owner: PackageID, peer: &Dependency) -> Option<PackageID> {
+    pub(crate) fn shared_version(
+        &mut self,
+        owner: PackageID,
+        peer: &Dependency,
+    ) -> Option<PackageID> {
         let lockfile = self.lockfile;
         let string_buf = lockfile.buffers.string_bytes.as_slice();
         let pkg_resolutions = lockfile.packages.items_resolution();
@@ -3098,10 +3092,10 @@ impl PeerRanges<'_> {
             return None;
         }
         let dependencies = lockfile.buffers.dependencies.as_slice();
-        let mut cache = self.cache.0.borrow_mut();
-        let (missing, rows) = cache
-            .entry(name_hash)
-            .or_insert_with(|| self.collect(name_hash));
+        let (missing, rows) = (self.by_name.entry(name_hash)).or_insert_with(|| {
+            let peers = self.peers.get_or_init(|| Peers::new(lockfile));
+            peers.on(name_hash)
+        });
         if !missing.is_set(owner as usize) {
             return None;
         }
@@ -3115,23 +3109,29 @@ impl PeerRanges<'_> {
                 })
         })
     }
+}
 
-    fn collect(self, name_hash: PackageNameHash) -> (DynamicBitSet, Box<[DependencyID]>) {
-        let lockfile = self.lockfile;
+/// A required peer dependency of a registry package on a range of versions.
+struct RangedPeer {
+    asks_for: PackageNameHash,
+    range_hash: u64,
+    owner: PackageID,
+    id: DependencyID,
+}
+
+struct Peers {
+    providers: PeerProviders,
+    ranged: Vec<RangedPeer>,
+}
+
+impl Peers {
+    fn new(lockfile: &BinaryLockfile) -> Peers {
         let string_buf = lockfile.buffers.string_bytes.as_slice();
         let dependencies = lockfile.buffers.dependencies.as_slice();
         let packages = lockfile.packages.items_resolution();
-        let resolutions = lockfile.buffers.resolutions.as_slice();
-        let missing =
-            super::reachable::packages_without_peer_provider(lockfile, resolutions, name_hash);
-        let somewhere = super::reachable::packages_reached_without_peer_provider(
-            lockfile,
-            resolutions,
-            name_hash,
-        );
-        let mut rows: Vec<(u64, DependencyID)> = Vec::new();
+        let mut ranged = Vec::new();
         for (owner, list) in lockfile.packages.items_dependencies().iter().enumerate() {
-            if !somewhere.is_set(owner) || packages[owner].tag != ResolutionTag::Npm {
+            if packages[owner].tag != ResolutionTag::Npm {
                 continue;
             }
             for id in list.begin()..list.end() {
@@ -3140,16 +3140,37 @@ impl PeerRanges<'_> {
                     &lockfile.catalogs,
                     &lockfile.overrides,
                     string_buf,
-                ) && asks_for == name_hash
-                    && range.tag() == DependencyVersionTag::Npm
+                ) && range.tag() == DependencyVersionTag::Npm
                 {
-                    rows.push((bun_wyhash::hash(range.literal.slice(string_buf)), id));
+                    ranged.push(RangedPeer {
+                        asks_for,
+                        range_hash: bun_wyhash::hash(range.literal.slice(string_buf)),
+                        owner: owner as PackageID,
+                        id,
+                    });
                 }
             }
         }
+        Peers {
+            providers: PeerProviders::new(lockfile, lockfile.buffers.resolutions.as_slice()),
+            ranged,
+        }
+    }
+
+    /// The packages that have no provider for a peer dependency on `name_hash`, and the required
+    /// peer dependencies on it that have no provider in at least one place, one per distinct range.
+    fn on(&self, name_hash: PackageNameHash) -> (DynamicBitSet, Box<[DependencyID]>) {
+        let PeerProvided {
+            nowhere,
+            not_everywhere,
+        } = self.providers.of(name_hash);
+        let mut rows: Vec<(u64, DependencyID)> = (self.ranged.iter())
+            .filter(|peer| peer.asks_for == name_hash && not_everywhere.is_set(peer.owner as usize))
+            .map(|peer| (peer.range_hash, peer.id))
+            .collect();
         index_sort::sort_slice_unstable_by(&mut rows, |a, b| a.cmp(b));
         rows.dedup_by_key(|row| row.0);
-        (missing, rows.into_iter().map(|row| row.1).collect())
+        (nowhere, rows.into_iter().map(|row| row.1).collect())
     }
 }
 
@@ -3400,7 +3421,7 @@ fn parse_append_dependencies(
                 let name_str = row.key.slice();
 
                 let name_hash = StringBuilder::string_hash(name_str);
-                let name = sbuf!(lockfile).append_external_with_hash(name_str, name_hash)?;
+                let name = sbuf!(lockfile).append_external_with_hash(name_str, name_hash);
 
                 let Some(version_str) = row.value.as_str() else {
                     fail!(
@@ -3410,7 +3431,7 @@ fn parse_append_dependencies(
                     );
                 };
 
-                let version = sbuf!(lockfile).append(version_str)?;
+                let version = sbuf!(lockfile).append(version_str);
                 let version_sliced = version.sliced(lockfile.buffers.string_bytes.as_slice());
 
                 let mut dep = Dependency {
@@ -3484,12 +3505,12 @@ fn parse_append_dependencies(
             let name_hash = StringBuilder::string_hash(name);
 
             let dep = Dependency {
-                name: sbuf!(lockfile).append_with_hash(name, name_hash)?,
+                name: sbuf!(lockfile).append_with_hash(name, name_hash),
                 name_hash,
                 behavior: Behavior::WORKSPACE,
                 version: DependencyVersion {
                     value: DependencyVersionValue::Workspace(
-                        sbuf!(lockfile).append(row.key.slice())?,
+                        sbuf!(lockfile).append(row.key.slice()),
                     ),
                     literal: String::default(),
                 },

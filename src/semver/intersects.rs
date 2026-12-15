@@ -320,7 +320,7 @@ mod tests {
 
     fn group(text: &str) -> Group {
         let bytes = text.as_bytes();
-        parse(bytes, SlicedString::init(bytes, bytes)).unwrap()
+        parse(bytes, SlicedString::init(bytes, bytes))
     }
 
     #[test]

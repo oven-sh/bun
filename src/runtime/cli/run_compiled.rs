@@ -102,10 +102,10 @@ pub(crate) fn set_stand_in(path: &[u8], text: &[u8]) {
     let mut files = FileMap::default();
     if let Some(earlier) = *STAND_IN.lock() {
         for (key, text) in earlier.map.iter() {
-            bun_core::handle_oom(files.map.put(key, text.clone()));
+            files.map.put(key, text.clone());
         }
     }
-    bun_core::handle_oom(files.map.put(&key, Box::from(text)));
+    files.map.put(&key, Box::from(text));
     // It lives as long as the build, which is the last thing the process does.
     *STAND_IN.lock() = Some(Box::leak(Box::new(files)));
 }
@@ -1645,8 +1645,8 @@ pub(crate) fn print_build_id_and_exit() -> ! {
         );
         Global::exit(1)
     };
-    let _ = Output::writer().write_all(&bun_crash_handler::build_id::write_hexadecimal(&id));
-    let _ = Output::writer().write_all(b"\n");
+    Output::writer().write_all(&bun_crash_handler::build_id::write_hexadecimal(&id));
+    Output::writer().write_all(b"\n");
     Output::flush();
     Global::exit(0)
 }
@@ -1667,7 +1667,7 @@ fn exit_with_decoded_report(report: &[u8]) -> ! {
     use bun_crash_handler::DecodedReport;
     match bun_crash_handler::report_compiled_frames(report) {
         DecodedReport::Frames(frames) => {
-            let _ = Output::writer().write_all(&frames);
+            Output::writer().write_all(&frames);
             Output::flush();
             Global::exit(0)
         }

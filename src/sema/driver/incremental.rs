@@ -15,6 +15,7 @@ use affected::{Need, affected_files, needs};
 use ahead::declarations_to_infer;
 use bun_core::decimal_options::DecimalOptions;
 use bun_paths::Path;
+use bun_sema::check::Encounter;
 use bun_sema::config::Project;
 use bun_sema::json::Json;
 use bun_sema::program::surface::{Surface, hash_of, hash_of_bytes};
@@ -73,12 +74,14 @@ pub(crate) struct Found {
     pub(crate) declaration: Vec<Vec<Diagnostic>>,
     /// The checked files for which `Program::has_searched_program`.
     pub(crate) searching: Vec<FileId>,
+    /// `Program::take_variances_of_cycles`
+    pub(crate) variances: Vec<(FileId, [u64; 2])>,
     /// `Program::take_files_that_share_errors`
     pub(crate) sharing: Vec<FileId>,
     /// `Program::take_files_reporting_once`
     pub(crate) reporting_once: Vec<FileId>,
-    /// `Program::take_cycles_met`
-    pub(crate) cycles: Vec<(FileId, u64)>,
+    /// `Program::take_encounters`
+    pub(crate) encounters: Vec<Encounter>,
 }
 
 /// Hashes of a project's configuration.
@@ -253,6 +256,13 @@ fn index_by_path<'a>(files: &'a [File]) -> FxHashMap<&'a [u8], u32> {
     files.iter().map(|it| &it.path[..]).zip(0..).collect()
 }
 
+/// For each of `Results::encounters`, the first file that has it.
+fn first_encounters(files: &[File]) -> FxHashMap<u64, usize> {
+    let files = files.iter().enumerate().rev();
+    (files.flat_map(|(index, file)| file.results.encounters.iter().map(move |&it| (it, index))))
+        .collect()
+}
+
 struct Check<'a> {
     context: &'a Context<'a>,
     project: &'a Project,
@@ -370,12 +380,16 @@ impl Check<'_> {
         let roots: Vec<u32> = self.project.files.iter().map(|it| index(it)).collect();
         let mut is_root = vec![false; files.len()];
         (roots.iter().filter(|&&it| it != NO_FILE)).for_each(|&it| is_root[it as usize] = true);
-        let needs = needs(&files, &is_affected, &|it| {
+        let mut needs = needs(&files, &is_affected, &|it| {
             let path = &files[it].path;
             is_root[it]
                 && (path.ends_with(b".ts") || path.ends_with(b".tsx"))
                 && bun_core::strings::index_of_any(path, b"\"\\\r\n").is_none()
         });
+        // `is_checked_first` has to be as in the whole program.
+        if let Some(need) = roots.first().and_then(|&it| needs.get_mut(it as usize)) {
+            *need = Need::Name.max(*need);
+        }
         let need_of = |index: u32| needs.get(index as usize).copied().unwrap_or(Need::All);
         let mut references: FxHashMap<u32, Vec<u8>> = FxHashMap::default();
         for (file, _) in files.iter().zip(&needs).filter(|it| *it.1 >= Need::Place) {
@@ -548,11 +562,8 @@ impl Check<'_> {
         let reported_once: Vec<u64> = files.iter().map(|it| it.facts.reported_once).collect();
         let is_repeated = files.iter().any(|it| it.has(IS_PENDING));
         let is_partial = is_affected.contains(&false);
-        // A file that was skipped may get to the same types another way, in which they aren't circular.
-        let has_new_cycle = found.cycles.iter().any(|(id, cycle)| {
-            let file = files.get(index_of[id.idx()] as usize);
-            file.is_none_or(|it| !it.results.cycles.contains(cycle))
-        });
+        // If these change, a file that was skipped may be the first to get to the same types, and in another way.
+        let encounters = first_encounters(files);
         for (file, _) in files.iter_mut().zip(is_affected).filter(|it| *it.1) {
             (file.results, file.facts.reported_once) = Default::default();
             file.set(SEARCHES_PROGRAM | SHARES_ERRORS | IS_PENDING, false);
@@ -565,10 +576,14 @@ impl Check<'_> {
                 files.get_mut(index_of[id.idx()] as usize)?.set(flag, true);
             }
         }
-        for (id, cycle) in &found.cycles {
-            let cycles = &mut files.get_mut(index_of[id.idx()] as usize)?.results.cycles;
-            if !cycles.contains(cycle) {
-                cycles.push(*cycle);
+        let key = |it: &Encounter| (it.visited, it.file, it.hash);
+        let alike = found.encounters.chunk_by(|a, b| key(a) == key(b));
+        for (repeat, it) in alike.flat_map(|it| it.iter().enumerate()) {
+            let path = &files.get(index_of[it.file.idx()] as usize)?.path;
+            let hash = hash_of(&(hash_in_project(self.project, path), it.hash, repeat));
+            let results = &mut files.get_mut(index_of[it.visited.idx()] as usize)?.results;
+            if !results.encounters.contains(&hash) {
+                results.encounters.push(hash);
             }
         }
         for id in &found.reporting_once {
@@ -609,10 +624,25 @@ impl Check<'_> {
         for (file, _) in files.iter_mut().zip(is_affected).filter(|it| *it.1) {
             file.results.declaration_file = emitted.remove(&file.path[..]).map(Cow::Owned);
         }
-        let mut sharing = found.sharing.iter().map(|it| index_of[it.idx()] as usize);
-        let lacks_some = sharing.any(|it| !is_affected[it] && files[it].has(IS_CHECKED));
+        // They can depend on where the cycle is entered, and the files that were skipped were checked with the saved ones.
+        let (mut is_replaced, mut has_other_variances) = (is_affected.to_vec(), false);
+        if !is_partial {
+            files.iter_mut().for_each(|it| it.variances.clear());
+        }
+        for (id, measured) in &found.variances {
+            let index = index_of[id.idx()] as usize;
+            let saved = &mut files.get_mut(index)?.variances;
+            if !saved.contains(measured) {
+                has_other_variances |= saved.iter().any(|it| it[0] == measured[0]);
+                saved.push(*measured);
+                is_replaced[index] = true;
+            }
+        }
+        let mut sharing = (0..files.len()).filter(|&it| files[it].has(SHARES_ERRORS));
+        let lacks_some = !found.sharing.is_empty()
+            && sharing.any(|it| !is_affected[it] && files[it].has(IS_CHECKED));
         let takes_all = lacks_some && is_repeated
-            || is_partial && has_new_cycle
+            || is_partial && (has_other_variances || first_encounters(files) != encounters)
             || is_partial
                 && !files
                     .iter()
@@ -634,7 +664,7 @@ impl Check<'_> {
         let mut report = self.complete(report, &state)?;
         // With `-b` alone nobody asked for the file, so a read-only project can still be checked.
         if is_reusable
-            && self.append(&state, is_affected).is_none()
+            && self.append(&state, &is_replaced).is_none()
             && let Err(error) = self.save(&state)
             && self.project.options.is_incremental
         {
@@ -698,9 +728,9 @@ impl Check<'_> {
     }
 
     /// `None`: it takes `save`.
-    fn append(&self, state: &State, is_affected: &[bool]) -> Option<()> {
+    fn append(&self, state: &State, is_replaced: &[bool]) -> Option<()> {
         let (block, path) = (
-            state.encode_update(is_affected)?,
+            state.encode_update(is_replaced)?,
             host::to_native(&self.path),
         );
         let file = bun_sys::File::openat(Fd::cwd(), path, O::WRONLY | O::APPEND | O::NOFOLLOW, 0);
@@ -763,9 +793,10 @@ fn describe<'a>(
     file.set(SPECIFIES_ESM, module.specifies_esm);
     (file.facts.stamp, file.facts.text) = (stamp, text);
     (file.facts.format, file.facts.links) = (resolution.format, resolution.links);
-    let edge = |&(specifier, target, _): &(_, FileId, _)| Edge {
+    let edge = |&(specifier, target, _, mode): &(_, FileId, _, _)| Edge {
         specifier,
         target: index_of[target.idx()],
+        mode,
     };
     file.edges = resolution.imports.iter().map(edge).collect();
     let redirected = resolution.imports.iter().filter(|it| it.2);

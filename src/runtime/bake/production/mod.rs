@@ -177,6 +177,10 @@ pub(crate) fn build_command(ctx: Context) -> crate::Result<()> {
             vm.on_exit();
             vm.global_exit();
         }
+        Ok(()) if vm.should_destruct_main_thread_on_exit() => {
+            vm.on_exit();
+            vm.global_exit();
+        }
         result => result,
     }
 }

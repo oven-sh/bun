@@ -1843,7 +1843,7 @@ impl VirtualMachine {
     /// main thread's VM. Worker VMs are always destroyed on exit, regardless
     /// of this setting. Setting this to true may expose bugs that would
     /// otherwise only occur using Workers.
-    pub(crate) fn should_destruct_main_thread_on_exit(&self) -> bool {
+    pub fn should_destruct_main_thread_on_exit(&self) -> bool {
         bun_core::env_var::feature_flag::BUN_DESTRUCT_VM_ON_EXIT::get().unwrap_or(false)
             && !bun_removable_features::is_removed(bun_removable_features::Feature::Worker)
     }

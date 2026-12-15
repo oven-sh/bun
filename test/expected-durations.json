@@ -4433,7 +4433,7 @@
     "default": 2900,
     "asan": 18400
   },
-  "aot/what-require-made-of-a-data-file-stays-with-require-in-a-test-run.test.ts": {
+  "aot/a-data-file-has-one-value-for-require-and-for-import-in-a-test-run.test.ts": {
     "default": 3000,
     "asan": 6500
   },

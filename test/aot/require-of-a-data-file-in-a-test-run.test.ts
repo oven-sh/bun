@@ -3,7 +3,7 @@ import { bunEnv, bunExe, tempDir } from "harness";
 import { run } from "./harness/run";
 import { test } from "./supported";
 
-// `require("./x.json")` answers the parsed object, unless the loader of ES modules holds the file by then: then it answers the namespace object, with "default".
+// `require("./x.json")` answers the parsed object. Where the loader of ES modules holds the file by then, it is the object that the import has.
 // A test run has an entry point for each test file, and a realm begins with one of them: what another test file imports the loader of this realm does not hold.
 const files: Record<string, string> = {
   "package.json": `{ "type": "module" }`,
@@ -85,8 +85,9 @@ test("require() of a JSON file answers as under plain bun test", async () => {
   expect(plain.stdout).toContain(
     "s3: nothing of this realm imports it: [object Object] name,list | again: [object Object] name,list",
   );
+  expect(plain.stdout).toContain("s2: a module that runs ahead of the importer: [object Object] name,list | s2");
   expect(plain.stdout).toContain(
-    "s2: a module that runs ahead of the importer: [object Module] default,list,name | s2",
+    "s5: imported by a call, then required: [object Module] default,list,name | [object Object] name,list",
   );
   expect(await runTests(String(dir), "--aot")).toEqual(plain);
 }, 120_000);

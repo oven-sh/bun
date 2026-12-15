@@ -350,6 +350,7 @@ private:
     SentinelLinkedList<JSVMClientDataClient, BasicRawSentinelNode<JSVMClientDataClient>> m_clients;
     Vector<VersionSqlite3*> m_sqliteDatabases;
     WorkerKind m_workerKind { WorkerKind::None };
+    uint32_t m_valuesOfFilesRequired { 0 };
 
 public:
     // upstream's `&vm != commonVMOrNull()`
@@ -359,6 +360,14 @@ public:
     void addClient(JSVMClientDataClient& client) { m_clients.append(&client); }
     // VM thread. The bun:sqlite connections this VM has; each one removes itself in its destructor.
     Vector<VersionSqlite3*>& sqliteDatabases() { return m_sqliteDatabases; }
+    // Counts the values that require() has made of files of data (Bun::JSCommonJSModule::holdsValueOfFile). While it is 0,
+    // an import of such a file has no value to look for in a require cache. It changes with each one, and 0 does not come back.
+    uint32_t valuesOfFilesRequired() const { return m_valuesOfFilesRequired; }
+    void didRequireValueOfFile()
+    {
+        if (!++m_valuesOfFilesRequired) [[unlikely]]
+            m_valuesOfFilesRequired = 1;
+    }
 };
 
 } // namespace WebCore

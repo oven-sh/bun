@@ -3016,8 +3016,8 @@ describe.concurrent("`contents` from a plugin is loaded like a file with the sam
       console.log(JSON.stringify(loaded));
     `;
     const { stdout, stderr, exitCode } = await run({ "entry.ts": entry }, ["entry.ts"]);
-    const namespace = { ...object, default: { ...object, default: 3 } };
-    const each = { json: [namespace, namespace], cjs: [object, { ...object, default: object }, true] };
+    const [, , , imported, required] = cases["a JSON object"];
+    const each = { json: [imported, required], cjs: [object, { ...object, default: object }, true] };
     expect({ loaded: JSON.parse(stdout || "null"), stderr, exitCode }).toEqual({
       loaded: { file: each, ".virtual": each },
       stderr: "",

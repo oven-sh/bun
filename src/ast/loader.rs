@@ -211,6 +211,16 @@ impl Loader {
         self.is_javascript_like()
     }
 
+    /// Whether a `type` attribute that names this loader asks for what `named` makes of the file at `path`. `named` is
+    /// the loader that the name of the file stands for. Bun reads `package.json` and `tsconfig.json` as JSONC, and the
+    /// `type` of a `.json` file is "json".
+    pub fn is_implied_by(self, named: Loader, path: &[u8]) -> bool {
+        match (self, named) {
+            (Loader::Json, Loader::Jsonc) => path.ends_with(b".json"),
+            _ => self == named,
+        }
+    }
+
     pub fn is_javascript_like_or_json(self) -> bool {
         matches!(
             self,

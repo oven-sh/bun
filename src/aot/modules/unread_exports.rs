@@ -60,6 +60,7 @@ impl ExportReads {
                     || row.is_left_to_loader
                     || row.has_dynamic_names
                     || row.reaches_mock
+                    || row.interop.keeps_every_name
                     || answers_require_with_namespace(row.interop),
             });
         }

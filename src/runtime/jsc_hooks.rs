@@ -1154,6 +1154,7 @@ mod without_on_load_plugins {
 
         Ok(LoaderResult {
             loader,
+            named_by_path: loader,
             virtual_source,
             path,
             is_main,
@@ -3208,6 +3209,8 @@ fn normalize_specifier_for_loader<'a>(
 /// Result of [`get_loader_and_virtual_source`].
 struct LoaderResult<'a> {
     loader: Option<Loader>,
+    /// The loader that the specifier names by itself, with no `type` attribute: by its extension, or by its `?query`.
+    named_by_path: Option<Loader>,
     virtual_source: Option<&'a bun_ast::Source<'a>>,
     path: Fs::Path<'a>,
     is_main: bool,
@@ -3216,6 +3219,22 @@ struct LoaderResult<'a> {
     specifier: &'a [u8],
     /// Always `None` for non-JS-like loaders (not needed there).
     package_json: Option<&'a bun_resolver::package_json::PackageJSON>,
+}
+
+impl LoaderResult<'_> {
+    /// `loader` makes of the file what the specifier names by itself: neither a `type` attribute nor
+    /// `require.extensions` has given the file to another loader.
+    fn loader_is_named_by_path(&self) -> bool {
+        is_type_of_file(self.loader, self.named_by_path, self.path.text)
+    }
+}
+
+/// Whether `loader` makes of the file at `path` what `named`, the loader that the path names, makes of it.
+fn is_type_of_file(loader: Option<Loader>, named: Option<Loader>, path: &[u8]) -> bool {
+    match (loader, named) {
+        (Some(loader), Some(named)) => loader.is_implied_by(named, path),
+        _ => false,
+    }
 }
 
 fn get_loader_and_virtual_source<'a>(
@@ -3229,17 +3248,12 @@ fn get_loader_and_virtual_source<'a>(
         normalize_specifier_for_loader(&jsc_vm.origin, specifier_str);
     let mut path = Fs::Path::init(normalized_file_path_from_specifier);
 
-    // A `data:` URL has no file name. What follows its last "." is part of the module's text.
-    let mut loader: Option<Loader> = if path.text.starts_with(b"data:") {
-        None
-    } else {
-        loader_for_path(&path, &jsc_vm.transpiler.get().options.loaders)
-    };
+    let (mut loader, suffix_of_query) = loader_and_suffix_of_path(jsc_vm, &path, query);
     let mut virtual_source: Option<&'a bun_ast::Source<'a>> = None;
     let attribute_loader = type_attribute_str.and_then(Loader::from_string);
     let suffix = match attribute_loader {
         Some(_) => None,
-        None => options::ImportSuffix::find(query, loader),
+        None => suffix_of_query,
     };
 
     // Synthetic `[eval]`/`[stdin]` source.
@@ -3333,9 +3347,10 @@ fn get_loader_and_virtual_source<'a>(
         virtual_source = virtual_source_to_use.as_ref();
     }
 
-    loader = attribute_loader
-        .or_else(|| suffix.map(options::ImportSuffix::loader))
+    let named_by_path = suffix_of_query
+        .map(options::ImportSuffix::loader)
         .or(loader);
+    loader = attribute_loader.or(named_by_path);
 
     let is_main = jsc_vm.main() == Some(specifier)
         || (jsc_vm.is_in_preload.get()
@@ -3351,6 +3366,7 @@ fn get_loader_and_virtual_source<'a>(
 
     Ok(LoaderResult {
         loader,
+        named_by_path,
         virtual_source,
         path,
         is_main,
@@ -3358,6 +3374,40 @@ fn get_loader_and_virtual_source<'a>(
         specifier,
         package_json,
     })
+}
+
+/// The loader that the extension of `path` names, and what a `?query` makes of the file in place of it.
+fn loader_and_suffix_of_path(
+    jsc_vm: &VirtualMachine,
+    path: &Fs::Path<'_>,
+    query: &[u8],
+) -> (Option<Loader>, Option<options::ImportSuffix>) {
+    // A `data:` URL has no file name. What follows its last "." is part of the module's text.
+    let loader = if path.text.starts_with(b"data:") {
+        None
+    } else {
+        loader_for_path(path, &jsc_vm.transpiler.get().options.loaders)
+    };
+    (loader, options::ImportSuffix::find(query, loader))
+}
+
+/// C++ entry point: whether the `type` of a `require()` names the loader that `specifier` names by itself, so that the
+/// call loads what a call without the `type` loads.
+#[unsafe(no_mangle)]
+extern "C" fn Bun__typeNamesLoaderOfSpecifier(
+    global: &JSGlobalObject,
+    specifier: &bun_core::String,
+    type_attribute: &bun_core::String,
+) -> bool {
+    let Some(asked) = type_attribute.as_utf8().and_then(Loader::from_string) else {
+        return false;
+    };
+    let jsc_vm = global.bun_vm();
+    let specifier = specifier.to_utf8();
+    let (path, _, query) = normalize_specifier_for_loader(&jsc_vm.origin, specifier.slice());
+    let (loader, suffix) = loader_and_suffix_of_path(jsc_vm, &Fs::Path::init(path), query);
+    let named = suffix.map(options::ImportSuffix::loader).or(loader);
+    is_type_of_file(Some(asked), named, path)
 }
 
 fn package_json_of<'a>(
@@ -3732,6 +3782,7 @@ fn transpile_file<const DATA_ONLY: bool>(
             }
         }
     }
+    let loader_is_named_by_path = lr.loader_is_named_by_path();
 
     if let Some(loader) = lr.loader
         && let Some(error) = loader_refusal_error::<DATA_ONLY>(
@@ -3924,7 +3975,10 @@ fn transpile_file<const DATA_ONLY: bool>(
     };
 
     match transpile_source_code::<DATA_ONLY>(jsc_vm, &args) {
-        Ok(resolved) => *ret = ErrorableResolvedSource::ok(resolved),
+        Ok(mut resolved) => {
+            resolved.loader_is_named_by_path = loader_is_named_by_path;
+            *ret = ErrorableResolvedSource::ok(resolved);
+        }
         Err(err) => {
             if let Some(value) = transpile_error_value(global, specifier, referrer, &mut log, err) {
                 *ret = ErrorableResolvedSource::err(value);

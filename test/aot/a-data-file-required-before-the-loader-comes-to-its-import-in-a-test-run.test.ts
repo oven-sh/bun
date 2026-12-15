@@ -4,7 +4,7 @@ import { run } from "./harness/run";
 import { eachRow } from "./supported";
 
 // The loader takes what a test file imports level by level, and a CommonJS file runs where the loader comes to it. What stands on its level or below is not loaded by then:
-// require() parses the file itself and answers the value. What stands on a level above is loaded, and require() answers the namespace object.
+// require() parses the file itself and answers the value. What stands on a level above is loaded, and require() answers the value that the import has.
 // As test/aot/parallel/modules/a-data-file-required-before-the-loader-comes-to-its-import and its neighbours, under the test runner.
 const settings = `{ "host": "localhost", "port": 3000 }
 `;
@@ -66,7 +66,7 @@ eachRow([
     using dir = tempDir("aot-data-file-required-early", files(early));
     const flags = flag ? [flag] : [];
     const plain = await runTests(String(dir), words, flags);
-    const line = `below: ${answerBelow} | beside: ${answerBeside} | above: default,host,port`;
+    const line = `below: ${answerBelow} | beside: ${answerBeside} | above: host,port`;
     expect(plain).toEqual({ printed: [line, line], exitCode: 0 });
     expect(await runTests(String(dir), words, ["--aot", ...flags])).toEqual(plain);
   },

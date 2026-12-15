@@ -1036,35 +1036,50 @@ static bool seesCompiledModules(JSC::JSGlobalObject* globalObject, JSValue requi
     return Bun::hasCompiledModules() && moduleLoaderOfRequirer(globalObject, requirer) == globalObject->moduleLoader();
 }
 
-// A key that is not an atom already names no module, and does not become one.
-static JSC::AbstractModuleRecord* evaluatedModuleRecord(JSC::JSGlobalObject* globalObject, JSValue keyValue, JSValue requirer)
+// What require() gets of the module of `keyValue` once an import has evaluated it. A key that is not an atom already names
+// no module, and does not become one.
+static Bun::ImportedModule evaluatedModule(JSC::JSGlobalObject* globalObject, JSValue keyValue, JSValue requirer)
 {
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
     if (!keyValue.isString())
-        return nullptr;
+        return {};
     auto atom = asString(keyValue)->toExistingAtomString(globalObject);
+    RETURN_IF_EXCEPTION(scope, {});
     if (!atom.data)
-        return nullptr;
+        return {};
     auto* loader = moduleLoaderOfRequirer(globalObject, requirer);
     if (!loader)
-        return nullptr;
-    auto* entry = loader->registryEntry(JSC::Identifier::fromUid(globalObject->vm(), atom.data));
-    return entry && isModuleEvaluated(entry->record()) ? entry->record() : nullptr;
+        return {};
+    auto imported = Bun::importedModuleForRequire(globalObject, loader, JSC::Identifier::fromUid(vm, atom.data), nullptr);
+    RETURN_IF_EXCEPTION(scope, {});
+    return imported.entry && isModuleEvaluated(imported.entry->record()) ? imported : Bun::ImportedModule {};
 }
 
+// What `exports` of the require.cache entry of an ES module is: what require() of the module returns.
 JSC_DEFINE_HOST_FUNCTION(functionEsmNamespaceForCjs, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    auto* record = evaluatedModuleRecord(globalObject, callFrame->argument(0), callFrame->argument(1));
+    auto imported = evaluatedModule(globalObject, callFrame->argument(0), callFrame->argument(1));
     RETURN_IF_EXCEPTION(scope, {});
-    if (!record)
+    if (!imported.entry)
         return JSValue::encode(jsUndefined());
+    auto* record = imported.entry->record();
     if (Bun::isRecordOfCompiledModule(record)) [[unlikely]] {
         WTF::String key = asString(callFrame->argument(0))->value(globalObject);
         RETURN_IF_EXCEPTION(scope, {});
         JSValue compiled = Bun::loadCompiledModuleNamespace(defaultGlobalObject(globalObject), key);
         RETURN_IF_EXCEPTION(scope, {});
         return JSValue::encode(compiled ? compiled : jsUndefined());
+    }
+    if (imported.kind == Bun::ImportedModule::Kind::Value) {
+        WTF::String key = asString(callFrame->argument(0))->value(globalObject);
+        RETURN_IF_EXCEPTION(scope, {});
+        BunString keyString = Bun::toString(key);
+        // require() asks a mock first, and a mock answers with its exports.
+        if (!Bun::findModuleMock(defaultGlobalObject(globalObject), &keyString))
+            return JSValue::encode(imported.value);
     }
     auto* ns = record->getModuleNamespace(globalObject, false);
     RETURN_IF_EXCEPTION(scope, {});
@@ -1075,14 +1090,14 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmRegistryHasEvaluated, (JSC::JSGlobalObject *
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    auto* record = evaluatedModuleRecord(globalObject, callFrame->argument(0), callFrame->argument(1));
+    auto* entry = evaluatedModule(globalObject, callFrame->argument(0), callFrame->argument(1)).entry;
     RETURN_IF_EXCEPTION(scope, {});
-    if (!record && callFrame->argument(0).isString() && seesCompiledModules(globalObject, callFrame->argument(1))) {
+    if (!entry && callFrame->argument(0).isString() && seesCompiledModules(globalObject, callFrame->argument(1))) {
         WTF::String key = asString(callFrame->argument(0))->value(globalObject);
         RETURN_IF_EXCEPTION(scope, {});
         return JSValue::encode(jsBoolean(Bun::isEvaluatedCompiledFile(defaultGlobalObject(globalObject), key)));
     }
-    return JSValue::encode(jsBoolean(!!record));
+    return JSValue::encode(jsBoolean(!!entry));
 }
 
 JSC_DEFINE_HOST_FUNCTION(functionEsmRegistryDelete, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))

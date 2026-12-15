@@ -1180,7 +1180,17 @@ static JSObject* esmExportsOfCommonJSExports(Zig::GlobalObject* globalObject, JS
     RELEASE_AND_RETURN(scope, objectWithExports(globalObject, names, values));
 }
 
-__attribute__((minsize)) static JSObject* esmExportsBeforePatches(Zig::GlobalObject* globalObject, JSModuleMock* mock)
+// Whether an import has made the module of `moduleNamespace` of a file of data (JSC::AbstractModuleRecord::isValue()).
+// require() returns the value of such a file, which is the default export of the module, and not the namespace object:
+// see Bun::importedModuleForRequire().
+static bool isModuleOfValue(JSObject* moduleNamespace)
+{
+    auto* ofLoader = dynamicDowncast<JSC::JSModuleNamespaceObject>(moduleNamespace);
+    return ofLoader && ofLoader->moduleRecord()->isValue();
+}
+
+// `patched`, if given, is set to the namespace object of the module that has the exports.
+__attribute__((minsize)) static JSObject* esmExportsBeforePatches(Zig::GlobalObject* globalObject, JSModuleMock* mock, JSC::JSModuleNamespaceObject** patched = nullptr)
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -1199,6 +1209,8 @@ __attribute__((minsize)) static JSObject* esmExportsBeforePatches(Zig::GlobalObj
     RETURN_IF_EXCEPTION(scope, nullptr);
     if (!loaded.esmNamespace)
         return nullptr;
+    if (patched)
+        *patched = loaded.esmNamespace;
 
     JSC::PropertyNameArrayBuilder properties(vm, PropertyNameMode::Strings, PrivateSymbolMode::Exclude);
     loaded.esmNamespace->methodTable()->getOwnPropertyNames(loaded.esmNamespace, globalObject, properties, DontEnumPropertiesMode::Exclude);
@@ -1925,8 +1937,12 @@ static JSValue requireOriginalModule(Zig::GlobalObject* globalObject, JSModuleMo
 #endif
         return exports;
     }
-    JSObject* exports = esmExportsBeforePatches(globalObject, mock);
+    JSC::JSModuleNamespaceObject* patchedNamespace = nullptr;
+    JSObject* exports = esmExportsBeforePatches(globalObject, mock, &patchedNamespace);
     RETURN_IF_EXCEPTION(scope, {});
+    // From `exports`, because the namespace object has the default export of the mock by now.
+    if (exports && isModuleOfValue(patchedNamespace))
+        RELEASE_AND_RETURN(scope, exports->get(globalObject, vm.propertyNames->defaultKeyword));
     if (exports)
         return exports;
     String specifier = mock->specifier->value(globalObject);
@@ -1955,8 +1971,9 @@ static JSValue requireOriginalModule(Zig::GlobalObject* globalObject, JSModuleMo
                 JSC::AOT::willImportEvictedDataOriginal(globalObject, *file);
             if (file && !mock->originalNamespace && (JSC::AOT::isESModule(*file) || (JSC::AOT::isDataFile(*file) && !JSC::AOT::wasOriginalRequiredFirst(globalObject, *file))))
                 JSC::AOT::didRequireOwnOriginal(globalObject, *file);
-            // The require map has the value of a data file that a require() was the first to load.
-            if (file && before.isObject() && (mock->replacesRequiredDataFile || JSC::AOT::wasOriginalRequiredFirst(globalObject, *file))) [[unlikely]]
+            // require() returns the value of a file of data, whichever of require() and an import was the first to load it.
+            // Of any other file of data, the require map has the value where a require() was the first.
+            if (file && before.isObject() && (JSC::AOT::holdsValueOfFile(*file) || mock->replacesRequiredDataFile || JSC::AOT::wasOriginalRequiredFirst(globalObject, *file))) [[unlikely]]
                 RELEASE_AND_RETURN(scope, asObject(before)->get(globalObject, vm.propertyNames->defaultKeyword));
             return before;
         }
@@ -1976,9 +1993,11 @@ static JSValue requireOriginalModule(Zig::GlobalObject* globalObject, JSModuleMo
     if (moduleNamespace) {
         auto* commonJSModule = loadedCommonJSModule(globalObject, key);
         RETURN_IF_EXCEPTION(scope, {});
-        if (!commonJSModule)
-            RELEASE_AND_RETURN(scope, withoutUninitializedExports(globalObject, moduleNamespace));
-        RELEASE_AND_RETURN(scope, commonJSModule->exportsObject());
+        if (commonJSModule)
+            RELEASE_AND_RETURN(scope, commonJSModule->exportsObject());
+        if (isModuleOfValue(moduleNamespace))
+            RELEASE_AND_RETURN(scope, moduleNamespace->get(globalObject, vm.propertyNames->defaultKeyword));
+        RELEASE_AND_RETURN(scope, withoutUninitializedExports(globalObject, moduleNamespace));
     }
 
     BunString specifierString = Bun::toString(specifier);

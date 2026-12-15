@@ -4,6 +4,7 @@ import fs from "fs";
 import { bunEnv, bunExe, bunRun, isWindows, normalizeBunSnapshot, ospath, tempDir } from "harness";
 import Module, { _nodeModulePaths, builtinModules, createRequire, isBuiltin, wrap } from "module";
 import path from "path";
+import { pathToFileURL } from "url";
 import storesThatEndInADefinition from "../../bun/jsc/stores-that-end-in-a-definition-fixture.js";
 
 const storesFixture = path.join(
@@ -1682,6 +1683,51 @@ console.log("survived", require("./late.js"));`,
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     expect(stdout.trim()).toBe('{"a":1}');
     expect(stderr).toBe("");
+    expect(exitCode).toBe(0);
+  });
+
+  // The checks of Node's test/es-module/test-esm-json-cache.mjs, and that the two are one object.
+  test("an import of a JSON file and require() of it have one object", async () => {
+    const fixtures = path.join(import.meta.dir, "..", "test", "fixtures", "es-modules", "json-cache");
+    const url = name => JSON.stringify(pathToFileURL(path.join(fixtures, name)).href);
+    using dir = tempDir("esm-json-cache", {
+      "main.mjs": `
+        import { createRequire } from "node:module";
+        import { isDeepStrictEqual } from "node:util";
+        import mod from ${url("mod.cjs")};
+        import another from ${url("another.cjs")};
+        import test from ${url("test.json")} with { type: "json" };
+
+        const require = createRequire(${url("mod.cjs")});
+        const modCjs = require("./mod.cjs");
+        const anotherCjs = require("./another.cjs");
+        const testCjs = require("./test.json");
+
+        console.log(JSON.stringify({
+          "mod.one": mod.one,
+          "another.one": another.one,
+          "test.one": test.one,
+          "mod is deeply modCjs": isDeepStrictEqual(mod, modCjs),
+          "another is deeply anotherCjs": isDeepStrictEqual(another, anotherCjs),
+          "test is deeply testCjs": isDeepStrictEqual(test, testCjs),
+          "test is testCjs": test === testCjs,
+        }));
+      `,
+    });
+    // Which of mod.cjs and another.cjs runs first depends on which transpiler thread ends first. One thread makes it mod.cjs.
+    const env = { ...bunEnv, BUN_FEATURE_FLAG_DISABLE_ASYNC_TRANSPILER: "1" };
+    await using proc = Bun.spawn({ cmd: [bunExe(), "main.mjs"], env, cwd: String(dir), stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toBe("");
+    expect(JSON.parse(stdout)).toEqual({
+      "mod.one": 1,
+      "another.one": "zalgo",
+      "test.one": "it comes",
+      "mod is deeply modCjs": true,
+      "another is deeply anotherCjs": true,
+      "test is deeply testCjs": true,
+      "test is testCjs": true,
+    });
     expect(exitCode).toBe(0);
   });
 });

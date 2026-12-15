@@ -17,6 +17,9 @@ pub struct Interop {
     pub export_rule: SyntheticExportRule,
     pub require_result: RequireResult,
     pub loader_returns_namespace: bool,
+    /// Of a file of data that both an import and a require() may load: every key of it stays an export, because the
+    /// build does not see every import of it (a package that is left out, a name made at run time).
+    pub keeps_every_name: bool,
 }
 
 impl Interop {
@@ -62,6 +65,7 @@ impl Interop {
             export_rule,
             require_result,
             loader_returns_namespace: false,
+            keeps_every_name: false,
         }
     }
 

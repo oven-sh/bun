@@ -1126,6 +1126,173 @@ describe.concurrent("the original of a mocked module", () => {
     );
   });
 
+  // require() returns the value of a data file, whichever of require() and import loaded the file first. The original
+  // that a mock hands to require() is that value: the object that the file was loaded as, and not a namespace object.
+  describe("of a data file", () => {
+    const dataFiles = {
+      "imported.json": `{ "name": "app", "retries": 3 }`,
+      "required.json": `{ "name": "app", "retries": 3 }`,
+      "typed.json": `{ "name": "app", "retries": 3 }`,
+      "imported.toml": `name = "app"\nretries = 3\n`,
+      "note.txt": `real`,
+    };
+
+    test("is the value of the file for jest.requireActual() after an import", async () => {
+      await expectFixturesToPass(
+        {
+          ...dataFiles,
+          "actual.test.ts": `
+            import { expect, jest, mock, test } from "bun:test";
+            import json from "./imported.json";
+            import toml from "./imported.toml";
+            import typed from "./typed.json" with { type: "json" };
+            import text from "./note.txt";
+            const loaded = { json, toml, typed };
+
+            test.each(["json", "toml"])("of a .%s file", kind => {
+              const path = "./imported." + kind;
+              mock.module(path, () => ({ default: "mocked" }));
+              expect(kind === "json" ? json : toml).toBe("mocked");
+              expect(jest.requireActual(path)).toBe(loaded[kind]);
+              expect(jest.requireActual(path)).toEqual({ name: "app", retries: 3 });
+              expect(jest.createMockFromModule(path)).toEqual({ name: "app", retries: 3 });
+            });
+
+            test("of a .json file that was imported with its own type", () => {
+              mock.module("./typed.json", () => ({ default: "mocked" }));
+              expect(typed).toBe("mocked");
+              expect(jest.requireActual("./typed.json")).toBe(loaded.typed);
+            });
+
+            test("a text file is no value, and keeps the exports of its module", () => {
+              mock.module("./note.txt", () => ({ default: "mocked" }));
+              expect(text).toBe("mocked");
+              expect(jest.requireActual("./note.txt")).toEqual({ default: "real" });
+            });
+          `,
+        },
+        4,
+      );
+    });
+
+    test("is the object that a preload imported, for the mock of a test file", async () => {
+      await expectFixturesToPass(
+        {
+          ...dataFiles,
+          "preload.ts": `import config from "./imported.json"; globalThis.preloaded = config;`,
+          "preloaded.test.ts": `
+            import { expect, jest, mock, test } from "bun:test";
+
+            mock.module("./imported.json", () => ({ default: "mocked" }));
+
+            test("jest.requireActual()", async () => {
+              expect((await import("./imported.json")).default).toBe("mocked");
+              expect(globalThis.preloaded).toEqual({ name: "app", retries: 3 });
+              expect(jest.requireActual("./imported.json")).toBe(globalThis.preloaded);
+            });
+          `,
+        },
+        1,
+        ["--preload", "./preload.ts"],
+      );
+    });
+
+    test("has the keys of the file and no default for a factory that spreads require() of it", async () => {
+      await expectFixturesToPass(
+        {
+          ...dataFiles,
+          "spread.test.ts": `
+            import { expect, mock, test } from "bun:test";
+            import imported from "./imported.json";
+            const loaded = { imported, required: require("./required.json") };
+            const seen = {};
+
+            mock.module("./imported.json", () => ({ ...(seen.imported = require("./imported.json")), extra: 1 }));
+            mock.module("./required.json", () => ({ ...(seen.required = require("./required.json")), extra: 1 }));
+
+            test.each(["imported", "required"])("of a file that was %s", name => {
+              expect(seen[name]).toBe(loaded[name]);
+              expect(require("./" + name + ".json")).toEqual({ name: "app", retries: 3, extra: 1 });
+            });
+          `,
+        },
+        2,
+      );
+    });
+
+    test("is what a jest.mock() factory spreads from jest.requireActual(), for import and for require()", async () => {
+      await expectFixturesToPass(
+        {
+          ...dataFiles,
+          "reads.ts": `import config, { retries } from "./imported.json"; export const read = () => [config, retries];`,
+          "factory.test.ts": `
+            import { expect, jest, test } from "bun:test";
+            import config from "./imported.json";
+            import { read } from "./reads";
+
+            jest.mock("./imported.json", () => ({ ...jest.requireActual("./imported.json"), debug: true }));
+
+            test("the mock has the keys of the file and what the factory adds", () => {
+              const mocked = { name: "app", retries: 3, debug: true };
+              expect(config).toEqual(mocked);
+              expect(read()).toEqual([mocked, 3]);
+              expect(require("./imported.json")).toEqual(mocked);
+              expect(jest.requireActual("./imported.json")).toEqual({ name: "app", retries: 3 });
+            });
+          `,
+        },
+        1,
+      );
+    });
+
+    test("is the object that the test file imported, for a vi.doMock() factory that calls jest.requireActual()", async () => {
+      await expectFixturesToPass(
+        {
+          ...dataFiles,
+          "kept.test.ts": `
+            import { expect, jest, test, vi } from "bun:test";
+            import imported from "./imported.json";
+
+            test("the module that vi.doMock() sets aside", async () => {
+              let inFactory;
+              vi.doMock("./imported.json", () => ((inFactory = jest.requireActual("./imported.json")), { default: "mocked" }));
+              expect((await import("./imported.json")).default).toBe("mocked");
+              expect(inFactory).toBe(imported);
+              expect(jest.requireActual("./imported.json")).toBe(imported);
+              expect(imported).toEqual({ name: "app", retries: 3 });
+            });
+          `,
+        },
+        1,
+      );
+    });
+
+    test("is the one object that require() and import give again once the mock has ended", async () => {
+      await expectFixturesToPass(
+        {
+          ...dataFiles,
+          "ended.test.ts": `
+            import { expect, jest, mock, test, vi } from "bun:test";
+            import imported from "./imported.json";
+            const loaded = { imported, required: require("./required.json") };
+
+            test.each(["imported", "required"])("of a file that was %s", async name => {
+              const path = "./" + name + ".json";
+              mock.module(path, () => ({ default: "mocked" }));
+              expect([require(path).default, (await import(path)).default]).toEqual(["mocked", "mocked"]);
+              const original = jest.requireActual(path);
+              vi.doUnmock(path);
+              expect(original).toBe(loaded[name]);
+              expect(require(path)).toBe(original);
+              expect((await import(path)).default).toBe(original);
+            });
+          `,
+        },
+        2,
+      );
+    });
+  });
+
   const report = {
     "report.ts": `export const title = "real report";`,
     "report.cjs": `exports.title = "real report";`,

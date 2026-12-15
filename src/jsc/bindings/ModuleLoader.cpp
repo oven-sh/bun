@@ -28,6 +28,7 @@
 #include "EventEmitter.h"
 #include "JSEventEmitter.h"
 
+#include <JavaScriptCore/JSModuleEnvironment.h>
 #include <JavaScriptCore/JSModuleLoader.h>
 #include <JavaScriptCore/ModuleRegistryEntry.h>
 #include <JavaScriptCore/Completion.h>
@@ -53,6 +54,7 @@ using namespace Zig;
 using namespace WebCore;
 
 extern "C" BunLoaderType Bun__getDefaultLoader(JSC::JSGlobalObject*, const BunString* specifier, const BunString* typeAttribute);
+extern "C" bool Bun__typeNamesLoaderOfSpecifier(JSC::JSGlobalObject*, const BunString* specifier, const BunString* typeAttribute);
 
 JSC::JSObject* createAsyncModuleRequiredError(JSC::JSGlobalObject* globalObject, const WTF::String& specifier)
 {
@@ -308,10 +310,12 @@ static OnLoadResult handleOnLoadResultNotPromise(Zig::GlobalObject* globalObject
         (void)scope.tryClearException();
         return result;
     }
+    bool hasLoaderOfPlugin = false;
     if (loaderValue) {
         if (!loaderValue.isUndefinedOrNull()) {
             // If a loader is passed, we must validate it
             loader = BunLoaderTypeNone;
+            hasLoaderOfPlugin = true;
 
             JSC::JSString* loaderJSString = loaderValue.toStringOrNull(globalObject);
             if (auto ex = scope.exception()) [[unlikely]] {
@@ -363,6 +367,7 @@ static OnLoadResult handleOnLoadResultNotPromise(Zig::GlobalObject* globalObject
     }
 
     result.value.sourceText.loader = loader;
+    result.value.sourceText.loaderIsNamedByPath = hasLoaderOfPlugin || !typeAttribute || loader == Bun__getDefaultLoader(globalObject, specifier, nullptr);
     result.value.sourceText.value = JSValue {};
     result.value.sourceText.string = {};
 
@@ -830,10 +835,145 @@ static JSValue requireFromIsolatedModuleCache(Zig::GlobalObject* globalObject, J
     return jsNumber(-1);
 }
 
-static bool hasAlreadyLoadedESMVersionSoWeShouldntTranspileItTwice(JSC::VM& vm, JSC::JSModuleLoader* loader, const String& specifier)
+static bool isFetched(JSC::ModuleRegistryEntry* entry)
 {
-    auto* entry = loader->registryEntry(JSC::Identifier::fromString(vm, specifier));
     return entry && entry->status() >= JSC::ModuleRegistryEntry::Status::Fetched;
+}
+
+static bool isFetchedValue(JSC::ModuleRegistryEntry* entry)
+{
+    return isFetched(entry) && entry->record() && entry->record()->isValue();
+}
+
+// The entry of `key` under a `type` whose record is the value of the file: an import under the file's own `type` made it.
+static JSC::ModuleRegistryEntry* typedEntryOfValue(JSC::JSModuleLoader* loader, const JSC::Identifier& key)
+{
+    using Type = JSC::ScriptFetchParameters::Type;
+    static_assert(static_cast<unsigned>(Type::CSS) == 6, "every Type but JavaScript is listed below");
+    for (Type type : { Type::HostDefined, Type::JSON, Type::Text, Type::WebAssembly, Type::CSS, Type::None }) {
+        if (auto entry = loader->moduleMap().get({ key.impl(), type }); isFetchedValue(entry.get()))
+            return entry.get();
+    }
+    return nullptr;
+}
+
+ImportedModule importedModuleForRequire(JSC::JSGlobalObject* globalObject, JSC::JSModuleLoader* loader, const JSC::Identifier& key, const BunString* typeAttribute)
+{
+    using Type = JSC::ScriptFetchParameters::Type;
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    // The entry of an import without a `type`, or else the first one of an import under a `type`.
+    auto* entry = loader->registryEntry(key);
+    if (!entry)
+        return {};
+
+    bool asksForFile = true;
+    if (typeAttribute) {
+        BunString specifier = Bun::toString(key.impl());
+        asksForFile = Bun__typeNamesLoaderOfSpecifier(globalObject, &specifier, typeAttribute);
+    }
+    if (asksForFile) {
+        JSC::ModuleRegistryEntry* ofValue = nullptr;
+        // require(key, { type }) takes what an import under the same `type` made, when there is one.
+        if (auto type = typeAttribute ? JSC::ScriptFetchParameters::parseType(typeAttribute->toWTFString(BunString::ZeroCopy)) : std::nullopt) {
+            if (auto typed = loader->moduleMap().get({ key.impl(), *type }); isFetchedValue(typed.get()))
+                ofValue = typed.get();
+        }
+        // Where no import without a `type` has fetched the file, `entry` can be of another loader's `type` (text, file)
+        // while an import under the file's own `type` has an entry too.
+        if (!ofValue && (entry->moduleType() != Type::JavaScript || !isFetched(entry)))
+            ofValue = typedEntryOfValue(loader, key);
+        if (ofValue)
+            entry = ofValue;
+    }
+    if (!isFetched(entry))
+        return { ImportedModule::Kind::None, asksForFile ? entry : nullptr };
+    if (!asksForFile || !isFetchedValue(entry))
+        return { ImportedModule::Kind::Namespace, entry };
+    // A synthetic module has its values from when its record is made.
+    JSValue value = entry->record()->moduleEnvironment()->get(globalObject, vm.propertyNames->defaultKeyword);
+    RETURN_IF_EXCEPTION(scope, {});
+    return { ImportedModule::Kind::Value, entry, value };
+}
+
+// require() has made `value` of the file of `target`, as data, with the loader that the path of the file names. An import
+// of the file takes the value from `target` from now on.
+static JSCommonJSModule* setValueOfFile(JSC::VM& vm, JSCommonJSModule* target, JSValue value)
+{
+    target->setExportsObject(value);
+    target->hasEvaluated = true;
+    target->holdsValueOfFile = true;
+    WebCore::clientData(vm)->didRequireValueOfFile();
+    return target;
+}
+
+// The entry of `key` whose source an import has fetched as the value of the file, where the loader has not stored the
+// module of it yet: it makes the module and stores it in two microtasks. An import without a `type` comes first.
+static JSC::ModuleRegistryEntry* entryOfFetchedValue(JSC::JSGlobalObject* globalObject, JSC::JSModuleLoader* loader, const JSC::Identifier& key)
+{
+    using Type = JSC::ScriptFetchParameters::Type;
+    static_assert(static_cast<unsigned>(Type::CSS) == 6, "every Type is listed below");
+    for (Type type : { Type::JavaScript, Type::HostDefined, Type::JSON, Type::Text, Type::WebAssembly, Type::CSS, Type::None }) {
+        auto entry = loader->moduleMap().get({ key.impl(), type });
+        if (!entry || entry->status() != JSC::ModuleRegistryEntry::Status::Fetching)
+            continue;
+        JSC::JSPromise* fetched = entry->ensureFetchPromise(globalObject);
+        if (fetched->status() != JSC::JSPromise::Status::Fulfilled)
+            continue;
+        auto* source = dynamicDowncast<JSC::JSSourceCode>(fetched->result());
+        auto* provider = source ? source->sourceCode().provider() : nullptr;
+        if (provider && provider->moduleIsValue())
+            return entry.get();
+    }
+    return nullptr;
+}
+
+// Makes the module of entryOfFetchedValue() and stores it now, as JSC::JSModuleLoader::hostLoadImportedModule() does for a
+// load that cannot wait. The two steps of the loader that are left in the queue find the module and do nothing, and the
+// loads that wait for the module go on from the queue. The module is made before the program has seen its value.
+static void storeModuleOfFetchedValue(JSC::JSGlobalObject* globalObject, JSC::JSModuleLoader* loader, JSC::ModuleRegistryEntry* entry)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    JSC::JSPromise* fetched = entry->ensureFetchPromise(globalObject);
+    JSC::JSPromise* modulePromise = entry->ensureModulePromise(globalObject);
+    if (modulePromise->status() != JSC::JSPromise::Status::Pending)
+        return;
+    JSC::JSPromise* made = loader->makeModule(globalObject, entry->key(), fetched->result());
+    RETURN_IF_EXCEPTION(scope, );
+    // A module that cannot be made is left to the loader, which rejects the import.
+    if (made->status() != JSC::JSPromise::Status::Fulfilled || modulePromise->status() != JSC::JSPromise::Status::Pending || entry->status() != JSC::ModuleRegistryEntry::Status::Fetching)
+        return;
+    entry->fetchComplete(globalObject, uncheckedDowncast<JSC::AbstractModuleRecord>(made->result()));
+    modulePromise->fulfill(vm, made->result());
+}
+
+// What require() makes of a module that an import has fetched, so that the file is not transpiled twice: `target` with the
+// value of a file of data, -1 for the namespace object of any other module, empty where no import has fetched the module.
+static JSValue requireWhatImportHasLoaded(Zig::GlobalObject* globalObject, JSC::JSModuleLoader* loader, JSCommonJSModule* target, const String& specifier, const BunString* typeAttribute)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    auto key = JSC::Identifier::fromString(vm, specifier);
+    auto imported = importedModuleForRequire(globalObject, loader, key, typeAttribute);
+    RETURN_IF_EXCEPTION(scope, {});
+    if (imported.kind == ImportedModule::Kind::None && imported.entry) [[unlikely]] {
+        if (auto* entry = entryOfFetchedValue(globalObject, loader, key)) {
+            storeModuleOfFetchedValue(globalObject, loader, entry);
+            RETURN_IF_EXCEPTION(scope, {});
+            imported = importedModuleForRequire(globalObject, loader, key, typeAttribute);
+            RETURN_IF_EXCEPTION(scope, {});
+        }
+    }
+    switch (imported.kind) {
+    case ImportedModule::Kind::None:
+        return {};
+    case ImportedModule::Kind::Namespace:
+        return jsNumber(-1);
+    case ImportedModule::Kind::Value:
+        return setValueOfFile(vm, target, imported.value);
+    }
+    RELEASE_ASSERT_NOT_REACHED();
 }
 
 static JSValue requireVirtualModule(
@@ -905,16 +1045,18 @@ JSValue fetchCommonJSModule(
     JSC::JSModuleLoader* loader = Bun::moduleLoaderOf(globalObject, scope, target->moduleGraph());
     RETURN_IF_EXCEPTION(scope, {});
 
+    BunString specifier = Bun::toString(specifierWtfString);
+
     if (Bun::hasCompiledModules() && !target->moduleGraph()) [[unlikely]] {
         String requesterPath = Bun::requesterForRequire(target, referrer ? referrer->toWTFString(BunString::ZeroCopy) : String());
         JSC::AOT::ModuleRequesterScope requesterScope(globalObject, requesterPath);
-        bool hasRun = requireCompiledModule(globalObject, target, specifierWtfString, !!typeAttribute);
+        // A `type` that names the loader of the file itself asks for the file, as a call without a `type` does.
+        bool asksForAnotherLoader = typeAttribute && !Bun__typeNamesLoaderOfSpecifier(globalObject, &specifier, typeAttribute);
+        bool hasRun = requireCompiledModule(globalObject, target, specifierWtfString, asksForAnotherLoader);
         RETURN_IF_EXCEPTION(scope, {});
         if (hasRun)
             RELEASE_AND_RETURN(scope, target);
     }
-
-    BunString specifier = Bun::toString(specifierWtfString);
 
     bool wasModuleMock = false;
     BunPlugin::OnLoad::Matches onLoad;
@@ -962,9 +1104,10 @@ JSValue fetchCommonJSModule(
             return requireVirtualModule(globalObject, scope, loader, target, virtualModuleResult, res, &specifier, specifierWtfString, referrer, fetch, wasModuleMock);
     }
 
-    if (hasAlreadyLoadedESMVersionSoWeShouldntTranspileItTwice(vm, loader, specifierWtfString)) {
-        RELEASE_AND_RETURN(scope, jsNumber(-1));
-    }
+    JSValue loaded = requireWhatImportHasLoaded(globalObject, loader, target, specifierWtfString, typeAttribute);
+    RETURN_IF_EXCEPTION(scope, {});
+    if (loaded)
+        return loaded;
 
     JSValue cached = requireFromIsolatedModuleCache(globalObject, loader, target, specifierWtfString, typeAttribute, nullptr);
     RETURN_IF_EXCEPTION(scope, {});
@@ -995,8 +1138,10 @@ JSValue fetchCommonJSModuleNonBuiltin(
     if (pluginContents) {
         // The engine refuses what it parses as JavaScript. With a loader of data, the text becomes a module without that.
         THROW_AND_RETURN_IF_CODE_GENERATION_FROM_STRINGS_IS_STRICT(globalObject, scope, {});
-        if (hasAlreadyLoadedESMVersionSoWeShouldntTranspileItTwice(vm, loader, specifierWtfString))
-            RELEASE_AND_RETURN(scope, jsNumber(-1));
+        JSValue loaded = requireWhatImportHasLoaded(globalObject, loader, target, specifierWtfString, typeAttribute);
+        RETURN_IF_EXCEPTION(scope, {});
+        if (loaded)
+            return loaded;
         JSValue cached = requireFromIsolatedModuleCache(globalObject, loader, target, specifierWtfString, typeAttribute, pluginContents);
         RETURN_IF_EXCEPTION(scope, {});
         if (cached)
@@ -1022,6 +1167,17 @@ JSValue fetchCommonJSModuleNonBuiltin(
         RELEASE_AND_RETURN(scope, {});
     }
 
+    // What a loader has made of the file is `module.exports`. Made by the loader that the path of the file names, it is the
+    // value of the file. A function of require.extensions can give any module and any path to the loader.
+    const auto exportValue = [&](JSC::JSValue value) -> JSValue {
+        bool isValueOfFile = pluginContents ? pluginContents->loaderIsNamedByPath : res->result.value.loader_is_named_by_path;
+        if (isValueOfFile && !isExtension)
+            return setValueOfFile(vm, target, value);
+        target->putDirect(vm, WebCore::clientData(vm)->builtinNames().exportsPublicName(), value, 0);
+        target->hasEvaluated = true;
+        return target;
+    };
+
     // The JSONForObjectLoader tag is source code returned from Bun that needs
     // to go through the JSON parser in JSC.
     //
@@ -1038,9 +1194,7 @@ JSValue fetchCommonJSModuleNonBuiltin(
         JSC::JSValue value = JSC::JSONParseWithException(globalObject, jsonSource);
         RETURN_IF_EXCEPTION(scope, {});
 
-        target->putDirect(vm, WebCore::clientData(vm)->builtinNames().exportsPublicName(), value, 0);
-        target->hasEvaluated = true;
-        RELEASE_AND_RETURN(scope, target);
+        RELEASE_AND_RETURN(scope, exportValue(value));
 
     }
     // TOML and JSONC may go through here
@@ -1051,9 +1205,7 @@ JSValue fetchCommonJSModuleNonBuiltin(
             RELEASE_AND_RETURN(scope, {});
         }
 
-        target->putDirect(vm, WebCore::clientData(vm)->builtinNames().exportsPublicName(), value, 0);
-        target->hasEvaluated = true;
-        RELEASE_AND_RETURN(scope, target);
+        RELEASE_AND_RETURN(scope, exportValue(value));
     } else if (res->result.value.tag == SyntheticModuleType::CommonJSCustomExtension) {
         if constexpr (isExtension) {
             ASSERT_NOT_REACHED();
@@ -1212,6 +1364,14 @@ JSC::JSObject* appendNativeModuleExports(Zig::GlobalObject* globalObject, uint32
     RETURN_IF_EXCEPTION(scope, nullptr);
 
     return deferredExportsSource;
+}
+
+// require() of a file returns what an import has made of the file with the loader that the file names by itself. The path
+// that an import takes for a file which names no loader is not that, and neither is what a `type` of another loader makes.
+static RequireReturns requireReturns(const ResolvedSource& source, const CodeString* pluginContents)
+{
+    bool isNamedByPath = pluginContents ? pluginContents->loaderIsNamedByPath : source.loader_is_named_by_path;
+    return isNamedByPath ? RequireReturns::DefaultExport : RequireReturns::Namespace;
 }
 
 template<bool allowPromise>
@@ -1442,6 +1602,13 @@ static JSValue fetchESMSourceCode(
         RELEASE_AND_RETURN(scope, reject(exception));
     }
 
+    // The module of a file of data. Where its loader is the one that the path of the file names, the module and what
+    // require() makes of the file are one value, whichever comes first.
+    const auto resolveWithData = [&](JSC::JSValue value, NamedExports namedExports) -> JSValue {
+        auto* source = createDataModuleSourceCode(globalObject, value, namedExports, requireReturns(res->result.value, pluginContents), graph, specifierJS, specifier->toWTFString(BunString::ZeroCopy));
+        return rejectOrResolve(source);
+    };
+
     // The JSONForObjectLoader tag is source code returned from Bun that needs
     // to go through the JSON parser in JSC.
     //
@@ -1463,7 +1630,7 @@ static JSValue fetchESMSourceCode(
         }
 
         // JSON can become strings, null, numbers, booleans so we must handle "export default 123"
-        RELEASE_AND_RETURN(scope, rejectOrResolve(createJSValueModuleSourceCode(vm, value, specifier->toWTFString(BunString::ZeroCopy))));
+        RELEASE_AND_RETURN(scope, resolveWithData(value, NamedExports::OfObject));
     }
     // TOML and JSONC may go through here
     else if (res->result.value.tag == SyntheticModuleType::ExportsObject) {
@@ -1473,7 +1640,7 @@ static JSValue fetchESMSourceCode(
         }
 
         // JSON can become strings, null, numbers, booleans so we must handle "export default 123"
-        RELEASE_AND_RETURN(scope, rejectOrResolve(createJSValueModuleSourceCode(vm, value, specifier->toWTFString(BunString::ZeroCopy))));
+        RELEASE_AND_RETURN(scope, resolveWithData(value, NamedExports::OfObject));
     } else if (res->result.value.tag == SyntheticModuleType::ExportDefaultObject) {
         JSC::JSValue value = JSC::JSValue::decode(res->result.value.jsvalue_for_export);
         if (!value) {
@@ -1481,7 +1648,7 @@ static JSValue fetchESMSourceCode(
         }
 
         // JSON can become strings, null, numbers, booleans so we must handle "export default 123"
-        RELEASE_AND_RETURN(scope, rejectOrResolve(createJSValueExportDefaultObjectSourceCode(vm, value, specifier->toWTFString(BunString::ZeroCopy))));
+        RELEASE_AND_RETURN(scope, resolveWithData(value, NamedExports::No));
     }
 
     if (res->result.value.tag == SyntheticModuleType::ExportDefaultOnly) {

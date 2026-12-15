@@ -255,7 +255,9 @@ fn is_data_that_only_an_attribute_asks_for(
     !kinds.into_iter().any(|kind| {
         let loader = loader_by_path(context.loaders, input.file_name, kind);
         to_host_loader(loader, input.file_name) == input.host_loader
-            || (!context.runs_in_place && is_only_form && loader == requested)
+            || (!context.runs_in_place
+                && is_only_form
+                && requested.is_implied_by(loader, input.file_name))
     })
 }
 
@@ -898,6 +900,15 @@ mod tests {
         assert_eq!(
             path(b"/project/a.sql", Loader::Text),
             b"/$bunfs/root/a.sql?text"
+        );
+        // The type of a .json file is "json", also where its name stands for JSONC.
+        assert_eq!(
+            path(b"/project/package.json", Loader::Json),
+            b"/$bunfs/root/package.json"
+        );
+        assert_eq!(
+            path(b"/project/a.jsonc", Loader::Json),
+            b"/$bunfs/root/a.jsonc?json"
         );
     }
 

@@ -289,7 +289,7 @@ pub fn places_of_form(
         path_of_form: found.unwrap_or(without_prefix),
         is_form_without_attributes: !is_url_with_text(path)
             && !has_query
-            && loader == read_by_build_with,
+            && loader.is_implied_by(read_by_build_with, path),
     })
 }
 
@@ -376,6 +376,15 @@ mod tests {
         assert_eq!(places(path, b"json"), Some((as_json, true)));
         assert_eq!(places(path, b"text"), Some((as_text.clone(), false)));
         assert_eq!(places(path, b"txt"), Some((as_text, false)));
+        // The type of a .json file is "json", also where its name stands for JSONC.
+        let named_as_jsonc = b"/$bunfs/root/package.json";
+        let as_json = b"/$bunfs/root/package.json?json".to_vec();
+        assert_eq!(places(named_as_jsonc, b"json"), Some((as_json, true)));
+        let as_json = b"/$bunfs/root/a.jsonc?json".to_vec();
+        assert_eq!(
+            places(b"/$bunfs/root/a.jsonc", b"json"),
+            Some((as_json, false))
+        );
     }
 
     #[test]

@@ -15,7 +15,9 @@ class GlobalObject;
 }
 
 namespace JSC {
+class JSModuleLoader;
 class JSPromise;
+class ModuleRegistryEntry;
 }
 
 namespace Bun {
@@ -35,6 +37,8 @@ struct CodeString {
     EncodedSlice string;
     JSC::JSValue value;
     BunLoaderType loader;
+    // The plugin named `loader`, or it is what a load without a `type` attribute makes of the contents too.
+    bool loaderIsNamedByPath;
 };
 
 union OnLoadResultValue {
@@ -138,6 +142,32 @@ JSValue fetchCommonJSModuleNonBuiltin(
     BunLoaderType forceLoaderType,
     JSC::ThrowScope& scope,
     const CodeString* pluginContents = nullptr);
+
+// What require() gets of a module that an import has fetched. Every reader of the registry for CommonJS asks
+// importedModuleForRequire().
+struct ImportedModule {
+    enum class Kind : uint8_t {
+        // No import has fetched the module: require() loads it. Where require() asks for the file and an import has made
+        // an entry for the module, `entry` is that entry.
+        None,
+        // The namespace object of the record of `entry`.
+        Namespace,
+        // `value`: what a loader made of a file of data, the default export of the record of `entry`
+        // (JSC::AbstractModuleRecord::isValue()).
+        Value,
+    };
+    Kind kind { Kind::None };
+    JSC::ModuleRegistryEntry* entry { nullptr };
+    JSValue value {};
+};
+
+// `typeAttribute`: the `type` of require(key, { type }), or null.
+//
+// The file is what an import without a `type` made of it, or else an import under the `type` that names the loader of the
+// file. require() without a `type`, or with that `type`, asks for the file. A `type` of another loader asks for another
+// module: there, and where only an import under such a `type` has fetched the file, the answer is the namespace object of
+// the entry that JSModuleLoader::registryEntry() finds.
+ImportedModule importedModuleForRequire(JSC::JSGlobalObject*, JSC::JSModuleLoader*, const JSC::Identifier& key, const BunString* typeAttribute);
 
 JSValue resolveAndFetchBuiltinModule(
     Zig::GlobalObject* globalObject,

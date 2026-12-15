@@ -7,7 +7,9 @@ use crate::ir::parallel::map_each;
 use crate::load::loaders::{HostLoaderKind, host_loader_kind};
 use crate::load::sources::parsed_source;
 use crate::load::{EntryPointKind, SourceKind};
-use crate::module_keys::{DEFAULT_LOADERS, loader_named_by_path, parses_text_as_data};
+use crate::module_keys::{
+    DEFAULT_LOADERS, loader_by_name, loader_named_by_path, parses_text_as_data,
+};
 use bun_ast::Loader;
 use bun_core::strings;
 use bun_sema::atom::Atom;
@@ -456,6 +458,20 @@ fn stands_for_string(input: &BindInput<'_, '_>, file: FileId) -> bool {
         .is_some_and(|it| matches!(it.loader, Loader::Text | Loader::Md))
 }
 
+/// Whether the loader of `file` is the one that the name of the file stands for: no import has written a type, or the
+/// type that an import has written is the file's own.
+fn has_loader_of_own_name(input: &BindInput<'_, '_>, file: FileId) -> bool {
+    let loader = input.files.compiled(file).map(|it| it.loader);
+    match loader.and_then(host_loader_kind) {
+        Some(HostLoaderKind::ByName) => true,
+        Some(HostLoaderKind::Loader(written)) => {
+            let name = input.files.module(file).file_name();
+            written.is_implied_by(loader_by_name(name), name)
+        }
+        None => false,
+    }
+}
+
 fn answer_require_with_what_the_loader_holds(
     input: &BindInput<'_, '_>,
     scans: &Scans,
@@ -514,26 +530,32 @@ fn answer_require_with_what_the_loader_holds(
             && stands_for_string(input, file)
             && stands_for_string(input, form);
     }
+    let makes_value = |file: FileId| {
+        parsed_source(input.files, file).is_some_and(|it| {
+            parses_text_as_data(it.loader)
+                || it.loader == Loader::Css
+                || input.runs_in_place && it.loader == Loader::Wasm
+        })
+    };
     for &file in compiled_files {
         let is_named_both_ways = (is_any_imported || is_imported[file.idx()])
             && (is_any_required || is_required_as_text[file.idx()]);
         let is_text = stands_for_string(input, file);
-        let is_value = is_text
-            || parsed_source(input.files, file).is_some_and(|it| {
-                parses_text_as_data(it.loader)
-                    || it.loader == Loader::Css
-                    || input.runs_in_place && it.loader == Loader::Wasm
-            });
+        let is_value = is_text || makes_value(file);
+        // require() of what the loader of a file's own name has made of it returns the default export: the one value
+        // that the file has for every import and every require(). A text is asked of the loader.
+        let is_value_of_file = !is_text && has_loader_of_own_name(input, file);
         if let Some(interop) = interops[file.idx()].as_mut().filter(|it| {
             is_named_both_ways
                 && is_value
                 && it.kind == ModuleKind::Data
                 && it.require_result == RequireResult::DefaultExport
         }) {
-            interop.require_result = match is_text && is_imported[file.idx()] {
-                true => RequireResult::Namespace,
-                false => RequireResult::NamespaceIfImported,
-            };
+            match (is_value_of_file, is_text && is_imported[file.idx()]) {
+                (true, _) => interop.keeps_every_name = true,
+                (false, true) => interop.require_result = RequireResult::Namespace,
+                (false, false) => interop.require_result = RequireResult::NamespaceIfImported,
+            }
         }
     }
     let mut checked_first: Vec<(FileId, FileId)> = Vec::new();
@@ -576,15 +598,25 @@ fn answer_require_with_what_the_loader_holds(
         interops,
     ));
     for &(file, form) in &checked_first {
-        if let Some(interop) = &mut interops[form.idx()] {
+        // A form under the file's own type holds the value of the file, as the file without a type does.
+        let is_value_of_file = form != file
+            && makes_value(form)
+            && !stands_for_string(input, form)
+            && has_loader_of_own_name(input, form);
+        if let Some(interop) = interops[form.idx()]
+            .as_mut()
+            .filter(|it| !(is_value_of_file && it.kind == ModuleKind::Data))
+        {
             interop.require_result = RequireResult::NamespaceIfImported;
         }
-        // While a text form is loaded and has not run, require() returns the namespace of the file without a type.
+        // While a text form is loaded and has not run, require() returns the namespace of the file without a type,
+        // unless an import loads that file too: then it has the one value.
         if let Some(interop) = interops[file.idx()].as_mut().filter(|it| {
             stands_for_string(input, form)
                 && !stands_for_string(input, file)
                 && it.kind == ModuleKind::Data
                 && it.require_result == RequireResult::DefaultExport
+                && !it.keeps_every_name
         }) {
             interop.require_result = RequireResult::NamespaceIfImported;
         }

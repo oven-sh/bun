@@ -188,6 +188,11 @@ public:
     }
 
     bool hasEvaluated = false;
+    // `exports` is the value of the file: what the loader that the path of the file names makes of it, as data. require()
+    // has made it, or has taken it from an import. An import of the file then takes `exports` as its default export, as
+    // it is when the module of the import is made: what the program has stored in `exports` counts. Set with
+    // JSVMClientData::didRequireValueOfFile().
+    bool holdsValueOfFile = false;
 
     JSCommonJSModule(JSC::VM& vm, JSC::Structure* structure, JSC::JSString* id, JSC::JSValue filename, JSC::JSString* dirname)
         : Base(vm, structure)

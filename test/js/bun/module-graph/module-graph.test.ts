@@ -1754,6 +1754,8 @@ describe("Bun.ModuleGraph — CommonJS surface per graph", () => {
     "main.cjs": `const s = require("./state.cjs"); module.exports = { s, main: require.main === module, cacheKeys: () => Object.keys(require.cache), resolve: p => require.resolve(p), children: () => module.children.map(c => c.id), paths: module.paths, del: () => { delete require.cache[require.resolve("./state.cjs")]; return require("./state.cjs") } }`,
     "json.json": `{ "n": 1 }`,
     "usejson.cjs": `const j = require("./json.json"); j.n++; module.exports = () => j.n`,
+    "json-both.cjs": `const required = require("./json.json"); module.exports = async () => ({ required, imported: (await import("./json.json")).default })`,
+    "json-one-turn.cjs": `module.exports = async () => { const importing = import("./json.json"); const required = require("./json.json"); return { required, imported: (await importing).default } }`,
     "cr.mjs": `import { createRequire } from "node:module"; const require = createRequire(import.meta.url); export const viaCreateRequire = require("./state.cjs"); export const req = require;`,
     "esm-from-cjs.cjs": `module.exports = async () => (await import("./esm.mjs")).who`,
     "esm.mjs": `export const who = process.env.T`,
@@ -1793,6 +1795,22 @@ describe("Bun.ModuleGraph — CommonJS surface per graph", () => {
     const b = (await ModuleGraph().import(join(dir, "usejson.cjs"))).default;
     expect([a(), a(), b()]).toEqual([2, 2, 2]);
     expect(require(join(dir, "json.json")).n).toBe(1);
+  });
+  test("an import of JSON in a graph has the object that require() in that graph has, and no other graph's", async () => {
+    const ofHost = require(join(dir, "json.json"));
+    const { required, imported } = await (await ModuleGraph().import(join(dir, "json-both.cjs"))).default();
+    // require() runs while the import() of the same turn loads the file.
+    const oneTurn = await (await ModuleGraph().import(join(dir, "json-one-turn.cjs"))).default();
+    const importedAlone = (await ModuleGraph().import(join(dir, "json.json"))).default;
+    expect({
+      sameInGraph: [imported === required, oneTurn.imported === oneTurn.required],
+      sameAsOtherGraph: [
+        required === ofHost,
+        oneTurn.required === required,
+        importedAlone === ofHost,
+        importedAlone === required,
+      ],
+    }).toEqual({ sameInGraph: [true, true], sameAsOtherGraph: [false, false, false, false] });
   });
   test("createRequire(import.meta.url) inside a graph gives the graph's require", async () => {
     const g = ModuleGraph({ env: { T: "cr" } });
@@ -2473,7 +2491,7 @@ describe("Bun.ModuleGraph — require(): ES modules and CommonJS modules per gra
         moduleExportsInterop: import.meta.require("./me.mjs").who,
         onlyRequiredWho: import.meta.require("./only-required.mjs").who,
         tla: (() => { try { import.meta.require("./tla.mjs"); return "loaded" } catch (err) { return String(err.message).includes("await import") } })(),
-        jsonViaRequireIsThisImport: import.meta.require("./d.json").default === json,
+        jsonViaRequireIsThisImport: import.meta.require("./d.json") === json,
         inRequireCache: require.cache[require.resolve("./c.cjs")]?.exports === c,
       })`,
   });

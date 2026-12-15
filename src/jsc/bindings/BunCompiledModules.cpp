@@ -1111,6 +1111,14 @@ JSValue loadCompiledModuleNamespace(Zig::GlobalObject* globalObject, const Strin
     RELEASE_AND_RETURN(scope, AOT::moduleNamespace(globalObject, *module));
 }
 
+JSValue valueOfCompiledFileThatRequireMade(Zig::GlobalObject* globalObject, const String& path)
+{
+    auto module = compiledModuleForPath(path);
+    if (!module || !AOT::holdsValueOfFile(*module))
+        return {};
+    return AOT::valueThatRequireMade(globalObject, *module);
+}
+
 // As in `bun run`, the object passed to the default loader is the file's `module`. If the program's loader passes another object or file, the object of require() is an ordinary one.
 static void takeForModuleObjectOfFile(Zig::GlobalObject* globalObject, JSCommonJSModule* target, AOT::ModuleID module, const String& path)
 {

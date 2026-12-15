@@ -3,6 +3,7 @@ use crate::builtins::RuntimeModule;
 use crate::load::EntryPointKind;
 use crate::modules::testing::{bind_whole_program, file_named, with_graph, with_runtime_graph};
 use crate::modules::{BindInput, ExportBinding, ImportBinding, ModuleGraph, ModuleRef, SiteAnswer};
+use bun_core::strings;
 use bun_sema::bind::Decl;
 use bun_sema::hir::ImportId;
 use bun_sema::import_sites::ImportSiteKind;
@@ -269,8 +270,54 @@ fn json_file_exports_every_key_where_a_package_is_left_out() {
         let every_key = [&b"a"[..], b"b-c", b"default", b"x"];
         assert_eq!(export_names(graph, input, "data.json"), every_key);
         let data = graph.interop(ModuleRef::File(file_named(input, "data.json")));
-        assert_eq!(data.require_result, RequireResult::NamespaceIfImported);
+        assert_eq!(data.require_result, RequireResult::DefaultExport);
     });
+}
+
+#[test]
+fn require_of_a_data_file_answers_the_value_of_the_file_and_of_a_form_under_its_own_type() {
+    // For each module of data.json that main.js names: the type that its path ends with, and what require() answers.
+    let required = |main: &str| {
+        let files = [("main.js", main), ("data.json", r#"{ "a": 1 }"#)];
+        with_graph(&files, |graph, input| {
+            let mut results: Vec<(String, RequireResult)> = Vec::new();
+            for request in graph.requests(file_named(input, "main.js")) {
+                let ModuleRef::File(file) = request.target else {
+                    continue;
+                };
+                let path = input.sources.public_path(file);
+                let written = strings::last_index_of_char(path, b'?')
+                    .map_or(&b""[..], |mark| &path[mark + 1..]);
+                let written = String::from_utf8_lossy(written).into_owned();
+                let result = (written, graph.interop(request.target).require_result);
+                if !results.contains(&result) {
+                    results.push(result);
+                }
+            }
+            results.sort_by(|a, b| a.0.cmp(&b.0));
+            results
+        })
+    };
+    let of_file = |result| (String::new(), result);
+    let of_form = |written: &str, result| (String::from(written), result);
+    let by_name = "import data from './data.json'; require('./data.json'); data;";
+    assert_eq!(required(by_name), [of_file(RequireResult::DefaultExport)]);
+    let as_text_too = "import data from './data.json'; import text from './data.json' with { type: 'text' }; require('./data.json'); data; text;";
+    assert_eq!(
+        required(as_text_too),
+        [
+            of_file(RequireResult::DefaultExport),
+            of_form("text", RequireResult::NamespaceIfImported)
+        ]
+    );
+    let under_its_own_type_too = "import data from './data.json'; import typed from './data.json' with { type: 'json' }; require('./data.json'); data; typed;";
+    assert_eq!(
+        required(under_its_own_type_too),
+        [
+            of_file(RequireResult::DefaultExport),
+            of_form("json", RequireResult::DefaultExport)
+        ]
+    );
 }
 
 #[test]

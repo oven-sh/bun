@@ -48,6 +48,8 @@ bool requireCompiledModule(Zig::GlobalObject*, JSCommonJSModule* target, const W
 JSC::JSObject* loaderOfCompiledESModule(Zig::GlobalObject*, const WTF::String& path, bool hasImportAttributes);
 
 JSC::JSValue loadCompiledModuleNamespace(Zig::GlobalObject*, const WTF::String& path);
+// What require() has made of a compiled file of data, for an import of the file that the loader reads from disk. Empty where there is none.
+JSC::JSValue valueOfCompiledFileThatRequireMade(Zig::GlobalObject*, const WTF::String& path);
 // The requester that the engine sees for a require() that loads into `target`, see JSC::AOT::ModuleRequesterScope. The program can overwrite `written`.
 WTF::String requesterForRequire(JSCommonJSModule* target, const WTF::String& written);
 // Called before and after require() and require.resolve() resolve a name. For importers from disk, files on disk take precedence over compiled ones. Null: nothing to restore.

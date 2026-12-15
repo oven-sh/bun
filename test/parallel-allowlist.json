@@ -1472,7 +1472,7 @@
     "aot/whether-a-module-waits-for-its-cycle-costs-the-same-in-a-larger-program.test.ts",
     "aot/a-test-replaces-a-static-that-has-code-in-line.test.ts",
     "aot/a-method-of-a-receiver-whose-class-is-proven-asks-whether-it-is-as-made.test.ts",
-    "aot/what-require-made-of-a-data-file-stays-with-require-in-a-test-run.test.ts",
+    "aot/a-data-file-has-one-value-for-require-and-for-import-in-a-test-run.test.ts",
     "aot/a-write-above-a-built-in-class-kills-no-test-that-gathers-its-own-list.test.ts",
     "aot/what-the-code-of-a-package-left-out-may-load-is-whole.test.ts",
     "aot/a-file-that-may-start-a-worker.test.ts",

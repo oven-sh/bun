@@ -34,9 +34,8 @@ it("via dynamic import", async () => {
 });
 
 it("via require", () => {
-  // Already in the module registry from the import above, so this is the
-  // namespace object: the root element is reachable either way.
-  expect(require("./xml-fixture.xml").config).toEqual(expectedFixture.config);
+  // The import above has loaded the file: require() returns the value that the import has.
+  expect(require("./xml-fixture.xml")).toBe(fixture);
 });
 
 it("via import type xml", () => {

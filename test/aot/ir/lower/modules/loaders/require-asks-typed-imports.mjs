@@ -1,6 +1,7 @@
-// `require()` of a file of data answers what an import has made of the file: the namespace object. It asks the imports without a type first, then those under a type, those under
-// "json" last, and reads the file itself where the loader holds none of them. Every name of such a module is kept for the namespace object, though the statements take the default
-// alone, and a member of its value is read off the object: a store through what `require()` answers shows there. What no `require()` names keeps its one answer.
+// `require()` of a file of data asks what an import has made of the file: the forms under a type first, those under "json" last, and then the file itself, which answers where the
+// loader holds none of them. The file and a form under its own type answer their value, the default export. A form under another type answers its namespace object, and so does a file
+// that only a require() names beside such a form. A member of the value is read off the object: a store through what `require()` answers shows there. What no `require()` names keeps
+// its one answer.
 
 // RUN(SHAPE): lower
 // SHAPE: [[first]] = RequireModule module=[[m1]] referrer=[[main]] specifier="./data.json" [onlyIfImported]
@@ -22,7 +23,7 @@
 // TEXT: = RequireModule module=[[text]] {{*}}specifier="./data.json" [onlyIfImported]
 
 // RUN(JSON): link
-// JSON: module [[json]] path="{{*}}data.json?json" displayPath={{*}}requireResult=NamespaceIfImported {{*}}exports=[{name="a"{{*}}{name="default"{{*}}{name="list"
+// JSON: module [[json]] path="{{*}}data.json?json" displayPath={{*}}requireResult=DefaultExport {{*}}exports=[{name="a"{{*}}{name="default"{{*}}{name="list"
 // JSON: = RequireModule {{*}}specifier="./data.json" [onlyIfImported]
 // JSON: = RequireModule module=[[json]] {{*}}specifier="./data.json" [onlyIfImported]
 
@@ -32,9 +33,9 @@
 // ITSELF: = RequireModule module=[[file]] {{*}}specifier="./data.json"
 
 // RUN(UNTYPED): link
-// UNTYPED: module [[plain]] path="{{*}}plain.json" displayPath={{*}}requireResult=NamespaceIfImported
+// UNTYPED: module [[plain]] path="{{*}}plain.json" displayPath={{*}}requireResult=DefaultExport {{*}}exports=[{name="a" variable=[[a]]}, {name="default" variable=[[whole]]}]
+// UNTYPED: module [[typed]] path="{{*}}plain.json?json" displayPath={{*}}requireResult=DefaultExport
 // UNTYPED-NOT: = RequireModule {{*}}specifier="./plain.json"
-// UNTYPED: = RequireModule module=[[plain]] {{*}}specifier="./plain.json" [onlyIfImported]
 // UNTYPED: = RequireModule module=[[typed]] {{*}}specifier="./plain.json" [onlyIfImported]
 // UNTYPED: = RequireModule module=[[plain]] {{*}}specifier="./plain.json"
 // UNTYPED-NOT: onlyIfImported

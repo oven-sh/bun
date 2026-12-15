@@ -1,4 +1,4 @@
-// require() of a file of data that an import has loaded answers as the loader would: what it answers is whole.
+// require() of a file of data that an import has loaded answers the value that the import has, which is whole whatever names its table holds.
 import { one } from "./reads-one-name.mjs";
 import rows from "./rows.json";
 const got = import.meta.require("./rows.json");

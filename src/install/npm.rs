@@ -1036,8 +1036,8 @@ pub struct NpmPackage {
     pub(crate) last_modified: SemverString,
     pub(crate) etag: SemverString,
 
-    /// Older builds wrote the manifest's top-level "modified" here, and nothing read it.
-    /// Remove the slot only together with a new cache version: it shifts every later field.
+    /// Older builds wrote the manifest's top-level "modified" here, so a v0.0.8 file holds a string or zeros.
+    /// Nothing reads it. Remove or reuse the slot only together with a new cache version.
     pub(crate) _reserved_modified: [u8; 8],
     pub(crate) public_max_age: u32,
     // Explicit, because `impl_pod!` below rejects implicit padding.

@@ -1786,7 +1786,7 @@ interface BuildMetafile {
       inputs: {
         [path: string]: { bytesInOutput: number };
       };
-      imports: Array<{ path: string; kind: ImportKind | "file-loader" }>;
+      imports: Array<{ path: string; kind: ImportKind }>; // Chunks, and assets ("file-loader" or "url-token")
       exports: string[];
       entryPoint?: string;
       cssBundle?: string; // Associated CSS file for JS entry points

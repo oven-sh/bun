@@ -56,9 +56,29 @@ fn fmt_size(bytes: u64) -> bfmt::SizeFormatter {
     bfmt::size(bytes as usize, Default::default())
 }
 
+/// How an output refers to another file.
+#[derive(Clone, Copy)]
+pub(crate) enum OutputImportKind {
+    Import(ImportKind),
+    /// A script has the path of an asset.
+    AssetPath,
+    /// A stylesheet or a page has the URL of an asset.
+    AssetUrl,
+}
+
+impl OutputImportKind {
+    fn label(self) -> &'static [u8] {
+        match self {
+            Self::Import(kind) => kind_label(kind),
+            Self::AssetPath => b"file-loader",
+            Self::AssetUrl => ImportKind::Url.label(),
+        }
+    }
+}
+
 pub(crate) struct Import<'a> {
     pub(crate) path: &'a [u8],
-    pub(crate) kind: &'static [u8],
+    pub(crate) kind: OutputImportKind,
     pub(crate) is_external: bool,
 }
 
@@ -72,9 +92,9 @@ impl<'a> Import<'a> {
             && !record.flags.intersects(is_printed_otherwise)
             && !record.path.is_disabled
             && record.kind != ImportKind::Internal;
-        is_external.then(|| Import {
+        is_external.then_some(Import {
             path: record.path.text,
-            kind: kind_label(record.kind),
+            kind: OutputImportKind::Import(record.kind),
             is_external,
         })
     }
@@ -132,7 +152,7 @@ impl Output<'_> {
             write!(json, "{}\n        {{\n          \"path\": ", comma(i))?;
             write_output_path(json, dir.filter(|_| !import.is_external), import.path)?;
             json.extend_from_slice(b",\n          \"kind\": ");
-            write_json_string(json, import.kind)?;
+            write_json_string(json, import.kind.label())?;
             if import.is_external {
                 json.extend_from_slice(b",\n          \"external\": true");
             }
@@ -307,7 +327,7 @@ fn output_for_chunk<'c>(
     let chunk_imports = chunk.cross_chunk_imports.iter().filter_map(|import| {
         Some(Import {
             path: &chunks.get(import.chunk_index as usize)?.final_rel_path,
-            kind: import.import_kind.label(),
+            kind: OutputImportKind::Import(import.import_kind),
             is_external: false,
         })
     });
@@ -317,9 +337,9 @@ fn output_for_chunk<'c>(
         .map(|asset| Import {
             path: &asset.dest_path,
             kind: if chunk.content.is_javascript() {
-                b"file-loader"
+                OutputImportKind::AssetPath
             } else {
-                ImportKind::Url.label()
+                OutputImportKind::AssetUrl
             },
             is_external: false,
         });
@@ -681,7 +701,9 @@ fn chunk_imports(output: &JsonValue) -> impl Iterator<Item = (&[u8], &[u8])> {
         else {
             return None;
         };
-        let is_asset = matches!(&**kind, b"file-loader" | b"url-token");
+        let is_asset = [OutputImportKind::AssetPath, OutputImportKind::AssetUrl]
+            .iter()
+            .any(|asset| asset.label() == &**kind);
         (!is_asset && import.get(b"external").is_none()).then_some((&**path, &**kind))
     })
 }

@@ -2,13 +2,15 @@
 
 use core::cell::Cell;
 
-use bun_ast::{Ast, ImportRecord, Log, Range, Source};
+use bun_ast::{Ast, ImportKind, ImportRecord, Log, Range, Source};
 use bun_core::{FeatureFlags, MutableString, strings};
 use bun_paths::Path;
 use bun_sourcemap::{InputSourceMap, LineColumnOffsetOptional};
 
 use crate::legal_comments::{self, ExtractedLegalComments, LegalCommentList};
-use crate::linker_context::metafile_builder::{Import, Output, UnbundledMetafile};
+use crate::linker_context::metafile_builder::{
+    Import, Output, OutputImportKind, UnbundledMetafile,
+};
 use crate::options::{
     BundleOptions, Loader, OutputFile, OutputFileData, OutputFileInit, OutputFileValue, OutputKind,
     SourceMapOption,
@@ -24,8 +26,7 @@ pub(crate) struct FileInfo {
     pub(crate) input_bytes: usize,
     hashbang: Box<[u8]>,
     legal_comments: ExtractedLegalComments,
-    /// The path and the kind.
-    imports: Vec<(Box<[u8]>, &'static [u8])>,
+    imports: Vec<(Box<[u8]>, OutputImportKind)>,
     exports: Vec<Box<[u8]>>,
     quoted_contents: Vec<u8>,
     pub(crate) input_source_map: Option<InputSourceMap>,
@@ -128,7 +129,7 @@ impl FileInfo {
         // Only the bundler makes import records for these.
         let import_rules = sheet.rules.v.iter().filter_map(|rule| match rule {
             bun_css::css_parser::CssRule::Import(rule) => {
-                Some((rule.url.into(), bun_ast::ImportKind::At.label()))
+                Some((rule.url.into(), OutputImportKind::Import(ImportKind::At)))
             }
             _ => None,
         });
@@ -274,7 +275,7 @@ fn add_to_metafile(
         imports: imports
             .map(|(path, kind)| Import {
                 path,
-                kind,
+                kind: *kind,
                 is_external: true,
             })
             .collect(),

@@ -3299,7 +3299,14 @@ declare module "bun" {
     | "composes-from"
     | "internal"
     | "entry-point-run"
-    | "entry-point-build";
+    | "entry-point-build"
+    | AssetImportKind;
+
+  /**
+   * A script refers to an asset that the `file` or `copy` loader wrote, such as an image.
+   * Only in the `imports` of {@link BuildMetafile.outputs}.
+   */
+  type AssetImportKind = "file-loader";
 
   interface Import {
     path: string;
@@ -5052,7 +5059,7 @@ declare module "bun" {
           /** Path to the imported file */
           path: string;
           /** Type of import */
-          kind: ImportKind | "file-loader";
+          kind: ImportKind;
         }>;
         /** List of exported names from this output */
         exports: string[];

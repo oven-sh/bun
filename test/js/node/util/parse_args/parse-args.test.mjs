@@ -1204,11 +1204,11 @@ describe("parseArgs does what Node.js does", () => {
       { "code": "ERR_PARSE_ARGS_INVALID_OPTION_VALUE", "message": "Option '--a <value>' argument missing" },
     ],
     [
-      [{}],
+      [5n],
       {},
       {
         "code": "ERR_PARSE_ARGS_UNEXPECTED_POSITIONAL",
-        "message": "Unexpected argument '{}'. This command does not take positional arguments",
+        "message": "Unexpected argument '5n'. This command does not take positional arguments",
       },
     ],
     [

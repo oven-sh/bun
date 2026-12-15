@@ -474,11 +474,6 @@ impl JSGlobalObject {
         Ok(str)
     }
 
-    /// `util.format("%s", value)`
-    pub fn format_as_string(&self, value: JSValue) -> JsResult<bun_core::String> {
-        crate::call_zero_is_throw(self, || Bun__formatAsString(self, value))?.to_bun_string(self)
-    }
-
     /// Renders `value` the way Node's `ERR_INVALID_ARG_VALUE` does (`util.inspect`
     /// quoting, via the same C++ formatter the C++ overloads use).
     pub fn inspect_for_error_message(global: &Self, value: JSValue) -> JsResult<bun_core::String> {
@@ -1387,8 +1382,6 @@ unsafe extern "C" {
         global: &JSGlobalObject,
         value: JSValue,
     ) -> BunString;
-
-    safe fn Bun__formatAsString(global: &JSGlobalObject, value: JSValue) -> JSValue;
 
     safe fn Bun__ErrorCode__inspectForErrorMessage(
         global: &JSGlobalObject,

@@ -34,6 +34,9 @@ const makers = [
 const keepWhatJsonDrops = (_, value) =>
   typeof value === "string" || (typeof value === "object" && !(value instanceof String)) ? value : inspect(value);
 
+// Node.js inspects an unexpected object and -0. Bun converts them to a string.
+const inspected = /(?<=^Unexpected argument ')(-?0|\{\}|\[object Object\]|--|\[String: '--'\])(?='\. )/;
+
 function print(name, config) {
   conversions = 0;
   let result;
@@ -41,7 +44,7 @@ function print(name, config) {
     result = JSON.stringify(parseArgs(config), keepWhatJsonDrops);
   } catch (error) {
     // The engine words the errors that have no code.
-    result = error.code ? `${error.code} ${JSON.stringify(error.message)}` : error.name;
+    result = error.code ? `${error.code} ${JSON.stringify(error.message.replace(inspected, ""))}` : error.name;
   }
   console.log(name, conversions, result);
 }

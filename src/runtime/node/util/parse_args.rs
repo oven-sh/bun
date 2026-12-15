@@ -668,10 +668,10 @@ fn unknown_option(global: &JSGlobalObject, config: &Config, token: &OptionToken)
 
 #[cold]
 fn unexpected_positional<T>(global: &JSGlobalObject, value: JSValue) -> JsResult<T> {
-    let text = if value.is_string_literal() {
+    let text = if value.is_string_literal() || value.is_object() {
         value.to_bun_string(global)?
     } else {
-        global.format_as_string(value)?
+        JSGlobalObject::inspect_for_error_message(global, value)?
     };
     throw(
         global,

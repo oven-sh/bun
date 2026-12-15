@@ -8,7 +8,6 @@
 #include "JavaScriptCore/WriteBarrier.h"
 #include "headers-handwritten.h"
 #include "BunClientData.h"
-#include "InternalModuleRegistry.h"
 #include "helpers.h"
 #include "JavaScriptCore/JSCJSValue.h"
 #include "JavaScriptCore/ErrorInstance.h"
@@ -822,22 +821,6 @@ extern "C" BunString Bun__ErrorCode__inspectForErrorMessage(JSC::JSGlobalObject*
     auto result = builder.finish(globalObject, scope);
     RETURN_IF_EXCEPTION(scope, Zig::BunStringEmpty);
     return Bun::toStringRef(result).leak();
-}
-
-// `util.format("%s", value)`, which Node's messages are made with.
-extern "C" JSC::EncodedJSValue Bun__formatAsString(JSC::JSGlobalObject* lexicalGlobalObject, JSC::EncodedJSValue value)
-{
-    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
-    auto& vm = JSC::getVM(globalObject);
-    auto scope = DECLARE_THROW_SCOPE(vm);
-    JSValue format = BUN_REQUIRE_INTERNAL_MODULE(globalObject, InternalUtilInspect, "native:Bindgen:parse_args.bind.ts:parseArgs", "format"_s);
-    RETURN_IF_EXCEPTION(scope, {});
-    MarkedArgumentBuffer arguments;
-    arguments.append(jsNontrivialString(vm, "%s"_s));
-    arguments.append(JSValue::decode(value));
-    JSValue result = JSC::call(globalObject, format, arguments, "util.format is not a function"_s);
-    RETURN_IF_EXCEPTION(scope, {});
-    return JSValue::encode(result);
 }
 
 // Port of Node's addNumericalSeparator: groups digits in threes from the right

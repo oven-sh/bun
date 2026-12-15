@@ -89,9 +89,28 @@ bool isCurrentThread(JSC::VM& vm, Owner owner)
     return &owner.vm == &vm && (owner.id == current || !owner.id || !current || owner.id == Bun__JSThreads__ownerOfSeat());
 }
 
+static JSC_THREADS_CALL bool ownerIsCurrentThread(const JSC::JSCell* cell)
+{
+    return isCurrentThread(cell->vm(), ownerOf(cell));
+}
+
+static ALWAYS_INLINE bool belongsToThisThread(const JSC::JSCell* cell)
+{
+    JSC::VM& vm = cell->owningVM();
+    auto hasStampOfThisThread = [&] {
+        auto* stamp = JSC::IsoSubspace::stampOf(cell);
+        return stamp && stamp->load(std::memory_order_relaxed) == JSC::JSThread::currentID(vm);
+    };
+    if (&vm == JSC::VMGroup::currentVM() && (!vm.isThreadVM() || hasStampOfThisThread())) [[likely]] {
+        ASSERT(ownerIsCurrentThread(cell));
+        return true;
+    }
+    return ownerIsCurrentThread(cell);
+}
+
 bool belongsToAnotherThreadSlow(const JSC::JSCell* cell)
 {
-    return !isCurrentThread(cell->vm(), ownerOf(cell));
+    return !belongsToThisThread(cell);
 }
 
 bool isInHeapOfAnotherVMSlow(const JSC::JSCell* cell)
@@ -160,10 +179,15 @@ using CreateStandIn = JSC::JSCell* (*)(JSC::JSGlobalObject*);
 static std::atomic<CreateStandIn> createDefaultRedisClient;
 static std::atomic<const JSC::ClassInfo*> classOfRedisClient;
 
-static bool isDefaultRedisClient(JSC::JSCell* cell)
+static JSC_THREADS_CALL bool isMarkedAsDefault(JSC::JSObject* client)
+{
+    return !!client->getDirect(client->vm(), WebCore::builtinNames(client->vm()).internalPrivateName());
+}
+
+static ALWAYS_INLINE bool isDefaultRedisClient(JSC::JSCell* cell)
 {
     const JSC::ClassInfo* info = classOfRedisClient;
-    return info && cell->classInfo() == info && JSC::asObject(cell)->getDirect(cell->vm(), WebCore::builtinNames(cell->vm()).internalPrivateName());
+    return info && cell->classInfo() == info && isMarkedAsDefault(JSC::asObject(cell));
 }
 
 extern "C" void Bun__Bindgen__didCreateDefaultRedisClient(JSC::JSObject* client, CreateStandIn create)
@@ -203,17 +227,23 @@ static JSC::JSCell* standInForInstance(JSC::JSCell* cell)
 }
 
 // The thread that happens to create `performance` needs a stand-in too, or the next Thread on its VM would inherit its timeline.
-static bool isPerformanceOfRealm(JSC::JSCell* cell)
+static ALWAYS_INLINE bool isPerformanceOfRealm(JSC::JSCell* cell)
 {
-    auto* realm = cell->vm().isThreadVM() && cell->isObject() ? JSC::asObject(cell)->realmMayBeNull() : nullptr;
-    return realm && defaultGlobalObject(realm)->m_performanceObject.getConcurrently() == cell;
+    auto* realm = cell->isObject() ? dynamicDowncast<Zig::GlobalObject>(JSC::asObject(cell)->realmMayBeNull()) : nullptr;
+    return realm && realm->m_performanceObject.getConcurrently() == cell;
 }
 
+static JSC_THREADS_CALL JSC::JSCell* standInIfAny(JSC::JSCell* cell)
+{
+    return JSC::callRemovable<JSC::RemovableFeature::Threads, JSC::RemovedFeatureStub::Abort, standInForInstance>(cell);
+}
+
+// A request of node:http comes here 14 times. An ordinary call in here would make it save every register.
 JSC::JSCell* forThisThreadSlow(JSC::JSCell* cell)
 {
-    if (!belongsToAnotherThreadSlow(cell) && !isPerformanceOfRealm(cell) && !(isDefaultRedisClient(cell) && cell->vm().isThreadVM())) [[likely]]
+    if (belongsToThisThread(cell) && !(cell->owningVM().isThreadVM() && (isPerformanceOfRealm(cell) || isDefaultRedisClient(cell)))) [[likely]]
         return cell;
-    return JSC::callRemovable<JSC::RemovableFeature::Threads, JSC::RemovedFeatureStub::Abort, standInForInstance>(cell);
+    return standInIfAny(cell);
 }
 
 JSC::EncodedJSValue throwBelongsToAnotherThread(JSC::JSGlobalObject* globalObject, const JSC::JSCell* cell)

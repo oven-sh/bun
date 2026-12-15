@@ -62,6 +62,45 @@ const cases = {
     });
   },
 
+  fieldsAreSwapped() {
+    onThreads(random => {
+      const holders = Array.from({ length: 4000 }, (_, i) => ({ item: { number: i, twice: 2 * i } }));
+      // One of these uses up a marker's turn, and it puts back the rest of its batch.
+      const lists = Array.from({ length: 4 }, () => Array(10_000).fill(null));
+      for (let i = 0, end = performance.now() + 1000; i & 255 || performance.now() < end; i++) {
+        const a = holders[random(holders.length)];
+        const b = holders[random(holders.length)];
+        const { item } = a;
+        same(item.twice, 2 * item.number);
+        a.item = b.item;
+        b.item = i & 63 ? item : { number: i, twice: 2 * i };
+        if (!(i & 63)) lists[random(4)][random(100)] = item;
+      }
+      for (const item of lists.flat()) if (item) same(item.twice, 2 * item.number);
+    });
+  },
+
+  // A builder keeps long 16-bit strings as segments, in a vector that the marker reads.
+  stringsAreBuilt() {
+    const wide = Buffer.alloc(3 * 98, "\u2026").toString();
+    const pieces = Array.from({ length: 10 }, (_, digit) => (digit + "a" + wide).toUpperCase());
+    // Each level has a builder of its own, and a pause is too short to visit them all.
+    function build(depth, random) {
+      const count = 1 + random(200);
+      let text = "";
+      for (let i = 0; i < count; i++) {
+        text += pieces[i % 10];
+        if (depth && i === count >> 2) build(depth - 1, random);
+      }
+      same(text.length, count * 100);
+      if (!random(50)) same(text.at(-100), String((count - 1) % 10));
+      return text;
+    }
+    onThreads(random => {
+      for (const end = performance.now() + 1000; performance.now() < end;) build(100, random);
+    });
+  },
+
   cachedStructuresDie() {
     const prototypes = Array.from({ length: 16 }, (_, i) => ({ tag: i, twice: 2 * i }));
     onThreads((random, id) => {

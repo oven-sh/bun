@@ -26,7 +26,7 @@ AOTDefinitionOperations.cpp | JSC::AOT::operationAOTDefineField | pending-call |
 AOTFunctionTables.cpp | JSC::AOT::nameGivenTo | pending-call | JSC::AOT::ownTextProperty > JSC::AOT::ownTextProperty
 AOTFunctionTables.cpp | JSC::AOT::namesFramesAsWhenCreated | pending-call | JSC::AOT::functionName > JSC::AOT::functionName
 AOTFunctionTables.cpp | JSC::AOT::ownStringProperty | pending-call | JSC::AOT::ProgramStatics::readStringWithoutAllocating > JSC::JSString::tryGetValueWithoutGC
-AOTIterationOperations.cpp | JSC::AOT::operationAOTEnumeratorNext | unchecked-exit | JSC::AOT::findEnumeratedKey > JSC::AOT::findEnumeratedKey
+AOTIterationOperations.cpp | JSC::AOT::operationAOTEnumeratorNext | unchecked-exit | JSC::AOT::lockAndFindEnumeratedKey > JSC::AOT::lockAndFindEnumeratedKey
 AOTModuleEvaluation.cpp | <lambda at AOTModuleEvaluation.cpp:274> | pending-call | JSC::AOT::Modules::throwEvaluationError > JSC::AOT::Modules::evaluateByCallingBody
 AOTModuleEvaluation.cpp | <lambda at AOTModuleEvaluation.cpp:274> | pending-call | JSC::AOT::Modules::throwEvaluationError > JSC::AOT::computeEvaluationList
 AOTModuleEvaluation.cpp | JSC::AOT::Modules::resumeDeferredLoadsWithoutImporter | unchecked-exit | JSC::AOT::Modules::resumeDeferredRequests > JSC::AOT::Modules::resumeDeferredRequests

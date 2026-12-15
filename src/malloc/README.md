@@ -73,7 +73,7 @@ zeros. The records of heaps and threads are only kept for reuse.
 
 On Linux, while an exclusive arena (the heap of a compiled program) grows beyond `huge_pages_from`, the scavenger faults in
 4 to 32 MiB of huge pages in front of it. They count as dirty slices, and are purged a second after the growth stops. The option is
-off (0) until the program starts a `Thread`.
+off (0) until the program starts a `Thread`, and stays off on one core if the system gives no huge pages.
 
 Only the page that is being faulted in has `MADV_HUGEPAGE`. So a thread that allocates never waits for the system to compact
 memory (it takes small pages if the scavenger is behind), and `khugepaged` does not fill purged holes again.

@@ -380,6 +380,7 @@ impl<'a> Transpiler<'a> {
     /// Load env files and build `options.define`. Idempotent — a no-op once
     /// `options.defines_loaded` is set.
     pub fn configure_defines(&mut self) -> crate::Result<()> {
+        use crate::defines::{DefineData, DefineDataExt};
         use {dot_env::DotEnvFileSuffix, options::ForceNodeEnv};
         if self.options.defines_loaded {
             return Ok(());
@@ -390,20 +391,23 @@ impl<'a> Transpiler<'a> {
             self.options.env.prefix = Box::from(b"BUN_".as_slice());
         }
 
-        let defined_node_env = (self.options.transform_options.define.as_ref()).and_then(|m| {
-            let key = options::default_user_defines::node_env::KEY;
-            Some(&*m.values[m.keys.iter().rposition(|k| &**k == key)?])
-        });
+        let key = options::default_user_defines::node_env::KEY;
+        let defined_node_env = (self.options.transform_options.define.as_ref())
+            .and_then(|m| Some(&*m.values[m.keys.iter().rposition(|k| &**k == key)?]));
         let defines_node_env = defined_node_env.is_some();
 
-        let unquoted = defined_node_env.map(|value| strings::trim(value, b" \"'"));
-        let build_mode = match (self.options.env.node_env, unquoted) {
-            (ForceNodeEnv::Unspecified, _) => None,
-            (_, Some(b"production")) => Some(DotEnvFileSuffix::Production),
-            (_, Some(b"development")) => Some(DotEnvFileSuffix::Development),
-            (_, Some(b"test")) => Some(DotEnvFileSuffix::Test),
-            (ForceNodeEnv::Production, _) => Some(DotEnvFileSuffix::Production),
-            (ForceNodeEnv::Development, _) => Some(DotEnvFileSuffix::Development),
+        // `load_defines` reports what is wrong with the value.
+        let parse =
+            |it| DefineData::parse(key, it, false, false, &bun_ast::Log::init(), self.arena);
+        let text = defined_node_env.and_then(|it| parse(it).ok()?.value.e_string());
+        let is_defined_as = |mode: &'static [u8]| text.is_some_and(|it| it.eql_comptime(mode));
+        let build_mode = match self.options.env.node_env {
+            ForceNodeEnv::Unspecified => None,
+            _ if is_defined_as(b"production") => Some(DotEnvFileSuffix::Production),
+            _ if is_defined_as(b"development") => Some(DotEnvFileSuffix::Development),
+            _ if is_defined_as(b"test") => Some(DotEnvFileSuffix::Test),
+            ForceNodeEnv::Production => Some(DotEnvFileSuffix::Production),
+            ForceNodeEnv::Development => Some(DotEnvFileSuffix::Development),
         };
         if let Some(build_mode) = build_mode {
             self.env_mut().load_process();
@@ -415,6 +419,7 @@ impl<'a> Transpiler<'a> {
         let env_loader = self.env_mut();
         let mut mode = match build_mode {
             Some(DotEnvFileSuffix::Development) => ForceNodeEnv::Development,
+            Some(DotEnvFileSuffix::Test) => self.options.env.node_env,
             _ if env_loader.is_production() => ForceNodeEnv::Production,
             _ => ForceNodeEnv::Unspecified,
         };
@@ -439,9 +444,7 @@ impl<'a> Transpiler<'a> {
         self.options
             .load_defines(self.resolver.log, self.arena, Some(env_loader))?;
 
-        if (mode, self.options.env.node_env)
-            == (ForceNodeEnv::Development, ForceNodeEnv::Development)
-        {
+        if build_mode.is_some() && mode == ForceNodeEnv::Development {
             // The compiler and the type checker only take the conditions that were asked for.
             (self.options.custom_conditions).push(Box::from(&b"development"[..]));
         }
@@ -598,6 +601,7 @@ impl<'a> Transpiler<'a> {
                     self.resolver.opts.set_production(true);
                 }
 
+                // An executable with nothing to look for does not list its working directory.
                 if skip_default_env
                     && self.options.env.files.is_empty()
                     && !self.resolver.opts.load_tsconfig_json
@@ -2371,7 +2375,10 @@ impl<'a> Transpiler<'a> {
             | options::Loader::Md => {
                 // borrowck — `parse` consumes `&mut self`, so capture
                 // the option fields needed for `ParseOptions` first.
-                let jsx = jsx_pragma_from_resolver(&resolve_result.jsx);
+                let mut jsx = jsx_pragma_from_resolver(&resolve_result.jsx);
+                if self.options.env.node_env != options::ForceNodeEnv::Unspecified {
+                    jsx.development = self.options.forced_jsx_development();
+                }
                 let dirname_fd = resolve_result.dirname_fd;
                 let emit_decorator_metadata = resolve_result.flags.emit_decorator_metadata();
                 let experimental_decorators = resolve_result.flags.experimental_decorators();

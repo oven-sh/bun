@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { join } from "node:path";
 import { itBundled } from "./expectBundled";
 
 for (let backend of ["api", "cli"] as const) {
@@ -177,18 +178,28 @@ test("Bun.build inlines the env values from when it was called", async () => {
   expect(exitCode).toBe(0);
 });
 
+const cli = ["build", "entry.tsx", "--outdir=out", "--env=PUBLIC_*"];
+const cliDefine = (value: string, quote = '"') => `--define=process.env.NODE_ENV=${quote}${value}${quote}`;
+const apiDefine = (value: string) => `"define": { "process.env.NODE_ENV": "'${value}'" }`;
 test.concurrent.each([
-  ["production", ["build", "entry.tsx", "--outdir=out", "--env=PUBLIC_*", "--development"], "development jsxDEV"],
-  ["development", ["build", "entry.tsx", "--outdir=out", "--env=PUBLIC_*", "--production"], "production jsx"],
-  ["production", ["api.ts", "true"], "development jsxDEV"],
-  ["development", ["api.ts", "false"], "production jsx"],
+  ["production", [...cli, "--development"], "development jsxDEV"],
+  ["development", [...cli, "--production"], "production jsx"],
+  ["", [...cli, cliDefine("development", '\\"'), "--production"], "development jsxDEV"],
+  ["", [...cli, cliDefine("production", '\\"'), "--development"], "production jsx"],
+  ["", [...cli, cliDefine("test"), "--production"], "test jsx test test production"],
+  ["", [...cli, cliDefine("test"), "--development"], "test jsxDEV test test development"],
+  ["", ["api.ts", `{ ${apiDefine("test")}, "development": false }`], "test jsx test test production"],
+  ["", ["api.ts", `{ ${apiDefine("test")}, "development": true }`], "test jsxDEV test test development"],
+  ["production", ["api.ts", `{ "development": true }`], "development jsxDEV"],
+  ["development", ["api.ts", `{ "development": false }`], "production jsx"],
 ])("NODE_ENV=%s bun %j builds for %s", async (ambient, args, expected) => {
   using dir = tempDir("bun-build-mode", {
     "entry.tsx": `import condition from "conditional";
 console.log(process.env.NODE_ENV, <a />, process.env.BUN_ENV, process.env.PUBLIC_MODE, condition);`,
-    "api.ts": `await Bun.build({ entrypoints: ["entry.tsx"], outdir: "out", env: "PUBLIC_*", development: JSON.parse(process.argv[2]) });`,
+    "api.ts": `await Bun.build({ entrypoints: ["entry.tsx"], outdir: "out", env: "PUBLIC_*", ...JSON.parse(process.argv[2]) });`,
     ".env.development": "PUBLIC_MODE=development\n",
     ".env.production": "PUBLIC_MODE=production\n",
+    ".env.test": "PUBLIC_MODE=test\n",
     "node_modules/conditional/package.json": `{ "exports": { "development": "./development.js", "default": "./production.js" } }`,
     "node_modules/conditional/development.js": `export default "development";`,
     "node_modules/conditional/production.js": `export default "production";`,
@@ -207,24 +218,28 @@ console.log(process.env.NODE_ENV, <a />, process.env.BUN_ENV, process.env.PUBLIC
 
   await using run = Bun.spawn({ cmd: [bunExe(), "out/entry.js"], env, cwd: String(dir), stderr: "inherit" });
   const [stdout, exitCode] = await Promise.all([run.stdout.text(), run.exited]);
-  const mode = expected.split(" ")[0];
-  expect(stdout.trim()).toBe(`${expected} ${mode} ${mode} ${mode}`);
+  const [mode, runtime, ...others] = expected.split(" ");
+  expect(stdout.trim().split(" ")).toEqual([mode, runtime, ...(others.length ? others : [mode, mode, mode])]);
   expect(exitCode).toBe(0);
 });
 
-test.concurrent("--development chooses the JSX runtime where nothing is inlined", async () => {
-  using dir = tempDir("bun-build-mode-env-disable", {
+test.concurrent.each([
+  ["react-jsx", ["--env=disable", "--development"], "react/jsx-dev-runtime"],
+  ["react-jsx", ["--no-bundle", "--development"], "react/jsx-dev-runtime"],
+  ["react-jsxdev", ["--no-bundle", "--production"], "react/jsx-runtime"],
+])("tsconfig.json says %s and bun build %j imports %s", async (jsx, flags, runtime) => {
+  using dir = tempDir("bun-build-mode-jsx", {
     "entry.tsx": `console.log(<a />);`,
-    "tsconfig.json": `{ "compilerOptions": { "jsx": "react-jsx" } }`,
+    "tsconfig.json": JSON.stringify({ compilerOptions: { jsx } }),
   });
   await using proc = Bun.spawn({
-    cmd: [bunExe(), "build", "entry.tsx", "--packages=external", "--env=disable", "--development"],
+    cmd: [bunExe(), "build", "entry.tsx", "--packages=external", ...flags],
     env: bunEnv,
     cwd: String(dir),
     stderr: "inherit",
   });
   const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-  expect(stdout).toContain("react/jsx-dev-runtime");
+  expect(stdout).toContain(runtime);
   expect(exitCode).toBe(0);
 });
 
@@ -256,6 +271,77 @@ for (const development of [false, true, false]) {
   ]);
   expect(exitCode).toBe(0);
 });
+
+test.concurrent.each([
+  [`delete process.env.HTTP_PROXY`, "http://process.example", ".env", "undefined"],
+  [`process.env.HTTP_PROXY = "http://file.example"`, undefined, ".env.development", "http://file.example"],
+  [``, undefined, ".env.development", "undefined"],
+])("Bun.build after %j with HTTP_PROXY=%s in the process and one in %s", async (write, ambient, file, expected) => {
+  using dir = tempDir("bun-build-proxy", {
+    "entry.ts": `console.log(process.env.HTTP_PROXY);`,
+    "build.ts": `${write};
+const { outputs } = await Bun.build({ entrypoints: ["./entry.ts"], env: "inline", development: false });
+new Function("process", await outputs[0].text())({ env: {} });`,
+    [file]: "HTTP_PROXY=http://file.example\n",
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "build.ts"],
+    env: { ...bunEnv, HTTP_PROXY: ambient },
+    cwd: String(dir),
+    stderr: "inherit",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(stdout.trim()).toBe(expected);
+  expect(exitCode).toBe(0);
+});
+
+test.concurrent("Bun.build in a Worker has the .env files of the directory that the Worker started in", async () => {
+  using dir = tempDir("bun-build-worker-after-chdir", {
+    "build.ts": `if (Bun.isMainThread) {
+  process.chdir("sub");
+  new Worker(import.meta.url);
+} else {
+  const { outputs } = await Bun.build({ entrypoints: ["./entry.ts"], env: "PUBLIC_*", development: false });
+  new Function("process", await outputs[0].text())({ env: {} });
+}`,
+    ".env": "PUBLIC_A=a\n",
+    "sub/.env": "PUBLIC_B=b\n",
+    "sub/.env.development": "PUBLIC_MODE=development\n",
+    "sub/entry.ts": `console.log(process.env.PUBLIC_A, process.env.PUBLIC_B, process.env.PUBLIC_MODE);`,
+  });
+  await using proc = Bun.spawn({ cmd: [bunExe(), "build.ts"], env: bunEnv, cwd: String(dir), stderr: "ignore" });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(stdout.trim()).toBe("a b undefined");
+  expect(exitCode).toBe(0);
+});
+
+test.concurrent.skipIf(isWindows || process.getuid?.() === 0)(
+  "Bun.build goes on where its script can no longer read the directory that it started in",
+  async () => {
+    using dir = tempDir("bun-build-unreadable-start", {
+      "start/build.ts": `import { chmodSync } from "node:fs";
+process.chdir("../other");
+chmodSync("../start", 0);
+try {
+  const { outputs } = await Bun.build({ entrypoints: ["./entry.ts"], env: "PUBLIC_*", development: false });
+  new Function("process", await outputs[0].text())({ env: {} });
+} finally {
+  chmodSync("../start", 0o755);
+}`,
+      "start/.env.development": "PUBLIC_MODE=development\n",
+      "other/entry.ts": `console.log(process.env.PUBLIC_MODE);`,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "build.ts"],
+      env: bunEnv,
+      cwd: join(String(dir), "start"),
+      stderr: "inherit",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(stdout.trim()).toBe("undefined");
+    expect(exitCode).toBe(0);
+  },
+);
 
 test.concurrent("Bun.build finds .env.production where its script found no .env file", async () => {
   using dir = tempDir("bun-build-only-env-production", {

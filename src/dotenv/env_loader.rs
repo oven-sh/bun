@@ -142,13 +142,32 @@ pub struct S3Credentials {
     pub scheme: HttpScheme,
 }
 
+/// What [`Loader::set_node_env`] needs to choose the default files again.
+#[derive(Default)]
+struct DefaultFiles {
+    /// What nothing but the files set. A `Map` for its rules of case.
+    names: Map,
+    /// A `Worker` looks again, which after `process.chdir()` is somewhere else.
+    directories: Vec<&'static [u8]>,
+    written_by_script: Vec<&'static [u8]>,
+}
+
+impl DefaultFiles {
+    fn try_clone(&self) -> Result<Self, AllocError> {
+        Ok(Self {
+            names: self.names.clone_with_allocator()?,
+            directories: self.directories.clone(),
+            written_by_script: self.written_by_script.clone(),
+        })
+    }
+}
+
 pub struct Loader {
     pub map: Map,
     // allocator dropped — global mimalloc (see PORTING.md §Allocators)
     pub(crate) default_files_loaded: EnumSet<DefaultEnvFile>,
 
-    /// What nothing but the default files set. `None` until they have been looked for.
-    values_of_default_files: Option<Map>,
+    default_files: DefaultFiles,
 
     /// See [`Loader::keep_for_macros`].
     kept_for_macros: Option<Box<Loader>>,
@@ -226,40 +245,48 @@ impl Loader {
         self.get(b"BUN_ENV").or_else(|| self.get(b"NODE_ENV"))
     }
 
-    /// As if the process had set `NODE_ENV`. `Bun.build` starts with the `.env` files of its script's
-    /// mode, so they are chosen again.
+    /// As if the process had set `NODE_ENV`, also where the files of another mode are loaded.
     pub fn set_node_env(&mut self, suffix: DotEnvFileSuffix) -> crate::Result<()> {
+        use bun_sys::E;
         let node_env: &[u8] = match suffix {
             DotEnvFileSuffix::Development => b"development",
             DotEnvFileSuffix::Production => b"production",
             DotEnvFileSuffix::Test => b"test",
         };
-        let loaded = self.values_of_default_files.take();
-        let mut deleted = Vec::new();
-        if let Some(loaded) = &loaded {
-            for key in loaded.map.keys() {
-                // The script can have assigned or deleted a proxy variable since.
-                match self.map.get(key) {
-                    None => deleted.push(key),
-                    value if value == loaded.get(key) => self.map.remove(key),
-                    Some(_) => {}
-                }
-            }
+        let DefaultFiles {
+            names,
+            directories,
+            written_by_script: mut deleted,
+        } = core::mem::take(&mut self.default_files);
+        deleted.retain(|key| self.map.get(key).is_none());
+        for key in names.map.keys() {
+            self.map.remove(key);
         }
         self.map.put(b"BUN_ENV", node_env);
         self.map.put(b"NODE_ENV", node_env);
-        if loaded.is_none() {
-            return Ok(());
-        }
-        self.default_files_loaded = EnumSet::empty();
-        let started_in = bun_paths::fs::FileSystem::instance().initial_top_level_dir();
-        if let Ok(dir) = bun_sys::Dir::open(started_in) {
-            self.load_default_files(suffix, &dir, dir.fd, &mut Vec::new())?;
+        for directory in directories {
+            self.default_files_loaded = EnumSet::empty();
+            match bun_sys::Dir::open(directory) {
+                Ok(dir) => self.load_default_files(suffix, &dir, dir.fd, &mut Vec::new())?,
+                // Like a file: the script can have moved it, or dropped its privileges.
+                Err(err) => match err.get_errno() {
+                    E::ENOENT | E::ENOTDIR | E::EACCES | E::EPERM => {}
+                    _ => return Err(err.into()),
+                },
+            }
         }
         for key in deleted {
             self.map.remove(key);
         }
         Ok(())
+    }
+
+    /// `process.env` assigned or deleted this variable, so it is no longer up to the files.
+    pub fn note_write_by_script(&mut self, key: &'static [u8]) {
+        self.default_files.names.remove(key);
+        if !self.default_files.written_by_script.contains(&key) {
+            self.default_files.written_by_script.push(key);
+        }
     }
 
     pub fn is_production(&self) -> bool {
@@ -580,7 +607,7 @@ impl Loader {
         Loader {
             map,
             default_files_loaded: EnumSet::empty(),
-            values_of_default_files: None,
+            default_files: DefaultFiles::default(),
             kept_for_macros: None,
             custom_files_loaded: StringSet::new(),
             quiet: false,
@@ -596,9 +623,7 @@ impl Loader {
         Ok(Loader {
             map: self.map.clone_with_allocator()?,
             default_files_loaded: EnumSet::empty(),
-            values_of_default_files: (self.values_of_default_files.as_ref())
-                .map(Map::clone_with_allocator)
-                .transpose()?,
+            default_files: self.default_files.try_clone()?,
             kept_for_macros: None,
             custom_files_loaded: self.custom_files_loaded.clone()?,
             quiet: false,
@@ -619,15 +644,12 @@ impl Loader {
         (self.kept_for_macros.as_deref().unwrap_or(self)).clone_loaded()
     }
 
-    /// Clones the loader for a macro VM. The clone remembers which files `self` loaded, so it only
-    /// reads the ones `self` skipped.
+    /// The clone remembers which files `self` loaded, so it only reads the ones `self` skipped.
     pub fn clone_loaded(&self) -> Result<Loader, AllocError> {
         Ok(Loader {
             map: self.map.clone_with_allocator()?,
             default_files_loaded: self.default_files_loaded,
-            values_of_default_files: (self.values_of_default_files.as_ref())
-                .map(Map::clone_with_allocator)
-                .transpose()?,
+            default_files: self.default_files.try_clone()?,
             kept_for_macros: None,
             custom_files_loaded: self.custom_files_loaded.clone()?,
             quiet: self.quiet,
@@ -701,10 +723,12 @@ impl Loader {
             if !skip_default_env {
                 let known = self.map.map.count();
                 self.load_default_files(suffix, dir, bun_sys::Fd::cwd(), &mut value_buffer)?;
-                let loaded = self.values_of_default_files.get_or_insert_with(Map::init);
-                let (keys, values) = (self.map.map.keys(), self.map.map.values());
-                for (key, value) in keys.iter().zip(values).skip(known) {
-                    loaded.put(key, &value.value);
+                for key in &self.map.map.keys()[known..] {
+                    self.default_files.names.put(key, b"");
+                }
+                let directory = bun_core::top_level_dir();
+                if !self.default_files.directories.contains(&directory) {
+                    self.default_files.directories.push(directory);
                 }
             }
         }
@@ -1369,6 +1393,7 @@ pub type HashTable = bun_collections::StringArrayHashMap<HashTableValue>;
 #[cfg(windows)]
 pub type HashTable = bun_collections::CaseInsensitiveAsciiStringArrayHashMap<HashTableValue>;
 
+#[derive(Default)]
 pub struct Map {
     pub map: HashTable,
 }

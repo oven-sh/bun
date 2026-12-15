@@ -149,11 +149,7 @@ await Bun.build({ entrypoints: ["moved/main.jsx"], ...JSON.parse(process.argv[2]
     [{ NODE_ENV: "production" }, ["--development", "--env=PUBLIC_*"], development.replace("undefined", "development")],
     [{}, ['--define=process.env.NODE_ENV="development"'], development],
     [{}, ["--env=inline", '--define=process.env.NODE_ENV="staging"'], inlines.replace("production", "staging")],
-    [
-      {},
-      ["--env=PUBLIC_*", '--define=process.env.NODE_ENV="test"'],
-      development.replace(/development|undefined/g, "test"),
-    ],
+    [{}, ["--env=PUBLIC_*", '--define=process.env.NODE_ENV="test"'], shipped.replace(/production|undefined/g, "test")],
     [{}, ['--define=import.meta.env.NODE_ENV="development"'], shipped],
     [{}, ["--compile-exec-argv=--env-file=named.env"], shipped.replace("no .env", "named.env")],
     [{}, ["--compile-autoload-dotenv"], shipped.replace("no .env", ".env")],
@@ -199,6 +195,7 @@ await Bun.build({ entrypoints: ["moved/main.jsx"], ...JSON.parse(process.argv[2]
   test.each([
     [[], "default"],
     [["--development"], "development"],
+    [['--define=process.env.NODE_ENV="development"'], "development"],
   ])("bun compile %j takes the %j export of a package", (flags, expected) =>
     slot(async () => {
       using dir = tempDir("aot-defaults-condition", {

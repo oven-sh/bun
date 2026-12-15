@@ -67,7 +67,7 @@ pub(crate) fn compile_to_executable(
         let disabled = Flags::DISABLE_AUTOLOAD_PACKAGE_JSON | Flags::DISABLE_AUTOLOAD_TSCONFIG;
         request.executable.flags.remove(disabled);
     }
-    if bundler.transpiler.builds_for_production() {
+    if bundler.transpiler.builds_for_production() && bundler.transpiler.env().is_production() {
         request.executable.flags.insert(Flags::BUILT_FOR_PRODUCTION);
     }
     let _reports_where_it_stops =

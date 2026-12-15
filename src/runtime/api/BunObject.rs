@@ -1470,7 +1470,9 @@ pub(crate) mod environment_variables {
         // bytes stay alive; if not, they're freed now.
         *slot.ptr = None;
 
-        let env_map = &mut vm.transpiler.get().env_mut().map;
+        let env = vm.transpiler.get().env_mut();
+        env.note_write_by_script(slot.key);
+        let env_map = &mut env.map;
 
         // `delete process.env.X`
         if value.tag() == bun_core::Tag::Dead {

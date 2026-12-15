@@ -69,6 +69,26 @@ describe("the key", () => {
   });
 });
 
+test("a program that the engine runs is not in the archive, also with a linker script in src/", () => {
+  using dir = tempDir("engine-link", {});
+  const cwd = String(dir);
+  const buildDir = join(cwd, "build");
+  const n = new Graph({ buildDir });
+  n.rule("cc", { command: "cc $cflags $in -o $out", description: "cc" });
+  n.rule("link", { command: "ld $ldflags $in $lazy -o $out", description: "link" });
+  n.rule("dep_gen", { command: "$cmd", description: "$desc", cwd: "$cwd", stream: { name: "$name" } });
+  const cc = (output: string, input: string) =>
+    n.build({ rule: "cc", outputs: [output], inputs: [input], vars: { cflags: "" } });
+  cc("extractor.o", join(cwd, "vendor/jsc/extractor.cpp"));
+  const inputs = ["extractor.o", join(cwd, "src/bti.lds")];
+  n.build({ rule: "link", outputs: ["extractor"], inputs, vars: { ldflags: "", lazy: "" } });
+  cc("LLInt.o", "extractor");
+  const part = { edges: [...n.edges], files: [] };
+  cc("bun", "LLInt.o");
+  emitEngineCache(n, { ...base, cwd, buildDir, ci: false }, part);
+  expect(JSON.parse(n.files.get(n.abs("engine-list.json"))!)).toMatchObject({ files: ["LLInt.o"], compiledWith: [] });
+});
+
 function keyPair() {
   const { publicKey, privateKey } = generateKeyPairSync("ed25519");
   return {

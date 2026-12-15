@@ -6,14 +6,14 @@ import { evaluateCMake } from "./cmake.ts";
 import type { Config } from "./config.ts";
 import type { JSCProgram } from "./deps/webkit.ts";
 import { assert } from "./error.ts";
-import { computeDepFlags, computeTargetLinkFlags } from "./flags.ts";
+import { computeTargetLinkFlags, usesBranchProtection } from "./flags.ts";
 import type { Graph } from "./graph.ts";
 import { jscTestsPath } from "./jsc-tree.ts";
 import { quote } from "./shell.ts";
 
 /** The build that the tests run on, which can be another machine's. Paths are from the repository's root. */
 export interface TestedBuild extends Pick<Config, "buildDir" | "arch" | "abi" | "debug" | "asan" | "lto" | "nm"> {
-  signsReturnAddresses: boolean;
+  branchProtection: boolean;
   /** The compiler, with the flags by which it finds the toolchain's libraries. */
   linkCommand: string[];
   aotObjects: string[];
@@ -26,7 +26,7 @@ export function describeTestedBuild(n: Graph, cfg: Config, engineObjects: readon
   const build: TestedBuild = {
     ...{ arch, abi, debug, asan, lto, nm },
     buildDir: relative(cfg.cwd, cfg.buildDir),
-    signsReturnAddresses: computeDepFlags(cfg).cxxflags.includes("-mbranch-protection=pac-ret"),
+    branchProtection: usesBranchProtection(cfg),
     linkCommand: [cfg.cxx, ...computeTargetLinkFlags(cfg)],
     aotObjects: engineObjects
       .filter(path => /UnifiedSource-aot-\d+\.cpp/.test(path))

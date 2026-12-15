@@ -1266,11 +1266,16 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
   assert(jit || (linux && x64), "jit=false requires os=linux and arch=x64");
   assert(jit || !(partial.trimmable ?? false), "jit=false can't be combined with trimmable=true");
   assert(
-    !hardened ||
-      webkit === "local" ||
-      ((x64 || hardenedMalloc) && abi === "gnu" && release && !asan && !assertions && !fuzzilli),
-    "hardened=true requires a Linux glibc release build without asan, assertions or fuzzilli (on arm64 with hardenedMalloc=true), or webkit=local",
+    !hardened || webkit === "local" || (abi === "gnu" && release && !asan && !assertions && !fuzzilli),
+    "hardened=true requires a Linux glibc release build without asan, assertions or fuzzilli, or webkit=local",
     { hint: "Those are the -hardened WebKit prebuilts there are (oven-sh/WebKit's .github/scripts/lanes.mjs)" },
+  );
+  assert(
+    !hardened || x64 || hardenedMalloc || ownCheckout,
+    "hardened=true on arm64 requires hardenedMalloc=true (glibc only), or webkit=local",
+    {
+      hint: "Without it, nothing is compiled with pac-ret or BTI",
+    },
   );
   assert(
     (partial.webAssembly ?? true) || webkit === "local" || (hardened && lto),

@@ -48,6 +48,7 @@ export const jscTestsPath = "build/jsc-tests";
 export function affectsJscTests(path: string): boolean {
   return [
     /^vendor\/jsc\/(?!.*\.md$)/,
+    /^src\/bti\.lds$/,
     /^scripts\/(build\/)?jsc-/,
     /^scripts\/build\/(engine-|(cmake|compile|flags|source|ci-images\/spec)\.ts$)/,
     /^scripts\/build\/deps\/(webkit\.ts$|icu\.ts$|fortify-headers\/|mach-exc\/)/,

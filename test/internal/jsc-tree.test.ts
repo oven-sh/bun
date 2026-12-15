@@ -313,6 +313,7 @@ test("CI runs the engine's tests for the engine, its tests and its build", () =>
     `vendor/jsc/${vm}`,
     "vendor/jsc/JSTests/stress/a.js",
     "vendor/jsc/upstream.json",
+    "src/bti.lds",
     "scripts/jsc-test.ts",
     "scripts/build/flags.ts",
     "scripts/build/deps/webkit.ts",

@@ -202,6 +202,7 @@ async function checkMachineCode(build: TestedBuild): Promise<void> {
   const jsc = programOf(build, "jsc");
   await checkSymbols(jsc);
   await step("offlineasm's signing", () => runTool("ruby", "aot/test-offlineasm-signing.rb"));
+  await step("offlineasm's BTI", () => runTool("ruby", "aot/test-offlineasm-bti.rb"));
   if (build.abi === "gnu" && !build.debug) {
     await step("assertions of libstdc++ in aot/", () =>
       refuseSymbols(
@@ -218,7 +219,7 @@ async function checkMachineCode(build: TestedBuild): Promise<void> {
       runTool("python3", "aot/find-structures-decoded-behind-calls.py", jsc, "--expected", expected),
     );
   }
-  if (build.signsReturnAddresses) {
+  if (build.branchProtection) {
     await step("signed return addresses", () => {
       const [driver, ...flags] = build.linkCommand;
       const libraries = ["libstdc++.a", "libgcc.a", "libgcc_eh.a", "libatomic.a", "libc_nonshared.a"].map(name =>
@@ -226,6 +227,7 @@ async function checkMachineCode(build: TestedBuild): Promise<void> {
       );
       return runTool("python3", "check-signed-return-addresses.py", jsc, ...libraries);
     });
+    await step("indirect branch targets", () => runTool("python3", "check-indirect-branch-targets.py", jsc));
   }
 }
 
@@ -266,12 +268,16 @@ async function buildAndTest(): Promise<void> {
   const build: TestedBuild = JSON.parse(readFileSync(join(repo, testedBuildPath), "utf8"));
   if (names.includes("checks")) await checkMachineCode(build);
   const running = names.filter(name => name in suites);
-  if (build.signsReturnAddresses && running.length > 0) {
+  if (build.branchProtection && running.length > 0) {
     await step("pointer authentication", () => {
       if (/\bpaca\b/.test(readFileSync("/proc/cpuinfo", "utf8"))) return "this processor has it";
       throw new Error(
         "This processor signs nothing, so the tests of signed return addresses pass whatever the code does.",
       );
+    });
+    await step("branch target identification", () => {
+      if (/\bbti\b/.test(readFileSync("/proc/cpuinfo", "utf8"))) return "this processor has it";
+      throw new Error("This processor checks no branch targets, so the tests of BTI pass whatever the code does.");
     });
   }
   for (const name of running) await step(name, () => suites[name]!.run(build, name));

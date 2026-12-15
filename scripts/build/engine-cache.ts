@@ -96,9 +96,9 @@ export interface EngineOutput {
 
 /** Call it last: what goes into the archive is what the rest of the graph reads. */
 export function emitEngineCache(n: Graph, cfg: Config, part: EnginePart): EngineOutput {
-  // A step that checks Bun's own sources has to run either way.
+  // A step that checks Bun's own sources has to run either way. A link only reads a linker script there.
   const src = join(cfg.cwd, "src") + sep;
-  const edges = part.edges.filter(edge => !inputsOf(edge).some(path => path.startsWith(src)));
+  const edges = part.edges.filter(edge => edge.rule === "link" || !inputsOf(edge).some(path => path.startsWith(src)));
   const engine = new Set(edges);
   const isEngines = (path: string) => engine.has(n.producer(path)!);
   const unique = (paths: string[]) => [...new Set(paths)].sort();

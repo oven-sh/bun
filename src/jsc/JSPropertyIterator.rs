@@ -147,8 +147,8 @@ impl<'a> JSPropertyIterator<'a> {
             self.iter_i.set(self.iter_i.get() + 1);
             let mut name = bun_core::StringView::DEAD;
             let mut value = JSValue::ZERO;
+            let iter = self.impl_().expect("len > 0 implies impl_ is Some");
             if self.options.include_value {
-                let iter = self.impl_().expect("len > 0 implies impl_ is Some");
                 let current: JSValue = if self.options.observable {
                     JSPropertyIteratorImpl::get_name_and_value(
                         iter,
@@ -173,7 +173,6 @@ impl<'a> JSPropertyIterator<'a> {
                 value = current;
             } else {
                 // Exception check is unnecessary here because it won't throw.
-                let iter = self.impl_().expect("len > 0 implies impl_ is Some");
                 Bun__JSPropertyIterator__getName(iter, &mut name, i);
             }
 

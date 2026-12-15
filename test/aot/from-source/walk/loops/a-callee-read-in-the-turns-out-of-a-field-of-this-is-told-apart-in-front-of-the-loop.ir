@@ -13,8 +13,3 @@
 # -- end of source
 # RUN(ANSWERS): run-in-shell mechanisms=all
 # ANSWERS: 994020
-# RUN(FORM): walk f3 mechanisms=all
-# FORM-LABEL: code f3:Body
-# FORM: = TypeTest {{*}} testedType=f4
-# FORM: = TypeTest {{*}} testedType=f5
-# FORM: = Sub

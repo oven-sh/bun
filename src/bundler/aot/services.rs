@@ -42,8 +42,6 @@ pub(crate) struct BuildContext {
 // starts, and the fields read through this pointer do not change until `compile` returns.
 // `plugins.rs` alone makes a `&mut BundleV2` from it, under its lock.
 // Only `work_beside_engine` accesses the transpiler's log.
-unsafe impl Send for BuildContext {}
-// SAFETY: as for `Send`.
 unsafe impl Sync for BuildContext {}
 
 impl BuildContext {
@@ -215,14 +213,7 @@ pub(crate) fn with_test_context<R>(
         Transpiler::init(&arena, &log, transform_options, None).expect("default options are valid"),
     );
     configure(&mut transpiler.options);
-    let mut bundle = BundleV2::init(
-        transpiler,
-        None,
-        &arena,
-        Some(NonNull::from(&event_loop)),
-        None,
-        &arena,
-    );
+    let mut bundle = BundleV2::init(transpiler, None, &arena, &event_loop, None, &arena);
     let context = BuildContext {
         bundle: NonNull::from(&mut *bundle).cast(),
         module_prefix: Box::from(&b"/$bunfs/root/"[..]),
@@ -336,7 +327,7 @@ fn list_folder(folder: &[u8]) -> Option<(Vec<Vec<u8>>, Vec<Vec<u8>>)> {
     let (mut files, mut folders) = (Vec::new(), Vec::new());
     let mut path = Path::from(folder);
     while let Some(entry) = entries.next().ok()? {
-        let list = match entry.kind {
+        let list = match entry.kind() {
             bun_sys::EntryKind::File => &mut files,
             bun_sys::EntryKind::Directory => &mut folders,
             _ => continue,

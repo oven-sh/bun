@@ -1,7 +1,7 @@
 //! Runs one function through the compiler.
 
 use crate::convert::{ConvertError, Converted, JsxKind, Recorded, Root, WrappedDefault, convert};
-use crate::finding::{Detail, Edit, Finding, FindingKind, Suggestion};
+use crate::finding::{Detail, Finding, FindingKind, Suggestion};
 use crate::host::LintHost;
 use bun_ast::ASTMemoryAllocator;
 use bun_core::strings;
@@ -9,10 +9,10 @@ use bun_lint::ast::{BinOp, File, Func};
 use bun_lint::span::Span;
 use bun_react_compiler::diagnostics::{
     CompilerDiagnostic, CompilerDiagnosticDetail, CompilerError, CompilerErrorOrDiagnostic,
-    CompilerSuggestion, CompilerSuggestionOperation, ErrorCategory, SourceLocation,
+    CompilerSuggestion, ErrorCategory, SourceLocation,
 };
 use bun_react_compiler::hir::ReactFunctionType;
-use bun_react_compiler::hir::environment_config::ExhaustiveEffectDepsMode;
+use bun_react_compiler::hir::environment_config::ExhaustiveDepsReportMode;
 use bun_react_compiler::lowering::FunctionNode;
 use bun_react_compiler::{Categories, EnvironmentConfig};
 
@@ -50,6 +50,7 @@ fn config_of(flavor: Flavor, has_no_foreign_config: bool) -> EnvironmentConfig {
         unreachable_code_is_reported_at_its_function: is_oxlint,
         tagged_templates_are_always_called: is_oxlint,
         react_is_known_by_its_module: false,
+        numbers_are_those_of_the_engine: false,
         dependencies_are_sorted_by_bytes: is_oxlint,
         validate_no_set_state_in_render: true,
         validate_no_set_state_in_effects: true,
@@ -67,10 +68,8 @@ fn config_of(flavor: Flavor, has_no_foreign_config: bool) -> EnvironmentConfig {
         validate_no_derived_computations_in_effects: true,
         validate_exhaustive_memoization_dependencies: true,
         // The plugin keeps this behind a flag that's off, so its `exhaustive-effect-dependencies` never reports.
-        validate_exhaustive_effect_dependencies: match is_oxlint || has_no_foreign_config {
-            true => ExhaustiveEffectDepsMode::All,
-            false => ExhaustiveEffectDepsMode::Off,
-        },
+        validate_exhaustive_effect_dependencies: (is_oxlint || has_no_foreign_config)
+            .then_some(ExhaustiveDepsReportMode::All),
         ..EnvironmentConfig::default()
     }
 }
@@ -288,16 +287,9 @@ fn suggestions(converted: &Converted, all: Option<Vec<CompilerSuggestion>>) -> V
     let converted = |it: CompilerSuggestion| {
         let start = converted.span_of(u32::try_from(it.range.0).ok()?)?;
         let end = converted.span_of(u32::try_from(it.range.1).ok()?)?;
-        let text = it.text.unwrap_or_default();
         Some(Suggestion {
-            edit: match it.op {
-                CompilerSuggestionOperation::InsertBefore => Edit::InsertBefore(text),
-                CompilerSuggestionOperation::InsertAfter => Edit::InsertAfter(text),
-                CompilerSuggestionOperation::Remove => Edit::Remove,
-                CompilerSuggestionOperation::Replace => Edit::Replace(text),
-            },
             range: Span::new(start.start, end.end.max(start.start)),
-            description: it.description,
+            kind: it.kind,
         })
     };
     all.into_iter().flatten().filter_map(converted).collect()

@@ -12,6 +12,7 @@
  *   the profile level of cargo's `target/` tree; the per-unit hashes are computed here rather
  *   than being cargo's values.
  * - `-C metadata` does not cover the dependencies (`symbolHash`). The incremental directory does instead.
+ * - compiler_builtins does not get the ASAN flag (`unitRustflags`).
  * - Diagnostics: human-readable straight from rustc for units that are not
  *   pipelined; JSON (rendered by `run.ts`) only where the metadata artifact
  *   notification is needed.
@@ -107,8 +108,16 @@ export interface RustGraph {
 // Graph construction
 // ───────────────────────────────────────────────────────────────────────────
 
+export const asanRustflag = "-Zsanitizer=address";
+
+/** The ASAN runtime can call compiler_builtins before it maps the shadow memory (on aarch64, the outline atomics). */
+function unitRustflags(plan: RustPlan, unit: RustUnit): string[] {
+  if (unit.platform === "host") return [];
+  const { rustflags } = plan.plannedWith;
+  return unit.pkg.name === "compiler_builtins" ? rustflags.filter(flag => flag !== asanRustflag) : rustflags;
+}
+
 export function buildRustGraph(plan: RustPlan, dir: string): RustGraph {
-  const targetRustflags = plan.plannedWith.rustflags;
   const platDir = (platform: string) => join(dir, platform);
   const g = plan.unitGraph;
   assert(g.roots.length === 1, `rust plan: expected one root unit, got ${g.roots.length}`);
@@ -230,7 +239,7 @@ export function buildRustGraph(plan: RustPlan, dir: string): RustGraph {
     ]);
     unit.hash = digest([
       ...identity(unit),
-      unit.platform === "host" ? [] : targetRustflags.filter(f => !f.startsWith("--remap-path-prefix")),
+      unitRustflags(plan, unit).filter(f => !f.startsWith("--remap-path-prefix")),
       unit.deps.map(d => [d.externName, d.unit.hash]),
       unit.buildScript?.hash ?? null,
     ]);
@@ -543,9 +552,9 @@ function rustcUnitManifest(ctx: ManifestContext, unit: RustUnit): RustcUnitManif
   if (externOpts) args.push("-Z", "unstable-options");
   if (!local) args.push("--cap-lints", "allow");
   // RUSTFLAGS position: after everything cargo generates, before build-script cfgs (run.ts appends those).
-  // The plan's rustflags (rust.ts's list): appended to every *target* unit, and handed to build scripts as
+  // The plan's rustflags (rust.ts's list): appended to *target* units, and handed to build scripts as
   // CARGO_ENCODED_RUSTFLAGS.
-  if (!isHost) args.push(...plan.plannedWith.rustflags);
+  args.push(...unitRustflags(plan, unit));
   if (!isHost && cfg.fuzzilli && /^bun_(aot|sema)(_|$)/.test(unit.crateName)) {
     args.push(
       "-Cpasses=sancov-module",
@@ -622,7 +631,7 @@ function buildScriptRunManifest(ctx: ManifestContext, unit: RustUnit): BuildScri
     RUSTC: plan.rustc.path,
     RUSTDOC: ctx.rustdoc,
     // What the library will be compiled with (target units only get rustflags); RUSTFLAGS itself is removed by cargo.
-    CARGO_ENCODED_RUSTFLAGS: isHost ? "" : plan.plannedWith.rustflags.join("\x1f"),
+    CARGO_ENCODED_RUSTFLAGS: unitRustflags(plan, unit).join("\x1f"),
   };
   const linker = isHost ? ctx.linker.host : ctx.linker.target;
   if (linker !== undefined) env.RUSTC_LINKER = linker;

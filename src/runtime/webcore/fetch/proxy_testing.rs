@@ -24,7 +24,7 @@ pub(crate) fn proxy_for<'a>(
         let Some(value) = entries.next() else {
             return Err(heap.invalid_arguments(format_args!("a name without a value")));
         };
-        bun_core::handle_oom(env.map.put(&name, &value));
+        env.map.put(&name, &value);
     }
     env.get_http_proxy_for(&URL::parse(url))
         .map(|proxy| heap.create_utf8_string(proxy.href))

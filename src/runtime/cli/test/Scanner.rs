@@ -1,17 +1,14 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
 
-use bun_alloc::AllocError;
 use bun_bundler::Transpiler;
 use bun_bundler::options::BundleOptions;
-use bun_collections::index_sort;
+use bun_collections::{StringSet, index_sort};
 use bun_core::{StringOrTinyString, strings};
 use bun_output::{declare_scope, scoped_log};
-use bun_paths::Path;
+use bun_paths::{Path, basename, components, dirname_or_root, strip_prefix};
 use bun_ptr::Interned;
-use bun_resolver::fs::{
-    self as fs, DirEntryIterator, EntriesOption, EntryKindResolver, FileSystem,
-};
+use bun_resolver::fs::{self as fs, DirEntryIterator, EntriesOption, FileSystem};
 use bun_sys::{Dir, Fd};
 
 declare_scope!(jest, hidden);
@@ -28,12 +25,67 @@ pub(crate) struct Scanner<'a> {
     pub(crate) dirs_to_scan: Fifo,
     /// Paths to test files found while scanning.
     pub(crate) test_files: Vec<Interned>,
-    pub(crate) fs: *mut FileSystem,
     pub(crate) options: &'a BundleOptions<'a>,
     pub(crate) has_iterated: bool,
     pub(crate) search_count: usize,
     /// The directory being iterated; its fd closes once every child `ScanEntry` has been opened.
     current_dir: Option<Rc<Dir>>,
+    /// The path passed to `scan`.
+    root_path: Path,
+    resolved_root: Option<Rc<ResolvedDir>>,
+    /// Ordered by path, shortest first, because `--shard` needs the same result for any `readdir` order.
+    symlinked_dirs_to_scan: BTreeMap<(usize, Box<[u8]>), SymlinkedScanEntry>,
+    current_symlinked_dir: Option<Rc<ResolvedDir>>,
+    /// Real paths of scanned directories that are part of a symlink cycle.
+    dirs_in_cycles: StringSet,
+    /// Of the `SymlinkToAncestor` entries that were scanned.
+    scanned_target_keys: StringSet,
+}
+
+struct ResolvedDir {
+    real_path: Box<[u8]>,
+    /// The directory this one was listed in, which for a symlink is not the parent of `real_path`.
+    parent: Option<Rc<ResolvedDir>>,
+}
+
+impl ResolvedDir {
+    fn child_at(self: &Rc<Self>, real_path: &[u8]) -> Rc<ResolvedDir> {
+        Rc::new(ResolvedDir {
+            real_path: real_path.into(),
+            parent: Some(Rc::clone(self)),
+        })
+    }
+
+    fn child_named(self: &Rc<Self>, name: &[u8]) -> Rc<ResolvedDir> {
+        self.child_at(&Path::join(&[&self.real_path, name]))
+    }
+
+    /// Starts with `self`, like [`bun_paths::ancestors`].
+    fn ancestors(&self) -> impl Iterator<Item = &ResolvedDir> {
+        core::iter::successors(Some(self), |dir| dir.parent.as_deref())
+    }
+
+    fn is_at_or_above_ancestor(&self) -> bool {
+        (self.ancestors().skip(1))
+            .any(|ancestor| strip_prefix(&ancestor.real_path, &self.real_path).is_some())
+    }
+}
+
+/// A directory whose path below the root has a symlink in it.
+struct SymlinkedScanEntry {
+    dir: Rc<ResolvedDir>,
+    kind: SymlinkedScanEntryKind,
+}
+
+enum SymlinkedScanEntryKind {
+    Directory,
+    Symlink,
+    /// A `Symlink` whose target [`ResolvedDir::is_at_or_above_ancestor`].
+    SymlinkToAncestor {
+        target_key: Vec<u8>,
+    },
+    /// A symlink inside a symlinked directory.
+    NestedSymlink,
 }
 
 // FIFO queue of scan entries (pop_front / push_back).
@@ -59,32 +111,33 @@ pub(crate) enum ScanError {
 bun_core::oom_from_alloc!(ScanError);
 
 impl DirEntryIterator for Scanner<'_> {
-    fn next<R: EntryKindResolver>(&mut self, rfs: &R, entry: &fs::Entry) {
-        Scanner::next(self, rfs, entry)
+    fn next(&mut self, entry: &fs::Entry) {
+        Scanner::next(self, entry)
     }
 }
 
 impl<'a> Scanner<'a> {
-    pub(crate) fn init(
-        transpiler: &'a Transpiler,
-        initial_results_capacity: usize,
-    ) -> Result<Scanner<'a>, AllocError> {
+    pub(crate) fn init(transpiler: &'a Transpiler, initial_results_capacity: usize) -> Scanner<'a> {
         let results = Vec::with_capacity(initial_results_capacity);
-        Ok(Scanner {
+        Scanner {
             exclusion_names: &[],
             filter_names: &[],
             path_ignore_patterns: &[],
             dirs_to_scan: Fifo::new(),
             options: &transpiler.options,
-            fs: transpiler.resolver.fs(),
             test_files: results,
             has_iterated: false,
             search_count: 0,
             current_dir: None,
-        })
+            root_path: Path::new(),
+            resolved_root: None,
+            symlinked_dirs_to_scan: BTreeMap::new(),
+            current_symlinked_dir: None,
+            dirs_in_cycles: StringSet::new(),
+            scanned_target_keys: StringSet::new(),
+        }
     }
 
-    /// Not from `next`: it runs under `read_dir_with_name`'s `&mut RealFS`.
     #[inline]
     pub(crate) fn fs(&self) -> &'static FileSystem {
         FileSystem::get()
@@ -102,8 +155,8 @@ impl<'a> Scanner<'a> {
 
     /// Take the list of test files out of this scanner. Caller owns the returned
     /// allocation.
-    pub(crate) fn take_found_test_files(&mut self) -> Result<Box<[Interned]>, AllocError> {
-        Ok(core::mem::take(&mut self.test_files).into_boxed_slice())
+    pub(crate) fn take_found_test_files(&mut self) -> Box<[Interned]> {
+        core::mem::take(&mut self.test_files).into_boxed_slice()
     }
 
     #[optimize(size)]
@@ -118,6 +171,10 @@ impl<'a> Scanner<'a> {
             return Err(ScanError::DoesNotExist);
         }
         let path: &[u8] = &path;
+        self.root_path = Path::from(path);
+        self.resolved_root = None;
+        self.dirs_in_cycles = StringSet::new();
+        self.scanned_target_keys = StringSet::new();
 
         let root = self
             .read_dir_with_name(path, None)
@@ -164,7 +221,7 @@ impl<'a> Scanner<'a> {
                     a.base_lowercase().cmp(b.base_lowercase())
                 });
                 for entry in entries {
-                    self.next(&self.fs().fs, entry);
+                    self.next(entry);
                 }
             }
         }
@@ -177,28 +234,133 @@ impl<'a> Scanner<'a> {
                 Some(parent) => (parent.fd, entry.name.slice()),
                 None => (Fd::cwd(), &path2),
             };
-            #[cfg(not(windows))]
-            let opened = bun_sys::open_dir_at(parent, rel_path);
-            #[cfg(windows)]
-            let opened = bun_sys::open_dir_no_renaming_or_deleting_windows(parent, rel_path);
+            let opened = open_dir(parent, rel_path);
             // Dropping `entry` releases the parent fd once its last child is opened.
             drop(entry);
-            let Ok(child_fd) = opened else {
+            if let Ok(dir) = opened {
+                self.scan_dir(dir, &path2)?;
+            }
+        }
+
+        while let Some(((_, dir_path), entry)) = self.symlinked_dirs_to_scan.pop_first() {
+            if self.reenters_cycle(&entry) {
                 continue;
-            };
-            let child_dir = Rc::new(Dir::from_fd(child_fd));
-            let path2 = self
-                .fs()
-                .dirname_store
-                .append_slice(&path2)
-                .map_err(|_| ScanError::OutOfMemory)?;
-            self.current_dir = Some(Rc::clone(&child_dir));
-            let result = self.read_dir_with_name(path2, Some(child_dir.fd));
-            self.current_dir = None;
-            result.map_err(|_| ScanError::OutOfMemory)?;
+            }
+            if let SymlinkedScanEntryKind::SymlinkToAncestor { target_key } = &entry.kind {
+                self.scanned_target_keys.insert(target_key);
+            }
+            if let Ok(dir) = open_dir(Fd::cwd(), &dir_path) {
+                self.current_symlinked_dir = Some(entry.dir);
+                let result = self.scan_dir(dir, &dir_path);
+                self.current_symlinked_dir = None;
+                result?;
+            }
         }
 
         Ok(())
+    }
+
+    fn scan_dir(&mut self, dir: Dir, path: &[u8]) -> Result<(), ScanError> {
+        let path = self
+            .fs()
+            .dirname_store
+            .append_slice(path)
+            .map_err(|_| ScanError::OutOfMemory)?;
+        let dir = Rc::new(dir);
+        self.current_dir = Some(Rc::clone(&dir));
+        let result = self.read_dir_with_name(path, Some(dir.fd));
+        self.current_dir = None;
+        result.map(drop).map_err(|_| ScanError::OutOfMemory)
+    }
+
+    /// `symlink_target` is empty unless `dir_path` is a symlink.
+    #[cold]
+    fn enqueue_symlinked_dir(&mut self, dir_path: &[u8], symlink_target: &[u8]) {
+        let entry = if let Some(parent) = &self.current_symlinked_dir {
+            let entry = if symlink_target.is_empty() {
+                SymlinkedScanEntry {
+                    dir: parent.child_named(basename(dir_path)),
+                    kind: SymlinkedScanEntryKind::Directory,
+                }
+            } else {
+                SymlinkedScanEntry {
+                    dir: parent.child_at(symlink_target),
+                    kind: SymlinkedScanEntryKind::NestedSymlink,
+                }
+            };
+            if let Some(cycle_start) =
+                (parent.ancestors()).position(|ancestor| ancestor.real_path == entry.dir.real_path)
+            {
+                for dir in parent.ancestors().take(cycle_start + 1) {
+                    self.dirs_in_cycles.insert(&dir.real_path);
+                }
+                return;
+            }
+            entry
+        } else {
+            let parent = self.resolve_from_root(dirname_or_root(dir_path));
+            let dir = parent.child_at(symlink_target);
+            let kind = if dir.is_at_or_above_ancestor() {
+                SymlinkedScanEntryKind::SymlinkToAncestor {
+                    target_key: self.target_key(dir_path, symlink_target),
+                }
+            } else {
+                SymlinkedScanEntryKind::Symlink
+            };
+            SymlinkedScanEntry { dir, kind }
+        };
+        self.symlinked_dirs_to_scan
+            .insert((dir_path.len(), dir_path.into()), entry);
+    }
+
+    /// `dir_path` has no symlink in it below the root.
+    fn resolve_from_root(&mut self, dir_path: &[u8]) -> Rc<ResolvedDir> {
+        let root = self.resolved_root.get_or_insert_with(|| {
+            let mut buf = bun_paths::path_buffer_pool::get();
+            let real_path = open_dir(Fd::cwd(), &self.root_path)
+                .and_then(|root| bun_sys::get_fd_path(root.fd, &mut buf))
+                .map_or(self.root_path.as_bytes(), |real_path| real_path);
+            Rc::new(ResolvedDir {
+                real_path: real_path.into(),
+                parent: None,
+            })
+        });
+        components(strip_prefix(dir_path, &self.root_path).unwrap_or_default())
+            .fold(Rc::clone(root), |dir, name| dir.child_named(name))
+    }
+
+    /// Equal for symlinks to one target below which every filter matches the same files.
+    fn target_key(&self, symlink_path: &[u8], symlink_target: &[u8]) -> Vec<u8> {
+        let mut rel_path = Path::relative(self.top_level_dir(), symlink_path);
+        rel_path.push_trailing_sep();
+        let mut key = symlink_target.to_vec();
+        for filter_name in self.filter_names {
+            let matched_len = if strings::index_of(&rel_path, filter_name).is_some() {
+                filter_name.len()
+            } else {
+                (1..filter_name.len())
+                    .rfind(|&len| strings::ends_with(&rel_path, &filter_name[..len]))
+                    .unwrap_or(0)
+            };
+            key.extend_from_slice(&matched_len.to_ne_bytes());
+        }
+        key
+    }
+
+    /// The ancestor check alone leaves n! paths through n directories that symlink to each other.
+    fn reenters_cycle(&self, entry: &SymlinkedScanEntry) -> bool {
+        let is_in_cycle = |dir: &ResolvedDir| self.dirs_in_cycles.contains(&dir.real_path);
+        is_in_cycle(&entry.dir)
+            && match &entry.kind {
+                SymlinkedScanEntryKind::Directory | SymlinkedScanEntryKind::Symlink => false,
+                SymlinkedScanEntryKind::SymlinkToAncestor { target_key } => {
+                    self.scanned_target_keys.contains(target_key)
+                }
+                SymlinkedScanEntryKind::NestedSymlink => {
+                    entry.dir.parent.as_deref().is_some_and(is_in_cycle)
+                        || entry.dir.is_at_or_above_ancestor()
+                }
+            }
     }
 
     /// `handle` stays owned by the caller; the resolver caches the listing but not the fd.
@@ -208,9 +370,8 @@ impl<'a> Scanner<'a> {
         name: &[u8],
         handle: Option<Fd>,
     ) -> crate::Result<&'static EntriesOption> {
-        let fs_ptr = self.fs;
-        // SAFETY: borrows only the `fs` field; re-entrant access is serialised by `RealFS.entries_mutex`.
-        unsafe { &mut (*fs_ptr).fs }
+        self.fs()
+            .fs
             .read_directory_with_iterator(name, handle, 0, false, self)
             .map_err(Into::into)
     }
@@ -297,12 +458,12 @@ impl<'a> Scanner<'a> {
             && !self.matches_path_ignore_pattern(name)
     }
 
-    fn next<R: EntryKindResolver>(&mut self, rfs: &R, entry: &fs::Entry) {
+    fn next(&mut self, entry: &fs::Entry) {
         let name = entry.base_lowercase();
         self.has_iterated = true;
-        match entry.kind(rfs, false) {
+        match entry.kind(&self.fs().fs, false) {
             fs::EntryKind::Dir => {
-                if (!name.is_empty() && name[0] == b'.') || name == b"node_modules" {
+                if name.first() == Some(&b'.') || name == b"node_modules" {
                     return;
                 }
 
@@ -323,6 +484,12 @@ impl<'a> Scanner<'a> {
                 }
 
                 self.search_count += 1;
+
+                let symlink_target = entry.symlink(&self.fs().fs, false);
+                if !symlink_target.is_empty() || self.current_symlinked_dir.is_some() {
+                    self.enqueue_symlinked_dir(&dir_path, symlink_target);
+                    return;
+                }
 
                 self.dirs_to_scan.push_back(ScanEntry {
                     relative_dir: self.current_dir.clone(),
@@ -366,6 +533,14 @@ impl<'a> Scanner<'a> {
             fs::EntryKind::Dangling => {}
         }
     }
+}
+
+fn open_dir(parent: Fd, path: &[u8]) -> bun_sys::Result<Dir> {
+    #[cfg(not(windows))]
+    let opened = bun_sys::open_dir_at(parent, path);
+    #[cfg(windows)]
+    let opened = bun_sys::open_dir_no_renaming_or_deleting_windows(parent, path);
+    opened.map(Dir::from_fd)
 }
 
 pub(crate) const TEST_NAME_SUFFIXES: [&[u8]; 4] = [b".test", b"_test", b".spec", b"_spec"];

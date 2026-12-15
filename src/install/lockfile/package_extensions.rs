@@ -3,7 +3,6 @@
 
 use std::io::Write as _;
 
-use bun_alloc::AllocError;
 use bun_ast::Expr;
 use bun_collections::index_sort;
 use bun_core::fmt::format_json_string_utf8;
@@ -14,7 +13,7 @@ use crate::dependency::{self, Behavior, TagExt as _, VersionTag};
 use crate::lockfile_real::override_selector::parse_package_segment;
 use crate::lockfile_real::package::{Package, PackageColumns as _};
 use crate::lockfile_real::{DependencySlice, Lockfile, PackageIDSlice};
-use crate::resolution_real::Tag as ResolutionTag;
+use crate::resolution_real::{Kind as ResolutionKind, Tag as ResolutionTag};
 use crate::{Dependency, DependencyID, PackageID, PackageNameHash, invalid_package_id};
 
 #[derive(Default)]
@@ -97,9 +96,7 @@ impl Rule {
         let Ok(selector) = parse_package_segment(key) else {
             return Err("expected \"name\" or \"name@range\"");
         };
-        if !selector.range.is_empty()
-            && semver_range(selector.range).is_none_or(|range| range.is_empty())
-        {
+        if !selector.range.is_empty() && semver_range(selector.range).is_empty() {
             return Err("expected a semver range after the \"@\"");
         }
         if !value.is_object() {
@@ -167,8 +164,7 @@ impl Rule {
 /// Matches prereleases too, like yarn. An empty range matches every version.
 fn range_matches(range: &[u8], version: semver::Version, version_buf: &[u8]) -> bool {
     range.is_empty()
-        || semver_range(range)
-            .is_some_and(|group| group.satisfies_including_prerelease(version, range, version_buf))
+        || semver_range(range).satisfies_including_prerelease(version, range, version_buf)
 }
 
 /// Returns true if an extension with the key `key` applies to `name` at `version`.
@@ -188,8 +184,8 @@ pub(crate) fn rule_problem(key: &[u8], value: &Expr) -> Option<&'static str> {
     Rule::parse(key, value, &bun_alloc::Arena::new()).err()
 }
 
-fn semver_range(range: &[u8]) -> Option<semver::query::Group> {
-    semver::query::parse_including_prerelease(range, SlicedString::init(range, range)).ok()
+fn semver_range(range: &[u8]) -> semver::query::Group {
+    semver::query::parse_including_prerelease(range, SlicedString::init(range, range))
 }
 
 fn is_supported_specifier(literal: &[u8]) -> bool {
@@ -391,17 +387,13 @@ impl Lockfile {
         Builder::string_hash(&crate::dedupe::label(self, id))
     }
 
-    fn package_extension_row(
-        &mut self,
-        wanted: &Wanted<'_>,
-        log: &bun_ast::Log,
-    ) -> Result<Dependency, AllocError> {
+    fn package_extension_row(&mut self, wanted: &Wanted<'_>, log: &bun_ast::Log) -> Dependency {
         let edge = wanted.edge;
         let mut string_buf = self.string_buf();
-        let name = string_buf.append_with_hash(&edge.name, edge.name_hash)?;
-        let literal = string_buf.append(&edge.literal)?;
+        let name = string_buf.append_with_hash(&edge.name, edge.name_hash);
+        let literal = string_buf.append(&edge.literal);
         let sliced = literal.sliced(self.buffers.string_bytes.as_slice());
-        Ok(Dependency {
+        Dependency {
             name,
             name_hash: edge.name_hash,
             behavior: wanted.behavior,
@@ -415,7 +407,7 @@ impl Lockfile {
                 None,
             )
             .unwrap_or_default(),
-        })
+        }
     }
 
     /// Appends what's applied now to `now`, and the dependencies that need resolving to
@@ -428,23 +420,23 @@ impl Lockfile {
         id: PackageID,
         now: &mut Vec<Applied>,
         unresolved: &mut Vec<DependencyID>,
-    ) -> Result<bool, AllocError> {
+    ) -> bool {
         let resolution = self.packages.items_resolution()[id as usize];
-        if resolution.tag != ResolutionTag::Npm {
-            return Ok(false);
-        }
+        let ResolutionKind::Npm(npm) = resolution.kind() else {
+            return false;
+        };
         let mut wanted = Wanted::of(
             rules,
             self.packages.items_name_hash()[id as usize],
-            resolution.npm().version,
+            npm.version,
             self.buffers.string_bytes.as_slice(),
         );
         if wanted.is_empty() && applied.is_empty() {
-            return Ok(false);
+            return false;
         }
         let package = self.package_extension_key(id);
         if wanted.is_empty() && !applied.iter().any(|applied| applied.0 == package) {
-            return Ok(false);
+            return false;
         }
         let was = |name_hash, kind| applied.contains(&Applied(package, name_hash, kind));
 
@@ -470,7 +462,7 @@ impl Lockfile {
                     continue;
                 };
                 if !rule.is_row(&row, self.buffers.string_bytes.as_slice()) {
-                    row = self.package_extension_row(rule, log)?;
+                    row = self.package_extension_row(rule, log);
                     resolved = invalid_package_id;
                     changed = true;
                 }
@@ -500,13 +492,13 @@ impl Lockfile {
             {
                 continue;
             }
-            let row = self.package_extension_row(rule, log)?;
+            let row = self.package_extension_row(rule, log);
             now.push(Applied(package, row.name_hash, Kind::of(row.behavior)));
             rows.push((row, invalid_package_id));
             changed = true;
         }
         if !changed {
-            return Ok(false);
+            return false;
         }
 
         // The rows are rewritten at the end of the buffer. `clean_with_logger` drops the old ones.
@@ -531,7 +523,7 @@ impl Lockfile {
         }
         self.packages.items_dependencies_mut()[id as usize] = DependencySlice::new(off, len);
         self.packages.items_resolutions_mut()[id as usize] = PackageIDSlice::new(off, len);
-        Ok(true)
+        true
     }
 
     /// For a migration that added the rows itself.
@@ -562,13 +554,12 @@ impl Lockfile {
         &mut self,
         log: &bun_ast::Log,
         added: &[(PackageID, PackageNameHash, Kind)],
-    ) -> Result<(), AllocError> {
+    ) {
         let rules = core::mem::take(&mut self.package_extensions.rules);
-        let result = added.iter().try_for_each(|&(id, name_hash, kind)| {
-            self.record_migrated_package_extension(&rules, log, id, name_hash, kind)
-        });
+        for &(id, name_hash, kind) in added {
+            self.record_migrated_package_extension(&rules, log, id, name_hash, kind);
+        }
         self.package_extensions.rules = rules;
-        result
     }
 
     fn record_migrated_package_extension(
@@ -578,7 +569,7 @@ impl Lockfile {
         id: PackageID,
         name_hash: PackageNameHash,
         kind: Kind,
-    ) -> Result<(), AllocError> {
+    ) {
         let wanted = Wanted::of(
             rules,
             self.packages.items_name_hash()[id as usize],
@@ -594,47 +585,43 @@ impl Lockfile {
             .iter()
             .find(|wanted| wanted.edge.name_hash == name_hash && Kind::of(wanted.behavior) == kind);
         let (Some(wanted), Some(at)) = (wanted, at) else {
-            return Ok(());
+            return;
         };
-        let version = self.package_extension_row(wanted, log)?.version;
+        let version = self.package_extension_row(wanted, log).version;
         // Leave the dependency alone if an override resolved it outside the extension's range.
         let buf = self.buffers.string_bytes.as_slice();
         let resolved =
             (self.packages.items_resolution()).get(self.buffers.resolutions[at] as usize);
         let is_in_range = version.try_npm().is_some_and(|range| {
             resolved.is_none_or(|resolved| {
-                resolved.tag == ResolutionTag::Npm
-                    && (range.version).satisfies(resolved.npm().version, buf, buf)
+                let ResolutionKind::Npm(npm) = resolved.kind() else {
+                    return false;
+                };
+                (range.version).satisfies(npm.version, buf, buf)
             })
         });
         if !is_in_range || (resolved.is_none() && kind == Kind::Dependency) {
-            return Ok(());
+            return;
         }
         self.buffers.dependencies[at].version = version;
         let package = self.package_extension_key(id);
         self.package_extensions
             .record(Applied(package, name_hash, kind));
-        Ok(())
     }
 
     /// For a package that `Package::from_npm` just made. Returns it with its new rows.
     #[cold]
     #[inline(never)]
-    pub(crate) fn extend_new_package(
-        &mut self,
-        log: &bun_ast::Log,
-        id: PackageID,
-    ) -> Result<Package, AllocError> {
+    pub(crate) fn extend_new_package(&mut self, log: &bun_ast::Log, id: PackageID) -> Package {
         let rules = core::mem::take(&mut self.package_extensions.rules);
         let mut now = Vec::new();
         // The caller walks every row of a new package.
-        let extended = self.extend_package(&rules, &[], log, id, &mut now, &mut Vec::new());
+        self.extend_package(&rules, &[], log, id, &mut now, &mut Vec::new());
         self.package_extensions.rules = rules;
-        extended?;
         for applied in now {
             self.package_extensions.record(applied);
         }
-        Ok(*self.packages.get(id as usize))
+        *self.packages.get(id as usize)
     }
 
     /// Applies the rules to a lockfile loaded from disk. If anything changed, returns the rows to
@@ -644,13 +631,13 @@ impl Lockfile {
     pub(crate) fn reconcile_package_extensions(
         &mut self,
         log: &bun_ast::Log,
-    ) -> Result<Option<(Vec<DependencyID>, Vec<(u64, PackageNameHash)>)>, AllocError> {
+    ) -> Option<(Vec<DependencyID>, Vec<(u64, PackageNameHash)>)> {
         let PackageExtensions { rules, applied } = core::mem::take(&mut self.package_extensions);
         let mut now = Vec::with_capacity(applied.len());
         let mut unresolved = Vec::new();
         let mut changed = false;
         for id in 0..self.packages.len() as PackageID {
-            changed |= self.extend_package(&rules, &applied, log, id, &mut now, &mut unresolved)?;
+            changed |= self.extend_package(&rules, &applied, log, id, &mut now, &mut unresolved);
         }
         // If there are fewer, a record belonged to a package that's no longer in the lockfile.
         changed |= now.len() != applied.len();
@@ -662,7 +649,7 @@ impl Lockfile {
             rules,
             applied: now,
         };
-        Ok(changed.then_some((unresolved, removed)))
+        changed.then_some((unresolved, removed))
     }
 
     /// For `clean_with_logger`: keeps the records of the packages that are still in the lockfile.

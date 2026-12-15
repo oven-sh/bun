@@ -4,6 +4,8 @@
 //! `Arguments::loadConfig`
 //! without a tier-6 dependency or fn-pointer hook.
 
+#![forbid(unsafe_code)]
+
 pub mod arguments;
 pub mod bunfig;
 pub mod error;

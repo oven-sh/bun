@@ -5,14 +5,13 @@
 //! `StoreSlice<T>` / `StoreStr` here. A future refactor could thread a
 //! crate-wide `'bump` and rewrite these to `&'bump [T]` / `&'bump mut [T]`.
 
+#![forbid(unsafe_code)]
 #![feature(adt_const_params)]
 
 pub mod error;
 pub mod function_identities;
 pub use error::Error;
 pub use error::Result as CrateResult;
-
-pub enum LinkedSignatures {}
 
 // ─── module layout (see docs/REFACTOR_BUN_AST.md) ───────────────────────────
 pub mod parser;
@@ -33,7 +32,7 @@ pub mod visit;
 pub use lower::import_meta_glob::*;
 pub use p::P;
 pub use parse::parse_entry::{
-    CacheLookup, Options as ParserOptions, ParsedForCache, Parser, TranspilerCache,
+    CacheLookup, Host, Options as ParserOptions, ParsedForCache, Parser, TranspilerCache,
 };
 
 // The part of macros that needs no JSC. The rest is in `bun_js_parser_jsc::Macro`.
@@ -47,78 +46,6 @@ pub mod Macro {
     #[inline]
     pub fn is_macro_path(str_: &[u8]) -> bool {
         str_.starts_with(NAMESPACE_WITH_COLON)
-    }
-
-    #[derive(Clone, Copy)]
-    pub struct MacroContext<'a> {
-        /// A `bun_bundler::Transpiler`, which this crate cannot name.
-        transpiler: *mut (),
-        /// Where the resolver of `transpiler` reports to while it looks for the macro.
-        pub resolver_log: &'a bun_ast::Log,
-        /// A structured clone, for every call.
-        pub last_argument: Option<&'a [u8]>,
-    }
-
-    // Defined in `bun_js_parser_jsc::Macro`.
-    bun_core::declare_linked! {
-        fn __bun_macro_context_call(
-            ctx: MacroContext<'_>,
-            arena: &bun_alloc::Arena,
-            import_record_path: &[u8],
-            source_dir: &[u8],
-            log: &bun_ast::Log,
-            source: &bun_ast::Source,
-            import_range: bun_ast::Range,
-            caller: bun_ast::Expr,
-            function_name: &[u8],
-        ) -> Result<bun_ast::Expr, crate::Error>;
-    }
-
-    impl<'a> MacroContext<'a> {
-        /// # Safety
-        /// `transpiler` is a `bun_bundler::Transpiler` that is live for `'a`, and nothing else
-        /// uses its resolver, or writes to its options, at the time the parser calls a macro.
-        pub unsafe fn new(
-            transpiler: *mut (),
-            resolver_log: &'a bun_ast::Log,
-            last_argument: Option<&'a [u8]>,
-        ) -> Self {
-            Self {
-                transpiler,
-                resolver_log,
-                last_argument,
-            }
-        }
-
-        pub fn transpiler(self) -> *mut () {
-            self.transpiler
-        }
-
-        /// The strings of the result are in `arena`.
-        #[inline]
-        pub(crate) fn call(
-            self,
-            arena: &bun_alloc::Arena,
-            import_record_path: &[u8],
-            source_dir: &[u8],
-            log: &bun_ast::Log,
-            source: &bun_ast::Source,
-            import_range: bun_ast::Range,
-            caller: bun_ast::Expr,
-            function_name: &[u8],
-        ) -> Result<bun_ast::Expr, crate::Error> {
-            __bun_macro_context_call(
-                self,
-                arena,
-                import_record_path,
-                source_dir,
-                log,
-                source,
-                import_range,
-                caller,
-                function_name,
-            )
-        }
     }
 
     /// Matches `bun_resolver::package_json::MacroMap`.
@@ -550,21 +477,16 @@ pub mod defines {
             crate::defines_table::lookup_pure_global_identifier(name).map(|v| v.value())
         }
 
-        pub fn insert_from_iterator<'a, I>(&mut self, iter: I) -> Result<(), bun_alloc::AllocError>
+        pub fn insert_from_iterator<'a, I>(&mut self, iter: I)
         where
             I: Iterator<Item = (&'a [u8], &'a DefineData)>,
         {
             for (key, value) in iter {
-                self.insert(key, value.clone())?;
+                self.insert(key, value.clone());
             }
-            Ok(())
         }
 
-        pub fn insert(
-            &mut self,
-            key: &[u8],
-            value: DefineData,
-        ) -> Result<(), bun_alloc::AllocError> {
+        pub fn insert(&mut self, key: &[u8], value: DefineData) {
             // If it has a dot, then it's a DotDefine. e.g. process.env.NODE_ENV
             if let Some(last_dot) = strings::last_index_of_char(key, b'.') {
                 let tail = &key[last_dot + 1..key.len()];
@@ -581,11 +503,11 @@ pub mod defines {
                     for part in existing.iter_mut() {
                         if are_parts_equal(&part.parts, &parts) {
                             part.data = DefineData::merge(&part.data, value);
-                            return Ok(());
+                            return;
                         }
                     }
                     existing.push(DotDefine { data: value, parts });
-                    return Ok(());
+                    return;
                 }
 
                 self.dots
@@ -594,7 +516,6 @@ pub mod defines {
                 // e.g. IS_BROWSER
                 self.identifiers.put_assume_capacity(key, value);
             }
-            Ok(())
         }
     }
 

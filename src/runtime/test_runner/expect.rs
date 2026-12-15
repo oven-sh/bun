@@ -858,7 +858,7 @@ impl Expect {
             indent,
             flavor,
         };
-        runner.with_snapshots(|snapshots| snapshots.add_inline_snapshot_to_write(buntest.file, to_write))?;
+        runner.with_snapshots(|snapshots| snapshots.add_inline_snapshot_to_write(buntest.file, to_write));
         m.pass()
     }
 
@@ -1255,23 +1255,21 @@ impl Expect {
         if let Some(promise) = returned.as_any_promise() {
             let vm = global_this.vm();
             promise.set_handled(vm);
-            if promise.status() == js_promise::Status::Pending {
-                return Err(Pass::wait_for(global_this, promise));
-            }
+            let is_rejected = match promise.status() {
+                js_promise::Status::Pending => return Err(Pass::wait_for(global_this, promise)),
+                js_promise::Status::Fulfilled => false,
+                js_promise::Status::Rejected => true,
+            };
 
             result = promise.result(vm);
             result.ensure_still_alive();
             debug_assert!(!result.is_empty());
-            match promise.status() {
-                js_promise::Status::Pending => unreachable!(),
-                js_promise::Status::Fulfilled => {}
-                js_promise::Status::Rejected => {
-                    bun_test::print_error(VirtualMachine::get(), global_this, result, None);
-                    return Err(global_this.throw(format_args!(
-                        "Matcher `{}` returned a promise that rejected",
-                        matcher_name,
-                    )));
-                }
+            if is_rejected {
+                bun_test::print_error(VirtualMachine::get(), global_this, result, None);
+                return Err(global_this.throw(format_args!(
+                    "Matcher `{}` returned a promise that rejected",
+                    matcher_name,
+                )));
             }
         }
 
@@ -1280,11 +1278,11 @@ impl Expect {
 
         // Parse and validate the custom matcher result, which should conform to: { pass: boolean, message?: () => string }
         let is_valid = 'valid: {
-            if result.is_object() {
+            if let Some(object) = result.get_object() {
                 if let Some(pass_value) = result.get(global_this, "pass")? {
                     pass = pass_value.to_boolean();
 
-                    if let Some(message_value) = result.fast_get(global_this, bun_jsc::BuiltinName::Message)? {
+                    if let Some(message_value) = object.fast_get(global_this, bun_jsc::BuiltinName::Message)? {
                         if !message_value.is_string() && !message_value.is_callable() {
                             break 'valid false;
                         }
@@ -1524,31 +1522,29 @@ impl ExpectStatic {
     }
 
     pub(crate) fn get_resolves_to<'a>(&self, heap: &JsHeap<'a>) -> bindgen::Result<'a, JsWrapper<'a, Self>> {
-        let mut flags = self.flags;
-        if flags.promise() != Promise::None {
-            return Err(Self::async_chaining_error(heap, flags, "resolvesTo"));
-        }
-        flags.set_promise(Promise::Resolves);
-        Ok(ExpectStatic { flags }.into_js(heap))
+        self.chain_async(heap, Promise::Resolves, "resolvesTo")
     }
 
     pub(crate) fn get_rejects_to<'a>(&self, heap: &JsHeap<'a>) -> bindgen::Result<'a, JsWrapper<'a, Self>> {
-        let mut flags = self.flags;
-        if flags.promise() != Promise::None {
-            return Err(Self::async_chaining_error(heap, flags, "rejectsTo"));
-        }
-        flags.set_promise(Promise::Rejects);
-        Ok(ExpectStatic { flags }.into_js(heap))
+        self.chain_async(heap, Promise::Rejects, "rejectsTo")
     }
 
-    #[cold]
-    fn async_chaining_error<'a>(heap: &JsHeap<'a>, flags: Flags, name: &str) -> bindgen::Error<'a> {
-        let str = match flags.promise() {
+    fn chain_async<'a>(
+        &self,
+        heap: &JsHeap<'a>,
+        promise: Promise,
+        name: &str,
+    ) -> bindgen::Result<'a, JsWrapper<'a, Self>> {
+        let mut flags = self.flags;
+        let called = match flags.promise() {
+            Promise::None => {
+                flags.set_promise(promise);
+                return Ok(ExpectStatic { flags }.into_js(heap));
+            }
             Promise::Resolves => "resolvesTo",
             Promise::Rejects => "rejectsTo",
-            _ => unreachable!(),
         };
-        heap.error(format_args!("expect.{name}: already called expect.{str} on this chain"))
+        Err(heap.error(format_args!("expect.{name}: already called expect.{called} on this chain")))
     }
 
     pub(crate) fn anything(&self, cx: &mut JsScope<'_>) -> JSValue {
@@ -2020,6 +2016,26 @@ impl ExpectMatcherContext {
 
 const NO_VISUAL_DIFFERENCE: &[u8] = b"Compared values have no visual difference.";
 
+/// What `getType` in @jest/get-type returns.
+#[derive(Clone, Copy, PartialEq, Eq, strum::IntoStaticStr)]
+#[strum(serialize_all = "lowercase")]
+enum JestType {
+    Undefined,
+    Null,
+    Array,
+    Boolean,
+    Function,
+    Number,
+    String,
+    BigInt,
+    Symbol,
+    RegExp,
+    Map,
+    Set,
+    Date,
+    Object,
+}
+
 #[derive(Clone, Copy)]
 enum HintColor {
     Dim,
@@ -2121,26 +2137,26 @@ impl ExpectMatcherUtils {
         value: JSValue,
         color_or_null: Option<&'static str>,
     ) -> JsResult<JSValue> {
-        let mut mutable_string = bun_core::MutableString::init_2048()?;
+        let mut mutable_string = bun_core::MutableString::init_2048();
 
         if let Some(color) = color_or_null {
             if Output::enable_ansi_colors_stderr() {
-                let _ = mutable_string.write_all(color.as_bytes());
+                mutable_string.write_all(color.as_bytes());
             }
         }
 
         if value.is_error() {
             // Like Jest, print `[Error: message]` without the source frame and stack.
-            let _ = mutable_string.write_all(b"[");
-            let _ = mutable_string.write_all(value.to_bun_string(global_this)?.to_utf8().slice());
-            let _ = mutable_string.write_all(b"]");
+            mutable_string.write_all(b"[");
+            mutable_string.write_all(value.to_bun_string(global_this)?.to_utf8().slice());
+            mutable_string.write_all(b"]");
         } else {
             make_formatter(global_this).format_value::<false>(value, &mut mutable_string)?;
         }
 
         if color_or_null.is_some() {
             if Output::enable_ansi_colors_stderr() {
-                let _ = mutable_string.write_all(bun_core::pretty_fmt!("<r>", true).as_bytes());
+                mutable_string.write_all(bun_core::pretty_fmt!("<r>", true).as_bytes());
             }
         }
 
@@ -2184,34 +2200,33 @@ impl ExpectMatcherUtils {
         Self::color_text(cx.global(), texts, HintColor::Received)
     }
 
-    /// Mirrors `getType` in @jest/get-type.
     #[optimize(size)]
-    fn type_name(value: JSValue) -> &'static str {
+    fn jest_type(value: JSValue) -> JestType {
         if value.is_undefined() {
-            "undefined"
+            JestType::Undefined
         } else if value.is_null() {
-            "null"
+            JestType::Null
         } else if value.is_array() {
-            "array"
+            JestType::Array
         } else if value.is_boolean() {
-            "boolean"
+            JestType::Boolean
         } else if value.is_callable() {
-            "function"
+            JestType::Function
         } else if value.is_number() {
-            "number"
+            JestType::Number
         } else if value.is_string_literal() {
-            "string"
+            JestType::String
         } else if value.is_big_int() {
-            "bigint"
+            JestType::BigInt
         } else if value.is_symbol() {
-            "symbol"
+            JestType::Symbol
         } else {
             match value.js_type() {
-                bun_jsc::JSType::RegExpObject => "regexp",
-                bun_jsc::JSType::Map => "map",
-                bun_jsc::JSType::Set => "set",
-                bun_jsc::JSType::JSDate => "date",
-                _ => "object",
+                bun_jsc::JSType::RegExpObject => JestType::RegExp,
+                bun_jsc::JSType::Map => JestType::Map,
+                bun_jsc::JSType::Set => JestType::Set,
+                bun_jsc::JSType::JSDate => JestType::Date,
+                _ => JestType::Object,
             }
         }
     }
@@ -2233,7 +2248,7 @@ impl ExpectMatcherUtils {
         let text = if value.is_undefined_or_null() {
             format!("{name} has value: {printed}")
         } else {
-            format!("{name} has type:  {}\n{name} has value: {printed}", Self::type_name(value))
+            format!("{name} has type:  {}\n{name} has value: {printed}", <&str>::from(Self::jest_type(value)))
         };
         bun_string_jsc::create_utf8_for_js(global_this, text.as_bytes())
     }
@@ -2257,17 +2272,17 @@ impl ExpectMatcherUtils {
         if Expect::is_asymmetric_matcher(expected) {
             return Ok(JSValue::NULL);
         }
-        let (expected_type, received_type) = (Self::type_name(expected), Self::type_name(received));
+        let (expected_type, received_type) = (Self::jest_type(expected), Self::jest_type(received));
         if expected_type != received_type {
             out.extend_from_slice(b"  Comparing two different types of values. Expected ");
-            HintColor::Expected.paint(&mut out, expected_type.as_bytes());
+            HintColor::Expected.paint(&mut out, <&str>::from(expected_type).as_bytes());
             out.extend_from_slice(b" but received ");
-            HintColor::Received.paint(&mut out, received_type.as_bytes());
+            HintColor::Received.paint(&mut out, <&str>::from(received_type).as_bytes());
             out.push(b'.');
             return bun_string_jsc::create_utf8_for_js(global_this, &out);
         }
 
-        if expected_type != "string" {
+        if expected_type != JestType::String {
             return Self::diff_text(global_this, &DiffFormatter::new(global_this, received, expected, false)?);
         }
         let (expected, received) = (expected.to_bun_string(global_this)?, received.to_bun_string(global_this)?);

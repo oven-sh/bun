@@ -9,6 +9,7 @@ use bstr::ByteSlice;
 use bun_boringssl::c as boring;
 use bun_collections::{HashMap, IdentityContext};
 use bun_core::String as BunString;
+use bun_core::bytes_at;
 use bun_core::{Mutex, ZStr, env_var};
 use bun_options_types::Format;
 use bun_paths::{MAX_PATH_BYTES, SEP};
@@ -75,9 +76,6 @@ enum Backing {
     /// mapping.
     Map(sys::Mmap),
 }
-
-// SAFETY: the buffer is plain bytes; ownership is unique to the entry map.
-unsafe impl Send for AlignedBlob {}
 
 /// Blobs displaced by an entry refresh. JSC providers hold raw spans into accepted blobs past the
 /// initial compile, so displaced blobs are retired (leaked), never freed — freeing is a UAF across
@@ -196,7 +194,7 @@ fn cache_key(filename: &[u8], system: ModuleSystem) -> u64 {
         boring::SHA256_Update(ctx.as_mut_ptr(), filename.as_ptr().cast(), filename.len());
         boring::SHA256_Final(out.as_mut_ptr(), ctx.as_mut_ptr());
     }
-    u64::from_le_bytes(out[..8].try_into().expect("8 bytes"))
+    u64::from_le_bytes(bytes_at(&out, 0))
 }
 
 /// Digest rendering for NODE_DEBUG_NATIVE=COMPILE_CACHE lines.
@@ -606,7 +604,7 @@ fn read_cache_file(state: &CacheState, key: u64, entry: &mut Entry, code: Option
             "[compile cache] reading cache from {}{}{} for {} {}...",
             state.dir.as_bstr(),
             SEP as char,
-            core::str::from_utf8(&basename).expect("hex"),
+            basename.as_bstr(),
             type_name(entry.system),
             display_name(&entry.filename, entry.system)
         );
@@ -672,9 +670,9 @@ fn read_cache_file(state: &CacheState, key: u64, entry: &mut Entry, code: Option
         }
     };
 
-    let magic = u32::from_le_bytes(bytes[0..4].try_into().expect("4 bytes"));
-    let code_size = u32::from_le_bytes(bytes[4..8].try_into().expect("4 bytes"));
-    let cache_size = u32::from_le_bytes(bytes[8..12].try_into().expect("4 bytes"));
+    let magic = u32::from_le_bytes(bytes_at(bytes, 0));
+    let code_size = u32::from_le_bytes(bytes_at(bytes, 4));
+    let cache_size = u32::from_le_bytes(bytes_at(bytes, 8));
     let code_hash: &[u8; HASH_SIZE] = bytes[12..12 + HASH_SIZE].try_into().expect("32 bytes");
     let cache_hash: &[u8; HASH_SIZE] = bytes[12 + HASH_SIZE..HEADER_SIZE]
         .try_into()
@@ -803,7 +801,9 @@ fn generate_bytecode(format: Format, code: &[u8], url: &[u8]) -> Option<Box<[u8]
     let (resp_tx, resp_rx) = mpsc::sync_channel(1);
     {
         let mut guard = WORKER.lock();
-        if guard.is_none() {
+        let tx = if let Some(tx) = &*guard {
+            tx
+        } else {
             let (tx, rx) = mpsc::channel::<GenJob>();
             let spawned = std::thread::Builder::new()
                 .name("BunCompileCache".to_string())
@@ -826,11 +826,10 @@ fn generate_bytecode(format: Format, code: &[u8], url: &[u8]) -> Option<Box<[u8]
                     }
                 });
             match spawned {
-                Ok(_) => *guard = Some(tx),
+                Ok(_) => guard.insert(tx),
                 Err(_) => return None,
             }
-        }
-        let tx = guard.as_ref().expect("set above");
+        };
         if tx
             .send(GenJob {
                 format,
@@ -983,7 +982,7 @@ fn write_persist_job_locked(
             "{}{}{}",
             state.dir.as_bstr(),
             SEP as char,
-            core::str::from_utf8(&basename).expect("hex")
+            basename.as_bstr()
         )
     } else {
         String::new()

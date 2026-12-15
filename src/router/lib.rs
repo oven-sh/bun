@@ -13,6 +13,7 @@ use core::cmp::Ordering;
 use std::borrow::Cow;
 
 use bun_collections::{ArrayHashMap, StringHashMap};
+use bun_core::UnwrapOrOom as _;
 use bun_core::{StringPointer, strings};
 use bun_paths::{self, MAX_PATH_BYTES, Path, SEP, SEP_STR};
 
@@ -35,8 +36,6 @@ use bun_resolver::DirInfo;
 use bun_resolver::DirInfoRef;
 use bun_resolver::fs as Fs;
 use bun_resolver::fs::FileSystem;
-
-type CoreError = crate::Error;
 
 use bun_collections::index_sort;
 use bun_ptr::Interned;
@@ -74,15 +73,15 @@ pub struct Router {
 }
 
 impl Router {
-    pub fn init(config: RouteConfig) -> Result<Router, CoreError> {
-        Ok(Router {
+    pub fn init(config: RouteConfig) -> Router {
+        Router {
             routes: Routes {
                 static_: StringHashMap::new(),
                 ..Routes::default()
             },
             loaded_routes: false,
             config,
-        })
+        }
     }
 
     pub fn get_entry_points(&self) -> &[&'static [u8]] {
@@ -101,14 +100,13 @@ impl Router {
         root_dir_info: &DirInfo,
         resolver: &mut R,
         base_dir: &[u8],
-    ) -> Result<(), CoreError> {
+    ) {
         if self.loaded_routes {
-            return Ok(());
+            return;
         }
         self.routes =
             RouteLoader::load_all(self.config.clone(), log, resolver, root_dir_info, base_dir);
         self.loaded_routes = true;
-        Ok(())
     }
 }
 
@@ -122,11 +120,10 @@ struct RouteIndexList {
 }
 
 impl RouteIndexList {
-    pub(crate) fn set_capacity(&mut self, cap: usize) -> Result<(), CoreError> {
+    pub(crate) fn set_capacity(&mut self, cap: usize) {
         self.route.reserve_exact(cap);
         self.name.reserve_exact(cap);
         self.filepath.reserve_exact(cap);
-        Ok(())
     }
     fn push(&mut self, route: Route) {
         self.route.push(route);
@@ -194,16 +191,16 @@ impl Routes {
 
         // Normalize trailing slash
         // "/foo/bar/index/" => "/foo/bar/index"
-        if !path.is_empty() && path[path.len() - 1] == b'/' {
-            path = &path[0..path.len() - 1];
+        if let [rest @ .., b'/'] = path {
+            path = rest;
             redirect = true;
         }
 
         // Normal case: "/foo/bar/index" => "/foo/bar"
         // Pathological: "/foo/bar/index/index/index/index/index/index" => "/foo/bar"
         // Extremely pathological: "/index/index/index/index/index/index/index" => "index"
-        while path.ends_with(b"/index") {
-            path = &path[0..path.len() - b"/index".len()];
+        while let Some(rest) = path.strip_suffix(b"/index") {
+            path = rest;
             redirect = true;
         }
 
@@ -213,8 +210,8 @@ impl Routes {
         }
 
         // one final time, trim trailing slash
-        while !path.is_empty() && path[path.len() - 1] == b'/' {
-            path = &path[0..path.len() - 1];
+        while let [rest @ .., b'/'] = path {
+            path = rest;
             redirect = true;
         }
 
@@ -412,9 +409,7 @@ impl<'a> RouteLoader<'a> {
         index_sort::sort_slice_unstable_by(&mut this.all_routes, sorter::sort_by_name_cmp);
 
         let mut route_list = RouteIndexList::default();
-        route_list
-            .set_capacity(this.all_routes.len())
-            .expect("unreachable");
+        route_list.set_capacity(this.all_routes.len());
 
         let mut dynamic_start: Option<usize> = None;
         let mut index_id: Option<usize> = None;
@@ -460,18 +455,18 @@ impl<'a> RouteLoader<'a> {
     ) {
         let fs = self.fs;
 
-        // Snapshot the cached `DirEntry`'s entries under `entries_mutex`:
+        // Snapshot the cached `DirEntry`'s entries under the `entries` lock:
         // another thread (e.g. the bundler's resolver) rewrites this map in place
         // under that lock, so iterating it live would walk freed buckets.
         let entries: Vec<&Fs::Entry> = {
-            let _entries_lock = fs.fs.entries_mutex.lock_guard();
-            match root_dir_info.get_entries_const() {
+            let mut entries_map = fs.fs.entries.lock();
+            match root_dir_info.get_cached_entries(&mut entries_map) {
                 Some(entries) => entries.data.values().copied().collect(),
                 None => return,
             }
         };
         // NOTE: the guard is dropped before this loop on purpose — the
-        // `read_dir_info_ignore_error` recursion below re-acquires `entries_mutex`.
+        // `read_dir_info_ignore_error` recursion below re-acquires the `entries` lock.
         'outer: for entry in entries {
             if entry.base()[0] == b'.' {
                 continue 'outer;
@@ -657,8 +652,8 @@ impl Route {
 
         name = &name[routes_dirname_len as usize..];
 
-        if name.ends_with(b"/index") {
-            name = &name[0..name.len() - 6];
+        if let Some(rest) = name.strip_suffix(b"/index") {
+            name = rest;
         }
 
         name = strings::trim_right(name, b"/");
@@ -680,13 +675,10 @@ impl Route {
             let name_len = name.len();
 
             let dirname_store = FileSystem::get().dirname_store();
-            let public_path: &'static [u8] =
-                dirname_store.append(public_path).expect("unreachable");
+            let public_path: &'static [u8] = dirname_store.append(public_path).unwrap_or_oom();
             let name: &'static [u8] = &public_path[name_offset..][0..name_len];
             let match_name: &'static [u8] = if has_uppercase {
-                dirname_store
-                    .append_lower_case(&name[1..])
-                    .expect("unreachable")
+                dirname_store.append_lower_case(&name[1..]).unwrap_or_oom()
             } else {
                 &name[1..]
             };
@@ -702,7 +694,7 @@ impl Route {
         let Ok(entry_abs_path) = entry.abs_path_or_try_fill(|| {
             let abs_path = entry.build_abs_path().ok_or(())?;
             let opened;
-            let fd = if let Some(cached) = entry.cache().fd.unwrap_valid() {
+            let fd = if let Some(cached) = entry.fd().unwrap_valid() {
                 cached
             } else {
                 match bun_sys::open_file_absolute_z(&abs_path, bun_sys::OpenFlags::READ_ONLY) {
@@ -745,7 +737,7 @@ impl Route {
                 FileSystem::get()
                     .dirname_store()
                     .append(_abs)
-                    .expect("unreachable"),
+                    .unwrap_or_oom(),
             ))
         }) else {
             return None;
@@ -754,7 +746,7 @@ impl Route {
             Cow::Borrowed(path) => path,
             Cow::Owned(path) => (FileSystem::get().dirname_store())
                 .append(&path)
-                .expect("unreachable"),
+                .unwrap_or_oom(),
         };
         let abs_path: AbsPath = Interned::from_static(abs_path);
 
@@ -1131,7 +1123,12 @@ pub mod pattern {
                             });
                         }
 
-                        let mut tag = Tag::Dynamic;
+                        enum Kind {
+                            Dynamic,
+                            CatchAll,
+                            OptionalCatchAll,
+                        }
+                        let mut kind = Kind::Dynamic;
 
                         let mut param = TinyPtr::default();
 
@@ -1146,7 +1143,7 @@ pub mod pattern {
                         match input[i as usize] {
                             b'/' | b']' => return Err(PatternParseError::MissingParamName),
                             b'[' => {
-                                tag = Tag::OptionalCatchAll;
+                                kind = Kind::OptionalCatchAll;
 
                                 if end < i + 4 {
                                     return Err(PatternParseError::InvalidOptionalCatchAllRoute);
@@ -1161,7 +1158,7 @@ pub mod pattern {
                                 param.set_offset(i);
                             }
                             b'.' => {
-                                tag = Tag::CatchAll;
+                                kind = Kind::CatchAll;
                                 i += 1;
 
                                 if end < i + 2 {
@@ -1194,24 +1191,23 @@ pub mod pattern {
 
                         i += 1;
 
-                        if matches!(tag, Tag::OptionalCatchAll) {
+                        if matches!(kind, Kind::OptionalCatchAll) {
                             if i > end || input[i as usize] != b']' {
                                 return Err(PatternParseError::PatternMissingClosingBracket);
                             }
                             i += 1;
                         }
 
-                        if (tag as u8) > (Tag::Dynamic as u8) && i <= end {
+                        if !matches!(kind, Kind::Dynamic) && i <= end {
                             return Err(PatternParseError::CatchAllMustBeAtTheEnd);
                         }
 
                         return Ok(Pattern {
                             len: (i + 1).min(end),
-                            value: match tag {
-                                Tag::Dynamic => Value::Dynamic(param),
-                                Tag::CatchAll => Value::CatchAll(param),
-                                Tag::OptionalCatchAll => Value::OptionalCatchAll(param),
-                                _ => unreachable!(),
+                            value: match kind {
+                                Kind::Dynamic => Value::Dynamic(param),
+                                Kind::CatchAll => Value::CatchAll(param),
+                                Kind::OptionalCatchAll => Value::OptionalCatchAll(param),
                             },
                         });
                     }

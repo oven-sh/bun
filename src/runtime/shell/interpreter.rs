@@ -29,7 +29,7 @@ use bun_collections::VecExt;
 use bun_event_loop::AnyTaskWithExtraContext::{AnyTaskWithExtraContext, MiniTask};
 use bun_event_loop::BoxedTask;
 use bun_jsc::bindgen::{JsLocal, JsPayload as _, JsScope, JsWrapper};
-use bun_jsc::{HasJsRef as _, JsCell, JsCellRefExt as _, JsRef};
+use bun_jsc::{HasJsRef as _, JsRef};
 use bun_ptr::{AliasableBox, RefPtr};
 use core::cell::{Cell, RefCell};
 use core::fmt;
@@ -260,8 +260,12 @@ pub enum StateKind {
     Subshell,
 }
 
-/// The shell promise's `reject` function and the error to call it with. Kept on the stack, where the GC sees it.
-pub(crate) type Rejection = (crate::jsc::JSValue, crate::jsc::JSValue);
+/// The global, the shell promise's `reject` function and the error to call it with. Kept on the stack, where the GC sees it.
+pub(crate) type Rejection<'a> = (
+    &'a crate::jsc::JSGlobalObject,
+    crate::jsc::JSValue,
+    crate::jsc::JSValue,
+);
 
 // ────────────────────────────────────────────────────────────────────────────
 // Interpreter
@@ -309,7 +313,6 @@ enum Host<'a> {
 /// Source of the values of `$N`.
 pub(crate) enum VarArgv {
     Vm {
-        event_loop: EventLoopHandle,
         /// Lazily-populated UTF-8 cache of a Worker's argv.
         args_utf8: Vec<bun_core::Utf8Bytes<'static>>,
     },
@@ -354,8 +357,11 @@ pub(crate) struct ShellInterpreter {
     /// Set by `finish`.
     exit_code: Cell<Option<ExitCode>>,
     /// The JS wrapper. Strong from `run_from_js` until `finish` has settled the promise.
-    pub(crate) this_value: JsCell<JsRef>,
+    pub(crate) this_value: JsRef,
     pub(crate) estimated_size_for_gc: usize,
+    /// The loader's case-insensitive lookup of `PATH`; `fill_env` compares case-sensitively. Mini event loop only.
+    #[cfg(windows)]
+    inherited_path: Cell<Option<&'static [u8]>>,
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -417,8 +423,7 @@ impl Interpreter<'_> {
             *out_lex_result = Some(lex_result);
             return Err(ParseError::Lex.into());
         }
-        *out_parser = Some(Parser::new(arena, lex_result));
-        Ok(out_parser.as_mut().unwrap().parse()?)
+        Ok(out_parser.insert(Parser::new(arena, lex_result)).parse()?)
     }
 }
 
@@ -448,7 +453,6 @@ impl ShellInterpreter {
                 // pointer is the live `jsc::EventLoop` `EventLoopHandle::init` expects.
                 let event_loop = EventLoopHandle::init(global.bun_vm().event_loop_ptr());
                 let var_argv = VarArgv::Vm {
-                    event_loop,
                     args_utf8: Vec::new(),
                 };
                 (event_loop, var_argv)
@@ -532,8 +536,10 @@ impl ShellInterpreter {
             quiet: false,
             started: Cell::new(false),
             exit_code: Cell::new(None),
-            this_value: JsCell::new(JsRef::empty()),
+            this_value: JsRef::empty(),
             estimated_size_for_gc: 0,
+            #[cfg(windows)]
+            inherited_path: Cell::new(None),
         };
 
         // ── optional cwd override ───────────────────────────────────────────
@@ -557,11 +563,11 @@ impl Interpreter<'_> {
     /// not bumping `standalone_shell` analytics.
     pub(crate) fn init_and_run_from_file(
         ctx: &mut bun_options_types::context::ContextData,
-        mini: &'static bun_event_loop::MiniEventLoop::MiniEventLoop,
+        env_loader: &bun_dotenv::Loader,
         path: &[u8],
         src: &[u8],
     ) -> crate::Result<ExitCode> {
-        Self::init_and_run_impl(ctx, mini, bun_paths::basename(path), src, None, false)
+        Self::init_and_run_impl(ctx, env_loader, bun_paths::basename(path), src, None, false)
     }
 
     /// Standalone-shell entrypoint for `bun run <script>` / `bun exec` when
@@ -574,12 +580,12 @@ impl Interpreter<'_> {
     /// without a diagnostic.
     pub(crate) fn init_and_run_from_source(
         ctx: &mut bun_options_types::context::ContextData,
-        mini: &'static bun_event_loop::MiniEventLoop::MiniEventLoop,
+        env_loader: &bun_dotenv::Loader,
         path_for_errors: &[u8],
         src: &[u8],
         cwd: Option<&[u8]>,
     ) -> crate::Result<ExitCode> {
-        Self::init_and_run_impl(ctx, mini, path_for_errors, src, cwd, true)
+        Self::init_and_run_impl(ctx, env_loader, path_for_errors, src, cwd, true)
     }
 
     /// Shared body for `init_and_run_from_file` / `init_and_run_from_source`.
@@ -588,7 +594,7 @@ impl Interpreter<'_> {
     /// the two entrypoints.
     fn init_and_run_impl(
         ctx: &mut bun_options_types::context::ContextData,
-        mini: &'static bun_event_loop::MiniEventLoop::MiniEventLoop,
+        env_loader: &bun_dotenv::Loader,
         label: &[u8],
         src: &[u8],
         cwd: Option<&[u8]>,
@@ -627,10 +633,10 @@ impl Interpreter<'_> {
         })?;
 
         // ── init ───────────────────────────────────────────────────────────
-        let evtloop = EventLoopHandle::init_mini(mini);
-        // SAFETY: `init_global()` set the loader, which is never freed. It is not mutated until this
-        // function returns, and `interp`, which owns every borrow of its strings, is dropped by then.
-        let env_loader = unsafe { &*evtloop.env() };
+        let mini = bun_event_loop::MiniEventLoop::init_global();
+        // SAFETY: `env_loader` is borrowed until this function returns, and `interp`, which owns every
+        // borrow of its strings, is dropped by then.
+        let env_loader = unsafe { bun_ptr::detach_lifetime_ref(env_loader) };
         let mut export_env = EnvMap::init_with_capacity(env_loader.map.map.count());
         for (key, value) in env_loader.map.map.iter() {
             export_env.insert(EnvStr::Slice(key), EnvStr::Slice(&value.value));
@@ -641,6 +647,9 @@ impl Interpreter<'_> {
             Ok(i) => Box::new(i),
             Err(e) => e.throw_mini(),
         };
+
+        #[cfg(windows)]
+        interp.inherited_path.set(env_loader.get(b"PATH"));
 
         // ── run ────────────────────────────────────────────────────────────
         if let Err(e) = interp.run() {
@@ -1017,6 +1026,11 @@ impl ShellInterpreter {
             .expect("set until drop_interp"))
     }
 
+    #[cfg(windows)]
+    pub(crate) fn inherited_path(&self) -> Option<&[u8]> {
+        self.inherited_path.get()
+    }
+
     pub(crate) fn resume(&self, f: impl FnOnce(&mut Interpreter<'_>) -> Yield) {
         self.with_mut(f).run(self);
     }
@@ -1038,7 +1052,7 @@ impl ShellInterpreter {
         let mut size = interp.args.memory_cost();
         size += interp.envs.root.memory_cost();
         size += interp.root_io.memory_cost();
-        if let VarArgv::Vm { args_utf8, .. } = &interp.var_argv {
+        if let VarArgv::Vm { args_utf8 } = &interp.var_argv {
             for arg in args_utf8 {
                 size += arg.slice().len();
             }
@@ -1052,16 +1066,19 @@ impl ShellInterpreter {
     }
 
     #[inline]
-    pub(crate) fn global_this_ref(&self) -> Option<&crate::jsc::JSGlobalObject> {
+    fn global_this_ref(&self) -> Option<&crate::jsc::JSGlobalObject> {
         self.global_this.as_deref()
     }
 
-    /// The `idx`th JS object interpolated into the script.
-    pub(crate) fn jsobj(
+    /// The global, and the `idx`th JS object interpolated into the script.
+    pub(crate) fn global_and_jsobj(
         &self,
-        global: &crate::jsc::JSGlobalObject,
         idx: u32,
-    ) -> crate::jsc::JsResult<crate::jsc::JSValue> {
+    ) -> crate::jsc::JsResult<(&crate::jsc::JSGlobalObject, crate::jsc::JSValue)> {
+        let Some(global) = self.global_this_ref() else {
+            let message = b"Invalid JS object reference in shell";
+            ShellErr::Custom(message[..].into()).throw_mini();
+        };
         let jsobj = match self.this_value.try_get().and_then(js::jsobjs_get_cached) {
             Some(jsobjs) => jsobjs.get_direct_index(global, idx)?,
             None => crate::jsc::JSValue::ZERO,
@@ -1069,7 +1086,7 @@ impl ShellInterpreter {
         if jsobj.is_empty() {
             return Err(global.throw(format_args!("Invalid JS object reference in shell")));
         }
-        Ok(jsobj)
+        Ok((global, jsobj))
     }
 
     /// `mini` prints and exits(1); `js` raises a JS exception. Dispatch on
@@ -1169,10 +1186,10 @@ impl ShellInterpreter {
         );
 
         self.exit_code.set(Some(exit_code));
-        if matches!(self.event_loop, EventLoopHandle::Js { .. }) {
+        if let Some(global_this) = self.global_this_ref() {
             // Roots the wrapper until the promise is settled.
-            let this_value = self.this_value.replace(JsRef::empty());
-            if let Some(this_jsvalue) = this_value.try_get() {
+            let gc_root = self.this_value.take_root();
+            if let Some(this_jsvalue) = gc_root.get() {
                 let (failed, [stdout, stderr]) =
                     self.with_mut(|interp| (interp.failed, interp.take_buffered_output()));
                 if failed {
@@ -1181,11 +1198,6 @@ impl ShellInterpreter {
                     self.drop_interp();
                 } else if let Some(resolve) = js::resolve_get_cached(this_jsvalue) {
                     let loop_ = self.event_loop;
-                    // `global_this` is `Some` on the `EventLoopHandle::Js` path
-                    // (set by `create_shell_interpreter`).
-                    let global_this = self
-                        .global_this_ref()
-                        .expect("global_this set on Js event-loop path");
                     let buffers = JSValue::create_buffer(global_this, stdout)
                         .and_then(|out| Ok((out, JSValue::create_buffer(global_this, stderr)?)));
                     self.keep_alive.disable();
@@ -1234,7 +1246,7 @@ impl ShellInterpreter {
 
     /// Node `id` threw and holds nothing in flight: kill the subprocesses and wind the tree down.
     /// The first failure fills `rejection`, which the trampoline passes to `reject` once it holds no node.
-    pub(crate) fn fail(&self, id: NodeId, rejection: &mut Option<Rejection>) -> Yield {
+    pub(crate) fn fail<'a>(&'a self, id: NodeId, rejection: &mut Option<Rejection<'a>>) -> Yield {
         if let Some(first) = self.take_failure() {
             *rejection = Some(first);
         }
@@ -1254,10 +1266,7 @@ impl ShellInterpreter {
         })
     }
 
-    pub(crate) fn reject(&self, (reject, error): Rejection) {
-        let global_this = self
-            .global_this_ref()
-            .expect("take_failure returned a rejection on the Js path");
+    pub(crate) fn reject(&self, (global_this, reject, error): Rejection<'_>) {
         let _entered = self.event_loop.entered();
         global_this.bun_vm().event_loop().run_callback(
             self.task_context(),
@@ -1269,7 +1278,7 @@ impl ShellInterpreter {
     }
 
     /// Take the pending exception and set `failed`; `Some` when the promise still has to be rejected.
-    fn take_failure(&self) -> Option<Rejection> {
+    fn take_failure(&self) -> Option<Rejection<'_>> {
         use crate::jsc::JSValue;
 
         // Mini event loop: `throw` prints and exits instead.
@@ -1302,7 +1311,7 @@ impl ShellInterpreter {
         let reject = js::reject_get_cached(this_jsvalue);
         js::resolve_set_cached(this_jsvalue, global_this, JSValue::UNDEFINED);
         js::reject_set_cached(this_jsvalue, global_this, JSValue::UNDEFINED);
-        Some((reject?, error))
+        Some((global_this, reject?, error))
     }
 
     /// JS-host entrypoint — sets up root IO
@@ -1321,13 +1330,9 @@ impl ShellInterpreter {
         if let Err(e) = self.setup_io_before_run() {
             self.drop_interp();
             let shellerr = ShellErr::new_sys(&e);
-            return Err(throw_shell_err(
-                shellerr,
-                self.event_loop,
-                Some(global_this),
-            ));
+            return Err(throw_shell_err(shellerr, self.event_loop, global_this));
         }
-        self.this_value.with_mut(|r| r.upgrade(global_this));
+        self.this_value.upgrade(global_this);
         let vm = global_this.bun_vm();
         self.context.set(
             vm.as_graph_context(vm.context_of_caller())
@@ -1381,10 +1386,7 @@ impl VarArgv {
     pub(crate) fn append(&mut self, out: &mut Vec<u8>, original_int: u8) {
         let mut int = original_int;
         match self {
-            VarArgv::Vm {
-                event_loop,
-                args_utf8,
-            } => {
+            VarArgv::Vm { args_utf8 } => {
                 if int == 0 {
                     if let Ok(p) = bun_core::self_exe_path() {
                         out.extend_from_slice(p.as_bytes());
@@ -1393,15 +1395,7 @@ impl VarArgv {
                 }
                 int -= 1;
 
-                let vm_ptr = event_loop
-                    .bun_vm()
-                    .cast::<bun_jsc::virtual_machine::VirtualMachine>();
-                if vm_ptr.is_null() {
-                    return;
-                }
-                // SAFETY: `bun_vm()` on a JS event loop returns the live
-                // `*VirtualMachine` owning that loop.
-                let vm = unsafe { &*vm_ptr };
+                let vm = bun_jsc::virtual_machine::VirtualMachine::get();
                 if let Some(main) = vm.main() {
                     if int == 0 {
                         out.extend_from_slice(main);
@@ -1468,18 +1462,14 @@ impl Drop for ShellInterpreter {
 /// loop this prints to stderr and `exit(1)`s (diverges); on the JS event loop
 /// it raises a JS exception via [`ShellErr::throw_js`] and returns
 /// `JsError::Thrown`.
-// `global` is `Option` because the mini arm has no global; on the JS arm
-// callers always pass `Some`.
 pub(crate) fn throw_shell_err(
     e: ShellErr,
     event_loop: EventLoopHandle,
-    global: Option<&crate::jsc::JSGlobalObject>,
+    global: &crate::jsc::JSGlobalObject,
 ) -> crate::jsc::JsError {
     match event_loop {
         EventLoopHandle::Mini(_) => e.throw_mini(),
-        EventLoopHandle::Js { .. } => {
-            e.throw_js(global.expect("JS event loop requires a JSGlobalObject"))
-        }
+        EventLoopHandle::Js { .. } => e.throw_js(global),
     }
 }
 

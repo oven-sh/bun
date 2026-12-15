@@ -27,10 +27,7 @@
     ]
   },
   "src/jsc/NodeCompileCache.rs": {
-    "thread spawn": 1,
-    "unsafe impl Send": [
-      "AlignedBlob"
-    ]
+    "thread spawn": 1
   },
   "src/jsc/ProcessEnv.rs": {
     "unsafe impl Send": [
@@ -78,11 +75,9 @@
   },
   "src/jsc/webcore_types.rs": {
     "unsafe impl Send": [
-      "Blob",
       "Store"
     ],
     "unsafe impl Sync": [
-      "Blob",
       "Store"
     ]
   },
@@ -96,11 +91,6 @@
   },
   "src/runtime/api/bundle_thread.rs": {
     "thread spawn": 1
-  },
-  "src/runtime/bake/production/mod.rs": {
-    "unsafe impl Sync": [
-      "DotenvSingleton"
-    ]
   },
   "src/runtime/cli/check_command.rs": {
     "thread spawn": 1
@@ -176,11 +166,11 @@
   "src/runtime/node/fs_events.rs": {
     "thread spawn": 1,
     "unsafe impl Send": [
-      "CoreFoundation"
+      "CoreFoundation",
+      "StartedStream"
     ],
     "unsafe impl Sync": [
-      "CoreFoundation",
-      "FSEventsLoop"
+      "CoreFoundation"
     ]
   },
   "src/runtime/node/memory_pressure.rs": {
@@ -194,15 +184,12 @@
   "src/runtime/node/node_fs.rs": {
     "WorkPool::schedule*": 3,
     "intrusive_work_task!": [
-      "NewAsyncCpTask"
+      "NewAsyncCpTask",
+      "ReaddirSubtask"
     ],
     "owned_task!": [
       "CpSingleTask",
-      "ReaddirSubtask"
-    ],
-    "unsafe impl Send": [
-      "AsyncFSTask<R, A, F>",
-      "AsyncReaddirRecursiveTask"
+      "CpSingleTask"
     ]
   },
   "src/runtime/node/node_fs_stat_watcher.rs": {

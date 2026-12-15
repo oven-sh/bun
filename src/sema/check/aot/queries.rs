@@ -1073,7 +1073,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
 
     pub fn constant_enum_access(&mut self, access: ExprId) -> Result<Option<EnumValue>, GaveUp> {
         self.ask_expression(access, |queries| {
-            queries.compute_constant_enum_access(access)
+            Ok(queries.compute_constant_enum_access(access))
         })
     }
 
@@ -1134,7 +1134,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             return Ok(TypeId::ANY);
         }
         let position = match member.source {
-            ClassMemberSource::ThisStore(store) => self.hir()[store].pos,
+            ClassMemberSource::ThisStore { store, .. } => self.hir()[store].pos,
             ClassMemberSource::Member(node) => self.hir()[node].name_pos,
             ClassMemberSource::ParameterProperty(_)
             | ClassMemberSource::PrototypeStore(_)
@@ -1201,7 +1201,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
     fn can_ask_about_field(&self, shape: &ClassShape<'_>, member: &ClassMember) -> bool {
         let is_stored = matches!(
             member.source,
-            ClassMemberSource::ThisStore(_) | ClassMemberSource::Member(_)
+            ClassMemberSource::ThisStore { .. } | ClassMemberSource::Member(_)
         );
         is_stored && member.side == ClassSide::Instance && shape.declaration.file() == self.file
     }
@@ -1501,7 +1501,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                     if file[node]
                         .flags
                         .intersects(hir::Flags::AMBIENT | hir::Flags::ABSTRACT) => {}
-                (ObjectMemberKind::Field, ClassMemberSource::ThisStore(_)) => {}
+                (ObjectMemberKind::Field, ClassMemberSource::ThisStore { .. }) => {}
                 _ => return Some(false),
             }
         }
@@ -1808,7 +1808,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
     ) -> Result<(Vec<MemberTypedOtherwise>, Option<MethodsAbove>), GaveUp> {
         let unstable_answers = self.unstable_answers;
         let by_names =
-            self.ask(|queries| queries.compute_members_typed_otherwise(object_type, base));
+            self.ask(|queries| Ok(queries.compute_members_typed_otherwise(object_type, base)));
         if let Some((found, methods)) = by_names? {
             return Ok((
                 found,
@@ -1886,7 +1886,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
     }
 
     pub fn creation_places(&mut self, object_type: TypeId) -> Vec<u32> {
-        let places = self.ask(|queries| queries.compute_creation_places(object_type));
+        let places = self.ask(|queries| Ok(queries.compute_creation_places(object_type)));
         places.unwrap_or_default()
     }
 

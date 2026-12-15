@@ -65,6 +65,42 @@ test("16 threads work out the type of a function that 16 files call about as oft
   expect(many.milliseconds / one.milliseconds).toBeLessThan(5);
 });
 
+test.concurrent.each([
+  ["string[] | Own[]", "map(it => it)"],
+  ["Promise<string> | Promise<Own>", "then(it => it)"],
+  ["Box<string> | Box<Own>", "zip(1)"],
+])("files that call a generic method of %s are checked once", async (type, call) => {
+  const file = `interface Own { own: 1 }
+export function f(list: number[], union: ${type}) {
+${Array.from({ length: 30 }, (_, i) => `  list.map(it => it + ${i});`).join("\n")}
+  union.${call};
+}`;
+  using dir = tempDir("check-work-of-several-threads", {
+    "tsconfig.json": tsconfig,
+    "box.ts": `interface Box<T> { zip<U>(other: U, own?: T): [U, T] }`,
+    ...Object.fromEntries(Array.from({ length: 24 }, (_, i) => [`file${i}.ts`, file])),
+  });
+  async function queries(threads: number) {
+    await using proc = spawn({
+      cmd: [bunExe(), "check", "--timing", "--skipLibCheck", `--threads=${threads}`],
+      cwd: String(dir),
+      env: { ...bunEnv, NO_COLOR: "1" },
+      timeout: longLimit,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({
+      stdout: "",
+      stderr: expect.stringMatching(/\d+ queries/),
+      exitCode: 0,
+    });
+    return Number(/(\d+) queries/.exec(stderr)![1]);
+  }
+  const [one, several] = await Promise.all([queries(1), queries(4)]);
+  expect(several / one).toBeLessThan(1.5);
+});
+
 // The type of `rest` comes after a ring of methods, and the check of any file but the first is thrown away at the ring.
 const ring = (i: number) => `import type { Any } from "./index";
 export class Ring${i} {

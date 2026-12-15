@@ -109,7 +109,7 @@ pub(crate) fn do_send(
     let ipc_data = ipc.unwrap();
 
     if message.is_undefined() {
-        return Err(global_object.throw_missing_arguments_value(&["message"]));
+        return Err(global_object.throw_missing_argument("message"));
     }
     if !message.is_string()
         && !message.is_object()
@@ -431,8 +431,6 @@ pub(crate) fn get_ipc_instance(
     let pending = vm.pending_ipc.take()?;
     let (fd, mode) = (pending.fd, pending.mode);
     bun_core::scoped_log!(IPC, "getIPCInstance {:?}", fd);
-
-    vm.event_loop().ensure_waker();
 
     #[cfg(not(windows))]
     let data = {

@@ -2,7 +2,7 @@ use super::compat;
 use super::helpers;
 use super::parser::{self, Parser};
 use super::types;
-use super::types::{Align, Container, OFF};
+use super::types::{Align, Container, HtmlBlockType, OFF};
 
 /// `<![CDATA[` without the `<` the caller already matched. The longest
 /// OFF-typed fixed lookahead the parser performs; `parser::MAX_LOOKAHEAD`
@@ -174,20 +174,17 @@ impl Parser<'_> {
 
     // Only lines that start with `<` get here. Inlined, it costs every other line a few instructions.
     #[inline(never)]
-    pub(crate) fn is_html_block_start_condition(&self, off: OFF) -> u8 {
+    pub(crate) fn match_html_block_start(&self, off: OFF) -> Option<HtmlBlockType> {
         if off + 1 >= self.size {
-            return 0;
+            return None;
         }
 
         if compat::every_tag_starts_html(&self.flags)
             && let Some(block_type) = self.jsx_block_type(off)
         {
-            return block_type;
+            return Some(block_type);
         }
 
-        // Type 1: <script, <pre, <style, <textarea (case insensitive)
-        // Only opening tags start type 1 blocks. Closing tags like </pre> are
-        // only END conditions for type 1, not start conditions.
         let (name, name_end) = self.html_tag_name(off);
         let is_named = |tag: &[u8]| helpers::ascii_case_eql(name, tag);
         if ch(self.text, off + 1) != b'/'
@@ -197,59 +194,51 @@ impl Parser<'_> {
                 || is_named(b"style")
                 || is_named(b"textarea"))
         {
-            return 1;
+            return Some(HtmlBlockType::RawTextTag);
         }
 
-        // Type 2: <!-- (comment)
         if off + 3 < self.size
             && ch(self.text, off + 1) == b'!'
             && ch(self.text, off + 2) == b'-'
             && ch(self.text, off + 3) == b'-'
         {
-            return 2;
+            return Some(HtmlBlockType::Comment);
         }
 
-        // Type 3: <? (processing instruction)
         if ch(self.text, off + 1) == b'?' {
-            return 3;
+            return Some(HtmlBlockType::ProcessingInstruction);
         }
 
-        // Type 4: <! followed by a letter (declaration)
         if ch(self.text, off + 1) == b'!'
             && off + 2 < self.size
             && helpers::is_alpha(ch(self.text, off + 2))
         {
-            return 4;
+            return Some(HtmlBlockType::Declaration);
         }
 
-        // Type 5: <![CDATA[. This is the longest OFF-typed fixed lookahead
-        // in the parser; `parser::MAX_LOOKAHEAD` (which bounds the accepted
-        // input length) is derived from `CDATA_OPEN`, so extending it cannot
-        // silently reintroduce `off + k` overflow.
+        // This is the longest OFF-typed fixed lookahead in the parser;
+        // `parser::MAX_LOOKAHEAD` (which bounds the accepted input length) is
+        // derived from `CDATA_OPEN`, so extending it cannot silently
+        // reintroduce `off + k` overflow.
         if off + parser::MAX_LOOKAHEAD <= self.size
             && &self.text[(off + 1) as usize..(off + 1) as usize + CDATA_OPEN.len()] == CDATA_OPEN
         {
-            return 5;
+            return Some(HtmlBlockType::Cdata);
         }
 
-        // Type 6: block-level tags
         if (self.can_end_html_tag_name(name_end)
             || (self.ch(name_end) == b'/' && self.ch(name_end + 1) == b'>'))
             && Self::is_block_level_html_tag(name)
         {
-            return 6;
+            return Some(HtmlBlockType::BlockLevelTag);
         }
 
-        // Type 7: any complete open or closing tag (not interrupting paragraph)
-        if self.is_complete_html_tag(off) {
-            return 7;
-        }
-
-        0
+        self.is_complete_html_tag(off)
+            .then_some(HtmlBlockType::CompleteTag)
     }
 
     /// See `compat::every_tag_starts_html`.
-    fn jsx_block_type(&self, off: OFF) -> Option<u8> {
+    fn jsx_block_type(&self, off: OFF) -> Option<HtmlBlockType> {
         let is_closing = self.ch(off + 1) == b'/';
         let name_beg = off + if is_closing { 2 } else { 1 };
         let mut pos = name_beg;
@@ -268,26 +257,23 @@ impl Parser<'_> {
             && [&b"pre"[..], b"script", b"style"]
                 .iter()
                 .any(|raw| helpers::ascii_case_eql(name, raw));
+        let block_type = match is_raw {
+            true => HtmlBlockType::RawTextTag,
+            false => HtmlBlockType::BlockLevelTag,
+        };
         match self.ch(pos) {
-            b' ' | b'\t' | b'>' | b'\n' | b'\r' => Some(if is_raw { 1 } else { 6 }),
-            0 if pos >= self.size => Some(if is_raw { 1 } else { 6 }),
-            b'/' if self.ch(pos + 1) == b'>' => Some(6),
+            b' ' | b'\t' | b'>' | b'\n' | b'\r' => Some(block_type),
+            0 if pos >= self.size => Some(block_type),
+            b'/' if self.ch(pos + 1) == b'>' => Some(HtmlBlockType::BlockLevelTag),
             _ => None,
         }
     }
 
-    pub(crate) fn is_html_block_end_condition(&self, off: OFF, block_type: u8) -> bool {
-        // Types 6 and 7: end condition is a blank line
-        if block_type >= 6 {
-            return off >= self.size || helpers::is_newline(ch(self.text, off));
-        }
-
-        // Types 1-5: search from off to end of line for specific end patterns
+    pub(crate) fn is_html_block_end_condition(&self, off: OFF, block_type: HtmlBlockType) -> bool {
         let mut pos = off;
         while pos < self.size && !helpers::is_newline(ch(self.text, pos)) {
             match block_type {
-                1 => {
-                    // Type 1: </script>, </pre>, </style>, </textarea> (case insensitive)
+                HtmlBlockType::RawTextTag => {
                     if ch(self.text, pos) == b'<'
                         && pos + 1 < self.size
                         && ch(self.text, pos + 1) == b'/'
@@ -307,8 +293,7 @@ impl Parser<'_> {
                         }
                     }
                 }
-                2 => {
-                    // Type 2: -->
+                HtmlBlockType::Comment => {
                     if ch(self.text, pos) == b'-'
                         && pos + 2 < self.size
                         && ch(self.text, pos + 1) == b'-'
@@ -317,8 +302,7 @@ impl Parser<'_> {
                         return true;
                     }
                 }
-                3 => {
-                    // Type 3: ?>
+                HtmlBlockType::ProcessingInstruction => {
                     if ch(self.text, pos) == b'?'
                         && pos + 1 < self.size
                         && ch(self.text, pos + 1) == b'>'
@@ -326,14 +310,12 @@ impl Parser<'_> {
                         return true;
                     }
                 }
-                4 => {
-                    // Type 4: >
+                HtmlBlockType::Declaration => {
                     if ch(self.text, pos) == b'>' {
                         return true;
                     }
                 }
-                5 => {
-                    // Type 5: ]]>
+                HtmlBlockType::Cdata => {
                     if ch(self.text, pos) == b']'
                         && pos + 2 < self.size
                         && ch(self.text, pos + 1) == b']'
@@ -342,11 +324,12 @@ impl Parser<'_> {
                         return true;
                     }
                 }
-                _ => return false,
+                // The line is not blank
+                HtmlBlockType::BlockLevelTag | HtmlBlockType::CompleteTag => return false,
             }
             pos += 1;
         }
-        false
+        block_type.ends_at_blank_line()
     }
 
     /// The letters and digits that the tag at `off` starts with, and where they end. The tag can be a closing tag.

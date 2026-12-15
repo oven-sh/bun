@@ -87,10 +87,7 @@ pub(crate) fn read_bunfigs(
         above = read(file, config_path.unwrap_or(b"bunfig.toml"))?;
         Ok(())
     };
-    if let Err(err) = bun_bunfig::load_config_for_tool(tag, config_path, ctx, Some(here)) {
-        Output::err(err, "failed to load bunfig", ());
-        Global::exit(2);
-    }
+    bun_bunfig::load_config_for_tool(tag, config_path, ctx, Some(here));
     if config_path.is_none() && above != Above::Unwanted {
         bun_bunfig::load_config_above_for_tool(tag, ctx, above, &mut read);
     }
@@ -168,8 +165,9 @@ fn run_script(script: &Script) -> Result<Vec<u8>, Vec<u8>> {
             Script::NOT_INHERITED
                 .iter()
                 .for_each(|name| variables.remove(name));
-            !loads_all
-                || (variables.put(b"BUN_FEATURE_FLAG_DISABLE_DEFERRED_REQUIRE", b"1")).is_ok()
+            if loads_all {
+                variables.put(b"BUN_FEATURE_FLAG_DISABLE_DEFERRED_REQUIRE", b"1");
+            }
         };
         run_to_end(argv.clone(), script.cwd, &adapt, &input)
     };
@@ -200,9 +198,9 @@ fn run_git(command: &git::Command) -> Result<git::Finished, git::NotRun> {
         .map(Box::<[u8]>::from)
         .collect();
     let adapt = |variables: &mut bun_dotenv::Map| {
-        git::Command::VARIABLES
-            .iter()
-            .all(|(name, value)| variables.put(name, value).is_ok())
+        for (name, value) in git::Command::VARIABLES {
+            variables.put(name, value);
+        }
     };
     match run_to_end(argv, command.cwd, &adapt, &[command.input]) {
         Ok(result) => Ok(git::Finished {
@@ -215,19 +213,17 @@ fn run_git(command: &git::Command) -> Result<git::Finished, git::NotRun> {
 }
 
 /// Runs `argv` in `cwd` with `input` on its stdin, and waits for it to exit. The child gets this process's environment
-/// after `adapt` has changed it. `adapt` returns false if it couldn't. `Err` holds the reason the command didn't run.
+/// after `adapt` has changed it. `Err` holds the reason the command didn't run.
 fn run_to_end(
     argv: Vec<Box<[u8]>>,
     cwd: &[u8],
-    adapt: &dyn Fn(&mut bun_dotenv::Map) -> bool,
+    adapt: &dyn Fn(&mut bun_dotenv::Map),
     input: &[&[u8]],
 ) -> Result<crate::api::bun::process::sync::Result, Vec<u8>> {
     use crate::api::bun::process::sync::{Options as SpawnOptions, SyncStdio, spawn};
     let mut variables = bun_dotenv::Loader::init();
-    let is_ready = variables.load_process().is_ok() && adapt(&mut variables.map);
-    if !is_ready {
-        return Err(b"Could not start a process: out of memory".to_vec());
-    }
+    variables.load_process();
+    adapt(&mut variables.map);
     let envp = variables.map.to_envp();
     let [read_end, write_end] = match bun_sys::pipe() {
         Ok(ends) => ends.map(File::from_fd),
@@ -275,8 +271,16 @@ pub(crate) fn usage_error(command: &str, message: &[u8]) -> ! {
 /// `bun fmt --stdin-filepath f < f > f.tmp && mv f.tmp f` would then lose `f` on a full disk. So that's an error here.
 /// A reader that has gone away (`| head`) isn't.
 pub(crate) fn print(stdout: &[u8], stderr: &[u8], exit_code: u8) -> u8 {
-    let write_result = bun_sys::write_all_to_stdio(bun_core::Fd::stdout(), stdout);
-    let _ = Output::error_writer().write_all(stderr);
+    finish(write_to_stdout(stdout), stderr, exit_code)
+}
+
+fn write_to_stdout(text: &[u8]) -> bun_sys::Result<()> {
+    bun_sys::write_all_to_stdio(bun_core::Fd::stdout(), text)
+}
+
+/// [`print`], after the write to standard output.
+fn finish(write_result: bun_sys::Result<()>, stderr: &[u8], exit_code: u8) -> u8 {
+    Output::error_writer().write_all(stderr);
     let reader_is_gone = |error: &bun_sys::Error| {
         use bun_sys::E;
         matches!(error.get_errno(), E::EPIPE | E::ENOTCONN | E::ECONNRESET)
@@ -321,6 +325,13 @@ pub(crate) fn run_and_exit(
         let _spawn_guard = spawn_lock.lock();
         run_git(command)
     };
+    let write_result = bun_threading::Guarded::new(Ok(()));
+    let print_part = |text: &[u8]| {
+        let mut result = write_result.lock();
+        if result.is_ok() {
+            *result = write_to_stdout(text);
+        }
+    };
     let command_line: Vec<&[u8]> = bun_core::argv().iter().skip(1).collect();
     let js_engine = Engines::default();
     // `path.win32.resolve` needs it when a path is on a different drive than its base.
@@ -339,6 +350,7 @@ pub(crate) fn run_and_exit(
         is_ai_agent: Output::is_ai_agent(),
         is_github_action: Output::is_github_action(),
         libs: bun_sema_driver::Libs::Bundled(super::typescript_libs::BUNDLED),
+        print_early: &print_part,
         run_script: &run_script,
         run_git: &run_git,
         command_line: &command_line,
@@ -348,7 +360,9 @@ pub(crate) fn run_and_exit(
     };
     let outcome = run(&environment, &js_engine);
     // The report is the output. Everything else is printed separately.
-    let exit_code = print(&outcome.stdout, &outcome.stderr, outcome.exit_code);
+    print_part(&outcome.stdout);
+    let write_result = std::mem::replace(&mut *write_result.lock(), Ok(()));
+    let exit_code = finish(write_result, &outcome.stderr, outcome.exit_code);
     js_engine.end_all();
     Global::exit(u32::from(exit_code));
 }

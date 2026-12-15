@@ -1,6 +1,6 @@
 // Several `bool` parameters filled with bare `true`/`false` at a call site:
 // the flag names live only in the signature, so a swapped call compiles.
-
+#![allow(reimplemented_helper)]
 // Flagged: two of the three calls pass both flags as bare literals.
 fn render(text: &str, wrap: bool, color: bool) -> usize {
     text.len() + usize::from(wrap) + usize::from(color)

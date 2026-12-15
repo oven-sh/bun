@@ -1,6 +1,6 @@
 //! Where the rules write to: a document, or straight onto the source, which is compared with what would be printed.
 
-use super::follow::Pending;
+use super::follow::{After, Pending};
 use super::*;
 
 const NO_BREAK: u32 = u32::MAX;
@@ -530,9 +530,14 @@ impl<'a> Emitter<'a, '_> {
 
     #[inline]
     pub(super) fn token_if_breaks(&mut self, token: &'static str) {
+        self.token_if_breaks_before(token, After::LineBreak);
+    }
+
+    #[inline]
+    pub(super) fn token_if_breaks_before(&mut self, token: &'static str, after: After) {
         if !self.flat.is_on() {
             if_group_breaks(&token).fmt(self.f);
-        } else if !self.is_in_flat_group() && self.is_expanded(token) {
+        } else if !self.is_in_flat_group() && self.is_expanded_at(token, after) {
             self.only_if_expanded(|e| e.token(token));
         } else if self.follow.is_waiting {
             self.flat.matches &= !self.follow.is_measuring_as_expanded();
@@ -544,7 +549,7 @@ impl<'a> Emitter<'a, '_> {
             return if_group_fits_on_line(&token).fmt(self.f);
         }
         self.flat.first_break = self.flat.first_break.min(self.flat.cursor);
-        match !self.is_in_flat_group() && self.is_expanded("") {
+        match !self.is_in_flat_group() && self.is_expanded() {
             true => self.only_if_flat(token.len() as u32),
             false => {
                 if self.follow.is_waiting {
@@ -575,7 +580,7 @@ impl<'a> Emitter<'a, '_> {
                 self.flat.matches &= self.flat.is_following() || id.index() > self.flat.first_group;
                 self.follow.is_expanded(id)
             }
-            None => !self.is_in_flat_group() && self.is_expanded("("),
+            None => !self.is_in_flat_group() && self.is_expanded_at("(", After::LineBreak),
         };
         // To a measurement that started before it, a group is expanded.
         self.flat.matches &= is_expanded || id.is_some() || !self.follow.is_waiting;

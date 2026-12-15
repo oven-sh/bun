@@ -233,3 +233,57 @@ test.concurrent.each(["interpreted", "compiled"])(
   },
   120_000,
 );
+
+// Each is a program of its own: what the compiler proves of a class depends on all the rest.
+function testProgram(name: string, body: string, ...expected: string[]) {
+  test.concurrent.each(["interpreted", "compiled"])(
+    `${name}, %s`,
+    async way => {
+      using dir = tempDir("threads-restrict", {
+        "main.mjs": `
+          function attempt(operation) {
+            try {
+              return operation();
+            } catch (error) {
+              return error instanceof ConcurrentAccessError ? "refused" : error.name;
+            }
+          }
+          const hereAndElsewhere = (...operations) =>
+            console.log(operations.map(each => attempt(each) + " " + new Thread(attempt, each).join()).join(", "));
+          ${body}`,
+      });
+      let command = [bunExe(), "--useJSThreads", "main.mjs"];
+      if (way === "compiled") {
+        command = [join(String(dir), isWindows ? "program.exe" : "program")];
+        expect(await spawn(String(dir), bunExe(), "compile", "main.mjs", "--outfile", command[0])).toMatchObject({
+          exitCode: 0,
+        });
+      }
+      expect(await spawn(String(dir), ...command)).toEqual({ stdout: expected.join("\n"), stderr: "", exitCode: 0 });
+    },
+    120_000,
+  );
+}
+
+testProgram(
+  "a subclass adds private names to a restricted object",
+  `
+    class Base { constructor() { Thread.restrict(this); } }
+    class Counter extends Base {
+      key = 1;
+      #count = 0;
+      next() { return ++this.#count; }
+      static count(counter) { return counter.#count; }
+    }
+    const createClass = () => class extends Base {
+      #method() { return 2; }
+      static call(object) { return object.#method(); }
+    };
+    for (const Branded of [createClass(), createClass()]) {
+      const counter = new Counter();
+      const branded = new Branded();
+      hereAndElsewhere(() => counter.next(), () => counter.key, () => Object.keys(counter), () => Counter.count(counter));
+      hereAndElsewhere(() => (branded.added = 3), () => Branded.call(branded), () => Branded.call(counter));
+    }`,
+  ...Array(2).fill("1 refused, 1 refused, key refused, 1 1\n3 refused, 2 2, TypeError TypeError"),
+);

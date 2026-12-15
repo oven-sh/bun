@@ -186,7 +186,6 @@ static void testSharingModeOfValues(LoadedProgram& program)
 
 static void testModuleOfNamespaceObjects(LoadedProgram& program)
 {
-    using ModulePhase = AbstractModuleRecord::ModulePhase;
     Modules& modules = modulesOf(program.instance());
     JSObject* first = modules.moduleNamespace(firstModule, ModulePhase::Evaluation);
     JSObject* second = modules.moduleNamespace(secondModule, ModulePhase::Evaluation);

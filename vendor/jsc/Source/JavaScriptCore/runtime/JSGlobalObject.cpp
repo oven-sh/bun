@@ -33,6 +33,8 @@
 #include "JSGlobalObject.h"
 
 #include "AOTRemovableFeature.h"
+#include "AbstractModuleSourceConstructor.h"
+#include "AbstractModuleSourcePrototype.h"
 #include "AggregateError.h"
 #include "SuppressedError.h"
 #include "InternalFieldTuple.h"
@@ -1279,6 +1281,21 @@ void JSGlobalObject::init(VM& vm)
             thrower->freeze(init.vm);
             init.set(GetterSetter::create(init.vm, init.owner, thrower, thrower));
         });
+    m_abstractModuleSourcePrototype.initLater(
+        [](const Initializer<AbstractModuleSourcePrototype>& init) {
+            init.set(AbstractModuleSourcePrototype::create(init.vm, init.owner, AbstractModuleSourcePrototype::createStructure(init.vm, init.owner, init.owner->m_objectPrototype.get())));
+
+            // Make sure that the constructor gets initialized, too.
+            init.owner->m_abstractModuleSourceConstructor.get(init.owner);
+        });
+    m_abstractModuleSourceConstructor.initLater(
+        [](const Initializer<AbstractModuleSourceConstructor>& init) {
+            AbstractModuleSourcePrototype* prototype = init.owner->m_abstractModuleSourcePrototype.get(init.owner);
+            auto* constructor = AbstractModuleSourceConstructor::create(init.vm, AbstractModuleSourceConstructor::createStructure(init.vm, init.owner, init.owner->m_functionPrototype.get()), prototype);
+            prototype->putDirectWithoutTransition(init.vm, init.vm.propertyNames->constructor, constructor, static_cast<unsigned>(PropertyAttribute::DontEnum));
+            init.set(constructor);
+        });
+
     m_typedArrayProto.initLater(
         [] (const Initializer<JSTypedArrayViewPrototype>& init) {
             init.set(JSTypedArrayViewPrototype::create(init.vm, init.owner, JSTypedArrayViewPrototype::createStructure(init.vm, init.owner, init.owner->m_objectPrototype.get())));
@@ -2383,7 +2400,7 @@ capitalName ## Constructor* lowerName ## Constructor = featureFlag ? capitalName
             [] (LazyClassStructure::Initializer& init) { \
                 init.setPrototype(capitalName##Prototype::create(init.vm, init.global, capitalName##Prototype::createStructure(init.vm, init.global, init.global->prototypeBase ## Prototype()))); \
                 init.setStructure(instanceType::createStructure(init.vm, init.global, init.prototype)); \
-                auto* constructorPrototype = strcmp(#prototypeBase, "error") == 0 ? init.global->m_errorStructure.constructor(init.global) : init.global->functionPrototype(); \
+                JSObject* constructorPrototype = init.global->prototypeBase ## ConstructorBase(); \
                 init.setConstructor(capitalName ## Constructor::create(init.vm, capitalName ## Constructor::createStructure(init.vm, init.global, constructorPrototype), uncheckedDowncast<capitalName ## Prototype>(init.prototype))); \
             }); \
     }
@@ -3516,6 +3533,8 @@ void JSGlobalObject::visitChildrenImpl(JSCell* cell, Visitor& visitor)
     visitor.append(thisObject->m_promiseSpeciesGetterSetter);
     visitor.append(thisObject->m_unhandledRejectionCallback);
 
+    thisObject->m_abstractModuleSourcePrototype.visit(visitor);
+    thisObject->m_abstractModuleSourceConstructor.visit(visitor);
     thisObject->m_typedArrayProto.visit(visitor);
     thisObject->m_typedArraySuperConstructor.visit(visitor);
     thisObject->m_regExpGlobalData.visitAggregate(visitor);
@@ -3893,6 +3912,42 @@ void JSGlobalObject::installTypedArrayIteratorProtocolWatchpoint(JSObject* base,
     typedArrayPrototypeSymbolIteratorAbsenceWatchpoint(typedArrayType) = makeUnique<ObjectAdaptiveStructureWatchpoint>(this, iteratorCondition, typedArrayIteratorProtocolWatchpointSet(typedArrayType));
     typedArrayPrototypeSymbolIteratorAbsenceWatchpoint(typedArrayType)->install(vm);
 }
+
+JSObject* JSGlobalObject::abstractModuleSourcePrototype() const
+{
+    return m_abstractModuleSourcePrototype.get(this);
+}
+
+JSObject* JSGlobalObject::abstractModuleSourceConstructor() const
+{
+    return m_abstractModuleSourceConstructor.get(this);
+}
+
+#if ENABLE(WEBASSEMBLY)
+JSObject* JSGlobalObject::webAssemblyModuleBasePrototype() const
+{
+    if (Options::useSourcePhaseImports())
+        return abstractModuleSourcePrototype();
+    return objectPrototype();
+}
+
+JSObject* JSGlobalObject::objectConstructorBase() const
+{
+    return functionPrototype();
+}
+
+JSObject* JSGlobalObject::errorConstructorBase() const
+{
+    return m_errorStructure.constructor(this);
+}
+
+JSObject* JSGlobalObject::webAssemblyModuleBaseConstructorBase() const
+{
+    if (Options::useSourcePhaseImports())
+        return abstractModuleSourceConstructor();
+    return functionPrototype();
+}
+#endif
 
 void JSGlobalObject::installTypedArrayPrototypeIteratorProtocolWatchpoint(JSTypedArrayViewPrototype* prototype)
 {

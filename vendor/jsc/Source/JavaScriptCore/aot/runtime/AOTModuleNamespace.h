@@ -23,7 +23,6 @@ struct ModuleExportData;
 class ModuleNamespace final : public JSNonFinalObject {
 public:
     using Base = JSNonFinalObject;
-    using ModulePhase = AbstractModuleRecord::ModulePhase;
 
     static constexpr unsigned StructureFlags = Base::StructureFlags | OverridesGetOwnPropertySlot | OverridesGetOwnPropertyNames | OverridesPut | InterceptsGetOwnPropertySlotByIndexEvenWhenLengthIsNotZero | GetOwnPropertySlotIsImpure | GetOwnPropertySlotIsImpureForPropertyAbsence | IsImmutablePrototypeExoticObject;
     static constexpr DestructionMode needsDestruction = DoesNotNeedDestruction;

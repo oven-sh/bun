@@ -29,11 +29,13 @@
 #include "JSGenerator.h"
 #include "JSInternalFieldObjectImpl.h"
 #include "ModuleMap.h"
+#include "ModulePhase.h"
 #if USE(BUN_JSC_ADDITIONS)
 #include "PrelinkedModuleGraph.h"
 #endif
 #include "ScriptFetchParameters.h"
 #include "ScriptFetcher.h"
+#include <ranges>
 #include <wtf/FixedVector.h>
 #include <wtf/Markable.h>
 #include <wtf/OrderedHashMap.h>
@@ -104,11 +106,13 @@ public:
             Local,
             Indirect,
             Namespace,
+            Source,
         };
 
         NODELETE static ExportEntry createLocal(const Identifier& exportName, const Identifier& localName);
         NODELETE static ExportEntry createIndirect(const Identifier& exportName, const Identifier& importName, const Identifier& moduleName, ScriptFetchParameters::Type moduleRequestType);
         NODELETE static ExportEntry createNamespace(const Identifier& exportName, const Identifier& moduleName, ScriptFetchParameters::Type moduleRequestType);
+        NODELETE static ExportEntry createSource(const Identifier& exportName, const Identifier& moduleName, ScriptFetchParameters::Type moduleRequestType);
 
         Type type;
         ScriptFetchParameters::Type moduleRequestType { ScriptFetchParameters::Type::JavaScript };
@@ -118,8 +122,6 @@ public:
         Identifier localName;
     };
 
-    enum class ModulePhase : uint8_t { Evaluation, Defer };
-
     enum class ImportEntryType {
         Single,
 #if USE(BUN_JSC_ADDITIONS)
@@ -127,6 +129,7 @@ public:
         SingleTypeScript,
 #endif
         Namespace,
+        Source,
     };
     struct ImportEntry {
         ImportEntryType type;
@@ -218,6 +221,7 @@ public:
     JSModuleLoader* moduleLoader() const { return m_moduleLoader.get(); }
     ScriptFetchParameters::Type moduleType() const;
     const Vector<ModuleRequest>& requestedModules() const LIFETIME_BOUND { return m_requestedModules; }
+    auto requestedModulesToLink() const LIFETIME_BOUND { return m_requestedModules | std::views::filter([](const ModuleRequest& request) { return request.m_phase != ModulePhase::Source; }); }
     ModuleMap<LoadedModuleRequest>& loadedModules() LIFETIME_BOUND { return m_loadedModules; }
     const ModuleMap<LoadedModuleRequest>& loadedModules() const LIFETIME_BOUND { return m_loadedModules; }
 #if USE(BUN_JSC_ADDITIONS)
@@ -316,6 +320,18 @@ public:
 #endif
     JS_EXPORT_PRIVATE JSObject* moduleNamespaceObject(JSGlobalObject*, ModulePhase = ModulePhase::Evaluation);
 
+    // Returns nullptr if the module does not have a source representation.
+    // Bun: a record that is not a WebAssembly module gets its module source from the host
+    // (GlobalObjectMethodTable::moduleLoaderModuleSource), which can throw.
+    JSObject* moduleSource(JSGlobalObject*);
+
+    // A module that is imported only at the source phase is not linked, so it does not have a module environment.
+    // This creates the place where the binding "*source*" of a Resolution lives. It is called when a module that has
+    // a source phase import of this module is linked, which comes before any read of a re-export of that import.
+    void materializeSourceEnvironment(JSGlobalObject*);
+
+    JSModuleEnvironment* environmentForBinding(const Identifier& localName);
+
     void gatherAsynchronousTransitiveDependencies(OrderedHashSet<AbstractModuleRecord*>& result, HashSet<AbstractModuleRecord*>& seen);
     bool readyForSyncExecution();
     bool readyForSyncExecution(HashSet<AbstractModuleRecord*>& seen);
@@ -376,6 +392,11 @@ public:
     bool isCompiledOriginal() const { return m_isCompiledOriginal; }
     void setIsCompiledOriginal(VM&, JSObject* source);
     bool hasExportsSource() const { return m_hasLiveExports || m_isCompiledOriginal; }
+    // The host said, with the source it gave the loader (SourceProvider::moduleHasHostSource), that it can make a module
+    // source object for this module. GlobalObjectMethodTable::moduleLoaderModuleSource makes it when a source phase
+    // import first asks, so a module that nothing imports at the source phase pays nothing.
+    bool hasHostModuleSource() const { return m_hasHostModuleSource; }
+    void setHasHostModuleSource() { m_hasHostModuleSource = true; }
     const Identifier& bindingName(const ExportEntry& entry) const { return m_isCompiledOriginal ? entry.exportName : entry.localName; }
     // Null until the embedder sets it. Reading an export before that throws a TDZ error.
     JSObject* liveExportsSource() const { return m_liveExportsSource.get(); }
@@ -488,6 +509,7 @@ private:
 
 protected:
     WriteBarrier<JSModuleEnvironment> m_moduleEnvironment;
+    WriteBarrier<JSModuleEnvironment> m_sourceEnvironment;
 
     ModuleMap<LoadedModuleRequest> m_loadedModules;
 #if USE(BUN_JSC_ADDITIONS)
@@ -510,6 +532,7 @@ protected:
     bool m_prelinkedEntriesMaterialized { false };
     bool m_hasLiveExports { false };
     bool m_isCompiledOriginal { false };
+    bool m_hasHostModuleSource { false };
     WriteBarrier<JSObject> m_liveExportsSource;
     uint32_t m_prelinkedIndex { 0 };
     RefPtr<PrelinkedModuleGraph> m_prelinked;

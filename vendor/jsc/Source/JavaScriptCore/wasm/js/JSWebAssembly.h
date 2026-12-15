@@ -56,6 +56,9 @@ public:
 
     JS_EXPORT_PRIVATE static void webAssemblyModuleValidateAsync(JSGlobalObject*, JSPromise*, Vector<uint8_t>&&, std::optional<WebAssemblyCompileOptions>&&);
     static JSValue instantiate(JSGlobalObject*, JSPromise*, JSModuleLoader*, RefPtr<SourceProvider>&&, const Identifier&, JSValue);
+    // The WebAssembly.Module that instantiate() makes of the bytes of a module before it instantiates, or an exception.
+    // It copies the bytes that it keeps. A CompileError starts with moduleName if that is not null.
+    JS_EXPORT_PRIVATE static JSWebAssemblyModule* createModuleForModuleLoader(JSGlobalObject*, std::span<const uint8_t> bytes, const String& moduleName);
 
     static void instantiateForStreaming(VM&, JSGlobalObject*, JSPromise*, JSWebAssemblyModule*, JSObject*, RefPtr<SourceProvider>&&);
 

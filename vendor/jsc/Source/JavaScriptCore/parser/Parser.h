@@ -1852,7 +1852,7 @@ private:
     template <class TreeBuilder> NEVER_INLINE TreeDestructuringPattern tryParseDestructuringPatternExpression(TreeBuilder&, AssignmentContext);
     template <class TreeBuilder> NEVER_INLINE TreeExpression parseDefaultValueForDestructuringPattern(TreeBuilder&);
     template <class TreeBuilder> TreeSourceElements parseModuleSourceElements(TreeBuilder&);
-    enum class ImportSpecifierType { NamespaceImport, NamedImport, DefaultImport };
+    enum class ImportSpecifierType { NamespaceImport, NamedImport, DefaultImport, SourceImport };
     template <class TreeBuilder> typename TreeBuilder::ImportSpecifier parseImportClauseItem(TreeBuilder&, ImportSpecifierType);
     template <class TreeBuilder> typename TreeBuilder::ModuleName parseModuleName(TreeBuilder&);
     template <class TreeBuilder> typename TreeBuilder::ImportAttributesList parseImportAttributes(TreeBuilder&);

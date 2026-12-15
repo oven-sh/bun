@@ -2,6 +2,7 @@ import * as b from "bun-builtins-table";
 
 export default b.declarations(
   b.instancesWithoutOwnNames(
+    "AbstractModuleSource",
     "Array",
     "ArrayBuffer",
     "ArrayIterator",

@@ -105,6 +105,10 @@ public:
     void replaceRecord(JSGlobalObject*, AbstractModuleRecord*);
     // loadPromise() is of a load that JSModuleLoader::loadModuleSync() ran.
     bool wasLoadStartedSynchronously() const { return m_wasLoadStartedSynchronously; }
+    // Every request of this module that came to the registry so far is a source phase import. While that holds, the loader
+    // makes no record of a module that can have no module source (JSModuleLoader::failLoadWithoutModuleSource()).
+    bool isRequestedAtSourcePhaseOnly() const { return m_isRequestedAtSourcePhaseOnly; }
+    void setIsRequestedAtSourcePhaseOnly(bool value) { m_isRequestedAtSourcePhaseOnly = value; }
 #endif
 
 private:
@@ -127,6 +131,7 @@ private:
 #if USE(BUN_JSC_ADDITIONS)
     bool m_isLoaded { false };
     bool m_wasLoadStartedSynchronously { false };
+    bool m_isRequestedAtSourcePhaseOnly { false };
 #endif
 };
 

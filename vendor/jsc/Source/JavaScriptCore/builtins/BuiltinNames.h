@@ -107,6 +107,7 @@ namespace JSC {
     macro(repeatCharacter) \
     macro(starDefault) \
     macro(starNamespace) \
+    macro(starSource) \
     macro(then) \
     macro(keys) \
     macro(values) \

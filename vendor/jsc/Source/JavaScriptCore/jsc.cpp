@@ -921,6 +921,9 @@ private:
             static_cast<unsigned>(PropertyAttribute::CustomValue)
         );
 
+        if (Options::useSourcePhaseImports())
+            dollar->putDirect(vm, Identifier::fromString(vm, "AbstractModuleSource"_s), abstractModuleSourceConstructor());
+
         JSObject* agent = JSFinalObject::create(vm, plainObjectStructure);
         dollar->putDirect(vm, Identifier::fromString(vm, "agent"_s), agent);
         
@@ -1073,7 +1076,7 @@ private:
         return Base::putDirectCustomAccessor(vm, propertyName, value, attributes);
     }
 
-    static JSPromise* moduleLoaderImportModule(JSGlobalObject*, JSModuleLoader*, JSString*, RefPtr<ScriptFetchParameters>, const SourceOrigin&, bool deferred);
+    static JSPromise* moduleLoaderImportModule(JSGlobalObject*, JSModuleLoader*, JSString*, RefPtr<ScriptFetchParameters>, const SourceOrigin&, ModulePhase);
     static Identifier moduleLoaderResolve(JSGlobalObject*, JSModuleLoader*, JSValue, JSValue, RefPtr<ScriptFetcher>, bool useImportMap);
     static JSPromise* moduleLoaderFetch(JSGlobalObject*, JSModuleLoader*, JSValue, const String&, RefPtr<ScriptFetchParameters>, RefPtr<ScriptFetcher>);
     static JSObject* moduleLoaderCreateImportMetaProperties(JSGlobalObject*, JSModuleLoader*, JSValue, JSModuleRecord*, RefPtr<ScriptFetcher>);
@@ -1240,7 +1243,7 @@ static URL absoluteFileURL(const String& fileName)
     return URL(directoryName, fileName);
 }
 
-JSPromise* GlobalObject::moduleLoaderImportModule(JSGlobalObject* globalObject, JSModuleLoader* loader, JSString* moduleNameValue, RefPtr<ScriptFetchParameters> fetchParams, const SourceOrigin& sourceOrigin, bool deferred)
+JSPromise* GlobalObject::moduleLoaderImportModule(JSGlobalObject* globalObject, JSModuleLoader* loader, JSString* moduleNameValue, RefPtr<ScriptFetchParameters> fetchParams, const SourceOrigin& sourceOrigin, ModulePhase phase)
 {
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -1263,15 +1266,21 @@ JSPromise* GlobalObject::moduleLoaderImportModule(JSGlobalObject* globalObject, 
 
     auto referrerKey = Identifier::fromString(vm, referrer.string());
 #if USE(BUN_JSC_ADDITIONS)
-    auto* result = loader->requestImportModule(globalObject, Identifier::fromString(vm, specifier), referrerKey, WTF::move(fetchParams), nullptr, deferred, loader->asyncEvaluationOrderForKey(referrerKey));
+    auto* result = loader->requestImportModule(globalObject, Identifier::fromString(vm, specifier), referrerKey, WTF::move(fetchParams), nullptr, phase, loader->asyncEvaluationOrderForKey(referrerKey));
 #else
-    auto* result = loader->requestImportModule(globalObject, Identifier::fromString(vm, specifier), referrerKey, WTF::move(fetchParams), nullptr, deferred);
+    auto* result = loader->requestImportModule(globalObject, Identifier::fromString(vm, specifier), referrerKey, WTF::move(fetchParams), nullptr, phase);
 #endif
     if (scope.exception()) [[unlikely]]
         return rejectWithCaughtException();
 
     return result;
 }
+
+#if ENABLE(WEBASSEMBLY)
+// Test262 expects the host to resolve this specifier to a module that has a source representation.
+// https://github.com/tc39/test262/blob/main/INTERPRETING.md
+static constexpr auto test262ModuleSourceSpecifier = "<module source>"_s;
+#endif
 
 Identifier GlobalObject::moduleLoaderResolve(JSGlobalObject* globalObject, JSModuleLoader*, JSValue keyValue, JSValue referrerValue, RefPtr<ScriptFetcher>, bool)
 {
@@ -1284,6 +1293,11 @@ Identifier GlobalObject::moduleLoaderResolve(JSGlobalObject* globalObject, JSMod
 
     if (key.isSymbol())
         return key;
+
+#if ENABLE(WEBASSEMBLY)
+    if (Options::useSourcePhaseImports() && key == test262ModuleSourceSpecifier)
+        return key;
+#endif
 
 #if ENABLE(AOT)
     // Bun: the loader requests a compiled module by its key.
@@ -1653,6 +1667,17 @@ JSPromise* GlobalObject::moduleLoaderFetch(JSGlobalObject* globalObject, JSModul
 
     String moduleKey = key.toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, promise->rejectWithCaughtException(vm, scope));
+
+#if ENABLE(WEBASSEMBLY)
+    if (moduleKey == test262ModuleSourceSpecifier) {
+        Vector<uint8_t> emptyModule { 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 };
+        auto source = SourceCode(WebAssemblySourceProvider::create(WTF::move(emptyModule), SourceOrigin { }, WTF::move(moduleKey)));
+        auto* sourceCode = JSSourceCode::create(vm, WTF::move(source));
+        scope.release();
+        promise->resolve(globalObject, vm, sourceCode);
+        return promise;
+    }
+#endif
 
 #if ENABLE(AOT)
     // Bun: an image contains every module that it names.

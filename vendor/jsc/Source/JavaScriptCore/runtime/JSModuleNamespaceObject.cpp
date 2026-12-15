@@ -214,7 +214,7 @@ bool JSModuleNamespaceObject::getOwnPropertySlotCommon(JSGlobalObject* globalObj
 #if ENABLE(AOT)
         if (auto* compiled = AOT::compiledModule(vm, exportEntry.moduleRecord.get())) {
             JSValue value = exportEntry.localName == vm.propertyNames->starNamespacePrivateName
-                ? JSValue(compiled->moduleNamespaceObject(globalObject, AbstractModuleRecord::ModulePhase::Evaluation))
+                ? JSValue(compiled->moduleNamespaceObject(globalObject, ModulePhase::Evaluation))
                 : compiled->readExport(globalObject, exportEntry.localName, exportEntry.compiledExportIndex);
             RETURN_IF_EXCEPTION(scope, false);
             slot.setValue(this, static_cast<unsigned>(PropertyAttribute::DontDelete), value);
@@ -237,7 +237,8 @@ bool JSModuleNamespaceObject::getOwnPropertySlotCommon(JSGlobalObject* globalObj
             exportEntry.moduleRecord->getModuleNamespace(globalObject);
             RETURN_IF_EXCEPTION(scope, false);
         }
-        JSModuleEnvironment* environment = exportEntry.moduleRecord->moduleEnvironment();
+        JSModuleEnvironment* environment = exportEntry.moduleRecord->environmentForBinding(exportEntry.localName);
+        ASSERT(environment);
         ScopeOffset scopeOffset;
         JSValue value = getValue(environment, exportEntry.localName, scopeOffset);
         if (!value) [[unlikely]]

@@ -38,9 +38,9 @@
 
 namespace JSC { namespace AOT {
 
-static AbstractModuleRecord::ModulePhase phaseOfNamespaceExport(const ModuleExportData& moduleExport)
+static ModulePhase phaseOfNamespaceExport(const ModuleExportData& moduleExport)
 {
-    return moduleExport.isDeferred ? AbstractModuleRecord::ModulePhase::Defer : AbstractModuleRecord::ModulePhase::Evaluation;
+    return moduleExport.isDeferred ? ModulePhase::Defer : ModulePhase::Evaluation;
 }
 
 Environment* Modules::currentInstance(ModuleID module) const
@@ -3741,7 +3741,7 @@ void restorePreloadInstances(JSGlobalObject* realm)
 JSC_DEFINE_JIT_OPERATION(operationAOTInstanceNamespace, EncodedJSValue, (Instance* instance, JSCell* moduleInstance, uint32_t module, uint32_t phase))
 {
     AOT_OPERATION_BEGIN(instance, Entry::operationAOTInstanceNamespace);
-    Modules::ModulePhase requested = static_cast<ImportPhase>(phase) == ImportPhase::Defer ? Modules::ModulePhase::Defer : Modules::ModulePhase::Evaluation;
+    ModulePhase requested = static_cast<ImportPhase>(phase) == ImportPhase::Defer ? ModulePhase::Defer : ModulePhase::Evaluation;
     OPERATION_RETURN(scope, JSValue::encode(modulesOf(*instance).instanceNamespace(ModuleID(module), uncheckedDowncast<Environment>(moduleInstance), requested)));
 }
 

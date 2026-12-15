@@ -172,6 +172,9 @@ public:
     // For a SyntheticSourceProvider, use createWithLazyExports(): the object the generator returns becomes liveExportsSource().
     bool moduleHasLiveExports() const { return m_moduleHasLiveExports; }
     void setModuleHasLiveExports() { m_moduleHasLiveExports = true; }
+    // The host can make a module source object for the module of this source. See AbstractModuleRecord::hasHostModuleSource().
+    bool moduleHasHostSource() const { return m_moduleHasHostSource; }
+    void setModuleHasHostSource() { m_moduleHasHostSource = true; }
 #endif
 
     StringView getRange(int start, int end) const LIFETIME_BOUND
@@ -319,6 +322,7 @@ private:
 #if USE(BUN_JSC_ADDITIONS)
     SourceProvenance m_provenance { SourceProvenance::GeneratedAtRuntime };
     bool m_moduleHasLiveExports { false };
+    bool m_moduleHasHostSource { false };
 #endif
 
     std::atomic<bool> m_sourceCodeDumped { false };

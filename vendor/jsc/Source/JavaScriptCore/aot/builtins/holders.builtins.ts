@@ -990,7 +990,22 @@ export default b.declarations(
       toResizableBuffer: answersKeptBufferOfKind,
     },
   }),
+  // JSGlobalObject lays this class above WebAssembly.Module only under useSourcePhaseImports.
+  b.class("%AbstractModuleSource%", {
+    call: requiresNew,
+    construct: requiresNew,
+    proto: {
+      "@@toStringTag": {
+        this: b.any,
+        getter: b.union(b.string, b.undefined),
+        capability: "heap",
+        uses: { this: b.inspected },
+        implementation: b.hostCall,
+      },
+    },
+  }),
   webAssemblyClass("Module", {
+    extends: "AbstractModuleSource",
     constructorTable: webAssemblyTable("WebAssemblyModuleConstructor", "constructorTableWebAssemblyModule"),
     construct: webAssemblyConstruction("Module", moduleOperands, usesOfModuleOperands),
     static: {

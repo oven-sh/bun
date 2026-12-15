@@ -35,6 +35,7 @@
 #include "CyclicModuleRecord.h"
 #include "Error.h"
 #include "ExceptionHelpers.h"
+#include "GlobalObjectMethodTable.h"
 #include "JSCInlines.h"
 #include "JSInternalFieldObjectImplInlines.h"
 #include "JSMapInlines.h"
@@ -109,6 +110,7 @@ void AbstractModuleRecord::visitChildrenImpl(JSCell* cell, Visitor& visitor)
     Base::visitChildren(thisObject, visitor);
     visitor.append(thisObject->m_moduleLoader);
     visitor.append(thisObject->m_moduleEnvironment);
+    visitor.append(thisObject->m_sourceEnvironment);
     visitor.append(thisObject->m_moduleNamespaceObject);
     visitor.append(thisObject->m_deferredNamespaceObject);
     visitor.append(thisObject->m_cycleRoot);
@@ -238,7 +240,12 @@ auto AbstractModuleRecord::ExportEntry::createIndirect(const Identifier& exportN
 
 auto AbstractModuleRecord::ExportEntry::createNamespace(const Identifier& exportName, const Identifier& moduleName, ScriptFetchParameters::Type moduleRequestType) -> ExportEntry
 {
-    return ExportEntry { Type::Namespace, moduleRequestType, exportName, moduleName, Identifier(), Identifier() };
+    return ExportEntry { Type::Namespace, moduleRequestType, exportName, moduleName, Identifier::fromUid(*std::bit_cast<SymbolImpl*>(&Symbols::starNamespacePrivateName)), Identifier() };
+}
+
+auto AbstractModuleRecord::ExportEntry::createSource(const Identifier& exportName, const Identifier& moduleName, ScriptFetchParameters::Type moduleRequestType) -> ExportEntry
+{
+    return ExportEntry { Type::Source, moduleRequestType, exportName, moduleName, Identifier::fromUid(*std::bit_cast<SymbolImpl*>(&Symbols::starSourcePrivateName)), Identifier() };
 }
 
 auto AbstractModuleRecord::Resolution::notFound() -> Resolution
@@ -639,7 +646,7 @@ auto AbstractModuleRecord::resolveImportByName(JSGlobalObject* globalObject, con
         return Resolution::notFound();
 
     const ImportEntry& importEntry = *optionalImportEntry;
-    if (importEntry.type == AbstractModuleRecord::ImportEntryType::Namespace)
+    if (importEntry.type == AbstractModuleRecord::ImportEntryType::Namespace || importEntry.type == AbstractModuleRecord::ImportEntryType::Source)
         return Resolution::notFound();
 
     AbstractModuleRecord* importedModule = hostResolveImportedModule(globalObject, importEntry.moduleRequest, importEntry.moduleRequestType);
@@ -1290,10 +1297,11 @@ auto AbstractModuleRecord::resolveExportImpl(JSGlobalObject* globalObject, const
                 continue;
             }
 
-            case ExportEntry::Type::Namespace: {
+            case ExportEntry::Type::Namespace:
+            case ExportEntry::Type::Source: {
                 AbstractModuleRecord* importedModuleRecord = moduleRecord->hostResolveImportedModule(globalObject, exportEntry.moduleName, exportEntry.moduleRequestType);
                 RETURN_IF_EXCEPTION(scope, Resolution::error());
-                Resolution resolution { Resolution::Type::Resolved, importedModuleRecord, vm.propertyNames->starNamespacePrivateName };
+                Resolution resolution { Resolution::Type::Resolved, importedModuleRecord, exportEntry.importName };
                 if (!mergeToCurrentTop(resolution))
                     return Resolution::ambiguous();
                 continue;
@@ -1445,10 +1453,11 @@ auto AbstractModuleRecord::resolveExportByName(JSGlobalObject* globalObject, con
         case ExportEntry::Type::Local:
             ASSERT(!entry.localName.isNull());
             return Resolution { Resolution::Type::Resolved, this, bindingName(entry) };
-        case ExportEntry::Type::Namespace: {
+        case ExportEntry::Type::Namespace:
+        case ExportEntry::Type::Source: {
             AbstractModuleRecord* importedModuleRecord = hostResolveImportedModule(globalObject, entry.moduleName, entry.moduleRequestType);
             RETURN_IF_EXCEPTION(scope, Resolution::error());
-            return Resolution { Resolution::Type::Resolved, importedModuleRecord, vm.propertyNames->starNamespacePrivateName };
+            return Resolution { Resolution::Type::Resolved, importedModuleRecord, entry.importName };
         }
         case ExportEntry::Type::Indirect:
             if (std::optional<Resolution> cachedResolution = tryGetCachedResolution(exportName.impl()))
@@ -1592,10 +1601,11 @@ JSModuleNamespaceObject* AbstractModuleRecord::getModuleNamespace(JSGlobalObject
             case ExportEntry::Type::Local:
                 candidate = { Resolution::Type::Resolved, moduleRecord, moduleRecord->bindingName(exportEntry) };
                 break;
-            case ExportEntry::Type::Namespace: {
+            case ExportEntry::Type::Namespace:
+            case ExportEntry::Type::Source: {
                 AbstractModuleRecord* importedModuleRecord = moduleRecord->hostResolveImportedModule(globalObject, exportEntry.moduleName, exportEntry.moduleRequestType);
                 RETURN_IF_EXCEPTION(scope, nullptr);
-                candidate = { Resolution::Type::Resolved, importedModuleRecord, vm.propertyNames->starNamespacePrivateName };
+                candidate = { Resolution::Type::Resolved, importedModuleRecord, exportEntry.importName };
                 break;
             }
             case ExportEntry::Type::Indirect:
@@ -1721,6 +1731,73 @@ JSModuleNamespaceObject* AbstractModuleRecord::getModuleNamespace(JSGlobalObject
     return moduleNamespaceObject;
 }
 
+// The environment of materializeSourceEnvironment() has one variable, the binding "*source*".
+static constexpr unsigned sourceBindingOffset = 0;
+
+static JSModuleEnvironment* createSourceEnvironment(JSGlobalObject* globalObject, AbstractModuleRecord* moduleRecord, JSObject* source)
+{
+    VM& vm = globalObject->vm();
+    SymbolTable* symbolTable = SymbolTable::create(vm);
+    auto offset = symbolTable->takeNextScopeOffset(NoLockingNecessary);
+    ASSERT(offset.offset() == sourceBindingOffset);
+    symbolTable->add(NoLockingNecessary, vm.propertyNames->starSourcePrivateName.impl(), SymbolTableEntry(VarOffset(offset)));
+
+    auto* environment = JSModuleEnvironment::create(vm, globalObject, nullptr, symbolTable, jsTDZValue(), moduleRecord);
+    environment->variableAt(offset).set(vm, environment, source);
+    return environment;
+}
+
+JSObject* AbstractModuleRecord::moduleSource(JSGlobalObject* globalObject)
+{
+#if ENABLE(WEBASSEMBLY)
+    if (auto* wasmModuleRecord = dynamicDowncast<WebAssemblyModuleRecord>(this))
+        return wasmModuleRecord->moduleSource();
+#endif
+#if USE(BUN_JSC_ADDITIONS)
+    // The host makes the module source of any other record. The binding "*source*" keeps what the host gave, so the host
+    // makes it once. Until then each source phase import asks again, and gets what the host throws.
+    if (m_sourceEnvironment)
+        return m_sourceEnvironment->variableAt(ScopeOffset(sourceBindingOffset)).get().getObject();
+    if (auto* hostModuleSource = globalObject->globalObjectMethodTable()->moduleLoaderModuleSource) {
+        VM& vm = globalObject->vm();
+        auto scope = DECLARE_THROW_SCOPE(vm);
+        JSObject* source = hostModuleSource(globalObject, moduleLoader(), moduleKey(), this);
+        RETURN_IF_EXCEPTION(scope, nullptr);
+        if (source)
+            m_sourceEnvironment.set(vm, this, createSourceEnvironment(globalObject, this, source));
+        return source;
+    }
+#else
+    UNUSED_PARAM(globalObject);
+#endif
+    return nullptr;
+}
+
+void AbstractModuleRecord::materializeSourceEnvironment(JSGlobalObject* globalObject)
+{
+    if (m_sourceEnvironment)
+        return;
+
+    VM& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    JSObject* source = moduleSource(globalObject);
+    RETURN_IF_EXCEPTION(scope, void());
+    ASSERT(source);
+#if USE(BUN_JSC_ADDITIONS)
+    // moduleSource() made the environment for a module source of the host.
+    if (m_sourceEnvironment)
+        return;
+#endif
+    m_sourceEnvironment.set(vm, this, createSourceEnvironment(globalObject, this, source));
+}
+
+JSModuleEnvironment* AbstractModuleRecord::environmentForBinding(const Identifier& localName)
+{
+    if (localName == vm().propertyNames->starSourcePrivateName)
+        return m_sourceEnvironment.get();
+    return m_moduleEnvironment.get();
+}
+
 // https://tc39.es/proposal-defer-import-eval/#sec-GatherAsynchronousTransitiveDependencies
 void AbstractModuleRecord::gatherAsynchronousTransitiveDependencies(OrderedHashSet<AbstractModuleRecord*>& result, HashSet<AbstractModuleRecord*>& seen)
 {
@@ -1764,7 +1841,7 @@ void AbstractModuleRecord::gatherAsynchronousTransitiveDependencies(OrderedHashS
         //   8.b. Let additionalModules be GatherAsynchronousTransitiveDependencies(requiredModule, seen).
         //   8.c. For each Module Record m of additionalModules, do
         //     8.c.i. If result does not contain m, then append m to result.
-        for (auto& request : cyclic->requestedModules() | std::views::reverse)
+        for (auto& request : cyclic->requestedModulesToLink() | std::views::reverse)
             stack.append(JSModuleLoader::getImportedModule(cyclic, request));
     }
     // 9. Return result.
@@ -1822,7 +1899,7 @@ bool AbstractModuleRecord::readyForSyncExecution(HashSet<AbstractModuleRecord*>&
         // 9. For each ModuleRequest Record request of module.[[RequestedModules]], do
         //   9.a. Let requiredModule be GetImportedModule(module, request).
         //   9.b. If ReadyForSyncExecution(requiredModule, seen) is false, return false.
-        for (const ModuleRequest& request : cyclic->requestedModules())
+        for (const ModuleRequest& request : cyclic->requestedModulesToLink())
             stack.append(JSModuleLoader::getImportedModule(cyclic, request));
     }
     // 10. Return true.
@@ -2128,6 +2205,7 @@ bool AbstractModuleRecord::importPromiseGatesAsyncDependency(JSPromise* importPr
         case InternalMicrotask::ModuleLoadReturnModuleKey:
         case InternalMicrotask::ModuleLoadStoreError:
         case InternalMicrotask::ImportModuleNamespace:
+        case InternalMicrotask::ImportModuleSource:
         case InternalMicrotask::DynamicImportLoadSettled:
         case InternalMicrotask::DynamicImportEvaluateSettled:
         case InternalMicrotask::DynamicImportDeferLoadSettled:
@@ -2218,7 +2296,7 @@ unsigned AbstractModuleRecord::innerModuleEvaluation(JSGlobalObject* globalObjec
     // 10. Let evaluationList be a new empty List.
     OrderedHashSet<AbstractModuleRecord*> evaluationList;
     // 11. For each ModuleRequest Record request of module.[[RequestedModules]], do
-    for (const ModuleRequest& request : module->requestedModules()) {
+    for (const ModuleRequest& request : module->requestedModulesToLink()) {
         // 11.a. Let requiredModule be GetImportedModule(module, request).
         AbstractModuleRecord* requiredModule = JSModuleLoader::getImportedModule(module, request);
         // 11.b. If request.[[Phase]] is defer, then
@@ -2388,7 +2466,7 @@ void AbstractModuleRecord::generateDeferredSyntheticModules(JSGlobalObject* glob
     if (!visited.add(this).isNewEntry)
         return;
 
-    for (const ModuleRequest& request : module->requestedModules()) {
+    for (const ModuleRequest& request : module->requestedModulesToLink()) {
         AbstractModuleRecord* requiredModule = JSModuleLoader::getImportedModule(module, request);
         checkSafeToRecurse(globalObject, scope);
         RETURN_IF_EXCEPTION(scope, void());
@@ -2452,7 +2530,7 @@ unsigned AbstractModuleRecord::innerModuleLinking(JSGlobalObject* globalObject, 
     // 8. Append module to stack.
     stack.append(module);
     // 9. For each ModuleRequest Record request of module.[[RequestedModules]], do
-    for (const ModuleRequest& request : module->requestedModules()) {
+    for (const ModuleRequest& request : module->requestedModulesToLink()) {
         // 9.a. Let requiredModule be GetImportedModule(module, request).
         AbstractModuleRecord* requiredModule = JSModuleLoader::getImportedModule(module, request);
         checkSafeToRecurse(globalObject, scope);
@@ -2591,6 +2669,10 @@ void AbstractModuleRecord::dump()
 
         case ExportEntry::Type::Namespace:
             dataLog("      [Namespace] ", "export(", printableName(exportEntry.exportName), "), module(", printableName(exportEntry.moduleName), ")\n");
+            break;
+
+        case ExportEntry::Type::Source:
+            dataLog("      [Source] ", "export(", printableName(exportEntry.exportName), "), module(", printableName(exportEntry.moduleName), ")\n");
             break;
         }
     }

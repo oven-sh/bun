@@ -116,6 +116,7 @@ using MicrotaskIdentifier = ObjectIdentifier<MicrotaskIdentifierType>;
     macro(DynamicImportDeferLoadSettled) \
     macro(DynamicImportDeferDependencySettled) \
     macro(ImportModuleNamespace) \
+    macro(ImportModuleSource) \
     JSC_FOR_EACH_WEBASSEMBLY_INTERNAL_MICROTASK(macro) \
     macro(Opaque) \
     JSC_FOR_EACH_BUN_INTERNAL_MICROTASK(macro) \

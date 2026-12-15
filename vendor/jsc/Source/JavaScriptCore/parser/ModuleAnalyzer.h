@@ -50,7 +50,7 @@ public:
 
     JSModuleRecord* moduleRecord() { return m_moduleRecord; }
 
-    void appendRequestedModule(const Identifier&, RefPtr<ScriptFetchParameters>&&, AbstractModuleRecord::ModulePhase = AbstractModuleRecord::ModulePhase::Evaluation);
+    void appendRequestedModule(const Identifier&, RefPtr<ScriptFetchParameters>&&, ModulePhase = ModulePhase::Evaluation);
 
     void fail(std::tuple<ErrorType, String>&& errorMessage) { m_errorMessage = errorMessage; }
 
@@ -59,7 +59,7 @@ private:
 
     VM& m_vm;
     JSModuleRecord* m_moduleRecord;
-    EnumeratedArray<AbstractModuleRecord::ModulePhase, HashSet<ModuleMapKey, ModuleMapHash>, AbstractModuleRecord::ModulePhase::Defer> m_requestedModules;
+    EnumeratedArray<ModulePhase, HashSet<ModuleMapKey, ModuleMapHash>, ModulePhase::Source> m_requestedModules;
     std::tuple<ErrorType, String> m_errorMessage;
 };
 

@@ -166,6 +166,7 @@ void enableBuiltinTableGlobals()
     Options::alwaysUseSharedArrayBuffer() = true;
     Options::useTemporal() = true;
     Options::useExplicitResourceManagement() = true;
+    Options::useSourcePhaseImports() = true;
 }
 
 void mapImageFromOptions()

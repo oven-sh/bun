@@ -41,7 +41,7 @@ ModuleAnalyzer::ModuleAnalyzer(JSGlobalObject* globalObject, JSModuleLoader* mod
 {
 }
 
-void ModuleAnalyzer::appendRequestedModule(const Identifier& specifier, RefPtr<ScriptFetchParameters>&& attributes, AbstractModuleRecord::ModulePhase phase)
+void ModuleAnalyzer::appendRequestedModule(const Identifier& specifier, RefPtr<ScriptFetchParameters>&& attributes, ModulePhase phase)
 {
     ModuleMapKey key { specifier.impl(), attributes ? attributes->type() : ScriptFetchParameters::Type::JavaScript };
     if (m_requestedModules[phase].add(key).isNewEntry)
@@ -60,8 +60,8 @@ void ModuleAnalyzer::exportVariable(ModuleProgramNode& moduleProgramNode, const 
     //     = non-exported module local variable
     // * * = indirect exported binding
     //
-    // One exception is namespace binding (like import * as ns from "mod").
-    // This is annotated as an imported, but the actual binding is locate in the
+    // Exceptions are namespace bindings (like import * as ns from "mod") and source phase bindings
+    // (like import source x from "mod"). These are annotated as imported, but the actual binding is located in the
     // current module.
 
     if (!variable.isExported())
@@ -85,7 +85,9 @@ void ModuleAnalyzer::exportVariable(ModuleProgramNode& moduleProgramNode, const 
         //
         // Sec 15.2.1.16.1 step 11-a-ii-2-b https://tc39.github.io/ecma262/#sec-parsemodule
         for (auto& exportName : moduleProgramNode.moduleScopeData().exportedBindings().get(localName.get())) {
-            if (importEntry.phase == AbstractModuleRecord::ModulePhase::Defer)
+            if (importEntry.phase == ModulePhase::Source)
+                moduleRecord()->addExportEntry(JSModuleRecord::ExportEntry::createSource(Identifier::fromUid(m_vm, exportName.get()), importEntry.moduleRequest, importEntry.moduleRequestType));
+            else if (importEntry.phase == ModulePhase::Defer)
                 moduleRecord()->addExportEntry(JSModuleRecord::ExportEntry::createLocal(Identifier::fromUid(m_vm, exportName.get()), Identifier::fromUid(m_vm, localName.get())));
             else
                 moduleRecord()->addExportEntry(JSModuleRecord::ExportEntry::createNamespace(Identifier::fromUid(m_vm, exportName.get()), importEntry.moduleRequest, importEntry.moduleRequestType));

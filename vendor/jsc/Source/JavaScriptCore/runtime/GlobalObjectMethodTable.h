@@ -22,6 +22,7 @@
 #pragma once
 
 #include "Exception.h"
+#include "ModulePhase.h"
 #include "ScriptFetchParameters.h"
 #include <wtf/Forward.h>
 #include <wtf/RefPtr.h>
@@ -32,6 +33,7 @@
 
 namespace JSC {
 
+class AbstractModuleRecord;
 class Identifier;
 class JSGlobalObject;
 class JSModuleLoader;
@@ -70,7 +72,7 @@ struct GlobalObjectMethodTable {
     // https://html.spec.whatwg.org/multipage/webappapis.html#module-type-allowed
     bool (*moduleTypeIsAllowed)(ScriptFetchParameters::Type);
 
-    JSPromise* (*moduleLoaderImportModule)(JSGlobalObject*, JSModuleLoader*, JSString*, RefPtr<ScriptFetchParameters>, const SourceOrigin&, bool deferred);
+    JSPromise* (*moduleLoaderImportModule)(JSGlobalObject*, JSModuleLoader*, JSString*, RefPtr<ScriptFetchParameters>, const SourceOrigin&, ModulePhase);
     Identifier (*moduleLoaderResolve)(JSGlobalObject*, JSModuleLoader*, JSValue, JSValue, RefPtr<ScriptFetcher>, bool useImportMap);
     JSPromise* (*moduleLoaderFetch)(JSGlobalObject*, JSModuleLoader*, JSValue key, const String& referrer, RefPtr<ScriptFetchParameters>, RefPtr<ScriptFetcher>);
     JSObject* (*moduleLoaderCreateImportMetaProperties)(JSGlobalObject*, JSModuleLoader*, JSValue, JSModuleRecord*, RefPtr<ScriptFetcher>);
@@ -100,6 +102,9 @@ struct GlobalObjectMethodTable {
     JSValue (*requireBuiltinModule)(JSGlobalObject*, uint32_t id);
     JSValue (*nativeBinding)(JSGlobalObject*, uint32_t index);
     const AOT::ModuleHost* moduleHost { nullptr };
+    // The module source object of a module that the engine has none for, or nullptr. It can throw, and it is called until
+    // it returns an object, which the record keeps. With a null record the loader asks before it makes one: the host throws.
+    JSObject* (*moduleLoaderModuleSource)(JSGlobalObject*, JSModuleLoader*, const Identifier& moduleKey, AbstractModuleRecord* record) { nullptr };
 #endif
 };
 

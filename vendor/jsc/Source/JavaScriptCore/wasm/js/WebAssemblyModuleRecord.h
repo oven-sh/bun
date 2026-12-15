@@ -69,6 +69,9 @@ public:
     void initializeExports(JSGlobalObject*);
     JS_EXPORT_PRIVATE JSValue evaluate(JSGlobalObject*);
 
+    // https://webassembly.github.io/esm-integration/js-api/index.html#esm-integration
+    JSObject* moduleSource() const;
+
     JSObject* exportsObject() const LIFETIME_BOUND { return m_exportsObject.get(); }
 
     static constexpr ptrdiff_t offsetOfExportsObject() { return OBJECT_OFFSETOF(WebAssemblyModuleRecord, m_exportsObject); }

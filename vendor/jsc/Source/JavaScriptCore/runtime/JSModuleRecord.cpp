@@ -271,7 +271,7 @@ JSValue JSModuleRecord::evaluate(JSGlobalObject* globalObject, JSValue sentValue
                 return IterationStatus::Continue;
 #endif
             if (resolution.type == Resolution::Type::Resolved)
-                environment->importSlot(index).set(vm, environment, resolution.moduleRecord->moduleEnvironment());
+                environment->importSlot(index).set(vm, environment, resolution.moduleRecord->environmentForBinding(resolution.localName));
             return IterationStatus::Continue;
         });
         if (scope.exception()) [[unlikely]] {
@@ -358,7 +358,7 @@ const Vector<Identifier>& JSModuleRecord::importSlotNames()
     if (!m_importSlotNames) {
         Vector<Identifier> names;
         for (const auto& entry : importEntries().values()) {
-            if (entry.type == ImportEntryType::Namespace)
+            if (entry.type == ImportEntryType::Namespace || entry.type == ImportEntryType::Source)
                 continue;
             m_importSlotIndices.add(entry.localName.impl(), names.size());
             names.append(entry.localName);
@@ -456,7 +456,8 @@ JSModuleEnvironment* JSModuleRecord::fillImportSlot(JSGlobalObject* globalObject
     Resolution resolution = resolveImport(globalObject, importSlotLocalName(index));
     RETURN_IF_EXCEPTION(scope, nullptr);
     RELEASE_ASSERT(resolution.type == Resolution::Type::Resolved);
-    JSModuleEnvironment* environment = resolution.moduleRecord->moduleEnvironment();
+    JSModuleEnvironment* environment = resolution.moduleRecord->environmentForBinding(resolution.localName);
+    ASSERT(environment);
     moduleEnvironment()->importSlot(index).set(vm, moduleEnvironment(), environment);
     return environment;
 }
@@ -504,7 +505,7 @@ std::optional<ModuleProgramExecutable::ImportedBindings> JSModuleRecord::importe
             bindings.append({ localName.impl(), sourceTextModule->sourceCode().provider(), resolution.localName.impl(), 0, index, false });
             return IterationStatus::Continue;
         }
-        JSModuleEnvironment* environment = resolution.moduleRecord->moduleEnvironmentMayBeNull();
+        JSModuleEnvironment* environment = resolution.moduleRecord->environmentForBinding(resolution.localName);
         if (!environment) {
             comparable = false;
             return IterationStatus::Done;

@@ -5332,7 +5332,8 @@ protected:
     // 17: a generator keeps the locals of its suspended body (328591@main): op_create_generator_frame_environment and op_new_generator
     // are gone (opcode numbering), the opcodes that create a generator name its number of frame slots, and the two opcodes of 16
     // name slots of the generator. op_iterator_open says whether it is stepped at once (328716@main).
-    static constexpr uint32_t cachedTypesFormatRevision = 17;
+    // 18: the third argument of @importModule is the phase of the import (a ModulePhase), not whether it is deferred.
+    static constexpr uint32_t cachedTypesFormatRevision = 18;
     static uint32_t currentCacheVersion() { return computeJSCBytecodeCacheVersion() ^ (cachedTypesFormatRevision * 0x9E3779B9u); }
 
     GenericCacheEntry(Encoder& encoder, CachedCodeBlockTag tag)

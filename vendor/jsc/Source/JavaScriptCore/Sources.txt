@@ -807,6 +807,8 @@ profiler/ProfilerProfiledBytecodes.cpp
 profiler/ProfilerTZoneImpls.cpp
 
 runtime/AbstractModuleRecord.cpp
+runtime/AbstractModuleSourceConstructor.cpp
+runtime/AbstractModuleSourcePrototype.cpp
 runtime/AggregateError.cpp
 runtime/AggregateErrorConstructor.cpp
 runtime/AggregateErrorPrototype.cpp

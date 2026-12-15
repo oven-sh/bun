@@ -468,6 +468,7 @@ int main(int argc, char** argv)
             JSC::Options::alwaysUseSharedArrayBuffer() = true;
             JSC::Options::useTemporal() = true;
             JSC::Options::useExplicitResourceManagement() = true;
+            JSC::Options::useSourcePhaseImports() = true;
             for (const String& option : parsedCommandLine->jscOptions)
                 JSC::Options::setOption(byteCast<char>(makeUTF8CString(option).span().subspan(2).data()), false);
         }

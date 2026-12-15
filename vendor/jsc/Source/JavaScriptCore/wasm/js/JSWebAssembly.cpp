@@ -32,6 +32,7 @@
 #include "AuxiliaryBarrierInlines.h"
 #include "DeferredWorkTimer.h"
 #include "Exception.h"
+#include "ExceptionHelpers.h"
 #include "GlobalObjectMethodTable.h"
 #include "JSArrayBufferViewInlines.h"
 #include "JSGlobalObjectInlines.h"
@@ -42,6 +43,7 @@
 #include "JSWebAssemblyCompileError.h"
 #include "JSWebAssemblyHelpers.h"
 #include "JSWebAssemblyInstance.h"
+#include "JSWebAssemblyLinkError.h"
 #include "JSWebAssemblyModule.h"
 #include "JSWebAssemblyStreamingContextInlines.h"
 #include "JSWebAssemblyTag.h"
@@ -51,9 +53,12 @@
 #include "StructureCreateInlines.h"
 #include "ThrowScope.h"
 #include "TopExceptionScope.h"
+#include "WasmModuleInformation.h"
+#include "WebAssemblyBuiltin.h"
 #include "WebAssemblyCompileOptions.h"
 #include "WebAssemblyModuleRecord.h"
 #include "WebAssemblyPromising.h"
+#include <wtf/text/MakeString.h>
 
 namespace JSC {
 
@@ -284,6 +289,73 @@ static void instantiate(VM& vm, JSGlobalObject* globalObject, JSPromise* promise
     }));
 }
 
+static std::optional<WebAssemblyCompileOptions> compileOptionsOfModuleLoader()
+{
+    if (Options::useWasmJSStringBuiltins())
+        return WebAssemblyCompileOptions::esmIntegrationDefaults();
+    return std::nullopt;
+}
+
+// The WebAssembly.Module of a validated module, or an exception. For the module loader a reserved name is a LinkError, as
+// in JSWebAssemblyInstance::tryCreate(): https://webassembly.github.io/esm-integration/js-api/#parse-a-webassembly-module
+static JSWebAssemblyModule* createModuleFromValidation(JSGlobalObject* globalObject, Wasm::Module::ValidationResult&& result, const std::optional<WebAssemblyCompileOptions>& compileOptions, Wasm::CreationMode creationMode, const String& moduleName)
+{
+    VM& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+
+    auto throwCompileError = [&](const String& message) -> JSWebAssemblyModule* {
+        String named = moduleName.isNull() ? message : tryMakeString(moduleName, ": "_s, message);
+        if (!moduleName.isNull() && named.isNull()) [[unlikely]]
+            throwOutOfMemoryError(globalObject, scope);
+        else
+            throwException(globalObject, scope, createJSWebAssemblyCompileError(globalObject, vm, named));
+        return nullptr;
+    };
+
+    if (!result.has_value()) [[unlikely]]
+        return throwCompileError(result.error());
+    if (compileOptions) {
+        auto errorMessage = compileOptions->validateBuiltinsAndImportedStrings(result.value());
+        if (errorMessage.has_value())
+            return throwCompileError(errorMessage.value());
+        result.value()->applyCompileOptions(compileOptions.value());
+    }
+
+    if (creationMode == Wasm::CreationMode::FromModuleLoader) {
+        // JSWebAssemblyInstance::tryCreate() reports this before a reserved name.
+        if (!globalObject->webAssemblyEnabled())
+            return throwCompileError(globalObject->webAssemblyDisabledErrorMessage());
+        const Wasm::ModuleInformation& moduleInformation = result.value()->moduleInformation();
+        auto isReserved = [](const Wasm::Name& name) {
+            return startsWith(name.span(), "wasm:"_s) || startsWith(name.span(), "wasm-js:"_s);
+        };
+        auto throwReserved = [&](ASCIILiteral kind, const Wasm::Name& name) -> JSWebAssemblyModule* {
+            throwException(globalObject, scope, createJSWebAssemblyLinkError(globalObject, vm, makeString(kind, " '"_s, makeString(name), "' is reserved"_s)));
+            return nullptr;
+        };
+        for (const auto& import : moduleInformation.imports) {
+            // The compile options answer an import of a string constant or of a builtin, and it requests no module.
+            bool isAnswered = moduleInformation.importedStringConstantsEquals(import.module);
+            if (!isAnswered && moduleInformation.builtinSetsInclude(import.module)) {
+                if (const auto* builtinSet = WebAssemblyBuiltinRegistry::singleton().findByQualifiedName(makeString(import.module)))
+                    isAnswered = builtinSet->findBuiltin(makeString(import.field));
+            }
+            if (isAnswered)
+                continue;
+            if (startsWith(import.module.span(), "wasm-js:"_s))
+                return throwReserved("Import module"_s, import.module);
+            if (isReserved(import.field))
+                return throwReserved("Import name"_s, import.field);
+        }
+        for (const auto& exp : moduleInformation.exports) {
+            if (isReserved(exp.field))
+                return throwReserved("Export name"_s, exp.field);
+        }
+    }
+
+    RELEASE_AND_RETURN(scope, JSWebAssemblyModule::create(vm, globalObject->webAssemblyModuleStructure(), WTF::move(result.value())));
+}
+
 static void compileAndInstantiate(VM& vm, JSGlobalObject* globalObject, JSPromise* promise, JSModuleLoader* moduleLoader, const Identifier& moduleKey, JSValue buffer, JSObject* importObject, RefPtr<SourceProvider>&& sourceProvider, std::optional<WebAssemblyCompileOptions>&& compileOptions, Resolve resolveKind, Wasm::CreationMode creationMode)
 {
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -315,22 +387,11 @@ static void compileAndInstantiate(VM& vm, JSGlobalObject* globalObject, JSPromis
             auto* globalObject = promise->realm();
             auto scope = DECLARE_THROW_SCOPE(vm);
 
-            if (!result.has_value()) [[unlikely]] {
-                throwException(globalObject, scope, createJSWebAssemblyCompileError(globalObject, vm, result.error()));
+            JSWebAssemblyModule* module = createModuleFromValidation(globalObject, WTF::move(result), compileOptions, creationMode, { });
+            if (scope.exception()) [[unlikely]] {
                 promise->rejectWithCaughtException(vm, scope);
                 return;
             }
-            if (compileOptions) {
-                auto errorMessage = compileOptions->validateBuiltinsAndImportedStrings(result.value());
-                if (errorMessage.has_value()) {
-                    throwException(globalObject, scope, createJSWebAssemblyCompileError(globalObject, vm, errorMessage.value()));
-                    promise->rejectWithCaughtException(vm, scope);
-                    return;
-                }
-                result.value()->applyCompileOptions(compileOptions.value());
-            }
-
-            JSWebAssemblyModule* module = JSWebAssemblyModule::create(vm, globalObject->webAssemblyModuleStructure(), WTF::move(result.value()));
 
             const Identifier moduleKey = JSValue(moduleKeyCell).toPropertyKey(globalObject);
             if (scope.exception()) [[unlikely]] {
@@ -351,11 +412,23 @@ NEVER_INLINE JSValue JSWebAssembly::instantiate(JSGlobalObject* globalObject, JS
 {
     JSC_REMOVABLE_DEFINITION(WebAssembly, &JSWebAssembly::instantiate);
     VM& vm = globalObject->vm();
-    std::optional<WebAssemblyCompileOptions> compileOptions;
-    if (Options::useWasmJSStringBuiltins())
-        compileOptions = WebAssemblyCompileOptions::esmIntegrationDefaults();
-    compileAndInstantiate(vm, globalObject, promise, moduleLoader, moduleKey, argument, nullptr, WTF::move(sourceProvider), WTF::move(compileOptions), Resolve::WithModuleRecord, Wasm::CreationMode::FromModuleLoader);
+    compileAndInstantiate(vm, globalObject, promise, moduleLoader, moduleKey, argument, nullptr, WTF::move(sourceProvider), compileOptionsOfModuleLoader(), Resolve::WithModuleRecord, Wasm::CreationMode::FromModuleLoader);
     return promise;
+}
+
+JSWebAssemblyModule* JSWebAssembly::createModuleForModuleLoader(JSGlobalObject* globalObject, std::span<const uint8_t> bytes, const String& moduleName)
+{
+    VM& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+
+    // The debugger reads the bytes of a module later, so for it the module keeps a copy of them.
+    Vector<uint8_t> copy;
+    if (Options::enableWasmDebugger() && !copy.tryAppend(bytes)) [[unlikely]] {
+        throwOutOfMemoryError(globalObject, scope);
+        return nullptr;
+    }
+    auto result = Options::enableWasmDebugger() ? Wasm::Module::validateSync(vm, WTF::move(copy)) : Wasm::Module::validateSync(vm, bytes);
+    RELEASE_AND_RETURN(scope, createModuleFromValidation(globalObject, WTF::move(result), compileOptionsOfModuleLoader(), Wasm::CreationMode::FromModuleLoader, moduleName));
 }
 
 void JSWebAssembly::instantiateForStreaming(VM& vm, JSGlobalObject* globalObject, JSPromise* promise, JSWebAssemblyModule* module, JSObject* importObject, RefPtr<SourceProvider>&& sourceProvider)

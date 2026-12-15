@@ -1668,6 +1668,7 @@ set(JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
     runtime/ModuleLoaderPayload.h
     runtime/ModuleLoadingContext.h
     runtime/ModuleMap.h
+    runtime/ModulePhase.h
     runtime/ModuleProgramExecutable.h
     runtime/ModuleProgramExecutableInlines.h
     runtime/ModuleRegistryEntry.h

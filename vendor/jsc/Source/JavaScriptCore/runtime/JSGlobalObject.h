@@ -55,6 +55,8 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
 
 namespace JSC {
 
+class AbstractModuleSourceConstructor;
+class AbstractModuleSourcePrototype;
 class ArrayAllocationProfile;
 class ArrayConstructor;
 class ArrayIteratorPrototype;
@@ -133,6 +135,7 @@ enum class ErrorType : uint8_t;
 enum class LinkTimeConstant : int32_t;
 enum class FunctionConstructionMode : uint8_t;
 enum class JSPromiseRejectionOperation : unsigned;
+enum class ModulePhase : uint8_t;
 
 struct GlobalObjectMethodTable;
 
@@ -203,7 +206,7 @@ constexpr bool typeExposedByDefault = true;
     macro(WebAssemblyInstance,     webAssemblyInstance,     webAssemblyInstance,     JSWebAssemblyInstance,     Instance,     object, typeExposedByDefault) \
     macro(WebAssemblyLinkError,    webAssemblyLinkError,    webAssemblyLinkError,    ErrorInstance,             LinkError,    error,  typeExposedByDefault) \
     macro(WebAssemblyMemory,       webAssemblyMemory,       webAssemblyMemory,       JSWebAssemblyMemory,       Memory,       object, typeExposedByDefault) \
-    macro(WebAssemblyModule,       webAssemblyModule,       webAssemblyModule,       JSWebAssemblyModule,       Module,       object, typeExposedByDefault) \
+    macro(WebAssemblyModule,       webAssemblyModule,       webAssemblyModule,       JSWebAssemblyModule,       Module,       webAssemblyModuleBase, typeExposedByDefault) \
     macro(WebAssemblyRuntimeError, webAssemblyRuntimeError, webAssemblyRuntimeError, ErrorInstance,             RuntimeError, error,  typeExposedByDefault) \
     macro(WebAssemblySuspendError, webAssemblySuspendError, webAssemblySuspendError, ErrorInstance,             SuspendError, error,  typeExposedByDefault) \
     macro(WebAssemblySuspending,   webAssemblySuspending,   webAssemblySuspending,   JSWebAssemblySuspendingWrapper, Suspending, object, typeExposedByDefault) \
@@ -514,6 +517,9 @@ public:
     WriteBarrier<GetterSetter> m_sharedArrayBufferSpeciesGetterSetter;
     WriteBarrier<GetterSetter> m_promiseSpeciesGetterSetter;
     WriteBarrier<JSObject> m_unhandledRejectionCallback;
+
+    LazyProperty<JSGlobalObject, AbstractModuleSourcePrototype> m_abstractModuleSourcePrototype;
+    LazyProperty<JSGlobalObject, AbstractModuleSourceConstructor> m_abstractModuleSourceConstructor;
 
     LazyProperty<JSGlobalObject, JSTypedArrayViewPrototype> m_typedArrayProto;
     LazyProperty<JSGlobalObject, JSTypedArrayViewConstructor> m_typedArraySuperConstructor;
@@ -1108,7 +1114,14 @@ public:
     Structure* asyncDisposableStackStructure() const { return m_asyncDisposableStackStructure.get(this); }
     Structure* restParameterStructure() const { return arrayStructureForIndexingTypeDuringAllocation(ArrayWithContiguous); }
     Structure* originalRestParameterStructure() const { return originalArrayStructureForIndexingType(ArrayWithContiguous); }
+    JSObject* abstractModuleSourcePrototype() const;
+    JS_EXPORT_PRIVATE JSObject* abstractModuleSourceConstructor() const;
 #if ENABLE(WEBASSEMBLY)
+    JSObject* webAssemblyModuleBasePrototype() const;
+    // The parents of the WebAssembly constructors, by the prototypeBase of FOR_EACH_WEBASSEMBLY_CONSTRUCTOR_TYPE.
+    JSObject* objectConstructorBase() const;
+    JSObject* errorConstructorBase() const;
+    JSObject* webAssemblyModuleBaseConstructorBase() const;
     Structure* webAssemblyModuleRecordStructure() const { return m_webAssemblyModuleRecordStructure.get(this); }
     Structure* webAssemblyFunctionStructure() const { return m_webAssemblyFunctionStructure.get(this); }
     Structure* webAssemblyWrapperFunctionStructure() const { return m_webAssemblyWrapperFunctionStructure.get(this); }

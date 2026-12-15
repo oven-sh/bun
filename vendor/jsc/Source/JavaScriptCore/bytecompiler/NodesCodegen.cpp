@@ -259,7 +259,7 @@ RefPtr<RegisterID> ImportNode::emitBytecode(BytecodeGenerator& generator, Regist
         generator.emitNode(arguments.argumentRegister(1), m_option);
     else
         generator.emitLoad(arguments.argumentRegister(1), jsUndefined());
-    generator.emitLoad(arguments.argumentRegister(2), jsBoolean(m_deferred));
+    generator.emitLoad(arguments.argumentRegister(2), jsNumber(std::to_underlying(m_phase)));
     Variable moduleLoader = generator.variable(generator.propertyNames().builtinNames().moduleLoaderPrivateName().impl());
     RefPtr<RegisterID> scope = generator.emitResolveScope(generator.newTemporary(), moduleLoader);
     generator.emitGetFromScope(arguments.argumentRegister(3), scope.get(), moduleLoader, ThrowIfNotFound);

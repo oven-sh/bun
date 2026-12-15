@@ -99,9 +99,9 @@ private:
     SetForScope<bool> m_isResolvingImportCallWithoutAttributes;
 };
 
-static AbstractModuleRecord::ModulePhase targetPhaseOf(const ModuleExportData& moduleExport)
+static ModulePhase targetPhaseOf(const ModuleExportData& moduleExport)
 {
-    return moduleExport.isDeferred ? AbstractModuleRecord::ModulePhase::Defer : AbstractModuleRecord::ModulePhase::Evaluation;
+    return moduleExport.isDeferred ? ModulePhase::Defer : ModulePhase::Evaluation;
 }
 
 static bool hasStorage(const ModuleExportData& moduleExport)
@@ -6511,7 +6511,7 @@ JSPromise* Modules::startImport(ModuleID module, std::optional<int64_t> referrer
         ModuleRecord* record = registerWithLoader(module);
         RETURN_IF_EXCEPTION(scope, rejectedPromiseWithPendingException(realm, scope));
         SetForScope rootLoadedByCompiledCode(m_rootLoadedByCompiledCode, std::optional(module));
-        JSPromise* promise = loader()->requestImportModuleForKey(realm, record->moduleKey(), Identifier(), nullptr, nullptr, false, referrerAsyncOrder.value_or(-1));
+        JSPromise* promise = loader()->requestImportModuleForKey(realm, record->moduleKey(), Identifier(), nullptr, nullptr, ModulePhase::Evaluation, referrerAsyncOrder.value_or(-1));
         RETURN_IF_EXCEPTION(scope, rejectedPromiseWithPendingException(realm, scope));
         didStartLoad(promise, module);
         return promise;
@@ -6857,7 +6857,7 @@ JSPromise* Modules::askLoaderForImport(ModuleID module, std::optional<int64_t> r
 {
     auto scope = DECLARE_THROW_SCOPE(*m_instance.vm);
     if (delegatesToHost(module)) [[unlikely]]
-        RELEASE_AND_RETURN(scope, loader()->requestImportModuleForKey(m_instance.globalObject, keyWithoutForm(fileOf(module)), Identifier(), nullptr, nullptr, false, referrerAsyncOrder.value_or(-1), nullptr, resultPromise));
+        RELEASE_AND_RETURN(scope, loader()->requestImportModuleForKey(m_instance.globalObject, keyWithoutForm(fileOf(module)), Identifier(), nullptr, nullptr, ModulePhase::Evaluation, referrerAsyncOrder.value_or(-1), nullptr, resultPromise));
     if (status(module) == ModuleStatus::Failed) [[unlikely]]
         reportRetainedFailure(module);
     HostRequest requestUnderWay = std::exchange(m_currentHostRequest, HostRequest(true));
@@ -6868,7 +6868,7 @@ JSPromise* Modules::askLoaderForImport(ModuleID module, std::optional<int64_t> r
         bool isBeingMadeInline = made && loader()->isMakingModuleInline(made->moduleKey());
         record = isCommonJSModuleOrFacade(module) ? recordOfCommonJSFile(module, isBeingMadeInline ? LoadOfFile::IsAskedFor : LoadOfFile::IsRootOfImport) : exposeRecord(module, RecordHolder::Loader);
     }
-    JSPromise* loaded = scope.exception() ? nullptr : loader()->requestImportModuleForKey(m_instance.globalObject, record->moduleKey(), Identifier(), nullptr, nullptr, false, referrerAsyncOrder.value_or(-1), record, resultPromise);
+    JSPromise* loaded = scope.exception() ? nullptr : loader()->requestImportModuleForKey(m_instance.globalObject, record->moduleKey(), Identifier(), nullptr, nullptr, ModulePhase::Evaluation, referrerAsyncOrder.value_or(-1), record, resultPromise);
     m_currentHostRequest = requestUnderWay;
     RETURN_IF_EXCEPTION(scope, nullptr);
     didStartLoad(loaded, module);
@@ -7104,7 +7104,7 @@ JSPromise* Modules::importUncompiled(const Identifier& key, ModuleID referrer, R
     VM& vm = *m_instance.vm;
     auto askLoader = [&] {
         SetForScope importFrameInLoader(vm.aotState().importFrameInLoader, vm.topCallFrame);
-        return loader()->requestImportModuleForKey(realm, key, moduleKey(referrer), WTF::move(fetchParameters), nullptr, false, asyncEvaluationOrder(referrer).value_or(-1));
+        return loader()->requestImportModuleForKey(realm, key, moduleKey(referrer), WTF::move(fetchParameters), nullptr, ModulePhase::Evaluation, asyncEvaluationOrder(referrer).value_or(-1));
     };
     std::optional<ModuleID> found = fetchParameters ? std::nullopt : m_table.findByPath(key.string());
     if (found && mockLoadError(*found)) [[unlikely]]
@@ -7264,7 +7264,7 @@ bool Modules::canTellHowGraphIsLoaded(ModuleID root)
     if (hasLoadedGraphThatIsNotRunning())
         return true;
     return !vm.defaultMicrotaskQueue().allOf([&](const QueuedTask& task) {
-        if (task.job() >= InternalMicrotask::ModuleRegistryFetchSettled && task.job() <= InternalMicrotask::ImportModuleNamespace)
+        if (task.job() >= InternalMicrotask::ModuleRegistryFetchSettled && task.job() <= InternalMicrotask::ImportModuleSource)
             return true;
         if (task.job() != InternalMicrotask::PromiseResolveThenableJobFast)
             return false;
@@ -7781,7 +7781,7 @@ JSC_DEFINE_JIT_OPERATION(operationAOTGetModuleNamespace, JSCell*, (Instance* ins
 {
     AOT_OPERATION_BEGIN(instance, Entry::operationAOTGetModuleNamespace);
     RELEASE_ASSERT(static_cast<ImportPhase>(phase) == ImportPhase::Evaluation || static_cast<ImportPhase>(phase) == ImportPhase::Defer);
-    OPERATION_RETURN(scope, modulesOf(*instance).moduleNamespace(ModuleID(module), static_cast<ImportPhase>(phase) == ImportPhase::Defer ? Modules::ModulePhase::Defer : Modules::ModulePhase::Evaluation));
+    OPERATION_RETURN(scope, modulesOf(*instance).moduleNamespace(ModuleID(module), static_cast<ImportPhase>(phase) == ImportPhase::Defer ? ModulePhase::Defer : ModulePhase::Evaluation));
 }
 
 JSC_DEFINE_JIT_OPERATION(operationAOTGetNamespaceOfModuleItself, JSCell*, (Instance* instance, uint32_t module))
@@ -7929,7 +7929,7 @@ JSC_DEFINE_JIT_OPERATION(operationAOTRequireIfImported, EncodedJSValue, (Instanc
         if (file && modules.data(*file).kind != ModuleKind::Data)
             OPERATION_RETURN(scope, JSValue::encode(jsUndefined()));
         if (file && modules.data(*file).requireResult == RequireResult::NamespaceIfImported) {
-            modules.moduleNamespace(*file, Modules::ModulePhase::Evaluation);
+            modules.moduleNamespace(*file, ModulePhase::Evaluation);
             OPERATION_RETURN(scope, JSValue::encode(jsUndefined()));
         }
     }
@@ -9766,9 +9766,9 @@ JSObject* moduleNamespace(JSGlobalObject* realm, ModuleID module)
         auto scope = DECLARE_THROW_SCOPE(realm->vm());
         modules->evaluateDueDependencies(module);
         RETURN_IF_EXCEPTION(scope, nullptr);
-        RELEASE_AND_RETURN(scope, modules->moduleNamespace(module, Modules::ModulePhase::Evaluation));
+        RELEASE_AND_RETURN(scope, modules->moduleNamespace(module, ModulePhase::Evaluation));
     }
-    return modules->moduleNamespace(module, Modules::ModulePhase::Evaluation);
+    return modules->moduleNamespace(module, ModulePhase::Evaluation);
 }
 
 bool mayExport(JSGlobalObject* realm, ModuleID module, UniquedStringImpl* name)

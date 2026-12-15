@@ -1835,10 +1835,7 @@ pub fn serialize_mime_type(input: &[u8]) -> Option<Vec<u8>> {
         rest: &input[pos..],
     };
     for (name, value) in parameters {
-        if !is_token(name)
-            || !value.is_valid()
-            || bun_core::handle_oom(seen.get_or_put(name)).found_existing
-        {
+        if !is_token(name) || !value.is_valid() || seen.get_or_put(name).found_existing {
             continue;
         }
         let value = value.unescaped();

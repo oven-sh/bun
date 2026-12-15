@@ -1680,7 +1680,7 @@ mod rule_parsers {
                 AtRulePrelude::FontPaletteValues(name) => {
                     let rule = css_rules::font_palette_values::FontPaletteValuesRule::parse(
                         name, input, loc,
-                    )?;
+                    );
                     this.rules.v.push(CssRule::FontPaletteValues(rule));
                     Ok(())
                 }

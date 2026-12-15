@@ -37,8 +37,6 @@ use bun_resolver::DirInfoRef;
 use bun_resolver::fs as Fs;
 use bun_resolver::fs::FileSystem;
 
-type CoreError = crate::Error;
-
 use bun_collections::index_sort;
 use bun_ptr::Interned;
 
@@ -75,15 +73,15 @@ pub struct Router {
 }
 
 impl Router {
-    pub fn init(config: RouteConfig) -> Result<Router, CoreError> {
-        Ok(Router {
+    pub fn init(config: RouteConfig) -> Router {
+        Router {
             routes: Routes {
                 static_: StringHashMap::new(),
                 ..Routes::default()
             },
             loaded_routes: false,
             config,
-        })
+        }
     }
 
     pub fn get_entry_points(&self) -> &[&'static [u8]] {
@@ -102,14 +100,13 @@ impl Router {
         root_dir_info: &DirInfo,
         resolver: &mut R,
         base_dir: &[u8],
-    ) -> Result<(), CoreError> {
+    ) {
         if self.loaded_routes {
-            return Ok(());
+            return;
         }
         self.routes =
             RouteLoader::load_all(self.config.clone(), log, resolver, root_dir_info, base_dir);
         self.loaded_routes = true;
-        Ok(())
     }
 }
 
@@ -123,11 +120,10 @@ struct RouteIndexList {
 }
 
 impl RouteIndexList {
-    pub(crate) fn set_capacity(&mut self, cap: usize) -> Result<(), CoreError> {
+    pub(crate) fn set_capacity(&mut self, cap: usize) {
         self.route.reserve_exact(cap);
         self.name.reserve_exact(cap);
         self.filepath.reserve_exact(cap);
-        Ok(())
     }
     fn push(&mut self, route: Route) {
         self.route.push(route);
@@ -420,9 +416,7 @@ impl<'a> RouteLoader<'a> {
         index_sort::apply_permutation_in_place(&mut this.all_routes, &mut order);
 
         let mut route_list = RouteIndexList::default();
-        route_list
-            .set_capacity(this.all_routes.len())
-            .expect("unreachable");
+        route_list.set_capacity(this.all_routes.len());
 
         let mut dynamic_start: Option<usize> = None;
 

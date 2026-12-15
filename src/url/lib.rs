@@ -1104,9 +1104,7 @@ impl<'a> QueryStringMap<'a> {
         &self.slice[ptr.offset as usize..ptr.offset as usize + ptr.length as usize]
     }
 
-    pub fn init_with_scanner(
-        mut scanner: CombinedScanner<'_>,
-    ) -> Result<Option<Self>, bun_alloc::AllocError> {
+    pub fn init_with_scanner(mut scanner: CombinedScanner<'_>) -> Option<Self> {
         let mut list = ParamList::default();
 
         let mut estimated_str_len: usize = 0;
@@ -1136,7 +1134,7 @@ impl<'a> QueryStringMap<'a> {
         }
 
         if count == 0 {
-            return Ok(None);
+            return None;
         }
 
         list.reserve(count.min(MAX_QUERY_STRING_PARAMS));
@@ -1252,13 +1250,13 @@ impl<'a> QueryStringMap<'a> {
         }
 
         let _ = nothing_needs_decoding;
-        Ok(Some(QueryStringMap {
+        Some(QueryStringMap {
             list,
             slice: Cow::Owned(buf),
-        }))
+        })
     }
 
-    pub fn init(query_string: &'a [u8]) -> Result<Option<Self>, bun_alloc::AllocError> {
+    pub fn init(query_string: &'a [u8]) -> Option<Self> {
         let mut list = ParamList::default();
 
         let mut scanner = Scanner::init(query_string);
@@ -1278,7 +1276,7 @@ impl<'a> QueryStringMap<'a> {
         }
 
         if count == 0 {
-            return Ok(None);
+            return None;
         }
 
         scanner = Scanner::init(query_string);
@@ -1303,10 +1301,10 @@ impl<'a> QueryStringMap<'a> {
                 });
             }
 
-            return Ok(Some(QueryStringMap {
+            return Some(QueryStringMap {
                 list,
                 slice: Cow::Borrowed(query_string),
-            }));
+            });
         }
 
         let mut buf: Vec<u8> = Vec::with_capacity(estimated_str_len);
@@ -1374,10 +1372,10 @@ impl<'a> QueryStringMap<'a> {
             });
         }
 
-        Ok(Some(QueryStringMap {
+        Some(QueryStringMap {
             list,
             slice: Cow::Owned(buf),
-        }))
+        })
     }
 }
 

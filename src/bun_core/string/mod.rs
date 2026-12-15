@@ -2558,7 +2558,7 @@ pub mod printer {
         ascii_only: bool,
     ) -> crate::CrateResult<()> {
         // PERF: consider pre-growing via an estimated UTF-8 length — profile if it shows up on a hot path.
-        bytes.append_char(b'"')?;
+        bytes.append_char(b'"');
         write_pre_quoted_string(
             text,
             bytes,
@@ -2566,7 +2566,7 @@ pub mod printer {
             ascii_only,
             StrEncoding::Utf8,
         )?;
-        bytes.append_char(b'"').expect("unreachable");
+        bytes.append_char(b'"');
         Ok(())
     }
 }

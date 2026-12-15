@@ -1249,10 +1249,8 @@ impl VirtualMachine {
         let owned =
             bun_ptr::AliasableBox::new(crate::ScriptExecutionContext::for_graph(id, dom_context));
         let context = owned.as_non_null();
-        bun_core::handle_oom(
-            self.graph_contexts
-                .with_mut(|contexts| contexts.put(id, owned)),
-        );
+        self.graph_contexts
+            .with_mut(|contexts| contexts.put(id, owned));
         GraphContext(context)
     }
 
@@ -1749,9 +1747,8 @@ impl VirtualMachine {
     /// The body lives in `bun_runtime` (it constructs `bun.api.Debugger`), so
     /// dispatch through [`RuntimeHooks::ensure_debugger`] like
     /// [`reload_entry_point`] does.
-    pub fn ensure_debugger(&self, block_until_connected: bool) -> crate::CrateResult<()> {
+    pub fn ensure_debugger(&self, block_until_connected: bool) {
         (runtime_hooks().ensure_debugger)(self, block_until_connected);
-        Ok(())
     }
 
     /// Whether this VM should be destroyed after it exits, even if it is the
@@ -3041,7 +3038,7 @@ impl VirtualMachine {
         self.main_resolved_path.set(bun_core::String::EMPTY);
         self.overridden_main.clear();
 
-        let _ = self.ensure_debugger(true);
+        self.ensure_debugger(true);
 
         // Node.js `--trace-*` and `--stack-trace-limit` flags need
         // `internal/process/pre_execution` to run before any user code.
@@ -3284,23 +3281,19 @@ pub fn process_fetch_log(
 ) -> JSValue {
     use crate::{BuildMessage, ResolveMessage};
 
-    // Helper: on error, swap in the pending exception value.
-    let take =
-        |r: JsResult<JSValue>| -> JSValue { r.unwrap_or_else(|e| global_this.take_exception(e)) };
-
     // `ResolveMessage::create` takes raw `&[u8]` and stores them verbatim, so
     // we must convert to UTF-8 here.
     let referrer_utf8 = referrer.to_utf8();
 
     let msg_to_js = |msg: bun_ast::Msg| -> JSValue {
-        take(match msg.metadata {
+        match msg.metadata {
             bun_ast::Metadata::Build | bun_ast::Metadata::TypeScript { .. } => {
                 BuildMessage::create(global_this, msg)
             }
             bun_ast::Metadata::Resolve(_) => {
                 ResolveMessage::create(global_this, &msg, referrer_utf8.slice())
             }
-        })
+        }
     };
 
     let msgs = log.msgs.get_mut();
@@ -3314,7 +3307,7 @@ pub fn process_fetch_log(
                 ),
                 ..Default::default()
             };
-            take(BuildMessage::create(global_this, msg))
+            BuildMessage::create(global_this, msg)
         }
 
         1 => {
@@ -3337,10 +3330,12 @@ pub fn process_fetch_log(
                 errors_stack[i] = msg_to_js(msg);
             }
 
-            take(global_this.create_aggregate_error(
-                &errors_stack[..len],
-                format_args!("{len} errors building \"{specifier}\""),
-            ))
+            global_this
+                .create_aggregate_error(
+                    &errors_stack[..len],
+                    format_args!("{len} errors building \"{specifier}\""),
+                )
+                .unwrap_or_else(|e| global_this.take_exception(e))
         }
     }
 }
@@ -3376,7 +3371,8 @@ impl bun_js_printer::OnSourceMapChunk for RuntimeSourceMapHandler<'_> {
             Some(d) if d.mode != crate::debugger::Mode::Connect
         );
         if !wants_inline_source_map {
-            return self.source_mappings.put_mappings(source, chunk.buffer);
+            self.source_mappings.put_mappings(source, chunk.buffer);
+            return Ok(());
         }
         self.append_inline_source_map(chunk, source, output)
     }
@@ -3405,9 +3401,7 @@ impl RuntimeSourceMapHandler<'_> {
         let prefix_len =
             SOURCE_MAP_URL_PREFIX_START.len() + SOURCE_MAPPING_URL.len() + source_url_len;
 
-        self.source_mappings
-            .put_mappings(source, chunk.buffer)
-            .map_err(|_| bun_js_printer::Error::WriteFailed)?;
+        self.source_mappings.put_mappings(source, chunk.buffer);
 
         let encode_len = bun_base64::encode_len(temp_json_buffer.list.as_slice());
         output.grow_if_needed(encode_len + prefix_len + 2)?;
@@ -3417,7 +3411,7 @@ impl RuntimeSourceMapHandler<'_> {
         output.append_assume_capacity(SOURCE_MAPPING_URL);
         // TODO: do we need to %-encode the path?
         output.append_assume_capacity(source.path.text);
-        output.append(b"\n")?;
+        output.append(b"\n");
         Ok(())
     }
 }
@@ -4761,7 +4755,7 @@ impl VirtualMachine {
                 global,
                 &msg,
                 source_utf8.slice(),
-            )?));
+            )));
         }
 
         let mut result = ResolveFunctionResult::default();
@@ -4897,7 +4891,7 @@ impl VirtualMachine {
                 global,
                 &msg,
                 source_utf8.slice(),
-            )?));
+            )));
         }
 
         if let Some(query) = query_string {
@@ -4986,7 +4980,7 @@ impl VirtualMachine {
             Bun__Process__resetArgv(self.global());
         }
 
-        let _ = self.ensure_debugger(true);
+        self.ensure_debugger(true);
 
         if !self.transpiler.get().options.disable_transpilation {
             return (runtime_hooks().load_preloads)(self, AfterPreloads::TestFile);
@@ -6700,7 +6694,7 @@ impl VirtualMachine {
             if !frame.position.is_invalid() {
                 let source_url = frame.source_url.to_utf8();
                 let file = crate::ZigStackFrame::relative_source_url(dir, source_url.slice());
-                let _ = write!(
+                write!(
                     writer,
                     "\n::error file={},line={},col={},title=",
                     bun_core::fmt::github_action_property(&file),
@@ -6711,14 +6705,14 @@ impl VirtualMachine {
             }
         }
         if !has_location {
-            let _ = writer.write_all(b"\n::error title=");
+            writer.write_all(b"\n::error title=");
         }
 
         if name.is_empty() || name.eq_ascii(b"Error") {
-            let _ = writer.write_all(b"error");
+            writer.write_all(b"error");
         } else {
             let name_utf8 = name.to_utf8();
-            let _ = write!(
+            write!(
                 writer,
                 "{}",
                 bun_core::fmt::github_action_property(name_utf8.slice())
@@ -6731,27 +6725,27 @@ impl VirtualMachine {
             let mut cursor: u32 = 0;
             if let Some(i) = bun_core::strings::index_of_char(msg, b'\n') {
                 cursor = i + 1;
-                let _ = write!(
+                write!(
                     writer,
                     ": {}::",
                     bun_core::fmt::github_action_property(&msg[..i as usize])
                 );
             } else {
-                let _ = write!(writer, ": {}::", bun_core::fmt::github_action_property(msg));
+                write!(writer, ": {}::", bun_core::fmt::github_action_property(msg));
             }
             // Skip past the next newline.
             if let Some(i) = bun_core::strings::index_of_char(&msg[cursor as usize..], b'\n') {
                 cursor += i + 1;
             }
             if cursor > 0 {
-                let _ = write!(
+                write!(
                     writer,
                     "{}",
                     bun_core::fmt::github_action(&msg[cursor as usize..])
                 );
             }
         } else {
-            let _ = writer.write_all(b"::");
+            writer.write_all(b"::");
         }
 
         if top_frame.is_some() {
@@ -6776,14 +6770,14 @@ impl VirtualMachine {
                     (name_str, loc_str)
                 };
                 if !name_str.is_empty() {
-                    let _ = write!(
+                    write!(
                         writer,
                         "%0A      at {} ({})",
                         bun_core::fmt::github_action(name_str.as_bytes()),
                         bun_core::fmt::github_action(loc_str.as_bytes()),
                     );
                 } else {
-                    let _ = write!(
+                    write!(
                         writer,
                         "%0A      at {}",
                         bun_core::fmt::github_action(loc_str.as_bytes()),
@@ -6792,8 +6786,8 @@ impl VirtualMachine {
             }
         }
 
-        let _ = writer.write_all(b"\n");
-        let _ = writer.flush();
+        writer.write_all(b"\n");
+        writer.flush();
     }
 
     /// Looks up the source-map mapping for `path` at `line:column`.

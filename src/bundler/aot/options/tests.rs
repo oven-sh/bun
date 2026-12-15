@@ -44,8 +44,6 @@ fn default_options<'a>(log: &Log) -> BundleOptions<'a> {
         ..Default::default()
     };
     BundleOptions::from_api(log, transform)
-        .ok()
-        .expect("default options")
 }
 
 fn convert<R>(
@@ -214,7 +212,7 @@ fn unsupported_values_report_argument() {
             "--reject-unresolved",
         ),
         (
-            |o| o.macro_remap.put(b"a", Default::default()).expect("oom"),
+            |o| o.macro_remap.put(b"a", Default::default()),
             "the \"macros\" map of bunfig.toml",
         ),
         (
@@ -340,10 +338,7 @@ fn server_code_flags_change_nothing() {
 fn custom_conditions_append_once() {
     let code = convert_code(|options| {
         options.custom_conditions = vec![Box::from(&b"custom"[..]), Box::from(&b"bun"[..])];
-        options
-            .conditions
-            .append_slice(&[b"development" as &[u8]])
-            .expect("oom");
+        options.conditions.append_slice(&[b"development" as &[u8]]);
     });
     assert_eq!(
         code.conditions,
@@ -547,8 +542,8 @@ fn build_without_external_option_has_no_externals() {
 fn externals_ignore_insertion_order() {
     fn insert(options: &mut BundleOptions<'_>, names: [&[u8]; 2]) {
         for name in names {
-            options.external.node_modules.insert(name).expect("oom");
-            options.external.abs_paths.insert(name).expect("oom");
+            options.external.node_modules.insert(name);
+            options.external.abs_paths.insert(name);
             options.external.patterns.push(WildcardPattern {
                 prefix: Box::from(name),
                 suffix: Box::default(),
@@ -566,7 +561,7 @@ fn externals_ignore_insertion_order() {
 fn convert_in_memory_files(files: &[(&[u8], &[u8])]) -> Vec<(Vec<u8>, Vec<u8>)> {
     let mut file_map = FileMap::default();
     for &(key, contents) in files {
-        file_map.map.put(key, Box::from(contents)).expect("oom");
+        file_map.map.put(key, Box::from(contents));
     }
     let case = Case {
         file_map: Some(&file_map),
@@ -1090,7 +1085,7 @@ fn existing_file_with_pattern_syntax_is_taken_as_written() {
 #[cfg_attr(miri, ignore)]
 fn in_memory_file_with_pattern_syntax_is_taken_as_written() {
     let mut file_map = FileMap::default();
-    file_map.map.put(b"[id].ts", Box::default()).expect("oom");
+    file_map.map.put(b"[id].ts", Box::default());
     let case = Case {
         entry_points: &[b"[id].ts"],
         file_map: Some(&file_map),

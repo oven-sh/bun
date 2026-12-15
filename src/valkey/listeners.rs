@@ -34,7 +34,7 @@ impl Listeners {
         let ticket = self.next;
         self.next += 1;
         for name in names {
-            let entry = bun_core::handle_oom(self.channels.get_or_put(name));
+            let entry = self.channels.get_or_put(name);
             entry.value_ptr.push(ticket);
         }
         ticket

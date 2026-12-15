@@ -141,7 +141,7 @@ fn note_installed_executable(working_directory: &[u8], name: &[u8], path: &[u8])
     let mut row = Vec::new();
     let has_colors = Output::enable_ansi_colors_stderr();
     write_note_row("note", &[line], has_colors, &mut row);
-    let _ = Output::error_writer().write_all(&row);
+    Output::error_writer().write_all(&row);
     Output::flush();
 }
 
@@ -523,7 +523,7 @@ fn finish(ctx: &ContextData, this_transpiler: &mut Transpiler<'_>) -> Result<(),
 
     if ctx.bundler_options.production {
         // SAFETY: `env` is a process-lifetime singleton set in `Transpiler::init`.
-        unsafe { (*this_transpiler.env).map.put(b"NODE_ENV", b"production")? };
+        unsafe { (*this_transpiler.env).map.put(b"NODE_ENV", b"production") };
     }
 
     this_transpiler.configure_defines()?;
@@ -535,7 +535,7 @@ fn finish(ctx: &ContextData, this_transpiler: &mut Transpiler<'_>) -> Result<(),
         this_transpiler
             .options
             .conditions
-            .append_slice(&[b"development" as &[u8]])?;
+            .append_slice(&[b"development" as &[u8]]);
     }
 
     this_transpiler.sync_resolver_opts();

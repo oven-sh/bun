@@ -46,7 +46,7 @@ pub(crate) fn generate_compile_results<'a>(
     log: &bun_ast::Log,
     chunks: &mut [Chunk<'a>],
     outputs: &mut [ChunkOutput<'_, 'a>],
-) -> crate::Result<Vec<CompileResult>> {
+) -> Vec<CompileResult> {
     c.mangle_local_css();
 
     debug_assert!(chunks.len() > 0);
@@ -55,7 +55,7 @@ pub(crate) fn generate_compile_results<'a>(
         // TODO: instead of running a renamer per chunk, run it per file
         debug!(" START {} renamers", chunks.len());
         if c.graph.code_splitting && !c.options.minify_identifiers {
-            crate::linker_context::cross_chunk_names::assign_unminified(c, chunks)?;
+            crate::linker_context::cross_chunk_names::assign_unminified(c, chunks);
         }
         if !c.options.minify_identifiers {
             c.renamer_rows =
@@ -92,7 +92,7 @@ pub(crate) fn generate_compile_results<'a>(
             if c.options.minify_identifiers {
                 // Counts are in; name the cross-chunk bindings, pin them, then
                 // let every chunk name the rest.
-                crate::linker_context::cross_chunk_names::assign_minified(c, chunks, outputs)?;
+                crate::linker_context::cross_chunk_names::assign_minified(c, chunks, outputs);
                 c.worker_pool().each_ptr(
                     (),
                     |(), output, _| LinkerContext::finish_js_renamer(&mut output.renamer),
@@ -147,7 +147,7 @@ pub(crate) fn generate_compile_results<'a>(
         debug!("  DONE {} source maps (quoted contents)", chunks.len());
     }
 
-    Ok(compile_results)
+    compile_results
 }
 
 /// For the dev server: `outputs[0]` belongs to its JavaScript chunk, and the others to CSS chunks.
@@ -192,7 +192,7 @@ pub(crate) fn generate_chunks_in_parallel<'a>(
     }
 
     let mut outputs: Vec<_> = chunks.iter().map(|_| ChunkOutput::default()).collect();
-    let compile_results = generate_compile_results(c, log, chunks, &mut outputs)?;
+    let compile_results = generate_compile_results(c, log, chunks, &mut outputs);
 
     // A part that failed to print (e.g. a deeply nested AST) fails the build instead of truncating the output.
     let mut had_print_error = false;
@@ -289,7 +289,7 @@ pub(crate) fn generate_chunks_in_parallel<'a>(
                 continue;
             }
 
-            let claimed = path_names_map.get_or_put(&rel_path)?;
+            let claimed = path_names_map.get_or_put(&rel_path);
             if claimed.found_existing {
                 let first = *claimed.value_ptr as usize;
                 // `bun build --app` names a style sheet by its content, so equal ones are one file.
@@ -301,7 +301,7 @@ pub(crate) fn generate_chunks_in_parallel<'a>(
                     chunks[index].final_rel_path = rel_path.into_boxed_slice();
                     continue;
                 }
-                let dup = duplicates_map.get_or_put(&rel_path)?;
+                let dup = duplicates_map.get_or_put(&rel_path);
                 if !dup.found_existing {
                     dup.value_ptr.push(first);
                 }
@@ -434,7 +434,7 @@ pub(crate) fn generate_chunks_in_parallel<'a>(
                 let mut resolved: Vec<u8> = Vec::new();
                 resolved.extend_from_slice(normalizer[0]);
                 resolved.extend_from_slice(normalizer[1]);
-                let _ = unique_key_to_path.put(ch.unique_key, resolved.into_boxed_slice()); // OOM-only Result
+                unique_key_to_path.put(ch.unique_key, resolved.into_boxed_slice());
             }
         }
 
@@ -468,10 +468,7 @@ pub(crate) fn generate_chunks_in_parallel<'a>(
                 paths.get(s).map(|path| &path[..])
             });
 
-            if mi.finalize().is_err() {
-                output.module_info = None;
-                continue;
-            }
+            mi.finalize();
             table_ids.push(module_info_strings.intern_all(mi, |s| external_string_table.slot(s)));
         }
 
@@ -533,7 +530,7 @@ pub(crate) fn generate_chunks_in_parallel<'a>(
         }
     }
 
-    let mut output_files = OutputFileListBuilder::init(c, chunks)?;
+    let mut output_files = OutputFileListBuilder::init(c, chunks);
 
     let root_path: &[u8] = &c.resolver.opts.output_dir;
     let is_standalone = c.options.compile_mode.is_standalone_html();
@@ -607,10 +604,7 @@ pub(crate) fn generate_chunks_in_parallel<'a>(
 
             match sourcemap_option {
                 tag @ (SourceMapOption::External | SourceMapOption::Linked) => {
-                    let output_source_map = output
-                        .source_map
-                        .finalize(&code_result.shifts)
-                        .expect("Failed to allocate memory for external source map");
+                    let output_source_map = output.source_map.finalize(&code_result.shifts);
 
                     if tag == SourceMapOption::Linked {
                         let mut source_map_final_rel_path: Vec<u8> =
@@ -669,10 +663,7 @@ pub(crate) fn generate_chunks_in_parallel<'a>(
                     standalone_sourcemaps[ci] = Some(output_source_map);
                 }
                 SourceMapOption::Inline => {
-                    let output_source_map = output
-                        .source_map
-                        .finalize(&code_result.shifts)
-                        .expect("Failed to allocate memory for inline source map");
+                    let output_source_map = output.source_map.finalize(&code_result.shifts);
                     let encode_len = bun_base64::encode_len(&output_source_map);
 
                     let source_map_start = b"//# sourceMappingURL=data:application/json;base64,";
@@ -838,10 +829,7 @@ pub(crate) fn generate_chunks_in_parallel<'a>(
 
             match chunk.content.sourcemap(c.options.source_maps) {
                 tag @ (SourceMapOption::External | SourceMapOption::Linked) => {
-                    let output_source_map = output
-                        .source_map
-                        .finalize(&code_result.shifts)
-                        .expect("Failed to allocate memory for external source map");
+                    let output_source_map = output.source_map.finalize(&code_result.shifts);
                     let mut source_map_final_rel_path: Vec<u8> =
                         Vec::with_capacity(chunk.final_rel_path.len() + b".map".len());
                     source_map_final_rel_path.extend_from_slice(&chunk.final_rel_path);
@@ -888,10 +876,7 @@ pub(crate) fn generate_chunks_in_parallel<'a>(
                         }));
                 }
                 SourceMapOption::Inline => {
-                    let output_source_map = output
-                        .source_map
-                        .finalize(&code_result.shifts)
-                        .expect("Failed to allocate memory for external source map");
+                    let output_source_map = output.source_map.finalize(&code_result.shifts);
                     let encode_len = bun_base64::encode_len(&output_source_map);
 
                     let source_map_start = b"//# sourceMappingURL=data:application/json;base64,";

@@ -868,11 +868,11 @@ impl ChunkOutput<'_, '_> {
                         );
 
                         let _ = arena; // Note: StringJoiner::done* allocates from global mimalloc; arena token is plumbing-only.
-                        break 'brk joiner.done_with_end(&debug_id_fmt)?;
+                        break 'brk joiner.done_with_end(&debug_id_fmt);
                     }
 
                     let _ = arena;
-                    break 'brk joiner.done()?;
+                    break 'brk joiner.done();
                 };
 
                 Ok(CodeResult {

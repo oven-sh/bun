@@ -405,16 +405,10 @@ impl<'a> Expansion<'a> {
             bun_glob::walk::Options::default(),
             None,
         ) {
-            Ok(Ok(w)) => w,
-            Ok(Err(e)) => {
+            Ok(w) => w,
+            Err(e) => {
                 interp.as_expansion_mut(this).state =
                     ExpansionState::Err(Box::new(ShellErr::new_sys(&e)));
-                return Yield::Next(this);
-            }
-            Err(e) => {
-                interp.as_expansion_mut(this).state = ExpansionState::Err(Box::new(
-                    ShellErr::Custom(e.to_string().into_bytes().into()),
-                ));
                 return Yield::Next(this);
             }
         };

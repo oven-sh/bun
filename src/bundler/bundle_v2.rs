@@ -693,11 +693,11 @@ pub mod bv2_impl {
                     &mut self,
                     abs_path: &[u8],
                     side: Side,
-                ) -> crate::Result<OpaqueFileId> {
+                ) -> OpaqueFileId {
                     let hash = AutoContext.hash(&InputFile { abs_path, side });
                     let eql = |key: &InputFile, _| key.side == side && *key.abs_path == *abs_path;
                     if let Some(index) = self.files.get_index_adapted_raw(hash, eql) {
-                        return Ok(OpaqueFileId::init(index as u32));
+                        return OpaqueFileId::init(index as u32);
                     }
                     let key = InputFile {
                         abs_path: abs_path.into(),
@@ -706,8 +706,8 @@ pub mod bv2_impl {
                     let index = self.files.count();
                     // Value is the post-bundle output index; left as a placeholder until
                     // the bundle is indexed.
-                    self.files.put_no_clobber(key, OutputFileIndex::init(0))?;
-                    Ok(OpaqueFileId::init(index as u32))
+                    self.files.put_no_clobber(key, OutputFileIndex::init(0));
+                    OpaqueFileId::init(index as u32)
                 }
             }
         }
@@ -1726,11 +1726,8 @@ pub mod bv2_impl {
                 .iter()
                 .map(|s| s.as_bytes().to_vec().into_boxed_slice())
                 .collect();
-            ct.options.conditions = bun_core::handle_oom(options::ESMConditions::init(
-                Target::Browser.default_conditions(),
-                false,
-                &[],
-            ));
+            ct.options.conditions =
+                options::ESMConditions::init(Target::Browser.default_conditions(), false, &[]);
 
             // We need to make sure it has [hash] in the names so we don't get conflicts.
             if this_compile {
@@ -1861,9 +1858,7 @@ pub mod bv2_impl {
                         // Each file must come after its dependencies
                         self.reachable.push(source_index);
                         if CHECK_DYNAMIC_IMPORTS && was_dynamic_import {
-                            self.dynamic_import_entry_points
-                                .put(source_index.get(), ())
-                                .expect("unreachable");
+                            self.dynamic_import_entry_points.put(source_index.get(), ());
                         }
                         continue;
                     }
@@ -1879,9 +1874,7 @@ pub mod bv2_impl {
 
                 if self.visited.is_set(source_index.get() as usize) {
                     if CHECK_DYNAMIC_IMPORTS && was_dynamic_import {
-                        self.dynamic_import_entry_points
-                            .put(source_index.get(), ())
-                            .expect("unreachable");
+                        self.dynamic_import_entry_points.put(source_index.get(), ());
                     }
                     continue;
                 }
@@ -2479,8 +2472,7 @@ pub mod bv2_impl {
             let path = self.path_with_pretty_initialized(&result.path_pair.primary, target)?;
             path.assert_pretty_is_valid();
             self.path_to_source_index_map(target)
-                .put(path_slice, source_index.get())
-                .expect("oom");
+                .put(path_slice, source_index.get());
             let _ = self.graph.ast.append(JSAst::empty_in(self.graph.heap)); // OOM/capacity: fire-and-forget
 
             self.graph.input_files.append(crate::Graph::InputFile {
@@ -2579,8 +2571,7 @@ pub mod bv2_impl {
             let path = self.path_with_pretty_initialized(path, target)?;
             path.assert_pretty_is_valid();
             self.path_to_source_index_map(target)
-                .put_path(&path, source_index.get())
-                .expect("oom");
+                .put_path(&path, source_index.get());
             let _ = self.graph.ast.append(JSAst::empty_in(self.graph.heap)); // OOM/capacity: fire-and-forget
 
             let side_effects = result.primary_side_effects_data;
@@ -2942,8 +2933,7 @@ pub mod bv2_impl {
             self.path_to_source_index_map(Target::Browser)
                 .remove_path(&path);
             self.path_to_source_index_map(main_target)
-                .put_path(&path, source_index)
-                .expect("oom");
+                .put_path(&path, source_index);
             task.known_target = main_target;
         }
 
@@ -3014,8 +3004,7 @@ pub mod bv2_impl {
                 }
             }
             // The name the entry point was asked for by names its output file.
-            let _ = self
-                .graph
+            self.graph
                 .entry_point_original_names
                 .put(source_index, record.specifier);
         }
@@ -3127,7 +3116,7 @@ pub mod bv2_impl {
                                 CssEntryPointMeta {
                                     imported_on_server: false,
                                 },
-                            )?;
+                            );
                         }
                     }
                 }
@@ -3206,8 +3195,7 @@ pub mod bv2_impl {
             // try this.graph.entry_points.append(arena, Index.runtime);
             let _ = self.graph.ast.append(JSAst::empty_in(self.graph.heap)); // OOM/capacity: fire-and-forget
             self.path_to_source_index_map(self.transpiler.options.target)
-                .put(&b"bun:wrap"[..], Index::RUNTIME.get())
-                .expect("oom");
+                .put(&b"bun:wrap"[..], Index::RUNTIME.get());
             let mut runtime_parse_task = Box::new(rt.parse_task);
             runtime_parse_task.ctx = Some(bun_ptr::ParentRef::from_ref_mut(self));
             runtime_parse_task.loader = Some(Loader::Js);
@@ -3445,7 +3433,7 @@ pub mod bv2_impl {
                 }]),
                 is_export: true,
                 ..Default::default()
-            })?;
+            });
             let ssr_manifest_ref =
                 server.new_symbol(bun_ast::symbol::Kind::Other, b"ssrManifest")?;
             let ssr_manifest_value = server.new_expr(E::Object {
@@ -3466,7 +3454,7 @@ pub mod bv2_impl {
                 }]),
                 is_export: true,
                 ..Default::default()
-            })?;
+            });
 
             let server_ast: JSAst = server.to_bundled_ast(Target::Bun)?;
             let client_ast: JSAst = client.to_bundled_ast(Target::Browser)?;
@@ -3604,7 +3592,7 @@ pub mod bv2_impl {
             &'r mut self,
             linker_graph: &'r LinkerGraph<'a>,
             reachable_files: &'r [Index],
-        ) -> Result<DependenciesScannerResult<'r, 'a>, Error> {
+        ) -> DependenciesScannerResult<'r, 'a> {
             // Find all external dependencies from reachable files
             let mut external_deps = bun_collections::StringSet::new();
 
@@ -3651,17 +3639,17 @@ pub mod bv2_impl {
                             && !name.starts_with(b"@/")
                             && strings::is_npm_package_name_ignore_length(name)
                         {
-                            external_deps.insert(name)?;
+                            external_deps.insert(name);
                         }
                     }
                 }
             }
-            Ok(DependenciesScannerResult {
+            DependenciesScannerResult {
                 dependencies: external_deps,
                 bundle_v2: self,
                 linker_graph,
                 reachable_files,
-            })
+            }
         }
 
         pub fn generate_from_cli(
@@ -3712,7 +3700,7 @@ pub mod bv2_impl {
 
             let additional_output_files = this.process_files_to_copy(&reachable_files)?;
 
-            this.add_server_component_boundaries_as_extra_entry_points()?;
+            this.add_server_component_boundaries_as_extra_entry_points();
 
             let mut linker_graph = this.create_linker_graph()?;
             linker_graph.additional_output_files = additional_output_files;
@@ -3725,7 +3713,7 @@ pub mod bv2_impl {
             if let Some(analyze) = analyze {
                 drop(chunks);
                 let linker_graph = linker.into_graph();
-                analyze(&mut this.get_all_dependencies(&linker_graph, &reachable_files)?)?;
+                analyze(&mut this.get_all_dependencies(&linker_graph, &reachable_files))?;
                 return Ok(BuildResult {
                     output_files: Vec::new(),
                     metafile: None,
@@ -3841,7 +3829,7 @@ pub mod bv2_impl {
 
             let additional_output_files = this.process_files_to_copy(&reachable_files)?;
 
-            this.add_server_component_boundaries_as_extra_entry_points()?;
+            this.add_server_component_boundaries_as_extra_entry_points();
 
             let mut linker_graph = this.create_linker_graph()?;
             linker_graph.additional_output_files = additional_output_files;
@@ -3860,9 +3848,7 @@ pub mod bv2_impl {
             )
         }
 
-        pub(crate) fn add_server_component_boundaries_as_extra_entry_points(
-            &mut self,
-        ) -> Result<(), Error> {
+        pub(crate) fn add_server_component_boundaries_as_extra_entry_points(&mut self) {
             // Prepare server component boundaries. Each boundary turns into two
             // entry points, a client entrypoint and a server entrypoint.
             //
@@ -3887,7 +3873,6 @@ pub mod bv2_impl {
                     }
                 }
             }
-            Ok(())
         }
 
         pub(crate) fn process_files_to_copy(
@@ -4023,9 +4008,7 @@ pub mod bv2_impl {
                             template.placeholder.hash = Some(template.content_hash(!content_hash));
                             output_path = print(&template);
                         }
-                        copied
-                            .put(&output_path, (additional_output_files.len() as u32, index))
-                            .expect("oom");
+                        copied.put(&output_path, (additional_output_files.len() as u32, index));
                         let source = &mut sources[index];
 
                         if opens_output_paths
@@ -4494,8 +4477,7 @@ pub mod bv2_impl {
 
                             // Store the original entry point name for virtual entries that fall back to file resolution
                             if let Some(idx) = source_index {
-                                let _ = this
-                                    .graph
+                                this.graph
                                     .entry_point_original_names
                                     .put(idx, resolve.import_record.specifier);
                             }
@@ -4709,7 +4691,7 @@ pub mod bv2_impl {
 
             linker_graph.additional_output_files = self.process_files_to_copy(&reachable_files)?;
 
-            self.add_server_component_boundaries_as_extra_entry_points()?;
+            self.add_server_component_boundaries_as_extra_entry_points();
 
             let mut linker = LinkerContext::load(self, linker_graph, &reachable_files)?;
             let mut chunks = linker.link(self.transpiler.log())?;
@@ -4762,7 +4744,7 @@ pub mod bv2_impl {
                         &self.transpiler.options.metafile_json_path,
                         mf,
                         crate::options::OutputKind::MetafileJson,
-                    )?;
+                    );
                 }
             }
             if !self.transpiler.options.metafile_markdown_path.is_empty() {
@@ -4773,7 +4755,7 @@ pub mod bv2_impl {
                         &self.transpiler.options.metafile_markdown_path,
                         md,
                         crate::options::OutputKind::MetafileMarkdown,
-                    )?;
+                    );
                 }
             }
 
@@ -4793,7 +4775,7 @@ pub mod bv2_impl {
         file_path: &[u8],
         content: &[u8],
         output_kind: crate::options::OutputKind,
-    ) -> Result<(), Error> {
+    ) {
         if !outdir.is_empty() {
             // Open the output directory and write the metafile relative to it,
             // routed through `bun_sys::File`.
@@ -4839,7 +4821,6 @@ pub mod bv2_impl {
             entry_point_index: None,
             ..Default::default()
         }));
-        Ok(())
     }
 
     impl<'a> BundleV2<'a> {
@@ -4951,10 +4932,8 @@ pub mod bv2_impl {
                             // to routes in DevServer. They have a JS chunk too,
                             // derived off of the import record list.
                             if loaders[index] == Loader::Html {
-                                html_files.put(
-                                    Index::init(u32::try_from(index).expect("int cast")),
-                                    (),
-                                )?;
+                                html_files
+                                    .put(Index::init(u32::try_from(index).expect("int cast")), ());
                             } else {
                                 js_files.push(Index::init(u32::try_from(index).expect("int cast")));
 
@@ -5018,7 +4997,7 @@ pub mod bv2_impl {
                             CssEntryPointMeta {
                                 imported_on_server: false,
                             },
-                        )?;
+                        );
                     }
                 }
 
@@ -5144,8 +5123,7 @@ pub mod bv2_impl {
                 .collect();
             let log = self.transpiler.log();
             let mut compile_results =
-                generate_compile_results(&mut linker, log, &mut chunks, &mut outputs)
-                    .map_err(|_| AllocError)?;
+                generate_compile_results(&mut linker, log, &mut chunks, &mut outputs);
             let first_html_result = compile_results.len() - html_files.count();
             let (results, html_compile_results) = compile_results.split_at_mut(first_html_result);
             ChunkOutput::assign_compile_results(&mut outputs, &chunks, results);
@@ -6418,9 +6396,7 @@ pub mod bv2_impl {
                 } else {
                     &mut self.graph.build_graphs[target]
                 };
-                let existing = map
-                    .get_or_put_key(key_namespace, &key_text, key_loader)
-                    .expect("oom");
+                let existing = map.get_or_put_key(key_namespace, &key_text, key_loader);
 
                 if !existing.found_existing {
                     let mut new_input_file = crate::Graph::InputFile {
@@ -6554,11 +6530,11 @@ pub mod bv2_impl {
 
                     if let Some(compare) = get_redirect_id(ctx.redirect_import_record_index) {
                         if compare == i as u32 {
-                            let _ = path_to_source_index_map.put_keyed(
+                            path_to_source_index_map.put_keyed(
                                 &ctx.source_path,
                                 ctx.source_key_loader,
                                 source_index,
-                            ); // OOM-only Result
+                            );
                         }
                     }
                 }
@@ -6752,7 +6728,7 @@ pub mod bv2_impl {
                     empty_html_file_source,
                     // We replace this runtime API call's ref later via .link on the Symbol.
                     b"__jsonParse",
-                )?
+                )
                 .ok_or(Error::ParserError)?,
             );
             Ok((empty_html_file_source, ast_for_html_entrypoint))
@@ -6779,9 +6755,8 @@ pub mod bv2_impl {
             let _ = self.graph.ast.append(ast_for_html_entrypoint); // OOM/capacity: fire-and-forget
 
             import_record.source_index = Index::init(fake_source_index);
-            let _ = self
-                .path_to_source_index_map(target)
-                .put_path(path, fake_source_index); // OOM-only Result
+            self.path_to_source_index_map(target)
+                .put_path(path, fake_source_index);
             self.graph.html_imports.push(fake_source_index);
             self.ensure_client_transpiler();
             Ok(())
@@ -7267,8 +7242,7 @@ pub mod bv2_impl {
                             this.graph.input_files.items_source()[result_source_index].path;
                         this.graph
                             .path_to_source_index_map(result_ast_target)
-                            .put_keyed(&source_path, source_key_loader, reference_source_index)
-                            .expect("oom");
+                            .put_keyed(&source_path, source_key_loader, reference_source_index);
 
                         this.graph
                             .server_component_boundaries

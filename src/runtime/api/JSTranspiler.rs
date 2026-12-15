@@ -921,7 +921,6 @@ impl JSTranspiler {
 
         transpiler.options.no_macros = config.no_macros;
         transpiler.options.env.behavior = options::EnvBehavior::disable;
-        transpiler.options.transform_only = true;
         if let Err(err) = (vm.log).redirect_to(&config.log, || transpiler.configure_defines()) {
             let log = &config.log;
             if log.has_any() {

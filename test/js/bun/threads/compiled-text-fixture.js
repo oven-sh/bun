@@ -305,6 +305,46 @@ const cases = {
     });
   },
 
+  "nested lists are reversed while JSON is written"() {
+    const texts = Array.from({ length: 40 }, (_, i) => String(100 + i));
+    const all = texts.join();
+    const tree = { id: 1, inner: { texts: [...texts], records: texts.map(text => ({ text })) }, rows: [[...texts]] };
+    const state = { written: 0, isDone: false };
+    inThreads(2, id => {
+      if (!id) {
+        for (let last = -1; !state.isDone; last = state.written) {
+          // Whoever locks a list over and over keeps others from it.
+          for (let n = 0; n < 100 && (n < 10 || state.written === last); n++) {
+            tree.inner.texts.reverse();
+            tree.inner.records.reverse();
+            tree.rows[0].reverse();
+          }
+          while (!state.isDone && state.written === last);
+        }
+        return;
+      }
+      try {
+        for (let i = 0; i < 1500 * scale; i++) {
+          const { inner, rows } = JSON.parse(JSON.stringify(tree));
+          state.written++;
+          // What writes a tree like this has the lock of a list for as long as it writes it, and so has reverse().
+          same(inner.texts.sort().join(), all, "texts");
+          same(
+            inner.records
+              .map(record => record.text)
+              .sort()
+              .join(),
+            all,
+            "records",
+          );
+          same(rows[0].sort().join(), all, "row");
+        }
+      } finally {
+        state.isDone = true;
+      }
+    });
+  },
+
   "nested lists and records change while JSON is written"() {
     const leaf = id => ({ id, value: words[0], last: true });
     const leaves = () => [leaf(1), leaf(2), leaf(3)];

@@ -46,6 +46,59 @@ const kindsOfHolders = [
   },
 ];
 
+const kept = Symbol("kept");
+class Extended {
+  number = 0;
+}
+const moreKindsOfHolders = [
+  // Outside of the object, where each holder has had other properties before.
+  {
+    make: value => Object.assign(new Extended(), { value }),
+    get: o => o.value,
+    set: (o, value, i) => ((o["p" + (i % 23)] = i), (o.value = value)),
+  },
+  {
+    make: value => Object.assign(Array(3000).fill(null), { 2999: value }),
+    get: list => list[2999],
+    set: (list, value, i) => ((list[i % 2999] = { i }), (list[2999] = value)),
+  },
+  // In a sparse map, behind an array and behind a compiled object.
+  ...[() => [], () => ({ x: 1 })].map(create => ({
+    make: value => Object.assign(create(), { 500000: value }),
+    get: o => o[500000],
+    set: (o, value, i) => ((o[600000 + 999 * (i % 40)] = i), (o[500000] = value)),
+  })),
+  { make: value => ({ [kept]: value }), get: o => o[kept], set: (o, value) => (o[kept] = value) },
+  {
+    make: value => Object.create({ value }),
+    get: o => o.value,
+    set: (o, value) => Object.setPrototypeOf(o, { value }),
+  },
+  {
+    make: value => Object.defineProperty({}, "value", { configurable: true, get: () => value }),
+    get: o => o.value,
+    set: (o, value) => Object.defineProperty(o, "value", { configurable: true, get: () => value }),
+  },
+  {
+    make(value) {
+      const [first, second] = [{}, {}];
+      return { first, map: new WeakMap().set(first, second).set(second, value) };
+    },
+    get: ({ first, map }) => map.get(map.get(first)),
+    set: ({ first, map }, value) => map.set(map.get(first), value),
+  },
+  { make: cause => new Error("", { cause }), get: error => error.cause, set: (error, value) => (error.cause = value) },
+  {
+    make: value => ({ iterator: [value].values() }),
+    get(o) {
+      const { value } = o.iterator.next();
+      o.iterator = [value].values();
+      return value;
+    },
+    set: (o, value) => (o.iterator = new Set([value]).values()),
+  },
+];
+
 const cases = {
   onlyReferenceMovesBetweenHolders() {
     onThreads(random => {
@@ -98,6 +151,70 @@ const cases = {
     }
     onThreads(random => {
       for (const end = performance.now() + 1000; performance.now() < end;) build(100, random);
+    });
+  },
+
+  // What a thread has allocated is kept alive by others, which start, block and end while the heap is being marked.
+  referencesMoveBetweenThreads() {
+    const kinds = [...kindsOfHolders, ...moreKindsOfHolders];
+    const create = number => ({ kind: number % kinds.length, box: kinds[number % kinds.length].make(leaf(number)) });
+    const slots = Array.from({ length: 2000 }, (_, i) => ({ holder: create(i) }));
+    const read = ({ kind, box }) => checked(kinds[kind].get(box));
+    const write = ({ kind, box }, value, i) => kinds[kind].set(box, value, i);
+    // Whoever has taken a holder out of its slot is alone with it.
+    function exchange(random, count) {
+      for (let k = 0; k < count; k++) {
+        const i = random(1 << 23);
+        const places = [slots[random(slots.length)], slots[random(slots.length)]];
+        const [a, b] = places.map((slot, at) => Atomics.exchange(slot, "holder", null) ?? create(i + at));
+        const ofA = read(a);
+        write(a, read(b), i);
+        write(b, i & 7 ? ofA : leaf(i), i);
+        for (const [at, holder] of [a, b].entries()) {
+          const other = Atomics.exchange(places[at], "holder", holder);
+          if (other) read(other);
+        }
+      }
+    }
+    const lock = new Lock();
+    const condition = new Condition();
+    const queue = [];
+    let isClosed = false;
+    const end = performance.now() + 500;
+    onThreads((random, id) => {
+      for (let turn = 0; turn < 4 || performance.now() < end; turn++) {
+        exchange(random, 50);
+        if (id === 1) {
+          const short = [1, 2, 3].map(() => new Thread(() => (exchange(random, 20), create(random(1 << 23)))));
+          for (const thread of short) read(thread.join());
+        } else if (id === 2) {
+          lock.hold(() => (queue.push(create(random(1 << 23))), condition.notify()));
+        } else {
+          const held = { value: { value: leaf(random(1 << 23)) } };
+          const received = lock.hold(() => {
+            while (!queue.length && !isClosed) condition.wait(lock);
+            return queue.shift();
+          });
+          checked(held.value.value);
+          if (received) read(received);
+        }
+      }
+      if (id === 2) lock.hold(() => ((isClosed = true), condition.notifyAll()));
+    });
+    for (const holder of [...slots.map(slot => slot.holder), ...queue]) if (holder) read(holder);
+  },
+
+  // A store may meet the visit of its object. Then the object is left alone for some collections, or the next store would make up
+  // for a lost one.
+  storesMeetVisits() {
+    onThreads(() => {
+      const groups = Array.from({ length: 64 }, () => Array.from({ length: 30 }, (_, i) => ({ item: leaf(i) })));
+      const end = performance.now() + 500;
+      for (let round = 0, i = 0; round < 128 || performance.now() < end; round++) {
+        for (const holder of groups.flat()) checked(holder.item);
+        for (const holder of groups[round % 64]) holder.item = leaf(i++);
+      }
+      for (const holder of groups.flat()) checked(holder.item);
     });
   },
 

@@ -54,6 +54,33 @@ describe.skipIf(!isLinux || process.arch !== "x64" || isASAN || isDebug)("reside
     testLimits(() => [bunExe(), "--useJSThreads", fixture], { "has done nothing": 330, "has worked": 450 });
   });
 
+  test.concurrent.each([
+    ["joins", "new Thread(nothing).join()"],
+    ["continues on", "settledByNewThread()"],
+  ])(
+    "a module that %s a new thread at each top-level await does not grow",
+    async (_, awaited) => {
+      // A claim that is kept for each await would add 300 bytes.
+      const script = `
+        const nothing = () => {}, count = 5000, sizes = [];
+        function settledByNewThread() {
+          const box = { resolve: null };
+          new Thread(() => (Atomics.wait(box, "resolve", null), box.resolve()));
+          return { then: resolve => (Atomics.store(box, "resolve", resolve), Atomics.notify(box, "resolve")) };
+        }
+        for (let round = 0; round < 10; round++) {
+          for (let i = 0; i < count; i++) await ${awaited};
+          Bun.gc(true);
+          sizes.push(process.memoryUsage.rss());
+        }
+        const median = sizes.slice(1).map((size, i) => (size - sizes[i]) / count).sort((a, b) => a - b)[4];
+        console.log(median < 150 ? "ok" : median + " bytes each");
+      `;
+      expect(await run(bunExe(), "--useJSThreads", "-e", script)).toEqual(ok);
+    },
+    60_000,
+  );
+
   describe("bun compile", () => {
     let dir: ReturnType<typeof tempDir>;
     const executable = () => join(String(dir), "footprint");

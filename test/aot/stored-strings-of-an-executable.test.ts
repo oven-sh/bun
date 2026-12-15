@@ -526,6 +526,6 @@ test("the texts that code for Decimals does without are printed", async () => {
   const { stdout, stderr, exitCode } = await print(directory, executable);
   expect({ stderr, exitCode }).toMatchObject({ exitCode: 0 });
   const records = stdout.split("\0");
-  const words = ["13579.2425", "24680.1425", "halfExpand", "digits", "halfEven"];
-  expect(words.filter(word => !records.includes(word))).toEqual(["halfEven"]);
+  const words = ["13579.2425", "24680.1425", "halfExpand", "digits", "38259.390"];
+  expect(words.filter(word => !records.includes(word))).toEqual(["38259.390"]);
 });

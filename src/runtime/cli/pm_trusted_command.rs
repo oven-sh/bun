@@ -637,8 +637,7 @@ impl TrustCommand {
         buffer_writer.buffer.list.reserve(
             (package_json_contents.len() + 1).saturating_sub(buffer_writer.buffer.list.len()),
         );
-        buffer_writer.append_newline = !package_json_contents.is_empty()
-            && package_json_contents[package_json_contents.len() - 1] == b'\n';
+        buffer_writer.append_newline = package_json_contents.last() == Some(&b'\n');
         let mut package_json_writer = bun_js_printer::BufferPrinter::init(buffer_writer);
 
         if let Err(err) = bun_js_printer::print_json(

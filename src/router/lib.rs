@@ -195,16 +195,16 @@ impl Routes {
 
         // Normalize trailing slash
         // "/foo/bar/index/" => "/foo/bar/index"
-        if !path.is_empty() && path[path.len() - 1] == b'/' {
-            path = &path[0..path.len() - 1];
+        if let [rest @ .., b'/'] = path {
+            path = rest;
             redirect = true;
         }
 
         // Normal case: "/foo/bar/index" => "/foo/bar"
         // Pathological: "/foo/bar/index/index/index/index/index/index" => "/foo/bar"
         // Extremely pathological: "/index/index/index/index/index/index/index" => "index"
-        while path.ends_with(b"/index") {
-            path = &path[0..path.len() - b"/index".len()];
+        while let Some(rest) = path.strip_suffix(b"/index") {
+            path = rest;
             redirect = true;
         }
 
@@ -214,8 +214,8 @@ impl Routes {
         }
 
         // one final time, trim trailing slash
-        while !path.is_empty() && path[path.len() - 1] == b'/' {
-            path = &path[0..path.len() - 1];
+        while let [rest @ .., b'/'] = path {
+            path = rest;
             redirect = true;
         }
 
@@ -658,8 +658,8 @@ impl Route {
 
         name = &name[routes_dirname_len as usize..];
 
-        if name.ends_with(b"/index") {
-            name = &name[0..name.len() - 6];
+        if let Some(rest) = name.strip_suffix(b"/index") {
+            name = rest;
         }
 
         name = strings::trim_right(name, b"/");
@@ -700,7 +700,7 @@ impl Route {
         let Ok(entry_abs_path) = entry.abs_path_or_try_fill(|| {
             let abs_path = entry.build_abs_path().ok_or(())?;
             let opened;
-            let fd = if let Some(cached) = entry.cache().fd.unwrap_valid() {
+            let fd = if let Some(cached) = entry.fd().unwrap_valid() {
                 cached
             } else {
                 match bun_sys::open_file_absolute_z(&abs_path, bun_sys::OpenFlags::READ_ONLY) {

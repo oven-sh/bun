@@ -1,4 +1,4 @@
-// STATISTIC: JoinedElementsSpeculatedCharacters >= 1
+// STATISTIC: OrdinaryObjectLoopsVersioned >= 1
 // result += s[i] + count beside s[i] === s[i + 1]: what is joined to a string is a character.
 const parse = x => JSON.parse(JSON.stringify(x));
 function compress(s) {

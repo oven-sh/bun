@@ -3654,6 +3654,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                                 let declared = self.c.type_of_pat(file, pat);
                                 !self.c.types().object_flags(declared).intersects(
                                     ObjectFlags::COULD_CONTAIN_TYPE_VARIABLES
+                                        | ObjectFlags::HAS_OTHER_INSTANTIATION
                                         | ObjectFlags::HAS_REVERSE_MAPPED,
                                 )
                             };

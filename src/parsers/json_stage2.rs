@@ -531,15 +531,15 @@ impl<'a, 's, 'i, 't> Parser<'a, 's, 'i, 't> {
         let run = self.run(cursor);
         debug_assert!(!run.is_empty());
         match run[0] {
-            b't' if run.len() >= 4 && &run[..4] == b"true" && self.run_rest_is_ws(cursor, 4) => {
+            b't' if run.starts_with(b"true") && self.run_rest_is_ws(cursor, 4) => {
                 self.cursor += 1;
                 Ok(Expr::init(E::Boolean { value: true }, loc))
             }
-            b'f' if run.len() >= 5 && &run[..5] == b"false" && self.run_rest_is_ws(cursor, 5) => {
+            b'f' if run.starts_with(b"false") && self.run_rest_is_ws(cursor, 5) => {
                 self.cursor += 1;
                 Ok(Expr::init(E::Boolean { value: false }, loc))
             }
-            b'n' if run.len() >= 4 && &run[..4] == b"null" && self.run_rest_is_ws(cursor, 4) => {
+            b'n' if run.starts_with(b"null") && self.run_rest_is_ws(cursor, 4) => {
                 self.cursor += 1;
                 Ok(Expr::init(E::Null {}, loc))
             }

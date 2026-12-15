@@ -150,8 +150,8 @@ pub trait RepositoryExt: Sized {
 impl RepositoryExt for Repository {
     fn parse_append_git(input: &[u8], buf: &mut StringBuf<'_>) -> Result<Repository, AllocError> {
         let mut remain = input;
-        if remain.starts_with(b"git+") {
-            remain = &remain[b"git+".len()..];
+        if let Some(rest) = remain.strip_prefix(b"git+") {
+            remain = rest;
         }
         if let Some(hash) = strings::last_index_of_char(remain, b'#') {
             return Ok(Repository {
@@ -171,8 +171,8 @@ impl RepositoryExt for Repository {
         buf: &mut StringBuf<'_>,
     ) -> Result<Repository, AllocError> {
         let mut remain = input;
-        if remain.starts_with(b"github:") {
-            remain = &remain[b"github:".len()..];
+        if let Some(rest) = remain.strip_prefix(b"github:") {
+            remain = rest;
         }
         let (before_hash, committish) = match strings::last_index_of_char(remain, b'#') {
             Some(hash) => (&remain[..hash], Some(&remain[hash + 1..])),

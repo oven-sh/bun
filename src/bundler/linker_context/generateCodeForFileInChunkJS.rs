@@ -401,20 +401,11 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                 // If any top-level properties ended up being imported directly, change
                 // the property to just reference the corresponding variable instead
                 for prop in new_properties.slice_mut() {
-                    if prop.key.is_none()
-                        || !matches!(
-                            prop.key.as_ref().expect("infallible: prop has key").data,
-                            ExprData::EString(_)
-                        )
-                        || prop.value.is_none()
-                    {
-                        continue;
-                    }
-                    let name: &[u8] = match &prop.key.as_ref().unwrap().data {
-                        ExprData::EString(s) => {
+                    let name: &[u8] = match prop.key.as_ref().map(|key| &key.data) {
+                        Some(ExprData::EString(s)) if prop.value.is_some() => {
                             bun_core::handle_oom(s.flattened(temp_arena).string(temp_arena))
                         }
-                        _ => unreachable!(),
+                        _ => continue,
                     };
                     if name == b"default" || name == b"__esModule" || !js_lexer::is_identifier(name)
                     {

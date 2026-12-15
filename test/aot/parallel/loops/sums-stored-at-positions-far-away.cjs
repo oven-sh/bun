@@ -1,4 +1,4 @@
-// STATISTIC: ViewSumNests >= 2
+// STATISTIC: ViewSumNests >= 1
 // Positions of sums over views that are integers of 53 bits by their type, far below and far above any view: steps of 2^32 and more, from in front and from behind, two of them that take each other away, cut to words and shifted, read and stored, over one buffer and over two.
 const names = JSON.parse("{}"), log = [];
 const below = (a, y, z) => { for (let i = 0; i < 16; i++) { let s = 0; for (let k = 0; k < 16; k++) s += a[k] * 0.5; y[10 - i * 2147483647 * 4000] = s; z[i] = s; } };

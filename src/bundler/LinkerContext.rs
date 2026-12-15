@@ -45,13 +45,6 @@ use crate::{
     LinkerGraph, MangledProps, StableRef, WrapKind,
 };
 
-/// `bun_event_loop` is a
-/// lower-tier crate, so the bundler can name the real enum (the `Js` arm
-/// holds an erased `*mut jsc::EventLoop` driven through a vtable). Stored as
-/// a pointer because the bundle borrows the loop owned by the
-/// runtime.
-pub type EventLoop = Option<core::ptr::NonNull<bun_event_loop::AnyEventLoop>>;
-
 bun_core::declare_scope!(LinkerCtx, visible);
 bun_core::declare_scope!(TreeShake, hidden);
 
@@ -124,7 +117,7 @@ pub(crate) struct LinkerContext<'l, 'a> {
 // SAFETY: workers share `&LinkerContext`. Of `bundle` they read the graph, the transpilers and the
 // framework, and get their `Worker` from the pool, which locks its map. What the rows of
 // `bundle.graph.ast` point to is shared with `graph.ast`; see `LinkerGraph` for what workers write.
-// Workers do not access the transpilers' log.
+// Workers do not access the transpilers' log, and only test whether `dev_server` is `Some`.
 unsafe impl Sync for LinkerContext<'_, '_> {}
 
 impl<'l, 'a> LinkerContext<'l, 'a> {
@@ -297,8 +290,8 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         // an internal non-wrapped file. These will be ignored anyway and it's a
         // performance hit to include the part only to discover it's unnecessary later.
         let stmts: &[Stmt] = part.stmts.slice();
-        if stmts.len() == 1 {
-            if let Some(s_import) = stmts[0].data.s_import() {
+        if let [only] = stmts {
+            if let Some(s_import) = only.data.s_import() {
                 let record = &self.graph.ast.items_import_records()[source_index as usize]
                     [s_import.import_record_index as usize];
                 if record.source_index.is_valid()
@@ -688,9 +681,9 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                 for bits in file_entry_bits.iter_mut() {
                     *bits = AutoBitSet::init_empty(entry_points_len)?;
                 }
-            } else if !file_entry_bits.is_empty() {
+            } else if let Some(first) = file_entry_bits.first() {
                 // assert that the tag is correct
-                debug_assert!(matches!(&file_entry_bits[0], AutoBitSet::Static(_)));
+                debug_assert!(matches!(first, AutoBitSet::Static(_)));
             }
 
             let mut queue = std::collections::VecDeque::new();
@@ -2463,13 +2456,13 @@ impl LinkerContext<'_, '_> {
                         .pretty
                 ),
                 part_index,
-                if !stmts.is_empty() {
-                    stmts[0].loc.start
+                if let Some(first) = stmts.first() {
+                    first.loc.start
                 } else {
                     Loc::EMPTY.start
                 },
-                if !stmts.is_empty() {
-                    <&'static str>::from(stmts[0].data.tag())
+                if let Some(first) = stmts.first() {
+                    <&'static str>::from(first.data.tag())
                 } else {
                     "s_empty"
                 },

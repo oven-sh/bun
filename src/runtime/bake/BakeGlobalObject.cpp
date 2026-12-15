@@ -224,6 +224,10 @@ const JSC::GlobalObjectMethodTable& GlobalObject::globalObjectMethodTable()
         INHERIT_HOOK_METHOD(codeForEval),
         INHERIT_HOOK_METHOD(canCompileStrings),
         INHERIT_HOOK_METHOD(trustedScriptStructure),
+        nullptr, // requireBuiltinModule
+        nullptr, // nativeBinding
+        nullptr, // moduleHost
+        INHERIT_HOOK_METHOD(moduleLoaderModuleSource),
     };
 #undef INHERIT_HOOK_METHOD
     return table;

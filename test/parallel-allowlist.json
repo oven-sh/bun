@@ -2002,6 +2002,7 @@
     "aot/what-a-function-puts-in-place-of-matches.test.ts",
     "aot/a-class-has-any-number-of-private-names.test.ts",
     "aot/arguments-and-eval-as-variables.test.ts",
-    "aot/proof-checks-hear-a-wrong-type.test.ts"
+    "aot/proof-checks-hear-a-wrong-type.test.ts",
+    "aot/a-trimmed-executable-keeps-what-its-own-build-asks-for.test.ts"
   ]
 }

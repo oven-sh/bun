@@ -16,6 +16,10 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
+  "aot/a-trimmed-executable-keeps-what-its-own-build-asks-for.test.ts": {
+    "default": 60000,
+    "asan": 240000
+  },
   "aot/a-name-that-one-file-lists-behind-stars-is-not-resolved.test.ts": {
     "default": 3000,
     "asan": 12000

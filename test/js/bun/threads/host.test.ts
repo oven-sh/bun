@@ -143,6 +143,27 @@ describe("the event loop of a thread", () => {
   );
 
   prints(
+    "a transaction that it leaves open says why it fails",
+    `const message = (type, body) => type + "\\0\\0\\0" + String.fromCharCode(body.length + 4) + body;
+     using server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data(socket, data) {
+       if (data[0] === 0) socket.write(message("R", "\\0\\0\\0\\0") + message("Z", "I"));
+       else if (data.includes("BEGIN")) socket.write(message("C", "BEGIN\\0") + message("Z", "T"));
+       else socket.end();
+     } } });
+     const url = "postgres://user@127.0.0.1:" + server.port + "/db?sslmode=disable";
+     const joined = Promise.withResolvers();
+     for (const callback of [() => joined.promise, transaction => transaction.unsafe("hang up")]) {
+       const error = await new Thread(() => new Bun.SQL(url, { max: 1 }).begin(callback).catch(error => error)).asyncJoin();
+       joined.resolve();
+       console.log(error.code, error.message);
+     }`,
+    [
+      "ERR_POSTGRES_CONNECTION_CLOSED Connection closed because its thread has ended. A promise that another thread settles doesn't keep a thread alive",
+      "ERR_POSTGRES_CONNECTION_CLOSED Connection closed",
+    ],
+  );
+
+  prints(
     "a client that connects again does not keep it alive",
     `using server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data(socket) { socket.write("+OK\\r\\n"); } } });
      const { hostname, port } = server;
@@ -151,6 +172,19 @@ describe("the event loop of a thread", () => {
      }).asyncJoin();
      console.log(await new Thread(() => (globalThis.client = new Bun.RedisClient("redis://127.0.0.1:" + port)).ping()).asyncJoin());`,
     ["OK"],
+  );
+
+  prints(
+    "a Redis client that connects again from onclose is refused once",
+    `using server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data(socket) { socket.write("+OK\\r\\n"); } } });
+     const { port } = server, errors = [];
+     await new Thread(() => {
+       const client = new Bun.RedisClient("redis://127.0.0.1:" + port);
+       client.onclose = () => errors.length < 5 && client.connect().catch(error => errors.push(error));
+       return client.ping();
+     }).asyncJoin();
+     for (const { code } of errors) console.log(code);`,
+    ["ERR_REDIS_CONNECTION_CLOSED"],
   );
 
   prints(
@@ -754,6 +788,44 @@ describe("uncaught errors", () => {
        return "returned";
      }).join());`,
     ["unhandledRejection rejected true", "uncaughtException thrown true", "returned"],
+  );
+});
+
+describe("WebAssembly that waits for a promise which another thread settles", () => {
+  // (func (export "g") (param i32) (result i32) (call $after (call $wait (local.get 0))))
+  const suspend = `
+    const wasm = new WebAssembly.Module(Buffer.from("0061736d0100000001060160017f017f020d0201650177000001650161000003020100070501016700020a0a0108002000100010010b", "hex"));
+    const suspend = (promise, after) =>
+      WebAssembly.promising(new WebAssembly.Instance(wasm, { e: { w: new WebAssembly.Suspending(() => promise), a: after } }).exports.g)(0);`;
+
+  prints(
+    "goes on in its own thread and async context",
+    `${suspend}
+     const storage = new (require("node:async_hooks").AsyncLocalStorage)();
+     async function wait(how) {
+       using keepAlive = setInterval(() => {}, 60_000);
+       const { current } = Thread, deferred = Promise.withResolvers();
+       const result = storage.run(40, suspend, deferred.promise, value => value + storage.getStore());
+       new Thread(() => storage.run(0, deferred[how], 2)).join();
+       Bun.gc(true);
+       console.log(await result.catch(error => "caught " + error), Thread.current === current);
+     }
+     for (const how of ["resolve", "reject"]) {
+       await wait(how);
+       await new Thread(wait, how).asyncJoin();
+     }`,
+    ["42 true", "42 true", "caught 2 true", "caught 2 true"],
+  );
+
+  prints(
+    "goes on after its thread has ended",
+    `${suspend}
+     const { promise, resolve } = Promise.withResolvers(), main = Thread.current;
+     const results = [1, 2, 3].flatMap(i => new Thread(() => [suspend(promise, value => (Thread.current === main ? -1 : value + i))]).join());
+     Bun.gc(true);
+     resolve(10);
+     console.log(...(await Promise.all(results)));`,
+    ["11 12 13"],
   );
 });
 

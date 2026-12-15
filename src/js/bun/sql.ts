@@ -438,6 +438,11 @@ function onConnectionClosed(this: Scope, err: Error) {
   if (connection === null) {
     return;
   }
+  if (USES_THREADS && require("internal/threads").isThreadEnding() && !this.pool.closed) {
+    const message =
+      "Connection closed because its thread has ended. A promise that another thread settles doesn't keep a thread alive";
+    err = withCause(this.pool.error("CONNECTION_CLOSED", message), err) as Error;
+  }
   abandon(this, err);
   if (this.kind === Kind.reservation) {
     (USES_THREADS ? require("internal/threads").ofThread(newReservations) : reservations!).unregister(this);

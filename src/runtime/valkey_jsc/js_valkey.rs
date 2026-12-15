@@ -1104,6 +1104,10 @@ impl JSValkeyClient {
 
         if let Some(promise) = object.take_connection_promise(global_object).as_promise() {
             promise.reject(global_object, Ok(error))?;
+            // That `connect()` was refused, and `onclose` may be what calls it.
+            if self.vm.is_ending_js_thread.get() {
+                return Ok(());
+            }
         }
         if let Some(on_close) = js::onclose_get_cached(this_value).filter(|&it| is_handler(it)) {
             on_close.call(global_object, this_value, &[error])?;

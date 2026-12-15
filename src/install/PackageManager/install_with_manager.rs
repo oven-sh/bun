@@ -2213,10 +2213,10 @@ fn clean_lockfile(
     // a lockfile turns such a row into a workspace dependency, so the same is done here.
     (manager.lockfile).tag_workspace_links(manager.options.link_workspace_packages);
     // Non-npm packages do not use preinstall state before the linking stage.
-    manager.ensure_preinstall_state_list_capacity(manager.lockfile.packages.len());
+    (manager.preinstall_state).ensure_len(manager.lockfile.packages.len());
     let new_lockfile = manager.lockfile.clean_with_logger(
         &manager.options,
-        &mut manager.preinstall_state,
+        &mut manager.preinstall_state.0,
         &mut manager.known_npm_aliases,
         manager.log,
         log_level,

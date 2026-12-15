@@ -2005,6 +2005,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         Ok(map)
     }
 
+    /// See `used_by_deleted_exports`.
+    pub(crate) fn record_usage_by_deleted_export(&mut self, ref_: Ref) {
+        let index = ref_.inner_index();
+        if !self.used_by_deleted_exports.contains(&index) {
+            self.used_by_deleted_exports.push(index);
+        }
+    }
+
     /// `scope_use = false`: the reference can never be captured by renaming
     /// another binding (an unbound global, whose name every scope already
     /// avoids), so `scope_uses` skips it.
@@ -2015,11 +2023,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // The use count stored in the symbol is used for generating symbol names
         // during minification. These counts shouldn't include references inside dead
         // code regions since those will be culled.
-        if self.is_control_flow_dead
-            && self.in_deleted_export
-            && !self.used_by_deleted_exports.contains(&ref_.inner_index())
-        {
-            self.used_by_deleted_exports.push(ref_.inner_index());
+        if self.is_control_flow_dead && self.in_deleted_export {
+            self.record_usage_by_deleted_export(ref_);
         }
         if !self.is_control_flow_dead {
             debug_assert!(self.symbols.len() > ref_.inner_index() as usize);

@@ -23,6 +23,29 @@ fn identity(path: &[u8]) -> Option<FileIdentity> {
     ))
 }
 
+fn hash_of_name(path: &[u8]) -> u64 {
+    bun_wyhash::hash_ascii_lowercase(0, bun_paths::basename(path))
+}
+
+/// The outputs that have one file name. They cost no `stat` unless an input has that name too.
+#[derive(Default)]
+struct Outputs<'a> {
+    unchecked: Vec<&'a [u8]>,
+    existing: bun_hash::FxHashSet<FileIdentity>,
+}
+
+impl Outputs<'_> {
+    fn overwrite(&mut self, output_dir: &[u8], input: &[u8]) -> bool {
+        while let Some(output) = self.unchecked.pop() {
+            if let Some(file) = identity(&Path::resolve(&[output_dir, output])) {
+                self.existing.insert(file);
+            }
+        }
+        !self.existing.is_empty()
+            && identity(input).is_some_and(|file| self.existing.contains(&file))
+    }
+}
+
 /// `outputs` are relative to `output_dir`. Logs the reason if they must not be written.
 pub(crate) fn check<'a>(
     log: &Log,
@@ -37,27 +60,20 @@ pub(crate) fn check<'a>(
 
     let cwd = bun_paths::fs::FileSystem::instance().top_level_dir();
     let output_dir = Path::resolve(&[cwd, output_dir]);
-    let mut existing = bun_hash::FxHashMap::<Vec<u8>, Vec<FileIdentity>>::default();
+    let mut by_name = bun_hash::FxHashMap::<u64, Outputs>::default();
     for output in outputs {
-        if let Some(file) = identity(&Path::resolve(&[&output_dir, output])) {
-            let name = bun_paths::basename(output).to_ascii_lowercase();
-            existing.entry(name).or_default().push(file);
-        }
-    }
-    if existing.is_empty() {
-        return Ok(());
+        let same_name = by_name.entry(hash_of_name(output)).or_default();
+        same_name.unchecked.push(output);
     }
 
     let is_in_package = |path: &[u8]| strings::contains(path, b"node_modules");
     let mut overwritten = Vec::new();
     let mut result = Ok(());
     for input in inputs {
-        // Saves a `stat` of every "index.js".
-        if (!is_in_package(bun_paths::dirname_or_root(input.path)) || is_in_package(&output_dir))
-            && let Some(outputs) =
-                existing.get(&bun_paths::basename(input.path).to_ascii_lowercase())
-            && let Some(file) = identity(input.path)
-            && outputs.iter().any(|output| output.is_same_file(&file))
+        if let Some(outputs) = by_name.get_mut(&hash_of_name(input.path))
+            // Saves a `stat` of every "index.js".
+            && (!is_in_package(bun_paths::dirname_or_root(input.path)) || is_in_package(&output_dir))
+            && outputs.overwrite(&output_dir, input.path)
             // One file can be several modules.
             && !overwritten.contains(&input)
         {

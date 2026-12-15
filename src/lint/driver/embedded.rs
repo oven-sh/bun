@@ -103,7 +103,7 @@ fn attribute<'t>(content: &'t [u8], target: &[u8]) -> Option<Option<&'t [u8]>> {
     loop {
         let skipped = rest.iter().take_while(|&&it| is_space(it) || it == b'/');
         rest = &rest[skipped.count()..];
-        if rest.is_empty() || rest[0] == b'>' {
+        if matches!(rest.first(), None | Some(b'>')) {
             return None;
         }
         let is_end_of_name = |it: &u8| is_space(*it) || matches!(it, b'=' | b'>' | b'/');

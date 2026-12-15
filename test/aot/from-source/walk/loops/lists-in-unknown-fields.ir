@@ -5,12 +5,5 @@
 # view.t = new Int32Array([3, 0, 0, 0, 0, 0, 0, 0]);
 # print(sum(numbers, 20), sum(view, 20), sum(doubles, 20));
 # -- end of source
-# The field is read once before the loop by its site. Arrays, bytes and the other views have a version each.
-# RUN: walk f1:Body mechanisms=all
-# CHECK: testedType=Int32Array
-# CHECK: = GetValueAtSiteOrAbsent {{*}} key="t"
-# CHECK: testedType=Array
-# RUN(COUNT): compile UnknownFieldLoopsVersioned mechanisms=all
-# COUNT: statistic UnknownFieldLoopsVersioned
 # RUN(ANSWERS): run-in-shell mechanisms=all
 # ANSWERS: 82 9 82

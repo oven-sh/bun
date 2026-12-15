@@ -1233,7 +1233,7 @@ pub mod parse_worker {
                 // of the bundle, the key is replaced with the actual URL.
                 let content_hash = ContentHasher::run(&source.contents);
 
-                let unique_key: &[u8] = if topts.has_dev_server() {
+                let unique_key: &[u8] = if topts.has_dev_server {
                     // With DevServer, the actual URL is added now, since it can be
                     // known this far ahead of time, and it means the unique key code
                     // does not have to perform an additional pass over files.
@@ -1431,7 +1431,7 @@ pub mod parse_worker {
                 break 'brk false;
             }
             let ctx = task.ctx.expect("ParseTask.ctx unset");
-            let Some(plugin) = ctx.plugins_ref() else {
+            let Some(plugin) = ctx.plugins() else {
                 break 'brk false;
             };
             if !plugin.has_on_before_parse_plugins() {
@@ -1463,7 +1463,7 @@ pub mod parse_worker {
         };
 
         let bundle = ctx.task.ctx.expect("ParseTask.ctx unset");
-        let plugins = bundle.plugins_ref().expect("unreachable");
+        let plugins = bundle.plugins().expect("unreachable");
         ctx.run(plugins, from_plugin)
     }
 
@@ -2009,18 +2009,12 @@ pub mod parse_worker {
 
         let transpiler_target = if (use_directive == UseDirective::Client
         && task.known_target != options::Target::ServerComponentsSsr
-        && worker_ctx.framework.is_some()
-        && worker_ctx
-            .framework
-            .as_ref()
-            .unwrap()
-            .server_components
-            .as_ref()
-            .unwrap()
-            .separate_ssr_graph)
+        && worker_ctx.framework.as_ref().is_some_and(|framework| {
+            framework.server_components.as_ref().unwrap().separate_ssr_graph
+        }))
         ||
         // set the target to the client when bundling client-side files
-        ((topts.server_components || topts.has_dev_server())
+        ((topts.server_components || topts.has_dev_server)
             && task.known_target == options::Target::Browser)
         {
             // separate_ssr_graph makes boundaries switch to client because the server file uses that generated file as input.
@@ -2189,7 +2183,7 @@ pub mod parse_worker {
             UseDirective::Client
                 if opts.features.server_components
                     == bun_ast::runtime::ServerComponentsMode::WrapExportsForClientReference
-                    && !topts.has_dev_server() =>
+                    && !topts.has_dev_server =>
             {
                 Some(
                     b"\"use client\" is not supported yet in a production build unless 'framework.serverComponents.separateSSRGraph' is true",
@@ -2259,7 +2253,7 @@ pub mod parse_worker {
         // Entrypoints will have `import.meta.main` set as "unknown", unless we use `--compile`,
         // in which we inline `true`.
         if topts.inline_entrypoint_import_meta_main || !task.is_entry_point {
-            opts.import_meta_main_value = Some(task.is_entry_point && !topts.has_dev_server());
+            opts.import_meta_main_value = Some(task.is_entry_point && !topts.has_dev_server);
         } else if target == options::Target::Node {
             opts.lower_import_meta_main_for_node_js = true;
         }
@@ -2325,7 +2319,7 @@ pub mod parse_worker {
         ast.module_type = task.module_type;
         if ast.parts.len() <= 1
             && stylesheet.is_none()
-            && (task.loader.is_none() || task.loader.unwrap() != Loader::Html)
+            && task.loader.is_none_or(|loader| loader != Loader::Html)
         {
             task.side_effects = bun_ast::SideEffects::NoSideEffectsEmptyAst;
         }
@@ -2430,7 +2424,7 @@ pub mod parse_worker {
                 Ok(ast) => {
                     // When using HMR, always flag asts with errors as parse failures.
                     // Not done outside of the dev server out of fear of breaking existing code.
-                    if ctx.transpiler().options.has_dev_server() && ast.log.has_errors() {
+                    if ctx.transpiler().options.has_dev_server && ast.log.has_errors() {
                         break 'value ResultValue::Err(ResultError {
                             err: crate::Error::SyntaxError,
                             step: Step::Parse,

@@ -1010,8 +1010,7 @@ pub(crate) fn serve(cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<JSVa
     // (= the runtime-side discriminant) so a HotMap entry produced by `serve`
     // is round-trippable through `serve` again on hot-reload.
     use crate::server::{AnyServer, AnyServerTag};
-    use bun_jsc::JsCellRefExt as _;
-    use bun_jsc::rare_data::HotMapEntry;
+    use bun_jsc::rare_data::{HotKey, HotMapEntry};
 
     if config.allow_hot {
         if let Some(hot) = vm.hot_map() {
@@ -1019,7 +1018,7 @@ pub(crate) fn serve(cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<JSVa
                 config.id = config.compute_id().into();
             }
 
-            if let Some(entry) = hot.get_entry(&config.id) {
+            if let Some(entry) = hot.get_entry(&HotKey::Server(config.id.clone())) {
                 macro_rules! reload {
                     ($T:ty) => {{
                         // SAFETY: tag was matched; ptr was inserted as `*mut $T` below.
@@ -1031,7 +1030,7 @@ pub(crate) fn serve(cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<JSVa
                         server.context.set(context.id());
                         // SAFETY: heap-allocated; leaves its context in `stop_listening` / `drop`.
                         unsafe { bun_jsc::AbortHandle::arm_owner(entry.ptr.cast::<$T>(), context) };
-                        return Ok(server.js_value.try_get().unwrap_or(JSValue::UNDEFINED));
+                        return Ok(server.js_value.get_or_undefined());
                     }};
                 }
                 match entry.tag {
@@ -1111,7 +1110,7 @@ pub(crate) fn serve(cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<JSVa
             if server_ref.config.get().allow_hot {
                 if let Some(hot) = vm.hot_map() {
                     hot.insert_raw(
-                        &server_ref.config.get().id,
+                        HotKey::Server(server_ref.config.get().id.clone()),
                         HotMapEntry {
                             tag: $tag as u8,
                             ptr: server.as_ptr().cast::<()>(),

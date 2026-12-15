@@ -28,13 +28,12 @@ use crate::bindgen::{
 use crate::generated_bindgen::event::EventName;
 use crate::generated_bindgen::worker::{ThreadCpuUsage, WorkerHeapStatistics};
 use crate::js_object::Enumerable;
-use crate::js_ref::JsCellRefExt as _;
 use crate::process_env::SharedEnvStore;
 use crate::virtual_machine::VirtualMachine;
 use crate::web_worker::{self, ProcessEnv, StartError, WebWorker, WorkerKind, WorkerThread};
 use crate::{
-    BuiltinName, ErrorCode, JSGlobalObject, JSObject, JSPromise, JSPromiseStrong, JSValue, JsCell,
-    JsRef, JsResult, MarkedList, Stopped, WeakDomContext,
+    BuiltinName, ErrorCode, JSGlobalObject, JSObject, JSPromise, JSPromiseStrong, JSValue, JsRef,
+    JsResult, MarkedList, Stopped, WeakDomContext,
 };
 
 #[derive(Default)]
@@ -50,7 +49,7 @@ enum ThreadState {
 pub struct Worker {
     context: OwnerContext,
     /// Strong until the thread is released or the context is stopped.
-    pub(crate) this_value: JsCell<JsRef>,
+    pub(crate) this_value: JsRef,
     id: u32,
     kind: WorkerKind,
     name: Option<SharedString>,
@@ -513,7 +512,7 @@ impl Worker {
         }
         self.taken.take();
         self.unanswered.take();
-        self.this_value.release_object();
+        self.this_value.downgrade();
     }
 
     /// In place of what the last task from the thread would have done.
@@ -526,7 +525,7 @@ impl Worker {
 impl ActiveObject for Worker {
     fn stop(&self) {
         self.terminate();
-        self.this_value.release_object();
+        self.this_value.downgrade();
     }
 }
 
@@ -626,7 +625,7 @@ impl Worker {
         let has_thread = thread.is_some();
         let worker = context.create_active_object(|_, context| Worker {
             context,
-            this_value: JsCell::new(JsRef::empty()),
+            this_value: JsRef::empty(),
             id,
             kind,
             name,

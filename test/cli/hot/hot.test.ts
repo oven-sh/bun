@@ -1457,6 +1457,90 @@ it.each([
   timeout,
 );
 
+it.skipIf(isWindows)(
+  "should keep a Bun.listen() on a port apart from one on a path that looks like its address",
+  async () => {
+    const port = await reservedPort();
+    using dir = tempDir("hot-listen-path", {
+      "index.ts": `
+        globalThis.first = Bun.listen({ unix: "127.0.0.1:${port}", socket: { data() {} } });
+        console.log("first run");
+      `,
+    });
+    await using runner = spawn({
+      cmd: [bunExe(), "--hot", "--no-clear-screen", "index.ts"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "inherit",
+      stdin: "ignore",
+    });
+    const runs = lines(runner.stdout);
+    expect((await runs.next()).value).toBe("first run");
+
+    writeFileSync(
+      join(String(dir), "index.ts"),
+      `
+        const listener = Bun.listen({ hostname: "127.0.0.1", port: ${port}, socket: { data() {} } });
+        console.log(listener === first, listener.port);
+        process.exit(0);
+      `,
+    );
+    expect((await runs.next()).value).toBe(`false ${port}`);
+    expect(await runner.exited).toBe(0);
+  },
+  timeout,
+);
+
+it.each(["{ listener: listen(), server: serve() }", "{ server: serve(), listener: listen() }"])(
+  "should keep a Bun.listen() apart from a Bun.serve() whose id names its address: %s",
+  async both => {
+    const port = await reservedPort();
+    const source = (body: string) => `
+      const listen = () => Bun.listen({ hostname: "127.0.0.1", port: ${port}, socket: { data() {} } });
+      const serve = (prefix = "") =>
+        Bun.serve({ id: prefix + "[listen]-127.0.0.1:${port}", port: 0, fetch: () => new Response() });
+      ${body}
+    `;
+    using dir = tempDir("hot-listen-serve-id", {
+      "index.ts": source(`
+        const { listener, server } = ${both};
+        server.stop(true);
+        serve("\\xff").stop(true);
+        globalThis.first = { listener, server: serve() };
+        console.log("first run");
+      `),
+    });
+    await using runner = spawn({
+      cmd: [bunExe(), "--hot", "--no-clear-screen", "index.ts"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "inherit",
+      stdin: "ignore",
+    });
+    const runs = lines(runner.stdout);
+    expect((await runs.next()).value).toBe("first run");
+
+    writeFileSync(
+      join(String(dir), "index.ts"),
+      source(`
+        try {
+          const { listener, server } = ${both};
+          listener.stop(true);
+          console.log(listener === first.listener, server === first.server, serve() === first.server);
+        } catch (err) {
+          console.log(err.code);
+        }
+        process.exit(0);
+      `),
+    );
+    expect((await runs.next()).value).toBe("true true true");
+    expect(await runner.exited).toBe(0);
+  },
+  timeout,
+);
+
 // How get-port, portfinder and detect-port look for a free port.
 it(
   "should report EADDRINUSE when one --hot run listens on the same port twice",

@@ -762,8 +762,8 @@ pub(crate) fn run_scripts_with_filter(
     // `configure_env_for_run` below while `script_name` is still live.
     let script_name_owned: Box<[u8]> = if ctx.positionals.len() > 1 {
         ctx.positionals[1].clone()
-    } else if ctx.positionals.len() > 0 {
-        ctx.positionals[0].clone()
+    } else if let Some(first) = ctx.positionals.first() {
+        first.clone()
     } else {
         bun_core::pretty_errorln!("<r><red>error<r>: No script name provided");
         Global::exit(1);

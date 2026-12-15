@@ -278,10 +278,10 @@ pub fn load_config_for_tool(
         auto_loaded = true;
     }
 
-    if config_path_.is_empty() {
+    let Some(&first) = config_path_.first() else {
         return Ok(());
-    }
-    let config_path = if config_path_[0] == b'/' {
+    };
+    let config_path = if first == b'/' {
         Path::from(config_path_)
     } else {
         let cwd: &[u8] = match &mut ctx.args.absolute_working_dir {

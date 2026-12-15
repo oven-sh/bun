@@ -98,7 +98,7 @@ impl<'a> CondExpr<'a> {
             Op::DashN => {
                 let exit = {
                     let me = interp.as_condexpr(this);
-                    if !me.args.is_empty() && !me.args[0].is_empty() {
+                    if me.args.first().is_some_and(|it| !it.is_empty()) {
                         0
                     } else {
                         1

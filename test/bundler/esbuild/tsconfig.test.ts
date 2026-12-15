@@ -1445,6 +1445,39 @@ describe("bundler", () => {
       await expectOutput({ ...files, ...jsxPackages }, ["react"]);
     });
 
+    test.each([
+      ["shared", {}, "experimental"],
+      ["./base", {}, "experimental"],
+      [["./base.json"], {}, "experimental"],
+      ["shared", { experimentalDecorators: false }, "standard"],
+      ["shared", { emitDecoratorMetadata: true }, "metadata"],
+    ])("emitDecoratorMetadata in the shared base %j, then %j", async (name, derived, expected) => {
+      const files = {
+        "entry.tsx": printsSettings,
+        "tsconfig.json": { extends: name, ...options(derived) },
+        "base.json": options(metadata),
+        "node_modules/shared/tsconfig.json": options(metadata),
+      };
+      await expectOutput({ ...files, ...jsxPackages }, [`${expected} define react`]);
+    });
+
+    // prettier-ignore
+    test.each([
+      ["a class that imports it back", "./other", { "other.ts": `import { User } from "./user"; export class Type { @(() => {}) user: User }` }],
+      ["a type beside its subclass", "./other", { "other.ts": `import { User } from "./user"; export interface Type {} new (class extends User {})();` }],
+      ["a type from a barrel", "./barrel", { "barrel.ts": `export { Type } from "./other";`, "other.ts": `export interface Type {}` }],
+      ["a type from a declaration file", "./other", { "other.d.ts": `export interface Type {}` }],
+      ["a type from @types", "lambda", { "node_modules/@types/lambda/index.d.ts": `export interface Type {}` }],
+    ])("under a shared base with emitDecoratorMetadata, a class can name %s", async (_, path, others) => {
+      const files = {
+        "entry.ts": `import { User } from "./user"; console.log(typeof User);`,
+        "user.ts": `import { Type } from "${path}"; export class User { @(() => {}) field: Type }`,
+        "tsconfig.json": { extends: "shared" },
+        "node_modules/shared/tsconfig.json": options(metadata),
+      };
+      expect(await expectOutput({ ...files, ...others }, ["function"])).toEqual([]);
+    });
+
     const withSharedJSX = (base: object, derived = {}, pragma = "") => ({
       "entry.tsx": `${pragma}\nconst h = () => "h", base = () => "base"; console.log(<a />);`,
       "tsconfig.json": { extends: "shared", ...options(derived) },

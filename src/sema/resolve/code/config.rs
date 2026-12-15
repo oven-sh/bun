@@ -268,8 +268,11 @@ impl ParsedConfig {
             Some((parse_paths(entries, config_dir), file_dir.to_vec()))
         });
         self.jsx.parse(options, loader);
+        if loader.is_plain_chain {
+            let option = &mut self.emits_decorator_metadata;
+            parse_option(options, b"emitDecoratorMetadata", option, Json::as_bool);
+        }
         for (key, option) in [
-            ("emitDecoratorMetadata", &mut self.emits_decorator_metadata),
             ("experimentalDecorators", &mut self.experimental_decorators),
             (
                 "useDefineForClassFields",

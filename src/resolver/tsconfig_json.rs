@@ -375,11 +375,16 @@ impl TSConfigJSON {
         }
 
         let settings = &mut self.settings;
+        let get_bool = |it: &PropertyJSON| match it.value {
+            JsonValue::Boolean(value) => Some(value),
+            _ => None,
+        };
+        // It turns imports of types into real ones, which breaks projects that run without it.
+        if loader.origin == ConfigOrigin::Project {
+            let option = &mut settings.emit_decorator_metadata;
+            parse_option(json, b"emitDecoratorMetadata", option, get_bool);
+        }
         for (name, option) in [
-            (
-                "emitDecoratorMetadata",
-                &mut settings.emit_decorator_metadata,
-            ),
             (
                 "experimentalDecorators",
                 &mut settings.experimental_decorators,
@@ -390,10 +395,7 @@ impl TSConfigJSON {
                 &mut settings.use_define_for_class_fields,
             ),
         ] {
-            parse_option(json, name.as_bytes(), option, |it| match it.value {
-                JsonValue::Boolean(value) => Some(value),
-                _ => None,
-            });
+            parse_option(json, name.as_bytes(), option, get_bool);
         }
 
         let option = &mut settings.preserve_imports_not_used_as_values;

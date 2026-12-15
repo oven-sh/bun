@@ -918,13 +918,26 @@ pub(crate) fn best_quote_char_for_string<T>(str: &[T], allow_backtick: bool) -> 
 where
     T: Copy + Into<u32>,
 {
+    static HAS_COST: [bool; 256] = {
+        let mut table = [false; 256];
+        let mut c = 0u8;
+        while c.is_ascii() {
+            table[c as usize] = matches!(c, b'\'' | b'"' | b'`' | b'\n' | b'\\' | b'$');
+            c += 1;
+        }
+        table
+    };
+    let has_cost = |&c: &T| HAS_COST.get(c.into() as usize) == Some(&true);
     let mut single_cost: usize = 0;
     let mut double_cost: usize = 0;
     let mut backtick_cost: usize = 0;
     let mut i: usize = 0;
     let n = str.len().min(1024);
-    while i < n {
-        // Loop invariant `i < n ≤ str.len()`; LLVM elides the bounds check.
+    while let Some(skipped) = str
+        .get(i..n)
+        .and_then(|rest| rest.iter().position(has_cost))
+    {
+        i += skipped;
         match str[i].into() {
             0x27 /* ' */ => single_cost += 1,
             0x22 /* " */ => double_cost += 1,
@@ -966,7 +979,12 @@ fn is_short_plain_text(text: &[u8]) -> bool {
         }
         table
     };
-    text.len() <= 256 && text.iter().all(|&c| IS_PLAIN[usize::from(c)])
+    let is_plain = |(i, &c): (usize, &u8)| {
+        // "</script" can need an escape
+        IS_PLAIN[usize::from(c)]
+            || (c == b'<' && !matches!(text[i..], [_, b'/', b's' | b'S', b'c' | b'C', ..]))
+    };
+    text.len() <= 256 && text.iter().enumerate().all(is_plain)
 }
 
 #[derive(Clone, Copy)]
@@ -1140,6 +1158,10 @@ where
                         writer.write_all(&text[i..])?;
                         break;
                     }
+                }
+                Encoding::Utf16 if c < 0x80 => {
+                    writer.write_all(&[c as u8])?;
+                    i += 1;
                 }
                 Encoding::Latin1 | Encoding::Utf16 => {
                     let mut codepoint_bytes = [0u8; 4];
@@ -2781,6 +2803,7 @@ pub(crate) mod __gated_printer {
         pub(crate) fn print_string_characters_utf16(&mut self, mut text: &[u16], quote: u8) {
             while self.options.inline_script
                 && let Some(tag) = (0..text.len())
+                    .filter(|&i| text[i] == u16::from(b'<'))
                     .find(|&i| strings::has_prefix_case_insensitive_t(&text[i..], b"</script"))
                 && let Some((before, after)) = text.split_at_checked(tag + 1)
             {

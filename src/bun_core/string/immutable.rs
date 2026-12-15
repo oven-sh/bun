@@ -1062,12 +1062,25 @@ pub fn has_prefix_case_insensitive(str: &[u8], prefix: &[u8]) -> bool {
 }
 
 /// The index of the slash in the first `</script`, in any case, for a `slash_tag` of `/script`.
+#[inline(never)]
 pub fn index_of_closing_tag(text: &[u8], slash_tag: &[u8]) -> Option<usize> {
+    const LANES: usize = 16;
+    let last = *slash_tag.last()?;
     let mut rest = text;
     while rest.len() > slash_tag.len() {
-        rest = rest.get(index_of_char_usize(rest, b'<')? + 1..)?;
-        if has_prefix_case_insensitive(rest, slash_tag) {
+        let starts = &rest[..rest.len() - slash_tag.len()];
+        rest = rest.get(index_of_char_usize(starts, b'<')? + 1..)?;
+        if rest.get(..slash_tag.len())?.eq_ignore_ascii_case(slash_tag) {
             return Some(text.len() - rest.len());
+        }
+        // HTML has a "<" every few bytes, so this tests the last letter too. `fold` is vectorized.
+        while let Some(starts) = rest.first_chunk::<LANES>()
+            && let Some(ends) = rest.get(slash_tag.len()..)?.first_chunk::<LANES>()
+            && !(starts.iter().zip(ends)).fold(false, |found, (&start, &end)| {
+                found | ((start == b'<') & (end | 0x20 == last))
+            })
+        {
+            rest = &rest[LANES..];
         }
     }
     None

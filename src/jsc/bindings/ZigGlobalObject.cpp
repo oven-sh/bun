@@ -4162,7 +4162,7 @@ JSC::JSPromise* GlobalObject::importModuleWithLoader(Zig::GlobalObject* globalOb
             return imported;
     }
 
-    auto result = loader->requestImportModuleForKey(globalObject, key, referrer, WTF::move(parameters), nullptr, /* deferred */ false, referrerAsyncOrder);
+    auto result = loader->requestImportModuleForKey(globalObject, key, referrer, WTF::move(parameters), nullptr, JSC::ModulePhase::Evaluation, referrerAsyncOrder);
     if (scope.exception()) [[unlikely]] {
         return JSC::JSPromise::rejectedPromiseWithCaughtException(globalObject, scope);
     }
@@ -4180,9 +4180,8 @@ JSC::JSPromise* GlobalObject::moduleLoaderImportModule(JSGlobalObject* jsGlobalO
     JSString* moduleNameValue,
     RefPtr<JSC::ScriptFetchParameters> parameters,
     const SourceOrigin& sourceOrigin,
-    bool deferred)
+    JSC::ModulePhase)
 {
-    UNUSED_PARAM(deferred);
     auto* globalObject = static_cast<Zig::GlobalObject*>(jsGlobalObject);
 
     VM& vm = JSC::getVM(globalObject);

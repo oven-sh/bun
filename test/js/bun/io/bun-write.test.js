@@ -994,7 +994,7 @@ int posix_fadvise(int fd, off_t offset, off_t len, int advice) {
   });
 
   // `resp.body` materialises the body as a native ByteStream; once the
-  // transfer finishes the FetchTasklet is freed, so `producer` must be cleared.
+  // transfer finishes the FetchTasklet is freed, so `body_source` must be cleared.
   it.skipIf(!isASAN).each([
     ["getReader().read() then releaseLock()", "const rd = resp.body.getReader(); await rd.read(); rd.releaseLock();"],
     ["resp.body getter", "resp.body;"],

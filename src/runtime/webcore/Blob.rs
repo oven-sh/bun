@@ -3502,7 +3502,7 @@ pub(crate) fn write_file_internal(
                         let BodyValue::Locked(locked) = (unsafe { &mut *body_value }) else {
                             unreachable!()
                         };
-                        locked.readable.has() || locked.producer.is_some()
+                        locked.readable.has() || locked.body_source.is_some()
                     };
                     if streamable {
                         // SAFETY: exclusive borrow scoped to the call (may run JS).
@@ -3560,7 +3560,10 @@ pub(crate) fn write_file_internal(
                     let BodyValue::Locked(locked) = (unsafe { &mut *body_value }) else {
                         unreachable!()
                     };
-                    task.wait_for(locked);
+                    locked.set_on_receive_value(webcore::body::OnReceiveValue::WriteFile(
+                        task,
+                        WriteFileWaitFromLockedValueTask::then,
+                    ));
                     Ok(ControlFlow::Break(promise))
                 }
             }

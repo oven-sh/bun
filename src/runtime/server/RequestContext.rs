@@ -1,6 +1,5 @@
 use core::cell::Cell;
 use core::ffi::{c_uint, c_void};
-use core::mem::ManuallyDrop;
 use core::ptr::NonNull;
 
 use bun_collections::HiveSlot;
@@ -542,10 +541,12 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         let body = core::mem::replace(response.get_body_value(), Body::Value::Used);
         // A pending body that was never read has no stream to cancel, only its producer.
         if let Body::Value::Locked(locked) = &body
-            && let Some(producer) = locked.producer.map(Body::Producer::source_handle)
-            && !producer.has_all_input()
+            && let Some(body_source) = locked
+                .body_source
+                .map(Body::BodySourceHandle::to_source_handle)
+            && !body_source.has_all_input()
         {
-            producer.cancel(JSValue::UNDEFINED);
+            body_source.cancel(JSValue::UNDEFINED);
         }
     }
 
@@ -1777,7 +1778,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             file_type,
             offset: sendfile.offset as u64,
             length: regular_size.map(|_| sendfile.remain as u64),
-            owner: file_response_stream::StreamOwner::Request(AnyRequestContext::init(
+            owner: file_response_stream::StreamOwner::RequestContext(AnyRequestContext::init(
                 self.as_ctx_ptr(),
             )),
         });
@@ -2887,8 +2888,8 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                     return;
                 }
 
-                if lock.producer.is_some() {
-                    // The producer waits for `on_start_streaming`.
+                if lock.body_source.is_some() {
+                    // It waits for `on_start_streaming`.
                     let context = this.script_context();
                     let readable = match value.to_readable_stream(&global_this.js_thread(context)) {
                         Ok(readable) => readable,
@@ -2905,9 +2906,10 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                 // No stream and no other consumer: wait for `Value::resolve`.
                 this.flags.set_has_marked_pending(true);
                 let ctx = AnyRequestContextRef::new(AnyRequestContext::init(this.as_ctx_ptr()));
-                let consumer =
-                    Body::NativeConsumer::Render(ctx, AnyRequestContextRef::render_with_body);
-                lock.native_consumer = ManuallyDrop::new(Some(consumer));
+                lock.set_on_receive_value(Body::OnReceiveValue::RenderResponse(
+                    ctx,
+                    AnyRequestContextRef::do_render_with_body,
+                ));
 
                 return;
             }
@@ -3825,9 +3827,9 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
     /// Allocates no buffer before the first chunk: the client can lie about the size, or abort.
     pub(crate) fn pending_request_body(&self, global_this: &JSGlobalObject) -> Body::Value {
         Body::Value::Locked(Body::PendingValue {
-            producer: Some(Body::Producer::ServerRequestBody(AnyRequestContext::init(
-                self.as_ctx_ptr(),
-            ))),
+            body_source: Some(Body::BodySourceHandle::ServerRequestBody(
+                AnyRequestContext::init(self.as_ctx_ptr()),
+            )),
             ..Body::PendingValue::new(global_this)
         })
     }

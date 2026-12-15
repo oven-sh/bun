@@ -954,7 +954,7 @@ impl FetchTasklet {
             // That creates a stale-task race:
             //   1. HTTP thread `on_progress()` writes N bytes to the buffer (under mutex)
             //      and enqueues this onProgressUpdate task.
-            //   2. Main thread: JS touches `res.body` -> `onStartStreaming` drains those
+            //   2. Main thread: JS touches `res.body` -> `on_start_streaming` drains those
             //      N bytes and resets the buffer (under mutex).
             //   3. This task runs and finds the buffer empty.
             //
@@ -1814,9 +1814,9 @@ impl FetchTasklet {
             let mut pending = body::PendingValue::new(&self.global_this);
             pending.facts = facts;
             pending.size_hint = progress.size_hint();
-            pending.producer = Some(body::Producer::FetchResponseBody(bun_ptr::BackRef::new(
-                self,
-            )));
+            pending.body_source = Some(body::BodySourceHandle::FetchResponseBody(
+                bun_ptr::BackRef::new(self),
+            ));
             return BodyValue::Locked(pending);
         }
 
@@ -2669,9 +2669,9 @@ impl FetchTasklet {
         };
         // What can outlive the Response and still take the body: its stream (whose own collection
         // is `on_body_stream_collected`), or a whole-body consumer (`.text()` and friends hold a
-        // promise, `Bun.write` a `native_consumer`).
+        // promise, `Bun.write` an `on_receive_value`).
         let outlived = self.response_stream.is_held()
-            || locked.native_consumer.is_some()
+            || locked.on_receive_value.is_some()
             || locked.promise.is_some();
         if !outlived {
             self.abandon_response_body();

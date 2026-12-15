@@ -5,7 +5,7 @@
 //! path streams instead of buffering the whole file.
 //!
 //! The caller writes status + headers first, then hands off body streaming by
-//! calling `start()`. Exactly one of complete / abort fires, exactly
+//! calling `start()`. Exactly one of complete / abort / error fires, exactly
 //! once; after it fires the caller must not touch `resp` body methods again.
 
 use core::cell::Cell;
@@ -34,7 +34,7 @@ pub(crate) struct FileResponseStream {
     /// After `reader`, whose poll goes first.
     fd: StreamFd,
 
-    /// Taken by whichever of complete / abort fires first.
+    /// Taken by whichever of complete / abort / error fires first.
     owner: Cell<Option<StreamOwner>>,
 
     mode: Cell<Mode>,
@@ -129,19 +129,21 @@ pub(crate) struct StartOptions {
     pub owner: StreamOwner,
 }
 
-/// Who hears about the end of the stream, exactly once.
+/// Who hears about the end of the stream. Exactly one of complete / abort /
+/// error is delivered, exactly once.
 pub(crate) enum StreamOwner {
     /// A reload can remove the route from the route table meanwhile.
     FileRoute(PendingRequest<RefPtr<FileRoute>>),
     DirectoryRoute(PendingRequest<RefPtr<DirectoryRoute>>),
-    Request(AnyRequestContext),
+    RequestContext(AnyRequestContext),
 }
 
 #[derive(Clone, Copy)]
 enum StreamEnd<'a> {
-    /// Also after an error, which has closed the socket.
     Complete,
     Abort(AnyResponse<'a>),
+    /// `force_close()` already ran.
+    Error,
 }
 
 impl StreamOwner {
@@ -149,8 +151,8 @@ impl StreamOwner {
         match self {
             StreamOwner::FileRoute(route) => drop(route),
             StreamOwner::DirectoryRoute(route) => drop(route),
-            StreamOwner::Request(ctx) => match end {
-                StreamEnd::Complete => ctx.on_file_stream_complete(),
+            StreamOwner::RequestContext(ctx) => match end {
+                StreamEnd::Complete | StreamEnd::Error => ctx.on_file_stream_complete(),
                 StreamEnd::Abort(resp) => ctx.on_abort(resp),
             },
         }
@@ -463,7 +465,7 @@ impl FileResponseStream {
         // `end_send_file` bypasses every shouldCloseConnection() gate: it does
         // not go through internalEnd, and the onWritable gate is skipped
         // because this frame returns `false` to it. Run the gate here — after
-        // `deliver`, whose owner must see a live socket — so Connection: close
+        // `deliver`, because the owner must see a live socket — so Connection: close
         // and the graceful-stop close-when-idle mark actually close.
         //
         // `resp` is still valid here: usockets never frees a socket
@@ -508,7 +510,7 @@ impl FileResponseStream {
             self.insert_state(State::RESPONSE_DONE);
             self.detach_resp();
             self.resp.get().force_close();
-            self.deliver(StreamEnd::Complete);
+            self.deliver(StreamEnd::Error);
         }
         self.finish();
     }

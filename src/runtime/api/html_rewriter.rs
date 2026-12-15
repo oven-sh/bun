@@ -578,7 +578,7 @@ impl RewriterPipe {
 
         // The output stream is created when something reads `.body`.
         let mut pv = webcore::body::PendingValue::new(cx.global());
-        pv.producer = Some(webcore::body::Producer::HTMLRewriter(this));
+        pv.body_source = Some(webcore::body::BodySourceHandle::HTMLRewriter(this));
         // The output is as decoded as the input. It isn't the string the input may have been.
         pv.facts = original.get_body_value().facts() & BodyFacts::DECODED;
         // An input without a header list still has its type with its body.

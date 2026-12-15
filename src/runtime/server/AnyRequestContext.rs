@@ -133,7 +133,7 @@ impl AnyRequestContextRef {
         Self(ctx)
     }
 
-    pub(crate) fn render_with_body(self, value: &mut body::Value) {
+    pub(crate) fn do_render_with_body(self, value: &mut body::Value) {
         dispatch!(self.0, (), |ctx| ctx.do_render_with_body(value, None))
     }
 }
@@ -226,11 +226,11 @@ impl AnyRequestContext {
 
     pub(crate) fn on_request_body_readable_stream_available(
         self,
-        global: &JSGlobalObject,
+        global_this: &JSGlobalObject,
         readable: ReadableStream,
     ) {
         dispatch!(self, (), |ctx| ctx
-            .on_request_body_readable_stream_available(global, readable))
+            .on_request_body_readable_stream_available(global_this, readable))
     }
 
     pub(super) fn on_file_stream_complete(self) {

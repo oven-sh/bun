@@ -1,5 +1,3 @@
-use core::mem::ManuallyDrop;
-
 #[cfg(not(windows))]
 use bun_io::fd_wait::{Interest, JobFd};
 #[cfg(not(windows))]
@@ -177,12 +175,7 @@ pub(crate) struct WriteFileWaitFromLockedValueTask {
 }
 
 impl WriteFileWaitFromLockedValueTask {
-    pub(crate) fn wait_for(self: Box<Self>, pending: &mut body::PendingValue) {
-        let consumer = body::NativeConsumer::WriteFile(self, Self::then);
-        pending.native_consumer = ManuallyDrop::new(Some(consumer));
-    }
-
-    fn then(mut this: Box<Self>, value: &mut body::Value) -> jsc::JsResult<()> {
+    pub(crate) fn then(mut this: Box<Self>, value: &mut body::Value) -> jsc::JsResult<()> {
         let global_ref = this.global_this;
         let global_this = global_ref.get();
         let context = global_this.bun_vm().context_of(this.context);
@@ -240,7 +233,9 @@ impl WriteFileWaitFromLockedValueTask {
                     }
                 }
             }
-            body::Value::Locked(locked) => this.wait_for(locked),
+            body::Value::Locked(locked) => {
+                locked.set_on_receive_value(body::OnReceiveValue::WriteFile(this, Self::then));
+            }
         }
         Ok(())
     }

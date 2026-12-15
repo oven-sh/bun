@@ -142,9 +142,9 @@ pub struct PendingValue {
     pub(crate) readable: webcore::readable_stream::Strong,
     pub(crate) global: jsc::GlobalRef,
     /// Leaked if the body never settles: a GC sweep can drop this value, and must not finalize a request.
-    pub(crate) native_consumer: ManuallyDrop<Option<NativeConsumer>>,
-    /// Moves to the `NewSource` when the locked body is realised as a native stream.
-    pub producer: Option<Producer>,
+    pub(crate) on_receive_value: ManuallyDrop<Option<OnReceiveValue>>,
+    /// Moves to `NewSource::producer` when the locked body is realised as a native stream.
+    pub body_source: Option<BodySourceHandle>,
     pub(crate) size_hint: blob::SizeType,
     pub(crate) facts: BodyFacts,
     /// The `Content-Type` this body implied before it became a stream. A stream passed in as a body implies none.
@@ -156,19 +156,19 @@ pub struct PendingValue {
 // `Value` is pooled, and `ValueError` is its largest arm in a release build.
 const _: () = assert!(size_of::<PendingValue>() < size_of::<ValueError>());
 
-/// Native code that waits for the whole body. A function pointer lets `--trim` remove the callee.
-pub(crate) enum NativeConsumer {
-    Render(AnyRequestContextRef, fn(AnyRequestContextRef, &mut Value)),
+/// Runs at most once, when the body resolves or fails. A function pointer lets `--trim` remove the callee.
+pub(crate) enum OnReceiveValue {
+    RenderResponse(AnyRequestContextRef, fn(AnyRequestContextRef, &mut Value)),
     WriteFile(
         Box<WriteFileWaitFromLockedValueTask>,
         fn(Box<WriteFileWaitFromLockedValueTask>, &mut Value) -> JsResult<()>,
     ),
 }
 
-impl NativeConsumer {
-    fn on_receive_value(self, value: &mut Value) {
+impl OnReceiveValue {
+    fn call(self, value: &mut Value) {
         match self {
-            Self::Render(ctx, render) => render(ctx, value),
+            Self::RenderResponse(ctx, render) => render(ctx, value),
             Self::WriteFile(task, then) => {
                 // TODO: properly propagate exception upwards
                 let _ = then(task, value);
@@ -177,39 +177,40 @@ impl NativeConsumer {
     }
 }
 
+/// The variants of [`SourceHandle`] that can fill a body that has no stream yet.
 #[derive(Copy, Clone)]
-pub enum Producer {
+pub enum BodySourceHandle {
     FetchResponseBody(BackRef<FetchTasklet>),
     ServerRequestBody(AnyRequestContext),
     HTMLRewriter(BackRef<RewriterPipe>),
 }
 
-impl Producer {
-    /// `.text()` and friends started waiting. The producer may settle the body, and so replace it, in this call.
+impl BodySourceHandle {
+    /// `.text()` and friends started waiting. This may settle the body, and so replace it.
     fn on_start_buffering(self) {
         match self {
-            Self::FetchResponseBody(p) => {
-                removable_body_behind_value!(Fetch, { p.on_start_buffering() })
+            Self::FetchResponseBody(tasklet) => {
+                removable_body_behind_value!(Fetch, { tasklet.on_start_buffering() })
             }
-            Self::ServerRequestBody(p) => {
-                removable_body_behind_value!(Serve, { p.on_start_buffering() })
+            Self::ServerRequestBody(ctx) => {
+                removable_body_behind_value!(Serve, { ctx.on_start_buffering() })
             }
-            Self::HTMLRewriter(p) => {
-                removable_body_behind_value!(HtmlRewriter, { p.on_start_buffering() })
+            Self::HTMLRewriter(pipe) => {
+                removable_body_behind_value!(HtmlRewriter, { pipe.on_start_buffering() })
             }
         }
     }
 
     fn on_start_streaming(self) -> DrainResult {
         match self {
-            Self::FetchResponseBody(p) => {
-                removable_body_behind_value!(Fetch, { p.on_start_streaming() })
+            Self::FetchResponseBody(tasklet) => {
+                removable_body_behind_value!(Fetch, { tasklet.on_start_streaming() })
             }
-            Self::ServerRequestBody(p) => {
-                removable_body_behind_value!(Serve, { p.on_start_streaming_request_body() })
+            Self::ServerRequestBody(ctx) => {
+                removable_body_behind_value!(Serve, { ctx.on_start_streaming_request_body() })
             }
-            Self::HTMLRewriter(p) => {
-                removable_body_behind_value!(HtmlRewriter, { p.on_start_streaming() })
+            Self::HTMLRewriter(pipe) => {
+                removable_body_behind_value!(HtmlRewriter, { pipe.on_start_streaming() })
             }
         }
     }
@@ -221,23 +222,23 @@ impl Producer {
         source: &bun_jsc::WrapperGuard<'_, webcore::byte_stream::Source>,
     ) {
         match self {
-            Self::FetchResponseBody(p) => removable_body_behind_value!(Fetch, {
-                p.on_readable_stream_available(global, source)
+            Self::FetchResponseBody(tasklet) => removable_body_behind_value!(Fetch, {
+                tasklet.on_readable_stream_available(global, source)
             }),
-            Self::ServerRequestBody(p) => removable_body_behind_value!(Serve, {
-                p.on_request_body_readable_stream_available(global, readable)
+            Self::ServerRequestBody(ctx) => removable_body_behind_value!(Serve, {
+                ctx.on_request_body_readable_stream_available(global, readable)
             }),
-            Self::HTMLRewriter(p) => removable_body_behind_value!(HtmlRewriter, {
-                p.on_readable_stream_available(global, readable, source)
+            Self::HTMLRewriter(pipe) => removable_body_behind_value!(HtmlRewriter, {
+                pipe.on_readable_stream_available(global, readable, source)
             }),
         }
     }
 
-    pub fn source_handle(self) -> SourceHandle {
+    pub fn to_source_handle(self) -> SourceHandle {
         match self {
-            Self::FetchResponseBody(p) => SourceHandle::FetchResponseBody(p),
-            Self::ServerRequestBody(p) => SourceHandle::ServerRequestBody(p),
-            Self::HTMLRewriter(p) => SourceHandle::HTMLRewriter(p),
+            Self::FetchResponseBody(tasklet) => SourceHandle::FetchResponseBody(tasklet),
+            Self::ServerRequestBody(ctx) => SourceHandle::ServerRequestBody(ctx),
+            Self::HTMLRewriter(pipe) => SourceHandle::HTMLRewriter(pipe),
         }
     }
 }
@@ -248,8 +249,8 @@ impl PendingValue {
             promise: None,
             readable: webcore::readable_stream::Strong::default(),
             global: global.into(),
-            native_consumer: ManuallyDrop::new(None),
-            producer: None,
+            on_receive_value: ManuallyDrop::new(None),
+            body_source: None,
             size_hint: 0,
             facts: BodyFacts::empty(),
             content_type: None,
@@ -288,6 +289,10 @@ impl PendingValue {
         self.content_type = (!content_type.is_empty()).then(|| Box::new(content_type));
     }
 
+    pub(crate) fn set_on_receive_value(&mut self, callback: OnReceiveValue) {
+        self.on_receive_value = ManuallyDrop::new(Some(callback));
+    }
+
     fn new_source<'a>(
         &self,
         cx: &'a bun_jsc::JsThread<'_>,
@@ -295,15 +300,15 @@ impl PendingValue {
     ) -> bun_jsc::WrapperGuard<'a, webcore::byte_stream::Source> {
         let context = ByteStream::from_drain_result(drain_result);
         let source = webcore::byte_stream::Source::new(cx.global(), context);
-        if let Some(producer) = self.producer {
-            source.producer.set(producer.source_handle());
+        if let Some(body_source) = self.body_source {
+            source.producer.set(body_source.to_source_handle());
         }
         webcore::byte_stream::Source::wrap(source, cx)
     }
 
     /// `.text()` and friends, `Bun.write`, or a server's render-wait already reads this body.
     pub(crate) fn has_consumer(&self) -> bool {
-        self.promise.is_some() || !self.action.is_none() || self.native_consumer.is_some()
+        self.promise.is_some() || !self.action.is_none() || self.on_receive_value.is_some()
     }
 
     /// For Http Client requests
@@ -859,7 +864,7 @@ impl Value {
 
     /// Materialize a `Value::Locked` body (no readable yet) as a
     /// `NewSource<ByteStream>`-backed native `ReadableStream` and wire up the
-    /// producer. Shared tail of [`to_readable_stream`] and
+    /// `body_source`. Shared tail of [`to_readable_stream`] and
     /// [`to_text_readable_stream`].
     fn locked_to_native_stream(
         &mut self,
@@ -872,9 +877,10 @@ impl Value {
         if locked.has_consumer() {
             return ReadableStream::in_use(cx.global());
         }
-        let drain_result = locked
-            .producer
-            .map_or(DrainResult::EstimatedSize(0), Producer::on_start_streaming);
+        let drain_result = locked.body_source.map_or(
+            DrainResult::EstimatedSize(0),
+            BodySourceHandle::on_start_streaming,
+        );
 
         if matches!(drain_result, DrainResult::Aborted) {
             *self = Value::Null;
@@ -886,8 +892,8 @@ impl Value {
         ReadableStream::set_body_facts(readable.value(), locked.facts);
         locked.readable = webcore::readable_stream::Strong::init(readable, cx.global());
 
-        if let Some(producer) = locked.producer.take() {
-            producer.on_readable_stream_available(cx.global(), readable, &reader);
+        if let Some(body_source) = locked.body_source.take() {
+            body_source.on_readable_stream_available(cx.global(), readable, &reader);
         }
 
         // In text mode the returned stream emits strings, so it must not be
@@ -1011,7 +1017,7 @@ impl Value {
             if let Some(readable) = locked.readable.get() {
                 // Feed the already-created stream (instead of closing it empty)
                 // only when it is the sole consumer of this pending body.
-                let sole_consumer = locked.promise.is_none() && locked.native_consumer.is_none();
+                let sole_consumer = locked.promise.is_none() && locked.on_receive_value.is_none();
                 if sole_consumer && let Some(bytes) = readable.source().bytes() {
                     bytes.on_data(streams::Result::TemporaryAndDone(
                         new.use_as_any_blob_allow_non_utf8_string().slice(),
@@ -1023,8 +1029,8 @@ impl Value {
                 locked.readable = Default::default();
             }
 
-            if let Some(consumer) = locked.native_consumer.take() {
-                consumer.on_receive_value(new);
+            if let Some(callback) = locked.on_receive_value.take() {
+                callback.call(new);
                 return Ok(());
             }
 
@@ -1141,8 +1147,8 @@ impl Value {
                 }
             }
 
-            if let Some(consumer) = locked.native_consumer.take() {
-                consumer.on_receive_value(self);
+            if let Some(on_receive_value) = locked.on_receive_value.take() {
+                on_receive_value.call(self);
             }
 
             if was_disturbed {
@@ -1398,9 +1404,9 @@ pub(crate) trait BodyMixin: BodyOwnerJs + Sized {
         let Some(readable) = owned_readable.or_else(|| locked.readable.get()) else {
             let promise = JSPromise::create(global_this).to_js();
             locked.promise = Some(jsc::Strong::create(promise, global_this));
-            if let Some(producer) = locked.producer {
+            if let Some(body_source) = locked.body_source {
                 // Last use of `locked`: the producer may settle the body, and so replace it.
-                producer.on_start_buffering();
+                body_source.on_start_buffering();
             }
             return Ok(promise);
         };

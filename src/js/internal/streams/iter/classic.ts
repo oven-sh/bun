@@ -115,9 +115,14 @@ async function* createBatchedAsyncIterator(stream: $Node.Readable, normalize: ty
   function next(this: unknown, resolve: (value?: unknown) => void) {
     if (this === stream) {
       callback();
-      callback = nop;
+      if (!USES_THREADS) callback = nop;
     } else {
       callback = resolve;
+      // Any thread can wait for the end of a destroyed stream, so it looks again. A stale `callback` does nothing.
+      if (USES_THREADS) {
+        require("internal/threads").synchronize(stream);
+        if (error !== undefined) resolve();
+      }
     }
   }
 
@@ -126,6 +131,7 @@ async function* createBatchedAsyncIterator(stream: $Node.Readable, normalize: ty
   let error;
   const cleanup = eos(stream, { writable: false }, err => {
     error = err ? aggregateTwoErrors(error, err) : null;
+    if (USES_THREADS) require("internal/threads").synchronize(stream);
     callback();
     callback = nop;
   });

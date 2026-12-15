@@ -1568,7 +1568,7 @@ declare module "bun" {
      * // abc: def
      * // num: 123
      *
-     * const cycle = {};
+     * const cycle: Record<string, unknown> = {};
      * cycle.obj = cycle;
      * console.log(YAML.stringify(cycle, null, 2));
      * // &1
@@ -4698,7 +4698,7 @@ declare module "bun" {
    * await secrets.set({
    *   service: "aws-cli",
    *   name: "default",
-   *   value: process.env.AWS_SECRET_ACCESS_KEY
+   *   value: process.env.AWS_SECRET_ACCESS_KEY!
    * });
    *
    * // Load at runtime with fallback

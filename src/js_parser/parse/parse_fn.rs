@@ -54,6 +54,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             let name_loc = p.lexer.loc();
             name_text = p.lexer.identifier;
             p.forbid_await_or_yield_as_name(name_text, name_loc);
+            p.record_await_binding(name_text);
             p.lexer.expect(T::TIdentifier)?;
             // Difference
             let ref_ = p.new_symbol(js_ast::symbol::Kind::Other, name_text);

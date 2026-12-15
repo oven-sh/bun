@@ -932,9 +932,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 *e = p.new_expr(E::Undefined {}, inlined.loc);
                                 return out;
                             }
-                            if inlined.can_be_inlined_from_property_access()
-                                && !p.must_stay_for_its_name(&inlined)
-                            {
+                            if inlined.can_be_inlined_from_property_access() {
                                 *e = inlined;
                                 return out;
                             }
@@ -1352,9 +1350,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 }
                 Data::EBinary(e2) => {
                     if used_as.is_assigned() && e2.op == Op::BinAssign {
-                        p.propagate_name_of_target(&e2.left, &e2.right);
+                        let e2 = &mut **e2;
                         p.visit_expr_as(&mut e2.left, UsedAs::AssignTarget);
-                        p.visit_expr(&mut e2.right);
+                        p.visit_value_of_target(&e2.left, &mut e2.right);
                     } else {
                         p.visit_expr_as(item, used_as.of_item());
                     }
@@ -1427,15 +1425,19 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
 
             if let Some(value) = &mut property.value {
+                let written = *value;
                 p.propagate_name_of_key(property.key, value);
                 p.visit_expr_as(value, used_as.of_item());
+                if property.kind == G::PropertyKind::Normal {
+                    Self::keep_unnamed(written, value);
+                }
             }
 
             if let Some(initializer) = &mut property.initializer {
-                if let Some(target) = &property.value {
-                    p.propagate_name_of_target(target, initializer);
+                match &property.value {
+                    Some(target) => p.visit_value_of_target(target, initializer),
+                    None => p.visit_expr(initializer),
                 }
-                p.visit_expr(initializer);
             }
         }
 

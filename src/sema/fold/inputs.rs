@@ -106,6 +106,7 @@ pub struct FoldInputs<'s> {
     pub(super) max_string_bytes: usize,
     pub(super) max_pattern_bytes: usize,
     pub(super) stored_by_mocks: StoredByMocks<'s>,
+    pub(super) finds_only_import_sites: bool,
 }
 
 const _: fn() = || {

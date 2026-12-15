@@ -291,6 +291,11 @@ finds src/aot/load/hoisted_mocks.rs matches!
     return matches!(name, known::require);
 allows src/aot/modules/referents.rs the exports of the module's own parameter
     return key == MemberKey::Name(known::exports) && bound.binding(object) == Binding::CommonJs(CommonJsVariable::Module);
+allows src/aot/modules/wrapped.rs the call of a function literal
+    let callee = match hir.member_key(user) {
+        Some((object, MemberKey::Name(known::call))) if object == written => user,
+        _ => written,
+    };
 allows src/aot/modules/wrapped/bootstrap.rs the exports of the record that webpack's runtime makes
     return name == known::exports && self.names(object, symbol);
 allows src/aot/modules/wrapped/browserify.rs the call of a body in the object of browserify's runtime

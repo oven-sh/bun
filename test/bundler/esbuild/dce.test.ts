@@ -4031,7 +4031,7 @@ describe("bundler", () => {
         export function* a() {}
         export const b = /* @__NO_SIDE_EFFECTS__ */ async () => {}, c = () => {};
         // @__NO_SIDE_EFFECTS__
-        export default function entry_default() {}
+        export default function () {}
         d(/* @__NO_SIDE_EFFECTS__ */ function() {});
       ` + "\n",
       );

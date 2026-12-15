@@ -20,6 +20,7 @@ use crate::defines::Define;
 use crate::lexer as js_lexer;
 use crate::lower::hoist_test_mocks::{MockApi, is_test_module};
 use crate::parse::parse_entry::Options as ParserOptions;
+use crate::parser::prefill;
 use crate::renamer;
 use crate::{
     ARGUMENTS_STR as arguments_str, Consumer, DeferredArrowArgErrors, DeferredErrors,
@@ -495,6 +496,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) last_expr_stmt: core::ops::Range<i32>,
     /// See `keep_last_calls`. Each is the closing parenthesis.
     pub(crate) last_calls: Vec<bun_ast::Loc>,
+    pub(crate) derived_constructor: Option<bun_ast::Loc>,
+    pub(crate) has_await_binding: bool,
     pub(crate) loop_body: js_ast::StmtData,
     /// See `can_skip_evaluating`.
     classes_may_throw: bool,
@@ -2870,11 +2873,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         self.options.bundle || self.options.features.minify_identifiers
     }
 
-    /// tsc adds "use strict" to a file that looks sloppy here, if it has `export =` or its tsconfig is `strict`.
-    pub(crate) fn keeps_functions_in_blocks(&self) -> bool {
-        TYPESCRIPT && !self.will_use_renamer()
-    }
-
     /// A function in a block is also a `var`, unless that `var` would be an error or a parameter:
     /// https://tc39.es/ecma262/#sec-block-level-function-declarations-web-legacy-compatibility-semantics
     #[cold]
@@ -2893,8 +2891,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         for (scope, member) in scopes.by_ref() {
             if let Some(existing) = member.and_then(|it| self.symbols.get_mut(it)) {
                 match existing.kind {
-                    Kind::Unbound | Kind::Hoisted | Kind::CatchIdentifier => {}
-                    Kind::Arguments if !keeps_names => {}
+                    Kind::Unbound | Kind::Hoisted | Kind::CatchIdentifier | Kind::Arguments => {}
                     kind if kind.is_function() && scope.stops_hoisting() => {}
                     _ => {
                         // If this were inlined, the engine would hoist a function in a `switch`
@@ -2981,7 +2978,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     if self.symbols[symbol_idx].kind == js_ast::symbol::Kind::HoistedFunction {
                         // Block-level function declarations behave like "let" in strict mode
                         if scope_strict_mode != js_ast::StrictModeKind::SloppyMode
-                            || self.keeps_functions_in_blocks()
                             || !self.can_hoist_block_level_fn(name, outer)
                         {
                             continue;
@@ -4228,6 +4224,25 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         self.current_scope.strict_mode != js_ast::StrictModeKind::SloppyMode
     }
 
+    pub(crate) fn is_await_reserved(&self) -> bool {
+        let data = &self.fn_or_arrow_data_parse;
+        data.allow_await != crate::AwaitOrYield::AllowIdent
+            && (self.is_strict_mode_output_format()
+                || !(data.is_field_initializer || data.is_top_level && !self.is_strict_mode()))
+    }
+
+    pub(crate) fn is_await_before_operand(&self, token: js_lexer::T) -> bool {
+        self.is_await_reserved()
+            || crate::parse::parse_prefix::can_start_operand(token)
+                && !(self.has_await_binding && self.fn_or_arrow_data_parse.is_top_level)
+    }
+
+    pub(crate) fn record_await_binding(&mut self, name: &[u8]) {
+        if name == b"await" && self.fn_or_arrow_data_parse.is_top_level {
+            self.has_await_binding = true;
+        }
+    }
+
     #[inline]
     pub(crate) fn is_strict_mode_output_format(&self) -> bool {
         self.options.bundle && self.options.output_format.is_esm()
@@ -5182,6 +5197,36 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
     }
 
+    /// Call after visiting a value in a place that names an anonymous function. One that folding uncovered gets no name.
+    #[inline]
+    pub(crate) fn keep_unnamed(written: Expr, visited: &mut Expr) {
+        if !written.is_function_or_class() && visited.is_anonymous_named() {
+            let zero = Expr {
+                loc: visited.loc,
+                data: prefill::data::ZERO,
+            };
+            *visited = zero.join_with_comma(*visited);
+        }
+    }
+
+    pub(crate) fn visit_value_of_binding(&mut self, binding: Binding, value: &mut Expr) {
+        let written = *value;
+        self.propagate_name_of_binding(binding, value);
+        self.visit_expr(value);
+        if let js_ast::binding::Data::BIdentifier(_) = binding.data {
+            Self::keep_unnamed(written, value);
+        }
+    }
+
+    pub(crate) fn visit_value_of_target(&mut self, target: &Expr, value: &mut Expr) {
+        let written = *value;
+        self.propagate_name_of_target(target, value);
+        self.visit_expr(value);
+        if let js_ast::ExprData::EIdentifier(_) = target.data {
+            Self::keep_unnamed(written, value);
+        }
+    }
+
     /// Call right before visiting `value`, in a place that names an anonymous class.
     #[inline]
     pub(crate) fn propagate_name(
@@ -5599,11 +5644,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             | js_ast::ExprData::ENumber(_)
             | js_ast::ExprData::EBigInt(_)
             | js_ast::ExprData::EString(_)
-            | js_ast::ExprData::EThis(_)
             | js_ast::ExprData::ERegExp(_)
             | js_ast::ExprData::EFunction(_)
             | js_ast::ExprData::EArrow(_)
             | js_ast::ExprData::EImportMeta(_) => return true,
+
+            js_ast::ExprData::EThis(_) => {
+                return !self.fn_only_data_visit.is_this_possibly_uninitialized;
+            }
 
             js_ast::ExprData::EInlinedEnum(e) => {
                 return self.expr_can_be_removed_if_unused_without_dce_check(&e.value);
@@ -5714,11 +5762,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 // can be removed. The annotation causes us to ignore the target.
                 if ex.can_be_unwrapped_if_unused != js_ast::CanBeUnwrapped::Never {
                     for arg in ex.args.slice() {
-                        if !(self.expr_can_be_removed_if_unused_without_dce_check(arg)
-                            || (ex.can_be_unwrapped_if_unused
-                                == js_ast::CanBeUnwrapped::IfUnusedAndToStringSafe
-                                && arg.data.is_safe_to_string()))
+                        let can_be_removed = if ex.can_be_unwrapped_if_unused
+                            == js_ast::CanBeUnwrapped::IfUnusedAndToStringSafe
                         {
+                            arg.data.is_safe_to_string()
+                        } else {
+                            self.expr_can_be_removed_if_unused_without_dce_check(arg)
+                        };
+                        if !can_be_removed {
                             return false;
                         }
                     }
@@ -5730,11 +5781,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 // can be removed. The annotation causes us to ignore the target.
                 if ex.can_be_unwrapped_if_unused != js_ast::CanBeUnwrapped::Never {
                     for arg in ex.args.slice() {
-                        if !(self.expr_can_be_removed_if_unused_without_dce_check(arg)
-                            || (ex.can_be_unwrapped_if_unused
-                                == js_ast::CanBeUnwrapped::IfUnusedAndToStringSafe
-                                && arg.data.is_safe_to_string()))
+                        let can_be_removed = if ex.can_be_unwrapped_if_unused
+                            == js_ast::CanBeUnwrapped::IfUnusedAndToStringSafe
                         {
+                            arg.data.is_safe_to_string()
+                        } else {
+                            self.expr_can_be_removed_if_unused_without_dce_check(arg)
+                        };
+                        if !can_be_removed {
                             return false;
                         }
                     }
@@ -6002,12 +6056,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let features = &self.options.features;
         features.minify_restructure
             || (features.minify_syntax && self.options.bundle && !features.is_library)
-    }
-
-    /// An anonymous function or class gets its `name` from the place it is written in.
-    pub(crate) fn must_stay_for_its_name(&self, value: &Expr) -> bool {
-        let features = &self.options.features;
-        value.is_anonymous_named() && (!self.minifies_for_size() || features.minify_keep_names)
     }
 
     /// Libraries read `fn.toString()`, so a fold that can start a `return` goes before the name of a function.
@@ -8317,18 +8365,19 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
         mut lexer: js_lexer::Lexer<'a, 'log>,
         mut opts: ParserOptions<'a, 'log>,
     ) -> Self {
-        // One symbol per 16 source bytes covers the vast majority of real files in a single allocation.
-        let estimated_symbol_count = source.contents.len() / 16;
+        // Pre-size the symbols and the module scope's members, so that they
+        // rarely grow. Both live as long as the file's AST: what is reserved
+        // and never filled stays until the bundle is linked.
+        let estimated_symbol_count = source.contents.len() / 64;
+        let estimated_top_level_count = source.contents.len() / 512;
 
         let scope = arena.alloc(Scope::new(
             js_ast::scope::Kind::Entry,
             loc_module_scope,
             js_ast::StrictModeKind::SloppyMode,
         ));
-        // Few of them are top-level, and in a sparse table each one costs a page fault.
-        scope
-            .members
-            .reserve((estimated_symbol_count / 16).min(256));
+        // In a sparse table each one costs a page fault.
+        scope.members.reserve(estimated_top_level_count.min(256));
 
         // Only enable during bundling, when not bundling CJS
         let commonjs_named_exports_deoptimized = if opts.bundle {
@@ -8396,6 +8445,8 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             // It will fail for the case in the "in-keyword.js" file
             allow_in: true,
 
+            derived_constructor: None,
+            has_await_binding: false,
             stmt_expr_value: null_expr_data(),
             last_expr_stmt: 0..0,
             last_calls: Vec::new(),

@@ -72,6 +72,40 @@ pub(in crate::lower) fn has_private_static_storage(hir: &hir::File<'_>, member: 
             || matches!(hir.runtime_member_key(member), PropKey::Private(_)))
 }
 
+/// A layout has room for 4,095 fields. The members behind the first few thousand keep what is private in layouts of their own.
+const MEMBERS_PER_LAYOUT: u32 = 4000;
+
+pub(in crate::lower) fn find_first_of_more_private_names(
+    hir: &hir::File<'_>,
+    class: ClassId,
+    member: MemberId,
+) -> Option<MemberId> {
+    let start = hir[class].members.start;
+    let place = member.0 - start;
+    (place >= MEMBERS_PER_LAYOUT).then(|| MemberId(start + place - place % MEMBERS_PER_LAYOUT))
+}
+
+pub(in crate::lower) fn list_more_private_names(
+    hir: &hir::File<'_>,
+    class: ClassId,
+) -> Vec<MemberId> {
+    let later = hir[class].members.iter().skip(MEMBERS_PER_LAYOUT as usize);
+    let stored = later.filter(|&member| {
+        let node = hir[member];
+        node.kind == MemberKind::Property
+            && !node.flags.contains(Flags::STATIC)
+            && hir::has_runtime_member(hir, member)
+            && !is_declaration_only(hir, member)
+            && (node.flags.contains(Flags::ACCESSOR)
+                || matches!(hir.runtime_member_key(member), PropKey::Private(_)))
+    });
+    let mut firsts: Vec<MemberId> = stored
+        .filter_map(|member| find_first_of_more_private_names(hir, class, member))
+        .collect();
+    firsts.dedup();
+    firsts
+}
+
 pub(in crate::lower) fn brand_is_of_methods(
     hir: &hir::File<'_>,
     bound: &Bound<'_>,
@@ -611,6 +645,8 @@ pub(in crate::lower) fn class_slots(
     let mut slots: SmallVec<[ClassSlot; 4]> = smallvec![ClassSlot::ClassObject];
     if has_instance_brand(hir, bound, class) {
         slots.push(ClassSlot::ClassToken);
+        let firsts = list_more_private_names(hir, class);
+        slots.extend(firsts.into_iter().map(ClassSlot::TokenOfMorePrivateNames));
     }
     for member in runtime_members(hir, class) {
         slots.extend(find_member_slot(hir, bound, plan.transform, member));

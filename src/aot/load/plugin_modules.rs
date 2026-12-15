@@ -13,7 +13,7 @@ use bun_sema::resolve::{
     CodeImportForm, CodeImportKind, CodeRequest, Host, parent_directory, to_path,
 };
 use bun_sema::util::SharedSort;
-use bun_sema::util::{FxHashMap, ShardedMap};
+use bun_sema::util::{FxHashMap, FxHashSet, ShardedMap};
 use bun_sema_driver::host::{Disk, from_argument, from_native, to_native};
 use bun_threading::Guarded;
 use std::borrow::Cow;
@@ -163,6 +163,37 @@ impl<'a> PluginModules<'a> {
         if !self.provider.has_resolve_plugins() {
             return PluginResolution::NotHandled;
         }
+        let resolve = || {
+            let mut log = Log::init();
+            let resolved = (self.provider).resolve(&self.create_request(request), &mut log);
+            self.read_answer(request, resolved, log)
+        };
+        self.resolution_of(request).get_or_init(resolve).clone()
+    }
+
+    /// Asks plugins all of `requests` at once, for `resolve()` to find the answers.
+    pub(crate) fn resolve_all(&self, requests: &[CodeRequest<'_>]) {
+        if requests.len() < 2 {
+            return;
+        }
+        let mut cells = FxHashSet::default();
+        let mut asked = Vec::with_capacity(requests.len());
+        for request in requests {
+            let cell = self.resolution_of(request);
+            if cell.get().is_none() && cells.insert(std::ptr::from_ref(cell)) {
+                asked.push((request, cell));
+            }
+        }
+        let provider_requests: Vec<ResolveRequest<'_>> = (asked.iter())
+            .map(|&(request, _)| self.create_request(request))
+            .collect();
+        let resolved = self.provider.resolve_all(&provider_requests);
+        for ((request, cell), (resolved, log)) in asked.into_iter().zip(resolved) {
+            cell.get_or_init(|| self.read_answer(request, resolved, log));
+        }
+    }
+
+    fn resolution_of(&self, request: &CodeRequest<'_>) -> &OnceLock<PluginResolution> {
         let key = (
             request.specifier.to_vec(),
             request.importer.to_vec(),
@@ -170,45 +201,49 @@ impl<'a> PluginModules<'a> {
             request.form,
             request.attributes.to_vec(),
         );
-        let cell = match self.resolutions.get_ref(&key) {
+        match self.resolutions.get_ref(&key) {
             Some(cell) => cell,
             None => self.resolutions.insert_ref(key, OnceLock::new()),
-        };
-        let resolve = || {
-            let provider_request = ResolveRequest {
-                specifier: request.specifier,
-                importer: self.module_name(request.importer),
-                kind: import_kind(request.kind, request.form),
-                attributes: request.attributes,
-            };
-            let provider = self.provider;
-            let is_guess = request.form == CodeImportForm::Guess;
-            let resolved = self.messages.with_log(|log| {
-                let resolved = provider.resolve(&provider_request, log);
-                if is_guess {
-                    warn_instead_of_errors(log);
-                }
-                resolved
-            });
-            match resolved {
-                Err(Failed) if is_guess => PluginResolution::External {
-                    specifier: request.specifier.to_vec(),
-                },
-                Ok(Resolution::NotHandled) | Err(Failed) => PluginResolution::NotHandled,
-                Ok(Resolution::External { specifier }) => PluginResolution::External { specifier },
-                Ok(Resolution::Module { namespace, path })
-                    if namespace.is_empty() || namespace == FILE_NAMESPACE =>
-                {
-                    PluginResolution::Path(from_native(&path))
-                }
-                Ok(Resolution::Module { namespace, path }) => {
-                    let virtual_path = create_virtual_path(&namespace, &path);
-                    (self.virtual_modules).insert_ref(virtual_path.clone(), (namespace, path));
-                    PluginResolution::Path(virtual_path)
-                }
+        }
+    }
+
+    fn create_request<'q>(&'q self, request: &CodeRequest<'q>) -> ResolveRequest<'q> {
+        ResolveRequest {
+            specifier: request.specifier,
+            importer: self.module_name(request.importer),
+            kind: import_kind(request.kind, request.form),
+            attributes: request.attributes,
+        }
+    }
+
+    fn read_answer(
+        &self,
+        request: &CodeRequest<'_>,
+        resolved: Result<Resolution, Failed>,
+        mut log: Log,
+    ) -> PluginResolution {
+        let is_guess = request.form == CodeImportForm::Guess;
+        if is_guess {
+            warn_instead_of_errors(&mut log);
+        }
+        self.messages.say(&log);
+        match resolved {
+            Err(Failed) if is_guess => PluginResolution::External {
+                specifier: request.specifier.to_vec(),
+            },
+            Ok(Resolution::NotHandled) | Err(Failed) => PluginResolution::NotHandled,
+            Ok(Resolution::External { specifier }) => PluginResolution::External { specifier },
+            Ok(Resolution::Module { namespace, path })
+                if namespace.is_empty() || namespace == FILE_NAMESPACE =>
+            {
+                PluginResolution::Path(from_native(&path))
             }
-        };
-        cell.get_or_init(resolve).clone()
+            Ok(Resolution::Module { namespace, path }) => {
+                let virtual_path = create_virtual_path(&namespace, &path);
+                (self.virtual_modules).insert_ref(virtual_path.clone(), (namespace, path));
+                PluginResolution::Path(virtual_path)
+            }
+        }
     }
 
     pub(crate) fn add_database(&self, specifier: &[u8]) -> Vec<u8> {

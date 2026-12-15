@@ -158,9 +158,6 @@
 "reimplemented_helper:src/runtime/node/node_fs.rs" = 1
 "unchecked_construction:src/runtime/server/server_body.rs" = 5
 
-[bun_s3_signing]
-"const_param_copies_code:src/s3_signing/credentials.rs" = 1
-
 [bun_sema]
 "bool_picks_one_of_two:src/sema/import_sites/jsx.rs" = 1
 "bool_picks_one_of_two:src/sema/resolve/code/config.rs" = 1

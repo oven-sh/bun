@@ -625,6 +625,18 @@ const UNDECIDED_LOADER_VALUES: &[DeadCalls] = &[
     ),
     (
         "a.js",
+        r#"import { x } from "./x"; typeof module === "object" ? a() : b(); x;"#,
+        &[],
+        &["a", "b"],
+    ),
+    (
+        "a.js",
+        r#"import { x } from "./x"; typeof exports === "object" ? a() : b(); x;"#,
+        &[],
+        &["a", "b"],
+    ),
+    (
+        "a.js",
         r#"typeof this === "object" ? a() : b(); export {};"#,
         &[],
         &["a", "b"],

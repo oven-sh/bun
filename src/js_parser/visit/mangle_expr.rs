@@ -175,7 +175,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         match found {
             Some(value) => (value.can_be_inlined_from_property_access()
                 // "{ [name]: class {} }[name]" gives a name that survives minifying
-                && (!value.is_anonymous_named() || (!self.should_mangle() && self.may_lose_name_for_text())))
+                && !value.is_anonymous_named())
             .then_some(value),
             None => (has_null_prototype && self.should_mangle() && self.may_uncover_constants())
                 .then(|| Expr::init(E::Undefined {}, loc)),

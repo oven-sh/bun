@@ -585,6 +585,16 @@ impl Location {
         to: &mut dyn fmt::Write,
         kind: Kind,
     ) -> fmt::Result {
+        self.write_place_to(to, ENABLE_ANSI_COLORS, kind)
+    }
+
+    /// Not generic: every kind of writer would have a copy of its own.
+    fn write_place_to(
+        &self,
+        to: &mut dyn fmt::Write,
+        enable_ansi_colors: bool,
+        kind: Kind,
+    ) -> fmt::Result {
         if self.file.is_empty() {
             return Ok(());
         }
@@ -592,20 +602,20 @@ impl Location {
         write_n_bytes(to, b' ', (kind.string().len() + ": ".len()) - "at ".len())?;
         bun_core::write_pretty!(
             to,
-            ENABLE_ANSI_COLORS,
+            enable_ansi_colors,
             "<d>at <r><cyan>{}<r>",
             bun_core::fmt::EscapeControlChars(bstr::BStr::new(&self.file))
         )?;
         if self.line > 0 && self.column > -1 {
             bun_core::write_pretty!(
                 to,
-                ENABLE_ANSI_COLORS,
+                enable_ansi_colors,
                 "<d>:<r><yellow>{}<r><d>:<r><yellow>{}<r>",
                 self.line,
                 self.column,
             )?;
         } else if self.line > -1 {
-            bun_core::write_pretty!(to, ENABLE_ANSI_COLORS, "<d>:<r><yellow>{}<r>", self.line)?;
+            bun_core::write_pretty!(to, enable_ansi_colors, "<d>:<r><yellow>{}<r>", self.line)?;
         }
         Ok(())
     }
@@ -707,14 +717,16 @@ impl Default for Data {
 }
 
 impl Data {
-    pub(crate) fn write_format<const ENABLE_ANSI_COLORS: bool>(
+    fn write_format_to(
         &self,
-        to: &mut impl fmt::Write,
+        to: &mut dyn fmt::Write,
+        enable_ansi_colors: bool,
         kind: Kind,
         redact_sensitive_information: bool,
     ) -> fmt::Result {
-        self.write_labeled::<ENABLE_ANSI_COLORS>(
+        self.write_labeled_to(
             to,
+            enable_ansi_colors,
             kind,
             kind.label(),
             redact_sensitive_information,
@@ -729,16 +741,31 @@ impl Data {
         label: Label,
         redact_sensitive_information: bool,
     ) -> fmt::Result {
+        self.write_labeled_to(
+            to,
+            ENABLE_ANSI_COLORS,
+            kind,
+            label,
+            redact_sensitive_information,
+        )
+    }
+
+    /// Not generic: every kind of writer would have a copy of its own.
+    fn write_labeled_to(
+        &self,
+        to: &mut dyn fmt::Write,
+        enable_ansi_colors: bool,
+        kind: Kind,
+        label: Label,
+        redact_sensitive_information: bool,
+    ) -> fmt::Result {
         if self.text.is_empty() {
             return Ok(());
         }
 
-        // Local wrapper around `bun_core::pretty_fmt!` so the const-generic
-        // `ENABLE_ANSI_COLORS` selects the right compile-time template at each call
-        // site (the macro pattern-matches a literal `true`/`false` token).
         macro_rules! pretty_write {
             ($fmt:literal $(, $arg:expr)* $(,)?) => {
-                if ENABLE_ANSI_COLORS {
+                if enable_ansi_colors {
                     write!(to, bun_core::pretty_fmt!($fmt, true) $(, $arg)*)
                 } else {
                     write!(to, bun_core::pretty_fmt!($fmt, false) $(, $arg)*)
@@ -772,7 +799,7 @@ impl Data {
                             bun_core::fmt::fmt_javascript(
                                 &printable(text),
                                 bun_core::fmt::HighlighterOptions {
-                                    enable_colors: ENABLE_ANSI_COLORS,
+                                    enable_colors: enable_ansi_colors,
                                     redact_sensitive_information,
                                     ..Default::default()
                                 },
@@ -799,7 +826,7 @@ impl Data {
                         bun_core::fmt::fmt_javascript(
                             &printable(line_text),
                             bun_core::fmt::HighlighterOptions {
-                                enable_colors: ENABLE_ANSI_COLORS,
+                                enable_colors: enable_ansi_colors,
                                 redact_sensitive_information,
                                 ..Default::default()
                             },
@@ -807,7 +834,7 @@ impl Data {
                     )?;
 
                     write_n_bytes(to, b' ', line_offset_for_second_line)?;
-                    if ENABLE_ANSI_COLORS {
+                    if enable_ansi_colors {
                         to.write_str(message_color)?;
                         to.write_str(color_name)?;
                         // always bold the ^
@@ -823,7 +850,7 @@ impl Data {
             }
         }
 
-        if ENABLE_ANSI_COLORS {
+        if enable_ansi_colors {
             to.write_str(color_name)?;
         }
 
@@ -831,14 +858,14 @@ impl Data {
 
         pretty_write!("<r><d>: <r>")?;
 
-        if ENABLE_ANSI_COLORS {
+        if enable_ansi_colors {
             to.write_str(message_color)?;
         }
 
         pretty_write!("{}<r>", bstr::BStr::new(&*self.text))?;
 
         if let Some(location) = &self.location {
-            location.write_place::<ENABLE_ANSI_COLORS>(to, kind)?;
+            location.write_place_to(to, enable_ansi_colors, kind)?;
         }
 
         Ok(())
@@ -953,8 +980,13 @@ impl Msg {
         &self,
         to: &mut impl fmt::Write,
     ) -> fmt::Result {
-        self.data.write_format::<ENABLE_ANSI_COLORS>(
+        self.write_format_to(to, ENABLE_ANSI_COLORS)
+    }
+
+    fn write_format_to(&self, to: &mut dyn fmt::Write, enable_ansi_colors: bool) -> fmt::Result {
+        self.data.write_format_to(
             to,
+            enable_ansi_colors,
             self.kind,
             self.redact_sensitive_information,
         )?;
@@ -965,8 +997,9 @@ impl Msg {
 
         for note in self.notes.iter() {
             to.write_str("\n")?;
-            note.write_format::<ENABLE_ANSI_COLORS>(
+            note.write_format_to(
                 to,
+                enable_ansi_colors,
                 Kind::Note,
                 self.redact_sensitive_information,
             )?;

@@ -306,6 +306,12 @@ export const allowed: { paths: RegExp; lines?: RegExp; reason: string }[] = [
       "`import.meta.require` and `module.exports`: `import.meta` is syntax, and the binder has said that the object is the parameter of the module",
   },
   {
+    paths: /^src\/aot\/modules\/wrapped\.rs$/,
+    lines: /\bknown::call\b/,
+    reason:
+      "a member of a function that is called in the same expression: in front of the name stands the function literal, and built-ins are frozen",
+  },
+  {
     paths: /^src\/aot\/modules\/wrapped\/bootstrap\.rs$/,
     lines: /known::exports\b|== b"(?:call|bind|then|o)"/,
     reason:

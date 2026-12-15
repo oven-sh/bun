@@ -448,7 +448,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     _ => None,
                 }
                 .filter(|_| !p.options.features.minify_identifiers);
+                let written = *expr;
                 p.visit_expr(expr);
+                Self::keep_unnamed(written, expr);
                 match expr.data {
                     js_ast::ExprData::EFunction(mut func) if func.func.name.is_none() => {
                         func.func.name = expr_name;
@@ -562,7 +564,16 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         let name: &'a [u8] = if let Some(func_loc) = func.func.name {
                             p.load_name_from_ref(func_loc.ref_)
                         } else {
-                            func.func.name = Some(data.default_name);
+                            if p.will_use_renamer()
+                                || p.options.repl_mode
+                                || p.options.features.hot_module_reloading
+                                || p.options.features.react_fast_refresh
+                                || p.options.features.server_components.wraps_exports()
+                                || p.react_compiler.is_some()
+                                || p.will_wrap_module_in_try_catch_for_using
+                            {
+                                func.func.name = Some(data.default_name);
+                            }
                             js_ast::ClauseItem::DEFAULT_ALIAS
                         };
 
@@ -1339,7 +1350,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
 
         let this_expr_count_before = p.this_expr_count;
+        let is_super_call = (data.value.data.e_call())
+            .is_some_and(|call| matches!(call.target.data, js_ast::ExprData::ESuper(_)));
         p.visit_expr(&mut data.value);
+        if is_super_call && p.current_scope.kind == js_ast::scope::Kind::FunctionBody {
+            p.fn_only_data_visit.is_this_possibly_uninitialized = false;
+        }
 
         // `import(x);` / `await import(x);` / `[await] import(x).catch(..);` /
         // `require(x);` / `await require(x);` as a statement: the namespace is

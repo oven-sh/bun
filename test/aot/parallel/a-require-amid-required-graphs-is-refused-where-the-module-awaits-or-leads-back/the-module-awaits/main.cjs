@@ -6,8 +6,8 @@ exports.tmain = "main";
 L.push("main>");
 
 /* Output:
-GOT THROWN(TypeError:require() async module .. is unsup)
-m2 CAUGHT TypeError
-main CAUGHT TypeError
+GOT THROWN(ERR_REQUIRE_ASYNC_MODULE:require() async module .. is unsup)
+m2 CAUGHT ERR_REQUIRE_ASYNC_MODULE
+main CAUGHT ERR_REQUIRE_ASYNC_MODULE
 ORDER <main <m2 <m4 <leaf m4> m2> main> leaf> m3 m1 | exit 0
 */

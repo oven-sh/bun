@@ -1402,7 +1402,7 @@ fn page_not_named_as_one_fails_where_a_test_run_loads_it() {
         let as_page = to_host_loader_of_attribute(Loader::Html);
         let fragment = fixture.parse(b"/project/fragment.txt", as_page);
         let source = payload_of(&fragment);
-        let expected = (SourceKind::Data, Loader::Html);
+        let expected = (SourceKind::Program, Loader::Js);
         assert_eq!((source.kind, source.loader), expected);
         let said = source.parse_failure.as_deref();
         assert_eq!(said, Some(PAGE_NOT_NAMED_AS_ONE));

@@ -93,9 +93,10 @@ bun_core::declare_scope!(cache, visible);
 /// Version 55: After `emitDecoratorMetadata` names an export of a merged namespace, later uses are printed as its property.
 /// Version 56: The React Compiler folds numbers as JavaScript computes them.
 /// Version 57: ModuleInfo has two bits for the phase of a requested module, and a sentinel name for `import source`.
-/// Version 58: Reading a method of `import.meta.hot` does not remove the next call.
-/// Version 59: The parser and the printer follow esbuild 0.28.
-const EXPECTED_VERSION: u32 = 59;
+/// Version 58: Sloppy code is printed for what it means, and functions keep their names.
+/// Version 59: Reading a method of `import.meta.hot` does not remove the next call.
+/// Version 60: The parser and the printer follow esbuild 0.28.
+const EXPECTED_VERSION: u32 = 60;
 
 /// Source files smaller than this are not written to / read from the on-disk
 /// transpiler cache. Originally 50 KiB, which excluded almost every file in a

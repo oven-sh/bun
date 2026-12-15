@@ -1047,6 +1047,7 @@ pub struct FnOrArrowDataParse {
     pub(crate) is_top_level: bool,
     /// The top level of a `cjs` or `iife` bundle's input, where a script can name a variable `await`.
     pub(crate) await_is_undecided: bool,
+    pub(crate) is_field_initializer: bool,
     pub(crate) is_constructor: bool,
     pub(crate) is_typescript_declare: bool,
 
@@ -1076,6 +1077,7 @@ impl Default for FnOrArrowDataParse {
             allow_super_property: false,
             is_top_level: false,
             await_is_undecided: false,
+            is_field_initializer: false,
             is_constructor: false,
             is_typescript_declare: false,
             has_argument_decorators: false,
@@ -1128,6 +1130,7 @@ pub struct FnOnlyDataVisit {
     /// or a class declaration). That means the top-level module scope "this" value
     /// has been shadowed and is now inaccessible.
     pub(crate) is_this_nested: bool,
+    pub(crate) is_this_possibly_uninitialized: bool,
 }
 
 /// Due to ES6 destructuring patterns, there are many cases where it's

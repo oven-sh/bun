@@ -40,6 +40,7 @@ pub mod source_provider;
 pub mod sources;
 pub(crate) mod test_runner_names;
 mod text_for_json_parse;
+pub(crate) mod top_level_constants;
 
 #[cfg(not(test))]
 pub use bun_aot_interface::load::source_provider;

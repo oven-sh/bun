@@ -122,7 +122,10 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
             steps: *steps,
             is_limited: decl.value.is_none(),
         };
-        let status = self.substitute_single_use_symbol_in_expr(expr, &mut substitution);
+        let status = match original.data {
+            StmtData::SLocal(_) => self.substitute_in_named_value(expr, &mut substitution),
+            _ => self.substitute_single_use_symbol_in_expr(expr, &mut substitution),
+        };
         *steps = substitution.steps;
         if status == SUCCESS
             && let Some(branch) = self.original_branch(original)
@@ -272,6 +275,21 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
             && let Some(folded) = self.fold_after_substitution(*expr)
         {
             *expr = folded;
+        }
+        status
+    }
+
+    /// See `keep_unnamed`.
+    fn substitute_in_named_value(
+        &mut self,
+        value: &mut Expr,
+        sub: &mut Substitution,
+    ) -> SubstituteStatus {
+        let before = *value;
+        let status = self.substitute_single_use_symbol_in_expr(value, sub);
+        if status == SUCCESS {
+            let is_replaced = self.is_use_of(&before, sub.ref_);
+            Self::keep_unnamed(if is_replaced { sub.replacement } else { before }, value);
         }
         status
     }
@@ -490,7 +508,12 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
                         OpCode::BinLogicalAnd | OpCode::BinLogicalOr | OpCode::BinNullishCoalescing
                     )
                 {
-                    self.substitute_single_use_symbol_in_expr(&mut e.right, sub)?;
+                    match e.left.data {
+                        ExprData::EIdentifier(_) if e.op.names_anonymous_function() => {
+                            self.substitute_in_named_value(&mut e.right, sub)?
+                        }
+                        _ => self.substitute_single_use_symbol_in_expr(&mut e.right, sub)?,
+                    }
                 }
             }
             ExprData::EIf(mut e) => {
@@ -552,7 +575,7 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
                     }
 
                     if let Some(value) = &mut property.value {
-                        self.substitute_single_use_symbol_in_expr(value, sub)?;
+                        self.substitute_in_named_value(value, sub)?;
                     }
 
                     // "..." runs getters

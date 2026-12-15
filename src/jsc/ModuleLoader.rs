@@ -296,7 +296,10 @@ extern "C" fn Bun__getDefaultLoader(
         Some(loader) => loader,
         None => {
             let ext = bun_resolver::fs::PathName::init(filename.slice()).ext;
-            let loader = match global.bun_vm().transpiler.get().options.loader(ext) {
+            let loaded_as = (global.bun_vm().transpiler)
+                .with_loaders(|loaders| loaders.get(ext).copied())
+                .unwrap_or(Loader::File);
+            let loader = match loaded_as {
                 // As in `loader_for_path`, only the bundler copies a file.
                 Loader::Copy => Loader::from_string(ext).unwrap_or(Loader::File),
                 loader => loader,

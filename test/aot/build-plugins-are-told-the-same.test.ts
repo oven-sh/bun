@@ -71,6 +71,16 @@ console.log(a, b.b, d.d, e.e, f.f, typeof g, typeof h);`,
     plugins: [tellEverything],
     prints: "1 2 2\n",
   },
+  "several imports of a file, one with attributes": {
+    files: {
+      "main.ts": `import { a } from "./a.ts"; import { b } from "./b.ts"; import c from "./c.json" with { type: "json" }; console.log(a, b, c.c);`,
+      "a.ts": `export const a = 1;`,
+      "b.ts": `export const b = 2;`,
+      "c.json": `{ "c": 3 }`,
+    },
+    plugins: [tellEverything],
+    prints: "1 2 3\n",
+  },
   "packages, built-in modules and subpaths": {
     files: {
       "main.ts": `import { sep } from "node:path"; import { join } from "path"; import { name } from "pkg"; import { deep } from "pkg/deep"; import { scoped } from "@scope/pkg"; console.log(typeof sep, typeof join, name, deep, scoped, typeof Bun.version);`,

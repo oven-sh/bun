@@ -111,10 +111,6 @@ impl BinaryExpressionVisitor {
     ) -> Expr {
         let e_ = &mut *v.e;
 
-        if e_.op.names_anonymous_function() {
-            p.propagate_name_of_target(&e_.left, &e_.right);
-        }
-
         // Mark the control flow as dead if the branch is never taken
         match e_.op {
             Op::Code::BinLogicalOr => {
@@ -150,6 +146,7 @@ impl BinaryExpressionVisitor {
                     p.visit_expr(&mut e_.right);
                 }
             }
+            op if op.names_anonymous_function() => p.visit_value_of_target(&e_.left, &mut e_.right),
             _ => {
                 p.visit_expr(&mut e_.right);
             }
@@ -217,9 +214,7 @@ impl BinaryExpressionVisitor {
                 // "(sideEffects(), 2)" => "(sideEffects(), 2)"
                 // "(0, this.fn)" => "this.fn"
                 // "(0, this.fn)()" => "(0, this.fn)()"
-                if p.options.features.minify_syntax
-                    && (!p.must_stay_for_its_name(&e_.right) || p.may_lose_name_for_text())
-                {
+                if p.options.features.minify_syntax {
                     // If e_.left is itself a comma, its .left was already simplified
                     // by the previous unwind step; only simplify its .right to avoid
                     // re-walking/reallocating the whole chain (O(n^2) arena blowup).

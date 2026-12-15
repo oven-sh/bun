@@ -2639,6 +2639,22 @@ describe("bundler", () => {
     run: { stdout: `({a})=>{const{b:c}=a;return{"d":c}}` },
   });
 
+  itBundled("minify/InliningDoesNotNameFunction", {
+    files: {
+      "/entry.js": /* js */ `
+        console.log(JSON.stringify([
+          () => { let a = (0, () => {}); return { k: a }; },
+          () => { let a = 1; return { k: a ? () => {} : 0 }; },
+          () => { let a = 1; return { k: a && class {} }; },
+          k => { let a = (0, () => {}); k = a; return { k }; },
+          () => { let a = (0, () => {}); let k = a; return { k, again: k }; },
+        ].map(f => f().k.name)));
+      `,
+    },
+    minifySyntax: true,
+    run: { stdout: '["","","","",""]' },
+  });
+
   itBundled("minify/FunctionTextKeepsStartOfReturn", {
     files: {
       "/entry.js": /* js */ `
@@ -2652,7 +2668,6 @@ describe("bundler", () => {
           function (a) { const b = class {}; return !b ? a : a.b(); },
           function (a) { const b = function () {}; return b; },
           function (a) { return (0, () => a)().b(); },
-          function (a) { return { b: () => a }.b.call(); },
         ].map(String).filter(text => !/return \\S+\\(/.test(text)));
         console.log(String(function ({ a = (0, String.raw)\`\`, b }) {}).split(")")[0].endsWith("b }"));
       `,

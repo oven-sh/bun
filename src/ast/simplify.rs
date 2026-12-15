@@ -224,12 +224,14 @@ pub fn simplify_unused_expr<'a>(ctx: &mut impl HelperContext<'a>, expr: Expr) ->
         | ExprData::ENumber(_)
         | ExprData::EBigInt(_)
         | ExprData::EString(_)
-        | ExprData::EThis(_)
         | ExprData::ERegExp(_)
         | ExprData::EFunction(_)
         | ExprData::EArrow(_)
         | ExprData::EImportMeta(_)
         | ExprData::EInlinedEnum(_) => None,
+
+        // It throws before "super()".
+        ExprData::EThis(_) if ctx.can_be_removed_if_unused(&expr) => None,
 
         ExprData::EDot(e) if e.can_be_removed_if_unused => None,
 
@@ -299,7 +301,7 @@ pub fn simplify_unused_expr<'a>(ctx: &mut impl HelperContext<'a>, expr: Expr) ->
 
         // A call that has been marked "__PURE__" can be removed if all arguments
         // can be removed. The annotation causes us to ignore the target.
-        ExprData::ECall(e) if e.can_be_unwrapped_if_unused != E::CallUnwrap::Never => {
+        ExprData::ECall(e) if can_unwrap(e.can_be_unwrapped_if_unused, &e.args) => {
             simplify_unused_args(ctx, &e.args)
         }
         ExprData::ETemplate(e) if e.tag.is_some_and(|tag| tag.can_be_unwrapped_if_unused) => {
@@ -307,7 +309,7 @@ pub fn simplify_unused_expr<'a>(ctx: &mut impl HelperContext<'a>, expr: Expr) ->
                 join_with_comma(result, simplify_unused_expr(ctx, part.value))
             })
         }
-        ExprData::ENew(e) if e.can_be_unwrapped_if_unused != E::CallUnwrap::Never => {
+        ExprData::ENew(e) if can_unwrap(e.can_be_unwrapped_if_unused, &e.args) => {
             simplify_unused_args(ctx, &e.args)
         }
 
@@ -323,6 +325,16 @@ pub fn simplify_unused_expr<'a>(ctx: &mut impl HelperContext<'a>, expr: Expr) ->
         },
 
         _ => Some(expr),
+    }
+}
+
+fn can_unwrap(unwrap: E::CallUnwrap, args: &[Expr]) -> bool {
+    match unwrap {
+        E::CallUnwrap::Never => false,
+        E::CallUnwrap::IfUnused => true,
+        E::CallUnwrap::IfUnusedAndToStringSafe => {
+            args.first().is_none_or(|it| it.data.is_safe_to_string())
+        }
     }
 }
 

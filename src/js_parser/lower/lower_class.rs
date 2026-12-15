@@ -869,7 +869,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         member(object(&[(key, value)], value.loc), key)
     }
 
-    /// `bun run` folds `{ key: value }.key` in a function, unless the object has a second property.
+    /// Before Bun 1.5, `bun run` folds `{ key: value }.key`, unless the object has a second property.
     fn keep_name_in_output(p: &P<'a, '_, TYPESCRIPT>, value: Expr, key: Expr) -> Expr {
         if p.options.features.commonjs_at_runtime || !value.is_anonymous_named() {
             return Self::keep_function_name(p, value, key);

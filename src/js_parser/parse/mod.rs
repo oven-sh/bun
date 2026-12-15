@@ -831,6 +831,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         {
             let name_loc = p.lexer.loc();
             let name_text = p.lexer.identifier;
+            p.record_await_binding(name_text);
             p.lexer.expect(T::TIdentifier)?;
 
             // We must return here
@@ -841,9 +842,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 return Err(crate::Error::SyntaxError);
             }
 
-            if p.fn_or_arrow_data_parse.allow_await != AwaitOrYield::AllowIdent
-                && name_text == b"await"
-            {
+            if p.is_await_reserved() && name_text == b"await" {
                 p.log().add_range_error(
                     Some(p.source),
                     p.lexer.range(),
@@ -1016,6 +1015,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
         } else if raw == b"await"
             && p.meaning_of_await_at_statement_start() == AwaitOrYield::AllowExpr
+            && p.next_token_matches(|p| p.is_await_before_operand(p.lexer.token))
         {
             // Handle an "await using" declaration
             if opts.is_export() {
@@ -1114,8 +1114,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         match p.lexer.token {
             T::TIdentifier => {
                 let name = p.lexer.identifier;
-                if (p.fn_or_arrow_data_parse.allow_await != AwaitOrYield::AllowIdent
-                    && name == b"await")
+                if (p.is_await_reserved() && name == b"await")
                     || (p.fn_or_arrow_data_parse.allow_yield != AwaitOrYield::AllowIdent
                         && name == b"yield")
                 {
@@ -1127,6 +1126,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     );
                 }
 
+                p.record_await_binding(name);
                 let ref_ = p.store_name_in_ref(name);
                 p.lexer.next()?;
                 return Ok(p.b(B::Identifier { r#ref: ref_ }, loc));

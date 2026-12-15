@@ -86,6 +86,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         };
         self.fn_only_data_visit = FnOnlyDataVisit {
             is_this_nested: true,
+            is_this_possibly_uninitialized: self.derived_constructor.take()
+                == Some(open_parens_loc),
             ..Default::default()
         };
 
@@ -248,8 +250,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             let dup: Option<&mut StringVoidMap> = duplicate_args_check.as_deref_mut();
             self.visit_binding(arg.binding, dup);
             if let Some(default) = arg.default.as_mut() {
-                self.propagate_name_of_binding(arg.binding, default);
-                self.visit_expr(default);
+                self.visit_value_of_binding(arg.binding, default);
             }
         }
     }
@@ -306,6 +307,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     !self.scan_only,
                     "only_scan_imports_and_do_not_visit must not run this."
                 );
+                let written = val;
                 self.propagate_name_of_binding(decl.binding, &val);
                 if self.react_compiler.is_some()
                     && let BData::BIdentifier(id) = decl.binding.data
@@ -330,6 +332,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 self.options.features.minify_restructure = restructure;
                 self.react_compiler_candidate_name = None;
                 self.react_compiler_in_react_hoc = false;
+                if let BData::BIdentifier(_) = decl.binding.data {
+                    Self::keep_unnamed(written, &mut val);
+                }
                 decl.value = Some(val);
 
                 // When hooks are immediately assigned to something, we need to hash the binding.
@@ -740,8 +745,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 for dec in st.decls.slice_mut() {
                     self.visit_binding(dec.binding, None);
                     if let Some(val) = dec.value.as_mut() {
-                        self.propagate_name_of_binding(dec.binding, val);
-                        self.visit_expr(val);
+                        self.visit_value_of_binding(dec.binding, val);
                     }
                 }
                 st.kind = self.select_local_kind(st.kind);
@@ -810,8 +814,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 for item in bind.items_mut() {
                     self.visit_binding(item.binding, duplicate_arg_check.as_deref_mut());
                     if let Some(value) = &mut item.default_value {
-                        self.propagate_name_of_binding(item.binding, value);
-                        self.visit_expr(value);
+                        self.visit_value_of_binding(item.binding, value);
                     }
                 }
             }
@@ -824,8 +827,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                     self.visit_binding(property.value, duplicate_arg_check.as_deref_mut());
                     if let Some(value) = &mut property.default_value {
-                        self.propagate_name_of_binding(property.value, value);
-                        self.visit_expr(value);
+                        self.visit_value_of_binding(property.value, value);
                     }
                 }
             }
@@ -1116,8 +1118,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 let old_is_this_captured = self.fn_only_data_visit.is_this_nested;
                 self.fn_only_data_visit.is_this_nested = true;
 
-                let is_constructor = lowering.is_some() && lower_class::is_constructor(property);
+                let is_constructor = lower_class::is_constructor(property);
                 if let Some(value) = &mut property.value {
+                    if is_constructor
+                        && class.extends.is_some()
+                        && let ExprData::EFunction(constructor) = value.data
+                    {
+                        self.derived_constructor = Some(constructor.func.open_parens_loc);
+                    }
                     let old_super_ctor = self.super_ctor.take();
                     match &mut lowering {
                         Some(lowering) if is_constructor => lowering.visit_constructor(self, value),
@@ -1129,11 +1137,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 if let Some(mut value) = property.initializer {
                     let class_body = self.current_scope.visit_span[0];
                     self.field_init_class_bodies.push(class_body);
+                    let written = value;
                     self.propagate_name_of_key(property.key, &value);
                     match &mut lowering {
                         Some(lowering) => lowering.visit_initializer(self, property, &mut value),
                         None => self.visit_expr(&mut value),
                     }
+                    Self::keep_unnamed(written, &mut value);
                     property.initializer = Some(value);
                     self.field_init_class_bodies.pop();
                 }
@@ -1294,16 +1304,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                     Self::record_assignment(&mut p.symbols, hoisted_ref);
                                 }
 
-                                // JavaScriptCore would hoist it over the arguments of a generator or an async function.
-                                let hides_arguments = !p.will_use_renamer()
-                                    && p.load_name_from_ref(name.ref_) == ARGUMENTS_STR;
-
                                 // Only a renamer can give the "let" and the "var" different names.
                                 // Without one the function stays as it is, and the engine hoists it.
-                                if (kind != StmtsKind::SwitchStmt
-                                    || p.is_control_flow_dead
-                                    || hides_arguments
-                                    || (p.keeps_functions_in_blocks() && !p.is_strict_mode()))
+                                if (kind != StmtsKind::SwitchStmt || p.is_control_flow_dead)
                                     && (p.will_use_renamer() || hoisted_ref.is_none())
                                 {
                                     hoisted_start = Some(visited.len());

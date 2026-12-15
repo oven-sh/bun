@@ -360,23 +360,18 @@ test.skipIf(isDebug || isASAN)(
   },
 );
 
-test.concurrent("a function named arguments in a switch leaves the arguments object alone", async () => {
+test.concurrent("a function named arguments in a switch replaces the arguments object once it runs", async () => {
   using dir = tempDir("arguments-in-switch", {
     "index.cjs": `
-      function* generator(x) {
-        yield typeof arguments;
-        switch (x) { case 1: function arguments() {} yield typeof arguments; }
-      }
-      async function awaits(x) {
+      function f(x) {
         const before = typeof arguments;
-        await 0;
         switch (x) { case 1: function arguments() {} }
-        return before;
+        return [before, typeof arguments];
       }
-      module.exports = awaits(1).then(before => console.log(...generator(1), before));
+      module.exports = console.log(...f(1), ...f(2));
     `,
   });
   await using proc = Bun.spawn({ cmd: [bunExe(), "index.cjs"], env: bunEnv, cwd: String(dir), stderr: "pipe" });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "object function object\n", stderr: "", exitCode: 0 });
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "object function object object\n", stderr: "", exitCode: 0 });
 });

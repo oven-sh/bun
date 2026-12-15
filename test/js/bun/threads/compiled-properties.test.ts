@@ -59,6 +59,7 @@ describe.each([
     "publishedObjectGetsFieldFromOtherThread",
     "bothAddToClosure",
     "dictionaryGrows",
+    "siteReadsStorageOfSeveralStructures",
     "absentKeyAppearsAbove",
     "absentNameAppearsAbove",
     "setterAppearsAbove",
@@ -81,3 +82,25 @@ describe.each([
     expect(await run(executable, name)).toEqual({ stdout: name + "\n", stderr: "", exitCode: 0 });
   });
 });
+
+// A program of its own, in which the analysis can tell the two objects apart.
+test("a shared object and another of its structure are read under the same keys", async () => {
+  using dir = tempDir("threads-compiled-places", {
+    "main.mjs": `
+      const keys = ["a", "b", "absent", "toString"];
+      const shared = Object.fromEntries([["a", 1], ["b", 2]]);
+      const own = Object.fromEntries([["a", 1], ["b", 2]]);
+      const thread = new Thread(() => (shared[keys[1]] = 2));
+      let differences = 0;
+      for (let i = 0; i < 10_000; i++) {
+        const key = keys[(i >> 2) & 3];
+        if (shared[key] !== own[key]) differences++;
+      }
+      thread.join();
+      console.log(differences);`,
+  });
+  const executable = join(String(dir), isWindows ? "program.exe" : "program");
+  const built = await run(bunExe(), "compile", join(String(dir), "main.mjs"), "--outfile", executable);
+  expect(built).toMatchObject({ exitCode: 0 });
+  expect(await run(executable)).toEqual({ stdout: "0\n", stderr: "", exitCode: 0 });
+}, 120_000);

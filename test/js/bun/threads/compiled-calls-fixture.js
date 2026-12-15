@@ -1048,6 +1048,91 @@ const cases = {
       };
     }),
 
+  callThatOnlyCountsLetsGoOfList() {
+    const count = hidden(function () {
+      return arguments.length;
+    });
+    const ignore = hidden(() => 100);
+    const call = list => count(...list) + ignore.apply(null, list);
+    forEachOfMany(
+      () => range(100),
+      (list, ...counts) => check(`${counts}` === "200,200,100" && list.reverse()[0] === 0, counts),
+      call,
+      call,
+      list => list.reverse().length,
+    );
+  },
+
+  searchAmongConstantWordsLetsGoOfList() {
+    const [indexOf, includes] = hidden([[].indexOf, [].includes]);
+    const make = () => ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r"];
+    const search = list => [indexOf.call(list, "b"), indexOf.call(list, "q"), includes.call(list, "z")].join();
+    forEachOfMany(
+      make,
+      (list, ...found) => check(found.every(each => each === "1,16,false") && list.push("t") === 20, found),
+      search,
+      list => [search(list), list.push("s")][0],
+    );
+  },
+
+  truthOfElementsIsAskedWhileListIsConverted() {
+    const box = { list: [1] };
+    const convert = () => {
+      const list = (box.list = range(200).fill(1));
+      list[0] = 1.5;
+      list[1] = "text";
+    };
+    const ask = () => {
+      const kept = box.list.filter(Boolean);
+      check(kept.length === 1 || (kept.length === 200 && kept.slice(2).every(value => value === 1)), kept);
+      check(box.list.every(Boolean) && !box.list.map(Boolean).includes(false), "an element is false");
+    };
+    race(convert, ask, ask);
+  },
+
+  entriesThatAreTakenApartComeOnce() {
+    const drain = hidden(entries => {
+      let sum = 0;
+      for (const [key, value] of entries) sum += key === value ? key + 1 : NaN;
+      return sum;
+    });
+    inRounds(
+      () => new Map(range(500).entries()).entries(),
+      (_, sums) => check(sums[0] + sums[1] === 250 * 501, sums),
+      drain,
+      drain,
+    );
+  },
+
+  tableOfNumbersGrowsWhileItIsWalked() {
+    const fill = first => map => range(20).forEach(i => map.set(first + i, first + i));
+    forEachOfMany(
+      () => new Map(),
+      map => check(map.size === 40 && range(20).every(i => map.get(i) === i && map.has(i + 0.5)), map.size),
+      fill(0),
+      fill(0.5),
+      map => map.forEach((value, key) => check(value === key, key)),
+    );
+  },
+
+  storeThroughProxyWithoutTrapIsNotLost() {
+    "use strict";
+    const handler = {};
+    inRounds(
+      round => (round & 1 ? { storedThroughProxy: 0 } : JSON.parse('{"storedThroughProxy":0}')),
+      (object, [last, frozen]) => check(last === frozen && object.storedThroughProxy === last, [last, frozen]),
+      object => {
+        const proxy = opaque(new Proxy(object, handler));
+        let last = 0;
+        attempt(() => {
+          for (; last < 1000; last++) proxy.storedThroughProxy = last + 1;
+        });
+        return last;
+      },
+      object => Object.freeze(object).storedThroughProxy,
+    );
+  },
+
   consumerIsResumedByOtherThread() {
     const box = { resolve: undefined };
     const pending = round => {

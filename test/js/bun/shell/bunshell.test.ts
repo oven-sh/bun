@@ -552,54 +552,66 @@ describe("bunshell", () => {
   });
 
   describe.each([
-    ["a builtin", "cat"],
+    ["cat", "cat"],
     ["an external command", `${BUN} -e "process.stdin.pipe(process.stdout)"`],
   ])("redirect stdin of %s from a Response", (_, command) => {
     const cat = { raw: command };
-    const buffered = "Buffer it first, e.g. `< ${await response.blob()}`";
+    const thrown = (promise: Promise<unknown>) =>
+      promise.then(
+        () => undefined,
+        e => e,
+      );
 
     test("whose body has not arrived", async () => {
       const gate = Promise.withResolvers<void>();
       await using server = Bun.serve({
         port: 0,
-        async fetch() {
-          return new Response(async function* () {
+        fetch: () =>
+          new Response(async function* () {
             yield "first ";
             await gate.promise;
             yield "second";
-          });
-        },
+          }),
       });
       const response = await fetch(server.url);
-      const error = await $`${cat} < ${response}`
-        .env(bunEnv)
-        .quiet()
-        .then(
-          () => undefined,
-          e => e,
-        );
+      const output = $`${cat} < ${response} | cat`.env(bunEnv).text();
       gate.resolve();
-      expect(error?.message).toEndWith(buffered);
-      // The body is still there to read.
-      expect(await $`${cat} < ${await response.blob()}`.env(bunEnv).text()).toBe("first second");
+      expect(await output).toBe("first second");
+      expect(response.bodyUsed).toBe(true);
+    });
+
+    test("larger than a pipe's buffer", async () => {
+      const body = Buffer.alloc(3 * 1024 * 1024, "0123456789abcdef");
+      await using server = Bun.serve({ port: 0, fetch: () => new Response(body) });
+      const { stdout } = await $`${cat} < ${await fetch(server.url)}`.env(bunEnv).quiet();
+      expect(stdout.equals(body)).toBe(true);
     });
 
     test("over a stream, only if the command runs", async () => {
-      const response = new Response(new ReadableStream({ pull() {} }));
+      const response = new Response(
+        new ReadableStream({
+          async pull(controller) {
+            controller.enqueue("from a ");
+            await Bun.sleep(1);
+            controller.enqueue("stream\n");
+            controller.close();
+          },
+        }),
+      );
       expect(await $`echo start; false && ${cat} < ${response}; echo end`.env(bunEnv).nothrow().text()).toBe(
         "start\nend\n",
       );
-      const error = await $`${cat} < ${response}`
-        .env(bunEnv)
-        .quiet()
-        .then(
-          () => undefined,
-          e => e,
-        );
-      expect(error?.message).toEndWith(buffered);
+      expect(response.bodyUsed).toBe(false);
+      expect(await $`${cat} < ${response}`.env(bunEnv).text()).toBe("from a stream\n");
     });
 
-    test("whose body failed", async () => {
+    test("over a file", async () => {
+      const path = join(temp_dir, "response-body.txt");
+      await Bun.write(path, "from a file\n");
+      expect(await $`${cat} < ${new Response(Bun.file(path))}`.env(bunEnv).text()).toBe("from a file\n");
+    });
+
+    test("whose body failed before", async () => {
       await using server = Bun.serve({
         port: 0,
         fetch: () => new Response(new ReadableStream({ pull: () => new Promise(() => {}) })),
@@ -607,15 +619,66 @@ describe("bunshell", () => {
       const controller = new AbortController();
       const response = await fetch(server.url, { signal: controller.signal });
       controller.abort(new RangeError("the body failed"));
-      const error = await $`${cat} < ${response}`
-        .env(bunEnv)
-        .quiet()
-        .then(
-          () => undefined,
-          e => e,
-        );
-      expect(error).toBe(controller.signal.reason);
+      expect(await thrown($`${cat} < ${response}`.env(bunEnv).quiet())).toBe(controller.signal.reason);
     });
+
+    test("whose body fails halfway", async () => {
+      const reason = new RangeError("the body failed");
+      const response = new Response(
+        new ReadableStream({
+          async pull(controller) {
+            controller.enqueue("partial");
+            await Bun.sleep(1);
+            controller.error(reason);
+          },
+        }),
+      );
+      expect(await thrown($`${cat} < ${response}`.env(bunEnv).quiet())).toBe(reason);
+    });
+
+    test("whose body was used", async () => {
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.enqueue("once");
+          controller.close();
+        },
+      });
+      for (const response of [new Response("once"), new Response(stream)]) {
+        expect(await $`${cat} < ${response}`.env(bunEnv).text()).toBe("once");
+        const error = await thrown($`${cat} < ${response}`.env(bunEnv).quiet());
+        expect(error).toMatchObject({ code: "ERR_BODY_ALREADY_USED" });
+      }
+    });
+
+    test("that another command of the pipeline fails without", async () => {
+      const cancelled = Promise.withResolvers<void>();
+      const endless = new Response(
+        new ReadableStream({ pull: () => new Promise(() => {}), cancel: () => cancelled.resolve() }),
+      );
+      const used = new Response("used");
+      await used.text();
+      const error = await thrown($`${cat} < ${endless} | ${cat} < ${used}`.env(bunEnv).quiet());
+      expect(error).toMatchObject({ code: "ERR_BODY_ALREADY_USED" });
+      await cancelled.promise;
+    });
+  });
+
+  test.each([
+    ["does not read stdin", "echo true"],
+    ["stops reading early", `${BUN} -e "process.stdin.once('data', d => (console.log(d.length > 0), process.exit()))"`],
+  ])("a Response redirected to a command that %s is cancelled", async (_, command) => {
+    const cancelled = Promise.withResolvers<void>();
+    const response = new Response(
+      new ReadableStream({
+        async pull(controller) {
+          await Bun.sleep(1);
+          controller.enqueue(Buffer.alloc(64 * 1024, "x"));
+        },
+        cancel: () => cancelled.resolve(),
+      }),
+    );
+    expect(await $`${{ raw: command }} < ${response}`.env(bunEnv).text()).toBe("true\n");
+    await cancelled.promise;
   });
 
   // TODO This sometimes fails

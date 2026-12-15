@@ -997,16 +997,34 @@ impl Value {
         Ok(())
     }
 
-    /// Throws unless the bytes are at hand: a shell command takes the body without waiting, and would read nothing.
-    pub(crate) fn throw_if_unread_by_shell(&mut self, global: &JSGlobalObject) -> JsResult<()> {
+    /// For a process to read. `None` if the bytes are at hand, or if there are none. Throws if the body was used or failed.
+    pub(crate) fn stream_unless_at_hand(
+        &mut self,
+        cx: &jsc::JsThread<'_>,
+    ) -> JsResult<Option<ReadableStream>> {
         self.to_blob_if_possible();
+        let global = cx.global();
+        let used = |message: &str| {
+            Err(global
+                .err(jsc::ErrorCode::BODY_ALREADY_USED, format_args!("{message}"))
+                .throw())
+        };
         match self {
-            Value::Locked(_) => Err(global.throw(format_args!(
-                "Cannot redirect stdin from a Response whose body has not arrived. Buffer it first, e.g. `< ${{await response.blob()}}`"
-            ))),
-            Value::Error(err) => Err(global.throw_value(err.to_js(global))),
-            _ => Ok(()),
+            Value::Locked(_) => {}
+            Value::Used => return used("Body already used"),
+            Value::Error(err) => return Err(global.throw_value(err.to_js(global))),
+            _ => return Ok(None),
         }
+        let stream = self.to_readable_stream(cx)?;
+        let Some(stream) = ReadableStream::from_js(stream, global)? else {
+            return Err(
+                global.throw_invalid_arguments(format_args!("Failed to create ReadableStream"))
+            );
+        };
+        if stream.is_disturbed(global) || stream.is_locked(global) {
+            return used("ReadableStream has already been used");
+        }
+        Ok(Some(stream))
     }
 
     pub(crate) fn use_(&mut self) -> Blob {

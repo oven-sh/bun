@@ -12,8 +12,8 @@ import { $ } from "bun";
 
 const response = await fetch("https://example.com");
 
-// Use the body of a Response as stdin.
-await $`cat < ${await response.blob()} | wc -c`; // 1256
+// Use Response as stdin.
+await $`cat < ${response} | wc -c`; // 1256
 ```
 
 ---
@@ -176,7 +176,7 @@ You can redirect from these JavaScript objects:
 
 - `Buffer`, `Uint8Array`, `Uint16Array`, `Uint32Array`, `Int8Array`, `Int16Array`, `Int32Array`, `Float32Array`, `Float64Array`, `ArrayBuffer`, `SharedArrayBuffer` (reads from the underlying buffer)
 - `Bun.file(path)`, `Bun.file(fd)` (reads from the file)
-- `Response` (reads from the body, which has to be in memory: pass `await response.blob()` for a `fetch` or a stream)
+- `Response` (streams the body as it arrives. If the body fails, the command throws its error)
 
 ### Example: Redirect stdin -> file
 

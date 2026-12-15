@@ -21,6 +21,7 @@ use crate::shell::io::{InKind, OutKind};
 use crate::shell::io_reader::IOReader;
 use crate::shell::io_writer::{self, IOWriter};
 use crate::shell::states::cmd::{Cmd, CmdState, Exec, JsRedirect};
+use crate::shell::stdin_pipe::StdinPipe;
 use crate::shell::yield_::Yield;
 
 pub(crate) type Arg = Vec<u8>;
@@ -486,8 +487,17 @@ impl Builtin {
                     "Cannot redirect stdout/stderr to an immutable blob. Expected a file"
                 )));
             }
-            if redirect.stdin() {
-                body.throw_if_unread_by_shell(global)?;
+            let piped = match redirect.stdin() {
+                true => StdinPipe::open(interp, global, body, true)?,
+                false => None,
+            };
+            if let Some((pipe, stdin)) = piped {
+                interp.with_mut(|interp| {
+                    let reader = interp.init_exclusive_reader(stdin);
+                    Self::of_mut(interp, cmd).stdin = BuiltinInput::Fd(reader);
+                    interp.as_cmd_mut(cmd).stdin_pipe = Some(pipe);
+                });
+                return Ok(());
             }
             let blob = body.use_();
             if redirect.stdin() {

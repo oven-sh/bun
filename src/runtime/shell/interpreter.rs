@@ -56,6 +56,7 @@ use crate::shell::states::pipeline::Pipeline;
 use crate::shell::states::script::Script;
 use crate::shell::states::stmt::Stmt;
 use crate::shell::states::subshell::Subshell;
+use crate::shell::stdin_pipe::StdinPipe;
 use crate::shell::yield_::Yield;
 use crate::shell::{EnvStr, ShellErr, ast};
 
@@ -1250,20 +1251,37 @@ impl ShellInterpreter {
         if let Some(first) = self.take_failure() {
             *rejection = Some(first);
         }
-        self.with_mut(|interp| {
-            if interp.failed() {
-                for node in &interp.nodes {
-                    if let Node::Cmd(cmd) = node {
-                        cmd.kill_subprocess();
-                    }
-                }
+        let pipes: Vec<StdinPipe> = self.with_mut(|interp| {
+            if !interp.failed() {
+                return Vec::new();
             }
+            let cmds = interp.nodes.iter_mut().filter_map(|node| match node {
+                Node::Cmd(cmd) => Some(cmd),
+                _ => None,
+            });
+            cmds.filter_map(|cmd| {
+                cmd.kill_subprocess();
+                cmd.stdin_pipe.take()
+            })
+            .collect()
+        });
+        // Runs script, so outside the borrow.
+        pipes.iter().for_each(StdinPipe::cancel);
+        self.with_mut(|interp| {
             let parent = interp
                 .node(id)
                 .base()
                 .map_or(NodeId::INTERPRETER, |b| b.parent);
             interp.child_done(parent, id, 1)
         })
+    }
+
+    /// Throws if the piped body failed.
+    pub(crate) fn finish_stdin_pipe(&self, pipe: StdinPipe) -> crate::jsc::JsResult<()> {
+        match self.global_this_ref() {
+            Some(global) => pipe.finish(global),
+            None => Ok(()),
+        }
     }
 
     pub(crate) fn reject(&self, (global_this, reject, error): Rejection<'_>) {

@@ -4024,10 +4024,31 @@ pub fn statfs(path: &ZStr) -> Maybe<StatFS> {
     }
 }
 
-pub fn is_on_overlayfs(path: &ZStr) -> bool {
-    const OVERLAYFS_SUPER_MAGIC: u32 = 0x794c_7630;
-    cfg!(any(target_os = "linux", target_os = "android"))
-        && statfs(path).is_ok_and(|fs| fs.f_type as u32 == OVERLAYFS_SUPER_MAGIC)
+#[derive(Clone, Copy)]
+pub enum FileSystemType {
+    Ext,
+    Xfs,
+    Tmpfs,
+    Other,
+}
+
+impl FileSystemType {
+    #[cfg(target_os = "linux")]
+    pub fn of(path: &ZStr) -> FileSystemType {
+        // `libc` does not have it for musl.
+        const XFS_SUPER_MAGIC: libc::c_long = 0x5846_5342;
+        match statfs(path).map(|fs| fs.f_type as libc::c_long) {
+            Ok(libc::EXT4_SUPER_MAGIC) => FileSystemType::Ext,
+            Ok(XFS_SUPER_MAGIC) => FileSystemType::Xfs,
+            Ok(libc::TMPFS_MAGIC) => FileSystemType::Tmpfs,
+            _ => FileSystemType::Other,
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn of(_: &ZStr) -> FileSystemType {
+        FileSystemType::Other
+    }
 }
 
 /// `bun.timespec` — re-exported from `bun_core` so `PosixStat.rs` can spell

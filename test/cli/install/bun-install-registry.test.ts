@@ -15152,7 +15152,8 @@ describe("manifest conditional requests", () => {
       // The second name keeps the inode from being reused.
       linkSync(path, join(packageDir, "first.npm"));
       const inode = (path: string) => statSync(path, { bigint: true }).ino;
-      const isOnOverlayfs = isLinux && statfsSync(cacheDir).type === 0x794c7630;
+      const [ext, xfs, tmpfs] = [0xef53, 0x58465342, 0x01021994];
+      const editsInPlace = isLinux && [ext, xfs, tmpfs].includes(statfsSync(cacheDir).type);
 
       served.cacheControl = "max-age=300";
       await install("1.0.0");
@@ -15160,7 +15161,7 @@ describe("manifest conditional requests", () => {
       expect({
         statuses: requests.map(request => request.status),
         outcome: inode(path) === inode(join(packageDir, "first.npm")) ? "kept" : "replaced",
-      }).toStrictEqual({ statuses: [200, 304], outcome: isOnOverlayfs ? "replaced" : outcome });
+      }).toStrictEqual({ statuses: [200, 304], outcome: editsInPlace ? outcome : "replaced" });
     },
   );
 

@@ -7,8 +7,10 @@ use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{JSValue, bun_string_jsc};
 use bun_paths::Path;
 use bun_resolver::StandaloneModuleGraph as _;
+use bun_resolver::compiled_program::{FILE_IN_PLACE_OF_EXECUTABLE, ProgramFileStart};
 use bun_sys::UV_E;
 
+use crate::cli::run_compiled::PROGRAM_FILE_FLAG;
 use crate::generated_bindgen::node_util_binding::{ForkInExecutable, UVError};
 use crate::node::types::Encoding;
 use bun_dotenv::env_loader as envloader;
@@ -78,9 +80,6 @@ pub(crate) fn module_to_fork_in_executable(
     cwd: Option<&[u8]>,
     has_be_bun: bool,
 ) -> Option<ForkInExecutable> {
-    use crate::cli::run_compiled::PROGRAM_FILE_FLAG;
-    use bun_resolver::compiled_program::{FILE_IN_PLACE_OF_EXECUTABLE, ProgramFileStart};
-
     const FILE_AS_BUN: ForkInExecutable = ForkInExecutable {
         own_module: None,
         needs_be_bun: true,

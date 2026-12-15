@@ -13,12 +13,15 @@ export const enobufsErrorCode = b.fn({ returns: b.i32 });
 export const ecanceledErrorCode = b.value({ returns: b.i32 });
 export const uvTranslateSysError = b.fn({ args: { errno: b.f64 }, returns: b.i32 });
 
-export const ForkInExecutable = b.dictionary({
-  /** The arguments that start a module of the program's own, in the place of `execArgv` and the path. */
-  ownModule: b.array(b.string).optional,
-  /** Whether the child needs BUN_BE_BUN=1. */
-  needsBeBun: b.bool,
-});
+export const ForkInExecutable = b.dictionary(
+  {
+    /** The arguments that start a module of the program's own, in the place of `execArgv` and the path. */
+    ownModule: b.array(b.string).optional,
+    /** Whether the child needs BUN_BE_BUN=1. */
+    needsBeBun: b.bool,
+  },
+  { nullPrototype: true },
+);
 /** How fork() of `path` in `cwd` starts `process.execPath`. `undefined`: as Node.js does. */
 export const moduleToForkInExecutable = b.fn({
   args: { path: b.string.utf8, cwd: b.string.utf8.optional, hasBeBun: b.bool },

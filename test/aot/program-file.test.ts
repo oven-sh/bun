@@ -10,6 +10,7 @@ import {
   readFileSync,
   realpathSync,
   renameSync,
+  rmSync,
   statSync,
   symlinkSync,
   truncateSync,
@@ -107,6 +108,10 @@ describe.skipIf(!without("hardened build")).concurrent("a program file", () => {
     "text.txt": "hello world\n",
     "host.js": `console.log("host");\n`,
     "guest.js": `console.log("guest");\n`,
+    "polluted.js": `Object.prototype.ownModule = ["--version"];
+const { BUN_BE_BUN, ...env } = process.env;
+require("node:child_process").fork("./guest.js", { env });
+`,
     "script.js": `const nested = Bun.spawnSync([process.execPath, "--aot-program-file", "app.aot", "fork", "./forked.ts", "{}"]);
 process.send("script:" + process.env.BUN_BE_BUN + ":" + nested.stdout.toString().trim(), () => process.disconnect());
 `,
@@ -185,6 +190,7 @@ process.send("script:" + process.env.BUN_BE_BUN + ":" + nested.stdout.toString()
     expect(await start("./forked.ts", {})).toEqual(ran("host\n"));
     expect(await start("./forked.ts", { BUN_BE_BUN: "1" })).toEqual(ran("forked:again,child 0\n"));
     expect(await start("./script.js", { BUN_BE_BUN: "1" })).toEqual(ran("script:1:forked:again,child 0 0\n"));
+    expect(await spawned([host, "polluted.js"], folder, { ...env, BUN_BE_BUN: "1" })).toEqual(ran("guest\n"));
     if (isWindows) return;
     const compile = [host, "compile", "--no-compile-runtime", "./guest.js", "--outfile", "by-host/guest.aot"];
     const result = await slot(() => spawned(compile, folder, { ...env, BUN_BE_BUN: "1" }));
@@ -268,6 +274,7 @@ process.send("script:" + process.env.BUN_BE_BUN + ":" + nested.stdout.toString()
     ["moved-over", path => renameSync(join(folder, copyOfApp("moved")), path), false],
   ];
   if (isLinux) changes.push(["copied-over", copyOverItselfWithItsTimes, true]);
+  // The check is not in the Bun for Windows, and in a Bun built with AddressSanitizer its handler answers, not Bun's.
   test.skipIf(isWindows || isASAN).each(changes)(
     "says so where a crash follows a write to it: %s",
     async (name, change, isBlamed) => {
@@ -438,6 +445,7 @@ describe.skipIf(!without("hardened build")).concurrent("--no-compile-runtime", (
     expect(await spawned([bunExe(), "--aot-program-file", "bun"], folder, env)).toEqual(ran("small\n"));
   });
 
+  // The unwind row is x64's, and AddressSanitizer reports a fault before Bun does.
   test.skipIf(!isWindows || isArm64 || isASAN)("reports a fault in a DLL under compiled code", async () => {
     using dir = tempDir("program-file-fault", {
       "app.ts": `import { dlopen } from "bun:ffi";
@@ -467,6 +475,22 @@ console.log(fill(0xe8));
     built(await build(folder, "compile", "--no-compile-runtime", entryPoint, "--outfile", "serve"));
     expect(readdirSync(folder).sort()).toEqual(["main.ts", "node_modules", "serve", "serve.ts"]);
     expect(await spawned([bunExe(), "--aot-program-file", "serve"], folder, env)).toEqual(ran("small\n"));
+  });
+
+  test("forks one of its modules with { cwd: __dirname } where that folder no longer has the file", async () => {
+    using dir = tempDir("program-file-dirname", {
+      "src/app.cjs": `const child = require("node:child_process").fork("./kid.cjs", [], { cwd: __dirname });
+child.on("exit", code => console.log("exit", code));
+`,
+      "src/kid.cjs": `console.log("kid");\nprocess.disconnect();\n`,
+    });
+    const [source, folder] = [join(String(dir), "src"), join(String(dir), "out")];
+    built(await build(source, "compile", "--no-compile-runtime", "app.cjs", "kid.cjs", "--outfile", "../out/app.aot"));
+    rmSync(join(source, "kid.cjs"));
+    for (const more of [{}, { BUN_BE_BUN: "1" }]) {
+      const result = await spawned([bunExe(), "--aot-program-file", "app.aot"], folder, { ...env, ...more });
+      expect(result).toEqual(ran("kid\nexit 0\n"));
+    }
   });
 
   test("does not send a program to process.execPath for its files", async () => {

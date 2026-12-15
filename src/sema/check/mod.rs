@@ -404,7 +404,7 @@ pub struct Program<'s> {
     cycles_met: Guarded<Vec<(FileId, u64)>>,
     /// By a file: its aliases for which `Checker::module_with_exports_to_resolve` is some module, and that module. Sorted.
     aliases_with_exports_to_resolve:
-        crate::util::ShardedMap<FileId, Box<[(crate::bind::SymbolId, Sym)]>>,
+        crate::util::ShardedMap<FileId, Box<[(crate::bind::SymbolId, Sym)]>, &'s Session>,
     /// The unions that the check of a file has awaited and that have a member which can't be awaited: the rank of the first
     /// such file. See `Checker::was_union_awaited`.
     unions_awaited: Guarded<FxHashMap<TypeId, u32>>,
@@ -925,7 +925,7 @@ impl<'s> Program<'s> {
             infers_ahead: Default::default(),
             files_reporting_once: Default::default(),
             cycles_met: Default::default(),
-            aliases_with_exports_to_resolve: Default::default(),
+            aliases_with_exports_to_resolve: crate::util::ShardedMap::new_in(session),
             unions_awaited: Default::default(),
             orders_clones_as_created: Default::default(),
             generators_compared: Default::default(),
@@ -1062,7 +1062,7 @@ impl<'s> Program<'s> {
         *self.files_that_share_errors.get_mut() = Default::default();
         *self.files_reporting_once.get_mut() = Default::default();
         *self.cycles_met.get_mut() = Vec::new();
-        self.aliases_with_exports_to_resolve = Default::default();
+        self.aliases_with_exports_to_resolve = crate::util::ShardedMap::new_in(session);
         *self.unions_awaited.get_mut() = FxHashMap::default();
         *self.generators_compared.get_mut() = FxHashMap::default();
         *self.nodes_deferred_by_later_files.get_mut() = FxHashMap::default();

@@ -355,7 +355,7 @@ static const char* dlerror()
 #if OS(WINDOWS)
 inline const char* sqlite3_lib_path = "sqlite3.dll";
 #elif OS(DARWIN)
-inline const char* sqlite3_lib_path = "libsqlite3.dylib";
+inline const char* sqlite3_lib_path = "/usr/lib/libsqlite3.dylib";
 #else
 inline const char* sqlite3_lib_path = "libsqlite3.so.0";
 #endif

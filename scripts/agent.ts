@@ -789,32 +789,39 @@ const agentPlistPath = "/Library/LaunchDaemons/buildkite-agent.plist";
  * the account its service runs as.
  */
 export function nightlyPlist(homePath: string, runAsUser: string): string {
-  const agent = `'[b]uildkite-agent start'`;
+  const agentCommand = `'[b]uildkite-agent start'`;
   // Longer than any timeout_in_minutes of a step that runs on a Mac (.buildkite/ci.ts).
   const drainSeconds = 65 * 60;
   const script = [
     `PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`,
     `BASE_PREFIX=$([ "$(uname -m)" = "arm64" ] && echo "/opt/homebrew" || echo "/usr/local")`,
+    // Every host has this schedule, and a lane must not lose all of its hosts
+    // at once: each host starts at a second of its own within the hour.
+    `offset=$(hostname | cksum | cut -d " " -f 1)`,
+    `sleep $((offset % 3600))`,
     // Neither the wipe nor the reboot may happen under a job, so the agent goes
     // first. launchd would signal the service's process, which is node running
     // this file and does not pass signals on, so the script signals the agent
-    // itself: on its first SIGTERM it takes no new job, finishes the one it
-    // runs, and exits 0, which the service's KeepAlive does not start again. A
-    // second one cancels the job, so it is sent once. The `[b]` keeps the
-    // pattern from matching this script's own command line.
-    `if pkill -TERM -f ${agent}; then`,
+    // itself: on its first SIGTERM it takes no new job and finishes the one it
+    // runs. A second one cancels the job, so it is sent once. The script waits
+    // for that process. After an exit with 0 launchd leaves the service stopped
+    // (KeepAlive). After any other exit it starts an agent again, which is
+    // stopped below. The `[b]` keeps the pattern from matching this script's
+    // own command line.
+    `agent=$(pgrep -f ${agentCommand})`,
+    `if [ -n "$agent" ] && kill -TERM $agent; then`,
     `  sleep 2`,
     `  waited=2`,
-    `  while pgrep -f ${agent} >/dev/null && [ $waited -lt ${drainSeconds} ]; do`,
+    `  while kill -0 $agent 2>/dev/null && [ $waited -lt ${drainSeconds} ]; do`,
     `    sleep 10`,
     `    waited=$((waited + 10))`,
     `  done`,
     `fi`,
     // With its service unloaded, nothing starts an agent again. One that is
-    // still there did not stop in time: SIGQUIT makes it cancel its job as
-    // `agent_stop`, which .buildkite/ci.ts retries, and exit.
+    // there now did not stop in time, or launchd started it: SIGQUIT makes it
+    // cancel its job as `agent_stop`, which .buildkite/ci.ts retries, and exit.
     `launchctl bootout system/buildkite-agent`,
-    `if pkill -QUIT -f ${agent}; then`,
+    `if pkill -QUIT -f ${agentCommand}; then`,
     `  waited=0`,
     `  while pgrep -x buildkite-agent >/dev/null && [ $waited -lt 60 ]; do`,
     `    sleep 5`,

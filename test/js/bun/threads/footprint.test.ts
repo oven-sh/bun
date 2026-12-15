@@ -138,6 +138,37 @@ describe.skipIf(!isLinux || process.arch !== "x64" || isASAN || isDebug)("reside
     testLimits(() => [executable()], { "has done nothing": 520, "has worked": 750 });
   });
 
+  test("a compiled program keeps no list of the constructors of dead node:vm contexts", async () => {
+    // Such a list would be one block of 1.2 MB.
+    using dir = tempDir("threads-footprint-contexts", {
+      "main.js": `
+        import { heapStats } from "bun:jsc";
+        import assert from "node:assert";
+        import vm from "node:vm";
+        function largeBlocks() {
+          Bun.gc(true);
+          const { pages } = heapStats({ dump: true }).mimallocDump.heaps.find(heap => heap.seq === 0);
+          return pages.map(page => page.block_size).filter(size => size > 600_000);
+        }
+        const readGlobals = new vm.Script("for (const name of Object.getOwnPropertyNames(globalThis)) globalThis[name];");
+        function useContexts(length) {
+          for (const context of Array.from({ length }, () => vm.createContext({}))) readGlobals.runInContext(context);
+        }
+        new Thread(() => {}).join();
+        useContexts(1);
+        const before = largeBlocks();
+        useContexts(1000);
+        for (let now, deadline = performance.now() + 10_000; (now = largeBlocks()).length > before.length; ) {
+          assert(performance.now() < deadline, \`[\${before}] became [\${now}]\`);
+          await Bun.sleep(20);
+        }
+        console.log("ok");`,
+    });
+    const [source, executable] = ["main.js", "main"].map(name => join(String(dir), name));
+    expect(await run(bunExe(), "compile", source, "--outfile", executable)).toMatchObject({ exitCode: 0 });
+    expect(await run(executable)).toEqual(ok);
+  }, 120_000);
+
   describe("the table of lookups of a compiled thread", () => {
     let dir: ReturnType<typeof tempDir>;
     const executable = () => join(String(dir), "lookups");

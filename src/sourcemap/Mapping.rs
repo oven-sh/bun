@@ -114,23 +114,12 @@ pub struct List {
 
 impl List {
     fn ensure_with_names(&mut self) -> Result<(), bun_alloc::AllocError> {
-        if matches!(self.r#impl, ListValue::WithNames(_)) {
+        let ListValue::WithoutNames(without_names) = &self.r#impl else {
             return Ok(());
-        }
-
-        // Move the without_names list out, build the with_names list, then
-        // assign back (satisfies the borrow checker). The old list drops at
-        // end of scope.
-        let ListValue::WithoutNames(without_names) = core::mem::replace(
-            &mut self.r#impl,
-            ListValue::WithNames(MultiArrayList::default()),
-        ) else {
-            unreachable!()
         };
 
         let mut with_names: MultiArrayList<Mapping> = MultiArrayList::default();
         with_names.ensure_total_capacity(without_names.len())?;
-        // `without_names` drops at end of scope (was `defer without_names.deinit(allocator)`).
 
         // MultiArrayList has no
         // public `set_len`; rebuild element-wise (capacity already reserved, so no
@@ -240,10 +229,7 @@ impl List {
     // own their storage and free on Drop.
 
     pub fn get_name(&self, index: i32) -> Option<&[u8]> {
-        if index < 0 {
-            return None;
-        }
-        let i = usize::try_from(index).expect("int cast");
+        let i = usize::try_from(index).ok()?;
 
         if i >= self.names.len() {
             return None;

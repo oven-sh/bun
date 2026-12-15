@@ -139,8 +139,7 @@ pub fn format(
     // replaces each script.
     if range.start > first || range.end < original.len() {
         out.extend_from_slice(&original[..first]);
-        let line_ending = options.line_ending.resolve(original);
-        write_with_line_ending(&normalized, line_ending.as_bytes(), out);
+        write_with_line_ending(&normalized, options.line_ending.resolve(original), out);
         return Ok(());
     }
     let host = FormatOptions {

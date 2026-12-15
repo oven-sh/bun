@@ -606,7 +606,7 @@ Under `bun test --aot`, threads share the loading of these cycles if any file of
 In such a run, a `require()` that never runs is enough to make a cycle. When several threads load modules that depend on one at the same time:
 
 - The code after `await import()` can continue on another importer's thread, and the imported modules can run there. That includes the main thread's code.
-- If one importer calls `join()` on another before its own import has settled, the other's import can get stuck. It rejects with the `Deadlock` error once every thread is blocked. While any other thread is running or has a timer, it hangs without an error. `asyncJoin()` avoids this.
+- If one importer calls `join()` on another before its own import has settled, the other's import can get stuck. It rejects with the `Deadlock` error once every thread is blocked. While any other thread is running or has a timer, it hangs without an error. `asyncJoin()` avoids this. An import of a file from disk, an `import.defer()` or an `import.source()` can get stuck this way even without a cycle.
 - A `require()` can throw `require() async module`, a module can run before one that it imports has finished, a CommonJS file can get two namespace objects, and a package from disk that throws can run twice.
 - If the threads start while a test file's own imports are still loading, those can run on another thread, or the run can hang without an error, even with `asyncJoin()`.
 - Once the main thread has imported code from disk, a thread's `import()` can spin forever while the main thread has such an import pending.

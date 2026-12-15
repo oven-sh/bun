@@ -1030,6 +1030,7 @@ static void overrideModuleExport(JSC::JSGlobalObject* globalObject, JSC::JSModul
     RETURN_IF_EXCEPTION(scope, );
     if (variable.environment && variable.localName == vm.propertyNames->starSourcePrivateName) {
         ASSERT(value);
+        JSC::publicationFence();
         variable.environment->variableAt(variable.offset).set(vm, variable.environment, value);
         return;
     }

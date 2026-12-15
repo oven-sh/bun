@@ -332,6 +332,38 @@ function exemptFromOwnerCheck(object: object): void {
   WeakMapPrototypeSet.$call(objectsOfEveryThread, object, true);
 }
 
+const methodsThatCheckOwner = new SafeWeakMap<object, true>();
+
+/** What a program puts in its place may work on any thread. */
+function markAsCheckingOwner(method: object): void {
+  WeakMapPrototypeSet.$call(methodsThatCheckOwner, method, true);
+}
+
+function checksOwner(method: object): boolean {
+  return WeakMapPrototypeHas.$call(methodsThatCheckOwner, method);
+}
+
+/** Throws if the first chunk would be refused, which happens in an event, where nothing can catch it. */
+function checkDestination(stream: any): void {
+  if (!stream || !refusesThisThread(stream) || !checksOwner(stream.write)) return;
+  // The sink of a tty.WriteStream for one of these is shared.
+  if (stream.fd !== 1 && stream.fd !== 2) checkOwner(stream, "A stream");
+}
+
+function checkSource(stream: any): void {
+  if (stream && refusesThisThread(stream) && checksOwner(stream.pipe) && checksOwner(stream[Symbol.asyncIterator]))
+    checkOwner(stream, "A stream");
+}
+
+function checkPipeline(streams: unknown[]): void {
+  for (let i = 1; i < streams.length; i++) {
+    const stream = streams[i];
+    checkSource(streams[i - 1]);
+    if ($inheritsWritableStream(stream) || $inheritsTransformStream(stream)) checkOwner(stream, "A stream");
+    else checkDestination(stream);
+  }
+}
+
 const threadsInListen = new SafeWeakMap<object, object | undefined>();
 
 /** listen() finds that a server has no socket long before it stores one, and runs the program's code in between. */
@@ -452,6 +484,9 @@ export default {
   failsForSecureContext,
   checkContextsOfServerNames,
   exemptFromOwnerCheck,
+  markAsCheckingOwner,
+  checkDestination,
+  checkPipeline,
   guardListen,
   isThreadEnding,
   cutOff,

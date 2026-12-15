@@ -3097,5 +3097,7 @@ function lazyMinimatch(): MinimatchModule {
   exports.minimatch.unescape = unescape_js_1.unescape;
 
   // --- end vendored minimatch ---
+  // Each copy has a GLOBSTAR of its own.
+  if (USES_THREADS) return require("internal/threads").exclusively(() => (_minimatch ??= module.exports));
   return (_minimatch = module.exports);
 }

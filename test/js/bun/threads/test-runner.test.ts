@@ -397,3 +397,15 @@ test.concurrent.each(
 )("an uncaught error of a thread fails the test that has joined it: %s", (_, callback) =>
   expectOnlyItsTestToFail(callback),
 );
+
+test.concurrent.each([
+  `fetch: fail`,
+  `fetch: fail, development: true`,
+  `routes: { "/": () => turn().then(fail) }`,
+  `fetch: fail, error: fail`,
+])("an error of a thread's server fails the test: %s", options =>
+  expectOnlyItsTestToFail(`() => new Thread(async () => {
+    using server = Bun.serve({ port: 0, development: false, ${options} });
+    await (await fetch(server.url)).text();
+  }).join()`),
+);

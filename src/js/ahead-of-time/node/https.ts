@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/https.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 67296388642fc4d45d919c17d2b947bd20b047587f12b6fd2a59ee026ffa6eba.
+// Written against that file with the SHA-256 6239a40b44210388881b935fcff9c81120c8033c47664a10439adfaff34b3fb8.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:https"
@@ -626,7 +626,7 @@ const { shouldUseEnvProxy } = require("node:_http_agent");
 // https://github.com/nodejs/node/blob/v26.3.0/lib/https.js#L82-L97
 function Server(options, requestListener): void {
   if (!(this instanceof Server)) return new Server(options, requestListener) as any;
-  if (!serverClassLinked) linkServerClass();
+  if (USES_THREADS || !serverClassLinked) linkServerClass();
   if (typeof options === "function") {
     requestListener = options;
     options = {};
@@ -665,10 +665,13 @@ Server.prototype[isTlsSymbol] = true;
 
 let serverClassLinked = false;
 function linkServerClass() {
+  // A plain flag does not publish the links to another thread.
+  if (USES_THREADS && require("internal/threads").exclusively(() => serverClassLinked)) return;
   const TLSServer = require("node:tls").Server;
   ObjectSetPrototypeOf(Server.prototype, TLSServer.prototype);
   ObjectSetPrototypeOf(Server, TLSServer);
-  serverClassLinked = true;
+  if (USES_THREADS) require("internal/threads").exclusively(() => (serverClassLinked = true));
+  else serverClassLinked = true;
 }
 
 // Replaces the accessor with a data property. On a frozen `exports` defineProperty returns false and the accessor stays.
@@ -720,7 +723,7 @@ var https = {
     proxyEnv: shouldUseEnvProxy() ? process.env : undefined,
   }),
   get Server() {
-    if (!serverClassLinked) linkServerClass();
+    if (USES_THREADS || !serverClassLinked) linkServerClass();
     return materializeServerExport(Server);
   },
   set Server(value) {

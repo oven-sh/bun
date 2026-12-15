@@ -280,6 +280,8 @@ pub(crate) fn release_empty_pools(vm: &VirtualMachine) {
         release_pages_if_empty(&vm.transpiler_store.store);
         release_pages_if_empty(&runtime_state().body_value_pool);
     }
+    drop(vm.text_format_arena.take());
+    crate::node::node_zlib_binding::SpareCodecMemory::free();
     #[cfg(not(windows))]
     seats::close_idle_loops(vm);
 }

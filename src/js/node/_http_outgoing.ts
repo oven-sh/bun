@@ -949,6 +949,7 @@ OutgoingMessage.prototype.write = function write(chunk, encoding, callback) {
   if (!ret) this[kNeedDrain] = true;
   return ret;
 };
+if (USES_THREADS) require("internal/threads").markAsCheckingOwner(OutgoingMessage.prototype.write);
 
 function onError(msg, err, callback) {
   if (msg.destroyed) {

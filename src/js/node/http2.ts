@@ -1254,6 +1254,7 @@ class Http2ServerResponse extends Stream {
     return this.writeInformation(HTTP_STATUS_EARLY_HINTS, headers);
   }
 }
+if (USES_THREADS) require("internal/threads").markAsCheckingOwner(Http2ServerResponse.prototype.write);
 
 function onServerStream(Http2ServerRequest, Http2ServerResponse, stream, headers, flags, rawHeaders) {
   const server = this;
@@ -3099,6 +3100,7 @@ class Http2Stream extends (Duplex as Http2StreamBase) {
     }
   }
 }
+if (USES_THREADS) require("internal/threads").markAsCheckingOwner(Http2Stream.prototype.write);
 class ClientHttp2Stream extends Http2Stream {
   declare authority: string | undefined;
   headersSent = true;

@@ -28,6 +28,14 @@ function createSinkOfConsole(): any {
   return { write, flush() {} };
 }
 
+/** Not with process.emitWarning(): no tick runs during an exit, and a listener may use the same stream. */
+function warnOfDroppedMessage(): void {
+  // --no-warnings leaves out the default listener.
+  if (process.listenerCount("warning") === 0 || require("internal/threads").hasWarned("Console")) return;
+  const written = writeError("Warning: A Console dropped a message because its stream belongs to another thread\n");
+  if (typeof written !== "number") written.$then(undefined, () => {});
+}
+
 /**
  * The stream of a node:worker_threads Worker writes to a MessagePort, so its threads hand it their chunks.
  * During an exit the Worker may never get to them. Then a thread reads what is unsent and sends it ahead.
@@ -225,4 +233,4 @@ function createStreamOfWorker(
   return stream;
 }
 
-export default { writeForConsole, createSink, createSinkOfConsole, createStreamOfWorker };
+export default { writeForConsole, createSink, createSinkOfConsole, warnOfDroppedMessage, createStreamOfWorker };

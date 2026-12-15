@@ -81,6 +81,49 @@ describe.skipIf(!isLinux || process.arch !== "x64" || isASAN || isDebug)("reside
     60_000,
   );
 
+  test.concurrent.each([
+    ["zstd", "zlib.zstdCompressSync(text)"],
+    ["Brotli", "zlib.brotliCompressSync(text, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 2 } })"],
+    ["YAML", "{ for (let i = 0; i < 1000; i++) Bun.YAML.parse(list); return Bun.YAML.parse(list); }"],
+  ])(
+    "an idle thread gives back what %s keeps for the next call",
+    async (_, use) => {
+      // Each keeps about 900 KB.
+      const script = `
+        const assert = require("node:assert"), fs = require("node:fs"), zlib = require("node:zlib");
+        const residentKB = () => parseInt(fs.readFileSync("/proc/self/smaps_rollup", "utf8").split("Anonymous:")[1]);
+        const text = Buffer.from(Array.from({ length: 20000 }, (_, i) => i * 7919).join());
+        const list = "[" + [..."abcdefghijklmnopqrst"] + "]", use = () => ${use};
+        const expected = use(), count = 8, state = { done: 0, step: 0 };
+        const threads = Array.from({ length: count }, () => new Thread(() => {
+          for (const step of [0, 1]) {
+            Atomics.add(state, "done", 1);
+            Atomics.notify(state, "done");
+            while (Atomics.load(state, "step") === step) Atomics.wait(state, "step", step);
+            assert(Bun.deepEquals(use(), expected));
+          }
+        }));
+        const goOn = () => (Atomics.add(state, "step", 1), Atomics.notify(state, "step"));
+        const waitFor = all => { for (let done; (done = Atomics.load(state, "done")) < all; ) Atomics.wait(state, "done", done); };
+        waitFor(count);
+        Bun.gc(true);
+        const before = residentKB(), deadline = performance.now() + 20_000;
+        goOn();
+        waitFor(2 * count);
+        for (let each, round = 0; (each = (residentKB() - before) / count) > 350; round++) {
+          assert(performance.now() < deadline, each + " KB for each thread");
+          if (round % 10 === 0) Bun.gc(true);
+          await Bun.sleep(20);
+        }
+        goOn();
+        for (const thread of threads) thread.join();
+        console.log("ok");
+      `;
+      expect(await run(bunExe(), "--useJSThreads", "-e", script)).toEqual(ok);
+    },
+    60_000,
+  );
+
   describe("bun compile", () => {
     let dir: ReturnType<typeof tempDir>;
     const executable = () => join(String(dir), "footprint");
@@ -93,6 +136,55 @@ describe.skipIf(!isLinux || process.arch !== "x64" || isASAN || isDebug)("reside
     afterAll(() => dir[Symbol.dispose]());
 
     testLimits(() => [executable()], { "has done nothing": 520, "has worked": 750 });
+  });
+
+  test("a compiled program keeps no list of the constructors of dead node:vm contexts", async () => {
+    // Such a list would be one block of 1.2 MB.
+    using dir = tempDir("threads-footprint-contexts", {
+      "main.js": `
+        import { heapStats } from "bun:jsc";
+        import assert from "node:assert";
+        import vm from "node:vm";
+        function largeBlocks() {
+          Bun.gc(true);
+          const { pages } = heapStats({ dump: true }).mimallocDump.heaps.find(heap => heap.seq === 0);
+          return pages.map(page => page.block_size).filter(size => size > 600_000);
+        }
+        const readGlobals = new vm.Script("for (const name of Object.getOwnPropertyNames(globalThis)) globalThis[name];");
+        function useContexts(length) {
+          for (const context of Array.from({ length }, () => vm.createContext({}))) readGlobals.runInContext(context);
+        }
+        new Thread(() => {}).join();
+        useContexts(1);
+        const before = largeBlocks();
+        useContexts(1000);
+        for (let now, deadline = performance.now() + 10_000; (now = largeBlocks()).length > before.length; ) {
+          assert(performance.now() < deadline, \`[\${before}] became [\${now}]\`);
+          await Bun.sleep(20);
+        }
+        console.log("ok");`,
+    });
+    const [source, executable] = ["main.js", "main"].map(name => join(String(dir), name));
+    expect(await run(bunExe(), "compile", source, "--outfile", executable)).toMatchObject({ exitCode: 0 });
+    expect(await run(executable)).toEqual(ok);
+  }, 120_000);
+
+  describe("the table of lookups of a compiled thread", () => {
+    let dir: ReturnType<typeof tempDir>;
+    const executable = () => join(String(dir), "lookups");
+
+    beforeAll(async () => {
+      dir = tempDir("threads-footprint-lookups", {});
+      const source = join(import.meta.dir, "footprint-lookups-fixture.js");
+      expect(await run(bunExe(), "compile", source, "--outfile", executable())).toMatchObject({ exitCode: 0 });
+    }, 120_000);
+
+    afterAll(() => dir[Symbol.dispose]());
+
+    test.concurrent.each([
+      ["does not grow for rare conflicts", "busy", 2800],
+      ["is given back when the thread is idle", "idle", 1800],
+    ])("%s", async (_, mode, limit) => expect(await run(executable(), mode, String(limit))).toEqual(ok), 60_000);
   });
 });
 

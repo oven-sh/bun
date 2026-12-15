@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/fs/streams.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 f8dff656f78a3cdeb6c0cb063a9c625f6f8358878b45aba6cd1f2471274a1a8e.
+// Written against that file with the SHA-256 b6605bf4aa50d57a67111d1fb224669118e492b325139330b59cc224525b5255.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // fs.ReadStream and fs.WriteStream are lazily loaded to avoid importing 'node:stream' until required
@@ -948,6 +948,7 @@ function writeFast(
     return result;
   }
 }
+if (USES_THREADS) require("internal/threads").markAsCheckingOwner(writeFast);
 
 writeStreamPrototype._writev = function (this: $Node.WriteStream, data: $Node.ChunkToWrite[], cb: ErrorCallback) {
   const len = data.length;

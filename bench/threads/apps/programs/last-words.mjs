@@ -13,7 +13,7 @@ const key = fs.readFileSync("key.pem"),
   hostname = "127.0.0.1";
 let got = 0,
   data;
-const st = { port: 0, sink: null };
+const st = { port: 0 };
 const slow = s => {
   s.pause();
   setTimeout(() => s.on("data", d => (got += d.length)).resume(), 40);
@@ -84,7 +84,7 @@ const senders = {
     Bun.write(file, data);
   },
   fSink() {
-    (st.sink = Bun.file(file).writer()).write(data);
+    Bun.file(file).writer().write(data);
   },
   fStream() {
     fs.createWriteStream(file).end(data);

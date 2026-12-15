@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/http2.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 8571382f5c1da3b85dd5bdccd52b8348e604cb0b1f8b8a4a167cb608fe9e134e.
+// Written against that file with the SHA-256 ee4d06ee1b560daaf51cc6553362822f1fa96f4edfe30425b8c2c1bebc694f2e.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:http2"
@@ -1275,6 +1275,7 @@ class Http2ServerResponse extends Stream {
     return this.writeInformation(HTTP_STATUS_EARLY_HINTS, headers);
   }
 }
+if (USES_THREADS) require("internal/threads").markAsCheckingOwner(Http2ServerResponse.prototype.write);
 
 type RequestHandler = (request: Http2ServerRequest, response: Http2ServerResponse) => void;
 type Http2ServerRequestClass = typeof Http2ServerRequest;
@@ -3164,6 +3165,7 @@ class Http2Stream extends (Duplex as $Node.DuplexConstructor) {
     }
   }
 }
+if (USES_THREADS) require("internal/threads").markAsCheckingOwner(Http2Stream.prototype.write);
 
 // Not a member of the class body: the compiler does not know this name there, and gives up on the fields of every stream.
 const captureRejectionSymbol: typeof EventEmitter.captureRejectionSymbol = EventEmitter.captureRejectionSymbol;

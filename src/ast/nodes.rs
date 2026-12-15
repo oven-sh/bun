@@ -1199,6 +1199,15 @@ pub mod math {
     pub fn pow(x: f64, y: f64) -> f64 {
         Bun__JSC__operationMathPow(x, y)
     }
+
+    /// `**` with the digits of libm, for what is compared with a program that has them. libm answers 1 where
+    /// JavaScript has NaN: `1 ** NaN`, `(-1) ** Infinity`.
+    pub fn libm_pow(base: f64, exponent: f64) -> f64 {
+        if base.abs() == 1.0 && !exponent.is_finite() {
+            return f64::NAN;
+        }
+        base.powf(exponent)
+    }
 }
 // ─── from bun_bundler::v2::MangledProps ─────────────────────────────────────
 // LIFETIMES.tsv: value slices point into the parser arena → `StoreStr`

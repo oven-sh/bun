@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { join } from "node:path";
 
-const fixtures = Object.entries({
+const fixtures = {
   "compiled-async-fixture.js": [
     "an async function goes on on the settling thread",
     "reactions race with settling",
@@ -39,7 +39,7 @@ const fixtures = Object.entries({
     "nested lists and records change while JSON is written",
     "threads parse and write JSON",
   ],
-});
+};
 
 async function run(...cmd: string[]) {
   await using proc = Bun.spawn({ cmd, env: bunEnv, stderr: "pipe" });
@@ -47,20 +47,25 @@ async function run(...cmd: string[]) {
   return { stdout, stderr, exitCode };
 }
 
-describe.each(fixtures)("%s", (fixture, cases) => {
+describe.each<[keyof typeof fixtures, string[]]>([
+  ["compiled-async-fixture.js", []],
+  ["compiled-async-fixture.js", ["--aot-testing=ShareEverything"]],
+  ["compiled-errors-fixture.js", []],
+  ["compiled-text-fixture.js", []],
+])("%s %j", (fixture, flags) => {
   let dir: ReturnType<typeof tempDir>;
   let executable: string;
 
   beforeAll(async () => {
     dir = tempDir("threads-compiled", {});
     executable = join(String(dir), isWindows ? "program.exe" : "program");
-    const build = await run(bunExe(), "compile", join(import.meta.dir, fixture), "--outfile", executable);
+    const build = await run(bunExe(), "compile", ...flags, join(import.meta.dir, fixture), "--outfile", executable);
     expect(build).toMatchObject({ exitCode: 0 });
   }, 120_000);
 
   afterAll(() => dir[Symbol.dispose]());
 
-  test.each(cases)("%s", async name => {
+  test.each(fixtures[fixture])("%s", async name => {
     expect(await run(executable, name)).toEqual({ stdout: "ok\n", stderr: "", exitCode: 0 });
   });
 });

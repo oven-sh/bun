@@ -678,7 +678,7 @@ __attribute__((minsize)) JSPromise* JSModuleGraph::import(Zig::GlobalObject* glo
     if (becomesMain)
         m_mainPath.set(vm, this, jsString(vm, key.string()));
     if (vm.isThreadVM()) [[unlikely]] {
-        JSPromise* imported = loader->requestImportModuleForKey(globalObject, key, referrer, nullptr, nullptr, /* deferred */ false, /* referrerAsyncOrder */ -1);
+        JSPromise* imported = loader->requestImportModuleForKey(globalObject, key, referrer, nullptr, nullptr, JSC::ModulePhase::Evaluation, /* referrerAsyncOrder */ -1);
         RETURN_IF_EXCEPTION(scope, nullptr);
         // The loader's promise counts as handled.
         JSPromise* result = JSPromise::create(vm, globalObject->promiseStructure());

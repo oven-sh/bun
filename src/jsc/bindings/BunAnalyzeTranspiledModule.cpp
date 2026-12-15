@@ -114,9 +114,9 @@ extern "C" void JSC_JSModuleRecord__addStarExport(JSModuleRecord* moduleRecord, 
 {
     moduleRecord->addStarExportEntry(moduleName, static_cast<JSC::ScriptFetchParameters::Type>(moduleRequestType));
 }
-static inline AbstractModuleRecord::ModulePhase toModulePhase(bool phaseDefer)
+static inline ModulePhase toModulePhase(bool phaseDefer)
 {
-    return phaseDefer ? AbstractModuleRecord::ModulePhase::Defer : AbstractModuleRecord::ModulePhase::Evaluation;
+    return phaseDefer ? ModulePhase::Defer : ModulePhase::Evaluation;
 }
 
 extern "C" void JSC_JSModuleRecord__addRequestedModuleNullAttributesPtr(JSModuleRecord* moduleRecord, const Identifier& moduleName, bool phaseDefer)
@@ -185,7 +185,7 @@ extern "C" void JSC_JSModuleRecord__addImportEntryNamespaceDefer(JSModuleRecord*
 {
     moduleRecord->addImportEntry(JSModuleRecord::ImportEntry {
         .type = JSModuleRecord::ImportEntryType::Namespace,
-        .phase = AbstractModuleRecord::ModulePhase::Defer,
+        .phase = ModulePhase::Defer,
         .moduleRequestType = static_cast<JSC::ScriptFetchParameters::Type>(moduleRequestType),
         .moduleRequest = moduleName,
         .importName = moduleRecord->vm().propertyNames->starNamespacePrivateName,
@@ -306,7 +306,7 @@ String dumpRecordInfo(JSModuleRecord* moduleRecord)
                 line.print("      module(", request.m_specifier, ")");
             else
                 line.print("      module(", request.m_specifier, "),attributes(", (uint8_t)request.m_attributes->type(), ", ", request.m_attributes->hostDefinedImportType(), ")");
-            if (request.m_phase == AbstractModuleRecord::ModulePhase::Defer)
+            if (request.m_phase == ModulePhase::Defer)
                 line.print(",phase(defer)");
             line.print("\n");
             sortedDeps.append(line.toString());
@@ -325,7 +325,7 @@ String dumpRecordInfo(JSModuleRecord* moduleRecord)
             WTF::StringPrintStream line;
             auto& importEntry = pair.value;
             line.print("      import(", importEntry.importName, "), local(", importEntry.localName, "), module(", importEntry.moduleRequest, "), type(", (uint8_t)importEntry.moduleRequestType, ")");
-            if (importEntry.phase == AbstractModuleRecord::ModulePhase::Defer)
+            if (importEntry.phase == ModulePhase::Defer)
                 line.print(", phase(defer)");
             line.print("\n");
             sortedImports.append(line.toString());
@@ -353,6 +353,10 @@ String dumpRecordInfo(JSModuleRecord* moduleRecord)
 
         case AbstractModuleRecord::ExportEntry::Type::Namespace:
             line.print("      [Namespace] ", "export(", exportEntry.exportName, "), module(", exportEntry.moduleName, "), type(", (uint8_t)exportEntry.moduleRequestType, ")\n");
+            break;
+
+        case AbstractModuleRecord::ExportEntry::Type::Source:
+            line.print("      [Source] ", "export(", exportEntry.exportName, "), module(", exportEntry.moduleName, "), type(", (uint8_t)exportEntry.moduleRequestType, ")\n");
             break;
         }
         sortedEntries.append(line.toString());

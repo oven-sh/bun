@@ -382,3 +382,27 @@ describe.concurrent("import defer", () => {
     });
   });
 });
+
+test.concurrent("a source phase import in untranspiled code is a SyntaxError and evaluates nothing", async () => {
+  const { stdout, stderr, exitCode } = await run({
+    "main.js": `
+      import vm from "node:vm";
+      const call = "import.source(" + JSON.stringify(import.meta.resolve("./dep.js")) + ")";
+      const options = { importModuleDynamically: specifier => import(specifier) };
+      for (const attempt of [
+        async () => (0, eval)(call),
+        async () => vm.runInThisContext(call, options),
+        async () => vm.runInNewContext(call, {}, options),
+        async () => {
+          const module = new vm.SourceTextModule('import source dep from "dep";');
+          await module.link(() => new vm.SourceTextModule('console.log("evaluated");'));
+          await module.evaluate();
+        },
+      ]) {
+        console.log(await attempt().catch(error => error.name));
+      }
+    `,
+    "dep.js": `console.log("evaluated");`,
+  });
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "SyntaxError\n".repeat(4), stderr: "", exitCode: 0 });
+});

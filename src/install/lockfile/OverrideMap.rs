@@ -8,7 +8,7 @@ use crate::package_manager::workspace_package_json_cache::{
 };
 use crate::package_manager_real::NpmAliasMap;
 use crate::{PackageID, invalid_package_id};
-use bun_collections::{ArrayHashMap, index_sort};
+use bun_collections::{ArrayHashMap, IdVec, index_sort};
 use bun_install::PackageNameHash;
 use bun_install::dependency::{
     self, Behavior, Dependency, DependencyExt as _, NpmAliasRegistry, Tag as VersionTag,
@@ -129,8 +129,8 @@ fn cmp_range_text(l: &ScopedOverride, r: &ScopedOverride, buf: &[u8]) -> Orderin
 /// package's dependencies can move.
 #[derive(Default)]
 struct OwnerIndex {
-    by_dep: Vec<PackageID>,
-    packages_indexed: usize,
+    by_dep: IdVec<DependencyID, PackageID>,
+    packages_indexed: PackageID,
 }
 
 impl OwnerIndex {
@@ -140,7 +140,7 @@ impl OwnerIndex {
         if end > self.by_dep.len() {
             self.by_dep.resize(end, invalid_package_id);
         }
-        self.by_dep[begin..end].fill(owner);
+        self.by_dep.raw_mut()[begin..end].fill(owner);
     }
 }
 
@@ -235,7 +235,7 @@ impl OverrideMap {
         dependency_id: DependencyID,
         name_hash: PackageNameHash,
     ) -> Option<OverrideRule<'_>> {
-        let declared = &lockfile.buffers.dependencies[dependency_id as usize].version;
+        let declared = &lockfile.buffers.dependencies[dependency_id].version;
         self.lookup_declared(lockfile, dependency_id, name_hash, declared)
     }
 
@@ -247,7 +247,7 @@ impl OverrideMap {
         dependency_id: DependencyID,
         name_hash: PackageNameHash,
     ) -> Option<OverrideRule<'_>> {
-        let declared = &lockfile.buffers.dependencies[dependency_id as usize].version;
+        let declared = &lockfile.buffers.dependencies[dependency_id].version;
         self.lookup_selecting(
             lockfile,
             dependency_id,
@@ -378,7 +378,7 @@ impl OverrideMap {
             return None;
         }
         Some((
-            lockfile.packages.items_name_hash()[owner_id as usize],
+            lockfile.packages.items_name_hash()[owner_id],
             lockfile.package_version(owner_id),
         ))
     }
@@ -388,28 +388,25 @@ impl OverrideMap {
         let dependencies_len = lockfile.buffers.dependencies.len();
         let mut index = self.owner_index.borrow_mut();
         let index = &mut *index;
-        if index.packages_indexed < dep_slices.len() {
-            for (pkg_id, slice) in dep_slices.iter().enumerate().skip(index.packages_indexed) {
-                index.record(pkg_id as PackageID, *slice, dependencies_len);
+        if dep_slices.has(index.packages_indexed) {
+            for (pkg_id, slice) in dep_slices.iter_enumerated_from(index.packages_indexed) {
+                index.record(pkg_id, *slice, dependencies_len);
             }
-            index.packages_indexed = dep_slices.len();
+            index.packages_indexed = dep_slices.next_id();
         }
         let owner = index
             .by_dep
-            .get(dependency_id as usize)
+            .get(dependency_id)
             .copied()
             .unwrap_or(invalid_package_id);
-        if owner != invalid_package_id && dep_slices[owner as usize].contains(dependency_id) {
+        if owner != invalid_package_id && dep_slices[owner].contains(dependency_id) {
             return owner;
         }
-        let Some(owner) = dep_slices
-            .iter()
-            .position(|slice| slice.contains(dependency_id))
-        else {
+        let Some(owner) = dep_slices.find_id(|slice| slice.contains(dependency_id)) else {
             return invalid_package_id;
         };
-        index.record(owner as PackageID, dep_slices[owner], dependencies_len);
-        owner as PackageID
+        index.record(owner, dep_slices[owner], dependencies_len);
+        owner
     }
 
     /// Plain rules only: a scoped rule does not make every edge of this name root-authored (trust checks in PackageManagerEnqueue.rs / PackageInstaller.rs).

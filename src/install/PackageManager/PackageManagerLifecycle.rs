@@ -3,7 +3,7 @@ use core::sync::atomic::Ordering;
 
 use bstr::BStr;
 
-use bun_collections::ArrayHashMap;
+use bun_collections::{ArrayHashMap, IdVec};
 use bun_core::fmt::PathSep;
 use bun_core::fmt::PushFmt as _;
 use bun_core::{Output, ZBox, fmt as bun_fmt};
@@ -27,7 +27,7 @@ use bun_install::{Behavior, PackageID, PackageManager, PreinstallState, invalid_
 
 /// Indexed by package id.
 #[derive(Default)]
-pub(crate) struct PreinstallStates(pub(crate) Vec<PreinstallState>);
+pub(crate) struct PreinstallStates(pub(crate) IdVec<PackageID, PreinstallState>);
 
 impl PreinstallStates {
     pub(crate) fn ensure_len(&mut self, count: usize) {
@@ -41,11 +41,11 @@ impl PreinstallStates {
 
     pub(crate) fn set(&mut self, lockfile: &Lockfile, id: PackageID, value: PreinstallState) {
         self.ensure_len(lockfile.packages.len());
-        self.0[id as usize] = value;
+        self.0[id] = value;
     }
 
     pub(crate) fn get(&self, id: PackageID) -> PreinstallState {
-        (self.0.get(id as usize).copied()).unwrap_or(PreinstallState::Unknown)
+        (self.0.get(id).copied()).unwrap_or(PreinstallState::Unknown)
     }
 }
 
@@ -400,13 +400,13 @@ impl PackageManager {
         if self.options.do_.trust_dependencies_from_args() && self.lockfile.packages.len() > 0 {
             let root_id = self
                 .root_package_id
-                .get(&self.lockfile, self.workspace_name_hash) as usize;
+                .get(&self.lockfile, self.workspace_name_hash);
             let root_deps = self.lockfile.packages.items_dependencies()[root_id];
-            for dep_id in root_deps.begin()..root_deps.end() {
-                let root_dep = &self.lockfile.buffers.dependencies[dep_id as usize];
+            for dep_id in root_deps.ids() {
+                let root_dep = &self.lockfile.buffers.dependencies[dep_id];
                 for request in self.update_requests.iter() {
                     if request.matches(root_dep, self.lockfile.buffers.string_bytes.as_slice()) {
-                        let package_id = self.lockfile.buffers.resolutions[dep_id as usize];
+                        let package_id = self.lockfile.buffers.resolutions[dep_id];
                         if package_id == invalid_package_id {
                             continue;
                         }
@@ -530,25 +530,25 @@ fn add_package_to_set(
     if set.insert(package_id, ()).is_some() {
         return;
     }
-    let mut visited = vec![false; lockfile.packages.len()];
-    visited[package_id as usize] = true;
+    let mut visited = IdVec::<PackageID, _>::from_elem(false, lockfile.packages.len());
+    visited[package_id] = true;
     let mut stack: Vec<PackageID> = vec![package_id];
     while let Some(current) = stack.pop() {
-        let rows = lockfile.packages.items_dependencies()[current as usize];
-        for dep_id in rows.begin()..rows.end() {
-            let dep_package_id = lockfile.buffers.resolutions[dep_id as usize];
+        let rows = lockfile.packages.items_dependencies()[current];
+        for dep_id in rows.ids() {
+            let dep_package_id = lockfile.buffers.resolutions[dep_id];
             if dep_package_id == invalid_package_id {
                 continue;
             }
-            if !core::mem::replace(&mut visited[dep_package_id as usize], true) {
+            if !core::mem::replace(&mut visited[dep_package_id], true) {
                 stack.push(dep_package_id);
             }
             // `--trust` saves these packages by name in `trustedDependencies`. A package that a
             // name cannot trust is left out, so that this install runs the same scripts as later
             // installs. What it depends on is still visited.
             if lockfile.can_trust_by_name(
-                lockfile.str(&lockfile.buffers.dependencies[dep_id as usize].name),
-                &lockfile.packages.items_resolution()[dep_package_id as usize],
+                lockfile.str(&lockfile.buffers.dependencies[dep_id].name),
+                &lockfile.packages.items_resolution()[dep_package_id],
             ) {
                 set.insert(dep_package_id, ());
             }

@@ -2,7 +2,7 @@ use core::cmp::Ordering;
 
 use bstr::BStr;
 
-use bun_collections::HashMap;
+use bun_collections::{HashMap, IdVec};
 use bun_core::fmt::{PathSep, escape_control_chars, for_terminal};
 use bun_core::strings;
 use bun_core::{Global, Output};
@@ -309,9 +309,9 @@ Explain why a package is installed
         let pkg_resolution = packages.items_resolution();
 
         // The pattern also selects a package through the name of a dependency that leads to it, so an alias finds the package behind it.
-        let mut pkg_matched_by_dep_name = vec![false; packages.len()];
+        let mut pkg_matched_by_dep_name = IdVec::from_elem(false, packages.len());
 
-        for pkg_idx in 0..packages.len() {
+        for pkg_idx in pkg_names.ids() {
             let pkg_name = pkg_names[pkg_idx].slice(string_bytes);
 
             let dependent_name =
@@ -325,7 +325,7 @@ Explain why a package is installed
             let resolutions = pkg_res_slices[pkg_idx].get(resolutions_items);
 
             for (dep_idx, dependency) in dependencies.iter().enumerate() {
-                let dep_id = pkg_dep_slices[pkg_idx].begin() + dep_idx as DependencyID;
+                let dep_id = pkg_dep_slices[pkg_idx].at(dep_idx);
                 let targets: &[PackageID] = match peer_targets.get(&dep_id) {
                     Some(served) => served,
                     None => core::slice::from_ref(&resolutions[dep_idx]),
@@ -358,13 +358,13 @@ Explain why a package is installed
                     || dep_pkg_version.is_empty();
 
                 for &target_id in targets {
-                    if target_id as usize >= packages.len() {
+                    if !pkg_names.has(target_id) {
                         continue;
                     }
 
-                    pkg_matched_by_dep_name[target_id as usize] |= glob.matches_name(dep_name);
+                    pkg_matched_by_dep_name[target_id] |= glob.matches_name(dep_name);
 
-                    let target_name = pkg_names[target_id as usize].slice(string_bytes);
+                    let target_name = pkg_names[target_id].slice(string_bytes);
                     all_dependents
                         .entry(target_id)
                         .or_default()
@@ -374,14 +374,14 @@ Explain why a package is installed
                             alias: (dep_name != target_name).then(|| Box::<[u8]>::from(dep_name)),
                             spec: Box::<[u8]>::from(spec),
                             dep_type,
-                            pkg_id: PackageID::try_from(pkg_idx).expect("int cast"),
+                            pkg_id: pkg_idx,
                             workspace,
                         });
                 }
             }
         }
 
-        for pkg_idx in 0..packages.len() {
+        for pkg_idx in pkg_names.ids() {
             let pkg_name = pkg_names[pkg_idx].slice(string_bytes);
 
             if pkg_name.is_empty()
@@ -413,7 +413,7 @@ Explain why a package is installed
 
             target_versions.push(VersionInfo {
                 version,
-                pkg_id: PackageID::try_from(pkg_idx).expect("int cast"),
+                pkg_id: pkg_idx,
             });
         }
 
@@ -426,7 +426,7 @@ Explain why a package is installed
         }
 
         for target_version in &target_versions {
-            let target_name = pkg_names[target_version.pkg_id as usize].slice(string_bytes);
+            let target_name = pkg_names[target_version.pkg_id].slice(string_bytes);
             bun_core::prettyln!(
                 "<b>{}@{}<r>",
                 escape_control_chars(target_name),

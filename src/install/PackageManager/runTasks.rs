@@ -195,7 +195,7 @@ pub(crate) fn resolve_waiters_of_appended_package(
             bun_install::TaskCallbackContext::Dependency(id)
             | bun_install::TaskCallbackContext::RootDependency(id) => {
                 enqueue::name_resolved_row(
-                    &mut manager.lockfile.buffers.dependencies[id as usize].version,
+                    &mut manager.lockfile.buffers.dependencies[id].version,
                     pkg.name,
                     &pkg.resolution,
                 );
@@ -919,7 +919,7 @@ pub(crate) fn run_tasks(
                     manager.task_queue.get_mut(&Task::Id::for_manifest(
                         manager
                             .lockfile
-                            .str(&manager.lockfile.packages.items_name()[package_id as usize]),
+                            .str(&manager.lockfile.packages.items_name()[package_id]),
                     ))
                 {
                     // Peer dependencies do not initiate any downloads of their own, thus need to be resolved here instead
@@ -953,8 +953,7 @@ pub(crate) fn run_tasks(
                             else {
                                 continue;
                             };
-                            let res =
-                                manager.lockfile.packages.items_resolution()[package_id as usize];
+                            let res = manager.lockfile.packages.items_resolution()[package_id];
                             let git = res.git();
                             let checkout_id = Task::Id::for_git_checkout(
                                 manager.lockfile.str(&git.repo),
@@ -1018,10 +1017,10 @@ pub(crate) fn run_tasks(
                         // so the `&manager.lockfile` borrow doesn't extend across
                         // the `&mut manager` calls below.
                         let (dep_name_handle, requirement) = {
-                            let dep = &manager.lockfile.buffers.dependencies[dep_id as usize];
+                            let dep = &manager.lockfile.buffers.dependencies[dep_id];
                             (dep.name, dep.behavior.requirement())
                         };
-                        let res = manager.lockfile.packages.items_resolution()[package_id as usize];
+                        let res = manager.lockfile.packages.items_resolution()[package_id];
                         let git = *res.git();
                         let checkout_id = Task::Id::for_git_checkout(
                             manager.lockfile.str(&git.repo),
@@ -1438,12 +1437,13 @@ pub(crate) fn fail_update_requests(
     // A dependency that is refreshed still has the package of bun.lock, which the task was not for.
     let package_id = tarball.and_then(|subject| match subject {
         Task::Subject::Dependency(id) if lockfile.is_refreshing(id) => None,
-        Task::Subject::Dependency(id) => (resolutions.get(id as usize).copied())
-            .filter(|&package_id| package_id != INVALID_PACKAGE_ID),
+        Task::Subject::Dependency(id) => {
+            (resolutions.get(id).copied()).filter(|&package_id| package_id != INVALID_PACKAGE_ID)
+        }
         Task::Subject::Package { id, .. } => Some(id),
     });
     let was_for = |id: DependencyID| {
-        package_id.is_some_and(|package_id| resolutions.get(id as usize) == Some(&package_id))
+        package_id.is_some_and(|package_id| resolutions.get(id) == Some(&package_id))
             || waiters.iter().any(|waiter| {
                 matches!(
                     waiter,
@@ -1462,10 +1462,10 @@ pub(crate) fn fail_update_requests(
             .into_iter()
             .any(|workspace_id| {
                 let lists = lockfile.packages.items_dependencies();
-                lists.get(workspace_id as usize).is_some_and(|list| {
-                    (list.off..list.off + list.len).any(|id| {
+                lists.get(workspace_id).is_some_and(|list| {
+                    list.ids().any(|id| {
                         dependencies
-                            .get(id as usize)
+                            .get(id)
                             .is_some_and(|dependency| request.matches(dependency, string_buf))
                             && was_for(id)
                     })
@@ -1635,7 +1635,7 @@ impl PackageManager {
             if Environment::CI_ASSERT {
                 unreachable!("a queued dependency waits for a task that is not pending");
             }
-            queue.finish_rows_before(head, head.rows.off + 1);
+            queue.finish_rows_before(head, head.rows.at(1));
             queue.waits_for = None;
         }
     }

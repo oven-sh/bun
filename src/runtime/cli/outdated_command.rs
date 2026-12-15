@@ -220,7 +220,7 @@ impl OutdatedCommand {
                 if i > 0 {
                     workspace_names.extend_from_slice(b", ");
                 }
-                let workspace_name = pkg_names[workspace_id as usize].slice(pkg_names_buf);
+                let workspace_name = pkg_names[workspace_id].slice(pkg_names_buf);
                 workspace_names.extend_from_slice(workspace_name);
             }
             workspace_names.push(b')');
@@ -278,10 +278,10 @@ impl OutdatedCommand {
         for row in declared.rows() {
             let string_buf = manager.lockfile.buffers.string_bytes.as_slice();
             let dep = declared.dependency(row);
-            let resolution = manager.lockfile.packages.items_resolution()[row.package_id as usize];
+            let resolution = manager.lockfile.packages.items_resolution()[row.package_id];
 
             let package_name =
-                manager.lockfile.packages.items_name()[row.package_id as usize].slice(string_buf);
+                manager.lockfile.packages.items_name()[row.package_id].slice(string_buf);
             let dep_name = dep.name.slice(declared.string_bytes());
             let alias = (dep_name != package_name).then_some(dep_name);
 
@@ -344,9 +344,8 @@ impl OutdatedCommand {
                 fit(column, version_len + if filtered { " *".len() } else { 0 });
             }
 
-            let workspace_name = manager.lockfile.packages.items_name()
-                [row.workspace_pkg_id as usize]
-                .slice(string_buf);
+            let workspace_name =
+                manager.lockfile.packages.items_name()[row.workspace_pkg_id].slice(string_buf);
             fit(4, printed_width(&printed(workspace_name)));
 
             outdated_ids.push(*row);
@@ -431,8 +430,8 @@ impl OutdatedCommand {
                 }
 
                 let package_name =
-                    manager.lockfile.packages.items_name()[package_id as usize].slice(string_buf);
-                let resolution = manager.lockfile.packages.items_resolution()[package_id as usize];
+                    manager.lockfile.packages.items_name()[package_id].slice(string_buf);
+                let resolution = manager.lockfile.packages.items_resolution()[package_id];
 
                 let scope = manager.options.scope_for_package_name(package_name).clone();
                 let Some((manifest, _)) = manager.manifests.by_name_allow_expired(
@@ -501,7 +500,7 @@ impl OutdatedCommand {
                     let workspace_name: &[u8] = if let Some(names) = &item.grouped_workspace_names {
                         names
                     } else {
-                        manager.lockfile.packages.items_name()[item.dep.workspace_pkg_id as usize]
+                        manager.lockfile.packages.items_name()[item.dep.workspace_pkg_id]
                             .slice(string_buf)
                     };
                     let workspace_name = printed(workspace_name);

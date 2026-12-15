@@ -32,12 +32,21 @@ pub enum Requirement {
 
 // ─── Identity / sentinel ──────────────────────────────────────────────────
 
-pub type PackageID = u32;
-pub type DependencyID = u32;
+bun_collections::define_id! {
+    /// A row of `Lockfile::packages`.
+    pub struct PackageID;
+}
+bun_collections::define_id! {
+    /// A row of `Buffers::dependencies` and of `Buffers::resolutions`.
+    pub struct DependencyID;
+}
+impl PackageID {
+    pub const ROOT: Self = Self::new(0);
+}
 pub type PackageNameHash = u64;
 pub type TruncatedPackageNameHash = u32;
-pub const INVALID_PACKAGE_ID: PackageID = PackageID::MAX;
-pub const INVALID_DEPENDENCY_ID: DependencyID = DependencyID::MAX;
+pub const INVALID_PACKAGE_ID: PackageID = PackageID::new(u32::MAX);
+pub const INVALID_DEPENDENCY_ID: DependencyID = DependencyID::new(u32::MAX);
 
 // ─── ExternalSlice ────────────────────────────────────────────────────────
 // An `(off, len)` index pair into a
@@ -116,11 +125,6 @@ impl<T> ExternalSlice<T> {
         self.off == u32::MAX && self.len == u32::MAX
     }
 
-    #[inline]
-    pub fn contains(self, id: u32) -> bool {
-        id >= self.off && (id as u64) < self.len as u64 + self.off as u64
-    }
-
     /// Checks an offset and length that were read from a file. Call it before calling `get`.
     #[inline]
     pub fn is_within(self, in_: &[T]) -> bool {
@@ -164,6 +168,38 @@ impl<T> ExternalSlice<T> {
             len: in_.len() as u32,
             _marker: PhantomData,
         }
+    }
+}
+
+/// What a table with one row for each [`DependencyID`] holds.
+pub trait DependencyColumn {}
+impl DependencyColumn for Dependency {}
+impl DependencyColumn for PackageID {}
+
+impl<T: DependencyColumn> ExternalSlice<T> {
+    #[inline]
+    pub fn contains(self, id: DependencyID) -> bool {
+        id.get() >= self.off && (id.get() as u64) < self.len as u64 + self.off as u64
+    }
+
+    #[inline]
+    pub fn ids(self) -> impl DoubleEndedIterator<Item = DependencyID> + ExactSizeIterator + Clone {
+        (self.begin()..self.end()).map(DependencyID::new)
+    }
+
+    /// This slice's rows of another table, with their ids.
+    #[inline]
+    pub fn rows_of<U>(
+        self,
+        table: &bun_collections::IdSlice<DependencyID, U>,
+    ) -> impl Iterator<Item = (DependencyID, &U)> {
+        (self.ids()).zip(&table.raw()[self.begin() as usize..self.end() as usize])
+    }
+
+    /// The id of the row at `index` in this slice.
+    #[inline]
+    pub fn at(self, index: usize) -> DependencyID {
+        DependencyID::new(self.off + index as u32)
     }
 }
 

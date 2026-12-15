@@ -3,7 +3,6 @@ use bun_collections::HashMap;
 use bun_core::Output;
 use bun_install_types::resolver_hooks::Requirement;
 
-use crate::DependencyID;
 use crate::NetworkTask;
 use crate::PackageID;
 use crate::invalid_package_id;
@@ -102,11 +101,10 @@ pub fn populate_manifest_cache(
         Packages::All => {
             let mut seen_pkg_ids: HashMap<PackageID, ()> = HashMap::new();
 
-            for _dep_id in 0..manager.lockfile.buffers.dependencies.len() {
+            for dep_id in manager.lockfile.buffers.dependencies.ids() {
                 let lockfile = &*manager.lockfile;
-                let dep_id: DependencyID = DependencyID::try_from(_dep_id).expect("int cast");
 
-                let pkg_id = lockfile.buffers.resolutions[dep_id as usize];
+                let pkg_id = lockfile.buffers.resolutions[dep_id];
                 if pkg_id == invalid_package_id {
                     continue;
                 }
@@ -115,12 +113,12 @@ pub fn populate_manifest_cache(
                     continue;
                 }
 
-                let resolution = &lockfile.packages.items_resolution()[pkg_id as usize];
+                let resolution = &lockfile.packages.items_resolution()[pkg_id];
                 let ResolutionKind::Npm(npm) = resolution.kind() else {
                     continue;
                 };
 
-                let pkg_name = lockfile.packages.items_name()[pkg_id as usize];
+                let pkg_name = lockfile.packages.items_name()[pkg_id];
                 let pkg_name_slice = lockfile.str(&pkg_name);
 
                 let cached = manager.manifests.by_name_allow_expired(
@@ -149,9 +147,8 @@ pub fn populate_manifest_cache(
         }
         Packages::Ids(ids) => {
             for &root_pkg_id in ids {
-                let pkg_deps = manager.lockfile.packages.items_dependencies()[root_pkg_id as usize];
-                for dep_id in pkg_deps.begin()..pkg_deps.end() {
-                    let dep_id = dep_id as usize;
+                let pkg_deps = manager.lockfile.packages.items_dependencies()[root_pkg_id];
+                for dep_id in pkg_deps.ids() {
                     let lockfile = &*manager.lockfile;
                     let Some(dep) = lockfile.buffers.dependencies.get(dep_id) else {
                         continue;
@@ -161,12 +158,12 @@ pub fn populate_manifest_cache(
                         continue;
                     }
 
-                    let resolution = &lockfile.packages.items_resolution()[pkg_id as usize];
+                    let resolution = &lockfile.packages.items_resolution()[pkg_id];
                     if resolution.tag != ResolutionTag::Npm {
                         continue;
                     }
 
-                    let pkg_name = lockfile.packages.items_name()[pkg_id as usize];
+                    let pkg_name = lockfile.packages.items_name()[pkg_id];
                     let pkg_name_slice = lockfile.str(&pkg_name);
                     let cached = manager.manifests.by_name(
                         cache_ctx,
@@ -191,10 +188,10 @@ pub fn populate_manifest_cache(
         Packages::Exact(ids) => {
             for &pkg_id in ids {
                 let lockfile = &*manager.lockfile;
-                if lockfile.packages.items_resolution()[pkg_id as usize].tag != ResolutionTag::Npm {
+                if lockfile.packages.items_resolution()[pkg_id].tag != ResolutionTag::Npm {
                     continue;
                 }
-                let pkg_name = lockfile.packages.items_name()[pkg_id as usize];
+                let pkg_name = lockfile.packages.items_name()[pkg_id];
                 let pkg_name_slice = lockfile.str(&pkg_name);
                 let cached = manager.manifests.by_name(
                     cache_ctx,

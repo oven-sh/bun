@@ -81,9 +81,8 @@ impl Blocked {
         let lockfile: &Lockfile = &pm.lockfile;
         let buf = lockfile.buffers.string_bytes.as_slice();
         let packages = &lockfile.packages;
-        let package_id = package_id as usize;
         // called alias because a dependency name is not always the package name
-        let alias = lockfile.buffers.dependencies.as_slice()[dep_id as usize]
+        let alias = lockfile.buffers.dependencies.as_slice()[dep_id]
             .name
             .slice(buf);
         let resolution = &packages.items_resolution()[package_id];
@@ -131,12 +130,12 @@ impl Blocked {
         let mut link_buf = bun_paths::path_buffer_pool::get();
         for folder in bun_install::isolated_install::store_folders(pm, lockfile)? {
             let entry_dir = top_level_dir.push_scoped(&folder.entry_dir);
-            let is_link = lockfile.packages.items_resolution()[folder.pkg_id as usize].tag
-                == ResolutionTag::Symlink;
+            let is_link =
+                lockfile.packages.items_resolution()[folder.pkg_id].tag == ResolutionTag::Symlink;
             let name = if is_link {
-                lockfile.buffers.dependencies.as_slice()[folder.dep_id as usize].name
+                lockfile.buffers.dependencies.as_slice()[folder.dep_id].name
             } else {
-                lockfile.packages.items_name()[folder.pkg_id as usize]
+                lockfile.packages.items_name()[folder.pkg_id]
             };
             let path = Path::from_parts(&[&entry_dir, b"node_modules", name.slice(buf)]);
             let Some(scripts_list) = Self::scripts_at(pm, folder.dep_id, folder.pkg_id, &path)?
@@ -174,13 +173,13 @@ impl Blocked {
             }
 
             for &dep_id in node_modules.dependencies {
-                let package_id = resolutions[dep_id as usize];
-                if package_id as usize >= lockfile.packages.len()
+                let package_id = resolutions[dep_id];
+                if package_id.index() >= lockfile.packages.len()
                     || lockfile.is_folder_inside_declarer(dep_id)
                 {
                     continue;
                 }
-                let alias = &lockfile.buffers.dependencies.as_slice()[dep_id as usize].name;
+                let alias = &lockfile.buffers.dependencies.as_slice()[dep_id].name;
                 let folder = path.push_scoped(alias.slice(buf));
                 if let Some(scripts_list) = Self::scripts_at(pm, dep_id, package_id, &folder)? {
                     blocked.push(Blocked {
@@ -223,12 +222,12 @@ impl Blocked {
     /// (dependency name, the name `trustedDependencies` knows the package by)
     fn names<'a>(&self, lockfile: &'a Lockfile) -> (&'a [u8], &'a [u8]) {
         let buf = lockfile.buffers.string_bytes.as_slice();
-        let alias = lockfile.buffers.dependencies.as_slice()[self.dep_id as usize]
+        let alias = lockfile.buffers.dependencies.as_slice()[self.dep_id]
             .name
             .slice(buf);
-        let pkg_name = lockfile.packages.items_name()[self.package_id as usize].slice(buf);
-        let trusted_name = lockfile.packages.items_resolution()[self.package_id as usize]
-            .trusted_name(alias, pkg_name);
+        let pkg_name = lockfile.packages.items_name()[self.package_id].slice(buf);
+        let trusted_name =
+            lockfile.packages.items_resolution()[self.package_id].trusted_name(alias, pkg_name);
         (alias, trusted_name)
     }
 
@@ -237,13 +236,13 @@ impl Blocked {
     fn can_trust(&self, lockfile: &Lockfile) -> bool {
         lockfile.can_trust_by_name(
             self.names(lockfile).0,
-            &lockfile.packages.items_resolution()[self.package_id as usize],
+            &lockfile.packages.items_resolution()[self.package_id],
         )
     }
 
     fn print(&self, lockfile: &Lockfile, format: PrintFormat) {
         self.scripts_list.print_scripts(
-            &lockfile.packages.items_resolution()[self.package_id as usize],
+            &lockfile.packages.items_resolution()[self.package_id],
             lockfile.buffers.string_bytes.as_slice(),
             format,
         );

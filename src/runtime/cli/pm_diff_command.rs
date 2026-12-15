@@ -448,24 +448,20 @@ fn installed_version(pm: &mut PackageManager, name: &[u8]) -> Option<(Vec<u8>, V
     let resolutions = lockfile.packages.items_resolution();
     // Several copies may be installed, so search in the order `require(name)` would: first the
     // dependencies of the package the command was run in, then the root node_modules.
-    let own = lockfile.packages.items_dependencies().get(member as usize);
+    let own = lockfile.packages.items_dependencies().get(member);
     let mut folders = tree::Iterator::<{ tree::IteratorPathStyle::NodeModules }>::init(lockfile);
     let hoisted = folders
         .next()
         .map(|root| root.dependencies)
         .unwrap_or_default();
-    let by_installed_name = own
-        .map_or(0..0, |own| own.begin()..own.end())
+    let by_installed_name = (own.copied().unwrap_or_default().ids())
         .chain(hoisted.iter().copied())
-        .filter(|&dep| {
-            lockfile.buffers.dependencies[dep as usize]
-                .name
-                .slice(string_buf)
-                == name
-        })
-        .map(|dep| lockfile.buffers.resolutions[dep as usize] as usize);
+        .filter(|&dep| lockfile.buffers.dependencies[dep].name.slice(string_buf) == name)
+        .map(|dep| lockfile.buffers.resolutions[dep]);
     // Fall back to a copy that is nested deeper, or that is only installed under an alias.
-    let by_own_name = (0..names.len()).filter(|&id| names[id].slice(string_buf) == name);
+    let by_own_name = names
+        .ids()
+        .filter(|&id| names[id].slice(string_buf) == name);
     let (found, version) = by_installed_name.chain(by_own_name).find_map(|id| {
         let resolution::Kind::Npm(npm) = resolutions.get(id)?.kind() else {
             return None;

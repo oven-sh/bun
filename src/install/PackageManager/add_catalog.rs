@@ -608,7 +608,7 @@ pub(crate) fn refuse_declared_positionals(manager: &PackageManager) {
         .filter(|request| !request.is_aliased())
     {
         let literal = request.literal(lockfile);
-        for (pkg_id, list) in dependency_lists.iter().enumerate() {
+        for (pkg_id, list) in dependency_lists.iter_enumerated() {
             if !matches!(
                 resolutions[pkg_id].tag,
                 resolution::Tag::Root | resolution::Tag::Workspace
@@ -657,7 +657,7 @@ fn settle_resolved_positional(
     quiet: bool,
 ) -> Decision {
     let name: &[u8] = request.get_resolved_name(lockfile);
-    let name_hash = lockfile.packages.items_name_hash()[request.package_id as usize];
+    let name_hash = lockfile.packages.items_name_hash()[request.package_id];
     let literal: &[u8] = e_string.data.slice();
 
     if keys_named(package_json, dependency_list, name) > 1 {
@@ -974,8 +974,8 @@ pub(crate) fn edit_root_after_install(manager: &PackageManager, root_package_jso
                 continue;
             };
             if pkg_id == INVALID_PACKAGE_ID
-                || (pkg_id as usize) >= resolutions.len()
-                || resolutions[pkg_id as usize].tag != resolution::Tag::Npm
+                || !resolutions.has(pkg_id)
+                || resolutions[pkg_id].tag != resolution::Tag::Npm
             {
                 continue;
             }
@@ -1049,7 +1049,7 @@ pub(crate) fn edit_root_after_install(manager: &PackageManager, root_package_jso
                 literal.push_fmt(format_args!(
                     "{}{}",
                     if exact { "" } else { "^" },
-                    resolutions[pkg_id as usize].npm().version.fmt(buf)
+                    resolutions[pkg_id].npm().version.fmt(buf)
                 ));
                 literal
             }

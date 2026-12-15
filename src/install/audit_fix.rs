@@ -3,7 +3,7 @@ use std::io::Write as _;
 
 use bstr::BStr;
 use bun_ast::Expr;
-use bun_collections::{DynamicBitSet, HashMap, index_sort};
+use bun_collections::{DynamicBitSet, HashMap, IdVec, index_sort};
 use bun_core::fmt::escape_control_chars;
 use bun_core::{Global, Output, UnwrapOrOom as _, pretty, prettyln, strings};
 use bun_semver::query::Group;
@@ -343,7 +343,7 @@ pub fn print_unaudited(groups: &[UnauditedRegistry]) {
 
 fn importer_file(lockfile: &Lockfile, parent: PackageID) -> Option<Box<[u8]>> {
     let buf = lockfile.buffers.string_bytes.as_slice();
-    let parent_res = &lockfile.packages.items_resolution()[parent as usize];
+    let parent_res = &lockfile.packages.items_resolution()[parent];
     match parent_res.kind() {
         ResolutionKind::Root => Some(Box::from(&b"package.json"[..])),
         ResolutionKind::Workspace(workspace) => {
@@ -363,8 +363,8 @@ fn dependent_label(lockfile: &Lockfile, parent: PackageID) -> Box<[u8]> {
         return file;
     }
     let buf = lockfile.buffers.string_bytes.as_slice();
-    let name = lockfile.packages.items_name()[parent as usize].slice(buf);
-    let res = &lockfile.packages.items_resolution()[parent as usize];
+    let name = lockfile.packages.items_name()[parent].slice(buf);
+    let res = &lockfile.packages.items_resolution()[parent];
     let ResolutionKind::Npm(npm) = res.kind() else {
         return Box::from(name);
     };
@@ -471,7 +471,7 @@ fn pin_for(
         None => {
             if parent == invalid_package_id
                 || !matches!(
-                    lockfile.packages.items_resolution()[parent as usize].tag,
+                    lockfile.packages.items_resolution()[parent].tag,
                     ResolutionTag::Root | ResolutionTag::Workspace
                 )
             {
@@ -491,7 +491,7 @@ fn pin_for(
                 return None;
             }
             Some(PackageJsonEdit {
-                owner: 0,
+                owner: PackageID::ROOT,
                 file: Box::from(&b"package.json"[..]),
                 site: EditSite::Catalog(Box::from(catalog_name)),
                 key: Box::from(name),
@@ -515,7 +515,7 @@ fn pin_for(
                         return None;
                     }
                     Some(PackageJsonEdit {
-                        owner: 0,
+                        owner: PackageID::ROOT,
                         file: Box::from(&b"package.json"[..]),
                         site: EditSite::Override(selector),
                         key: Box::from(name),
@@ -545,15 +545,15 @@ pub fn plan_fixes(manager: &mut PackageManager, advisories: &[Advisory]) -> crat
 
     let mut instances: Vec<Instance> = Vec::new();
     let mut checked_names: HashMap<PackageNameHash, ()> = HashMap::new();
-    let instance_of: Vec<u32> = {
+    let instance_of: IdVec<PackageID, u32> = {
         let lockfile = &*manager.lockfile;
         let buf = lockfile.buffers.string_bytes.as_slice();
         let names = lockfile.packages.items_name();
         let name_hashes = lockfile.packages.items_name_hash();
         let res = lockfile.packages.items_resolution();
 
-        let mut instance_of: Vec<u32> = vec![u32::MAX; res.len()];
-        for pkg_id in 0..res.len() {
+        let mut instance_of: IdVec<PackageID, u32> = IdVec::from_elem(u32::MAX, res.len());
+        for pkg_id in res.ids() {
             let ResolutionKind::Npm(npm) = res[pkg_id].kind() else {
                 continue;
             };
@@ -575,7 +575,7 @@ pub fn plan_fixes(manager: &mut PackageManager, advisories: &[Advisory]) -> crat
             }
             instance_of[pkg_id] = instances.len() as u32;
             instances.push(Instance {
-                pkg_id: pkg_id as PackageID,
+                pkg_id,
                 name: Box::from(names[pkg_id].slice(buf)),
                 name_hash: name_hashes[pkg_id],
                 from: fmt_version(current, buf),
@@ -593,19 +593,20 @@ pub fn plan_fixes(manager: &mut PackageManager, advisories: &[Advisory]) -> crat
         let lockfile = &*manager.lockfile;
         let buf = lockfile.buffers.string_bytes.as_slice();
         let deps = lockfile.buffers.dependencies.as_slice();
-        let mut parent_of: Vec<PackageID> = vec![invalid_package_id; deps.len()];
-        for (pkg_id, slice) in lockfile.packages.items_dependencies().iter().enumerate() {
+        let mut parent_of: IdVec<DependencyID, PackageID> =
+            IdVec::from_elem(invalid_package_id, deps.len());
+        for (pkg_id, slice) in lockfile.packages.items_dependencies().iter_enumerated() {
             let end = (slice.end() as usize).min(deps.len());
-            for slot in &mut parent_of[(slice.begin() as usize).min(end)..end] {
-                *slot = pkg_id as PackageID;
+            for slot in &mut parent_of.raw_mut()[(slice.begin() as usize).min(end)..end] {
+                *slot = pkg_id;
             }
         }
 
-        for (dep_id, &target) in lockfile.buffers.resolutions.iter().enumerate() {
+        for (dep_id, &target) in lockfile.buffers.resolutions.iter_enumerated() {
             if target == invalid_package_id {
                 continue;
             }
-            let Some(&instance) = instance_of.get(target as usize) else {
+            let Some(&instance) = instance_of.get(target) else {
                 continue;
             };
             if instance == u32::MAX || deps[dep_id].behavior.is_optional_peer() {
@@ -617,7 +618,7 @@ pub fn plan_fixes(manager: &mut PackageManager, advisories: &[Advisory]) -> crat
             let rule = if dep.behavior.is_bundled() {
                 None
             } else {
-                crate::dedupe::applied_override(lockfile, dep_id as DependencyID, dep)
+                crate::dedupe::applied_override(lockfile, dep_id, dep)
             };
             let mut pin = pin_for(lockfile, root_json.as_ref(), dep, parent, rule, true);
             let latest_fixes = !latest && pin.is_some();
@@ -625,9 +626,9 @@ pub fn plan_fixes(manager: &mut PackageManager, advisories: &[Advisory]) -> crat
                 pin = pin_for(lockfile, root_json.as_ref(), dep, parent, rule, false);
             }
             instances[instance as usize].edges.push(Edge {
-                dep_id: dep_id as DependencyID,
+                dep_id,
                 parent,
-                range: crate::dedupe::effective_npm_range(lockfile, dep_id as DependencyID, dep),
+                range: crate::dedupe::effective_npm_range(lockfile, dep_id, dep),
                 literal: Box::from(
                     rule.map_or(&dep.version, OverrideRule::version)
                         .literal
@@ -858,7 +859,7 @@ pub fn plan_fixes(manager: &mut PackageManager, advisories: &[Advisory]) -> crat
             .edges
             .iter()
             .zip(&target)
-            .find_map(|(edge, t)| (edge.parent == 0 && !edge.peer).then_some(*t));
+            .find_map(|(edge, t)| (edge.parent == PackageID::ROOT && !edge.peer).then_some(*t));
         let mut chosen: Vec<usize> = if inst.edges.is_empty() {
             vec![0]
         } else {
@@ -1263,7 +1264,7 @@ impl FixPlan {
             .collect();
 
         let mut still_vulnerable: Vec<StillVulnerable> = Vec::new();
-        for pkg_id in 0..res.len() {
+        for pkg_id in res.ids() {
             let ResolutionKind::Npm(npm) = res[pkg_id].kind() else {
                 continue;
             };
@@ -1372,7 +1373,7 @@ fn live_edge(
     edge: PlannedEdge,
 ) -> Option<(DependencyID, Semver::String)> {
     let deps = lockfile.buffers.dependencies.as_slice();
-    let target = *lockfile.buffers.resolutions.get(edge.dep_id as usize)? as usize;
+    let target = *lockfile.buffers.resolutions.get(edge.dep_id)?;
     let res = lockfile.packages.items_resolution().get(target)?;
     let ResolutionKind::Npm(npm) = res.kind() else {
         return None;
@@ -1383,22 +1384,18 @@ fn live_edge(
         return None;
     }
     let pkg_name = lockfile.packages.items_name()[target];
-    let Some(&slice) = lockfile
-        .packages
-        .items_dependencies()
-        .get(edge.parent as usize)
-    else {
+    let Some(&slice) = lockfile.packages.items_dependencies().get(edge.parent) else {
         return Some((edge.dep_id, pkg_name));
     };
     if slice.contains(edge.dep_id) {
         return Some((edge.dep_id, pkg_name));
     }
-    let planned = &deps[edge.dep_id as usize];
+    let planned = &deps[edge.dep_id];
     let live = slice
         .get(deps)
         .iter()
         .position(|dep| dep.name_hash == planned.name_hash && dep.behavior == planned.behavior)?;
-    Some((slice.off + live as DependencyID, pkg_name))
+    Some((slice.at(live), pkg_name))
 }
 
 /// Re-resolves the edge `dep_id` (which must currently resolve to an npm package) to exactly `to_version`.
@@ -1407,8 +1404,8 @@ pub(crate) fn enqueue_pinned(
     dep_id: DependencyID,
     to_version: Semver::Version,
 ) -> crate::Result<()> {
-    let target = manager.lockfile.buffers.resolutions[dep_id as usize];
-    let pkg_name = manager.lockfile.packages.items_name()[target as usize];
+    let target = manager.lockfile.buffers.resolutions[dep_id];
+    let pkg_name = manager.lockfile.packages.items_name()[target];
     enqueue_pinned_as(manager, dep_id, pkg_name, to_version)
 }
 
@@ -1418,7 +1415,7 @@ fn enqueue_pinned_as(
     pkg_name: Semver::String,
     to_version: Semver::Version,
 ) -> crate::Result<()> {
-    let row = manager.lockfile.buffers.dependencies[dep_id as usize].clone();
+    let row = manager.lockfile.buffers.dependencies[dep_id].clone();
     let pinned = Dependency {
         name: row.name,
         name_hash: row.name_hash,
@@ -1432,6 +1429,6 @@ fn enqueue_pinned_as(
             }),
         },
     };
-    manager.lockfile.buffers.resolutions[dep_id as usize] = invalid_package_id;
+    manager.lockfile.buffers.resolutions[dep_id] = invalid_package_id;
     enqueue_dependency_with_main(manager, dep_id, &pinned, invalid_package_id, false)
 }

@@ -6,7 +6,7 @@ use crate::npm::{Architecture, Libc, OperatingSystem};
 use crate::package_manager::WorkspaceFilter;
 use crate::resolution::Tag as ResolutionTag;
 use crate::{DependencyID, PackageID, PackageManager, PackageNameHash};
-use bun_collections::DynamicBitSet;
+use bun_collections::{IdSet, IdSlice, IdVec};
 use bun_core::UnwrapOrOom;
 
 #[derive(Clone, Copy)]
@@ -37,7 +37,7 @@ impl Options {
     pub(crate) fn install(manager: &PackageManager) -> Options {
         let features = manager.options.local_package_features;
         Options {
-            root: 0,
+            root: PackageID::ROOT,
             dev: features.dev_dependencies,
             optional: features.optional_dependencies,
             peer: features.peer_dependencies,
@@ -89,14 +89,14 @@ pub enum Skip<'a> {
     Nothing,
     /// The `workspaces` of a root (`--filter`).
     WorkspaceEdges,
-    OptionalEdgesTo(&'a DynamicBitSet),
+    OptionalEdgesTo(&'a IdSet<PackageID>),
 }
 
 /// Caches that are valid for one `resolutions` buffer. Each set is computed on first use.
 #[derive(Default)]
 pub(crate) struct Linked {
     /// The packages that this install links, given `--production`, `--omit` and `--filter`.
-    packages: Option<DynamicBitSet>,
+    packages: Option<IdSet<PackageID>>,
 }
 
 impl Linked {
@@ -109,15 +109,12 @@ impl Linked {
         install_root_dependencies: bool,
         manager: &PackageManager,
         lockfile: &Lockfile,
-        resolutions: &[PackageID],
+        resolutions: &IdSlice<DependencyID, PackageID>,
     ) -> bool {
         let options = Options::install(manager);
         let deps = lockfile.buffers.dependencies.as_slice();
         let dep_slices = lockfile.packages.items_dependencies();
-        if !options.omits_optional_peer(
-            &deps[dep_id as usize],
-            dep_slices[parent_pkg_id as usize].get(deps),
-        ) {
+        if !options.omits_optional_peer(&deps[dep_id], dep_slices[parent_pkg_id].get(deps)) {
             return false;
         }
         let linked = self.packages.get_or_insert_with(|| {
@@ -128,12 +125,12 @@ impl Linked {
             // `--filter` or a pruned checkout links only some importers.
             let mut roots: Vec<PackageID> = Vec::new();
             if install_root_dependencies {
-                roots.push(0);
+                roots.push(PackageID::ROOT);
             }
-            for row in dep_slices[0].begin() as usize..dep_slices[0].end() as usize {
+            for row in dep_slices[PackageID::ROOT].ids() {
                 let workspace = resolutions[row];
                 if deps[row].behavior.is_workspace()
-                    && (workspace as usize) < dep_slices.len()
+                    && dep_slices.has(workspace)
                     && !pruned.contains(&deps[row].name_hash)
                     && WorkspaceFilter::is_selected(workspace_filters, workspace)
                 {
@@ -142,12 +139,16 @@ impl Linked {
             }
             packages_from(lockfile, resolutions, &roots, Skip::WorkspaceEdges, options)
         });
-        !linked.is_set(resolutions[dep_id as usize] as usize)
+        !linked.is_set(resolutions[dep_id])
     }
 }
 
 // `resolutions` is passed separately so callers can walk a candidate resolution buffer (dedupe).
-pub fn packages(lockfile: &Lockfile, resolutions: &[PackageID], options: Options) -> DynamicBitSet {
+pub fn packages(
+    lockfile: &Lockfile,
+    resolutions: &IdSlice<DependencyID, PackageID>,
+    options: Options,
+) -> IdSet<PackageID> {
     packages_from(
         lockfile,
         resolutions,
@@ -160,22 +161,22 @@ pub fn packages(lockfile: &Lockfile, resolutions: &[PackageID], options: Options
 // `options.root` is ignored.
 pub fn packages_from(
     lockfile: &Lockfile,
-    resolutions: &[PackageID],
+    resolutions: &IdSlice<DependencyID, PackageID>,
     roots: &[PackageID],
     skip: Skip<'_>,
     options: Options,
-) -> DynamicBitSet {
+) -> IdSet<PackageID> {
     Walk::new(lockfile, resolutions, skip, options).reach(roots)
 }
 
 // `roots`, plus every package a non-optional edge leads to. Skips optional edges to `left_out`.
 pub(crate) fn required_without(
     lockfile: &Lockfile,
-    resolutions: &[PackageID],
+    resolutions: &IdSlice<DependencyID, PackageID>,
     roots: &[PackageID],
     options: Options,
-    left_out: &DynamicBitSet,
-) -> DynamicBitSet {
+    left_out: &IdSet<PackageID>,
+) -> IdSet<PackageID> {
     let skip = Skip::OptionalEdgesTo(left_out);
     let walk = Walk::new(lockfile, resolutions, skip, options);
     let reached = walk.reach(roots);
@@ -183,13 +184,12 @@ pub(crate) fn required_without(
     for &root in roots {
         mark(&mut required, root);
     }
-    let mut parents = reached.iterator::<true, true>();
-    while let Some(parent) = parents.next() {
-        for (target, behavior) in walk.edges(parent as PackageID) {
+    for parent in reached.iter() {
+        for (target, behavior) in walk.edges(parent) {
             if !behavior.contains(Behavior::OPTIONAL)
-                && reached.is_set_allow_out_of_bound(target as usize, false)
+                && reached.is_set_allow_out_of_bound(target, false)
             {
-                required.set(target as usize);
+                required.set(target);
             }
         }
     }
@@ -208,7 +208,7 @@ pub(crate) struct PeerProviders {
     /// make the result depend on when this is called.
     below: Vec<PackageID>,
     /// The part of `below` that belongs to each package.
-    below_of: Vec<PackageIDSlice>,
+    below_of: IdVec<PackageID, PackageIDSlice>,
 }
 
 /// The packages that lack a provider for a peer dependency on one name.
@@ -217,38 +217,41 @@ pub(crate) struct PeerProvided {
     ///
     /// pnpm decides this for each path to a package. bun.lock has one resolution per dependency and
     /// the hoisted linker usually installs one copy of a package, so a provider on any path counts.
-    pub(crate) nowhere: DynamicBitSet,
+    pub(crate) nowhere: IdSet<PackageID>,
     /// They can be reached from the root without passing a provider.
-    pub(crate) not_everywhere: DynamicBitSet,
+    pub(crate) not_everywhere: IdSet<PackageID>,
 }
 
 impl PeerProviders {
-    pub(crate) fn new(lockfile: &Lockfile, resolutions: &[PackageID]) -> PeerProviders {
+    pub(crate) fn new(
+        lockfile: &Lockfile,
+        resolutions: &IdSlice<DependencyID, PackageID>,
+    ) -> PeerProviders {
         let deps = lockfile.buffers.dependencies.as_slice();
         let packages = lockfile.packages.items_resolution();
         let names = lockfile.packages.items_name_hash();
         let lists = lockfile.packages.items_dependencies();
         let mut provides = Vec::with_capacity(deps.len());
         let mut below = Vec::with_capacity(deps.len());
-        let mut below_of = Vec::with_capacity(lists.len());
-        for (owner, list) in lists.iter().enumerate() {
+        let mut below_of = IdVec::with_capacity(lists.len());
+        for (owner, list) in lists.iter_enumerated() {
             let is_project = matches!(
                 packages[owner].tag,
                 ResolutionTag::Root | ResolutionTag::Workspace
             );
             let start = below.len();
-            for row in list.begin() as usize..list.end() as usize {
+            for row in list.ids() {
                 let (dep, target) = (&deps[row], resolutions[row]);
                 let is_provider = if dep.behavior.is_peer() {
                     is_project && !dep.behavior.is_optional_peer()
-                } else if let Some(&name_hash) = names.get(target as usize) {
+                } else if let Some(&name_hash) = names.get(target) {
                     below.push(target);
                     name_hash == dep.name_hash
                 } else {
                     false
                 };
                 if is_provider {
-                    provides.push((dep.name_hash, owner as PackageID));
+                    provides.push((dep.name_hash, owner));
                 }
             }
             below_of.push(PackageIDSlice::new(
@@ -264,7 +267,7 @@ impl PeerProviders {
     }
 
     pub(crate) fn of(&self, name_hash: PackageNameHash) -> PeerProvided {
-        let mut providers = DynamicBitSet::init_empty(self.below_of.len()).unwrap_or_oom();
+        let mut providers = IdSet::init_empty(self.below_of.len()).unwrap_or_oom();
         let mut stack: Vec<PackageID> = (self.provides.iter())
             .filter(|&&(name, id)| name == name_hash && mark(&mut providers, id))
             .map(|&(_, id)| id)
@@ -274,8 +277,8 @@ impl PeerProviders {
         nowhere.toggle_all();
 
         let mut not_everywhere = providers.clone().unwrap_or_oom();
-        if mark(&mut not_everywhere, 0) {
-            stack.push(0);
+        if mark(&mut not_everywhere, PackageID::ROOT) {
+            stack.push(PackageID::ROOT);
         }
         self.mark_below(&mut not_everywhere, &mut stack);
         not_everywhere.set_exclude(&providers);
@@ -287,11 +290,11 @@ impl PeerProviders {
     }
 
     /// Does not go on from a package that `seen` already has.
-    fn mark_below(&self, seen: &mut DynamicBitSet, stack: &mut Vec<PackageID>) {
+    fn mark_below(&self, seen: &mut IdSet<PackageID>, stack: &mut Vec<PackageID>) {
         while let Some(id) = stack.pop() {
-            for &target in self.below_of[id as usize].get(&self.below) {
-                if !seen.is_set(target as usize) {
-                    seen.set(target as usize);
+            for &target in self.below_of[id].get(&self.below) {
+                if !seen.is_set(target) {
+                    seen.set(target);
                     stack.push(target);
                 }
             }
@@ -300,23 +303,22 @@ impl PeerProviders {
 }
 
 // Out-of-range ids (invalid_package_id) are treated as already seen.
-fn mark(seen: &mut DynamicBitSet, id: PackageID) -> bool {
-    let index = id as usize;
-    if seen.is_set_allow_out_of_bound(index, true) {
+fn mark(seen: &mut IdSet<PackageID>, id: PackageID) -> bool {
+    if seen.is_set_allow_out_of_bound(id, true) {
         return false;
     }
-    seen.set(index);
+    seen.set(id);
     true
 }
 
 // What the devDependencies of `roots` (and of the workspaces they own) pull in — `bun pm licenses --dev`.
 pub fn dev_packages_from(
     lockfile: &Lockfile,
-    resolutions: &[PackageID],
+    resolutions: &IdSlice<DependencyID, PackageID>,
     roots: &[PackageID],
     skip: Skip<'_>,
     options: Options,
-) -> DynamicBitSet {
+) -> IdSet<PackageID> {
     let walk = Walk::new(lockfile, resolutions, skip, options);
     let mut seen = walk.empty_seen();
     let mut importers: Vec<PackageID> = Vec::new();
@@ -327,8 +329,8 @@ pub fn dev_packages_from(
     }
     let mut worklist: Vec<PackageID> = Vec::new();
     while let Some(importer) = importers.pop() {
-        let slice = walk.dep_slices[importer as usize];
-        for dep_id in slice.begin() as usize..slice.end() as usize {
+        let slice = walk.dep_slices[importer];
+        for dep_id in slice.ids() {
             let behavior = walk.deps[dep_id].behavior;
             let target = walk.resolutions[dep_id];
             if behavior.is_workspace() {
@@ -347,10 +349,10 @@ pub fn dev_packages_from(
 }
 
 struct Walk<'a> {
-    dep_slices: &'a [DependencySlice],
-    metas: &'a [Meta],
-    deps: &'a [Dependency],
-    resolutions: &'a [PackageID],
+    dep_slices: &'a IdSlice<PackageID, DependencySlice>,
+    metas: &'a IdSlice<PackageID, Meta>,
+    deps: &'a IdSlice<DependencyID, Dependency>,
+    resolutions: &'a IdSlice<DependencyID, PackageID>,
     skip: Skip<'a>,
     options: Options,
 }
@@ -358,7 +360,7 @@ struct Walk<'a> {
 impl<'a> Walk<'a> {
     fn new(
         lockfile: &'a Lockfile,
-        resolutions: &'a [PackageID],
+        resolutions: &'a IdSlice<DependencyID, PackageID>,
         skip: Skip<'a>,
         options: Options,
     ) -> Walk<'a> {
@@ -372,11 +374,11 @@ impl<'a> Walk<'a> {
         }
     }
 
-    fn empty_seen(&self) -> DynamicBitSet {
-        DynamicBitSet::init_empty(self.dep_slices.len()).unwrap_or_oom()
+    fn empty_seen(&self) -> IdSet<PackageID> {
+        IdSet::init_empty(self.dep_slices.len()).unwrap_or_oom()
     }
 
-    fn reach(&self, roots: &[PackageID]) -> DynamicBitSet {
+    fn reach(&self, roots: &[PackageID]) -> IdSet<PackageID> {
         let mut seen = self.empty_seen();
         let mut worklist: Vec<PackageID> = Vec::new();
         for &root in roots {
@@ -416,33 +418,33 @@ impl<'a> Walk<'a> {
         &self,
         target: PackageID,
         behavior: Behavior,
-        seen: &mut DynamicBitSet,
+        seen: &mut IdSet<PackageID>,
         worklist: &mut Vec<PackageID>,
     ) {
-        if seen.is_set_allow_out_of_bound(target as usize, true) {
+        if seen.is_set_allow_out_of_bound(target, true) {
             return;
         }
         if behavior.contains(Behavior::OPTIONAL)
             && let Skip::OptionalEdgesTo(left_out) = self.skip
-            && left_out.is_set(target as usize)
+            && left_out.is_set(target)
         {
             return;
         }
         if let Some((cpu, os, libc)) = self.options.platform
-            && self.metas[target as usize].is_disabled(cpu, os, libc.for_dependency(behavior))
+            && self.metas[target].is_disabled(cpu, os, libc.for_dependency(behavior))
         {
             return;
         }
-        seen.set(target as usize);
+        seen.set(target);
         worklist.push(target);
     }
 
     // The edges of `parent` that the walk follows.
     fn edges(&self, parent: PackageID) -> impl Iterator<Item = (PackageID, Behavior)> {
-        let slice = self.dep_slices[parent as usize];
+        let slice = self.dep_slices[parent];
         let siblings = slice.get(self.deps);
         let follows_all = self.follows_all();
-        (slice.begin() as usize..slice.end() as usize).filter_map(move |dep_id| {
+        slice.ids().filter_map(move |dep_id| {
             let dep = &self.deps[dep_id];
             let followed = follows_all
                 || (self.follows(dep.behavior) && !self.options.omits_optional_peer(dep, siblings));
@@ -450,7 +452,7 @@ impl<'a> Walk<'a> {
         })
     }
 
-    fn drain(&self, seen: &mut DynamicBitSet, worklist: &mut Vec<PackageID>) {
+    fn drain(&self, seen: &mut IdSet<PackageID>, worklist: &mut Vec<PackageID>) {
         while let Some(parent) = worklist.pop() {
             for (target, behavior) in self.edges(parent) {
                 self.admit(target, behavior, seen, worklist);

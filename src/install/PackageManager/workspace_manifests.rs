@@ -255,10 +255,9 @@ impl DeclaredDependencies {
                     },
                 }
             };
-            let installed =
-                manager.lockfile.packages.items_dependencies()[workspace_pkg_id as usize];
-            for dep_id in pkg.dependencies.begin()..pkg.dependencies.end() {
-                let dep = &scratch.lockfile.buffers.dependencies[dep_id as usize];
+            let installed = manager.lockfile.packages.items_dependencies()[workspace_pkg_id];
+            for dep_id in pkg.dependencies.ids() {
+                let dep = &scratch.lockfile.buffers.dependencies[dep_id];
                 let range = scratch
                     .lockfile
                     .catalogs
@@ -270,9 +269,9 @@ impl DeclaredDependencies {
                 else {
                     continue;
                 };
-                let package_id = manager.lockfile.buffers.resolutions[installed_dep_id as usize];
+                let package_id = manager.lockfile.buffers.resolutions[installed_dep_id];
                 if package_id == invalid_package_id
-                    || manager.lockfile.packages.items_resolution()[package_id as usize].tag
+                    || manager.lockfile.packages.items_resolution()[package_id].tag
                         != ResolutionTag::Npm
                 {
                     continue;
@@ -300,7 +299,7 @@ impl DeclaredDependencies {
     }
 
     pub fn dependency(&self, row: &DeclaredDependency) -> &Dependency {
-        &self.lockfile.buffers.dependencies[row.dep_id as usize]
+        &self.lockfile.buffers.dependencies[row.dep_id]
     }
 
     /// An npm range or a dist tag, `catalog:` references resolved through the root package.json.
@@ -347,8 +346,8 @@ fn installed_row(
     dep: &Dependency,
 ) -> Option<DependencyID> {
     let mut same_name = None;
-    for id in rows.begin()..rows.end() {
-        let row = &lockfile.buffers.dependencies[id as usize];
+    for id in rows.ids() {
+        let row = &lockfile.buffers.dependencies[id];
         if same_row(dep, row) {
             return Some(id);
         }

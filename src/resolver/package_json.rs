@@ -758,7 +758,7 @@ impl PackageJSON {
                                         &package_json.version,
                                     ) {
                                         package_json.package_manager_package_id = resolved;
-                                        if resolved > 0 {
+                                        if resolved > PackageID::ROOT {
                                             break 'update_dependencies;
                                         }
                                     }

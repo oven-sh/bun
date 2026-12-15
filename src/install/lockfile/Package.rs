@@ -2,7 +2,8 @@ use bun_collections::VecExt;
 use core::mem;
 
 use bun_collections::{
-    ArrayHashMap, AutoBitSet, MapEntry, MultiArrayList, StringSet, index_sort, zig_hash_map,
+    ArrayHashMap, AutoBitSet, IdSlice, MapEntry, MultiArrayList, StringSet, index_sort,
+    zig_hash_map,
 };
 use bun_core::strings;
 use bun_core::{Global, Output};
@@ -28,8 +29,8 @@ use crate::resolution_real::{
 };
 use crate::versioned_url::VersionedURLType;
 use crate::{
-    self as install, Aligner, Bin, Dependency, ExternalStringList, ExternalStringMap, Features,
-    Npm, PackageID, PackageManager, PackageNameHash, TruncatedPackageNameHash, bin,
+    self as install, Aligner, Bin, Dependency, DependencyID, ExternalStringList, ExternalStringMap,
+    Features, Npm, PackageID, PackageManager, PackageNameHash, TruncatedPackageNameHash, bin,
     default_trusted_dependencies, dependency, initialize_store, invalid_package_id,
 };
 
@@ -364,7 +365,7 @@ impl PackageField {
 }
 
 bun_collections::multi_array_columns! {
-    pub trait PackageColumns [SemverIntType: VersionInt] for Package<SemverIntType> {
+    pub trait PackageColumns [SemverIntType: VersionInt] for Package<SemverIntType>, by PackageID {
         name: String,
         name_hash: PackageNameHash,
         resolution: ResolutionType<SemverIntType>,
@@ -394,17 +395,17 @@ impl<SemverIntType: VersionInt> Default for Package<SemverIntType> {
 pub use bun_install_types::DependencyGroup;
 
 pub(crate) struct Alphabetizer<'a> {
-    pub names: &'a [String],
+    pub names: &'a IdSlice<PackageID, String>,
     pub buf: &'a [u8],
-    pub resolutions: &'a [Resolution<u64>],
+    pub resolutions: &'a IdSlice<PackageID, Resolution<u64>>,
 }
 
 impl Alphabetizer<'_> {
     pub(crate) fn order(&self, lhs: PackageID, rhs: PackageID) -> core::cmp::Ordering {
         let (names, buf, resolutions) = (self.names, self.buf, self.resolutions);
-        names[lhs as usize]
-            .order(names[rhs as usize], buf, buf)
-            .then_with(|| resolutions[lhs as usize].order(&resolutions[rhs as usize], buf, buf))
+        names[lhs]
+            .order(names[rhs], buf, buf)
+            .then_with(|| resolutions[lhs].order(&resolutions[rhs], buf, buf))
     }
 }
 
@@ -439,21 +440,16 @@ impl Package<u64> {
 
         let prev_len = new.buffers.dependencies.len() as u32;
         let end = prev_len + (old_dependencies.len() as u32);
-        let max_package_id = old.packages.len() as PackageID;
+        let max_package_id = PackageID::from_index(old.packages.len());
 
         // The zip-loops further below overwrite each slot with the real cloned value.
-        bun_core::vec::extend_from_fn(
-            &mut new.buffers.dependencies,
-            old_dependencies.len(),
-            |_| Dependency::default(),
-        );
-        bun_core::vec::extend_from_fn(&mut new.buffers.resolutions, old_dependencies.len(), |_| {
-            invalid_package_id
-        });
+        (new.buffers.dependencies)
+            .extend_from_fn(old_dependencies.len(), |_| Dependency::default());
+        (new.buffers.resolutions).extend_from_fn(old_dependencies.len(), |_| invalid_package_id);
         debug_assert_eq!(new.buffers.dependencies.len(), end as usize);
         debug_assert_eq!(new.buffers.resolutions.len(), end as usize);
 
-        let id = new.packages.len() as PackageID;
+        let id = PackageID::from_index(new.packages.len());
 
         let pkg_value = Package {
             name: builder.append::<String>(self.name.slice(old_string_buf)),
@@ -473,7 +469,7 @@ impl Package<u64> {
 
         {
             let dependencies: &mut [Dependency] =
-                &mut new.buffers.dependencies[prev_len as usize..end as usize];
+                &mut new.buffers.dependencies.raw_mut()[prev_len as usize..end as usize];
             debug_assert_eq!(old_dependencies.len(), dependencies.len());
             for (old_dep, new_dep) in old_dependencies.iter().zip(dependencies.iter_mut()) {
                 *new_dep = old_dep.clone_in(
@@ -486,15 +482,15 @@ impl Package<u64> {
 
         let new_package = new.append_package_with_id(&pkg_value, id)?;
 
-        package_id_mapping[self.meta.id as usize] = new_package.meta.id;
+        package_id_mapping[self.meta.id] = new_package.meta.id;
 
         if cloner.preinstall_state.len() > 0 {
-            cloner.preinstall_state[new_package.meta.id as usize] =
-                cloner.old_preinstall_state[self.meta.id as usize];
+            cloner.preinstall_state[new_package.meta.id] =
+                cloner.old_preinstall_state[self.meta.id];
         }
 
         let resolutions: &mut [PackageID] =
-            &mut new.buffers.resolutions[prev_len as usize..end as usize];
+            &mut new.buffers.resolutions.raw_mut()[prev_len as usize..end as usize];
         debug_assert_eq!(old_resolutions.len(), resolutions.len());
         debug_assert_eq!(old_dependencies.len(), resolutions.len());
         for (i, (old_resolution, resolution)) in
@@ -507,20 +503,20 @@ impl Package<u64> {
 
             let pending = PendingResolution {
                 old_resolution: *old_resolution,
-                resolve_id: new_package.resolutions.off + i,
+                resolve_id: new_package.resolutions.at(i as usize),
             };
 
             // A weak peer must not keep its target alive. It's bound in `Cloner::flush`.
-            if old.is_weak_peer(self.dependencies.off + i, *old_resolution)
+            if old.is_weak_peer(self.dependencies.at(i as usize), *old_resolution)
                 && old
                     .held_at_load
-                    .is_set_allow_out_of_bound(*old_resolution as usize, true)
+                    .is_set_allow_out_of_bound(*old_resolution, true)
             {
                 cloner.weak_peers.push(pending);
                 continue;
             }
 
-            let mapped = package_id_mapping[*old_resolution as usize];
+            let mapped = package_id_mapping[*old_resolution];
             if mapped < max_package_id {
                 *resolution = mapped;
             } else {
@@ -593,13 +589,10 @@ impl Package<u64> {
             debug_assert!(dependencies_list.len() == resolutions_list.len());
 
             let dep_start = dependencies_list.len();
-            bun_core::vec::extend_from_fn(
-                dependencies_list,
-                total_dependencies_count as usize,
-                |_| Dependency::default(),
-            );
+            dependencies_list
+                .extend_from_fn(total_dependencies_count as usize, |_| Dependency::default());
             debug_assert_eq!(dependencies_list.len(), total_len);
-            let dependencies = &mut dependencies_list[dep_start..total_len];
+            let dependencies = &mut dependencies_list.raw_mut()[dep_start..total_len];
 
             total_dependencies_count = 0;
             for &(group, map) in dependency_groups {
@@ -739,11 +732,8 @@ impl Package<u64> {
             let new_length = package.dependencies.len as usize + dep_start;
 
             debug_assert_eq!(resolutions_list.len(), dep_start);
-            bun_core::vec::extend_from_fn(
-                resolutions_list,
-                package.dependencies.len as usize,
-                |_| invalid_package_id,
-            );
+            resolutions_list
+                .extend_from_fn(package.dependencies.len as usize, |_| invalid_package_id);
             debug_assert_eq!(resolutions_list.len(), new_length);
 
             // Shrink off the unused default-initialized tail (`new_length <= total_len`).
@@ -910,7 +900,7 @@ impl Diff {
         from: &Package,
         to: &Package,
         to_update: bool,
-        id_mapping: Option<&mut [PackageID]>,
+        id_mapping: Option<&mut [u32]>,
     ) -> crate::Result<DiffSummary> {
         let mut removed_names: Vec<PackageNameHash> = Vec::new();
         Self::generate_inner(
@@ -933,7 +923,7 @@ impl Diff {
         from: &Package,
         to: &Package,
         to_update: bool,
-        mut id_mapping: Option<&mut [PackageID]>,
+        mut id_mapping: Option<&mut [u32]>,
         removed_names: &mut Vec<PackageNameHash>,
     ) -> crate::Result<DiffSummary> {
         let mut summary = DiffSummary::default();
@@ -1111,7 +1101,7 @@ impl Diff {
                         from_dep.name_hash,
                     )
                 {
-                    if (from_resolutions[i] as usize) < pm.lockfile.packages.len() {
+                    if from_resolutions[i].index() < pm.lockfile.packages.len() {
                         missing_workspaces.push(from_resolutions[i]);
                     }
                     if keeps_missing_workspaces
@@ -1168,7 +1158,7 @@ impl Diff {
                                 && Self::is_published_version_of(own, to_buf!(), own.name_hash)
                         })))
             {
-                let row = to.dependencies.off as usize + cur_to_i;
+                let row = to.dependencies.at(cur_to_i);
                 Self::keep_older_link(&pm.lockfile, from_dep, to_lockfile, row);
                 to_deps = to.dependencies.get(&to_lockfile.buffers.dependencies);
             }
@@ -1227,7 +1217,7 @@ impl Diff {
                     // These are the rows that `verify_resolutions` fails the install for.
                     || (!frozen
                         && from.resolution.tag == ResolutionTag::Workspace
-                        && from_resolutions[i] as usize >= pm.lockfile.packages.len()
+                        && from_resolutions[i].index() >= pm.lockfile.packages.len()
                         && !lockfile::bun_lock::may_stay_unresolved(from_dep)
                         && (from_dep.behavior)
                             .is_enabled(pm.options.dependency_features(from.resolution.tag)))
@@ -1241,7 +1231,7 @@ impl Diff {
                     from.resolution.tag,
                     ResolutionTag::Root | ResolutionTag::Workspace
                 ) && (pm.lockfile.packages.items_resolution())
-                    .get(from_resolutions[i] as usize)
+                    .get(from_resolutions[i])
                     .is_some_and(|locked| locked.tag == ResolutionTag::Folder)
                 {
                     let mut not_counted: Vec<PackageNameHash> = Vec::new();
@@ -1295,7 +1285,7 @@ impl Diff {
 
                     let mut workspace_pkg = Package::default();
 
-                    let member = from_resolutions[i] as usize;
+                    let member = from_resolutions[i];
                     let (_, root_ctx, ctx) = pm.parse_context_split();
                     let Ok(entry) = (root_ctx.json_cache)
                         .get_with_path(log, &package_json_path, Default::default())
@@ -1316,7 +1306,7 @@ impl Diff {
                         Features::WORKSPACE,
                     )?;
 
-                    let from_pkg = pm.lockfile.packages.get(member);
+                    let from_pkg = pm.lockfile.packages.get(member.index());
                     survivors.push(lockfile::pruned_workspaces::Survivor {
                         name: workspace_pkg.name,
                         dependencies: workspace_pkg.dependencies,
@@ -1368,7 +1358,7 @@ impl Diff {
 
                 if update_mapping {
                     if let Some(mapping) = id_mapping.as_deref_mut() {
-                        mapping[cur_to_i] = i as PackageID;
+                        mapping[cur_to_i] = i as u32;
                     }
                     continue;
                 }
@@ -1386,7 +1376,7 @@ impl Diff {
                     .eql(from_dep.version.literal, to_buf!(), from_buf!())
             {
                 if let Some(mapping) = id_mapping.as_deref_mut() {
-                    mapping[cur_to_i] = i as PackageID;
+                    mapping[cur_to_i] = i as u32;
                 }
                 continue;
             }
@@ -1404,7 +1394,7 @@ impl Diff {
                 && let Some(mapping) = id_mapping.as_deref_mut()
                 && (retyped || still_satisfied())
             {
-                mapping[cur_to_i] = i as PackageID;
+                mapping[cur_to_i] = i as u32;
             }
             summary.update += 1;
             // Up to Bun 1.1, `bun add` left its request (`""`, a tag) in the lockfile.
@@ -1578,7 +1568,7 @@ impl Diff {
         from_package_id: PackageID,
         removed_names: &mut Vec<PackageNameHash>,
     ) -> crate::Result<Option<DiffSummary>> {
-        let from_pkg = pm.lockfile.packages.get(from_package_id as usize);
+        let from_pkg = pm.lockfile.packages.get(from_package_id.index());
         let Some(package_json_path) = lockfile::join_top_level_dir(&[
             from_pkg
                 .resolution
@@ -1632,7 +1622,7 @@ impl Diff {
             format_args!(
                 "dependencies in {}/package.json changed since lockfile was saved (run 'bun install')",
                 bun_core::fmt::escape_control_chars(
-                    lockfile.packages.items_resolution()[folder as usize]
+                    lockfile.packages.items_resolution()[folder]
                         .folder()
                         .slice(lockfile.buffers.string_bytes.as_slice())
                 ),
@@ -1650,13 +1640,13 @@ impl Diff {
     ) -> bool {
         let packages = &from_lockfile.packages;
         let (Some(ResolutionKind::Npm(resolved)), Some(npm)) = (
-            (packages.items_resolution().get(locked as usize)).map(ResolutionType::kind),
+            (packages.items_resolution().get(locked)).map(ResolutionType::kind),
             to_dep.version.try_npm(),
         ) else {
             return false;
         };
         let from_buf = from_lockfile.buffers.string_bytes.as_slice();
-        (npm.name).eql(packages.items_name()[locked as usize], to_buf, from_buf)
+        (npm.name).eql(packages.items_name()[locked], to_buf, from_buf)
             && (npm.version).satisfies(resolved.version, to_buf, from_buf)
     }
 
@@ -1710,7 +1700,7 @@ impl Diff {
         from_lockfile: &Lockfile,
         from_dep: &Dependency,
         to_lockfile: &mut Lockfile,
-        row: usize,
+        row: DependencyID,
     ) {
         use dependency::Value;
         let from_buf = from_lockfile.buffers.string_bytes.as_slice();
@@ -1761,7 +1751,7 @@ impl Diff {
         let to_buf = to_lockfile.buffers.string_bytes.as_slice();
         let declared = to_lockfile.catalogs.resolve_range(to_buf, to_dep);
         let (Some(ResolutionKind::Npm(resolved)), Some(npm)) = (
-            (packages.items_resolution().get(locked as usize)).map(ResolutionType::kind),
+            (packages.items_resolution().get(locked)).map(ResolutionType::kind),
             declared.try_npm(),
         ) else {
             return false;
@@ -1772,7 +1762,7 @@ impl Diff {
             && !to_dep.behavior.is_optional()
             // `*` can pin the prerelease that `latest` points at, which no range "satisfies".
             && !resolved.version.tag.has_pre()
-            && (npm.name).eql(packages.items_name()[locked as usize], to_buf, from_buf)
+            && (npm.name).eql(packages.items_name()[locked], to_buf, from_buf)
             && !to_lockfile.overrides.has_rule_for_name(to_dep.name_hash)
             && !(npm.version).satisfies(resolved.version, to_buf, from_buf)
             // A name in two groups gets one version, which only has to fit one of the ranges.
@@ -1790,16 +1780,16 @@ impl Diff {
         if from_id >= pm.lockfile.loaded_package_count {
             return;
         }
-        let from = pm.lockfile.packages.items_dependencies()[from_id as usize];
+        let from = pm.lockfile.packages.items_dependencies()[from_id];
         if pm.to_update {
             return Self::keep_while_refreshing(pm, from_id, from, to.dependencies);
         }
-        for to_i in to.dependencies.begin() as usize..to.dependencies.end() as usize {
+        for to_i in to.dependencies.ids() {
             let lockfile = &*pm.lockfile;
             let buf = lockfile.buffers.string_bytes.as_slice();
             let to_dep = &lockfile.buffers.dependencies[to_i];
             let kept = Self::locked_for(lockfile, from, to_dep, |from_dep, locked| {
-                (lockfile.packages.items_resolution().get(locked as usize))
+                (lockfile.packages.items_resolution().get(locked))
                     .is_some_and(|resolution| resolution.tag != ResolutionTag::Folder)
                     && ((Dependency::eql(to_dep, from_dep, buf, buf)
                         && !Self::locked_version_is_out_of_range(
@@ -1807,7 +1797,7 @@ impl Diff {
                             locked,
                             lockfile,
                             to.dependencies.get(&lockfile.buffers.dependencies),
-                            to_i - to.dependencies.begin() as usize,
+                            to_i.index() - to.dependencies.begin() as usize,
                         ))
                         || Self::locked_version_satisfies(lockfile, locked, to_dep, buf))
             });
@@ -1824,7 +1814,7 @@ impl Diff {
         to_dep: &Dependency,
         keeps: impl Fn(&Dependency, PackageID) -> bool,
     ) -> Option<PackageID> {
-        (from.begin() as usize..from.end() as usize).find_map(|from_i| {
+        from.ids().find_map(|from_i| {
             let from_dep = &lockfile.buffers.dependencies[from_i];
             let locked = lockfile.buffers.resolutions[from_i];
             (from_dep.name_hash == to_dep.name_hash
@@ -1842,11 +1832,11 @@ impl Diff {
         to: DependencySlice,
     ) {
         use crate::package_manager_real::enqueue;
-        for to_i in to.begin()..to.end() {
+        for to_i in to.ids() {
             let lockfile = &*pm.lockfile;
             let buf = lockfile.buffers.string_bytes.as_slice();
-            let to_dep = &lockfile.buffers.dependencies[to_i as usize];
-            if lockfile.buffers.resolutions[to_i as usize] != invalid_package_id
+            let to_dep = &lockfile.buffers.dependencies[to_i];
+            if lockfile.buffers.resolutions[to_i] != invalid_package_id
                 || !enqueue::may_refresh_in_place(to_dep)
             {
                 continue;
@@ -1856,7 +1846,7 @@ impl Diff {
                     && enqueue::refreshes_in_place(pm, declarer, to_dep, locked)
             });
             if let Some(locked) = kept {
-                pm.lockfile.buffers.resolutions[to_i as usize] = locked;
+                pm.lockfile.buffers.resolutions[to_i] = locked;
                 pm.lockfile.mark_refreshing(to_i);
             }
         }

@@ -547,13 +547,13 @@ fn bind_importer_dependencies(
         this.buffers.dependencies.len(),
         this.buffers.resolutions.len()
     );
-    let mut declared = core::mem::take(&mut this.buffers.dependencies).into_iter();
+    let mut declared = (core::mem::take(&mut this.buffers.dependencies).into_vec()).into_iter();
     this.buffers.resolutions.clear();
 
     let mut spec: Vec<u8> = Vec::new();
     let mut unlocked = Vec::new();
     let mut consumed: u32 = 0;
-    for package_id in 0..importer_count {
+    for package_id in PackageID::range(0..importer_count) {
         let declared_slice = this.packages.items_dependencies()[package_id];
         debug_assert_eq!(declared_slice.off, consumed);
         consumed += declared_slice.len;
@@ -616,11 +616,11 @@ pub(crate) fn migrate_yarn_lockfile(
     bun_core::analytics::Features::yarn_migration_inc(1);
 
     let root = append_package_json(manager, log, None)?;
-    debug_assert_eq!(root.meta.id, 0);
+    debug_assert_eq!(root.meta.id, PackageID::ROOT);
 
     let mut workspace_id_by_path: StringHashMap<PackageID> = StringHashMap::new();
-    for dep_id in root.dependencies.begin()..root.dependencies.end() {
-        let dep = &manager.lockfile.buffers.dependencies[dep_id as usize];
+    for dep_id in root.dependencies.ids() {
+        let dep = &manager.lockfile.buffers.dependencies[dep_id];
         if !dep.behavior.is_workspace() {
             continue;
         }
@@ -779,7 +779,7 @@ pub(crate) fn migrate_yarn_lockfile(
             continue;
         }
 
-        let appended_id = PackageID::try_from(this.packages.len()).expect("int cast");
+        let appended_id = PackageID::new(u32::try_from(this.packages.len()).expect("int cast"));
         *package_id = appended_id;
 
         let mut package = LockfilePackage {
@@ -911,10 +911,10 @@ pub(crate) fn migrate_yarn_lockfile(
         let dep_count =
             u32::try_from(this.buffers.dependencies.len()).expect("int cast") - deps_off;
 
-        this.packages.items_dependencies_mut()[package_id as usize] =
+        this.packages.items_dependencies_mut()[package_id] =
             lockfile::DependencySlice::new(deps_off, dep_count);
-        this.packages.items_resolutions_mut()[package_id as usize] =
-            lockfile::DependencyIDSlice::new(deps_off, dep_count);
+        this.packages.items_resolutions_mut()[package_id] =
+            lockfile::PackageIDSlice::new(deps_off, dep_count);
     }
 
     crate::migration::warn_unlocked_dependencies(manager, "yarn.lock", &unlocked);

@@ -112,7 +112,7 @@ impl UpdateRequest {
         if self.package_id == INVALID_PACKAGE_ID {
             None
         } else {
-            Some(lockfile.str(&lockfile.packages.items_name()[self.package_id as usize]))
+            Some(lockfile.str(&lockfile.packages.items_name()[self.package_id]))
         }
     }
 
@@ -312,8 +312,7 @@ impl PackageManager {
                         .items_resolutions()
                         .first()
                         .is_some_and(|root| {
-                            root.get(self.lockfile.buffers.resolutions.as_slice())
-                                .contains(&package_id)
+                            package_id.is_in(root.get(self.lockfile.buffers.resolutions.as_slice()))
                         })))
     }
 }

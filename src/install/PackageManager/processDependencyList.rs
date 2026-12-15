@@ -158,7 +158,7 @@ impl PackageManager {
                 .get_package_id(package.name_hash, None, &package.resolution)
         {
             *package_id = existing_id;
-            let mut existing = *self.lockfile.packages.get(existing_id as usize);
+            let mut existing = *self.lockfile.packages.get(existing_id.index());
             let from_lockfile = existing_id < self.lockfile.loaded_package_count;
             let moved = match existing.resolution.tag {
                 // A nested git ref can move, so `bun update` resolves the dependencies again.
@@ -197,7 +197,7 @@ impl PackageManager {
             if data.integrity.tag.is_supported() {
                 existing.meta.integrity = data.integrity;
             }
-            self.lockfile.packages.set(existing_id as usize, existing);
+            self.lockfile.packages.set(existing_id.index(), existing);
             package = existing;
         } else {
             // The lockfile pins the content that the server sent.
@@ -264,10 +264,10 @@ impl PackageManager {
         let package_dir = bun_paths::dirname(package_json_path).unwrap_or_default();
 
         // The added rows are visited too, because a folder can depend on the folder next to it.
-        let mut next = off;
-        while next < self.lockfile.buffers.dependencies.len() {
+        let mut next = package.dependencies.at(0);
+        while self.lockfile.buffers.dependencies.has(next) {
             let row = self.lockfile.buffers.dependencies[next].clone();
-            next += 1;
+            next = DependencyID::from_index(next.index() + 1);
             let buf = self.lockfile.buffers.string_bytes.as_slice();
             let dependency::Value::Folder(folder) = &row.version.value else {
                 continue;
@@ -312,7 +312,7 @@ impl PackageManager {
             for declared in parse(self, &source)? {
                 // Each name is only added once. The package's own dependency wins, then the one of
                 // the folder that was read first.
-                if (self.lockfile.buffers.dependencies[off..].iter())
+                if (self.lockfile.buffers.dependencies.raw()[off..].iter())
                     .any(|row| row.name_hash == declared.name_hash)
                 {
                     continue;
@@ -342,7 +342,7 @@ impl PackageManager {
         if len != own_len {
             let buffers = &mut self.lockfile.buffers;
             let buf = buffers.string_bytes.as_slice();
-            index_sort::sort_slice_by(&mut buffers.dependencies[off..], |a, b| {
+            index_sort::sort_slice_by(&mut buffers.dependencies.raw_mut()[off..], |a, b| {
                 Dependency::cmp(buf, a, b)
             });
             package.dependencies = DependencySlice::new(off as u32, len as u32);
@@ -597,7 +597,7 @@ impl PackageManager {
         if let Err(err) =
             run_tasks::resolve_waiters_of_appended_package(self, task_id, &package, install_peer)
         {
-            let dependency = self.lockfile.buffers.dependencies[row as usize].clone();
+            let dependency = self.lockfile.buffers.dependencies[row].clone();
             enqueue::add_dependency_error(self, &dependency, err);
         }
         // A git checkout is not a tarball that the linker would otherwise extract again.
@@ -621,8 +621,8 @@ impl PackageManager {
                     enqueue::AskedBy::PackageJson
                 };
                 // Cloned out of the buffer, which the enqueue can grow.
-                let dependency = self.lockfile.buffers.dependencies[dependency_id as usize].clone();
-                let resolution = self.lockfile.buffers.resolutions[dependency_id as usize];
+                let dependency = self.lockfile.buffers.dependencies[dependency_id].clone();
+                let resolution = self.lockfile.buffers.resolutions[dependency_id];
 
                 let row = enqueue::bind_row(
                     self,
@@ -635,7 +635,7 @@ impl PackageManager {
                 // An import of the runtime has put itself on the list of the task it waits for.
                 if row != enqueue::Row::Done && asked_by == enqueue::AskedBy::PackageJson {
                     (self.lockfile.scratch.dependency_list_queue).push(QueuedRows {
-                        rows: DependencySlice::new(dependency_id, 1),
+                        rows: DependencySlice::new(dependency_id.get(), 1),
                         install_peer,
                         from_command: false,
                     })?;
@@ -682,7 +682,7 @@ impl PackageManager {
         self.look_ahead.deferred_peers_seen = 0;
         for i in self.peer_batch_order(&mut batch) {
             (self.lockfile.scratch.dependency_list_queue).push(QueuedRows {
-                rows: DependencySlice::new(batch[i as usize], 1),
+                rows: DependencySlice::new(batch[i as usize].get(), 1),
                 install_peer: true,
                 from_command: true,
             })?;
@@ -696,14 +696,14 @@ impl PackageManager {
         if batch.len() < 2 {
             return order;
         }
-        index_sort::sort_indices_unstable(batch, &mut |a, b| a.cmp(&b));
+        index_sort::sort_ids_unstable(batch, |a, b| a.cmp(&b));
 
         let lockfile = &*self.lockfile;
         let mut owners: Vec<PackageID> = vec![INVALID_PACKAGE_ID; batch.len()];
-        for (owner, slice) in lockfile.packages.items_dependencies().iter().enumerate() {
-            let first = batch.partition_point(|&id| id < slice.begin());
-            let end = first + batch[first..].partition_point(|&id| id < slice.end());
-            owners[first..end].fill(owner as PackageID);
+        for (owner, slice) in lockfile.packages.items_dependencies().iter_enumerated() {
+            let first = batch.partition_point(|&id| id.get() < slice.begin());
+            let end = first + batch[first..].partition_point(|&id| id.get() < slice.end());
+            owners[first..end].fill(owner);
         }
 
         let buf = lockfile.buffers.string_bytes.as_slice();
@@ -712,16 +712,16 @@ impl PackageManager {
         let dependencies = lockfile.buffers.dependencies.as_slice();
         // The project's own ranges are resolved first. A package's peer then uses what they
         // resolved to.
-        let rank = |owner: usize| match resolutions[owner].tag {
+        let rank = |owner: PackageID| match resolutions[owner].tag {
             ResolutionTag::Root => 0u8,
             ResolutionTag::Workspace => 1,
             _ => 2,
         };
         index_sort::sort_indices_unstable(&mut order, &mut |a, b| {
             let (a, b) = (a as usize, b as usize);
-            let by_owner = match (owners[a] as usize, owners[b] as usize) {
+            let by_owner = match (owners[a], owners[b]) {
                 (x, y) if x == y => Ordering::Equal,
-                (x, y) if x >= names.len() || y >= names.len() => x.cmp(&y),
+                (x, y) if !names.has(x) || !names.has(y) => x.cmp(&y),
                 (x, y) => rank(x)
                     .cmp(&rank(y))
                     .then_with(|| strings::order(names[x].slice(buf), names[y].slice(buf)))
@@ -730,8 +730,8 @@ impl PackageManager {
             by_owner
                 .then_with(|| {
                     strings::order(
-                        dependencies[batch[a] as usize].name.slice(buf),
-                        dependencies[batch[b] as usize].name.slice(buf),
+                        dependencies[batch[a]].name.slice(buf),
+                        dependencies[batch[b]].name.slice(buf),
                     )
                 })
                 .then(batch[a].cmp(&batch[b]))

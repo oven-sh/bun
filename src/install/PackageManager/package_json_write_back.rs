@@ -119,7 +119,7 @@ pub(crate) fn fold_resolved_positionals(manager: &mut PackageManager) {
         .filter(|e| e.received_requests)
         .map(|e| e.target.clone())
         .collect();
-    let mut dropped: Vec<(PackageID, usize)> = Vec::new();
+    let mut dropped: Vec<(PackageID, DependencyID)> = Vec::new();
 
     for target in &targets {
         let Some(written) = fetch_entry_root(manager, target).as_property(target_list.prop())
@@ -129,8 +129,8 @@ pub(crate) fn fold_resolved_positionals(manager: &mut PackageManager) {
         let requests = &manager.update_requests;
         let lockfile: &mut Lockfile = &mut manager.lockfile;
         let workspace_id = lockfile.get_workspace_package_id(target.name_hash);
-        let list = lockfile.packages.items_dependencies()[workspace_id as usize];
-        let range = list.off as usize..(list.off + list.len) as usize;
+        let list = lockfile.packages.items_dependencies()[workspace_id];
+        let range = list.ids();
 
         for (index, request) in requests.iter().enumerate() {
             // An entry that already had this literal took the request, so there is no second row.
@@ -157,7 +157,7 @@ pub(crate) fn fold_resolved_positionals(manager: &mut PackageManager) {
                 continue;
             }
 
-            let mut takes_spec: Vec<usize> = Vec::new();
+            let mut takes_spec: Vec<DependencyID> = Vec::new();
             let mut folded = false;
             for i in range.clone() {
                 let declared = &rows[i];
@@ -221,12 +221,12 @@ pub(crate) fn fold_resolved_positionals(manager: &mut PackageManager) {
     index_sort::sort_slice_unstable_by(&mut dropped, |a, b| b.1.cmp(&a.1));
     let lockfile: &mut Lockfile = &mut manager.lockfile;
     for (workspace_id, row) in dropped {
-        let list = lockfile.packages.items_dependencies()[workspace_id as usize];
-        let range = row..(list.off + list.len) as usize;
-        lockfile.buffers.dependencies[range.clone()].rotate_left(1);
-        lockfile.buffers.resolutions[range].rotate_left(1);
-        lockfile.packages.items_dependencies_mut()[workspace_id as usize].len -= 1;
-        lockfile.packages.items_resolutions_mut()[workspace_id as usize].len -= 1;
+        let list = lockfile.packages.items_dependencies()[workspace_id];
+        let range = row.index()..(list.off + list.len) as usize;
+        lockfile.buffers.dependencies.raw_mut()[range.clone()].rotate_left(1);
+        lockfile.buffers.resolutions.raw_mut()[range].rotate_left(1);
+        lockfile.packages.items_dependencies_mut()[workspace_id].len -= 1;
+        lockfile.packages.items_resolutions_mut()[workspace_id].len -= 1;
     }
 }
 
@@ -302,7 +302,7 @@ fn edit_update_targets(
         let resolutions = lockfile.packages.items_resolution();
         let name_hashes = lockfile.packages.items_name_hash();
         let names = lockfile.packages.items_name();
-        for pkg_id in 0..resolutions.len() {
+        for pkg_id in resolutions.ids() {
             let res = resolutions[pkg_id];
             let (name_hash, rel): (Option<PackageNameHash>, &[u8]) = match res.kind() {
                 ResolutionKind::Root => (None, b""),
@@ -423,12 +423,12 @@ fn target_package_ids(lockfile: &Lockfile, edited: &[EditedPackageJson]) -> Vec<
     let resolutions = lockfile.packages.items_resolution();
     let name_hashes = lockfile.packages.items_name_hash();
     let id_of = |hash: PackageNameHash| {
-        (0..resolutions.len())
+        (resolutions.ids())
             .find(|&id| resolutions[id].tag == ResolutionTag::Workspace && name_hashes[id] == hash)
-            .map_or(invalid_package_id, |id| id as PackageID)
+            .unwrap_or(invalid_package_id)
     };
     (edited.iter())
-        .map(|e| e.target.name_hash.map_or(0, id_of))
+        .map(|e| e.target.name_hash.map_or(PackageID::ROOT, id_of))
         .collect()
 }
 
@@ -494,7 +494,7 @@ fn sync_lockfile(
             continue;
         }
         let is_root = edited[*i].target.name_hash.is_none();
-        let row = manager.lockfile.packages.items_dependencies()[target_id as usize];
+        let row = manager.lockfile.packages.items_dependencies()[target_id];
         let scratch_deps = pkg
             .dependencies
             .get(scratch.buffers.dependencies.as_slice());
@@ -559,7 +559,7 @@ fn sync_lockfile(
             *lf.overrides = scratch.overrides.clone(known, sbuf, &mut builder)?;
             *lf.catalogs = scratch.catalogs.clone(known, sbuf, &mut builder)?;
         }
-        rewritten.extend(changed.iter().map(|&(ti, _)| row.off + ti as DependencyID));
+        rewritten.extend(changed.iter().map(|&(ti, _)| row.at(ti)));
     }
     // `steer_used_catalogs_to_latest` ran, also when the root is not edited.
     if manager.options.do_.contains(Do::UPDATE_TO_LATEST)

@@ -509,7 +509,7 @@ impl UpdateInteractiveCommand {
 
             let string_buf = manager.lockfile.buffers.string_bytes.as_slice();
             let workspace_resolution =
-                manager.lockfile.packages.items_resolution()[pkg.workspace_pkg_id as usize];
+                manager.lockfile.packages.items_resolution()[pkg.workspace_pkg_id];
             let workspace_path: &[u8] = match workspace_resolution.kind() {
                 resolution::Kind::Workspace(workspace) => workspace.slice(string_buf),
                 _ => b"", // Root workspace
@@ -627,11 +627,10 @@ impl UpdateInteractiveCommand {
             if !selects(groups, dep.behavior) {
                 continue;
             }
-            let resolution = manager.lockfile.packages.items_resolution()[package_id as usize];
+            let resolution = manager.lockfile.packages.items_resolution()[package_id];
 
             let name_slice = dep.name.slice(json_buf);
-            let package_name =
-                manager.lockfile.packages.items_name()[package_id as usize].slice(string_buf);
+            let package_name = manager.lockfile.packages.items_name()[package_id].slice(string_buf);
 
             let scope = manager.options.scope_for_package_name(package_name).clone();
             let uses_default_registry = global_uses_default_registry
@@ -667,9 +666,9 @@ impl UpdateInteractiveCommand {
 
             // The root is not shown as a workspace.
             let workspace_resolution =
-                manager.lockfile.packages.items_resolution()[workspace_pkg_id as usize];
+                manager.lockfile.packages.items_resolution()[workspace_pkg_id];
             let workspace_name: &[u8] = if workspace_resolution.tag == resolution::Tag::Workspace {
-                manager.lockfile.packages.items_name()[workspace_pkg_id as usize].slice(string_buf)
+                manager.lockfile.packages.items_name()[workspace_pkg_id].slice(string_buf)
             } else {
                 b""
             };

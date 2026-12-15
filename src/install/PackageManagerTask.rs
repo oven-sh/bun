@@ -431,7 +431,7 @@ impl Subject {
 
     pub(crate) fn package(self, lockfile: &Lockfile) -> PackageID {
         match self {
-            Subject::Dependency(id) => lockfile.buffers.resolutions[id as usize],
+            Subject::Dependency(id) => lockfile.buffers.resolutions[id],
             Subject::Package { id, .. } => id,
         }
     }

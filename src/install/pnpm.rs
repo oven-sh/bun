@@ -648,17 +648,17 @@ pub(crate) fn migrate_pnpm_lockfile(
             importer_versions,
         )?;
 
-        root_pkg.meta.id = 0;
+        root_pkg.meta.id = PackageID::ROOT;
         root_pkg.resolution = Resolution::init_root();
         let root_name_hash = root_pkg.name_hash;
         lockfile.packages.append(root_pkg)?;
-        lockfile.get_or_put_id(0, root_name_hash);
+        lockfile.get_or_put_id(PackageID::ROOT, root_name_hash);
     }
 
     let mut pkg_map: StringArrayHashMap<PackageID> = StringArrayHashMap::new();
 
     if let Some(root) = join_top_level_dir(&[b"."]) {
-        pkg_map.put(&root, 0);
+        pkg_map.put(&root, PackageID::ROOT);
     }
 
     for workspace_path in lockfile.workspace_paths.values().to_vec() {
@@ -711,7 +711,7 @@ pub(crate) fn migrate_pnpm_lockfile(
     let workspace_pkgs_end = lockfile.packages.len();
 
     // add packages for symlink dependencies. pnpm-lock has no packages/snapshots entry for them
-    for pkg_id in 0..workspace_pkgs_end {
+    for pkg_id in PackageID::range(0..workspace_pkgs_end) {
         let workspace_path = importer_path(lockfile, pkg_id);
         let workspace_path: &[u8] = &workspace_path;
 
@@ -720,8 +720,8 @@ pub(crate) fn migrate_pnpm_lockfile(
             .ok_or(InvalidPnpmLockfile)?;
 
         let deps = lockfile.packages.items_dependencies()[pkg_id];
-        'next_dep: for dep_id in deps.begin()..deps.end() {
-            let dep = lockfile.buffers.dependencies[dep_id as usize].clone();
+        'next_dep: for dep_id in deps.ids() {
+            let dep = lockfile.buffers.dependencies[dep_id].clone();
 
             if dep.behavior.is_workspace() {
                 continue;
@@ -924,7 +924,7 @@ pub(crate) fn migrate_pnpm_lockfile(
             if let Some(workspace_pkg_id) = pkg_map
                 .get(folder_path.as_bytes())
                 .copied()
-                .filter(|id| (*id as usize) < workspace_pkgs_end)
+                .filter(|id| id.index() < workspace_pkgs_end)
             {
                 pkg_map.put(key_str, workspace_pkg_id);
                 continue;
@@ -1054,7 +1054,7 @@ pub(crate) fn migrate_pnpm_lockfile(
         .resize(dep_len, INVALID_PACKAGE_ID);
 
     // the root's dependencies first, then the workspaces'
-    for pkg_id in 0..workspace_pkgs_end {
+    for pkg_id in PackageID::range(0..workspace_pkgs_end) {
         let workspace_path = importer_path(lockfile, pkg_id);
         let workspace_path: &[u8] = &workspace_path;
         let importer_versions = importer_dep_res_versions
@@ -1062,9 +1062,9 @@ pub(crate) fn migrate_pnpm_lockfile(
             .ok_or(InvalidPnpmLockfile)?;
 
         let deps = lockfile.packages.items_dependencies()[pkg_id];
-        let mut unlocked_peers: Vec<usize> = Vec::new();
-        for dep_id in deps.begin()..deps.end() {
-            let dep = lockfile.buffers.dependencies[dep_id as usize].clone();
+        let mut unlocked_peers: Vec<DependencyID> = Vec::new();
+        for dep_id in deps.ids() {
+            let dep = lockfile.buffers.dependencies[dep_id].clone();
             let string_buf = string_bytes!(lockfile);
 
             // implicit workspace dependencies
@@ -1073,13 +1073,13 @@ pub(crate) fn migrate_pnpm_lockfile(
                 && let Some(path) = join_top_level_dir(&[path.slice(string_buf)])
                 && let Some(workspace_pkg_id) = pkg_map.get(path.as_bytes())
             {
-                lockfile.buffers.resolutions[dep_id as usize] = *workspace_pkg_id;
+                lockfile.buffers.resolutions[dep_id] = *workspace_pkg_id;
                 continue;
             }
 
             let dep_name = dep.name.slice(string_buf);
             if let Some(peer_pkg_id) = resolve_peer_like_bun_lock(lockfile, &dep) {
-                lockfile.buffers.resolutions[dep_id as usize] = peer_pkg_id;
+                lockfile.buffers.resolutions[dep_id] = peer_pkg_id;
                 continue;
             }
             let Some(version_maybe_alias) = importer_versions.get(dep_name) else {
@@ -1089,11 +1089,11 @@ pub(crate) fn migrate_pnpm_lockfile(
                         && !manager.options.enable.frozen_lockfile()
                         && lockfile.packages_named(dep.name_hash).is_empty()
                     {
-                        unlocked_peers.push(dep_id as usize);
+                        unlocked_peers.push(dep_id);
                     }
                     continue;
                 }
-                if pkg_id == 0 {
+                if pkg_id == PackageID::ROOT {
                     bail!(
                         log,
                         "pnpm-lock.yaml cannot resolve root dependency '{}' - missing version in importer",
@@ -1114,7 +1114,7 @@ pub(crate) fn migrate_pnpm_lockfile(
                 .and_then(|link_path| join_top_level_dir(&[workspace_path, link_path]))
                 .and_then(|path| pkg_map.get(path.as_bytes()))
             {
-                lockfile.buffers.resolutions[dep_id as usize] = *link_pkg_id;
+                lockfile.buffers.resolutions[dep_id] = *link_pkg_id;
                 continue;
             }
 
@@ -1129,28 +1129,29 @@ pub(crate) fn migrate_pnpm_lockfile(
                 ));
             };
 
-            lockfile.buffers.resolutions[dep_id as usize] = *res_pkg_id;
+            lockfile.buffers.resolutions[dep_id] = *res_pkg_id;
         }
 
         // Drop these peers from the lockfile so that `bun install` resolves them, the same way it
         // resolves dependencies that were added to package.json after pnpm-lock.yaml was written.
         for &row in unlocked_peers.iter().rev() {
-            lockfile.buffers.dependencies[row..deps.end() as usize].rotate_left(1);
-            lockfile.buffers.resolutions[row..deps.end() as usize].rotate_left(1);
+            lockfile.buffers.dependencies.raw_mut()[row.index()..deps.end() as usize]
+                .rotate_left(1);
+            lockfile.buffers.resolutions.raw_mut()[row.index()..deps.end() as usize].rotate_left(1);
         }
         let len = deps.len - unlocked_peers.len() as u32;
         lockfile.packages.items_dependencies_mut()[pkg_id].len = len;
         lockfile.packages.items_resolutions_mut()[pkg_id].len = len;
     }
 
-    for pkg_id in workspace_pkgs_end..lockfile.packages.len() {
+    for pkg_id in PackageID::range(workspace_pkgs_end..lockfile.packages.len()) {
         let deps = lockfile.packages.items_dependencies()[pkg_id];
-        for dep_id in deps.begin()..deps.end() {
-            let dep = lockfile.buffers.dependencies[dep_id as usize].clone();
+        for dep_id in deps.ids() {
+            let dep = lockfile.buffers.dependencies[dep_id].clone();
             let string_buf = string_bytes!(lockfile);
             let dep_name = dep.name.slice(string_buf);
             if let Some(peer_pkg_id) = resolve_peer_like_bun_lock(lockfile, &dep) {
-                lockfile.buffers.resolutions[dep_id as usize] = peer_pkg_id;
+                lockfile.buffers.resolutions[dep_id] = peer_pkg_id;
                 continue;
             }
             let literal = dep.version.literal.slice(string_buf);
@@ -1168,7 +1169,7 @@ pub(crate) fn migrate_pnpm_lockfile(
                     join_top_level_dir(&[strings::without_prefix(reference, b"link:")])
                         .and_then(|path| pkg_map.get(path.as_bytes()))
                 {
-                    lockfile.buffers.resolutions[dep_id as usize] = *link_pkg_id;
+                    lockfile.buffers.resolutions[dep_id] = *link_pkg_id;
                     continue;
                 }
 
@@ -1185,7 +1186,7 @@ pub(crate) fn migrate_pnpm_lockfile(
                 ));
             };
 
-            lockfile.buffers.resolutions[dep_id as usize] = *res_pkg_id;
+            lockfile.buffers.resolutions[dep_id] = *res_pkg_id;
         }
     }
 
@@ -1221,8 +1222,8 @@ pub(crate) fn migrate_pnpm_lockfile(
 
 /// Returns `.` for the root, or else the workspace's path. Owned, because the callers change
 /// `lockfile`.
-fn importer_path(lockfile: &Lockfile, pkg_id: usize) -> Vec<u8> {
-    if pkg_id == 0 {
+fn importer_path(lockfile: &Lockfile, pkg_id: PackageID) -> Vec<u8> {
+    if pkg_id == PackageID::ROOT {
         return b".".to_vec();
     }
     lockfile.packages.items_resolution()[pkg_id]
@@ -1333,14 +1334,14 @@ fn declared_peers(
 /// pnpm records a folder package's `file:` dependencies relative to the lockfile instead.
 fn declare_folder_dependencies_relative_to_their_package(lockfile: &mut Lockfile) {
     let mut literal: Vec<u8> = Vec::new();
-    for pkg_id in 0..lockfile.packages.len() {
+    for pkg_id in PackageID::range(0..lockfile.packages.len()) {
         let pkg_resolution = lockfile.packages.items_resolution()[pkg_id];
         let resolution::Kind::Folder(&pkg_dir) = pkg_resolution.kind() else {
             continue;
         };
         let rows = lockfile.packages.items_dependencies()[pkg_id];
 
-        for dep_id in rows.begin() as usize..rows.end() as usize {
+        for dep_id in rows.ids() {
             let dep = &lockfile.buffers.dependencies[dep_id];
             let dependency::Value::Folder(folder) = dep.version.value else {
                 continue;
@@ -1463,9 +1464,12 @@ fn parse_append_package_dependencies(
 
     if references_by_name.count() > 0 {
         let bytes = lockfile.buffers.string_bytes.as_slice();
-        for (i, dep) in lockfile.buffers.dependencies[off..].iter().enumerate() {
+        for (i, dep) in lockfile.buffers.dependencies.raw()[off..]
+            .iter()
+            .enumerate()
+        {
             if let Some(reference) = references_by_name.get(dep.name.slice(bytes)) {
-                let dep_id = u32::try_from(off + i).expect("int cast");
+                let dep_id = DependencyID::new(u32::try_from(off + i).expect("int cast"));
                 snapshot_dep_paths.put(dep_id, reference.clone());
             }
         }
@@ -1482,14 +1486,14 @@ fn bind_peers_from_variant(
     snapshot_obj: &Expr,
     snapshot_dep_paths: &mut SnapshotDepPaths,
 ) -> bool {
-    let deps = lockfile.packages.items_dependencies()[pkg_id as usize];
+    let deps = lockfile.packages.items_dependencies()[pkg_id];
     let groups = [
         snapshot_obj.get(b"dependencies"),
         snapshot_obj.get(b"optionalDependencies"),
     ];
     let mut all_bound = true;
-    for dep_id in deps.begin()..deps.end() {
-        let dep = &lockfile.buffers.dependencies[dep_id as usize];
+    for dep_id in deps.ids() {
+        let dep = &lockfile.buffers.dependencies[dep_id];
         if !dep.behavior.is_peer() || snapshot_dep_paths.contains(&dep_id) {
             continue;
         }

@@ -27,7 +27,7 @@ use crate::package_manager_real::Options;
 use crate::repository::{Repository, RepositoryExt as _, is_safe_resolved_tag};
 use crate::resolution::{self, Resolution, TaggedValue as ResTagged};
 use crate::versioned_url::VersionedURLType;
-use crate::{ExternalStringList, INVALID_PACKAGE_ID, PackageID, PackageManager};
+use crate::{DependencyID, ExternalStringList, INVALID_PACKAGE_ID, PackageID, PackageManager};
 
 macro_rules! debug {
     ($($args:tt)*) => { bun_output::scoped_log!(super::migrate, $($args)*) };
@@ -172,15 +172,15 @@ fn unverified_packages(
 ) -> Vec<PackageID> {
     let packages = &lockfile.packages;
     let (resolutions, metas) = (packages.items_resolution(), packages.items_meta());
-    let without_url = (0..resolutions.len() as PackageID).filter(|&id| {
-        let res = &resolutions[id as usize];
+    let without_url = resolutions.ids().filter(|&id| {
+        let res = &resolutions[id];
         matches!(res.kind(), resolution::Kind::Npm(npm) if npm.url.is_empty())
     });
     let mut ids: Vec<PackageID> = (unverifiable.iter())
         .map(|&j| entry_package_ids[j as usize])
         .filter(|&id| id != INVALID_PACKAGE_ID)
         .chain(without_url)
-        .filter(|&id| !metas[id as usize].integrity.tag.is_supported())
+        .filter(|&id| !metas[id].integrity.tag.is_supported())
         .collect();
     bun_collections::index_sort::sort_slice_unstable_by(&mut ids, |a, b| a.cmp(b));
     ids.dedup();
@@ -227,7 +227,7 @@ pub(super) fn migrate_packages(
     migrator.build_index()?;
 
     let root_id = migrator.build_package(0, false, DepTag::Npm, None)?;
-    debug_assert_eq!(root_id, 0);
+    debug_assert_eq!(root_id, PackageID::ROOT);
 
     let mut cursor = 0;
     while cursor < migrator.queue.len() {
@@ -474,10 +474,10 @@ impl<'a> Migrator<'a> {
                 );
                 // A bundled copy carries no `resolved`/`integrity`; a registry copy of the same version does.
                 if res.tag == resolution::Tag::Npm && meta.integrity.tag.is_supported() {
-                    let existing_meta = &mut self.this.packages.items_meta_mut()[existing as usize];
+                    let existing_meta = &mut self.this.packages.items_meta_mut()[existing];
                     if !existing_meta.integrity.tag.is_supported() {
                         existing_meta.integrity = meta.integrity;
-                        self.this.packages.items_resolution_mut()[existing as usize] = res;
+                        self.this.packages.items_resolution_mut()[existing] = res;
                     }
                 }
                 if folder_in_dependent.is_none() {
@@ -488,7 +488,7 @@ impl<'a> Migrator<'a> {
             }
         }
 
-        let id = self.this.packages.len() as PackageID;
+        let id = PackageID::from_index(self.this.packages.len());
         meta.id = id;
         let bin_value = Self::parse_bin(self.this, pkg, name)?;
 
@@ -742,7 +742,7 @@ impl<'a> Migrator<'a> {
         let start = self.this.buffers.dependencies.len();
         debug_assert_eq!(start, self.this.buffers.resolutions.len());
 
-        let res_tag = self.this.packages.items_resolution()[id as usize].tag;
+        let res_tag = self.this.packages.items_resolution()[id].tag;
         let is_local = matches!(res_tag, resolution::Tag::Root | resolution::Tag::Workspace);
         let bundle = if is_local {
             Bundle::None
@@ -815,10 +815,10 @@ impl<'a> Migrator<'a> {
                 let duplicate_of = if (is_peer_group && skip_peer_dups)
                     || (is_optional_group && replace_optional_dups)
                 {
-                    self.this.buffers.dependencies[start..]
+                    self.this.buffers.dependencies.raw()[start..]
                         .iter()
                         .position(|d| d.name_hash == name_hash)
-                        .map(|k| start + k)
+                        .map(|k| DependencyID::from_index(start + k))
                 } else {
                     None
                 };
@@ -925,8 +925,8 @@ impl<'a> Migrator<'a> {
                 ExternalSlice::new(start as u32, len as u32),
             )
         };
-        self.this.packages.items_dependencies_mut()[id as usize] = deps_slice;
-        self.this.packages.items_resolutions_mut()[id as usize] = res_slice;
+        self.this.packages.items_dependencies_mut()[id] = deps_slice;
+        self.this.packages.items_resolutions_mut()[id] = res_slice;
         Ok(())
     }
 
@@ -1021,8 +1021,7 @@ impl<'a> Migrator<'a> {
         }
         let id = self.entry_package_ids[t as usize];
         if id != INVALID_PACKAGE_ID {
-            return self.this.packages.items_resolution()[id as usize].tag
-                == resolution::Tag::Folder;
+            return self.this.packages.items_resolution()[id].tag == resolution::Tag::Folder;
         }
         let pkg = entry_object(entry);
         if pkg.get(b"resolved").is_some()

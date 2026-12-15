@@ -51,14 +51,14 @@ impl WorkspaceTarget {
         lockfile: &Lockfile,
         pkg_id: PackageID,
     ) -> Option<WorkspaceTarget> {
-        let res = lockfile.packages.items_resolution()[pkg_id as usize];
+        let res = lockfile.packages.items_resolution()[pkg_id];
         match res.kind() {
             ResolutionKind::Root => Some(WorkspaceTarget::root()),
             ResolutionKind::Workspace(workspace) => {
                 let buf = lockfile.buffers.string_bytes.as_slice();
                 Some(WorkspaceTarget {
-                    name: Box::from(lockfile.packages.items_name()[pkg_id as usize].slice(buf)),
-                    name_hash: Some(lockfile.packages.items_name_hash()[pkg_id as usize]),
+                    name: Box::from(lockfile.packages.items_name()[pkg_id].slice(buf)),
+                    name_hash: Some(lockfile.packages.items_name_hash()[pkg_id]),
                     package_json_path: crate::lockfile::join_top_level_dir(&[
                         workspace.slice(buf),
                         b"package.json",
@@ -553,7 +553,7 @@ impl PendingWrite {
             .filter(|pending| pending.received.contains(&request))
             .filter_map(|pending| {
                 let id = lockfile.get_workspace_package_id(pending.target.name_hash);
-                (pending.target.name_hash.is_none() || id != 0).then_some(id)
+                (pending.target.name_hash.is_none() || id != PackageID::ROOT).then_some(id)
             })
             .collect()
     }

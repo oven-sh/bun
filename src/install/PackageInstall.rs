@@ -1,7 +1,7 @@
 use core::cell::Cell;
 use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
-use bun_collections::{ArrayHashMap, DynamicBitSet};
+use bun_collections::{ArrayHashMap, IdSet};
 use bun_core::fmt::PushFmt as _;
 use bun_core::strings;
 use bun_core::{MutableString, ZStr};
@@ -66,7 +66,7 @@ pub struct Summary {
     pub(crate) fail: u32,
     pub(crate) success: u32,
     pub(crate) skipped: u32,
-    pub(crate) successfully_installed: Option<DynamicBitSet>,
+    pub(crate) successfully_installed: Option<IdSet<PackageID>>,
 
     /// Package name hash -> number of scripts skipped.
     /// Multiple versions of the same package might add to the count, and each version

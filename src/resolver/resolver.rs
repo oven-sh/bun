@@ -3503,7 +3503,9 @@ impl<'a> Resolver<'a> {
                 .is_none()
         );
 
-        if input_package_id == Install::INVALID_PACKAGE_ID || input_package_id == 0 {
+        if input_package_id == Install::INVALID_PACKAGE_ID
+            || input_package_id == Install::PackageID::ROOT
+        {
             // All packages are enqueued to the root
             // because we download all the npm package dependencies
             return match pm!().enqueue_dependency_to_root(

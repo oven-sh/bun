@@ -13,7 +13,7 @@ use bun_sema::util::SharedSort;
 use bun_sema_driver::format::{self, Layout};
 use bun_sema_driver::{CommandLine, CompilerOption};
 
-use super::{Destination, Options, style_for, usage_error, working_directory};
+use super::{Destination, Mode, Options, style_for, usage_error, working_directory};
 use crate::cli::compile_command::{
     self, CompileFailure, CompileOutcome, CompileProduct, RequestOrigin, time_since_start,
 };
@@ -28,10 +28,7 @@ pub(super) fn reject_flags_requiring_aot(options: &Options) {
         ),
         (!options.defines.is_empty(), "--define"),
         (options.trim, "--trim"),
-        (
-            options.node_env == ForceNodeEnv::Development,
-            "--development",
-        ),
+        (options.mode == Mode::Development, "--development"),
     ];
     if let Some((_, flag)) = flags.iter().find(|(is_given, _)| *is_given) {
         usage_error(format_args!("{flag} requires --aot"));
@@ -111,7 +108,10 @@ fn set_compile_context(ctx: &mut ContextData, options: &Options, cwd: &[u8]) {
     bundler_options.inline_entrypoint_import_meta_main = true;
     bundler_options.outfile = Box::from(&b"program"[..]);
     bundler_options.compile_autoload_bunfig = false;
-    bundler_options.node_env = options.node_env;
+    bundler_options.node_env = match options.mode {
+        Mode::Development => ForceNodeEnv::Development,
+        Mode::Production => ForceNodeEnv::Production,
+    };
     let mut aot = AotOptions {
         explain,
         thread_count: NonZeroU32::new(u32::try_from(options.threads).unwrap_or(u32::MAX)),

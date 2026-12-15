@@ -7,9 +7,9 @@ Bun includes a fast JavaScript and TypeScript minifier. Depending on the codebas
 
 ## CLI Usage
 
-### Enable all minification
+### Enable minification
 
-Use the `--minify` flag to enable all minification modes:
+Use the `--minify` flag to minify the output:
 
 ```bash
 bun build ./index.ts --minify --outfile=out.js
@@ -62,7 +62,7 @@ When using Bun's bundler programmatically, configure minification through the `m
 await Bun.build({
   entrypoints: ["./index.ts"],
   outdir: "./out",
-  minify: true, // Enable all minification modes
+  minify: true, // Minify whitespace, syntax and identifiers
 });
 ```
 
@@ -1335,7 +1335,7 @@ Bun sets no names in a file where `with` or a direct `eval` could give `Object` 
 
 ## Combined Example
 
-Using all three minification modes together:
+Using whitespace, syntax and identifier minification together:
 
 ```ts input.ts (176 bytes)
 const myVariable = 42;

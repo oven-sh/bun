@@ -33,6 +33,12 @@ const repeatedly = fn =>
     for (let step = 0; step < STEPS; step++) await fn(thread, step);
   });
 
+function countSignals() {
+  // The first collection lets go of what a dead signal has kept.
+  for (let i = 0; i < 3; i++) Bun.gc(true);
+  return require("bun:jsc").heapStats().objectTypeCounts.AbortSignal ?? 0;
+}
+
 /** `await latch.opened()` goes on on the thread that has called it. */
 function latch() {
   const state = { isOpen: 0 };
@@ -614,6 +620,35 @@ const cases = {
       return unlessLost(listen(controller.signal));
     });
     assert.notStrictEqual(outcome, isLost);
+  },
+
+  async "a thread that stays away from its event loop only keeps the aborted signals that it follows"() {
+    const ignore = () => {};
+    const heard = [];
+    const theirs = Array.from({ length: 302 }, () => new AbortController());
+    const count = await onThread(() => {
+      const abortElsewhere = controllers =>
+        new Thread(() => {
+          while (controllers.length) controllers.shift().abort();
+        }).join();
+      for (const [name, create] of Object.entries({ own: () => new AbortController(), theirs: () => theirs.pop() })) {
+        const [early, late] = [create(), create()];
+        early.signal.addEventListener("abort", () => heard.push(name + " early"));
+        late.signal.onabort = null;
+        const others = Array.from({ length: 300 }, create);
+        for (const { signal } of others) {
+          signal.addEventListener("abort", ignore);
+          signal.removeEventListener("abort", ignore);
+        }
+        others.push(early, late);
+        abortElsewhere(others);
+        AbortSignal.abort().onabort = null;
+        late.signal.addEventListener("abort", () => heard.push(name + " late"));
+      }
+      return countSignals();
+    });
+    same(heard, ["own early", "own late", "theirs early", "theirs late"]);
+    assert(count < 100, String(count));
   },
 
   async "a signal stops what another thread does"() {

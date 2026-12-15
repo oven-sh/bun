@@ -6,16 +6,19 @@
 
 use core::cell::Cell;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::rc::Weak;
+use std::sync::Arc;
 
-use bun_collections::ArrayHashMap;
+use bun_collections::{ArrayHashMap, HashMap};
 use bun_event_loop::{BoxedTask, ContextId, TaskTag, task_tag};
+use bun_threading::Guarded;
 
 use super::{AbortSignal, AbortSignalRef, EventTarget, Object, Outcome, create_common_reason, js};
-use crate::bindgen::{JsHeap, JsLocal, JsScope, StrongWrapper};
+use crate::bindgen::{JsHeap, JsLocal, JsScope};
 use crate::js_threads::{Locker, Owner, job, seats};
 use crate::virtual_machine::VirtualMachine;
 use crate::{
-    CommonAbortReason, JSGlobalObject, JSValue, JsResult, Stopped, VmHandle, WeakDomContext,
+    CommonAbortReason, JSGlobalObject, JSValue, JsResult, Stopped, Strong, VmHandle, WeakDomContext,
 };
 
 /// Changed under the lock of the JS object.
@@ -151,18 +154,17 @@ pub(super) fn publish<'a>(
     js::set_reason(signal, heap, reason);
     state.is_published.store(true, Ordering::Release);
     let stand_ins = state.stand_ins.take();
-    let owners: Vec<Owner> = (stand_ins.iter().flat_map(|all| &all.0))
-        .flat_map(|it| {
-            (it.by_owner.keys().iter()).map(|&id| Owner {
-                vm: it.vm.clone(),
-                id,
-            })
-        })
-        .collect();
+    let mut owners = Vec::new();
+    for it in stand_ins.iter().flat_map(|all| &all.0) {
+        for (&id, &stand_in) in it.by_owner.keys().iter().zip(it.by_owner.values()) {
+            let vm = it.vm.clone();
+            owners.push((Owner { vm, id }, stand_in));
+        }
+    }
     state.stand_ins.set(stand_ins);
     drop(locker);
-    for owner in owners {
-        AbortCatchUpTask::post(heap, &owner, signal);
+    for (owner, stand_in) in owners {
+        tell(&owner, signal.to_js(), News::Aborted(stand_in));
     }
     None
 }
@@ -176,10 +178,12 @@ pub(in crate::webcore) fn abort<'a>(
     if reason.is_undefined() {
         reason = create_common_reason(&cx.heap, CommonAbortReason::UserAbort);
     }
+    let value = signal.to_js();
     if publish(&cx.heap, signal, reason).is_none() {
-        AbortCatchUpTask::post(&cx.heap, &Owner::of(signal.to_js()), signal);
+        tell(&Owner::of(value), value, News::Aborted(value));
     }
-    catch_up(cx, signal)
+    let own = of_this_thread(&cx.heap, value);
+    catch_up(cx, own)
 }
 
 fn of_this_thread<'a>(heap: &JsHeap<'a>, signal: JSValue) -> Object<'a> {
@@ -211,17 +215,10 @@ pub(super) fn to_follow(value: JSValue) -> JSValue {
     }
 }
 
-/// Brings the signal, or this thread's stand-in for it, up to date with [`State`].
-fn catch_up<'a>(cx: &mut JsScope<'a>, signal: Object<'a>) -> Outcome {
-    let own = of_this_thread(&cx.heap, signal.to_js());
-    let own = own.payload_guard().ref_();
-    match published_reason(&cx.heap, signal) {
-        Some(reason) => own.abort_with(cx, reason),
-        None => {
-            own.did_gain_observer();
-            Ok(())
-        }
-    }
+/// Brings a signal or a stand-in of this thread up to date with what is published.
+fn catch_up<'a>(cx: &mut JsScope<'a>, own: Object<'a>) -> Outcome {
+    let signal = own.payload_guard().ref_();
+    reason_for_consumer(&cx.heap, own).map_or(Ok(()), |reason| signal.abort_with(cx, reason))
 }
 
 impl AbortSignal {
@@ -289,18 +286,126 @@ impl AbortSignalRef {
         let had_stand_ins = state.has_stand_ins.swap(true, Ordering::Relaxed);
         drop(locker);
         if reason.is_some() {
-            AbortCatchUpTask::post(heap, &Owner::of(stand_in.to_js()), original);
+            let own = stand_in.to_js();
+            tell(&Owner::of(own), original.to_js(), News::Aborted(own));
             return stand_in;
         }
         // The owner keeps a signal alive that can abort by itself, once it knows that someone would notice.
         if !had_stand_ins {
-            AbortCatchUpTask::post(heap, &Owner::of(original.to_js()), original);
+            let original = original.to_js();
+            tell(&Owner::of(original), original, News::Followed);
         }
         stand_in
     }
 }
 
-pub struct AbortCatchUpTask(StrongWrapper<AbortSignalRef>);
+enum News {
+    /// With the signal or its stand-in, whichever belongs to the thread that is told.
+    Aborted(JSValue),
+    Followed,
+}
+
+/// What one task is to do for a thread. That of a pool may never return to its event loop, so this must not keep signals alive for good.
+#[derive(Default)]
+struct Backlog {
+    task: std::sync::Weak<()>,
+    /// Each with the signal, which keeps its stand-ins alive.
+    unread: Vec<(Strong, News)>,
+    /// Only for the thread itself. One that is followed keeps itself alive.
+    to_abort: Vec<Weak<AbortSignal>>,
+}
+
+/// Those of one VM, by owner. No cell is allocated under the lock.
+#[derive(Default)]
+pub(crate) struct AbortBacklogs(Guarded<HashMap<u64, Backlog>>);
+
+#[inline(never)]
+fn with_backlog(thread: &Owner, change: &mut dyn FnMut(&mut Backlog)) {
+    thread.with_abort_backlogs(|all| {
+        let mut all = all.0.lock();
+        let backlog = all.entry(thread.id).or_default();
+        change(backlog);
+        // Under the lock, so that it is ahead of what any thread posts after an abort.
+        if backlog.task.strong_count() == 0 {
+            let (owner, _token) = (thread.id, Arc::new(()));
+            backlog.task = Arc::downgrade(&_token);
+            thread.post::<AbortCatchUpTask>(Box::new(AbortCatchUpTask { owner, _token }));
+        }
+    });
+}
+
+#[inline(never)]
+fn tell(thread: &Owner, signal: JSValue, news: News) {
+    let mut entry = Some((Strong::create(signal, VirtualMachine::get().global()), news));
+    with_backlog(thread, &mut |backlog| backlog.unread.extend(entry.take()));
+}
+
+/// Calls no script. Gives what is to be aborted.
+#[inline(never)]
+fn read_news(signal: &Strong, news: News) -> Option<Weak<AbortSignal>> {
+    let value = match news {
+        News::Aborted(own) => own,
+        News::Followed => signal.get(),
+    };
+    let own = value.payload_in_this_vm(js::from_js_of_any_thread)?;
+    if own.aborted() {
+        return None;
+    }
+    let to_abort = match news {
+        News::Aborted(_) => {
+            own.links().is_in_backlog.set(true);
+            Some(Weak::clone(&own.this))
+        }
+        News::Followed => None,
+    };
+    own.did_gain_observer();
+    to_abort
+}
+
+/// Before a push, so that the length stays in proportion to what is needed.
+fn prune<T>(list: &mut Vec<T>, is_needed: impl FnMut(&T) -> bool) {
+    if list.len() == list.capacity() {
+        list.retain(is_needed);
+        list.shrink_to(list.len() * 2);
+        list.reserve_exact(list.len());
+    }
+}
+
+#[inline(never)]
+fn abort_later(id: u64, own: &Weak<AbortSignal>) {
+    let vm = VirtualMachine::get().handle_ref().clone();
+    with_backlog(&Owner { vm, id }, &mut |backlog| {
+        prune(&mut backlog.to_abort, |it| it.strong_count() > 0);
+        backlog.to_abort.push(Weak::clone(own));
+    });
+}
+
+/// `signal` has a new JS object. The backlog of a thread only grows by such signals, so this keeps it short.
+#[inline(never)]
+pub(super) fn did_create_object<'a>(heap: &JsHeap<'a>, signal: &AbortSignal, object: Object<'a>) {
+    // Those of an earlier object went with it.
+    if let Some(mut stand_ins) = signal.across_threads.stand_ins.take() {
+        stand_ins.0.clear();
+        signal.across_threads.stand_ins.set(Some(stand_ins));
+    }
+    if signal.aborted() {
+        publish(heap, object, signal.reason(heap));
+    }
+    let (vm, id) = (VirtualMachine::get(), seats::owner());
+    let mut all = vm.abort_backlogs.0.lock();
+    let unread = all.get_mut(&id).map(|it| core::mem::take(&mut it.unread));
+    drop(all);
+    for (signal, news) in unread.unwrap_or_default() {
+        if let Some(own) = read_news(&signal, news) {
+            abort_later(id, &own);
+        }
+    }
+}
+
+pub struct AbortCatchUpTask {
+    owner: u64,
+    _token: Arc<()>,
+}
 
 impl BoxedTask for AbortCatchUpTask {
     const TAG: TaskTag = task_tag::AbortCatchUp;
@@ -314,12 +419,31 @@ impl BoxedTask for AbortCatchUpTask {
 }
 
 impl AbortCatchUpTask {
-    fn post<'a>(heap: &JsHeap<'a>, thread: &Owner, signal: Object<'a>) {
-        thread.post::<Self>(Box::new(Self(StrongWrapper::in_heap(signal, heap))));
-    }
-
     pub fn run(self, global: &JSGlobalObject) -> JsResult<()> {
-        let outcome = JsScope::of(global, |cx| catch_up(cx, self.0.get(&cx.heap)));
-        outcome.map_err(|_| Stopped.throw(global))
+        run_backlog(global, self.owner)
     }
+}
+
+#[inline(never)]
+fn run_backlog(global: &JSGlobalObject, owner: u64) -> JsResult<()> {
+    let mut all = VirtualMachine::get().abort_backlogs.0.lock();
+    let mut backlog = all.remove(&owner).unwrap_or_default();
+    drop(all);
+    for (signal, news) in backlog.unread {
+        backlog.to_abort.extend(read_news(&signal, news));
+    }
+    let mut left = backlog.to_abort.iter();
+    let outcome = JsScope::of(global, |cx| {
+        for signal in left.by_ref().filter_map(Weak::upgrade) {
+            if let Some(own) = signal.object(&cx.heap) {
+                catch_up(cx, own)?;
+            }
+        }
+        Outcome::Ok(())
+    });
+    // A timeout of `node:vm` is not the end.
+    if VirtualMachine::get().script_allowed() {
+        left.for_each(|own| abort_later(owner, own));
+    }
+    outcome.map_err(|_| Stopped.throw(global))
 }

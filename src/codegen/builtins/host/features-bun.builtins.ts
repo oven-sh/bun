@@ -249,7 +249,7 @@ export default b.declarations(
   extendAll(["Yaml"], "Bun.YAML"),
   extendAll(["Toml", "Temporal"], "Bun.TOML"),
 
-  extendAll(["Archive", "LibdeflateCompressor", "ZstdCompressor", "LegacyEncodings", "Buffer"], "Bun.Archive"),
+  extendAll(["Archive", "LibdeflateCompressor", "ZstdCompressor", "LegacyEncodings", "Buffer", "Date"], "Bun.Archive"),
 
   extendAll(["Semver"], "Bun.semver"),
   extendAll(["Diff"], "Bun.diff"),
@@ -628,9 +628,9 @@ export default b.declarations(
     ),
   ),
 
+  extendAll(["Profilers", "JSONParse"], "Bun.generateHeapSnapshot"),
   extendAll(
     ["Profilers"],
-    "Bun.generateHeapSnapshot",
     ...nativeBindings(
       "NewCppFunction",
       "JSInspectorProfiler.cpp",

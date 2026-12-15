@@ -11,7 +11,8 @@ use super::identifiers::BindingRead;
 use crate::builtins::id::BuiltinId;
 use crate::ir::generated::{ECMAMode, EvalScope, EvalScopeFlags, FunctionKind, RuntimeErrorKind};
 use crate::ir::{BlockId, Edge, EvalScopeId, StringId, ValueId, VariableKey};
-use crate::lower::call::{self, Arguments, Callee};
+use crate::lower::call::{self, Arguments, CallOptions, Callee, Inlining};
+use crate::lower::expression::Tail;
 use crate::lower::{FileLowering, FunctionLowering, commonjs, expression};
 use crate::modules::ModuleKind;
 use smallvec::smallvec;
@@ -43,6 +44,7 @@ pub(super) struct EvalContext {
 pub(crate) fn lower_direct_eval(
     lowering: &mut FunctionLowering<'_, '_, '_, '_, '_>,
     call: ExprId,
+    tail: Tail<'_>,
 ) -> ValueId {
     let hir = lowering.file.hir;
     let ExprKind::Call(call_id) = hir[call].kind else {
@@ -95,7 +97,12 @@ pub(crate) fn lower_direct_eval(
         Some(joined) => lowering.join_text(joined, &arguments),
         None => arguments,
     };
-    let returned = call::emit_call_of(lowering, callee, arguments);
+    let options = CallOptions {
+        tail,
+        inlining: Inlining::Allowed,
+        call_number: None,
+    };
+    let returned = lowering.emit_call_at(callee, arguments, options);
     lowering.jump_with(join, &[returned]);
 
     lowering.continue_in(join);

@@ -1,4 +1,5 @@
 #include "root.h"
+#include "RemovableFeatures.h"
 
 #include "JavaScriptCore/HeapProfiler.h"
 #include "SharedNative.h"
@@ -925,7 +926,7 @@ JSC_DEFINE_HOST_FUNCTION(functionGenerateHeapSnapshot, (JSC::JSGlobalObject * gl
     }
     // Returning an object was a bad idea but it's a breaking change
     // so we'll just keep it for now.
-    JSC::JSValue jsonValue = JSONParseWithException(globalObject, json);
+    JSC::JSValue jsonValue = JSC::callRemovable<JSC::RemovableFeature::JSONParse, JSC::RemovedFeatureStub::Throw, JSC::JSONParseWithException>(globalObject, json);
     RELEASE_AND_RETURN(throwScope, JSC::JSValue::encode(jsonValue));
 }
 

@@ -65,7 +65,19 @@ impl<'s> FoldInputs<'s> {
             max_string_bytes: options.max_string_bytes,
             max_pattern_bytes: options.max_pattern_bytes,
             stored_by_mocks: StoredByMocks::Nothing,
+            finds_only_import_sites: false,
         }
+    }
+
+    pub fn finding_only_import_sites(self) -> FoldInputs<'s> {
+        FoldInputs {
+            finds_only_import_sites: true,
+            ..self
+        }
+    }
+
+    pub fn finds_only_import_sites(&self) -> bool {
+        self.finds_only_import_sites
     }
 
     pub fn for_program_that_runs_in_place(self) -> FoldInputs<'s> {

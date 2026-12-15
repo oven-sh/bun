@@ -74,9 +74,30 @@ describe.concurrent.each([
         "a joiner returns it": handledLate,
         "the thread that rejected it is still in its turn": [reported],
         "joined and handled in time": ["catch the error"],
+        "a Worker joins before its exit": ["worker error from the thread", "worker exit 1"],
+        "a Worker joins in a timer": ["worker error from the thread", "worker exit 1"],
+        "a Worker joins in a top-level await": ["worker error from the thread", "worker exit 1"],
+        "two threads report at once": ["2000"],
+        "two threads report what the main thread made": ["2000"],
       }),
     )("%s", async (name, lines) => {
       expect(await spawn(...cmd, name)).toEqual(prints(...lines));
+    });
+
+    test.each([
+      ["awaited: joins", ""],
+      // An executable only takes this flag when it is built.
+      ...(cmd[0] === executable ? [] : ["strict", "throw"]).map(it => [
+        "awaited: joins",
+        `--unhandled-rejections=${it}`,
+      ]),
+      ["awaited: joins, and a listener throws", ""],
+    ])("ends the process during a top-level await: %s %s", async (name, BUN_OPTIONS) => {
+      const { stderr, exitCode } = await spawnWith({ BUN_OPTIONS }, ...cmd, name);
+      expect({ errors: stderr.match(/^error: .*/gm), exitCode }).toEqual({
+        errors: ["error: from the thread"],
+        exitCode: 1,
+      });
     });
 
     test("does not wait for later threads", async () => {

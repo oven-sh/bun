@@ -40,6 +40,7 @@ unsafe extern "C" {
     safe fn Bun__JSThreads__hasRejectedPromises() -> bool;
     safe fn Bun__JSThreads__excuseError(global: &JSGlobalObject, error: JSValue);
     safe fn Bun__JSThreads__isExcusedError(error: JSValue, failed_thread_id: u64) -> bool;
+    safe fn Bun__JSThreads__hasTakenOverRejection(promise: JSValue) -> bool;
     safe fn Bun__JSThreads__currentID(vm: &VM) -> u64;
     safe fn Bun__JSThreads__sleep(vm: &VM, milliseconds: f64);
     safe fn Bun__JSThreads__waitWithLocksSetAside(vm: &VM, wait: extern "C" fn());
@@ -961,7 +962,28 @@ fn on_unhandled_error(vm: &VirtualMachine, global: &JSGlobalObject, error: JSVal
     take_turn_to_exit(vm);
     if vm.script_allowed() {
         vm.exit_handler.exit_code.set(1);
-        vm.exit_from_js_thread();
+        (runtime_hooks().process_exit)(vm.global(), 1);
+    }
+}
+
+/// One that the root has from `join()` is a Thread's error, so it is fatal at once. The root's own wait
+/// for the end of a top-level `await`, which can be waiting for that Thread.
+#[inline(never)]
+pub(crate) fn report_rejection(
+    global: &JSGlobalObject,
+    reason: JSValue,
+    promise: JSValue,
+    owner: JSValue,
+) {
+    let vm = global.bun_vm();
+    let outlives_errors =
+        vm.worker_ref().is_none() && (isBunTest.load(Ordering::Relaxed) || vm.is_watcher_enabled());
+    let handler =
+        (!vm.is_js_thread() && !outlives_errors && Bun__JSThreads__hasTakenOverRejection(promise))
+            .then(|| vm.on_unhandled_rejection.replace(on_unhandled_error));
+    vm.unhandled_rejection_owned(global, reason, promise, owner);
+    if let Some(handler) = handler.filter(|_| vm.script_allowed()) {
+        vm.on_unhandled_rejection.set(handler);
     }
 }
 

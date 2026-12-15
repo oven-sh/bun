@@ -142,6 +142,11 @@ NEVER_INLINE bool hasTakenOverRejection(JSC::JSObject* promise)
     return promise->owningVM().isThreadVM() && standInsOfThisThread(promise->vm(), promise->realm())->get(promise).isTrue();
 }
 
+extern "C" bool Bun__JSThreads__hasTakenOverRejection(JSC::EncodedJSValue promise)
+{
+    return hasTakenOverRejection(JSC::asObject(JSC::JSValue::decode(promise)));
+}
+
 // Each thread has its own connection behind Bun.redis. A pointer, so that a program without it links none of its code.
 using CreateStandIn = JSC::JSCell* (*)(JSC::JSGlobalObject*);
 static std::atomic<CreateStandIn> createDefaultRedisClient;

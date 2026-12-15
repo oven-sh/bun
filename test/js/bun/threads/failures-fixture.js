@@ -67,6 +67,34 @@ async function joinAndHandleLate(fn) {
   promise.catch(() => {});
 }
 
+// The module awaits the result, as if for the work of the thread.
+async function joinAndWait() {
+  new Thread(failLater).join();
+  for (let turns = 0; turns < 20; turns++) await Bun.sleep(1);
+  process.exit(0);
+}
+
+function joinWhatAnotherThreadRejects(make) {
+  const counts = { reports: 0, ready: 0 };
+  process.on("unhandledRejection", () => Atomics.add(counts, "reports", 1));
+  process.on("exit", () => console.log(counts.reports));
+  const together = () => {
+    for (Atomics.add(counts, "ready", 1); Atomics.load(counts, "ready") < 2;);
+  };
+  const [hasRejected, promises] = [new Latch(), []];
+  new Thread(() => {
+    for (const { promise, reject } of make()) (promises.push(promise), reject(error));
+    hasRejected.open();
+    together();
+  });
+  hasRejected.wait();
+  setImmediate(() => {
+    for (const promise of promises) new Thread(() => promise).join();
+    together();
+  });
+}
+const manyPromises = () => Array.from({ length: 2000 }, () => Promise.withResolvers());
+
 function startWorker(name) {
   return new Worker(new URL("./failures-fixture.js", import.meta.url), { workerData: name })
     .on("error", thrown => console.log("worker error", thrown.message))
@@ -225,6 +253,20 @@ const scenarios = {
     for (let turns = 0; turns < 20; turns++) await Bun.sleep(1);
     process.exit(2);
   },
+  "awaited: joins": joinAndWait,
+  "awaited: joins, and a listener throws"() {
+    process.on("unhandledRejection", fail);
+    return joinAndWait();
+  },
+  "joins in a timer": () => setTimeout(() => void new Thread(failLater).join()),
+  "joins before its exit": () => process.once("beforeExit", () => void new Thread(failLater).join()),
+  "a Worker joins before its exit": () => startWorker("joins before its exit"),
+  "a Worker joins in a timer": () => startWorker("joins in a timer"),
+  "a Worker joins in a top-level await": () => startWorker("awaited: joins"),
+  "two threads report at once": () => joinWhatAnotherThreadRejects(manyPromises),
+  "two threads report what the main thread made"(promises = manyPromises()) {
+    joinWhatAnotherThreadRejects(() => promises);
+  },
   "the rejection has a handler"() {
     listen();
     const { promise, reject } = Promise.withResolvers();
@@ -367,4 +409,6 @@ const scenarios = {
   },
 };
 
-scenarios[isMainThread ? process.argv[2] : workerData]();
+const name = isMainThread ? process.argv[2] : workerData;
+if (name.startsWith("awaited")) await scenarios[name]();
+else scenarios[name]();

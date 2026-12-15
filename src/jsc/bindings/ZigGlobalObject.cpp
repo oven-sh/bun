@@ -1655,7 +1655,7 @@ static ALWAYS_INLINE std::pair<Bun::RejectedPromiseQueue&, JSCell*> rejectedProm
 static NEVER_INLINE bool tryLeaveRejectionToThreadOfPromise(GlobalObject* globalObject, Bun::RejectedPromiseQueue& queueOfRealm, JSPromise* promise, JSObject* rejectionOwner)
 {
     VM& vm = globalObject->vm();
-    // It can be in the queues of a joiner and of the thread that rejected it.
+    // Otherwise it would be posted to the joiner that has reported it, again and again.
     if (promise->owningVM().isThreadVM() && queueOfRealm.wasReported(promise))
         return true;
     bool isOfJoiner = Bun::Bindgen::hasTakenOverRejection(promise);

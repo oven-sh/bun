@@ -145,7 +145,7 @@ await Promise.all(threads.map(thread => thread.asyncJoin()));
 for (const thread of threads) await thread.asyncJoin();
 ```
 
-If `fn` is async, `join()` returns its promise and doesn't throw. If that promise has rejected and you don't `await` or handle it, it's an unhandled rejection of the thread that called `join()`.
+If `fn` is async, `join()` returns its promise and doesn't throw. If that promise has rejected and you don't `await` or handle it, it's an unhandled rejection of the thread that called `join()`. Without a listener, it ends the process or the `Worker` when that thread returns to its event loop.
 
 ### Exiting
 

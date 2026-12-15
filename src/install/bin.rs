@@ -1605,19 +1605,14 @@ pub fn find_bin_conflicts(
 
     // The trees that the package resolves its dependencies in, nearest first.
     let alias = dependencies[dependency_id].name.slice(string_buf);
-    let nested_id = (trees.iter())
-        .find(|tree| {
-            tree.parent == tree_id
-                && tree.folder_name(dependencies, string_buf) == alias
-                && !tree.is_unlinked_member(trees, hoisted, dependencies)
-        })
-        .map(|tree| tree.id);
-    let mut ancestors: Vec<tree::Id> = nested_id.into_iter().collect();
-    let mut current = tree_id;
-    while current != tree::INVALID_ID {
-        ancestors.push(current);
-        current = trees[current].parent;
-    }
+    let nested_id = trees.find_id(|tree| {
+        tree.owner.is_some_and(|owner| {
+            owner.parent == tree_id && owner.folder_name(dependencies, string_buf) == alias
+        }) && !tree.is_unlinked_member(trees, hoisted, dependencies)
+    });
+    let ancestors: Vec<tree::Id> = (nested_id.into_iter())
+        .chain(tree::ancestors(trees, Some(tree_id)).map(|(id, _)| id))
+        .collect();
 
     let Some(package_id) = resolutions[dependency_id].get() else {
         return Vec::new();
@@ -1636,7 +1631,8 @@ pub fn find_bin_conflicts(
             // The package that a tree is nested in may link its dependencies into the tree's `.bin`.
             if Some(id) != nested_id
                 && !lockfile.is_importer_tree_id(id)
-                && let Some(parent_id) = resolutions[trees[id].dependency_id].get()
+                && let Some(owner) = trees[id].owner
+                && let Some(parent_id) = resolutions[owner.dependency_id].get()
             {
                 for bins in dependency_bins(lockfile, parent_id, &ancestors[i..]) {
                     if !is_own(bins.package_id) {

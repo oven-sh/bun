@@ -5,7 +5,6 @@ use core::mem::MaybeUninit;
 
 use bun_collections::{ArrayHashMap, IdSet, IdSlice, IdVec, MultiArrayList, index_sort};
 use bun_core::ZStr;
-use bun_core::bytes_at;
 use bun_core::fmt::PathSep;
 use bun_core::{Output, UnwrapOrOom as _};
 use bun_paths::{MAX_PATH_BYTES, Path, to_portable_in_place};
@@ -16,44 +15,30 @@ use crate::lockfile::{
     pruned_workspaces, reachable,
 };
 use crate::package_manager::{PackageManager, WorkspaceFilter};
-use crate::{
-    Dependency, DependencyID, OptionalPackageID, PackageID, PackageNameHash, Resolution,
-    invalid_dependency_id,
-};
+use crate::{Dependency, DependencyID, OptionalPackageID, PackageID, PackageNameHash, Resolution};
 
 // ──────────────────────────────────────────────────────────────────────────
 // Tree
 // ──────────────────────────────────────────────────────────────────────────
 
-// `#[repr(C)]` pins field order to declaration order so the raw
-// in-memory bytes match the `[u8; 20]` `External` encoding read by
-// `Buffers::load` (which decodes via `to_tree` assuming
-// id|dep_id|parent|off|len). Under `repr(Rust)` rustc may reorder fields and
-// the binary lockfile round-trip silently corrupts `dependencies`.
-#[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Tree {
-    pub(crate) id: Id,
+    /// `None` for the `node_modules` of the project.
+    pub(crate) owner: Option<Owner>,
+    pub(crate) dependencies: DependencyIDSlice,
+}
+
+/// The package whose `node_modules` a tree is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Owner {
+    /// The tree that the package is placed in.
+    pub(crate) parent: Id,
 
     // Should not be used for anything other than name
     // through `folder_name()`. There is no guarantee a dependency
     // id chosen for a tree node is the same behavior or has the
     // same version literal for packages hoisted.
     pub(crate) dependency_id: DependencyID,
-
-    pub(crate) parent: Id,
-    pub(crate) dependencies: DependencyIDSlice,
-}
-
-impl Default for Tree {
-    fn default() -> Self {
-        Self {
-            id: INVALID_ID,
-            dependency_id: invalid_dependency_id,
-            parent: INVALID_ID,
-            dependencies: DependencyIDSlice::default(),
-        }
-    }
 }
 
 bun_collections::define_id! {
@@ -64,19 +49,59 @@ impl Id {
     pub const ROOT: Self = Self::new(0);
 }
 
-const EXTERNAL_SIZE: usize = core::mem::size_of::<Id>()
-    + core::mem::size_of::<DependencyID>()
-    + core::mem::size_of::<Id>()
-    + core::mem::size_of::<DependencyIDSlice>();
-
-pub(crate) type External = [u8; EXTERNAL_SIZE];
 pub type List = IdVec<Id, Tree>;
 
-pub(crate) const ROOT_DEP_ID: DependencyID = DependencyID::new(invalid_dependency_id.get() - 1);
-pub(crate) const INVALID_ID: Id = Id::new(u32::MAX);
+/// A tree in `bun.lockb`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct External {
+    pub(crate) id: u32,
+    pub(crate) dependency_id: u32,
+    pub(crate) parent: u32,
+    pub(crate) dependencies: DependencyIDSlice,
+}
+bun_core::impl_pod!(External);
+const _: () = assert!(size_of::<External>() == 20);
 
-impl Tree {
-    pub(crate) const INVALID_ID: Id = INVALID_ID;
+impl External {
+    pub(crate) const NONE: u32 = u32::MAX;
+    /// The `dependency_id` of the root.
+    pub(crate) const ROOT_DEPENDENCY: u32 = u32::MAX - 1;
+
+    pub(crate) fn new(id: Id, tree: &Tree) -> Self {
+        let (dependency_id, parent) = match tree.owner {
+            None => (Self::ROOT_DEPENDENCY, Self::NONE),
+            Some(owner) => (owner.dependency_id.get(), owner.parent.get()),
+        };
+        Self {
+            id: id.get(),
+            dependency_id,
+            parent,
+            dependencies: tree.dependencies,
+        }
+    }
+
+    /// `None` if `position` is not where the tree says it is.
+    pub(crate) fn tree_at(self, position: usize) -> Option<Tree> {
+        (self.id as usize == position).then_some(Tree {
+            owner: (self.parent != Self::NONE).then_some(Owner {
+                parent: Id::new(self.parent),
+                dependency_id: DependencyID::new(self.dependency_id),
+            }),
+            dependencies: self.dependencies,
+        })
+    }
+}
+
+/// The tree `id` and the trees that it is nested in, nearest first.
+pub(crate) fn ancestors(
+    trees: &IdSlice<Id, Tree>,
+    id: Option<Id>,
+) -> impl core::iter::Iterator<Item = (Id, &Tree)> {
+    let with_tree = |id: Id| Some((id, trees.get(id)?));
+    core::iter::successors(id.and_then(with_tree), move |(_, tree)| {
+        with_tree(tree.parent()?)
+    })
 }
 
 // max number of node_modules folders
@@ -90,17 +115,19 @@ pub(crate) fn depth_buf_uninit() -> DepthBuf {
     [const { MaybeUninit::uninit() }; MAX_DEPTH]
 }
 
-impl Tree {
+impl Owner {
     pub(crate) fn folder_name<'b>(
-        &self,
+        self,
         deps: &'b IdSlice<DependencyID, Dependency>,
         buf: &'b [u8],
     ) -> &'b [u8] {
-        let dep_id = self.dependency_id;
-        if dep_id == invalid_dependency_id {
-            return b"";
-        }
-        deps[dep_id].name.slice(buf)
+        deps[self.dependency_id].name.slice(buf)
+    }
+}
+
+impl Tree {
+    pub(crate) fn parent(&self) -> Option<Id> {
+        self.owner.map(|owner| owner.parent)
     }
 
     /// Returns true if this tree belongs to a workspace that has no symlink in the root
@@ -121,46 +148,17 @@ impl Tree {
         hoisted_dependencies: &[DependencyID],
         deps: &'d IdSlice<DependencyID, Dependency>,
     ) -> Option<&'d bun_semver::String> {
-        if self.parent == INVALID_ID {
-            return None;
-        }
-        let dep = deps.get(self.dependency_id)?;
+        let owner = self.owner?;
+        let dep = deps.get(owner.dependency_id)?;
         match &dep.version.value {
             crate::dependency::Value::Workspace(folder)
                 if dep.behavior.is_workspace()
-                    && !(self.dependency_id)
-                        .is_in(trees[self.parent].dependencies.get(hoisted_dependencies)) =>
+                    && !(owner.dependency_id)
+                        .is_in(trees[owner.parent].dependencies.get(hoisted_dependencies)) =>
             {
                 Some(folder)
             }
             _ => None,
-        }
-    }
-
-    pub(crate) fn to_external(self) -> External {
-        let mut out: External = [0u8; EXTERNAL_SIZE];
-        out[0..4].copy_from_slice(&self.id.get().to_ne_bytes());
-        out[4..8].copy_from_slice(&self.dependency_id.get().to_ne_bytes());
-        out[8..12].copy_from_slice(&self.parent.get().to_ne_bytes());
-        out[12..16].copy_from_slice(&self.dependencies.off.to_ne_bytes());
-        out[16..20].copy_from_slice(&self.dependencies.len.to_ne_bytes());
-        const _: () = assert!(EXTERNAL_SIZE == 20, "Tree.External is not 20 bytes");
-        const _: () = assert!(
-            core::mem::size_of::<Tree>() == EXTERNAL_SIZE,
-            "Tree in-memory layout must match External encoding"
-        );
-        out
-    }
-
-    pub(crate) fn to_tree(out: External) -> Tree {
-        Tree {
-            id: Id::new(u32::from_ne_bytes(bytes_at(&out, 0))),
-            dependency_id: DependencyID::new(u32::from_ne_bytes(bytes_at(&out, 4))),
-            parent: Id::new(u32::from_ne_bytes(bytes_at(&out, 8))),
-            dependencies: DependencyIDSlice::new(
-                u32::from_ne_bytes(bytes_at(&out, 12)),
-                u32::from_ne_bytes(bytes_at(&out, 16)),
-            ),
         }
     }
 }
@@ -333,41 +331,42 @@ pub(crate) fn relative_path_and_depth<'b, const PATH_STYLE: IteratorPathStyle>(
 ) -> (&'b ZStr, usize) {
     let mut depth: usize = 0;
 
-    let tree = trees[tree_id];
-
-    let mut parent_id = tree.id;
-
     path.clear();
     if PATH_STYLE == IteratorPathStyle::NodeModules {
         path.set(b"node_modules");
     }
 
-    if tree.id > Id::ROOT {
+    if tree_id != Id::ROOT {
         let buf = string_buf;
         let mut ids = bun_core::vec::BorrowedBuf::from(&mut depth_buf[..]);
 
-        while parent_id > Id::ROOT && trees.has(parent_id) {
+        let mut id = tree_id;
+        while let Some(parent) = trees[id].parent() {
             if ids.len() == ids.capacity() {
                 return (path, 0);
             }
-            ids.unfilled().append(&[parent_id]);
-            parent_id = trees[parent_id].parent;
+            ids.unfilled().append(&[id]);
+            id = parent;
         }
 
         depth = ids.len();
         for (i, &id) in ids.filled().iter().rev().enumerate() {
+            let tree = &trees[id];
+            let Some(owner) = tree.owner else {
+                continue;
+            };
             if PATH_STYLE == IteratorPathStyle::NodeModules {
                 path.push_trailing_sep();
             } else if i != 0 {
                 path.extend_from_slice(b"/");
             }
 
-            let mut name = trees[id].folder_name(dependencies, buf);
+            let mut name = owner.folder_name(dependencies, buf);
             let mut is_workspace_path = false;
             // The tree of an unlinked workspace package is a child of the root tree, so this is the
             // first component. The path starts at the package's own folder, or `./` in bun.lock.
             if let Some(folder) =
-                trees[id].unlinked_member_folder(trees, hoisted_dependencies, dependencies)
+                tree.unlinked_member_folder(trees, hoisted_dependencies, dependencies)
             {
                 if PATH_STYLE == IteratorPathStyle::PkgPath {
                     path.set(b"./");
@@ -456,11 +455,12 @@ pub(crate) fn folder_keys(
     let mut keys: IdVec<Id, u64> = IdVec::with_capacity(trees.len());
     for tree in trees {
         // A tree always comes after its parent, so the parent's key is already in `keys`.
-        let key = match (keys.get(tree.parent), dependencies.get(tree.dependency_id)) {
-            (Some(&parent), Some(owner)) => place_key(parent, owner.name_hash),
-            _ => 0,
-        };
-        keys.push(key);
+        keys.push(tree.owner.map_or(0, |owner| {
+            place_key(
+                keys[owner.parent],
+                dependencies[owner.dependency_id].name_hash,
+            )
+        }));
     }
     keys
 }
@@ -750,38 +750,31 @@ pub(crate) struct CleanResult {
     pub dep_ids: Vec<DependencyID>,
 }
 
-/// Returns `Some(n)` if two identical rounds of `n` trees end at `parent`, which means a third
-/// round would nest forever.
-fn repeating_period(
-    list: &MultiArrayList<BuilderEntry>,
-    parent: Id,
-    dependency_id: DependencyID,
-) -> Option<usize> {
+/// Returns `Some(n)` if two identical rounds of `n` trees end at `next.parent`, which means a
+/// third round would nest forever.
+fn repeating_period(list: &MultiArrayList<BuilderEntry>, next: Owner) -> Option<usize> {
     let trees = list.items_tree();
     let entries = list.items_dependencies();
+    let dependency_of = |tree: &Tree| tree.owner.map(|owner| owner.dependency_id);
 
     let mut period: usize = 1;
-    let mut round_start = parent;
-    while round_start != INVALID_ID {
-        let above = trees[round_start].parent;
-        if trees[round_start].dependency_id == dependency_id {
-            let (mut lower, mut upper) = (parent, above);
-            let mut same: usize = 0;
-            while same < period
-                && upper != INVALID_ID
-                && trees[lower].dependency_id == trees[upper].dependency_id
-                && DependencyID::numbers(&entries[upper])
-                    .starts_with(DependencyID::numbers(&entries[lower]))
-            {
-                lower = trees[lower].parent;
-                upper = trees[upper].parent;
-                same += 1;
-            }
+    let mut round_start = next.parent;
+    while let Some(owner) = trees[round_start].owner {
+        if owner.dependency_id == next.dependency_id {
+            let same = (ancestors(trees, Some(next.parent)))
+                .zip(ancestors(trees, Some(owner.parent)))
+                .take(period)
+                .take_while(|&((lower_id, lower), (upper_id, upper))| {
+                    dependency_of(lower) == dependency_of(upper)
+                        && DependencyID::numbers(&entries[upper_id])
+                            .starts_with(DependencyID::numbers(&entries[lower_id]))
+                })
+                .count();
             if same == period {
                 return Some(period);
             }
         }
-        round_start = above;
+        round_start = owner.parent;
         period += 1;
     }
 
@@ -854,24 +847,18 @@ impl<'a, const METHOD: BuilderMethod> Builder<'a, METHOD> {
     }
 
     #[cold]
-    fn crash_on_endless_nesting(
-        &self,
-        parent: Id,
-        dependency_id: DependencyID,
-        period: usize,
-    ) -> ! {
+    fn crash_on_endless_nesting(&self, next: Owner, period: usize) -> ! {
         let lockfile = self.lockfile;
         let buf = self.buf();
         let pkg_names = lockfile.packages.items_name();
         let pkg_resolutions = lockfile.packages.items_resolution();
         let trees = self.list.items_tree();
 
-        let mut round = vec![dependency_id];
-        let mut tree_id = parent;
-        for _ in 0..period {
-            round.push(trees[tree_id].dependency_id);
-            tree_id = trees[tree_id].parent;
-        }
+        let mut round = vec![next.dependency_id];
+        round.extend(
+            (ancestors(trees, Some(next.parent)).take(period))
+                .filter_map(|(_, tree)| Some(tree.owner?.dependency_id)),
+        );
 
         let mut cycle = String::new();
         for &dep_id in round.iter().rev() {
@@ -1081,8 +1068,10 @@ impl LinkedRows<'_> {
         // Maps `(parent tree, dependency)` to the dependency's own tree. It is not keyed by name,
         // because a dependency that got no row can have a tree under the same name as a row.
         let mut own_folder = RowMap::new(dependencies.len());
-        for tree in trees.iter().skip(1) {
-            own_folder.insert(tree.parent, tree.dependency_id, tree.id);
+        for (id, tree) in trees.iter_enumerated() {
+            if let Some(owner) = tree.owner {
+                own_folder.insert(owner.parent, owner.dependency_id, id);
+            }
         }
 
         // Each item: the tree to start lookups from, the package, and whether that copy is bundled.
@@ -1127,10 +1116,10 @@ impl LinkedRows<'_> {
                     {
                         break row;
                     }
-                    tree_id = trees[tree_id].parent;
-                    if tree_id == INVALID_ID {
+                    let Some(parent) = trees[tree_id].parent() else {
                         continue 'dep;
-                    }
+                    };
+                    tree_id = parent;
                 };
 
                 if let Some(edge) = kept.get_mut(tree_id, row) {
@@ -1237,13 +1226,14 @@ impl<'a, const METHOD: BuilderMethod> Builder<'a, METHOD> {
         let mut dep_ids: DependencyIDList = Vec::with_capacity(total as usize);
 
         debug_assert_eq!(trees.len(), dependencies.len());
-        for (tree, child) in trees.iter_mut().zip(dependencies.iter_mut()) {
+        for ((id, tree), child) in trees.iter_enumerated_mut().zip(dependencies.iter_mut()) {
             // The parent's list gets `edge` in place of this row, and `is_unlinked_member` looks
-            // for `tree.dependency_id` in that list.
+            // for `owner.dependency_id` in that list.
             if let Some(kept) = &self.kept
-                && let Some(edge) = kept.get(tree.parent, tree.dependency_id)
+                && let Some(owner) = &mut tree.owner
+                && let Some(edge) = kept.get(owner.parent, owner.dependency_id)
             {
-                tree.dependency_id = edge;
+                owner.dependency_id = edge;
             }
             let child = core::mem::take(child);
             let off: u32 = dep_ids.len() as u32;
@@ -1252,11 +1242,11 @@ impl<'a, const METHOD: BuilderMethod> Builder<'a, METHOD> {
                     // peers that never resolved
                     continue;
                 }
-                let shipped = !self.shipped_rows.is_empty()
-                    && self.shipped_rows.contains_key(&(tree.id, dep_id));
+                let shipped =
+                    !self.shipped_rows.is_empty() && self.shipped_rows.contains_key(&(id, dep_id));
                 let edge = match &self.kept {
                     None => Some(dep_id),
-                    Some(kept) => kept.get(tree.id, dep_id),
+                    Some(kept) => kept.get(id, dep_id),
                 };
                 let (false, Some(edge)) = (shipped, edge) else {
                     continue;
@@ -1379,17 +1369,18 @@ pub(crate) fn is_filtered_dependency_or_workspace(
 
 impl Tree {
     pub(crate) fn process_subtree<const METHOD: BuilderMethod>(
-        &self,
-        dependency_id: DependencyID,
+        owner: Option<Owner>,
         hoist_root_id: Id,
         builder: &mut Builder<'_, METHOD>,
     ) -> Result<(), SubtreeError> {
-        let parent_pkg_id = match dependency_id {
-            ROOT_DEP_ID => PackageID::ROOT,
-            id => match builder.resolutions[id].within(builder.resolution_lists) {
-                Some(pkg_id) => pkg_id,
-                None => return Ok(()),
-            },
+        let parent_pkg_id = match owner {
+            None => PackageID::ROOT,
+            Some(owner) => {
+                match builder.resolutions[owner.dependency_id].within(builder.resolution_lists) {
+                    Some(pkg_id) => pkg_id,
+                    None => return Ok(()),
+                }
+            }
         };
         let resolution_list = builder.resolution_lists[parent_pkg_id];
 
@@ -1397,49 +1388,44 @@ impl Tree {
             return Ok(());
         }
 
-        // This dependency links back to a workspace package from inside that package's own tree.
-        // The ancestor tree already places what the workspace package needs.
-        if dependency_id != ROOT_DEP_ID
-            && !builder.dependencies[dependency_id].behavior.is_workspace()
-            && builder.lockfile.packages.items_resolution()[parent_pkg_id].tag
-                == crate::resolution::Tag::Workspace
-        {
-            let mut tree_id = self.id;
-            while tree_id != INVALID_ID {
-                let tree: Tree = builder.list.items_tree()[tree_id];
-                if builder.resolutions.get(tree.dependency_id) == Some(&parent_pkg_id.into()) {
-                    return Ok(());
-                }
-                tree_id = tree.parent;
-            }
-        }
+        let next_id = Id::from_index(builder.list.len());
+        let mut hoist_root_id = hoist_root_id;
+        let mut shipped = false;
+        if let Some(owner) = owner {
+            let is_workspace = (builder.dependencies[owner.dependency_id].behavior).is_workspace();
 
-        if let Some(period) = repeating_period(&builder.list, self.id, dependency_id) {
-            builder.crash_on_endless_nesting(self.id, dependency_id, period);
+            // This dependency links back to a workspace package from inside that package's own
+            // tree. The ancestor tree already places what the workspace package needs.
+            if !is_workspace
+                && builder.lockfile.packages.items_resolution()[parent_pkg_id].tag
+                    == crate::resolution::Tag::Workspace
+                && ancestors(builder.list.items_tree(), Some(owner.parent))
+                    .filter_map(|(_, tree)| tree.owner)
+                    .any(|above| builder.resolutions[above.dependency_id] == parent_pkg_id)
+            {
+                return Ok(());
+            }
+
+            if let Some(period) = repeating_period(&builder.list, owner) {
+                builder.crash_on_endless_nesting(owner, period);
+            }
+
+            // A self-contained workspace is a hoisting barrier: nothing below it may be
+            // placed above its own node_modules.
+            if is_workspace && parent_pkg_id.is_in(&builder.self_contained) {
+                hoist_root_id = next_id;
+            }
+            shipped = (builder.shipped_rows).contains_key(&(owner.parent, owner.dependency_id));
         }
 
         builder.list.append(BuilderEntry {
             tree: Tree {
-                parent: self.id,
-                id: Id::from_index(builder.list.len()), // @truncate
-                dependency_id,
+                owner,
                 dependencies: DependencyIDSlice::default(),
             },
             dependencies: DependencyIDList::default(),
         })?;
 
-        let next_id = Id::from_index(builder.list.len() - 1);
-        // A self-contained workspace is a hoisting barrier: nothing below it may be
-        // placed above its own node_modules.
-        let hoist_root_id = if dependency_id != ROOT_DEP_ID
-            && builder.dependencies[dependency_id].behavior.is_workspace()
-            && parent_pkg_id.is_in(&builder.self_contained)
-        {
-            next_id
-        } else {
-            hoist_root_id
-        };
-        let shipped = builder.shipped_rows.contains_key(&(self.id, dependency_id));
         builder.in_shipped_folder = shipped;
         let first_walk = !builder.walked.is_set(parent_pkg_id);
         builder.walked.set(parent_pkg_id);
@@ -1536,17 +1522,15 @@ impl Tree {
                     }
 
                     // Folder packages never hoist, so a cycle between them would nest forever.
-                    let mut tree_id = next_id;
-                    while tree_id != INVALID_ID {
-                        let tree: Tree = builder.list.items_tree()[tree_id];
-                        let ancestor_dep_id = tree.dependency_id;
-                        if dependencies.has(ancestor_dep_id)
-                            && builder.resolutions[ancestor_dep_id] == pkg_id
-                            && dependencies[ancestor_dep_id].name_hash == dependency.name_hash
-                        {
-                            continue 'dep;
-                        }
-                        tree_id = tree.parent;
+                    if ancestors(builder.list.items_tree(), Some(next_id))
+                        .filter_map(|(_, tree)| tree.owner)
+                        .any(|above| {
+                            builder.resolutions[above.dependency_id] == pkg_id
+                                && dependencies[above.dependency_id].name_hash
+                                    == dependency.name_hash
+                        })
+                    {
+                        continue 'dep;
                     }
 
                     // It's its own hoist root, so it stays in this tree and only dedupes against a
@@ -1575,8 +1559,10 @@ impl Tree {
                         && builder.resolution_lists[pkg_id].len > 0
                     {
                         builder.queue.write_item(FillItem {
-                            tree_id: id,
-                            dependency_id: dep_id,
+                            owner: Owner {
+                                parent: id,
+                                dependency_id: dep_id,
+                            },
                             hoist_root_id,
                         })?;
                     }
@@ -1622,8 +1608,10 @@ impl Tree {
                     }
                     if builder.resolution_lists[pkg_id].len > 0 {
                         builder.queue.write_item(FillItem {
-                            tree_id: id,
-                            dependency_id: dep_id,
+                            owner: Owner {
+                                parent: id,
+                                dependency_id: dep_id,
+                            },
                             hoist_root_id,
                         })?;
                     }
@@ -1711,8 +1699,10 @@ impl Tree {
                         && builder.resolution_lists[pkg_id].len > 0
                     {
                         builder.queue.write_item(FillItem {
-                            tree_id: id,
-                            dependency_id: dep_id,
+                            owner: Owner {
+                                parent: id,
+                                dependency_id: dep_id,
+                            },
                             // if it's bundled, start a new hoist root
                             hoist_root_id: if bundled { id } else { hoist_root_id },
                         })?;
@@ -1723,7 +1713,7 @@ impl Tree {
 
         let next: Tree = builder.list.items_tree()[next_id];
         if next.dependencies.len == 0 {
-            debug_assert!(builder.list.len() == next.id.index() + 1);
+            debug_assert!(builder.list.len() == next_id.index() + 1);
             let _ = builder.list.pop();
         }
 
@@ -1753,19 +1743,19 @@ impl Tree {
                 deps,
                 &*builder.resolutions,
                 &builder.placed,
-                this.id,
+                self_id,
             )
         {
             return HoistDependencyResult::DependencyLoop; // 3
         }
         debug_assert_eq!(
-            builder.placed.get(&(this.id, dependency.name_hash)),
+            builder.placed.get(&(self_id, dependency.name_hash)),
             this.dependencies
                 .get(builder.list.items_dependencies()[self_id].as_slice())
                 .iter()
                 .find(|&&dep_id| deps[dep_id].name_hash == dependency.name_hash),
         );
-        if let Some(&dep_id) = builder.placed.get(&(this.id, dependency.name_hash)) {
+        if let Some(&dep_id) = builder.placed.get(&(self_id, dependency.name_hash)) {
             let dep = &deps[dep_id];
             let res_id = builder.resolutions[dep_id];
 
@@ -1775,14 +1765,14 @@ impl Tree {
                 && !builder.in_shipped_folder
                 && package_id.is_some()
                 && !(dependency.behavior.is_peer() && dep.behavior.is_bundled())
-                && builder.shipped_rows.contains_key(&(this.id, dep_id))
+                && builder.shipped_rows.contains_key(&(self_id, dep_id))
             {
                 return HoistDependencyResult::DependencyLoop; // 3
             }
 
             if !builder.contested.is_empty()
                 && !input_dep_range.contains(dep_id)
-                && (builder.contested).contains_key(&(this.id, dependency.name_hash))
+                && (builder.contested).contains_key(&(self_id, dependency.name_hash))
             {
                 return HoistDependencyResult::DependencyLoop; // 3
             }
@@ -1802,7 +1792,7 @@ impl Tree {
                 (None, Some(pkg_id)) => {
                     debug_assert!(dep.behavior.is_peer());
                     return HoistDependencyResult::ResolveReplace {
-                        id: this.id,
+                        id: self_id,
                         dep_id,
                         pkg_id,
                     };
@@ -1857,7 +1847,7 @@ impl Tree {
                         })
                 {
                     return HoistDependencyResult::ResolveReplace {
-                        id: this.id,
+                        id: self_id,
                         dep_id,
                         pkg_id: package_id,
                     };
@@ -1879,7 +1869,7 @@ impl Tree {
                 // same package lists this name in another dependency group
                 if METHOD == BuilderMethod::Filter {
                     return HoistDependencyResult::Contested {
-                        id: this.id,
+                        id: self_id,
                         pkg_id: package_id,
                     };
                 }
@@ -1943,7 +1933,9 @@ impl Tree {
         }
 
         // this dependency was not found in this tree, try hoisting or placing in the next parent
-        if this.parent != INVALID_ID && this.id != hoist_root_id {
+        if let Some(parent) = this.parent()
+            && self_id != hoist_root_id
+        {
             if AS_DEFINED {
                 builder.peer_probes.begin(
                     builder.lockfile,
@@ -1955,7 +1947,7 @@ impl Tree {
                 );
             }
             let id = Tree::hoist_dependency::<false, METHOD>(
-                this.parent,
+                parent,
                 hoist_root_id,
                 package_id,
                 input_dep_id,
@@ -1970,7 +1962,8 @@ impl Tree {
         // Check whether the hoist root is a bundle. In the install tree, it's only one for the rows
         // that it ships.
         if (METHOD == BuilderMethod::Resolvable || builder.in_shipped_folder)
-            && this.id == hoist_root_id
+            && self_id == hoist_root_id
+            && let Some(owner) = this.owner
         {
             // A bundle's dependency stops here, but it must not shadow a package that other
             // dependencies resolve through this folder. An unbound optional peer has no entry in
@@ -1979,7 +1972,8 @@ impl Tree {
                 && !AS_DEFINED
                 && let Some(package_id) = package_id.get()
                 && Tree::hoist_root_resolves_elsewhere(
-                    this.id,
+                    self_id,
+                    owner.dependency_id,
                     package_id,
                     dependency.name_hash,
                     builder,
@@ -1989,9 +1983,8 @@ impl Tree {
             }
 
             // Copying the bundling package into its own bundle would recurse forever.
-            if deps.has(this.dependency_id)
-                && builder.resolutions[this.dependency_id] == package_id
-                && deps[this.dependency_id].name_hash == dependency.name_hash
+            if builder.resolutions[owner.dependency_id] == package_id
+                && deps[owner.dependency_id].name_hash == dependency.name_hash
             {
                 return HoistDependencyResult::Hoisted; // 1
             }
@@ -1999,7 +1992,7 @@ impl Tree {
 
         // place the dependency in the current tree
         HoistDependencyResult::Placement {
-            id: this.id,
+            id: self_id,
             bundled: false,
         } // 2
     }
@@ -2008,15 +2001,12 @@ impl Tree {
     /// `hoist_root` really resolves to a different package.
     fn hoist_root_resolves_elsewhere<const METHOD: BuilderMethod>(
         hoist_root: Id,
+        hoist_root_dependency: DependencyID,
         package_id: PackageID,
         name_hash: PackageNameHash,
         builder: &Builder<'_, METHOD>,
     ) -> bool {
         let trees = builder.list.items_tree();
-        if trees[hoist_root].parent == INVALID_ID {
-            return false;
-        }
-
         let entry_lists = builder.list.items_dependencies();
         let deps: &IdSlice<DependencyID, Dependency> = builder.dependencies;
         let resolutions: &IdSlice<DependencyID, OptionalPackageID> = &*builder.resolutions;
@@ -2050,8 +2040,7 @@ impl Tree {
                 .filter_map(move |&dep_id| resolutions[dep_id].get())
         };
 
-        let Some(owner) = resolutions[trees[hoist_root].dependency_id].within(resolution_lists)
-        else {
+        let Some(owner) = resolutions[hoist_root_dependency].within(resolution_lists) else {
             return false;
         };
         if resolves_elsewhere(owner) {
@@ -2073,17 +2062,23 @@ impl Tree {
         // parent.
         let mut scope: Vec<(Id, PackageID)> = vec![(hoist_root, owner)];
         for (id, tree) in trees.iter_enumerated_from(Id::from_index(hoist_root.index() + 1)) {
-            let Some(&(_, parent_owner)) =
-                scope.iter().find(|(scope_id, _)| *scope_id == tree.parent)
+            let Some(Owner {
+                parent,
+                dependency_id,
+            }) = tree.owner
             else {
                 continue;
             };
-            if !resolution_lists[parent_owner].contains(tree.dependency_id)
-                || deps[tree.dependency_id].behavior.is_bundled()
+            let Some(&(_, parent_owner)) = scope.iter().find(|(scope_id, _)| *scope_id == parent)
+            else {
+                continue;
+            };
+            if !resolution_lists[parent_owner].contains(dependency_id)
+                || deps[dependency_id].behavior.is_bundled()
             {
                 continue;
             }
-            let Some(tree_owner) = resolutions[tree.dependency_id].within(resolution_lists) else {
+            let Some(tree_owner) = resolutions[dependency_id].within(resolution_lists) else {
                 continue;
             };
             if nested_in(id, tree_owner).any(&resolves_elsewhere) {
@@ -2102,11 +2097,9 @@ impl Tree {
 
 #[derive(Clone, Copy)]
 pub struct FillItem {
-    pub(crate) tree_id: Id,
-    pub(crate) dependency_id: DependencyID,
+    pub(crate) owner: Owner,
 
-    /// If valid, dependencies will not hoist
-    /// beyond this tree if they're in a subtree
+    /// Dependencies will not hoist beyond this tree if they're in a subtree
     pub(crate) hoist_root_id: Id,
 }
 
@@ -2133,12 +2126,13 @@ pub fn served_peers(lockfile: &Lockfile) -> Vec<(DependencyID, PackageID)> {
 
     // The `node_modules` folder of the package placed in `parent` under a name, if it has one.
     let mut own_folder: HashMap<(Id, PackageNameHash), Id> = HashMap::default();
-    for tree in &trees.raw()[1..] {
-        if tree.is_unlinked_member(trees, hoisted, dependencies) {
-            continue;
+    for (id, tree) in trees.iter_enumerated() {
+        if let Some(owner) = tree.owner
+            && !tree.is_unlinked_member(trees, hoisted, dependencies)
+        {
+            let name_hash = dependencies[owner.dependency_id].name_hash;
+            own_folder.insert((owner.parent, name_hash), id);
         }
-        let name_hash = dependencies[tree.dependency_id].name_hash;
-        own_folder.insert((tree.parent, name_hash), tree.id);
     }
 
     let mut placed: HashMap<(Id, PackageNameHash), OptionalPackageID> = HashMap::default();
@@ -2150,14 +2144,10 @@ pub fn served_peers(lockfile: &Lockfile) -> Vec<(DependencyID, PackageID)> {
         }
     }
 
-    let resolve_from = |mut tree_id: Id, name_hash: PackageNameHash| -> Option<PackageID> {
-        while let Some(tree) = trees.get(tree_id) {
-            if let Some(&pkg_id) = placed.get(&(tree_id, name_hash)) {
-                return pkg_id.get();
-            }
-            tree_id = tree.parent;
-        }
-        None
+    let resolve_from = |tree_id: Id, name_hash: PackageNameHash| -> Option<PackageID> {
+        ancestors(trees, Some(tree_id))
+            .find_map(|(id, _)| placed.get(&(id, name_hash)))?
+            .get()
     };
 
     let mut visit = |pkg_id: PackageID, from: Id| {
@@ -2176,15 +2166,15 @@ pub fn served_peers(lockfile: &Lockfile) -> Vec<(DependencyID, PackageID)> {
     };
 
     visit(PackageID::ROOT, Id::ROOT);
-    for tree in trees {
+    for (id, tree) in trees.iter_enumerated() {
         for &dep_id in tree.dependencies.get(hoisted) {
             let Some(pkg_id) = resolutions[dep_id].get() else {
                 continue;
             };
             let from = own_folder
-                .get(&(tree.id, dependencies[dep_id].name_hash))
+                .get(&(id, dependencies[dep_id].name_hash))
                 .copied()
-                .unwrap_or(tree.id);
+                .unwrap_or(id);
             visit(pkg_id, from);
         }
     }

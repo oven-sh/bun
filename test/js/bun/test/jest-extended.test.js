@@ -392,6 +392,10 @@ describe("jest-extended", () => {
   test("toBePositive()", () => {
     expect(1).toBePositive();
     expect(1.23).toBePositive();
+    expect(0.3).toBePositive();
+    expect(Number.MIN_VALUE).toBePositive();
+    expect(-0.3).not.toBePositive();
+    expect(-0).not.toBePositive();
     expect(Infinity).not.toBePositive();
     expect(0).not.toBePositive();
     expect(-Infinity).not.toBePositive();
@@ -403,6 +407,10 @@ describe("jest-extended", () => {
   test("toBeNegative()", () => {
     expect(-1).toBeNegative();
     expect(-1.23).toBeNegative();
+    expect(-0.3).toBeNegative();
+    expect(-Number.MIN_VALUE).toBeNegative();
+    expect(0.3).not.toBeNegative();
+    expect(-0).not.toBeNegative();
     expect(-Infinity).not.toBeNegative();
     expect(0).not.toBeNegative();
     expect(Infinity).not.toBeNegative();

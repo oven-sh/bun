@@ -375,9 +375,7 @@ pub(crate) fn prompt<'a>(
         }
     }
 
-    if !input.is_empty() && input[input.len() - 1] == b'\r' {
-        input.truncate(input.len() - 1);
-    }
+    input.pop_if(|last| *last == b'\r');
 
     drop(turn);
 

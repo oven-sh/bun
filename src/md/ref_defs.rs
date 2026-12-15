@@ -71,9 +71,7 @@ impl Parser<'_> {
             }
         }
         // Strip trailing space
-        if !result.is_empty() && result[result.len() - 1] == b' ' {
-            result.truncate(result.len() - 1);
-        }
+        result.pop_if(|last| *last == b' ');
         result
     }
 

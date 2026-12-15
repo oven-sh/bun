@@ -5,7 +5,38 @@ import { counter, fails, me, N, on, runInTurn, together, until } from "./lib/sce
 import { eq, range } from "./lib/shared.ts";
 
 const tls = { key: readFileSync("key.pem", "utf8"), cert: readFileSync("cert.pem", "utf8") };
-const serve = (fetch, o) => Bun.serve({ port: 0, hostname: "127.0.0.1", tls, http3: true, http1: false, fetch, ...o });
+const binds = counter();
+const bindsUntilReuse = 15_000;
+const portIsRecentUntil = new Int32Array(65536);
+
+/** On a port that no recent server has had, so that each gets a new connection. */
+function serve(fetch, options) {
+  for (;;) {
+    const server = Bun.serve({ port: 0, hostname: "127.0.0.1", tls, http3: true, http1: false, fetch, ...options });
+    if (options?.port) return server;
+    const bind = binds.add();
+    if (bind >= Atomics.load(portIsRecentUntil, server.port)) {
+      Atomics.store(portIsRecentUntil, server.port, bind + bindsUntilReuse);
+      return server;
+    }
+    server.stop(true);
+  }
+}
+
+/** With SO_REUSEPORT, the port that the kernel picks can be that of another run. */
+async function serveFirstOfPort(fetch) {
+  for (let tries = 1; ; tries++) {
+    const finder = serve(fetch);
+    const { port } = finder;
+    await finder.stop(true);
+    try {
+      return serve(fetch, { port, reusePort: true });
+    } catch (error) {
+      if (tries === 3) throw error;
+    }
+  }
+}
+
 const get = (u, o) => fetch(u, { protocol: "http3", tls: { rejectUnauthorized: false }, ...o });
 const echo = async request =>
   new Response(await request.bytes(), { headers: { "x-id": request.headers.get("x-id"), "x-by": "" + me() } });
@@ -115,7 +146,7 @@ await runInTurn({
   },
 
   async "one port"() {
-    using s = serve(echo, { reusePort: true });
+    using s = await serveFirstOfPort(echo);
     const up = counter(),
       done = counter();
     await together(async i => {
@@ -320,10 +351,11 @@ await runInTurn({
   async "a stop while a thread has the request"() {
     await together(async () => {
       const up = counter(),
+        stopped = counter(),
         s = serve(request =>
           on(async () => {
             up.add();
-            await Bun.sleep(40);
+            await until(stopped.get);
             request.url;
             await request.text().catch(() => {});
             return new Response("late");
@@ -334,6 +366,7 @@ await runInTurn({
       s.stop(true);
       await p;
       Bun.gc(true);
+      stopped.add();
     });
   },
 

@@ -941,6 +941,7 @@ JSC_DEFINE_HOST_FUNCTION(errorConstructorFuncCaptureStackTrace, (JSC::JSGlobalOb
     }
 
     auto* instance = dynamicDowncast<JSC::ErrorInstance>(errorObject);
+    JSC::CellLocker locker { instance };
     bool hasReplacedStackTrace = instance && caller.isObject() && !instance->hasMaterializedErrorInfo() && instance->tryReplaceStackTraceByFramesBelow(vm, caller.getObject(), stackTraceLimit);
 
     WTF::Vector<JSC::StackFrame> stackTrace;
@@ -950,7 +951,6 @@ JSC_DEFINE_HOST_FUNCTION(errorConstructorFuncCaptureStackTrace, (JSC::JSGlobalOb
     }
 
     if (instance) {
-        JSC::CellLocker locker { instance };
         if (JSC::threadsEnabled() && instance->hasMaterializedErrorInfo()) [[unlikely]] {
             // Waits for a thread that is formatting the old frames, which would store its result over the new one.
             instance->materializeErrorInfoIfNeeded(vm);

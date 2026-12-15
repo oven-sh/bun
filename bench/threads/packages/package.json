@@ -1,0 +1,18 @@
+{
+  "dependencies": {
+    "acorn": "8.19.0",
+    "astring": "1.9.0",
+    "fastify": "5.12.8",
+    "flatbush": "4.7.0",
+    "graphology": "0.26.0",
+    "js-yaml": "5.5.0",
+    "katex": "0.19.1",
+    "markdown-it": "15.0.3",
+    "minisearch": "7.2.0",
+    "papaparse": "5.7.0",
+    "parse5": "8.1.1",
+    "postcss": "8.5.34",
+    "rbush": "3.0.1"
+  },
+  "private": true
+}

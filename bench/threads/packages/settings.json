@@ -1,0 +1,74 @@
+{
+  "acorn": {
+    "1": { "size": 5995, "batch": 6 },
+    "2": { "size": 7493, "threads": [2, 6], "workers": [2, 36, "clone"] },
+    "4": { "size": 8992, "threads": [4, 6], "workers": [3, 6, "clone"] },
+    "8": { "size": 11989, "threads": [7, 6], "workers": [7, 6, "clone"] }
+  },
+  "parse5": {
+    "1": { "size": 2228, "batch": 3 },
+    "2": { "size": 2785, "threads": [2, 3], "workers": [2, 3, "json"] },
+    "4": { "size": 3342, "threads": [4, 3], "workers": [3, 3, "json"] },
+    "8": { "size": 4455, "threads": [7, 3], "workers": [7, 3, "json"] }
+  },
+  "papaparse": {
+    "1": { "size": 2904, "batch": 3 },
+    "2": { "size": 3629, "threads": [2, 3], "workers": [2, 3, "clone"] },
+    "4": { "size": 4355, "threads": [4, 3], "workers": [3, 3, "clone"] },
+    "8": { "size": 5807, "threads": [8, 3], "workers": [7, 3, "clone"] }
+  },
+  "yaml": {
+    "1": { "size": 7061, "batch": 8 },
+    "2": { "size": 8826, "threads": [2, 43], "workers": [2, 8, "clone"] },
+    "4": { "size": 10591, "threads": [4, 43], "workers": [4, 43, "json"] },
+    "8": { "size": 14122, "threads": [7, 43], "workers": [7, 7, "clone"] }
+  },
+  "markdown": {
+    "1": { "size": 3137, "batch": 4 },
+    "2": { "size": 3921, "threads": [2, 4], "workers": [2, 19, "clone"] },
+    "4": { "size": 4705, "threads": [4, 19], "workers": [4, 19, "clone"] },
+    "8": { "size": 6274, "threads": [7, 4], "workers": [8, 19, "clone"] }
+  },
+  "katex": {
+    "1": { "size": 5260, "batch": 6 },
+    "2": { "size": 6575, "threads": [2, 32], "workers": [2, 32, "clone"] },
+    "4": { "size": 7890, "threads": [4, 32], "workers": [4, 32, "clone"] },
+    "8": { "size": 10520, "threads": [7, 6], "workers": [8, 32, "clone"] }
+  },
+  "postcss": {
+    "1": { "size": 3600, "batch": 4 },
+    "2": { "size": 4500, "threads": [2, 4], "workers": [2, 22, "clone"] },
+    "4": { "size": 5400, "threads": [4, 4], "workers": [4, 22, "clone"] },
+    "8": { "size": 7200, "threads": [7, 4], "workers": [8, 4, "clone"] }
+  },
+  "astring": {
+    "1": { "size": 4948, "batch": 5 },
+    "2": { "size": 6184, "threads": [2, 31], "workers": [2, 31, "clone"] },
+    "4": { "size": 7421, "threads": [4, 6], "workers": [4, 31, "clone"] },
+    "8": { "size": 9895, "threads": [7, 6], "workers": [8, 30, "clone"] }
+  },
+  "minisearch": {
+    "1": { "size": 2612, "batch": 3 },
+    "2": { "size": 3265, "threads": [2, 16], "workers": [2, 16, "flat"] },
+    "4": { "size": 3918, "threads": [4, 3], "workers": [4, 16, "flat"] },
+    "8": { "size": 5224, "threads": [8, 16], "workers": [8, 3, "json"] }
+  },
+  "rbush": {
+    "1": { "size": 162201, "batch": 163 },
+    "2": { "size": 202752, "threads": [2, 974], "workers": [2, 974, "flat"] },
+    "4": { "size": 243302, "threads": [4, 154], "workers": [4, 974, "clone"] },
+    "8": { "size": 324402, "threads": [8, 922], "workers": [8, 922, "clone"] }
+  },
+  "graphology": {
+    "1": { "size": 7524, "batch": 8 },
+    "2": { "size": 9404, "threads": [2, 46], "workers": [2, 46, "clone"] },
+    "4": { "size": 11285, "threads": [4, 8], "workers": [4, 8, "flat"] },
+    "8": { "size": 15047, "threads": [8, 8], "workers": [8, 46, "flat"] }
+  },
+  "flatbush": {
+    "1": { "size": 413638, "batch": 414 },
+    "2": { "size": 517048, "threads": [2, 2437], "workers": [2, 2437, "clone"] },
+    "4": { "size": 620457, "threads": [4, 407], "workers": [4, 414, "clone"] },
+    "8": { "size": 827276, "threads": [8, 414], "workers": [7, 407, "clone"] }
+  }
+}

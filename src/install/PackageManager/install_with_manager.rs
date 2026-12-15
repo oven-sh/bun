@@ -9,7 +9,7 @@ use bun_core::{Global, Output};
 use bun_core::{ZStr, strings};
 use bun_semver::String as SemverString;
 
-use super::{Command, PackageJSONEditor};
+use super::{Command, PackageJSONEditor, PackageUpdateInfo};
 use crate::GetJsonResult as WorkspacePackageJsonCacheResult;
 use crate::PackageManager;
 use crate::Subcommand;
@@ -1932,12 +1932,14 @@ fn record_updating_package_versions(manager: &mut PackageManager) {
                 if dep.version.tag() == DependencyVersionTag::DistTag && !update_to_latest {
                     continue;
                 }
-                let entry = updating_packages.get_or_put(name).unwrap_or_oom();
-                if !entry.found_existing {
-                    entry.value_ptr.original_version_literal =
-                        Box::from(dep.version.literal.slice(&lockfile.buffers.string_bytes));
-                }
-                entry.value_ptr
+                updating_packages
+                    .entry_ref(name)
+                    .or_insert_with(|| PackageUpdateInfo {
+                        original_version_literal: Box::from(
+                            dep.version.literal.slice(&lockfile.buffers.string_bytes),
+                        ),
+                        ..Default::default()
+                    })
             } else {
                 let Some(entry_ptr) = updating_packages.get_mut(name) else {
                     continue;

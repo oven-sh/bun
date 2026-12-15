@@ -1481,11 +1481,7 @@ impl DependencyWrapper<'_> {
         }
 
         // Avoid infinite loops due to cycles in the export star graph
-        let has_visited = self
-            .export_star_map
-            .get_or_put(source_index)
-            .expect("unreachable");
-        if has_visited.found_existing {
+        if self.export_star_map.insert(source_index, ()).is_some() {
             return ExportStarEntry::Visited;
         }
 
@@ -1682,7 +1678,7 @@ mod __css_validation {
     use crate::bun_css::css_properties::css_modules::Specifier;
     use crate::bun_css::{BundlerStyleSheet, PropertyIdTag};
     use bun_ast::Log;
-    use bun_collections::{ArrayHashMap, StringArrayHashMap};
+    use bun_collections::{ArrayHashMap, MapEntry, StringArrayHashMap};
     use strum::VariantArray as _;
 
     pub(super) fn validate_css_import_composes<'bump>(
@@ -1811,18 +1807,18 @@ mod __css_validation {
                 source_index: IndexInt,
                 range: bun_ast::Range,
             ) {
-                let entry = self.properties.get_or_put(property_name).expect("oom");
+                let entry = match self.properties.entry_ref(property_name) {
+                    MapEntry::Occupied(entry) => entry.into_mut(),
+                    MapEntry::Vacant(entry) => {
+                        entry.insert(PropertyInFile {
+                            source_index,
+                            range,
+                        });
+                        return;
+                    }
+                };
 
-                if !entry.found_existing {
-                    *entry.value_ptr = PropertyInFile {
-                        source_index,
-                        range,
-                    };
-                    return;
-                }
-
-                if entry.value_ptr.source_index == source_index
-                    || entry.value_ptr.source_index == Index::INVALID.get()
+                if entry.source_index == source_index || entry.source_index == Index::INVALID.get()
                 {
                     return;
                 }
@@ -1845,9 +1841,9 @@ mod __css_validation {
                             bun_ast::range_data(
                                 Some(
                                     &self.all_sources
-                                        [entry.value_ptr.source_index as usize],
+                                        [entry.source_index as usize],
                                 ),
-                                entry.value_ptr.range,
+                                entry.range,
                                 bun_ast::alloc_print!(
                                     "The first definition of {} is in this style rule:",
                                     bstr::BStr::new(property_name)
@@ -1876,7 +1872,7 @@ mod __css_validation {
                     ..Default::default()
                 });
                 // Don't warn more than once
-                entry.value_ptr.source_index = Index::INVALID.get();
+                entry.source_index = Index::INVALID.get();
             }
 
             fn clear_retaining_capacity(&mut self) {

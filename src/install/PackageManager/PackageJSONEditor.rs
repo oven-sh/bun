@@ -1,4 +1,4 @@
-use bun_collections::{StringArrayHashMap, VecExt};
+use bun_collections::{MapEntry, StringArrayHashMap, VecExt};
 
 use bun_ast as js_ast;
 use bun_ast::{E, Expr, G, StoreRef};
@@ -396,17 +396,13 @@ pub(crate) fn edit_update_entries(
                 {
                     continue;
                 }
-                let entry = updating_packages.get_or_put(key_str)?;
-
                 // The first of `dependency_groups` wins, as when picking the installed version.
-                if entry.found_existing {
-                    continue;
-                }
-
-                *entry.value_ptr = PackageUpdateInfo {
-                    original_version_literal: Box::from(version_literal),
-                    ..Default::default()
-                };
+                updating_packages
+                    .entry_ref(key_str)
+                    .or_insert_with(|| PackageUpdateInfo {
+                        original_version_literal: Box::from(version_literal),
+                        ..Default::default()
+                    });
             }
             continue;
         }
@@ -695,16 +691,14 @@ pub(crate) fn record_catalog_originals(
             continue;
         };
         let key = PackageUpdateInfo::catalog_row_key(dep_name, catalog_name);
-        let entry = updating_packages.get_or_put(&key)?;
-        if entry.found_existing {
+        let MapEntry::Vacant(entry) = updating_packages.entry_ref(&key) else {
             continue;
-        }
-        *entry.value_ptr = PackageUpdateInfo {
-            original_version_literal: info.original_version_literal.clone(),
-            ..Default::default()
         };
         entry
-            .value_ptr
+            .insert(PackageUpdateInfo {
+                original_version_literal: info.original_version_literal.clone(),
+                ..Default::default()
+            })
             .set_original_version(resolution.npm().version, string_buf);
     }
     Ok(())
@@ -772,7 +766,7 @@ impl CatalogInfoIndex {
     fn init(infos: &[CatalogUpdateInfo]) -> Result<CatalogInfoIndex, bun_alloc::AllocError> {
         let mut map = StringArrayHashMap::<Vec<usize>>::with_capacity(infos.len());
         for (i, info) in infos.iter().enumerate() {
-            map.get_or_put(&info.dep_name)?.value_ptr.push(i);
+            map.entry_ref(&info.dep_name).or_default().push(i);
         }
         Ok(CatalogInfoIndex(map))
     }
@@ -1140,18 +1134,17 @@ pub(crate) fn edit(
                                                 // `manager.updating_packages` mutably.
                                                 let version_literal_owned =
                                                     Box::<[u8]>::from(version_literal);
-                                                let entry =
-                                                    manager.updating_packages.get_or_put(name)?;
-
                                                 // first come, first serve
-                                                if entry.found_existing {
+                                                let MapEntry::Vacant(entry) =
+                                                    manager.updating_packages.entry_ref(name)
+                                                else {
                                                     break 'add_packages_to_update;
-                                                }
+                                                };
 
-                                                *entry.value_ptr = PackageUpdateInfo {
+                                                entry.insert(PackageUpdateInfo {
                                                     original_version_literal: version_literal_owned,
                                                     ..Default::default()
-                                                };
+                                                });
                                             }
                                         }
                                         if !only_add_missing {

@@ -1892,8 +1892,8 @@ pub(crate) fn to_bytes(
 
         // Same `[name]` and `[hash]` means the same bytes: keep the first copy.
         if seen_paths
-            .get_or_put(module_dest_path(output_file))?
-            .found_existing
+            .insert(module_dest_path(output_file), ())
+            .is_some()
         {
             continue;
         }

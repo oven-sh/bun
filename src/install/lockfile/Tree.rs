@@ -1638,12 +1638,11 @@ impl Tree {
                 HoistDependencyResult::ResolveLater => {
                     // an unresolved peer that deduplicated with another one. save it to resolve it
                     // later if it's possible to resolve it.
-                    let entry = builder.pending_peers.get_or_put(dependency.name_hash)?;
-                    if !entry.found_existing {
-                        *entry.value_ptr = ArrayHashMap::default();
-                    }
-
-                    entry.value_ptr.put(dep_id, ())?;
+                    builder
+                        .pending_peers
+                        .entry(dependency.name_hash)
+                        .or_default()
+                        .put(dep_id, ())?;
                 }
                 HoistDependencyResult::Placement { id, bundled } => {
                     // The package also lists this name as a regular dependency, and loads that copy
@@ -1696,10 +1695,10 @@ impl Tree {
                         continue 'dep;
                     }
                     builder.list.items_dependencies_mut()[id as usize].push(dep_id);
-                    let placed = builder.placed.get_or_put((id, dependency.name_hash))?;
-                    if !placed.found_existing {
-                        *placed.value_ptr = dep_id;
-                    }
+                    builder
+                        .placed
+                        .entry((id, dependency.name_hash))
+                        .or_insert(dep_id);
                     builder.list.items_tree_mut()[id as usize].dependencies.len += 1;
                     if METHOD == BuilderMethod::Filter && (shipped || bundled) {
                         builder.shipped_rows.insert((id, dep_id), ());

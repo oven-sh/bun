@@ -690,6 +690,9 @@ void us_poll_stop(struct us_poll_t *p, struct us_loop_t *loop) {
 struct us_internal_async {
     alignas(LIBUS_EXT_ALIGNMENT) struct us_poll_t p;
     struct us_loop_t *loop;
+    int is_closable;
+    /* Only if it is closable. Keeps a wakeup from going to the next owner of a descriptor's number. */
+    zig_mutex_t mutex;
 #ifdef __APPLE__
     mach_port_t port;
     void *machport_buf;
@@ -700,6 +703,7 @@ struct us_loop_t *us_create_unopened_loop(void (*pre_cb)(struct us_loop_t *loop)
     struct us_loop_t *loop = (struct us_loop_t *) us_xcalloc(1, sizeof(struct us_loop_t) + ext_size);
     loop->fd = -1;
     us_internal_loop_data_init(loop, pre_cb, post_cb);
+    loop->data.wakeup_async->is_closable = 1;
     return loop;
 }
 
@@ -768,7 +772,7 @@ void us_internal_async_close(struct us_internal_async *a) {
     us_free(a);
 }
 
-void us_internal_async_wakeup(struct us_internal_async *a) {
+static void us_internal_async_send(struct us_internal_async *a) {
     int fd = us_poll_fd(&a->p);
     uint64_t val;
     for (val = 1; ; val = 1) {
@@ -841,6 +845,12 @@ static int us_internal_async_try_open(struct us_internal_async *a) {
     return 0;
 }
 
+static void us_internal_async_destroy_port(struct us_internal_async *a) {
+    mach_port_mod_refs(mach_task_self(), a->port, MACH_PORT_RIGHT_RECEIVE, -1);
+    mach_port_deallocate(mach_task_self(), a->port);
+    us_free(a->machport_buf);
+}
+
 void us_internal_async_close(struct us_internal_async *a) {
     if (a->port == MACH_PORT_NULL) {
         us_free(a);
@@ -855,13 +865,11 @@ void us_internal_async_close(struct us_internal_async *a) {
         ret = kevent64(a->loop->fd, &event, 1, &event, 1, KEVENT_FLAG_ERROR_EVENTS, NULL);
     } while (IS_EINTR(ret));
 
-    mach_port_mod_refs(mach_task_self(), a->port, MACH_PORT_RIGHT_RECEIVE, -1);
-    mach_port_deallocate(mach_task_self(), a->port);
-    us_free(a->machport_buf);
+    us_internal_async_destroy_port(a);
     us_free(a);
 }
 
-void us_internal_async_wakeup(struct us_internal_async *a) {
+static void us_internal_async_send(struct us_internal_async *a) {
     if (a->port == MACH_PORT_NULL) return;
 
     mach_msg_header_t msg = {
@@ -932,7 +940,7 @@ void us_internal_async_close(struct us_internal_async *a) {
     us_free(a);
 }
 
-void us_internal_async_wakeup(struct us_internal_async *a) {
+static void us_internal_async_send(struct us_internal_async *a) {
     struct kevent64_s event;
     EV_SET64(&event, (uintptr_t)a, EVFILT_USER, 0, NOTE_TRIGGER, 0, (uint64_t)(void*)a, 0, 0);
     int ret;
@@ -974,5 +982,35 @@ int us_loop_try_open(struct us_loop_t *loop) {
     return 1;
 }
 #endif
+
+__attribute__((noinline)) void us_internal_async_wakeup_closable(struct us_internal_async *a) {
+    Bun__lock(&a->mutex);
+    if (a->loop->fd != -1) us_internal_async_send(a);
+    Bun__unlock(&a->mutex);
+}
+
+void us_internal_async_wakeup(struct us_internal_async *a) {
+    if (UNLIKELY(a->is_closable)) {
+        us_internal_async_wakeup_closable(a);
+    } else {
+        us_internal_async_send(a);
+    }
+}
+
+void us_loop_close_descriptors(struct us_loop_t *loop) {
+    struct us_internal_async *a = loop->data.wakeup_async;
+    if (!a->is_closable || loop->fd == -1) return;
+    Bun__lock(&a->mutex);
+    close(loop->fd);
+    loop->fd = -1;
+#ifdef LIBUS_USE_EPOLL
+    close(us_poll_fd(&a->p));
+    us_poll_init(&a->p, -1, POLL_TYPE_CALLBACK);
+#elif defined(__APPLE__)
+    us_internal_async_destroy_port(a);
+    a->port = MACH_PORT_NULL;
+#endif
+    Bun__unlock(&a->mutex);
+}
 
 #endif

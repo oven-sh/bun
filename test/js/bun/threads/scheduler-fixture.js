@@ -636,6 +636,55 @@ const cases = {
     assert.ok(state.failed > 0 && state.failed < 300);
   },
 
+  async "Threads that have ended give their descriptors back"() {
+    const children = [];
+    const job = {
+      async "a closed socket"(allAreOpen) {
+        const socket = await Bun.udpSocket({});
+        allAreOpen();
+        await Bun.sleep(1);
+        socket.close();
+      },
+      "an unref'd listener"(allAreOpen) {
+        Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } }).unref();
+        allAreOpen();
+      },
+      async "a child that has exited"(allAreOpen) {
+        await Bun.spawn(["true"], { stdout: "ignore" }).exited;
+        allAreOpen();
+      },
+      "a child that outlives its Thread"() {
+        const child = Bun.spawn(["sleep", "100"], { stdout: "ignore" });
+        child.unref();
+        children.push(child.pid);
+      },
+    }[process.argv[3]];
+    const count = () => fs.readdirSync("/dev/fd").length;
+    async function fallsTo(limit, step) {
+      for (const deadline = Date.now() + 4000; count() > limit && Date.now() < deadline;) await step();
+      assert.ok(count() <= limit, `${count()} are open, which is more than ${limit}`);
+    }
+    const allocate = () => together(() => void Array.from({ length: 10_000 }, () => ({})));
+
+    await together(async () => {
+      (await Bun.udpSocket({})).close();
+      await Bun.spawn(["true"], { stdout: "ignore" }).exited;
+    });
+    // One more watches the event loops.
+    const atStart = count() + 1;
+    for (let round = 0; round < 2; round++) {
+      const allAreOpen = barrier(30);
+      await together(...Array(30).fill(() => job(allAreOpen)));
+      for (const pid of children.splice(0)) process.kill(pid);
+      // A VM that is busy keeps a sixteenth of the limit.
+      await fallsTo(atStart + 256 / 16, () => allocate().then(() => Bun.sleep(1)));
+    }
+    await together(() => void Bun.spawnSync(["true"]));
+    // A VM tidies up half a second after it has last allocated.
+    await allocate();
+    await fallsTo(atStart, () => Bun.sleep(10));
+  },
+
   async "a rewrite goes on when its Thread has ended and later Threads are blocked"() {
     const { promise, resolve } = Promise.withResolvers();
     const { text } = new Thread(() => {

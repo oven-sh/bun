@@ -113,6 +113,19 @@ function testCases(command: () => string[], takesAnyOption = true) {
       });
     },
   );
+  test.concurrent
+    .skipIf(isWindows)
+    .each(["a closed socket", "an unref'd listener", "a child that has exited", "a child that outlives its Thread"])(
+    "Threads that have ended give their descriptors back: %s",
+    async job => {
+      const cmd = ["sh", "-c", 'ulimit -n 256 && exec "$@"', "sh", ...command()];
+      expect(await run([...cmd, "Threads that have ended give their descriptors back", job], oneCarrier)).toEqual({
+        stdout: "ok\n",
+        stderr: "",
+        exitCode: 0,
+      });
+    },
+  );
   test.concurrent.each(["the main thread stays where it is"])("%s", passesWith(eightCarriers));
   // With one core, no Thread starts beside one that spins until it is overdue.
   describe.if(availableParallelism() > 1)("two carriers", () => {

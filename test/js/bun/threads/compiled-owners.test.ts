@@ -80,9 +80,12 @@ describe.each([
     expect(await run([symbols, name])).toEqual({ stdout: name + "\n", stderr: "", exitCode: 0 });
   });
 
-  test.each(["textIsReplacedAndResolved"])("%s", async name => {
-    expect(await run([parser, name])).toEqual({ stdout: name + "\n", stderr: "", exitCode: 0 });
-  });
+  test.each(["textIsReplacedAndResolved", "lateFieldsStayInPlaceForReaders", "lateFieldsOfOthersAreKept"])(
+    "%s",
+    async name => {
+      expect(await run([parser, name])).toEqual({ stdout: name + "\n", stderr: "", exitCode: 0 });
+    },
+  );
 
   // Each makes over 30,000 stores.
   test.each(["oldObjectsKeepNewExtensions", "undefinedFieldsKeepTheirPlaces"])("%s, by the stub", async name => {

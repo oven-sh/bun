@@ -63,5 +63,93 @@ cases.textIsReplacedAndResolved = () => {
   );
 };
 
+// No node has most of these fields, so they are kept outside of the cell.
+function Node(start) {
+  this.type = "";
+  this.start = start;
+}
+let latestNode = new Node(0);
+const startNode = start => (latestNode = new Node(start));
+const idle = new Int32Array(new SharedArrayBuffer(4));
+const parse = hide(name => {
+  for (let i = 0; i < 20; i++) Atomics.add(idle, 0, 1);
+  return name;
+});
+const nodeMakers = [
+  start => {
+    const node = startNode(start);
+    node.test = "test";
+    node.body = parse("body");
+    node.label = parse("label");
+    node.param = parse("param");
+    node.handler = parse("handler");
+    return node;
+  },
+  start => {
+    const node = startNode(start);
+    node.handler = "handler";
+    node.param = parse("param");
+    node.label = parse("label");
+    node.body = parse("body");
+    node.test = parse("test");
+    return node;
+  },
+  start => {
+    const node = startNode(start);
+    node.left = "left";
+    node.operator = "operator";
+    node.right = "right";
+    node.prefix = "prefix";
+    node.label = parse("label");
+    return node;
+  },
+  start => {
+    const node = startNode(start);
+    node.callee = "callee";
+    node.optional = "optional";
+    node.property = parse("property");
+    node.computed = parse("computed");
+    node.body = parse("body");
+    return node;
+  },
+];
+function checkNode(node, numberOfKeys) {
+  const keys = Object.keys(node).slice(2);
+  same(keys.length, numberOfKeys);
+  for (const key of keys) same(node[key], key);
+}
+
+cases.lateFieldsStayInPlaceForReaders = () => {
+  const make = i => {
+    const node = nodeMakers[i & 3](i);
+    if (i % 101 === 0) checkNode(node, 5);
+  };
+  const read = () => {
+    for (let i = 0; i < 1000; i++) {
+      const { handler, param, label, body, test } = latestNode;
+      if (handler !== undefined && handler !== "handler") same(handler, "handler");
+      if (param !== undefined && param !== "param") same(param, "param");
+      if (label !== undefined && label !== "label") same(label, "label");
+      if (body !== undefined && body !== "body") same(body, "body");
+      if (test !== undefined && test !== "test") same(test, "test");
+    }
+  };
+  race(make, read, read);
+};
+
+cases.lateFieldsOfOthersAreKept = () => {
+  const marked = new Set();
+  nodeMakers[0](0);
+  race(
+    i => nodeMakers[i & 3](i),
+    () => {
+      const node = latestNode;
+      node.comment = "comment";
+      if (marked.size < 100_000) marked.add(node);
+    },
+  );
+  for (const node of marked) checkNode(node, 6);
+};
+
 cases[process.argv[2]]();
 console.log(process.argv[2]);

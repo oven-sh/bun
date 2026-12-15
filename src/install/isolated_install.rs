@@ -25,6 +25,7 @@ pub use store::entry::Id as EntryId;
 use crate::lockfile::package::PackageColumns as _;
 use std::cell::LazyCell;
 use std::io::Write as _;
+use std::ops::Range;
 use std::sync::atomic::Ordering;
 
 use crate::resolvers::folder_resolver::is_whole_file_system;
@@ -33,8 +34,8 @@ use bun_alloc::AllocError;
 use bun_collections::linear_fifo::DynamicBuffer;
 use bun_collections::zig_hash_map::MapEntry;
 use bun_collections::{
-    ArrayHashMap, DynamicBitSet, DynamicBitSetList, HashMap, IdSet, LinearFifo, StringArrayHashMap,
-    index_sort,
+    ArrayHashMap, DynamicBitSet, DynamicBitSetList, HashMap, IdSet, IdVec, LinearFifo,
+    StringArrayHashMap, index_sort,
 };
 use bun_core::fmt::PushFmt as _;
 use bun_core::{Global, Output, fast_random, fmt as bun_fmt};
@@ -1195,7 +1196,10 @@ fn build_store(
 
     let mut dedupe: HashMap<PackageID, Vec<DedupeInfo>> = HashMap::default();
 
-    let mut res_fmt_buf: Vec<u8> = Vec::new();
+    // What each peer package adds to a peer hash, and where it is in `peer_text`.
+    let mut peer_text: Vec<u8> = Vec::new();
+    let mut peer_text_ranges: IdVec<PackageID, Option<Range<usize>>> =
+        IdVec::from_elem(None, pkg_names.len());
 
     let node_pkg_ids = nodes.items_pkg_id();
     let node_dep_ids = nodes.items_dep_id();
@@ -1310,15 +1314,17 @@ fn build_store(
             let mut hasher = Wyhash11::init(0);
             hasher.update(pinned);
             for peer_ids in peers.slice() {
-                let pkg_name = pkg_names[peer_ids.pkg_id];
-                hasher.update(pkg_name.slice(string_buf));
-                let pkg_res = &pkg_resolutions[peer_ids.pkg_id];
-                res_fmt_buf.clear();
-                res_fmt_buf.push_fmt(format_args!(
-                    "{}",
-                    pkg_res.fmt(string_buf, bun_fmt::PathSep::Posix)
-                ));
-                hasher.update(&res_fmt_buf);
+                let range = peer_text_ranges[peer_ids.pkg_id].get_or_insert_with(|| {
+                    let start = peer_text.len();
+                    peer_text.extend_from_slice(pkg_names[peer_ids.pkg_id].slice(string_buf));
+                    let pkg_res = &pkg_resolutions[peer_ids.pkg_id];
+                    peer_text.push_fmt(format_args!(
+                        "{}",
+                        pkg_res.fmt(string_buf, bun_fmt::PathSep::Posix)
+                    ));
+                    start..peer_text.len()
+                });
+                hasher.update(&peer_text[range.clone()]);
             }
             break 'peer_hash store::entry::PeerHash::from(hasher.final_());
         };

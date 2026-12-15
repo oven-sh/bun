@@ -1164,6 +1164,38 @@ static bool isSafeToForwardToContextifiedObject(JSGlobalObject* globalObject, Th
     return false;
 }
 
+// A store to a field of a compiled object can stop the other threads, and they go on before this one has its lock again.
+// So the global's copy gets what the field holds by then. Empty unless a store to the sandbox goes straight to such a property.
+static NEVER_INLINE JSValue valueInCompiledSandboxWithThreads(JSGlobalObject* globalObject, JSObject* object, PropertyName propertyName)
+{
+    VM& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    while (object && object->type() != CompiledObjectType) {
+        if (auto* proxy = dynamicDowncast<ProxyObject>(object)) {
+            for (JSObject* handler = proxy->handler().getObject(); handler; handler = handler->getPrototypeDirect().getObject()) {
+                for (auto* trap : { &vm.propertyNames->set, &vm.propertyNames->defineProperty }) {
+                    PropertySlot slot(handler, PropertySlot::InternalMethodType::VMInquiry, &vm);
+                    bool mayHaveTrap = handler->methodTable()->getOwnPropertySlot(handler, globalObject, *trap, slot) || slot.isTaintedByOpaqueObject();
+                    RETURN_IF_EXCEPTION(scope, {});
+                    if (mayHaveTrap)
+                        return {};
+                }
+            }
+            object = proxy->target();
+        } else {
+            auto* global = dynamicDowncast<JSGlobalProxy>(object);
+            auto* context = global ? dynamicDowncast<NodeVMGlobalObject>(global->target()) : nullptr;
+            object = context ? context->contextifiedObject() : nullptr;
+        }
+    }
+    if (!object)
+        return {};
+    PropertySlot slot(object, PropertySlot::InternalMethodType::GetOwnProperty);
+    bool exists = object->methodTable()->getOwnPropertySlot(object, globalObject, propertyName, slot);
+    RETURN_IF_EXCEPTION(scope, {});
+    RELEASE_AND_RETURN(scope, exists && slot.isValue() ? slot.getValue(globalObject, propertyName) : JSValue());
+}
+
 bool NodeVMGlobalObject::put(JSCell* cell, JSGlobalObject* globalObject, PropertyName propertyName, JSValue value, PutPropertySlot& slot)
 {
     auto* thisObject = uncheckedDowncast<NodeVMGlobalObject>(cell);
@@ -1208,9 +1240,21 @@ bool NodeVMGlobalObject::put(JSCell* cell, JSGlobalObject* globalObject, Propert
 
     slot.setThisValue(sandbox);
 
+    bool mayLoseLock = false;
+    if (threadsEnabled()) [[unlikely]] {
+        mayLoseLock = !!valueInCompiledSandboxWithThreads(globalObject, sandbox, propertyName);
+        RETURN_IF_EXCEPTION(scope, false);
+    }
+
     bool result = sandbox->methodTable()->put(sandbox, globalObject, propertyName, value, slot);
     RETURN_IF_EXCEPTION(scope, false);
     if (!result) return false;
+
+    if (mayLoseLock) [[unlikely]] {
+        value = valueInCompiledSandboxWithThreads(globalObject, sandbox, propertyName);
+        RETURN_IF_EXCEPTION(scope, false);
+        if (!value) return true;
+    }
 
     if (isDeclaredOnSandbox && getter.isAccessor() and (getter.attributes() & PropertyAttribute::DontEnum) == 0) {
         return true;
@@ -1374,9 +1418,22 @@ bool NodeVMGlobalObject::defineOwnProperty(JSObject* cell, JSGlobalObject* globa
         RELEASE_AND_RETURN(scope, contextifiedObject->methodTable()->defineOwnProperty(contextifiedObject, globalObject, propertyName, descriptor, shouldThrow));
     }
 
+    bool mayLoseLock = false;
+    if (threadsEnabled() && descriptor.value()) [[unlikely]] {
+        mayLoseLock = !!valueInCompiledSandboxWithThreads(globalObject, contextifiedObject, propertyName);
+        RETURN_IF_EXCEPTION(scope, false);
+    }
+
     auto did = contextifiedObject->methodTable()->defineOwnProperty(contextifiedObject, globalObject, propertyName, descriptor, shouldThrow);
     RETURN_IF_EXCEPTION(scope, false);
     if (!did) return false;
+
+    if (mayLoseLock) [[unlikely]] {
+        PropertyDescriptor current = descriptor;
+        current.setValue(valueInCompiledSandboxWithThreads(globalObject, contextifiedObject, propertyName));
+        RETURN_IF_EXCEPTION(scope, false);
+        RELEASE_AND_RETURN(scope, !current.value() || Base::defineOwnProperty(cell, globalObject, propertyName, current, shouldThrow));
+    }
 
     RELEASE_AND_RETURN(scope, Base::defineOwnProperty(cell, globalObject, propertyName, descriptor, shouldThrow));
 }

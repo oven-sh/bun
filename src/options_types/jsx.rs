@@ -9,6 +9,7 @@
 //! crate's `schema` module — so the type sits cleanly at this tier.
 
 use crate::schema::api;
+use crate::tsconfig::ConfigOrigin;
 use bun_core::strings;
 use std::borrow::Cow;
 
@@ -152,6 +153,7 @@ pub struct Pragma {
     pub factory: MemberList,
     pub fragment: MemberList,
     pub runtime: Runtime,
+    pub runtime_origin: ConfigOrigin,
     pub import_source: ImportSource,
 
     /// Facilitates automatic JSX importing
@@ -169,6 +171,8 @@ pub struct Pragma {
     /// Like `parse`, set just before parsing. Only a build asks for it, never a tsconfig.json.
     pub preserve: bool,
     pub side_effects: bool,
+    /// A flag, bunfig.toml or `Bun.build` says how to compile JSX, so a shared base config does not.
+    pub is_explicit: bool,
 }
 
 impl Default for Pragma {
@@ -178,6 +182,7 @@ impl Default for Pragma {
             factory: MemberList::Static(defaults::FACTORY),
             fragment: MemberList::Static(defaults::FRAGMENT),
             runtime: Runtime::Automatic,
+            runtime_origin: ConfigOrigin::Project,
             import_source: ImportSource::default(),
             classic_import_source: Cow::Borrowed(b"react"),
             package_name: Cow::Borrowed(b"react"),
@@ -185,6 +190,7 @@ impl Default for Pragma {
             parse: true,
             preserve: false,
             side_effects: false,
+            is_explicit: false,
         }
     }
 }
@@ -206,7 +212,7 @@ impl Pragma {
         // `runtime` selects classic vs automatic emission; `development`
         // selects `jsx` vs `jsxDEV`. Both shape transpiled output.
         hasher.update(&[self.runtime as u8, self.development as u8]);
-        hasher.update(&[self.side_effects as u8]);
+        hasher.update(&[self.side_effects as u8, self.runtime_origin as u8]);
     }
 
     pub fn import_source(&self) -> &[u8] {
@@ -282,6 +288,7 @@ impl Pragma {
 
         pragma.runtime = Runtime::from(jsx.runtime);
         pragma.side_effects = jsx.side_effects;
+        pragma.is_explicit = jsx.is_explicit;
 
         if !jsx.import_source.is_empty() {
             pragma.package_name = Cow::Owned(jsx.import_source.into_vec());

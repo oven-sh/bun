@@ -1,6 +1,6 @@
 //! The `compilerOptions` of a tsconfig.json that decide how a file becomes JavaScript. `None` is an option it leaves out.
 
-use crate::jsx::{MemberList, Pragma, RuntimeDevelopmentPair};
+use crate::jsx::{MemberList, Pragma, Runtime, RuntimeDevelopmentPair, defaults};
 
 /// Where in an "extends" chain an option is stated.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -60,7 +60,7 @@ impl TSConfig {
 pub enum TSJSX {
     /// "preserve" and "react-native" leave JSX to the next tool, which is Bun with its own options.
     Preserve,
-    Transform(RuntimeDevelopmentPair),
+    Transform(RuntimeDevelopmentPair, ConfigOrigin),
 }
 
 #[derive(Clone, Default, Debug)]
@@ -83,9 +83,20 @@ impl TSConfigJSX {
         };
     }
 
+    /// The automatic runtime can stand in for `React.createElement`, and also runs files that do not import `React`.
+    fn needs_classic_runtime(&self) -> bool {
+        let is_custom = |it: &MemberList| it.iter().ne(defaults::FACTORY.iter().copied());
+        self.import_source.is_none() && self.factory.as_ref().is_some_and(is_custom)
+    }
+
     pub fn apply_to(&self, options: &mut Pragma) {
-        if let Some(TSJSX::Transform(jsx)) = self.jsx {
+        if let Some(TSJSX::Transform(jsx, origin)) = self.jsx
+            && (origin == ConfigOrigin::Project
+                || jsx.runtime != Runtime::Classic
+                || self.needs_classic_runtime())
+        {
             options.runtime = jsx.runtime;
+            options.runtime_origin = origin;
             options.development = jsx.development.unwrap_or(options.development);
         }
         if let Some(factory) = &self.factory {

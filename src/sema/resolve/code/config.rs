@@ -208,6 +208,12 @@ impl JsxFields {
         overwrite(&mut self.import_source, base.import_source);
     }
 
+    /// Follows `TSConfigJSX::needs_classic_runtime`.
+    fn needs_classic_runtime(&self) -> bool {
+        self.import_source.is_none()
+            && (self.factory.as_ref()).is_some_and(|it| *it != JsxSettings::default().factory)
+    }
+
     fn is_development(&self) -> Option<bool> {
         self.emit?.1
     }
@@ -497,7 +503,13 @@ impl<'h> Resolver<'h> {
             jsx_of_project: (None, None),
             bases_left: max_bases,
         };
-        self.parse_config(path, &mut loader)
+        let mut config = self.parse_config(path, &mut loader)?;
+        if matches!(config.jsx.emit, Some((Some(JsxRuntime::Classic), _)))
+            && !config.jsx.needs_classic_runtime()
+        {
+            config.jsx.emit = Some(loader.jsx_of_project);
+        }
+        Some(config)
     }
 
     #[optimize(size)]
@@ -522,8 +534,11 @@ impl<'h> Resolver<'h> {
             let base = self.find_base_config(path, name);
             loader.is_plain_chain = exact_path.as_ref() == Some(&base);
             if !loader.visited.contains(&base)
-                && let Some(base) = self.parse_config(&base, loader)
+                && let Some(mut base) = self.parse_config(&base, loader)
             {
+                if !loader.is_plain_chain && self.code_options().is_jsx_explicit {
+                    base.jsx = JsxFields::default();
+                }
                 config.apply_extended_config(base);
             }
         }

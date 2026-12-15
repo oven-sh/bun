@@ -1153,6 +1153,10 @@ impl Parser<'_, '_> {
             }
         }
         {
+            let is_explicit = json.get(b"jsx").is_some()
+                || !jsx_factory.is_empty()
+                || !jsx_fragment.is_empty()
+                || !jsx_import_source.is_empty();
             if let Some(jsx) = self.ctx.args.jsx.as_mut() {
                 if !jsx_factory.is_empty() {
                     jsx.factory = jsx_factory;
@@ -1165,6 +1169,7 @@ impl Parser<'_, '_> {
                 }
                 jsx.runtime = jsx_runtime;
                 jsx.development = jsx_dev;
+                jsx.is_explicit |= is_explicit;
             } else {
                 self.ctx.args.jsx = Some(api::Jsx {
                     factory: jsx_factory,
@@ -1172,6 +1177,7 @@ impl Parser<'_, '_> {
                     import_source: jsx_import_source,
                     runtime: jsx_runtime,
                     development: jsx_dev,
+                    is_explicit,
                     ..Default::default()
                 });
             }

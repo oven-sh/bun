@@ -2693,6 +2693,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             self.options.jsx.classic_import_source = text.to_vec().into();
             self.options.jsx.package_name = self.options.jsx.classic_import_source.clone();
             self.options.jsx.set_import_source();
+            if self.options.jsx.runtime_origin
+                == bun_options_types::tsconfig::ConfigOrigin::SharedBase
+            {
+                self.options.jsx.runtime = options::JSX::Runtime::Automatic;
+            }
         }
 
         if let Some(runtime) = self.lexer.jsx_pragma.jsx_runtime() {

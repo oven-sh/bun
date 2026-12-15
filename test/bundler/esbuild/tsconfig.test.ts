@@ -1437,11 +1437,45 @@ describe("bundler", () => {
         "middle.json": { extends: "shared/base.json" },
         "preserve.json": options({ jsx: "preserve" }),
         "node_modules/shared": { linkTo: "../packages/shared" },
-        "packages/shared/base.json": options({ jsx: "react" }),
+        "packages/shared/base.json": options({ jsx: "react", jsxFactory: "h" }),
         "packages/shared/library.json": { extends: "./base.json" },
         "packages/shared/app.json": { extends: "./base.json", ...options({ jsx: "preserve" }) },
       };
       await expectOutput({ ...files, ...jsxPackages }, ["react"]);
+    });
+
+    const withSharedJSX = (base: object, derived = {}, pragma = "") => ({
+      "entry.tsx": `${pragma}\nconst h = () => "h", base = () => "base"; console.log(<a />);`,
+      "tsconfig.json": { extends: "shared", ...options(derived) },
+      "node_modules/shared/tsconfig.json": options(base),
+      ...jsxPackages,
+    });
+
+    test.each([
+      [{ jsx: "react" }, {}, "", "react"],
+      [{ jsx: "react", jsxFactory: "React.createElement" }, {}, "", "react"],
+      [{ jsx: "react" }, { jsxFactory: "h" }, "", "h"],
+      [classic, {}, "", "base"],
+      [classic, { jsxImportSource: "preact" }, "", "preact"],
+      [classic, {}, "/** @jsxImportSource preact */", "preact"],
+    ])("the classic runtime of the shared base %j, then %j %s", async (base, derived, pragma, expected) => {
+      await expectOutput({ ...withSharedJSX(base, derived, pragma), "bunfig.toml": "" }, [expected]);
+    });
+
+    // prettier-ignore
+    describe.each([
+      [{ jsxImportSource: "preact" }, { importSource: "react" }, ["--jsx-import-source=react"], `jsxImportSource = "react"`, "react"],
+      [classic, { importSource: "preact" }, ["--jsx-import-source=preact"], `jsxImportSource = "preact"`, "preact"],
+      [classic, { runtime: "automatic" }, ["--jsx-runtime=automatic"], `jsx = "react-jsx"`, "react"],
+      [{ jsx: "react-jsx" }, { runtime: "classic", factory: "h" }, ["--jsx-runtime=classic", "--jsx-factory=h"], `jsx = "react"\njsxFactory = "h"`, "h"],
+    ] as const)("the shared base %j loses to %j", (base, jsx, flags, bunfig, expected) => {
+      test("as flags", () => expectOutput(withSharedJSX(base), [expected], [...flags]));
+      test("in bunfig.toml", () => expectOutput({ ...withSharedJSX(base), "bunfig.toml": bunfig }, [expected]));
+      test("in Bun.build", async () => {
+        using dir = createProject(withSharedJSX(base));
+        await Bun.build({ entrypoints: [`${dir}/entry.tsx`], outdir: `${dir}/out`, jsx });
+        expect(await bun(dir, "./out/entry.js")).toEqual({ stdout: expected + "\n", stderr: "", exitCode: 0 });
+      });
     });
   });
 

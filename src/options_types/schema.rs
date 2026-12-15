@@ -454,6 +454,8 @@ pub mod api {
         pub development: bool,
         pub import_source: Box<[u8]>,
         pub side_effects: bool,
+        /// `Pragma::is_explicit`
+        pub is_explicit: bool,
     }
 
     /// Parallel-array string→string map as transmitted on the wire.

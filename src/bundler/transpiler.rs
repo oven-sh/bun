@@ -531,7 +531,7 @@ impl<'a> Transpiler<'a> {
     pub(crate) fn configure_virtual_module(&mut self, result: &mut bun_resolver::Result<'_>) {
         result.jsx = self.options.jsx.clone();
         if let Some(Some(tsconfig)) = self.resolver.tsconfig_override() {
-            tsconfig.jsx_settings.apply_to(&mut result.jsx);
+            tsconfig.apply_jsx_to(&mut result.jsx);
             result.ts_config = tsconfig.settings;
         }
         result.jsx.development = self.options.forced_jsx_development();
@@ -591,7 +591,7 @@ impl<'a> Transpiler<'a> {
                 };
 
                 if let Some(tsconfig) = self.resolver.tsconfig_json(dir_info) {
-                    tsconfig.jsx_settings.apply_to(&mut self.options.jsx);
+                    tsconfig.apply_jsx_to(&mut self.options.jsx);
                 }
 
                 // Copy the listing's basenames out under the `entries` lock,

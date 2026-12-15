@@ -9,7 +9,7 @@ use bstr::BStr;
 use bun_ast::{E, ExprData, Loc, Log, Source};
 use bun_core::{StackCheck, strings};
 use bun_errno::SystemErrno;
-use bun_options_types::tsconfig::{ConfigOrigin, TSJSX};
+use bun_options_types::tsconfig::ConfigOrigin;
 use bun_parsers::json_parser::ParsedJson;
 use bun_paths::Path;
 use bun_paths::portable::from_portable_rooted;
@@ -40,8 +40,6 @@ pub struct TSConfigLoader<'a> {
     visited: Vec<Box<[u8]>>,
     /// Of the last of `visited`.
     pub(crate) origin: ConfigOrigin,
-    /// The latest "jsx" of a plain chain. Projects rely on "preserve" keeping this one and no other.
-    pub(crate) jsx_of_project: TSJSX,
     base_count: usize,
 }
 
@@ -61,7 +59,6 @@ impl<'a> TSConfigLoader<'a> {
             follows: FollowedExtends::None,
             visited: Vec::new(),
             origin: ConfigOrigin::Project,
-            jsx_of_project: TSJSX::Preserve,
             base_count: 0,
         }
     }

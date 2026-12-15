@@ -145,7 +145,9 @@ pub struct TSConfigJSON {
     pub(crate) paths: PathsMap,
     pub(crate) paths_origin: ConfigOrigin,
 
-    pub jsx_settings: TSConfigJSX,
+    jsx_settings: TSConfigJSX,
+    /// Without what shared bases say.
+    jsx_of_project: TSConfigJSX,
     pub settings: TSConfig,
     pub(crate) has_compiler_options: bool,
 }
@@ -236,8 +238,15 @@ impl TSConfigJSON {
                 .is_some_and(|it| !it.prefix.is_empty() || !it.suffix.is_empty())
     }
 
+    pub fn apply_jsx_to(&self, options: &mut options::jsx::Pragma) {
+        match options.is_explicit {
+            true => self.jsx_of_project.apply_to(options),
+            false => self.jsx_settings.apply_to(options),
+        }
+    }
+
     pub fn merge_jsx(&self, mut current: options::jsx::Pragma) -> options::jsx::Pragma {
-        self.jsx_settings.apply_to(&mut current);
+        self.apply_jsx_to(&mut current);
         current
     }
 
@@ -253,6 +262,7 @@ impl TSConfigJSON {
             self.base_url_for_paths = take(&mut base.base_url_for_paths);
         }
         (self.jsx_settings).apply_extended_config(take(&mut base.jsx_settings));
+        (self.jsx_of_project).apply_extended_config(take(&mut base.jsx_of_project));
         self.settings.apply_extended_config(base.settings);
         Self::destroy(base);
     }
@@ -332,33 +342,37 @@ impl TSConfigJSON {
             self.base_url_origin = loader.origin;
         }
 
-        let jsx = &mut self.jsx_settings;
-        let get_members = |it: &PropertyJSON| {
-            Self::parse_member_expression_for_jsx(log, source, it.key_loc, it.value.as_str()?)
-                .map(Into::into)
+        // Projects rely on "preserve" keeping their own "jsx" and no other.
+        let preserved = self.jsx_of_project.jsx.unwrap_or(TSJSX::Preserve);
+        let parse_jsx = |jsx: &mut TSConfigJSX, log: &bun_ast::Log| {
+            let get_members = |it: &PropertyJSON| {
+                Self::parse_member_expression_for_jsx(log, source, it.key_loc, it.value.as_str()?)
+                    .map(Into::into)
+            };
+            parse_option(json, b"jsxFactory", &mut jsx.factory, get_members);
+            parse_option(
+                json,
+                b"jsxFragmentFactory",
+                &mut jsx.fragment_factory,
+                get_members,
+            );
+            // https://www.typescriptlang.org/docs/handbook/jsx.html#basic-usages
+            parse_option(json, b"jsx", &mut jsx.jsx, |it| {
+                let name = it.value.as_str()?.to_ascii_lowercase();
+                if matches!(&name[..], b"preserve" | b"react-native") {
+                    return Some(preserved);
+                }
+                let runtime = *options::jsx::RUNTIME_MAP.get(&name[..])?;
+                Some(TSJSX::Transform(runtime, loader.origin))
+            });
+            parse_option(json, b"jsxImportSource", &mut jsx.import_source, |it| {
+                Some(portable::from_portable_specifier(it.value.as_str()?).into())
+            });
         };
-        parse_option(json, b"jsxFactory", &mut jsx.factory, get_members);
-        parse_option(
-            json,
-            b"jsxFragmentFactory",
-            &mut jsx.fragment_factory,
-            get_members,
-        );
-        // https://www.typescriptlang.org/docs/handbook/jsx.html#basic-usages
-        parse_option(json, b"jsx", &mut jsx.jsx, |it| {
-            let name = it.value.as_str()?.to_ascii_lowercase();
-            if matches!(&name[..], b"preserve" | b"react-native") {
-                return Some(loader.jsx_of_project);
-            }
-            let value = TSJSX::Transform(*options::jsx::RUNTIME_MAP.get(&name[..])?);
-            if loader.origin == ConfigOrigin::Project {
-                loader.jsx_of_project = value;
-            }
-            Some(value)
-        });
-        parse_option(json, b"jsxImportSource", &mut jsx.import_source, |it| {
-            Some(portable::from_portable_specifier(it.value.as_str()?).into())
-        });
+        parse_jsx(&mut self.jsx_settings, log);
+        if loader.origin == ConfigOrigin::Project {
+            parse_jsx(&mut self.jsx_of_project, &ignored);
+        }
 
         let settings = &mut self.settings;
         for (name, option) in [

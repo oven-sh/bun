@@ -6,7 +6,6 @@ mod _impl {
     use crate::node::Encoding;
     use crate::webcore::encoding::{self as encoder, dispatch_encoding};
     use bun_core::EncodedSlice;
-    use bun_core::strings::CodeUnits;
 
     impl BufferVectorized {
         /// # Safety
@@ -41,13 +40,16 @@ mod _impl {
             // `ALLOW_PARTIAL_WRITE = true`: Node's `Fill` (node_buffer.cc) copies
             // `min(encodedLength, fillLength)` raw bytes of the encoding, so the
             // repeat loop below always doubles a seed equal to the full encoding.
-            let written = match str.code_units() {
-                CodeUnits::U16(s) => dispatch_encoding!(encoding, {
+            let written = if str.is_16bit() {
+                let s = str.utf16_slice();
+                dispatch_encoding!(encoding, {
                     Encoding::Ucs2 => encoder::write_u16::<{ Encoding::Utf16le as u8 }, true>(s, buf),
-                }, |E| encoder::write_u16::<E, true>(s, buf)),
-                CodeUnits::U8(s) => dispatch_encoding!(encoding, {
+                }, |E| encoder::write_u16::<E, true>(s, buf))
+            } else {
+                let s = str.slice();
+                dispatch_encoding!(encoding, {
                     Encoding::Ucs2 => encoder::write_u8::<{ Encoding::Utf16le as u8 }, true>(s, buf),
-                }, |E| encoder::write_u8::<E, true>(s, buf)),
+                }, |E| encoder::write_u8::<E, true>(s, buf))
             };
 
             if written == 0 && !str.is_empty() {

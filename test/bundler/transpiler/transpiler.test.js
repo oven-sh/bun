@@ -2441,12 +2441,14 @@ export default class {
 
     it("keeps the import of a re-export that is replaced", () => {
       const replace = new Bun.Transpiler({ loader: "js", exports: { replace: { loader: 1 } } });
-      for (const code of ["export { loader } from './db';", "export * as loader from './db';"]) {
-        expect(replace.transformSync(code)).toContain("export var loader = 1;");
-      }
-      expect(replace.transformSync("export { loader } from './db';")).toContain('"./db"');
+      expect(replace.transformSync("export { loader } from './db';")).toBe(
+        'export var loader = 1;\nexport {  } from "./db";\n',
+      );
+      expect(replace.transformSync("export * as loader from './db';")).toBe("export var loader = 1;\n");
       const inject = new Bun.Transpiler({ loader: "js", exports: { replace: { loader: ["N", 1] } } });
-      expect(inject.transformSync("export { loader } from './db';")).toContain('"./db"');
+      expect(inject.transformSync("export { loader } from './db';")).toBe(
+        'export var N = 1;\nexport {  } from "./db";\n',
+      );
       expect(inject.scan("export { loader } from './db';").imports.map(i => i.path)).toEqual(["./db"]);
     });
 

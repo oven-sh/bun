@@ -54,7 +54,7 @@ bun compile ./render.js
 warn: TS100098: This reads "template.html", but the executable has no file at that path. Embed it with --asset template.html
 ```
 
-The same goes for your source code. To read a compiled file as text, pass it to `--asset` or import it `with { type: "text" }`.
+The same goes for your source code, as in `Bun.file(import.meta.path)`. To read a compiled file as text, pass it to `--asset` or import it `with { type: "text" }`.
 
 <Note>
   Try your executable on a machine that doesn't have your source code. `__dirname` points to where the file was when you
@@ -67,7 +67,7 @@ Writing to a path under `import.meta.dir` fails with `EROFS` or `ENOENT`. `__dir
 
 ### Files for other programs
 
-Only your own process can see embedded files. Child processes, `Bun.$`, `Bun.build()` and `fs.watch()` need a file on disk. Ship those files next to the executable and find them through `process.execPath`:
+Only your own process can see embedded files. Child processes, `Bun.$`, `Bun.build()`, `fs.watch()` and the C files for `cc()` need a file on disk. Ship those files next to the executable and find them through `process.execPath`:
 
 ```ts
 const root = Bun.isStandaloneExecutable ? path.dirname(process.execPath) : import.meta.dir;

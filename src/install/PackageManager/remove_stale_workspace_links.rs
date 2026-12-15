@@ -14,7 +14,7 @@ pub(crate) fn remove_stale_workspace_links(previous: &Lockfile, current: &Lockfi
     let resolutions = previous_packages.items_resolution();
     let name_hashes = previous_packages.items_name_hash();
 
-    for (pkg_id, name) in previous_packages.items_name().iter().enumerate() {
+    for (pkg_id, name) in previous_packages.items_name().iter_enumerated() {
         let name = name.slice(&previous.buffers.string_bytes);
         if resolutions[pkg_id].tag != ResolutionTag::Workspace
             || current.workspace_paths.contains_key(&name_hashes[pkg_id])

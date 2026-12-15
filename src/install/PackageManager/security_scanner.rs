@@ -9,15 +9,13 @@ use crate::bun_fs::FileSystem;
 use crate::bun_json::{Expr, ExprData};
 use crate::repository_real::RepositoryExt as _;
 use crate::resolution::{append_without_url_credentials, append_without_url_userinfo};
-use bun_collections::ArrayHashMap;
+use bun_collections::{ArrayHashMap, IdSet};
 use bun_core::fmt::{escape_control_chars, escape_control_chars_multiline};
 use bun_core::strings;
 use bun_core::{self, Output, ZStr, zstr};
 use bun_event_loop::EventLoopHandle;
 use bun_install::resolution::{Kind as ResolutionKind, Tag as ResolutionTag};
-use bun_install::{
-    DependencyID, PackageID, PackageManager, invalid_dependency_id, invalid_package_id,
-};
+use bun_install::{DependencyID, PackageID, PackageManager, invalid_dependency_id};
 #[cfg(unix)]
 use bun_io::pipe_reader::ReaderFlags;
 use bun_io::{BufferedReader, IoEvent, Owner, PollTag, ReadResult};
@@ -88,10 +86,6 @@ fn do_partial_install_of_security_scanner(
         return Ok(());
     }
 
-    if security_scanner_pkg_id == invalid_package_id {
-        return Err(crate::Error::InvalidPackageID);
-    }
-
     let packages_to_install: Option<&[PackageID]> = Some(&[security_scanner_pkg_id]);
 
     // The linker of the install that follows. `bun pm scan` has not chosen a configVersion.
@@ -153,18 +147,18 @@ impl<'a> ScannerFinder<'a> {
     fn find_in_root_dependencies(&self) -> Option<PackageID> {
         let pkgs = &self.manager.lockfile.packages;
         let string_buf = self.manager.lockfile.buffers.string_bytes.as_slice();
-        let root_deps = pkgs.items_dependencies()[0];
+        let root_deps = pkgs.items_dependencies()[PackageID::ROOT];
 
-        for dep_id in root_deps.begin()..root_deps.end() {
-            let dep_pkg_id = self.manager.lockfile.buffers.resolutions[dep_id as usize];
+        for dep_id in root_deps.ids() {
+            let Some(dep_pkg_id) = self.manager.lockfile.buffers.resolutions[dep_id].get() else {
+                continue;
+            };
 
-            if dep_pkg_id == invalid_package_id
-                || pkgs.items_resolution()[dep_pkg_id as usize].tag != ResolutionTag::Npm
-            {
+            if pkgs.items_resolution()[dep_pkg_id].tag != ResolutionTag::Npm {
                 continue;
             }
 
-            let dep_name = self.manager.lockfile.buffers.dependencies[dep_id as usize].name;
+            let dep_name = self.manager.lockfile.buffers.dependencies[dep_id].name;
             if dep_name.slice(string_buf) == self.scanner_name {
                 return Some(dep_pkg_id);
             }
@@ -179,7 +173,7 @@ impl<'a> ScannerFinder<'a> {
         let pkg_res = pkgs.items_resolution();
         let string_buf = self.manager.lockfile.buffers.string_bytes.as_slice();
 
-        for pkg_idx in 0..pkgs.len() {
+        for pkg_idx in pkg_res.ids() {
             if pkg_res[pkg_idx].tag != ResolutionTag::Workspace {
                 continue;
             }
@@ -305,7 +299,7 @@ pub fn print_security_advisories(manager: &PackageManager, results: &SecuritySca
                     if idx > 0 {
                         bun_core::pretty!(" › ");
                     }
-                    let ancestor_name = pkg_names[*ancestor_id as usize].slice(string_buf);
+                    let ancestor_name = pkg_names[*ancestor_id].slice(string_buf);
                     bun_core::pretty!("{}", escape_control_chars(ancestor_name));
                 }
                 bun_core::pretty!(" › <red>{}<r>\n", package);
@@ -440,8 +434,10 @@ impl<'a> PackageCollector<'a> {
 
     /// Queues the package `dep_id` resolves to, unless it was queued before.
     fn enqueue(&mut self, pkg_path: &[PackageID], dep_path: &[DependencyID], dep_id: DependencyID) {
-        let pkg_id = self.manager.lockfile.buffers.resolutions[dep_id as usize];
-        if pkg_id == invalid_package_id || self.dedupe.insert(pkg_id, ()).is_some() {
+        let Some(pkg_id) = self.manager.lockfile.buffers.resolutions[dep_id].get() else {
+            return;
+        };
+        if self.dedupe.insert(pkg_id, ()).is_some() {
             return;
         }
         self.queue.push_back(QueueItem {
@@ -454,12 +450,14 @@ impl<'a> PackageCollector<'a> {
     /// The dependencies of the root package, then those of the workspace packages.
     fn collect_all_packages(&mut self) {
         let pkgs = &self.manager.lockfile.packages;
-        for (pkg_id, deps) in pkgs.items_dependencies().iter().enumerate() {
-            if pkg_id != 0 && pkgs.items_resolution()[pkg_id].tag != ResolutionTag::Workspace {
+        for (pkg_id, deps) in pkgs.items_dependencies().iter_enumerated() {
+            if pkg_id != PackageID::ROOT
+                && pkgs.items_resolution()[pkg_id].tag != ResolutionTag::Workspace
+            {
                 continue;
             }
-            for dep_id in deps.begin()..deps.end() {
-                self.enqueue(&[pkg_id as PackageID], &[], dep_id);
+            for dep_id in deps.ids() {
+                self.enqueue(&[pkg_id], &[], dep_id);
             }
         }
     }
@@ -470,10 +468,10 @@ impl<'a> PackageCollector<'a> {
         let resolutions = manager.lockfile.buffers.resolutions.as_slice();
 
         for req in manager.update_requests.iter() {
-            if req.package_id as usize >= pkgs.len() {
+            let Some(package_id) = req.package_id().filter(|id| id.index() < pkgs.len()) else {
                 continue;
-            }
-            let importers = (0..pkgs.len()).filter(|&pkg_id| {
+            };
+            let importers = pkgs.items_resolution().ids().filter(|&pkg_id| {
                 matches!(
                     pkgs.items_resolution()[pkg_id].tag,
                     ResolutionTag::Root | ResolutionTag::Workspace
@@ -481,10 +479,8 @@ impl<'a> PackageCollector<'a> {
             });
             for pkg_id in importers {
                 let deps = pkgs.items_dependencies()[pkg_id];
-                if let Some(dep_id) = (deps.begin()..deps.end())
-                    .find(|&dep_id| resolutions[dep_id as usize] == req.package_id)
-                {
-                    self.enqueue(&[pkg_id as PackageID], &[], dep_id);
+                if let Some(dep_id) = deps.ids().find(|&dep_id| resolutions[dep_id] == package_id) {
+                    self.enqueue(&[pkg_id], &[], dep_id);
                     break;
                 }
             }
@@ -499,18 +495,19 @@ impl<'a> PackageCollector<'a> {
         let pkgs = &self.manager.lockfile.packages;
         let resolutions = self.manager.lockfile.buffers.resolutions.as_slice();
 
-        let mut wanted = bun_collections::DynamicBitSet::init_empty(pkgs.len())?;
+        let mut wanted = IdSet::<PackageID>::init_empty(pkgs.len())?;
         for &seed in seeds {
-            if (seed as usize) < pkgs.len() {
-                wanted.set(seed as usize);
+            if seed.index() < pkgs.len() {
+                wanted.set(seed);
             }
         }
 
-        for (parent, deps) in pkgs.items_dependencies().iter().enumerate() {
-            for dep_id in deps.begin()..deps.end() {
-                let target = resolutions[dep_id as usize];
-                if target != invalid_package_id && wanted.is_set(target as usize) {
-                    self.enqueue(&[parent as PackageID], &[], dep_id);
+        for (parent, deps) in pkgs.items_dependencies().iter_enumerated() {
+            for dep_id in deps.ids() {
+                if let Some(target) = resolutions[dep_id].get()
+                    && wanted.is_set(target)
+                {
+                    self.enqueue(&[parent], &[], dep_id);
                 }
             }
         }
@@ -521,12 +518,12 @@ impl<'a> PackageCollector<'a> {
         let pkgs = &self.manager.lockfile.packages;
 
         while let Some(item) = self.queue.pop_front() {
-            let pkg_deps = pkgs.items_dependencies()[item.pkg_id as usize];
-            for dep_id in pkg_deps.begin()..pkg_deps.end() {
+            let pkg_deps = pkgs.items_dependencies()[item.pkg_id];
+            for dep_id in pkg_deps.ids() {
                 self.enqueue(&item.pkg_path, &item.dep_path, dep_id);
             }
 
-            if is_scannable_resolution(pkgs.items_resolution()[item.pkg_id as usize].tag) {
+            if is_scannable_resolution(pkgs.items_resolution()[item.pkg_id].tag) {
                 self.package_paths.put(
                     item.pkg_id,
                     PackagePath {
@@ -565,8 +562,8 @@ fn build_package_json(
             .copied()
             .unwrap_or(invalid_dependency_id);
 
-        let pkg_name = pkg_names[pkg_id as usize];
-        let pkg_res = &pkg_resolutions[pkg_id as usize];
+        let pkg_name = pkg_names[pkg_id];
+        let pkg_res = &pkg_resolutions[pkg_id];
 
         if !first {
             json_buf.extend_from_slice(b",\n");
@@ -614,7 +611,7 @@ fn build_package_json(
         } else {
             append_without_url_credentials(
                 &mut requested_range,
-                manager.lockfile.buffers.dependencies[dep_id as usize]
+                manager.lockfile.buffers.dependencies[dep_id]
                     .version
                     .literal
                     .slice(string_buf),
@@ -1384,7 +1381,7 @@ fn parse_security_advisories_from_expr(
 
         for (j, pkg_name) in pkg_names.iter().enumerate() {
             if pkg_name.slice(string_buf) == &*name_str {
-                let pkg_id: PackageID = PackageID::try_from(j).expect("int cast");
+                let pkg_id = PackageID::new(u32::try_from(j).expect("int cast"));
                 if let Some(paths) = package_paths.get(&pkg_id) {
                     // Duplicate the path so it outlives the package_paths HashMap
                     pkg_path = Some(Box::from(&*paths.pkg_path));

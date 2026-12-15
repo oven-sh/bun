@@ -87,6 +87,7 @@ describe.each([
     "fieldIsDeletedBetweenReads",
     "baseClassKeepsFieldsOfOthers",
     "heirOfUnknownClassKeepsFieldsOfOthers",
+    "storesUnderSymbolsKeepFieldsOfOthers",
   ])("%s", async name => {
     expect(await run([parser, name])).toEqual({ stdout: name + "\n", stderr: "", exitCode: 0 });
   });

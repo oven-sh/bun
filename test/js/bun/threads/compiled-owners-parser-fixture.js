@@ -222,5 +222,20 @@ cases.heirOfUnknownClassKeepsFieldsOfOthers = () => {
   markWhileTheyAreMade(i => new Notice(i), "finished,id,mark,writable");
 };
 
+const kHeaders = Symbol("headers");
+const kStatus = Symbol("status");
+function Reply(id) {
+  latestMessage = this;
+  sometimesMark(id);
+  this.id = id;
+  this[kStatus] = 200;
+  this[kHeaders] = null;
+  this.log = id;
+}
+
+cases.storesUnderSymbolsKeepFieldsOfOthers = () => {
+  markWhileTheyAreMade(i => new Reply(i), "Symbol(headers),Symbol(status),id,log,mark");
+};
+
 cases[process.argv[2]]();
 console.log(process.argv[2]);

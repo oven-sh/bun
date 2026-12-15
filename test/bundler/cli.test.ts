@@ -684,6 +684,14 @@ describe.concurrent("output files", () => {
     });
   });
 
+  test("--no-bundle names the inputs of the outputs that share a path", async () => {
+    using dir = tempDir("output-files", { "a.ts": `//! a\nf();`, "a.js": `//! b\nf();` });
+    const args = "a.ts a.js --no-bundle --sourcemap --legal-comments=external --outdir=out";
+    const { stderr, exitCode } = await build(String(dir), args);
+    expect(new Set(stderr.match(/(?<=from input )\S+/g))).toEqual(new Set(["a.ts", "a.js"]));
+    expect(exitCode).toBe(1);
+  });
+
   test("a second build does not bundle and replace a script that the first one wrote", async () => {
     using dir = tempDir("output-files", { "src/x.ts": `import "./y.js";`, "src/y.ts": `f();` });
     const args = "src/x.ts src/y.ts --outdir=src";

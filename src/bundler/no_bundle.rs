@@ -192,9 +192,10 @@ pub(crate) fn post_process(
     let link = SidecarLink::new(&options.public_path, &file.dest_path);
     let external = core::mem::take(&mut info.legal_comments.external);
     legal_comments::append_link(&mut comments, options.legal_comments(), &external, &link);
-    others
-        .files
-        .extend(legal_comments::output_file(&file.dest_path, external));
+    if let Some(mut legal_file) = legal_comments::output_file(&file.dest_path, external) {
+        legal_file.src_path.clone_from(&file.src_path);
+        others.files.push(legal_file);
+    }
 
     let option = options.source_map_that_fits_destination();
     if option != SourceMapOption::None {
@@ -231,7 +232,7 @@ pub(crate) fn post_process(
             link_source_map(&mut comments, source_map, option, &link, debug_id, syntax)
         {
             others.files.push(OutputFile::init(OutputFileInit {
-                input_path: strings::concat(&[&file.src_path, b".map"]),
+                input_path: Box::from(&*file.src_path),
                 output_path: strings::concat(&[&file.dest_path, b".map"]),
                 loader: Loader::Json,
                 input_loader: Loader::File,

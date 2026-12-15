@@ -193,10 +193,11 @@ export const pins = {
         aarch64: "ac68372cf4a976e6a206858fd9b28c68e49d37d650b9b8653270038a6e7bc174",
       },
     },
-    // The oldest Alpine release with this major: the images' own release stops at an older one. Not edge, where a
-    // major is first. A release keeps its sonames. Edge builds LLVM for a library's new one (libxml2's) the day the
-    // library moves, and apk cannot install that library beside the packages of the images' release.
-    alpineRelease: "3.25",
+    // Where an Alpine image gets each major: the images' own release stops at an older one. The oldest release that
+    // has the major, or edge until one does. A release keeps its sonames. Edge builds LLVM for a library's new one
+    // (libxml2's) the day the library moves, and apk cannot install that library beside the packages of the images'
+    // release.
+    alpineBranch: { "23": "v3.25" } as Record<string, string>,
   },
   rust: {
     rustup: "1.28.2",
@@ -1076,17 +1077,18 @@ function llvm(image: Image): Tool {
     };
   }
   if (image.distro === "alpine") {
-    const from = pins.llvm.alpineRelease;
+    const branch = pins.llvm.alpineBranch[major];
+    if (!branch) throw new BuildError(`pins.llvm.alpineBranch names no branch of Alpine for LLVM ${major}`);
     return {
       name: "llvm",
       identity: packageDatabase,
       steps: [
         comment(
-          `Alpine ${image.release} stops at an older LLVM; ${from} has this major. \`@llvm\` is a tagged repository:\n` +
+          `Alpine ${image.release} stops at an older LLVM; ${branch} has this major. \`@llvm\` is a tagged repository:\n` +
             "apk takes from it only what is asked for with the tag, and what that needs and the image's release\n" +
-            `lacks, so musl and libstdc++ stay ${image.release}'s. llvmN-dev is left out: it needs ${from}'s python3.`,
+            `lacks, so musl and libstdc++ stay ${image.release}'s. llvmN-dev is left out: it needs ${branch}'s python3.`,
         ),
-        appendLines("/etc/apk/repositories", [`@llvm ${mirrors.alpine}/v${from}/main`]),
+        appendLines("/etc/apk/repositories", [`@llvm ${mirrors.alpine}/${branch}/main`]),
         apkAdd([`llvm${major}@llvm`, `clang${major}@llvm`, `lld${major}@llvm`, "scudo-malloc"], { update: true }),
         comment("llvm-symbolizer, llvm-objcopy and the rest are only versioned in /usr/bin."),
         addToPath(`/usr/lib/llvm${major}/bin`),

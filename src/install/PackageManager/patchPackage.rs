@@ -1751,7 +1751,7 @@ fn pkg_info_for_name_and_version(
     // The package may be hoisted, so this takes the first dependent whose node_modules has it.
     let mut iterator = NodeModulesIterator::init(lockfile);
     let ((dep_id, pkg_id), node_modules) = loop {
-        let Some(node_modules) = iterator.next(None) else {
+        let Some(node_modules) = iterator.next() else {
             bun_core::pretty_error!(
                 "<r><red>error<r>: could not find the folder for <b>{}<r> in node_modules<r>\n<r>",
                 bun_fmt::for_terminal(bstr::BStr::new(pkg_maybe_version_to_patch)),

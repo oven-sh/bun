@@ -6,6 +6,7 @@
 //! `print` / `print_with_writer` / `print_json` /
 //! `get_source_map_builder` driver fns live at crate root.
 
+#![forbid(unsafe_code)]
 #![warn(unused_must_use)]
 #![feature(adt_const_params)]
 

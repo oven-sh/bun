@@ -12,9 +12,9 @@ use bun_semver::{self as semver, SlicedString, String as SemverString};
 use crate::dependency::{self, Behavior, TagExt as _, VersionTag};
 use crate::lockfile_real::override_selector::parse_package_segment;
 use crate::lockfile_real::package::{Package, PackageColumns as _};
-use crate::lockfile_real::{DependencySlice, Lockfile, PackageIDSlice};
+use crate::lockfile_real::{DependencySlice, Lockfile, ResolutionSlice};
 use crate::resolution_real::{Kind as ResolutionKind, Tag as ResolutionTag};
-use crate::{Dependency, DependencyID, PackageID, PackageNameHash, invalid_package_id};
+use crate::{Dependency, DependencyID, OptionalPackageID, PackageID, PackageNameHash};
 
 #[derive(Default)]
 pub(crate) struct PackageExtensions {
@@ -389,7 +389,7 @@ impl Lockfile {
 
     /// Whether a rule has added `row` to the package `id`.
     pub(crate) fn is_package_extension(&self, id: PackageID, row: &Dependency) -> bool {
-        if self.packages.items_resolution()[id as usize].tag != ResolutionTag::Npm {
+        if self.packages.items_resolution()[id].tag != ResolutionTag::Npm {
             return false;
         }
         let package = self.package_extension_key(id);
@@ -431,13 +431,13 @@ impl Lockfile {
         now: &mut Vec<Applied>,
         unresolved: &mut Vec<DependencyID>,
     ) -> bool {
-        let resolution = self.packages.items_resolution()[id as usize];
+        let resolution = self.packages.items_resolution()[id];
         let ResolutionKind::Npm(npm) = resolution.kind() else {
             return false;
         };
         let mut wanted = Wanted::of(
             rules,
-            self.packages.items_name_hash()[id as usize],
+            self.packages.items_name_hash()[id],
             npm.version,
             self.buffers.string_bytes.as_slice(),
         );
@@ -450,11 +450,11 @@ impl Lockfile {
         }
         let was = |name_hash, kind| applied.contains(&Applied(package, name_hash, kind));
 
-        let slice = self.packages.items_dependencies()[id as usize];
+        let slice = self.packages.items_dependencies()[id];
         let (off, len) = (slice.off as usize, slice.len as usize);
-        let mut rows: Vec<(Dependency, PackageID)> = Vec::with_capacity(len + wanted.len());
+        let mut rows: Vec<(Dependency, OptionalPackageID)> = Vec::with_capacity(len + wanted.len());
         let mut changed = false;
-        for i in off..off + len {
+        for i in slice.ids() {
             let mut row = self.buffers.dependencies[i].clone();
             let mut resolved = self.buffers.resolutions[i];
             let name_hash = row.name_hash;
@@ -473,7 +473,7 @@ impl Lockfile {
                 };
                 if !rule.is_row(&row, self.buffers.string_bytes.as_slice()) {
                     row = self.package_extension_row(rule, log);
-                    resolved = invalid_package_id;
+                    resolved = OptionalPackageID::NONE;
                     changed = true;
                 }
                 now.push(Applied(package, name_hash, kind));
@@ -504,7 +504,7 @@ impl Lockfile {
             }
             let row = self.package_extension_row(rule, log);
             now.push(Applied(package, row.name_hash, Kind::of(row.behavior)));
-            rows.push((row, invalid_package_id));
+            rows.push((row, OptionalPackageID::NONE));
             changed = true;
         }
         if !changed {
@@ -525,14 +525,14 @@ impl Lockfile {
         let len = rows.len() as u32;
         for (row, resolved) in rows {
             // An optional peer isn't resolved here. It waits for another package to install it.
-            if resolved == invalid_package_id && !row.behavior.is_optional_peer() {
-                unresolved.push(dependencies.len() as DependencyID);
+            if resolved.is_none() && !row.behavior.is_optional_peer() {
+                unresolved.push(dependencies.next_id());
             }
             dependencies.push(row);
             resolutions.push(resolved);
         }
-        self.packages.items_dependencies_mut()[id as usize] = DependencySlice::new(off, len);
-        self.packages.items_resolutions_mut()[id as usize] = PackageIDSlice::new(off, len);
+        self.packages.items_dependencies_mut()[id] = DependencySlice::new(off, len);
+        self.packages.items_resolutions_mut()[id] = ResolutionSlice::new(off, len);
         true
     }
 
@@ -542,9 +542,7 @@ impl Lockfile {
         id: PackageID,
         added: &[(PackageNameHash, Kind)],
     ) {
-        if added.is_empty()
-            || self.packages.items_resolution()[id as usize].tag != ResolutionTag::Npm
-        {
+        if added.is_empty() || self.packages.items_resolution()[id].tag != ResolutionTag::Npm {
             return;
         }
         let package = self.package_extension_key(id);
@@ -582,12 +580,12 @@ impl Lockfile {
     ) {
         let wanted = Wanted::of(
             rules,
-            self.packages.items_name_hash()[id as usize],
-            self.packages.items_resolution()[id as usize].npm().version,
+            self.packages.items_name_hash()[id],
+            self.packages.items_resolution()[id].npm().version,
             self.buffers.string_bytes.as_slice(),
         );
-        let slice = self.packages.items_dependencies()[id as usize];
-        let at = (slice.off as usize..(slice.off + slice.len) as usize).find(|&at| {
+        let slice = self.packages.items_dependencies()[id];
+        let at = slice.ids().find(|&at| {
             let row = &self.buffers.dependencies[at];
             row.name_hash == name_hash && Kind::of(row.behavior) == kind
         });
@@ -600,8 +598,7 @@ impl Lockfile {
         let version = self.package_extension_row(wanted, log).version;
         // Leave the dependency alone if an override resolved it outside the extension's range.
         let buf = self.buffers.string_bytes.as_slice();
-        let resolved =
-            (self.packages.items_resolution()).get(self.buffers.resolutions[at] as usize);
+        let resolved = (self.packages.items_resolution()).get(self.buffers.resolutions[at]);
         let is_in_range = version.try_npm().is_some_and(|range| {
             resolved.is_none_or(|resolved| {
                 let ResolutionKind::Npm(npm) = resolved.kind() else {
@@ -631,7 +628,7 @@ impl Lockfile {
         for applied in now {
             self.package_extensions.record(applied);
         }
-        *self.packages.get(id as usize)
+        *self.packages.get(id.index())
     }
 
     /// Applies the rules to a lockfile loaded from disk. If anything changed, returns the rows to
@@ -646,7 +643,7 @@ impl Lockfile {
         let mut now = Vec::with_capacity(applied.len());
         let mut unresolved = Vec::new();
         let mut changed = false;
-        for id in 0..self.packages.len() as PackageID {
+        for id in PackageID::range(0..self.packages.len()) {
             changed |= self.extend_package(&rules, &applied, log, id, &mut now, &mut unresolved);
         }
         // If there are fewer, a record belonged to a package that's no longer in the lockfile.
@@ -666,8 +663,8 @@ impl Lockfile {
     #[cold]
     #[inline(never)]
     pub(crate) fn keep_package_extensions_of(&mut self, old: &Lockfile) {
-        for id in 0..self.packages.len() as PackageID {
-            if self.packages.items_resolution()[id as usize].tag != ResolutionTag::Npm {
+        for id in PackageID::range(0..self.packages.len()) {
+            if self.packages.items_resolution()[id].tag != ResolutionTag::Npm {
                 continue;
             }
             let package = self.package_extension_key(id);
@@ -686,20 +683,17 @@ impl Lockfile {
         let hoisted = &self.buffers.hoisted_dependencies;
         let resolutions = &self.buffers.resolutions;
         let mut lines: Vec<Vec<u8>> = Vec::new();
-        for id in 0..self.packages.len() {
+        for id in PackageID::range(0..self.packages.len()) {
             if self.packages.items_resolution()[id].tag != ResolutionTag::Npm {
                 continue;
             }
-            let label = crate::dedupe::label(self, id as PackageID);
+            let label = crate::dedupe::label(self, id);
             let package = Builder::string_hash(&label);
             if !applied.iter().any(|applied| applied.0 == package) {
                 continue;
             }
             // bun.lock's `packages` only lists packages that are in an install tree.
-            if !hoisted
-                .iter()
-                .any(|&row| resolutions[row as usize] as usize == id)
-            {
+            if !hoisted.iter().any(|&row| resolutions[row] == id) {
                 continue;
             }
             let rows =

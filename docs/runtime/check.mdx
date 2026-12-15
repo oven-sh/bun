@@ -786,7 +786,7 @@ These differences are intentional:
 - **A `tsconfig.json` with nothing but `references` is followed.** `tsc` without `-b` [checks nothing](#a-tsconfigjson-with-nothing-but-references) there.
 - **Paths work next to a `tsconfig.json`.** `tsc src/index.ts` reports TS5112 if there is a `tsconfig.json`. `bun check src/index.ts` [checks the file with it](#some-files-or-directories).
 - **There is no `bun check --watch`.** To check again on every change, use [`bun --watch --check`](#watch-mode).
-- **An error that one file raises in another file is reported.** `tsc` collects the errors of a file right after it checks that file, so it drops an error that a later file raises in an earlier one. `bun check` reports it.
+- **Inference continues through a type that is nested in itself.** For a `string[][]` passed to an `Iterable<Iterable<T>>`, `tsc` infers `string` if something it checked earlier iterated a `string[]`, and `unknown` otherwise. `bun check` checks files in parallel, so in most files it infers `string` either way.
 - **A file that is too long affects no other file.** After TS2563 in one file, `tsc` can drop errors and report false ones in the files it checks next. `bun check` starts each file afresh.
 - **Configuration files that extend each other in a circle** get TS18000 from both tools. `bun check -b` gives each project the options and the TS18000 text it has when you check it alone. In `tsc -b` both depend on which project is read first, and `tsc -b` can hang there.
 - **A project on a network share is checked.** `tsc` reports TS5116 for every network path, so it refuses each file of a project in `\\server\share`. `bun check` checks that project. It may only name paths on `\\server`, and a path on any other server is still TS5116.

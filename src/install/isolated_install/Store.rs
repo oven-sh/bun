@@ -4,7 +4,6 @@ use core::marker::PhantomData;
 
 use bstr::BStr;
 
-use bun_alloc::AllocError;
 use bun_collections::{ArrayHashMap, MultiArrayList};
 use bun_semver::String as SemverString;
 use bun_wyhash::Wyhash;
@@ -53,12 +52,6 @@ impl<T> Eq for NewId<T> {}
 impl<T> core::hash::Hash for NewId<T> {
     fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
         self.0.hash(state);
-    }
-}
-impl<T> Default for NewId<T> {
-    // Pick the sentinel so accidental use trips the debug_assert in `get()`.
-    fn default() -> Self {
-        Self::INVALID
     }
 }
 impl<T> fmt::Debug for NewId<T> {
@@ -133,7 +126,7 @@ impl Store {
             if parent_id == maybe_parent_id {
                 return true;
             }
-            let _ = parent_dedupe.put(parent_id, ()); // OOM-only Result
+            parent_dedupe.put(parent_id, ());
         }
 
         len = parent_dedupe.len();
@@ -147,7 +140,7 @@ impl Store {
                 if parent_id == maybe_parent_id {
                     return true;
                 }
-                let _ = parent_dedupe.put(parent_id, ()); // OOM-only Result
+                parent_dedupe.put(parent_id, ());
                 len = parent_dedupe.len();
             }
             i += 1;
@@ -190,11 +183,11 @@ impl<T> Default for OrderedArraySet<T> {
 impl<T> OrderedArraySet<T> {
     const EMPTY: Self = Self { list: Vec::new() };
 
-    pub(crate) fn init_capacity(n: usize) -> Result<Self, AllocError> {
+    pub(crate) fn init_capacity(n: usize) -> Self {
         // allocator param dropped — global mimalloc
-        Ok(Self {
+        Self {
             list: Vec::with_capacity(n),
-        })
+        }
     }
 
     // `deinit` → handled by `Drop` on `Vec<T>`; nothing to write.
@@ -224,17 +217,12 @@ impl<T: Copy> OrderedArraySet<T> {
         true
     }
 
-    pub(crate) fn insert(
-        &mut self,
-        new: T,
-        ctx: &impl OrderedArraySetCtx<T>,
-    ) -> Result<(), AllocError> {
+    pub(crate) fn insert(&mut self, new: T, ctx: &impl OrderedArraySetCtx<T>) {
         // allocator param dropped — global mimalloc
         let found = (self.list).binary_search_by(|&existing| ctx.order(existing, new));
         if let Err(i) = found {
             self.list.insert(i, new);
         }
-        Ok(())
     }
 }
 

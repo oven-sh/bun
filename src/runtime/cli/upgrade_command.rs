@@ -223,7 +223,7 @@ impl UpgradeCommand {
         }
 
         let metadata_body: &'static mut MutableString =
-            crate::cli::cli_arena().alloc(MutableString::init(2048)?);
+            crate::cli::cli_arena().alloc(MutableString::init(2048));
         let headers_buf: &'static [u8] = crate::cli::cli_dupe(&headers_buf);
 
         let mut async_http = HTTP::AsyncHTTP::init_sync(
@@ -502,7 +502,7 @@ impl UpgradeCommand {
         fs::FileSystem::init(None)?;
         let filesystem = fs::FileSystem::get();
         let mut env_loader = DotEnv::Loader::init();
-        env_loader.load_process()?;
+        env_loader.load_process();
 
         let use_canary: bool = 'brk: {
             let default_use_canary = Environment::IS_CANARY;
@@ -579,8 +579,8 @@ impl UpgradeCommand {
             refresher.root().unit.set(Progress::Unit::Bytes);
             refresher.refresh();
             // Store in the process-lifetime CLI arena.
-            let zip_file_buffer: &'static mut MutableString = crate::cli::cli_arena()
-                .alloc(MutableString::init(version.size.max(1024) as usize)?);
+            let zip_file_buffer: &'static mut MutableString =
+                crate::cli::cli_arena().alloc(MutableString::init(version.size.max(1024) as usize));
 
             let mut async_http = HTTP::AsyncHTTP::init_sync(
                 HTTP::Method::GET,
@@ -984,7 +984,7 @@ impl UpgradeCommand {
             {
                 let completions_argv: [&[u8]; 2] = [target_filename.as_bytes(), b"completions"];
 
-                let _ = env_loader.map.put(b"IS_BUN_AUTO_UPDATE", b"true");
+                env_loader.map.put(b"IS_BUN_AUTO_UPDATE", b"true");
                 let envp = env_loader.map.to_envp();
                 // Output is buffered and silently dropped along with any spawn error.
                 let _ = spawn_sync::spawn(&spawn_sync::Options {

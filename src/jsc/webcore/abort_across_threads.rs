@@ -327,7 +327,7 @@ impl AbortSignalRef {
                 return own;
             }
             let reused = stand_ins.take_unneeded(vm)?;
-            bun_core::handle_oom(stand_ins.by_owner.put(owner, reused));
+            stand_ins.by_owner.put(owner, reused);
             Some(reused)
         });
         drop(locker);
@@ -353,7 +353,7 @@ impl AbortSignalRef {
             return Self::abort(heap, reason);
         }
         state.with_stand_ins_of(VirtualMachine::get(), |stand_ins| {
-            bun_core::handle_oom(stand_ins.by_owner.put(seats::owner(), stand_in.to_js()));
+            stand_ins.by_owner.put(seats::owner(), stand_in.to_js());
         });
         let _ = stand_in
             .payload_guard()

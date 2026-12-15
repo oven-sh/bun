@@ -247,8 +247,10 @@ fn find_ref_count_field(fields: &Fields) -> Result<&syn::Ident, syn::Error> {
     }
     // 2. field named `ref_count`
     for f in named {
-        if f.ident.as_ref().is_some_and(|i| i == "ref_count") {
-            return Ok(f.ident.as_ref().unwrap());
+        if let Some(ident) = &f.ident
+            && ident == "ref_count"
+        {
+            return Ok(ident);
         }
     }
     Err(syn::Error::new(

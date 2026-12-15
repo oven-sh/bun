@@ -1053,10 +1053,9 @@ impl StreamBuffer {
         self.size() > 0
     }
 
-    pub fn write(&mut self, buffer: &[u8]) -> Result<(), OOM> {
+    pub fn write(&mut self, buffer: &[u8]) {
         self.compact();
         self.list.extend_from_slice(buffer);
-        Ok(())
     }
 
     /// `write` aborts without memory.
@@ -1086,10 +1085,9 @@ impl StreamBuffer {
         self.list.extend_from_slice(buffer);
     }
 
-    pub fn ensure_unused_capacity(&mut self, capacity: usize) -> Result<(), OOM> {
+    pub fn ensure_unused_capacity(&mut self, capacity: usize) {
         self.compact();
         self.list.reserve(capacity);
-        Ok(())
     }
 
     pub fn write_type_as_bytes_assume_capacity<T: bun_core::NoUninit>(&mut self, data: T) {

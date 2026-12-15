@@ -404,7 +404,8 @@ pub(crate) fn run_task(
             task,
             [WebView],
             |event: crate::webview::chrome_process::QueuedEvent| -> JsResult<()> {
-                event.deliver()
+                event.deliver();
+                Ok(())
             }
         )?,
         task_tag::CppTask => payload!(task, CppTask).run(global)?,

@@ -973,14 +973,11 @@ impl QuicEndpoint {
         blocked
     }
 
-    /// Returns `Ok(false)` when the bind fails: Node does not throw here.
-    fn ensure_bound(
-        &self,
-        global: &JSGlobalObject,
-        this_value: JsWrapper<'_, Self>,
-    ) -> JsResult<bool> {
+    /// Returns `false` when the bind fails: Node does not throw here.
+    #[must_use]
+    fn ensure_bound(&self, global: &JSGlobalObject, this_value: JsWrapper<'_, Self>) -> bool {
         if !self.udp.get().is_null() {
-            return Ok(true);
+            return true;
         }
         let mut err: c_int = 0;
         let cfg = &self.bind_config;
@@ -1007,7 +1004,7 @@ impl QuicEndpoint {
                 self.finish_close();
                 self.pending_endpoint_close.set(false);
                 self.deliver_endpoint_close(global, CLOSECONTEXT_BIND_FAILURE, errno);
-                return Ok(false);
+                return false;
             }
         };
         // SAFETY: `stats` is a `[u64; ENDPOINT_STATS_FIELDS.len()]` that the wrapper keeps alive for as long as `self`.
@@ -1031,7 +1028,7 @@ impl QuicEndpoint {
                 v.push(me);
             }
         });
-        Ok(true)
+        true
     }
 
     fn update_keepalive(&self) {
@@ -1577,7 +1574,7 @@ impl QuicEndpoint {
     ) -> JsResult<()> {
         let global = cx.global();
         self.check_open(global)?;
-        if !self.ensure_bound(global, this_value)? {
+        if !self.ensure_bound(global, this_value) {
             return Ok(());
         }
         if self.server_engine().is_none() {
@@ -1643,7 +1640,7 @@ impl QuicEndpoint {
     ) -> JsResult<JSValue> {
         let global = cx.global();
         self.check_open(global)?;
-        if !self.ensure_bound(global, this_value)? {
+        if !self.ensure_bound(global, this_value) {
             return Ok(JSValue::UNDEFINED);
         }
         let options = options.to_js();

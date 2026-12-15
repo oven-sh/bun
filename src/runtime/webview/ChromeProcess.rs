@@ -790,7 +790,7 @@ impl bun_event_loop::BoxedTask for QueuedEvent {
 #[cfg(windows)]
 impl QueuedEvent {
     #[allow(clippy::boxed_local, reason = "reclaim point for the boxed task")]
-    pub(crate) fn deliver(self: Box<Self>) -> bun_jsc::JsResult<()> {
+    pub(crate) fn deliver(self: Box<Self>) {
         let queued = self;
         if queued.generation != GENERATION.load(Ordering::Relaxed) {
             scoped_log!(
@@ -798,7 +798,7 @@ impl QueuedEvent {
                 "dropping event from replaced chrome (generation {})",
                 queued.generation
             );
-            return Ok(());
+            return;
         }
         // SAFETY: plain FFI; onData copies `bytes` before returning.
         unsafe {
@@ -808,7 +808,6 @@ impl QueuedEvent {
                 PipeEvent::Exited { signo } => Bun__Chrome__died(signo),
             }
         }
-        Ok(())
     }
 }
 

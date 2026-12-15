@@ -33,7 +33,7 @@ impl Default for RequestedExports {
 }
 
 impl RequestedExports {
-    /// `get_or_put`-shaped entry on the dense `Vec<Option<Self>>` storage.
+    /// Entry on the dense `Vec<Option<Self>>` storage.
     /// Returns `(found_existing, &mut value)`; inserts `Default` when absent.
     #[inline]
     fn entry(map: &mut Vec<Option<Self>>, idx: u32) -> (bool, &mut Self) {
@@ -170,7 +170,7 @@ fn apply_barrel_optimization_impl<'a>(
     let mut needed_records: ArrayHashMap<u32, ()> = ArrayHashMap::default();
 
     for record_idx in ast.export_star_import_records.iter() {
-        needed_records.put(*record_idx, ())?;
+        needed_records.put(*record_idx, ());
     }
 
     if let Some(partial) = requested {
@@ -178,7 +178,7 @@ fn apply_barrel_optimization_impl<'a>(
             if let Some(resolution) =
                 resolve_barrel_export(key, &ast.named_exports, &ast.named_imports)
             {
-                needed_records.put(resolution.import_record_index, ())?;
+                needed_records.put(resolution.import_record_index, ());
             }
         }
     }
@@ -199,7 +199,7 @@ fn apply_barrel_optimization_impl<'a>(
                 if let Some(resolution) =
                     resolve_barrel_export(alias, &ast.named_exports, &ast.named_imports)
                 {
-                    needed_records.put(resolution.import_record_index, ())?;
+                    needed_records.put(resolution.import_record_index, ());
                 }
             }
         }
@@ -221,7 +221,7 @@ fn apply_barrel_optimization_impl<'a>(
                 needed_paths.put(
                     ast.import_records.as_slice()[*rec_idx as usize].path.text,
                     (),
-                )?;
+                );
             }
         }
 
@@ -234,7 +234,7 @@ fn apply_barrel_optimization_impl<'a>(
                             .path
                             .text,
                     ) {
-                        needed_records.put(imp.import_record_index, ())?;
+                        needed_records.put(imp.import_record_index, ());
                     }
                 }
             }
@@ -441,7 +441,7 @@ pub(crate) fn schedule_barrel_deferred_imports(
             if ir_probe.original_path == ir_probe.path.text {
                 continue;
             }
-            dedup_fallback.put(ir_probe.original_path, ir_probe.path)?;
+            dedup_fallback.put(ir_probe.original_path, ir_probe.path);
         }
     }
 
@@ -488,7 +488,7 @@ pub(crate) fn schedule_barrel_deferred_imports(
             match value {
                 RequestedExports::All => {}
                 RequestedExports::Partial(p) => {
-                    p.put(alias, ())?;
+                    p.put(alias, ());
                 }
             }
             // Persist the export request on DevServer so it survives across builds.
@@ -528,7 +528,7 @@ pub(crate) fn schedule_barrel_deferred_imports(
                 Some(names) => {
                     if let RequestedExports::Partial(p) = value {
                         for name in names {
-                            p.put(name, ())?;
+                            p.put(name, ());
                         }
                     }
                 }
@@ -702,8 +702,8 @@ pub(crate) fn schedule_barrel_deferred_imports(
                         }
                     }
                     RequestedExports::Partial(p) => {
-                        let alias_gop = p.get_or_put(alias)?;
-                        if found && alias_gop.found_existing {
+                        let had_alias = p.insert(alias, ()).is_some();
+                        if found && had_alias {
                             qi += 1;
                             continue;
                         }

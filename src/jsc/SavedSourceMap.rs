@@ -95,13 +95,9 @@ impl SavedSourceMap {
 type HashTable = HashMap<u64, Value, IdentityContext<u64>>;
 
 impl SavedSourceMap {
-    pub fn put_mappings(
-        &self,
-        source: &bun_ast::Source,
-        mappings: MutableString,
-    ) -> bun_js_printer::Result<()> {
+    pub fn put_mappings(&self, source: &bun_ast::Source, mappings: MutableString) {
         let Some(incoming) = InternalSourceMap::new(&mappings.list) else {
-            return Ok(());
+            return;
         };
 
         // --hot can re-read a file mid-rewrite (truncate + write) and transpile
@@ -111,12 +107,11 @@ impl SavedSourceMap {
         // with no mappings can never answer a lookup, so dropping it is never
         // worse than installing it.
         if incoming.mapping_count() == 0 && self.map.lock().contains_key(&hash(source.path.text)) {
-            return Ok(());
+            return;
         }
 
         let blob = mappings.list.into_boxed_slice();
         self.put_value(source.path.text, Value::Internal(blob));
-        Ok(())
     }
 
     fn put_value(&self, path: &[u8], value: Value) {

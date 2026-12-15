@@ -168,13 +168,8 @@ impl<'a> ImportScanner<'a> {
                     let mut did_remove_star_loc = false;
                     // Without its binding, `import defer` or `import source` would evaluate the module.
                     let has_phase = record.phase != js_ast::ImportPhase::Evaluation;
-                    // "preserveValueImports" is for code that is appended later, such as a Svelte
-                    // template. That can't reach a name that is minified.
-                    let unused_import_flags = p.options.unused_import_flags;
-                    let keep_unused_imports = !(p.options.features.trim_unused_imports
-                        || minifies_names)
-                        || (unused_import_flags.keep_values
-                            && !p.options.features.minify_identifiers);
+                    let keep_unused_imports =
+                        !(p.options.features.trim_unused_imports || minifies_names);
                     // Without trimming (JavaScript), exports deleted on request
                     // (`replace_exports`) still take the imports that only they used: a binding
                     // goes when its only uses were in them. An import that nothing used stays, for
@@ -194,7 +189,7 @@ impl<'a> ImportScanner<'a> {
                     // system and used for type-only imports).
                     if !keep_unused_imports || only_deleted_exports_uses {
                         let mut found_imports = false;
-                        let mut is_unused_in_typescript = !unused_import_flags.keep_values;
+                        let mut is_unused_in_typescript = true;
 
                         if let Some(default_name) = st.default_name {
                             found_imports = true;
@@ -310,8 +305,7 @@ impl<'a> ImportScanner<'a> {
                             || (!keep_unused_imports
                                 && is_typescript_enabled
                                 && found_imports
-                                && is_unused_in_typescript
-                                && !unused_import_flags.keep_stmt)
+                                && is_unused_in_typescript)
                             || (!is_typescript_enabled
                                 && p.options.features.trim_unused_imports
                                 && found_imports

@@ -1540,28 +1540,16 @@ describe("bundler", () => {
     export type {m1} from "m"
     declare module "n" { import {type o1} from "o" }
   `;
-  const bare = (paths: string) => [...paths].map(path => `import"${path}";`).join("");
-  const valuesBefore = `import{b1}from"b";import{c1}from"c";`;
-  const valuesAfter = `import f1 from"f";import g1,{g2}from"g";import h1 from"h";import*as i1 from"i";import"j";`;
-  // prettier-ignore
-  for (const [name, compilerOptions, expected, minifyIdentifiers] of [
-    ["RemoveUnusedImports", { importsNotUsedAsValues: "remove" }, bare("j")],
-    ["ImportsNotUsedAsValuesPreserve", { importsNotUsedAsValues: "preserve" }, `${bare("bcefghij")}export{}from"l";`],
-    ["ImportsNotUsedAsValuesError", { importsNotUsedAsValues: "error" }, `${bare("bcefghij")}export{}from"l";`],
-    ["PreserveValueImports", { preserveValueImports: true }, valuesBefore + valuesAfter],
-    ["PreserveValueImportsMinified", { preserveValueImports: true }, bare("bcfghij"), true],
-    [
-      "PreserveValueImportsAndImportsNotUsedAsValuesPreserve",
-      { preserveValueImports: true, importsNotUsedAsValues: "preserve" },
-      `${valuesBefore}import"e";${valuesAfter}export{}from"l";`,
-    ],
+  for (const [name, compilerOptions] of [
+    ["RemoveUnusedImports", { importsNotUsedAsValues: "remove" }],
+    ["ImportsNotUsedAsValuesIsIgnored", { importsNotUsedAsValues: "preserve" }],
+    ["PreserveValueImportsIsIgnored", { preserveValueImports: true }],
   ] as const) {
     itBundled(`tsconfig/${name}`, {
       files: { "/entry.ts": unusedImports, "/tsconfig.json": JSON.stringify({ compilerOptions }) },
       bundling: false,
       minifyWhitespace: true,
-      minifyIdentifiers,
-      onAfterBundle: api => expect(api.readFile("/out.js").trim()).toBe(expected),
+      onAfterBundle: api => expect(api.readFile("/out.js").trim()).toBe(`import"j";`),
     });
   }
   for (const target of ["browser", "bun", "node"] as const) {
@@ -1970,5 +1958,81 @@ describe("bundler", () => {
     outdir: "/Users/user/project/out",
     /* TODO FIX expectedScanLog: `Users/user/project/src/tsconfig.json: WARNING: Cannot find base config file "../"
   `, */
+  });
+  itBundled("tsconfig/ImportsNotUsedAsValuesPreserve", {
+    // GENERATED
+    files: {
+      "/Users/user/project/src/entry.ts": /* ts */ `
+        import {x, y} from "./foo"
+        import z from "./foo"
+        import * as ns from "./foo"
+        console.log(1 as x, 2 as z, 3 as ns.y)
+      `,
+      "/Users/user/project/src/tsconfig.json": /* json */ `
+        {
+        "compilerOptions": {
+          "importsNotUsedAsValues": "preserve"
+        }
+      }
+      `,
+    },
+    format: "esm",
+    outfile: "/Users/user/project/out.js",
+    mode: "convertformat",
+  });
+  itBundled("tsconfig/PreserveValueImports", {
+    // GENERATED
+    files: {
+      "/Users/user/project/src/entry.ts": /* ts */ `
+        import {} from "a"
+        import {b1} from "b"
+        import {c1, type c2} from "c"
+        import {d1, d2, type d3} from "d"
+        import {type e1, type e2} from "e"
+        import f1, {} from "f"
+        import g1, {g2} from "g"
+        import h1, {type h2} from "h"
+        import * as i1 from "i"
+        import "j"
+      `,
+      "/Users/user/project/src/tsconfig.json": /* json */ `
+        {
+        "compilerOptions": {
+          "preserveValueImports": true
+        }
+      }
+      `,
+    },
+    format: "esm",
+    outfile: "/Users/user/project/out.js",
+    mode: "convertformat",
+  });
+  itBundled("tsconfig/PreserveValueImportsAndImportsNotUsedAsValuesPreserve", {
+    // GENERATED
+    files: {
+      "/Users/user/project/src/entry.ts": /* ts */ `
+        import {} from "a"
+        import {b1} from "b"
+        import {c1, type c2} from "c"
+        import {d1, d2, type d3} from "d"
+        import {type e1, type e2} from "e"
+        import f1, {} from "f"
+        import g1, {g2} from "g"
+        import h1, {type h2} from "h"
+        import * as i1 from "i"
+        import "j"
+      `,
+      "/Users/user/project/src/tsconfig.json": /* json */ `
+        {
+        "compilerOptions": {
+          "importsNotUsedAsValues": "preserve",
+          "preserveValueImports": true
+        }
+      }
+      `,
+    },
+    format: "esm",
+    outfile: "/Users/user/project/out.js",
+    mode: "convertformat",
   });
 });

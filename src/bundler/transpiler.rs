@@ -1186,7 +1186,6 @@ impl<'a> Transpiler<'a> {
                     ignore_dce_annotations: self.options.ignore_dce_annotations,
                     keep_directives: false,
                     trivia: self.options.no_bundle_trivia,
-                    unused_import_flags: Default::default(),
                     use_define_for_class_fields: true,
                     suppress_warnings_about_weird_code: !self.options.warn_about_weird_code
                         || source.path.is_node_module(),

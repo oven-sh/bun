@@ -5570,9 +5570,6 @@ impl<'a> Resolver<'a> {
                 if let Some(value) = parent_config.preserve_imports_not_used_as_values {
                     mc.preserve_imports_not_used_as_values = Some(value);
                 }
-                if let Some(value) = parent_config.preserve_value_imports {
-                    mc.preserve_value_imports = Some(value);
-                }
                 mc.abs_path = core::mem::take(&mut parent_config.abs_path);
 
                 // TypeScript replaces paths across extends (child overrides parent

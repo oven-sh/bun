@@ -162,8 +162,7 @@ pub struct TSConfigJSON {
     pub jsx: options::jsx::Pragma,
     pub(crate) jsx_flags: JsxFieldSet,
 
-    pub preserve_imports_not_used_as_values: Option<bool>,
-    pub preserve_value_imports: Option<bool>,
+    pub(crate) preserve_imports_not_used_as_values: Option<bool>,
 
     pub emit_decorator_metadata: bool,
     pub experimental_decorators: Option<bool>,
@@ -189,8 +188,7 @@ impl Default for TSConfigJSON {
             paths: PathsMap::default(),
             jsx: options::jsx::Pragma::default(),
             jsx_flags: JsxFieldSet::empty(),
-            preserve_imports_not_used_as_values: None,
-            preserve_value_imports: None,
+            preserve_imports_not_used_as_values: Some(false),
             emit_decorator_metadata: false,
             experimental_decorators: None,
             use_define_for_class_fields: None,
@@ -299,8 +297,6 @@ impl TSConfigJSON {
         TSConfig {
             emit_decorator_metadata: Some(self.emit_decorator_metadata),
             experimental_decorators: self.experimental_decorators,
-            preserve_imports_not_used_as_values: self.preserve_imports_not_used_as_values,
-            preserve_value_imports: self.preserve_value_imports,
             use_define_for_class_fields: self.use_define_for_class_fields,
         }
     }
@@ -455,7 +451,6 @@ impl TSConfigJSON {
             let mut emit_decorator_metadata_v: Option<&bun_ast::E::JsonValue> = None;
             let mut experimental_decorators_v: Option<&bun_ast::E::JsonValue> = None;
             let mut use_define_for_class_fields_v: Option<&bun_ast::E::JsonValue> = None;
-            let mut preserve_value_imports_v: Option<&bun_ast::E::JsonValue> = None;
             let mut jsx_factory_v: Option<(&bun_ast::E::JsonValue, bun_ast::Loc)> = None;
             let mut jsx_fragment_factory_v: Option<(&bun_ast::E::JsonValue, bun_ast::Loc)> = None;
             let mut jsx_v: Option<&bun_ast::E::JsonValue> = None;
@@ -478,9 +473,6 @@ impl TSConfigJSON {
                         }
                         b"useDefineForClassFields" if use_define_for_class_fields_v.is_none() => {
                             use_define_for_class_fields_v = Some(value)
-                        }
-                        b"preserveValueImports" if preserve_value_imports_v.is_none() => {
-                            preserve_value_imports_v = Some(value)
                         }
                         b"jsxFactory" if jsx_factory_v.is_none() => {
                             jsx_factory_v = Some((value, loc))
@@ -526,11 +518,6 @@ impl TSConfigJSON {
             // Parse "useDefineForClassFields"
             if let Some(&bun_ast::E::JsonValue::Boolean(val)) = use_define_for_class_fields_v {
                 result.use_define_for_class_fields = Some(val);
-            }
-
-            // Parse "preserveValueImports"
-            if let Some(&bun_ast::E::JsonValue::Boolean(val)) = preserve_value_imports_v {
-                result.preserve_value_imports = Some(val);
             }
 
             // Parse "jsxFactory"
@@ -601,9 +588,7 @@ impl TSConfigJSON {
                         ImportsNotUsedAsValue::Preserve | ImportsNotUsedAsValue::Err => {
                             result.preserve_imports_not_used_as_values = Some(true);
                         }
-                        ImportsNotUsedAsValue::Remove => {
-                            result.preserve_imports_not_used_as_values = Some(false);
-                        }
+                        ImportsNotUsedAsValue::Remove => {}
                         _ => {
                             let _ = log.add_range_warning_fmt(
                                 Some(source),

@@ -1332,10 +1332,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         // ->
                         // nothing
                         // https://www.typescriptlang.org/play?useDefineForClassFields=true&esModuleInterop=false&declaration=false&target=99&isolatedModules=false&ts=4.5.4#code/KYDwDg9gTgLgBDAnmYcDeAxCEC+cBmUEAtnAOQBGAhlGQNwBQQA
-                        if export_clause.clauses.is_empty()
-                            && export_clause.had_type_only_exports
-                            && !p.options.unused_import_flags.keep_stmt
-                        {
+                        if export_clause.clauses.is_empty() && export_clause.had_type_only_exports {
                             return Ok(p.s(S::TypeScript {}, loc));
                         }
                     }
@@ -1503,10 +1500,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 }
                 let import_clause = p.parse_import_clause()?;
                 if Self::IS_TYPESCRIPT_ENABLED {
-                    if import_clause.had_type_only_imports
-                        && import_clause.items.is_empty()
-                        && !p.options.unused_import_flags.keep_stmt
-                    {
+                    if import_clause.had_type_only_imports && import_clause.items.is_empty() {
                         p.lexer.expect_contextual_keyword(b"from")?;
                         let _ = p.parse_path()?;
                         p.lexer.expect_or_insert_semicolon()?;

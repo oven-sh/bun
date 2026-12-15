@@ -132,7 +132,6 @@ pub struct Options<'a, 'log> {
     /// of the file moves to `Ast.directives`.
     pub keep_directives: bool,
     pub trivia: bun_ast::trivia::TriviaOptions,
-    pub unused_import_flags: bun_options_types::tsconfig::TSUnusedImportFlags,
     pub use_define_for_class_fields: bool,
     pub suppress_warnings_about_weird_code: bool,
     pub features: RuntimeFeatures,
@@ -205,7 +204,6 @@ impl Options<'_, '_> {
             ignore_dce_annotations: self.ignore_dce_annotations,
             keep_directives: self.keep_directives,
             trivia: self.trivia,
-            unused_import_flags: self.unused_import_flags,
             use_define_for_class_fields: self.use_define_for_class_fields,
             suppress_warnings_about_weird_code: self.suppress_warnings_about_weird_code,
             features: RuntimeFeatures {
@@ -307,10 +305,6 @@ impl Options<'_, '_> {
     }
 
     pub fn apply_ts_config(&mut self, config: bun_options_types::tsconfig::TSConfig) {
-        // When it runs or bundles a file, Bun always removes unused imports.
-        if self.ts && self.transform_only {
-            self.unused_import_flags = config.unused_import_flags();
-        }
         self.use_define_for_class_fields = config.use_define_for_class_fields != Some(false);
         self.features.emit_decorator_metadata = config.emit_decorator_metadata == Some(true);
         // "emitDecoratorMetadata" is only for experimental decorators, so it implies them.
@@ -335,7 +329,6 @@ impl Options<'_, '_> {
             ignore_dce_annotations: false,
             keep_directives: false,
             trivia: Default::default(),
-            unused_import_flags: Default::default(),
             use_define_for_class_fields: true,
             suppress_warnings_about_weird_code: true,
             features: RuntimeFeatures::default(),

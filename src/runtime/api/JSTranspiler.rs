@@ -289,10 +289,7 @@ impl Config {
                         &mut t.resolver.caches.json,
                     )
                 });
-                if let Ok(Some(mut parsed_tsconfig)) = parsed {
-                    // Only `trimUnusedImports` decides what happens to unused imports here.
-                    parsed_tsconfig.preserve_imports_not_used_as_values = None;
-                    parsed_tsconfig.preserve_value_imports = None;
+                if let Ok(Some(parsed_tsconfig)) = parsed {
                     self.tsconfig = Some(parsed_tsconfig);
                 }
             }

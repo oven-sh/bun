@@ -725,7 +725,7 @@ describe("bundler", () => {
     files: {
       "/entry.js": /* js */ `
         const outer = ({ onChange = () => {} }, [fn = () => {}] = []) => {
-          function declared() { const returned = function () {}; return returned; }
+          function declared() { const returned = () => {}; return returned; }
           class Local {}
           let assigned;
           assigned = () => {};
@@ -2651,6 +2651,7 @@ describe("bundler", () => {
             ({ a }) => { OFF && a(); pure(a); switch (1) { case 2: return a(); } },
             ({ a = function id() {} }) => id(a),
             ({ a }) => { a.b = 1; return a(); },
+            ({ a }) => { const b = function () {}; return b; },
           ]) console.log(String(fn).replace(/function id\\d*/, "function"));
         `,
         "/lib.js": `export const OFF = false; export function id(a) { return a; }`,
@@ -2669,6 +2670,7 @@ describe("bundler", () => {
           ({a})=>{switch(OFF&&a(),pure(a),1){case 2:return a()}}
           ({a=function(){}})=>id(a)
           ({a})=>(a.b=1,a())
+          ({a})=>function(){}
         `,
       },
     });

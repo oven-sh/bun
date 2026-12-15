@@ -74,8 +74,6 @@ pub enum Error {
     NoGlobalDirectoryFound,
     #[error("$BUN_INSTALL is not an absolute path")]
     RelativeBunInstall,
-    #[error("InvalidPackageID")]
-    InvalidPackageID,
     #[error("PartialInstallFailed")]
     PartialInstallFailed,
     #[error("NoPackagesInstalled")]
@@ -268,7 +266,6 @@ impl Error {
             Self::InvalidDependencyName => "InvalidDependencyName",
             Self::NoGlobalDirectoryFound => "No global directory found",
             Self::RelativeBunInstall => "$BUN_INSTALL is not an absolute path",
-            Self::InvalidPackageID => "InvalidPackageID",
             Self::PartialInstallFailed => "PartialInstallFailed",
             Self::NoPackagesInstalled => "NoPackagesInstalled",
             Self::SecurityScannerInWorkspace => "SecurityScannerInWorkspace",

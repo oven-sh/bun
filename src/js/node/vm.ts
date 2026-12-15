@@ -525,16 +525,15 @@ class SourceTextModule extends Module {
 
     // Parse eagerly so a SyntaxError surfaces from the constructor and
     // moduleRequests is available immediately, matching Node where ModuleWrap
-    // compiles the module during construction. JSC has no source-phase
-    // imports, so every request is an evaluation-phase request.
+    // compiles the module during construction.
     const requests = this[kNative].createModuleRecord();
     this.#moduleRequests = ObjectFreeze(
-      ArrayPrototypeMap.$call(requests, (request: { specifier: string; attributes: object }) =>
+      ArrayPrototypeMap.$call(requests, (request: { specifier: string; attributes: object; phase: string }) =>
         ObjectFreeze({
           __proto__: null,
           specifier: request.specifier,
           attributes: request.attributes,
-          phase: "evaluation",
+          phase: request.phase,
         }),
       ) as ModuleRequest[],
     );
@@ -763,8 +762,7 @@ function importModuleDynamicallyWrap(this: unknown, importModuleDynamically: Imp
     attributes: object,
     phase?: string,
   ) => {
-    // JSC has no source-phase imports, so every dynamic import is an
-    // evaluation-phase request (Node passes the phase name as 4th argument).
+    // The 4th argument is the name of the phase: "source" for `import.source()`, "defer" for `import.defer()`, "evaluation" for `import()`.
     const m: unknown = await (USES_THREADS
       ? require("internal/threads").here(
           importModuleDynamically.$call(this, specifier, referrer, attributes, phase ?? "evaluation"),
@@ -783,7 +781,12 @@ function importModuleDynamicallyWrap(this: unknown, importModuleDynamically: Imp
           },
         )
       : importModuleDynamically.$call(this, specifier, referrer, attributes, phase ?? "evaluation"));
+    const isSourcePhase = phase === "source";
     if (isModuleNamespaceObject(m)) {
+      // Only a module has a source, and a namespace does not say which module it is of.
+      if (isSourcePhase) {
+        throw $ERR_VM_MODULE_NOT_MODULE();
+      }
       return m;
     }
     if (!isModule(m)) {
@@ -791,6 +794,10 @@ function importModuleDynamicallyWrap(this: unknown, importModuleDynamically: Imp
     }
     if (m.status === "errored") {
       throw m.error;
+    }
+    if (isSourcePhase) {
+      // Neither a SourceTextModule nor a SyntheticModule has a module source object.
+      throw $ERR_SOURCE_PHASE_NOT_DEFINED(`Source phase import object is not defined for module '${m.identifier}'`);
     }
     return m.namespace;
   };

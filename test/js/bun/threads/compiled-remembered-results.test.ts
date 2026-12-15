@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { bunExe, isWindows, tempDir } from "harness";
+import { bunExe, isLinux, isWindows, tempDir } from "harness";
 import { join } from "node:path";
 import { run } from "./schedules";
 
@@ -135,18 +135,20 @@ test.concurrent(
       for (let i = 0; i < count; i++) new Thread(() => work(a, 24 + zero, at));
       for (let round = 1; round <= 5; round++) {
         while (Atomics.load(gate, "arrived") < round * count) await new Promise(setImmediate);
-        if (round === 5) console.log(process.memoryUsage.rss());
+        if (round === 5) console.log(process.memoryUsage.rss(), ${isLinux} && await Bun.file("/proc/self/status").text());
         Atomics.store(gate, "round", round);
         Atomics.notify(gate, "round");
       }`,
         { BUN_JSC_useJSThreadMigration: "1", BUN_JSC_jsThreadCarriers: "4" },
       );
       expect(rest).toMatchObject({ stderr: "", exitCode: 0 });
-      return Number(stdout);
+      const resident = parseInt(stdout);
+      // Most of that is pages of the executable, and how many of those are mapped depends on the page cache.
+      return { resident, own: isLinux ? Number(stdout.match(/^RssAnon:\s+(\d+) kB/m)![1]) * 1024 : resident };
     };
     const [cheap, dear] = await Promise.all(["a[at]", "Math.exp(a[at])"].map(memoryWith));
-    // With a stack for each Thread it is 1.7 times as much.
-    expect(dear / cheap).toBeLessThan(1.35);
+    // With a stack for each Thread it takes 70% more.
+    expect((dear.own - cheap.own) / cheap.resident, JSON.stringify({ cheap, dear })).toBeLessThan(0.35);
   },
   120_000,
 );

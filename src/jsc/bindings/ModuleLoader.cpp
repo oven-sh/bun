@@ -87,6 +87,15 @@ static JSC::JSPromise* resolvedInternalPromise(JSC::JSGlobalObject* globalObject
     return promise;
 }
 
+// The source of a module whose default export is `value`. For the module of a `.wasm` file it also says that Bun::moduleLoaderModuleSource can make its module source object.
+static JSC::JSSourceCode* exportDefaultObjectSourceCode(JSC::VM& vm, const ResolvedSource& source, JSC::JSValue value, const WTF::String& moduleKey)
+{
+    auto* sourceCode = createJSValueExportDefaultObjectSourceCode(vm, value, moduleKey);
+    if (source.has_module_source)
+        sourceCode->sourceCode().provider()->setModuleHasHostSource();
+    return sourceCode;
+}
+
 JSC::JSObject* appendInternalModuleExports(Zig::GlobalObject* globalObject, JSC::JSObject* object, Vector<JSC::Identifier, 4>& exportNames, JSC::MarkedArgumentBuffer& exportValues)
 {
     auto& vm = JSC::getVM(globalObject);
@@ -1353,7 +1362,7 @@ static JSValue fetchESMSourceCode(
             if (!value) {
                 RELEASE_AND_RETURN(scope, reject(JSC::createSyntaxError(globalObject, "Failed to parse Object"_s)));
             }
-            RELEASE_AND_RETURN(scope, rejectOrResolve(createJSValueExportDefaultObjectSourceCode(vm, value, moduleKey)));
+            RELEASE_AND_RETURN(scope, rejectOrResolve(exportDefaultObjectSourceCode(vm, res->result.value, value, moduleKey)));
         }
 
         // CommonJS modules from src/js/*
@@ -1493,7 +1502,7 @@ static JSValue fetchESMSourceCode(
         }
 
         // JSON can become strings, null, numbers, booleans so we must handle "export default 123"
-        RELEASE_AND_RETURN(scope, rejectOrResolve(createJSValueExportDefaultObjectSourceCode(vm, value, specifier->toWTFString(BunString::ZeroCopy))));
+        RELEASE_AND_RETURN(scope, rejectOrResolve(exportDefaultObjectSourceCode(vm, res->result.value, value, specifier->toWTFString(BunString::ZeroCopy))));
     }
 
     if (res->result.value.tag == SyntheticModuleType::ExportDefaultOnly) {

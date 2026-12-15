@@ -675,7 +675,7 @@ impl<'a> TupleElem<'a> {
 
     #[inline]
     pub fn is_optional(self) -> bool {
-        self.raw().optional
+        self.raw().is_optional()
     }
 
     #[inline]

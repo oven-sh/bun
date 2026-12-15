@@ -3,6 +3,7 @@ import { beforeAll, describe, expect, test } from "bun:test";
 import { copyFileSync } from "fs";
 import { bunEnv, bunExe, canBuildNodeAddons, isWindows, tempDirWithFiles } from "harness";
 import { join } from "path";
+import { npmAtOneMoment } from "../../../_util/npm-at-one-moment";
 
 // These tests share one node-gyp build of two V8 addons (the compile
 // dominates the wall time). They cover:
@@ -253,7 +254,7 @@ if (!isMainThread) {
     const build = spawnSync({
       cmd: [bunExe(), "install"],
       cwd: dir,
-      env: bunEnv,
+      env: { ...bunEnv, ...npmAtOneMoment() },
       stdout: "inherit",
       stderr: "inherit",
     });

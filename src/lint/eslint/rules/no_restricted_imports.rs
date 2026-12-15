@@ -1,5 +1,5 @@
 use bun_core::strings;
-pub use bun_lint::ignore::{IgnoreOptions, IgnoreRules};
+pub use bun_lint::ignore::{IgnoreFlavor, IgnoreRules};
 use bun_lint::prelude::*;
 use bun_lint::tokens::token_len;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -232,7 +232,7 @@ impl Globs {
 
 /// `ignore({ allowRelativePaths: true, ignoreCase }).add(group)`
 pub fn ignore_rules(group: &[&str], ignores_case: bool) -> IgnoreRules {
-    IgnoreRules::from_lines(group.iter().map(|it| it.as_bytes()), IgnoreOptions { has_braces: false, ignores_case })
+    IgnoreRules::from_lines(group.iter().map(|it| it.as_bytes()), IgnoreFlavor::Package { ignores_case })
 }
 
 /// Selects the modules a restriction applies to.

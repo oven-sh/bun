@@ -6,7 +6,7 @@ use super::{
     StringBuffer, Tree, tree,
 };
 use crate::package_manager_real::package_manager_options::Options as PackageManagerOptions;
-use crate::{Aligner, DependencyID, PackageID, PackageManager, dependency, invalid_package_id};
+use crate::{Aligner, DependencyID, PackageID, dependency, invalid_package_id};
 use bun_io::Write as _;
 
 #[derive(Default)]
@@ -25,7 +25,7 @@ pub struct Buffers {
 }
 
 impl Buffers {
-    pub(crate) fn preallocate(&mut self, that: &Buffers) -> Result<(), bun_alloc::AllocError> {
+    pub(crate) fn preallocate(&mut self, that: &Buffers) {
         macro_rules! reserve {
             ($($field:ident),*) => {
                 $(self.$field.reserve(that.$field.len().saturating_sub(self.$field.len()));)*
@@ -38,7 +38,6 @@ impl Buffers {
             extern_strings,
             string_bytes
         );
-        Ok(())
     }
 }
 
@@ -113,7 +112,7 @@ fn write_array_bytes(
     bytes: &[u8],
     prefix: &'static str,
 ) -> crate::Result<()> {
-    let start_pos = stream.get_pos()?;
+    let start_pos = stream.get_pos();
     stream.write_int_le::<u64>(0xDEAD_BEEF)?;
     stream.write_int_le::<u64>(0xDEAD_BEEF)?;
 
@@ -121,15 +120,15 @@ fn write_array_bytes(
     // inert, but we emit the exact historical bytes so that re-saving an
     // unchanged lockfile is a byte no-op. Call sites pass the verbatim
     // type-name string (including its sizeof/alignof suffix) as a literal.
-    stream.write_all(prefix.as_bytes())?;
+    stream.write_all(prefix.as_bytes());
 
-    let mut real_start_pos = stream.get_pos()? as u64;
+    let mut real_start_pos = stream.get_pos() as u64;
     if !bytes.is_empty() {
         let _ = Aligner::write_with_align(sizes::ALIGN_TYPE_0, &mut *stream, real_start_pos)?;
-        real_start_pos = stream.get_pos()? as u64;
-        stream.write_all(bytes)?;
+        real_start_pos = stream.get_pos() as u64;
+        stream.write_all(bytes);
     }
-    let positioned: [u64; 2] = [real_start_pos, stream.get_pos()? as u64];
+    let positioned: [u64; 2] = [real_start_pos, stream.get_pos() as u64];
     let positioned_bytes = bun_core::bytes_of(&positioned);
     let mut written: usize = 0;
     while written < 16 {
@@ -277,7 +276,7 @@ impl Buffers {
 pub(crate) fn load(
     stream: &mut Stream,
     log: &bun_ast::Log,
-    pm_: Option<&PackageManager>,
+    options: Option<&PackageManagerOptions>,
     packages_len: usize,
 ) -> crate::Result<Buffers> {
     let mut this = Buffers::default();
@@ -286,8 +285,8 @@ pub(crate) fn load(
     macro_rules! load_generic_field {
         ($field:ident, $name:literal, $elem:ty) => {{
             this.$field = read_array::<$elem>(stream)?;
-            if let Some(pm) = pm_ {
-                if pm.options.log_level.is_verbose() {
+            if let Some(options) = options {
+                if options.log_level.is_verbose() {
                     bun_core::pretty_errorln!("Loaded {} {}", this.$field.len(), $name);
                 }
             }
@@ -313,8 +312,8 @@ pub(crate) fn load(
     // -- dependencies --
     {
         external_dependency_list_ = read_array::<dependency::External>(stream)?;
-        if let Some(pm) = pm_ {
-            if pm.options.log_level.is_verbose() {
+        if let Some(options) = options {
+            if options.log_level.is_verbose() {
                 bun_core::pretty_errorln!(
                     "Loaded {} {}",
                     external_dependency_list_.len(),

@@ -5,7 +5,8 @@ use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
 
 use bun_windows_sys::externs as w;
 
-use super::{HANDLE, IO_STATUS_BLOCK, NT_SUCCESS, NTSTATUS, Win32Error, nt, ntdll};
+use super::nt::{self, Object};
+use super::{HANDLE, IO_STATUS_BLOCK, NT_SUCCESS, NTSTATUS, Win32Error, ntdll};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PipeMode {
@@ -43,13 +44,12 @@ const WRITE_ACCESS: u32 = w::GENERIC_WRITE | w::FILE_READ_ATTRIBUTES | w::SYNCHR
 
 /// `open` writes the new handle to its first argument.
 fn create_nt_handle(
-    root: Option<HANDLE>,
-    name: Option<&[u16]>,
+    object: Object<'_>,
     open: impl FnOnce(*mut HANDLE, *const w::OBJECT_ATTRIBUTES, *mut IO_STATUS_BLOCK) -> NTSTATUS,
 ) -> Result<OwnedHandle, Win32Error> {
     let mut io: IO_STATUS_BLOCK = bun_core::ffi::zeroed();
     let mut handle = ptr::null_mut();
-    let status = nt::with_object_attributes(root, name, |attributes| {
+    let status = nt::with_object_attributes(object, |attributes| {
         open(&raw mut handle, attributes, &raw mut io)
     });
     if !NT_SUCCESS(status) {
@@ -59,13 +59,8 @@ fn create_nt_handle(
     Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
 }
 
-fn open_file(
-    root: Option<HANDLE>,
-    name: Option<&[u16]>,
-    access: u32,
-    options: u32,
-) -> Result<OwnedHandle, Win32Error> {
-    create_nt_handle(root, name, |handle, attributes, io| {
+fn open_file(object: Object<'_>, access: u32, options: u32) -> Result<OwnedHandle, Win32Error> {
+    create_nt_handle(object, |handle, attributes, io| {
         let share = w::FILE_SHARE_READ | w::FILE_SHARE_WRITE;
         // SAFETY: the pointers are valid for the call.
         unsafe { ntdll::NtOpenFile(handle, access, attributes, io, share, options) }
@@ -75,7 +70,8 @@ fn open_file(
 pub fn open_pipe_file_system(mode: PipeMode) -> Result<OwnedHandle, Win32Error> {
     let name = bun_core::wstr!("\\Device\\NamedPipe\\").as_slice();
     let access = w::GENERIC_READ | w::SYNCHRONIZE;
-    open_file(None, Some(name), access, mode.create_options())
+    let object = Object::Named { root: None, name };
+    open_file(object, access, mode.create_options())
 }
 
 pub fn create_pipe_pair(
@@ -95,8 +91,9 @@ pub fn create_pipe_pair(
     };
     let root = open_pipe_file_system(PipeMode::Synchronous)?;
     let server = create_nt_handle(
-        Some(root.as_raw_handle()),
-        None,
+        Object::UnnamedPipe {
+            root: root.as_raw_handle(),
+        },
         |handle, attributes, io| {
             // Required, but only used to wait for an instance by name. 50 ms is the `CreateNamedPipeW` default.
             let default_timeout: i64 = -500_000;
@@ -122,8 +119,9 @@ pub fn create_pipe_pair(
         },
     )?;
     let client = open_file(
-        Some(server.as_raw_handle()),
-        None,
+        Object::UnnamedPipe {
+            root: server.as_raw_handle(),
+        },
         their_access,
         w::FILE_NON_DIRECTORY_FILE | their_mode.create_options(),
     )?;

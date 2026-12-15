@@ -21,11 +21,21 @@ impl WeakPtrData {
         self.0.get() & Self::REF_MASK
     }
 
+    /// A count that has reached `REF_MASK` stays there, so the allocation leaks.
     #[inline]
-    pub(crate) fn set_reference_count(&self, n: u32) {
-        debug_assert!(n <= Self::REF_MASK);
-        self.0
-            .update(|bits| (bits & Self::FINALIZED_BIT) | (n & Self::REF_MASK));
+    fn retain(&self) {
+        if self.reference_count() != Self::REF_MASK {
+            self.0.update(|bits| bits + 1);
+        }
+    }
+
+    /// Whether the allocation is now the caller's to free.
+    #[inline]
+    fn release(&self) -> bool {
+        if self.reference_count() != Self::REF_MASK {
+            self.0.update(|bits| bits - 1);
+        }
+        self.0.get() == Self::FINALIZED_BIT
     }
 
     #[inline]
@@ -33,18 +43,9 @@ impl WeakPtrData {
         (self.0.get() & Self::FINALIZED_BIT) != 0
     }
 
-    #[inline]
-    pub(crate) fn set_finalized(&self, v: bool) {
-        if v {
-            self.0.update(|bits| bits | Self::FINALIZED_BIT);
-        } else {
-            self.0.update(|bits| bits & !Self::FINALIZED_BIT);
-        }
-    }
-
     fn on_finalize(&self) -> bool {
         debug_assert!(!self.finalized());
-        self.set_finalized(true);
+        self.0.update(|bits| bits | Self::FINALIZED_BIT);
         self.reference_count() == 0
     }
 }
@@ -86,11 +87,13 @@ pub unsafe fn destroy<T: HasWeakPtrData>(this: *mut T) {
 /// invalidates the handle, so every later `get` or drop is UB. This mirrors
 /// [`ParentRef::from_raw_mut`](crate::ParentRef::from_raw_mut).
 pub struct WeakPtr<T: HasWeakPtrData> {
-    raw_ptr: Option<NonNull<T>>,
+    raw_ptr: Cell<Option<NonNull<T>>>,
 }
 
 impl<T: HasWeakPtrData> WeakPtr<T> {
-    pub const EMPTY: Self = Self { raw_ptr: None };
+    pub const EMPTY: Self = Self {
+        raw_ptr: Cell::new(None),
+    };
 
     pub fn new(strong: &RefPtr<T>) -> Self
     where
@@ -114,39 +117,40 @@ impl<T: HasWeakPtrData> WeakPtr<T> {
         // formed, so `this`'s provenance reaches the stored pointer intact.
         let d = unsafe { &*T::field_of(this) };
         debug_assert!(!d.finalized());
-        d.set_reference_count(d.reference_count() + 1);
+        d.retain();
         Self {
             // SAFETY: caller contract — `this` is non-null.
-            raw_ptr: Some(unsafe { NonNull::new_unchecked(this) }),
+            raw_ptr: Cell::new(Some(unsafe { NonNull::new_unchecked(this) })),
         }
     }
 
     /// The pointee, valid until its last strong reference goes. `None` after that.
-    pub fn get(&mut self) -> Option<NonNull<T>> {
-        if let Some(value) = self.raw_ptr {
+    pub fn get(&self) -> Option<NonNull<T>> {
+        if let Some(value) = self.raw_ptr.get() {
             // SAFETY: allocation is live while any WeakPtr holds it (see above).
-            unsafe {
-                if !(*T::field_of(value.as_ptr())).finalized() {
-                    return Some(value);
-                }
-                self.deref_internal(value);
+            if !unsafe { &*T::field_of(value.as_ptr()) }.finalized() {
+                return Some(value);
             }
+            self.release();
         }
         None
     }
 
-    /// # Safety
-    /// `value` must equal `self.raw_ptr.unwrap()` and point to a live
-    /// allocation whose embedded `WeakPtrData` has `reference_count > 0`.
-    unsafe fn deref_internal(&mut self, value: NonNull<T>) {
-        self.raw_ptr = None;
-        // SAFETY: caller guarantees `value` points to a live allocation;
-        // projecting to the embedded `WeakPtrData` field.
+    /// Releases the previous weak reference, like an assignment.
+    pub fn set(&self, other: Self) {
+        self.raw_ptr.swap(&other.raw_ptr);
+        drop(other);
+    }
+
+    fn release(&self) {
+        let Some(value) = self.raw_ptr.get() else {
+            return;
+        };
+        self.raw_ptr.set(None);
+        // SAFETY: `raw_ptr` was set by `init_ref` and not yet released;
+        // the allocation outlives all `WeakPtr`s by construction.
         let weak_data = unsafe { &*T::field_of(value.as_ptr()) };
-        let count = weak_data.reference_count() - 1;
-        weak_data.set_reference_count(count);
-        let finalized = weak_data.finalized();
-        if finalized && count == 0 {
+        if weak_data.release() {
             // SAFETY: this is the last reference and `destroy` dropped the value,
             // so we hold the only pointer to its `Box` allocation. `weak_data`
             // is dead here, so freeing through `value` disturbs no live borrow.
@@ -157,11 +161,7 @@ impl<T: HasWeakPtrData> WeakPtr<T> {
 
 impl<T: HasWeakPtrData> Drop for WeakPtr<T> {
     fn drop(&mut self) {
-        if let Some(value) = self.raw_ptr {
-            // SAFETY: `raw_ptr` was set by `init_ref` and not yet released;
-            // the allocation outlives all `WeakPtr`s by construction.
-            unsafe { self.deref_internal(value) };
-        }
+        self.release();
     }
 }
 
@@ -218,7 +218,7 @@ mod tests {
         }))
     }
 
-    fn payload(weak: &mut WeakPtr<Owner>) -> Option<u32> {
+    fn payload(weak: &WeakPtr<Owner>) -> Option<u32> {
         // SAFETY: `get` just reported the value live.
         weak.get().map(|owner| unsafe { owner.as_ref() }.payload)
     }
@@ -229,19 +229,23 @@ mod tests {
         assert_eq!(d.reference_count(), 0);
         assert!(!d.finalized());
 
-        d.set_reference_count(5);
-        assert_eq!(d.reference_count(), 5);
+        d.retain();
+        d.retain();
+        assert_eq!(d.reference_count(), 2);
         assert!(!d.finalized());
 
-        d.set_finalized(true);
+        assert!(!d.on_finalize());
         assert!(d.finalized());
-        // Setting the count must not clobber the finalized bit, and vice versa.
-        assert_eq!(d.reference_count(), 5);
-        d.set_reference_count(WeakPtrData::REF_MASK);
-        assert_eq!(d.reference_count(), WeakPtrData::REF_MASK);
+        // Changing the count must not clobber the finalized bit, and vice versa.
+        assert_eq!(d.reference_count(), 2);
+        assert!(!d.release());
         assert!(d.finalized());
+        assert!(d.release());
 
-        d.set_finalized(false);
+        let d = WeakPtrData(Cell::new(WeakPtrData::REF_MASK));
+        d.retain();
+        assert!(!d.finalized());
+        assert!(!d.release());
         assert_eq!(d.reference_count(), WeakPtrData::REF_MASK);
     }
 
@@ -251,7 +255,7 @@ mod tests {
         assert!(d.on_finalize());
 
         let d = WeakPtrData::EMPTY;
-        d.set_reference_count(1);
+        d.retain();
         assert!(!d.on_finalize());
     }
 
@@ -263,15 +267,15 @@ mod tests {
         let before = drops();
         let raw = new_owner(4);
         // SAFETY: `raw` is a freshly leaked Box; live and not finalized.
-        let mut weak = unsafe { WeakPtr::init_ref(raw) };
-        assert_eq!(payload(&mut weak), Some(4));
+        let weak = unsafe { WeakPtr::init_ref(raw) };
+        assert_eq!(payload(&weak), Some(4));
 
         // SAFETY: `raw` is live, and its owner is done with it.
         unsafe { destroy(raw) };
         assert_eq!(drops(), before + 1);
 
         // `get` on a finalized owner releases the ref and reports `None`, which
-        // is the last ref, so `deref_internal` frees the allocation.
+        // is the last ref, so `release` frees the allocation.
         assert!(weak.get().is_none());
         assert_eq!(drops(), before + 1);
         // The handle is now empty: a second `get` or the drop must be a no-op.
@@ -304,13 +308,13 @@ mod tests {
         let before = drops();
         let raw = new_owner(1);
         // SAFETY: `raw` is a freshly leaked Box; live and not finalized.
-        let mut weak = unsafe { WeakPtr::init_ref(raw) };
+        let weak = unsafe { WeakPtr::init_ref(raw) };
 
         for i in 2..5u32 {
             // SAFETY: `raw` is live; the owner writes through its own pointer.
             // This is a foreign write for any handle built from a reborrow.
             unsafe { (*raw).payload = i };
-            assert_eq!(payload(&mut weak), Some(i));
+            assert_eq!(payload(&weak), Some(i));
         }
 
         drop(weak);
@@ -343,13 +347,13 @@ mod tests {
         let before = drops();
         let raw = new_owner(2);
         // SAFETY: `raw` is a freshly leaked Box; live and not finalized.
-        let mut a = unsafe { WeakPtr::init_ref(raw) };
+        let a = unsafe { WeakPtr::init_ref(raw) };
         // SAFETY: see above.
-        let mut b = unsafe { WeakPtr::init_ref(raw) };
+        let b = unsafe { WeakPtr::init_ref(raw) };
         // SAFETY: `raw` is live.
         assert_eq!(unsafe { (*Owner::field_of(raw)).reference_count() }, 2);
-        assert_eq!(payload(&mut a), Some(2));
-        assert_eq!(payload(&mut b), Some(2));
+        assert_eq!(payload(&a), Some(2));
+        assert_eq!(payload(&b), Some(2));
 
         // SAFETY: `raw` is live, and its owner is done with it.
         unsafe { destroy(raw) };
@@ -357,5 +361,21 @@ mod tests {
         drop(a);
         assert!(b.get().is_none());
         assert_eq!(drops(), before + 1);
+    }
+
+    /// Miri reports a leak if `set` does not release the previous reference.
+    #[test]
+    fn weak_ptr_set_releases_the_previous_ref() {
+        let _serial = serial();
+        let raw = new_owner(6);
+        let weak = WeakPtr::default();
+        // SAFETY: `raw` is a freshly leaked Box; live and not finalized.
+        weak.set(unsafe { WeakPtr::init_ref(raw) });
+        assert_eq!(payload(&weak), Some(6));
+
+        // SAFETY: `raw` is live, and its owner is done with it.
+        unsafe { destroy(raw) };
+        weak.set(WeakPtr::EMPTY);
+        assert_eq!(payload(&weak), None);
     }
 }

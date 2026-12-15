@@ -2,11 +2,11 @@ use bun_sort::SortByNumber;
 use core::cell::{Cell, RefCell};
 use core::ops::Range;
 use std::borrow::Cow;
-use std::io::Write as _;
 use std::sync::Arc;
 
 use bstr::BStr;
-use bun_collections::{DynamicBitSet, index_sort};
+use bun_collections::{DynamicBitSet, StringHashMap, index_sort};
+use bun_core::fmt::PushFmt as _;
 use bun_core::time::nano_timestamp;
 use bun_core::{Global, Output, ZBox, ZStr, handle_oom, strings};
 use bun_install_types::NodeLinker::NodeLinker;
@@ -20,16 +20,20 @@ use crate::isolated_install::store::{EntryColumns as _, NodeColumns as _, entry 
 use crate::isolated_install::symlinker::Strategy;
 use crate::isolated_install::{Store, build_whole_store};
 use crate::lockfile::package::PackageColumns as _;
+use crate::lockfile::reachable::Skip;
 use crate::lockfile::tree::is_filtered_dependency_or_workspace;
 use crate::lockfile::{LoadResult, Lockfile, print_log_errors, reachable, tree};
 use crate::lockfile_real::LinkedMembers;
-use crate::lockfile_real::package::{Diff, DiffSummary, DroppedRow, Package};
+use crate::lockfile_real::package::{Diff, DiffSummary, DroppedRow, Package, PackageKind};
 use crate::package_install::{StagingLock, StagingPath};
 use crate::package_manager::Options::{Enable, LogLevel};
 use crate::package_manager::WorkspaceFilter;
 use crate::package_manager::patch_package::{isolated_store_folders, package_for_folder};
 use crate::package_manager::workspace_selection::{self, RootSelection};
-use crate::{DependencyID, Features, PackageID, PackageManager, ResolutionTag, invalid_package_id};
+use crate::{
+    DependencyID, Features, PackageID, PackageManager, ResolutionKind, ResolutionTag,
+    invalid_package_id,
+};
 
 const STORE_DIR: &[u8] = b"node_modules/.bun";
 const ROOT_DIR: &[u8] = b"node_modules";
@@ -597,37 +601,29 @@ pub(crate) fn exit_unless_lockfile_matches_package_json(
     let mut to_lockfile = Lockfile::default();
     let mut to_root = Package::default();
     let mut resolver: () = ();
-    let pm: *mut PackageManager = manager;
-    // SAFETY: same split as `hoist_tree`. `from_lockfile` is only live for `Diff::generate`, which
-    // does not reach `lockfile` through `pm`.
-    let summary = unsafe {
-        let parsed = to_root.parse_with_json(
-            &mut to_lockfile,
-            &mut *pm,
+    let (root_ctx, ctx) = manager.root_parse_context();
+    let parsed = to_root.parse_with_json(
+        &mut to_lockfile,
+        ctx,
+        log,
+        &source,
+        json,
+        &mut resolver,
+        PackageKind::Main(root_ctx),
+        Features::main(),
+    );
+    let summary = parsed.and_then(|()| {
+        let mut mapping = vec![invalid_package_id; to_root.dependencies.len as usize];
+        Diff::generate(
+            manager,
             log,
-            &source,
-            json,
-            &mut resolver,
-            Features::main(),
-        );
-        match parsed {
-            Ok(()) => {
-                let mut mapping = vec![invalid_package_id; to_root.dependencies.len as usize];
-                let from_lockfile: *mut Lockfile = &raw mut *(*pm).lockfile;
-                Diff::generate(
-                    &mut *pm,
-                    log,
-                    &mut *from_lockfile,
-                    &mut to_lockfile,
-                    &root,
-                    &to_root,
-                    false,
-                    Some(&mut mapping[..]),
-                )
-            }
-            Err(err) => Err(err),
-        }
-    };
+            &mut to_lockfile,
+            &root,
+            &to_root,
+            false,
+            Some(&mut mapping[..]),
+        )
+    });
     let summary = match summary {
         Ok(summary) => summary,
         Err(err) => {
@@ -644,7 +640,7 @@ pub(crate) fn exit_unless_lockfile_matches_package_json(
         .self_contained_workspaces
         .clear_retaining_capacity();
     for key in to_lockfile.self_contained_workspaces.keys() {
-        manager.lockfile.self_contained_workspaces.put(*key, ())?;
+        manager.lockfile.self_contained_workspaces.put(*key, ());
     }
     manager.lockfile.linked_members = core::mem::take(&mut to_lockfile.linked_members);
 
@@ -803,7 +799,7 @@ struct SavedTree {
 }
 
 /// Replaces the tree in `manager.lockfile` with the one that an install of every workspace uses
-/// (see `Lockfile::filter`), and returns the old tree. `all_rows` also keeps what this run skips.
+/// (see `filter_lockfile`), and returns the old tree. `all_rows` also keeps what this run skips.
 fn hoist_install_tree(
     manager: &mut PackageManager,
     all_rows: bool,
@@ -818,32 +814,28 @@ fn hoist_tree(
     workspace_filters: &[WorkspaceFilter],
     layout: tree::Layout,
 ) -> Result<SavedTree, tree::SubtreeError> {
-    let saved = SavedTree {
-        trees: core::mem::take(&mut manager.lockfile.buffers.trees),
-        hoisted_dependencies: core::mem::take(&mut manager.lockfile.buffers.hoisted_dependencies),
-        resolutions: manager.lockfile.buffers.resolutions.clone(),
-    };
-    let pm: *mut PackageManager = manager;
-    // SAFETY: same split as `PackageManager::load_lockfile_from_cwd` — `lockfile` is its own `Box`
-    // allocation and the Filter builder only reads `manager.options`/`subcommand`/`summary`.
-    let result = unsafe {
-        let lf: *mut Lockfile = &raw mut *(*pm).lockfile;
-        let log = (*pm).log;
-        let filter = (!all_rows).then_some(tree::InstallFilter {
-            manager: &*pm,
-            workspace_filters,
-            install_root_dependencies,
-            packages_to_install: None,
-        });
-        (*lf).hoist::<{ tree::BuilderMethod::Filter }>(log, filter, layout)
-    };
-    match result {
-        Ok(_) => Ok(saved),
-        Err(err) => {
-            restore_tree(&mut manager.lockfile, saved);
-            Err(err)
-        }
-    }
+    let mut resolutions = manager.lockfile.buffers.resolutions.clone();
+    let filter = (!all_rows).then_some(tree::InstallFilter {
+        manager,
+        workspace_filters,
+        install_root_dependencies,
+        packages_to_install: None,
+    });
+    let (cleaned, _) = manager.lockfile.hoist::<{ tree::BuilderMethod::Filter }>(
+        &mut resolutions,
+        manager.log,
+        filter,
+        layout,
+    )?;
+    let buffers = &mut manager.lockfile.buffers;
+    Ok(SavedTree {
+        trees: core::mem::replace(&mut buffers.trees, cleaned.trees),
+        hoisted_dependencies: core::mem::replace(
+            &mut buffers.hoisted_dependencies,
+            cleaned.dep_ids,
+        ),
+        resolutions: core::mem::replace(&mut buffers.resolutions, resolutions),
+    })
 }
 
 fn restore_tree(lockfile: &mut Lockfile, saved: SavedTree) {
@@ -926,7 +918,7 @@ impl<'a> HoistedTree<'a> {
 
         let mut scratch: Vec<(&'a [u8], PackageID)> = Vec::new();
         let mut it = tree::Iterator::<{ tree::IteratorPathStyle::NodeModules }>::init(lockfile);
-        while let Some(folder) = it.next(None) {
+        while let Some(folder) = it.next() {
             let path_start = paths.len();
             paths.extend_from_slice(folder.relative_path.as_bytes());
 
@@ -1120,20 +1112,22 @@ impl<'a> HoistedTree<'a> {
             return Installed::Mismatch;
         };
         let expected_name = self.lockfile.packages.items_name()[pkg_id as usize].slice(buf);
-        let matches = match res.tag {
-            ResolutionTag::Npm => {
+        let matches = match res.kind() {
+            ResolutionKind::Npm(npm) => {
                 let Some((name, Some(version))) = installed_package_json(&package) else {
                     return Installed::Mismatch;
                 };
-                let expected = res.npm().version.fmt(buf).to_string();
+                let expected = npm.version.fmt(buf).to_string();
                 name == expected_name
                     && without_build(&version) == without_build(expected.as_bytes())
             }
-            ResolutionTag::Git | ResolutionTag::Github => {
+            ResolutionKind::Git(repo) | ResolutionKind::Github(repo) => {
                 sys::File::read_from(package.fd(), b".bun-tag")
-                    .is_ok_and(|tag| tag.as_slice() == res.repository().resolved.slice(buf))
+                    .is_ok_and(|tag| tag.as_slice() == repo.resolved.slice(buf))
             }
-            ResolutionTag::Folder | ResolutionTag::LocalTarball | ResolutionTag::RemoteTarball => {
+            ResolutionKind::Folder(_)
+            | ResolutionKind::LocalTarball(_)
+            | ResolutionKind::RemoteTarball(_) => {
                 installed_package_json(&package).is_some_and(|(name, _)| name == expected_name)
             }
             _ => false,
@@ -1405,6 +1399,24 @@ pub(crate) fn remove_collapsed_copies(manager: &mut PackageManager, before: &Loc
     restore_tree(&mut manager.lockfile, saved);
 }
 
+/// The first tree that each lockfile has for the `node_modules` of one workspace.
+#[derive(Clone, Copy, Default)]
+struct MemberTrees {
+    old: Option<usize>,
+    new: Option<usize>,
+}
+
+/// The trees that are the `node_modules` of a workspace, with that folder.
+fn member_trees(hoisted: &HoistedTree<'_>) -> impl Iterator<Item = (Box<[u8]>, usize)> {
+    let lockfile = hoisted.lockfile;
+    (0..hoisted.folders.len())
+        .filter(move |&id| hoisted.trees[id].parent == 0 && is_member_tree(lockfile, id))
+        .filter_map(move |id| {
+            let folder = workspace_node_modules(lockfile, tree_owner(lockfile, id))?;
+            Some((folder, id))
+        })
+}
+
 fn plan_and_remove_collapsed_copies(manager: &PackageManager, before: &Lockfile) {
     let after: &Lockfile = &manager.lockfile;
     let workspace_names = collect_workspace_names(manager);
@@ -1424,23 +1436,24 @@ fn plan_and_remove_collapsed_copies(manager: &PackageManager, before: &Lockfile)
     let old_deps = before.buffers.dependencies.as_slice();
     let old_buf = before.buffers.string_bytes.as_slice();
     // Match workspaces by folder, because a workspace can be renamed.
-    let old_member_folders: Vec<(Box<[u8]>, usize)> = (0..old.folders.len())
-        .filter(|&old_idx| old.trees[old_idx].parent == 0 && is_member_tree(before, old_idx))
-        .filter_map(|old_idx| {
-            let folder = workspace_node_modules(before, tree_owner(before, old_idx))?;
-            Some((folder, old_idx))
-        })
-        .collect();
-    let member_folders: Vec<Box<[u8]>> = (0..after.packages.len())
-        .filter_map(|id| workspace_node_modules(after, id as PackageID))
-        .collect();
-    let new_member_folders: Vec<(Box<[u8]>, usize)> = (0..new.folders.len())
-        .filter(|&new_idx| new.trees[new_idx].parent == 0 && is_member_tree(after, new_idx))
-        .filter_map(|new_idx| {
-            let folder = workspace_node_modules(after, tree_owner(after, new_idx))?;
-            Some((folder, new_idx))
-        })
-        .collect();
+    let mut members: StringHashMap<MemberTrees> = StringHashMap::default();
+    for id in 0..after.packages.len() {
+        if let Some(folder) = workspace_node_modules(after, id as PackageID) {
+            members.entry_ref(&folder).insert(MemberTrees::default());
+        }
+    }
+    for (folder, new_idx) in member_trees(&new) {
+        if let Some(member) = members.get_mut(&*folder) {
+            member.new.get_or_insert(new_idx);
+        }
+    }
+    let mut member_of_old_tree: Vec<Option<MemberTrees>> = vec![None; old.folders.len()];
+    for (folder, old_idx) in member_trees(&old) {
+        if let Some(member) = members.get_mut(&*folder) {
+            member.old.get_or_insert(old_idx);
+            member_of_old_tree[old_idx] = Some(*member);
+        }
+    }
     let mut plan = Plan::default();
     for old_idx in 0..old.folders.len() {
         let old_path = old.path(old_idx);
@@ -1451,8 +1464,7 @@ fn plan_and_remove_collapsed_copies(manager: &PackageManager, before: &Lockfile)
         // The loop below handles each workspace's own `node_modules`.
         if old_tree.parent == 0
             && (contains(&workspace_names, old_tree.folder_name(old_deps, old_buf))
-                || (old_member_folders.iter())
-                    .any(|(folder, tree)| *tree == old_idx && member_folders.contains(folder)))
+                || member_of_old_tree[old_idx].is_some())
         {
             continue;
         }
@@ -1474,18 +1486,11 @@ fn plan_and_remove_collapsed_copies(manager: &PackageManager, before: &Lockfile)
         }
         // A tree path under a workspace starts with the workspace's name, e.g.
         // `node_modules/two/node_modules/y/node_modules`. If it was renamed, swap in the new name.
-        let renamed_top: Option<&[u8]> = match old_member_folders.iter().find(|it| it.1 == top) {
-            Some((folder, _)) if member_folders.contains(folder) => {
-                match new_member_folders.iter().find(|it| it.0 == *folder) {
-                    Some(&(_, new_top)) => {
-                        Some(new.path(new_top)).filter(|now| *now != old.path(top))
-                    }
-                    // The workspace has no nested packages anymore. The loop below removes the
-                    // old ones.
-                    None => continue,
-                }
-            }
-            _ => None,
+        let renamed_top: Option<&[u8]> = match member_of_old_tree[top].map(|member| member.new) {
+            Some(Some(new_top)) => Some(new.path(new_top)).filter(|now| *now != old.path(top)),
+            // The workspace has no nested packages anymore. The loop below removes the old ones.
+            Some(None) => continue,
+            None => None,
         };
         let current_path = |old_idx: usize| match renamed_top {
             Some(renamed_top) => {
@@ -1629,9 +1634,8 @@ fn plan_and_remove_collapsed_copies(manager: &PackageManager, before: &Lockfile)
                     .filter(|&id| is_member_tree(hoisted.lockfile, id as usize))
             })
         };
-        let old_tree = (old_member_folders.iter())
-            .find(|(folder, _)| *folder == folder_path)
-            .map(|&(_, old_idx)| old_idx)
+        let old_tree = (members.get(&*folder_path))
+            .and_then(|member| member.old)
             .or_else(|| tree_of_member(&old, &old_paths).map(|id| id as usize));
         let old_rows: &[(&[u8], PackageID)] = match old_tree {
             Some(old_idx) => old.expected(old_idx),
@@ -1664,7 +1668,7 @@ fn plan_and_remove_collapsed_copies(manager: &PackageManager, before: &Lockfile)
                 );
                 let options = reachable::Options::all(id as PackageID);
                 let resolutions = before.buffers.resolutions.as_slice();
-                reachable::packages_from(before, resolutions, &roots, true, options)
+                reachable::packages_from(before, resolutions, &roots, Skip::Nothing, options)
             });
         if !removes_other_entries && all_stay && reached.is_none() {
             continue;
@@ -1744,22 +1748,24 @@ fn tarball_may_contain(
     let lockfile: &Lockfile = &manager.lockfile;
     let res = &lockfile.packages.items_resolution()[pkg_id as usize];
     let mut buf = bun_paths::path_buffer_pool::get();
-    let entry = match res.tag {
+    let entry = match res.kind() {
         // Apart from bundled dependencies, Bun doesn't install the `node_modules` folder of a
         // workspace, a `file:` folder or a git checkout.
-        ResolutionTag::Workspace | ResolutionTag::Folder | ResolutionTag::Git => return false,
-        ResolutionTag::Npm => {
+        ResolutionKind::Workspace(_) | ResolutionKind::Folder(_) | ResolutionKind::Git(_) => {
+            return false;
+        }
+        ResolutionKind::Npm(npm) => {
             let name = lockfile.packages.items_name()[pkg_id as usize];
             crate::package_manager::cached_npm_package_folder_name(
                 manager,
                 &mut buf,
                 name.slice(&lockfile.buffers.string_bytes),
-                res.npm().version,
+                npm.version,
                 None,
             )
         }
-        ResolutionTag::Github => {
-            crate::package_manager::cached_github_folder_name(manager, &mut buf, res.github(), None)
+        ResolutionKind::Github(github) => {
+            crate::package_manager::cached_github_folder_name(manager, &mut buf, github, None)
         }
         // A tarball dependency can contain anything.
         _ => return true,
@@ -1873,10 +1879,10 @@ fn links_package(
         return false;
     };
     let buf = lockfile.buffers.string_bytes.as_slice();
-    let target: Box<[u8]> = match res.tag {
-        ResolutionTag::Root => b".".as_slice().into(),
-        ResolutionTag::Workspace => res.workspace().slice(buf).into(),
-        ResolutionTag::Symlink => match res.symlink().slice(buf) {
+    let target: Box<[u8]> = match res.kind() {
+        ResolutionKind::Root => b".".as_slice().into(),
+        ResolutionKind::Workspace(workspace) => workspace.slice(buf).into(),
+        ResolutionKind::Symlink(symlink) => match symlink.slice(buf) {
             path if crate::dependency::is_link_path(path) => path.into(),
             name => join(manager.global_link_dir_path, name),
         },
@@ -1987,12 +1993,10 @@ pub(crate) fn unlink_dropped_dependencies(manager: &mut PackageManager, before: 
                 }
                 let entry_id = store_entry::Id::from(entry_idx as u32);
                 name.clear();
-                write!(
-                    name,
+                name.push_fmt(format_args!(
                     "{}",
                     store_entry::fmt_store_path(entry_id, &store, after)
-                )
-                .expect("Vec<u8> write is infallible");
+                ));
                 // Skip entries that are symlinks into the global store. In the global store, a
                 // package with different dependencies gets a different entry.
                 let Some(dir) = open_real_subdir(&store_dir, &name)
@@ -2065,11 +2069,11 @@ fn open_tree_folder(
 
 fn workspace_node_modules(lockfile: &Lockfile, pkg_id: PackageID) -> Option<Box<[u8]>> {
     let res = lockfile.packages.items_resolution().get(pkg_id as usize)?;
-    if res.tag != ResolutionTag::Workspace {
+    let ResolutionKind::Workspace(workspace) = res.kind() else {
         return None;
-    }
+    };
     let buf = lockfile.buffers.string_bytes.as_slice();
-    let path = bun_paths::without_trailing_sep(res.workspace().slice(buf));
+    let path = bun_paths::without_trailing_sep(workspace.slice(buf));
     if path.is_empty() || lockfile.is_member_outside(pkg_id) {
         return None;
     }
@@ -2235,7 +2239,7 @@ fn read_entries_and_leftovers(dir: &Dir, leftovers: bool) -> Vec<(Box<[u8]>, Ent
         if name.first() == Some(&b'.') && !(leftovers && is_leftover(name)) {
             continue;
         }
-        let kind = entry_kind(dir, name, entry.kind);
+        let kind = entry_kind(dir, name, entry.kind());
         if kind == EntryKind::Directory || kind == EntryKind::SymLink {
             out.push((name.into(), kind));
         }
@@ -2322,7 +2326,7 @@ fn wanted_packages(manager: &PackageManager, selection: Option<&Selection>) -> D
         reachable::packages(lockfile, resolutions, options)
     } else {
         let roots = importer_roots(manager, &|_| true);
-        reachable::packages_from(lockfile, resolutions, &roots, false, options)
+        reachable::packages_from(lockfile, resolutions, &roots, Skip::WorkspaceEdges, options)
     };
     if let Some(sel) = selection {
         let unselected = importer_roots(manager, &|id| !sel.selected.is_set(id));
@@ -2334,8 +2338,13 @@ fn wanted_packages(manager: &PackageManager, selection: Option<&Selection>) -> D
                 optional_peer: true,
                 ..options
             };
-            let protected =
-                reachable::packages_from(lockfile, resolutions, &unselected, false, full);
+            let protected = reachable::packages_from(
+                lockfile,
+                resolutions,
+                &unselected,
+                Skip::WorkspaceEdges,
+                full,
+            );
             wanted.set_union(&protected);
         }
     }
@@ -2370,12 +2379,10 @@ fn push_store_entry_names(
             continue;
         }
         name.clear();
-        write!(
-            name,
+        name.push_fmt(format_args!(
             "{}",
             store_entry::fmt_store_path(store_entry::Id::from(entry_idx as u32), store, lockfile)
-        )
-        .expect("Vec<u8> write is infallible");
+        ));
         names.push(name.as_slice().into());
     }
 }
@@ -2828,7 +2835,7 @@ fn remove_dangling_bins(bin: &Dir, parent: &Dir, global: Option<(&[u8], &[u8])>)
     let mut iter = sys::iterate_dir(bin.fd());
     while let Ok(Some(entry)) = iter.next() {
         let name = entry.name.slice_u8();
-        if entry_kind(bin, name, entry.kind) != EntryKind::SymLink || !is_dangling(bin, name) {
+        if entry_kind(bin, name, entry.kind()) != EntryKind::SymLink || !is_dangling(bin, name) {
             continue;
         }
         if let Some((bin_path, global_node_modules)) = global {
@@ -2905,7 +2912,7 @@ pub(crate) fn remove_entries_missing_from(src: &Dir, dest: &Dir) {
         let mut entries = Vec::new();
         let mut iter = sys::iterate_dir(dir.fd());
         while let Some(entry) = iter.next().ok()? {
-            entries.push((entry.name.slice_u8().into(), entry.kind));
+            entries.push((entry.name.slice_u8().into(), entry.kind()));
         }
         Some(entries)
     }
@@ -3121,14 +3128,14 @@ impl OldModules {
     /// prune`.
     pub(crate) fn remove(&self) -> OldModulesRemoval {
         let done = Arc::new(WaitGroup::init());
-        handle_oom(WorkPool::go(
+        WorkPool::go(
             (self.0.clone(), Pending::new(Arc::clone(&done))),
             |(name, _pending): (Box<[u8]>, Pending<Arc<WaitGroup>>)| {
                 if let Ok(node_modules) = Dir::open(ROOT_DIR) {
                     let _ = node_modules.delete_tree(&name);
                 }
             },
-        ));
+        );
         OldModulesRemoval(done)
     }
 }

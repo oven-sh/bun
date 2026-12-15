@@ -261,7 +261,7 @@ pub fn is_module_exports_inside_parentheses(hir: &File, e: ExprId) -> bool {
 
 /// `GetAssignmentDeclarationKind`, for the kinds that only JavaScript has.
 pub fn assignment_declaration_kind(hir: &File, e: ExprId) -> JsDeclarationKind {
-    if !hir.is_js {
+    if !hir.is_js() {
         return JsDeclarationKind::None;
     }
     let (target, value) = match hir[e].kind {
@@ -1657,6 +1657,7 @@ pub struct BoundIn<S: Storage> {
     pub ran_out_of_stack: bool,
     pub extent: BindExtent,
     /// A name in front of a function's body resolves to a declaration in it: `function f(): typeof a { const a = 1; }`.
+    /// Or a local of a constructor keeps a name in a property from resolving (`property_with_invalid_initializer`).
     pub has_signature_that_names_a_local: bool,
     pub symbols: S::Symbols,
     pub scopes: S::List<Scope>,
@@ -2394,7 +2395,7 @@ impl<S: Storage> BoundIn<S> {
     /// `getExternalModuleMember` looks up. That's the text of `PropertyNameOrName()`, or `NONE` if
     /// it's neither an identifier nor a string literal.
     pub fn required_by(&self, hir: &File, pat: PatId) -> Option<(Atom, Option<Atom>)> {
-        if !hir.is_js {
+        if !hir.is_js() {
             return None;
         }
         cold_path();

@@ -1,5 +1,7 @@
 use crate::util_components::Components;
-use crate::util_components_list::{Component, DeclaredPropType, DeclaredPropTypes, PropTypeKind, UsedPropType};
+use crate::util_components_list::{
+    Component, Confidence, DeclaredPropType, DeclaredPropTypes, PropTypeKind, UsedPropType,
+};
 use crate::util_prop_types::{declared, is_in_object_prototype};
 use crate::util_used_prop_types::used;
 use bun_core::strings;
@@ -54,7 +56,8 @@ impl Rule for PropTypes {
         let nothing = DeclaredPropTypes::default();
         let mut enclosing_memo = AncestorMemo::default();
         let list = components.list();
-        let is_certain = |node| components.get(node).is_some_and(|it| components.component(it).confidence >= 2);
+        let is_certain =
+            |node| components.get(node).is_some_and(|it| components.component(it).confidence == Confidence::Certain);
         for id in list {
             let component = components.component(id);
             let used_prop_types = component.used_prop_types.as_deref().unwrap_or_default();
@@ -135,8 +138,9 @@ impl PropTypes {
         }
         // No other node that can be a component starts where the argument does.
         let forward_component = components.get(Node::Expr(argument)).map(|it| components.component(it));
-        forward_component
-            .is_some_and(|it| it.confidence >= 2 && (it.ignore_props_validation || self.must_be_validated(it)))
+        forward_component.is_some_and(|it| {
+            it.confidence == Confidence::Certain && (it.ignore_props_validation || self.must_be_validated(it))
+        })
     }
 
     fn report_undeclared_prop_types<'a>(

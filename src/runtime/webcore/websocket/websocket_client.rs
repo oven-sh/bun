@@ -119,6 +119,15 @@ impl Unmask {
     }
 }
 
+/// What the RSV1 bit of a message's first frame still covers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Compressed {
+    No,
+    /// No continuation: the message began inside a listener, and the message of that listener has ended since.
+    Frame,
+    Message,
+}
+
 /// How to close the underlying socket.
 #[derive(Clone, Copy)]
 pub(crate) enum CloseMode {
@@ -194,10 +203,7 @@ pub(crate) struct Client<const SSL: bool> {
     options: ConnectedOptions,
     pub(crate) deflate: RefCell<Option<Box<WebSocketDeflate>>>,
 
-    /// Track if current message is compressed
-    pub(crate) receiving_compressed: Cell<bool>,
-    /// Track compression state of the entire message (across fragments)
-    pub(crate) message_is_compressed: Cell<bool>,
+    compressed: Cell<Compressed>,
 
     /// `us_ssl_ctx_t` inherited from the upgrade client when it was built
     /// with a custom CA. The socket's `SSL*` references the `SSL_CTX`
@@ -241,8 +247,7 @@ impl<const SSL: bool> Client<SSL> {
         self.initial_data.take();
         self.control_frame_started.set(false);
         self.control_payload_len.set(0);
-        self.receiving_compressed.set(false);
-        self.message_is_compressed.set(false);
+        self.compressed.set(Compressed::No);
         self.deflate.replace(None);
         drop(self.secure.take());
         // A tunnel gives up its ref on `self`: callers that go on hold one of their own.
@@ -533,7 +538,7 @@ impl<const SSL: bool> Client<SSL> {
         debug_assert!(data.len() <= left_in_fragment);
 
         // Compressed fragments are always buffered: only the complete message can be inflated.
-        if self.receiving_compressed.get() {
+        if self.compressed.get() != Compressed::No {
             return self.consume_compressed(data, left_in_fragment, kind, is_final);
         }
         let frame_complete = data.len() == left_in_fragment;
@@ -542,7 +547,7 @@ impl<const SSL: bool> Client<SSL> {
             // Whole message in one read: dispatch it without copying into `receive_buffer`.
             if self.receive_buffer.borrow().readable_length() == 0 {
                 self.dispatch_data(data, kind);
-                self.message_is_compressed.set(false);
+                self.end_uncompressed_message();
                 return data.len();
             }
             if data.is_empty() {
@@ -601,9 +606,16 @@ impl<const SSL: bool> Client<SSL> {
         self.receive_buffer.replace(buf);
         self.clear_receive_buffers(false);
         if compressed {
-            self.receiving_compressed.set(false);
+            self.compressed.set(Compressed::No);
+        } else {
+            self.end_uncompressed_message();
         }
-        self.message_is_compressed.set(false);
+    }
+
+    fn end_uncompressed_message(&self) {
+        if self.compressed.get() == Compressed::Message {
+            self.compressed.set(Compressed::Frame);
+        }
     }
 
     pub(crate) fn handle_data(self: RefPtr<Self>, data: &[u8]) {
@@ -781,13 +793,14 @@ impl<const SSL: bool> Client<SSL> {
 
         // A new message records its own RSV1 bit; a continuation inherits the message's.
         match header.opcode {
-            Opcode::Text | Opcode::Binary => {
-                self.message_is_compressed.set(header.compressed);
-                self.receiving_compressed.set(header.compressed);
+            Opcode::Text | Opcode::Binary => self.compressed.set(if header.compressed {
+                Compressed::Message
+            } else {
+                Compressed::No
+            }),
+            Opcode::Continue if self.compressed.get() == Compressed::Frame => {
+                self.compressed.set(Compressed::No);
             }
-            Opcode::Continue => self
-                .receiving_compressed
-                .set(self.message_is_compressed.get()),
             _ => {}
         }
 
@@ -800,8 +813,7 @@ impl<const SSL: bool> Client<SSL> {
             let _ = self.consume(b"", 0, cursor.last_data_type, true);
 
             cursor.state = ReceiveState::NeedHeader;
-            self.receiving_compressed.set(false);
-            self.message_is_compressed.set(false);
+            self.compressed.set(Compressed::No);
 
             if cursor.data.is_empty() {
                 return Step::NeedMoreData;
@@ -838,18 +850,16 @@ impl<const SSL: bool> Client<SSL> {
         }
 
         // Multibyte length quantities are expressed in network byte order
-        cursor.body_remain = match byte_size {
-            8 => {
-                let length = u64::from_be_bytes(payload_length_frame_bytes);
-                if length > MAX_PAYLOAD_LENGTH {
-                    return self.recv_failed(ErrorCode::UnsupportedPayloadLength);
-                }
-                length as usize
-            }
-            2 => u16::from_be_bytes([payload_length_frame_bytes[0], payload_length_frame_bytes[1]])
-                as usize,
-            _ => unreachable!(),
+        let length = if byte_size == 2 {
+            let [high, low, ..] = payload_length_frame_bytes;
+            u64::from(u16::from_be_bytes([high, low]))
+        } else {
+            u64::from_be_bytes(payload_length_frame_bytes)
         };
+        if length > MAX_PAYLOAD_LENGTH {
+            return self.recv_failed(ErrorCode::UnsupportedPayloadLength);
+        }
+        cursor.body_remain = length as usize;
 
         self.payload_length_frame_len.set(0);
 
@@ -941,7 +951,7 @@ impl<const SSL: bool> Client<SSL> {
             if cursor.is_final {
                 self.dispatch_buffered_message(
                     cursor.last_data_type,
-                    self.receiving_compressed.get(),
+                    self.compressed.get() != Compressed::No,
                 );
             }
         }
@@ -1131,7 +1141,7 @@ impl<const SSL: bool> Client<SSL> {
                     // It's all ascii, we don't need to copy it an extra time.
                     latin1
                 } else {
-                    utf8_storage = bun_core::handle_oom(strings::allocate_latin1_into_utf8(latin1));
+                    utf8_storage = strings::allocate_latin1_into_utf8(latin1);
                     debug_assert_eq!(utf8_storage.len(), content_byte_len);
                     &utf8_storage
                 }
@@ -1494,8 +1504,7 @@ impl<const SSL: bool> Client<SSL> {
             deflate: RefCell::new(
                 deflate_params.map(|params| WebSocketDeflate::init(params, options.role)),
             ),
-            receiving_compressed: Cell::new(false),
-            message_is_compressed: Cell::new(false),
+            compressed: Cell::new(Compressed::No),
             secure: Cell::new(secure),
             verified_hostname: Box::from(verified_hostname),
             transport: JsCell::new(transport),

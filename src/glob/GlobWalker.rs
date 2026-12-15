@@ -22,9 +22,9 @@
 // THE SOFTWARE.
 
 use crate::matcher::{Dots, Shape};
-use bun_alloc::AllocError;
 use bun_collections::AutoBitSet;
 use bun_core::Error;
+use bun_core::UnwrapOrOom as _;
 use bun_core::define_scoped_log;
 use bun_core::env::IS_WINDOWS;
 use bun_core::strings;
@@ -86,14 +86,46 @@ pub trait AccessorDirIter {
 
 pub struct AccessorDirEntry<'a> {
     pub name: &'a [u8],
-    pub kind: bun_sys::FileKind,
-    /// For accessors with [`Accessor::ENTRY_KIND_FOLLOWS_SYMLINKS`]: the
-    /// already-resolved real path of the entry's target when the entry itself
-    /// is a symlink (its `kind` is the target's kind). `None` for
-    /// non-symlinks and for accessors that never resolve targets. Must come
-    /// from data the accessor already holds — the walker uses it for the
-    /// followed-link ancestor check without issuing any extra syscall.
-    pub symlink_target: Option<&'a [u8]>,
+    pub kind: AccessorEntryKind<'a>,
+}
+
+pub enum AccessorEntryKind<'a> {
+    File,
+    Directory {
+        /// For accessors with [`Accessor::ENTRY_KIND_FOLLOWS_SYMLINKS`]: the
+        /// already-resolved real path of the entry's target when the entry itself
+        /// is a symlink to this directory. `None` for
+        /// non-symlinks and for accessors that never resolve targets. Must come
+        /// from data the accessor already holds — the walker uses it for the
+        /// followed-link ancestor check without issuing any extra syscall.
+        symlink_target: Option<&'a [u8]>,
+    },
+    SymLink,
+    Unknown,
+    /// A device, a pipe, a socket: never matched.
+    Special,
+}
+
+impl From<bun_sys::FileKind> for AccessorEntryKind<'_> {
+    #[inline]
+    fn from(kind: bun_sys::FileKind) -> Self {
+        use bun_sys::FileKind as K;
+        match kind {
+            K::File => Self::File,
+            K::Directory => Self::Directory {
+                symlink_target: None,
+            },
+            K::SymLink => Self::SymLink,
+            K::Unknown => Self::Unknown,
+            K::BlockDevice
+            | K::CharacterDevice
+            | K::NamedPipe
+            | K::UnixDomainSocket
+            | K::Whiteout
+            | K::Door
+            | K::EventPort => Self::Special,
+        }
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -113,8 +145,7 @@ impl AccessorDirIter for SyscallDirIter {
     fn next(&mut self) -> Maybe<Option<AccessorDirEntry<'_>>> {
         Ok(self.value.next()?.map(|entry| AccessorDirEntry {
             name: entry.name.slice_u8(),
-            kind: entry.kind,
-            symlink_target: None,
+            kind: entry.kind().into(),
         }))
     }
 
@@ -217,7 +248,7 @@ pub struct GlobWalker<A: Accessor, const SENTINEL: bool> {
     pub(crate) pattern: Box<[u8]>,
 
     pub(crate) end_byte_of_basename_excluding_special_syntax: u32,
-    pub(crate) basename_excluding_special_syntax_component_idx: u32,
+    pub(crate) basename_excluding_special_syntax_component_idx: usize,
 
     pub(crate) pattern_components: Vec<Component>,
     /// `Shape::of` each component's pattern, so matching an entry doesn't parse the groups again.
@@ -365,7 +396,7 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
                 // `/Users/zackradisic/foo/bar`
                 //
                 // In that case we don't need to do any walking and can just open up the FS entry
-                if starting_component_idx as usize >= self.walker.pattern_components.len() {
+                if starting_component_idx >= self.walker.pattern_components.len() {
                     // Matched-path payload must respect SENTINEL. The open()
                     // probe always needs a NUL — use a separate `ZBox` for it so
                     // SENTINEL=false matched paths don't carry a spurious 0x00.
@@ -449,9 +480,9 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
         // or collapsible `**` runs. Multi-index sets only arise mid-traversal
         // after `**/X` boundaries and are already past any Dots.
         let active: ComponentSet = 'set: {
-            if work_item.active.count() == 1 {
-                let single: u32 =
-                    u32::try_from(work_item.active.find_first_set().unwrap()).expect("int cast");
+            if work_item.active.count() == 1
+                && let Some(single) = work_item.active.find_first_set()
+            {
                 let norm = match self.walker.skip_special_components(single, &mut dir_path) {
                     Err(e) => {
                         return Ok(Err(e));
@@ -461,7 +492,7 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
                         skipped.component_idx
                     }
                 };
-                if norm as usize >= self.walker.pattern_components.len() {
+                if norm >= self.walker.pattern_components.len() {
                     self.iter_state = IterState::GetNext;
                     return Ok(Ok(()));
                 }
@@ -486,14 +517,14 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
         // Literal-tail optimization: if the only active index is the last
         // component and it is a Literal, statat() instead of iterating.
         // Skip for multi-index masks since each index has different needs.
-        if active.count() == 1 {
-            let idx: u32 = u32::try_from(active.find_first_set().unwrap()).expect("int cast");
-            if idx as usize == self.walker.pattern_components.len().saturating_sub(1)
-                && self.walker.pattern_components[idx as usize].syntax_hint == SyntaxHint::Literal
+        if active.count() == 1
+            && let Some(idx) = active.find_first_set()
+        {
+            if idx == self.walker.pattern_components.len().saturating_sub(1)
+                && self.walker.pattern_components[idx].syntax_hint == SyntaxHint::Literal
             {
                 let pathz = ZBox::from_bytes(
-                    self.walker.pattern_components[idx as usize]
-                        .pattern_slice(&self.walker.pattern),
+                    self.walker.pattern_components[idx].pattern_slice(&self.walker.pattern),
                 );
                 let stat_result: Stat = match A::statat(fd, &pathz) {
                     Err(e_) => {
@@ -514,7 +545,7 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
                 if matches {
                     if let Some(path) = self
                         .walker
-                        .prepare_matched_path(pathz.as_bytes(), dir_path.as_bytes())?
+                        .prepare_matched_path(pathz.as_bytes(), dir_path.as_bytes())
                     {
                         self.iter_state = IterState::Matched(path);
                     } else {
@@ -543,10 +574,10 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
             // kernel filter could hide entries needed by other indices,
             // so skip it. The filter is purely an optimization;
             // matchPatternImpl still runs for correctness.
-            let filter: Option<&[u16]> = if active.count() == 1 {
-                self.compute_nt_filter(
-                    u32::try_from(active.find_first_set().unwrap()).expect("int cast"),
-                )
+            let filter: Option<&[u16]> = if active.count() == 1
+                && let Some(single) = active.find_first_set()
+            {
+                self.compute_nt_filter(single)
             } else {
                 None
             };
@@ -569,8 +600,8 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
     /// (case sensitivity, 8.3 aliases, etc). We only emit a filter when the
     /// NT match is guaranteed to be a superset of the glob match.
     #[cfg(windows)]
-    fn compute_nt_filter(&mut self, component_idx: u32) -> Option<&[u16]> {
-        let comp = &self.walker.pattern_components[component_idx as usize];
+    fn compute_nt_filter(&mut self, component_idx: usize) -> Option<&[u16]> {
+        let comp = &self.walker.pattern_components[component_idx];
         match comp.syntax_hint {
             // `*` and `**` match everything; a filter gains nothing and for `**`
             // would incorrectly hide subdirectories we need to recurse into.
@@ -609,20 +640,16 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
         'outer: loop {
             // Note: reshaped for borrowck — take/replace iter_state where needed.
             match &mut self.iter_state {
-                IterState::Matched(_) => {
-                    let IterState::Matched(path) =
-                        core::mem::replace(&mut self.iter_state, IterState::GetNext)
-                    else {
-                        unreachable!()
-                    };
+                IterState::Matched(path) => {
+                    let path = core::mem::take(path);
+                    self.iter_state = IterState::GetNext;
                     return Ok(Ok(Some(path)));
                 }
                 IterState::GetNext => {
                     // Done
-                    if self.walker.workbuf.is_empty() {
+                    let Some(mut work_item) = self.walker.workbuf.pop() else {
                         return Ok(Ok(None));
-                    }
-                    let mut work_item = self.walker.workbuf.pop().unwrap();
+                    };
                     // The workbuf is LIFO, so `followed_links_len` restores the
                     // exact followed-link ancestor chain of this work item.
                     self.walker
@@ -655,17 +682,16 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
 
                             let active: ComponentSet = {
                                 let walker = &*self.walker;
-                                if work_item.active.count() == 1 {
-                                    let single: u32 =
-                                        u32::try_from(work_item.active.find_first_set().unwrap())
-                                            .unwrap();
+                                if work_item.active.count() == 1
+                                    && let Some(single) = work_item.active.find_first_set()
+                                {
                                     let norm = match walker
                                         .skip_special_components(single, &mut symlink_full_path)
                                     {
                                         Err(e) => return Ok(Err(e)),
                                         Ok(skipped) => skipped.component_idx,
                                     };
-                                    if norm as usize >= walker.pattern_components.len() {
+                                    if norm >= walker.pattern_components.len() {
                                         self.iter_state = IterState::GetNext;
                                         continue;
                                     }
@@ -696,7 +722,7 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
                                         {
                                             match self.walker.prepare_matched_path_symlink(
                                                 symlink_full_path_z.as_bytes(),
-                                            )? {
+                                            ) {
                                                 Some(p) => return Ok(Ok(Some(p))),
                                                 None => continue 'outer,
                                             }
@@ -711,7 +737,7 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
                                 if self.walker.eval_file(&active, entry_name) {
                                     match self.walker.prepare_matched_path_symlink(
                                         symlink_full_path_z.as_bytes(),
-                                    )? {
+                                    ) {
                                         Some(p) => return Ok(Ok(Some(p))),
                                         None => continue,
                                     }
@@ -764,7 +790,7 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
                             if add_dir && !self.walker.only_files {
                                 match self
                                     .walker
-                                    .prepare_matched_path_symlink(symlink_full_path_z.as_bytes())?
+                                    .prepare_matched_path_symlink(symlink_full_path_z.as_bytes())
                                 {
                                     Some(p) => return Ok(Ok(Some(p))),
                                     None => continue,
@@ -797,26 +823,26 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
                         bstr::BStr::new(entry_name)
                     );
 
-                    let active = dir.active.clone().expect("OOM: ComponentSet::clone");
+                    let active = dir.active.clone().unwrap_or_oom();
                     match entry.kind {
-                        bun_sys::FileKind::File => {
+                        AccessorEntryKind::File => {
                             if self.walker.eval_file(&active, entry_name) {
-                                match self.walker.prepare_matched_path(entry_name, dir_path())? {
+                                match self.walker.prepare_matched_path(entry_name, dir_path()) {
                                     Some(prepared) => return Ok(Ok(Some(prepared))),
                                     None => continue,
                                 }
                             }
                             continue;
                         }
-                        bun_sys::FileKind::Directory => {
+                        AccessorEntryKind::Directory { symlink_target } => {
                             let DirMatch { child, add_dir } =
                                 self.walker.eval_dir(&active, entry_name);
                             if child.count() != 0 {
                                 let mut followed_link: Option<FollowedLink> = None;
-                                if self.walker.should_descend_resolved_dir(
-                                    entry.symlink_target,
-                                    &mut followed_link,
-                                ) {
+                                if self
+                                    .walker
+                                    .should_descend_resolved_dir(symlink_target, &mut followed_link)
+                                {
                                     let subdir_entry_name =
                                         self.walker.join(dir_path(), entry_name);
                                     self.walker.push_work_item(
@@ -830,7 +856,7 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
                                 }
                             }
                             if add_dir && !self.walker.only_files {
-                                match self.walker.prepare_matched_path(entry_name, dir_path())? {
+                                match self.walker.prepare_matched_path(entry_name, dir_path()) {
                                     Some(prepared_path) => {
                                         return Ok(Ok(Some(prepared_path)));
                                     }
@@ -839,7 +865,7 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
                             }
                             continue;
                         }
-                        bun_sys::FileKind::SymLink => {
+                        AccessorEntryKind::SymLink => {
                             // Follow the link when follow_symlinks is enabled, or
                             // when the pattern names this segment literally. The
                             // followSymlinks option governs wildcard traversal,
@@ -848,7 +874,7 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
                             {
                                 self.walker
                                     .eval_impl(&active, entry_name)
-                                    .then(|| active.clone().expect("OOM"))
+                                    .then(|| active.clone().unwrap_or_oom())
                             } else {
                                 let subset = self.walker.eval_literal_subset(&active, entry_name);
                                 (subset.count() != 0).then_some(subset)
@@ -859,7 +885,7 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
                                     dir_path(),
                                     entry_name,
                                     follow_active,
-                                )?;
+                                );
                                 continue;
                             }
 
@@ -868,7 +894,7 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
                             }
 
                             if self.walker.eval_file(&active, entry_name) {
-                                match self.walker.prepare_matched_path(entry_name, dir_path())? {
+                                match self.walker.prepare_matched_path(entry_name, dir_path()) {
                                     Some(prepared_path) => {
                                         return Ok(Ok(Some(prepared_path)));
                                     }
@@ -877,7 +903,7 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
                             }
                             continue;
                         }
-                        bun_sys::FileKind::Unknown => {
+                        AccessorEntryKind::Unknown => {
                             if !self.walker.eval_impl(&active, entry_name) {
                                 continue;
                             }
@@ -895,7 +921,7 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
                                     if self.walker.eval_file(&active, entry_name) {
                                         match self
                                             .walker
-                                            .prepare_matched_path(entry_name, dir_path())?
+                                            .prepare_matched_path(entry_name, dir_path())
                                         {
                                             Some(prepared) => {
                                                 return Ok(Ok(Some(prepared)));
@@ -924,7 +950,7 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
                                     if add_dir && !self.walker.only_files {
                                         match self
                                             .walker
-                                            .prepare_matched_path(entry_name, dir_path())?
+                                            .prepare_matched_path(entry_name, dir_path())
                                         {
                                             Some(prepared_path) => {
                                                 return Ok(Ok(Some(prepared_path)));
@@ -936,7 +962,7 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
                                 bun_sys::FileKind::SymLink => {
                                     let follow_active: Option<ComponentSet> =
                                         if self.walker.follow_symlinks {
-                                            Some(active.clone().expect("OOM"))
+                                            Some(active.clone().unwrap_or_oom())
                                         } else {
                                             let subset = self
                                                 .walker
@@ -948,12 +974,12 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
                                             dir_path(),
                                             entry_name,
                                             follow_active,
-                                        )?;
+                                        );
                                     } else if !self.walker.only_files {
                                         if self.walker.eval_file(&active, entry_name) {
                                             match self
                                                 .walker
-                                                .prepare_matched_path(entry_name, dir_path())?
+                                                .prepare_matched_path(entry_name, dir_path())
                                             {
                                                 Some(prepared_path) => {
                                                     return Ok(Ok(Some(prepared_path)));
@@ -967,7 +993,7 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
                             }
                             continue;
                         }
-                        _ => continue,
+                        AccessorEntryKind::Special => continue,
                     }
                 }
             }
@@ -998,7 +1024,7 @@ enum FollowedLink {
     /// `(st_dev, st_ino)` of the followed target (Symlink work-item arm).
     Target(Stat),
     /// Accessor-cached real path of the followed target
-    /// ([`AccessorDirEntry::symlink_target`]).
+    /// ([`AccessorEntryKind::Directory`]).
     RealPath(Box<[u8]>),
 }
 
@@ -1064,7 +1090,7 @@ impl<A: Accessor> WorkItem<A> {
 
 struct Skipped {
     /// The component to go on at.
-    component_idx: u32,
+    component_idx: usize,
     had_dot_dot: bool,
 }
 
@@ -1146,7 +1172,7 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
         pattern: &[u8],
         options: Options,
         ignore_filter_fn: Option<IgnoreFilterFn>,
-    ) -> Result<Maybe<Self>, Error> {
+    ) -> Maybe<Self> {
         // `bun_paths::fs::FileSystem` (singleton holds only the cwd string; the
         // DirEntry cache stays in `bun_resolver`).
         Self::init_with_cwd(
@@ -1185,7 +1211,7 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
         cwd: &[u8],
         options: Options,
         ignore_filter_fn: Option<IgnoreFilterFn>,
-    ) -> Result<Maybe<Self>, Error> {
+    ) -> Maybe<Self> {
         log!("initWithCwd(cwd={})", bstr::BStr::new(cwd));
         let mut this = Self {
             cwd: Box::from(cwd),
@@ -1212,7 +1238,7 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
             &this.pattern,
             &mut this.end_byte_of_basename_excluding_special_syntax,
             &mut this.basename_excluding_special_syntax_component_idx,
-        )?;
+        );
         for (index, component) in this.pattern_components.iter_mut().enumerate() {
             component.index = index as u32;
             this.component_shapes
@@ -1225,7 +1251,7 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
             this.debug_pattern_components();
         }
 
-        Ok(Ok(this))
+        Ok(this)
     }
 
     pub fn walk(&mut self) -> Result<Maybe<()>, Error> {
@@ -1252,10 +1278,10 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
         Ok(Ok(()))
     }
 
-    fn collapse_dots(&self, idx: u32, dir_path: &mut Path) -> Maybe<Skipped> {
+    fn collapse_dots(&self, idx: usize, dir_path: &mut Path) -> Maybe<Skipped> {
         let mut component_idx = idx;
         let mut had_dot_dot = false;
-        while let Some(component) = self.pattern_components.get(component_idx as usize) {
+        while let Some(component) = self.pattern_components.get(component_idx) {
             let dots: &[u8] = match component.syntax_hint {
                 SyntaxHint::Dot => b"/.",
                 SyntaxHint::DotBack => {
@@ -1281,20 +1307,19 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
     }
 
     // NOTE you must check that the pattern at `idx` has `syntax_hint == .Double` first
-    fn collapse_successive_double_wildcards(&self, idx: u32) -> u32 {
+    fn collapse_successive_double_wildcards(&self, idx: usize) -> usize {
         let mut component_idx = idx;
         // Collapse successive double wildcards
-        while ((component_idx + 1) as usize) < self.pattern_components.len()
-            && self.pattern_components[(component_idx + 1) as usize].syntax_hint
-                == SyntaxHint::Double
+        while component_idx + 1 < self.pattern_components.len()
+            && self.pattern_components[component_idx + 1].syntax_hint == SyntaxHint::Double
         {
             component_idx += 1;
         }
         component_idx
     }
 
-    fn skip_special_components(&self, work_item_idx: u32, dir_path: &mut Path) -> Maybe<Skipped> {
-        let hint_at = |idx: u32| Some(self.pattern_components.get(idx as usize)?.syntax_hint);
+    fn skip_special_components(&self, work_item_idx: usize, dir_path: &mut Path) -> Maybe<Skipped> {
+        let hint_at = |idx: usize| Some(self.pattern_components.get(idx)?.syntax_hint);
 
         // Skip `.` and `..` while also appending them to `dir_path`
         let mut skipped = match hint_at(work_item_idx) {
@@ -1321,9 +1346,9 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
         pattern: &Component,
         next_pattern: Option<&Component>,
         entry_name: &[u8],
-        component_idx: u32,
+        component_idx: usize,
         add: &mut bool,
-    ) -> Option<u32> {
+    ) -> Option<usize> {
         if (self.is_ignored)(entry_name) {
             return None;
         }
@@ -1344,7 +1369,7 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
                 // component, it should match and propagate the
                 // double wildcard recursion to the directory's
                 // children
-                if (component_idx + 1) as usize == self.pattern_components.len() - 1 {
+                if component_idx + 1 == self.pattern_components.len() - 1 {
                     *add = true;
                     // Matched via the explicit next segment; don't keep the
                     // wildcard recursion alive through a hidden directory.
@@ -1401,7 +1426,7 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
     fn match_pattern_file(
         &self,
         entry_name: &[u8],
-        component_idx: u32,
+        component_idx: usize,
         pattern: &Component,
         next_pattern: Option<&Component>,
     ) -> bool {
@@ -1412,7 +1437,7 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
         // Handle case b)
         if let Some(next_pattern) = next_pattern {
             return pattern.syntax_hint == SyntaxHint::Double
-                && (component_idx + 1) as usize == self.pattern_components.len().saturating_sub(1)
+                && component_idx + 1 == self.pattern_components.len().saturating_sub(1)
                 && next_pattern.syntax_hint != SyntaxHint::Double
                 && self.match_pattern_impl(next_pattern, entry_name);
         }
@@ -1459,13 +1484,12 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
 
     /// Create an empty ComponentSet sized for this pattern.
     fn make_set(&self) -> ComponentSet {
-        ComponentSet::init_empty(self.pattern_components.len())
-            .expect("OOM: ComponentSet::init_empty")
+        ComponentSet::init_empty(self.pattern_components.len()).unwrap_or_oom()
     }
 
-    fn single_set(&self, idx: u32) -> ComponentSet {
+    fn single_set(&self, idx: usize) -> ComponentSet {
         let mut s = self.make_set();
-        s.set(idx as usize);
+        s.set(idx);
         s
     }
 
@@ -1474,30 +1498,21 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
         let mut child = self.make_set();
         let mut add_dir = false;
         let comps = &self.pattern_components;
-        let len: u32 = u32::try_from(comps.len()).expect("int cast");
         let hidden = !self.dot && Self::starts_with_dot(entry_name);
         let mut it = active.iterator::<true, true>();
-        while let Some(i) = it.next() {
-            let idx: u32 = u32::try_from(i).expect("int cast");
-            let pattern = &comps[idx as usize];
-            let next_pattern = if idx + 1 < len {
-                Some(&comps[(idx + 1) as usize])
-            } else {
-                None
-            };
+        while let Some(idx) = it.next() {
+            let pattern = &comps[idx];
+            let next_pattern = comps.get(idx + 1);
             let mut add_this = false;
             if let Some(bump) =
                 self.match_pattern_dir(pattern, next_pattern, entry_name, idx, &mut add_this)
             {
-                child.set(self.normalize_idx(idx + bump) as usize);
+                child.set(self.normalize_idx(idx + bump));
                 // At `**/X` boundaries, keep the outer `**` alive unless
                 // idx+2 is itself `**` (whose recursion already covers it)
                 // or the entry is hidden (a `**` must not traverse dotdirs).
-                if bump == 2
-                    && !hidden
-                    && comps[(idx + 2) as usize].syntax_hint != SyntaxHint::Double
-                {
-                    child.set(idx as usize);
+                if bump == 2 && !hidden && comps[idx + 2].syntax_hint != SyntaxHint::Double {
+                    child.set(idx);
                 }
             }
             add_dir |= add_this;
@@ -1507,16 +1522,10 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
 
     fn eval_file(&self, active: &ComponentSet, entry_name: &[u8]) -> bool {
         let comps = &self.pattern_components;
-        let len: u32 = u32::try_from(comps.len()).expect("int cast");
         let mut it = active.iterator::<true, true>();
-        while let Some(i) = it.next() {
-            let idx: u32 = u32::try_from(i).expect("int cast");
-            let pattern = &comps[idx as usize];
-            let next_pattern = if idx + 1 < len {
-                Some(&comps[(idx + 1) as usize])
-            } else {
-                None
-            };
+        while let Some(idx) = it.next() {
+            let pattern = &comps[idx];
+            let next_pattern = comps.get(idx + 1);
             if self.match_pattern_file(entry_name, idx, pattern, next_pattern) {
                 return true;
             }
@@ -1570,42 +1579,35 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
     }
 
     #[inline]
-    fn normalize_idx(&self, idx: u32) -> u32 {
-        if (idx as usize) < self.pattern_components.len()
-            && self.pattern_components[idx as usize].syntax_hint == SyntaxHint::Double
+    fn normalize_idx(&self, idx: usize) -> usize {
+        if idx < self.pattern_components.len()
+            && self.pattern_components[idx].syntax_hint == SyntaxHint::Double
         {
             return self.collapse_successive_double_wildcards(idx);
         }
         idx
     }
 
-    fn prepare_matched_path_symlink(
-        &mut self,
-        symlink_full_path: &[u8],
-    ) -> Result<Option<MatchedPath>, AllocError> {
+    fn prepare_matched_path_symlink(&mut self, symlink_full_path: &[u8]) -> Option<MatchedPath> {
         // PERF: two lookups here (contains_key + insert); profile if hot.
         if self.matched_paths.contains_key(symlink_full_path) {
             log!(
                 "(dupe) prepared match: {}",
                 bstr::BStr::new(symlink_full_path)
             );
-            return Ok(None);
+            return None;
         }
         if !SENTINEL {
             let slice: Box<[u8]> = Box::from(symlink_full_path);
             self.matched_paths.insert(&slice, ());
-            return Ok(Some(slice));
+            return Some(slice);
         }
         let slicez = dupe_z(symlink_full_path);
         self.matched_paths.insert(&slicez, ());
-        Ok(Some(slicez))
+        Some(slicez)
     }
 
-    fn prepare_matched_path(
-        &mut self,
-        entry_name: &[u8],
-        dir_name: &[u8],
-    ) -> Result<Option<MatchedPath>, AllocError> {
+    fn prepare_matched_path(&mut self, entry_name: &[u8], dir_name: &[u8]) -> Option<MatchedPath> {
         let name_matched_path = self.join(dir_name, entry_name);
         // PERF: two lookups here (contains_key + insert); profile if hot.
         if self.matched_paths.contains_key(&name_matched_path) {
@@ -1613,12 +1615,12 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
                 "(dupe) prepared match: {}",
                 bstr::BStr::new(&name_matched_path)
             );
-            return Ok(None);
+            return None;
         }
         self.matched_paths.insert(&name_matched_path, ());
         // if SENTINEL { return name[0..name.len()-1 :0]; }
         log!("prepared match: {}", bstr::BStr::new(&name_matched_path));
-        Ok(Some(name_matched_path))
+        Some(name_matched_path)
     }
 
     #[inline]
@@ -1635,12 +1637,7 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
         dupe_matched::<SENTINEL>(&path)
     }
 
-    fn push_symlink_work_item(
-        &mut self,
-        dir_path: &[u8],
-        entry_name: &[u8],
-        active: ComponentSet,
-    ) -> Result<(), AllocError> {
+    fn push_symlink_work_item(&mut self, dir_path: &[u8], entry_name: &[u8], active: ComponentSet) {
         let subdir_entry_name = self.join(dir_path, entry_name);
         let joined = work_item_logical_path(&subdir_entry_name);
         let entry_start: u32 =
@@ -1653,7 +1650,6 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
             ),
             None,
         );
-        Ok(())
     }
 
     /// Single push site: snapshots the followed-link ancestor chain (and the
@@ -1720,7 +1716,7 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
 
     #[inline]
     fn starts_with_dot(filepath: &[u8]) -> bool {
-        !filepath.is_empty() && filepath[0] == b'.'
+        filepath.first() == Some(&b'.')
     }
 
     const SYNTAX_TOKENS: &'static [u8] = b"*[{?!";
@@ -1825,8 +1821,8 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
         pattern_components: &mut Vec<Component>,
         pattern: &[u8],
         end_byte_of_basename_excluding_special_syntax: &mut u32,
-        basename_excluding_special_syntax_component_idx: &mut u32,
-    ) -> Result<(), AllocError> {
+        basename_excluding_special_syntax_component_idx: &mut usize,
+    ) {
         let mut start_byte: u32 = 0;
         let pattern_len: u32 = u32::try_from(pattern.len()).expect("int cast");
 
@@ -1847,8 +1843,7 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
                 if let Some(component) = Self::make_component(pattern, start_byte, end_byte) {
                     saw_special = saw_special || component.syntax_hint.is_special_syntax();
                     if !saw_special {
-                        *basename_excluding_special_syntax_component_idx =
-                            u32::try_from(pattern_components.len()).expect("int cast");
+                        *basename_excluding_special_syntax_component_idx = pattern_components.len();
                         *end_byte_of_basename_excluding_special_syntax =
                             (i + width).min(pattern_len);
                     }
@@ -1869,25 +1864,17 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
         debug_assert!(i == 0 || i as usize == pattern.len());
         i = i.saturating_sub(1);
 
-        if let Some(component) = Self::make_component(
-            pattern,
-            start_byte,
-            u32::try_from(pattern.len()).expect("int cast"),
-        ) {
+        if let Some(component) = Self::make_component(pattern, start_byte, pattern_len) {
             saw_special = saw_special || component.syntax_hint.is_special_syntax();
             if !saw_special {
-                *basename_excluding_special_syntax_component_idx =
-                    u32::try_from(pattern_components.len()).expect("int cast");
+                *basename_excluding_special_syntax_component_idx = pattern_components.len();
                 *end_byte_of_basename_excluding_special_syntax = (i + width).min(pattern_len);
             }
             pattern_components.push(component);
         } else if !saw_special {
-            *basename_excluding_special_syntax_component_idx =
-                u32::try_from(pattern_components.len()).expect("int cast");
+            *basename_excluding_special_syntax_component_idx = pattern_components.len();
             *end_byte_of_basename_excluding_special_syntax = (i + width).min(pattern_len);
         }
-
-        Ok(())
     }
 }
 
@@ -1903,12 +1890,7 @@ impl<A: Accessor, const SENTINEL: bool> Drop for GlobWalker<A, SENTINEL> {
 // ─────────────────────────────────────────────────────────────────────────────
 
 pub(crate) fn match_wildcard_filepath(glob: &[u8], path: &[u8]) -> bool {
-    let needle = &glob[1..];
-    let needle_len: u32 = u32::try_from(needle.len()).expect("int cast");
-    if path.len() < needle_len as usize {
-        return false;
-    }
-    needle == &path[path.len() - needle_len as usize..]
+    path.ends_with(&glob[1..])
 }
 
 pub(crate) fn match_wildcard_literal(literal: &[u8], path: &[u8]) -> bool {

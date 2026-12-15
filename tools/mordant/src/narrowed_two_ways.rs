@@ -5,13 +5,14 @@ use clippy_utils::res::MaybeResPath;
 use clippy_utils::source::snippet;
 use rustc_hir::def::{DefKind, Res};
 use rustc_hir::def_id::DefId;
-use rustc_hir::{BinOpKind, Expr, ExprKind, HirId, Pat, PatKind, UnOp};
+use rustc_hir::{BinOpKind, Expr, ExprKind, HirId, UnOp};
 use rustc_lint::{LateContext, LateLintPass};
 use rustc_middle::ty::{self, Ty};
 use rustc_span::{Span, Symbol, sym};
 
 use crate::adt_facts::has_fixed_repr;
 use crate::baseline::emit_with_note;
+use crate::bound_checked_only_in_debug::has_range_pat;
 use crate::hir_shapes::{Callee, callee_of, enclosing_fn};
 use crate::int_facts::{IntLayout, int_layout, lossy};
 
@@ -114,12 +115,6 @@ fn place_of<'tcx>(
             Some((Place::Local(local), layout, ty, shown))
         }
     }
-}
-
-fn has_range_pat(pat: &Pat<'_>) -> bool {
-    let mut found = false;
-    pat.walk_always(|p| found |= matches!(p.kind, PatKind::Range(..)));
-    found
 }
 
 /// `T::try_from(x)` / `x.try_into()`: the operand and the `T` it is checked

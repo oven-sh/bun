@@ -43,9 +43,12 @@ struct StoreCandidate {
 }
 
 impl StoreCandidate {
-    fn source(&self) -> ClassMemberSource {
+    fn source(&self, names_defined_on_prototype: &FxHashSet<Atom>) -> ClassMemberSource {
         match self.place {
-            StorePlace::Instance => ClassMemberSource::ThisStore(self.store),
+            StorePlace::Instance => ClassMemberSource::ThisStore {
+                store: self.store,
+                may_be_defined_above: names_defined_on_prototype.contains(&self.name),
+            },
             StorePlace::Prototype => ClassMemberSource::PrototypeStore(self.store),
             StorePlace::Class => ClassMemberSource::StaticStore(self.store),
         }
@@ -253,7 +256,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         let is_constructor = members.iter().any(|member| {
             matches!(
                 member.source,
-                ClassMemberSource::ThisStore(_) | ClassMemberSource::PrototypeStore(_)
+                ClassMemberSource::ThisStore { .. } | ClassMemberSource::PrototypeStore(_)
             )
         });
         if !is_constructor && stores_like_constructor {
@@ -318,7 +321,6 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                 types,
                 side: ClassSide::Instance,
                 is_optional: flags.contains(Flags::OPTIONAL),
-                may_be_defined_above: false,
                 form: MemberForm::default(),
             });
         }
@@ -415,7 +417,6 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             types,
             side,
             is_optional,
-            may_be_defined_above: false,
             form: MemberForm::default(),
         })
     }
@@ -508,7 +509,10 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             {
                 let place = only_declared.get_mut(&name).and_then(Vec::pop);
                 if let Some(member) = place.map(|place| &mut members[place]) {
-                    member.source = candidate.source();
+                    member.source = ClassMemberSource::ThisStore {
+                        store: candidate.store,
+                        may_be_defined_above: false,
+                    };
                     member.is_optional = !in_every_construction.contains(&candidate.name);
                     member.is_made_at_birth = made_at_birth.contains(&candidate.name);
                     continue;
@@ -540,14 +544,12 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             members.push(ClassMember {
                 name,
                 kind: candidate.kind,
-                source: candidate.source(),
+                source: candidate.source(&names_defined_on_prototype),
                 types: PositionTypes::unwritten(checked),
                 side,
                 is_optional: !is_always_stored,
                 is_made_at_birth: candidate.place == StorePlace::Instance
                     && made_at_birth.contains(&candidate.name),
-                may_be_defined_above: candidate.place == StorePlace::Instance
-                    && names_defined_on_prototype.contains(&candidate.name),
                 form: match candidate.place {
                     StorePlace::Instance => forms.get(&candidate.name).copied().unwrap_or_default(),
                     StorePlace::Prototype | StorePlace::Class => candidate.defined,

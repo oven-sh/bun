@@ -30,10 +30,12 @@ use crate::resolvers::folder_resolver::is_whole_file_system;
 use bstr::BStr;
 use bun_alloc::AllocError;
 use bun_collections::linear_fifo::DynamicBuffer;
+use bun_collections::zig_hash_map::MapEntry;
 use bun_collections::{
     ArrayHashMap, DynamicBitSet, DynamicBitSetList, HashMap, LinearFifo, StringArrayHashMap,
     index_sort,
 };
+use bun_core::fmt::PushFmt as _;
 use bun_core::{Global, Output, fast_random, fmt as bun_fmt};
 use bun_paths::{self as paths, Path};
 use bun_semver as semver;
@@ -182,15 +184,16 @@ impl<'a, 'b> Wait<'a, 'b> {
 }
 
 /// Grants `node_modules/.bun/node_modules/<dep_name>` to the first dependency that asks for it.
+#[must_use]
 fn claim_hidden_hoist(
     manager: &PackageManager,
     hidden_hoisted: &mut StringArrayHashMap<()>,
     dep_name: &[u8],
-) -> Result<bool, AllocError> {
-    Ok(manager.options.hoist
+) -> bool {
+    manager.options.hoist
         && (manager.options.hoist_pattern.as_ref())
             .is_none_or(|hoist_pattern| hoist_pattern.is_match(dep_name))
-        && !hidden_hoisted.get_or_put(dep_name)?.found_existing)
+        && hidden_hoisted.insert(dep_name, ()).is_none()
 }
 
 /// Every `(peer edge, package)` pair the isolated store wires, one per peer context of the owner.
@@ -333,17 +336,15 @@ pub fn store_folders(
         };
         let holder_res = &pkg_resolutions[store.ids(holder).pkg_id as usize];
         let mut entry_dir: Vec<u8> = Vec::new();
-        match holder_res.tag {
-            ResolutionTag::Root => {}
-            ResolutionTag::Workspace => {
-                entry_dir.extend_from_slice(lockfile.str(holder_res.workspace()));
+        match holder_res.kind() {
+            ResolutionKind::Root => {}
+            ResolutionKind::Workspace(workspace) => {
+                entry_dir.extend_from_slice(lockfile.str(workspace));
             }
-            _ => write!(
-                entry_dir,
+            _ => entry_dir.push_fmt(format_args!(
                 "node_modules/.bun/{}",
                 store::entry::fmt_store_path(holder, &store, lockfile),
-            )
-            .expect("formatting into a Vec is infallible"),
+            )),
         }
         folders.push(StoreFolder {
             dep_id,
@@ -491,11 +492,7 @@ fn build_store(
     let dependencies = &lockfile.buffers.dependencies[..];
     let string_buf = &lockfile.buffers.string_bytes[..];
 
-    let peer_range_cache = lockfile::bun_lock::PeerRangeCache::default();
-    let peer_ranges = lockfile::bun_lock::PeerRanges {
-        cache: &peer_range_cache,
-        lockfile,
-    };
+    let mut peer_ranges = lockfile::bun_lock::PeerRanges::new(lockfile);
 
     let peer_ctx = store::node::TransitivePeerOrderedArraySetCtx {
         string_buf,
@@ -539,7 +536,7 @@ fn build_store(
     let mut peer_name_idx: ArrayHashMap<PackageNameHash, ()> = ArrayHashMap::default();
     for dep in dependencies {
         if dep.behavior.is_peer() {
-            peer_name_idx.put(dep.name_hash, ())?;
+            peer_name_idx.put(dep.name_hash, ());
         }
     }
     let peer_name_count: u32 = u32::try_from(peer_name_idx.count()).expect("int cast");
@@ -572,8 +569,8 @@ fn build_store(
         let mut own_peers =
             DynamicBitSetList::init_empty(lockfile.packages.len(), peer_name_count)?;
         let mut provides = DynamicBitSetList::init_empty(lockfile.packages.len(), peer_name_count)?;
-        for pkg_idx in 0..lockfile.packages.len() {
-            let pkg_id: PackageID = u32::try_from(pkg_idx).expect("int cast");
+        let pkg_count = PackageID::try_from(lockfile.packages.len()).expect("int cast");
+        for pkg_id in 0..pkg_count {
             let deps = pkg_dependency_slices[pkg_id as usize];
             for dep_id in deps.begin()..deps.end() {
                 let dep = &dependencies[dep_id as usize];
@@ -604,8 +601,7 @@ fn build_store(
         let mut changed = true;
         while changed {
             changed = false;
-            for pkg_idx in 0..lockfile.packages.len() {
-                let pkg_id: PackageID = u32::try_from(pkg_idx).expect("int cast");
+            for pkg_id in 0..pkg_count {
                 let deps = pkg_dependency_slices[pkg_id as usize];
 
                 scratch.copy_from(&own_peers.at(pkg_id));
@@ -827,12 +823,12 @@ fn build_store(
                         }
                     };
 
-                let dedupe_entry = early_dedupe.get_or_put(EarlyDedupeKey {
+                let dedupe_entry = early_dedupe.entry(EarlyDedupeKey {
                     pkg_id: entry.pkg_id,
                     ctx_hash,
-                })?;
-                if dedupe_entry.found_existing {
-                    let dedupe_node_id = *dedupe_entry.value_ptr;
+                });
+                if let MapEntry::Occupied(existing) = &dedupe_entry {
+                    let dedupe_node_id = *existing.get();
 
                     let dedupe_dep_id = node_dep_ids[dedupe_node_id.get() as usize];
                     if dedupe_dep_id == invalid_dependency_id {
@@ -884,7 +880,7 @@ fn build_store(
                             }
                             // A package is never its own peer.
                             if node_pkg_ids[curr_id.get() as usize] != peer.pkg_id {
-                                node_peers[curr_id.get() as usize].insert(peer, &peer_ctx)?;
+                                node_peers[curr_id.get() as usize].insert(peer, &peer_ctx);
                             }
                             curr_id = node_parent_ids[curr_id.get() as usize];
                         }
@@ -894,7 +890,7 @@ fn build_store(
                     continue 'next_node;
                 }
 
-                *dedupe_entry.value_ptr = node_id;
+                dedupe_entry.insert(node_id);
             }
         }
 
@@ -1164,7 +1160,7 @@ fn build_store(
                     pkg_id: resolved_pkg_id,
                     auto_installed,
                 };
-                node_peers[visited_parent_id.get() as usize].insert(peer, &peer_ctx)?;
+                node_peers[visited_parent_id.get() as usize].insert(peer, &peer_ctx);
             }
 
             if !visited_parent_node_ids.is_empty() {
@@ -1186,10 +1182,7 @@ fn build_store(
         for (i, ids) in list.iter().enumerate().filter(|_| list.len() > SHORT_LIST) {
             let name_hash = dependencies[ids.dep_id as usize].name_hash;
             if peer_name_idx.contains(&name_hash) {
-                let first = first_named.get_or_put((node_id, name_hash))?;
-                if !first.found_existing {
-                    *first.value_ptr = i;
-                }
+                first_named.entry((node_id, name_hash)).or_insert(i);
             }
         }
 
@@ -1235,14 +1228,12 @@ fn build_store(
     'next_entry: while let Some(entry) = entry_queue.read_item() {
         let pkg_id = node_pkg_ids[entry.node_id.get() as usize];
 
-        let dedupe_entry = dedupe.get_or_put(pkg_id)?;
-        if !dedupe_entry.found_existing {
-            *dedupe_entry.value_ptr = Vec::new();
-        } else {
+        let dedupe_entry = dedupe.entry(pkg_id);
+        if let MapEntry::Occupied(existing) = &dedupe_entry {
             let curr_peers = &node_peers[entry.node_id.get() as usize];
             let curr_dep_id = node_dep_ids[entry.node_id.get() as usize];
 
-            for info in dedupe_entry.value_ptr.iter() {
+            for info in existing.get() {
                 if info.dep_id == invalid_dependency_id || curr_dep_id == invalid_dependency_id {
                     if info.dep_id != curr_dep_id {
                         continue;
@@ -1280,7 +1271,7 @@ fn build_store(
                                 manager,
                                 &mut hidden_hoisted,
                                 curr_dep.name.slice(string_buf),
-                            )?
+                            )
                         {
                             hidden_hoist_keys.push(item);
                         }
@@ -1297,7 +1288,7 @@ fn build_store(
                         || !dependencies[curr_dep_id as usize].behavior.is_workspace()
                     {
                         entry_dependencies[entry.entry_parent_id.get() as usize]
-                            .insert(item, &dependencies_ctx)?;
+                            .insert(item, &dependencies_ctx);
                     }
                     continue 'next_entry;
                 }
@@ -1330,12 +1321,10 @@ fn build_store(
                 hasher.update(pkg_name.slice(string_buf));
                 let pkg_res = &pkg_resolutions[peer_ids.pkg_id as usize];
                 res_fmt_buf.clear();
-                write!(
-                    &mut res_fmt_buf,
+                res_fmt_buf.push_fmt(format_args!(
                     "{}",
                     pkg_res.fmt(string_buf, bun_fmt::PathSep::Posix)
-                )
-                .expect("Vec<u8> write is infallible");
+                ));
                 hasher.update(&res_fmt_buf);
             }
             break 'peer_hash store::entry::PeerHash::from(hasher.final_());
@@ -1348,12 +1337,12 @@ fn build_store(
             && dependencies[new_entry_dep_id as usize].version.tag() == VersionTag::Workspace;
 
         let new_entry_dependencies: store::entry::Dependencies =
-            if dedupe_entry.found_existing && new_entry_is_workspace {
+            if matches!(dedupe_entry, MapEntry::Occupied(_)) && new_entry_is_workspace {
                 store::entry::Dependencies::default()
             } else {
                 store::entry::Dependencies::init_capacity(
                     node_nodes[entry.node_id.get() as usize].len(),
-                )?
+                )
             };
 
         // never hoisted, so it must not claim the hoist slots for its name below
@@ -1367,7 +1356,7 @@ fn build_store(
                 manager,
                 &mut hidden_hoisted,
                 lockfile.str(&dependencies[new_entry_dep_id as usize].name),
-            )?;
+            );
 
         let new_entry_id: store::entry::Id =
             store::entry::Id::from(u32::try_from(store_entries.len()).expect("int cast"));
@@ -1392,23 +1381,23 @@ fn build_store(
                 dep_id: new_entry_dep_id,
             };
             let entry_dependencies = store_entries.items_dependencies_mut();
-            entry_dependencies[entry_parent_id as usize].insert(item, &dependencies_ctx)?;
+            entry_dependencies[entry_parent_id as usize].insert(item, &dependencies_ctx);
 
             let dep_name = new_entry_dep.name.slice(string_buf);
             if entry.entry_parent_id == store::entry::Id::ROOT {
                 // make sure direct dependencies are not replaced
-                public_hoisted.put(dep_name, ())?;
+                public_hoisted.put(dep_name, ());
             } else if !new_entry_nested_folder
                 && (manager.options.public_hoist_pattern.as_ref())
                     .is_some_and(|pattern| pattern.is_match(dep_name))
-                && !public_hoisted.get_or_put(dep_name)?.found_existing
+                && public_hoisted.insert(dep_name, ()).is_none()
             {
                 // transitive dependencies (also direct dependencies of workspaces!)
-                entry_dependencies[0].insert(item, &dependencies_ctx)?;
+                entry_dependencies[0].insert(item, &dependencies_ctx);
             }
         }
 
-        dedupe_entry.value_ptr.push(DedupeInfo {
+        dedupe_entry.or_default().push(DedupeInfo {
             entry_id: new_entry_id,
             dep_id: new_entry_dep_id,
             peers: node_peers[entry.node_id.get() as usize].clone(),
@@ -1547,13 +1536,13 @@ fn move_entries_aside(from: &mut Path, to: &mut Path, keep_links: bool, log_leve
         if !is_a_linkers(name) || name == to.basename() {
             continue;
         }
-        if keep_links && entry.kind == sys::EntryKind::SymLink {
+        if keep_links && entry.kind() == sys::EntryKind::SymLink {
             continue;
         }
 
         let mut from = from.push_scoped(name);
         let mut to = to.push_scoped(name);
-        let is_scope = entry.kind == sys::EntryKind::Directory && name[0] == b'@';
+        let is_scope = entry.kind() == sys::EntryKind::Directory && name[0] == b'@';
         // A scope that is too long to open falls through, so that the failure is reported.
         if is_scope && from.len() < paths::MAX_PATH_BYTES {
             move_entries_aside(&mut from, &mut to, keep_links, log_level);
@@ -1627,10 +1616,10 @@ fn check_link_entries(manager: &mut PackageManager, lockfile: &Lockfile, store: 
     for &node_id in store.entries.items_node_id() {
         let pkg_id = node_pkg_ids[node_id.get() as usize];
         let pkg_res = &pkg_resolutions[pkg_id as usize];
-        if pkg_res.tag != ResolutionTag::Symlink {
+        let ResolutionKind::Symlink(symlink) = pkg_res.kind() else {
             continue;
-        }
-        let target = pkg_res.symlink().slice(string_buf);
+        };
+        let target = symlink.slice(string_buf);
         let name = BStr::new(pkg_names[pkg_id as usize].slice(string_buf));
         let base_len = if !crate::dependency::is_link_path(target) {
             crate::package_manager_real::directories::global_link_dir_path(manager).len() + 1
@@ -1746,7 +1735,7 @@ pub(crate) fn install_isolated_packages(
                 ArrayHashMap::default();
             for (name, &name_hash) in pkg_names.iter().zip(pkgs.items_name_hash()) {
                 if name.slice(string_buf).starts_with(b"@types/") {
-                    types_pkg_name_hashes.put(name_hash, ())?;
+                    types_pkg_name_hashes.put(name_hash, ());
                 }
             }
 
@@ -1865,14 +1854,11 @@ pub(crate) fn install_isolated_packages(
                 let mut work: Vec<WorkFrame> = Vec::new();
 
                 let mut index_counter: u32 = 0;
-                for root in 0..n as usize {
-                    if tarjan_index[root] != u32::MAX {
+                for root in 0..n {
+                    if tarjan_index[root as usize] != u32::MAX {
                         continue;
                     }
-                    work.push(WorkFrame {
-                        v: u32::try_from(root).expect("int cast"),
-                        child: 0,
-                    });
+                    work.push(WorkFrame { v: root, child: 0 });
                     while !work.is_empty() {
                         let frame_idx = work.len() - 1;
                         let v = work[frame_idx].v;
@@ -1886,17 +1872,15 @@ pub(crate) fn install_isolated_packages(
                         let deps = entry_dependencies[v as usize].slice();
                         let mut recursed = false;
                         while (work[frame_idx].child as usize) < deps.len() {
-                            let w = deps[work[frame_idx].child as usize].entry_id.get() as usize;
-                            if tarjan_index[w] == u32::MAX {
+                            let w = deps[work[frame_idx].child as usize].entry_id.get();
+                            if tarjan_index[w as usize] == u32::MAX {
                                 work[frame_idx].child += 1;
-                                work.push(WorkFrame {
-                                    v: u32::try_from(w).expect("int cast"),
-                                    child: 0,
-                                });
+                                work.push(WorkFrame { v: w, child: 0 });
                                 recursed = true;
                                 break;
-                            } else if on_stack[w] {
-                                lowlink[v as usize] = lowlink[v as usize].min(tarjan_index[w]);
+                            } else if on_stack[w as usize] {
+                                lowlink[v as usize] =
+                                    lowlink[v as usize].min(tarjan_index[w as usize]);
                             }
                             work[frame_idx].child += 1;
                         }
@@ -1909,10 +1893,9 @@ pub(crate) fn install_isolated_packages(
                             for &m in &members {
                                 on_stack[m as usize] = false;
                             }
-                            if members.len() == 1 {
+                            if let [m] = members[..] {
                                 // SCCs come in reverse topological order, so the hash of each
                                 // dependency is already final.
-                                let m = members[0];
                                 if entry_hashes[m as usize] != 0 {
                                     let mut sub = hash_entry(0x9E3779B97F4A7C15, m);
                                     let mut poisoned = false;
@@ -2091,10 +2074,8 @@ pub(crate) fn install_isolated_packages(
         let entry_nested_folder = entries.items_nested_folder();
 
         // The columns sliced here are never mutated through `installer.lockfile`.
-        let lockfile_ptr: *mut Lockfile = lockfile;
-        let lockfile_ref = bun_ptr::BackRef::<Lockfile>::from(
-            core::ptr::NonNull::new(lockfile_ptr).expect("lockfile BACKREF non-null"),
-        );
+        let lockfile_ptr = core::ptr::NonNull::from(lockfile);
+        let lockfile_ref = bun_ptr::BackRef::<Lockfile>::from(lockfile_ptr);
         let lockfile_ro: &Lockfile = lockfile_ref.get();
         let string_buf = &lockfile_ro.buffers.string_bytes[..];
 
@@ -2107,9 +2088,10 @@ pub(crate) fn install_isolated_packages(
 
         let tasks_in_flight = bun_threading::WaitGroup::init();
 
-        let tasks: Box<[installer::Task]> = (0..store.entries.len())
+        let entry_count = u32::try_from(store.entries.len()).expect("int cast");
+        let tasks: Box<[installer::Task]> = (0..entry_count)
             .map(|i| installer::Task {
-                entry_id: store::entry::Id::from(u32::try_from(i).expect("int cast")),
+                entry_id: store::entry::Id::from(i),
                 // Patched below once `installer` has an address. It's never dereferenced before
                 // that.
                 installer: bun_ptr::BackRef::from(core::ptr::NonNull::dangling()),
@@ -2127,12 +2109,12 @@ pub(crate) fn install_isolated_packages(
             })
             .collect();
 
-        let installed = DynamicBitSet::init_empty(lockfile.packages.len())?;
+        let installed = DynamicBitSet::init_empty(pkgs.len())?;
         let trusted_dependencies_from_update_requests =
             manager.find_trusted_dependencies_from_update_requests();
         let manager_ptr: *mut PackageManager = manager;
         let mut installer = store::Installer {
-            lockfile: lockfile_ptr,
+            lockfile: lockfile_ptr.as_ptr(),
             manager: manager_ptr,
             installed,
             store: &store,
@@ -2203,26 +2185,23 @@ pub(crate) fn install_isolated_packages(
         }
 
         // add the pending task count upfront
-        installer
-            .manager()
-            .increment_pending_tasks(u32::try_from(store.entries.len()).expect("int cast"));
+        installer.manager().increment_pending_tasks(entry_count);
         // `link:` entries go first, because `Installer::start_link_task` must run before the tasks
         // of their dependents start.
-        let is_link = |&entry: &usize| {
-            let pkg_id = node_pkg_ids[entry_node_ids[entry].get() as usize];
+        let is_link = |&entry: &u32| {
+            let pkg_id = node_pkg_ids[entry_node_ids[entry as usize].get() as usize];
             pkg_resolutions[pkg_id as usize].tag == ResolutionTag::Symlink
         };
-        let links = (0..store.entries.len()).filter(is_link);
-        let others = (0..store.entries.len()).filter(|entry| !is_link(entry));
+        let links = (0..entry_count).filter(is_link);
+        let others = (0..entry_count).filter(|entry| !is_link(entry));
         let mut folder_name_buf = bun_paths::path_buffer_pool::get();
-        for _entry_id in links.chain(others) {
-            let entry_id = store::entry::Id::from(u32::try_from(_entry_id).expect("int cast"));
+        for entry_id in links.chain(others).map(store::entry::Id::from) {
             let store::Ids { dep_id, pkg_id } = store.ids(entry_id);
             let pkg_name = pkg_names[pkg_id as usize];
             let pkg_res: Resolution = pkg_resolutions[pkg_id as usize];
 
-            match pkg_res.tag {
-                ResolutionTag::Root => {
+            match pkg_res.kind() {
+                ResolutionKind::Root => {
                     if dep_id == invalid_dependency_id {
                         installer.set_step(entry_id, Step::SymlinkDependencies);
                         installer.start_task(entry_id);
@@ -2239,9 +2218,9 @@ pub(crate) fn install_isolated_packages(
                     installer.set_step(entry_id, Step::Done);
                     installer.on_task_complete(entry_id, CompleteState::Skipped);
                 }
-                ResolutionTag::Workspace => {
+                ResolutionKind::Workspace(_) => {
                     // if injected=true this might be false
-                    if !seen_workspace_ids.get_or_put(pkg_id)?.found_existing {
+                    if seen_workspace_ids.insert(pkg_id, ()).is_none() {
                         installer.set_step(entry_id, Step::SymlinkDependencies);
                         installer.start_task(entry_id);
                         continue;
@@ -2249,7 +2228,7 @@ pub(crate) fn install_isolated_packages(
                     installer.set_step(entry_id, Step::Done);
                     installer.on_task_complete(entry_id, CompleteState::Skipped);
                 }
-                ResolutionTag::Symlink => {
+                ResolutionKind::Symlink(_) => {
                     // Same target check as the hoisted linker's `install_from_link`.
                     match installer
                         .abs_store_path(entry_id)
@@ -2259,10 +2238,10 @@ pub(crate) fn install_isolated_packages(
                         Err(err) => installer.on_task_fail(entry_id, &TaskError::LinkPackage(err)),
                     }
                 }
-                ResolutionTag::Folder => {
+                ResolutionKind::Folder(folder) => {
                     // linked by the packages containing it (`Installer::symlink_dependencies`)
                     let nested = entry_nested_folder[entry_id.get() as usize];
-                    let folder = pkg_res.folder().slice(string_buf);
+                    let folder = folder.slice(string_buf);
                     // The resolver rejects most of these, so they come from an edited or old lockfile.
                     let refused = match nested || !lockfile_ro.is_trusted_folder_package(pkg_id) {
                         true => crate::bin::bin_target_escapes_package_dir(folder),
@@ -2308,11 +2287,11 @@ pub(crate) fn install_isolated_packages(
                     installer.start_task(entry_id);
                 }
 
-                ResolutionTag::Npm
-                | ResolutionTag::Git
-                | ResolutionTag::Github
-                | ResolutionTag::LocalTarball
-                | ResolutionTag::RemoteTarball => {
+                ResolutionKind::Npm(_)
+                | ResolutionKind::Git(_)
+                | ResolutionKind::Github(_)
+                | ResolutionKind::LocalTarball(_)
+                | ResolutionKind::RemoteTarball(_) => {
                     let patch_info = match installer.package_patch_info(pkg_id) {
                         Ok(patch_info) => patch_info,
                         Err(err) => {
@@ -2563,4 +2542,4 @@ pub(crate) fn install_isolated_packages(
 // ───────────────────────────────────────────────────────────────────────────
 
 use crate::dependency::VersionTag;
-use crate::resolution::Tag as ResolutionTag;
+use crate::resolution::{Kind as ResolutionKind, Tag as ResolutionTag};

@@ -9,6 +9,7 @@ use crate::cli::test::parallel::runner as ParallelRunner;
 use crate::cli::test::scanner::{self, Scanner};
 use crate::cli::test::timings::Timings;
 use bun_collections::BoundedArray;
+use bun_core::UnwrapOrOom as _;
 use bun_core::{self as bun, Global, Output, env_var, fmt as bun_fmt};
 use bun_core::{EncodedSlice, strings};
 use bun_core::{pretty_error, pretty_errorln};
@@ -302,7 +303,7 @@ fn add_files_below(root: &[u8], start: &[u8], end: &[u8], found: &mut Vec<Box<[u
             // Without the slash in front.
             let written = &below[1..];
             let may_match = written.starts_with(start) || start.starts_with(written);
-            match entry.kind {
+            match entry.kind() {
                 bun_sys::EntryKind::Directory
                     if name != b"node_modules"
                         && !name.starts_with(b".")
@@ -382,7 +383,7 @@ fn find_all_that_is_reached_from(
     let mut position_of = bun_collections::StringHashMap::<u32>::default();
     let mut paths = roots;
     for (position, path) in paths.iter().enumerate() {
-        let _ = position_of.put(path, position as u32);
+        position_of.put(path, position as u32);
     }
     let mut imports: Vec<Vec<u32>> = Vec::new();
     let mut sizes: Vec<u64> = Vec::new();
@@ -405,7 +406,7 @@ fn find_all_that_is_reached_from(
                 Some(&position) => position,
                 None => {
                     let position = paths.len() as u32;
-                    let _ = position_of.put(&path, position);
+                    position_of.put(&path, position);
                     paths.push(path);
                     position
                 }
@@ -438,7 +439,7 @@ fn find_all_that_is_reached_from(
                         && EXTENSIONS.iter().any(|extension| path.ends_with(extension))
                 };
                 let position = path.filter(is_code).map(|path| place(Box::from(path)));
-                let _ = resolved.put(&asked, position);
+                resolved.put(&asked, position);
                 loaded.extend(position);
             }
             let mut imported: Vec<u32> = Vec::new();
@@ -742,11 +743,11 @@ pub(crate) fn escape_xml(str_: &[u8], writer: &mut impl bun_io::Write) -> crate:
     while i < len {
         let c = str_[i];
         match c {
-            b'&' | b'<' | b'>' | b'"' | b'\'' => {
+            _ if let Some(entity) = bun_core::strings::xml_escape_entity(c) => {
                 if i > last {
                     writer.write_all(&str_[last..i])?;
                 }
-                writer.write_all(bun_core::strings::xml_escape_entity(c).unwrap())?;
+                writer.write_all(entity)?;
                 last = i + 1;
             }
             b'\t' | b'\n' | b'\r' => {
@@ -1319,16 +1320,16 @@ impl JunitReporter {
             self.begin_test_suite(file)?;
         }
         while !self.suite_stack.is_empty() {
-            self.end_test_suite(elapsed_ns)?;
+            self.end_test_suite(elapsed_ns);
         }
         self.current_file = Box::default();
         Ok(())
     }
 
     #[optimize(size)]
-    fn end_test_suite(&mut self, file_elapsed_ns: Option<u64>) -> crate::Result<()> {
+    fn end_test_suite(&mut self, file_elapsed_ns: Option<u64>) {
         if self.suite_stack.is_empty() {
-            return Ok(());
+            return;
         }
 
         self.current_depth -= 1;
@@ -1385,7 +1386,6 @@ impl JunitReporter {
         } else {
             self.total_metrics.add(&suite_info.metrics);
         }
-        Ok(())
     }
 
     /// Open/close `<testsuite>` elements so the stack matches `t.file` and
@@ -1396,10 +1396,10 @@ impl JunitReporter {
             while let Some(top) = self.suite_stack.last()
                 && let SuiteKind::Describe { .. } = top.kind
             {
-                self.end_test_suite(None)?;
+                self.end_test_suite(None);
             }
             if !self.current_file.is_empty() {
-                self.end_test_suite(None)?;
+                self.end_test_suite(None);
             }
             self.begin_test_suite(t.file)?;
         }
@@ -1427,7 +1427,7 @@ impl JunitReporter {
             .take_while(|(suite, (name, _))| strings::eql(&suite.name, name))
             .count();
         for _ in keep..open.len() {
-            self.end_test_suite(None)?;
+            self.end_test_suite(None);
         }
         for &(name, line) in &scopes[keep..] {
             self.begin_test_suite_of_kind(name, SuiteKind::Describe { line })?;
@@ -1705,7 +1705,7 @@ pub(crate) fn react_compiler_filter(
         let matches = |entry: &ReactCompilerEntry| {
             // A folder matches everything inside it.
             path.strip_prefix(&*entry.absolute)
-                .is_some_and(|rest| rest.is_empty() || rest[0] == b'/')
+                .is_some_and(|rest| matches!(rest.first(), None | Some(b'/')))
                 || bun_glob::r#match(&entry.written, &relative).matches()
                 || bun_glob::r#match(&entry.absolute, &path).matches()
         };
@@ -2151,7 +2151,7 @@ impl CommandLineReporter {
         if let Some(worker) = this.worker.get() {
             ParallelRunner::worker_emit_test_done(worker, formatted_line, report.as_ref());
         } else {
-            let _ = Output::error_writer().write_all(formatted_line);
+            Output::error_writer().write_all(formatted_line);
             if let Some(report) = &report {
                 this.with_junit(|junit| junit.record_test_case(report).expect("oom"));
             }
@@ -2470,7 +2470,7 @@ fn print_coverage_table<const COLORS: bool>(
     separator(&mut out);
 
     // A closed stderr is not a reason to fail the run.
-    let _ = Output::error_writer().write_all(&out);
+    Output::error_writer().write_all(&out);
     Output::flush();
 }
 
@@ -2601,7 +2601,7 @@ impl TestCommand {
             // print the version so you know its doing stuff if it takes a sec
             let w = Output::writer();
             let colors = Output::enable_ansi_colors_stdout();
-            let _ = bun_core::write_pretty!(
+            bun_core::write_pretty!(
                 w,
                 colors,
                 "<r><b>bun test <r><d>v{}<r>",
@@ -2609,16 +2609,16 @@ impl TestCommand {
             );
             if ctx.test_options.parallel > 0 {
                 if colors {
-                    let _ = write!(
+                    write!(
                         w,
                         " \x1b[1;2m{}\u{00d7} PARALLEL\x1b[0m",
                         ctx.test_options.parallel
                     );
                 } else {
-                    let _ = write!(w, " {}x PARALLEL", ctx.test_options.parallel);
+                    write!(w, " {}x PARALLEL", ctx.test_options.parallel);
                 }
             }
-            let _ = w.write_all(b"\n");
+            w.write_all(b"\n");
             Output::flush();
         }
 
@@ -2767,7 +2767,7 @@ impl TestCommand {
                 t.options.react_compiler = bun_ast::runtime::ReactCompilerMode::Client;
                 t.options.react_compiler_filter = Some(react_compiler_filter(
                     scope,
-                    FileSystem::instance().top_level_dir(),
+                    FileSystem::get().top_level_dir(),
                 ));
             }
             t.options.env.behavior = bun_bundler::options::EnvBehavior::LoadAllWithoutInlining;
@@ -2781,13 +2781,7 @@ impl TestCommand {
             core::sync::atomic::Ordering::Relaxed,
         );
 
-        let node_env_entry = env_loader.map.get_or_put_without_value(b"NODE_ENV")?;
-        if !node_env_entry.found_existing {
-            *node_env_entry.key_ptr = Box::<[u8]>::from(&**node_env_entry.key_ptr);
-            *node_env_entry.value_ptr = DotEnv::HashTableValue {
-                value: Box::<[u8]>::from(b"test" as &[u8]),
-            };
-        }
+        env_loader.map.put_default(b"NODE_ENV", b"test");
 
         vm.transpiler.with_mut(|t| t.configure_defines())?;
         if run_compiled::is_requested(ctx) {
@@ -2856,7 +2850,7 @@ impl TestCommand {
 
         // Start the debugger before we scan for files
         // But, don't block the main thread waiting if they used --inspect-wait.
-        vm.ensure_debugger(false)?;
+        vm.ensure_debugger(false);
 
         // `scanner` borrows these, so they are declared before it.
         let path_ignore_patterns: Vec<bun_glob::Prepared<&[u8]>> = ctx
@@ -2868,7 +2862,7 @@ impl TestCommand {
         #[cfg(windows)]
         let filter_names_normalized: Vec<Box<[u8]>>;
 
-        let mut scanner = Scanner::init(vm.transpiler.get(), ctx.positionals.len()).expect("oom");
+        let mut scanner = Scanner::init(vm.transpiler.get(), ctx.positionals.len());
         scanner.path_ignore_patterns = &path_ignore_patterns;
         if (ctx.positionals.iter()).any(|arg| super::Arguments::reads_as_path_of_tests(arg)) {
             // One of the files is a filepath. Instead of treating the
@@ -2952,7 +2946,7 @@ impl TestCommand {
             }
         }
 
-        let mut all_test_files = scanner.take_found_test_files().expect("oom");
+        let mut all_test_files = scanner.take_found_test_files();
         run_compiled::log_step_of_test_run(format_args!(
             "{} test files are found",
             all_test_files.len()
@@ -2979,18 +2973,8 @@ impl TestCommand {
                 if all_test_files.is_empty() {
                     break 'brk &mut all_test_files[..];
                 }
-                let result = match ChangedFilesFilter::filter(
-                    &ctx,
-                    vm,
-                    &mut all_test_files[..],
-                    changed_since,
-                ) {
-                    Ok(r) => r,
-                    Err(err) => {
-                        Output::err(err, "--changed: unable to determine affected tests", ());
-                        Global::exit(1);
-                    }
-                };
+                let result =
+                    ChangedFilesFilter::filter(&ctx, vm, &mut all_test_files[..], changed_since);
                 changed_module_graph_files = result.module_graph_files;
                 if result.test_files.is_empty() && result.changed_count == 0 {
                     pretty_error!("<r><d>--changed:<r> no changed files, nothing to run\n");
@@ -3212,7 +3196,7 @@ impl TestCommand {
                 Output::flush();
 
                 let error_writer = Output::error_writer();
-                let _ = error_writer.write_all(&reporter.skips_to_repeat_buf.take());
+                error_writer.write_all(&reporter.skips_to_repeat_buf.take());
             }
 
             if reporter.summary().todo > 0 {
@@ -3224,7 +3208,7 @@ impl TestCommand {
                 Output::flush();
 
                 let error_writer = Output::error_writer();
-                let _ = error_writer.write_all(&reporter.todos_to_repeat_buf.take());
+                error_writer.write_all(&reporter.todos_to_repeat_buf.take());
             }
 
             if reporter.summary().fail > 0 {
@@ -3236,7 +3220,7 @@ impl TestCommand {
                 Output::flush();
 
                 let error_writer = Output::error_writer();
-                let _ = error_writer.write_all(&reporter.failures_to_repeat_buf.take());
+                error_writer.write_all(&reporter.failures_to_repeat_buf.take());
             }
         }
 
@@ -3690,7 +3674,6 @@ impl TestCommand {
             }
         }
 
-        vm_.event_loop().ensure_waker();
         vm_.run_with_api_lock(|| {
             Context {
                 reporter: reporter_,
@@ -3713,7 +3696,7 @@ impl TestCommand {
         Ok(FileSystem::get()
             .filename_store
             .append_slice(resolution.path_pair.primary.text)
-            .expect("oom"))
+            .unwrap_or_oom())
     }
 
     fn never_settled<'a>(
@@ -4001,7 +3984,7 @@ impl TestCommand {
                         )
                         .as_bytes(),
                     );
-                    let top_level_dir = FileSystem::instance().top_level_dir();
+                    let top_level_dir = FileSystem::get().top_level_dir();
                     let title = Path::relative(top_level_dir, file_path);
                     let _ = writeln!(failures, " {}", bstr::BStr::new(title.as_bytes()));
                     reporter.failures_to_repeat_buf.set(failures);

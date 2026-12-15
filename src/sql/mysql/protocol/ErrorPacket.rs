@@ -1,5 +1,6 @@
 use super::any_mysql_error::Error as AnyMySQLError;
 use super::packet_reader::PacketReader;
+use bun_core::bytes_at;
 
 pub struct ErrorPacket<'a> {
     pub(crate) header: u8,
@@ -45,7 +46,7 @@ impl<'a> ErrorPacket<'a> {
         let next_byte = reader.int::<u8>()?;
         if next_byte == b'#' {
             let sql_state_data = reader.read(5)?;
-            self.sql_state = Some(sql_state_data[0..5].try_into().expect("unreachable"));
+            self.sql_state = Some(bytes_at(sql_state_data, 0));
         } else {
             // No SQL state, rewind one byte
             reader.skip(-1);

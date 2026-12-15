@@ -76,12 +76,17 @@ impl PackageManifestMap {
         name: &[u8],
         needs_extended_manifest: bool,
     ) -> Option<&mut npm::PackageManifest> {
-        let name_hash = StringBuilder::string_hash(name);
-        self.accept_offer(name_hash);
-        self.by_name_hash(ctx, scope, name, name_hash, needs_extended_manifest)
+        self.by_name_hash(
+            ctx,
+            scope,
+            name,
+            StringBuilder::string_hash(name),
+            needs_extended_manifest,
+        )
     }
 
-    /// Returns false if there is none.
+    /// For code that is about to ask the registry. Returns true if that takes no request. Every
+    /// lookup leaves an offer open.
     pub(crate) fn accept_offer(&mut self, name_hash: PackageNameHash) -> bool {
         if let Some(value) = self.hash_map.get_mut(&name_hash)
             && let Value::Offered(offer) = value
@@ -92,7 +97,6 @@ impl PackageManifestMap {
         false
     }
 
-    /// `None` while an offer is open.
     pub(crate) fn by_name_hash(
         &mut self,
         ctx: DiskCacheCtx,
@@ -101,7 +105,13 @@ impl PackageManifestMap {
         name_hash: PackageNameHash,
         needs_extended_manifest: bool,
     ) -> Option<&mut npm::PackageManifest> {
-        match self.leaving_offer_open(ctx, scope, name, name_hash, needs_extended_manifest)? {
+        match self.by_name_hash_allow_expired(
+            ctx,
+            scope,
+            name,
+            name_hash,
+            needs_extended_manifest,
+        )? {
             (m, Freshness::Fresh) => Some(m),
             (_, Freshness::Expired | Freshness::Superseded) => None,
         }
@@ -114,7 +124,6 @@ impl PackageManifestMap {
         name: &[u8],
         name_hash: PackageNameHash,
     ) -> Option<&mut npm::PackageManifest> {
-        self.accept_offer(name_hash);
         match self.hash_map.get_mut(&name_hash)? {
             Value::Manifest(m) if m.name() == name => Some(m),
             _ => None,
@@ -155,18 +164,6 @@ impl PackageManifestMap {
     /// [`DiskCacheCtx`] so callers never hold `&mut pm.manifests` and a
     /// `PackageManager` borrow simultaneously.
     pub(crate) fn by_name_hash_allow_expired(
-        &mut self,
-        ctx: DiskCacheCtx,
-        scope: &npm::registry::Scope,
-        name: &[u8],
-        name_hash: PackageNameHash,
-        needs_extended_manifest: bool,
-    ) -> Option<(&mut npm::PackageManifest, Freshness)> {
-        self.accept_offer(name_hash);
-        self.leaving_offer_open(ctx, scope, name, name_hash, needs_extended_manifest)
-    }
-
-    pub(crate) fn leaving_offer_open(
         &mut self,
         ctx: DiskCacheCtx,
         scope: &npm::registry::Scope,

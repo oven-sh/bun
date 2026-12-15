@@ -1100,6 +1100,7 @@ fn takes_alias_target(
         return Ok(declared.satisfies(bound, buf, buf));
     }
     let name = name.to_vec();
+    this.manifests.accept_offer(name_hash);
     match prefetch_manifest(this, &name, name_hash, &|| None) {
         ManifestState::Ready => {}
         ManifestState::Requested(task_id) => return Err(task_id),
@@ -1143,7 +1144,7 @@ fn prefetch_manifest(
     exact: &dyn Fn() -> Option<Semver::Version>,
 ) -> ManifestState {
     let cache_ctx = this.manifest_disk_cache_ctx();
-    let cached = this.manifests.leaving_offer_open(
+    let cached = this.manifests.by_name_hash_allow_expired(
         cache_ctx,
         this.options.scope_for_package_name(name),
         name,
@@ -2035,13 +2036,15 @@ pub(crate) fn bind_row(
                     let needs_extended_manifest = this.options.minimum_release_age_ms.is_some();
                     if this.options.enable.manifest_cache() {
                         let scope = this.options.scope_for_package_name(&name_str);
-                        if let Some((manifest, freshness)) = this.manifests.leaving_offer_open(
-                            cache_ctx,
-                            scope,
-                            &name_str,
-                            name_hash,
-                            needs_extended_manifest,
-                        ) {
+                        if let Some((manifest, freshness)) =
+                            this.manifests.by_name_hash_allow_expired(
+                                cache_ctx,
+                                scope,
+                                &name_str,
+                                name_hash,
+                                needs_extended_manifest,
+                            )
+                        {
                             let (manifest, _) =
                                 &*loaded_manifest.insert((manifest.clone(), freshness));
                             let excludes = this.options.minimum_release_age_excludes;

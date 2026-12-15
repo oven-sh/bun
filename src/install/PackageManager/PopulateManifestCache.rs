@@ -52,8 +52,11 @@ fn start_manifest_task(
     if manager.options.offline == crate::package_manager_real::options::OfflineMode::Offline {
         return Ok(());
     }
-    let task_id = Task::Id::for_manifest(manager.lockfile.str(&pkg_name));
-    if manager.has_created_network_task(task_id, requirement) {
+    let name = manager.lockfile.str(&pkg_name);
+    let task_id = Task::Id::for_manifest(name);
+    if (manager.manifests).accept_offer(bun_semver::string::Builder::string_hash(name))
+        || manager.has_created_network_task(task_id, requirement)
+    {
         return Ok(());
     }
     if manager.options.log_level.show_progress() {

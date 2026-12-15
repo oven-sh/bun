@@ -4812,18 +4812,22 @@ it.each([
 });
 
 it.each([
-  { asked: "1.0.0", found: "z@1.0.0" },
-  { asked: "^1.0.0", found: "z@1.1.0" },
-])("z@$asked is $found after a guess learns that the registry removed z@1.0.0", async ({ asked, found }) => {
+  { by: "y", asked: "1.0.0", found: "z@1.0.0" },
+  { by: "y", asked: "^1.0.0", found: "z@1.1.0" },
+  // The summary looks for a later version of a direct dependency that was installed.
+  { by: "package.json", asked: "1.0.0", found: "z@1.0.0" },
+])("z@$asked of $by is $found after a guess learns that the registry removed z@1.0.0", async ({ by, asked, found }) => {
   const x = { "1.0.0": { dependencies: { z: "^1.0.0" } }, "1.1.0": {} };
   const z = { "1.0.0": {}, "1.1.0": { dependencies: { last: "^1.0.0" } } };
   const y = { "1.0.0": { dependencies: { z: asked } } };
   const manifests: OrderedManifests = { x, y, z, last: { "1.0.0": {} } };
   const ordered = await registryWithHolds(manifests);
   using server = ordered.server;
-  using dir = projectOn(server, { "package.json": { name: "foo", dependencies: { x: "^1.0.0", y: "^1.0.0" } } });
+  const dependencies = { x: "^1.0.0", ...(by === "y" ? { y: "^1.0.0" } : { z: asked }) };
+  using dir = projectOn(server, { "package.json": { name: "foo", dependencies } });
   Object.assign(manifests, { x: { "1.0.0": x["1.0.0"] }, z: { "1.0.0": z["1.0.0"] } });
   await installAndReadLock(String(dir));
+  await rm(join(String(dir), "node_modules"), { recursive: true });
 
   // Only the new manifest of z leads to `last`.
   Object.assign(manifests, { x, z: { "1.1.0": z["1.1.0"] } });

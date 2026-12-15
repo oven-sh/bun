@@ -703,6 +703,9 @@ let lazyAbortedRegistry: FinalizationRegistry<{
 function newAbortedRegistry(): typeof lazyAbortedRegistry {
   return new FinalizationRegistry(({ ref, listener }) => {
     const signal = ref.deref();
+    // This runs on the main thread once the listener's own has ended, and only that one can remove it.
+    if (USES_THREADS && signal && require("internal/threads").isOfAnotherThread(listener))
+      return require("internal/threads").callOnThreadOf(listener, () => signal.removeEventListener("abort", listener));
     if (signal) signal.removeEventListener("abort", listener);
   });
 }
@@ -720,6 +723,16 @@ function onAbortedCallback(promise: Promise<void>) {
 // Its own function so the listener's scope holds `promise` and not aborted()'s `resource`. Not
 // onAbortedCallback.bind(): that looks up `bind` on Function.prototype, which user code can replace.
 function createAbortedListener(promise: Promise<void>) {
+  if (USES_THREADS) {
+    // The listener can outlive its thread, which drops the registry.
+    const registry = abortedRegistry();
+    const listener = () => {
+      registry.unregister(promise);
+      $resolvePromiseWithFirstResolvingFunctionCallCheck(promise, undefined);
+    };
+    require("internal/threads").markAsOfThisThread(listener);
+    return listener;
+  }
   return () => onAbortedCallback(promise);
 }
 

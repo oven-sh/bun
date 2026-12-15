@@ -1809,6 +1809,20 @@ const cases = {
     }
   },
 
+  async "util.aborted() removes the listener of an ended thread once its resource is collected"() {
+    const { aborted } = require("node:util");
+    const controller = new AbortController();
+    let collected = 0;
+    const registry = new FinalizationRegistry(() => collected++);
+    for (let i = 0; i < 40; i++) new Thread(() => registry.register(aborted(controller.signal, {}), i)).join();
+    const kept = new Thread(() => aborted(controller.signal, controller));
+    kept.join();
+    await pollUntil(() => (Bun.gc(true), collected === 40));
+    registry.unregister(controller);
+    controller.abort();
+    await kept.asyncJoin();
+  },
+
   async "node:domain"() {
     await race(() => {
       const domain = require("node:domain");

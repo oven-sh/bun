@@ -213,7 +213,7 @@ def execute(m, it):
     return table[it.mnemonic](m, it, *it.operands)
 
 
-@op("nop prfm")
+@op("nop prfm bti")
 def _(m, it, *operands):
     pass
 
@@ -439,7 +439,7 @@ SWAPS = list(zip(SWAPS[::2], SWAPS[1::2])) + list(OPPOSITES.items())
 
 def mutants(it):
     """Descriptions, and instructions to take the place of `it`."""
-    if it.mnemonic in ("nop", "prfm"):
+    if it.mnemonic in ("nop", "prfm", "bti"):
         return
     yield "dropped", replace(it, mnemonic="nop", operands=())
     others = lambda name: [b for a, b in SWAPS + [pair[::-1] for pair in SWAPS] if a == name]

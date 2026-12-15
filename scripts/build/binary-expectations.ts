@@ -23,7 +23,13 @@ import {
   replacedLibcAllocationSymbols,
   replacedOperatorNewSymbols,
 } from "./darwin-allocator.ts";
-import { definesLibcFunctions, libcFunctionsScriptPath, rustLtoInLink, versionScriptPath } from "./flags.ts";
+import {
+  definesLibcFunctions,
+  libcFunctionsScriptPath,
+  protectsBranches,
+  rustLtoInLink,
+  versionScriptPath,
+} from "./flags.ts";
 
 export type BinaryFormat = "elf" | "macho" | "pe";
 
@@ -128,6 +134,11 @@ export interface BinaryExpectations {
    * It also has what LTO has to inline: see `inlinedSymbols()`.
    */
   forbiddenSymbols?: string[];
+  /**
+   * Where branch targets are marked: the symbols (`*` wildcards over mangled names) in which an address is taken that holds
+   * no mark, because it is read, compared or returned to. Undefined = not checked.
+   */
+  addressesThatNothingBranchesTo?: string[];
   elf?: {
     type: "EXEC" | "DYN";
     /** PT_GNU_STACK must be RW, never RWE. */
@@ -465,6 +476,11 @@ export function shimExpectations(): BinaryExpectations {
   };
 }
 
+const addressesThatNothingBranchesTo = [
+  // It makes the address that a call returns to. LTO inlines it into jsStackTrace..().
+  "*tackTraceStartsAtSignedReturnAddress*",
+];
+
 /** Of `elf`, what the program headers and the dynamic section answer. */
 type ElfLayout = Pick<
   NonNullable<BinaryExpectations["elf"]>,
@@ -477,6 +493,7 @@ export function strippedExpectations(cfg: Config): (Omit<BinaryExpectations, "el
   if (expect.elf === undefined) return undefined;
   delete expect.staticInitializers;
   delete expect.forbiddenSymbols;
+  delete expect.addressesThatNothingBranchesTo;
   delete expect.debugInfo;
   const { type, execStack, rwxLoad, relro, bindNow, tlsSegment } = expect.elf;
   return { ...expect, elf: { type, execStack, rwxLoad, relro, bindNow, tlsSegment } };
@@ -571,6 +588,7 @@ export function binaryExpectations(cfg: Config): BinaryExpectations {
         requiredStrings: requiredStrings(cfg),
         ...(staticInitializers && { staticInitializers }),
         ...(forbiddenSymbols && { forbiddenSymbols }),
+        ...(protectsBranches(cfg) && { addressesThatNothingBranchesTo }),
         elf: {
           // Android requires PIE; everywhere else bun is a fixed-address
           // executable (-fno-pic, see flags.ts). No RELRO / BIND_NOW anywhere:

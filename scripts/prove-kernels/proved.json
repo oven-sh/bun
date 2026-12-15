@@ -8,8 +8,8 @@
     "src/jsc/bindings/highway_brotli_quick.cpp": "7b34c52375fb8402"
   },
   "brotli_(commands|enter|lengths|lists|machine|panics|rfc|trees|window|wrappers)": {
-    "src/highway/brotli_decoder.rs": "f8e3049345d2f13d",
-    "src/highway/brotli_decoder_arm64.s": "a56afe3da1967189",
+    "src/highway/brotli_decoder.rs": null,
+    "src/highway/brotli_decoder_arm64.s": null,
     "src/highway/brotli_decoder_x64.s": "9aedd3fb61de4f85",
     "src/highway/brotli_lengths_x64.s": "a14a35e46becdc91"
   },

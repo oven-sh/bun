@@ -7,8 +7,8 @@
  *       configure wrote into <spec.json> (see binary-expectations.ts):
  *       exported symbols, dynamic libraries + symbol-version ceilings,
  *       forbidden imports, static initializers, required strings, hardening
- *       bits, debug info, and on Windows arm64 weak references that LLVM
- *       miscompiled.
+ *       bits, debug info, on Linux arm64 the marks on branch targets, and on
+ *       Windows arm64 weak references that LLVM miscompiled.
  *
  *   verify-binary.ts duplicates <nm> <rspfile> <report> [windows arch]
  *       Every object and archive on bun's link line, scanned for a symbol
@@ -32,6 +32,7 @@ import { BuildError, assert } from "./error.ts";
 import { unquote } from "./shell.ts";
 import { readArchive } from "./trim/archive.ts";
 import { CoffObject, IMAGE_COMDAT_SELECT_NODUPLICATES, IMAGE_SYM_CLASS_EXTERNAL } from "./trim/coff-objects.ts";
+import { openElf, type SectionHeader } from "./trim/elf-file.ts";
 
 export interface VerifySpec {
   /** Display name (`bun-profile`). */
@@ -87,6 +88,7 @@ type CheckName =
   | "symbols"
   | "strings"
   | "hardening"
+  | "branch targets"
   | "debug info"
   | "size"
   | "weak references";
@@ -142,6 +144,11 @@ const GUIDANCE: Record<CheckName, string[]> = {
     "These bits are process-wide exploit mitigations / layout guarantees (non-executable",
     "stack, no writable+executable mapping, ASLR flags). Losing one is almost always an",
     "unintended side effect of a linker-flag or toolchain change; find that change.",
+  ],
+  "branch targets": [
+    "This build guards its code (src/runtime/bin_entry/branch_targets.rs): a branch through a register to an instruction",
+    "that is not BTI, PACIASP or PACIBSP ends the process. Compilers mark what they generate. In assembly, put `hint #34`",
+    "where a call arrives and `hint #36` where a jump does. A library of the sysroot belongs in src/unmarked-code.ld.",
   ],
   size: [
     "This program is written to stay tiny (no CRT, no allocator, no formatting). A jump in size",
@@ -257,7 +264,12 @@ const loadCommands = (priv: string): { cmd: string; text: string }[] =>
 function symbolTable(
   nm: string,
   exe: string,
-): { lookup(addr: bigint): string | undefined; size: number; names: string[] } {
+): {
+  lookup(addr: bigint): string | undefined;
+  around(addr: bigint): { name: string; distance: bigint };
+  size: number;
+  names: string[];
+} {
   const text = run(nm, ["--defined-only", "--numeric-sort", "--no-demangle", exe]);
   const addrs: bigint[] = [];
   const names: string[] = [];
@@ -269,7 +281,12 @@ function symbolTable(
   }
   const exact = new Map<bigint, string>();
   for (let i = 0; i < addrs.length; i++) if (!exact.has(addrs[i]!)) exact.set(addrs[i]!, names[i]!);
-  return { lookup: a => exact.get(a) ?? exact.get(a & ~1n), size: addrs.length, names };
+  const around = (addr: bigint) => {
+    // `$x` and `$d` say where code and data begin.
+    const index = addrs.findLastIndex((start, i) => start <= addr && !names[i]!.startsWith("$"));
+    return { name: names[index]!, distance: addr - addrs[index]! };
+  };
+  return { lookup: a => exact.get(a) ?? exact.get(a & ~1n), around, size: addrs.length, names };
 }
 
 /** An executable without a symbol table would pass for the wrong reason. */
@@ -468,6 +485,24 @@ function verifyElf(spec: VerifySpec): void {
     report("hardening", `${props.length} hardening properties`, violations, props);
   }
 
+  if (expect.addressesThatNothingBranchesTo !== undefined) {
+    const file = openElf(exe, "r")!;
+    closeSync(file.fd);
+    const { taken, unmarked, unguardedSections } = unmarkedBranchTargets(file.sections, index =>
+      readAt(exe, file.sections[index]!.offset, file.sections[index]!.size),
+    );
+    const { around } = symbolTable(nm, exe);
+    const allowed = globToRegExp(expect.addressesThatNothingBranchesTo);
+    report("branch targets", `${taken} addresses of code are taken`, [
+      ...(taken > 0 ? [] : ["no code was found, so nothing can be said"]),
+      ...unguardedSections.map(name => `+ ${name} (lies behind .text.unmarked, so it is not guarded)`),
+      ...unmarked
+        .map(address => around(BigInt(address)))
+        .filter(({ name }) => !allowed.test(name))
+        .map(({ name, distance }) => `+ ${name}+${distance} (no mark)`),
+    ]);
+  }
+
   // 8. debug info / symtab
   if (expect.debugInfo !== undefined) {
     const violations: string[] = [];
@@ -488,6 +523,71 @@ function verifyElf(spec: VerifySpec): void {
       compressed ? "compressed" : "uncompressed",
     ]);
   }
+}
+
+/** Of the addresses in front of src/unmarked-code.ld's section that an arm64 executable keeps in data, exports or makes in a register. */
+export function unmarkedBranchTargets(
+  sections: Pick<SectionHeader, "name" | "type" | "flags" | "address" | "size">[],
+  bytesOf: (index: number) => Buffer,
+): { taken: number; unmarked: number[]; unguardedSections: string[] } {
+  const [SHT_RELA, SHT_DYNSYM, SHT_RELR, SHF_ALLOC, SHF_EXECINSTR, R_AARCH64_RELATIVE] = [4, 11, 19, 2, 4, 1027];
+  const marks = new Set([0xd503245f, 0xd503249f, 0xd50324df, 0xd503233f, 0xd503237f]); // bti c, j, jc, paciasp, pacibsp
+  const end = sections.find(section => section.name === ".text.unmarked")?.address ?? 0;
+  const code = sections.flatMap(({ flags, address }, index) =>
+    flags & SHF_EXECINSTR && address < end ? [{ address, bytes: bytesOf(index) }] : [],
+  );
+  const start = Math.min(...code.map(section => section.address));
+  const taken = new Set<number>();
+  const unmarked = new Set<number>();
+  const take = (address: number) => {
+    // No instruction lies at the others: they come of text in the code that reads like an adr.
+    if (address % 4 !== 0 || address < start || address >= end) return;
+    const section = code.find(each => address >= each.address && address < each.address + each.bytes.length);
+    if (section === undefined) return;
+    taken.add(address);
+    if (!marks.has(section.bytes.readUInt32LE(address - section.address))) unmarked.add(address);
+  };
+  const packsRelocations = sections.some(section => section.type === SHT_RELR);
+  sections.forEach(({ name, type, flags, size }, index) => {
+    if (type === SHT_DYNSYM || (type === SHT_RELA && flags & SHF_ALLOC)) {
+      const entries = bytesOf(index);
+      for (let at = 0; at < size; at += 24) {
+        if (type === SHT_DYNSYM) take(Number(entries.readBigUInt64LE(at + 8)));
+        else if (entries.readUInt32LE(at + 8) === R_AARCH64_RELATIVE) take(Number(entries.readBigUInt64LE(at + 16)));
+      }
+    } else if (packsRelocations && /^\.(t?data|got|(pre)?init_array|fini_array)/.test(name)) {
+      // Packed relocations have their addends in place.
+      const words = bytesOf(index);
+      for (let at = 0; at + 8 <= size; at += 8) take(Number(words.readBigUInt64LE(at)));
+    }
+  });
+  for (const { address, bytes } of code) {
+    for (let at = 0; at + 4 <= bytes.length; at += 4) {
+      const word = bytes.readUInt32LE(at);
+      if ((word & 0x1f000000) !== 0x10000000) continue;
+      const pc = address + at;
+      const distance = (((word << 8) >> 13) << 2) | ((word >>> 29) & 3);
+      if (!(word >>> 31)) {
+        // adr. With no distance it asks where the program is.
+        if (distance) take(pc + distance);
+        continue;
+      }
+      const page = pc - (pc % 4096) + distance * 4096;
+      if (page + 4096 <= start || page >= end) continue;
+      // adrp, and its add. The scheduler may put other instructions in between.
+      for (let next = at + 4; next + 4 <= Math.min(at + 48, bytes.length); next += 4) {
+        const add = bytes.readUInt32LE(next);
+        if ((add & 0xffc003e0) >>> 0 !== (0x91000000 | ((word & 31) << 5)) >>> 0) continue;
+        take(page + ((add >>> 10) & 0xfff));
+        break;
+      }
+    }
+  }
+  const unguardedSections = sections
+    .filter(section => section.flags & SHF_EXECINSTR && section.address >= end)
+    .map(section => section.name)
+    .filter(name => ![".text.unmarked", ".init", ".fini", ".plt", ".iplt"].includes(name));
+  return { taken: taken.size, unmarked: [...unmarked], unguardedSections };
 }
 
 // ───────────────────────────────────────────────────────────────────────────

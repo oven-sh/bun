@@ -1,9 +1,13 @@
 import { expect } from "bun:test";
-import { bunEnv, bunExe, isASAN, isGlibc, tempDir } from "harness";
+import { bunEnv, bunExe, isArm64, isASAN, isCI, isGlibc, tempDir } from "harness";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { hasGuardedPages } from "./hardened";
+import { canTrim } from "../bundler/compile-trim-features";
+import { hasGuardedPages, isHardened, locksEnvironment } from "./hardened";
+import { afterAll } from "./harness/default-timeout";
 import { run } from "./harness/run";
-import { describe, test } from "./supported";
+import { withoutCoreDump } from "./harness/without-core-dump";
+import { beforeAll, describe, test } from "./supported";
 
 const isX64 = process.arch === "x64";
 const lowestDrawnAddress = 64 * 2 ** 30;
@@ -109,6 +113,107 @@ describe.skipIf(!hasGuardedPages)("an executable of a Bun built with --hardened=
     "maps every thread's second stack at an address drawn for it alone",
     async () => {
       expectAnAddressOfItsOwnEach(await startTwice(), guardSize => guardSize === guardSizeOfSecondStack, 2);
+    },
+    120_000,
+  );
+});
+
+// No mark stands on a return, and calling one does nothing else.
+const programThatCallsAReturn = `import { CFunction } from "bun:ffi";
+import { openSync, readFileSync, readSync } from "node:fs";
+const [what, ...rest] = process.argv.slice(2);
+if (what === "start") {
+  const { signalCode, exitCode } = Bun.spawnSync({ cmd: rest, stdio: ["ignore", "inherit", "inherit"] });
+  process.exit(signalCode ? 132 : exitCode);
+}
+const code = readFileSync("/proc/self/smaps", "utf8")
+  .split(/^(?=[0-9a-f]+-[0-9a-f]+ )/m)
+  .map(text => {
+    const [range, access, offset, , , path] = text.slice(0, text.indexOf("\\n")).split(/ +/);
+    const [from, to] = range.split("-").map(part => parseInt(part, 16));
+    return { from, to, access, path, offset: parseInt(offset, 16), isGuarded: /^VmFlags:.* bt\\b/m.test(text) };
+  })
+  .filter(each => each.access[2] === "x" && each.path === process.execPath)
+  .sort((a, b) => a.offset - b.offset);
+if (what === "list") {
+  console.log(JSON.stringify(code.map(({ from, to, isGuarded }) => ({ size: to - from, isGuarded }))));
+} else {
+  const memory = openSync("/proc/self/mem", "r");
+  const words = new Uint32Array(1024);
+  let { from: page, to } = code[Number(what)];
+  for (; page < to; page += words.byteLength) {
+    readSync(memory, words, 0, words.byteLength, page);
+    if (words.includes(0xd65f03c0)) break;
+  }
+  if (page >= to) throw new Error("there is no return");
+  CFunction({ ptr: (page + 4 * words.indexOf(0xd65f03c0)) as never, returns: "void", args: [] })();
+  console.log("returned");
+}
+`;
+
+// A machine of CI that lacks the feature fails, so that it is not lost in silence.
+const canGuardCode = isHardened && isArm64 && (isCI || /\bbti\b/.test(readFileSync("/proc/cpuinfo", "utf8")));
+
+describe.skipIf(!canGuardCode)("a call through a register to what is not marked as a target", () => {
+  let directory: ReturnType<typeof tempDir>;
+  const pathOf = (name: string) => join(String(directory), name);
+  const env = { ...bunEnv, ...(!locksEnvironment && { BUN_CRASH_REPORT_URL: "" }), BUN_ENABLE_CRASH_REPORTING: "0" };
+
+  beforeAll(async () => {
+    directory = tempDir("aot-hardened-branch-targets", { "program.ts": programThatCallsAReturn });
+    for (const [name, ...options] of [["whole"], ...(canTrim ? [["trimmed", "--trim"]] : [])]) {
+      const { stderr, exitCode } = await run([
+        bunExe(),
+        "build",
+        "--compile",
+        "--aot",
+        ...options,
+        pathOf("program.ts"),
+        "--outfile",
+        pathOf(name),
+      ]);
+      expect({ stderr, exitCode }).toEqual({ stderr: expect.any(String), exitCode: 0 });
+    }
+  }, 120_000);
+  afterAll(() => directory[Symbol.dispose]());
+
+  const ways: [name: string, fewestGuarded: number, command: () => string[]][] = [
+    ["bun", 1, () => [bunExe(), pathOf("program.ts")]],
+    ["an executable", 2, () => [pathOf("whole")]],
+    ["bun under the filter of an executable", 1, () => [pathOf("whole"), "start", bunExe(), pathOf("program.ts")]],
+    ["an executable under the filter of another", 2, () => [pathOf("whole"), "start", pathOf("whole")]],
+  ];
+  if (canTrim) ways.push(["a trimmed executable", 2, () => [pathOf("trimmed")]]);
+  const atFixedAddresses = ["setarch", "aarch64", "-R"];
+  if (canGuardCode && Bun.spawnSync([...atFixedAddresses, "true"]).success) {
+    ways.push(
+      ["an executable at fixed addresses", 2, () => [...atFixedAddresses, pathOf("whole")]],
+      [
+        "one under a filter at fixed addresses",
+        2,
+        () => [...atFixedAddresses, pathOf("whole"), "start", pathOf("whole")],
+      ],
+    );
+  }
+
+  test.each(ways)(
+    "ends %s, but in the code that comes with the toolchain",
+    async (_, fewestGuarded, command) => {
+      const listed = await run([...command(), "list"], undefined, env);
+      expect({ stderr: listed.stderr, exitCode: listed.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+      const code: { size: number; isGuarded: boolean }[] = JSON.parse(listed.stdout);
+      expect(code.filter(each => each.isGuarded).length).toBeGreaterThanOrEqual(fewestGuarded);
+      const unguardedBytes = code.reduce((sum, each) => sum + (each.isGuarded ? 0 : each.size), 0);
+      expect(unguardedBytes).toBeWithin(1, 512 * 1024);
+
+      for (const [index, { isGuarded }] of code.entries()) {
+        const { stdout, stderr, exitCode } = await run(withoutCoreDump([...command(), String(index)]), undefined, env);
+        expect({ index, stdout, says: stderr.includes("the target of an indirect branch"), exitCode }).toEqual(
+          isGuarded
+            ? { index, stdout: "", says: true, exitCode: 132 }
+            : { index, stdout: "returned\n", says: false, exitCode: 0 },
+        );
+      }
     },
     120_000,
   );

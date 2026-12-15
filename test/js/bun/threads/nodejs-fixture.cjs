@@ -1629,6 +1629,18 @@ const cases = {
     });
   },
 
+  async "the first undici.getGlobalDispatcher() does not undo what another thread sets"() {
+    const { Dispatcher, getGlobalDispatcher, setGlobalDispatcher } = require("undici");
+    const own = new Dispatcher();
+    let setter;
+    const setOnce = () => void (setter ??= new Thread(setGlobalDispatcher, own)).join();
+    // The constructor assigns this, in case the call makes a default one.
+    Object.defineProperty(Dispatcher.prototype, "_maxListeners", { set: setOnce });
+    getGlobalDispatcher();
+    setOnce();
+    assert(getGlobalDispatcher() === own);
+  },
+
   async "node:domain"() {
     await race(() => {
       const domain = require("node:domain");

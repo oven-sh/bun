@@ -46,6 +46,34 @@ describe.concurrent("nothing else is shared", () => {
       workers.forEach(thread => thread.join());
       console.log(results.every((result, i) => // shared
         result.item.i === i && result.parts.length === 2));`,
+    "sorted and filtered copies of what threads only read": `
+      const view = Float64Array.of(3, NaN, 1, 2);
+      const rows = [{ key: 2 }, { key: 1 }];
+      function work() {
+        const kept = view.filter(it => it > 1).sort((a, b) => a - b);
+        return kept[0] + view.toSorted((a, b) => a - b).length + rows.toSorted((a, b) => a.key - b.key)[0].key;
+      }
+      const threads = [new Thread(work), new Thread(work)];
+      console.log(threads.every(thread => thread.join() === 7));`,
+    "the result of a step that a pattern or a Set reads": `
+      const step = { value: 1, done: false };
+      class Steps {
+        left = 3;
+        next() { return this.left-- ? step : { value: 0, done: true }; }
+      }
+      class Bag {
+        [Symbol.iterator]() { return new Steps(); }
+      }
+      function count(bag) {
+        const [, ...rest] = bag; // shared
+        const set = new Set(bag); // shared
+        return rest.length + set.size;
+      }
+      const thread = new Thread(() => {
+        step.value = 1; // shared
+      });
+      console.log(count(new Bag()) === 3);
+      thread.join();`,
     "a cache under a lock": `
       const cache = new Map();
       const lock = new Lock();

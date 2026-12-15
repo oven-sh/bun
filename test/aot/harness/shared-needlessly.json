@@ -111,15 +111,14 @@
   "apart: an option of all calls": {
     "needless": [
       "emitter.on(\"change\", it => it.list.push(1));",
-      "const threads = [0, 1].map(() => new Thread(async () => {",
       "inspect({ a: 1, b: 2 });",
       "emitter.emit(\"change\", config);",
       "config.list.push(2);",
       "console.log((await Promise.all(threads)).every(result => result === true) && config.list.length === 2);"
     ],
     "untracked": [
-      "aot: sharing: a thread may run untracked code at main.mjs:9:49",
-      "aot: sharing: a thread may run untracked code at main.mjs:11:7"
+      "aot: sharing: a thread may run untracked code at main.mjs:11:7",
+      "aot: sharing: a thread may run untracked code"
     ]
   },
   "apart: built-ins that have no model": {

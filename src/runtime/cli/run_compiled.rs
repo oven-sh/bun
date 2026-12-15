@@ -812,11 +812,13 @@ fn copy_into_mapping_of_empty_file(descriptor: Fd, kind: ProgramFile, parts: &[&
         shares.extend(target.chunks_mut(share).zip(part.chunks(share)));
         room = behind;
     }
-    bun_threading::work_pool::WorkPool::get().each_ptr(
-        (),
-        |(), (target, source), _| target.copy_from_slice(source),
-        &mut shares,
-    );
+    let pool = bun_threading::work_pool::WorkPool::get();
+    if pool.has_workers() {
+        let copy = |(): &(), share: &mut (&mut [u8], &[u8]), _| share.0.copy_from_slice(share.1);
+        pool.each_ptr((), copy, &mut shares);
+    } else {
+        for_each_on_threads(shares, |(target, source)| target.copy_from_slice(source));
+    }
     true
 }
 

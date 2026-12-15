@@ -224,6 +224,18 @@ describe.skipIf(!canTrim)("bun build --compile --aot", () => {
       600_000,
     );
 
+    test("a Thread loads the modules of a program that resolves no files", async () => {
+      using dir = tempDirForAotBuilds("compile-aot-size", {
+        "main.ts": `
+          const load = async () => (await import("./waits.mjs")).value + require("./common.cjs").value;
+          console.log(await new Thread(load).asyncJoin());`,
+        "waits.mjs": `export const value = await 3;`,
+        "common.cjs": `exports.value = 4;`,
+      });
+      const main = await build(String(dir), "main");
+      expect(await spawned([main], String(dir), bunEnv)).toMatchObject({ stdout: "7\n", exitCode: 0 });
+    }, 600_000);
+
     test.skipIf(!isGlibc || process.arch !== "x64")(
       "hello world contains no strings from the mocks",
       async () => {

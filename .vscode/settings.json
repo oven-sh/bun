@@ -12,7 +12,6 @@
   "search.exclude": {
     "node_modules": true,
     ".git": true,
-    "vendor/*/**": true,
     "test/node.js/upstream": true,
     // This will fill up your whole search history.
     "test/js/node/test/fixtures": true,

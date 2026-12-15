@@ -238,21 +238,6 @@ namespace JSCastingHelpers = JSC::JSCastingHelpers;
 
 Structure* createMemoryFootprintStructure(JSC::VM& vm, JSC::JSGlobalObject* globalObject);
 
-#ifndef BUN_WEBKIT_VERSION
-#ifndef ASSERT_ENABLED
-#warning "BUN_WEBKIT_VERSION is not defined. WebKit's cmakeconfig.h is supposed to define that. If you're building a release build locally, ignore this warning. If you're seeing this warning in CI, please file an issue."
-#endif
-
-#define WEBKIT_BYTECODE_CACHE_HASH_KEY __TIMESTAMP__
-#else
-#define WEBKIT_BYTECODE_CACHE_HASH_KEY BUN_WEBKIT_VERSION
-#endif
-static consteval unsigned getWebKitBytecodeCacheVersion()
-{
-    return WTF::SuperFastHash::computeHash(WEBKIT_BYTECODE_CACHE_HASH_KEY);
-}
-#undef WEBKIT_BYTECODE_CACHE_HASH_KEY
-
 // Declare fuzzilli function registration from FuzzilliREPRL.cpp
 #ifdef FUZZILLI_ENABLED
 extern "C" void Bun__REPRL__registerFuzzilliFunctions(Zig::GlobalObject*);
@@ -411,7 +396,7 @@ extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(F
             // BUN_JSC_useWarmUpMarkedBlocks=1 re-enables it.
             JSC::Options::useWarmUpMarkedBlocks() = false;
 #endif
-            JSC::dangerouslyOverrideJSCBytecodeCacheVersion(getWebKitBytecodeCacheVersion());
+            JSC::dangerouslyOverrideJSCBytecodeCacheVersion(WTF::SuperFastHash::computeHash(Bun__webkitVersion));
 
 #ifdef BUN_DEBUG
             JSC::Options::showPrivateScriptsInStackTraces() = true;

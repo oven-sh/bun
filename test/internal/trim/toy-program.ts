@@ -2,7 +2,7 @@ import { readTrimTable } from "bun:internal-for-testing";
 import { expect } from "bun:test";
 import { bunEnv, bunExe, isWindows } from "harness";
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { basename, extname, join } from "node:path";
+import { basename, dirname, extname, join } from "node:path";
 import { sharedCacheDir } from "../../../scripts/build/config.ts";
 import { prebuiltDirPrefix, WEBKIT_VERSION } from "../../../scripts/build/deps/webkit.ts";
 import { serializeBuiltinUses } from "../../../scripts/build/trim/builtin-uses.ts";
@@ -43,12 +43,19 @@ export interface GuardHeader {
 }
 
 function findGuardHeader(): GuardHeader | undefined {
+  const buildFolder = join(repositoryRoot, "build");
+  const builds = [dirname(bunExe()), ...childrenOf(buildFolder).map(profile => join(buildFolder, profile))];
+  // A build writes what the generators make into a folder of its own: scripts/build/aot-paths.ts prints which.
+  const generatedByBuild =
+    process.env.AOT_BUILTINS_GENERATED ??
+    builds
+      .map(build => join(build, "deps", "WebKit", "JavaScriptCore", "DerivedSources", "aot"))
+      .find(folder => existsSync(join(folder, "AOTBuiltinFeatures.h")));
   const checkouts = [process.env.BUN_WEBKIT_PATH, join(repositoryRoot, "vendor", "jsc")];
   for (const checkout of checkouts) {
     if (checkout === undefined) continue;
     const engine = join(checkout, "Source", "JavaScriptCore", "aot");
-    // A build writes what the generators make into a folder of its own: scripts/build/aot-paths.ts prints which.
-    const generated = process.env.AOT_BUILTINS_GENERATED ?? join(engine, "builtins", "generated");
+    const generated = generatedByBuild ?? join(engine, "builtins", "generated");
     const folders = [join(engine, "runtime"), join(engine, "builtins"), generated, join(engine, "support")];
     const path = join(folders[0]!, "AOTRemovableFeature.h");
     const featureListPath = join(folders[2]!, "AOTBuiltinFeatures.h");
@@ -60,11 +67,7 @@ function findGuardHeader(): GuardHeader | undefined {
       };
     }
   }
-  const buildFolder = join(repositoryRoot, "build");
-  const caches = [
-    sharedCacheDir(repositoryRoot),
-    ...childrenOf(buildFolder).map(profile => join(buildFolder, profile, "cache")),
-  ];
+  const caches = [sharedCacheDir(repositoryRoot), ...builds.map(build => join(build, "cache"))];
   const prefix = prebuiltDirPrefix(WEBKIT_VERSION);
   for (const cache of caches) {
     for (const name of childrenOf(cache)) {
@@ -83,7 +86,7 @@ function findGuardHeader(): GuardHeader | undefined {
 export const guardHeader: GuardHeader | undefined = findGuardHeader();
 export const guardHeaderSkipReason: string | undefined =
   guardHeader === undefined
-    ? "there is no AOTRemovableFeature.h: not under $BUN_WEBKIT_PATH, vendor/jsc or a build's cache of the prebuilt WebKit"
+    ? "there is no AOTBuiltinFeatures.h: not under $AOT_BUILTINS_GENERATED, a build or a build's cache of the prebuilt WebKit"
     : undefined;
 
 function findBuiltinUses(): string | undefined {

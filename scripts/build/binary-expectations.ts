@@ -221,7 +221,7 @@ export function binaryFormat(cfg: Config): BinaryFormat {
  * `_GLOBAL__sub_I_<file>` from one of ours is the thing to catch, in debug
  * builds as much as release.
  *
- * JSC/WTF/bmalloc come from the prebuilt WebKit tarball, so "none" for them is
+ * With `--webkit=prebuilt`, "none" for JSC/WTF/bmalloc is
  * a statement about oven-sh/WebKit's build, not about flags set here. It
  * holds for the release tarball (a linux-x64 bun-profile linked against it has
  * exactly the runtime's eight entries below). If another lane's tarball turns

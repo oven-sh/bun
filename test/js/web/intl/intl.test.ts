@@ -6,7 +6,7 @@
 //
 // Snapshots are the ground truth: they capture uncompressed-ICU output. If a
 // decompressed item is wrong, the snapshot diff shows exactly which locale/tree.
-// When WEBKIT_VERSION bumps ICU/CLDR, regenerate with `-u` against a build that
+// When vendor/jsc/icu bumps ICU/CLDR, regenerate with `-u` against a build that
 // links the unmodified libicudata.a.
 
 import { describe, expect, test } from "bun:test";
@@ -358,7 +358,7 @@ describe("Intl.getCanonicalLocales", () => {
 // the decompress hook. A corrupt item surfaces as a throw or empty string;
 // "everything fell back to root" surfaces as low distinct-value count.
 //
-// Regenerate the fixture when WEBKIT_VERSION bumps ICU:
+// Regenerate the fixture when vendor/jsc/icu bumps ICU:
 //   icupkg -l icudt<NN>l.dat | grep -E '^(curr|lang|region|unit|zone)/' \
 //     | sed -E 's|.*/||; s|\.res$||; s|_|-|g' | sort -u > icu-locales.txt
 // ---------------------------------------------------------------------------

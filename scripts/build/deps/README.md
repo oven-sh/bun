@@ -39,7 +39,7 @@ they do hash to: that is the new `sha256`. The build system computes a source
 identity hash from `sha256(commit + patch_contents)` — changing the commit
 invalidates `.ref`, triggers re-fetch, and everything downstream rebuilds.
 
-WebKit has a script for it: after changing `WEBKIT_VERSION`, run
+The prebuilt WebKit has a script for it: after changing `WEBKIT_VERSION`, run
 `bun run pin-webkit` to write the sha256 of the release's tarballs to
 `webkit.sha256`. A tarball that is not in there is not fetched.
 
@@ -79,10 +79,11 @@ build banner shows `local:<name>` while this is on. Don't edit
 `vendor/<name>/` in place instead — it is wiped whenever the pin or patches
 change.
 
-WebKit is prebuilt unless redirected: `--webkit=local` (the `-local`
+WebKit is `vendor/jsc` unless redirected: `--webkit=local` (the `-local`
 profiles, `bun run build:local`) is `--local-deps=WebKit=$BUN_WEBKIT_PATH`,
 or `vendor/jsc` when that is unset, and `--local-deps=WebKit=<path>` on any
-profile means the same for one build.
+profile means the same for one build. `--webkit=prebuilt` links the release of
+oven-sh/WebKit that `WEBKIT_VERSION` names, without the edits made to `vendor/jsc`.
 
 ## Common fields
 
@@ -93,7 +94,7 @@ export const mydep: Dependency = {
   // Source tarball. Fetched from GitHub's archive endpoint (no git history,
   // just the files at `commit`). Most deps use this.
   //
-  // Other kinds: `prebuilt` (download pre-compiled .a, e.g. WebKit default),
+  // Other kinds: `prebuilt` (download pre-compiled .a, e.g. --webkit=prebuilt),
   // `local` (user-managed checkout: what a github-archive dep becomes via
   // `--local-deps`, see above), `in-tree` (source in src/).
   source: () => ({
@@ -155,7 +156,7 @@ export const mydep: Dependency = {
 - **tinycc.ts** — direct build with a build-time codegen tool; `enabled` for a dep that only some targets build
 - **boringssl.ts** — direct build with NASM assembly (win-x64) and a large gen/ manifest; `forbidUndefined` keeps a dep that bun points at its own allocator from calling libc's allocator behind its back
 - **sqlite.ts** — direct build, in-tree source (lives in `src/`, not `vendor/`)
-- **webkit.ts** — `prebuilt`, and for a local checkout a direct build with
+- **webkit.ts** — `prebuilt`, and for `vendor/jsc` or a checkout a direct build with
   source `groups` (bmalloc, WTF, JavaScriptCore), generator and executable
   `steps`, a per-group PCH, and file lists read from the checkout's own CMake
   files at configure (`../cmake.ts`)

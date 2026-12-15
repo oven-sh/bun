@@ -345,6 +345,8 @@ describe("macOS SDK resolution", () => {
       [{ osxDeploymentTarget: "14.0" }, `cache/${pinned}`, "14.0"],
       [{ lto: false }, "SDKs/MacOSX.sdk", `${major + 1}`],
       [{ buildType: "Debug" }, "SDKs/MacOSX.sdk", `${major + 1}`],
+      [{ webkit: "vendored" }, `cache/${pinned}`, `${major}`],
+      [{ webkit: "vendored", lto: false }, "SDKs/MacOSX.sdk", `${major + 1}`],
       [{ webkit: "local", lto: true }, "SDKs/MacOSX.sdk", `${major + 1}`],
     ] as const)("%p under a newer SDK is built with %s for macOS %s", (partial, sdk, target) => {
       using dir = tempDir("macos-sdk-config", {});

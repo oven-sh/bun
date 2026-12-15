@@ -11,9 +11,9 @@
  *
  * `<buildtype>[-<webkit-mode>][-<feature>]`
  *
- *   debug              → Debug build, prebuilt WebKit (the default)
+ *   debug              → Debug build, vendor/jsc (the default)
  *   debug-local        → Debug build, local WebKit (vendor/jsc, or $BUN_WEBKIT_PATH)
- *   release            → Release build, prebuilt WebKit (LTO, as CI ships)
+ *   release            → Release build, vendor/jsc (LTO, as CI ships)
  *   release-local      → Release build, local WebKit
  *   release-assertions → Release + runtime assertions enabled
  *   release-asan       → Release + address sanitizer
@@ -28,7 +28,7 @@ import { BuildError } from "./error.ts";
 export type ProfileName = keyof typeof profiles;
 
 export const profiles = {
-  /** Default local dev: debug + prebuilt WebKit. ASAN defaults on for supported platforms. */
+  /** Default local dev: debug + vendor/jsc. ASAN defaults on for supported platforms. */
   debug: {
     buildType: "Debug",
     webkit: "vendored",
@@ -127,8 +127,8 @@ export const profiles = {
   },
 
   /**
-   * Release build: the codegen CI ships (ThinLTO across bun, the `-lto`
-   * WebKit prebuilt's bitcode and Rust; no PGO or symbol ordering — those are
+   * Release build: the codegen CI ships (ThinLTO across bun,
+   * JavaScriptCore and Rust; no PGO or symbol ordering — those are
    * CI post-steps). `--lto=off` trades that for fast relinks while iterating.
    */
   release: {

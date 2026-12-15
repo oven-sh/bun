@@ -95,11 +95,6 @@ impl MemberList {
     }
 
     #[inline]
-    pub fn first(&self) -> Option<&[u8]> {
-        self.get(0)
-    }
-
-    #[inline]
     pub fn iter(&self) -> MemberListIter<'_> {
         MemberListIter { list: self, i: 0 }
     }

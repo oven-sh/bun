@@ -2841,7 +2841,7 @@ fn capture_headers(request: &bun_http1::request::Request<'_>) -> (CapturedHeader
             bits |= Dispatch::HAS_TRANSFER_ENCODING;
         }
     }
-    // Nobody asks for it alone.
+    // Only read together with HAS_UPGRADE.
     if bits.contains(Dispatch::HAS_UPGRADE)
         && request.has_in_connection_or_proxy_connection(b"upgrade")
     {

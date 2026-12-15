@@ -940,15 +940,7 @@ fn build_store(
         // and devDependency handling to match `hoistDependency`
         {
             let sorter = lockfile::DepSorter { lockfile };
-            index_sort::sort_indices(&mut dep_ids_sort_buf, &mut |a, b| {
-                if sorter.is_less_than(a, b) {
-                    core::cmp::Ordering::Less
-                } else if sorter.is_less_than(b, a) {
-                    core::cmp::Ordering::Greater
-                } else {
-                    core::cmp::Ordering::Equal
-                }
-            });
+            index_sort::sort_indices(&mut dep_ids_sort_buf, &mut |a, b| sorter.order(a, b));
         }
 
         peer_dep_ids.clear();

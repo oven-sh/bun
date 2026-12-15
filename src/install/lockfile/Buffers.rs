@@ -6,10 +6,9 @@ use super::{
     StringBuffer, Tree, tree,
 };
 use crate::package_manager_real::package_manager_options::Options as PackageManagerOptions;
-use crate::{
-    Aligner, DependencyID, OptionalPackageID, PackageID, dependency, invalid_dependency_id,
-};
+use crate::{Aligner, DependencyID, OptionalPackageID, PackageID, dependency};
 use bun_collections::{IdSlice, IdVec};
+use bun_core::Unaligned;
 use bun_io::Write as _;
 
 #[derive(Default)]
@@ -164,20 +163,12 @@ pub(crate) fn save(
         if options.log_level.is_verbose() {
             bun_core::pretty_errorln!("Saving {} {}", buffers.trees.len(), "trees");
         }
-        // Write the explicit `Tree.External` form so the on-disk layout is
-        // independent of `repr(Rust)` field order: 20 bytes/tree, fields in
-        // the `[id|dep_id|parent|off|len]` order that `load` decodes via
-        // `Tree.toTree`.
-        let mut clone: Vec<tree::External> = Vec::with_capacity(buffers.trees.len());
-        for &item in buffers.trees.as_slice() {
-            clone.push(Tree::to_external(item));
-        }
+        let trees: Vec<tree::External> = (buffers.trees.iter_enumerated())
+            .map(|(id, tree)| tree::External::new(id, tree))
+            .collect();
         write_array(
             stream,
-            clone.as_slice(),
-            // Verbatim historical type-name string. It reports `4 alignof` even
-            // though we serialize `tree::External` (`[u8;20]`, align 1). The
-            // reader ignores this string; only the exact bytes matter.
+            trees.as_slice(),
             "\n<install.lockfile.Tree> 20 sizeof, 4 alignof\n",
         )?;
     }
@@ -260,20 +251,6 @@ pub(crate) fn save(
     Ok(())
 }
 
-impl Buffers {
-    pub(crate) fn legacy_package_to_dependency_id(
-        &self,
-        package_id: PackageID,
-    ) -> crate::Result<DependencyID> {
-        match package_id {
-            PackageID::ROOT => Ok(tree::ROOT_DEP_ID),
-            _ => (self.resolutions)
-                .find_id(|&pkg_id| pkg_id == package_id)
-                .ok_or(crate::Error::LockfileIsMissingResolutionData),
-        }
-    }
-}
-
 pub(crate) fn load(
     stream: &mut Stream,
     log: &bun_ast::Log,
@@ -295,14 +272,9 @@ pub(crate) fn load(
     }
 
     // -- trees --
-    {
-        let tree_list: Vec<tree::External> = read_array(stream)?;
-        this.trees = tree::List::with_capacity(tree_list.len());
-        for from in &tree_list {
-            this.trees.push(Tree::to_tree(*from));
-        }
-        debug_assert_eq!(tree_list.len(), this.trees.len());
-    }
+    let mut trees: Vec<tree::External> = (read_array(stream)?.into_iter())
+        .map(Unaligned::get)
+        .collect();
 
     // -- hoisted_dependencies --
     load_generic_field!(hoisted_dependencies, "hoisted_dependencies", DependencyID);
@@ -345,66 +317,74 @@ pub(crate) fn load(
     }
     debug_assert!(external_dependency_list.len() == this.dependencies.len());
 
-    // Legacy tree structure stores package IDs instead of dependency IDs
-    if !this.trees.is_empty() && this.trees[tree::Id::ROOT].dependency_id != tree::ROOT_DEP_ID {
-        // Each mention of a package is the next dependency that resolves to it.
-        let mut first: IdVec<PackageID, DependencyID> =
-            IdVec::from_elem(invalid_dependency_id, packages_len);
-        let mut next: IdVec<DependencyID, DependencyID> =
-            IdVec::from_elem(invalid_dependency_id, this.resolutions.len());
-        for (dependency_id, &package_id) in this.resolutions.iter_enumerated().rev() {
-            if let Some(head) = first.get_mut(package_id) {
-                next[dependency_id] = *head;
-                *head = dependency_id;
-            }
-        }
-        let take = |heads: &mut IdSlice<PackageID, DependencyID>,
-                    id: &mut DependencyID|
-         -> crate::Result<()> {
-            if *id == invalid_dependency_id {
-                return Ok(());
-            }
-            let package_id = PackageID::new(id.get());
-            if package_id == PackageID::ROOT {
-                *id = tree::ROOT_DEP_ID;
-            } else {
-                let head = (heads.get_mut(package_id))
-                    .filter(|head| **head != invalid_dependency_id)
-                    .ok_or(crate::Error::LockfileIsMissingResolutionData)?;
-                *id = *head;
-                *head = next[*id];
-            }
-            Ok(())
-        };
-        let mut heads = first.clone();
-        for tree in &mut this.trees {
-            take(&mut heads, &mut tree.dependency_id)?;
-        }
-        for id in &mut this.hoisted_dependencies {
-            take(&mut first, id)?;
-        }
-
-        // Those writers (before v0.5.7) also left unused slots in the list and gave the root no id.
-        let mut kept: u32 = 0;
-        let new_ids: IdVec<tree::Id, tree::Id> = (this.trees.iter())
-            .map(|tree| {
-                let id = tree::Id::new(kept);
-                kept += u32::from(tree.id != tree::INVALID_ID);
-                id
-            })
-            .collect();
-        (this.trees.as_mut_vec()).retain(|tree| tree.id != tree::INVALID_ID);
-        for tree in &mut this.trees {
-            for id in [&mut tree.id, &mut tree.parent] {
-                if *id != tree::INVALID_ID {
-                    *id = *(new_ids.get(*id)).ok_or(crate::Error::InvalidLockfile)?;
-                }
-            }
-        }
-        if let Some(root) = this.trees.first_mut() {
-            root.dependency_id = tree::ROOT_DEP_ID;
-        }
+    if (trees.first()).is_some_and(|root| root.dependency_id != tree::External::ROOT_DEPENDENCY) {
+        upgrade_legacy_trees(&mut trees, &mut this, packages_len)?;
     }
+    this.trees = (trees.into_iter().enumerate())
+        .map(|(position, tree)| tree.tree_at(position))
+        .collect::<Option<_>>()
+        .ok_or(crate::Error::InvalidLockfile)?;
 
     Ok(this)
+}
+
+/// Legacy tree structure stores package IDs instead of dependency IDs
+fn upgrade_legacy_trees(
+    trees: &mut Vec<tree::External>,
+    buffers: &mut Buffers,
+    packages_len: usize,
+) -> crate::Result<()> {
+    use tree::External;
+
+    // Each mention of a package is the next dependency that resolves to it.
+    let mut first: IdVec<PackageID, Option<DependencyID>> = IdVec::from_elem(None, packages_len);
+    let mut next: IdVec<DependencyID, Option<DependencyID>> =
+        IdVec::from_elem(None, buffers.resolutions.len());
+    for (dependency_id, &package_id) in buffers.resolutions.iter_enumerated().rev() {
+        if let Some(head) = first.get_mut(package_id) {
+            next[dependency_id] = head.replace(dependency_id);
+        }
+    }
+    let take =
+        |heads: &mut IdSlice<PackageID, Option<DependencyID>>, number: u32| -> crate::Result<u32> {
+            if number == External::NONE {
+                return Ok(number);
+            }
+            match PackageID::new(number) {
+                PackageID::ROOT => Ok(External::ROOT_DEPENDENCY),
+                package_id => {
+                    let missing = || crate::Error::LockfileIsMissingResolutionData;
+                    let head = heads.get_mut(package_id).ok_or_else(missing)?;
+                    let id = head.ok_or_else(missing)?;
+                    *head = next[id];
+                    Ok(id.get())
+                }
+            }
+        };
+    let mut heads = first.clone();
+    for tree in trees.iter_mut() {
+        tree.dependency_id = take(&mut heads, tree.dependency_id)?;
+    }
+    for id in &mut buffers.hoisted_dependencies {
+        *id = DependencyID::new(take(&mut first, id.get())?);
+    }
+
+    // Those writers (before v0.5.7) also left unused slots in the list.
+    let mut kept: u32 = 0;
+    let new_ids: Vec<u32> = (trees.iter())
+        .map(|tree| {
+            let id = kept;
+            kept += u32::from(tree.id != External::NONE);
+            id
+        })
+        .collect();
+    trees.retain(|tree| tree.id != External::NONE);
+    for tree in trees {
+        for id in [&mut tree.id, &mut tree.parent] {
+            if *id != External::NONE {
+                *id = *(new_ids.get(*id as usize)).ok_or(crate::Error::InvalidLockfile)?;
+            }
+        }
+    }
+    Ok(())
 }

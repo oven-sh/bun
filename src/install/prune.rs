@@ -972,18 +972,12 @@ impl<'a> HoistedTree<'a> {
             .map(|i| range.start as usize + i)
     }
 
-    fn expected_from(&self, from: tree::Id, alias: &[u8]) -> Option<(tree::Id, usize)> {
-        let mut id = from;
-        while self.trees.has(id) {
-            if let Some(idx) = self.expected_in(id, alias) {
-                return Some((id, idx));
-            }
-            id = self.trees[id].parent;
-        }
-        None
+    fn expected_from(&self, from: Option<tree::Id>, alias: &[u8]) -> Option<(tree::Id, usize)> {
+        tree::ancestors(self.trees, from)
+            .find_map(|(id, _)| Some((id, self.expected_in(id, alias)?)))
     }
 
-    fn removable(&self, from: tree::Id, alias: &[u8], entry_folder: &[u8]) -> bool {
+    fn removable(&self, from: Option<tree::Id>, alias: &[u8], entry_folder: &[u8]) -> bool {
         let Some((id, idx)) = self.expected_from(from, alias) else {
             return true;
         };
@@ -1010,7 +1004,7 @@ impl<'a> HoistedTree<'a> {
 
     // Unlike `removable`, an alias no ancestor installs is left alone.
     fn collapsed_into_ancestor(&self, from: tree::Id, alias: &[u8]) -> bool {
-        self.expected_from(from, alias).is_some_and(|(id, idx)| {
+        (self.expected_from(Some(from), alias)).is_some_and(|(id, idx)| {
             let (alias, pkg_id) = self.expected[idx];
             self.verified_installed(id, idx, alias, pkg_id.get()) == Installed::Matches
         })
@@ -1029,12 +1023,13 @@ impl<'a> HoistedTree<'a> {
         let lockfile = self.lockfile;
         let deps = lockfile.buffers.dependencies.as_slice();
         let buf = lockfile.buffers.string_bytes.as_slice();
-        while tree_id != tree::Id::ROOT && member_node_modules(lockfile, tree_id).is_none() {
-            let tree = &self.trees[tree_id];
-            if !self.is_installed(tree.parent, tree.folder_name(deps, buf)) {
+        while let Some(owner) = self.trees[tree_id].owner
+            && member_node_modules(lockfile, tree_id).is_none()
+        {
+            if !self.is_installed(owner.parent, owner.folder_name(deps, buf)) {
                 return false;
             }
-            tree_id = tree.parent;
+            tree_id = owner.parent;
         }
         true
     }
@@ -1181,9 +1176,9 @@ fn plan_hoisted(
     let rows = lockfile.buffers.hoisted_dependencies.as_slice();
     let mut nested_trees: Vec<(tree::Id, &[u8])> = trees
         .iter()
-        .skip(1)
         .filter(|t| t.dependencies.len > 0 && !t.is_unlinked_member(trees, rows, deps))
-        .map(|t| (t.parent, t.folder_name(deps, buf)))
+        .filter_map(|t| t.owner)
+        .map(|owner| (owner.parent, owner.folder_name(deps, buf)))
         .collect();
     index_sort::sort_slice_unstable_by(&mut nested_trees, |a, b| a.cmp(b));
 
@@ -1209,14 +1204,12 @@ fn plan_hoisted(
         if folder_path.is_empty() {
             continue;
         }
-        if tree_id != tree::Id::ROOT {
-            let tree = &trees[tree_id];
-            if tree.parent.is_in(&skipped_trees)
-                || bundling_packages.contains(&(tree.parent, tree.folder_name(deps, buf)))
-            {
-                skipped_trees.push(tree_id);
-                continue;
-            }
+        if let Some(owner) = trees[tree_id].owner
+            && (owner.parent.is_in(&skipped_trees)
+                || bundling_packages.contains(&(owner.parent, owner.folder_name(deps, buf))))
+        {
+            skipped_trees.push(tree_id);
+            continue;
         }
         let importer = tree_importer
             .get(tree_id)
@@ -1280,13 +1273,13 @@ fn plan_hoisted(
                     contains(protected, entry.alias)
                         || !hoisted.is_installed(tree_id, alias)
                         || !hoisted.owners_installed(tree_id)
-                        || !hoisted.removable(tree_id, entry.alias, &nested_path)
+                        || !hoisted.removable(Some(tree_id), entry.alias, &nested_path)
                 },
                 plan,
             );
         }
 
-        let parent = trees[tree_id].parent;
+        let parent = trees[tree_id].parent();
         scan_folder(
             dir,
             folder_path,
@@ -1326,7 +1319,9 @@ fn plan_hoisted(
                 dir,
                 &folder_path,
                 false,
-                &|entry: &Entry| !hoisted.removable(tree::Id::ROOT, entry.alias, &folder_path),
+                &|entry: &Entry| {
+                    !hoisted.removable(Some(tree::Id::ROOT), entry.alias, &folder_path)
+                },
                 plan,
             );
         }
@@ -1338,9 +1333,9 @@ fn plan_hoisted(
 }
 
 fn tree_owner(lockfile: &Lockfile, tree_idx: tree::Id) -> Option<PackageID> {
-    let owner = match lockfile.buffers.trees.as_slice()[tree_idx].dependency_id {
-        tree::ROOT_DEP_ID => PackageID::ROOT.into(),
-        dep_id => lockfile.buffers.resolutions.as_slice()[dep_id],
+    let owner = match lockfile.buffers.trees[tree_idx].owner {
+        None => PackageID::ROOT.into(),
+        Some(owner) => lockfile.buffers.resolutions[owner.dependency_id],
     };
     owner.within(lockfile.packages.items_resolution())
 }
@@ -1354,29 +1349,24 @@ fn member_node_modules(lockfile: &Lockfile, tree_idx: tree::Id) -> Option<Box<[u
     workspace_node_modules(lockfile, tree_owner(lockfile, tree_idx)?)
 }
 
-fn owner_has_bundled_deps(lockfile: &Lockfile, tree_idx: tree::Id) -> bool {
-    tree_owner(lockfile, tree_idx).is_some_and(|owner| has_bundled_deps(lockfile, owner))
+/// Whether the folder is anywhere in a package that has bundled dependencies.
+fn is_below_bundle(lockfile: &Lockfile, tree_idx: Option<tree::Id>) -> bool {
+    tree::ancestors(&lockfile.buffers.trees, tree_idx)
+        .filter(|&(id, _)| id != tree::Id::ROOT)
+        .filter_map(|(id, _)| tree_owner(lockfile, id))
+        .any(|owner| has_bundled_deps(lockfile, owner))
 }
 
 fn tree_importers(lockfile: &Lockfile) -> IdVec<tree::Id, PackageID> {
     let trees = lockfile.buffers.trees.as_slice();
     let pkg_res = lockfile.packages.items_resolution();
     let mut importers: IdVec<tree::Id, PackageID> = IdVec::with_capacity(trees.len());
-    for tree_idx in trees.ids() {
-        let owner = tree_owner(lockfile, tree_idx);
-        let importer = if tree_idx == tree::Id::ROOT {
-            PackageID::ROOT
-        } else if let Some(owner) = owner
-            && pkg_res[owner].tag == ResolutionTag::Workspace
-        {
-            owner
-        } else {
-            importers
-                .get(trees[tree_idx].parent)
-                .copied()
-                .unwrap_or(PackageID::ROOT)
-        };
-        importers.push(importer);
+    for (id, tree) in trees.iter_enumerated() {
+        importers.push(match (tree.parent(), tree_owner(lockfile, id)) {
+            (None, _) => PackageID::ROOT,
+            (Some(_), Some(owner)) if pkg_res[owner].tag == ResolutionTag::Workspace => owner,
+            (Some(parent), _) => importers[parent],
+        });
     }
     importers
 }
@@ -1412,7 +1402,7 @@ fn member_trees(hoisted: &HoistedTree<'_>) -> impl Iterator<Item = (Box<[u8]>, t
     let lockfile = hoisted.lockfile;
     (hoisted.folders.ids())
         .filter(move |&id| {
-            hoisted.trees[id].parent == tree::Id::ROOT && is_member_tree(lockfile, id)
+            hoisted.trees[id].parent() == Some(tree::Id::ROOT) && is_member_tree(lockfile, id)
         })
         .filter_map(move |id| {
             let folder = member_node_modules(lockfile, id)?;
@@ -1464,10 +1454,11 @@ fn plan_and_remove_collapsed_copies(manager: &PackageManager, before: &Lockfile)
         if old_path.is_empty() {
             continue;
         }
-        let old_tree = &old.trees[old_idx];
+        let old_place = old.trees[old_idx].owner;
         // The loop below handles each workspace's own `node_modules`.
-        if old_tree.parent == tree::Id::ROOT
-            && (contains(&workspace_names, old_tree.folder_name(old_deps, old_buf))
+        if let Some(place) = old_place
+            && place.parent == tree::Id::ROOT
+            && (contains(&workspace_names, place.folder_name(old_deps, old_buf))
                 || member_of_old_tree[old_idx].is_some())
         {
             continue;
@@ -1475,8 +1466,10 @@ fn plan_and_remove_collapsed_copies(manager: &PackageManager, before: &Lockfile)
         // Skip the trees of a workspace that lost its link in the root `node_modules`. Their old
         // paths now belong to the package that took the workspace's name.
         let mut top = old_idx;
-        while top != tree::Id::ROOT && old.trees[top].parent != tree::Id::ROOT {
-            top = old.trees[top].parent;
+        while let Some(parent) = old.trees[top].parent()
+            && parent != tree::Id::ROOT
+        {
+            top = parent;
         }
         if is_member_tree(before, top)
             && new_tree_at(old.path(top)).is_some_and(|id| !is_member_tree(after, id))
@@ -1513,22 +1506,21 @@ fn plan_and_remove_collapsed_copies(manager: &PackageManager, before: &Lockfile)
         if old_expected.iter().all(|&(alias, _)| still_placed(alias)) {
             continue;
         }
-        let resolve_from: tree::Id = match surviving {
-            Some(id) => new.trees[id].parent,
+        let (resolve_from, owner) = match (surviving, old_place) {
+            (Some(id), _) => (new.trees[id].parent(), tree_owner(after, id)),
             // The root has no dependencies left, so `new` has no tree for it.
-            None if old_idx == tree::Id::ROOT => tree::INVALID_ID,
-            None => match new_tree_at(&current_path(old.trees[old_idx].parent)) {
-                Some(parent_id) => parent_id,
-                None => continue,
-            },
-        };
-        let owner: Option<PackageID> = match surviving {
-            Some(id) => tree_owner(after, id),
-            None if old_idx == tree::Id::ROOT => Some(PackageID::ROOT),
+            (None, None) => (None, Some(PackageID::ROOT)),
             // `new` leaves out bundled dependencies, so a folder with nothing else has no tree.
-            None => new
-                .expected_in(resolve_from, old_tree.folder_name(old_deps, old_buf))
-                .and_then(|row| new.expected[row].1.get()),
+            (None, Some(place)) => {
+                let Some(parent_id) = new_tree_at(&current_path(place.parent)) else {
+                    continue;
+                };
+                let row = new.expected_in(parent_id, place.folder_name(old_deps, old_buf));
+                (
+                    Some(parent_id),
+                    row.and_then(|row| new.expected[row].1.get()),
+                )
+            }
         };
         // If the owning package changed, the install replaced its folder, including what `before`
         // placed inside it. Whatever is in there now came with the new tarball.
@@ -1548,18 +1540,10 @@ fn plan_and_remove_collapsed_copies(manager: &PackageManager, before: &Lockfile)
             continue;
         }
         // A tarball ships folders at any depth below the package that bundles.
-        let mut ships = owner.is_some_and(|owner| has_bundled_deps(after, owner));
-        let chains = [
-            (after, new.trees, resolve_from),
-            (before, old.trees, old_idx),
-        ];
-        for (lockfile, trees, mut ancestor) in chains {
-            while !ships && ancestor != tree::Id::ROOT && trees.has(ancestor) {
-                ships = owner_has_bundled_deps(lockfile, ancestor);
-                ancestor = trees[ancestor].parent;
-            }
-        }
-        if ships {
+        if owner.is_some_and(|owner| has_bundled_deps(after, owner))
+            || is_below_bundle(after, resolve_from)
+            || is_below_bundle(before, Some(old_idx))
+        {
             continue;
         }
         let links = plan.linked_folders.len();
@@ -1699,7 +1683,7 @@ fn plan_and_remove_collapsed_copies(manager: &PackageManager, before: &Lockfile)
                             })
                     });
                 if was_row {
-                    !new.removable(tree::Id::ROOT, entry.alias, &folder_path)
+                    !new.removable(Some(tree::Id::ROOT), entry.alias, &folder_path)
                 } else {
                     // Other package managers link sibling workspaces into this folder, so an entry
                     // with the name of a workspace is kept.
@@ -1781,18 +1765,17 @@ fn tarball_may_contain(
 
 /// The path of a tree's `node_modules`, relative to the project root.
 fn tree_path(lockfile: &Lockfile, tree_id: tree::Id) -> Box<[u8]> {
-    if tree_id == tree::Id::ROOT {
+    let Some(owner) = lockfile.buffers.trees[tree_id].owner else {
         return ROOT_DIR.into();
-    }
+    };
     if let Some(folder) = member_node_modules(lockfile, tree_id) {
         return folder;
     }
-    let tree = &lockfile.buffers.trees.as_slice()[tree_id];
-    let name = tree.folder_name(
+    let name = owner.folder_name(
         lockfile.buffers.dependencies.as_slice(),
         lockfile.buffers.string_bytes.as_slice(),
     );
-    join(&join(&tree_path(lockfile, tree.parent), name), ROOT_DIR)
+    join(&join(&tree_path(lockfile, owner.parent), name), ROOT_DIR)
 }
 
 /// `manager.lockfile` must hold the tree of the older layout. `places` is the
@@ -1828,15 +1811,11 @@ fn remove_from_older_places(
         }
         // A package with bundled dependencies can ship folders at any depth, so skip every tree
         // inside one.
-        let mut above = id;
-        while above != tree::Id::ROOT && !owner_has_bundled_deps(lockfile, above) {
-            above = trees[above].parent;
-        }
-        if above != tree::Id::ROOT {
+        if is_below_bundle(lockfile, Some(id)) {
             continue;
         }
         let path = tree_path(lockfile, id);
-        let Some(dir) = open_tree_folder(lockfile, older.id, &mut plan.linked_folders) else {
+        let Some(dir) = open_tree_folder(lockfile, id, &mut plan.linked_folders) else {
             continue;
         };
         scan_folder(
@@ -2052,20 +2031,17 @@ fn open_tree_folder(
     let trees = lockfile.buffers.trees.as_slice();
     let deps = lockfile.buffers.dependencies.as_slice();
     let buf = lockfile.buffers.string_bytes.as_slice();
-    let mut chain: Vec<tree::Id> = Vec::new();
-    let mut id = tree_id;
-    while id != tree::Id::ROOT && trees.has(id) {
-        chain.push(id);
-        id = trees[id].parent;
-    }
+    let mut chain: Vec<(tree::Id, tree::Owner)> = tree::ancestors(trees, Some(tree_id))
+        .filter_map(|(id, tree)| Some((id, tree.owner?)))
+        .collect();
     let mut dir = open_workspace_folder(ROOT_DIR, linked_folders)?;
-    while let Some(id) = chain.pop() {
+    while let Some((id, owner)) = chain.pop() {
         // `node_modules/<workspace>` is a link `bun link` may point anywhere; the tree lives in the workspace folder.
         if let Some(folder) = member_node_modules(lockfile, id) {
             dir = open_workspace_folder(&folder, linked_folders)?;
             continue;
         }
-        let package = descend(&dir, trees[id].folder_name(deps, buf))?;
+        let package = descend(&dir, owner.folder_name(deps, buf))?;
         dir = open_real_subdir(&package, b"node_modules")?;
     }
     Some(dir)

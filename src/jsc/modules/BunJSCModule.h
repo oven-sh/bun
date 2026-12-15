@@ -678,7 +678,7 @@ JSC_DEFINE_HOST_FUNCTION(functionGetProtectedObjects,
     (JSGlobalObject * globalObject, CallFrame*))
 {
     auto& vm = globalObject->vm();
-    if (JSValue error = Bun::errorIfUnseenCodeIsRefused(globalObject, "getProtectedObjects from bun:jsc"_s)) [[unlikely]] {
+    if (JSValue error = Bun::errorIfProtectedObjectsAreRefused(globalObject)) [[unlikely]] {
         auto scope = DECLARE_THROW_SCOPE(vm);
         throwException(globalObject, scope, error);
         return {};

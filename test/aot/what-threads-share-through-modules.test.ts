@@ -218,6 +218,11 @@ describe.concurrent("start-up", () => {
     ["script", `script`, `import "./s.mjs"; await import("./main.mjs");`],
     ["preload", `import.meta.path, { preload: [script] }`, `await import("./s.mjs");`],
     ["evaluated preload", `import.meta.path, { preload: [script] }`, `eval("new Thread(() => {}).join()");`],
+    [
+      "preload that uses node:vm",
+      `import.meta.path, { preload: [script] }`,
+      `require("node:vm").runInThisContext("new Thread(() => {}).join()");`,
+    ],
   ])("can begin after a thread of the %s of a Worker that is started out of sight", async (_, operands, script) => {
     const result = await analyze({
       "main.mjs": `if (process.argv[9]) await import(process.argv[9]);

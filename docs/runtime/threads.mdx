@@ -78,7 +78,9 @@ Those APIs could add a property to any built-in prototype, so an operation that 
 - Converting the result of a call by a computed name, as in `sum += handlers[name](text)`.
 - Using an entry of a plain object that serves as a dictionary, such as `entries[name].index`.
 
-Everything counts as shared in a program that can load a Node-API addon or run code that wasn't compiled. That includes a program that has an external package, evaluates text, imports a computed path, reads a global by a computed name or calls `process.emit()`.
+The compiler doesn't analyze some programs, and everything counts as shared in those. That includes a program that loads a Node-API addon, has an external package, imports a computed path under `--aot-allow-code-from-disk`, allows a debugger or uses `getProtectedObjects()` from `bun:jsc`. `--explain=sharing` gives the reason. In a program that it does analyze, `getProtectedObjects()` throws if you reach it through evaluated text or a computed name.
+
+The compiler doesn't track values through `eval()` and `new Function()` either, and it assumes that their code listens on `process`. Most programs with large dependencies count as using them. In such a program, an async function on a thread counts as using an untracked API.
 
 A shared array is slowest on a thread that didn't create it. A loop of `push()` and `pop()` on an array that another thread returned took 13 times as long, and about twice as long on a copy. Copy such an array once before a hot loop changes it: `thread.join().slice()`.
 

@@ -7,8 +7,27 @@ use crate::engine::{Position, position_of};
 use crate::ir::generated::SharingRemarkKind;
 
 fn sentence(kind: SharingRemarkKind) -> &'static str {
+    macro_rules! not_analyzed {
+        ($reason:literal) => {
+            concat!("not analyzed, so everything counts as shared: ", $reason)
+        };
+    }
     match kind {
-        SharingRemarkKind::NotAnalyzed => "not analyzed, so everything counts as shared",
+        SharingRemarkKind::IsTurnedOff => not_analyzed!("the analysis is turned off"),
+        SharingRemarkKind::NamesNoThread => not_analyzed!("no compiled code names Thread"),
+        SharingRemarkKind::LoadsAddon => not_analyzed!("the program may load a native addon"),
+        SharingRemarkKind::LoadsCodeFromDisk => not_analyzed!("the program loads code from disk"),
+        SharingRemarkKind::ListsNativeRoots => {
+            not_analyzed!("the program may call getProtectedObjects()")
+        }
+        SharingRemarkKind::ReplacesBuiltins => {
+            not_analyzed!("the program may replace a locked built-in or add to Object.prototype")
+        }
+        SharingRemarkKind::AdmitsInspector => not_analyzed!("the executable allows a debugger"),
+        SharingRemarkKind::ReplacesModules => {
+            not_analyzed!("a module may be mocked or loaded again")
+        }
+        SharingRemarkKind::IsTooComplex => not_analyzed!("the program is too complex"),
         SharingRemarkKind::UnknownCodeStartsThreads => "untracked code may start a thread",
         SharingRemarkKind::ThreadRunsUnknownCode => "a thread may run untracked code",
         SharingRemarkKind::UnknownCodeSeesSharedValue => "untracked code may use a shared value",

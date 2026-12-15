@@ -2637,6 +2637,14 @@ JSValue errorIfUnseenCodeIsRefused(JSGlobalObject* globalObject, ASCIILiteral bu
     return createCodeNotCompiledError(globalObject, makeString("Cannot use "_s, builtin, ": this executable only runs code that was compiled into it."_s));
 }
 
+JSValue errorIfProtectedObjectsAreRefused(JSGlobalObject* globalObject)
+{
+    const AOT::Image* image = AOT::Image::current();
+    if (image && (image->programTables().flags & AOT::ProgramTables::hidesNativeRoots))
+        return createCodeNotCompiledError(globalObject, "Cannot use getProtectedObjects from bun:jsc: the build worked out what threads share without seeing this use. Import it from \"bun:jsc\" and call it by name in a file that the build compiles."_s);
+    return errorIfUnseenCodeIsRefused(globalObject, "getProtectedObjects from bun:jsc"_s);
+}
+
 JSValue errorIfBuildSawNoPlugin(JSGlobalObject* globalObject)
 {
     bool isCompiledWithoutPlugins = hasCompiledModules() && !Bun__compiledProgramNamesPlugin() && (isBunTest || !(Bun__compiledProgramRunsInPlace() || Bun__AOT__allowsCodeFromDisk()));

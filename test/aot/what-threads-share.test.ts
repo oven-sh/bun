@@ -616,6 +616,21 @@ inBothModes("an error that nothing handles is printed", flags => {
     expect(await analyze(program, ...flags)).toMatchObject({ missed: [], run: passed });
   });
 
+  test("with an inspect method that untracked code has added, in a Worker", async () => {
+    const program = `${lose}
+      const list = [];
+      lose(Error.prototype)[Symbol.for("nodejs.util.inspect.custom")] = function () {
+        return this.cause[0] = true; // shared
+      };
+      if (Bun.isMainThread) new Worker(import.meta.url).onerror = event => console.log(event.message);
+      else {
+        new Thread(() =>
+          list.length).join(); // shared
+        setTimeout(() => { throw new Error("", { cause: list }); });
+      }`;
+    expect(await analyzeAsIs(program, ...flags)).toMatchObject({ missed: [], run: passed });
+  });
+
   test("by the library under --unhandled-rejections", async () => {
     const program = `new Thread(() => void Promise.reject(1)).join();`;
     // The check at run time fails if the library was compiled for the main thread alone.

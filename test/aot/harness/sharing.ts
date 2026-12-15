@@ -9,7 +9,7 @@ import pins from "./shared-needlessly.json";
 
 export type Program = string | Record<string, string>;
 
-// Otherwise a program that calls process.emit() or evaluates text is not analyzed, because it could load one.
+// Otherwise a program that loads an addon or code from disk is not analyzed.
 const noAddon = "--aot-testing=AssumeNoAddon";
 
 // By default untracked code may have added to any built-in or prototype. What that shares can hide a mistake in another rule,

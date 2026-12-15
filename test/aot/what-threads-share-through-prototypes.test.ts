@@ -251,21 +251,111 @@ describe.concurrent("what is stored on a built-in", () => {
   });
 });
 
-describe.concurrent("what can reach any object", () => {
+describe.concurrent("code that the build does not see", () => {
+  const skipped = "not analyzed, so everything counts as shared: ";
+  const addon = `${skipped}the program may load a native addon`;
+  const lists = `${skipped}the program may call getProtectedObjects()`;
   test.each([
-    [`if (process.argv[9]) process.dlopen({}, "a.node");`, false],
-    [`import { cc } from "bun:ffi"; if (process.argv[9]) cc({ source: "a.c", symbols: {} });`, false],
-    [`import jsc from "bun:jsc"; ${lose} if (process.argv[9]) lose(jsc)[process.argv[9]]();`, false],
-    [`if (process.argv[9]) (0, eval)(process.argv[9]);`, false],
-    [`import { dlopen } from "bun:ffi"; if (process.argv[9]) dlopen("a", { a: {} });`, true],
-    [`import { heapSize } from "bun:jsc"; heapSize();`, true],
-    [`import http from "node:http"; import fs from "node:fs"; http.createServer(() => fs.readFileSync("a"));`, true],
-  ])("%s is analyzed: %p", async (head, isAnalyzed) => {
-    using dir = tempDir("reaches-any-object", { "main.mjs": `${head} new Thread(() => {}).join();` });
-    const cmd = [bunExe(), "compile", "main.mjs", "--explain=sharing", "--outfile=main.exe"];
+    [`if (process.argv[9]) process.dlopen({}, "a.node");`, `${addon} at main.mjs:1:`, []],
+    [`if (process.argv[9]) require("./a.node");`, `${addon} at a.node:1:`, []],
+    [`import { cc } from "bun:ffi"; if (process.argv[9]) cc({ source: "a.c", symbols: {} });`, addon, []],
+    [`import { dlopen } from "node:process"; if (process.argv[9]) dlopen({}, process.argv[9]);`, addon, []],
+    [`import path from "./a.node" with { type: "file" }; require(path);`, addon, []],
+    [`import { getProtectedObjects } from "bun:jsc"; getProtectedObjects();`, lists, []],
+    [`process.getBuiltinModule("bun:jsc").getProtectedObjects();`, lists, []],
+    [`import jsc from "bun:jsc"; ${lose} if (process.argv[9]) lose(jsc)[process.argv[9]]();`, lists, []],
+    [`import(process.argv[9]);`, `${skipped}the program loads code from disk`, ["--aot-allow-code-from-disk"]],
+    [`import "other";`, `${skipped}the program loads code from disk`, ["--external=other"]],
+    [``, `${skipped}the executable allows a debugger`, ["--compile-inspector"]],
+    [``, `${skipped}the analysis is turned off`, ["--aot-testing=ShareEverything"]],
+    [`if (process.argv[9]) (0, eval)(process.argv[9]);`, "none", []],
+    [`new (JSON.parse(process.argv[9]).constructor)(1);`, "none", []],
+    [`console.log(globalThis[process.argv[9]]);`, "none", []],
+    [`require(process.argv[9]);`, "none", []],
+    [`process.emit("any");`, "none", []],
+    [`process.emit("Thread " + process.pid, "Thread 1 is done", "on a Thread.");`, "none", []],
+    [`import about from "./about.json"; (0, eval)(about[process.argv[9]] + "ThreadPool");`, "none", []],
+    [`import { dlopen } from "bun:ffi"; if (process.argv[9]) dlopen("a", { a: {} });`, "none", []],
+    [`import { heapSize } from "bun:jsc"; heapSize();`, "none", []],
+    [
+      `import http from "node:http"; import fs from "node:fs"; http.createServer(() => fs.readFileSync("a"));`,
+      "none",
+      [],
+    ],
+  ])("%s is reported as: %s", async (head, report, flags) => {
+    using dir = tempDir("unseen-code", {
+      "main.mjs": `${head} new Thread(() => {}).join();`,
+      "a.node": "not a library",
+      "about.json": `{ "description": "Writes to a Worker Thread" }`,
+    });
+    const cmd = [bunExe(), "compile", "main.mjs", ...flags, "--explain=sharing", "--outfile=main.exe"];
     const { stdout, stderr, exitCode } = await slot(() => spawned(cmd, String(dir), bunEnv));
-    expect(stdout + stderr).toContain(isAnalyzed ? "sharing: none" : "sharing: not analyzed");
+    expect(stdout + stderr).toContain(`sharing: ${report}`);
     expect(exitCode).toBe(0);
+  });
+
+  const hidden = (text: string) => `atob("${btoa(text)}")`;
+  const evaluated = (text: string) => `(0, eval)(${hidden(text)})`;
+  const protectedObjects = evaluated(`process.getBuiltinModule("bun:jsc").getProtectedObjects()`);
+
+  test("cannot list the objects that the host keeps alive", async () => {
+    const result = await analyze(`new Thread(() => {}).join();
+      try { ${protectedObjects}; } catch (error) { console.log(error.code, error.message); }`);
+    expect(result.run).toEqual({
+      ...passed,
+      stdout: `ERR_CODE_NOT_COMPILED Cannot use getProtectedObjects from bun:jsc: the build worked out what threads share without seeing this use. Import it from "bun:jsc" and call it by name in a file that the build compiles.\n`,
+    });
+  });
+
+  test.each([
+    ["has no threads", ""],
+    [
+      "calls that by name",
+      `import { getProtectedObjects } from "bun:jsc"; new Thread(() => {}).join(); getProtectedObjects();`,
+    ],
+  ])("can list them in a program that %s", async (_, head) => {
+    expect(await analyze(`${head} console.log(Array.isArray(${protectedObjects}));`)).toMatchObject({ run: passed });
+  });
+
+  test.each([
+    `"return Thread;" + (process.argv[9] ?? "")`,
+    `["return 1", "const T = Thread; return T"][Math.sign(process.pid)]`,
+    "String.raw`return Thread`",
+  ])("can start a thread if its text is %s", async text => {
+    const result = await analyze(`new Thread(() => {}).join();
+      const list = [], Found = new Function(${text})();
+      const thread = new Found(() => void (list[1] = 1)); // shared
+      list[0] = 0; // shared
+      thread.join();
+      console.log(list.length === 2);`);
+    expect(result).toMatchObject({ missed: [], run: passed });
+  });
+
+  const writesBesideThread = (finds: string) => `const list = []; let same;
+      ${finds};
+      const thread = new Thread(() => void (same[1] = 1)); // shared
+      list[0] = 0; // shared
+      thread.join();
+      console.log(list.length === 2);`;
+
+  test.each([
+    [`Error.prepareStackTrace = error => found(error.cause)`, `new Error("", { cause: list }).stack`],
+    [`process.on("uncaughtException", found)`, `reportError(list)`],
+    [`structuredClone = found`, `globalThis.gc?.(); structuredClone(list)`],
+  ])("shares what it gets by %s", async (hook, use) => {
+    const program = writesBesideThread(`${evaluated(`found => { ${hook}; }`)}(value => same = value); ${use}`);
+    expect(await analyzeAsIs(program)).toMatchObject({ missed: [], run: passed });
+  });
+
+  test("is still analyzed if a thread runs it in thousands of places", async () => {
+    const calls = Array.from({ length: 2100 }, () => "pass();").join("");
+    const result = await analyzeAsIs(
+      writesBesideThread(`const pass = ${evaluated("value => value")}; // either
+        new Thread(() => { ${calls} }).join(); same = pass(list) // either
+        const own = []; own[0] = 1`),
+    );
+    expect(result).toMatchObject({ missed: [], run: passed });
+    expect(result.needless).not.toContain("const own = []; own[0] = 1;");
   });
 });
 

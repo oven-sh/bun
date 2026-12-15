@@ -305,18 +305,10 @@ impl<'a, 's, 'i, 't> Parser<'a, 's, 'i, 't> {
         if p == 0 {
             return true;
         }
-        if matches!(self.contents[p - 1], b'\n' | b'\r') {
-            return true;
+        match self.contents[p - 1] {
+            b'\n' | b'\r' => true,
+            _ => self.newline_in_gap_before(p),
         }
-        // At most one byte lies between the tokens, and it was just tested.
-        if let Some(previous) = self.cursor.checked_sub(1)
-            && let q = self.pos_at(previous)
-            && p - q <= 2
-            && matches!(self.contents[q], b'"' | b',' | b'{' | b'}' | b'[' | b']')
-        {
-            return false;
-        }
-        self.newline_in_gap_before(p)
     }
 
     fn newline_in_gap_before(&mut self, p: usize) -> bool {
@@ -328,15 +320,21 @@ impl<'a, 's, 'i, 't> Parser<'a, 's, 'i, 't> {
             let j = self.cursor - step;
             let q = self.pos_at(j);
             let b = self.contents[q];
-            let run = self.run(j);
-            if (b >= 0x80 || b == 0x0B || b == 0x0C) && self.rest_is_ws_cold(run) {
+            if (b >= 0x80 || b == 0x0B || b == 0x0C)
+                && let run = self.run(j)
+                && self.rest_is_ws_cold(run)
+            {
                 if strings::contains_any(&self.contents[q..hi], b"\n\r") {
                     return true;
                 }
                 hi = q;
                 continue;
             }
-            return strings::contains_any(&self.contents[q + 1..hi], b"\n\r");
+            return match &self.contents[q + 1..hi] {
+                [b'\n' | b'\r', ..] => true,
+                [] | [_] => false,
+                gap => strings::contains_any(gap, b"\n\r"),
+            };
         }
         false
     }

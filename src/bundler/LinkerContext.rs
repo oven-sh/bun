@@ -234,7 +234,8 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         }
         let script = record.source_index.get();
         let is_wrapped = self.graph.meta.items_flags()[script as usize].wrap != WrapKind::None
-            && self.graph.ast.items_wrapper_ref()[script as usize].is_valid();
+            && self.graph.ast.items_wrapper_ref()[script as usize].is_valid()
+            && self.parse_graph().css_asts[script as usize].is_none();
         is_wrapped.then_some(script)
     }
 

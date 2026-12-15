@@ -1433,6 +1433,27 @@ body {
       });
     }
   }
+  itBundled("html/wrapped-scripts-run-between-stylesheets", {
+    outdir: "out/",
+    files: {
+      "/index.html": `
+<!DOCTYPE html>
+<script type="module" src="./common.js"></script>
+<link rel="stylesheet" href="./linked.css">
+<script type="module" src="./entry.css"></script>
+<script type="module" src="./last.js"></script>`,
+      "/common.js": `module.exports = require("./names.module.css"); console.log("common");`,
+      "/names.module.css": `.name { top: 0 }`,
+      "/linked.css": `a { left: 0 }`,
+      "/entry.css": `b { right: 0 }`,
+      "/last.js": `import "./entry.css"; console.log("last");`,
+    },
+    entryPoints: ["/index.html", "/entry.css"],
+    outputPaths: ["/out/index.html", "/out/entry.css"],
+    format: "iife",
+    chunkNaming: "[name].[ext]",
+    run: { file: "out/index.js", stdout: "common\nlast" },
+  });
   itBundled("html/wrapped-script-with-top-level-await-runs", {
     outdir: "out/",
     files: {

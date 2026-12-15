@@ -135,19 +135,29 @@ impl<V: CalcValue> Sum<V> {
             }
             (None, _) => terms.push(term),
         }
+        // "0%" stays: a height with a percentage in it can be treated as "auto".
+        let adds_nothing = |term: &Calc<V>| matches!(term, Calc::Value(v) if v.try_sign() == Some(0.0) && !v.is_percentage());
         while terms.len() > 1
-            && let Some(zero) = (values.iter()).position(|&i| terms[i].try_sign() == Some(0.0))
+            && let Some(zero) = values.iter().position(|&i| adds_nothing(&terms[i]))
         {
             terms.remove(values.remove(zero));
             values[zero..].iter_mut().for_each(|i| *i -= 1);
         }
     }
 
-    fn map(mut self: Box<Self>, op: fn(Calc<V>, f32) -> Calc<V>, operand: f32) -> Calc<V> {
-        for term in &mut self.terms {
-            *term = op(core::mem::replace(term, Calc::Number(0.0)), operand);
+    fn map_values(&mut self, op: fn(Calc<V>, f32) -> Calc<V>, operand: f32) {
+        for &i in &self.values {
+            self.terms[i] = op(self.terms[i].take(), operand);
         }
-        Calc::Sum(self)
+    }
+
+    /// Multiplies the terms that `map_values` leaves out.
+    fn mul_others(&mut self, factor: f32) {
+        for term in &mut self.terms {
+            if !matches!(term, Calc::Value(_) | Calc::Quotient { .. }) {
+                *term = term.take().mul_f32(factor);
+            }
+        }
     }
 
     fn to_css(&self, dest: &mut Printer) -> Result<(), PrintErr> {
@@ -193,6 +203,10 @@ pub trait CalcValue:
 {
     /// Whether the type has room for an expression that does not reduce to a single value.
     const CAN_HOLD_CALC: bool = false;
+    /// Whether this is the percentage of a type that also has dimensions.
+    fn is_percentage(&self) -> bool {
+        false
+    }
     /// `None` if the units do not convert to each other.
     fn add_internal(self, rhs: Self) -> Option<Self>;
 }
@@ -294,6 +308,10 @@ impl<V: CalcValue> Calc<V> {
         lhs.mul_f32(rhs)
     }
 
+    fn take(&mut self) -> Self {
+        core::mem::replace(self, Calc::Number(0.0))
+    }
+
     fn to_value(&self) -> Option<V> {
         match self {
             Calc::Value(value) => Some(V::clone(value)),
@@ -308,7 +326,30 @@ impl<V: CalcValue> Calc<V> {
             return Some(Calc::Number(a + b));
         }
         let value = self.to_value()?.add_internal(rhs.to_value()?)?;
-        Some(Calc::Value(Box::new(value)))
+        Some(
+            self.combine_exactly(rhs)
+                .unwrap_or_else(|| Calc::Value(Box::new(value))),
+        )
+    }
+
+    /// "100% / 3 - 2%" => "94% / 3"
+    fn combine_exactly(&self, rhs: &Self) -> Option<Self> {
+        let ((a, a_divisor), (b, b_divisor)) = (self.to_fraction()?, rhs.to_fraction()?);
+        if a_divisor == b_divisor {
+            return Self::quotient(a.add_internal(b)?, a_divisor);
+        }
+        let dividend = a.mul_f32(b_divisor).add_internal(b.mul_f32(a_divisor))?;
+        Self::quotient(dividend, a_divisor * b_divisor)
+    }
+
+    /// The dividend and the divisor, for a type that keeps divisions.
+    fn to_fraction(&self) -> Option<(V, f32)> {
+        match self {
+            _ if !V::CAN_HOLD_CALC => None,
+            Calc::Value(value) => Some((V::clone(value), 1.0)),
+            Calc::Quotient { dividend, divisor } => Some((V::clone(dividend), *divisor)),
+            _ => None,
+        }
     }
 
     pub(crate) fn add(self, rhs: Self) -> Self {
@@ -328,7 +369,13 @@ impl<V: CalcValue> Calc<V> {
             term => sum.add(term),
         }
         match sum.terms.as_mut_slice() {
-            [only] => core::mem::replace(only, Calc::Number(0.0)),
+            [only] => only.take(),
+            // "0 - 0%" is invalid. As a number, it is left as written.
+            [Calc::Number(n), Calc::Value(v)] | [Calc::Value(v), Calc::Number(n)]
+                if v.try_sign() == Some(0.0) =>
+            {
+                Calc::Number(*n)
+            }
             _ => Calc::Sum(sum),
         }
     }
@@ -361,7 +408,7 @@ impl<V: CalcValue> Calc<V> {
 
         match unit {
             CalcUnit::Calc => {
-                let calc = input.parse_nested_block(|i| Self::parse_exact_sum(i, parse_ident))?;
+                let calc = input.parse_nested_block(|i| Self::parse_sum(i, parse_ident))?;
                 if matches!(calc, Calc::Value(_) | Calc::Number(_)) {
                     return Ok(calc);
                 }
@@ -413,8 +460,8 @@ impl<V: CalcValue> Calc<V> {
                 }
                 Ok(match Self::partial_cmp_args(&center, &min) {
                     None => Calc::Function(Box::new(MathFunction::Max(arr2(min, center)))),
-                    Some(Ordering::Less) => min,
-                    Some(_) => center,
+                    Some(Ordering::Less) => Self::single_argument(min),
+                    Some(_) => Self::single_argument(center),
                 })
             }
             CalcUnit::Round => input.parse_nested_block(|i| {
@@ -521,7 +568,7 @@ impl<V: CalcValue> Calc<V> {
                 let v = Self::parse_sum(i, parse_ident)?;
                 match &v {
                     Calc::Number(n) => return Ok(Calc::Number(std_math_sign(*n))),
-                    Calc::Value(v2) => {
+                    Calc::Value(v2) | Calc::Quotient { dividend: v2, .. } => {
                         // First map so we ignore percentages, which must be resolved to their
                         // computed value in order to determine the sign.
                         if let Some(new_v) = v2.try_map(std_math_sign) {
@@ -541,7 +588,7 @@ impl<V: CalcValue> Calc<V> {
     /// A sum or a product is only valid inside a math function.
     fn single_argument(arg: Self) -> Self {
         match arg {
-            Calc::Sum(_) | Calc::Product { .. } => {
+            Calc::Sum(_) | Calc::Product { .. } | Calc::Quotient { .. } => {
                 Calc::Function(Box::new(MathFunction::Calc(arg)))
             }
             _ => arg,
@@ -579,21 +626,8 @@ impl<V: CalcValue> Calc<V> {
         Ok(val)
     }
 
-    /// Rounds a quotient, so that the function that takes it can be computed.
-    pub(crate) fn parse_sum<'bump>(
-        input: &mut css::Parser<'_, 'bump>,
-        parse_ident: ParseIdent<'_, V>,
-    ) -> CssResult<'bump, Self> {
-        match Self::parse_exact_sum(input, parse_ident) {
-            Ok(Calc::Quotient { dividend, divisor }) if V::CAN_HOLD_CALC => {
-                Ok(Calc::Value(dividend).mul_f32(1.0 / divisor))
-            }
-            other => other,
-        }
-    }
-
     #[inline(never)]
-    fn parse_exact_sum<'bump>(
+    pub(crate) fn parse_sum<'bump>(
         input: &mut css::Parser<'_, 'bump>,
         parse_ident: ParseIdent<'_, V>,
     ) -> CssResult<'bump, Self> {
@@ -640,6 +674,8 @@ impl<V: CalcValue> Calc<V> {
         parse_ident: ParseIdent<'_, V>,
     ) -> CssResult<'bump, Self> {
         let mut node = Self::parse_value(input, parse_ident)?;
+        // A sum can have any number of functions, so they are multiplied once.
+        let mut factor = 1.0;
         loop {
             let start = input.state();
             let tok = match input.next() {
@@ -653,7 +689,10 @@ impl<V: CalcValue> Calc<V> {
             if matches!(tok, css::Token::Delim(c) if *c == b'*' as u32) {
                 // At least one of the operands must be a number.
                 let rhs = Self::parse_value(input, parse_ident)?;
-                if let Calc::Number(n) = rhs {
+                if let (Calc::Sum(sum), &Calc::Number(n)) = (&mut node, &rhs) {
+                    sum.map_values(Self::mul_f32, n);
+                    factor *= n;
+                } else if let Calc::Number(n) = rhs {
                     node = node.mul_f32(n);
                 } else if let Calc::Number(val) = node {
                     node = rhs;
@@ -665,7 +704,12 @@ impl<V: CalcValue> Calc<V> {
                 let rhs = Self::parse_value(input, parse_ident)?;
                 if let Calc::Number(val) = rhs {
                     if val != 0.0 {
-                        node = node.div_f32(val);
+                        if let Calc::Sum(sum) = &mut node {
+                            sum.map_values(Self::div_f32, val);
+                            factor *= 1.0 / val;
+                        } else {
+                            node = node.div_f32(val);
+                        }
                         continue;
                     }
                 }
@@ -674,6 +718,11 @@ impl<V: CalcValue> Calc<V> {
                 input.reset(&start);
                 break;
             }
+        }
+        if let Calc::Sum(sum) = &mut node
+            && factor != 1.0
+        {
+            sum.mul_others(factor);
         }
         Ok(node)
     }
@@ -717,7 +766,7 @@ impl<V: CalcValue> Calc<V> {
         }
 
         if input.try_parse(|p| p.expect_parenthesis_block()).is_ok() {
-            return input.parse_nested_block(|i| Self::parse_exact_sum(i, parse_ident));
+            return input.parse_nested_block(|i| Self::parse_sum(i, parse_ident));
         }
 
         if let Ok(num) = input.try_parse(|p| p.expect_number()) {
@@ -879,8 +928,8 @@ impl<V: CalcValue> Calc<V> {
         input.expect_comma()?;
         let b = Self::parse_sum(input, parse_ident)?;
 
-        if let (Calc::Value(av), Calc::Value(bv)) = (&a, &b) {
-            if let Some(v) = av.try_op_to(&**bv, (), |_, x, y| Angle::Rad(x.atan2(y))) {
+        if let (Some(av), Some(bv)) = (a.to_value(), b.to_value()) {
+            if let Some(v) = av.try_op_to(&bv, (), |_, x, y| Angle::Rad(x.atan2(y))) {
                 return Ok(v);
             }
         } else if let (Calc::Number(an), Calc::Number(bn)) = (&a, &b) {
@@ -944,8 +993,8 @@ impl<V: CalcValue> Calc<V> {
         ctx: OC,
         op: fn(OC, f32, f32) -> f32,
     ) -> Option<Self> {
-        if let (Calc::Value(av), Calc::Value(bv)) = (a, b) {
-            if let Some(v) = av.try_op(&**bv, ctx, op) {
+        if let (Some(av), Some(bv)) = (a.to_value(), b.to_value()) {
+            if let Some(v) = av.try_op(&bv, ctx, op) {
                 return Some(Calc::Value(Box::new(v)));
             }
             return None;
@@ -960,15 +1009,9 @@ impl<V: CalcValue> Calc<V> {
 
     pub(crate) fn apply_map(this: &Self, op: fn(f32) -> f32) -> Option<Self> {
         match this {
-            Calc::Number(n) => return Some(Calc::Number(op(*n))),
-            Calc::Value(v) => {
-                if let Some(new_v) = v.try_map(op) {
-                    return Some(Calc::Value(Box::new(new_v)));
-                }
-            }
-            _ => {}
+            Calc::Number(n) => Some(Calc::Number(op(*n))),
+            _ => Some(Calc::Value(Box::new(this.to_value()?.try_map(op)?))),
         }
-        None
     }
 
     pub fn to_css(&self, dest: &mut Printer) -> Result<(), PrintErr> {
@@ -1022,27 +1065,27 @@ impl<V: CalcValue> Calc<V> {
         self.try_sign().is_some_and(|sign| sign < 0.0)
     }
 
-    fn div_f32(self, other: f32) -> Self {
+    /// `None` unless the division prints more exactly than its result.
+    fn quotient(dividend: V, divisor: f32) -> Option<Self> {
         let is_more_exact = |(), dividend: f32, _| {
-            let (dividend, divisor) = (f64::from(dividend), f64::from(other));
+            let (dividend, divisor) = (f64::from(dividend), f64::from(divisor));
             prints_rounded(dividend / divisor)
                 && !prints_rounded(dividend)
                 && !prints_rounded(divisor)
         };
-        match self {
-            _ if !V::CAN_HOLD_CALC => self.mul_f32(1.0 / other),
-            Calc::Sum(sum) => sum.map(Self::div_f32, other),
-            Calc::Quotient { dividend, divisor } => Calc::Value(dividend).div_f32(divisor * other),
-            Calc::Value(v)
-                if other.abs() > 1.0 && v.try_op_to(&v, (), is_more_exact) == Some(true) =>
-            {
-                Calc::Quotient {
-                    dividend: Box::new(v.mul_f32(other.signum())),
-                    divisor: other.abs(),
-                }
-            }
-            _ => self.mul_f32(1.0 / other),
-        }
+        let is_kept = V::CAN_HOLD_CALC
+            && divisor.abs() > 1.0
+            && dividend.try_op_to(&dividend, (), is_more_exact)?;
+        is_kept.then(|| Calc::Quotient {
+            dividend: Box::new(dividend.mul_f32(divisor.signum())),
+            divisor: divisor.abs(),
+        })
+    }
+
+    fn div_f32(self, other: f32) -> Self {
+        self.to_fraction()
+            .and_then(|(dividend, divisor)| Self::quotient(dividend, divisor * other))
+            .unwrap_or_else(|| self.mul_f32(1.0 / other))
     }
 
     pub(crate) fn mul_f32(self, other: f32) -> Self {
@@ -1054,9 +1097,14 @@ impl<V: CalcValue> Calc<V> {
             // PERF: why not reuse the allocation here?
             Calc::Value(v) => Calc::Value(Box::new(Self::mul_value_f32(*v, other))),
             Calc::Number(n) => Calc::Number(n * other),
-            Calc::Sum(sum) => sum.map(Self::mul_f32, other),
+            Calc::Sum(mut sum) => {
+                sum.map_values(Self::mul_f32, other);
+                sum.mul_others(other);
+                Calc::Sum(sum)
+            }
             Calc::Quotient { dividend, divisor } => {
-                Calc::Value(dividend).mul_f32(other).div_f32(divisor)
+                Self::quotient(V::clone(&dividend).mul_f32(other), divisor)
+                    .unwrap_or_else(|| Calc::Value(dividend).mul_f32(1.0 / divisor).mul_f32(other))
             }
             Calc::Product { number, expression } => {
                 let num = number * other;
@@ -1086,6 +1134,9 @@ impl<V: CalcValue> Calc<V> {
         match (a, b) {
             (Calc::Value(a), Calc::Value(b)) => protocol::PartialCmp::partial_cmp(&**a, &**b),
             (Calc::Number(a), Calc::Number(b)) => protocol::PartialCmp::partial_cmp(a, b),
+            (Calc::Quotient { .. }, _) | (_, Calc::Quotient { .. }) if V::CAN_HOLD_CALC => {
+                protocol::PartialCmp::partial_cmp(&a.to_value()?, &b.to_value()?)
+            }
             _ => None,
         }
     }
@@ -1753,6 +1804,7 @@ macro_rules! dim_pct_protocol {
         });
         impl CalcValue for DimensionPercentage<$D> {
             const CAN_HOLD_CALC: bool = true;
+            #[inline] fn is_percentage(&self) -> bool { matches!(self, Self::Percentage(_)) }
             #[inline] fn add_internal(self, rhs: Self) -> Option<Self> { self.try_add(&rhs) }
         }
     };

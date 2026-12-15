@@ -239,12 +239,17 @@ describe("css tests", () => {
       ["100% / 8", "12.5%"],
       ["0.3em / 3", ".1em"],
       ["1px / 3 + 1em + 2px / 3", "calc(1px + 1em)"],
+      ["100% / 3 - 2%", "calc(94%/3)"],
+      ["100% / 3 + 100% / 7", "calc(1000%/21)"],
       ["round(100px / 3, 1px)", "33px"],
+      ["round(up, 100% / 6, 1px)", "calc(round(up,100%/6,1px))"],
       [Array(12).fill("1px/3").join(" + "), "4px"],
       [Array(12).fill("(1px/3)").join(" + "), "4px"],
     ]) {
       minify_test(`a{left:calc(${source})}`, `a{left:${expected}}`);
     }
+    minify_test("a{left:min(100%/3,50%,1px)}", "a{left:min(100%/3,1px)}");
+    minify_test("a{left:clamp(1%,100%/3,50%)}", "a{left:calc(100%/3)}");
     minify_test("a{color:rgb(calc(100% / 3) 0% 0%)}", "a{color:#500}");
   });
 
@@ -255,6 +260,8 @@ describe("css tests", () => {
       ["-1px - 2em + 3%", "calc(3% - 1px - 2em)"],
       ["1px + min(1px, 1%) + 2em - 1px + 3em + 4px", "calc(min(1px,1%) + 5em + 4px)"],
       ["1px + 1% - 1px", "1%"],
+      ["50px + 50% - (50% - 50px)", "calc(100px + 0%)"],
+      ["1px + (2% + 50vw) * 0", "calc(1px + 0%)"],
     ]) {
       minify_test(`a{left:calc(${source})}`, `a{left:${expected}}`);
     }
@@ -264,6 +271,14 @@ describe("css tests", () => {
     test("a long sum of divisions", () => {
       const css = `a{width:calc(${Buffer.alloc(16 * 15_000, "1px/3 - 1px/3 + ")}1px)}`;
       expect(minify_test_with_options(css, "a{width:1px}")).toBe("a{width:1px}");
+    });
+
+    test("a long sum with many factors", () => {
+      const term = "min(1px,1em) + ";
+      const sum = `${Buffer.alloc(term.length * 20_000, term)}1px`;
+      const css = `a{width:calc((${sum})${Buffer.alloc(3 * 40_000, "*-1")})}`;
+      const expected = `a{width:calc(${sum})}`;
+      expect(minify_test_with_options(css, expected)).toBe(expected);
     });
 
     test("a long sum of functions", () => {

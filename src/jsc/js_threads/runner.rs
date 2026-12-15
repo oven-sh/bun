@@ -40,6 +40,7 @@ unsafe extern "C" {
     safe fn Bun__JSThreads__hasRejectedPromises() -> bool;
     safe fn Bun__JSThreads__excuseError(global: &JSGlobalObject, error: JSValue);
     safe fn Bun__JSThreads__isExcusedError(error: JSValue, failed_thread_id: u64) -> bool;
+    safe fn Bun__JSThreads__willClose(vm: &VM) -> bool;
     safe fn Bun__JSThreads__currentID(vm: &VM) -> u64;
     safe fn Bun__JSThreads__sleep(vm: &VM, milliseconds: f64);
     safe fn Bun__JSThreads__waitWithLocksSetAside(vm: &VM, wait: extern "C" fn());
@@ -817,6 +818,9 @@ pub fn run_until_thread_ends(vm: &VirtualMachine) {
 /// listeners start, which is often a timer to connect again.
 fn close_what_is_left(vm: &VirtualMachine) {
     let _ending = vm.is_ending_js_thread.raise_for_scope();
+    if vm.script_allowed() && Bun__JSThreads__willClose(vm.jsc_vm()) {
+        drop(vm.event_loop().enter_scope());
+    }
     let steps: [fn(&VirtualMachine); 3] = [
         VirtualMachine::tick,
         // node:net emits `close` from one. The next step would wait for the timer of a listener.

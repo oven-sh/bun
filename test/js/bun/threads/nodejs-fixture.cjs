@@ -916,6 +916,58 @@ const cases = {
     assert.deepStrictEqual([hadError, warnings], [true, ["ECONNRESET"]]);
   },
 
+  async "a socket that its thread cuts off while it writes is reset"() {
+    const net = require("node:net");
+    const tls = require("node:tls");
+    const { once } = require("node:events");
+    const { Readable } = require("node:stream");
+    const { finished, pipeline } = require("node:stream/promises");
+    const outcomeOf = promise =>
+      promise.then(
+        () => "whole",
+        () => "failed",
+      );
+    const writers = {
+      pipeline: (socket, source) => pipeline(source("b"), socket),
+      "only the end is missing": (socket, source) => pipeline(source(), socket),
+      pipe: (socket, source) => finished(Readable.from(source("b")).pipe(socket), { readable: false }),
+      write(socket, source) {
+        Readable.from(source("b"))
+          .on("data", chunk => socket.write(chunk))
+          .on("end", () => socket.end());
+        return finished(socket.resume());
+      },
+      "has ended": socket => finished(socket.end("a"), { readable: false }),
+      "has nothing more": async socket => void socket.write("a"),
+    };
+    for (const module of [net, tls]) {
+      const outcomes = {};
+      for (const [name, write] of Object.entries(writers)) {
+        const server = module.createServer({ ...JSON.parse(process.env.TLS_OPTIONS), allowHalfOpen: true });
+        const options = { port: await listen(server), host: "127.0.0.1", rejectUnauthorized: false };
+        const ofPeer = once(server, module === tls ? "secureConnection" : "connection").then(([socket]) =>
+          outcomeOf(finished(socket.once("data", () => socket.end("unread")))),
+        );
+        async function* source(...rest) {
+          yield "a";
+          await ofPeer;
+          yield* rest;
+        }
+        const thread = new Thread(() => outcomeOf(write(module.connect({ ...options, allowHalfOpen: true }), source)));
+        outcomes[name] = [await ofPeer, await thread.asyncJoin()];
+        server.close();
+      }
+      assert.deepStrictEqual(outcomes, {
+        pipeline: ["failed", "failed"],
+        "only the end is missing": ["failed", "failed"],
+        pipe: ["failed", "failed"],
+        write: ["failed", "failed"],
+        "has ended": ["whole", "whole"],
+        "has nothing more": ["whole", "whole"],
+      });
+    }
+  },
+
   async "a socket whose last bytes are read as its thread ends still fails"() {
     const net = require("node:net");
     const port = await listen(net.createServer(socket => socket.on("error", () => {}).write("a")).unref());

@@ -25,6 +25,12 @@ const callOnThreadOf: (object: object, callback: () => void) => void = $newCppFu
   "jsCallOnThreadOf",
   2,
 );
+/** Once, when this Thread is about to close what did not keep it alive. */
+const callBeforeThreadCloses: (callback: () => void) => void = $newCppFunction(
+  "InternalThreads.cpp",
+  "jsCallBeforeThreadCloses",
+  1,
+);
 const throwConcurrentAccessError: (message: string) => never = $newCppFunction(
   "InternalThreads.cpp",
   "jsThrowConcurrentAccessError",
@@ -66,6 +72,7 @@ class ThreadState {
   values: WeakMap<object, object> | undefined;
   ofHttpOutgoing: object | undefined;
   ofHttpServer: object | undefined;
+  restingSockets: Map<any, (socket: any) => void> | undefined;
 
   constructor(tickQueue: any) {
     this.tickQueue = tickQueue;
@@ -81,6 +88,7 @@ class ThreadState {
     this.values = undefined;
     this.ofHttpOutgoing = undefined;
     this.ofHttpServer = undefined;
+    this.restingSockets = undefined;
   }
 }
 
@@ -345,6 +353,27 @@ function guardListen(prototype: { listen: (...args: any[]) => any }): void {
 
 const socketsCutOff = new SafeWeakMap<object, boolean>();
 
+/** For a socket that has stopped reading, and so does not keep its Thread alive. */
+function watchRestingSocket(socket: object, willClose: (socket: any) => void): void {
+  const thread = currentThread();
+  if (thread === mainThread) return;
+  if (thread.restingSockets === undefined) {
+    thread.restingSockets = new $Map();
+    callBeforeThreadCloses(willCloseRestingSockets);
+  }
+  thread.restingSockets.$set(socket, willClose);
+}
+
+function forgetRestingSocket(socket: object): void {
+  currentThread().restingSockets?.$delete(socket);
+}
+
+function willCloseRestingSockets(): void {
+  const thread = currentThread();
+  thread.restingSockets?.$forEach((willClose, socket) => willClose(socket));
+  thread.restingSockets = undefined;
+}
+
 function warnOfCutOff(): void {
   process.emitWarning("A connection was cut off because its thread has ended", { code: "ECONNRESET" });
 }
@@ -442,6 +471,8 @@ export default {
   exemptFromOwnerCheck,
   guardListen,
   isThreadEnding,
+  watchRestingSocket,
+  forgetRestingSocket,
   cutOff,
   reportCutOffResponse,
   failCutOff,

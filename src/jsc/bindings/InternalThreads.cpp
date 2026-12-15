@@ -139,6 +139,38 @@ JSC_DEFINE_HOST_FUNCTION(jsCallOnThreadOf, (JSGlobalObject * globalObject, CallF
     return encodedJSUndefined();
 }
 
+// Most Threads have no locals. One that has set this sees that.
+static std::atomic<bool> anyThreadWaitsForClosing;
+
+JSC_DEFINE_HOST_FUNCTION(jsCallBeforeThreadCloses, (JSGlobalObject * globalObject, CallFrame* callFrame))
+{
+    VM& vm = globalObject->vm();
+    JSThread* thread = vm.isThreadVM() ? vm.groupMember()->thread : nullptr;
+    if (!thread)
+        return encodedJSUndefined();
+    anyThreadWaitsForClosing.store(true, std::memory_order_relaxed);
+    auto* closing = dynamicDowncast<JSPromise>(thread->locals(vm)->get(thread));
+    if (!closing || closing->status() != JSPromise::Status::Pending) {
+        closing = JSPromise::create(vm, globalObject->promiseStructure());
+        thread->locals(vm)->set(vm, thread, closing);
+    }
+    closing->performPromiseThenWithContext(vm, globalObject, callFrame->argument(0), jsUndefined(), JSPromise::create(vm, globalObject->promiseStructure()), jsUndefined());
+    return encodedJSUndefined();
+}
+
+// True if it has queued microtasks.
+extern "C" NEVER_INLINE bool Bun__JSThreads__willClose(VM* vm)
+{
+    JSThread* thread = vm->groupMember()->thread;
+    if (!thread || !anyThreadWaitsForClosing.load(std::memory_order_relaxed))
+        return false;
+    auto* closing = dynamicDowncast<JSPromise>(thread->locals(*vm)->get(thread));
+    if (!closing || closing->status() != JSPromise::Status::Pending)
+        return false;
+    closing->fulfill(*vm, jsUndefined());
+    return true;
+}
+
 JSC_DEFINE_HOST_FUNCTION(jsThrowConcurrentAccessError, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());

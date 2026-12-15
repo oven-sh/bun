@@ -573,7 +573,9 @@ That still holds after the thread has ended. If one of its callbacks is needed t
 
 A thread closes its connections when it ends. A `node:net` socket or a download that is waiting for a slow reader doesn't keep its thread alive, and neither does a promise that another thread will settle. So if the reader waits for only such a promise, the thread ends and the read fails, with `ECONNRESET` or an `AbortError`. That happens even while the thread's own `async` function is awaiting the transfer. A `node:net` socket first hands out what has arrived. If nothing listens for the error then, as with `pipe()`, it's uncaught. A socket that a server accepted or that was made from a descriptor prints a warning instead, so that a client can't end the process.
 
-To avoid it, have the reader wait with `asyncJoin()`, `asyncWait()` or `Atomics.waitAsync()`, which keep the thread alive. Or keep a timer until the transfer is over:
+A `node:net` socket whose peer has finished sending doesn't keep its thread alive either. If you haven't called `end()` when the thread ends, and the socket has emitted `"end"` or something is piped into it, Bun resets the connection, and a later `write()` or `end()` fails. The peer of any other socket can see an ordinary end, even if you had more to write. That includes an unref'd socket, a Unix socket and a named pipe.
+
+To avoid both, have the reader or writer wait with `asyncJoin()`, `asyncWait()` or `Atomics.waitAsync()`, which keep the thread alive. Or keep a timer until the transfer is over:
 
 ```ts
 await new Thread(async () => {

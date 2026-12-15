@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 568d475334ab37015bfdb4647602651c9d42727757d70be2badcc4627e081ab3.
+// Written against that file with the SHA-256 8dd9b574576dade25fe6bd4cc01a12d9e78ec055cecc93c379a68f78efbdb83c.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -1205,6 +1205,7 @@ function readStop(self: $Node.Socket, handle: SocketHandle | null) {
   // A socket over a generic duplex has no fd and never held the loop.
   if (self[kupgraded] && !(self[kupgraded] instanceof Socket)) return;
   self[kPausedUnref] = true;
+  if (USES_THREADS) willRest(self);
   if (!self[kWriteReq]) handle?.unref?.();
 }
 
@@ -1238,6 +1239,7 @@ function finishSocketEnd(self: $Node.Socket) {
   if (self[kended] || self.destroyed) return;
   self[kended] = true;
   if (!self.allowHalfOpen) self.write = writeAfterFIN;
+  if (USES_THREADS) willRest(self);
   self.push(null);
   Duplex.prototype.read.$call(self, 0);
   // The peer's FIN means kernel reads are over for good. In libuv a stream handle only holds
@@ -1252,6 +1254,25 @@ function finishSocketEnd(self: $Node.Socket) {
   if (socket && !self[kWriteReq]) {
     socket.unref?.();
     self[kPausedUnref] = false;
+  }
+}
+
+function willRest(self: $Node.Socket) {
+  if (USES_THREADS && !self[kclosed] && !self.destroyed && !self.writableEnded)
+    require("internal/threads").watchRestingSocket(self, resetIfStillWriting);
+}
+
+// Its Thread is about to close it, and the peer would take a FIN for the end of the data. Only TCP has a reset.
+function resetIfStillWriting(self: any) {
+  if (USES_THREADS) {
+    if (self[kUserUnrefed] || self.writableEnded) return;
+    // After 'end' a half-open socket owes its answer. Otherwise there is only more if something is piped into it.
+    if (!self.readableEnded && self.listenerCount("unpipe") + self.listenerCount("drain") === 0) return;
+    let transport = self;
+    while (unadoptedTransport(transport) instanceof Socket) transport = transport[kupgraded];
+    if (!transport._handle?.remotePort || !self._handle) return;
+    require("internal/threads").cutOff(self._handle, false, false);
+    transport._handle.terminate();
   }
 }
 
@@ -1330,6 +1351,7 @@ function onHandleClose(self, handle, err) {
   if (self[kclosed] || isOfEarlierConnection(self, handle)) return;
   self[kclosed] = true;
   self[kHungUp] = self[kended];
+  if (USES_THREADS) require("internal/threads").forgetRestingSocket(self);
   if (closeWithTLSSocket(self, handle)) return;
   // A connection attempt that lost the race and a handle that a TLS upgrade replaced end quietly.
   if (handle !== self._handle) err = undefined;
@@ -2614,6 +2636,7 @@ Socket.prototype._destroy = function _destroy(
   scheduleClose: CloseScheduler = setImmediate,
 ) {
   $debug("Socket.prototype._destroy");
+  if (USES_THREADS) require("internal/threads").forgetRestingSocket(this);
 
   this.connecting = false;
   const upgraded = this[kupgraded];
@@ -2688,6 +2711,10 @@ Socket.prototype._final = function _final(this: $Node.Socket, callback: WriteCal
     return this.once("connect", this._final.bind(this, callback));
   }
   const socket = this._handle;
+  if (USES_THREADS && require("internal/threads").wasCutOff(socket)) {
+    this.once("error", noop);
+    return callback(new ConnResetException("The thread of this socket has ended"));
+  }
 
   // already closed call destroy. A server-side wrap attaches its handle on the tick its constructor queued, ahead of endNT.
   if (!socket && !this[kupgraded]) return callback();

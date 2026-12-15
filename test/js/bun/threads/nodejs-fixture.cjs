@@ -468,6 +468,27 @@ const cases = {
     }
   },
 
+  async "stdin.forEach() returns to the thread that reads"() {
+    const seen = [];
+    await process.stdin.forEach(chunk => {
+      seen.push([String(chunk), Thread.current.id]);
+      if (seen.length === 1) process.stdin.unshift("!");
+      return fromThread();
+    });
+    assert.deepStrictEqual(seen, [
+      ["input", 0],
+      ["!", 0],
+    ]);
+  },
+
+  async "stdin.reduce() returns to the thread that reads"() {
+    const all = await process.stdin.reduce((all, chunk) => {
+      if (!all) process.stdin.unshift("!");
+      return fromThread(all + chunk);
+    }, "");
+    assert.strictEqual(all, "input!");
+  },
+
   async "a thread that only looks at stdin does not take it"() {
     new Thread(() => process.stdin.isTTY).join();
     assert.strictEqual(await text(process.stdin), "input");

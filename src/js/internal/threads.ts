@@ -244,9 +244,11 @@ function refusesThisThread(stream: any): boolean {
   return isOfAnotherThread(stream, owner) && !WeakMapPrototypeGet.$call(objectsOfEveryThread, stream);
 }
 
-/** Whether the iterator of a Readable would throw on this thread. Any thread can read the end. */
+/** Whether the iterator of a Readable would throw on this thread, if another one has begun it. Any thread can read the end. */
 function cannotIterate(stream: any): boolean {
   try {
+    // process.stdin has a check of its own.
+    if (WeakMapPrototypeGet.$call(objectsOfEveryThread, stream)) return !stream.destroyed;
     return refusesThisThread(stream) && !(stream.closed && stream._readableState.autoDestroy);
   } catch {
     // It is restricted.

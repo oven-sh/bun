@@ -2,7 +2,7 @@ use bun_core::strings;
 use bun_jsc::bindgen::{JsLocal, JsScope};
 
 use super::matcher::{EXPECTED, This, Verdict, fail};
-use super::{Expect, JSValueTestExt as _};
+use super::{Expect, JSValueTestExt as _, throw_shown};
 
 /// Unlike `u8::is_ascii_whitespace`, a vertical tab is whitespace.
 fn without_whitespace(text: &[u8]) -> impl Iterator<Item = &u8> {
@@ -106,12 +106,13 @@ impl Expect {
         let (m, received) = this.start(cx, "toMatch", EXPECTED)?;
         let expected = expected.to_js();
         if !expected.is_string() && !expected.is_reg_exp() {
-            return Err(m
-                .global
-                .throw(format_args!("Expected value must be a string or regular expression: {}", m.show(expected))));
+            return Err(throw_shown(
+                m.global,
+                format_args!("Expected value must be a string or regular expression: {}", m.show(expected)),
+            ));
         }
         if !received.is_string() {
-            return Err(m.global.throw(format_args!("Received value must be a string: {}", m.show(received))));
+            return Err(throw_shown(m.global, format_args!("Received value must be a string: {}", m.show(received))));
         }
         let matched = if expected.is_string() {
             received.string_includes(m.global, expected)?

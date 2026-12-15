@@ -1,14 +1,14 @@
 use core::cell::Cell;
 use core::fmt;
 
-use bun_core::Output;
+use bun_core::{EncodedSlice, Output};
 use bun_jsc::bindgen::{self, JsHeap, JsLocal, JsPayload as _, JsScope, JsWrapper};
 use bun_jsc::bun_string_jsc;
 use bun_jsc::{
     JSGlobalObject, JSValue, JsError, JsResult,
     ConsoleObject, JSFunction, JSPropertyIterator,
 };
-use bun_jsc::{JsClass as _, StringJsc as _};
+use bun_jsc::{EncodedSliceJsc as _, JsClass as _, StringJsc as _};
 use bun_jsc::js_promise;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_core::strings;
@@ -79,6 +79,18 @@ pub(crate) fn show_unquoted(global: &JSGlobalObject, value: JSValue) -> impl fmt
         formatter.quote_strings = false;
         fmt::Display::fmt(&value.to_fmt(&mut formatter), f)
     })
+}
+
+/// Throws `message`. If printing a value in it threw (a getter, a Proxy trap), throws that error, like Jest does.
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+pub(crate) fn throw_shown(global: &JSGlobalObject, message: fmt::Arguments<'_>) -> JsError {
+    let mut rendered = String::with_capacity(256);
+    if fmt::Write::write_fmt(&mut rendered, message).is_err() && global.has_exception() {
+        return JsError::Thrown;
+    }
+    global.throw_value(EncodedSlice::utf8(rendered.as_bytes()).to_error_instance(global))
 }
 
 macro_rules! throw_pretty_static {
@@ -1183,13 +1195,18 @@ impl Expect {
         matcher_name: &bun_core::String,
         result: JSValue,
     ) -> JsError {
+        // `create_error_instance` has to return an error, so it drops what printing `result` throws. Print first.
+        let mut returned: Vec<u8> = Vec::new();
+        if let Err(err) = make_formatter(global_this).format_value::<false>(result, &mut returned) {
+            return err;
+        }
         let err = global_this.create_error_instance(format_args!(
             "Unexpected return from matcher function `{}`.\n\
              Matcher functions should return an object in the following format:\n  \
              {{message?: string | function, pass: boolean}}\n\
              '{}' was returned",
             matcher_name,
-            show(global_this, result),
+            bstr::BStr::new(&returned),
         ));
         match bun_core::String::static_("InvalidMatcherError").to_js(global_this) {
             Ok(name) => err.put(global_this, b"name", name),
@@ -1434,7 +1451,7 @@ impl Expect {
     fn non_negative_integer(global_this: &JSGlobalObject, value: JSValue, max: f64) -> JsResult<f64> {
         match value.get_number() {
             Some(number) if number.round() == number && (0.0..=max).contains(&number) => Ok(number),
-            _ => Err(global_this.throw(format_args!("Expected value must be a non-negative integer: {}", show(global_this, value)))),
+            _ => Err(throw_shown(global_this, format_args!("Expected value must be a non-negative integer: {}", show(global_this, value)))),
         }
     }
 

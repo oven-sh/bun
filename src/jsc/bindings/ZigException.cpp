@@ -662,6 +662,7 @@ __attribute__((minsize)) static void fromErrorInstance(ZigException& except, JSC
         RETURN_IF_EXCEPTION(scope, );
 
     } else if (err->stackTrace() != nullptr && err->stackTrace()->size() > 0) {
+        except.stack.frames_source = ZigStackTraceSource::Error;
         populateStackTrace(vm, *err->stackTrace(), except.stack, flags);
         RETURN_IF_EXCEPTION(scope, );
 
@@ -824,6 +825,7 @@ __attribute__((minsize)) static void fromErrorInstance(ZigException& except, JSC
     }
 
     if (except.stack.frames_len == 0 && framesWithoutText) {
+        except.stack.frames_source = ZigStackTraceSource::Throw;
         populateStackTrace(vm, *framesWithoutText, except.stack, flags);
         RETURN_IF_EXCEPTION(scope, );
     }
@@ -1045,6 +1047,7 @@ static void toZigException(JSC::JSValue value, JSC::JSGlobalObject* global, ZigE
                 isThrownElsewhere = frames != &thrown && !(frames && isSameStackFurtherUp(vm, thrown.span(), frames->span()));
                 if (frames && !frames->isEmpty()) {
                     hasFrames = true;
+                    exception->stack.frames_source = frames == &thrown ? ZigStackTraceSource::Throw : ZigStackTraceSource::Error;
                     populateStackTrace(vm, *frames, exception->stack, PopulateStackTraceFlags::OnlyPosition);
                     RETURN_IF_EXCEPTION(scope, );
                 }
@@ -1059,6 +1062,7 @@ static void toZigException(JSC::JSValue value, JSC::JSGlobalObject* global, ZigE
         }
 
         if (jscException->stack().size() > 0) {
+            exception->stack.frames_source = ZigStackTraceSource::Throw;
             populateStackTrace(global->vm(), jscException->stack(), exception->stack, PopulateStackTraceFlags::OnlyPosition);
         }
 
@@ -1096,7 +1100,18 @@ extern "C" void ZigException__collectSourceLines(JSC::EncodedJSValue jsException
         auto* error = dynamicDowncast<JSC::ErrorInstance>(unwrapped);
         {
             JSC::DeferGC deferGC(global->vm());
-            const auto* frames = error ? framesOfException(global->vm(), global, jscException, error) : &jscException->stackForReporting(global->vm());
+            const Vector<JSC::StackFrame>* frames = nullptr;
+            switch (exception->stack.frames_source) {
+            case ZigStackTraceSource::None:
+                break;
+            case ZigStackTraceSource::Error:
+                // They may have gone away since.
+                frames = error ? error->stackTrace() : nullptr;
+                break;
+            case ZigStackTraceSource::Throw:
+                frames = &jscException->stackForReporting(global->vm());
+                break;
+            }
             if (frames && frames->size() > 0)
                 populateStackTrace(global->vm(), *frames, exception->stack, PopulateStackTraceFlags::OnlySourceLines);
         }
@@ -1106,7 +1121,7 @@ extern "C" void ZigException__collectSourceLines(JSC::EncodedJSValue jsException
     }
 
     if (JSC::ErrorInstance* error = dynamicDowncast<JSC::ErrorInstance>(value)) {
-        if (error->stackTrace() != nullptr && error->stackTrace()->size() > 0) {
+        if (exception->stack.frames_source == ZigStackTraceSource::Error && error->stackTrace() != nullptr && error->stackTrace()->size() > 0) {
             populateStackTrace(global->vm(), *error->stackTrace(), exception->stack, PopulateStackTraceFlags::OnlySourceLines);
         }
         return;

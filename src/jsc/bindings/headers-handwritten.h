@@ -315,6 +315,13 @@ typedef struct ZigStackFrame {
     }
 } ZigStackFrame;
 
+// Which stack the `jsc_stack_frame_index` of a trace's frames counts in.
+enum class ZigStackTraceSource : uint8_t {
+    None,
+    Error,
+    Throw,
+};
+
 typedef struct ZigStackTrace {
     Bun::OwnedString* source_lines_ptr;
     OrdinalNumber* source_lines_numbers;
@@ -323,6 +330,7 @@ typedef struct ZigStackTrace {
     ZigStackFrame* frames_ptr;
     uint8_t frames_len;
     uint8_t frames_cap;
+    ZigStackTraceSource frames_source;
     RefPtr<JSC::SourceProvider> referenced_source_provider;
 } ZigStackTrace;
 

@@ -39,6 +39,8 @@ pub struct ZigStackTrace<'a> {
     frames_ptr: *mut ZigStackFrame<'a>,
     frames_len: u8,
     frames_cap: u8,
+    /// C++ alone reads and writes it: `ZigStackTraceSource`.
+    frames_source: u8,
 
     /// Non-null if `source_lines` points into data owned by a JSC::SourceProvider.
     referenced_source_provider: Option<OwnedSourceProvider>,
@@ -71,6 +73,7 @@ impl<'a> ZigStackTrace<'a> {
             frames_ptr: frames_slice.as_mut_ptr(),
             frames_len: frames_slice.len().min(usize::from(u8::MAX)) as u8,
             frames_cap: frames_slice.len().min(usize::from(u8::MAX)) as u8,
+            frames_source: 0,
 
             referenced_source_provider: None,
         }

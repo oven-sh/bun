@@ -180,3 +180,31 @@ const server = http.createServer().on("${event}", listener).listen(0, () => {
     expect(exitCode).toBe(1);
   });
 }
+
+test.concurrent("an error that loses its frames while it is printed isn't given those of the throw", async () => {
+  const source = `class Failure extends Error { get message() { void this.stack; return "failed"; } }
+exports.work = function work(error) {
+  if (error) throw error;
+  return new Failure();
+};`;
+  using dir = tempDir("uncaught-trace-without-frames", {
+    "kept.test.cjs": `const Module = require("node:module");
+const { test } = require("bun:test");
+const module_ = new Module("/made-up/work.js");
+module_.filename = "/made-up/work.js";
+module_._compile(${JSON.stringify(source)}, "/made-up/work.js");
+const kept = module_.exports.work();
+test("kept", () => module_.exports.work(kept));`,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "test", "./kept.test.cjs"],
+    cwd: String(dir),
+    env: bunEnv,
+    stderr: "pipe",
+  });
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  const lines = [...stderr.matchAll(/(thrown from:)|at work \(.*work\.js:(\d+):\d+\)/g)].map(it => it[1] ?? Number(it[2]));
+  expect(lines).toEqual([4, "thrown from:", 3]);
+  expect(stderr).not.toContain("throw error;");
+  expect(exitCode).toBe(1);
+});

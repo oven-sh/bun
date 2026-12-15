@@ -108,6 +108,14 @@ static JSC::JSPromise* resolvedInternalPromise(JSC::JSGlobalObject* globalObject
     return promise;
 }
 
+// The module of a `.wasm` file is one of these. Bun::moduleLoaderModuleSource() tells whether it is.
+static JSC::JSSourceCode* exportDefaultObjectSourceCode(JSC::VM& vm, JSC::JSValue value, const WTF::String& moduleKey)
+{
+    auto* sourceCode = createJSValueExportDefaultObjectSourceCode(vm, value, moduleKey);
+    sourceCode->sourceCode().provider()->setModuleHasHostSource();
+    return sourceCode;
+}
+
 JSC::JSObject* appendInternalModuleExports(Zig::GlobalObject* globalObject, JSC::JSObject* object, Vector<JSC::Identifier, 4>& exportNames, JSC::MarkedArgumentBuffer& exportValues)
 {
     auto& vm = JSC::getVM(globalObject);
@@ -865,6 +873,8 @@ extern "C" JSC::EncodedJSValue Bun__VM__throwOfEntryPointBeingReported(void*, JS
 static bool hasAlreadyLoadedESMVersionSoWeShouldntTranspileItTwice(JSC::VM& vm, JSC::JSModuleLoader* loader, const String& specifier)
 {
     auto* entry = loader->registryEntry(JSC::Identifier::fromString(vm, specifier));
+    if (entry && entry->isRequestedAtSourcePhaseOnly() && !(entry->record() && entry->record()->inherits<JSC::CyclicModuleRecord>())) [[unlikely]]
+        return false;
     return entry && entry->status() >= JSC::ModuleRegistryEntry::Status::Fetched;
 }
 
@@ -1412,7 +1422,7 @@ static JSValue fetchESMSourceCode(
             if (!value) {
                 RELEASE_AND_RETURN(scope, reject(JSC::createSyntaxError(globalObject, "Failed to parse Object"_s)));
             }
-            RELEASE_AND_RETURN(scope, rejectOrResolve(createJSValueExportDefaultObjectSourceCode(vm, value, moduleKey)));
+            RELEASE_AND_RETURN(scope, rejectOrResolve(exportDefaultObjectSourceCode(vm, value, moduleKey)));
         }
 
         // CommonJS modules from src/js/*
@@ -1559,7 +1569,7 @@ static JSValue fetchESMSourceCode(
         }
 
         // JSON can become strings, null, numbers, booleans so we must handle "export default 123"
-        RELEASE_AND_RETURN(scope, rejectOrResolve(createJSValueExportDefaultObjectSourceCode(vm, value, specifier->toWTFString(BunString::ZeroCopy))));
+        RELEASE_AND_RETURN(scope, rejectOrResolve(exportDefaultObjectSourceCode(vm, value, specifier->toWTFString(BunString::ZeroCopy))));
     }
 
     if (res->result.value.tag == SyntheticModuleType::ExportDefaultOnly) {

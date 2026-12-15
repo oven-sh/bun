@@ -358,7 +358,7 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// The frame that was just left was cut short for lack of stack, so its type is a placeholder.
-    fn is_left_frame_unwound(&self) -> bool {
+    pub(super) fn is_left_frame_unwound(&self) -> bool {
         self.unwind_to <= self.stack.len() && self.unwind_work == self.work + 1
     }
 

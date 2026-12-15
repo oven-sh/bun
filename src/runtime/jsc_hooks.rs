@@ -1004,8 +1004,8 @@ fn print_exception(
         && exception_list.is_none()
         && let Some(text) = inspect_like_node(global, value)
     {
-        let _ = writer.write_all(text.to_utf8().slice());
-        let _ = writer.write_all(b"\n");
+        writer.write_all(text.to_utf8().slice());
+        writer.write_all(b"\n");
     } else if let Some(exception) = value.as_exception(vm_ref.jsc_vm()) {
         // SAFETY: `as_exception` returned a live `*mut Exception` owned by the
         // JSC heap; we only read through it for the duration of this call.

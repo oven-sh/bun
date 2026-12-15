@@ -37,10 +37,12 @@ function compile(url: URL, source: Uint8Array) {
   return compiled;
 }
 
-function loadModuleSourceObject(key: string) {
+function loadModuleSourceObject(key: string, canHaveSource: boolean) {
+  const wrapped = canHaveSource && compiledModules.$get(key);
+  if (wrapped) return wrapped;
   const href = keyToURL(key);
   const url = new URL(href);
-  const source = getWasmSource(url);
+  const source = canHaveSource ? getWasmSource(url) : undefined;
   if (source === undefined) {
     throw $ERR_SOURCE_PHASE_NOT_DEFINED(`Source phase import object is not defined for module '${href}'`);
   }

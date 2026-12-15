@@ -219,8 +219,8 @@ JSValue NodeVMSourceTextModule::createModuleRecord(JSGlobalObject* globalObject)
         JSObject* requestObject = constructEmptyObject(globalObject, globalObject->objectPrototype(), 4);
         requestObject->putDirect(vm, specifierIdentifier, JSC::jsString(vm, specifier));
         Bun::putDirectNamed(vm, requestObject, "key"_s, JSC::jsString(vm, request.m_specifier.string()));
-        auto phase = request.m_phase == AbstractModuleRecord::ModulePhase::Defer ? "defer"_s : "evaluation"_s;
-        if (request.type() == ScriptFetchParameters::Type::Source)
+        auto phase = request.m_phase == ModulePhase::Defer ? "defer"_s : "evaluation"_s;
+        if (request.m_phase == ModulePhase::Source)
             phase = "source"_s;
         Bun::putDirectNamed(vm, requestObject, "phase"_s, jsNontrivialString(vm, phase));
 
@@ -326,7 +326,7 @@ JSValue NodeVMSourceTextModule::link(JSGlobalObject* globalObject, JSArray* spec
             if (i < requested.size()) [[likely]]
                 record->setImportedModule(globalObject, requested[i], resolvedRecord);
             else
-                record->setImportedModule(globalObject, JSC::AbstractModuleRecord::ModuleRequest { Identifier::fromString(vm, specifier), nullptr }, resolvedRecord);
+                record->setImportedModule(globalObject, JSC::AbstractModuleRecord::ModuleRequest { Identifier::fromString(vm, specifier), nullptr, JSC::ModulePhase::Evaluation }, resolvedRecord);
             RETURN_IF_EXCEPTION(scope, {});
             {
                 // NodeVMModule::visitChildrenImpl iterates m_resolveCache.values()
@@ -399,7 +399,7 @@ static bool checkModuleGraphIsLinked(JSGlobalObject* globalObject, ThrowScope& s
             AbstractModuleRecord* dependency = iter->value.m_module.get();
             if (!dependency)
                 continue;
-            if (request.type() == ScriptFetchParameters::Type::Source) {
+            if (request.m_phase == ModulePhase::Source) {
                 MessageBuilder message;
                 message.append("Source phase import object is not defined for module '"_s, dependency->moduleKey().string(), "'"_s);
                 throwError(globalObject, scope, ErrorCode::ERR_SOURCE_PHASE_NOT_DEFINED, message);

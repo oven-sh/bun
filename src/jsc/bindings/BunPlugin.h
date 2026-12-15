@@ -392,6 +392,10 @@ class JSModuleNamespaceObject;
 class JSSourceCode;
 }
 
+namespace Zig {
+void overrideModuleExport(JSC::JSGlobalObject*, JSC::JSModuleNamespaceObject*, const JSC::Identifier& name, JSC::JSValue);
+}
+
 namespace Bun {
 JSC::JSValue runVirtualModule(Zig::GlobalObject*, BunString* specifier, bool& wasModuleMock, Zig::BunPlugin::OnLoad::Matches& onLoad);
 JSC::JSValue findModuleMock(Zig::GlobalObject*, const BunString* specifier);

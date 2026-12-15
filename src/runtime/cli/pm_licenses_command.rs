@@ -61,6 +61,7 @@ pub(crate) struct LicensesFlags {
 pub(crate) struct PmLicensesCommand;
 
 impl PmLicensesCommand {
+    #[optimize(size)]
     pub(crate) fn exec(
         pm: &mut PackageManager,
         positionals: &[&[u8]],

@@ -259,6 +259,7 @@ Explain why a package is installed
         Self::exec_with_manager(pm, positionals[1], pm.options.top_only)
     }
 
+    #[optimize(size)]
     fn exec_with_manager(
         pm: &mut PackageManager,
         package_pattern: &[u8],

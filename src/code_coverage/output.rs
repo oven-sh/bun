@@ -12,9 +12,9 @@ use crate::collector::Collector;
 use crate::files::{self, Counts, Origin};
 use crate::filter::{Selection, without_query};
 use crate::format::{self, Row, Table};
-use crate::report::{Report, Summary};
-use crate::walk::{self, NoReport, Reason, ReplacedFile};
-use crate::{find_places, with_tree};
+use crate::report::{Report, Summary, Warning};
+use crate::walk::{self, NoReport, ReplacedFile};
+use crate::with_tree;
 
 struct Job<'a> {
     path: &'a [u8],
@@ -27,6 +27,7 @@ struct Rendered {
     row: Row,
     lcov: Vec<u8>,
     json: Vec<u8>,
+    warnings: Vec<Warning>,
 }
 
 /// The files that have thresholds of their own.
@@ -61,35 +62,37 @@ impl<'a> Job<'a> {
             with_tree(loader, text, |hir, atoms| {
                 walk::report(hir, atoms, text, counts, replaced)
             })
-            .unwrap_or(Err(NoReport::IsNotMeasured(Reason::CannotBeParsed)))
+            .unwrap_or(Err(NoReport::IsNotMeasured(Warning::CannotBeParsed)))
         };
         if self.loaded.is_empty() {
-            let file = file.ok_or(NoReport::IsNotMeasured(Reason::CannotBeRead))?;
+            let file = file.ok_or(NoReport::IsNotMeasured(Warning::CannotBeRead))?;
             return report(loader, file, None, None);
         }
-        let (path, mut result) = (without_query(self.path), Err(NoReport::IsIgnored));
-        let mut has_result = false;
-        for Counts { text: ran, counts } in self.loaded {
-            let replaced = (file.filter(|&it| it != strings::without_utf8_bom(&ran.bytes)))
+        let path = without_query(self.path);
+        let is_file = |it: &Counts| file == Some(strings::without_utf8_bom(&it.text.bytes));
+        let is_overwritten = |it: &Counts| !is_file(it) && it.text.origin == Origin::Disk;
+        let unless_ignored = |it: &'t Counts| {
+            let replaced = (file.filter(|_| !is_file(it) && !is_overwritten(it)))
                 .map(|text| ReplacedFile { path, loader, text });
-            let is_overwritten = replaced.is_some() && ran.origin == Origin::Disk;
-            result = match report(ran.loader, &ran.bytes, Some(counts), replaced) {
-                Err(NoReport::IsIgnored) => continue,
-                _ if is_overwritten && has_result => continue,
-                _ if is_overwritten => Err(NoReport::IsNotMeasured(Reason::HasChanged)),
-                _ if has_result => Err(NoReport::IsNotMeasured(Reason::RanAsDifferentCode)),
-                first => first,
-            };
-            has_result = !is_overwritten;
-        }
-        match (result, file.filter(|_| loader.is_javascript_like())) {
-            (Err(NoReport::IsNotMeasured(_)), Some(file))
-                if find_places(loader, file).is_some_and(|it| it.counters == 0) =>
-            {
-                report(loader, file, None, None)
+            let counts = Some((it, self.loaded));
+            match report(it.text.loader, &it.text.bytes, counts, replaced) {
+                Err(NoReport::IsIgnored) => None,
+                result => Some((it, result)),
             }
-            (result, _) => result,
+        };
+        let mut versions = Vec::from_iter(self.loaded);
+        index_sort::sort_slice_by_cached_key(&mut versions, |&it| {
+            (it.age, !is_file(it), &it.text.bytes, it.text.loader as u8)
+        });
+        let mut versions = versions.into_iter();
+        let (reported, result) = (versions.find_map(unless_ignored)).ok_or(NoReport::IsIgnored)?;
+        let mut left_out =
+            versions.filter(|it| it.text.runs_as != reported.text.runs_as && !is_overwritten(it));
+        let mut result = result?;
+        if left_out.any(|it| unless_ignored(it).is_some()) {
+            result.warnings.push(Warning::RanAsDifferentCode);
         }
+        Ok(result)
     }
 
     fn render(&self, settings: &Settings<'_>) -> Result<Rendered, NoReport> {
@@ -114,7 +117,12 @@ impl<'a> Job<'a> {
         if settings.reporters.json {
             format::write_json(&mut json, self.path, &report);
         }
-        Ok(Rendered { row, lcov, json })
+        Ok(Rendered {
+            row,
+            lcov,
+            json,
+            warnings: report.warnings,
+        })
     }
 }
 
@@ -206,43 +214,37 @@ fn check_rows<'a>(
     check_summary(thresholds, &all, pattern)
 }
 
-fn warn_about_not_measured(files: &[(&[u8], Path, Reason)]) {
+fn print_warnings(files: &[(Path, Warning)]) {
     const NAMES_SHOWN: usize = 5;
-    for (reason, text) in [
-        (Reason::CannotBeRead, "Failed to read the file"),
-        (Reason::CannotBeParsed, "Failed to parse the code"),
-        (Reason::HasChanged, "The file changed after it was loaded"),
+    for (warning, text) in [
         (
-            Reason::RanAsDifferentCode,
-            "The code was not the same each time it was loaded",
+            Warning::CannotBeRead,
+            "Failed to read the file. Coverage is not measured for",
         ),
         (
-            Reason::HasNoMap,
-            "The code that ran is not that of the file, and has no inline source map",
+            Warning::CannotBeParsed,
+            "Failed to parse the code. Coverage is not measured for",
         ),
         (
-            Reason::HasInvalidMap,
-            "The source map of the code that ran is invalid",
+            Warning::RanAsDifferentCode,
+            "The code was not the same each time it was loaded. Coverage is of one version of",
         ),
         (
-            Reason::HasMapOfOtherText,
-            "The source map of the code that ran is not about the text of the file",
+            Warning::HasInvalidMap,
+            "The source map in the output of a plugin is invalid. Line numbers are those of the output for",
         ),
         (
-            Reason::HasEmptyMap,
-            "The source map of the code that ran has no position in the file",
+            Warning::HasMapOfOtherText,
+            "The source map in the output of a plugin is not about the text of the file. Line numbers are those of the output for",
         ),
     ] {
-        let mut names = files.iter().filter(|it| it.2 == reason);
+        let mut names = files.iter().filter(|it| it.1 == warning);
         let shown = names.by_ref().take(NAMES_SHOWN);
-        let shown = Vec::from_iter(shown.map(|it| quote(&it.1).to_string())).join(", ");
+        let shown = Vec::from_iter(shown.map(|it| quote(&it.0).to_string())).join(", ");
         match names.count() {
             _ if shown.is_empty() => {}
-            0 => warn!("{}. Coverage is not measured for {}", text, shown),
-            more => warn!(
-                "{}. Coverage is not measured for {} and {} more",
-                text, shown, more
-            ),
+            0 => warn!("{} {}", text, shown),
+            more => warn!("{} {} and {} more", text, shown, more),
         }
     }
 }
@@ -331,7 +333,7 @@ impl Collector {
             has_colors: Output::enable_ansi_colors_stderr(),
         };
         let (mut rows, mut all) = (Vec::with_capacity(jobs.len()), Summary::default());
-        let mut not_measured = Vec::new();
+        let (mut not_measured, mut warnings) = (Vec::new(), Vec::new());
         let render = |job: &mut Job<'_>| job.result = job.render(&settings);
         self.pool.warm(1);
         // What is written about a file is many times as long as the file.
@@ -350,12 +352,16 @@ impl Collector {
                             file.write(if rows.is_empty() { b"{" } else { b"," });
                             file.write(&rendered.json);
                         }
+                        for warning in rendered.warnings {
+                            warnings.push((self.filter.name_of(job.path), warning));
+                        }
                         all.add(&rendered.row.summary);
                         rows.push((job.path, rendered.row));
                     }
                     Err(NoReport::IsIgnored) => {}
                     Err(NoReport::IsNotMeasured(why)) => {
-                        not_measured.push((job.path, self.filter.name_of(job.path), why));
+                        not_measured.push((job.path, self.filter.name_of(job.path)));
+                        warnings.push((self.filter.name_of(job.path), why));
                     }
                 }
             }
@@ -398,7 +404,7 @@ impl Collector {
                 table.write_row(&mut out, row);
                 out.push(b'\n');
             }
-            for (_, name, _) in &not_measured {
+            for (_, name) in &not_measured {
                 table.write_row_without_numbers(&mut out, name);
             }
             table.write_rule(&mut out);
@@ -413,7 +419,7 @@ impl Collector {
         let mut checked = (groups.iter().map(|it| it.thresholds).chain([thresholds]))
             .flat_map(|it| format::metrics(&all, it))
             .filter_map(|it| it.2);
-        warn_about_not_measured(&not_measured);
+        print_warnings(&warnings);
         if rows.is_empty() && !leaves_out_unchanged && checked.any(|it| it != 0.0) {
             if self.options.include_patterns.is_empty() && not_measured.is_empty() {
                 warn!("No file is in the coverage report, so \"coverageThreshold\" is not checked");

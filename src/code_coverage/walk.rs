@@ -11,10 +11,11 @@ use bun_sema::hir::{
     VarDeclId, end_of_expr, has_body, is_nested_namespace, parentheses_around,
 };
 
+use crate::files::Counts;
 use crate::hints::{Hint, Hints};
 use crate::inline_map::InlineMap;
 use crate::positions::Positions;
-use crate::report::{Arms, Branch, Counted, Function, KnownTo, Report};
+use crate::report::{Arms, Branch, Counted, Function, KnownTo, Report, Warning};
 
 pub(crate) fn token_after(text: &[u8], end: u32) -> u32 {
     skip_trivia(text, end as usize) as u32
@@ -26,58 +27,54 @@ pub(crate) fn find_places(hir: &FileBuilder, text: &[u8]) -> PlacesInFile {
 
 pub(crate) enum NoReport {
     IsIgnored,
-    IsNotMeasured(Reason),
+    IsNotMeasured(Warning),
 }
 
-#[derive(Clone, Copy, PartialEq)]
-pub(crate) enum Reason {
-    CannotBeRead,
-    CannotBeParsed,
-    HasChanged,
-    RanAsDifferentCode,
-    HasNoMap,
-    HasInvalidMap,
-    HasMapOfOtherText,
-    HasEmptyMap,
-}
-
-/// What other code ran in the place of.
+/// What the code of a plugin ran in the place of.
 pub(crate) struct ReplacedFile<'a> {
     pub(crate) path: &'a [u8],
     pub(crate) loader: Loader,
     pub(crate) text: &'a [u8],
 }
 
-/// `counts`: `None` if the file was not loaded.
+/// `counts`: of `text` and of all versions of the file. `None` if it was not loaded.
 pub(crate) fn report<'a>(
     hir: &FileBuilder,
     atoms: &dyn Intern,
     text: &'a [u8],
-    counts: Option<&[u64]>,
+    counts: Option<(&Counts, &[Counts])>,
     replaced: Option<ReplacedFile<'a>>,
 ) -> Result<Report<'a>, NoReport> {
-    let positions = Positions::new(text);
+    let mut positions = Positions::new(text);
     let mut hints = Hints::of(hir, &positions);
     let replaced = replaced.map(|it| {
         let positions = Positions::new(it.text);
-        hints.take_lines_from(it.loader, &positions);
-        (it.path, positions)
+        let hints = Hints::of_file(it.loader, &positions);
+        (it, hints, positions)
     });
-    if hints.ignores_file {
+    if hints.ignores_file || replaced.as_ref().is_some_and(|it| it.1.ignores_file) {
         return Err(NoReport::IsIgnored);
     }
     let found = counts.map(|_| Walk::new(hir, text, None).run());
     let starts = found.iter().flat_map(|it| &it.places).map(|it| it.0);
-    let map = (replaced.as_ref())
-        .map(|(path, file)| InlineMap::find(hir, &positions, (path, file), starts))
-        .transpose()
-        .map_err(NoReport::IsNotMeasured)?;
-    let counts = found.map(Walk::number_places).zip(counts);
+    let (mut map, mut warning) = (None, None);
+    if let Some((it, hints_in_file, file)) = replaced {
+        match InlineMap::find(hir, &positions, (it.path, it.loader, &file), starts) {
+            Ok(found) => {
+                hints.take_lines_from(hints_in_file);
+                (map, positions) = (Some(found), file);
+            }
+            Err(why) => warning = why,
+        }
+    }
+    let counts = counts.map(|(it, versions)| it.of_all_alike(versions));
+    let counts = found.map(Walk::number_places).zip(counts.as_deref());
     // The thread that loaded it can have run out of stack.
     if (counts.as_ref()).is_some_and(|it| it.0.counters as usize != it.1.len()) {
-        return Err(NoReport::IsNotMeasured(Reason::CannotBeParsed));
+        return Err(NoReport::IsNotMeasured(Warning::CannotBeParsed));
     }
-    let mut report = Report::new(replaced.map_or(positions, |it| it.1));
+    let mut report = Report::new(positions);
+    report.warnings.extend(warning);
     let reporting = Reporting {
         report: &mut report,
         counts,

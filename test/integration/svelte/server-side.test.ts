@@ -52,9 +52,7 @@ test(
       stderr: "pipe",
     });
     const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
-    expect(stderr.match(/^(error|warn): .*/gm)).toEqual([
-      `warn: The code that ran is not that of the file, and has no inline source map. Coverage is not measured for "typed.svelte.ts"`,
-    ]);
+    expect(stderr.match(/^(error|warn): .*/gm)).toBeNull();
     // What else is listed depends on the version of Svelte.
     const lcov = readFileSync(join(String(dir), "coverage", "lcov.info"), "utf8");
     expect(lcov.match(/^(SF:.*|DA:\d+,0|FNDA:0,.*|BRDA:.*)$/gm)).toEqual([
@@ -68,6 +66,7 @@ test(
       "DA:5,0",
       "BRDA:3,0,0,1",
       "BRDA:3,0,1,0",
+      "SF:typed.svelte.ts",
     ]);
     expect(exitCode).toBe(0);
   },

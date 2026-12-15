@@ -18,7 +18,8 @@ use crate::find_places;
 pub struct Collector {
     pub(crate) options: CodeCoverageOptions,
     pub(crate) filter: Filter,
-    /// By the path of the module.
+    thread_of_tests: u64,
+    /// By the path of the module, in the order of the last loads by the tests.
     running: Guarded<StringArrayHashMap<Vec<Running>>>,
     of_other_processes: Guarded<Files>,
     /// Tests can leave all threads of `WorkPool` waiting for a pipe.
@@ -27,6 +28,7 @@ pub struct Collector {
 
 struct Running {
     text: Arc<Text>,
+    is_loaded_by_tests: bool,
     /// By the thread that adds to them. The last of each is for `Bun::countStartOfModule`.
     counts: Vec<(u64, Arc<[AtomicU64]>)>,
 }
@@ -46,7 +48,9 @@ impl Running {
         counts
     }
 
-    fn add_to(&self, files: &mut Files) {
+    /// Whether it has run.
+    fn add_to(&self, files: &mut Files, age: u64) -> bool {
+        let mut has_run = false;
         for (_, counts) in &self.counts {
             // A worker can still be adding to them, in no order with anything else.
             let mut counts: Vec<u64> = counts.iter().map(|it| it.load(Ordering::Relaxed)).collect();
@@ -56,8 +60,10 @@ impl Running {
             }
             counts.pop();
             let text = Arc::clone(&self.text);
-            files.add(Counts { text, counts });
+            files.add(Counts { text, counts, age });
+            has_run = true;
         }
+        has_run
     }
 }
 
@@ -122,7 +128,7 @@ impl Loading {
 /// A file between the parser and the printer.
 pub struct Transpiling {
     collector: &'static Collector,
-    text: Arc<Text>,
+    text: Text,
     pub placed: PlacedInText,
 }
 
@@ -137,6 +143,7 @@ impl Collector {
         Collector {
             filter: Filter::new(&options, project),
             options,
+            thread_of_tests: bun_threading::current_thread_id(),
             running: Guarded::default(),
             of_other_processes: Guarded::default(),
             pool: ThreadPool::init(Config {
@@ -180,13 +187,13 @@ impl Collector {
 
     fn count_printed(
         &'static self,
-        text: Arc<Text>,
+        text: Text,
         placed: PlacedInText,
         printed: &[u8],
     ) -> Box<CountedText> {
         match self.ignores_source_maps() {
             true => self.count_as_written(&text.path, Origin::Memory, printed),
-            false => self.count(text, placed),
+            false => self.count(text, placed, printed),
         }
     }
 
@@ -200,13 +207,16 @@ impl Collector {
         self.count(
             Text::new(path, origin, Loader::Js, code),
             placed.as_written(),
+            code,
         )
     }
 
-    fn count(&'static self, text: Arc<Text>, placed: PlacedInText) -> Box<CountedText> {
+    fn count(&'static self, text: Text, placed: PlacedInText, code: &[u8]) -> Box<CountedText> {
+        let places = bun_core::slice_as_bytes(&placed.places);
+        let runs_as = bun_wyhash::hash_with_seed(bun_wyhash::hash(code), places);
         Box::new(CountedText {
             collector: self,
-            text,
+            text: Arc::new(Text { runs_as, ..text }),
             placed,
             counts: None,
         })
@@ -217,8 +227,15 @@ impl Collector {
         for counts in self.of_other_processes.lock().all() {
             files.add(counts.clone());
         }
-        for running in self.running.lock().values().iter().flatten() {
-            running.add_to(&mut files);
+        for versions in self.running.lock().values() {
+            let mut age = 0;
+            for it in versions.iter().rev() {
+                if !it.is_loaded_by_tests {
+                    it.add_to(&mut files, u64::MAX);
+                } else if it.add_to(&mut files, age) {
+                    age += 1;
+                }
+            }
         }
         files
     }
@@ -261,17 +278,23 @@ extern "C" fn Bun__CountedText__start(this: &mut CountedText) -> Counters {
     removable_definition!(CodeCoverage, Bun__CountedText__start);
     let mut running = this.collector.running.lock();
     let versions = bun_core::handle_oom(running.get_or_put(&this.text.path)).value_ptr;
-    let is_same = |it: &mut Running| {
+    let is_same = |it: &Running| {
         it.text.is_same(&this.text) && it.counts[0].1.len() == this.placed.counters as usize + 1
     };
-    let same = versions.extract_if(.., is_same).next();
-    let mut version = same.unwrap_or_else(|| Running {
-        text: Arc::clone(&this.text),
-        counts: Vec::new(),
+    let index = versions.iter().position(is_same).unwrap_or_else(|| {
+        versions.push(Running {
+            text: Arc::clone(&this.text),
+            is_loaded_by_tests: false,
+            counts: Vec::new(),
+        });
+        versions.len() - 1
     });
-    this.text = Arc::clone(&version.text);
-    let counts = (this.counts).insert(version.counts_for_this_thread(this.placed.counters));
-    versions.push(version);
+    this.text = Arc::clone(&versions[index].text);
+    let counts = (this.counts).insert(versions[index].counts_for_this_thread(this.placed.counters));
+    if bun_threading::current_thread_id() == this.collector.thread_of_tests {
+        versions[index].is_loaded_by_tests = true;
+        versions[index..].rotate_left(1);
+    }
     Counters {
         places: this.placed.places.as_ptr(),
         place_count: this.placed.places.len(),

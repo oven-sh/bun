@@ -22,16 +22,19 @@ pub(crate) struct Text {
     pub(crate) origin: Origin,
     pub(crate) loader: Loader,
     pub(crate) bytes: Box<[u8]>,
+    /// A hash of what JavaScriptCore gets for it: the code and the places of the counters.
+    pub(crate) runs_as: u64,
 }
 
 impl Text {
-    pub(crate) fn new(path: &[u8], origin: Origin, loader: Loader, bytes: &[u8]) -> Arc<Text> {
-        Arc::new(Text {
+    pub(crate) fn new(path: &[u8], origin: Origin, loader: Loader, bytes: &[u8]) -> Text {
+        Text {
             path: path.into(),
             origin,
             loader,
             bytes: bytes.into(),
-        })
+            runs_as: 0,
+        }
     }
 
     pub(crate) fn is_same(&self, other: &Text) -> bool {
@@ -68,6 +71,14 @@ pub(crate) fn read_if_file(path: &[u8]) -> Option<Vec<u8>> {
 pub(crate) struct Counts {
     pub(crate) text: Arc<Text>,
     pub(crate) counts: Vec<u64>,
+    /// How many other texts the tests of a process have run since. The most if only a `Worker` has loaded it.
+    pub(crate) age: u64,
+}
+
+fn add_up(sums: &mut [u64], counts: &[u64]) {
+    for (sum, count) in sums.iter_mut().zip(counts) {
+        *sum = count.saturating_add(*sum);
+    }
 }
 
 /// By path. A file can be loaded with one text and then with another.
@@ -82,9 +93,8 @@ impl Files {
         else {
             return versions.push(new);
         };
-        for (sum, count) in same.counts.iter_mut().zip(new.counts) {
-            *sum = count.saturating_add(*sum);
-        }
+        add_up(&mut same.counts, &new.counts);
+        same.age = same.age.min(new.age);
     }
 
     pub(crate) fn all(&self) -> impl Iterator<Item = &Counts> {
@@ -126,9 +136,23 @@ fn loader_with_number(number: u8) -> Option<Loader> {
 }
 
 impl Counts {
+    /// `self` is one of `versions`.
+    pub(crate) fn of_all_alike(&self, versions: &[Counts]) -> Vec<u64> {
+        let mut sums = vec![0; self.counts.len()];
+        for alike in versions
+            .iter()
+            .filter(|it| it.text.runs_as == self.text.runs_as)
+        {
+            add_up(&mut sums, &alike.counts);
+        }
+        sums
+    }
+
     /// For another process.
     pub(crate) fn encode(&self, out: &mut Vec<u8>) {
         out.extend([self.text.loader as u8, self.text.origin as u8]);
+        write_number(out, self.text.runs_as);
+        write_number(out, self.age);
         for part in [&self.text.path, &self.text.bytes] {
             write_number(out, part.len() as u64);
             out.extend_from_slice(part);
@@ -141,12 +165,16 @@ impl Counts {
     pub(crate) fn decode(bytes: &[u8]) -> Option<Counts> {
         let (&[loader, origin], mut bytes) = bytes.split_first_chunk()?;
         let origin = *[Origin::Disk, Origin::Memory].get(origin as usize)?;
+        let (runs_as, age) = (read_number(&mut bytes)?, read_number(&mut bytes)?);
         let (path, text) = (read_bytes(&mut bytes)?, read_bytes(&mut bytes)?);
-        let text = Text::new(path, origin, loader_with_number(loader)?, text);
+        let text = Arc::new(Text {
+            runs_as,
+            ..Text::new(path, origin, loader_with_number(loader)?, text)
+        });
         let mut counts = Vec::with_capacity(bytes.len());
         while !bytes.is_empty() {
             counts.push(read_number(&mut bytes)?);
         }
-        Some(Counts { text, counts })
+        Some(Counts { text, counts, age })
     }
 }

@@ -47,6 +47,15 @@ pub(crate) struct Branch {
     pub(crate) arms: Arms,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Warning {
+    CannotBeRead,
+    CannotBeParsed,
+    RanAsDifferentCode,
+    HasInvalidMap,
+    HasMapOfOtherText,
+}
+
 pub(crate) struct Report<'a> {
     pub(crate) positions: Positions<'a>,
     /// The most of the statements that start on each.
@@ -54,6 +63,7 @@ pub(crate) struct Report<'a> {
     pub(crate) statements: Vec<(u64, Counted)>,
     pub(crate) functions: Vec<Function>,
     pub(crate) branches: Vec<Branch>,
+    pub(crate) warnings: Vec<Warning>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -127,6 +137,7 @@ impl<'a> Report<'a> {
             statements: Vec::new(),
             functions: Vec::new(),
             branches: Vec::new(),
+            warnings: Vec::new(),
         }
     }
 

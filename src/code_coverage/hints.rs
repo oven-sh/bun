@@ -77,14 +77,18 @@ impl Hints {
         Hints::find(&mut comments, positions)
     }
 
-    /// A plugin drops comments, and breaks lines in other places.
-    pub(crate) fn take_lines_from(&mut self, loader: Loader, file: &Positions<'_>) {
+    /// In any language.
+    pub(crate) fn of_file(loader: Loader, file: &Positions<'_>) -> Hints {
         let mut found = Hints::find(&mut find_comments(file), file);
         if (found.ignores_lines() || found.ignores_file) && loader.is_javascript_like() {
             with_tree(loader, file.text, |hir, _| found = Hints::of(hir, file));
         }
-        self.ranges = found.ranges;
-        self.ignores_file |= found.ignores_file;
+        found
+    }
+
+    /// A plugin drops comments, and breaks lines in other places.
+    pub(crate) fn take_lines_from(&mut self, file: Hints) {
+        self.ranges = file.ranges;
     }
 
     fn find(comments: &mut dyn Iterator<Item = [u32; 4]>, positions: &Positions<'_>) -> Hints {

@@ -107,13 +107,14 @@ Code that runs in a `Worker` is measured. [`bun test --aot`](/compiler/debugging
 
 ### Files That Are Not Measured
 
-If Bun can't say what ran of a file, it prints a warning and lists the file as `not measured`. The file is not in the totals or in the reports in `coverageDir`. This happens if:
+If Bun can't read or parse a file, it prints a warning and lists the file as `not measured`. The file is not in the totals or in the reports in `coverageDir`. To silence the warning, add the file to [`coveragePathIgnorePatterns`](#ignore-specific-paths-and-patterns).
 
-- Bun can't read or parse the file
-- A [plugin](#plugins) changes the file and doesn't return a source map, or returns different code each time
-- The file changed after the last time it was loaded
+### Files That Run as Different Code
 
-To silence the warning, add the file to [`coveragePathIgnorePatterns`](#ignore-specific-paths-and-patterns).
+A file can change between two loads, and a [plugin](#plugins) can return different code for it. Bun reports the code that the tests loaded last, even if the file has changed since. It prints a warning unless all it leaves out is an earlier text of the file.
+
+- What only a `Worker` has loaded comes after what the tests have loaded. A `Worker` doesn't have the plugins of the tests.
+- If the processes of `--parallel` end with different code, Bun reports one version: the text of the file, if it is among them.
 
 ## Coverage Thresholds
 
@@ -338,7 +339,7 @@ Bun reports positions in the files that your tests load. If a test loads a bundl
 
 ### Plugins
 
-If a [plugin](/runtime/plugins) changes a file, Bun counts the code that `onLoad` returns. End the code with an inline source map, which tells Bun where to show the counts.
+If a [plugin](/runtime/plugins) changes a file, Bun counts the code that `onLoad` returns. The line numbers are those of that code too, unless it ends with an inline source map, which tells Bun where to show the counts.
 
 ```ts title="preload.ts" icon="/icons/typescript.svg"
 import { plugin } from "bun";
@@ -358,7 +359,7 @@ plugin({
 
 - The positions are as good as the source map. What it doesn't map to the file is not in the report. Code that the plugin adds is, if it is mapped.
 - The source map has to be about the file as it is on disk. `sourcesContent` has to have its text or, without that, `sources` its name.
-- [Comments](#excluding-code-from-coverage) that leave out lines or the file are read from the file. If Bun can't parse it, any such text after `/*`, `//`, `#` or `<!--` is a comment. The others have to be in the code that `onLoad` returns.
+- [Comments](#excluding-code-from-coverage) that leave out lines or the file are read from the file. If Bun can't parse it, any such text after `/*`, `//`, `#` or `<!--` is a comment. The others have to be in the code that `onLoad` returns, and so do those that leave out lines if there is no source map.
 
 `bun-plugin-svelte` does this for `.svelte` and `.svelte.js` files, but not for `.svelte.ts` files. Unless you set `forceSide: "client"`, it compiles for the server. What Svelte leaves out there, like `$effect` and inline event handlers, is not in the report.
 

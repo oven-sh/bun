@@ -1,4 +1,4 @@
-use bun_ast::{Expr, ExprData, Log, Source, StoreResetGuard};
+use bun_ast::{Expr, ExprData, Loader, Log, Source, StoreResetGuard};
 use bun_base64::vlq;
 use bun_core::{StringView, strings};
 use bun_parsers::json::ParsedJson;
@@ -10,8 +10,9 @@ use bun_url::whatwg::{Parsed, file_url_from_string, path_from_file_url};
 
 use crate::files::is_file;
 use crate::filter::real_path_or_same;
+use crate::find_places;
 use crate::positions::Positions;
-use crate::walk::Reason;
+use crate::report::Warning;
 
 /// The source map that a plugin appends to the code that it makes of a file. It says where to show what was counted.
 pub(crate) struct InlineMap {
@@ -134,27 +135,29 @@ impl InlineMap {
     pub(crate) fn find(
         hir: &FileBuilder,
         code: &Positions<'_>,
-        (path, file): (&[u8], &Positions<'_>),
+        (path, loader, file): (&[u8], Loader, &Positions<'_>),
         starts: impl Iterator<Item = u32>,
-    ) -> Result<InlineMap, Reason> {
+    ) -> Result<InlineMap, Option<Warning>> {
         let url = find_url(hir, code.text).filter(|it| it.starts_with(b"data:"));
-        let url = url.ok_or(Reason::HasNoMap)?;
+        let url = url.ok_or(None)?;
         let json = (DataURL::parse_without_check(url).ok()).and_then(|it| it.decode_data().ok());
-        let json = json.ok_or(Reason::HasInvalidMap)?;
+        let json = json.ok_or(Warning::HasInvalidMap)?;
         bun_ast::initialize_store();
         let _store = StoreResetGuard::new();
         let source = Source::init_path_string("sourcemap.json", &*json);
         let json =
-            ParsedJson::parse_json(&source, &Log::init()).map_err(|_| Reason::HasInvalidMap)?;
+            ParsedJson::parse_json(&source, &Log::init()).map_err(|_| Warning::HasInvalidMap)?;
         let are_file = find_file(&json.root, path, file.text);
         if !are_file.contains(&true) {
-            return Err(Reason::HasMapOfOtherText);
+            return Err(Some(Warning::HasMapOfOtherText));
         }
         let segments = (json.root.get(b"mappings"))
             .and_then(|it| decode(it.as_utf8_string_literal()?, &are_file, code, file))
-            .ok_or(Reason::HasInvalidMap)?;
-        if segments.is_empty() {
-            return Err(Reason::HasEmptyMap);
+            .ok_or(Warning::HasInvalidMap)?;
+        let has_no_code = || find_places(loader, file.text).is_some_and(|it| it.counters == 0);
+        // How tools say that they have none.
+        if segments.is_empty() && !(loader.is_javascript_like() && has_no_code()) {
+            return Err(None);
         }
         let end_of_token_before = |start: u32| {
             let comments = &hir.comments;

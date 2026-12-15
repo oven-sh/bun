@@ -225,9 +225,10 @@ test("coverage leaves out the modules generated for ?worker, ?init and ?inline, 
   });
   const [, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect(stderr).toContain("1 pass");
-  expect(messagesOf(stderr)).toEqual([warning(reasons.noMap, `"lib.ts?supplied"`)]);
+  expect(messagesOf(stderr)).toEqual([]);
   expect(readFileSync(path.join(String(dir), "coverage", "lcov.info"), "utf-8").match(/^SF:.*$/gm)).toEqual([
     "SF:lib.ts",
+    "SF:lib.ts?supplied",
   ]);
   expect(exitCode).toBe(0);
 });
@@ -894,19 +895,20 @@ test("only imports the function", () => {
   expect(exitCode).toBe(0);
 });
 
-// https://github.com/oven-sh/bun/issues/40586
-// Each worker executes a different function of the same module; the merged
-// report must count a function as covered if any worker ran it.
-test("--parallel merges function coverage across workers", async () => {
-  // Each test file waits at import time until the other has started, so the
-  // two can only make progress in two different workers.
-  const rendezvous = (me: string, other: string) => `
+// Each test file waits at import time until the other has started, so the
+// two can only make progress in two different workers.
+const rendezvous = (me: string, other: string) => `
 await Bun.write("${me}.started", "");
 for (const deadline = Date.now() + 60_000; !(await Bun.file("${other}.started").exists()); ) {
   if (Date.now() > deadline) throw new Error("${other} never started in another worker");
   await Bun.sleep(5);
 }
 `;
+
+// https://github.com/oven-sh/bun/issues/40586
+// Each worker executes a different function of the same module; the merged
+// report must count a function as covered if any worker ran it.
+test("--parallel merges function coverage across workers", async () => {
   using dir = tempDir("cov-parallel-fn-merge", {
     "bunfig.toml": `[test]\ncoverageSkipTestFiles = true\ncoverageThreshold = { lines = 1.0, functions = 1.0 }\n`,
     "subject.ts": `export function first() {
@@ -1495,16 +1497,16 @@ const bunfig = (...lines: string[]) => ["[test]", "coverageSkipTestFiles = true"
 
 const notMeasured = (name: string) => `${name}|-|-|-|-|notmeasured`;
 const reasons = {
-  unread: "Failed to read the file",
-  unparsed: "Failed to parse the code",
-  changed: "The file changed after it was loaded",
-  differs: "The code was not the same each time it was loaded",
-  noMap: "The code that ran is not that of the file, and has no inline source map",
-  invalidMap: "The source map of the code that ran is invalid",
-  otherText: "The source map of the code that ran is not about the text of the file",
-  emptyMap: "The source map of the code that ran has no position in the file",
+  unread: "Failed to read the file. Coverage is not measured for",
+  unparsed: "Failed to parse the code. Coverage is not measured for",
+  differs: "The code was not the same each time it was loaded. Coverage is of one version of",
+  invalidMap: "The source map in the output of a plugin is invalid. Line numbers are those of the output for",
+  otherText:
+    "The source map in the output of a plugin is not about the text of the file. Line numbers are those of the output for",
 };
-const warning = (reason: string, names: string) => `warn: ${reason}. Coverage is not measured for ${names}`;
+const warning = (reason: string, names: string) => `warn: ${reason} ${names}`;
+/** Bun runs it. */
+const unparsed = "Object((a): => {});";
 
 type Kind = "branches" | "statements" | "functions" | "lines";
 const unmarked = (text: string) => text.replace(/«.*?»/g, "");
@@ -1681,9 +1683,15 @@ describe.concurrent("what is counted", () => {
   test("a file that is also loaded while it has another text", () => {
     const loads = [
       ["statements/later.cjs", "«1»Object();", "Array();", "Object();"],
-      ["statements/restored.cjs", "«1»Object();", "Object();", "Array();"],
       // The transpiler prints them alike.
-      ["statements/alike.ts", "export const a = «1»1;", "export const a: 1 = 1;", "export const a = 1;"],
+      ["statements/alike.ts", "export const a = «2»1;", "export const a: 1 = 1;", "export const a = 1;"],
+      // With the counters in other places.
+      [
+        "functions/unlike.ts",
+        "namespace A { Set; } Object(() => «? 0»{}); var B; (B => «? 1»{ Set; })(B ||= {});",
+        "var A; (A => { Set; })(A ||= {}); Object(() => {}); namespace B { Set; }",
+        "namespace A { Set; } Object(() => {}); var B; (B => { Set; })(B ||= {});",
+      ],
     ];
     return check(Object.fromEntries(loads), {
       "a.test.ts": `
@@ -2649,12 +2657,12 @@ describe.concurrent("coverageThreshold", () => {
     using dir = tempDir("cov-threshold", {
       "bunfig.toml": bunfig(`coverageThreshold = ${threshold}`, `coveragePathIgnorePatterns = "${ignored}"`),
       "a.js": "Object();",
-      "b.js": "Object();",
-      "a.test.ts": `import "./a.js"; import "./b.js"; await Bun.write("b.js", "Array();");`,
+      "b.ts": unparsed,
+      "a.test.ts": `import "./a.js"; import "./b.ts";`,
     });
     const { stderr, exitCode } = await bun(String(dir), ["test", "--coverage"]);
-    expect(rowsOf(stderr).at(-1)).toBe(notMeasured("b.js"));
-    expect(messagesOf(stderr)).toEqual([warning(reasons.changed, `"b.js"`), ...errors]);
+    expect(rowsOf(stderr).at(-1)).toBe(notMeasured("b.ts"));
+    expect(messagesOf(stderr)).toEqual([warning(reasons.unparsed, `"b.ts"`), ...errors]);
     expect(exitCode).toBe(errors.length);
   });
 
@@ -3068,81 +3076,229 @@ describe.concurrent("a // @bun file is reported as it is", () => {
   });
 });
 
-describe.concurrent("a file is not measured", () => {
+describe.concurrent("the code that ran is not the text of the file", () => {
   async function run(files: Record<string, string>, ...flags: string[]) {
-    using dir = tempDir("cov-not-measured", { "bunfig.toml": bunfig(), ...files });
+    using dir = tempDir("cov-other-text", {
+      // A build with assertions reports the modules of Bun.
+      "bunfig.toml": bunfig("coverageThreshold = { lines = 1 }", `coveragePathIgnorePatterns = ["*:*", "*:*/**"]`),
+      ...files,
+    });
     const reporters = ["text", "lcov", "json", "json-summary"].map(it => `--coverage-reporter=${it}`);
     const env = { BUN_TEST_PARALLEL_SCALE_MS: "0" };
     const { stderr, exitCode } = await bun(String(dir), ["test", ...reporters, ...flags], env);
     const reports = readdirSync(`${dir}/coverage`).map(it => readFileSync(`${dir}/coverage/${it}`, "utf8"));
-    return { rows: rowsOf(stderr).slice(1), messages: messagesOf(stderr), written: /lib/.test(`${reports}`), exitCode };
+    const written = reports.filter(it => it.includes("lib")).length;
+    return { rows: rowsOf(stderr).slice(1), messages: messagesOf(stderr), written, exitCode };
   }
-  const alone = (name: string, reason: string) => ({
-    rows: [notMeasured(name)],
-    messages: [warning(reason, `"${name}"`)],
-    written: false,
+  const half = "\nwhile (!Set)\n  Map;";
+  const halfRan = (name: string, ...warnings: string[]) => ({
+    rows: [`${name}|100.00|50.00|50.00|100.00|3`],
+    messages: [
+      ...warnings.map(it => warning(it, `"${name}"`)),
+      "error: Coverage of lines is 50.00%, which is below the threshold of 100%",
+    ],
+    written: 3,
+    exitCode: 1,
+  });
+  const allRan = (name: string, ...warnings: string[]) => ({
+    rows: [`${name}|100.00|100.00|100.00|100.00|`],
+    messages: warnings.map(it => warning(it, `"${name}"`)),
+    written: 3,
     exitCode: 0,
   });
   const load = (contents: string, ...names: string[]) => `
     Bun.plugin({ setup: build => void build.onLoad({ filter: /lib/ }, () => ({ contents: ${JSON.stringify(contents)}, loader: "js" })) });
     for (const name of ${JSON.stringify(names)}) require(process.cwd() + "/" + name);`;
+  const arms = "exports.f = v => {\nif (v)\nSet;\nelse\nMap;\n};";
+  const call = (v = 0) => `const file = process.cwd() + "/lib.js"; require(file).f(${v});`;
+  const together = (a: string, b: string) => ({
+    "a.test.ts": a + rendezvous("a", "b"),
+    "b.test.ts": b + rendezvous("b", "a"),
+  });
+  const worker = `await new Promise((resolve, onerror) =>
+    Object.assign(new Worker(process.cwd() + "/lib.js"), { onerror }).addEventListener("close", resolve));`;
 
-  test("if it is loaded in two languages", async () => {
-    const test = `
-      await import(process.cwd() + "/lib.ts");
-      await import(process.cwd() + "/lib.ts?again", { with: { type: "js" } });`;
-    const files = { "lib.ts": "Object<((a) => 1)>(2);", "a.test.ts": test };
-    expect(await run(files)).toEqual(alone("lib.ts", reasons.differs));
+  test.each(["lib.js", "lib.js?query", "lib.svelte"])("if a plugin changes %s", async name => {
+    const files = { [name.split("?")[0]]: "Map;", "a.test.ts": load(half, name) };
+    expect(await run(files)).toEqual(halfRan(name));
   });
 
-  test.each(["--isolate", "--parallel=2"])("if a plugin makes other code of it each time: %s", async flag => {
-    const map = `\n//# sourceMappingURL=data:application/json,{"sources":[""],"mappings":"AAAA"}`;
-    const files = {
-      "lib.js": "Map;",
-      "a.test.ts": load("Set;" + map, "lib.js"),
-      "b.test.ts": load("Date;" + map, "lib.js"),
-    };
-    expect(await run(files, flag)).toEqual(alone("lib.js", reasons.differs));
+  test("if a plugin changes it, in several processes", async () => {
+    const files = { "lib.js": "Map;", ...together(load(arms) + call(0), load(arms) + call(1)) };
+    expect(await run(files, "--parallel=2")).toEqual(allRan("lib.js"));
   });
 
-  test("if a plugin changes it for some tests", async () => {
-    const files = { "lib.js": "Map;", "a.test.ts": `import "./lib.js";`, "b.test.ts": load("Set;", "lib.js") };
-    expect(await run(files, "--isolate")).toEqual(alone("lib.js", reasons.differs));
+  test("if a plugin makes code of what has none", async () => {
+    expect(await run({ "lib.ts": "export type A = 1;", "a.test.ts": load(half, "lib.ts") })).toEqual(halfRan("lib.ts"));
+    expect(await run({ "lib.svg": "<svg/>", "a.test.ts": load("Set;", "lib.svg") })).toEqual(allRan("lib.svg"));
+  });
+
+  test.each([
+    ["lib.ts", "export type A = 1;", allRan],
+    ["lib.ts", "Map;", halfRan],
+    ["lib.svg", "", halfRan],
+  ])("and its source map is empty: %s with %j", async (name, text, expected) => {
+    const code = half + `\n//# sourceMappingURL=data:application/json,{"sources":[""],"mappings":""}`;
+    expect(await run({ [name]: text, "a.test.ts": load(code, name) })).toEqual(expected(name));
+  });
+
+  test("and the comments that leave out lines are those of the code", async () => {
+    const ignoring = "/* v8 ignore start */" + half;
+    expect(await run({ "lib.js": ignoring, "a.test.ts": load(half, "lib.js") })).toEqual(halfRan("lib.js"));
+    expect(await run({ "lib.js": half, "a.test.ts": load(ignoring, "lib.js") })).toEqual(allRan("lib.js"));
+  });
+
+  test.each([
+    ["the file", "lib.js", "/* v8 ignore file */ Map;", half],
+    ["a file in another language", "lib.svelte", "<!-- v8 ignore file -->", half],
+    ["the code", "lib.js", "Map;", "/* v8 ignore file */" + half],
+  ])("and %s says to ignore it", async (_, name, text, contents) => {
+    expect(await run({ [name]: text, "a.test.ts": load(contents, name) })).toMatchObject({ rows: [], written: 0 });
   });
 
   test.each(["--isolate", "--parallel=2"])("if it changes after it is loaded: %s", async flag => {
     const test = `import "./lib.js"; await Bun.write("lib.js", "Set;");`;
-    expect(await run({ "lib.js": "Map;", "a.test.ts": test, "b.test.ts": "" }, flag)).toEqual(
-      alone("lib.js", reasons.changed),
-    );
+    const text = half + "\n//# sourceMappingURL=data:";
+    expect(await run({ "lib.js": text, "a.test.ts": test, "b.test.ts": "" }, flag)).toEqual(halfRan("lib.js"));
   });
 
-  test.each(["lib.js", "lib.js?query", "lib.svelte"])("if a plugin changes %s", async name => {
-    const files = { [name.split("?")[0]]: "Map;", "a.test.ts": load("Set;", name) };
-    expect(await run(files)).toEqual(alone(name, reasons.noMap));
-  });
-
-  test("and the warning names five files", async () => {
-    const names = [..."1234567"].map(it => `lib${it}.svg`);
-    const files = { ...Object.fromEntries(names.map(it => [it, ""])), "a.test.ts": load("Set;", ...names) };
-    expect(await run(files)).toMatchObject({
-      rows: names.map(notMeasured),
-      messages: [warning(reasons.noMap, `"${names.slice(0, 5).join(`", "`)}" and 2 more`)],
-    });
+  test.each<[string, string[]]>([
+    [`Bun.write(file, "Date;")`, []],
+    ["Bun.file(file).delete()", []],
+    [`Bun.write(file, "Map;")`, [reasons.differs]],
+  ])("if it changes, and then: %s", async (last, warnings) => {
+    const test = `
+      const file = require.resolve("./lib.cjs");
+      require(file), delete require.cache[file], await Bun.write(file, ${JSON.stringify(half)});
+      require(file), await ${last};`;
+    expect(await run({ "lib.cjs": "Map;", "a.test.ts": test })).toEqual(halfRan("lib.cjs", ...warnings));
   });
 
   test.each([
-    ["the plugin keeps the byte order mark", "lib.js", "\uFEFFMap;", "\uFEFFMap;", true],
-    ["it has nothing to count", "lib.ts", "export type A = 1;", "", true],
-    ["it is ignored", "lib.js", "/* v8 ignore file */ Map;", "Set;", false],
-    ["it is ignored in another language", "lib.svelte", "<!-- v8 ignore file -->", "Set;", false],
-    ["the code is", "lib.js", "Map;", "/* v8 ignore file */ Set;", false],
-  ])("unless %s", async (_, name, text, contents, written) => {
-    expect(await run({ [name]: text, "a.test.ts": load(contents, name) })).toEqual({
-      rows: written ? [`${name}|100.00|100.00|100.00|100.00|`] : [],
-      messages: [],
-      written,
-      exitCode: 0,
+    ["by way of a plugin before", load("Set;", "lib.js"), ""],
+    ["by a worker after that", "", worker],
+  ])("if it changes, and is also loaded %s", async (_, before, after) => {
+    const last = `import "./lib.js"; await Bun.write("lib.js", "Map;");` + after;
+    const files = { "lib.js": half, "a.test.ts": before, "b.test.ts": last };
+    expect(await run(files, "--isolate", "./a.test.ts", "./b.test.ts")).toEqual(halfRan("lib.js", reasons.differs));
+  });
+
+  test.each([
+    ["Set;", half, halfRan],
+    [half, "Set;", allRan],
+  ])("if a plugin makes %j of it and then %j, the last counts", async (first, last, expected) => {
+    const files = { "lib.js": "Map;", "a.test.ts": load(first, "lib.js"), "b.test.ts": load(last, "lib.js") };
+    expect(await run(files, "--isolate", "./a.test.ts", "./b.test.ts")).toEqual(expected("lib.js", reasons.differs));
+  });
+
+  test.each([
+    [half, "Set;"],
+    ["Set;", half],
+  ])("if a plugin makes %j of it in one process and %j in another, it is always the same that counts", async (a, b) => {
+    const files = { "lib.js": "Map;", ...together(load(a, "lib.js"), load(b, "lib.js")) };
+    expect(await run(files, "--parallel=2")).toEqual(halfRan("lib.js", reasons.differs));
+  });
+
+  test("if a plugin makes other code of the same form in each process", async () => {
+    const [a, b] = ["!Set", "Set.a ^= 1"].map(it => load(half.replace("!Set", it), "lib.js"));
+    expect(await run({ "lib.js": "Map;", ...together(a, b) }, "--parallel=2")).toEqual(
+      halfRan("lib.js", reasons.differs),
+    );
+  });
+
+  test("if a plugin makes other comments each time", async () => {
+    const [a, b] = [0, 1].map(v => load(`${arms} // ${v}`) + call(v));
+    expect(await run({ "lib.js": "Map;", "a.test.ts": a, "b.test.ts": b }, "--isolate")).toEqual(allRan("lib.js"));
+    expect(await run({ "lib.js": "Map;", ...together(a, b) }, "--parallel=2")).toEqual(allRan("lib.js"));
+  });
+
+  test.each([
+    ["./a.test.ts", "./b.test.ts", allRan],
+    ["./b.test.ts", "./a.test.ts", halfRan],
+  ])("for some tests only, the last counts: %s %s", async (first, last, expected) => {
+    const files = { "lib.js": half, "a.test.ts": `import "./lib.js";`, "b.test.ts": load("Set;", "lib.js") };
+    expect(await run(files, "--isolate", first, last)).toEqual(expected("lib.js", reasons.differs));
+  });
+
+  test("for some tests only, the last counts with its earlier loads", async () => {
+    const files = { "lib.js": arms, "a.test.ts": call(0), "b.test.ts": load(half, "lib.js"), "c.test.ts": call(1) };
+    const order = ["./a.test.ts", "./b.test.ts", "./c.test.ts"];
+    expect(await run(files, "--isolate", ...order)).toEqual(allRan("lib.js", reasons.differs));
+  });
+
+  test("for some tests only, the last counts that has run", async () => {
+    const fails = load(`import "./missing.js"; Set;`) + `await import("./lib.js").catch(() => {});`;
+    const files = { "lib.js": half, "a.test.ts": `import "./lib.js";`, "b.test.ts": fails };
+    expect(await run(files, "--isolate", "./a.test.ts", "./b.test.ts")).toEqual(halfRan("lib.js"));
+  });
+
+  test("for some tests only, what has not run makes nothing older", async () => {
+    const fails = load(`import "./missing.js";`) + `delete require.cache[file]; try { require(file); } catch {}`;
+    const files = { "lib.js": arms, ...together(call(0) + "require(file).f(1);" + fails, load(half, "lib.js")) };
+    expect(await run(files, "--parallel=2")).toEqual(allRan("lib.js", reasons.differs));
+  });
+
+  test("for some tests only, it is enough to be the last in one process", async () => {
+    const both = call(0) + "delete require.cache[file];" + load(half, "lib.js");
+    expect(await run({ "lib.js": arms, ...together(both, call(1)) }, "--parallel=2")).toEqual(
+      allRan("lib.js", reasons.differs),
+    );
+    expect(await run({ "lib.js": arms, ...together(call(1), both) }, "--parallel=2")).toEqual(
+      allRan("lib.js", reasons.differs),
+    );
+  });
+
+  test.each(["\tSet;", "Set;"])("in one process only, the text of the file counts and not %j", async code => {
+    const files = { "lib.js": half, ...together(`import "./lib.js";`, load(code, "lib.js")) };
+    expect(await run(files, "--parallel=2")).toEqual(halfRan("lib.js", reasons.differs));
+  });
+
+  test.each<[string, Record<string, string>, string[]]>([
+    ["after", { "a.test.ts": load(half, "lib.js") + worker }, []],
+    ["before", { "a.test.ts": worker + load(half, "lib.js") }, []],
+    ["again", { "a.test.ts": call() + "delete require.cache[file];" + load(half, "lib.js") + worker }, []],
+    ["elsewhere", together(load(half, "lib.js"), worker), ["--parallel=2"]],
+  ])("but for a worker, which has no plugins and loads it %s", async (_, tests, flags) => {
+    expect(await run({ "lib.js": arms, ...tests }, ...flags)).toEqual(halfRan("lib.js", reasons.differs));
+  });
+
+  test("for some tests only, and is ignored", async () => {
+    const ignored = load("/* v8 ignore file */ Set;", "lib.js");
+    const files = { "lib.js": "Map;", "a.test.ts": load(half, "lib.js"), "b.test.ts": ignored };
+    expect(await run(files, "--isolate", "./a.test.ts", "./b.test.ts")).toEqual(halfRan("lib.js"));
+    expect(await run(files, "--isolate", "./b.test.ts", "./a.test.ts")).toEqual(halfRan("lib.js"));
+  });
+
+  const [ts, js] = ["ts", "js"].map(
+    it => `await import(process.cwd() + "/lib.ts?${it}", { with: { type: "${it}" } });`,
+  );
+  test.each<[string, Record<string, string>]>([
+    ["--isolate", { "a.test.ts": ts + js }],
+    ["--parallel=2", together(ts, js)],
+    ["--parallel=2", together(js, ts)],
+  ])("or it is, in two languages: %s", async (flag, tests) => {
+    expect(await run({ "lib.ts": "Object<((a) => 1)>(2);", ...tests }, flag)).toEqual({
+      ...allRan("lib.ts", reasons.differs),
+      rows: ["lib.ts|0.00|100.00|50.00|100.00|1"],
+    });
+  });
+
+  test("or it is, but for the byte order mark", async () => {
+    const text = "\uFEFFMap;\n//# sourceMappingURL=data:";
+    expect(await run({ "lib.js": text, "a.test.ts": load(text, "lib.js") })).toEqual(allRan("lib.js"));
+  });
+
+  test("or it is, and cannot be parsed", async () => {
+    const names = [..."1234567"].map(it => `lib${it}.ts`);
+    const test = names.map(it => `import "./${it}";`).join("");
+    expect(await run({ ...Object.fromEntries(names.map(it => [it, unparsed])), "a.test.ts": test })).toEqual({
+      rows: names.map(notMeasured),
+      messages: [
+        warning(reasons.unparsed, `"${names.slice(0, 5).join(`", "`)}" and 2 more`),
+        `error: No file is in the coverage report, so "coverageThreshold" is not met`,
+      ],
+      written: 0,
+      exitCode: 1,
     });
   });
 });
@@ -3178,11 +3334,11 @@ describe.concurrent("the source map at the end of what a plugin returns", () => 
     const reports = JSON.parse(read("coverage-final.json"), (_, it) => (it.start ? range(it) : it));
     const shown = rows.map(({ name, show = (_, lines) => lines }) => {
       const record = read("lcov.info").split(`SF:${name}${path.sep}`)[1]?.split("LF:")[0];
-      const lines = record ? (record.match(/(?<=^DA:).*/gm) ?? []).join(" ") : "not measured";
+      const lines = record ? (record.match(/(?<=^DA:).*/gm) ?? []).join(" ") : "not listed";
       return [name, String(show(reports[path.join(String(dir), name, "a.svelte")], lines))];
     });
     expect(shown).toEqual(rows.map(it => [it.name, it.expected]));
-    expect(stderr.match(/(?<=^warn: ).*(?=\. Coverage is not measured)/gm) ?? []).toEqual(messages);
+    expect(stderr.replace(/ ".*"/g, "").match(/(?<=^warn: ).*/gm) ?? []).toEqual(messages);
     expect(exitCode).toBe(0);
   }
 
@@ -3226,18 +3382,20 @@ describe.concurrent("the source map at the end of what a plugin returns", () => 
       ...allGive("2,1", [["but not if it is gone", toThirdLine, file, `require(file), await Bun.file(file).delete()`]]),
     ]));
 
-  test.each<[string, [string, string][]]>([
+  test.each<[string, string[], [string, string][]]>([
     [
-      reasons.noMap,
+      "there is none",
+      [],
       [
         ["it is not inline", "a.svelte.map"],
         ["the last one is not", toThirdLine + comment + "a.svelte.map"],
         ["code follows", toThirdLine + "\n;"],
-        ["it is in a template", `\n\`${comment}${toThirdLine}\``],
+        ["it is in a template", `\nfunction a(b = \`${comment}${toThirdLine}\`) {}`],
       ],
     ],
     [
-      reasons.otherText,
+      "it is about another text",
+      [`${reasons.otherText} and 6 more`],
       [
         ["another name", url(["b.svelte"], ";AAEA")],
         ["from another folder", url(["from another folder/a.svelte"], ";AAEA")],
@@ -3253,7 +3411,8 @@ describe.concurrent("the source map at the end of what a plugin returns", () => 
       ],
     ],
     [
-      reasons.invalidMap,
+      "it is invalid",
+      [`${reasons.invalidMap} and 7 more`],
       [
         ["the file is too short", url([""], ";AAKA")],
         ["the code is", url([""], ";;;AAAA")],
@@ -3270,13 +3429,14 @@ describe.concurrent("the source map at the end of what a plugin returns", () => 
       ],
     ],
     [
-      reasons.emptyMap,
+      "it has no position in the file",
+      [],
       [
         ["no line is mapped", url([""], ";;")],
         ["all is from another file", url(["", "b.js"], ";ACAA")],
       ],
     ],
-  ])("%s", (reason, rows) => check(allGive("not measured", rows), "", [reason]));
+  ])("is not used if %s", (_, messages, rows) => check(allGive("2,1", rows), "", messages));
 
   test("is ignored with coverageIgnoreSourcemaps", () =>
     check(allGive("1,1", [["a", toThirdLine]]), "coverageIgnoreSourcemaps = true"));
@@ -3607,8 +3767,15 @@ test.concurrent.skipIf(isWindows)("a module with the name of a pipe is loaded ag
     "b.test.ts": test("Object();", "Object();"),
   });
   for (const name of ["0.js", "1.js"]) mkfifo(path.join(String(dir), name));
-  const { stderr, exitCode } = await bun(String(dir), ["test", "--isolate", "--coverage"]);
-  expect(rowsOf(stderr).slice(1)).toEqual(["0.js|100.00|100.00|100.00|100.00|", notMeasured("1.js")]);
+  const { stderr, exitCode } = await bun(String(dir), [
+    "test",
+    "--isolate",
+    "--coverage",
+    "./a.test.ts",
+    "./b.test.ts",
+  ]);
+  expect(rowsOf(stderr).slice(1)).toEqual(["0.js|100.00|100.00|100.00|100.00|", "1.js|100.00|100.00|100.00|100.00|"]);
+  expect(messagesOf(stderr)).toEqual([warning(reasons.differs, `"1.js"`)]);
   expect(exitCode).toBe(0);
 });
 

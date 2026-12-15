@@ -351,4 +351,26 @@ describe("bun compile", () => {
       stdout: "1 ConcurrentAccessError,1 ConcurrentAccessError\n",
     });
   }, 240_000);
+
+  test("the short paths of a request without a body refuse other threads", async () => {
+    const source = `
+      import { createServer } from "node:http";
+      const server = createServer((request, response) => {
+        new Thread(() => {
+          try {
+            request.url === "/dump" ? request._dump() : request._read(1);
+          } catch (error) {
+            console.log(request.url, error.name);
+          }
+        }).join();
+        response.end();
+      }).listen(0, "127.0.0.1", async () => {
+        for (const path of ["/dump", "/read"]) await fetch("http://127.0.0.1:" + server.address().port + path);
+        server.close();
+      });`;
+    expect(await compileAndRun(source)).toEqual({
+      ...silent,
+      stdout: "/dump ConcurrentAccessError\n/read ConcurrentAccessError\n",
+    });
+  }, 240_000);
 });

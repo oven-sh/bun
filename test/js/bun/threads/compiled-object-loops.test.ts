@@ -94,6 +94,68 @@ function besideOwnerOfQueue(owner: string, read: string) {
     console.log(${here}() + thread.join());`;
 }
 
+describe("a loop over rows reads nothing ahead of its tests", () => {
+  const eachColumn = "for (let k = 0; k < n; k++)";
+  // By the statistic of the form that the loop takes without threads. None reads `theirs` if `by` has instances of Own.
+  const turns: Record<string, string> = {
+    RowMapLoops: `const m = by[j].pick(theirs, own); ${eachColumn} out[k] += m[0][k];`,
+    RowSumLoops: `const m = by[j].pick(theirs, own); let s = 0; ${eachColumn} s += m[0][k] * own[j][k]; out[j] = s;`,
+    GatherLoops: "if (!(first instanceof Theirs)) break; out[j] = first.at(theirs, j, i);",
+  };
+  const results: Record<string, number> = { RowMapLoops: 8.5, RowSumLoops: 21, GatherLoops: 0.5 };
+  const prelude = (turn: string) => `// @ts-nocheck
+    type Rows = number[][];
+    const size = (process.argv.length + 2) & 255;
+    const row = () => [0.5, 1.5, 2.5, size - 0.5], rows = () => [row(), row(), row(), row()], queue = rows();
+    class Theirs {
+      pick(theirs: Rows, own: Rows) { return theirs; }
+      at(theirs: Rows, y, x) { return theirs[y][x]; }
+    }
+    class Own {
+      pick(theirs: Rows, own: Rows) { return own; }
+    }
+    function four(element) {
+      const list = [element, element, element, element];
+      if (size > 9) Object.setPrototypeOf(list, [element]);
+      return list;
+    }
+    function nest(by: (Theirs | Own)[], first, theirs: Rows, own: Rows, out: number[], n: number) {
+      for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) { ${turn} }
+      return out[0];
+    }
+    const reads = four(new Theirs()), skips = four(new Own());
+    for (let i = 0; i < size; i++) nest(reads, reads[0], rows(), rows(), row(), size);`;
+  const call = "nest(skips, skips[0], queue, rows(), row(), size)";
+
+  async function count(statistic: string, text: string) {
+    const source = join(String(dir), "counted.ts");
+    await Bun.write(source, text);
+    const outfile = join(String(dir), "counted.exe");
+    const { stdout, stderr } = await run({}, bunExe(), "compile", source, "--explain=statistics", "--outfile", outfile);
+    return Number((stdout + stderr).match(new RegExp(`^${statistic} (\\d+)`, "m"))?.[1]);
+  }
+
+  describe.each(Object.keys(turns))("%s", form => {
+    test("is its form without threads", async () => {
+      expect(await count(form, `${prelude(turns[form])} console.log(${call});`)).toBeGreaterThan(0);
+    }, 120_000);
+
+    test.each(owners)(
+      "beside a list that only %s uses",
+      async owner => {
+        const program = await compile("rows.ts", prelude(turns[form]) + besideOwnerOfQueue(owner, call));
+        expect(await run({}, program)).toEqual({ stdout: `${results[form]}\n`, stderr: "", exitCode: 0 });
+      },
+      120_000,
+    );
+  });
+
+  test("sums of columns keep their form with threads", async () => {
+    const turn = `let s = 0; ${eachColumn} s += own[i][k] * theirs[k][j]; out[j] = s;`;
+    expect(await count("ColumnSumLoops", `${prelude(turn)} new Thread(() => ${call}).join();`)).toBeGreaterThan(0);
+  }, 120_000);
+});
+
 test.each(owners)(
   "a loop does not prefetch from a list that only %s uses",
   async owner => {

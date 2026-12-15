@@ -12,6 +12,7 @@
 #include "JavaScriptCore/TopExceptionScope.h"
 #include "JavaScriptCore/Error.h"
 #include "JavaScriptCore/ErrorInstance.h"
+#include "JavaScriptCore/ObjectConstructor.h"
 #include "JavaScriptCore/ExceptionScope.h"
 #include "JavaScriptCore/Identifier.h"
 #include "JavaScriptCore/JSArray.h"
@@ -734,6 +735,26 @@ static JSValue computeErrorInfoWithPrepareStackTrace(JSC::VM& vm, Zig::GlobalObj
     RELEASE_AND_RETURN(scope, formatStackTraceToJSValue(vm, globalObject, lexicalGlobalObject, errorObject, callSitesArray, prepareStackTrace));
 }
 
+// Whether the running function is an init listener of v8.promiseHooks that script of `globalObject` wrote.
+static bool isInPromiseInitListener(JSC::VM& vm, JSC::JSGlobalObject* globalObject)
+{
+    JSObject* hook = vm.promiseHook(VM::PromiseHook::Init);
+    auto* function = hook ? dynamicDowncast<JSFunction>(hook) : nullptr;
+    if (!function || !vm.topCallFrame || vm.hasCompiledCode())
+        return false;
+    bool isListener = false;
+    // The engine calls a single listener itself, and several through a builtin.
+    bool expectsBuiltin = false;
+    JSC::StackVisitor::visit(vm.topCallFrame, vm, [&](JSC::StackVisitor& visitor) {
+        auto* codeBlock = visitor->codeBlock();
+        if (!codeBlock || codeBlock->globalObject() != globalObject || codeBlock->unlinkedCodeBlock()->isBuiltinFunction() != expectsBuiltin)
+            return WTF::IterationStatus::Done;
+        isListener = visitor->isFrameOf(function);
+        return isListener || std::exchange(expectsBuiltin, true) ? WTF::IterationStatus::Done : WTF::IterationStatus::Continue;
+    });
+    return isListener;
+}
+
 static JSValue computeErrorInfoToJSValueWithoutSkipping(JSC::VM& vm, Vector<StackFrame>& stackTrace, OrdinalNumber& line, OrdinalNumber& column, String& sourceURL, JSObject* errorInstance)
 {
 
@@ -755,6 +776,29 @@ static JSValue computeErrorInfoToJSValueWithoutSkipping(JSC::VM& vm, Vector<Stac
                 if (prepareStackTrace.isCell() && prepareStackTrace.isObject() && prepareStackTrace.isCallable()) {
                     SetForScope insideCallback(globalObject->isInsideErrorPrepareStackTraceCallback, true);
                     RELEASE_AND_RETURN(scope, computeErrorInfoWithPrepareStackTrace(vm, globalObject, lexicalGlobalObject, stackTrace, line, column, sourceURL, errorInstance, prepareStackTrace.getObject()));
+                }
+            } else if (auto* error = dynamicDowncast<ErrorInstance>(errorInstance); error && isInPromiseInitListener(vm, globalObject)) {
+                // Node falls back to the host's for every error. This is enough for the stack queries of Temporal.
+                if (JSValue fallback = customPrepareStackTrace(vm, globalObject); fallback && fallback.isCallable()) {
+                    // It gets a copy of the error, and only a string goes back.
+                    String name = error->sanitizedNameString(lexicalGlobalObject);
+                    RETURN_IF_EXCEPTION(scope, {});
+                    String message = error->sanitizedMessageString(lexicalGlobalObject);
+                    RETURN_IF_EXCEPTION(scope, {});
+
+                    SetForScope insideCallback(globalObject->isInsideErrorPrepareStackTraceCallback, true);
+                    auto* copy = ErrorInstance::create(globalObject, WTF::move(message), ErrorType::Error, {}, {}, {});
+                    RETURN_IF_EXCEPTION(scope, {});
+                    copy->putDirect(vm, vm.propertyNames->name, jsString(vm, name), JSC::PropertyAttribute::DontEnum | 0);
+                    // A formatter knows the error of a context by `error.constructor !== Error`.
+                    copy->putDirect(vm, vm.propertyNames->constructor, globalObject->objectConstructor(), JSC::PropertyAttribute::DontEnum | 0);
+
+                    JSValue result = computeErrorInfoWithPrepareStackTrace(vm, globalObject, globalObject, stackTrace, line, column, sourceURL, copy, fallback.getObject());
+                    if (scope.exception()) [[unlikely]] {
+                        if (!scope.tryClearException())
+                            return {};
+                    } else if (result.isString())
+                        return result;
                 }
             }
         }
@@ -1140,6 +1184,15 @@ JSC_DEFINE_HOST_FUNCTION(errorConstructorFuncCaptureStackTrace, (JSC::JSGlobalOb
     if (*stackTraceLimit)
         JSCStackTrace::getFramesForCaller(vm, callFrame, errorObject, caller, stackTrace, *stackTraceLimit);
     RETURN_IF_EXCEPTION(scope, {});
+
+    // The frame of a function that awaits is not on the machine stack.
+    JSC::MarkedArgumentBuffer protectedFrameCells;
+    if (vm.m_hookedAwait || stackTrace.containsIf([](auto& frame) { return frame.isAsyncFrame(); }))
+        protectFrameCells(protectedFrameCells, stackTrace);
+    if (protectedFrameCells.hasOverflowed()) [[unlikely]] {
+        throwOutOfMemoryError(lexicalGlobalObject, scope);
+        return {};
+    }
 
     if (auto* instance = dynamicDowncast<JSC::ErrorInstance>(errorObject)) {
         if (instance->hasMaterializedErrorInfo()) {

@@ -140,6 +140,69 @@ test.concurrent(
   },
 );
 
+// `require()` of a WebAssembly file gives its path. What stands in for `import source` in a CommonJS file is `import.source()`.
+test.concurrent("the note for a source phase import next to module.exports names import.source()", async () => {
+  using dir = tempDir("build-error-mixed-source-phase", {
+    "mixed.js": `import source mod from "./add.wasm";\nmodule.exports = { mod };`,
+    "mixed.cjs": `import source mod from "./add.wasm";\nexports.mod = mod;`,
+    "deferred.js": `import defer * as ns from "./dep.js";\nmodule.exports = { ns };`,
+    "main.js": `
+      const out = {};
+      const notes = e => e.notes.map(note => note.message);
+      for (const file of ["./mixed.js", "./mixed.cjs", "./deferred.js"]) {
+        try {
+          await import(file);
+        } catch (e) {
+          out["import " + file] = notes(e);
+        }
+        try {
+          require(file);
+        } catch (e) {
+          out["require " + file] = notes(e);
+        }
+      }
+      console.log(JSON.stringify(out));
+    `,
+  });
+
+  const spawn = (entry: string) => Bun.spawn({ cmd: [bunExe(), entry], env: bunEnv, cwd: String(dir), stderr: "pipe" });
+  await using proc = spawn("main.js");
+  await using js = spawn("mixed.js");
+  await using cjs = spawn("mixed.cjs");
+
+  const [stdout, stderr, exitCode, jsStderr, jsExitCode, cjsStderr, cjsExitCode] = await Promise.all([
+    proc.stdout.text(),
+    proc.stderr.text(),
+    proc.exited,
+    js.stderr.text(),
+    js.exited,
+    cjs.stderr.text(),
+    cjs.exited,
+  ]);
+
+  const source = 'Try import.source("./add.wasm") instead';
+  const deferred = 'Try require("./dep.js") instead';
+  const becauseOfModule = "This file is CommonJS because 'module' was used";
+  const becauseOfExports = "This file is CommonJS because 'exports' was used";
+  expect(stderr).toBe("");
+  expect(JSON.parse(stdout)).toEqual({
+    "import ./mixed.js": [source, becauseOfModule],
+    "require ./mixed.js": [source, becauseOfModule],
+    "import ./mixed.cjs": [source, becauseOfExports],
+    "require ./mixed.cjs": [source, becauseOfExports],
+    "import ./deferred.js": [deferred, becauseOfModule],
+    "require ./deferred.js": [deferred, becauseOfModule],
+  });
+  for (const entryStderr of [jsStderr, cjsStderr]) {
+    expect(entryStderr).toContain("error: Cannot use import statement with CommonJS-only features");
+    expect(entryStderr).toContain(`note: ${source}`);
+    expect(entryStderr).not.toContain("Try require(");
+  }
+  expect(exitCode).toBe(0);
+  expect(jsExitCode).toBe(1);
+  expect(cjsExitCode).toBe(1);
+});
+
 test("import whose transpile log holds a resolve error rejects with a ResolveMessage next to the BuildMessage", async () => {
   // A macro import that cannot be resolved is logged by the resolver while the
   // file is being transpiled, so process_fetch_log sees one Resolve-metadata

@@ -81,6 +81,49 @@ describe.skipIf(!isLinux || process.arch !== "x64" || isASAN || isDebug)("reside
     60_000,
   );
 
+  test.concurrent.each([
+    ["zstd", "zlib.zstdCompressSync(text)"],
+    ["Brotli", "zlib.brotliCompressSync(text, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 2 } })"],
+    ["YAML", "{ for (let i = 0; i < 1000; i++) Bun.YAML.parse(list); return Bun.YAML.parse(list); }"],
+  ])(
+    "an idle thread gives back what %s keeps for the next call",
+    async (_, use) => {
+      // Each keeps about 900 KB.
+      const script = `
+        const assert = require("node:assert"), fs = require("node:fs"), zlib = require("node:zlib");
+        const residentKB = () => parseInt(fs.readFileSync("/proc/self/smaps_rollup", "utf8").split("Anonymous:")[1]);
+        const text = Buffer.from(Array.from({ length: 20000 }, (_, i) => i * 7919).join());
+        const list = "[" + [..."abcdefghijklmnopqrst"] + "]", use = () => ${use};
+        const expected = use(), count = 8, state = { done: 0, step: 0 };
+        const threads = Array.from({ length: count }, () => new Thread(() => {
+          for (const step of [0, 1]) {
+            Atomics.add(state, "done", 1);
+            Atomics.notify(state, "done");
+            while (Atomics.load(state, "step") === step) Atomics.wait(state, "step", step);
+            assert(Bun.deepEquals(use(), expected));
+          }
+        }));
+        const goOn = () => (Atomics.add(state, "step", 1), Atomics.notify(state, "step"));
+        const waitFor = all => { for (let done; (done = Atomics.load(state, "done")) < all; ) Atomics.wait(state, "done", done); };
+        waitFor(count);
+        Bun.gc(true);
+        const before = residentKB(), deadline = performance.now() + 20_000;
+        goOn();
+        waitFor(2 * count);
+        for (let each, round = 0; (each = (residentKB() - before) / count) > 350; round++) {
+          assert(performance.now() < deadline, each + " KB for each thread");
+          if (round % 10 === 0) Bun.gc(true);
+          await Bun.sleep(20);
+        }
+        goOn();
+        for (const thread of threads) thread.join();
+        console.log("ok");
+      `;
+      expect(await run(bunExe(), "--useJSThreads", "-e", script)).toEqual(ok);
+    },
+    60_000,
+  );
+
   describe("bun compile", () => {
     let dir: ReturnType<typeof tempDir>;
     const executable = () => join(String(dir), "footprint");

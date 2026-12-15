@@ -366,7 +366,7 @@ impl Format {
                 bun_string_jsc::create_utf8_for_js(global, &output)
             }
             Format::Callbacks => {
-                let mut renderer = JsCallbackRenderer::init(global, text, heading_ids)?;
+                let mut renderer = JsCallbackRenderer::init(global, text, heading_ids);
                 renderer.callbacks = Callbacks::from_array(global, overrides())?;
                 pass.render(&mut renderer).map_err(throw)?;
                 bun_string_jsc::create_utf8_for_js(global, &renderer.into_result())

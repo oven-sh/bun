@@ -508,7 +508,7 @@ impl Parser<'_> {
                             }
 
                             n_children += 1;
-                            self.push_container(&container)?;
+                            self.push_container(&container);
                             continue;
                         }
                     } else {
@@ -551,7 +551,7 @@ impl Parser<'_> {
                         }
 
                         n_children += 1;
-                        self.push_container(&container)?;
+                        self.push_container(&container);
                         continue;
                     }
                 }

@@ -613,7 +613,7 @@ impl Parser<'_> {
             is_loose: item.is_loose,
             behind,
         };
-        reuse.kept.items.put(item.opener, kept)?;
+        reuse.kept.items.put(item.opener, kept);
         self.renderer.ptr.keep(slot)
     }
 
@@ -639,7 +639,7 @@ impl Parser<'_> {
             return Ok(());
         }
         let slot = reuse.kept.next_slot();
-        reuse.kept.rows.put(line, slot)?;
+        reuse.kept.rows.put(line, slot);
         self.renderer.ptr.keep(slot)
     }
 }

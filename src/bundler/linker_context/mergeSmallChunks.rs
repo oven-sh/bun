@@ -1105,7 +1105,7 @@ pub(crate) fn merge_small_chunks(
         )?;
         group.pure = false;
         classes.values_mut()[class_index].1.push(groups.count());
-        groups.put(key, group)?;
+        groups.put(key, group);
     }
 
     for (group, loads) in entries_loaded_mid_evaluation(

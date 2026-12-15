@@ -121,7 +121,8 @@ impl DevServer {
             ),
         };
 
-        self.insert_directory_watch(dir, source_file, specifier)
+        self.insert_directory_watch(dir, source_file, specifier);
+        Ok(())
     }
 
     fn insert_directory_watch(
@@ -129,7 +130,7 @@ impl DevServer {
         dir_name_to_watch: &[u8],
         source_file: AnyFileIndex,
         specifier: &[u8],
-    ) -> Result<(), bun_alloc::AllocError> {
+    ) {
         debug_assert!(!specifier.is_empty());
         // TODO: watch the parent dir too.
         let store = &mut self.directory_watchers;
@@ -148,7 +149,7 @@ impl DevServer {
 
         // Note: reshaped for borrowck — capture gop scalars before
         // calling methods that need &mut store.
-        let gop = store.watches.get_or_put(dir_name_to_watch)?;
+        let gop = store.watches.get_or_put(dir_name_to_watch);
         let gop_index = gop.index;
         let found_existing = gop.found_existing;
 
@@ -170,7 +171,7 @@ impl DevServer {
             while let Some(index) = it {
                 let dep = &store.dependencies[index as usize];
                 if dep.source_file == source_file && dep.specifier == specifier_cloned {
-                    return Ok(());
+                    return;
                 }
                 it = dep.next;
             }
@@ -180,7 +181,7 @@ impl DevServer {
                 specifier: specifier_cloned,
             });
             store.watches.values_mut()[gop_index].first_dep = dep;
-            return Ok(());
+            return;
         }
 
         let Ok(watch_index) = self
@@ -189,7 +190,7 @@ impl DevServer {
         else {
             // TODO: watch the parent of a directory that does not exist yet (BUN-10968).
             let _ = store.watches.swap_remove_at(gop_index);
-            return Ok(()); // ignoring watch errors.
+            return; // ignoring watch errors.
         };
 
         let dep = store.append_dep_assume_capacity(Dep {
@@ -201,7 +202,6 @@ impl DevServer {
             first_dep: dep,
             watch_index,
         };
-        Ok(())
     }
 }
 

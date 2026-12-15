@@ -299,7 +299,10 @@ impl ClassLoweringInfo {
         // Unlike tsc, Bun never defines a field that has an experimental decorator: that would
         // hide the accessor that many decorators put on the prototype.
         let use_define = match side {
-            ClassSide::Static => self.use_define_for_static_fields,
+            // Assigning `static OPEN = 1` over an inherited read-only one throws.
+            ClassSide::Static => {
+                self.use_define_for_static_fields || !should_omit_field_initializer
+            }
             ClassSide::Instance => self.use_define_for_class_fields,
         };
         let is_assigned = !use_define || decorators == Decorators::Experimental;
@@ -444,14 +447,13 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         class: &G::Class,
         form: Form,
     ) -> Option<ClassLoweringInfo> {
-        // A package gets the tsconfig.json of the project whichever it was written for, and
-        // assigning `[Symbol.toStringTag]` or `static OPEN` over an inherited one throws.
+        // A package gets the tsconfig.json of the project whichever it was written for.
         let use_define = !TYPESCRIPT || p.options.use_define_for_class_fields;
         let use_define_for_static_fields = use_define || p.source.path.is_node_module();
         let use_define_for_class_fields =
-            use_define || (use_define_for_static_fields && !has_only_plain_fields(class));
+            use_define || Self::may_override_well_known_symbol(p, class);
         let needs_lowering = class.has_decorators
-            || !use_define_for_class_fields
+            || !use_define
             || class.properties.iter().any(|prop| {
                 prop.kind == PropertyKind::AutoAccessor
                     || (TYPESCRIPT && has_parameter_fields(prop))
@@ -472,7 +474,6 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         };
 
         let may_have_static_setters = class.extends.is_some()
-            || decorators == Decorators::Standard
             || class.properties.iter().any(|prop| match prop.kind {
                 PropertyKind::ClassStaticBlock => true,
                 PropertyKind::Set | PropertyKind::AutoAccessor => {
@@ -490,6 +491,21 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             defers_static_fields: decorators == Decorators::Experimental
                 && may_read_later_static_member(class),
         })
+    }
+
+    /// Assigning `[Symbol.toStringTag]` in a subclass of `Map` throws, and the other fields have to keep their order with it.
+    #[optimize(size)]
+    fn may_override_well_known_symbol(p: &P<'a, '_, TYPESCRIPT>, class: &G::Class) -> bool {
+        let is_well_known = |key: Expr| match key.data.e_dot().map(|dot| dot.target.data) {
+            Some(ExprData::EIdentifier(id)) => p.load_name_from_ref(id.ref_) == b"Symbol",
+            _ => false,
+        };
+        class.extends.is_some()
+            && class.properties.iter().any(|prop| {
+                prop.key.is_some_and(is_well_known)
+                    && prop.initializer.is_some()
+                    && !prop.flags.contains(Flags::Property::IsStatic)
+            })
     }
 
     fn report_invalid_decorators(p: &P<'a, '_, TYPESCRIPT>, class: &G::Class, form: Form) {
@@ -634,9 +650,12 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         let loc = self.class_loc;
         if self.form == Form::Expression {
             self.temps_place = self.find_temps_place(p, class);
-            // A field that stays a field needs no temporary for its key.
-            self.info.use_define_for_class_fields |=
-                self.temps_place == TempsPlace::Shared && !has_only_plain_fields(class);
+        }
+        if !self.info.use_define_for_class_fields && !has_only_plain_fields(class) {
+            // A field that stays a field needs neither a temporary nor `Reflect` for its key.
+            self.info.use_define_for_class_fields = p.source.path.is_node_module()
+                || self.temps_place == TempsPlace::Shared
+                || (p.symbol_in_scope(b"Reflect")).is_some_and(|it| it.kind != SymbolKind::Unbound);
         }
         let mut elements = BumpVec::with_capacity_in(class.properties.len(), p.arena);
         let parameter_fields = self.lower_parameter_fields(p, &mut elements);

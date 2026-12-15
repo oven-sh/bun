@@ -176,6 +176,21 @@ fn has_only_plain_fields(hir: &hir::File<'_>, class: ClassId, transform: ClassTr
         })
 }
 
+/// Follows `may_override_well_known_symbol` of the transpiler.
+fn may_override_well_known_symbol(hir: &hir::File<'_>, class: ClassId) -> bool {
+    is_derived_class(hir, class)
+        && runtime_members(hir, class).any(|member| {
+            let PropKey::Computed(key) = hir.runtime_member_key(member) else {
+                return false;
+            };
+            let target =
+                (hir.member_key(hir.skip_type_assertions(key))).map(|(target, _)| hir[target].kind);
+            matches!(target, Some(ExprKind::Ident(known::Symbol)))
+                && hir[member].init.is_some()
+                && !hir[member].flags.contains(Flags::STATIC)
+        })
+}
+
 fn find_injection_point(hir: &hir::File<'_>, class: ClassId, constructor: FnId) -> InjectionPoint {
     if !is_derived_class(hir, class) {
         return InjectionPoint::Start;
@@ -237,7 +252,8 @@ fn plan_field(
     let is_accessor = is_auto_accessor(hir, member);
     let has_private_storage = is_accessor || matches!(key, PropKey::Private(_));
     let semantics = match is_static {
-        true => plan.static_field_semantics,
+        true if value == FieldValue::Undefined => plan.static_field_semantics,
+        true => FieldSemantics::Define,
         false => plan.field_semantics,
     };
     let is_asked_to_assign = semantics == FieldSemantics::Assign
@@ -319,8 +335,7 @@ fn plan_elements(
         plan.instance_elements
             .extend(parameters.map(ClassElement::ParameterPropertyField));
     }
-    let has_setters =
-        plan.transform == ClassTransform::Standard || hir::may_have_static_setters(hir, class);
+    let has_setters = hir::may_have_static_setters(hir, class);
     let defers_static_fields =
         plan.transform == ClassTransform::Legacy && may_read_later_static_member(hir, class);
     let mut deferred = Vec::new();
@@ -420,6 +435,7 @@ pub(super) fn plan_class(
         _ => FieldSemantics::Define,
     };
     let (field_semantics, static_field_semantics) = match compiled.is_in_node_modules {
+        false if may_override_well_known_symbol(hir, class) => (FieldSemantics::Define, configured),
         false => (configured, configured),
         true if has_only_plain_fields(hir, class, transform) => {
             (configured, FieldSemantics::Define)

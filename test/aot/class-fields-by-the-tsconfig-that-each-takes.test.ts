@@ -1,6 +1,6 @@
 // Whether the fields of a class are assigned or defined is "useDefineForClassFields" in tsconfig.json.
 // `bun run` takes it from the tsconfig.json in the working directory, for every file. `bun build --compile` takes it from the one nearest to each file, with --aot too.
-// In node_modules, a class with a computed key always defines its fields.
+// In node_modules, a class with a computed key defines its fields. `bun run` works out `"a" + "b"` first.
 import { expect } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { join } from "node:path";
@@ -107,7 +107,7 @@ const projects: Record<string, Project> = {
       "node_modules/other/package.json": named("other"),
     },
     beside: {
-      run: "silent AD, defines AD, entry AA",
+      run: "silent AA, defines AA, entry AA",
       executable: "silent AD, defines DD, entry AA",
       aot: "silent AD, defines DD, entry AA",
     },

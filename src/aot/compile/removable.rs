@@ -178,7 +178,6 @@ pub(crate) struct Removable<'a, 's> {
     pub atoms: &'a Interner<'s>,
     pub options: RemovableOptions,
     hoists_classes: bool,
-    assigns_static_fields: bool,
     modules: Option<(&'a ModuleGraph, FileId)>,
     member_constants: RefCell<FxHashMap<EnumMemberId, Option<Primitive>>>,
     /// Every member with a lower number has an entry in `member_constants`.
@@ -215,10 +214,6 @@ impl<'a, 's> Removable<'a, 's> {
             atoms: &files.atoms,
             options,
             hoists_classes: kind == Some(SourceKind::Program),
-            assigns_static_fields: files.hir(file).has_typescript_semantics()
-                && (files.compiled(file)).is_some_and(|it| {
-                    it.settings.use_define_for_class_fields == Some(false) && !it.is_in_node_modules
-                }),
             modules: None,
             member_constants: RefCell::default(),
             settled_members: Cell::new(0),
@@ -385,7 +380,6 @@ impl<'a, 's> Removable<'a, 's> {
             return Some(checks);
         }
         if self.has_decorator(node.modifiers)
-            || self.may_call_static_setter(class)
             || !node.other_extends.is_empty()
             || !self.with_value_taken(self.has_valid_heritage(class), || {
                 self.expression(node.extends)
@@ -648,20 +642,6 @@ impl<'a, 's> Removable<'a, 's> {
             }
             _ => (!is_static).then_some(true),
         }
-    }
-
-    fn may_call_static_setter(&self, class: ClassId) -> bool {
-        let hir = self.hir;
-        let is_assigned = |member: MemberId| {
-            let node = &hir[member];
-            node.init.is_some()
-                && node.flags.contains(Flags::STATIC)
-                && !node.flags.intersects(Flags::ACCESSOR | Flags::AMBIENT)
-                && !matches!(node.key, PropKey::Private(_))
-        };
-        self.assigns_static_fields
-            && hir[class].members.iter().any(is_assigned)
-            && hir::may_have_static_setters(hir, class)
     }
 
     fn member(&self, member: MemberId) -> Option<bool> {

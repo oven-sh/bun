@@ -155,11 +155,11 @@ describe("tsconfig compilerOptions.useDefineForClassFields", () => {
   `;
   test.concurrent.each([
     [
-      "static fields are assigned",
+      "a static field is defined if it has a value",
       `class A extends Base { static a = 1; static inherited: string; static #b = 2; static c = this.#b + super.inherited; }
        class B { static a: number; static b = 1; }
        log.push(A.inherited, { ...A }, Object.keys(B));`,
-      ["static set 1", "base", { c: "2base" }, ["b"]],
+      ["base", { a: 1, c: "2base" }, ["b"]],
     ],
     [
       "a static field names its function",
@@ -168,10 +168,12 @@ describe("tsconfig compilerOptions.useDefineForClassFields", () => {
       ["key b", "arrow", "NotFound", "b"],
     ],
     [
-      "static name and length do not throw",
-      `class A extends Base { static name = "B"; static length = 1; static a = 2; }
-       log.push(A.name, A.length);`,
-      ["static set 2", "B", 1],
+      "an inherited read-only property does not throw",
+      `class A extends Base { static name = "B"; static [key("length")] = 1; static [Symbol.hasInstance] = () => true; }
+       class B extends WebSocket { static OPEN = 2; @(() => {}) static CLOSED = 4; }
+       class C extends Map { tag = "C"; [Symbol.toStringTag] = this.tag; static [Symbol.species] = Set; }
+       log.push(A.name, A.length, 0 instanceof A, B.OPEN, B.CLOSED, String(new C()), C[Symbol.species].name);`,
+      ["key length", "B", 1, true, 2, 4, "[object C]", "Set"],
     ],
     [
       "fields with computed keys are assigned",
@@ -179,7 +181,7 @@ describe("tsconfig compilerOptions.useDefineForClassFields", () => {
        class B { [key("c")] = 3; [key("d")]() {} [key("e")] = 4; }
        log.push(Object.keys(new A()), new B(), typeof B.prototype.d);`,
       [
-        ...["key extends", "key a", "key b", "key a", "static set 2", "key c", "key d", "key e", "set 1"],
+        ...["key extends", "key a", "key b", "key a", "key c", "key d", "key e", "set 1"],
         ...[[], { c: 3, e: 4 }, "function"],
       ],
     ],
@@ -245,7 +247,7 @@ describe("tsconfig compilerOptions.useDefineForClassFields", () => {
        class A extends Base { a = 1; b: any; accessor c = this.p; constructor(public p) { super(); } }
        class B extends Base { @dec a = 2; b: any; @dec c: any; @dec m() {} @dec static a = 3; constructor(public p) { super(); } }
        log.push(new A("p").c, Object.keys(new B()));`,
-      ["static set 3", "a ", "set 1", "m ", "set 2", "a p", "c p,c", "p", ["p", "c"]],
+      ["a a", "set 1", "m ", "set 2", "a p", "c p,c", "p", ["p", "c"]],
     ],
     [
       "fields next to accessors, standard decorators and computed keys name their functions",
@@ -264,6 +266,13 @@ describe("tsconfig compilerOptions.useDefineForClassFields", () => {
        class A extends Base { [k] = () => 1; static [k] = () => 2; [Object(symbol)] = () => 3; }
        log.push(new A().k0(), new A().k0.name, A.k1(), new A()[symbol](), n);`,
       [1, "k0", 2, 3, 2],
+    ],
+    [
+      "the computed key of a function is converted once next to a local named Reflect",
+      `let n = 0, Reflect;
+       class A { [{ toString: () => "k" + n++ }] = () => 1; }
+       log.push(new A().k0(), new A().k0.name, n);`,
+      [1, "k0", 1],
     ],
     [
       "each class of a computed field has its own decorators",

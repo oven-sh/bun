@@ -333,7 +333,7 @@ impl Expr {
         None
     }
 
-    #[inline]
+    #[inline(never)]
     pub fn as_string<'b>(&self, bump: &'b Bump) -> Option<&'b [u8]> {
         match &self.data {
             Data::EString(str) => Some(str.string(bump).expect("OOM")),
@@ -1493,12 +1493,6 @@ impl Data {
     /// Panics if not an object — callers gate with `is_object()` /
     /// `is_e_object()` first.
     #[inline]
-    pub fn as_e_object(&self) -> StoreRef<E::Object> {
-        self.e_object()
-            .expect("ExprData::as_e_object on non-object")
-    }
-    /// Mutable counterpart of `as_e_object()`; panics if not an object.
-    #[inline]
     pub fn as_e_object_mut(&mut self) -> &mut E::Object {
         self.e_object_mut()
             .expect("ExprData::as_e_object_mut on non-object")
@@ -2590,11 +2584,6 @@ impl Data {
     }
 
     // toJS alias deleted — see `bun_js_parser_jsc::expr_jsc::DataJsc` extension trait.
-
-    #[inline]
-    pub fn is_string_value(&self) -> bool {
-        matches!(self, Data::EString(_))
-    }
 }
 
 // ───────────────────────────────────────────────────────────────────────────

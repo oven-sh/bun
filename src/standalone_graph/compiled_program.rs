@@ -816,7 +816,7 @@ fn add_ancestor_directories(dirs: &mut StringArrayHashMap<()>, path: &[u8]) {
     let mut rest = path;
     while let Some(separator) = strings::last_index_of_char(rest, b'/') {
         rest = &rest[..separator];
-        if rest.len() <= root_length || dirs.get_or_put(rest).is_ok_and(|dir| dir.found_existing) {
+        if rest.len() <= root_length || dirs.insert(rest, ()).is_some() {
             return;
         }
     }
@@ -876,7 +876,7 @@ fn record_removed_path(key: &[u8]) {
 
 fn is_at_or_below(path: &[u8], ancestor: &[u8]) -> bool {
     let below = path.strip_prefix(ancestor);
-    below.is_some_and(|it| it.is_empty() || it[0] == b'/')
+    below.is_some_and(|it| matches!(it.first(), None | Some(b'/')))
 }
 
 /// A file that nobody asked the build to embed, which the program has written on the disk.
@@ -1589,7 +1589,7 @@ impl StandaloneModuleGraph {
                 preserves_source_paths != Some(is_bun_standalone_file_path(key))
                     && is_shared_library_name(key)
             })
-            .map(|(key, file)| (&key[..], file.contents.as_bytes()))
+            .map(|(key, file)| (&key[..], file.contents()))
     }
 
     /// A file that `--asset` or an import put into the executable of a compiled program as it is.
@@ -1606,7 +1606,7 @@ impl StandaloneModuleGraph {
         let Some(program) = self.compiled_program.as_ref() else {
             return false;
         };
-        if !file.loader.is_javascript_like() || !file.contents.as_bytes().is_empty() {
+        if !file.loader.is_javascript_like() || !file.contents().is_empty() {
             return false;
         }
         let mut files = self.files.values().iter();
@@ -3524,7 +3524,7 @@ pub(crate) mod tests {
     fn in_place_paths() {
         let folder = TemporaryFolder::create("in-place");
         let graph = with_request(&folder, true, read_graph);
-        let find = |name: &[u8]| Some(graph.find_at_source_path(name)?.contents.as_bytes());
+        let find = |name: &[u8]| Some(graph.find_at_source_path(name)?.contents());
         let contents = |relative: &str| find(&folder.join(relative));
         let owns = |relative: &str| graph.owns_directory(&folder.join(relative));
         let key = |relative: &str| directory_key(&graph, &folder.join(relative));

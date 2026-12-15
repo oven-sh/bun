@@ -1,6 +1,6 @@
 use crate::{ThreadCaches, for_each_parallel_while, region_pool};
-use bun_threading::Guarded;
 use bun_threading::thread_pool::{Batch, Node, Task};
+use bun_threading::{Guarded, WorkPool};
 use core::ffi::c_void;
 
 pub fn drop_thread_caches(caches: &ThreadCaches) {
@@ -69,6 +69,10 @@ pub unsafe extern "C" fn run_on_region_thread(
     }));
     // SAFETY: the first field of the box above, which `call` takes back.
     region_pool().schedule(unsafe { Batch::from(call.cast::<Task>()) });
+}
+
+pub fn drop_on_region_thread<T: Send + 'static>(value: T) {
+    WorkPool::go_in(region_pool(), value, drop);
 }
 
 pub fn wake_idle_region_threads() {

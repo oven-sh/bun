@@ -235,15 +235,13 @@ pub mod debug {
         fn lookup_module_dl(&mut self, address: usize) -> Result<&mut Module, Error> {
             let m =
                 bun_sys::elf::find_loaded_module(address).ok_or(crate::Error::MissingDebugInfo)?;
-            if !self.address_map.contains_key(&m.base_address) {
-                let obj_di = Box::new(Module {
+            Ok(self.address_map.entry(m.base_address).or_insert_with(|| {
+                Box::new(Module {
                     base_address: m.base_address,
                     // SAFETY: an object with a frame on the stack is loaded.
                     name: unsafe { m.name() }.into(),
-                });
-                self.address_map.insert(m.base_address, obj_di);
-            }
-            Ok(self.address_map.get_mut(&m.base_address).unwrap())
+                })
+            }))
         }
 
         #[cfg(target_vendor = "apple")]
@@ -256,15 +254,13 @@ pub mod debug {
                 return Err(crate::Error::MissingDebugInfo);
             }
             let base_address = info.dli_fbase as usize;
-            if !self.address_map.contains_key(&base_address) {
+            Ok(self.address_map.entry(base_address).or_insert_with(|| {
                 let name = match info.dli_fname {
                     None => Box::default(),
                     Some(name) => name.to_cstr().to_bytes().to_vec().into_boxed_slice(),
                 };
-                self.address_map
-                    .insert(base_address, Box::new(Module { base_address, name }));
-            }
-            Ok(self.address_map.get_mut(&base_address).unwrap())
+                Box::new(Module { base_address, name })
+            }))
         }
     }
 
@@ -3440,17 +3436,12 @@ mod draft {
         let base_path: &[u8] = &base_path;
         {
             if let Some(sl) = source_location {
-                if sl.file_name.starts_with(base_path) {
+                if let Some(rest) = sl.file_name.strip_prefix(base_path) {
                     tty_config.set_color(out_stream, Color::Dim)?;
                     out_stream.write_all(base_path)?;
                     tty_config.set_color(out_stream, Color::Reset)?;
                     tty_config.set_color(out_stream, Color::Bold)?;
-                    write!(
-                        out_stream,
-                        "{}",
-                        bstr::BStr::new(&sl.file_name[base_path.len()..])
-                    )
-                    .map_err(fmt_err)?;
+                    write!(out_stream, "{}", bstr::BStr::new(rest)).map_err(fmt_err)?;
                 } else {
                     tty_config.set_color(out_stream, Color::Bold)?;
                     write!(out_stream, "{}", bstr::BStr::new(&sl.file_name)).map_err(fmt_err)?;

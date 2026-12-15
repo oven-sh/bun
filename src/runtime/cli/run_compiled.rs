@@ -233,12 +233,12 @@ pub(crate) fn start(ctx: Context<'_>, entry_points: Vec<Box<[u8]>>, test_file_co
         .then(|| write_check_result(watched, names_added));
     let handover = match program {
         Some(_) => Handover {
-            flag: GRAPH_FLAG,
+            flag: HandoverFlag::Graph,
             program,
             bytes_after: check_result.as_deref().unwrap_or_default(),
         },
         None => Handover {
-            flag: CHECKED_FLAG,
+            flag: HandoverFlag::Checked,
             program: check_result.as_deref().map(Program::Bytes),
             bytes_after: &[],
         },
@@ -260,14 +260,12 @@ fn log_what_is_handed_over(ctx: &ContextData, test_file_count: usize, handover: 
     {
         return;
     }
-    if handover.flag == GRAPH_FLAG {
-        bun_core::print_errorln!(
-            "AOT test run | one program | test files {}",
-            test_file_count
-        );
-    }
     match handover.flag {
-        GRAPH_FLAG => {
+        HandoverFlag::Graph => {
+            bun_core::print_errorln!(
+                "AOT test run | one program | test files {}",
+                test_file_count
+            );
             let (length, hash) = handover.program.map_or((0, 0), Program::length_and_hash);
             bun_core::print_errorln!(
                 "AOT test run | the program | test files compiled {} | {} bytes | hash {:016x}",
@@ -276,7 +274,7 @@ fn log_what_is_handed_over(ctx: &ContextData, test_file_count: usize, handover: 
                 hash,
             )
         }
-        _ => bun_core::print_errorln!("AOT test run | no program"),
+        HandoverFlag::Checked => bun_core::print_errorln!("AOT test run | no program"),
     }
 }
 
@@ -569,14 +567,28 @@ impl Program<'_> {
 
 #[derive(Copy, Clone)]
 struct Handover<'a> {
-    flag: &'static [u8],
+    flag: HandoverFlag,
     program: Option<Program<'a>>,
     /// The check result after a graph.
     bytes_after: &'a [u8],
 }
 
-const GRAPH_FLAG: &[u8] = b"--aot-graph-fd=";
-const CHECKED_FLAG: &[u8] = b"--aot-checked=";
+/// The flag that tells the second process what its descriptor holds.
+#[derive(Copy, Clone)]
+enum HandoverFlag {
+    Graph,
+    Checked,
+}
+
+impl HandoverFlag {
+    fn prefix(self) -> &'static [u8] {
+        match self {
+            HandoverFlag::Graph => b"--aot-graph-fd=",
+            HandoverFlag::Checked => b"--aot-checked=",
+        }
+    }
+}
+
 const NO_DESCRIPTOR: &[u8] = b"-";
 
 #[cold]
@@ -842,8 +854,11 @@ fn start_second_process(
     let descriptor_text = descriptor_text
         .as_ref()
         .map_or(NO_DESCRIPTOR, String::as_bytes);
-    let arguments =
-        second_process_arguments(typed, own_count, &[handover.flag, descriptor_text].concat());
+    let arguments = second_process_arguments(
+        typed,
+        own_count,
+        &[handover.flag.prefix(), descriptor_text].concat(),
+    );
     let arguments: Vec<&[u8]> = arguments.iter().map(Vec::as_slice).collect();
     if let Some(Err(error)) =
         original_cwd.map(|directory| bun_sys::chdir(&ZBox::from_bytes(directory)))
@@ -944,8 +959,11 @@ fn start_second_process(
     original_cwd: Option<&[u8]>,
 ) -> ! {
     let Some(Program::Bytes(bytes)) = handover.program else {
-        let arguments =
-            second_process_arguments(typed, own_count, &[handover.flag, NO_DESCRIPTOR].concat());
+        let arguments = second_process_arguments(
+            typed,
+            own_count,
+            &[handover.flag.prefix(), NO_DESCRIPTOR].concat(),
+        );
         Output::flush();
         Global::exit(run_second_process(arguments, original_cwd))
     };
@@ -957,7 +975,7 @@ fn start_second_process(
     let arguments = second_process_arguments(
         typed,
         own_count,
-        &[handover.flag, descriptor_text.as_bytes()].concat(),
+        &[handover.flag.prefix(), descriptor_text.as_bytes()].concat(),
     );
     Output::flush();
     let exit_code = run_second_process(arguments, original_cwd);
@@ -1264,7 +1282,7 @@ pub(crate) fn graph_flag_of_test_worker() -> Option<Vec<u8>> {
         // After stdio and the channel to the coordinator.
         false => 4,
     };
-    Some([GRAPH_FLAG, number.to_string().as_bytes()].concat())
+    Some([HandoverFlag::Graph.prefix(), number.to_string().as_bytes()].concat())
 }
 
 #[inline]
@@ -1284,7 +1302,9 @@ pub(crate) fn test_files_share_global(ctx: &ContextData) -> bool {
 pub(crate) fn use_check_result(text: &[u8]) {
     IS_CHECKED.store(true, Ordering::Relaxed);
     bun_core::replace_restart_arguments(|argument| {
-        argument.starts_with(CHECKED_FLAG).then_some(&b"--aot"[..])
+        argument
+            .starts_with(HandoverFlag::Checked.prefix())
+            .then_some(&b"--aot"[..])
     });
     if text == NO_DESCRIPTOR {
         return;

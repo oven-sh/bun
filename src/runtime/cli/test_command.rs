@@ -9,6 +9,7 @@ use crate::cli::test::parallel::runner as ParallelRunner;
 use crate::cli::test::scanner::{self, Scanner};
 use crate::cli::test::timings::Timings;
 use bun_collections::BoundedArray;
+use bun_core::UnwrapOrOom as _;
 use bun_core::{self as bun, Global, Output, env_var, fmt as bun_fmt};
 use bun_core::{EncodedSlice, strings};
 use bun_core::{pretty_error, pretty_errorln};
@@ -302,7 +303,7 @@ fn add_files_below(root: &[u8], start: &[u8], end: &[u8], found: &mut Vec<Box<[u
             // Without the slash in front.
             let written = &below[1..];
             let may_match = written.starts_with(start) || start.starts_with(written);
-            match entry.kind {
+            match entry.kind() {
                 bun_sys::EntryKind::Directory
                     if name != b"node_modules"
                         && !name.starts_with(b".")
@@ -742,11 +743,11 @@ pub(crate) fn escape_xml(str_: &[u8], writer: &mut impl bun_io::Write) -> crate:
     while i < len {
         let c = str_[i];
         match c {
-            b'&' | b'<' | b'>' | b'"' | b'\'' => {
+            _ if let Some(entity) = bun_core::strings::xml_escape_entity(c) => {
                 if i > last {
                     writer.write_all(&str_[last..i])?;
                 }
-                writer.write_all(bun_core::strings::xml_escape_entity(c).unwrap())?;
+                writer.write_all(entity)?;
                 last = i + 1;
             }
             b'\t' | b'\n' | b'\r' => {
@@ -1705,7 +1706,7 @@ pub(crate) fn react_compiler_filter(
         let matches = |entry: &ReactCompilerEntry| {
             // A folder matches everything inside it.
             path.strip_prefix(&*entry.absolute)
-                .is_some_and(|rest| rest.is_empty() || rest[0] == b'/')
+                .is_some_and(|rest| matches!(rest.first(), None | Some(b'/')))
                 || bun_glob::r#match(&entry.written, &relative).matches()
                 || bun_glob::r#match(&entry.absolute, &path).matches()
         };
@@ -2767,7 +2768,7 @@ impl TestCommand {
                 t.options.react_compiler = bun_ast::runtime::ReactCompilerMode::Client;
                 t.options.react_compiler_filter = Some(react_compiler_filter(
                     scope,
-                    FileSystem::instance().top_level_dir(),
+                    FileSystem::get().top_level_dir(),
                 ));
             }
             t.options.env.behavior = bun_bundler::options::EnvBehavior::LoadAllWithoutInlining;
@@ -2781,13 +2782,7 @@ impl TestCommand {
             core::sync::atomic::Ordering::Relaxed,
         );
 
-        let node_env_entry = env_loader.map.get_or_put_without_value(b"NODE_ENV")?;
-        if !node_env_entry.found_existing {
-            *node_env_entry.key_ptr = Box::<[u8]>::from(&**node_env_entry.key_ptr);
-            *node_env_entry.value_ptr = DotEnv::HashTableValue {
-                value: Box::<[u8]>::from(b"test" as &[u8]),
-            };
-        }
+        env_loader.map.put_default(b"NODE_ENV", b"test")?;
 
         vm.transpiler.with_mut(|t| t.configure_defines())?;
         if run_compiled::is_requested(ctx) {
@@ -3690,7 +3685,6 @@ impl TestCommand {
             }
         }
 
-        vm_.event_loop().ensure_waker();
         vm_.run_with_api_lock(|| {
             Context {
                 reporter: reporter_,
@@ -3713,7 +3707,7 @@ impl TestCommand {
         Ok(FileSystem::get()
             .filename_store
             .append_slice(resolution.path_pair.primary.text)
-            .expect("oom"))
+            .unwrap_or_oom())
     }
 
     fn never_settled<'a>(
@@ -4001,7 +3995,7 @@ impl TestCommand {
                         )
                         .as_bytes(),
                     );
-                    let top_level_dir = FileSystem::instance().top_level_dir();
+                    let top_level_dir = FileSystem::get().top_level_dir();
                     let title = Path::relative(top_level_dir, file_path);
                     let _ = writeln!(failures, " {}", bstr::BStr::new(title.as_bytes()));
                     reporter.failures_to_repeat_buf.set(failures);

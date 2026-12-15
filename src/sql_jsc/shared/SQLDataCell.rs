@@ -3,7 +3,6 @@ use core::ptr;
 use crate::jsc::{ExternColumnIdentifier, JSGlobalObject, JSValue, JsError, JsResult};
 use crate::shared::CachedStructure;
 use bun_collections::StringHashMap;
-use bun_core::UnwrapOrOom as _;
 use bun_core::WTFString;
 use bun_sql::shared::{ColumnIdentifier, SQLQueryResultMode};
 
@@ -319,8 +318,7 @@ pub(crate) fn dedupe_columns<'a>(
         }
         match &mut *name_or_index {
             ColumnIdentifier::Name(name) => {
-                let found_existing = seen_fields.get_or_put(name).unwrap_or_oom().found_existing;
-                if found_existing {
+                if seen_fields.fetch_put(name, ()).is_some() {
                     *name_or_index = ColumnIdentifier::Duplicate(core::mem::take(name));
                     flags.insert(Flags::HAS_DUPLICATE_COLUMNS);
                 }

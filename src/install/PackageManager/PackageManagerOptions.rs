@@ -288,7 +288,7 @@ impl Options {
     /// `pm.lockfile` can disjointly borrow `pm.options` instead of needing the
     /// whole `&PackageManager`.
     pub fn scope_for_package_name(&self, name: &[u8]) -> &Npm::registry::Scope {
-        if name.is_empty() || name[0] != b'@' {
+        if name.first() != Some(&b'@') {
             return &self.scope;
         }
         let scope_name = Npm::registry::Scope::get_name(name);
@@ -702,9 +702,6 @@ impl Options {
         log: &bun_ast::Log,
         env: &mut DotEnvLoader,
         cli: &CommandLineArguments,
-        // Every access below is a read of `config.*`; no field is ever written.
-        // Taking `&` (not `&mut`) keeps provenance coherent with the bundler/
-        // resolver storage (`Option<NonNull<api::BunInstall>>`).
         bun_install_ref: Option<&Api::BunInstall>,
         // The `.npmrc` for runtime auto-install. Only the registries and their credentials are read
         // from it.
@@ -831,11 +828,6 @@ impl Options {
 
             if config.disable_manifest_cache.unwrap_or(false) {
                 self.enable.set(Enable::MANIFEST_CACHE, false);
-            }
-
-            if config.force.unwrap_or(false) {
-                self.enable.set(Enable::MANIFEST_CACHE_CONTROL, false);
-                self.enable.set(Enable::FORCE_INSTALL, true);
             }
 
             if config.save_yarn_lockfile.unwrap_or(false) {

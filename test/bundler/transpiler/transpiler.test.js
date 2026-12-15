@@ -1537,6 +1537,21 @@ function foo() {}
       err("export default function foo<out T>() {}", 'The modifier "out" is not valid here');
       err("export default function <in T>() {}", 'The modifier "in" is not valid here');
       err("export default function <out T>() {}", 'The modifier "out" is not valid here');
+      // "out" is a name unless another name follows. "a << out" is first read as the type arguments "<<out>() => T>".
+      exp("x = a << out", "x = a << out;\n");
+      exp("x = (a << out) + 1", "x = (a << out) + 1;\n");
+      exp("x = a << out as number", "x = a << out;\n");
+      exp("x = a << out in b", "x = a << out in b;\n");
+      exp("x = a << out\nconst y = 1", "x = a << out;\nconst y = 1;\n");
+      err("x = a << out T", 'Expected ";" but found "T"');
+      exp("foo<<out>(x: out) => out>(y)", "foo(y);\n");
+      exp("function foo<out>(x: out) {}", "function foo(x) {}");
+      exp("function foo<T, out extends T = T>(x: out) {}", "function foo(x) {}");
+      exp("x = <out,>(x: out) => x", "x = (x) => x;\n");
+      exp("let x: <out>(x: out) => void", "let x;\n");
+      exp("let x: { y<out>(): out }", "let x;\n");
+      exp("class Foo { foo<out>(x: out) {} }", "class Foo {\n  foo(x) {}\n}");
+      err("function foo<out const T>() {}", 'The modifier "out" is not valid here');
       err("let foo: Foo<in T>", "Unexpected in");
       err("let foo: Foo<out T>", 'Expected ">" but found "T"');
       err("declare function foo<in T>()", 'The modifier "in" is not valid here');
@@ -2400,6 +2415,59 @@ export default class {
         const elim = new Bun.Transpiler({ loader, exports: { eliminate: ["loader"] } });
         expect(elim.transformSync(code)).not.toContain("./db");
         expect(elim.scan(code).imports.map(i => i.path)).not.toContain("./db");
+      }
+    });
+
+    it("drops the import of a statement that only re-exports eliminated exports", () => {
+      const drop = [
+        "export { loader } from './db';",
+        "export { x as loader, y as action } from './db';",
+        "export * as loader from './db';",
+      ];
+      const keep = [
+        ["export { loader, kept } from './db';", 'export { kept } from "./db";\n'],
+        ["export {} from './db';", 'export {  } from "./db";\n'],
+      ];
+      for (const loader of ["js", "ts"]) {
+        const elim = new Bun.Transpiler({ loader, exports: { eliminate: ["loader", "action"] } });
+        for (const code of drop) {
+          expect([elim.transformSync(code), elim.scan(code).imports]).toEqual(["", []]);
+        }
+        for (const [code, output] of keep) {
+          expect([elim.transformSync(code), elim.scan(code).imports.map(i => i.path)]).toEqual([output, ["./db"]]);
+        }
+      }
+    });
+
+    it("keeps the import of a re-export that is replaced", () => {
+      const replace = new Bun.Transpiler({ loader: "js", exports: { replace: { loader: 1 } } });
+      expect(replace.transformSync("export { loader } from './db';")).toBe(
+        'export var loader = 1;\nexport {  } from "./db";\n',
+      );
+      expect(replace.transformSync("export * as loader from './db';")).toBe("export var loader = 1;\n");
+      const inject = new Bun.Transpiler({ loader: "js", exports: { replace: { loader: ["N", 1] } } });
+      expect(inject.transformSync("export { loader } from './db';")).toBe(
+        'export var N = 1;\nexport {  } from "./db";\n',
+      );
+      expect(inject.scan("export { loader } from './db';").imports.map(i => i.path)).toEqual(["./db"]);
+    });
+
+    it("matches an export clause by the exported name and drops the imports that only it used", () => {
+      for (const loader of ["js", "jsx", "ts", "tsx"]) {
+        const elim = new Bun.Transpiler({ loader, exports: { eliminate: ["loader"] } });
+        const t = code => elim.transformSync(code).trim();
+        expect(t("import { loader } from './db'; export { loader }; export const kept = 1;")).toBe(
+          "export const kept = 1;",
+        );
+        expect(t("import { x } from './db'; export { x as loader }; export const kept = 1;")).toBe(
+          "export const kept = 1;",
+        );
+        expect(t("import x from './db'; export { x as loader }; export const kept = x;")).toBe(
+          'import x from "./db";\nexport const kept = x;',
+        );
+        expect(t("export function loader() {} export { loader as default }; export const kept = 1;")).toBe(
+          "export const kept = 1;",
+        );
       }
     });
 

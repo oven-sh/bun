@@ -52,7 +52,7 @@ fn with_expanded<R>(
     };
     let mut tree = parse_for_compile(arena, &parse_options, text.as_bytes(), &atoms);
     tree.text = Cow::Borrowed(text.as_bytes());
-    let loader = match tree.is_js {
+    let loader = match tree.is_js() {
         true => Loader::Js,
         false => Loader::Ts,
     };

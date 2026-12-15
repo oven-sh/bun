@@ -185,7 +185,7 @@ impl FieldChecks {
                 }
             }
             STATUS => {
-                self.informational = value.len() == 3 && value[0] == b'1';
+                self.informational = matches!(value, [b'1', _, _]);
                 self.no_body_status = matches!(value, b"204" | b"304");
             }
             SCHEME => {

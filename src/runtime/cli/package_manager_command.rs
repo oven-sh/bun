@@ -11,7 +11,7 @@ use bun_install::package_manager_real::{
     node_can_import_from, package_json_write_back, package_manager_options::LogLevel,
     setup_global_dir,
 };
-use bun_install::{DependencyID, PackageID, PackageManager, ResolutionTag, migration};
+use bun_install::{DependencyID, PackageID, PackageManager, ResolutionKind, migration};
 use bun_paths::Path;
 use bun_resolver::fs as Fs;
 use bun_sys::{self, Dir, Fd, File};
@@ -74,13 +74,13 @@ impl InstalledFilter {
         let resolution = &lockfile.packages.items_resolution()[package_id];
         let buf = lockfile.buffers.string_bytes.as_slice();
         // Local sources live outside of node_modules.
-        match resolution.tag {
-            ResolutionTag::Root | ResolutionTag::Symlink => return true,
+        match resolution.kind() {
+            ResolutionKind::Root | ResolutionKind::Symlink(_) => return true,
             // A pruned checkout (`turbo prune`, a Docker layer) is missing some of the lockfile's
             // workspaces.
-            ResolutionTag::Workspace => {
+            ResolutionKind::Workspace(workspace) => {
                 // Resolve `..`: Windows treats one that is left in an absolute path as a literal name.
-                let workspace = resolution.workspace().slice(buf);
+                let workspace = workspace.slice(buf);
                 return bun_sys::exists_z(&Path::resolve(&[self.top_level_dir, workspace]));
             }
             _ => {}
@@ -691,7 +691,7 @@ impl PackageManagerCommand {
             let mut installed_count: usize = 0;
 
             let mut directories: Vec<NodeModulesFolder> = Vec::new();
-            while let Some(node_modules) = iterator.next(None) {
+            while let Some(node_modules) = iterator.next() {
                 let dir = node_modules.relative_path.as_bytes();
                 let mut dependencies = node_modules.dependencies.to_vec();
                 dependencies.retain(|&dep_id| {
@@ -802,19 +802,13 @@ impl PackageManagerCommand {
                 }
             }
             let log_level = pm.options.log_level;
-            let pm_raw: *mut PackageManager = pm;
-            // SAFETY: same split as `PackageManager::load_lockfile_from_cwd`, with the same FIXME.
-            let load_lockfile = unsafe {
-                let lockfile: *mut Lockfile = &raw mut *(*pm_raw).lockfile;
-                let log = (*pm_raw).log;
-                migration::detect_and_load_other_lockfile(
-                    &mut *lockfile,
-                    Fd::cwd(),
-                    bun_core::top_level_dir(),
-                    &mut *pm_raw,
-                    log,
-                )
-            };
+            let load_lockfile = migration::detect_and_load_other_lockfile(
+                pm,
+                Fd::cwd(),
+                bun_core::top_level_dir(),
+                pm.log,
+                migration::ManifestSource::Registry,
+            );
             if matches!(load_lockfile, LoadResult::NotFound) {
                 bun_core::pretty_errorln!("<r><red>error<r>: could not find any other lockfile");
                 Global::exit(1);

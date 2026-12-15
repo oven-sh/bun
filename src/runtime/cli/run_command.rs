@@ -335,14 +335,9 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
         }
 
         if !use_system_shell {
-            // SAFETY: `MiniEventLoop` stores `env` as a raw `*mut`; the loader
-            // outlives the call (process-lifetime in `configure_env_for_run`).
-            let mini = bun_event_loop::MiniEventLoop::init_global(Some(unsafe {
-                &mut *std::ptr::from_mut::<DotEnv::Loader>(env)
-            }));
             let code = match crate::shell::Interpreter::init_and_run_from_source(
                 ctx,
-                mini,
+                env,
                 name,
                 &copy_script,
                 Some(cwd),
@@ -767,13 +762,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
         use bun_options_types::context::MacroOptions;
         use bun_options_types::offline_mode::OfflineMode;
 
-        // `BundleOptions::install` is a raw `NonNull` backref into
-        // the CLI's `Box<BunInstall>` (process-lifetime).
-        // `as_deref` yields `&BunInstall`, which
-        // `NonNull::from` converts without the lifetime tie.
-        let install_ptr = ctx.install.as_deref().map(::core::ptr::NonNull::from);
-        b.options.install = install_ptr;
-        b.resolver.opts.install = install_ptr;
+        b.resolver.install = ctx.install.take();
         b.resolver.opts.global_cache = ctx.debug.global_cache;
         let offline = ctx
             .debug
@@ -882,16 +871,10 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
         let mut bundle = Transpiler::init(cli_arena(), ctx.log, args, None)?;
         bundle.run_env_loader(bundle.options.env.disable_default_env_files)?;
 
-        let mini = bun_event_loop::MiniEventLoop::init_global(
-            // SAFETY: `bundle.env` points to the process-lifetime DotEnv
-            // singleton (set by `Transpiler::init`).
-            Some(unsafe { &mut *bundle.env }),
-        );
-
         // `initAndRunFromFile`: read source then hand off to the interpreter.
         let src = sys::File::read_from(Fd::cwd(), entry_path)?;
 
-        crate::shell::Interpreter::init_and_run_from_file(ctx, mini, entry_path, &src)
+        crate::shell::Interpreter::init_and_run_from_file(ctx, bundle.env(), entry_path, &src)
     }
 
     /// `VirtualMachine::init`,
@@ -1045,10 +1028,10 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             let escaped_period = escape_for_js_string(&ctx.runtime_options.cron_period);
             let cron_script = format!(
                 "const mod = await import(\"{path}\");\n\
-                 const scheduled = (mod.default || mod).scheduled;\n\
-                 if (typeof scheduled !== \"function\") throw new Error(\"Module does not export default.scheduled()\");\n\
+                 const handler = mod.default || mod;\n\
+                 if (typeof handler.scheduled !== \"function\") throw new Error(\"Module does not export default.scheduled()\");\n\
                  const controller = {{ cron: \"{period}\", type: \"scheduled\", scheduledTime: Date.now() }};\n\
-                 await scheduled(controller);\n",
+                 await handler.scheduled(controller);\n",
                 path = bstr::BStr::new(&escaped_path),
                 period = bstr::BStr::new(&escaped_period),
             );
@@ -1180,7 +1163,6 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
         let options = bun_jsc::virtual_machine::Options {
             args: ctx.args.clone(),
             argv: std::mem::take(&mut ctx.passthrough).leak(),
-            graph: Some(graph),
             smol: ctx.runtime_options.smol,
             // `Options::dns_result_order` is `u8` until the
             // b2-cycle widens it to `bun_dns::Order`; the enum is
@@ -1190,7 +1172,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             ) as u8,
             ..Default::default()
         };
-        let vm = VirtualMachine::init_with_module_graph(ctx.log, options)?;
+        let vm = VirtualMachine::init_with_module_graph(ctx.log, graph, options)?;
         crate::cli::run_compiled::decode_requested_crash_report();
         if graph.runtime_options.jit_policy > 1.0 {
             vm.jsc_vm()
@@ -1582,7 +1564,6 @@ impl Run<'_> {
                     let result = vm
                         .entry_point_result
                         .value
-                        .get()
                         .get()
                         .unwrap_or(JSValue::UNDEFINED);
                     if let Some(promise) = result.as_any_promise() {
@@ -2176,18 +2157,18 @@ impl RunCommand {
                         let code = exit_code.code;
                         if code != 0 {
                             if !silent {
-                                let is_probably_trying_to_run_a_pkg_script =
-                                    original_script_for_bun_run.is_some()
-                                        && ((code == 1
-                                            && original_script_for_bun_run.unwrap() == b"test")
+                                let probably_a_pkg_script =
+                                    original_script_for_bun_run.filter(|&script| {
+                                        (code == 1 && script == b"test")
                                             || (code == 2
                                                 && strings::eql_any_comptime(
-                                                    original_script_for_bun_run.unwrap(),
+                                                    script,
                                                     &[b"install", b"kill", b"link"],
                                                 )
-                                                && ctx.positionals.len() == 1));
+                                                && ctx.positionals.len() == 1)
+                                    });
 
-                                if is_probably_trying_to_run_a_pkg_script {
+                                if let Some(script) = probably_a_pkg_script {
                                     // if you run something like `bun run test`,
                                     // you get a confusing message because you
                                     // don't usually think about your global
@@ -2207,7 +2188,7 @@ impl RunCommand {
                                     );
                                     bun_core::note!(
                                         "a package.json script \"{}\" was not found",
-                                        bstr::BStr::new(original_script_for_bun_run.unwrap()),
+                                        bstr::BStr::new(script),
                                     );
                                 }
                                 // 128 + 2 is the exit code of a process killed
@@ -2252,8 +2233,8 @@ impl RunCommand {
         // `target_name` borrows `ctx.positionals`, but the boot path
         // mutates `ctx` (takes `preloads`/`passthrough`). Dupe up-front to
         // dodge the borrowck split; the string is short and `exec` is cold.
-        let target_name: Box<[u8]> = if !positionals.is_empty() {
-            positionals[0].clone()
+        let target_name: Box<[u8]> = if let Some(first) = positionals.first() {
+            first.clone()
         } else {
             Box::default()
         };
@@ -2263,7 +2244,7 @@ impl RunCommand {
 
         let mut try_fast_run = false;
         let mut skip_script_check = false;
-        if (!target_name.is_empty() && target_name[0] == b'.') || paths::is_absolute(target_name) {
+        if target_name.first() == Some(&b'.') || paths::is_absolute(target_name) {
             try_fast_run = true;
             skip_script_check = true;
         } else if cfg.invocation == Invocation::Bare {
@@ -2340,7 +2321,7 @@ impl RunCommand {
         }
 
         // ── stdin (`bun run -`) ─────────────────────────────────────────────
-        if target_name.len() == 1 && target_name[0] == b'-' {
+        if matches!(target_name, [b'-']) {
             return Self::exec_stdin(ctx);
         }
 
@@ -2729,9 +2710,9 @@ impl RunCommand {
     /// `Arguments::parse` does not populate `entry_points` yet, so we
     /// take the target slice explicitly.
     fn maybe_open_with_bun_js(ctx: &mut ContextData, target: &[u8]) -> bool {
-        if target.is_empty() {
+        let Some(&first) = target.first() else {
             return false;
-        }
+        };
 
         // We OPEN the file (rather than
         // just stat()ing the path), fstat() the fd, then derive the canonical
@@ -2748,7 +2729,7 @@ impl RunCommand {
                 path.resolve_in_place::<u8>(&[]);
             }
             path
-        } else if !target.starts_with(b"..") && target[0] != b'~' {
+        } else if !target.starts_with(b"..") && first != b'~' {
             Path::from(target)
         } else {
             let mut cwd_buf = bun_paths::path_buffer_pool::get();
@@ -3019,10 +3000,7 @@ impl RunCommand {
             if !u.starts_with(b"http://") && !u.starts_with(b"https://") {
                 continue;
             }
-            let Ok(gop) = seen.get_or_put(u) else {
-                continue;
-            };
-            if gop.found_existing {
+            if seen.fetch_put(u, ()).is_some() {
                 continue;
             }
             if remote_urls.try_reserve(1).is_err() {
@@ -3264,7 +3242,7 @@ impl RunCommand {
             if let Some(defaults) = default_completions {
                 results.ensure_unused_capacity(defaults.len())?;
                 for item in defaults {
-                    let _ = results.get_or_put(Box::from(*item));
+                    results.insert(Box::from(*item), ());
                 }
             }
         }
@@ -3277,13 +3255,8 @@ impl RunCommand {
                     .ok()
                     .flatten()
                 {
-                    if let Some(entries) = bin_dir.get_entries_const() {
-                        // `.data` iteration must hold `entries_mutex`
-                        // (uncontended on this single-threaded CLI path).
-                        let _entries_lock = bun_resolver::fs::FileSystem::get()
-                            .fs
-                            .entries_mutex
-                            .lock_guard();
+                    let mut entries_map = bun_resolver::fs::FileSystem::get().fs.entries.lock();
+                    if let Some(entries) = bin_dir.get_cached_entries(&mut entries_map) {
                         for &value in entries.data.values() {
                             if value.kind(&bun_resolver::fs::FileSystem::get().fs, true)
                                 == bun_resolver::fs::EntryKind::File
@@ -3299,7 +3272,7 @@ impl RunCommand {
                                 else {
                                     continue;
                                 };
-                                let _ = results.get_or_put(Box::from(appended))?;
+                                results.insert(Box::from(appended), ());
                             }
                         }
                     }
@@ -3314,13 +3287,8 @@ impl RunCommand {
                 .ok()
                 .flatten()
             {
-                if let Some(entries) = dir_info.get_entries_const() {
-                    // `.data` iteration must hold `entries_mutex`
-                    // (uncontended on this single-threaded CLI path).
-                    let _entries_lock = bun_resolver::fs::FileSystem::get()
-                        .fs
-                        .entries_mutex
-                        .lock_guard();
+                let mut entries_map = bun_resolver::fs::FileSystem::get().fs.entries.lock();
+                if let Some(entries) = dir_info.get_cached_entries(&mut entries_map) {
                     for &value in entries.data.values() {
                         let name = value.base();
                         if name[0] != b'.'
@@ -3340,7 +3308,7 @@ impl RunCommand {
                             else {
                                 continue;
                             };
-                            let _ = results.get_or_put(Box::from(appended))?;
+                            results.insert(Box::from(appended), ());
                         }
                     }
                 }
@@ -3367,11 +3335,8 @@ impl RunCommand {
                         }
                     }
 
-                    let keys = scripts.keys();
-                    let mut key_i: usize = 0;
-                    'loop_: while key_i < keys.len() {
-                        let key: &[u8] = &keys[key_i];
-                        key_i += 1;
+                    'loop_: for (key, &command) in scripts.keys().iter().zip(scripts.values()) {
+                        let key: &[u8] = key;
 
                         if FILTER == Filter::ScriptExclude {
                             for default in reject_list {
@@ -3385,23 +3350,22 @@ impl RunCommand {
                         // automatically around `<X>`, so there's no reason to list it as a
                         // completion target. But `prettier`, `prebuild`-with-no-`build`,
                         // `postgres`, etc. are standalone scripts — keep them.
-                        if key.starts_with(b"pre") {
-                            if scripts.contains(&key[b"pre".len()..]) {
+                        if let Some(rest) = key.strip_prefix(b"pre") {
+                            if scripts.contains(rest) {
                                 continue 'loop_;
                             }
-                        } else if key.starts_with(b"post") {
-                            if scripts.contains(&key[b"post".len()..]) {
+                        } else if let Some(rest) = key.strip_prefix(b"post") {
+                            if scripts.contains(rest) {
                                 continue 'loop_;
                             }
                         }
 
-                        // Capacity reserved by `ensure_unused_capacity`
-                        // above; `assume_capacity` skips the grow check and
-                        // avoids a redundant alloc when the key is a duplicate.
-                        let entry_item = results.get_or_put_assume_capacity(Box::from(key));
+                        let entry_item = results.entry(Box::from(key));
+                        let index = entry_item.index();
+                        entry_item.insert(());
 
                         if FILTER == Filter::ScriptAndDescriptions && max_description_len > 0 {
-                            let mut description: &[u8] = *scripts.get(key).unwrap();
+                            let mut description: &[u8] = command;
 
                             // When the command starts with something like
                             // NODE_OPTIONS='--max-heap-size foo' bar
@@ -3454,7 +3418,7 @@ impl RunCommand {
                                 }
                             }
 
-                            descriptions.insert(entry_item.index, description);
+                            descriptions.insert(index, description);
                         }
                     }
                 }

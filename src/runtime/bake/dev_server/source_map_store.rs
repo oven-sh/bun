@@ -6,7 +6,7 @@
 //! a browser tab if it has a callback to a previously loaded chunk; so DevServer
 //! should be aware of it.
 
-use bun_collections::{ArrayHashMap, LinearFifo, linear_fifo::StaticBuffer};
+use bun_collections::{ArrayHashMap, LinearFifo, MapEntry, linear_fifo::StaticBuffer};
 use bun_core::string_joiner::StringJoiner;
 use bun_core::{Timespec, TimespecMockMode};
 use bun_sourcemap::{self as source_map, SourceMapState};
@@ -129,42 +129,18 @@ impl Entry {
                     } else {
                         path // invalid but must not crash
                     };
-                    match Self::encode_source_map_path(side, unc_path, &mut source_map_strings) {
-                        Ok(()) => {}
-                        Err(EncodeSourceMapPathError::IncompleteUTF8) => {
-                            panic!("Unexpected: asset with incomplete UTF-8 as file path")
-                        }
-                        Err(EncodeSourceMapPathError::OutOfMemory) => {
-                            return Err(crate::Error::Alloc(bun_alloc::AllocError));
-                        }
-                    }
+                    Self::encode_source_map_path(side, unc_path, &mut source_map_strings)?;
                 } else {
                     // posix paths always start with '/'
                     // -> file:///path/to/file.js
                     // windows drive letter paths have the extra slash added
                     // -> file:///C:/path/to/file.js
-                    match Self::encode_source_map_path(side, path, &mut source_map_strings) {
-                        Ok(()) => {}
-                        Err(EncodeSourceMapPathError::IncompleteUTF8) => {
-                            panic!("Unexpected: asset with incomplete UTF-8 as file path")
-                        }
-                        Err(EncodeSourceMapPathError::OutOfMemory) => {
-                            return Err(crate::Error::Alloc(bun_alloc::AllocError));
-                        }
-                    }
+                    Self::encode_source_map_path(side, path, &mut source_map_strings)?;
                 }
                 source_map_strings.extend_from_slice(b"\"");
             } else {
                 source_map_strings.extend_from_slice(b"\"bun://");
-                match bun_core::percent_encode_write(path, &mut source_map_strings) {
-                    Ok(()) => {}
-                    Err(bun_core::PercentEncodeError::IncompleteUTF8) => {
-                        panic!("Unexpected: asset with incomplete UTF-8 as file path")
-                    }
-                    Err(bun_core::PercentEncodeError::OutOfMemory) => {
-                        return Err(crate::Error::Alloc(bun_alloc::AllocError));
-                    }
-                }
+                bun_core::percent_encode_write(path, &mut source_map_strings);
                 source_map_strings.extend_from_slice(b"\"");
             }
         }
@@ -214,8 +190,8 @@ impl Entry {
     ) -> Result<(), EncodeSourceMapPathError> {
         // On the client, percent encode everything so it works in the browser
         if side == Side::Client {
-            return bun_core::percent_encode_write(utf8_input, out)
-                .map_err(EncodeSourceMapPathError::from);
+            bun_core::percent_encode_write(utf8_input, out);
+            return Ok(());
         }
         bun_js_printer::write_pre_quoted_string::<
             _,
@@ -260,10 +236,10 @@ impl Entry {
         for (i, file) in map_files.iter().enumerate() {
             match file {
                 packed_map::Shared::Some(source_map) => {
-                    let source_index = i + 1;
+                    let source_index = i32::try_from(i + 1).expect("int cast");
                     let content: &packed_map::PackedMap = source_map.as_ref();
                     let start_state = SourceMapState {
-                        source_index: i32::try_from(source_index).expect("int cast"),
+                        source_index,
                         generated_line: i32::try_from(lines_between).expect("int cast"),
                         generated_column: 0,
                         original_line: 0,
@@ -279,7 +255,7 @@ impl Entry {
                     )?;
 
                     prev_end_state = SourceMapState {
-                        source_index: i32::try_from(source_index).expect("int cast"),
+                        source_index,
                         generated_line: 0,
                         generated_column: 0,
                         original_line: content.end_state.original_line,
@@ -312,14 +288,10 @@ impl Entry {
 #[derive(Debug)]
 pub(crate) enum EncodeSourceMapPathError {
     OutOfMemory,
-    IncompleteUTF8,
 }
-impl From<bun_core::PercentEncodeError> for EncodeSourceMapPathError {
-    fn from(e: bun_core::PercentEncodeError) -> Self {
-        match e {
-            bun_core::PercentEncodeError::IncompleteUTF8 => Self::IncompleteUTF8,
-            bun_core::PercentEncodeError::OutOfMemory => Self::OutOfMemory,
-        }
+impl From<EncodeSourceMapPathError> for crate::Error {
+    fn from(EncodeSourceMapPathError::OutOfMemory: EncodeSourceMapPathError) -> Self {
+        Self::Alloc(bun_alloc::AllocError)
     }
 }
 
@@ -420,20 +392,22 @@ impl SourceMapStore {
         script_id: Key,
         ref_count: u32,
     ) -> Result<PutOrIncrementRefCount<'_>, bun_alloc::AllocError> {
-        let gop = self.entries.get_or_put(script_id)?;
-        if !gop.found_existing {
-            debug_assert!(ref_count > 0); // invalid state
-            *gop.value_ptr = Entry {
-                ref_count,
-                // Caller fills these.
-                overlapping_memory_cost: 0,
-                paths: Box::default(),
-                files: Vec::new(),
-            };
-            Ok(PutOrIncrementRefCount::Uninitialized(gop.value_ptr))
-        } else {
-            gop.value_ptr.ref_count += ref_count;
-            Ok(PutOrIncrementRefCount::Shared(gop.value_ptr))
+        match self.entries.entry(script_id) {
+            MapEntry::Vacant(entry) => {
+                debug_assert!(ref_count > 0); // invalid state
+                Ok(PutOrIncrementRefCount::Uninitialized(entry.insert(Entry {
+                    ref_count,
+                    // Caller fills these.
+                    overlapping_memory_cost: 0,
+                    paths: Box::default(),
+                    files: Vec::new(),
+                })))
+            }
+            MapEntry::Occupied(entry) => {
+                let entry = entry.into_mut();
+                entry.ref_count += ref_count;
+                Ok(PutOrIncrementRefCount::Shared(entry))
+            }
         }
     }
 
@@ -522,27 +496,23 @@ impl SourceMapStore {
         key: Key,
         mode: RemoveOrUpgradeMode,
     ) -> bool {
-        if self.entries.get(&key).is_none() {
+        let Some(entry) = self.entries.get_mut(&key) else {
             return false;
-        }
-        let mut found = false;
-        for i in 0..self.weak_refs.readable_length() {
+        };
+        let weak_refs = &self.weak_refs;
+        if let Some(i) =
+            (0..weak_refs.readable_length()).find(|&i| weak_refs.peek_item(i).key() == key)
+        {
             let r = self.weak_refs.peek_item_mut(i);
-            if r.key() == key {
-                r.count = r.count.saturating_sub(1);
-                let r_count = r.count;
-                if mode == RemoveOrUpgradeMode::Remove {
-                    self.unref(key);
-                }
-                if r_count == 0 {
-                    self.weak_refs.ordered_remove_item(i);
-                }
-                found = true;
-                break;
+            r.count = r.count.saturating_sub(1);
+            let r_count = r.count;
+            if mode == RemoveOrUpgradeMode::Remove {
+                self.unref(key);
             }
-        }
-        if !found {
-            let entry = self.entries.get_mut(&key).unwrap();
+            if r_count == 0 {
+                self.weak_refs.ordered_remove_item(i);
+            }
+        } else {
             entry.ref_count += mode as u32;
         }
         let entry_ref_count = self.entries.get(&key).map(|e| e.ref_count).unwrap_or(0);

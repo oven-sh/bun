@@ -1,10 +1,11 @@
 //! Moves archives to and from the disk. The formats themselves are `bun_tar`'s and `bun_zip`'s.
+#![forbid(unsafe_code)]
 #![warn(unused_must_use)]
 // `#[optimize(size)]` is for what is large, and not where the time goes.
 
 use bun_alloc::AllocError;
 use bun_collections::StringArrayHashMap;
-use bun_core::{MutableString, strings};
+use bun_core::{LosslessFrom, MutableString, strings};
 use bun_core::{Output, slice_as_bytes};
 use bun_paths::{MAX_PATH_BYTES, OSPath, OSPathChar, PATH_MAX_WIDE, Path, SEP};
 #[cfg(unix)]
@@ -275,7 +276,7 @@ fn folder_of_entry(path: &[u8]) -> &[u8] {
 #[cfg(unix)]
 pub fn is_symlink_target_safe(symlink_path: &[u8], link_target_bytes: &[u8]) -> bool {
     // Absolute symlink targets are never safe - they could point anywhere
-    if link_target_bytes.is_empty() || link_target_bytes[0] == b'/' {
+    if matches!(link_target_bytes.first(), None | Some(b'/')) {
         return false;
     }
 
@@ -407,21 +408,15 @@ pub trait ArchiveAppender {
 
     /// See [`tar::Reader::skipped_header`].
     fn on_skipped_header(&mut self) {}
-
-    fn append(&mut self, path: &[u8]) -> crate::Result<&[u8]> {
-        let _ = path;
-        unreachable!()
-    }
 }
 
 impl ArchiveAppender for () {}
 
 impl Archiver {
-    pub fn get_overwriting_file_list<A: ArchiveAppender, const DEPTH_TO_SKIP: usize>(
+    pub fn get_overwriting_file_list<const DEPTH_TO_SKIP: usize>(
         file_buffer: &[u8],
         root: &[u8],
         ctx: &mut Context,
-        appender: &mut A,
         // Called with the path of every entry below `root`. If it returns true, the entry is listed
         // whatever its size.
         leaves_root: &mut dyn FnMut(&[u8]) -> bun_sys::Result<bool>,
@@ -445,7 +440,7 @@ impl Archiver {
             let pathname: &[u8] = &Path::from(&destination);
             let first_sep = strings::index_of_char_usize(pathname, SEP);
 
-            let size: usize = usize::try_from(entry.size().max(0)).unwrap();
+            let size = usize::lossless_from(entry.size().max(0).unsigned_abs());
             let in_the_way = leaves_root(pathname)?
                 || (size > 0
                     && match bun_sys::openat_a(&dir, pathname, bun_sys::O::WRONLY, 0)
@@ -458,10 +453,7 @@ impl Archiver {
             if in_the_way {
                 let path_to_use = first_sep.map_or(pathname, |sep| &pathname[..=sep]);
 
-                let overwrite_entry = ctx.overwrite_list.get_or_put(path_to_use)?;
-                if !overwrite_entry.found_existing {
-                    *overwrite_entry.key_ptr = Box::from(appender.append(path_to_use)?);
-                }
+                ctx.overwrite_list.insert(path_to_use, ());
             }
         }
 
@@ -681,7 +673,7 @@ impl Archiver {
 
                     let output = File::from_fd(file_handle_native);
 
-                    let size: usize = usize::try_from(entry.size().max(0)).unwrap();
+                    let size = usize::lossless_from(entry.size().max(0).unsigned_abs());
 
                     if size > 0 {
                         if let Some(ctx_) = ctx.as_deref_mut() {

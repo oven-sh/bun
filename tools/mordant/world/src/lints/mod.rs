@@ -3,12 +3,16 @@ mod bool_named_like_variant;
 mod bool_picks_one_of_two;
 mod bool_tags_result;
 mod bools;
+mod const_param_copies_code;
 mod derived_constant;
+mod duplicate_body;
 mod enum_collapsed_to_bool;
+mod generic_body_not_generic;
 mod impossible_state;
 mod option_bool_as_enum;
 
 use crate::bools::names::Pair;
+use crate::calls::{Foreign, ForeignCall};
 use crate::{Lint, Pass, Patterns};
 
 macro_rules! config {
@@ -39,6 +43,30 @@ config! {
     /// Pairs of words, as `a/b`, of which whatever is not the one is the other. A word in
     /// parentheses is too common to say so on its own.
     opposite_names: Vec<Pair>,
+    /// Functions that run code the workspace does not control, which can call back into it.
+    /// After a `!`, a function that never does, whatever it calls.
+    reentry_points: Patterns,
+    /// Foreign functions that call the function pointers they are given before they return.
+    foreign_callback_runners: Patterns,
+    /// The functions of the workspace that a foreign function calls before it returns.
+    foreign_calls: Vec<ForeignCall>,
+    /// How many statements of MIR the instances of generic code have to repeat for a finding.
+    copied_code_min_statements: Option<u64>,
+    /// Macros and functions that do nothing in an optimized build.
+    debug_only_code: Patterns,
+    /// MIR statements below which `reimplemented_helper` does not compare a function.
+    reimplemented_helper_min_statements: Option<usize>,
+    /// The bytes of source that copies have to add for `duplicate_body` to report them.
+    duplicate_body_min_bytes: Option<usize>,
+}
+
+impl Config {
+    pub fn foreign(&self) -> Foreign {
+        Foreign {
+            runners: self.foreign_callback_runners.clone(),
+            calls: self.foreign_calls.clone(),
+        }
+    }
 }
 
 pub const LINTS: &[Lint] = &[
@@ -48,11 +76,15 @@ pub const LINTS: &[Lint] = &[
     bool_named_like_variant::LINT,
     bool_picks_one_of_two::LINT,
     bool_tags_result::LINT,
+    const_param_copies_code::LINT,
     impossible_state::DERIVED_FIELD,
+    duplicate_body::DUPLICATE_BODY,
     enum_collapsed_to_bool::LINT,
     impossible_state::FIELD_VALID_ONLY_WHEN,
+    generic_body_not_generic::LINT,
     option_bool_as_enum::LINT,
     impossible_state::OPTIONS_AS_ENUM,
+    duplicate_body::REIMPLEMENTED_HELPER,
 ];
 
 /// The analyses that report for a lint that is on.
@@ -76,6 +108,31 @@ pub(crate) fn passes<'a>(
     add(
         &bools::LINTS,
         Box::new(bools::BoolLints::new(config, is_on)),
+    );
+    let min = config.copied_code_min_statements.unwrap_or(1000);
+    let debug_only = &config.debug_only_code;
+    add(
+        &[const_param_copies_code::LINT],
+        Box::new(const_param_copies_code::ConstParamCopiesCode {
+            min,
+            debug_only,
+            known: Default::default(),
+        }),
+    );
+    add(
+        &[generic_body_not_generic::LINT],
+        Box::new(generic_body_not_generic::GenericBodyNotGeneric {
+            min,
+            debug_only,
+            known: Default::default(),
+        }),
+    );
+    add(
+        duplicate_body::LINTS,
+        Box::new(duplicate_body::DuplicateBody {
+            config,
+            seen: Default::default(),
+        }),
     );
     passes
 }

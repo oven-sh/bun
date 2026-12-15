@@ -5,7 +5,7 @@ use bun_collections::StringArrayHashMap;
 use bun_core::strings;
 use bun_glob as glob;
 use bun_paths as path;
-use bun_paths::{MAX_PATH_BYTES, Path};
+use bun_paths::Path;
 
 use super::DependencyGroup;
 use crate::lockfile_real::{Lockfile, pruned_workspaces};
@@ -24,7 +24,6 @@ pub(crate) struct WorkspaceMap {
 
 type Map = StringArrayHashMap<Entry>;
 
-#[derive(Default)]
 pub struct Entry {
     pub(crate) name: Box<[u8]>,
     pub(crate) version: Option<Box<[u8]>>,
@@ -103,12 +102,7 @@ impl WorkspaceMap {
 
     /// `key` is the member's directory relative to the workspace root.
     fn insert(&mut self, key: &[u8], value: Entry) -> Result<(), bun_alloc::AllocError> {
-        let entry = self.map.get_or_put(key)?;
-        if !entry.found_existing {
-            *entry.key_ptr = Box::<[u8]>::from(key);
-        }
-        *entry.value_ptr = value;
-        Ok(())
+        self.map.put(key, value)
     }
 }
 
@@ -211,7 +205,7 @@ fn process_workspace_name(
         );
         let json = &workspace_json.root;
         let declares_dependencies = DependencyGroup::FOUR.iter().any(|group| {
-            json.get(group.prop)
+            json.get(group.prop())
                 .is_some_and(|deps| deps.property_count() > 0)
         });
         // Overlapping patterns match the same directory more than once.
@@ -414,8 +408,6 @@ impl WorkspaceMap {
                             ),
                         );
                     } else {
-                        let mut cwd_buf = vec![0u8; MAX_PATH_BYTES];
-                        let cwd_len = bun_sys::getcwd(&mut cwd_buf).expect("unreachable");
                         let _ = log.add_error_fmt(
                             Some(source),
                             arr.item_loc(source, i),
@@ -423,7 +415,7 @@ impl WorkspaceMap {
                                 "{} reading package.json for workspace package \"{}\" from \"{}\"",
                                 err.name(),
                                 bun_core::fmt::escape_control_chars(input_path),
-                                BStr::new(&cwd_buf[..cwd_len]),
+                                BStr::new(root_dir),
                             ),
                         );
                     }

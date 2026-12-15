@@ -53,14 +53,14 @@ impl VersionInt for u32 {
 
 #[repr(C)]
 #[derive(Copy, Clone)]
-pub struct VersionType<T: VersionInt> {
+pub struct VersionType<T: VersionInt, TagPadding = <T as VersionInt>::TagPadding> {
     pub major: T,
     pub minor: T,
     pub patch: T,
     // Explicit zeroed bytes so the alignment gap before `tag` is deterministic
     // for lockfile serialization.
     #[doc(hidden)]
-    pub _tag_padding: T::TagPadding,
+    pub _tag_padding: TagPadding,
     pub tag: Tag,
 }
 
@@ -74,20 +74,8 @@ const _: () = {
     assert!(core::mem::offset_of!(VersionType<u32>, tag) == 16);
 };
 
-bun_core::impl_pod!(Tag);
-// `impl_pod!` cannot see through the `T::TagPadding` projection.
-macro_rules! impl_pod_for_version {
-    ($($T:ty),+) => {$(
-        // SAFETY: every field is `Pod`.
-        unsafe impl bun_core::Zeroable for VersionType<$T> {}
-        // SAFETY: every field is `Pod`.
-        unsafe impl bun_core::AnyBitPattern for VersionType<$T> {}
-        // SAFETY: every field is `Pod`, and the asserts above put `tag` right
-        // after 3 x `T` + `TagPadding` and the end of the struct right after `tag`.
-        unsafe impl bun_core::NoUninit for VersionType<$T> {}
-    )+};
-}
-impl_pod_for_version!(u32, u64);
+// `TagPadding` is a type parameter because `impl_pod!` rejects a field whose type is an associated type.
+bun_core::impl_pod!(Tag, VersionType<u32>, VersionType<u64>);
 
 impl<T: VersionInt> Default for VersionType<T> {
     fn default() -> Self {
@@ -1032,51 +1020,26 @@ impl Tag {
         let mut rhs_itr = strings::split(rhs_str, b".");
 
         loop {
-            let lhs_part = lhs_itr.next();
-            let rhs_part = rhs_itr.next();
-
-            if lhs_part.is_none() && rhs_part.is_none() {
-                return Ordering::Equal;
-            }
-
-            // if right is null, left is greater than.
-            if rhs_part.is_none() {
-                return Ordering::Greater;
-            }
-
-            // if left is null, left is less than.
-            if lhs_part.is_none() {
-                return Ordering::Less;
-            }
-
-            let lhs_part = lhs_part.unwrap();
-            let rhs_part = rhs_part.unwrap();
+            let (lhs_part, rhs_part) = match (lhs_itr.next(), rhs_itr.next()) {
+                (Some(lhs_part), Some(rhs_part)) => (lhs_part, rhs_part),
+                (None, None) => return Ordering::Equal,
+                (Some(_), None) => return Ordering::Greater,
+                (None, Some(_)) => return Ordering::Less,
+            };
 
             let lhs_uint: Option<u64> = u64::parse_ascii(lhs_part);
             let rhs_uint: Option<u64> = u64::parse_ascii(rhs_part);
 
             // a part that doesn't parse as an integer is greater than a part that does
             // https://github.com/npm/node-semver/blob/816c7b2cbfcb1986958a290f941eddfd0441139e/internal/identifiers.js#L12
-            if lhs_uint.is_some() && rhs_uint.is_none() {
-                return Ordering::Less;
-            }
-            if lhs_uint.is_none() && rhs_uint.is_some() {
-                return Ordering::Greater;
-            }
-
-            if lhs_uint.is_none() && rhs_uint.is_none() {
-                match strings::order(lhs_part, rhs_part) {
-                    Ordering::Equal => {
-                        // continue to the next part
-                        continue;
-                    }
-                    not_equal => return not_equal,
-                }
-            }
-
-            match lhs_uint.unwrap().cmp(&rhs_uint.unwrap()) {
-                Ordering::Equal => continue,
-                not_equal => return not_equal,
+            let order = match (lhs_uint, rhs_uint) {
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => strings::order(lhs_part, rhs_part),
+                (Some(lhs_uint), Some(rhs_uint)) => lhs_uint.cmp(&rhs_uint),
+            };
+            if order != Ordering::Equal {
+                return order;
             }
         }
     }

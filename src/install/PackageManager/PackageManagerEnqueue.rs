@@ -3,6 +3,7 @@ use core::sync::atomic::Ordering;
 
 use crate::bun_fs::FileSystem;
 use bun_collections::DynamicBitSet;
+use bun_collections::zig_hash_map::MapEntry;
 use bun_core::{Output, UnwrapOrOom, fmt as bun_fmt};
 use bun_core::{StringOrTinyString, strings};
 use bun_paths::portable::from_portable_rooted;
@@ -36,7 +37,8 @@ use crate::package_manager_task as Task;
 use crate::package_manifest_map::Freshness;
 use crate::patch_install::{Callback as PatchTaskCallback, EnqueueAfterState};
 use crate::resolution::{
-    NpmVersionInfo as ResolutionNpmValue, Tag as ResolutionTag, TaggedValue as ResolutionTagged,
+    Kind as ResolutionKind, NpmVersionInfo as ResolutionNpmValue, Tag as ResolutionTag,
+    TaggedValue as ResolutionTagged,
 };
 use bun_install::NetworkTask;
 use bun_install::{
@@ -64,10 +66,7 @@ fn bind_existing(
 }
 
 fn task_callback_list(this: &mut PackageManager, task_id: Task::Id) -> &mut TaskCallbackList {
-    this.task_queue
-        .get_or_put(task_id)
-        .expect("unreachable")
-        .value_ptr
+    this.task_queue.entry(task_id).or_default()
 }
 
 /// Makes a git, GitHub or tarball dependency wait for the task that fetches its package.
@@ -91,9 +90,10 @@ fn push_task_callback(
     task_id: Task::Id,
     callback: TaskCallbackContext,
 ) -> bool {
-    let entry = this.task_queue.get_or_put(task_id).expect("unreachable");
-    entry.value_ptr.push(callback);
-    !entry.found_existing
+    let entry = this.task_queue.entry(task_id);
+    let is_first = matches!(entry, MapEntry::Vacant(_));
+    entry.or_default().push(callback);
+    is_first
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -306,12 +306,14 @@ fn enqueue_download(
 ) -> Result<(), ForTarballError> {
     let name = this.lockfile.packages.items_name()[package_id as usize];
     let resolution = &this.lockfile.packages.items_resolution()[package_id as usize];
-    let github_url = (resolution.tag == ResolutionTag::Github)
-        .then(|| this.alloc_github_url(resolution.github()));
-    let task_id = match (&github_url, resolution.tag) {
+    let github_url = match resolution.kind() {
+        ResolutionKind::Github(github) => Some(this.alloc_github_url(github)),
+        _ => None,
+    };
+    let task_id = match (&github_url, resolution.kind()) {
         (Some(url), _) => Task::Id::for_tarball(url),
-        (None, ResolutionTag::Npm) => {
-            Task::Id::for_npm_package(this.lockfile.str(&name), resolution.npm().version)
+        (None, ResolutionKind::Npm(npm)) => {
+            Task::Id::for_npm_package(this.lockfile.str(&name), npm.version)
         }
         (None, _) => Task::Id::for_tarball(this.lockfile.str(resolution.remote_tarball())),
     };
@@ -844,8 +846,8 @@ pub(crate) fn name_resolved_row(
 ) {
     match &mut v.value {
         dependency::Value::Git(repo) => {
-            if pkg_res.tag == ResolutionTag::Git {
-                repo.resolved = pkg_res.git().resolved;
+            if let ResolutionKind::Git(git) = pkg_res.kind() {
+                repo.resolved = git.resolved;
             }
             repo.package_name = pkg_name;
         }
@@ -901,7 +903,7 @@ fn refetch_stale_manifest(
         return Ok(false);
     }
     let task_id = Task::Id::for_manifest(name);
-    let entry = this.network_dedupe_map.get_or_put(task_id)?.value_ptr;
+    let entry = this.network_dedupe_map.entry(task_id).or_default();
     match entry.manifest {
         ManifestOrigin::Registry => return Ok(false),
         ManifestOrigin::Refetching => return Ok(true),
@@ -994,28 +996,31 @@ pub(crate) fn refreshes_in_place(
     let buf = lockfile.buffers.string_bytes.as_slice();
     // An older bun.lock binds a dependency that never resolved to any package of its name.
     let is_from_source = match &dependency.version.value {
-        dependency::Value::Github(asks) => {
-            locked_res.tag == ResolutionTag::Github
-                && locked_res.github().owner.eql(asks.owner, buf, buf)
-                && locked_res.github().repo.eql(asks.repo, buf, buf)
-        }
+        dependency::Value::Github(asks) => matches!(
+            locked_res.kind(),
+            ResolutionKind::Github(locked)
+                if locked.owner.eql(asks.owner, buf, buf) && locked.repo.eql(asks.repo, buf, buf)
+        ),
         dependency::Value::Git(git) => {
             let asks = git.repo.slice(buf);
             // bun.lock has `host:path` as a URL.
             let recorded = crate::repository_real::locked_scp_like(asks);
-            locked_res.tag == ResolutionTag::Git
-                && locked_res.git().repo.slice(buf) == recorded.as_deref().unwrap_or(asks)
+            matches!(
+                locked_res.kind(),
+                ResolutionKind::Git(locked)
+                    if locked.repo.slice(buf) == recorded.as_deref().unwrap_or(asks)
+            )
         }
         dependency::Value::Tarball(tarball) => match &tarball.uri {
-            dependency::tarball::Uri::Remote(url) => {
-                locked_res.tag == ResolutionTag::RemoteTarball
-                    && locked_res.remote_tarball().eql(*url, buf, buf)
-            }
-            dependency::tarball::Uri::Local(path) => {
-                locked_res.tag == ResolutionTag::LocalTarball
-                    && locked_res.local_tarball().eql(*path, buf, buf)
+            dependency::tarball::Uri::Remote(url) => matches!(
+                locked_res.kind(),
+                ResolutionKind::RemoteTarball(locked) if locked.eql(*url, buf, buf)
+            ),
+            dependency::tarball::Uri::Local(path) => matches!(
+                locked_res.kind(),
+                ResolutionKind::LocalTarball(locked) if locked.eql(*path, buf, buf)
                     && may_name_local_tarball(lockfile, declarer, dependency)
-            }
+            ),
         },
         _ => return false,
     };
@@ -1484,9 +1489,10 @@ fn follow_likely_version(this: &mut PackageManager, wanted: &Wanted, stack: &mut
     let resolutions = lockfile.packages.items_resolution();
     if let dependency::Value::Npm(npm) = &version.value
         && lockfile.packages_named(name_hash).iter().any(|&id| {
-            let existing = &resolutions[id as usize];
-            existing.tag == ResolutionTag::Npm
-                && (npm.version).satisfies(existing.npm().version, &wanted.text, buf)
+            let ResolutionKind::Npm(existing) = resolutions[id as usize].kind() else {
+                return false;
+            };
+            (npm.version).satisfies(existing.version, &wanted.text, buf)
         })
     {
         return;
@@ -2408,11 +2414,13 @@ fn bind_row_without_manifest(
                 return Ok(());
             }
 
-            let github_url =
-                (res.tag == ResolutionTag::Github).then(|| this.alloc_github_url(res.github()));
-            let task_id = Task::Id::for_tarball(match (&github_url, res.tag) {
+            let github_url = match res.kind() {
+                ResolutionKind::Github(github) => Some(this.alloc_github_url(github)),
+                _ => None,
+            };
+            let task_id = Task::Id::for_tarball(match (&github_url, res.kind()) {
                 (Some(url), _) => url,
-                (None, ResolutionTag::LocalTarball) => this.lockfile.str(res.local_tarball()),
+                (None, ResolutionKind::LocalTarball(tarball)) => this.lockfile.str(tarball),
                 (None, _) => this.lockfile.str(res.remote_tarball()),
             });
 
@@ -2946,9 +2954,8 @@ fn local_tarball_base_dir<'a>(
 
     let declarer = lockfile.get_parent_pkg_of_dependency(dependency_id)?;
     let declarer_res = &lockfile.packages.items_resolution()[declarer as usize];
-    let base_dir = match declarer_res.tag {
-        ResolutionTag::Workspace => declarer_res.workspace(),
-        ResolutionTag::Folder => declarer_res.folder(),
+    let base_dir = match declarer_res.kind() {
+        ResolutionKind::Workspace(dir) | ResolutionKind::Folder(dir) => dir,
         _ => return None,
     };
     Some(lockfile.str(base_dir))
@@ -4005,9 +4012,10 @@ fn locked_version_in_lockfile<'a>(
     let lockfile: &Lockfile::Lockfile = &this.lockfile;
     let in_lockfile = |id| id < lockfile.loaded_package_count;
     let id = lockfile.package_satisfying(name_hash, version, in_lockfile)?;
-    let res = &lockfile.packages.items_resolution()[id as usize];
-    (res.tag == ResolutionTag::Npm)
-        .then(|| (res.npm().version, lockfile.buffers.string_bytes.as_slice()))
+    match lockfile.packages.items_resolution()[id as usize].kind() {
+        ResolutionKind::Npm(npm) => Some((npm.version, lockfile.buffers.string_bytes.as_slice())),
+        _ => None,
+    }
 }
 
 /// Picks an installed package for a peer dependency, going by its own range. Returns `None` if the
@@ -4040,10 +4048,10 @@ fn installed_version_in_ranges(
     let buf = lockfile.buffers.string_bytes.as_slice();
     let resolutions = lockfile.packages.items_resolution();
     lockfile.package_satisfying(name_hash, version, |id| {
-        let resolution = &resolutions[id as usize];
-        resolution.tag == ResolutionTag::Npm
-            && (ranges.iter())
-                .all(|range| (range.npm.version).satisfies(resolution.npm().version, buf, buf))
+        let ResolutionKind::Npm(npm) = resolutions[id as usize].kind() else {
+            return false;
+        };
+        (ranges.iter()).all(|range| (range.npm.version).satisfies(npm.version, buf, buf))
     })
 }
 
@@ -4070,10 +4078,10 @@ fn installed_version_in_any_range(
     let buf = lockfile.buffers.string_bytes.as_slice();
     let resolutions = lockfile.packages.items_resolution();
     (lockfile.packages_named(name_hash).iter().copied()).find(|&id| {
-        let resolution = &resolutions[id as usize];
-        resolution.tag == ResolutionTag::Npm
-            && (ranges.iter())
-                .any(|range| (range.npm.version).satisfies(resolution.npm().version, buf, buf))
+        let ResolutionKind::Npm(npm) = resolutions[id as usize].kind() else {
+            return false;
+        };
+        (ranges.iter()).any(|range| (range.npm.version).satisfies(npm.version, buf, buf))
             && !would_revive_leftover(lockfile, row, id)
     })
 }
@@ -4295,9 +4303,10 @@ fn alias_of_every_dependent(
     let target = target?;
     let buf = lockfile.buffers.string_bytes.as_slice();
     let resolution = &lockfile.packages.items_resolution()[target as usize];
-    (resolution.tag == ResolutionTag::Npm
-        && (range.try_npm()?.version).satisfies(resolution.npm().version, buf, buf))
-    .then_some(target)
+    let ResolutionKind::Npm(npm) = resolution.kind() else {
+        return None;
+    };
+    ((range.try_npm()?.version).satisfies(npm.version, buf, buf)).then_some(target)
 }
 
 /// Returns the entries of `peer_askers` for `name_hash`, in the order of the packages that declare

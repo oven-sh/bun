@@ -480,11 +480,36 @@ impl ParsedURL<'_> {
     }
 }
 
+#[repr(u8)]
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum HttpScheme {
     #[default]
     Https,
     Http,
+}
+
+impl HttpScheme {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Https => "https",
+            Self::Http => "http",
+        }
+    }
+
+    /// `https://` or `http://`.
+    pub fn url_prefix(self) -> &'static [u8] {
+        match self {
+            Self::Https => b"https://",
+            Self::Http => b"http://",
+        }
+    }
+
+    pub fn default_port(self) -> u16 {
+        match self {
+            Self::Https => 443,
+            Self::Http => 80,
+        }
+    }
 }
 
 /// What `S3Credentials` keeps of an endpoint. See `URL::parse_s3_endpoint`.
@@ -670,7 +695,7 @@ impl<'a> URL<'a> {
             } else {
                 None
             },
-            is_https: self.is_https(),
+            default_port: self.get_default_port(),
         }
     }
 
@@ -1131,7 +1156,7 @@ impl<'a> QueryStringMap<'a> {
             name.length = u32::try_from(name_slice.len()).unwrap();
             name.offset = buf_writer_pos;
             buf.extend_from_slice(name_slice);
-            buf_writer_pos += u32::try_from(name_slice.len()).unwrap();
+            buf_writer_pos += name.length;
 
             let name_hash: u64 = wyhash(name_slice);
 
@@ -1696,7 +1721,7 @@ pub struct Scanner<'a> {
 
 impl<'a> Scanner<'a> {
     pub(crate) fn init(query_string: &'a [u8]) -> Scanner<'a> {
-        if !query_string.is_empty() && query_string[0] == b'?' {
+        if query_string.first() == Some(&b'?') {
             return Scanner {
                 query_string,
                 i: 1,

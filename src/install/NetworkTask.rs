@@ -3,6 +3,7 @@ use core::mem::ManuallyDrop;
 use crate::bun_fs::{FileSystem, FilenameStore};
 use crate::tarball_stream;
 use bun_collections::HashMap;
+use bun_core::UnwrapOrOom as _;
 use bun_core::fmt::{quote, redacted_npm_url};
 use bun_core::{self, MutableString, strings};
 use bun_http::{
@@ -33,7 +34,7 @@ pub(crate) fn stored_string(bytes: &[u8]) -> strings::StringOrTinyString {
         bytes,
         &mut FilenameStoreAppender(FileSystem::get().filename_store()),
     )
-    .expect("unreachable")
+    .unwrap_or_oom()
 }
 
 pub struct NetworkTask {
@@ -674,9 +675,6 @@ impl NetworkTask {
             Box::<[u8]>::from(tarball_url)
         };
         self.callback = Callback::Extract(tarball_);
-        let Callback::Extract(tarball) = &self.callback else {
-            unreachable!()
-        };
 
         if !(url_buf.starts_with(b"https://") || url_buf.starts_with(b"http://")) {
             let redacted_tarball_url = redacted_url(&url_buf);
@@ -686,7 +684,7 @@ impl NetworkTask {
                 format_args!(
                     "Expected tarball URL to start with https:// or http://, got {} while fetching package {}",
                     bun_core::fmt::EscapeControlChars(quote(&redacted_tarball_url)),
-                    quote(tarball.name.slice()),
+                    quote(self.tarball().name.slice()),
                 ),
             );
             return Err(ForTarballError::InvalidURL);

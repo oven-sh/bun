@@ -1281,14 +1281,6 @@ pub struct BundleOptions<'a> {
 
     pub global_cache: GlobalCache,
     pub install_preference: OfflineMode,
-    /// Stored as a raw
-    /// `NonNull` (not `Option<&'a _>`) because every CLI caller borrows the
-    /// process-lifetime `ctx.install: Box<BunInstall>` whose lifetime is
-    /// unrelated to `'a`; a typed reference forced an `unsafe { &*(p as *const _) }`
-    /// lifetime-extension cast at every call site (PORTING.md §Forbidden).
-    /// The sole consumer (`PackageManager::init_with_runtime` via the resolver's
-    /// `BundleOptions.install`) only reads through it.
-    pub install: Option<core::ptr::NonNull<api::BunInstall>>,
 
     pub inlining: bool,
     pub inline_entrypoint_import_meta_main: bool,
@@ -1353,9 +1345,7 @@ pub struct BundleOptions<'a> {
     pub metafile_markdown_path: Box<[u8]>,
 
     /// Set when bake.DevServer is bundling.
-    // SAFETY: erased bun_runtime::bake::DevServer (T6). bundler never dereferences fields
-    // directly — all access goes through crate::dispatch::DevServerVTable.
-    pub dev_server: *const (),
+    pub has_dev_server: bool,
     /// Set when Bake is bundling. Affects module resolution.
     pub framework: Option<std::sync::Arc<crate::bake_types::Framework>>,
 
@@ -1523,7 +1513,6 @@ impl<'a> BundleOptions<'a> {
             disable_transpilation: self.disable_transpilation,
             global_cache: self.global_cache,
             install_preference: self.install_preference,
-            install: self.install,
             inlining: self.inlining,
             inline_entrypoint_import_meta_main: self.inline_entrypoint_import_meta_main,
             minify_whitespace: self.minify_whitespace,
@@ -1555,7 +1544,7 @@ impl<'a> BundleOptions<'a> {
             metafile: self.metafile,
             metafile_json_path: self.metafile_json_path.clone(),
             metafile_markdown_path: self.metafile_markdown_path.clone(),
-            dev_server: self.dev_server,
+            has_dev_server: self.has_dev_server,
             framework: self.framework.clone(),
             serve_plugins: self.serve_plugins.clone(),
             bunfig_path: self.bunfig_path.clone(),
@@ -1565,14 +1554,6 @@ impl<'a> BundleOptions<'a> {
             ignore_module_resolution_errors: self.ignore_module_resolution_errors,
             optimize_imports: self.optimize_imports,
         }
-    }
-
-    /// Whether `bake.DevServer` is driving this bundle. The stored pointer is
-    /// erased (`*const ()` — runtime type lives behind `dispatch::DevServerVTable`),
-    /// so no `&T` accessor is possible; bundler code only ever tests presence.
-    #[inline]
-    pub(crate) fn has_dev_server(&self) -> bool {
-        !self.dev_server.is_null()
     }
 
     pub(crate) const DEFAULT_UNWRAP_COMMONJS_PACKAGES: &'static [&'static [u8]] = &[
@@ -1756,7 +1737,6 @@ impl<'a> BundleOptions<'a> {
             disable_transpilation: false,
             global_cache: GlobalCache::disable,
             install_preference: OfflineMode::Online,
-            install: None,
             inlining: false,
             inline_entrypoint_import_meta_main: false,
             minify_whitespace: false,
@@ -1782,7 +1762,7 @@ impl<'a> BundleOptions<'a> {
             metafile: false,
             metafile_json_path: Box::default(),
             metafile_markdown_path: Box::default(),
-            dev_server: core::ptr::null(),
+            has_dev_server: false,
             framework: None,
             serve_plugins: None,
             bunfig_path: Box::default(),

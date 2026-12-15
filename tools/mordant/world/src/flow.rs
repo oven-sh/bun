@@ -126,6 +126,49 @@ impl Graph {
     }
 }
 
+/// The strongly connected components that have a cycle.
+pub fn cycles(edges: &[Vec<u32>]) -> Vec<Vec<u32>> {
+    const NEW: u32 = u32::MAX;
+    let (mut number, mut low) = (vec![NEW; edges.len()], vec![NEW; edges.len()]);
+    let (mut open, mut is_open) = (Vec::new(), vec![false; edges.len()]);
+    let (mut found, mut count) = (Vec::new(), 0);
+    for start in 0..edges.len() {
+        let mut stack = vec![(start, 0)];
+        while let Some(&mut (node, ref mut next)) = stack.last_mut() {
+            if *next == 0 {
+                if number[node] != NEW {
+                    break;
+                }
+                (number[node], low[node], is_open[node]) = (count, count, true);
+                open.push(node as u32);
+                count += 1;
+            }
+            *next += 1;
+            if let Some(&to) = edges[node].get(*next - 1) {
+                if number[to as usize] == NEW {
+                    stack.push((to as usize, 0));
+                } else if is_open[to as usize] {
+                    low[node] = low[node].min(number[to as usize]);
+                }
+                continue;
+            }
+            stack.pop();
+            if let Some(&(parent, _)) = stack.last() {
+                low[parent] = low[parent].min(low[node]);
+            }
+            if low[node] == number[node] {
+                let at = open.iter().rposition(|&it| it as usize == node);
+                let component = open.split_off(at.unwrap_or(0));
+                (component.iter()).for_each(|&it| is_open[it as usize] = false);
+                if component.len() > 1 || edges[node].contains(&(node as u32)) {
+                    found.push(component);
+                }
+            }
+        }
+    }
+    found
+}
+
 /// What gives a local its value.
 #[derive(Clone, Copy, Debug)]
 pub enum Origin<'a> {

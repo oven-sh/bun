@@ -438,8 +438,8 @@ impl URLSearchParams {
         let mut break_length = 128.0;
         if let Some(object) = options_object {
             let value = object.get_named(cx, "breakLength")?.to_js();
-            if value.is_number() {
-                break_length = value.as_number();
+            if let Some(number) = value.get_number() {
+                break_length = number;
             }
         }
         let name = inspect::constructor_name(cx, wrapper.as_value(), "URLSearchParams")?;

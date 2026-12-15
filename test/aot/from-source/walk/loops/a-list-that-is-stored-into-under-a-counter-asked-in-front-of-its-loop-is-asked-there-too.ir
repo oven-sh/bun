@@ -10,7 +10,7 @@
 # -- end of source
 # f1 = down
 # RUN(EVENT): compile CounterOnlyFallbackVersionsBuilt mechanisms=all
-# EVENT: statistic CounterOnlyFallbackVersionsBuilt 6
+# EVENT: statistic CounterOnlyFallbackVersionsBuilt 3
 # RUN(DOWN): walk f1 mechanisms=all
 # DOWN-LABEL: code f1:Body
 # DOWN: PutContiguousIndex

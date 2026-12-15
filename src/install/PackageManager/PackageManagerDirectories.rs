@@ -9,7 +9,7 @@ use bun_core::ZStr;
 use bun_core::{Global, Output, ZBox, env_var, fmt as bun_fmt, strings};
 use bun_dotenv::Loader as DotEnvLoader;
 use bun_install::lockfile::{Format as LockfileFormat, LoadResult, Lockfile};
-use bun_install::resolution::Tag as ResolutionTag;
+use bun_install::resolution::{Kind as ResolutionKind, Tag as ResolutionTag};
 use bun_install::{Dependency, Integrity, PackageID, Resolution};
 use bun_paths::{self as path, Path, PathBuffer};
 use bun_semver as Semver;
@@ -154,13 +154,11 @@ pub fn get_temporary_directory(this: &mut PackageManager) -> &'static TemporaryD
 pub fn try_get_temporary_directory(
     this: &mut PackageManager,
 ) -> Result<&'static TemporaryDirectory, DirectoryError> {
-    // Split get/set so the closure doesn't need to capture `this`.
     if let Some(td) = GET_TEMPORARY_DIRECTORY_ONCE.get() {
         return Ok(td);
     }
     let td = get_temporary_directory_run(this)?;
-    let _ = GET_TEMPORARY_DIRECTORY_ONCE.set(td);
-    Ok(GET_TEMPORARY_DIRECTORY_ONCE.get().expect("just set"))
+    Ok(GET_TEMPORARY_DIRECTORY_ONCE.get_or_init(|| td))
 }
 
 pub struct TemporaryDirectory {
@@ -395,7 +393,7 @@ pub enum CacheEntryKind {
 
 impl CacheEntryKind {
     pub fn from_name(name: &[u8], kind: sys::EntryKind, in_scope: bool) -> CacheEntryKind {
-        if kind != sys::EntryKind::Directory || name.is_empty() || name[0] == b'.' {
+        if kind != sys::EntryKind::Directory || matches!(name.first(), None | Some(b'.')) {
             return CacheEntryKind::Other;
         }
         if name[0] == b'@' {
@@ -775,8 +773,8 @@ pub fn cached_tarball_folder_name<'a>(
     if !integrity.tag.is_supported() && this.pins_tarballs() {
         return ZStr::EMPTY;
     }
-    let url = match resolution.tag {
-        ResolutionTag::LocalTarball => resolution.local_tarball(),
+    let url = match resolution.kind() {
+        ResolutionKind::LocalTarball(tarball) => tarball,
         _ => resolution.remote_tarball(),
     };
     let (tag, url) = (resolution.tag, this.lockfile.str(url));
@@ -960,9 +958,8 @@ pub(crate) fn path_for_resolution(
     resolution: &Resolution,
 ) -> Result<Path, Error> {
     // const folder_name = this.cachedNPMPackageFolderName(name, version);
-    match resolution.tag {
-        ResolutionTag::Npm => {
-            let npm = *resolution.npm();
+    match resolution.kind() {
+        ResolutionKind::Npm(&npm) => {
             let package_name_ = this.lockfile.packages.items_name()[package_id as usize];
             // borrowck — `path_for_cached_npm_path` reborrows `this`
             // mutably (for `get_cache_directory`), so the `&this.lockfile`
@@ -971,13 +968,12 @@ pub(crate) fn path_for_resolution(
 
             path_for_cached_npm_path(this, &package_name, npm.version)
         }
-        ResolutionTag::Github => {
+        ResolutionKind::Github(github) => {
             let mut name_buf = bun_paths::path_buffer_pool::get();
-            let folder_name =
-                cached_github_folder_name(this, &mut name_buf, resolution.github(), None);
+            let folder_name = cached_github_folder_name(this, &mut name_buf, github, None);
             path_for_cached_folder(this, folder_name, resolution.tag)
         }
-        ResolutionTag::LocalTarball | ResolutionTag::RemoteTarball => {
+        ResolutionKind::LocalTarball(_) | ResolutionKind::RemoteTarball(_) => {
             let integrity = this.lockfile.packages.items_meta()[package_id as usize].integrity;
             let mut name_buf = bun_paths::path_buffer_pool::get();
             let folder_name =
@@ -1006,7 +1002,7 @@ pub(crate) fn folder_in<'a>(
     strings::copy_z(buf, &path).ok_or(bun_paths::NameTooLong)
 }
 
-/// this is copy pasted from `installPackageWithNameAndResolution()`
+/// this is copy pasted from `install_package_with_name()`
 /// it's not great to do this
 pub fn compute_cache_dir_and_subpath<'a>(
     manager: &mut PackageManager,
@@ -1028,31 +1024,29 @@ pub fn compute_cache_dir_and_subpath<'a>(
         Global::exit(1)
     };
 
-    match resolution.tag {
-        ResolutionTag::Npm => {
-            let version = resolution.npm().version;
+    match resolution.kind() {
+        ResolutionKind::Npm(npm) => {
+            let version = npm.version;
             cache_dir_subpath =
                 cached_npm_package_folder_name(manager, folder_path_buf, name, version, patch_hash);
             cache_dir = get_cache_directory(manager).handle.fd();
         }
-        ResolutionTag::Git => {
-            let git = resolution.git();
+        ResolutionKind::Git(git) => {
             cache_dir_subpath = cached_git_folder_name(manager, folder_path_buf, git, patch_hash);
             cache_dir = get_cache_directory(manager).handle.fd();
         }
-        ResolutionTag::Github => {
-            let github = resolution.github();
+        ResolutionKind::Github(github) => {
             cache_dir_subpath =
                 cached_github_folder_name(manager, folder_path_buf, github, patch_hash);
             cache_dir = get_cache_directory(manager).handle.fd();
         }
-        ResolutionTag::Folder => {
+        ResolutionKind::Folder(folder) => {
             let buf = manager.lockfile.buffers.string_bytes.as_slice();
-            let folder = resolution.folder().slice(buf);
+            let folder = folder.slice(buf);
             // Handle when a package depends on itself via file:
             // example:
             //   "mineflayer": "file:."
-            if folder.is_empty() || (folder.len() == 1 && folder[0] == b'.') {
+            if matches!(folder, [] | [b'.']) {
                 cache_dir_subpath = bun_core::zstr!(".");
             } else {
                 cache_dir_subpath =
@@ -1060,7 +1054,7 @@ pub fn compute_cache_dir_and_subpath<'a>(
             }
             cache_dir = Fd::cwd();
         }
-        ResolutionTag::LocalTarball | ResolutionTag::RemoteTarball => {
+        ResolutionKind::LocalTarball(_) | ResolutionKind::RemoteTarball(_) => {
             // Open it first, because with `--no-verify` the name depends on what's in the cache.
             cache_dir = get_cache_directory(manager).handle.fd();
             cache_dir_subpath = cached_tarball_folder_name(
@@ -1087,11 +1081,11 @@ pub fn compute_cache_dir_and_subpath<'a>(
                 Global::exit(1);
             }
         }
-        ResolutionTag::Workspace => {
+        ResolutionKind::Workspace(workspace) => {
             let buf = manager.lockfile.buffers.string_bytes.as_slice();
-            let folder = resolution.workspace().slice(buf);
+            let folder = workspace.slice(buf);
             // Handle when a package depends on itself
-            if folder.is_empty() || (folder.len() == 1 && folder[0] == b'.') {
+            if matches!(folder, [] | [b'.']) {
                 cache_dir_subpath = bun_core::zstr!(".");
             } else {
                 cache_dir_subpath =
@@ -1099,16 +1093,15 @@ pub fn compute_cache_dir_and_subpath<'a>(
             }
             cache_dir = Fd::cwd();
         }
-        ResolutionTag::Symlink => {
+        ResolutionKind::Symlink(symlink) => {
             // borrowck — `global_link_dir_path` below reborrows
             // `manager` mutably, so copy the symlink target out of the lockfile
             // string buffer first instead of holding a slice across that call.
-            let folder = resolution
-                .symlink()
+            let folder = symlink
                 .slice(manager.lockfile.buffers.string_bytes.as_slice())
                 .to_vec();
 
-            if folder.is_empty() || (folder.len() == 1 && folder[0] == b'.') {
+            if matches!(folder[..], [] | [b'.']) {
                 cache_dir_subpath = bun_core::zstr!(".");
                 cache_dir = Fd::cwd();
             } else {
@@ -1174,9 +1167,8 @@ pub fn save_lockfile(
     load_result: &LoadResult,
     save_format: LockfileFormat,
     had_any_diffs: bool,
-    // NOTE(dylan-conway): this and `packages_len_before_install` can most likely be deleted
+    // NOTE(dylan-conway): this can most likely be deleted
     // now that git dependnecies don't append to lockfile during installation.
-    lockfile_before_install: &Lockfile,
     packages_len_before_install: usize,
     log_level: LogLevel,
 ) -> Result<bool, AllocError> {
@@ -1254,11 +1246,8 @@ pub fn save_lockfile(
     if cfg!(debug_assertions) {
         if !matches!(load_result, LoadResult::NotFound) {
             if load_result.loaded_from_text_lockfile() {
-                if !Lockfile::eql(
-                    &this.lockfile,
-                    lockfile_before_install,
-                    packages_len_before_install,
-                )? {
+                // Against itself: fails only if a placement uses a package appended during the install.
+                if !Lockfile::eql(&this.lockfile, &this.lockfile, packages_len_before_install)? {
                     Output::panic(format_args!("Lockfile non-deterministic after saving"));
                 }
             } else {

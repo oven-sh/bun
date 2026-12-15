@@ -7,7 +7,7 @@ use bun_core::strings;
 use core::mem::size_of;
 
 use bun_alloc::{AllocError, Arena};
-use bun_collections::{ArrayHashMap, BoundedArray, StringArrayHashMap};
+use bun_collections::{ArrayHashMap, BoundedArray, MapEntry, StringArrayHashMap};
 use bun_jsc::{JSGlobalObject, JSValue, JsResult, StringJsc, StrongOptional};
 use bun_paths::{self as paths, Path};
 use bun_resolver::{DirInfo, Resolver};
@@ -276,7 +276,7 @@ impl FrameworkRouter {
                         route_index = current;
                         continue 'outer;
                     }
-                    next = match self.route_ptr(next.unwrap()).next_sibling {
+                    next = match self.route_ptr(current).next_sibling {
                         Some(s) => Some(s),
                         None => break,
                     };
@@ -341,22 +341,22 @@ impl FrameworkRouter {
             let aliased = match static_len {
                 Some(len) => {
                     // The inner map takes ownership of the key instead of copying it.
-                    let gop = (*self.static_routes).get_or_put(static_route_path(parts, len))?;
-                    if gop.found_existing {
-                        Some(*gop.value_ptr)
-                    } else {
-                        *gop.value_ptr = new_route_index;
-                        None
+                    match (*self.static_routes).entry(static_route_path(parts, len)) {
+                        MapEntry::Occupied(route) => Some(*route.get()),
+                        MapEntry::Vacant(route) => {
+                            route.insert(new_route_index);
+                            None
+                        }
                     }
                 }
                 None => {
                     let pattern = EncodedPattern::init_from_parts(parts);
-                    let gop = self.dynamic_routes.get_or_put(pattern)?;
-                    if gop.found_existing {
-                        Some(*gop.value_ptr)
-                    } else {
-                        *gop.value_ptr = new_route_index;
-                        None
+                    match self.dynamic_routes.entry(pattern) {
+                        MapEntry::Occupied(route) => Some(*route.get()),
+                        MapEntry::Vacant(route) => {
+                            route.insert(new_route_index);
+                            None
+                        }
                     }
                 }
             };
@@ -530,7 +530,7 @@ impl FrameworkRouter {
         arena_state: &mut Arena,
         ctx: &mut dyn InsertionHandler,
     ) -> Result<(), AllocError> {
-        let fs_ref = bun_resolver::fs::FileSystem::get();
+        let fs = bun_resolver::fs::FileSystem::get();
 
         {
             // Note: `entries.data` is backed by `std::collections::HashMap`,
@@ -547,11 +547,11 @@ impl FrameworkRouter {
                 ZigStringHashContext,
             > = Default::default();
             {
-                // Copy under `entries_mutex`: other threads rewrite the cached
+                // Copy under the `entries` lock: other threads rewrite the cached
                 // `DirEntry` map in place under that lock. Dropped before the
                 // walk so the `read_dir_info_ignore_error` recursion can re-lock.
-                let _entries_lock = fs_ref.fs.entries_mutex.lock_guard();
-                if let Some(entries) = dir_info.get_entries_const() {
+                let mut entries_map = fs.fs.entries.lock();
+                if let Some(entries) = dir_info.get_cached_entries(&mut entries_map) {
                     for (k, &v) in entries.data.iter() {
                         let _ = zig_order.put(Box::from(&**k), v);
                     }
@@ -560,7 +560,7 @@ impl FrameworkRouter {
             'outer: for &file in zig_order.values() {
                 let base = file.base();
                 // Note: reshaped for borrowck — fetch type fields fresh each iteration.
-                match file.kind(&fs_ref.fs, false) {
+                match file.kind(&fs.fs, false) {
                     bun_resolver::fs::EntryKind::Dir => {
                         let t = &self.types[t_index.get() as usize];
                         if t.ignore_underscores && base.starts_with(b"_") {

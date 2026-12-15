@@ -599,6 +599,20 @@ inBothModes("an error that nothing handles is printed", flags => {
           throw error;
         }
       });`,
+    "by the main thread, with a getter that finds what untracked code has stored after a join": `
+      import { EventEmitter } from "node:events";
+      const list = [];
+      function note(box) {
+        const log = box.log ?? [];
+        log.push(1); // shared
+      }
+      const result = new Thread(() => {
+        const box = {};
+        return { box, reason: { get message() { return note(box), ""; } } };
+      }).join();
+      new Thread(() => void list.push(2));
+      new EventEmitter().on("box", box => void (box.log = list)).emit("box", result.box);
+      Promise.reject(result.reason);`,
   };
   test.each(Object.keys(programs))("%s", async name => {
     expect(await analyze(programs[name], ...flags)).toMatchObject({ missed: [], run: { exitCode: 1 } });

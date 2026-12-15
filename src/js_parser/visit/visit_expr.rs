@@ -1350,9 +1350,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 }
                 Data::EBinary(e2) => {
                     if used_as.is_assigned() && e2.op == Op::BinAssign {
-                        let e2 = &mut **e2;
+                        let written_target = e2.left;
                         p.visit_expr_as(&mut e2.left, UsedAs::AssignTarget);
-                        p.visit_value_of_target(&e2.left, &mut e2.right);
+                        p.visit_value_of_target(&written_target, &mut e2.right);
                     } else {
                         p.visit_expr_as(item, used_as.of_item());
                     }

@@ -1043,6 +1043,7 @@ static void toZigException(JSC::JSValue value, JSC::JSGlobalObject* global, ZigE
             {
                 // The frames of an error go away when one of its properties is read, or in a collection.
                 JSC::DeferGC deferGC(vm);
+                JSC::CellLocker locker { error };
                 const auto* frames = framesOfException(vm, global, jscException, error);
                 isThrownElsewhere = frames != &thrown && !(frames && isSameStackFurtherUp(vm, thrown.span(), frames->span()));
                 if (frames && !frames->isEmpty()) {
@@ -1100,6 +1101,7 @@ extern "C" void ZigException__collectSourceLines(JSC::EncodedJSValue jsException
         auto* error = dynamicDowncast<JSC::ErrorInstance>(unwrapped);
         {
             JSC::DeferGC deferGC(global->vm());
+            JSC::CellLocker locker { error };
             const Vector<JSC::StackFrame>* frames = nullptr;
             switch (exception->stack.frames_source) {
             case ZigStackTraceSource::None:

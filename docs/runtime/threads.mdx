@@ -26,6 +26,9 @@ description: Run a function on another core, with the same globals, modules and 
 - **undici** from npm, which some packages bundle, has one WebAssembly parser. Only the first thread that uses it can make HTTP/1 requests, even with a lock, and the others get a `ConcurrentAccessError`. Use `fetch()`, or [give each thread a copy](#give-each-thread-a-copy-of-a-package) and pass a `new Agent()` of that copy as the `dispatcher`.
 - **ioredis** and **redis** reconnect with a timer, which ends with the thread. If a client's socket is unref'd and its thread ends, the commands of the next thread hang. Create a client on each thread, and close it there. ioredis also passes callbacks through a module-level variable, so give each thread a copy of it, or use `Bun.RedisClient`.
 - **pg** writes all messages through module-level buffers, so threads corrupt each other's queries, even with a `Pool` each. Use `Bun.SQL`, or give each thread a copy of the package and `await pool.end()` there. With `allowExitOnIdle` the thread can end without that, and the pool then emits `"error"` for each idle connection.
+- **mysql2** shares its row parsers between connections, so a query can return the values of another thread's query with no error, even with a pool each. Its first connections can also fail in iconv-lite, with `Encoding not recognized: 'cesu8'`. Use `Bun.SQL`, or [give each thread a copy](#give-each-thread-a-copy-of-a-package).
+- **postgres** (Postgres.js) writes all messages through one module-level buffer, so threads corrupt each other's queries, even with a client each. Use `Bun.SQL`, or [give each thread a copy](#give-each-thread-a-copy-of-a-package).
+- **msgpackr** decodes strings with a native addon if it can load one, so once the main thread has loaded it, unpacking can throw on other threads, even with a lock. Set `MSGPACKR_NATIVE_ACCELERATION_DISABLED=true` before you import it.
 - **signal-exit**, which **execa** uses, replaces `process.emit` and can leave the wrong one in place.
 
 Unless a package says that it's thread-safe, make every call to it while you hold the same [`Lock`](#lock), which runs the calls one at a time. The lock doesn't cover the package's own timers or callbacks that run after the call returns. To run the calls in parallel, use [Workers](/runtime/workers), which have their own copy of every module, or [give each thread a copy of the package](#give-each-thread-a-copy-of-a-package).
@@ -614,6 +617,12 @@ const thread = new Thread(() => {
   const CryptoJS = loadCryptoJS();
   return CryptoJS.SHA256("hello").toString();
 });
+```
+
+To have Bun find the package's entry point, bundle a file that exports it. This works for `mysql2/promise` and `postgres`:
+
+```js mysql2-entry.cjs icon="/icons/javascript.svg"
+module.exports = require("mysql2/promise");
 ```
 
 The copies still share anything that the package stores on `globalThis` or a built-in prototype.

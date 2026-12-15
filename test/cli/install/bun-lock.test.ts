@@ -4839,6 +4839,41 @@ it.each([
   expect(await installAndReadLock(String(dir), {}, ["--offline"])).toBe(lock);
 });
 
+it("a guess behind a row outside its override leaves the cached manifest of a removed version alone", async () => {
+  const w = { "1.0.0": { dependencies: { z: "^1.0.0" } }, "1.1.0": {} };
+  const z = { "1.0.0": {}, "1.1.0": {} };
+  const manifests: OrderedManifests = {
+    peer: { "1.0.0": {}, "2.0.0": {} },
+    w,
+    x: { "1.0.0": {}, "2.0.0": { dependencies: { w: "^1.0.0" } } },
+    y: { "1.0.0": { dependencies: { z: "1.0.0" }, peerDependencies: { peer: "^1.0.0" } } },
+    z,
+  };
+  const ordered = await registryWithHolds(manifests);
+  using server = ordered.server;
+  const dependencies = { x: "^1.0.0", y: "^1.0.0" };
+  using dir = projectOn(server, { "package.json": { name: "foo", dependencies: { ...dependencies, w: "^1.0.0" } } });
+  Object.assign(manifests, { w: { "1.0.0": w["1.0.0"] }, z: { "1.0.0": z["1.0.0"] } });
+  await installAndReadLock(String(dir));
+  await write(join(String(dir), "package.json"), JSON.stringify({ name: "foo", dependencies }));
+  const before = await installAndReadLock(String(dir));
+
+  // x resolves while the install waits for the manifest of `peer`.
+  const overrides = { peer: "^2.0.0", x: "^2.0.0" };
+  await write(join(String(dir), "package.json"), JSON.stringify({ name: "foo", dependencies, overrides }));
+  await write(
+    join(String(dir), "bun.lock"),
+    before.replace(`"packages": {`, `"overrides": ${JSON.stringify(overrides)}, "packages": {`),
+  );
+  Object.assign(manifests, { w, z: { "1.1.0": z["1.1.0"] } });
+  ordered.hold([{ manifest: "w", until: "/z" }]);
+  const lock = await installAndReadLock(String(dir), { BUN_MANIFEST_CACHE: "1" });
+  expect({ ...instancesOf(lock, "w"), ...instancesOf(lock, "z") }).toEqual({ w: "w@1.1.0", z: "z@1.0.0" });
+
+  await rm(join(String(dir), "bun.lock"));
+  expect(await installAndReadLock(String(dir), {}, ["--offline"])).toBe(lock);
+});
+
 it("manifests that were cached without publish times are fetched again for minimumReleaseAge", async () => {
   using server = (await registryWithHolds({ a: { "1.0.0": { dependencies: { z: "^1.0.0" } } }, z: zVersions })).server;
   using dir = projectOn(server, { "package.json": { name: "foo", dependencies: { a: "^1.0.0" } } });

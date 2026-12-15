@@ -5,6 +5,7 @@ use bun_install_types::resolver_hooks::Requirement;
 
 use crate::NetworkTask;
 use crate::PackageID;
+use crate::PackageNameHash;
 // Import the
 // *module* under the `Task` name so `Task::Id` resolves as a path (matches
 // `runTasks.rs` / `PackageManagerEnqueue.rs`).
@@ -45,6 +46,7 @@ fn start_manifest_task(
     pkg_name: bun_semver::String,
     requirement: Requirement,
     needs_extended_manifest: bool,
+    shared: &mut Vec<PackageNameHash>,
 ) -> Result<(), StartManifestTaskError> {
     // best-effort metadata backfill: nothing to do without the network
     if manager.options.offline == crate::package_manager_real::options::OfflineMode::Offline {
@@ -52,9 +54,9 @@ fn start_manifest_task(
     }
     let name = manager.lockfile.str(&pkg_name);
     let task_id = Task::Id::for_manifest(name);
-    if (manager.manifests).accept_offer(bun_semver::string::Builder::string_hash(name))
-        || manager.has_created_network_task(task_id, requirement)
-    {
+    let name_hash = bun_semver::string::Builder::string_hash(name);
+    if manager.has_created_network_task(task_id, requirement) {
+        shared.push(name_hash);
         return Ok(());
     }
     if manager.options.log_level.show_progress() {
@@ -98,6 +100,8 @@ pub fn populate_manifest_cache(
 
     let needs_extended_manifest = manager.options.minimum_release_age_ms.is_some();
     let cache_ctx = manager.manifest_disk_cache_ctx();
+    // The packages that somebody else has asked the registry for.
+    let mut shared: Vec<PackageNameHash> = Vec::new();
 
     match packages {
         Packages::All => {
@@ -139,6 +143,7 @@ pub fn populate_manifest_cache(
                         pkg_name,
                         Requirement::Optional,
                         needs_extended_manifest,
+                        &mut shared,
                     )?;
                 }
 
@@ -177,6 +182,7 @@ pub fn populate_manifest_cache(
                             pkg_name,
                             dep.behavior.requirement(),
                             needs_extended_manifest,
+                            &mut shared,
                         )?;
 
                         run_tasks::flush_network_queue(manager);
@@ -205,6 +211,7 @@ pub fn populate_manifest_cache(
                         pkg_name,
                         Requirement::Optional,
                         needs_extended_manifest,
+                        &mut shared,
                     )?;
                     run_tasks::flush_network_queue(manager);
                     let _ = run_tasks::schedule_tasks(manager);
@@ -235,6 +242,10 @@ pub fn populate_manifest_cache(
         }
 
         result?;
+    }
+
+    for name_hash in shared {
+        manager.manifests.accept_offer(name_hash);
     }
 
     Ok(())

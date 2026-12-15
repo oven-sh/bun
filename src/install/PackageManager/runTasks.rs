@@ -832,10 +832,6 @@ pub(crate) fn run_tasks(
                 .then(|| name.slice().to_vec());
 
                 manager.manifests.hash_map.insert(name_hash, manifest);
-                // `start_manifest_task` shares a request that is in flight.
-                if matches!(caller, Caller::ManifestCache) {
-                    manager.manifests.accept_offer(name_hash);
-                }
                 manager.look_ahead.arrived.push(task.id);
                 if let Some(entry) = manager.network_dedupe_map.get_mut(&task.id) {
                     entry.manifest = crate::network_task::ManifestOrigin::Registry;

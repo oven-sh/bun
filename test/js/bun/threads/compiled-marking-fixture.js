@@ -1,4 +1,6 @@
 // Threads change the heap while it is being marked. Argument: the case.
+import { Database } from "bun:sqlite";
+
 function same(actual, expected) {
   if (actual !== expected) throw new Error(`expected ${expected}, got ${actual}`);
 }
@@ -99,6 +101,9 @@ const moreKindsOfHolders = [
   },
 ];
 
+const wide = Buffer.alloc(3 * 98, "\u2026").toString();
+const pieces = Array.from({ length: 10 }, (_, digit) => (digit + "a" + wide).toUpperCase());
+
 const cases = {
   onlyReferenceMovesBetweenHolders() {
     onThreads(random => {
@@ -135,8 +140,6 @@ const cases = {
 
   // A builder keeps long 16-bit strings as segments, in a vector that the marker reads.
   stringsAreBuilt() {
-    const wide = Buffer.alloc(3 * 98, "\u2026").toString();
-    const pieces = Array.from({ length: 10 }, (_, digit) => (digit + "a" + wide).toUpperCase());
     // Each level has a builder of its own, and a pause is too short to visit them all.
     function build(depth, random) {
       const count = 1 + random(200);
@@ -215,6 +218,118 @@ const cases = {
         for (const holder of groups[round % 64]) holder.item = leaf(i++);
       }
       for (const holder of groups.flat()) checked(holder.item);
+    });
+  },
+
+  // The map behind the indices grows and shrinks while other threads read it.
+  sparseElementsComeAndGo() {
+    const keys = Array.from({ length: 100 }, (_, i) => 200000 + 1000 * i);
+    const names = keys.map(String);
+    const numberOfLasting = 20;
+    const fill = (object, from) => (keys.slice(from).forEach(key => (object[key] = leaf(key))), object);
+    const create = [() => [], () => ({ x: 1 }), () => new Extended(), () => Object.create({ inherited: 1 })];
+    const slots = create.map(make => ({ object: fill(make(), 0) }));
+    const end = performance.now() + 500;
+    onThreads((random, id) => {
+      for (let turn = 0; turn < 4 || performance.now() < end; turn++) {
+        const kind = turn % slots.length;
+        const object = Atomics.load(slots[kind], "object");
+        if (id === 1) {
+          fill(object, numberOfLasting);
+          for (const key of keys.slice(numberOfLasting)) delete object[key];
+          if (!random(20)) Atomics.store(slots[kind], "object", fill(create[kind](), 0));
+        } else if (id === 2) {
+          let count = 0;
+          for (const name in object) {
+            if (!(name >= 0)) continue;
+            const value = object[name];
+            const isLasting = +name < keys[numberOfLasting];
+            if (value || isLasting) same(checked(value).number, +name);
+            if (isLasting) count++;
+          }
+          same(count, numberOfLasting);
+        } else {
+          for (let i = 0; i < 500; i++) {
+            const at = random(keys.length);
+            const value = object[i & 1 ? names[at] : keys[at]];
+            if (value || at < numberOfLasting) same(checked(value).number, keys[at]);
+          }
+        }
+      }
+    });
+  },
+
+  // Each text is half done while its thread waits, which another native thread can take up. Some are left when their function throws.
+  buildersOutliveWaits() {
+    const end = performance.now() + 500;
+    const isLeft = new Error();
+    function build(depth, random) {
+      const count = 60 + random(60);
+      let text = "";
+      for (let i = 0; i < count; i++) {
+        text += pieces[i % 10];
+        if (i !== 50) continue;
+        if (depth) new Thread(buildOrLeave, depth - 1, random).join();
+        if (!random(4)) throw isLeft;
+      }
+      same(text.length, 100 * count);
+      const at = random(count);
+      same(text.at(100 * at), String(at % 10));
+    }
+    const buildOrLeave = (depth, random) => {
+      try {
+        build(depth, random);
+      } catch (error) {
+        if (error !== isLeft) throw error;
+      }
+    };
+    onThreads(random => {
+      for (let turn = 0; turn < 4 || performance.now() < end; turn++) buildOrLeave(random(4), random);
+    });
+  },
+
+  // Threads that start take over the heaps of those that have ended, but not what is kept to them.
+  nativeObjectsAreKeptToTheirThreads() {
+    const kinds = [
+      {
+        make: () => new Bun.CryptoHasher("md5"),
+        use: hasher => hasher.copy().update("").digest("hex").slice(0, 4),
+        result: "d41d",
+      },
+      { make: () => new URL("http://host/path?key=value"), use: url => url.searchParams.get("key"), result: "value" },
+      { make: () => new Response("", { status: 201 }), use: response => response.status, result: 201 },
+      { make: () => new TextDecoder(), use: decoder => decoder.decode(Uint8Array.of(97)), result: "a" },
+      { make: () => new Database(":memory:"), use: db => db.query("select 5 as n").get().n, result: 5, isKept: true },
+    ];
+    const slots = Array.from({ length: 50 }, () => ({ shared: null }));
+    function use(random, count, self) {
+      const own = kinds.map(({ make }) => make());
+      for (let i = 0; i < count; i++) {
+        const { shared } = slots[random(slots.length)];
+        if (shared) {
+          const { kind, object, owner } = shared;
+          const isRefused = kinds[kind].isKept && owner !== self;
+          let result;
+          try {
+            result = kinds[kind].use(object);
+          } catch (error) {
+            if (!isRefused || error.name !== "ConcurrentAccessError") throw error;
+            result = "refused";
+          }
+          same(result, isRefused ? "refused" : kinds[kind].result);
+        }
+        const kind = random(kinds.length);
+        same(kinds[kind].use(own[kind]), kinds[kind].result);
+        slots[random(slots.length)].shared = { kind, object: own[kind], owner: self };
+      }
+    }
+    const end = performance.now() + 500;
+    onThreads(random => {
+      const self = {};
+      for (let turn = 0; turn < 4 || performance.now() < end; turn++) {
+        use(random, 30, self);
+        for (const thread of [1, 2].map(() => new Thread(use, random, 15, {}))) thread.join();
+      }
     });
   },
 

@@ -1369,9 +1369,14 @@ async function* createAsyncIterator(stream, options) {
   function next(resolve) {
     if (this === stream) {
       callback();
-      callback = nop;
+      if (!USES_THREADS) callback = nop;
     } else {
       callback = resolve;
+      // Any thread can wait for the end of a destroyed stream, so it looks again. A stale `callback` does nothing.
+      if (USES_THREADS) {
+        require("internal/threads").synchronize(stream);
+        if (error !== undefined) resolve();
+      }
     }
   }
 
@@ -1380,6 +1385,7 @@ async function* createAsyncIterator(stream, options) {
   let error: Error | null | undefined;
   const cleanup = eos(stream, { writable: false }, err => {
     error = err ? aggregateTwoErrors(error as Error, err) : null;
+    if (USES_THREADS) require("internal/threads").synchronize(stream);
     callback();
     callback = nop;
   });

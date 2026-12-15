@@ -412,6 +412,14 @@ export default b.declarations(
     writes: externalState,
     implementation: b.hostCall,
   }),
+  b.static(cpp("InternalThreads.cpp", "jsFollowSignal"), {
+    args: { signal: b.any },
+    returns: b.undefined,
+    capability: "heap",
+    uses: { signal: b.retainedByNativeCode },
+    writes: externalState,
+    implementation: b.hostCall,
+  }),
   b.static(cpp("InternalThreads.cpp", "jsExcuseError"), {
     args: { error: b.any },
     returns: b.undefined,
@@ -426,6 +434,25 @@ export default b.declarations(
     capability: "heap",
     uses: {
       object: b.inspected,
+      callback: [
+        b.retained,
+        b.called({
+          afterwards: "TouchesOnlyWhatRowNames",
+          times: "Later",
+          this: b.undefined,
+          args: [],
+          result: "Escapes",
+        }),
+      ],
+    },
+    writes: externalState,
+    implementation: b.hostCall,
+  }),
+  b.static(cpp("InternalThreads.cpp", "jsCallBeforeThreadCloses"), {
+    args: { callback: b.any },
+    returns: b.undefined,
+    capability: "heap",
+    uses: {
       callback: [
         b.retained,
         b.called({

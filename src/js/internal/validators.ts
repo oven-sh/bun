@@ -202,10 +202,13 @@ export default {
     allowZero?: boolean,
   ) => number,
   /** `(signal, name)` */
-  validateAbortSignal: $bindgen("node_validators.bind.ts", "validateAbortSignal") as (
-    signal: unknown,
-    name: string,
-  ) => void,
+  validateAbortSignal: (USES_THREADS
+    ? function validateAbortSignal(signal: unknown, name: string) {
+        if (signal === undefined) return;
+        $bindgen("node_validators.bind.ts", "validateAbortSignal")(signal, name);
+        require("internal/threads").followSignal(signal);
+      }
+    : $bindgen("node_validators.bind.ts", "validateAbortSignal")) as (signal: unknown, name: string) => void,
   /** `(value, name, minLength = 0)` */
   validateArray: $bindgen("node_validators.bind.ts", "validateArray") as (
     value: unknown,

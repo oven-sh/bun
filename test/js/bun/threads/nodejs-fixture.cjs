@@ -468,6 +468,27 @@ const cases = {
     }
   },
 
+  async "stdin.forEach() returns to the thread that reads"() {
+    const seen = [];
+    await process.stdin.forEach(chunk => {
+      seen.push([String(chunk), Thread.current.id]);
+      if (seen.length === 1) process.stdin.unshift("!");
+      return fromThread();
+    });
+    assert.deepStrictEqual(seen, [
+      ["input", 0],
+      ["!", 0],
+    ]);
+  },
+
+  async "stdin.reduce() returns to the thread that reads"() {
+    const all = await process.stdin.reduce((all, chunk) => {
+      if (!all) process.stdin.unshift("!");
+      return fromThread(all + chunk);
+    }, "");
+    assert.strictEqual(all, "input!");
+  },
+
   async "a thread that only looks at stdin does not take it"() {
     new Thread(() => process.stdin.isTTY).join();
     assert.strictEqual(await text(process.stdin), "input");
@@ -895,6 +916,78 @@ const cases = {
     assert.deepStrictEqual([hadError, warnings], [true, ["ECONNRESET"]]);
   },
 
+  async "a socket that its thread cuts off while it writes is reset"() {
+    const net = require("node:net");
+    const tls = require("node:tls");
+    const { once } = require("node:events");
+    const { Readable } = require("node:stream");
+    const { finished, pipeline } = require("node:stream/promises");
+    const outcomeOf = promise =>
+      promise.then(
+        () => "whole",
+        () => "failed",
+      );
+    const writers = {
+      pipeline: (socket, source) => pipeline(source("b"), socket),
+      "only the end is missing": (socket, source) => pipeline(source(), socket),
+      pipe: (socket, source) => finished(Readable.from(source("b")).pipe(socket), { readable: false }),
+      write(socket, source) {
+        Readable.from(source("b"))
+          .on("data", chunk => socket.write(chunk))
+          .on("end", () => socket.end());
+        return finished(socket.resume());
+      },
+      "has ended": socket => finished(socket.end("a"), { readable: false }),
+      "has nothing more": async socket => void socket.write("a"),
+    };
+    for (const module of [net, tls]) {
+      const outcomes = {};
+      for (const [name, write] of Object.entries(writers)) {
+        const server = module.createServer({ ...JSON.parse(process.env.TLS_OPTIONS), allowHalfOpen: true });
+        const options = { port: await listen(server), host: "127.0.0.1", rejectUnauthorized: false };
+        const ofPeer = once(server, module === tls ? "secureConnection" : "connection").then(([socket]) =>
+          outcomeOf(finished(socket.once("data", () => socket.end("unread")))),
+        );
+        async function* source(...rest) {
+          yield "a";
+          await ofPeer;
+          yield* rest;
+        }
+        const thread = new Thread(() => outcomeOf(write(module.connect({ ...options, allowHalfOpen: true }), source)));
+        outcomes[name] = [await ofPeer, await thread.asyncJoin()];
+        server.close();
+      }
+      assert.deepStrictEqual(outcomes, {
+        pipeline: ["failed", "failed"],
+        "only the end is missing": ["failed", "failed"],
+        pipe: ["failed", "failed"],
+        write: ["failed", "failed"],
+        "has ended": ["whole", "whole"],
+        "has nothing more": ["whole", "whole"],
+      });
+    }
+  },
+
+  async "a socket whose handle is unref'd closes quietly with its thread"() {
+    const net = require("node:net");
+    const tls = require("node:tls");
+    const greet = socket => socket.on("error", () => {}).write("a");
+    const plain = await listen(net.createServer(greet).unref());
+    const secure = await listen(tls.createServer(JSON.parse(process.env.TLS_OPTIONS), greet).unref());
+    let closed = 0;
+    for (const connect of [
+      () => net.connect(plain, "127.0.0.1"),
+      () => tls.connect(secure, "127.0.0.1", { rejectUnauthorized: false }),
+      () => tls.connect({ socket: net.connect(secure, "127.0.0.1"), rejectUnauthorized: false }),
+    ]) {
+      await new Thread(() => {
+        const socket = connect();
+        socket.on("data", () => socket._handle.unref()).on("close", () => closed++);
+      }).asyncJoin();
+    }
+    assert.strictEqual(closed, 3);
+  },
+
   async "a socket whose last bytes are read as its thread ends still fails"() {
     const net = require("node:net");
     const port = await listen(net.createServer(socket => socket.on("error", () => {}).write("a")).unref());
@@ -985,6 +1078,27 @@ const cases = {
       await pollUntil(() => source.closed && warnings.length >= expected.length);
       assert.deepStrictEqual([warnings.splice(0), sink.writableEnded], [expected, false], String(open));
     }
+  },
+
+  async "a callback that comes while its thread is ending can start a timer"() {
+    const net = require("node:net");
+    const port = await listen(net.createServer(socket => socket.resume().on("error", () => {})).unref());
+    const controller = new AbortController();
+    const events = [];
+    await new Thread(() => {
+      controller.signal.addEventListener("abort", () => {
+        events.push("abort");
+        setTimeout(() => events.push("timer"), 1);
+      });
+      const socket = net.connect(port, "127.0.0.1", () => socket.unref());
+      socket.on("error", () => {
+        // The event comes from a task, after which the event loop looks for more.
+        const { port1 } = new MessageChannel();
+        port1.addEventListener("close", () => new Thread(() => controller.abort()).join());
+        port1.close();
+      });
+    }).asyncJoin();
+    assert.deepStrictEqual(events, ["abort", "timer"]);
   },
 
   async "a timer to connect again does not keep the thread of an unref'd socket alive"() {
@@ -1366,6 +1480,43 @@ const cases = {
     assert.strictEqual(await text(client.request()), "abc");
     client.close();
     server.close();
+  },
+
+  async "a thread hears of an abort that a module has seen since the thread's own check"() {
+    const { EventEmitter, once } = require("node:events");
+    const fs = require("node:fs");
+    const { PassThrough } = require("node:stream");
+    const { aborted, promisify } = require("node:util");
+    const ignore = () => {};
+    const uses = {
+      setTimeout: signal => require("node:timers/promises").setTimeout(1e9, null, { signal }).catch(ignore),
+      once: signal => once(new EventEmitter(), "never", { signal }).catch(ignore),
+      stream: signal => new PassThrough({ signal }).on("error", ignore),
+      socket: signal => new (require("node:net").Socket)({ signal }).on("error", ignore),
+      aborted: signal => aborted(signal, uses),
+      stat: signal => fs.stat("missing", { signal }, ignore),
+      writeFile: signal => fs.promises.writeFile("unwritten", ["a"], { signal }).catch(ignore),
+      question(signal) {
+        const lines = require("node:readline").createInterface({ input: new PassThrough() });
+        promisify(lines.question).call(lines, "", { signal }).catch(ignore);
+      },
+    };
+    const heard = [];
+    for (const [name, use] of Object.entries(uses)) {
+      const controller = new AbortController();
+      await new Thread(signal => {
+        signal.throwIfAborted();
+        new Thread(() => controller.abort()).join();
+        use(signal);
+        signal.addEventListener("abort", () => heard.push(name));
+      }, controller.signal).asyncJoin();
+      // One that has not been told otherwise gets no event.
+      await new Thread(signal => {
+        use(signal);
+        signal.addEventListener("abort", () => heard.push("late " + name));
+      }, controller.signal).asyncJoin();
+    }
+    assert.deepStrictEqual(heard, Object.keys(uses));
   },
 
   async "readable.map() to what other threads settle"() {

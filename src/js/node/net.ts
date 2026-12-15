@@ -819,6 +819,7 @@ function readStop(self, handle) {
   // A socket over a generic duplex has no fd and never held the loop.
   if (self[kupgraded] && !(self[kupgraded] instanceof Socket)) return;
   self[kPausedUnref] = true;
+  if (USES_THREADS) willRest(self);
   if (!self[kWriteReq]) handle?.unref?.();
 }
 
@@ -852,6 +853,7 @@ function finishSocketEnd(self) {
   if (self[kended] || self.destroyed) return;
   self[kended] = true;
   if (!self.allowHalfOpen) self.write = writeAfterFIN;
+  if (USES_THREADS) willRest(self);
   self.push(null);
   Duplex.prototype.read.$call(self, 0);
   // The peer's FIN means kernel reads are over for good. In libuv a stream handle only holds
@@ -866,6 +868,25 @@ function finishSocketEnd(self) {
   if (socket && !self[kWriteReq]) {
     socket.unref?.();
     self[kPausedUnref] = false;
+  }
+}
+
+function willRest(self) {
+  if (USES_THREADS && !self[kclosed] && !self.destroyed && !self.writableEnded)
+    require("internal/threads").watchRestingSocket(self, resetIfStillWriting);
+}
+
+// Its Thread is about to close it, and the peer would take a FIN for the end of the data. Only TCP has a reset.
+function resetIfStillWriting(self) {
+  if (USES_THREADS) {
+    if (self[kUserUnrefed] || self.writableEnded) return;
+    // After 'end' a half-open socket owes its answer. Otherwise there is only more if something is piped into it.
+    if (!self.readableEnded && self.listenerCount("unpipe") + self.listenerCount("drain") === 0) return;
+    let transport = self;
+    while (unadoptedTransport(transport) instanceof Socket) transport = transport[kupgraded];
+    if (!transport._handle?.remotePort || !self._handle) return;
+    require("internal/threads").cutOff(self._handle, false, false);
+    transport._handle.terminate();
   }
 }
 
@@ -901,6 +922,9 @@ function onReadEnd(self, err?) {
         transport[kAdoptedFd] ||
         self._controlReleased === false ||
         (isIdle && !(transport instanceof Socket));
+      // The program can call unref() of the handle. That of TLS over a stream never holds the loop.
+      if (isIdle && !onlyWarns && (transport === self || transport._handle?.[kAdoptedTLSRaw] === self))
+        isUnrefed ||= $bindgen("socket_body.bind.ts", "wasUnrefed")(self._handle);
       require("internal/threads").cutOff(self, !!isUnrefed, !!onlyWarns);
       if (self.destroyed) return;
       // read() fails once it has handed out what has arrived.
@@ -944,6 +968,7 @@ function onHandleClose(self, handle, err) {
   if (self[kclosed] || isOfEarlierConnection(self, handle)) return;
   self[kclosed] = true;
   self[kHungUp] = self[kended];
+  if (USES_THREADS) require("internal/threads").forgetRestingSocket(self);
   if (closeWithTLSSocket(self, handle)) return;
   // A connection attempt that lost the race and a handle that a TLS upgrade replaced end quietly.
   if (handle !== self._handle) err = undefined;
@@ -1910,6 +1935,7 @@ function Socket(options?): void {
     this[khandlers] = OnreadHandlers;
   }
   if (signal) {
+    if (USES_THREADS) require("internal/threads").followSignal(signal);
     if (signal.aborted) {
       process.nextTick(destroyNT, this, $makeAbortError(undefined, { cause: signal.reason }));
     } else {
@@ -2204,6 +2230,7 @@ Socket.prototype.end = function end(data, encoding, callback) {
 // `scheduleClose` is node:http's, for a connection of its server.
 Socket.prototype._destroy = function _destroy(err, callback, scheduleClose = setImmediate) {
   $debug("Socket.prototype._destroy");
+  if (USES_THREADS) require("internal/threads").forgetRestingSocket(this);
 
   this.connecting = false;
   const upgraded = this[kupgraded];
@@ -2278,6 +2305,10 @@ Socket.prototype._final = function _final(callback) {
     return this.once("connect", this._final.bind(this, callback));
   }
   const socket = this._handle;
+  if (USES_THREADS && require("internal/threads").wasCutOff(socket)) {
+    this.once("error", noop);
+    return callback(new ConnResetException("The thread of this socket has ended"));
+  }
 
   // already closed call destroy. A server-side wrap attaches its handle on the tick its constructor queued, ahead of endNT.
   if (!socket && !this[kupgraded]) return callback();

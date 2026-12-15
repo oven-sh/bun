@@ -40,6 +40,7 @@ unsafe extern "C" {
     safe fn Bun__JSThreads__hasRejectedPromises() -> bool;
     safe fn Bun__JSThreads__excuseError(global: &JSGlobalObject, error: JSValue);
     safe fn Bun__JSThreads__isExcusedError(error: JSValue, failed_thread_id: u64) -> bool;
+    safe fn Bun__JSThreads__willClose(vm: &VM) -> bool;
     safe fn Bun__JSThreads__currentID(vm: &VM) -> u64;
     safe fn Bun__JSThreads__sleep(vm: &VM, milliseconds: f64);
     safe fn Bun__JSThreads__waitWithLocksSetAside(vm: &VM, wait: extern "C" fn());
@@ -304,7 +305,10 @@ impl VirtualMachine {
     /// `bun test --isolate` is done with the realm.
     pub(crate) fn end_js_threads_of_realm(&self) {
         if self.js_thread_group().is_some() {
+            super::alarms::cancel_all(self);
             Bun__JSThreads__terminateAndWait(self.jsc_vm());
+            // A Thread can have ended by itself meanwhile.
+            super::alarms::cancel_all(self);
             self.send_last_messages_of_threads();
             self.take_realm_settings();
         }
@@ -466,9 +470,15 @@ fn exit_if_requested(vm: &VirtualMachine) {
     }
 }
 
+/// False if what other threads have posted has to wait.
 #[cold]
-pub(crate) fn will_run_tasks(vm: &VirtualMachine) {
+pub(crate) fn will_run_tasks(vm: &VirtualMachine) -> bool {
     if vm.is_js_thread() && !vm.is_shutting_down() {
+        // `close_what_is_left` would close what such a task starts, so it returns for one. It cannot while a listener waits.
+        if is_ending(vm) && !vm.jsc_vm().is_entered() {
+            vm.event_loop().apply_concurrent_ref_delta();
+            return false;
+        }
         vm.is_idle_js_thread.store(true, Ordering::SeqCst);
         seats::take_news(vm);
     }
@@ -476,6 +486,7 @@ pub(crate) fn will_run_tasks(vm: &VirtualMachine) {
     if !vm.jsc_vm().is_entered() {
         vm.take_realm_settings();
     }
+    true
 }
 
 /// Returns the group, which lives as long as the root.
@@ -810,6 +821,9 @@ pub fn run_until_thread_ends(vm: &VirtualMachine) {
 /// listeners start, which is often a timer to connect again.
 fn close_what_is_left(vm: &VirtualMachine) {
     let _ending = vm.is_ending_js_thread.raise_for_scope();
+    if vm.script_allowed() && Bun__JSThreads__willClose(vm.jsc_vm()) {
+        drop(vm.event_loop().enter_scope());
+    }
     let steps: [fn(&VirtualMachine); 3] = [
         VirtualMachine::tick,
         // node:net emits `close` from one. The next step would wait for the timer of a listener.

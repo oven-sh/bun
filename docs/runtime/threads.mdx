@@ -575,7 +575,9 @@ That still holds after the thread has ended. If one of its callbacks is needed t
 
 A thread closes its connections when it ends. A `node:net` socket or a download that is waiting for a slow reader doesn't keep its thread alive, and neither does a promise that another thread will settle. So if the reader waits for only such a promise, the thread ends and the read fails, with `ECONNRESET` or an `AbortError`. That happens even while the thread's own `async` function is awaiting the transfer. A `node:net` socket first hands out what has arrived. If nothing listens for the error then, as with `pipe()`, it's uncaught. A socket that a server accepted or that was made from a descriptor prints a warning instead, so that a client can't end the process.
 
-To avoid it, have the reader wait with `asyncJoin()`, `asyncWait()` or `Atomics.waitAsync()`, which keep the thread alive. Or keep a timer until the transfer is over:
+A `node:net` socket whose peer has finished sending doesn't keep its thread alive either. If you haven't called `end()` when the thread ends, and the socket has emitted `"end"` or something is piped into it, Bun resets the connection, and a later `write()` or `end()` fails. The peer of any other socket can see an ordinary end, even if you had more to write. That includes an unref'd socket, a Unix socket and a named pipe.
+
+To avoid both, have the reader or writer wait with `asyncJoin()`, `asyncWait()` or `Atomics.waitAsync()`, which keep the thread alive. Or keep a timer until the transfer is over:
 
 ```ts
 await new Thread(async () => {
@@ -629,7 +631,7 @@ A pending read of another thread's body keeps the reader and the process alive, 
 
 Threads can pass one `routes` object to `Bun.serve()`. Each server copies the static responses. If another thread has taken one, for example by reading its `.body` or by returning it from a handler, `Bun.serve()` throws a `ConcurrentAccessError`. Unless the program is compiled, it also throws for an HTML import that another thread loaded.
 
-Any thread can call `controller.abort()`, and all threads see `signal.aborted` at once. A listener runs on the thread that added it, and only that thread can remove it. `AbortSignal.timeout()` and `AbortSignal.any()` depend on the event loop of the thread that called them. Check `aborted` on the signal that you listen to: if you pass one that has just been aborted to `new Request()` or `AbortSignal.any()`, the new signal is aborted from the start and fires no event.
+Any thread can call `controller.abort()`, and all threads see `signal.aborted` at once. A listener runs on the thread that added it, and only that thread can remove it. `AbortSignal.timeout()` and `AbortSignal.any()` depend on the event loop of the thread that called them. A timeout doesn't keep that thread or the process alive. If the thread has ended, the timeout still fires, and its listeners run on a new thread. Check `aborted` on the signal that you listen to: if you pass one that has just been aborted to `new Request()` or `AbortSignal.any()`, the new signal is aborted from the start and fires no event. Add your listener before you pass the signal to a package: once any of your code has read that it's aborted, a new listener on that thread may get no event.
 
 ## URLs, streams and databases
 
@@ -699,7 +701,7 @@ Don't count on the `ConcurrentAccessError` to protect such an object from anothe
 
 Make a new server object for each thread that listens, also if the one before it has closed its own.
 
-While an HTTP/1 server listens, only that thread can give it connections. On another thread, `server.emit("connection", socket)` destroys the socket and emits `"clientError"` with a `ConcurrentAccessError`, because the server couldn't apply `headersTimeout` and `requestTimeout` to that socket. An HTTP/2 server with `allowHTTP1` does the same for its HTTP/1 clients. The first refusal also prints a warning. A server that isn't listening takes connections from any thread. It never applies those timeouts or `closeIdleConnections()` to the connections of another thread, even if it listens later.
+While an HTTP/1 server listens, only that thread can give it connections. On another thread, `server.emit("connection", socket)` destroys the socket and emits `"clientError"` with a `ConcurrentAccessError`, because the server couldn't apply `headersTimeout` and `requestTimeout` to that socket. An HTTP/2 server with `allowHTTP1` does the same for its HTTP/1 clients. The first refusal also prints a warning. A server that isn't listening takes connections from any thread. It never applies those timeouts or `closeIdleConnections()` to the connections of another thread, even if it listens later. Until it listens, only the thread that gave it its first connection can call `close()` or `closeIdleConnections()`: any other gets a `ConcurrentAccessError`. `closeAllConnections()` can throw one on any thread. Destroy each socket on its own thread instead.
 
 A context from `tls.createSecureContext()` belongs to the thread that created it. Share the options (`ca`, `cert`, `key`) instead, also in an `https.Agent`. On another thread, the `ConcurrentAccessError` arrives in one of these ways:
 

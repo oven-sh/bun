@@ -17,11 +17,19 @@ const isOfAnotherThread: (value: unknown, owningThread?: number) => boolean = $n
   1,
 );
 const isOfEndedThread: (marked: object) => boolean = $newCppFunction("InternalThreads.cpp", "jsIsOfEndedThread", 1);
+/** Before reading `aborted` of the program's signal. Otherwise a `true` counts as told to the program, whose next listener gets no event. */
+const followSignal: (signal: unknown) => void = $newCppFunction("InternalThreads.cpp", "jsFollowSignal", 1);
 /** In a task of its event loop. */
 const callOnThreadOf: (object: object, callback: () => void) => void = $newCppFunction(
   "InternalThreads.cpp",
   "jsCallOnThreadOf",
   2,
+);
+/** Once, when this Thread is about to close what did not keep it alive. */
+const callBeforeThreadCloses: (callback: () => void) => void = $newCppFunction(
+  "InternalThreads.cpp",
+  "jsCallBeforeThreadCloses",
+  1,
 );
 const throwConcurrentAccessError: (message: string) => never = $newCppFunction(
   "InternalThreads.cpp",
@@ -64,6 +72,7 @@ class ThreadState {
   values: WeakMap<object, object> | undefined;
   ofHttpOutgoing: object | undefined;
   ofHttpServer: object | undefined;
+  restingSockets: Map<any, (socket: any) => void> | undefined;
 
   constructor(tickQueue: any) {
     this.tickQueue = tickQueue;
@@ -79,6 +88,7 @@ class ThreadState {
     this.values = undefined;
     this.ofHttpOutgoing = undefined;
     this.ofHttpServer = undefined;
+    this.restingSockets = undefined;
   }
 }
 
@@ -242,9 +252,11 @@ function refusesThisThread(stream: any): boolean {
   return isOfAnotherThread(stream, owner) && !WeakMapPrototypeGet.$call(objectsOfEveryThread, stream);
 }
 
-/** Whether the iterator of a Readable would throw on this thread. Any thread can read the end. */
+/** Whether the iterator of a Readable would throw on this thread, if another one has begun it. Any thread can read the end. */
 function cannotIterate(stream: any): boolean {
   try {
+    // process.stdin has a check of its own.
+    if (WeakMapPrototypeGet.$call(objectsOfEveryThread, stream)) return !stream.destroyed;
     return refusesThisThread(stream) && !(stream.closed && stream._readableState.autoDestroy);
   } catch {
     // It is restricted.
@@ -341,6 +353,27 @@ function guardListen(prototype: { listen: (...args: any[]) => any }): void {
 
 const socketsCutOff = new SafeWeakMap<object, boolean>();
 
+/** For a socket that has stopped reading, and so does not keep its Thread alive. */
+function watchRestingSocket(socket: object, willClose: (socket: any) => void): void {
+  const thread = currentThread();
+  if (thread === mainThread) return;
+  if (thread.restingSockets === undefined) {
+    thread.restingSockets = new $Map();
+    callBeforeThreadCloses(willCloseRestingSockets);
+  }
+  thread.restingSockets.$set(socket, willClose);
+}
+
+function forgetRestingSocket(socket: object): void {
+  currentThread().restingSockets?.$delete(socket);
+}
+
+function willCloseRestingSockets(): void {
+  const thread = currentThread();
+  thread.restingSockets?.$forEach((willClose, socket) => willClose(socket));
+  thread.restingSockets = undefined;
+}
+
 function warnOfCutOff(): void {
   process.emitWarning("A connection was cut off because its thread has ended", { code: "ECONNRESET" });
 }
@@ -404,6 +437,7 @@ export default {
   takeOwnership,
   markAsOfThisThread,
   isOfAnotherThread,
+  followSignal,
   callOnThreadOf,
   leavesCallToItsThread,
   leavesCallToHeir,
@@ -437,6 +471,8 @@ export default {
   exemptFromOwnerCheck,
   guardListen,
   isThreadEnding,
+  watchRestingSocket,
+  forgetRestingSocket,
   cutOff,
   reportCutOffResponse,
   failCutOff,

@@ -13,15 +13,15 @@ extern "C" {
 struct us_socket_t;
 struct us_bun_verify_error_t;
 
-// `ConnectionRef` in node_http_socket.rs. `handle` is non-null. A by-value argument transfers the ref to Rust.
-struct NodeHTTPConnectionRef {
+// Also declared in node_http_socket.rs. `handle` is non-null. A by-value argument transfers the ref to Rust.
+struct SocketHandleRef {
     bool ssl;
     void* handle;
 };
 
 void Bun__NodeHTTPResponse_takeBackConnection(void* zigResponse, JSC::EncodedJSValue jsValue);
 size_t Bun__NodeHTTPResponse_bytesWritten(void* zigResponse);
-void Bun__NodeHTTPSocket__addBytesWritten(const NodeHTTPConnectionRef&, uint64_t bytes);
+void Bun__NodeHTTPSocket__addBytesWritten(const SocketHandleRef&, uint64_t bytes);
 }
 
 namespace uWS {
@@ -50,7 +50,7 @@ public:
     int closeReadError = 0;
     /* req.socket._handle, a NewSocket<SSL> in src/runtime/socket/node_http_socket.rs. This holds the connection's ref on it. */
     void* m_socketHandle = nullptr;
-    NodeHTTPConnectionRef connectionRef() const { return { !!is_ssl, m_socketHandle }; }
+    SocketHandleRef socketHandleRef() const { return { !!is_ssl, m_socketHandle }; }
     JSC::Strong<JSNodeHTTPServerSocket> strongThis = {};
 
     static JSNodeHTTPServerSocket* create(JSC::VM& vm, JSC::Structure* structure, us_socket_t* socket, bool is_ssl, JSNodeHTTPResponse* response);
@@ -81,7 +81,7 @@ public:
         if (auto* replaced = m_currentResponse.get(); replaced != nullptr && replaced != response) {
             Bun__NodeHTTPResponse_takeBackConnection(replaced->wrapped(), JSC::JSValue::encode(replaced));
             if (m_socketHandle) {
-                Bun__NodeHTTPSocket__addBytesWritten(connectionRef(), Bun__NodeHTTPResponse_bytesWritten(replaced->wrapped()));
+                Bun__NodeHTTPSocket__addBytesWritten(socketHandleRef(), Bun__NodeHTTPResponse_bytesWritten(replaced->wrapped()));
             }
         }
         m_currentResponse.set(vm, this, response);

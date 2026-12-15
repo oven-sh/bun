@@ -3649,9 +3649,9 @@ mod draft {
     }
 
     #[unsafe(no_mangle)]
-    extern "C" fn Bun__crashHandler(msg: bun_core::ffi::FfiSlice<'_>) -> ! {
+    extern "C" fn Bun__crashHandler(message: bun_core::ffi::FfiSlice<'_>) -> ! {
         crash_handler(
-            CrashReason::Panic(msg.as_slice()),
+            CrashReason::Panic(message.as_slice()),
             TraceSeed::BeginAddr(debug::return_address()),
         );
     }

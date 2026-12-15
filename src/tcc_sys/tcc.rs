@@ -8,7 +8,7 @@ use bun_ptr::CellExt as _;
 
 pub use State as TCCState;
 
-type TCCErrorFunc = extern "C" fn(messages: &Messages, msg: CStrRef<'_>);
+type TCCErrorFunc = extern "C" fn(messages: &ErrorMessages, msg: CStrRef<'_>);
 
 // `libtcc.a` is only built where `cfg.tinycc` is true (`scripts/build/config.ts`):
 // not Android, not FreeBSD (the vendored fork doesn't support those targets).
@@ -64,7 +64,7 @@ tcc_externs! {
     fn tcc_new() -> Option<OwnedState>;
     fn tcc_delete(s: *mut TCCState);
     #[expect(improper_ctypes, reason = "C only passes `error_opaque` back to `error_func`")]
-    fn tcc_set_error_func(s: &TCCState, error_opaque: &Messages, error_func: TCCErrorFunc);
+    fn tcc_set_error_func(s: &TCCState, error_opaque: &ErrorMessages, error_func: TCCErrorFunc);
     // NOTE: tcc_get_error_func / tcc_get_error_opaque were removed from the libtcc public API
     // (not present in vendor/tinycc/libtcc.h). Do not declare them here —
     // referencing them would fail to link.
@@ -135,14 +135,14 @@ pub enum OutputFormat {
 }
 
 bun_opaque::opaque_handle! {
-    /// Opaque TinyCC compilation state, owned by a [`Compiler`], then by [`CompiledCode`].
+    /// Opaque TinyCC compilation state, owned by a [`CompilationContext`], then by [`CompiledCode`].
     pub struct State;
 }
 
-/// The errors and warnings of a [`Compiler`], oldest first.
-pub type Messages = Cell<Vec<Box<[u8]>>>;
+/// The errors and warnings of a [`CompilationContext`], oldest first.
+pub type ErrorMessages = Cell<Vec<Box<[u8]>>>;
 
-extern "C" fn push_message(messages: &Messages, msg: CStrRef<'_>) {
+extern "C" fn on_tcc_error(messages: &ErrorMessages, msg: CStrRef<'_>) {
     let msg = msg.to_cstr().to_bytes();
     // TinyCC sometimes puts garbage in front of the message.
     let start = msg.iter().position(u8::is_ascii_graphic);
@@ -158,7 +158,7 @@ bun_opaque::owned_handle! {
     OwnedState(State) => tcc_delete;
 }
 
-/// Owns a compilation context and the code it relocated.
+/// Owns the [`State`] that holds the relocated code.
 pub struct CompiledCode(OwnedState);
 
 impl CompiledCode {
@@ -168,28 +168,28 @@ impl CompiledCode {
     }
 }
 
-/// A compilation context that reports to the `Messages` it borrows.
-pub struct Compiler<'a> {
+/// Reports to the `ErrorMessages` it borrows.
+pub struct CompilationContext<'a> {
     state: OwnedState,
-    _marker: PhantomData<&'a Messages>,
+    _marker: PhantomData<&'a ErrorMessages>,
 }
 
-impl core::ops::Deref for Compiler<'_> {
+impl core::ops::Deref for CompilationContext<'_> {
     type Target = State;
     fn deref(&self) -> &State {
         &self.state
     }
 }
 
-impl<'a> Compiler<'a> {
-    pub fn finish(self) -> CompiledCode {
+impl<'a> CompilationContext<'a> {
+    pub fn into_compiled_code(self) -> CompiledCode {
         CompiledCode(self.state)
     }
 
     /// Create and initialize a new TCC compilation context
     pub fn init<const VALIDATE_OPTIONS: bool>(
         config: &Config<'_>,
-        messages: &'a Messages,
+        messages: &'a ErrorMessages,
     ) -> Result<Self, Error> {
         // SAFETY: tcc_new has no preconditions.
         let state = unsafe { tcc_new() }.ok_or(bun_alloc::AllocError)?;
@@ -212,7 +212,7 @@ impl<'a> Compiler<'a> {
         // register error handler first so that other methods can stick error
         // data in `messages`
         // SAFETY: only `init` and `Self`, which borrow `messages`, call what can report. `tcc_delete` reports nothing.
-        unsafe { tcc_set_error_func(&state, messages, push_message) };
+        unsafe { tcc_set_error_func(&state, messages, on_tcc_error) };
 
         if VALIDATE_OPTIONS {
             if let Some(options) = config.options {

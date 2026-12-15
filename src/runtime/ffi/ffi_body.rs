@@ -204,7 +204,7 @@ pub(crate) struct FFI {
     /// Leaked like `dylib`.
     pub functions: ManuallyDrop<Cell<StringArrayHashMap<Function>>>,
     /// Leaked like `functions`, which call into it.
-    pub shared_state: ManuallyDrop<Cell<Option<TCC::CompiledCode>>>,
+    pub shared_code: ManuallyDrop<Cell<Option<TCC::CompiledCode>>>,
 }
 
 impl Default for FFI {
@@ -212,7 +212,7 @@ impl Default for FFI {
         Self {
             dylib: ManuallyDrop::new(Cell::new(None)),
             functions: ManuallyDrop::new(Cell::new(StringArrayHashMap::default())),
-            shared_state: ManuallyDrop::new(Cell::new(None)),
+            shared_code: ManuallyDrop::new(Cell::new(None)),
         }
     }
 }
@@ -229,7 +229,7 @@ struct CompileC {
     define: Vec<[ZBox; 2]>,
     /// Flags to replace the default flags
     flags: ZBox,
-    deferred_errors: TCC::Messages,
+    deferred_errors: TCC::ErrorMessages,
 }
 
 impl Default for CompileC {
@@ -243,7 +243,7 @@ impl Default for CompileC {
             symbols: SymbolsMap::default(),
             define: Vec::new(),
             flags: ZBox::from_bytes(b""),
-            deferred_errors: TCC::Messages::default(),
+            deferred_errors: TCC::ErrorMessages::default(),
         }
     }
 }
@@ -601,7 +601,7 @@ impl CompileC {
             options: Some(compile_options),
             output_type: TCC::OutputFormat::Memory,
         };
-        let state = match TCC::Compiler::init::<true>(&config, &self.deferred_errors) {
+        let state = match TCC::CompilationContext::init::<true>(&config, &self.deferred_errors) {
             Ok(s) => s,
             Err(TCC::Error::Alloc(bun_alloc::AllocError)) => {
                 return Err(crate::Error::Alloc(bun_alloc::AllocError));
@@ -838,7 +838,7 @@ impl CompileC {
         self.error_check()
             .map_err(|_| crate::Error::DeferredErrors)?;
 
-        Ok(state.finish())
+        Ok(state.into_compiled_code())
     }
 }
 
@@ -1110,7 +1110,7 @@ impl FFI {
         }
 
         // Now we compile the code with tinycc.
-        let tcc_state = match compile_c.compile(global_this) {
+        let shared_code = match compile_c.compile(global_this) {
             Ok(s) => s,
             Err(err) => match err {
                 crate::Error::DeferredErrors => {
@@ -1151,8 +1151,8 @@ impl FFI {
             // immutable borrow of `function.base_name` doesn't overlap.
             let function_name = function.base_name.clone();
 
-            let compiled = match function.compile(napi_env) {
-                Ok(Ok(compiled)) => compiled,
+            let function_pointer = match function.compile(napi_env) {
+                Ok(Ok(function_pointer)) => function_pointer,
                 Ok(Err(msg)) => {
                     let res = EncodedSlice::utf8(&msg).to_error_instance(global_this);
                     return Err(global_this.throw_value(res));
@@ -1171,7 +1171,7 @@ impl FFI {
                 global_this,
                 &symbol_name,
                 u32::try_from(function.arg_types.len()).expect("int cast"),
-                compiled.as_ptr().cast_const(),
+                function_pointer.as_ptr().cast_const(),
                 true,
                 function.symbol_from_dynamic_library,
             );
@@ -1182,7 +1182,7 @@ impl FFI {
 
         let lib = FFI {
             dylib: ManuallyDrop::new(Cell::new(None)),
-            shared_state: ManuallyDrop::new(Cell::new(Some(tcc_state))),
+            shared_code: ManuallyDrop::new(Cell::new(Some(shared_code))),
             functions: ManuallyDrop::new(Cell::new(core::mem::take(&mut compile_c.symbols.map))),
         };
 
@@ -1271,18 +1271,19 @@ impl FFI {
         let mut functions = self.functions.take();
         if is_running {
             // The running call returns into the compiled code, so leak it.
-            let states = functions.values_mut().iter_mut();
-            states
-                .filter_map(|function| function.state.take())
+            functions
+                .values_mut()
+                .iter_mut()
+                .filter_map(|function| function.compiled_code.take())
                 .for_each(TCC::CompiledCode::leak);
         }
         self.dylib.set(None);
         // C code with a `napi_env` can register callbacks into itself that are never unregistered, so leak it.
         let has_napi_env = functions.values().iter().any(Function::needs_napi_env);
-        if let Some(state) = self.shared_state.take()
+        if let Some(code) = self.shared_code.take()
             && (is_running || has_napi_env)
         {
-            state.leak();
+            code.leak();
         }
     }
 
@@ -1864,7 +1865,7 @@ pub(super) fn generate_symbols(
 pub(crate) struct Function {
     pub symbol_from_dynamic_library: Option<*mut c_void>,
     pub base_name: ZBox,
-    pub state: Option<TCC::CompiledCode>,
+    pub compiled_code: Option<TCC::CompiledCode>,
 
     pub return_type: ABIType,
     pub arg_types: Vec<ABIType>,
@@ -1877,7 +1878,7 @@ impl Default for Function {
         Self {
             symbol_from_dynamic_library: None,
             base_name: ZBox::default(),
-            state: None,
+            compiled_code: None,
             return_type: ABIType::Void,
             arg_types: Vec::new(),
             threadsafe: false,
@@ -1917,14 +1918,14 @@ impl Function {
             options: Some(tcc_options),
             output_type: TCC::OutputFormat::Memory,
         };
-        let messages = TCC::Messages::default();
+        let messages = TCC::ErrorMessages::default();
         let fail = |fallback: &[u8]| {
             Ok(Err(messages
                 .take()
                 .pop()
                 .unwrap_or_else(|| fallback.into())))
         };
-        let state = match TCC::Compiler::init::<false>(&config, &messages) {
+        let state = match TCC::CompilationContext::init::<false>(&config, &messages) {
             Ok(s) => s,
             Err(_) => return Err(crate::Error::TCCMissing),
         };
@@ -1967,7 +1968,7 @@ impl Function {
             return fail(b"missing generated symbol in source code");
         };
 
-        self.state = Some(state.finish());
+        self.compiled_code = Some(state.into_compiled_code());
         Ok(Ok(symbol))
     }
 

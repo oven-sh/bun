@@ -23,16 +23,16 @@ extern "C" void Bun__NodeHTTPResponse_onClose(void* zigResponse, JSC::EncodedJSV
 extern "C" void Bun__EventLoop__enter(Zig::GlobalObject*);
 extern "C" void Bun__EventLoop__exit(Zig::GlobalObject*);
 extern "C" void* Bun__NodeHTTPSocket__create(const void* handlers, us_socket_t* socket, bool ssl, bool rejectUnauthorized);
-extern "C" void Bun__NodeHTTPSocket__onOpen(const NodeHTTPConnectionRef&);
+extern "C" void Bun__NodeHTTPSocket__onOpen(const SocketHandleRef&);
 extern "C" void Bun__NodeHTTPSocket__onHandshake(void* handle, int success, us_bun_verify_error_t verifyError);
-extern "C" void Bun__NodeHTTPSocket__onData(const NodeHTTPConnectionRef&, FfiSlice<char> data);
-extern "C" void Bun__NodeHTTPSocket__onEnd(const NodeHTTPConnectionRef&);
-extern "C" void Bun__NodeHTTPSocket__onWritable(const NodeHTTPConnectionRef&);
-extern "C" void Bun__NodeHTTPSocket__forgetConnection(const NodeHTTPConnectionRef&);
-extern "C" void Bun__NodeHTTPSocket__forgetWebSocket(const NodeHTTPConnectionRef&, bool sentEverything);
-extern "C" void Bun__NodeHTTPSocket__onClose(NodeHTTPConnectionRef, int readError, bool runScript);
-extern "C" void Bun__NodeHTTPSocket__leaveHttp(NodeHTTPConnectionRef, us_socket_t* socket, FfiSlice<char> unsent, bool readsPaused, uint64_t bytesRead, uint64_t responseBytesWritten);
-extern "C" Zig::GlobalObject* Bun__NodeHTTPSocket__globalObject(const NodeHTTPConnectionRef&);
+extern "C" void Bun__NodeHTTPSocket__onData(const SocketHandleRef&, FfiSlice<char> data);
+extern "C" void Bun__NodeHTTPSocket__onEnd(const SocketHandleRef&);
+extern "C" void Bun__NodeHTTPSocket__onWritable(const SocketHandleRef&);
+extern "C" void Bun__NodeHTTPSocket__forgetConnection(const SocketHandleRef&);
+extern "C" void Bun__NodeHTTPSocket__forgetWebSocket(const SocketHandleRef&, bool sentEverything);
+extern "C" void Bun__NodeHTTPSocket__onClose(SocketHandleRef, int readError, bool runScript);
+extern "C" void Bun__NodeHTTPSocket__leaveHttp(SocketHandleRef, us_socket_t* socket, FfiSlice<char> unsent, bool readsPaused, uint64_t bytesRead, uint64_t responseBytesWritten);
+extern "C" Zig::GlobalObject* Bun__NodeHTTPSocket__globalObject(const SocketHandleRef&);
 
 namespace Bun {
 
@@ -335,7 +335,7 @@ bool JSNodeHTTPServerSocket::onPeerEnded()
     if (!m_socketHandle) {
         return false;
     }
-    Bun__NodeHTTPSocket__onEnd(connectionRef());
+    Bun__NodeHTTPSocket__onEnd(socketHandleRef());
     return true;
 }
 
@@ -520,7 +520,7 @@ void JSNodeHTTPServerSocket::onClose(int readError, bool peerEnded)
 {
     this->socket = nullptr;
     if (m_socketHandle) {
-        Bun__NodeHTTPSocket__forgetConnection(connectionRef());
+        Bun__NodeHTTPSocket__forgetConnection(socketHandleRef());
     }
     this->closeReadError = readError;
     this->peer_ended = peerEnded;
@@ -617,14 +617,14 @@ void JSNodeHTTPServerSocket::updateParked()
 void JSNodeHTTPServerSocket::onDrain()
 {
     if (m_socketHandle) {
-        Bun__NodeHTTPSocket__onWritable(connectionRef());
+        Bun__NodeHTTPSocket__onWritable(socketHandleRef());
     }
 }
 
 void JSNodeHTTPServerSocket::onRawRead(const char* data, int length)
 {
     if (m_socketHandle) {
-        Bun__NodeHTTPSocket__onData(connectionRef(), { data, static_cast<size_t>(length) });
+        Bun__NodeHTTPSocket__onData(socketHandleRef(), { data, static_cast<size_t>(length) });
     }
 }
 
@@ -960,7 +960,7 @@ extern "C" JSC::EncodedJSValue Bun__getOrCreateNodeHTTPServerSocket(bool isSSL, 
         if (socketHandlers) {
             socket->m_socketHandle = Bun__NodeHTTPSocket__create(socketHandlers, us_socket, isSSL, isSSL && us_socket_rejects_unauthorized(us_socket));
             // node:net's accept path, which emits 'connection'. A listener can close the connection.
-            Bun__NodeHTTPSocket__onOpen(socket->connectionRef());
+            Bun__NodeHTTPSocket__onOpen(socket->socketHandleRef());
         }
         return JSValue::encode(socket);
     }

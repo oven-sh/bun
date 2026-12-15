@@ -1277,6 +1277,7 @@ describe("bundler", () => {
         NoBaseURLExtendsPaths: ["none", { ...app("../base"), "base.json": options({ paths }), "lib/which.js": found }],
         BaseURLExtendsPaths: ["good", { ...app("../base", { baseUrl: "." }), "base.json": options({ paths }), "app/lib/which.js": found }],
         PathsExtendsBaseURL: ["good", { ...app("../base", { paths }), "base.json": options({ baseUrl: "a" }), "a/lib/which.js": found }],
+        PathsBesideSharedBaseURL: ["good", { ...app("../base", { paths: { "*": ["./lib/*"] } }), "base.json": options({ baseUrl: "." }), "app/lib/which.js": found }],
         BadPathsReplaced: ["good", { ...app("../base", good.compilerOptions), "base.json": options({ paths }) }],
         EmptyBaseURL: ["good", { ...app(undefined, { baseUrl: "" }), "app/which.js": found }],
         NullPaths: ["none", { ...app("../base.json", { paths: null }), "base.json": bad }],

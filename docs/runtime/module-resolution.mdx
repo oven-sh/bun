@@ -336,6 +336,7 @@ A `tsconfig.json` inherits `paths` and its other options through [`extends`](htt
 A _shared base_ is one that `extends` names by a package, in an array, or without `.json`. Some of its options are weaker than the project's own:
 
 - Its `baseUrl`, or a `"*"` in its `paths`, hides an installed package only with a TypeScript file.
+- If a relative path in the project's `paths` finds nothing from its `baseUrl`, Bun tries the directory of the project's config.
 - Its JSX options don't apply if you configure JSX with flags, in `bunfig.toml` or in `Bun.build`. Its `"jsx": "react"` only applies with a custom `jsxFactory` and no `jsxImportSource`.
 
 Your `paths` also apply to the imports of a dependency that has no `tsconfig.json` of its own. There, an installed package goes before one of your files that only `baseUrl` or the `"*"` pattern matches.

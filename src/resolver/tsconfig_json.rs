@@ -500,6 +500,18 @@ impl TSConfigJSON {
         });
     }
 
+    /// If "./src/*" finds nothing from "baseUrl", it is tried from the file that has it.
+    #[optimize(size)]
+    pub(crate) fn add_paths_without_base_url(&mut self) {
+        for values in self.paths.values_mut() {
+            for value in values.clone() {
+                if value.starts_with(b".") {
+                    values.push(absolute_path(&self.base_url_for_paths, &value));
+                }
+            }
+        }
+    }
+
     pub(crate) fn is_valid_tsconfig_path_pattern(
         text: &[u8],
         log: &bun_ast::Log,

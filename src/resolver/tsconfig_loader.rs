@@ -72,6 +72,10 @@ impl<'a> TSConfigLoader<'a> {
         if !result.has_base_url() {
             result.remove_paths_that_need_base_url();
             self.warnings_without_base_url.append_to(self.callers_log);
+        } else if result.base_url_origin == ConfigOrigin::SharedBase
+            && result.paths_origin == ConfigOrigin::Project
+        {
+            result.add_paths_without_base_url();
         }
         Some(result)
     }

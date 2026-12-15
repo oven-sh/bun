@@ -1,20 +1,124 @@
 use bun_sema::atom::{Atom, known};
-use bun_sema::bind::{Binding, BindingStability, Decl};
+use bun_sema::bind::{Binding, BindingStability, Decl, SymbolId};
 use bun_sema::check::aot::ObjectMemberKind;
+use bun_sema::fold::{TreeNode, push_children};
 use bun_sema::hir::{
     ClassId, ExprId, ExprKind, Flags, FnBody, FnId, IdList, NodeData, PatId, PatKind, StmtId,
-    VarDeclId, VarKind,
+    StmtKind, VarDeclId, VarKind,
 };
 use bun_sema::program::Sym;
 use smallvec::SmallVec;
 
+use super::statements_behind;
 use crate::builtins::id::BuiltinId;
 use crate::ir::{BlockId, LocalVariable, TypeTable, ValueId, VariableKey};
 use crate::lower::call::emit_call;
 use crate::lower::member::PropertyName;
 use crate::lower::object::finish_object;
-use crate::lower::{FunctionLowering, scope};
+use crate::lower::{FileLowering, FunctionLowering, scope};
 use crate::modules::{CopiedExports, ShownNames};
+
+impl FileLowering<'_, '_, '_, '_> {
+    fn find_variable_named_once(&self, declaration: VarDeclId) -> Option<SymbolId> {
+        let (hir, bound) = (self.hir, self.bound);
+        let decl = hir[declaration];
+        let kind = bound.variable_kind(hir, declaration);
+        let is_plain = matches!(kind, VarKind::Let | VarKind::Const)
+            && matches!(hir[decl.pat].kind, PatKind::Ident(_))
+            && decl.init.is_some()
+            && !decl.flags.intersects(Flags::AMBIENT | Flags::EXPORT);
+        if !is_plain {
+            return None;
+        }
+        match bound.initialized_binding(decl.pat) {
+            Binding::Symbol(symbol)
+                if self.scopes.is_named_once(symbol) && !bound.is_visible_to_eval(symbol) =>
+            {
+                Some(symbol)
+            }
+            _ => None,
+        }
+    }
+
+    fn find_printed_statement(&self, list: IdList<StmtId>) -> Option<(StmtId, IdList<StmtId>)> {
+        let hir = self.hir;
+        let index = hir.ids(list).position(|statement| {
+            !matches!(
+                hir[statement].kind,
+                StmtKind::Empty | StmtKind::Interface(_) | StmtKind::TypeAlias(_)
+            )
+        })?;
+        let behind = statements_behind(list, index as u32);
+        Some((hir.id_at(list, index), behind))
+    }
+
+    fn is_any_named_where_never_reached(&self, list: IdList<StmtId>, symbols: &[SymbolId]) -> bool {
+        let (hir, bound, decisions) = (self.hir, self.bound, self.decisions());
+        let never_reached = hir.ids(list).filter(|&it| decisions.is_dead_stmt(it));
+        let mut pending: Vec<TreeNode> = never_reached.map(TreeNode::Stmt).collect();
+        while let Some(node) = pending.pop() {
+            if let TreeNode::Expr(expression) = node
+                && let ExprKind::Ident(_) = hir[expression].kind
+                && let Binding::Symbol(symbol) = bound.binding(expression)
+                && symbols.contains(&symbol)
+            {
+                return true;
+            }
+            push_children(hir, node, &mut pending);
+        }
+        false
+    }
+
+    /// The statements behind the `return` that `first` hands its value on to, and the variables on the way there.
+    fn find_row_up_to_return(
+        &self,
+        first: VarDeclId,
+        mut behind: IdList<StmtId>,
+    ) -> Option<(IdList<StmtId>, SmallVec<[SymbolId; 2]>)> {
+        let (hir, bound) = (self.hir, self.bound);
+        let mut row = SmallVec::new();
+        let mut next = Some(first);
+        while let Some(declaration) = next {
+            let symbol = self.find_variable_named_once(declaration)?;
+            row.push(symbol);
+            let StmtKind::Var(declarations) = hir[bound.var_stmt[declaration.idx()]].kind else {
+                return None;
+            };
+            let place = declarations.position_of(declaration.idx())? + 1;
+            next = (place < declarations.len()).then(|| declarations.at(place));
+            let value = match next {
+                Some(next) => hir[next].init,
+                None => {
+                    let (statement, rest) = self.find_printed_statement(behind)?;
+                    behind = rest;
+                    match hir[statement].kind {
+                        StmtKind::Return(value) => value,
+                        StmtKind::Var(declarations) => {
+                            next = declarations.iter().next();
+                            hir[next?].init
+                        }
+                        _ => return None,
+                    }
+                }
+            };
+            if !self.is_name_of(self.skip_type_syntax(value.some()?), symbol) {
+                return None;
+            }
+        }
+        Some((behind, row))
+    }
+
+    /// `bun run` prints `const made = () => {}; return made;` as `return () => {};`, where the function gets no name.
+    fn is_only_returned(&mut self, first: VarDeclId, behind: IdList<StmtId>) -> bool {
+        let initializer = self.skip_type_syntax(self.hir[first].init);
+        !matches!(self.hir[initializer].kind, ExprKind::Ident(_))
+            && !self.is_class_named_by_its_declaration(initializer)
+            && !self.stands_as_written(self.hir[initializer].pos)
+            && self
+                .find_row_up_to_return(first, behind)
+                .is_some_and(|(behind, row)| !self.is_any_named_where_never_reached(behind, &row))
+    }
+}
 
 impl FunctionLowering<'_, '_, '_, '_, '_> {
     pub(crate) fn lower_variable_declaration(&mut self, declaration: VarDeclId) {
@@ -72,9 +176,16 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 self.lower_expression(initializer)
             }
             PatKind::Ident(name) => {
-                let binding = bound.initialized_binding(decl.pat);
-                let name = self.file.name_given_by_binding(binding, name);
-                self.lower_named_evaluation(initializer, name)
+                if target.is_none()
+                    && !self.drops_returned_value()
+                    && self.file.is_only_returned(declaration, behind)
+                {
+                    self.lower_expression(initializer)
+                } else {
+                    let binding = bound.initialized_binding(decl.pat);
+                    let name = self.file.name_given_by_binding(binding, name);
+                    self.lower_named_evaluation(initializer, name)
+                }
             }
             PatKind::Object(_) if self.file.find_destructured_module(initializer).is_some() => {
                 self.lower_destructured_module(decl.pat, initializer)

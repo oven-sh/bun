@@ -18,7 +18,7 @@
 // CHECK: NewClosure function=[[unnamed]]
 // CHECK-LABEL: function {{*}}name="returnsFunctionOfVar"
 // CHECK: NewClosure function=[[named]]
-// CHECK: function [[unnamed]] name="made"
+// CHECK: function [[unnamed]] module=
 // CHECK: function [[named]] name="made"
 
 declare function call(n: number): unknown;

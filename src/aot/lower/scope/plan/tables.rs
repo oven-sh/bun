@@ -90,6 +90,7 @@ pub(super) fn build_analysis(context: &Context<'_, '_>, parts: Parts) -> ScopeAn
         is_made_at_first_read,
         created_at_each_read: walk.created_at_each_read.clone(),
         functions_created_before_loops: walk.functions_created_before_loops.clone(),
+        names_called: walk.names_called.clone(),
         symbol_placements: parts.placements.symbols,
         slot_placements: parts.placements.slots,
         initial_functions: parts.placements.initial_functions,

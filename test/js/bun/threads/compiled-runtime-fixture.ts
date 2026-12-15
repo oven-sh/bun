@@ -218,6 +218,16 @@ const cases: Record<string, () => unknown> = {
     ]).join(" ");
   },
 
+  "threads share an array iterator of a context"() {
+    const iterator: IterableIterator<number> = runInNewContext("new Array(200000).keys()");
+    const counts = inParallel(() => {
+      let count = 0;
+      while (!iterator.next().done) count++;
+      return count;
+    });
+    return counts.reduce((a, b) => a + b);
+  },
+
   "a thread starts threads"() {
     return inParallel(i => inParallel(j => new Square(i + j).area(), 2), 2).join(" ");
   },

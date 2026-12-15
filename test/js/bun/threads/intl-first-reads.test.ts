@@ -30,3 +30,29 @@ describe.each([
     expect(await run([...command(), "together", group], { env })).toEqual({ stdout, stderr: "", exitCode: 0 });
   });
 });
+
+describe.each([
+  ["interpreted", interpreted],
+  ["compiled", compiled],
+])("a constructor of Intl is made by another thread than its prototype, %s", (_, prepare) => {
+  const command = prepare("intl-late-constructors-fixture.js");
+
+  test.concurrent.each([
+    "localeCompare",
+    "toLocaleString",
+    "Collator",
+    "DisplayNames",
+    "DurationFormat",
+    "ListFormat",
+    "Locale",
+    "PluralRules",
+    "RelativeTimeFormat",
+    "Segmenter",
+  ])("%s", async name => {
+    expect(await run([...command(), name])).toEqual({
+      stdout: `{"value":true,"writable":true,"enumerable":false,"configurable":true}\n`,
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+});

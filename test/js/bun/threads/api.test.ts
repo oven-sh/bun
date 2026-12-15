@@ -135,6 +135,67 @@ describe.concurrent("Thread", () => {
     ).toEqual(prints("RangeError: Thread could not be started / started"));
   });
 
+  // A program cannot see that a native thread failed to start until it lets the Thread fail too. So these compute for a while.
+  function runWithShortage(rest: string) {
+    const source = `
+      const { openSync, closeSync, readFileSync } = require("node:fs");
+      const compute = time => { for (const end = performance.now() + time; performance.now() < end;); };
+      const start = () => new Thread(() => "started").asyncJoin().catch(error => error.name);
+      function useUpDescriptors() {
+        const fds = [];
+        try {
+          for (;;) fds.push(openSync("/dev/null"));
+        } catch (error) {
+          if (error.code !== "EMFILE") throw error;
+        }
+        return () => fds.forEach(fd => closeSync(fd));
+      }
+      ${rest}
+    `;
+    const limited = ["sh", "-c", 'ulimit -n 256 && exec "$@"', "sh"];
+    return spawnWith({ BUN_JSC_jsThreadCarriers: "8" }, ...limited, bunExe(), "--useJSThreads", "-e", source);
+  }
+
+  test.skipIf(isWindows)("starts if the file descriptors were freed before it was made", async () => {
+    const source = `const free = useUpDescriptors(); start(); compute(50); free(); console.log(await start());`;
+    expect(await runWithShortage(source)).toEqual(prints("started"));
+  });
+
+  test.skipIf(isWindows)("starts if a thread that serves has freed the file descriptors and made it", async () => {
+    const source = `
+      const state = { isMade: false };
+      const parent = new Thread(async () => {
+        using server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response() });
+        await new Promise(setImmediate);
+        const free = useUpDescriptors();
+        start();
+        await Bun.sleep(20);
+        free();
+        const outcome = start();
+        Atomics.store(state, "isMade", true);
+        return await outcome;
+      });
+      for (const end = performance.now() + 20_000; !Atomics.load(state, "isMade") && performance.now() < end;);
+      console.log(await parent.asyncJoin());
+    `;
+    expect(await runWithShortage(source)).toEqual(prints("started"));
+  });
+
+  test.skipIf(!isLinux)("leaves nothing behind for each try to start without file descriptors", async () => {
+    const source = `
+      const mappings = () => readFileSync("/proc/self/maps", "latin1").split("\\n").length;
+      const before = mappings();
+      const free = useUpDescriptors();
+      const outcomes = Array.from({ length: 16 }, start);
+      compute(250);
+      for (let i = 0; i < 300; i++) outcomes.push(await start());
+      console.log(...new Set(await Promise.all(outcomes)));
+      free();
+      console.log(Math.max(mappings() - before, 400), await start());
+    `;
+    expect(await runWithShortage(source)).toEqual(prints("RangeError\n400 started"));
+  });
+
   // LD_PRELOAD cannot intercept the calls in a static executable, nor in one that has ASAN's interceptors.
   test.skipIf(!isLinux || isMusl || isASAN || !cc)(
     "starts when there is no memory for the attributes of its native thread",

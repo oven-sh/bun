@@ -2787,6 +2787,7 @@ export default <>hi</>
     [{ a: "b.default", c: "import.meta", d: "import.meta.env" }, "f(a, c, d.e)", "f(b.default, import.meta, import.meta.env.e)"],
     [{ a: "this.b", c: "null.d" }, "f(function() {\n  g(a, c);\n})", "f(function() {\n  g(this.b, null.d);\n})"],
     [{ a: "default", b: "import.c", d: "e-f" }, "f(a, b, d)", `f("default", "import.c", "e-f")`],
+    [{ a: "example.in", b: "db.default.svc", c: "x.import" }, "f(a, b, c)", `f("example.in", "db.default.svc", x.import)`],
     [{ a: "123n", b: "0x1_Fn", c: "NaN" }, "f(a, b, typeof c)", `f(123n, 0x1Fn, "number")`],
     [{ a: "false", b: '"s"', c: "{}" }, "f(a = 1, b++, [c] = d, { a } = d)", "f(a = 1, b++, [c] = d, { a } = d)"],
     [{ "a.b": "c.d", e: "c.e" }, "f(a.b = 1, a['b']++, delete a.b, { e = 1 } = g, { e })", "f(c.d = 1, c.d++, delete c.d, { e: c.e = 1 } = g, { e: c.e })"],

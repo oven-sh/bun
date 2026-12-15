@@ -291,6 +291,15 @@ pub fn parse_global_name(text: &[u8]) -> Option<Parts> {
     })
 }
 
+/// `example.in` and `redis.default.svc`, but not `ns.default`.
+fn is_host_name_with_keyword(parts: &[Box<[u8]>]) -> bool {
+    let mut keywords = parts.iter().map(|part| lexer::keyword(part));
+    matches!(
+        keywords.next_back().flatten(),
+        Some(T::TDo | T::TIn | T::TNew)
+    ) || keywords.any(|keyword| keyword.is_some())
+}
+
 /// The values that are JavaScript but not JSON: a property chain or a bigint.
 pub fn parse_non_json_define_expr(text: &[u8], arena: &Arena) -> Option<DefineExpr> {
     if let [b'0'..=b'9', .., b'n'] = text {
@@ -305,6 +314,7 @@ pub fn parse_non_json_define_expr(text: &[u8], arena: &Arena) -> Option<DefineEx
     // Don't allow most keywords as the identifier
     let parts = split_identifiers(text)?;
     match lexer::keyword(parts.first()?) {
+        None if is_host_name_with_keyword(&parts) => return None,
         None | Some(T::TNull | T::TThis) => {}
         Some(T::TImport) if **parts.get(1)? == *b"meta" => {}
         Some(_) => return None,

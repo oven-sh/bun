@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/writable.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 7cc1bfc356e0c750df1aaa7028bf111c4df11a4ca8de2d6b20b279f0aa67bbce.
+// Written against that file with the SHA-256 3e3cc654673e8e25b9b179aec62094e02f50f9b2733541706feb3219f6947908.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // A bit simpler than readable streams.
@@ -302,6 +302,7 @@ const writingMethod = (Writable.prototype.write = function (
 
   return _write(this, this._writableState, chunk, encoding, cb) === true;
 });
+if (USES_THREADS) require("internal/threads").markAsCheckingOwner(Writable.prototype.write);
 
 internals.writeToWritable = _write;
 internals.writingMethod = writingMethod;

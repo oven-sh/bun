@@ -464,6 +464,7 @@ Writable.prototype.write = function (chunk, encoding, cb) {
 
   return _write(this, chunk, encoding, cb) === true;
 };
+if (USES_THREADS) require("internal/threads").markAsCheckingOwner(Writable.prototype.write);
 
 Writable.prototype.cork = function () {
   if (USES_THREADS) require("internal/threads").checkOwner(this, "A stream");

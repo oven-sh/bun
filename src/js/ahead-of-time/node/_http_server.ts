@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_server.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 8736a7b419d7784e7f321e3c26ae62b786ee43dfaa95fc14fae5ef7289159a7f.
+// Written against that file with the SHA-256 cea4bae421d485a3925c10d60d50710f78c04d01a6cffa40adea9f4197b102ae.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_server"
@@ -6067,6 +6067,7 @@ ServerResponse.prototype.write = function (
   const buffered = this[kBytesBuffered];
   return !buffered || buffered < writableHighWaterMarkOf(this);
 };
+if (USES_THREADS) require("internal/threads").markAsCheckingOwner(ServerResponse.prototype.write);
 
 // `res.writableHighWaterMark` asks an accessor of the response, which asks one of the socket.
 function writableHighWaterMarkOf(res: $Node.ServerResponse): number {

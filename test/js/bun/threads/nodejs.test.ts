@@ -44,6 +44,20 @@ function testCases(command: () => string[]) {
     });
   });
 
+  test.concurrent("a thread can pipe to a stream whose write() works on any thread", async () => {
+    expect(await run([...command(), "pipes to stdout through streams of the main thread"])).toEqual({
+      ...silent,
+      stdout: "abcdefg",
+    });
+  });
+
+  test.concurrent.each(["calls", "uncaughtException", "exit"])("a refused Console warns once: %s", async where => {
+    expect(await run([...command(), "a Console whose stream refuses a thread warns on stderr", where])).toEqual({
+      ...silent,
+      stderr: "Warning: A Console dropped a message because its stream belongs to another thread\n",
+    });
+  });
+
   // On Windows a write to a pipe is synchronous, also without threads.
   test.concurrent.skipIf(isWindows).each([
     ["socket", 'exec "$@"'],
@@ -129,6 +143,22 @@ describe("bun --useJSThreads", () => {
     expect(await run([bunExe(), "--useJSThreads", "main.js"], files)).toEqual({
       ...silent,
       stdout: "true 0\nbefore\njoined\nbytes\ncallback\nafter\nnot joined\n",
+    });
+  });
+
+  test.concurrent("a thread can pipe to the stdout of its Worker", async () => {
+    const files = {
+      "main.js": `new (require("node:worker_threads").Worker)("./worker.js");`,
+      "worker.js": `
+        const { Readable, promises: { pipeline } } = require("node:stream");
+        new Thread(async () => {
+          await pipeline(Readable.from(["a"]), process.stdout, { end: false });
+          Readable.from(["b"]).pipe(process.stdout);
+        });`,
+    };
+    expect(await run([bunExe(), "--useJSThreads", "main.js"], files)).toEqual({
+      ...silent,
+      stdout: "ab",
     });
   });
 
@@ -332,6 +362,28 @@ describe("bun compile", () => {
     expect(await compileAndRun(source)).toEqual({
       ...silent,
       stdout: "1 ConcurrentAccessError,1 ConcurrentAccessError\n",
+    });
+  }, 240_000);
+
+  test("the short paths of a request without a body refuse other threads", async () => {
+    const source = `
+      import { createServer } from "node:http";
+      const server = createServer((request, response) => {
+        new Thread(() => {
+          try {
+            request.url === "/dump" ? request._dump() : request._read(1);
+          } catch (error) {
+            console.log(request.url, error.name);
+          }
+        }).join();
+        response.end();
+      }).listen(0, "127.0.0.1", async () => {
+        for (const path of ["/dump", "/read"]) await fetch("http://127.0.0.1:" + server.address().port + path);
+        server.close();
+      });`;
+    expect(await compileAndRun(source)).toEqual({
+      ...silent,
+      stdout: "/dump ConcurrentAccessError\n/read ConcurrentAccessError\n",
     });
   }, 240_000);
 });

@@ -776,6 +776,7 @@ function writeFast(this: FSStream, data: any, encoding: any, cb: any) {
     return result;
   }
 }
+if (USES_THREADS) require("internal/threads").markAsCheckingOwner(writeFast);
 
 writeStreamPrototype._writev = function (data, cb) {
   const len = data.length;

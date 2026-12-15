@@ -1790,6 +1790,137 @@ const cases = {
     assert.deepStrictEqual([found, slow.join()], Array(2).fill([require("node:path").normalize("a/b/c.txt")]));
   },
 
+  async "a Console whose stream refuses a thread warns on stderr"() {
+    const fs = require("node:fs");
+    const output = fs.createWriteStream("log");
+    const log = new (require("node:console").Console)(output);
+    process.on("warning", warning => output.write(warning.message));
+    if (process.argv[3] === "exit") {
+      process.on("exit", () => log.log("refused"));
+      await new Thread(() => process.exit(0)).asyncJoin();
+    } else if (process.argv[3] === "uncaughtException") {
+      process.on("uncaughtException", error => log.error(error));
+      await new Thread(() => void setTimeout(assert.fail)).asyncJoin();
+    } else {
+      await race(id => id !== 0 && (log.log("refused"), log.error("refused")));
+    }
+    log.log("own");
+    await require("node:events").once(output.end(), "close");
+    assert.strictEqual(fs.readFileSync("log", "utf8"), "own\n");
+  },
+
+  async "a Console does not warn of other errors, or when warnings are off"() {
+    const { Console } = require("node:console");
+    const { PassThrough, Writable } = require("node:stream");
+    for (const ignored of [new Error(), null]) {
+      const write = () => {
+        throw ignored;
+      };
+      new Thread(() => new Console(new Writable({ write })).log("")).join();
+    }
+    const stdout = new PassThrough();
+    refusesOtherThreads(() => new Console({ stdout, ignoreErrors: false }).log(""));
+    process.removeAllListeners("warning");
+    new Thread(() => new Console(stdout).log("")).join();
+    assert.deepStrictEqual([stdout.read(), stdout.listenerCount("error")], [null, 0]);
+  },
+
+  async "util.aborted() removes the listener of an ended thread once its resource is collected"() {
+    const { aborted } = require("node:util");
+    const controller = new AbortController();
+    let collected = 0;
+    const registry = new FinalizationRegistry(() => collected++);
+    for (let i = 0; i < 40; i++) new Thread(() => registry.register(aborted(controller.signal, {}), i)).join();
+    const kept = new Thread(() => aborted(controller.signal, controller));
+    kept.join();
+    await pollUntil(() => (Bun.gc(true), collected === 40));
+    registry.unregister(controller);
+    controller.abort();
+    await kept.asyncJoin();
+  },
+
+  async "pipe() and pipeline() refuse the stream of another thread before they connect anything"() {
+    const { PassThrough, Readable, Stream, compose, pipeline, promises } = require("node:stream");
+    const [ofMain, webSink, webTransform] = [new PassThrough(), new WritableStream(), new TransformStream()];
+    const listenedTo = ofMain.eventNames();
+    const written = [];
+    const legacy = Object.assign(new Stream(), { writable: true, write: chunk => written.push(chunk) });
+    async function* copy(chunks) {
+      yield* chunks;
+    }
+    await new Thread(async () => {
+      const [source, sink] = [Readable.from(["a"]), new PassThrough()];
+      assert.throws(() => source.pipe(ofMain), ConcurrentAccessError);
+      assert.throws(() => compose(source, ofMain), ConcurrentAccessError);
+      for (const streams of [
+        [source, ofMain],
+        [source, copy, ofMain],
+        [source, ofMain, sink],
+        [ofMain, copy, sink],
+        [source, webSink],
+        [source, webTransform, sink],
+      ]) {
+        assert.throws(() => pipeline(...streams, assert.fail), ConcurrentAccessError);
+        for (const end of [true, false])
+          await assert.rejects(promises.pipeline(streams, { end }), ConcurrentAccessError);
+      }
+      await promises.pipeline(source, new TransformStream(), legacy, { end: false });
+    }).asyncJoin();
+    assert.deepStrictEqual([written, ofMain.eventNames()], [["a"], listenedTo]);
+    assert.strictEqual(await text(ofMain.end("b")), "b");
+  },
+
+  async "pipes to stdout through streams of the main thread"() {
+    const { PassThrough, Readable, Writable, promises } = require("node:stream");
+    class Log extends Writable {
+      write(chunk) {
+        require("node:fs").writeSync(1, chunk);
+        return true;
+      }
+    }
+    const log = new Log();
+    const withOwnEnd = Object.assign(new Log({ autoDestroy: false }), { end: () => withOwnEnd.emit("finish") });
+    const withOwnIterator = Object.assign(new Readable(), {
+      [Symbol.asyncIterator]: () => Readable.from(["f"]).iterator(),
+      destroy() {},
+    });
+    const terminal = new (require("node:tty").WriteStream)(1);
+    for (const use of [
+      () => void Readable.from(["a", "b"]).pipe(log, { end: false }),
+      () => promises.pipeline(Readable.from(["c"]), log, { end: false }),
+      () => promises.pipeline(Readable.from(["d"]), withOwnEnd),
+      () => {
+        const endless = new PassThrough();
+        promises.pipeline(endless, log);
+        endless.write("e");
+      },
+      () => promises.pipeline(withOwnIterator, async chunks => log.write(await text(chunks))),
+      () => void Readable.from(["g"]).pipe(terminal, { end: false }),
+    ])
+      await new Thread(use).asyncJoin();
+  },
+
+  async "pipe() refuses each built-in write() of another thread"() {
+    const { once } = require("node:events");
+    const { Readable } = require("node:stream");
+    const [http, http2] = [require("node:http"), require("node:http2")];
+    const [server, server2] = [http.createServer(), http2.createServer()];
+    const request = http.get({ host: "127.0.0.1", port: await listen(server), agent: false });
+    const [, response] = await once(server, "request");
+    const session = http2.connect("http://127.0.0.1:" + (await listen(server2)));
+    const stream = session.request().resume();
+    const [, response2] = await once(server2, "request");
+    const child = require("node:child_process").spawn(process.execPath, ["--version"], {
+      env: { ...process.env, BUN_BE_BUN: "1" },
+    });
+    const destinations = [request, request.socket, response, stream, response2, child.stdin];
+    refusesOtherThreads(...destinations.map(destination => () => Readable.from(["a"]).pipe(destination)));
+    response.end();
+    response2.end();
+    await Promise.all([request, stream, child].map(emitter => once(emitter, "close")));
+    for (const open of [session, server, server2]) open.close();
+  },
+
   async "node:domain"() {
     await race(() => {
       const domain = require("node:domain");

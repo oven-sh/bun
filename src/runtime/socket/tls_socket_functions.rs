@@ -216,7 +216,7 @@ impl Members<'_> {
             return Ok(JSValue::UNDEFINED);
         };
         match ssl.peer_certificate() {
-            Some(cert) => X509::to_js_object(cert, cx.global()),
+            Some(cert) => Ok(X509::to_js_object(cert, cx.global())),
             None => Ok(JSValue::UNDEFINED),
         }
     }
@@ -227,7 +227,10 @@ impl Members<'_> {
             return Ok(JSValue::UNDEFINED);
         };
         match ffi::us_ssl_get_certificate(ssl) {
-            Some(cert) => X509::to_js_object(boringssl::OwnedX509::retain(cert), cx.global()),
+            Some(cert) => Ok(X509::to_js_object(
+                boringssl::OwnedX509::retain(cert),
+                cx.global(),
+            )),
             None => Ok(JSValue::UNDEFINED),
         }
     }
@@ -283,10 +286,10 @@ impl Members<'_> {
         let abbreviated = if abbreviated.is_undefined() {
             true
         } else {
-            if !abbreviated.is_boolean() {
+            let Some(abbreviated) = abbreviated.get_boolean() else {
                 return Err(global.throw(format_args!("Expected abbreviated to be a boolean")));
-            }
-            abbreviated.to_boolean()
+            };
+            abbreviated
         };
         // SAFETY: an attached socket is open, and `ssl` is last used before JS runs or the socket closes.
         let ssl = unsafe { &mut *ssl_ptr };
@@ -942,14 +945,15 @@ impl<const SSL: bool> NewSocket<SSL> {
             return Ok(());
         }
 
-        if !request_cert.is_boolean() || !reject_unauthorized.is_boolean() {
+        let (Some(request_cert), Some(reject_unauthorized)) = (
+            request_cert.get_boolean(),
+            reject_unauthorized.get_boolean(),
+        ) else {
             return Err(cx.global().throw(format_args!(
                 "Expected requestCert and rejectUnauthorized arguments to be boolean"
             )));
-        }
+        };
 
-        let request_cert = request_cert.to_boolean();
-        let reject_unauthorized = reject_unauthorized.to_boolean();
         let acts_as_server = self.acts_as_tls_server();
         // Keep the enforcement flag in sync with the verify mode this call installs.
         self.update_flags(|f| {

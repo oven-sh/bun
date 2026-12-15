@@ -4,7 +4,7 @@ use super::babel::{
     Attached, CommentId, Declaration, ImportKind, Lines, List, Model, Node, SpecifierKind, Which,
 };
 use super::compare::natural_sort_case_sensitive;
-use super::generator::{Piece, PieceKind, Printer, Prologue};
+use super::generator::{AttributesKeyword, Piece, PieceKind, Printer, Prologue};
 use super::layout::is_unchanged;
 use super::sort::stable_sort_by;
 use bun_lint::regex::Regex;
@@ -685,7 +685,8 @@ pub(super) fn preprocess(
     removed.extend(model.interpreter.iter().map(|it| it.0));
     crate::sort::sort_by_key(&mut removed[..], |span| span.start);
 
-    let printer = Printer::new(model, b"with", end_of_line).generate(Prologue::Included, &nodes);
+    let printer = Printer::new(model, AttributesKeyword::With, end_of_line)
+        .generate(Prologue::Included, &nodes);
     if printer.has_failed {
         return None;
     }

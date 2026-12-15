@@ -17,7 +17,7 @@ use crate::FormatError;
 use crate::ir::element::PrintMode;
 use crate::ir::width::string_width;
 use crate::js::utils::number::format_trimmed_number;
-use crate::options::{IndentStyle, QuoteStyle};
+use crate::options::{IndentStyle, LineEnding, QuoteStyle};
 use crate::text::make_string;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -79,7 +79,7 @@ pub(super) fn write(
     let Frames { frames, line_start } = frames;
     frames.clear();
     line_start.clear();
-    line_start.extend_from_slice(config.line_ending);
+    line_start.extend_from_slice(config.line_ending.as_bytes());
     out.reserve(text.len() + text.len() / 4);
     let mut writer = Writer {
         text,
@@ -140,7 +140,7 @@ pub(super) fn write(
                 }
             } else {
                 if after == After::BlankLine {
-                    writer.out.extend_from_slice(config.line_ending);
+                    writer.out.extend_from_slice(config.line_ending.as_bytes());
                 }
                 writer.new_line();
             }
@@ -224,7 +224,7 @@ pub(super) fn write(
             after: After::Open,
         });
     }
-    writer.out.extend_from_slice(config.line_ending);
+    writer.out.extend_from_slice(config.line_ending.as_bytes());
     match writer.is_too_long {
         true => Err(FormatError::TooLong),
         false => Ok(()),
@@ -261,7 +261,7 @@ impl Writer<'_, '_> {
                     alignment % indent_width.max(1),
                 );
                 if tabs == 0 {
-                    self.out.extend_from_slice(line_ending);
+                    self.out.extend_from_slice(line_ending.as_bytes());
                     self.out.resize(self.out.len() + spaces as usize, b' ');
                     self.column = spaces;
                     return;
@@ -271,7 +271,7 @@ impl Writer<'_, '_> {
                 (b'\t', tabs)
             }
         };
-        let len = line_ending.len() + count as usize;
+        let len = line_ending.as_bytes().len() + count as usize;
         if crate::is_too_long(self.out.len() + len) {
             self.is_too_long = true;
             return;
@@ -368,7 +368,7 @@ impl Writer<'_, '_> {
                 // The line break after a `\` is written like every other one.
                 let has_line_break = (self.out.get(start..))
                     .is_some_and(|quoted| bun_core::strings::contains_char(quoted, b'\n'));
-                if has_line_break && self.config.line_ending != b"\n" {
+                if has_line_break && self.config.line_ending != LineEnding::Lf {
                     let quoted = self.out.split_off(start);
                     crate::range::write_with_line_ending(
                         &quoted,
@@ -381,11 +381,12 @@ impl Writer<'_, '_> {
                 self.out.extend_from_slice(&format_trimmed_number(source))
             }
             Kind::String | Kind::Template
-                if node.width == MUST_BREAK && self.config.line_ending != b"\n" =>
+                if node.width == MUST_BREAK && self.config.line_ending != LineEnding::Lf =>
             {
                 for (index, line) in bun_core::strings::split(source, b"\n").enumerate() {
                     if index > 0 {
-                        self.out.extend_from_slice(self.config.line_ending);
+                        self.out
+                            .extend_from_slice(self.config.line_ending.as_bytes());
                     }
                     self.out.extend_from_slice(line);
                 }

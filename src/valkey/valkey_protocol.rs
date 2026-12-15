@@ -171,13 +171,9 @@ impl<'a> ValkeyReader<'a> {
 
     pub(crate) fn read_boolean(&mut self) -> Result<bool, RedisError> {
         let str = self.read_until_crlf()?;
-        if str.len() != 1 {
-            return Err(RedisError::InvalidBoolean);
-        }
-
-        match str[0] {
-            b't' => Ok(true),
-            b'f' => Ok(false),
+        match str {
+            b"t" => Ok(true),
+            b"f" => Ok(false),
             _ => Err(RedisError::InvalidBoolean),
         }
     }

@@ -266,8 +266,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 ..Default::default()
             }]);
 
-            p.push_scope_for_parse_pass(scope::Kind::FunctionArgs, loc)
-                .expect("unreachable");
+            p.push_scope_for_parse_pass(scope::Kind::FunctionArgs, loc);
             // pop_scope runs before `?` propagates
             let mut fn_or_arrow_data = FnOrArrowDataParse {
                 needs_async_loc: loc,
@@ -544,8 +543,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         p.lexer.next()?;
         let mut name: Option<js_ast::LocRef> = None;
 
-        p.push_scope_for_parse_pass(scope::Kind::ClassName, loc)
-            .expect("unreachable");
+        p.push_scope_for_parse_pass(scope::Kind::ClassName, loc);
 
         // Parse an optional class name
         if p.lexer.token == T::TIdentifier {
@@ -606,8 +604,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         p.lexer.next()?;
         let mut name: Option<js_ast::LocRef> = None;
 
-        p.push_scope_for_parse_pass(scope::Kind::ClassName, loc)
-            .expect("unreachable");
+        p.push_scope_for_parse_pass(scope::Kind::ClassName, loc);
 
         // Parse an optional class name
         if p.lexer.token == T::TIdentifier {
@@ -770,12 +767,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // Is this a binding pattern?
         if p.will_need_binding_pattern() {
             // noop
-        } else if errors.is_none() {
+        } else if let Some(errors) = errors {
+            // In this case, we can't distinguish between the two yet
+            self_errors.merge_into(errors);
+        } else {
             // Is this an expression?
             p.log_expr_errors(&mut self_errors);
-        } else {
-            // In this case, we can't distinguish between the two yet
-            self_errors.merge_into(errors.unwrap());
         }
         let items_list = ExprNodeList::from_arena_slice(&items);
         Ok(p.new_expr(
@@ -856,12 +853,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         if p.will_need_binding_pattern() {
             // Is this a binding pattern?
-        } else if errors.is_none() {
+        } else if let Some(errors) = errors {
+            // In this case, we can't distinguish between the two yet
+            self_errors.merge_into(errors);
+        } else {
             // Is this an expression?
             p.log_expr_errors(&mut self_errors);
-        } else {
-            // In this case, we can't distinguish between the two yet
-            self_errors.merge_into(errors.unwrap());
         }
 
         // BumpVec → Vec via arena slice; see pfx_t_open_bracket.

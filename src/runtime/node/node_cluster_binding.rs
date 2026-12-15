@@ -164,8 +164,7 @@ pub(crate) fn send_helper_primary<'a>(
         if let Some(callback) = callback
             && !ipc_data.close_event_sent.get()
         {
-            let _ = q
-                .callbacks
+            q.callbacks
                 .put(seq, StrongOptional::create(callback.to_js(), global));
         }
         q.seq = seq.wrapping_add(1);
@@ -244,8 +243,7 @@ pub(crate) fn handle_internal_message_primary(
 
     // TODO: investigate if "ack" and "seq" are observable and if they're not, remove them entirely.
     if let Some(p) = message.get(global, "ack")? {
-        if p.is_int32() {
-            let ack = p.as_int32();
+        if let Some(ack) = p.get_int32() {
             let entry = ipc_data.internal_msg_queue.with_mut(|q| {
                 let cb = q.callbacks.get(&ack).and_then(|s| s.get());
                 if q.callbacks.contains_key(&ack) {

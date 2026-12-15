@@ -738,7 +738,7 @@ is collected, make the class [`refCounted`](#refcounted).
 | `structSize`     | with `final: false`: the room for the struct, so that a subclass [can have its own](#extends)                                  |
 | `refCounted`     | the struct is a separate allocation that [can outlive the object](#refcounted)                                                 |
 | `finalize`       | with `refCounted`: call `fn finalize(&self)` when the object is collected                                                      |
-| `thisValue`      | the `JsCell<JsRef>` field of the struct that refers back to the object                                                         |
+| `thisValue`      | the `JsRef` field of the struct that refers back to the object                                                                 |
 | `final`          | `false` lets a class with `extends`, or hand-written C++, subclass `JSName`                                                    |
 | `overridesToJS`  | with `refCounted`: `impl JsClass` is not generated; write it by hand with `js_Name::to_js`                                     |
 | `forBind`        | the receiver of every member is [a function bound to an instance](#forbind)                                                    |

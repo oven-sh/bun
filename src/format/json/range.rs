@@ -5,6 +5,7 @@
 
 use super::parser::{Kind, Node, Tree};
 use super::{Config, Scratch, format_normalized};
+use crate::options::LineEnding;
 use crate::text::BOM;
 use crate::{FormatError, FormatOptions};
 
@@ -160,7 +161,7 @@ pub(super) fn format(
         out.extend_from_slice(original);
         return Ok(());
     }
-    let line_ending = std::mem::replace(&mut config.line_ending, b"\n");
+    let line_ending = std::mem::replace(&mut config.line_ending, LineEnding::Lf);
     if has_bom {
         out.extend_from_slice(BOM);
     }
@@ -211,7 +212,7 @@ pub(super) fn format(
     result.extend_from_slice(&text[end..]);
     for (index, line) in bun_core::strings::split(&result, b"\n").enumerate() {
         if index > 0 {
-            out.extend_from_slice(line_ending);
+            out.extend_from_slice(line_ending.as_bytes());
         }
         out.extend_from_slice(line);
     }

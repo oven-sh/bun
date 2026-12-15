@@ -1242,10 +1242,8 @@ impl VirtualMachine {
         let owned =
             bun_ptr::AliasableBox::new(crate::ScriptExecutionContext::for_graph(id, dom_context));
         let context = owned.as_non_null();
-        bun_core::handle_oom(
-            self.graph_contexts
-                .with_mut(|contexts| contexts.put(id, owned)),
-        );
+        self.graph_contexts
+            .with_mut(|contexts| contexts.put(id, owned));
         GraphContext(context)
     }
 
@@ -1264,9 +1262,7 @@ impl VirtualMachine {
             context.stop(reason)
         };
         self.jobs.cancel_of_context(context.id());
-        if let Some(hooks) = runtime_hooks() {
-            (hooks.cancel_timers)(self, Some(context));
-        }
+        (runtime_hooks().cancel_timers)(self, Some(context));
         result
     }
 
@@ -1530,8 +1526,7 @@ impl VirtualMachine {
         if self.has_queued_work() {
             return true;
         }
-        let timers =
-            runtime_hooks().map_or_else(TimersLeft::default, |hooks| (hooks.timers_left)());
+        let timers = (runtime_hooks().timers_left)();
         timers.armed
             || self.has_handles(timers.holds_loop_ref, refs)
             || self.has_handles_off_the_loop()
@@ -1694,9 +1689,7 @@ impl VirtualMachine {
         // `ZigException` (high tier). Dispatch through `RuntimeHooks` —
         // mirroring `auto_tick`/`ensure_debugger` — so the error is actually
         // emitted to stderr before callers hard-exit.
-        if let Some(hooks) = runtime_hooks() {
-            (hooks.print_exception)(self, result, exception_list);
-        }
+        (runtime_hooks().print_exception)(self, result, exception_list);
     }
 
     /// Looks up (or
@@ -1743,13 +1736,9 @@ impl VirtualMachine {
 
     /// The body lives in `bun_runtime` (it constructs `bun.api.Debugger`), so
     /// dispatch through [`RuntimeHooks::ensure_debugger`] like
-    /// [`reload_entry_point`] does. No-op when hooks aren't installed (pure
-    /// `bun_jsc` unit tests).
-    pub fn ensure_debugger(&self, block_until_connected: bool) -> crate::CrateResult<()> {
-        if let Some(hooks) = runtime_hooks() {
-            (hooks.ensure_debugger)(self, block_until_connected);
-        }
-        Ok(())
+    /// [`reload_entry_point`] does.
+    pub fn ensure_debugger(&self, block_until_connected: bool) {
+        (runtime_hooks().ensure_debugger)(self, block_until_connected);
     }
 
     /// Whether this VM should be destroyed after it exits, even if it is the
@@ -1800,7 +1789,7 @@ impl VirtualMachine {
             return true;
         }
 
-        let hooks = runtime_hooks().expect("RuntimeHooks not installed");
+        let hooks = runtime_hooks();
         if self.is_handling_uncaught_exception.get() {
             if !self.is_main_thread() {
                 // node parity: a throw inside the uncaughtException handler in a
@@ -2145,20 +2134,11 @@ impl VirtualMachine {
         teardown_log!("teardown: stopped");
 
         // ---- B. release ------------------------------------------------------
-        if let Some(hooks) = hooks {
-            (hooks.stop_watches_for_vm_teardown)();
-            // Drop every TimeoutObject/ImmediateObject's heap node, JS pin and
-            // loop ref while runtime state and the JSC heap are alive. The heap itself
-            // stays up: JSC's own RunLoop timers
-            // — GC activity callbacks, sweeper, deferred work — are WTFTimers on
-            // this heap and keep being scheduled until ~VM returns.
-            (hooks.cancel_timers)(self, None);
-            // And unlink every other kind of EventLoopTimer (socket timeouts,
-            // reconnect/lifetime timers, schedulers): their owners stay valid
-            // and find them CANCELLED, but nothing fires again even where the
-            // loop still turns (JSC's timers).
-            (hooks.disarm_all_timers_for_vm_teardown)();
-        }
+        (hooks.stop_watches_for_vm_teardown)();
+        // The timer heap stays up: JSC's own timers are scheduled on it until ~VM returns.
+        (hooks.cancel_timers)(self, None);
+        // The owners of the other timers stay valid and find them CANCELLED.
+        (hooks.disarm_all_timers_for_vm_teardown)();
         self.gc_controller.disabled.set(true);
         crate::web_worker::join_child_workers(&self.child_workers.take());
         // Children have closed their own; now this VM's sqlite connections
@@ -2247,11 +2227,9 @@ impl Drop for VirtualMachine {
         self.auto_killer.clear();
         drop(self.test_isolation_state.at_retirement.take());
         drop(self.rare_data.take());
-        if let Some(hooks) = runtime_hooks() {
-            let state = self.runtime_state.replace(core::ptr::null_mut());
-            // SAFETY: the state that `init_runtime_state` returned, on the thread it ran on.
-            unsafe { (hooks.deinit_runtime_state)(state) };
-        }
+        let state = self.runtime_state.replace(core::ptr::null_mut());
+        // SAFETY: the state that `init_runtime_state` returned, on the thread it ran on.
+        unsafe { (runtime_hooks().deinit_runtime_state)(state) };
     }
 }
 
@@ -2269,11 +2247,8 @@ impl VirtualMachine {
         // Pool jobs parked on something external (a pipe that never becomes
         // readable): their completions then arrive through the wait.
         self.jobs.cancel_all();
-        result = result.and(match hooks {
-            // SAFETY: fn contract.
-            Some(hooks) => unsafe { (hooks.stop_active_handles_for_vm_teardown)(self) },
-            None => self.stop_context_handles(crate::StopReason::VmTeardown),
-        });
+        // SAFETY: fn contract.
+        result = result.and(unsafe { (hooks.stop_active_handles_for_vm_teardown)(self) });
         // The exiting main thread leaves its pipes, consoles and files for the OS to close.
         #[cfg(windows)]
         if matches!(kind, Teardown::Worker) {
@@ -2283,9 +2258,7 @@ impl VirtualMachine {
         if self.rare_data.get().is_some() {
             result = result.and(RareData::close_all_socket_groups(self));
         }
-        if let Some(hooks) = hooks {
-            result = result.and((hooks.stop_dns_for_vm_teardown)());
-        }
+        result = result.and((hooks.stop_dns_for_vm_teardown)());
         result
     }
 
@@ -2359,9 +2332,7 @@ impl bun_event_loop::Taskable for DeadContextStopAgain {
 impl DeadContextStopAgain {
     pub fn run(vm: &VirtualMachine) {
         let _ = vm.dead_context.stop(crate::StopReason::Disposed);
-        if let Some(hooks) = runtime_hooks() {
-            (hooks.cancel_timers)(vm, Some(&vm.dead_context));
-        }
+        (runtime_hooks().cancel_timers)(vm, Some(&vm.dead_context));
     }
 }
 
@@ -2640,8 +2611,7 @@ impl VirtualMachine {
         opts: &uws::SocketContext::BunSocketContextOptions,
         err: &mut uws::create_bun_socket_error_t,
     ) -> Option<bun_boringssl::c::OwnedSslCtx> {
-        let hooks = runtime_hooks().expect("RuntimeHooks not installed");
-        (hooks.ssl_ctx_cache_get_or_create)(self, opts, err)
+        (runtime_hooks().ssl_ctx_cache_get_or_create)(self, opts, err)
     }
 }
 
@@ -2658,23 +2628,20 @@ impl VirtualMachine {
         &self,
         timer: *const bun_event_loop::EventLoopTimer::EventLoopTimer,
     ) {
-        let hooks = runtime_hooks().expect("RuntimeHooks not installed");
         // SAFETY: per fn contract.
-        unsafe { (hooks.timer_insert)(self, timer) }
+        unsafe { (runtime_hooks().timer_insert)(self, timer) }
     }
 
     /// The shortest delay, in milliseconds, a timer armed now can have: 1 while `jest.useFakeTimers()` runs a timer's callback.
     #[inline]
     pub fn timer_min_delay_ms() -> u32 {
-        let hooks = runtime_hooks().expect("RuntimeHooks not installed");
-        (hooks.timer_min_delay_ms)()
+        (runtime_hooks().timer_min_delay_ms)()
     }
 
     /// The clock that an `AbortSignal.timeout()` armed now runs on.
     #[inline]
     pub fn abort_signal_timeout_clock() -> bun_event_loop::EventLoopTimer::Clock {
-        let hooks = runtime_hooks().expect("RuntimeHooks not installed");
-        (hooks.abort_signal_timeout_clock)()
+        (runtime_hooks().abort_signal_timeout_clock)()
     }
 }
 
@@ -2686,11 +2653,8 @@ bun_core::declare_linked! {
 }
 
 #[inline]
-pub fn runtime_hooks() -> Option<&'static RuntimeHooks> {
-    // Link-time-resolved `&'static` Rust-ABI static. Always `Some` —
-    // kept as `Option` so existing call sites (`if let Some(hooks)`) compile
-    // unchanged; the branch folds away.
-    Some(&__BUN_RUNTIME_HOOKS)
+pub fn runtime_hooks() -> &'static RuntimeHooks {
+    &__BUN_RUNTIME_HOOKS
 }
 
 #[allow(improper_ctypes)] // VirtualMachine is opaque to C++; passed as `void*`
@@ -2781,7 +2745,7 @@ impl VirtualMachine {
         let this = bun_core::heap::into_raw_nn(Box::<VirtualMachine>::new_uninit())
             .cast::<VirtualMachine>();
         let handle = crate::VmHandle::new(this.as_ptr());
-        let hooks = runtime_hooks().expect("RuntimeHooks not installed");
+        let hooks = runtime_hooks();
         let (runtime_state, debugger) =
             (hooks.init_runtime_state)(handle.clone(), &mut transpiler, &opts);
         let uws_loop = uws::Loop::get();
@@ -3001,12 +2965,7 @@ impl VirtualMachine {
     /// (needs `Timer::All` for the poll timeout).
     #[inline]
     pub fn auto_tick(&self) {
-        if let Some(hooks) = runtime_hooks() {
-            (hooks.auto_tick)(self);
-        } else {
-            // No high tier (unit tests) — fall back to a non-blocking tick.
-            self.event_loop().tick();
-        }
+        (runtime_hooks().auto_tick)(self);
     }
 
     /// `eventLoop().autoTickActive()` — like [`auto_tick`](Self::auto_tick)
@@ -3017,13 +2976,7 @@ impl VirtualMachine {
     /// `on_before_exit` / `bun_main` still make forward progress.
     #[inline]
     pub fn auto_tick_active(&self) {
-        if let Some(hooks) = runtime_hooks() {
-            (hooks.auto_tick_active)(self);
-        } else {
-            // No high-tier hook (unit tests) — drain JS tasks only so callers
-            // observe forward progress without blocking on the I/O loop.
-            self.event_loop().tick();
-        }
+        (runtime_hooks().auto_tick_active)(self);
     }
 
     /// `reloadEntryPoint(entry_path)` — set `main`, generate the synthetic
@@ -3039,8 +2992,7 @@ impl VirtualMachine {
         self.main_resolved_path.set(bun_core::String::EMPTY);
         self.overridden_main.clear();
 
-        let hooks = runtime_hooks();
-        let _ = self.ensure_debugger(true);
+        self.ensure_debugger(true);
 
         // Node.js `--trace-*` and `--stack-trace-limit` flags need
         // `internal/process/pre_execution` to run before any user code.
@@ -3116,9 +3068,7 @@ impl VirtualMachine {
         }
 
         if !self.transpiler.get().options.disable_transpilation && !self.preload.get().is_empty() {
-            if let Some(hooks) = hooks {
-                return (hooks.load_preloads)(self, AfterPreloads::Main);
-            }
+            return (runtime_hooks().load_preloads)(self, AfterPreloads::Main);
         }
         self.load_main()
     }
@@ -3284,23 +3234,19 @@ pub fn process_fetch_log(
 ) -> JSValue {
     use crate::{BuildMessage, ResolveMessage};
 
-    // Helper: on error, swap in the pending exception value.
-    let take =
-        |r: JsResult<JSValue>| -> JSValue { r.unwrap_or_else(|e| global_this.take_exception(e)) };
-
     // `ResolveMessage::create` takes raw `&[u8]` and stores them verbatim, so
     // we must convert to UTF-8 here.
     let referrer_utf8 = referrer.to_utf8();
 
     let msg_to_js = |msg: bun_ast::Msg| -> JSValue {
-        take(match msg.metadata {
+        match msg.metadata {
             bun_ast::Metadata::Build | bun_ast::Metadata::TypeScript { .. } => {
                 BuildMessage::create(global_this, msg)
             }
             bun_ast::Metadata::Resolve(_) => {
                 ResolveMessage::create(global_this, &msg, referrer_utf8.slice())
             }
-        })
+        }
     };
 
     let msgs = log.msgs.get_mut();
@@ -3314,7 +3260,7 @@ pub fn process_fetch_log(
                 ),
                 ..Default::default()
             };
-            take(BuildMessage::create(global_this, msg))
+            BuildMessage::create(global_this, msg)
         }
 
         1 => {
@@ -3337,10 +3283,12 @@ pub fn process_fetch_log(
                 errors_stack[i] = msg_to_js(msg);
             }
 
-            take(global_this.create_aggregate_error(
-                &errors_stack[..len],
-                format_args!("{len} errors building \"{specifier}\""),
-            ))
+            global_this
+                .create_aggregate_error(
+                    &errors_stack[..len],
+                    format_args!("{len} errors building \"{specifier}\""),
+                )
+                .unwrap_or_else(|e| global_this.take_exception(e))
         }
     }
 }
@@ -3376,7 +3324,8 @@ impl bun_js_printer::OnSourceMapChunk for RuntimeSourceMapHandler<'_> {
             Some(d) if d.mode != crate::debugger::Mode::Connect
         );
         if !wants_inline_source_map {
-            return self.source_mappings.put_mappings(source, chunk.buffer);
+            self.source_mappings.put_mappings(source, chunk.buffer);
+            return Ok(());
         }
         self.append_inline_source_map(chunk, source, output)
     }
@@ -3405,9 +3354,7 @@ impl RuntimeSourceMapHandler<'_> {
         let prefix_len =
             SOURCE_MAP_URL_PREFIX_START.len() + SOURCE_MAPPING_URL.len() + source_url_len;
 
-        self.source_mappings
-            .put_mappings(source, chunk.buffer)
-            .map_err(|_| bun_js_printer::Error::WriteFailed)?;
+        self.source_mappings.put_mappings(source, chunk.buffer);
 
         let encode_len = bun_base64::encode_len(temp_json_buffer.list.as_slice());
         output.grow_if_needed(encode_len + prefix_len + 2)?;
@@ -3417,7 +3364,7 @@ impl RuntimeSourceMapHandler<'_> {
         output.append_assume_capacity(SOURCE_MAPPING_URL);
         // TODO: do we need to %-encode the path?
         output.append_assume_capacity(source.path.text);
-        output.append(b"\n")?;
+        output.append(b"\n");
         Ok(())
     }
 }
@@ -3441,7 +3388,6 @@ pub struct Options {
     pub dns_result_order: u8,
     /// `--print` needs the result from evaluating the main module.
     pub eval: bool,
-    pub graph: Option<&'static bun_standalone_graph::Graph>,
     // Note: debugger
     // configuration is plumbed through `RuntimeHooks::ensure_debugger` (the
     // CLI option struct lives in `bun_cli`, a forward dep). See
@@ -4147,11 +4093,8 @@ impl VirtualMachine {
             bun_core::Output::reset_terminal_all();
         }
 
-        if let Some(hooks) = runtime_hooks() {
-            // The hook walks the VM's cron-job list and detaches each job from
-            // the old global so the new global can re-register them post-reload.
-            (hooks.cron_clear_all_reload)();
-        }
+        // Detaches the jobs from the old global, so that the new one can register them again.
+        (runtime_hooks().cron_clear_all_reload)();
         // `JSGlobalObject::reload` drains microtasks + collects async + clears
         // the JSC module loader registry.
         self.global().reload().expect("Failed to reload");
@@ -4169,9 +4112,7 @@ impl VirtualMachine {
                 CancelHotRunTimers::All
             }
         };
-        if let Some(hooks) = runtime_hooks() {
-            (hooks.end_hot_run_timers)(self, cancel);
-        }
+        (runtime_hooks().end_hot_run_timers)(self, cancel);
         self.hot_reload_counter.update(|n| n + 1);
         // The first load has yet to start.
         if (self.debugger.get()).is_some_and(|it| it.must_block_until_connected.get()) {
@@ -4249,9 +4190,9 @@ impl VirtualMachine {
     /// we route through [`init`] and patch the deltas.
     pub fn init_with_module_graph(
         log: &'static bun_ast::Log,
+        graph: &'static bun_standalone_graph::Graph,
         opts: Options,
     ) -> crate::CrateResult<&'static VirtualMachine> {
-        let graph = opts.graph.expect("init_with_module_graph requires graph");
         let init_opts = InitOptions {
             transform_options: opts.args,
             graph: Some(graph),
@@ -4296,10 +4237,11 @@ impl VirtualMachine {
         log: &'static bun_ast::Log,
         opts: Options,
     ) -> crate::CrateResult<&'static VirtualMachine> {
+        let graph = standalone_module_graph();
         let init_opts = InitOptions {
             transform_options: opts.args,
             cli_args: opts.cli_args,
-            graph: opts.graph,
+            graph,
             env_loader: opts.env_loader,
             smol: opts.smol,
             eval_mode: opts.eval,
@@ -4321,8 +4263,8 @@ impl VirtualMachine {
         vm.hot_reload.set(worker.hot_reload());
         vm.transpiler.with_mut(|t| {
             // Without it `/$bunfs/...` specifiers resolve against the real filesystem.
-            t.resolver.standalone_module_graph = opts.graph.map(|graph| graph as _);
-            if opts.graph.is_none() {
+            t.resolver.standalone_module_graph = graph.map(|graph| graph as _);
+            if graph.is_none() {
                 t.configure_from_tsconfig();
             }
         });
@@ -4463,10 +4405,7 @@ impl VirtualMachine {
         if let Some(blob_id) = specifier.strip_prefix(b"blob:".as_slice()) {
             // `WebCore.ObjectURLRegistry` lives in `bun_runtime`; routed
             // through [`RuntimeHooks::has_blob_url`].
-            let has = runtime_hooks()
-                .map(|h| (h.has_blob_url)(blob_id))
-                .unwrap_or(false);
-            if has {
+            if (runtime_hooks().has_blob_url)(blob_id) {
                 ret.path = specifier;
                 return Ok(());
             }
@@ -4769,7 +4708,7 @@ impl VirtualMachine {
                 global,
                 &msg,
                 source_utf8.slice(),
-            )?));
+            )));
         }
 
         let mut result = ResolveFunctionResult::default();
@@ -4905,7 +4844,7 @@ impl VirtualMachine {
                 global,
                 &msg,
                 source_utf8.slice(),
-            )?));
+            )));
         }
 
         if let Some(query) = query_string {
@@ -4994,12 +4933,10 @@ impl VirtualMachine {
             Bun__Process__resetArgv(self.global());
         }
 
-        let _ = self.ensure_debugger(true);
+        self.ensure_debugger(true);
 
         if !self.transpiler.get().options.disable_transpilation {
-            if let Some(hooks) = runtime_hooks() {
-                return (hooks.load_preloads)(self, AfterPreloads::TestFile);
-            }
+            return (runtime_hooks().load_preloads)(self, AfterPreloads::TestFile);
         }
         self.load_test_file()
     }
@@ -5281,9 +5218,7 @@ impl VirtualMachine {
         // — the scheduler's queue and in-flight work-pool task belong to the
         // outgoing file, and its brief spin-wait is bounded by at most one
         // in-flight `stat()`.
-        if let Some(hooks) = runtime_hooks() {
-            (hooks.cancel_timers)(self, None);
-        }
+        (runtime_hooks().cancel_timers)(self, None);
 
         self.overridden_main.clear();
         self.entry_point_result.value.clear();
@@ -5303,20 +5238,10 @@ impl VirtualMachine {
 
         crate::node_module_module::forget_require_extensions(self);
 
-        let old_global = self.global.get();
         let new_global = JSGlobalObject::create_for_test_isolation(self.global());
         self.global.0.set(new_global);
         VMHolder::set_cached_global_object(Some(new_global));
         self.event_loop.copy_global_from(self);
-        if let Some(rare) = self.rare_data.get() {
-            rare.cleanup_hooks.with_mut(|hooks| {
-                for hook in hooks {
-                    if hook.global_this == old_global {
-                        hook.global_this = new_global;
-                    }
-                }
-            });
-        }
 
         self.undo_process_env_side_effects();
         self.undo_synthetic_allocation_limit();
@@ -5505,9 +5430,9 @@ impl VirtualMachine {
         if was_internal {
             if let Some(exception_) = exception {
                 let mut holder = crate::zig_exception::Holder::init();
-                let zig_exception: &mut ZigException<'_> = holder.zig_exception();
+                let mut zig_exception = holder.zig_exception();
                 exception_.get_stack_trace(global_ref, &mut zig_exception.stack);
-                if zig_exception.stack.frames_len > 0 {
+                if !zig_exception.stack.frames().is_empty() {
                     let _ = Self::print_stack_trace(writer, &zig_exception.stack, allow_ansi_color);
                 }
                 if let Some(list) = exception_list {
@@ -5740,10 +5665,7 @@ impl VirtualMachine {
 
         #[cfg(debug_assertions)]
         {
-            // SAFETY: `source_lines_numbers[0]` is always valid —
-            // `Holder` backs it with a `[i32; SOURCE_LINES_COUNT]`.
-            if !enable_source_code_preview && unsafe { *exception.stack.source_lines_numbers } != -1
-            {
+            if !enable_source_code_preview && exception.stack.source_lines_numbers[0] != -1 {
                 bun_core::Output::panic(format_args!(
                     "Do not collect source code when we don't need to"
                 ));
@@ -5779,13 +5701,8 @@ impl VirtualMachine {
             url.is_empty() || url.eq_ascii(b"[unknown]") || url.starts_with_ascii(b"[source:")
         }
 
-        let mut frames_len = exception.stack.frames_len as usize;
-        // SAFETY: `frames_ptr[..frames_len]` is the caller-owned `Holder`
-        // backing buffer (ZigStackTrace contract).
-        let frames_buf =
-            unsafe { bun_core::ffi::slice_mut(exception.stack.frames_ptr, frames_len) };
-
         if self.hide_bun_stackframes.get() {
+            let frames_buf = exception.stack.frames_mut();
             let mut start_index: Option<usize> = None;
             for (i, frame) in frames_buf.iter().enumerate() {
                 if is_hidden_frame(frame) {
@@ -5801,7 +5718,7 @@ impl VirtualMachine {
             }
             if let Some(k) = start_index {
                 let mut j = k;
-                for i in k..frames_len {
+                for i in k..frames_buf.len() {
                     let frame = &frames_buf[i];
                     if is_hidden_frame(frame) {
                         continue;
@@ -5816,12 +5733,11 @@ impl VirtualMachine {
                     frames_buf.swap(j, i);
                     j += 1;
                 }
-                exception.stack.frames_len = j as u8;
-                frames_len = j;
+                exception.stack.truncate_frames(j as u8);
             }
         }
 
-        let frames = &mut frames_buf[..frames_len];
+        let frames = exception.stack.frames_mut();
         if frames.is_empty() {
             return None;
         }
@@ -5965,55 +5881,37 @@ impl VirtualMachine {
                 exception.collect_source_lines(error_instance, global);
             }
 
+            let top_frame = &mut exception.stack.frames_mut()[top];
             // Direct copy; both sides are `bun_core::Ordinal`.
-            frames[top].position.line = mapping.original.lines;
-            frames[top].position.column = mapping.original.columns;
+            top_frame.position.line = mapping.original.lines;
+            top_frame.position.column = mapping.original.columns;
             exception.remapped = true;
-            frames[top].remapped = true;
+            top_frame.remapped = true;
 
-            let last_line = frames[top].position.line.zero_based().max(0);
+            let last_line = top_frame.position.line.zero_based().max(0);
             if let Some(lines_buf) = bun_core::strings::get_lines_in_text::<
-                { crate::zig_exception::SOURCE_LINES_COUNT },
+                { crate::zig_stack_trace::SOURCE_LINES_COUNT },
             >(code, last_line as u32)
             {
-                let lines = lines_buf.as_slice();
-                const N: usize = crate::zig_exception::SOURCE_LINES_COUNT;
-                // SAFETY: `Holder` backs both arrays with `[_; SOURCE_LINES_COUNT]`.
-                let source_lines =
-                    unsafe { bun_core::ffi::slice_mut(exception.stack.source_lines_ptr, N) };
-                // SAFETY: `Holder` backs `source_lines_numbers` with `[i32; SOURCE_LINES_COUNT]`.
-                let source_line_numbers =
-                    unsafe { bun_core::ffi::slice_mut(exception.stack.source_lines_numbers, N) };
-                for s in source_lines.iter_mut() {
-                    *s = bun_core::StringOrView::EMPTY;
-                }
-                source_line_numbers.fill(0);
-
-                let take = lines.len().min(N);
-                let mut current_line_number = last_line;
-                for (i, line) in lines[..take].iter().enumerate() {
-                    source_lines[i] = bun_core::StringOrView::from_bytes(line);
-                    source_line_numbers[i] = current_line_number;
-                    current_line_number -= 1;
-                }
-                exception.stack.source_lines_len = take as u8;
+                exception.stack.set_source_lines(&lines_buf, last_line);
             }
         } else if shows_first_frame {
             exception.collect_source_lines(error_instance, global);
         }
 
+        let frames = exception.stack.frames_mut();
         if frames.len() > 1 {
-            for i in 0..frames.len() {
+            for (i, frame) in frames.iter_mut().enumerate() {
                 // `remapped`: frames parsed back out of a formatted `error.stack`.
-                if i == top || frames[i].remapped || frames[i].position.is_invalid() {
+                if i == top || frame.remapped || frame.position.is_invalid() {
                     continue;
                 }
                 let resolved = {
-                    let source_url = frames[i].source_url.to_utf8();
+                    let source_url = frame.source_url.to_utf8();
                     self.resolve_source_mapping(
                         source_url.slice(),
-                        frames[i].position.line,
-                        frames[i].position.column,
+                        frame.position.line,
+                        frame.position.column,
                         bun_sourcemap::SourceContentHandling::NoSourceContents,
                     )
                     .map(|lookup| {
@@ -6025,13 +5923,13 @@ impl VirtualMachine {
                 };
                 if let Some((display_url, lookup)) = resolved {
                     if let Some(src) = display_url {
-                        frames[i].source_url = src.into();
+                        frame.source_url = src.into();
                     }
                     let mapping = lookup.mapping;
-                    frames[i].remapped = true;
+                    frame.remapped = true;
                     // Direct copy.
-                    frames[i].position.line = mapping.original.lines;
-                    frames[i].position.column = mapping.original.columns;
+                    frame.position.line = mapping.original.lines;
+                    frame.position.column = mapping.original.columns;
                 }
             }
         }
@@ -6120,12 +6018,11 @@ impl VirtualMachine {
 
         // Declared before the holder, whose source lines borrow it.
         let mut source_code = bun_core::Utf8Bytes::EMPTY;
-        // Note: `Holder` is ~4 KB (32 ZigStackFrames + 6 source lines +
-        // ZigException). It sits next to the large runtime-dispatched body, so
+        // Note: `Holder` is ~2.5 KB. It sits next to the large runtime-dispatched body, so
         // box it to keep the per-level recursion frame small enough for the
         // 16K-deep `bun-inspect.test.ts` Error chain on Windows debug.
         let mut exception_holder = Box::new(crate::zig_exception::Holder::init());
-        let exception = exception_holder.zig_exception();
+        let exception = &mut exception_holder.zig_exception();
 
         let _arena_reset = self.remap_zig_exception(
             exception,
@@ -6226,10 +6123,8 @@ impl VirtualMachine {
         const MAX_LINE_LENGTH_WITH_DIVOT: usize = 512;
         const MAX_LINE_LENGTH: usize = 1024;
 
-        // SAFETY: `source_lines_numbers[..source_lines_len]` is the
-        // caller-owned buffer (see ZigStackTrace contract).
         let line_numbers = exception.stack.source_line_numbers();
-        let max_line: i32 = line_numbers.iter().copied().fold(-1, i32::max);
+        let max_line: i32 = line_numbers.copied().fold(-1, i32::max);
         let max_line_number_pad = count_digits(max_line + 1);
 
         let mut source_lines = exception.stack.source_line_iterator();
@@ -6325,7 +6220,7 @@ impl VirtualMachine {
 
                 let trimmed = source.trimmed_text();
 
-                if top_frame.is_none() || top_frame.unwrap().position.is_invalid() {
+                if top_frame.is_none_or(|frame| frame.position.is_invalid()) {
                     did_print_name = true;
                     let clamped = &trimmed[..trimmed.len().min(MAX_LINE_LENGTH)];
                     let hl = bun_core::fmt::fmt_javascript(
@@ -6753,7 +6648,7 @@ impl VirtualMachine {
             if !frame.position.is_invalid() {
                 let source_url = frame.source_url.to_utf8();
                 let file = crate::ZigStackFrame::relative_source_url(dir, source_url.slice());
-                let _ = write!(
+                write!(
                     writer,
                     "\n::error file={},line={},col={},title=",
                     bun_core::fmt::github_action_property(&file),
@@ -6764,14 +6659,14 @@ impl VirtualMachine {
             }
         }
         if !has_location {
-            let _ = writer.write_all(b"\n::error title=");
+            writer.write_all(b"\n::error title=");
         }
 
         if name.is_empty() || name.eq_ascii(b"Error") {
-            let _ = writer.write_all(b"error");
+            writer.write_all(b"error");
         } else {
             let name_utf8 = name.to_utf8();
-            let _ = write!(
+            write!(
                 writer,
                 "{}",
                 bun_core::fmt::github_action_property(name_utf8.slice())
@@ -6784,27 +6679,27 @@ impl VirtualMachine {
             let mut cursor: u32 = 0;
             if let Some(i) = bun_core::strings::index_of_char(msg, b'\n') {
                 cursor = i + 1;
-                let _ = write!(
+                write!(
                     writer,
                     ": {}::",
                     bun_core::fmt::github_action_property(&msg[..i as usize])
                 );
             } else {
-                let _ = write!(writer, ": {}::", bun_core::fmt::github_action_property(msg));
+                write!(writer, ": {}::", bun_core::fmt::github_action_property(msg));
             }
             // Skip past the next newline.
             if let Some(i) = bun_core::strings::index_of_char(&msg[cursor as usize..], b'\n') {
                 cursor += i + 1;
             }
             if cursor > 0 {
-                let _ = write!(
+                write!(
                     writer,
                     "{}",
                     bun_core::fmt::github_action(&msg[cursor as usize..])
                 );
             }
         } else {
-            let _ = writer.write_all(b"::");
+            writer.write_all(b"::");
         }
 
         if top_frame.is_some() {
@@ -6829,14 +6724,14 @@ impl VirtualMachine {
                     (name_str, loc_str)
                 };
                 if !name_str.is_empty() {
-                    let _ = write!(
+                    write!(
                         writer,
                         "%0A      at {} ({})",
                         bun_core::fmt::github_action(name_str.as_bytes()),
                         bun_core::fmt::github_action(loc_str.as_bytes()),
                     );
                 } else {
-                    let _ = write!(
+                    write!(
                         writer,
                         "%0A      at {}",
                         bun_core::fmt::github_action(loc_str.as_bytes()),
@@ -6845,8 +6740,8 @@ impl VirtualMachine {
             }
         }
 
-        let _ = writer.write_all(b"\n");
-        let _ = writer.flush();
+        writer.write_all(b"\n");
+        writer.flush();
     }
 
     /// Looks up the source-map mapping for `path` at `line:column`.

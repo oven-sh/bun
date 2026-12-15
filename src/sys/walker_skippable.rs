@@ -1,7 +1,6 @@
 use core::ops::Range;
 
 use crate::{self as sys, Dir, Fd, FdExt, dir_iterator};
-use bun_alloc::AllocError;
 use bun_core::slice_as_bytes;
 use bun_paths::{OSPath, OSPathSlice, OSPathSliceZ};
 use bun_wyhash::Wyhash11;
@@ -181,11 +180,7 @@ impl Walker {
 /// `self` must have been opened with `OpenDirOptions{.iterate = true}`.
 /// The order of returned file system entries is undefined.
 /// Walk `self_`, which the caller keeps open for the walker's lifetime.
-pub fn walk(
-    self_: Fd,
-    skip_filenames: &[&OSPathSlice],
-    skip_dirnames: &[&OSPathSlice],
-) -> Result<Walker, AllocError> {
+pub fn walk(self_: Fd, skip_filenames: &[&OSPathSlice], skip_dirnames: &[&OSPathSlice]) -> Walker {
     walk_root(Root::Borrowed(self_), skip_filenames, skip_dirnames)
 }
 
@@ -194,7 +189,7 @@ pub fn walk_owned(
     dir: Dir,
     skip_filenames: &[&OSPathSlice],
     skip_dirnames: &[&OSPathSlice],
-) -> Result<Walker, AllocError> {
+) -> Walker {
     walk_root(Root::Owned(dir), skip_filenames, skip_dirnames)
 }
 
@@ -202,7 +197,7 @@ fn walk_root(
     root: Root,
     skip_filenames: &[&OSPathSlice],
     skip_dirnames: &[&OSPathSlice],
-) -> Result<Walker, AllocError> {
+) -> Walker {
     let name_buffer = OSPath::new();
 
     // An item holds the buffer of its iterator, so moving one is slow.
@@ -228,7 +223,7 @@ fn walk_root(
         dirname_len: 0,
     });
 
-    Ok(Walker {
+    Walker {
         _root: root,
         stack,
         name_buffer,
@@ -237,5 +232,5 @@ fn walk_root(
         skip_filenames: skip_filenames_,
         skip_dirnames: skip_dirnames_,
         resolve_unknown_entry_types: false,
-    })
+    }
 }

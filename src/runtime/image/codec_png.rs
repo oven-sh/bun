@@ -66,8 +66,7 @@ pub(crate) fn encode_indexed(
             max_colors: colors,
             dither,
         },
-    )
-    .map_err(|_| codecs::Error::OutOfMemory)?;
+    );
     let palette = bun_png::Palette {
         colors: q.palette.as_chunks().0,
         has_alpha: q.has_alpha,

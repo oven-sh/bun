@@ -438,6 +438,7 @@ impl<'a> Printer<'a, '_> {
         if matches!(parent.value, Value::Rule(_)) || !self.context.is_original_text {
             return None;
         }
+        let new_line = self.sink.literal_new_line()?;
         let (selectors, values) = Default::default();
         let statement = Statement::new(scope, &selectors, &values);
         let flags = [
@@ -458,7 +459,7 @@ impl<'a> Printer<'a, '_> {
             .fold(0, |flags, &flag| flags << 1 | u32::from(flag));
         Some(
             self.memo
-                .context(flags, statement.at_rule.map_or(b"", |it| it.name)),
+                .context(flags, new_line, statement.at_rule.map_or(b"", |it| it.name)),
         )
     }
 

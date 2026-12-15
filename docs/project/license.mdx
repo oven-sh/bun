@@ -11,7 +11,7 @@ Bun statically links JavaScriptCore (and WebKit), which is LGPL-2 licensed. WebC
 
 > (1) If you statically link against an LGPL'd library, you must also provide your application in an object (not necessarily source) format, so that a user has the opportunity to modify the library and relink the application.
 
-Bun's patched version of WebKit lives at https://github.com/oven-sh/webkit. To relink Bun with changes:
+Bun's patched version of WebKit lives in [`vendor/jsc`](https://github.com/oven-sh/bun/tree/main/vendor/jsc) (for versions of Bun without that directory, in [oven-sh/WebKit](https://github.com/oven-sh/webkit)). To relink Bun with changes:
 
 - Make your changes in `vendor/jsc`
 - `bun run build:local`

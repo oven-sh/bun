@@ -1,9 +1,9 @@
 # bun_icu
 
 The functions of ICU's C API that JavaScriptCore, WTF and Bun's C++ call, for the arguments that they pass, and a part of
-`ubidi.h`. The callers are compiled against ICU4C's headers, and the data package is ICU4C's. Both come with WebKit's build
-(`scripts/build/deps/webkit.ts`). The crate is empty where the system's ICU is used: on macOS, and on Linux with a local
-WebKit without `BUN_ICU_ROOT`.
+`ubidi.h`. The callers are compiled against ICU4C's headers, and the data package is ICU4C's. Both are built with the engine
+(`scripts/build/deps/icu.ts` by default, `deps/webkit.ts` for the other `--webkit` modes). The crate is empty where the
+system's ICU is used: on macOS, and on Linux with `--webkit=local` without `BUN_ICU_ROOT`.
 
 |                    |                                                                                                                  |
 | ------------------ | ---------------------------------------------------------------------------------------------------------------- |

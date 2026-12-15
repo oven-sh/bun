@@ -9,7 +9,7 @@ These are the tests of `bun build --compile --aot` and `bun test --aot`. CI runs
 | `parallel/<topic>/<name>.ts` | A program. Compiled, it must exit and print as it does under `bun <file>`. A program of several files is a folder with a `main.*` | `run-parallel.ts` |
 | `library-sweeps/` | Programs that compile much of Bun's library | `run-parallel.ts --root=test/aot/library-sweeps` |
 | `ir/` | A small source text and the IR that the front end must make of it. See [`ir/README.md`](ir/README.md) | `cargo test` |
-| `engine-tests/`, `from-source/`, `answers/`, `native/` | Tests of one stage of the engine that need Bun's table of built-ins or Bun's front end. The rest of the engine's tests are in WebKit, in `Source/JavaScriptCore/aot/tests`, and its README says how to write one | `testaot`, which `engine/*.test.ts` start |
+| `engine-tests/`, `from-source/`, `answers/`, `native/` | Tests of one stage of the engine that need Bun's table of built-ins or Bun's front end. The rest of the engine's tests are in `vendor/jsc/Source/JavaScriptCore/aot/tests`, and its README says how to write one | `testaot`, which `engine/*.test.ts` start |
 | `*.test.ts`, here and in the topic folders | Everything else: flags, messages, several builds, a server, what the executable holds | `bun test` |
 | `harness/`, `supported.ts` | Helpers for the test files | |
 | `tools/`, `shell/`, `fuzz/`, `perf/`, `other-suites/` | Tools that you start by hand | |
@@ -47,7 +47,7 @@ Pick the cheapest kind that still asks the question.
 | What you want to test | Where it goes |
 | --- | --- |
 | What the front end lowers a construct to | `ir/lower/<construct family>/<name>.ts` |
-| One rule or one rewrite of the engine | An `.ir` file in WebKit's `aot/tests/<stage>/`. `tools/ir-test-from-source.ts` drafts one |
+| One rule or one rewrite of the engine | An `.ir` file in the engine's `aot/tests/<stage>/`. `tools/ir-test-from-source.ts` drafts one |
 | A program that must print what plain Bun prints | `parallel/<topic>/<name>.ts` |
 | The smallest program for something the compiler got wrong | The same, in the folder of its topic or in `parallel/edge-cases/` |
 | Several builds, a server, or a look into the executable | A `<what-it-tests>.test.ts`. The build is what costs, so use one build for many cases |

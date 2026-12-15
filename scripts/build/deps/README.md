@@ -39,7 +39,7 @@ they do hash to: that is the new `sha256`. The build system computes a source
 identity hash from `sha256(commit + patch_contents)` — changing the commit
 invalidates `.ref`, triggers re-fetch, and everything downstream rebuilds.
 
-The prebuilt WebKit has a script for it: after changing `WEBKIT_VERSION`, run
+The prebuilt WebKit has a script for it: after `bun run jsc:import`, run
 `bun run pin-webkit` to write the sha256 of the release's tarballs to
 `webkit.sha256`. A tarball that is not in there is not fetched.
 

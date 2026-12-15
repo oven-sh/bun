@@ -57,3 +57,11 @@ bun run jsc:export <clone> <branch>     # a branch in the clone: that version pl
 ```
 
 If the fork has merged upstream since, name that commit with `jsc:import --upstream=<commit>`. An export after a `jsc:merge` lacks what upstream changed outside of this directory, so merge the same commit in the fork.
+
+If you worked in the fork:
+
+- **A clone at `vendor/WebKit`** is left alone, and no build reads it by default. To build it, run `BUN_WEBKIT_PATH=vendor/WebKit bun run build:local`.
+- **`$BUN_WEBKIT_PATH` in your shell's profile** makes `build:local` and `jsc:build` compile that clone, without your edits here. The AoT tests and tools read and write that clone too. Unset it.
+- **An unmerged branch** moves here with `bun run jsc:apply <clone> origin/main..<branch>`.
+- **A preview build** still works with `bun bd --webkit-version=<tag>`.
+- **The prebuilt** lacks what was changed only here. Once Bun depends on such a change, `--webkit=prebuilt` needs a `jsc:export`, a new release of the fork, then `jsc:import` and `pin-webkit`.

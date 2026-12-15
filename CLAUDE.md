@@ -21,7 +21,7 @@ Tip: Bun is already installed and in $PATH. The `bd` subcommand is a package.jso
 bun bd test foo.test.ts                    # debug build + quiet debug logs
 bun run build test foo.test.ts             # debug build
 bun run build:release -p 'Bun.version'     # release build
-bun run build:local run script.ts          # debug build with local WebKit
+bun run build:local run script.ts          # debug build that always compiles JSC ($BUN_WEBKIT_PATH or vendor/jsc)
 ```
 
 When exec args are present, build output is suppressed unless the build fails — you see only the binary's output. Build flags (e.g. `--asan=off`) go before the exec args; see `scripts/build.ts` header for the full arg routing rules.
@@ -146,7 +146,7 @@ The Rust side is a Cargo workspace of ~200 crates rooted at `Cargo.toml`. The ke
 - `src/css/` - CSS parser and processor
 - `src/dns/` - `getaddrinfo` types, and the resolver behind `dns.resolve*()`: `client/` is a crate of its own without I/O, `os.rs` is what it runs on
 - `src/http/` - HTTP client
-- `src/icu/` - the part of ICU's C API that JavaScriptCore, WTF and Bun call, and a part of `ubidi.h` (not on macOS); the headers and the data come with WebKit
+- `src/icu/` - the part of ICU's C API that JavaScriptCore, WTF and Bun call, and a part of `ubidi.h` (not on macOS); the headers and the data come with the engine (by default, `scripts/build/deps/icu.ts`)
 - `src/tar/`, `src/zip/` - the two archive formats without I/O; `src/archive/` packs and extracts with them
 - `src/zstd/` - zstd (`decoder/` and `encoder/` are crates of their own)
 - `src/sql/` - SQL database integrations (Postgres, MySQL, SQLite)

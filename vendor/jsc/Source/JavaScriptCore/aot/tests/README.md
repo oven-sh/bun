@@ -26,7 +26,7 @@ Every stage of the compiler reads and prints text, so a bug gets a test at the s
 
 ## Build
 
-In Bun, with a WebKit checkout at `$BUN_WEBKIT_PATH` or `vendor/WebKit`:
+In Bun, from `vendor/jsc` or a WebKit checkout at `$BUN_WEBKIT_PATH`:
 
 ```
 bun run build:local --target=engine-test-programs

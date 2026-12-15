@@ -29,7 +29,7 @@ brew install automake ccache cmake coreutils gnu-sed go icu4c libiconv libtool p
 ```
 
 ```bash Ubuntu/Debian
-sudo apt install curl wget lsb-release software-properties-common cmake git golang libtool pkg-config ruby-full xz-utils
+sudo apt install curl wget lsb-release software-properties-common cmake git golang libtool pkg-config python3 ruby-full xz-utils
 ```
 
 ```bash Arch
@@ -37,11 +37,11 @@ sudo pacman -S base-devel cmake git go libiconv libtool make pkg-config python r
 ```
 
 ```bash Fedora
-sudo dnf install clang23 llvm23 lld23 cmake git golang libtool pkg-config ruby libatomic-static libstdc++-static sed unzip which libicu-devel
+sudo dnf install clang23 llvm23 lld23 cmake git golang libtool pkg-config python3 ruby perl libatomic-static libstdc++-static sed unzip which libicu-devel
 ```
 
 ```bash openSUSE Tumbleweed
-sudo zypper install go cmake automake git icu rustup
+sudo zypper install go cmake automake git icu rustup python3 ruby perl
 ```
 
 </CodeGroup>
@@ -276,9 +276,11 @@ A build downloads the compiled engine if one has been published for these source
 
 `bun run jsc:test` runs JavaScriptCore's own tests, and `bun run jsc:merge` merges upstream WebKit. See [`vendor/jsc/README.md`](https://github.com/oven-sh/bun/blob/main/vendor/jsc/README.md).
 
+The default build needs `python3` in your `PATH`. Compiling the engine also needs `ruby` and `perl` (with its `bigint` module).
+
 ### Building with the system's ICU, or another checkout
 
-`bun run build:local` compiles JSC in the same build graph as Bun itself (no separate CMake build), so one command builds both, and on subsequent runs only what a changed WebKit source affects is rebuilt. JSC's code generators need `ruby`, `python3` and `perl` in your `PATH` (on Fedora, also the package `perl(Math::BigInt)`). To compile a full clone of WebKit (such as `vendor/WebKit`) in place of `vendor/jsc`, set `BUN_WEBKIT_PATH` to it. `bun run build:local --target=jsc` builds the `jsc` shell at `./build/debug-local/jsc`.
+`bun run build:local` always compiles the engine. On Linux it needs ICU's development package (`libicu-dev` or `libicu-devel`). To compile a full clone of WebKit in place of `vendor/jsc`, set `BUN_WEBKIT_PATH` to it. Without that, the build ignores a clone at `vendor/WebKit`. `bun run build:local --target=jsc` builds the `jsc` shell at `./build/debug-local/jsc`.
 
 The build output goes to `./build/debug-local` (instead of `./build/debug`), so you'll need to update a couple of places:
 

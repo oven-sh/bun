@@ -2,7 +2,7 @@
 
 use core::cell::Cell;
 
-use bun_jsc::{JSGlobalObject, JSValue, JsResult, ProtectedJSValue};
+use bun_jsc::{JSGlobalObject, JSValue, ProtectedJSValue};
 use bun_core::Timespec;
 use bun_ptr::CellExt as _;
 
@@ -40,7 +40,7 @@ impl Collection {
         buntest: &BunTest,
         new_scope: ScopeId,
         callback: Option<JSValue>,
-    ) -> JsResult<()> {
+    ) {
         let _g = group::begin();
 
         if let Some(cb) = callback {
@@ -57,7 +57,6 @@ impl Collection {
             };
             buntest.collection.current_scope_callback_queue.with_taken(|queue| queue.push(queued));
         }
-        Ok(())
     }
 
     fn run_one_completed(buntest: &BunTest, data: &RefDataValue) {
@@ -95,11 +94,12 @@ impl Collection {
         })
     }
 
+    #[must_use]
     pub(crate) fn step(
         buntest: &BunTestPtr,
         global_this: &JSGlobalObject,
         data: &RefDataValue,
-    ) -> JsResult<StepResult> {
+    ) -> StepResult {
         let _g = group::begin();
 
         if !matches!(data, RefDataValue::Start) {
@@ -107,7 +107,7 @@ impl Collection {
         }
 
         let Some(first) = Self::take_next_callback(buntest) else {
-            return Ok(StepResult::Complete);
+            return StepResult::Complete;
         };
 
         group::log(format_args!(
@@ -133,7 +133,7 @@ impl Collection {
             buntest.add_result(cfg_data);
         }
 
-        Ok(StepResult::Waiting { timeout: Timespec::EPOCH })
+        StepResult::Waiting { timeout: Timespec::EPOCH }
     }
 
     pub(crate) fn handle_uncaught_exception(

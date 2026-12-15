@@ -505,9 +505,9 @@ pub fn index_equal_any(in_: &[&[u8]], target: &[u8]) -> Option<usize> {
     None
 }
 
-pub fn repeating_alloc(count: usize, char: u8) -> Result<Box<[u8]>, AllocError> {
+pub fn repeating_alloc(count: usize, char: u8) -> Box<[u8]> {
     // allocator param dropped (global mimalloc).
-    Ok(vec![char; count].into_boxed_slice())
+    vec![char; count].into_boxed_slice()
 }
 
 pub fn index_of_char_neg(self_: &[u8], char: u8) -> i32 {
@@ -731,14 +731,6 @@ impl<'a> Iterator for RSplitIterator<'a> {
         };
         Some(&self.buffer[start..end])
     }
-}
-
-pub fn cat(first: &[u8], second: &[u8]) -> Result<Box<[u8]>, AllocError> {
-    // allocator param dropped (global mimalloc).
-    let mut out = Vec::with_capacity(first.len() + second.len());
-    out.extend_from_slice(first);
-    out.extend_from_slice(second);
-    Ok(out.into_boxed_slice())
 }
 
 // 31 character string or a slice

@@ -1,4 +1,3 @@
-use bun_alloc::AllocError;
 use bun_paths::{OSPath, OSPathSlice, Path};
 use bun_sys::{self as sys, Dir, E, EntryKind, Fd, walker_skippable, walker_skippable::Walker};
 
@@ -14,8 +13,8 @@ impl FileCopier {
         src_path: OSPath,
         dest_subpath: OSPath,
         skip_dirnames: &[&OSPathSlice],
-    ) -> Result<FileCopier, AllocError> {
-        Ok(FileCopier {
+    ) -> FileCopier {
+        FileCopier {
             src_path,
             dest_subpath,
             walker: {
@@ -24,11 +23,11 @@ impl FileCopier {
                     // bun.default_allocator → deleted (global mimalloc)
                     &[],
                     skip_dirnames,
-                )?;
+                );
                 w.resolve_unknown_entry_types = true;
                 w
             },
-        })
+        }
     }
 
     // `Walker` owns its resources and drops automatically, so no explicit

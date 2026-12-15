@@ -319,7 +319,7 @@ impl PackageManager {
         if cwd.len() + "/node_modules/.bin".len() >= bun_paths::MAX_PATH_BYTES {
             return Err(crate::Error::Sys(bun_errno::SystemErrno::ENAMETOOLONG));
         }
-        self.configure_env_for_scripts()?;
+        self.configure_env_for_scripts();
 
         let mut script_env = self.env().map.clone_with_allocator()?;
 
@@ -329,13 +329,13 @@ impl PackageManager {
 
         let mut path = EnvPath::init_capacity(
             original_path.len() + 1 + b"node_modules/.bin".len() + cwd.len() + 1,
-        )?;
+        );
 
         // An untrusted package can link a `node` or `sh` into a shared `.bin`, so that directory is
         // searched last.
-        let mut env_path = EnvPath::init_capacity(original_path.len())?;
+        let mut env_path = EnvPath::init_capacity(original_path.len());
         if list.is_dependency {
-            append_path_without_ancestor_bins(&mut env_path, &original_path, cwd)?;
+            append_path_without_ancestor_bins(&mut env_path, &original_path, cwd);
         }
         crate::bin::link_conflicting_bins(
             &self.lockfile,
@@ -349,19 +349,19 @@ impl PackageManager {
         for (depth, dir) in bun_paths::ancestors(cwd).enumerate() {
             if depth > 0 && !strings::contains(dir, store_entry) {
                 if let Some(inherited) = inherited_path.take() {
-                    path.append(inherited)?;
+                    path.append(inherited);
                 }
             }
 
-            path.append(&Path::from_parts(&[dir, b"node_modules/.bin"]))?;
+            path.append(&Path::from_parts(&[dir, b"node_modules/.bin"]));
         }
 
         match inherited_path {
-            Some(inherited) => path.append(inherited)?,
+            Some(inherited) => path.append(inherited),
             None if list.is_dependency => {}
-            None => path.append(original_path.as_slice())?,
+            None => path.append(original_path.as_slice()),
         }
-        script_env.put(b"PATH", path.slice())?;
+        script_env.put(b"PATH", path.slice());
 
         put_npm_package_env(&mut script_env, cwd, &list.package_name)?;
 
@@ -434,8 +434,8 @@ fn put_npm_package_env(
         .retain(|key, _| !key.starts_with(b"npm_package_") && !key.starts_with(b"npm_lifecycle_"));
 
     let package_json_path = Path::join(&[package_dir, b"package.json"]);
-    script_env.put(b"npm_package_json", package_json_path.as_bytes())?;
-    script_env.put(b"npm_package_name", package_name)?;
+    script_env.put(b"npm_package_json", package_json_path.as_bytes());
+    script_env.put(b"npm_package_name", package_name);
 
     let Ok(json_buf) = Syscall::File::read_from(Syscall::Fd::cwd(), package_json_path.as_bytes())
     else {
@@ -457,7 +457,7 @@ fn put_npm_package_env(
     for (variable, property) in own {
         if let Some(value) = parsed.root.get(property) {
             if let Some(value) = value.as_utf8_string_literal() {
-                script_env.put(variable, value)?;
+                script_env.put(variable, value);
             }
         }
     }
@@ -465,25 +465,25 @@ fn put_npm_package_env(
         return Ok(());
     };
 
-    config.try_for_each_property(|key, _, value| match value.as_utf8_string_literal() {
-        Some(value) if !key.is_empty() && !value.is_empty() => {
-            script_env.put(&strings::concat(&[b"npm_package_config_", key]), value)
+    config.for_each_property(|key, _, value| {
+        if let Some(value) = value.as_utf8_string_literal()
+            && !key.is_empty()
+            && !value.is_empty()
+        {
+            script_env.put(&strings::concat(&[b"npm_package_config_", key]), value);
         }
-        _ => Ok(()),
-    })?;
+    });
     Ok(())
 }
 
 /// Rewrites the `node_modules/.bin` entries of `PATH` to their real paths. A script's `cwd` is a
 /// real path too, so `append_path_without_ancestor_bins` can then compare the two.
-pub(crate) fn resolve_bin_dirs_in_path(
-    env: &mut bun_dotenv::Loader,
-) -> Result<(), bun_alloc::AllocError> {
+pub(crate) fn resolve_bin_dirs_in_path(env: &mut bun_dotenv::Loader) {
     let bin = bun_paths::path_literal!("/node_modules/.bin").as_bytes();
     // On Windows, an entry may be written with either `\` or `/`.
     let spellings: [&[u8]; 2] = [bin, b"/node_modules/.bin"];
     let Some(inherited) = env.get(b"PATH") else {
-        return Ok(());
+        return;
     };
     let mut real_dir = bun_paths::path_buffer_pool::get();
     let mut path: Vec<u8> = Vec::with_capacity(inherited.len());
@@ -507,11 +507,7 @@ pub(crate) fn resolve_bin_dirs_in_path(
 }
 
 /// Without the `node_modules/.bin` of `cwd` and its ancestors that a `bun run` above put in front.
-fn append_path_without_ancestor_bins(
-    path: &mut EnvPath,
-    inherited: &[u8],
-    cwd: &[u8],
-) -> Result<(), bun_alloc::AllocError> {
+fn append_path_without_ancestor_bins(path: &mut EnvPath, inherited: &[u8], cwd: &[u8]) {
     let bin = bun_paths::path_literal!("/node_modules/.bin").as_bytes();
     for entry in strings::split(inherited, &[bun_paths::DELIMITER]) {
         let is_ancestor_bin = bun_paths::without_trailing_sep(entry)
@@ -521,10 +517,9 @@ fn append_path_without_ancestor_bins(
                     .is_some_and(|rest| rest.first().is_none_or(|&c| c == bun_paths::SEP))
             });
         if !is_ancestor_bin {
-            path.append(entry)?;
+            path.append(entry);
         }
     }
-    Ok(())
 }
 
 fn add_package_to_set(

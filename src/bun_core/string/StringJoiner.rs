@@ -3,7 +3,6 @@
 //! length, so the join-time output buffer can be sized exactly once.
 
 use crate::strings;
-use bun_alloc::AllocError;
 
 // Node and duplicated-string allocations use the global allocator (mimalloc);
 // there is no per-joiner allocator field.
@@ -97,10 +96,10 @@ impl<'a> StringJoiner<'a> {
     }
 
     /// This deinits the string joiner on success, the new string is owned by the caller.
-    pub fn done(&mut self) -> Result<Box<[u8]>, AllocError> {
+    pub fn done(&mut self) -> Box<[u8]> {
         if self.nodes.is_empty() {
             debug_assert!(self.len == 0);
-            return Ok(Box::default());
+            return Box::default();
         }
         let len = self.len;
 
@@ -110,7 +109,7 @@ impl<'a> StringJoiner<'a> {
         let mut out = Vec::<u8>::with_capacity(len);
         self.move_to(&mut out);
         debug_assert_eq!(out.len(), len);
-        Ok(out.into_boxed_slice())
+        out.into_boxed_slice()
     }
 
     /// For a caller that has reserved the room by itself.
@@ -123,13 +122,13 @@ impl<'a> StringJoiner<'a> {
     }
 
     /// Same as `.done`, but appends extra slice `end`
-    pub fn done_with_end(&mut self, end: &[u8]) -> Result<Box<[u8]>, AllocError> {
+    pub fn done_with_end(&mut self, end: &[u8]) -> Box<[u8]> {
         if self.nodes.is_empty() {
             debug_assert!(self.len == 0);
             if !end.is_empty() {
-                return Ok(Box::from(end));
+                return Box::from(end);
             }
-            return Ok(Box::default());
+            return Box::default();
         }
         let len = self.len;
         self.len = 0;
@@ -140,7 +139,7 @@ impl<'a> StringJoiner<'a> {
         }
         debug_assert_eq!(out.len(), len);
         out.extend_from_slice(end);
-        Ok(out.into_boxed_slice())
+        out.into_boxed_slice()
     }
 
     pub fn last_byte(&self) -> u8 {
@@ -188,7 +187,7 @@ mod tests {
         j.push_cloned(&cloned_src);
         drop(cloned_src);
         assert_eq!(j.len, "borrowed static ownedcloned".len());
-        assert_eq!(&*j.done().unwrap(), b"borrowed static ownedcloned");
+        assert_eq!(&*j.done(), b"borrowed static ownedcloned");
         assert_eq!(j.len, 0);
     }
 
@@ -201,16 +200,16 @@ mod tests {
         j.push_cloned(b"");
         assert_eq!(j.len, 0);
         assert_eq!(j.node_slices().count(), 0);
-        assert_eq!(&*j.done().unwrap(), b"");
+        assert_eq!(&*j.done(), b"");
     }
 
     #[test]
     fn done_with_end_appends_suffix() {
         let mut j = StringJoiner::default();
-        assert_eq!(&*j.done_with_end(b"").unwrap(), b"");
-        assert_eq!(&*j.done_with_end(b"suffix").unwrap(), b"suffix");
+        assert_eq!(&*j.done_with_end(b""), b"");
+        assert_eq!(&*j.done_with_end(b"suffix"), b"suffix");
         j.push(b"body");
-        assert_eq!(&*j.done_with_end(b"!\n").unwrap(), b"body!\n");
+        assert_eq!(&*j.done_with_end(b"!\n"), b"body!\n");
     }
 
     #[test]
@@ -232,12 +231,12 @@ mod tests {
         j.push(b"no newline");
         j.ensure_newline_at_end();
         j.ensure_newline_at_end();
-        assert_eq!(&*j.done().unwrap(), b"no newline\n");
+        assert_eq!(&*j.done(), b"no newline\n");
 
         let mut j = StringJoiner::default();
         j.push(b"has newline\n");
         j.ensure_newline_at_end();
-        assert_eq!(&*j.done().unwrap(), b"has newline\n");
+        assert_eq!(&*j.done(), b"has newline\n");
     }
 
     #[test]

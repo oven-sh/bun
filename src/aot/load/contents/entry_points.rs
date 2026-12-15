@@ -621,6 +621,7 @@ fn may_mention(code: &dyn CodeView<'_>, file: FileId) -> bool {
         || !names.guessed_arms.is_empty()
         || !names.names_for_held_require.is_empty()
         || !names.followed_names.is_empty()
+        || !names.followed_patterns.is_empty()
         || !names.under_parameters.is_empty()
 }
 
@@ -840,14 +841,24 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
                 let followed = contents.names.followed_names.iter();
                 let arms =
                     arms.chain(followed.map(|&it| (it, NameSource::Computed, Naming::Guess)));
-                mentions.extend(arms.map(|((name, requires), source, naming)| Mention {
+                let text = |atom| code.atoms().bytes(atom).to_vec();
+                let arms = arms.map(|((name, requires), source, naming)| {
+                    ((text(name), None), requires, source, naming)
+                });
+                let patterns = contents.names.followed_patterns.iter();
+                let patterns = patterns.map(|&(start, end, requires)| {
+                    let name = (text(start), Some(text(end)));
+                    (name, requires, NameSource::Computed, Naming::Guess)
+                });
+                let named = arms.chain(patterns);
+                mentions.extend(named.map(|(name, requires, source, naming)| Mention {
                     named: Named::ByName(Question {
                         file_name: code.file_name(file).to_vec(),
                         read_as: match requires {
                             true => ReadAs::Require,
                             false => ReadAs::Import,
                         },
-                        names: vec![(code.atoms().bytes(name).to_vec(), None)],
+                        names: vec![name],
                         source,
                     }),
                     because: FoundBecause::WrittenInArm,
@@ -1428,6 +1439,11 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
 
     fn answer(&self, finders: &FileFinders<'_>, question: &Question) -> Vec<NamedFile> {
         let from_here = || finders.from_working_directory();
+        let is_allowed = |path: &[u8]| {
+            let mut names = question.names.iter();
+            question.source != NameSource::Computed
+                || names.all(|(name, _)| may_load_computed(&question.file_name, name, path))
+        };
         let found = match (question.read_as, &question.names[..]) {
             (ReadAs::EntryPoint, names) => {
                 let file_name = &question.file_name;
@@ -1477,14 +1493,11 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
                 let names: Vec<_> = names.iter().map(borrow_name).collect();
                 let directory = self.input.host.directory_of(&question.file_name);
                 let found = self.look_from(&directory, &names).into_iter();
+                let found = found.filter(|path| is_allowed(path));
                 return found.map(NamedFile::at).collect();
             }
         };
-        let found = found.filter(|path| {
-            let mut names = question.names.iter();
-            let is_allowed = |name: &[u8]| may_load_computed(&question.file_name, name, path);
-            question.source != NameSource::Computed || names.all(|(name, _)| is_allowed(name))
-        });
+        let found = found.filter(|path| is_allowed(path));
         found.into_iter().map(NamedFile::at).collect()
     }
 

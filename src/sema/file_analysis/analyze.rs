@@ -204,6 +204,7 @@ fn create_analysis<'s>(
         reading_functions: scan.reading_functions,
         own_folder_arguments: scan.own_folder_arguments,
         known_load_names: scan.known_load_names,
+        known_load_patterns: scan.known_load_patterns,
         own_url_arguments: scan.own_url_arguments,
         exported_file_changers: scan.exported_file_changers,
         other_file_queries: scan.other_file_queries,

@@ -4657,6 +4657,63 @@ fn finds_known_load_names() {
     }
 }
 
+const KNOWN_LOAD_PATTERNS: &[(&str, &str, &[(&str, &str)])] = &[
+    (
+        "a.cjs",
+        "const path = require('node:path'); let file; if (process.argv[3]) file = path.resolve(process.cwd(), process.argv[2]); else file = path.resolve(__dirname, 'formatters', `${process.argv[2]}.js`); require(file);",
+        &[("./formatters/", ".js")],
+    ),
+    (
+        "a.mjs",
+        "import path from 'node:path'; import { pathToFileURL } from 'node:url'; let file; try { file = import.meta.resolve(process.argv[2]); } catch { file = path.join(import.meta.dirname, 'p', process.argv[2]); } await import(pathToFileURL(file));",
+        &[("./p/", "")],
+    ),
+    (
+        "a.cjs",
+        "const path = require('node:path'); require(process.argv[3] ?? path.join(__dirname, 'p', process.argv[2]));",
+        &[("./p/", "")],
+    ),
+    (
+        "a.cjs",
+        "const path = require('node:path'); const name = process.argv[2]; require(process.argv[3] ?? path.join(__dirname, 'p', `${name}.js`));",
+        &[("./p/", ".js")],
+    ),
+    (
+        "a.cjs",
+        "const path = require('node:path'); function load(name) { let file; if (name.includes('/')) file = path.resolve(process.cwd(), name); else file = path.resolve(__dirname, 'p', name + '.js'); return require(file); } load(process.argv[2]);",
+        &[("./p/", ".js")],
+    ),
+    (
+        "a.cjs",
+        "const path = require('node:path'); let file = path.join(__dirname, 'p', process.argv[2]); if (process.argv[3]) file = process.argv[3]; require(file);",
+        &[],
+    ),
+    (
+        "a.cjs",
+        "const path = require('node:path'); require(path.join(__dirname, 'p', process.argv[2]));",
+        &[],
+    ),
+    (
+        "a.cjs",
+        "const path = require('node:path'); let file; file = path.join(process.argv[2], 'p', process.argv[3]); require(file);",
+        &[],
+    ),
+];
+
+#[test]
+fn finds_known_load_patterns() {
+    for &(name, text, patterns) in KNOWN_LOAD_PATTERNS {
+        with_workspace(|w| {
+            let s = &w.analyze(&Source::new(name, text), &w.fold_inputs(&TARGET));
+            let text_of = |atom| s.workspace.text(atom);
+            let known = s.analysis.known_load_patterns.iter();
+            let described: Vec<(&str, &str)> =
+                known.map(|it| (text_of(it.1), text_of(it.2))).collect();
+            assert_eq!(described, patterns, "{text}");
+        });
+    }
+}
+
 const CALLER_RELATIVE_READS: &[(&str, &[&str], &[&str])] = &[
     (
         "import { readFileSync } from 'node:fs'; export function read(base) { return readFileSync(new URL('./data.txt', base)); }",

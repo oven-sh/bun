@@ -918,6 +918,7 @@ pub(super) struct ScannedCalls {
     pub(super) own_folder_arguments: Vec<(ExprId, Option<ExprId>)>,
     pub(super) path_queries: Vec<ExprId>,
     pub(super) known_load_names: Vec<(ExprId, Atom)>,
+    pub(super) known_load_patterns: Vec<(ExprId, Atom, Atom)>,
     pub(super) own_url_arguments: Vec<OwnUrlArgument>,
     pub(super) exported_file_changers: Vec<ExportedFileChanger>,
     pub(super) other_file_queries: Vec<(Atom, Atom)>,
@@ -964,6 +965,7 @@ pub(super) fn scan_calls(inputs: &ScanInputs<'_, '_>, sites: &mut Vec<ImportSite
     let mut operands_that_may_change = Vec::new();
     let mut walked_lists = Vec::new();
     let mut known_load_names = Vec::new();
+    let mut known_load_patterns = Vec::new();
     let mut followed_loads = Vec::new();
     let mut has_unknown_load = false;
     let names_of_file = alternatives.written_names.of_same_file();
@@ -1193,8 +1195,13 @@ pub(super) fn scan_calls(inputs: &ScanInputs<'_, '_>, sites: &mut Vec<ImportSite
             if loads && is_partly_unknown && !argument.is_none() && !finds_only_sites {
                 has_unknown_load = true;
                 let texts = texts_of_file.get_or_insert_with(create_texts);
-                let names = texts.find_known_load_names(argument);
-                known_load_names.extend(names.into_iter().map(|name| (argument, name)));
+                let known = texts.find_known_load_names(argument);
+                known_load_names.extend(known.names.into_iter().map(|name| (argument, name)));
+                if site.specifier == ImportSpecifier::Unknown {
+                    let patterns = known.patterns.into_iter();
+                    known_load_patterns
+                        .extend(patterns.map(|(prefix, suffix)| (argument, prefix, suffix)));
+                }
             } else if loads && alternatives.paths_from_own_directory.last() == Some(&argument) {
                 followed_loads.push(argument);
             }
@@ -1204,8 +1211,8 @@ pub(super) fn scan_calls(inputs: &ScanInputs<'_, '_>, sites: &mut Vec<ImportSite
     // Another load may be given the same path.
     for &argument in followed_loads.iter().filter(|_| has_unknown_load) {
         let texts = texts_of_file.get_or_insert_with(create_texts);
-        let names = texts.find_known_load_names(argument);
-        known_load_names.extend(names.into_iter().map(|name| (argument, name)));
+        let known = texts.find_known_load_names(argument);
+        known_load_names.extend(known.names.into_iter().map(|name| (argument, name)));
     }
     // A file object that nothing writes is read: its size, a slice of it or a `Response` made of it need the file.
     let is_used = |path: &ExprId| {
@@ -1343,6 +1350,7 @@ pub(super) fn scan_calls(inputs: &ScanInputs<'_, '_>, sites: &mut Vec<ImportSite
     path_listings.shared_sort_unstable();
     path_listings.dedup();
     known_load_names.sort_by_number(|it| it.0);
+    known_load_patterns.sort_by_number(|it| it.0);
     ScannedCalls {
         alternatives: alternatives.found,
         paths_from_own_directory: alternatives.paths_from_own_directory,
@@ -1366,6 +1374,7 @@ pub(super) fn scan_calls(inputs: &ScanInputs<'_, '_>, sites: &mut Vec<ImportSite
         reading_functions,
         own_folder_arguments,
         known_load_names,
+        known_load_patterns,
         own_url_arguments,
         exported_file_changers,
         other_file_queries: alternatives.other_file_queries.take(),

@@ -65,6 +65,7 @@ pub(crate) fn collect_import_sites<'s>(
         reading_functions: slice_in(&calls.reading_functions, arena),
         own_folder_arguments: slice_in(&calls.own_folder_arguments, arena),
         known_load_names: slice_in(&calls.known_load_names, arena),
+        known_load_patterns: slice_in(&calls.known_load_patterns, arena),
         own_url_arguments: slice_in(&calls.own_url_arguments, arena),
         exported_file_changers: slice_in(&calls.exported_file_changers, arena),
         other_file_queries: slice_in(&calls.other_file_queries, arena),

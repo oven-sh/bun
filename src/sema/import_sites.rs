@@ -275,6 +275,7 @@ pub(crate) struct ImportScan<'s> {
     /// What leads to the file's own folder and is passed to a function, as in `find(__dirname)`, each with the function, or is handed on otherwise, as in `{ cwd: __dirname }`. Not the operand of a read that is known, the text that such a read gives, or what a started process is passed.
     pub own_folder_arguments: &'s [(ExprId, Option<ExprId>)],
     pub known_load_names: &'s [(ExprId, Atom)],
+    pub known_load_patterns: &'s [(ExprId, Atom, Atom)],
     pub own_url_arguments: &'s [OwnUrlArgument],
     pub exported_file_changers: &'s [ExportedFileChanger],
     pub other_file_queries: &'s [(Atom, Atom)],

@@ -84,6 +84,8 @@ pub(crate) struct NamedLoads {
     pub sought_from_unknown_folders: Vec<(Atom, bool)>,
     pub written_arms_of_unknown_names: Vec<(Atom, bool)>,
     pub followed_names: Vec<(Atom, bool)>,
+    /// How a path below the file's own folder starts and ends that a load may be given.
+    pub followed_patterns: Vec<(Atom, Atom, bool)>,
     pub guessed_arms: Vec<Atom>,
     pub names_for_held_require: Vec<Atom>,
     pub files_missing_at_build_at: Vec<u32>,
@@ -1194,6 +1196,8 @@ impl ContentsScan<'_, '_> {
         let known = analysis.known_load_names_at(name);
         let known = known.filter(|it| !arms.contains(it));
         (names.followed_names).extend(known.map(|name| (name, requires)));
+        let patterns = analysis.known_load_patterns_at(site.specifier_node);
+        (names.followed_patterns).extend(patterns.map(|(start, end)| (start, end, requires)));
         let arms = arms.iter().copied();
         (names.written_arms_of_unknown_names).extend(arms.map(|arm| (arm, requires)));
     }

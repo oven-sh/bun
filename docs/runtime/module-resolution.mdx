@@ -108,6 +108,9 @@ In Bun's JavaScript runtime, both ES modules and CommonJS modules can use `requi
 | ----------- | ---------------- | ----------------------------------------------------------------------- |
 | ES Module   | Module Namespace | Module Namespace                                                        |
 | CommonJS    | module.exports   | `default` is `module.exports`, keys of module.exports are named exports |
+| Data file   | The parsed value | `default` is the parsed value, its top-level keys are named exports     |
+
+A data file (JSON, JSONC, JSON5, TOML, YAML) has one value. `require("./config.json")` and `import config from "./config.json"` return the same object, whichever runs first, as in Node.js.
 
 ### Using `require()`
 

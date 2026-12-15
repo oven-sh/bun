@@ -470,6 +470,15 @@ inBothModes("it is found to be shared", flags => {
       list.push(2); // shared
       thread.join();
       console.log(list.length === 2);`,
+    "what an untracked bound function hands to the Symbol.hasInstance of its target": `
+      let found;
+      class Target { static [Symbol.hasInstance](value) { found = value; } }
+      const list = [];
+      Function.prototype[Symbol.hasInstance].call(${unknown("Target.bind()")}, list);
+      const thread = new Thread(() => void found.push(1));
+      list.push(2); // shared
+      thread.join();
+      console.log(list.length === 2);`,
     "what a thread throws while it has jobs left": `
       process.on("uncaughtException", list => list.push(1));
       new Thread(() => {

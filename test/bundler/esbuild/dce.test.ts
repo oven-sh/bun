@@ -3963,6 +3963,7 @@ describe("bundler", () => {
     "{ var f = g }",
     "{ function f(x) { g(x) } }",
     `eval ("f = g")`,
+    `@eval("f = g, it => it") class A {}`,
   ].flatMap(code => [`# ${code};`, `${code}; #`]);
   itBundled("dce/NoSideEffectsCommentOnReplacedFunction", {
     files: {
@@ -3977,6 +3978,21 @@ describe("bundler", () => {
     format: "cjs",
     run: { stdout: replacementsOfF.map((_, i) => i).join("\n") },
   });
+  for (const [name, code, define] of [
+    ["PostIncrement", "f++", {}],
+    ["PostDecrement", "f--", {}],
+    ["PreIncrement", "++f", {}],
+    ["PreDecrement", "--f", {}],
+    ["Define", "X = g", { X: "f" }],
+    ["DotDefine", "a.b = g", { "a.b": "f" }],
+    ["DefinedEval", `run("f = g")`, { run: "eval" }],
+  ] as const) {
+    itBundled(`dce/NoSideEffectsCommentOnFunctionReplacedBy${name}`, {
+      files: { "/entry.js": `/* @__NO_SIDE_EFFECTS__ */ function f() {} ${code}; f("kept"); last();` },
+      define,
+      onAfterBundle: api => api.expectFile("/out.js").toContain(`f("kept")`),
+    });
+  }
   for (const bundling of [true, false]) {
     itBundled(`dce/NoSideEffectsCommentOnReassignedFunction${bundling ? "" : "NoBundle"}`, {
       files: {

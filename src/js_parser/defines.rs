@@ -183,6 +183,15 @@ impl Define {
         identifiers.chain(dots)
     }
 
+    /// The values that are a single name
+    pub(crate) fn aliased_names(&self) -> impl Iterator<Item = &[u8]> {
+        let dots = self.dots.values().flatten().map(|dot| &dot.data);
+        (self.identifiers.values().chain(dots)).filter_map(|data| match &data.expr {
+            Some(DefineExpr::Parts(parts)) if let [name] = &**parts => Some(&**name),
+            _ => None,
+        })
+    }
+
     /// Replaces what `key` was defined as, but a known global stays free of side effects.
     pub fn insert(&mut self, key: &[&[u8]], mut data: DefineData) {
         let tail = match *key {

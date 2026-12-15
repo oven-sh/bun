@@ -168,6 +168,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 }
 
                 T::TOpenParen => {
+                    p.note_call_of(&expr);
                     let args = p.parse_call_args()?;
                     expr = p.new_expr(
                         E::Call {

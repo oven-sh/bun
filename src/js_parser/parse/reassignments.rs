@@ -5,6 +5,7 @@ use bun_ast::symbol::{self, Symbol, follow_symbols};
 use bun_ast::{Expr, ExprData};
 use bun_collections::HashMap;
 
+use crate::defines::Define;
 use crate::p::P;
 
 #[derive(Default)]
@@ -16,19 +17,21 @@ pub(crate) struct Reassignments<'a> {
 
 impl Reassignments<'_> {
     /// `symbols` are hoisted already.
-    pub(crate) fn unmark_annotated_functions(self, symbols: &mut [Symbol]) {
+    pub(crate) fn unmark_annotated_functions(self, symbols: &mut [Symbol], define: &Define) {
         if !self.has_annotated_function {
             return;
         }
         let mut names = HashMap::<&[u8], ()>::default();
-        for name in self.names {
+        // With "--define X=f", "X = g" assigns to "f"
+        for name in self.names.into_iter().chain(define.aliased_names()) {
             names.insert(name, ());
         }
+        let may_call_eval = self.calls_eval || names.contains_key(&b"eval".as_slice());
         for index in 0..symbols.len() {
             let symbol = &mut symbols[index];
             if symbol.call_can_be_unwrapped_if_unused()
                 && symbol.kind != symbol::Kind::Constant
-                && (self.calls_eval || names.contains_key(&symbol.original_name))
+                && (may_call_eval || names.contains_key(&symbol.original_name))
             {
                 symbol.set_call_can_be_unwrapped_if_unused(false);
             }

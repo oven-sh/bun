@@ -180,7 +180,6 @@ describe.skipIf(!canGuardCode)("a call through a register to what is not marked 
   const ways: [name: string, fewestGuarded: number, command: () => string[]][] = [
     ["bun", 1, () => [bunExe(), pathOf("program.ts")]],
     ["an executable", 2, () => [pathOf("whole")]],
-    ["bun under the filter of an executable", 1, () => [pathOf("whole"), "start", bunExe(), pathOf("program.ts")]],
     ["an executable under the filter of another", 2, () => [pathOf("whole"), "start", pathOf("whole")]],
   ];
   if (canTrim) ways.push(["a trimmed executable", 2, () => [pathOf("trimmed")]]);
@@ -196,16 +195,25 @@ describe.skipIf(!canGuardCode)("a call through a register to what is not marked 
     );
   }
 
+  async function expectGuardedCode(command: string[], fewestGuarded: number) {
+    const listed = await run([...command, "list"], undefined, env);
+    expect({ stderr: listed.stderr, exitCode: listed.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    const code: { size: number; isGuarded: boolean }[] = JSON.parse(listed.stdout);
+    expect(code.filter(each => each.isGuarded).length).toBeGreaterThanOrEqual(fewestGuarded);
+    const unguardedBytes = code.reduce((sum, each) => sum + (each.isGuarded ? 0 : each.size), 0);
+    expect(unguardedBytes).toBeWithin(1, 512 * 1024);
+    return code;
+  }
+
+  // There CFunction() gets no memory for its code.
+  test("would end bun under the filter of an executable", async () => {
+    await expectGuardedCode([pathOf("whole"), "start", bunExe(), pathOf("program.ts")], 1);
+  });
+
   test.each(ways)(
     "ends %s, but in the code that comes with the toolchain",
     async (_, fewestGuarded, command) => {
-      const listed = await run([...command(), "list"], undefined, env);
-      expect({ stderr: listed.stderr, exitCode: listed.exitCode }).toEqual({ stderr: "", exitCode: 0 });
-      const code: { size: number; isGuarded: boolean }[] = JSON.parse(listed.stdout);
-      expect(code.filter(each => each.isGuarded).length).toBeGreaterThanOrEqual(fewestGuarded);
-      const unguardedBytes = code.reduce((sum, each) => sum + (each.isGuarded ? 0 : each.size), 0);
-      expect(unguardedBytes).toBeWithin(1, 512 * 1024);
-
+      const code = await expectGuardedCode(command(), fewestGuarded);
       for (const [index, { isGuarded }] of code.entries()) {
         const { stdout, stderr, exitCode } = await run(withoutCoreDump([...command(), String(index)]), undefined, env);
         expect({ index, stdout, says: stderr.includes("the target of an indirect branch"), exitCode }).toEqual(

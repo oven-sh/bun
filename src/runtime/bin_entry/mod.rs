@@ -207,7 +207,7 @@ pub(crate) unsafe extern "C" fn main(argc: c_int, argv: *const CStrRef<'static>)
     // After stdio::init (fd 0 is open even if we were exec'd with it closed), before any thread.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     pregrow_fd_table();
-    // After stdio::init: it may open a file and print.
+    // After stdio::init: it may open a file.
     #[cfg(bun_marks_branch_targets)]
     branch_targets::guard_own_code();
 

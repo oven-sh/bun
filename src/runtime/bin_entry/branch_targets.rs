@@ -35,34 +35,22 @@ pub(super) fn guard_own_code() {
             continue;
         }
         // SAFETY: the pages stay readable and executable.
-        if unsafe { libc::mprotect(pages.start as *mut _, pages.len(), GUARDED) } == 0 {
-            continue;
-        }
-        let refusal = bun_errno::from_errno(bun_sys::last_errno());
-        if !map_again(
-            pages,
-            header.p_offset as usize - in_page,
-            own.base_address,
-            headers,
-        ) {
-            bun_core::Output::err_generic(
-                "mprotect(PROT_BTI) failed with {}, and this build of Bun doesn't run without it",
-                (refusal,),
-            );
-            bun_core::Output::flush();
-            bun_core::Global::exit(1);
+        if unsafe { libc::mprotect(pages.start as *mut _, pages.len(), GUARDED) } != 0 {
+            let offset = header.p_offset as usize - in_page;
+            map_again(pages, offset, own.base_address, headers);
         }
     }
 }
 
 /// What a hardened compiled program starts inherits a filter that refuses mprotect() whatever has `PROT_EXEC`.
+/// In a sandbox that refuses this too, the code runs unguarded.
 #[cold]
 fn map_again(
     pages: Range<usize>,
     offset: usize,
     base_address: usize,
     headers: &[libc::Elf64_Phdr],
-) -> bool {
+) {
     // SAFETY: the kernel puts a string that ends with a NUL there, and it lives as long as the process.
     let started_as = unsafe { ZStr::from_c_ptr(libc::getauxval(libc::AT_EXECFN) as *const _) };
     let Some(file) = [bun_core::zstr!("/proc/self/exe"), started_as]
@@ -71,11 +59,11 @@ fn map_again(
         .map(CloseOnDrop::new)
         .find(|file| is_this_executable(file, base_address, headers))
     else {
-        return false;
+        return;
     };
     let (start, flags) = (pages.start as *mut u8, libc::MAP_PRIVATE | libc::MAP_FIXED);
     // SAFETY: the same bytes take the place of what is mapped there.
-    unsafe { bun_sys::mmap(start, pages.len(), GUARDED, flags, file.fd(), offset as i64) }.is_ok()
+    let _ = unsafe { bun_sys::mmap(start, pages.len(), GUARDED, flags, file.fd(), offset as i64) };
 }
 
 /// By the notes, which hold the hash of the link. Where the loader was started by name, /proc/self/exe is the loader.

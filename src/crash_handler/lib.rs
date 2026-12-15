@@ -28,9 +28,6 @@
 #[path = "CPUFeatures.rs"]
 pub mod cpu_features;
 
-#[path = "handle_oom.rs"]
-pub mod handle_oom;
-
 pub mod error;
 pub use error::{Error, Result};
 

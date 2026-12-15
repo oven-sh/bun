@@ -703,7 +703,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 // run the renamer. For external-facing things the renamer will avoid
                 // collisions automatically so this isn't important for correctness.
                 // PERF: strings::cat heap-allocates — could allocate into p.arena.
-                let prefixed = strings::cat(b"_", name_text);
+                let prefixed = strings::append(b"_", name_text);
                 let prefixed: &'a [u8] = p.arena.alloc_slice_copy(&prefixed);
                 arg_ref = p.new_symbol(SymbolKind::Hoisted, prefixed);
                 VecExt::append(&mut p.current_scope.generated, arg_ref);

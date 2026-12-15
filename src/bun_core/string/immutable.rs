@@ -733,14 +733,6 @@ impl<'a> Iterator for RSplitIterator<'a> {
     }
 }
 
-pub fn cat(first: &[u8], second: &[u8]) -> Box<[u8]> {
-    // allocator param dropped (global mimalloc).
-    let mut out = Vec::with_capacity(first.len() + second.len());
-    out.extend_from_slice(first);
-    out.extend_from_slice(second);
-    out.into_boxed_slice()
-}
-
 // 31 character string or a slice
 //
 // PERF NOTE: `buf` is `MaybeUninit`. Zeroing `[0; 31]` on every call showed up as

@@ -771,7 +771,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             for (k, v) in macros.iter() {
                 let mut inner = MacroImportReplacementMap::default();
                 for (ik, iv) in v.iter() {
-                    inner.put(ik, iv.clone()).unwrap_or_oom();
+                    inner.put(ik, iv.clone());
                 }
                 macro_remap.push((k.clone(), inner));
             }

@@ -681,7 +681,7 @@ impl Request {
                             && is_canonical_target(&req_url)
                         {
                             self.url.set(BunString::clone_latin1(url));
-                            return Ok(());
+                            return;
                         }
 
                         let href = bun_url::href_from_string(&StringView::from_bytes(url));

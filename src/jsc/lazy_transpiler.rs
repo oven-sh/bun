@@ -139,9 +139,7 @@ impl LazyTranspiler {
     fn load_env(&self, deferred: &Deferred, skips_files: bool) -> bool {
         // SAFETY: nothing below reaches the loader but through `env`.
         let env = unsafe { self.env_mut() };
-        if env.load_process().is_err() {
-            return false;
-        }
+        env.load_process();
         let disables_transpiler = env.get(b"BUN_DISABLE_TRANSPILER") == Some(b"1".as_slice());
         if disables_transpiler
             && !bun_removable_features::is_removed(bun_removable_features::Feature::FileResolution)
@@ -196,7 +194,7 @@ impl LazyTranspiler {
         let given = self.transform_options().loaders.as_ref();
         let target = bun_ast::Target::Bun;
         let loaders = bun_bundler::options::loaders_from_transform_options(given, target);
-        look(&loaders.unwrap_or_default())
+        look(&loaders)
     }
 
     #[inline]

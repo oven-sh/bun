@@ -677,6 +677,8 @@ fn build_store(
             && root_folder.is_some_and(|placed| !dep_id.is_in(placed))
     };
 
+    let mut ctx_buf: Vec<u8> = Vec::new();
+
     let mut peer_dep_ids: Vec<DependencyID> = Vec::new();
 
     let mut first_named = FirstNamed::default();
@@ -778,7 +780,7 @@ fn build_store(
                         }
 
                         let peer_names = peer_name_idx.keys();
-                        let mut hasher = Wyhash11::init(0);
+                        ctx_buf.clear();
                         let mut it = leaks.iterator::<true, true>();
                         while let Some(bit) = it.next() {
                             let peer_name_hash = peer_names[bit];
@@ -813,10 +815,10 @@ fn build_store(
                             // `resolutions[peer_dep_id]`, which is position-
                             // independent, so two positions that both leave
                             // the name unresolved expand identically.
-                            hasher.update(bun_core::bytes_of(&peer_name_hash));
-                            hasher.update(bun_core::bytes_of(&resolved));
+                            ctx_buf.extend_from_slice(bun_core::bytes_of(&peer_name_hash));
+                            ctx_buf.extend_from_slice(bun_core::bytes_of(&resolved));
                         }
-                        break 'ctx hasher.final_();
+                        break 'ctx Wyhash11::hash(0, &ctx_buf);
                     }
                 };
 

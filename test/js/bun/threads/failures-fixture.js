@@ -201,7 +201,7 @@ const scenarios = {
   },
   "an earlier thread computes": () =>
     joinInOrder(() => {
-      for (const end = performance.now() + aWhile; performance.now() < end; );
+      for (const end = performance.now() + aWhile; performance.now() < end;);
     }),
   "an earlier thread is in a timed wait": () => joinInOrder(pause),
   "an earlier thread has a timer": () => joinInOrder(() => void setTimeout(() => {}, aWhile)),

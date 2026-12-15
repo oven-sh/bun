@@ -87,7 +87,10 @@ function increment(service: Service) {
 function inContexts(store: string, wrap = (sandbox: object) => sandbox) {
   const sandboxes = Array.from({ length: 60 }, () => new Sandbox());
   const contexts: any[] = sandboxes.map(sandbox =>
-    vm.runInNewContext(`var level; ({ global: this, read: () => level, store: () => ${store} })`, wrap(opaque(sandbox))),
+    vm.runInNewContext(
+      `var level; ({ global: this, read: () => level, store: () => ${store} })`,
+      wrap(opaque(sandbox)),
+    ),
   );
   let sum = 0;
   for (const sandbox of sandboxes) sum += sandbox.level * 2;
@@ -97,7 +100,7 @@ function inContexts(store: string, wrap = (sandbox: object) => sandbox) {
     contexts.length,
     round => {
       // On one core, the thread that has slept more takes over when the stop ends.
-      for (const end = performance.now() + 0.5; performance.now() < end; );
+      for (const end = performance.now() + 0.5; performance.now() < end;);
       contexts[round].store();
     },
     round => {

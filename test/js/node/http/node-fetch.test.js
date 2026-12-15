@@ -1027,16 +1027,19 @@ describe("node-fetch applies the TLS options of the agent", () => {
   });
 });
 
-test.each([true, false, 1, "gzip"])("node-fetch does not compress the request's body because of { compress: %p }", async compress => {
-  using server = Bun.serve({
-    port: 0,
-    async fetch(req) {
-      return Response.json({ encoding: req.headers.get("content-encoding"), body: await req.text() });
-    },
-  });
-  const body = JSON.stringify({ chat_id: 7, text: "hello" });
-  for (const impl of [fetch, fetch2]) {
-    const response = await impl(server.url.href, { method: "POST", body, compress });
-    expect(await response.json()).toEqual({ encoding: null, body });
-  }
-});
+test.each([true, false, 1, "gzip"])(
+  "node-fetch does not compress the request's body because of { compress: %p }",
+  async compress => {
+    using server = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        return Response.json({ encoding: req.headers.get("content-encoding"), body: await req.text() });
+      },
+    });
+    const body = JSON.stringify({ chat_id: 7, text: "hello" });
+    for (const impl of [fetch, fetch2]) {
+      const response = await impl(server.url.href, { method: "POST", body, compress });
+      expect(await response.json()).toEqual({ encoding: null, body });
+    }
+  },
+);

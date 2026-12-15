@@ -242,7 +242,8 @@ async function fetch(
     if (tls !== undefined) init = require("internal/shared").withMembers(init, { tls });
   }
   // In node-fetch, "compress" is about the response. In native fetch(), it compresses the request's body.
-  if ((init as any)?.compress !== undefined) init = require("internal/shared").withMembers(init!, { compress: undefined });
+  if ((init as any)?.compress !== undefined)
+    init = require("internal/shared").withMembers(init!, { compress: undefined });
   init = withWebBody(init, webStreamFromOldStyleStream);
   let response;
   try {

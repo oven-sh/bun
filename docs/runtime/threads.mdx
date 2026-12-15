@@ -262,6 +262,8 @@ That lasts until the thread synchronizes: it awaits, returns to the event loop, 
 
 A `while (regex.exec(text))` loop that assumes `lastIndex` starts at 0 can start at another thread's position. Set `lastIndex = 0` before the loop.
 
+`RegExp.$1`, `RegExp.lastMatch` and the other legacy static properties are separate for each thread. Read them before the next `await`, which can [continue on another thread](#promises).
+
 ### Stack trace settings
 
 Many packages save `Error.stackTraceLimit` or `Error.prepareStackTrace`, replace it for one call and restore it. That is safe on any number of threads at once, as long as the code doesn't await or block between replacing and restoring. If it does, the temporary value can stay for good, on every thread.

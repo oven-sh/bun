@@ -2006,6 +2006,7 @@
     "aot/a-trimmed-executable-keeps-what-its-own-build-asks-for.test.ts",
     "aot/a-broken-file-beside-a-worker-stops-no-build.test.ts",
     "aot/a-page-under-another-name-fails-its-own-test-file-alone.test.ts",
-    "aot/addons-without-a-temporary-folder.test.ts"
+    "aot/addons-without-a-temporary-folder.test.ts",
+    "aot/a-folder-of-the-executable-leads-to-the-main-file-of-its-package-json.test.ts"
   ]
 }

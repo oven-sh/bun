@@ -16,6 +16,10 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
+  "aot/a-folder-of-the-executable-leads-to-the-main-file-of-its-package-json.test.ts": {
+    "default": 60000,
+    "asan": 240000
+  },
   "aot/addons-without-a-temporary-folder.test.ts": {
     "default": 60000,
     "asan": 240000

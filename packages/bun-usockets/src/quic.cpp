@@ -15,6 +15,7 @@
 #include <openssl/x509v3.h>
 
 #include <errno.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #ifndef _WIN32
@@ -1280,10 +1281,10 @@ DEF_CB(on_stream_writable, void (*cb)(us_quic_stream_t *))
 DEF_CB(on_stream_close, void (*cb)(us_quic_stream_t *))
 #undef DEF_CB
 
-int us_quic_stream_write(us_quic_stream_t *s, const char *data, unsigned int len) {
+int us_quic_stream_write(us_quic_stream_t *s, const char *data, size_t len) {
     if (!s->stream) return -1;
-    ssize_t w = lsquic_stream_write(s->stream, data, len);
-    if (w >= 0 && (unsigned int) w < len) lsquic_stream_wantwrite(s->stream, 1);
+    ssize_t w = lsquic_stream_write(s->stream, data, len < INT_MAX ? len : INT_MAX);
+    if (w >= 0 && (size_t) w < len) lsquic_stream_wantwrite(s->stream, 1);
     /* lsquic_stream_write only buffers; without a flush the connection isn't
      * marked tickable and small writes sit until an unrelated alarm fires.
      * flush() schedules the buffered bytes for the next process_conns — it

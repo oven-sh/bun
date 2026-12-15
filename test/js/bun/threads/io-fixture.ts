@@ -72,6 +72,48 @@ const scenarios: Record<string, () => unknown> = {
     return { lost: lost(), open: range(256).filter(isOpen) };
   },
 
+  "dropped writers of a thread that never yields"() {
+    const large = Buffer.alloc(100_000, "y").toString();
+    const endings: Record<string, (writer: Bun.FileSink) => string> = {
+      flushed: writer => (writer.flush(), "x"),
+      overflowed: writer => (writer.write(large), "x" + large),
+    };
+    function job(name: string) {
+      const writer = Bun.file(name).writer();
+      writer.write("x");
+      return endings[name.split(".")[0]](writer);
+    }
+    function inodeOf(fd: number) {
+      try {
+        return fs.fstatSync(fd).ino;
+      } catch {}
+    }
+    return onThread(() => {
+      const names = Object.keys(endings).flatMap(ending => range(10).map(i => `${ending}.${i}`));
+      const contents = names.map(job);
+      Bun.gc(true);
+      // A finalizer leaves close() to the thread pool.
+      let open = names;
+      for (const end = performance.now() + 3000; open.length && performance.now() < end;) {
+        const inodes = range(256).map(inodeOf);
+        open = open.filter(name => inodes.includes(fs.statSync(name).ino));
+      }
+      return { lost: names.filter((name, i) => fs.readFileSync(name, "utf8") !== contents[i]), open };
+    });
+  },
+
+  async "dropped writers of a pipe"() {
+    Bun.spawnSync(["mkfifo", "pipe"]);
+    const fd = fs.openSync("pipe", fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+    await onThread(() => {
+      range(10).forEach(i => Bun.file("pipe").writer().write(String(i)));
+      Bun.gc(true);
+      return new Promise(setImmediate);
+    });
+    const buffer = Buffer.alloc(64);
+    return buffer.toString("latin1", 0, fs.readSync(fd, buffer));
+  },
+
   async "console state"() {
     console.count("c");
     console.time("t");

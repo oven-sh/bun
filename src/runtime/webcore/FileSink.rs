@@ -252,6 +252,8 @@ impl WriteHandler for FileSink {
                     }
                 }
             }
+        } else {
+            self.did_drain();
         }
 
         // if we are not done yet and has pending data we just wait so we do not runPending twice
@@ -499,10 +501,18 @@ impl FileSink {
     #[inline(never)]
     pub(crate) fn on_auto_flush_with_threads(self: RefPtr<Self>) -> bool {
         let is_registered = !self.end_unneeded_auto_flush() && self.on_auto_flush();
-        if !self.writer.has_pending_data() && self.is_kept_until_flushed.take() {
-            self.keep_alive_ref.set(None);
+        if !self.writer.has_pending_data() {
+            self.did_drain();
         }
         is_registered
+    }
+
+    /// Not left to the auto-flush, which never runs on a thread that only blocks.
+    fn did_drain(&self) {
+        if self.is_kept_until_flushed.get() {
+            self.is_kept_until_flushed.set(false);
+            self.keep_alive_ref.set(None);
+        }
     }
 
     fn keep_alive_until_eof(&self) {
@@ -801,6 +811,7 @@ impl FileSink {
         // 'beforeExit' listener then re-emits 'beforeExit').
         if had_buffered_data && !self.writer.has_pending_data() {
             self.update_ref(false);
+            self.did_drain();
         }
         let flushed = match rc {
             WriteResult::Done(written)

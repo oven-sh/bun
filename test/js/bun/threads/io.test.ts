@@ -119,6 +119,15 @@ describe.concurrent.each(["interpreted", "compiled"])("I/O on threads, %s", mode
   test("a writer that another thread collects is flushed, then closed", () =>
     expectResult("dropped writers", { lost: [], open: [] }));
 
+  // On Windows a write that is in flight keeps its writer until the event loop runs.
+  test.skipIf(isWindows)("a drained writer is closed when it is collected on a thread that never yields", () =>
+    expectResult("dropped writers of a thread that never yields", { lost: [], open: [] }),
+  );
+
+  test.skipIf(isWindows)("collected writers of a pipe are flushed in order", () =>
+    expectResult("dropped writers of a pipe", "0123456789"),
+  );
+
   test("an error in the handler of a thread's server does not end the process", async () => {
     expect(await run("error in the handler of a thread's server")).toEqual({
       ...success([500, "still serving"]),

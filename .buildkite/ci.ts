@@ -1716,7 +1716,10 @@ function getEngineCheckSteps(platforms: Platform[], options: PipelineOptions): C
       const offer = getEngineStep(name, "offer", args);
       const agents = developerMachines[`${os}-${arch}`];
       if (agents === undefined || profile !== "debug") return [offer];
-      return [offer, { ...getEngineStep(name, "take", `${offer.key} ${profile}`), agents, depends_on: [offer.key] }];
+      // A Mac's toolchain is in its guest, where scripts/darwin-ci/hooks/command.ts runs what names the test runner.
+      const inGuest = os === "darwin" ? " # in the guest, like runner.node.ts" : "";
+      const take = getEngineStep(name, "take", `${offer.key} ${profile}${inGuest}`);
+      return [offer, { ...take, agents, depends_on: [offer.key] }];
     }),
     {
       key: "engine-check-report",

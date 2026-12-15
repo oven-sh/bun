@@ -64,11 +64,7 @@ impl<T> PriorityQueue<T> {
 }
 impl<T: Copy> PriorityQueue<T> {
     /// Push and sift-up.
-    pub fn add(
-        &mut self,
-        elem: T,
-        ctx: &impl PriorityCompare<T>,
-    ) -> Result<(), bun_alloc::AllocError> {
+    pub fn add(&mut self, elem: T, ctx: &impl PriorityCompare<T>) {
         self.items.push(elem);
         let mut child = self.items.len() - 1;
         while child > 0 {
@@ -80,7 +76,6 @@ impl<T: Copy> PriorityQueue<T> {
                 break;
             }
         }
-        Ok(())
     }
     /// Pop min, sift-down; `None` when empty.
     pub fn remove_or_null(&mut self, ctx: &impl PriorityCompare<T>) -> Option<T> {

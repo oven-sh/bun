@@ -1697,8 +1697,8 @@ impl<'s> Checker<'_, 's> {
         if !self.unions_awaited.is_empty() {
             p.note_unions_awaited(&mut self.unions_awaited);
         }
-        if !self.cycles_met.is_empty() {
-            p.cycles_met.lock().append(&mut self.cycles_met);
+        if !self.encounters.is_empty() {
+            p.encounters.lock().append(&mut self.encounters);
         }
         if !self.imports_referenced_in_later_files.is_empty() {
             let mut referenced = p.imports_referenced_before.lock();
@@ -1784,13 +1784,26 @@ impl Checker<'_, '_> {
     ///
     /// Returns false if the task can commit no more, and has to end.
     pub fn infer_ahead(&mut self, sym: Sym) -> bool {
-        use crate::bind::Decl;
+        use crate::bind::{Decl, PatParent};
+        use crate::hir::ExprKind;
         self.instantiation_count = 0;
         match *self.files().symbol(sym).decls {
             [Decl::Fn(func)] => _ = self.return_type_of_fn(sym.file, func),
             [Decl::Class(_)] => _ = self.base_types(sym),
             [Decl::Alias(_)] => _ = self.declared_type(sym),
-            [Decl::Var(_), ..] | [_, Decl::Var(_)] => _ = self.type_of_symbol(sym),
+            [Decl::Var(pat), ..] | [_, Decl::Var(pat)] => {
+                self.type_of_symbol(sym);
+                // The type of `const f = () => ..` leaves the return type for later, and that's where the work is.
+                let hir = self.hir(sym.file);
+                if let PatParent::Var(it) = self.bound(sym.file).pat_parent[pat.idx()]
+                    && hir[it].ty.is_none()
+                    && hir[it].init.is_some()
+                    && let ExprKind::Fn(func) = hir[hir[it].init].kind
+                    && hir[func].ret.is_none()
+                {
+                    self.return_type_of_fn(sym.file, func);
+                }
+            }
             _ => {}
         }
         if self.ran_out_of_stack()

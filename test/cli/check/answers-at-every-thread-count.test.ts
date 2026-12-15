@@ -496,6 +496,17 @@ const programs: Record<string, { files: Record<string, string>; options?: object
       "a.ts(8,14): error TS2322: Type 'A' is not assignable to type 'T'.",
     ],
   },
+  "a deep conditional type whose inner half the file of the alias instantiates": {
+    files: {
+      "t.ts": [
+        'export type Deep<N extends 0[]> = N["length"] extends 70 ? "" : `a${Deep<[...N, 0]>}`;',
+        `export const half: Deep<[${Array(35).fill(0)}]> = null!;`,
+      ].join("\n"),
+      "a.ts": 'import type { Deep } from "./t";\nexport const all: Deep<[]> = null!;\nmissing;\n',
+    },
+    options: { lib: ["es5"], skipLibCheck: true },
+    errors: ["a.ts(3,1): error TS2304: Cannot find name 'missing'."],
+  },
   "an array that aliases nest in each other more deeply than a comparison goes": {
     files: {
       "m0.ts": [

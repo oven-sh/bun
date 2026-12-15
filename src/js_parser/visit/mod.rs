@@ -41,7 +41,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         &mut self,
         stmts: &mut ListManaged<'a, Stmt>,
         opts: &mut PrependTempRefsOpts,
-    ) -> Result<(), crate::Error> {
+    ) {
         debug_assert!(
             !self.scan_only,
             "only_scan_imports_and_do_not_visit must not run this."
@@ -50,8 +50,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // p.temp_refs_to_declare.deinit(p.arena); + reset to empty
         self.temp_refs_to_declare = BumpVec::new_in(self.arena);
 
-        self.visit_stmts(stmts, opts.kind)?;
-        Ok(())
+        self.visit_stmts(stmts, opts.kind);
     }
 
     pub(crate) fn record_declared_symbol(&mut self, r#ref: Ref) {
@@ -102,8 +101,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         StrictModeFeature::EvalOrArguments,
                         js_lexer::range_of_identifier(self.source, name.loc),
                         symbol_name,
-                    )
-                    .expect("unreachable");
+                    );
                 }
             }
         }
@@ -121,8 +119,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             body_stmts,
         );
 
-        self.push_scope_for_visit_pass(ScopeKind::FunctionArgs, open_parens_loc)
-            .expect("unreachable");
+        self.push_scope_for_visit_pass(ScopeKind::FunctionArgs, open_parens_loc);
         let args: &mut [G::Arg] = func.args.slice_mut();
         self.visit_args(
             args,
@@ -133,8 +130,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             },
         );
 
-        self.push_scope_for_visit_pass(ScopeKind::FunctionBody, body_loc)
-            .expect("unreachable");
+        self.push_scope_for_visit_pass(ScopeKind::FunctionBody, body_loc);
         // Stmt is Copy — copy the slice into a bump-backed Vec.
         let mut stmts = BumpVec::with_capacity_in(body_stmts.len(), self.arena);
         stmts.extend_from_slice(body_stmts);
@@ -153,8 +149,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 is_top_level: taken.is_top_level,
             });
         }
-        self.visit_stmts_and_prepend_temp_refs(&mut stmts, &mut temp_opts)
-            .expect("unreachable");
+        self.visit_stmts_and_prepend_temp_refs(&mut stmts, &mut temp_opts);
         self.react_compiler_pending = None;
         if let Some(result) = self.react_compiler_result.take() {
             func.args = result.args;
@@ -605,9 +600,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                             if self.options.features.inlining {
                                                 if let BData::BIdentifier(id) = property.value.data
                                                 {
-                                                    self.const_values
-                                                        .put(id.r#ref, query.expr)
-                                                        .expect("oom");
+                                                    self.const_values.put(id.r#ref, query.expr);
                                                 }
                                             }
                                         }
@@ -647,7 +640,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
             BData::BIdentifier(id) => {
                 if self.options.features.inlining {
-                    self.const_values.put(id.r#ref, expr).expect("oom");
+                    self.const_values.put(id.r#ref, expr);
                 }
             }
             BData::BMissing(_) => {}
@@ -667,7 +660,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 if could_be_const_value || (Self::ALLOW_MACROS && could_be_macro) {
                     if let Some(val) = decl.value {
                         if val.can_be_const_value() {
-                            self.const_values.put(id_ref, val).expect("oom");
+                            self.const_values.put(id_ref, val);
                         }
                     }
                 } else {
@@ -750,8 +743,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         StrictModeFeature::EvalOrArguments,
                         js_lexer::range_of_identifier(self.source, binding.loc),
                         name,
-                    )
-                    .expect("unreachable");
+                    );
                 }
                 if let Some(dup) = duplicate_arg_check {
                     if dup.get_or_put_contains(name) {
@@ -852,15 +844,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
     pub(crate) fn visit_single_stmt_block(&mut self, stmt: Stmt, kind: StmtsKind) -> Stmt {
         let mut new_stmt = stmt;
-        self.push_scope_for_visit_pass(ScopeKind::Block, stmt.loc)
-            .expect("unreachable");
+        self.push_scope_for_visit_pass(ScopeKind::Block, stmt.loc);
         let block_stmts: &[Stmt] = match stmt.data {
             StmtData::SBlock(b) => b.stmts.slice(),
             _ => unreachable!(),
         };
         let mut stmts = BumpVec::with_capacity_in(block_stmts.len(), self.arena);
         stmts.extend_from_slice(block_stmts);
-        self.visit_stmts(&mut stmts, kind).expect("unreachable");
+        self.visit_stmts(&mut stmts, kind);
         self.pop_scope();
         let items: &'a mut [Stmt] = stmts.into_bump_slice_mut();
         if let StmtData::SBlock(mut b) = new_stmt.data {
@@ -887,8 +878,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         // Introduce a fake block scope for function declarations inside if statements
         if has_if_scope {
-            self.push_scope_for_visit_pass(ScopeKind::Block, stmt.loc)
-                .expect("unreachable");
+            self.push_scope_for_visit_pass(ScopeKind::Block, stmt.loc);
         }
 
         let old_is_inside_single_stmt_body = self.is_inside_single_stmt_body;
@@ -896,7 +886,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         let mut stmts = BumpVec::with_capacity_in(1, self.arena);
         stmts.push(stmt);
-        self.visit_stmts(&mut stmts, kind).expect("unreachable");
+        self.visit_stmts(&mut stmts, kind);
 
         self.is_inside_single_stmt_body = old_is_inside_single_stmt_body;
 
@@ -925,8 +915,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             self.record_declared_symbol_in(name.ref_, form == Form::Expression);
         }
 
-        self.push_scope_for_visit_pass(ScopeKind::ClassName, name_scope_loc)
-            .expect("unreachable");
+        self.push_scope_for_visit_pass(ScopeKind::ClassName, name_scope_loc);
         let old_enclosing_class_keyword = self.enclosing_class_keyword;
         self.enclosing_class_keyword = class.class_keyword;
         self.current_scope
@@ -985,8 +974,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
 
         {
-            self.push_scope_for_visit_pass(ScopeKind::ClassBody, class.body_loc)
-                .expect("unreachable");
+            self.push_scope_for_visit_pass(ScopeKind::ClassBody, class.body_loc);
 
             let mut constructor_function: Option<bun_ast::StoreRef<E::Function>> = None;
             let properties: &mut [G::Property] = class.properties.slice_mut();
@@ -1001,8 +989,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     };
                     // PropertyKind::ClassStaticBlock guarantees `Some`; arena-owned for 'a.
                     let csb = property.class_static_block_mut().unwrap();
-                    self.push_scope_for_visit_pass(ScopeKind::ClassStaticInit, csb.loc)
-                        .expect("unreachable");
+                    self.push_scope_for_visit_pass(ScopeKind::ClassStaticInit, csb.loc);
 
                     // Make it an error to use "arguments" in a static class block
                     self.current_scope.forbid_arguments = true;
@@ -1011,8 +998,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     let csb_stmts = csb.stmts.slice();
                     let mut list = BumpVec::with_capacity_in(csb_stmts.len(), self.arena);
                     list.extend_from_slice(csb_stmts);
-                    self.visit_stmts(&mut list, StmtsKind::FnBody)
-                        .expect("unreachable");
+                    self.visit_stmts(&mut list, StmtsKind::FnBody);
                     csb.stmts = Vec::from_bump_vec(list);
                     self.pop_scope();
 
@@ -1070,7 +1056,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 {
                     if let Some(key) = property.key {
                         if let ExprData::EString(e_str) = key.data {
-                            name_to_keep = Some(e_str.string(self.arena).expect("oom"));
+                            name_to_keep = Some(e_str.string(self.arena));
                         }
                     }
                 } else if property.flags.contains(flags::Property::IsMethod) {
@@ -1240,9 +1226,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                         if use_define {
                             // New symbol so renaming can't desync the field from the arg.
-                            let field_symbol_ref = self
-                                .declare_symbol(SymbolKind::Other, bind_loc, name)
-                                .unwrap_or(id_ref);
+                            let field_symbol_ref =
+                                self.declare_symbol(SymbolKind::Other, bind_loc, name);
                             self.symbols[field_symbol_ref.inner_index() as usize]
                                 .set_must_not_be_renamed(true);
                             let field_ident =
@@ -1427,11 +1412,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     }
 
     // Try separating the list for appending, so that it's not a pointer.
-    pub(crate) fn visit_stmts(
-        &mut self,
-        stmts: &mut ListManaged<'a, Stmt>,
-        kind: StmtsKind,
-    ) -> Result<(), crate::Error> {
+    pub(crate) fn visit_stmts(&mut self, stmts: &mut ListManaged<'a, Stmt>, kind: StmtsKind) {
         debug_assert!(
             !self.scan_only,
             "only_scan_imports_and_do_not_visit must not run this."
@@ -1477,7 +1458,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 for stmt in stmts.iter_mut() {
                     if matches!(stmt.data, StmtData::SEnum(_)) {
                         let mut temp = ListManaged::new_in(p.arena);
-                        p.visit_and_append_stmt(&mut temp, stmt)?;
+                        p.visit_and_append_stmt(&mut temp, stmt);
                         preprocessed_enums.push(temp.into_bump_slice());
                     }
                 }
@@ -1527,7 +1508,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     }
                     break 'list_getter &mut visited;
                 };
-                p.visit_and_append_stmt(list, stmt)?;
+                p.visit_and_append_stmt(list, stmt);
                 if let Some(start) = hoisted_start
                     && let Some(before) = &mut p.nearest_stmt_list
                 {
@@ -1707,7 +1688,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         // Lower using declarations
         if kind != StmtsKind::SwitchStmt && p.should_lower_using_declarations(stmts.as_slice()) {
-            let mut ctx = LowerUsingDeclarationsContext::init(p)?;
+            let mut ctx = LowerUsingDeclarationsContext::init(p);
             ctx.scan_stmts(p, stmts.as_mut_slice());
             // `finalize` stores a sub-slice of the old buffer as the lowered
             // S.Try `body`, so the buffer must outlive the assignment. Leak
@@ -1760,7 +1741,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
 
         if !p.should_remove_dead_statements() || !p.options.features.dead_code_elimination {
-            return Ok(());
+            return;
         }
 
         if !p.options.features.minify_syntax {
@@ -1782,7 +1763,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 }
                 true
             });
-            return Ok(());
+            return;
         }
 
         if !p.is_in_module_scope() && !p.current_scope.contains_direct_eval {
@@ -2141,7 +2122,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         // stmts.deinit(); — Drop handles freeing the old buffer (BumpVec is arena-backed).
         *stmts = output;
-        Ok(())
     }
 
     pub(crate) fn index_of_enum_scope_at(&self, loc: bun_ast::Loc) -> u32 {

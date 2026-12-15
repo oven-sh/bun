@@ -625,7 +625,7 @@ pub mod zig_base64 {
             for (src_idx, &c) in source.iter().enumerate() {
                 let d = self.char_to_index[c as usize];
                 if d == Self::INVALID_CHAR {
-                    if self.pad_char.is_none() || c != self.pad_char.unwrap() {
+                    if self.pad_char != Some(c) {
                         return Err(Error::InvalidCharacter);
                     }
                     leftover_idx = Some(src_idx);

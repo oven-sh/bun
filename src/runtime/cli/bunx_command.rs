@@ -7,7 +7,6 @@ use crate::cli::command::ContextData;
 use crate::cli::{self, Command};
 use crate::run_command::{ConfigureEnvOptions, RunCommand as Run};
 
-use bun_alloc::AllocError;
 use bun_ast::ExprData;
 use bun_bundler::Transpiler;
 use bun_core::{self, Global, Output};
@@ -167,7 +166,7 @@ impl Options {
     }
 
     /// Exits on `--version` / `--revision` without a target command (not a failure) and on incorrect arguments.
-    fn parse(ctx: &mut ContextData, argv: &[&'static ZStr]) -> Result<Options, AllocError> {
+    fn parse(ctx: &mut ContextData, argv: &[&'static ZStr]) -> Options {
         let mut found_subcommand_name = false;
         let mut maybe_package_name: Option<&'static [u8]> = None;
         let mut has_version = false;
@@ -326,14 +325,14 @@ impl Options {
             };
             opts.package_name = package_name;
         }
-        Ok(opts)
+        opts
     }
 }
 
 impl BunxCommand {
-    pub(crate) fn add_create_prefix(input: &[u8]) -> Result<ZBox, AllocError> {
+    pub(crate) fn add_create_prefix(input: &[u8]) -> ZBox {
         if input.is_empty() {
-            return Ok(ZBox::default());
+            return ZBox::default();
         }
         let (at, infix) = if input[0] != b'@' {
             (0, b"create-")
@@ -345,7 +344,7 @@ impl BunxCommand {
             let version = strings::index_of_char_usize(&input[1..], b'@');
             (version.map_or(input.len(), |at| at + 1), b"/create")
         };
-        Ok(ZBox::from_vec([&input[..at], infix, &input[at..]].concat()))
+        ZBox::from_vec([&input[..at], infix, &input[at..]].concat())
     }
 
     /// 1 day
@@ -751,11 +750,7 @@ impl BunxCommand {
         Some([RealFS::platform_temp_dir(), prefix.as_bytes(), package_fmt].concat())
     }
 
-    fn prepend_to_path(
-        env: &mut bun_dotenv::Loader,
-        bunx_cache_dir: &[u8],
-        path: &[u8],
-    ) -> crate::Result<()> {
+    fn prepend_to_path(env: &mut bun_dotenv::Loader, bunx_cache_dir: &[u8], path: &[u8]) {
         let mut bin_dir = Path::from(bunx_cache_dir);
         bin_dir.push(b"node_modules/.bin");
         let mut new_path = bin_dir.to_vec();
@@ -763,8 +758,7 @@ impl BunxCommand {
             new_path.push(DELIMITER);
             new_path.extend_from_slice(path);
         }
-        env.map.put(b"PATH", &new_path)?;
-        Ok(())
+        env.map.put(b"PATH", &new_path);
     }
 
     fn which_in_cache(
@@ -861,7 +855,7 @@ impl BunxCommand {
         // Don't log stuff
         ctx.args.silent = true;
 
-        let opts = Options::parse(ctx, argv)?;
+        let opts = Options::parse(ctx, argv);
 
         let (mut update_request, input) = UpdateRequest::parse_positional(
             None,
@@ -920,18 +914,11 @@ impl BunxCommand {
             force_using_bun,
         )?;
         let env_loader = this_transpiler.env_mut();
+        env_loader.map.put(b"npm_command", b"exec");
+        env_loader.map.put(b"npm_lifecycle_event", b"bunx");
         env_loader
             .map
-            .put(b"npm_command", b"exec")
-            .expect("unreachable");
-        env_loader
-            .map
-            .put(b"npm_lifecycle_event", b"bunx")
-            .expect("unreachable");
-        env_loader
-            .map
-            .put(b"npm_lifecycle_script", opts.package_name)
-            .expect("unreachable");
+            .put(b"npm_lifecycle_script", opts.package_name);
 
         if opts.package_name == b"bun-repl" {
             env_loader.map.remove(b"BUN_INSPECT_CONNECT_TO");
@@ -1176,7 +1163,7 @@ impl BunxCommand {
                         BStr::new(&update_request.name),
                     );
                 }
-                Self::prepend_to_path(env_loader, &bunx_cache_dir, &path)?;
+                Self::prepend_to_path(env_loader, &bunx_cache_dir, &path);
                 Run::run_binary(
                     ctx,
                     bin.as_bytes(),
@@ -1211,7 +1198,7 @@ impl BunxCommand {
             Global::exit(1);
         };
         let bunx_cache_dir: &[u8] = &bunx_cache_dir;
-        Self::prepend_to_path(env_loader, bunx_cache_dir, &path)?;
+        Self::prepend_to_path(env_loader, bunx_cache_dir, &path);
         let bunx_install_dir = Fd::cwd().make_open_path(bunx_cache_dir)?;
 
         // Held during the install and the bin lookups, until exec. If the lock can't be taken,
@@ -1336,15 +1323,13 @@ impl BunxCommand {
         );
         env_loader
             .map
-            .put(b"BUN_INTERNAL_BUNX_INSTALL", bunx_cache_dir)?;
+            .put(b"BUN_INTERNAL_BUNX_INSTALL", bunx_cache_dir);
         let has_copy: &[u8] = if finished_package_json.is_some() && look_for_existing_bin {
             b"true"
         } else {
             b"false"
         };
-        env_loader
-            .map
-            .put(b"BUN_INTERNAL_BUNX_HAS_COPY", has_copy)?;
+        env_loader.map.put(b"BUN_INTERNAL_BUNX_HAS_COPY", has_copy);
 
         let envp = env_loader.map.to_envp();
 

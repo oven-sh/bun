@@ -74,7 +74,7 @@ impl DevServer {
         // `gop` holds key/value ptrs into `path_map` and cannot stay live
         // across calls that take `&mut Assets`. Capture `index` /
         // `found_existing` and re-derive the value slot at the end instead.
-        let gop = assets.path_map.get_or_put(abs_path)?;
+        let gop = assets.path_map.get_or_put(abs_path);
         let path_index = gop.index;
         let found_existing = gop.found_existing;
         let existing_entry = if found_existing {
@@ -110,7 +110,7 @@ impl DevServer {
             let _ = graphs.client.insert_empty(abs_path, FileKind::Unknown)?;
         }
 
-        assets.reindex_if_needed()?;
+        assets.reindex_if_needed();
         let file_index = match assets.files.entry(content_hash) {
             MapEntry::Vacant(vacant) => {
                 let file_index = vacant.index();
@@ -171,12 +171,11 @@ impl Assets {
     }
 
     /// `Assets.reindexIfNeeded`.
-    pub(crate) fn reindex_if_needed(&mut self) -> Result<(), bun_alloc::AllocError> {
+    pub(crate) fn reindex_if_needed(&mut self) {
         if self.needs_reindex {
-            self.files.re_index()?;
+            self.files.re_index();
             self.needs_reindex = false;
         }
-        Ok(())
     }
 
     /// Look up a `StaticRoute` by content hash.

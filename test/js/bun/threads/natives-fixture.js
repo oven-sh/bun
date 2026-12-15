@@ -684,6 +684,31 @@ const cases = {
     same([...heard].sort(), ["again", "any", "listener", "pipeTo", "request"]);
   },
 
+  async "a timeout fires after its thread has ended, which does not wait for it"() {
+    const state = { heard: 0 };
+    const hear = () => (Atomics.add(state, "heard", 1), Atomics.notify(state, "heard"));
+    const shutdown = new AbortController();
+    const [late, polled, followed] = new Thread(() => {
+      const own = Thread.restrict({ hear });
+      const late = AbortSignal.timeout(1e9);
+      late.onabort = hear;
+      once(new EventEmitter(), "never", { signal: AbortSignal.timeout(100) }).catch(hear);
+      AbortSignal.any([shutdown.signal, AbortSignal.timeout(100)]).onabort = () => own.hear();
+      const signals = [late, AbortSignal.timeout(100), AbortSignal.timeout(100)];
+      AbortSignal.timeout(110).onabort = () => (AbortSignal.timeout(10).onabort = hear);
+      for (let i = 0; i < 300; i++) AbortSignal.timeout(1e9).onabort = null;
+      return signals;
+    }).join();
+    const heardHere = followed.aborted || once(followed, "abort");
+    const count = countSignals();
+    // This event loop has no part in it.
+    for (let heard; (heard = Atomics.load(state, "heard")) < 3;)
+      assert.notStrictEqual(Atomics.wait(state, "heard", heard, 20_000), "timed-out");
+    await heardHere;
+    same([late.aborted, polled.reason.name, state.heard, shutdown.signal.aborted], [false, "TimeoutError", 3, false]);
+    assert(count < 100, String(count));
+  },
+
   async "a signal stops what another thread does"() {
     const controller = new AbortController();
     const { signal } = controller;

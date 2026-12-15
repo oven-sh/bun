@@ -313,7 +313,10 @@ impl VirtualMachine {
     /// `bun test --isolate` is done with the realm.
     pub(crate) fn end_js_threads_of_realm(&self) {
         if self.js_thread_group().is_some() {
+            super::alarms::cancel_all(self);
             Bun__JSThreads__terminateAndWait(self.jsc_vm());
+            // A Thread can have ended by itself meanwhile.
+            super::alarms::cancel_all(self);
             self.send_last_messages_of_threads();
             self.take_realm_settings();
         }

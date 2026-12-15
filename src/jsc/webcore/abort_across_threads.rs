@@ -15,7 +15,7 @@ use bun_threading::Guarded;
 
 use super::{AbortSignal, AbortSignalRef, EventTarget, Object, Outcome, create_common_reason, js};
 use crate::bindgen::{JsHeap, JsLocal, JsScope};
-use crate::js_threads::{Locker, Owner, job, seats};
+use crate::js_threads::{Locker, Owner, alarms, job, seats};
 use crate::virtual_machine::VirtualMachine;
 use crate::{
     CommonAbortReason, JSGlobalObject, JSValue, JsResult, Stopped, Strong, VmHandle, WeakDomContext,
@@ -399,7 +399,7 @@ fn with_backlog(thread: &Owner, change: &mut dyn FnMut(&mut Backlog)) {
         if backlog.task.strong_count() == 0 {
             let (owner, _token) = (thread.id, Arc::new(()));
             backlog.task = Arc::downgrade(&_token);
-            thread.post::<AbortCatchUpTask>(Box::new(AbortCatchUpTask { owner, _token }));
+            thread.post::<AbortCatchUpTask>(Box::new(AbortCatchUpTask::Backlog { owner, _token }));
         }
     });
 }
@@ -486,9 +486,9 @@ pub(super) fn did_create_object<'a>(heap: &JsHeap<'a>, signal: &AbortSignal, obj
     }
 }
 
-pub struct AbortCatchUpTask {
-    owner: u64,
-    _token: Arc<()>,
+pub enum AbortCatchUpTask {
+    Backlog { owner: u64, _token: Arc<()> },
+    Timeout(alarms::WeakTimeout),
 }
 
 impl BoxedTask for AbortCatchUpTask {
@@ -504,7 +504,10 @@ impl BoxedTask for AbortCatchUpTask {
 
 impl AbortCatchUpTask {
     pub fn run(self, global: &JSGlobalObject) -> JsResult<()> {
-        run_backlog(global, self.owner)
+        match self {
+            Self::Backlog { owner, .. } => run_backlog(global, owner),
+            Self::Timeout(timeout) => crate::AbortSignalTimeout::run_on_heir(&timeout, global),
+        }
     }
 }
 

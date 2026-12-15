@@ -55,6 +55,9 @@
   "src/jsc/hot_reloader.rs": {
     "thread spawn": 1
   },
+  "src/jsc/js_threads/alarms.rs": {
+    "thread spawn": 1
+  },
   "src/jsc/js_threads/loader.rs": {
     "unsafe impl Send": [
       "Options"

@@ -15,7 +15,7 @@ use bun_core::strings;
 use bun_core::{self, Output, ZStr, zstr};
 use bun_event_loop::EventLoopHandle;
 use bun_install::resolution::{Kind as ResolutionKind, Tag as ResolutionTag};
-use bun_install::{DependencyID, PackageID, PackageManager, invalid_dependency_id};
+use bun_install::{DependencyID, PackageID, PackageManager};
 #[cfg(unix)]
 use bun_io::pipe_reader::ReaderFlags;
 use bun_io::{BufferedReader, IoEvent, Owner, PollTag, ReadResult};
@@ -556,12 +556,6 @@ fn build_package_json(
     let mut requested_range: Vec<u8> = Vec::new();
     let mut first = true;
     for (&pkg_id, paths) in package_paths.keys().iter().zip(package_paths.values()) {
-        let dep_id = paths
-            .dep_path
-            .last()
-            .copied()
-            .unwrap_or(invalid_dependency_id);
-
         let pkg_name = pkg_names[pkg_id];
         let pkg_res = &pkg_resolutions[pkg_id];
 
@@ -606,16 +600,15 @@ fn build_package_json(
             }
         }
 
-        if dep_id == invalid_dependency_id {
-            requested_range.extend_from_slice(&version);
-        } else {
-            append_without_url_credentials(
+        match paths.dep_path.last() {
+            None => requested_range.extend_from_slice(&version),
+            Some(&dep_id) => append_without_url_credentials(
                 &mut requested_range,
                 manager.lockfile.buffers.dependencies[dep_id]
                     .version
                     .literal
                     .slice(string_buf),
-            );
+            ),
         }
 
         write!(

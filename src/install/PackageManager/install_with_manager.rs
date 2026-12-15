@@ -31,8 +31,8 @@ use crate::update_transitive::{
     warn_unchecked_sources,
 };
 use crate::{
-    Dependency, DependencyID, Features, OptionalPackageID, PackageID, PackageNameHash, PatchTask,
-    Resolution, TaskCallbackContext,
+    Dependency, DependencyID, Features, OptionalDependencyID, OptionalPackageID, PackageID,
+    PackageNameHash, PatchTask, Resolution, TaskCallbackContext,
 };
 use bun_install_types::NodeLinker::NodeLinker;
 
@@ -191,7 +191,8 @@ pub fn install_with_manager(
                 if PackageJSONEditor::steers_catalogs_to_latest(manager) {
                     PackageJSONEditor::steer_used_catalogs_to_latest(manager, Some(&mut lockfile))?;
                 }
-                let mut mapping = vec![u32::MAX; maybe_root.dependencies.len as usize];
+                let mut mapping =
+                    vec![OptionalDependencyID::NONE; maybe_root.dependencies.len as usize];
 
                 manager.summary = Diff::generate(
                     manager,
@@ -303,7 +304,6 @@ pub fn install_with_manager(
                     let off = lf.dependencies.len() as u32;
                     let len = (new_dependencies.len() + kept_pruned.len()) as u32;
                     let rows = lockfile::DependencySlice::new(off, len);
-                    let old_resolutions_list = lf.packages.items_resolutions()[PackageID::ROOT];
                     lf.packages.items_dependencies_mut()[PackageID::ROOT] = rows;
                     lf.packages.items_resolutions_mut()[PackageID::ROOT] =
                         lockfile::ResolutionSlice::new(off, len);
@@ -333,12 +333,6 @@ pub fn install_with_manager(
                     lf.dependencies.reserve(len as usize);
                     lf.resolutions.reserve(len as usize);
 
-                    // copy `old_resolutions` to a temporary Vec —
-                    // the slice indexes into `buffers.resolutions`, which we're
-                    // about to grow via spare-capacity writes / `set_len` below.
-                    let old_resolutions: Vec<OptionalPackageID> =
-                        old_resolutions_list.get(lf.resolutions).to_vec();
-
                     // `extend_from_fn`
                     // writes into spare capacity then bumps `len`, so we
                     // never form `&mut [T]` over uninitialized storage and never drop garbage.
@@ -356,8 +350,8 @@ pub fn install_with_manager(
                             builder,
                         )?;
                         lf.dependencies[rows.at(i)] = cloned;
-                        if mapping[i] != u32::MAX {
-                            lf.resolutions[rows.at(i)] = old_resolutions[mapping[i] as usize];
+                        if let Some(old) = mapping[i].get() {
+                            lf.resolutions[rows.at(i)] = lf.resolutions[old];
                         }
                     }
                     for (k, (dep, res)) in kept_pruned.into_iter().enumerate() {
@@ -455,7 +449,7 @@ pub fn install_with_manager(
                     let unmapped =
                         |manager: &PackageManager, workspaces: bool| -> Vec<DependencyID> {
                             (mapping.iter().enumerate())
-                                .filter(|&(_, &mapped)| mapped == u32::MAX)
+                                .filter(|(_, mapped)| mapped.is_none())
                                 .map(|(i, _)| rows.at(i))
                                 .filter(|&row| {
                                     let row = &manager.lockfile.buffers.dependencies[row];

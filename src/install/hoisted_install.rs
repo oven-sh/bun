@@ -94,7 +94,7 @@ fn link_deferred(
     installer: &mut PackageInstaller<'_>,
     log_level: package_manager::Options::LogLevel,
 ) -> crate::Result<()> {
-    while let Some((links, events)) = installer.take_deferred_links() {
+    while let Some((links, events)) = installer.take_deferred_links(manager) {
         // Tasks that were already started keep running while the pool links.
         let mut ran_tasks = Ok(());
         links.run(&mut |until| {
@@ -249,18 +249,17 @@ pub(crate) fn install_hoisted_packages(
                     // For each tree id, traverse through it's parents and mark all visited tree
                     // ids as dependents for the current tree parent
                     let mut deps = IdSet::init_empty(trees.len())?;
-                    for _curr in trees {
-                        let mut curr = *_curr;
+                    for mut curr in trees.ids() {
                         tree_ids_to_trees_the_id_depends_on
-                            .at_mut(curr.id.get())
-                            .set(curr.id.index());
+                            .at_mut(curr.get())
+                            .set(curr.index());
 
-                        while curr.parent != tree::Tree::INVALID_ID {
-                            deps.set(curr.id);
+                        while let Some(parent) = trees[curr].parent() {
+                            deps.set(curr);
                             tree_ids_to_trees_the_id_depends_on
-                                .at_mut(curr.parent.get())
+                                .at_mut(parent.get())
                                 .set_union(deps.raw());
-                            curr = trees[curr.parent];
+                            curr = parent;
                         }
 
                         deps.set_all(false);
@@ -282,10 +281,7 @@ pub(crate) fn install_hoisted_packages(
                 // up to 64 directories open.
                 deferred: (cfg!(not(windows)) && !FileSystem::get().fs.need_to_close_files())
                     .then(|| DeferredLinks::init(&this.lockfile)),
-                node_modules: NodeModulesFolder {
-                    tree_id: tree::INVALID_ID,
-                    path: Vec::new(),
-                },
+                node_modules: NodeModulesFolder::default(),
                 root_contents,
                 refreshes_copy: false,
                 copied_from: None,

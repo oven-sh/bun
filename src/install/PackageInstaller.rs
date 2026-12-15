@@ -165,7 +165,7 @@ impl DeferredLinks {
         let resolutions = lockfile.packages.items_resolution();
         // The package whose `node_modules` a tree is, if its folder can be a link to it.
         let local_package = |tree: &Tree| -> Option<PackageID> {
-            let package_id = lockfile.buffers.resolutions.get(tree.dependency_id)?;
+            let package_id = lockfile.buffers.resolutions[tree.owner?.dependency_id];
             let package_id = package_id.within(resolutions)?;
             (!resolutions[package_id].tag.can_enqueue_install_task()).then_some(package_id)
         };
@@ -185,13 +185,13 @@ impl DeferredLinks {
 
         // A parent tree comes before its children.
         let mut shared_trees = IdSet::init_empty(trees.len()).unwrap_or_oom();
-        for tree in trees {
-            if (tree.parent != lockfile::tree::INVALID_ID
-                && (shared_trees.is_set(tree.parent)
-                    || may_fold(tree.folder_name(dependencies, string_buf))))
-                || local_package(tree).is_some_and(|package_id| seen_twice.is_set(package_id))
+        for (id, tree) in trees.iter_enumerated() {
+            if let Some(owner) = tree.owner
+                && (shared_trees.is_set(owner.parent)
+                    || may_fold(owner.folder_name(dependencies, string_buf))
+                    || local_package(tree).is_some_and(|package_id| seen_twice.is_set(package_id)))
             {
-                shared_trees.set(tree.id);
+                shared_trees.set(id);
             }
         }
 
@@ -463,53 +463,38 @@ fn find_native_binlink_target_tree(
             .any(|&dep_id| resolutions[dep_id] == target_pkg_id)
     };
 
-    for t in trees {
-        if t.parent == start_tree
-            && t.folder_name(deps, string_buf) == alias
+    // A tree comes after its parent.
+    for (id, t) in trees.iter_enumerated_from(tree::Id::from_index(start_tree.index() + 1)) {
+        if let Some(owner) = t.owner
+            && owner.parent == start_tree
+            && owner.folder_name(deps, string_buf) == alias
             && !t.is_unlinked_member(trees, hoisted_deps, deps)
         {
-            if tree_contains(t.id) {
-                return Some(t.id);
+            if tree_contains(id) {
+                return Some(id);
             }
             break;
         }
     }
 
-    let mut cur = start_tree;
-    loop {
-        if tree_contains(cur) {
-            return Some(cur);
-        }
-        let parent = trees[cur].parent;
-        if parent == lockfile::tree::INVALID_ID {
-            return None;
-        }
-        cur = parent;
-    }
+    tree::ancestors(trees, Some(start_tree))
+        .map(|(id, _)| id)
+        .find(|&id| tree_contains(id))
 }
 
 /// The workspace or `link:` package whose link in the root `node_modules` leads to `tree_id`.
-fn link_of_tree(lockfile: &Lockfile, mut tree_id: lockfile::tree::Id) -> Option<DependencyID> {
+fn link_of_tree(lockfile: &Lockfile, tree_id: lockfile::tree::Id) -> Option<DependencyID> {
     let buffers = &lockfile.buffers;
     let trees = buffers.trees.as_slice();
-    while trees[tree_id].parent != tree::Id::ROOT {
-        // A parent comes before its children, and the root has none.
-        let parent = trees[tree_id].parent;
-        if parent >= tree_id {
-            return None;
-        }
-        tree_id = parent;
-    }
-    if tree_id == tree::Id::ROOT {
-        return None;
-    }
-    let tree = &trees[tree_id];
+    let (_, tree) = tree::ancestors(trees, Some(tree_id))
+        .find(|(_, tree)| tree.parent() == Some(tree::Id::ROOT))?;
+    let link = tree.owner?.dependency_id;
     let deps = buffers.dependencies.as_slice();
-    let package_id = buffers.resolutions[tree.dependency_id];
+    let package_id = buffers.resolutions[link];
     let resolution = lockfile.packages.items_resolution().get(package_id)?;
     (is_link_tag(resolution.tag)
         && !tree.is_unlinked_member(trees, buffers.hoisted_dependencies.as_slice(), deps))
-    .then_some(tree.dependency_id)
+    .then_some(link)
 }
 
 /// `from_root` goes through `link`. This is the same place without the link.
@@ -851,13 +836,11 @@ impl PackageInstaller<'_> {
         if self.defer_event(|| DeferredEvent::Count(tree_id)) {
             return;
         }
-        let tree = &mut self.trees[tree_id];
-        let current_count = tree.install_count;
         let max = manager.lockfile.buffers.trees.as_slice()[tree_id]
             .dependencies
             .len as usize;
 
-        if current_count == usize::MAX {
+        if self.completed_trees.is_set(tree_id) {
             if cfg!(debug_assertions) {
                 Output::panic(format_args!(
                     "Installed more packages than expected for tree id: {}. Expected: {}",
@@ -868,15 +851,9 @@ impl PackageInstaller<'_> {
             return;
         }
 
-        let is_not_done = current_count + 1 < max;
-
-        self.trees[tree_id].install_count = if is_not_done {
-            current_count + 1
-        } else {
-            usize::MAX
-        };
-
-        if is_not_done {
+        let tree = &mut self.trees[tree_id];
+        tree.install_count += 1;
+        if tree.install_count < max {
             return;
         }
 
@@ -1432,15 +1409,8 @@ impl PackageInstaller<'_> {
         trees: &IdSlice<tree::Id, Tree>,
         package_tree_id: lockfile::tree::Id,
     ) -> bool {
-        let mut curr_tree_id = trees[package_tree_id].parent;
-        while curr_tree_id != lockfile::tree::INVALID_ID {
-            if !completed_trees.is_set(curr_tree_id) {
-                return false;
-            }
-            curr_tree_id = trees[curr_tree_id].parent;
-        }
-
-        true
+        tree::ancestors(trees, trees[package_tree_id].parent())
+            .all(|(id, _)| completed_trees.is_set(id))
     }
 
     /// Opens the tree's `node_modules`, creating it if needed, and keeps it open for the next
@@ -1599,6 +1569,7 @@ impl PackageInstaller<'_> {
 
     pub(crate) fn take_deferred_links(
         &mut self,
+        manager: &mut PackageManager,
     ) -> Option<(package_install::LinkBatch, Vec<(usize, DeferredEvent)>)> {
         let deferred = self.deferred.as_mut()?;
         if deferred.jobs.is_empty() {
@@ -1611,6 +1582,7 @@ impl PackageInstaller<'_> {
             .mode();
         let batch = package_install::LinkBatch {
             jobs: core::mem::take(&mut deferred.jobs),
+            cache: manager.get_cache_directory(),
             staging,
             next: Default::default(),
             remaining: Default::default(),
@@ -1706,17 +1678,16 @@ impl PackageInstaller<'_> {
         tree_id: lockfile::tree::Id,
         path: &ZStr,
     ) {
-        let tree = lockfile.buffers.trees.as_slice()[tree_id];
         let RootContents::Empty { workspaces_seen } = &mut self.root_contents else {
             return;
         };
-        if tree.parent == lockfile::tree::INVALID_ID {
+        let Some(owner) = lockfile.buffers.trees[tree_id].owner else {
             return;
-        }
+        };
         let in_original = path_in_copied_folder(lockfile, tree_id, path);
         let outlived = if (lockfile.is_importer_tree_id(tree_id)
-            || (tree.parent == tree::Id::ROOT && in_original.is_some()))
-            && let Some(workspace) = lockfile.buffers.resolutions[tree.dependency_id].get()
+            || (owner.parent == tree::Id::ROOT && in_original.is_some()))
+            && let Some(workspace) = lockfile.buffers.resolutions[owner.dependency_id].get()
         {
             // A workspace that's depended on under two names has two trees for one folder. Whatever
             // the second tree finds there was linked by this install for the first tree.
@@ -1731,7 +1702,7 @@ impl PackageInstaller<'_> {
                 }
                 .unwrap_or(true)
         } else {
-            self.trees[tree.parent].outlived_root
+            self.trees[owner.parent].outlived_root
         };
         self.trees[tree_id].outlived_root = outlived;
     }
@@ -1743,16 +1714,16 @@ impl PackageInstaller<'_> {
         tree_id: lockfile::tree::Id,
     ) {
         let tree = lockfile.buffers.trees.as_slice()[tree_id];
-        if tree.parent == lockfile::tree::INVALID_ID {
+        let Some(owner) = tree.owner else {
             return;
-        }
-        debug_assert!(tree.parent < tree_id);
+        };
+        debug_assert!(owner.parent < tree_id);
 
-        let parent = &self.trees[tree.parent];
+        let parent = &self.trees[owner.parent];
         let inside = parent.inside_replaced_folder || {
             let deps = lockfile.buffers.dependencies.as_slice();
             let string_buf = lockfile.buffers.string_bytes.as_slice();
-            let folder = tree.folder_name(deps, string_buf);
+            let folder = owner.folder_name(deps, string_buf);
             let buffers = &lockfile.buffers;
             !tree.is_unlinked_member(&buffers.trees, &buffers.hoisted_dependencies, deps)
                 && parent
@@ -2564,7 +2535,7 @@ impl PackageInstaller<'_> {
                             && cache.is_some_and(|cache| {
                                 !package_manager::node_can_import_from(&cache.path)
                             }));
-                    if let Some(cache) = cache
+                    if cache.is_some()
                         && can_defer_link.unwrap_or_else(|| {
                             self.can_defer_link(
                                 manager,
@@ -2581,7 +2552,6 @@ impl PackageInstaller<'_> {
                             tree_dir: destination_fd,
                             #[cfg(windows)]
                             tree_path: self.node_modules.path.as_slice().into(),
-                            cache,
                             cache_dir_subpath: installer.cache_dir_subpath.to_zbox(),
                             destination_dir_subpath: bun_core::ZBox::from_bytes(
                                 alias.slice(string_buf!()),

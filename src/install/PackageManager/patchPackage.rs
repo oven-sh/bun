@@ -1,4 +1,4 @@
-use bun_collections::IdSet;
+use bun_collections::{IdSet, IdVec};
 use bun_core::fmt::PathSep;
 use bun_core::fmt::PushFmt as _;
 use bun_core::{Global, Output, fmt as bun_fmt};
@@ -1575,19 +1575,19 @@ pub(crate) fn isolated_store_folders(
     let resolutions = lockfile.packages.items_resolution();
     let entry_dependencies = store.entries.items_dependencies();
     let node_pkg_ids = store.nodes.items_pkg_id();
-    let entry_pkgs: Vec<PackageID> = store
+    let entry_pkgs: IdVec<store_entry::Id, PackageID> = store
         .entries
         .items_node_id()
         .iter()
-        .map(|node_id| node_pkg_ids[node_id.get() as usize])
+        .map(|&node_id| node_pkg_ids[node_id])
         .collect();
 
-    let project_folder = |entry: usize| -> Option<Vec<u8>> {
+    let project_folder = |entry: store_entry::Id| -> Option<Vec<u8>> {
         let mut folder = bun_paths::Path::new();
         write!(
             folder,
             "node_modules/.bun/{}",
-            store_entry::fmt_store_path(store_entry::Id::from(entry as u32), &store, lockfile),
+            store_entry::fmt_store_path(entry, &store, lockfile),
         );
         // It's a link into the global store, so the project has no folder for the package.
         if is_link(&folder) {
@@ -1599,9 +1599,9 @@ pub(crate) fn isolated_store_folders(
     };
 
     // Walk breadth-first from the current package, then add the entries that it doesn't load.
-    let mut seen = vec![false; entry_pkgs.len()];
-    let mut queue: Vec<usize> = Vec::with_capacity(entry_pkgs.len());
-    let mut enqueue = |entry: usize, queue: &mut Vec<usize>| {
+    let mut seen = IdVec::from_elem(false, entry_pkgs.len());
+    let mut queue: Vec<store_entry::Id> = Vec::with_capacity(entry_pkgs.len());
+    let mut enqueue = |entry: store_entry::Id, queue: &mut Vec<store_entry::Id>| {
         let pkg = entry_pkgs[entry];
         // Only one of a workspace's entries has its dependencies. A `workspace:` range links to a
         // different one.
@@ -1612,30 +1612,25 @@ pub(crate) fn isolated_store_folders(
         let entries = if same_package {
             0..entry_pkgs.len()
         } else {
-            entry..entry + 1
+            entry.index()..entry.index() + 1
         };
-        for entry in entries {
+        for entry in store_entry::Id::range(entries) {
             if entry_pkgs[entry] == pkg && !core::mem::replace(&mut seen[entry], true) {
                 queue.push(entry);
             }
         }
     };
-    if let Some(start) = entry_pkgs
-        .iter()
-        .position(|&pkg| pkg == workspace_package_id)
-    {
+    if let Some(start) = entry_pkgs.find_id(|&pkg| pkg == workspace_package_id) {
         enqueue(start, &mut queue);
     }
     let mut next = 0;
     while let Some(&entry) = queue.get(next) {
         next += 1;
         for dependency in entry_dependencies[entry].slice() {
-            if let Some(dependency_entry) = dependency.entry_id.try_get() {
-                enqueue(dependency_entry as usize, &mut queue);
-            }
+            enqueue(dependency.entry_id, &mut queue);
         }
     }
-    queue.extend((0..entry_pkgs.len()).filter(|&entry| !seen[entry]));
+    queue.extend(entry_pkgs.ids().filter(|&entry| !seen[entry]));
 
     queue
         .into_iter()

@@ -349,6 +349,9 @@ export function runSetupFunction(
     return this;
   }
 
+  // Every request calls these, and evaluating a binding makes a new function.
+  this.importAttributes ??= $bindgen("bundler_plugin.bind.ts", "importAttributes");
+  this.suffix ??= $bindgen("bundler_plugin.bind.ts", "suffix");
   this.pendingRequests ??= new Map();
   this.currentRequest ??= new (require("node:async_hooks").AsyncLocalStorage)();
   this.runOnResolveCallbacks ??= async (args, messages) => {
@@ -363,7 +366,8 @@ export function runSetupFunction(
       }
     }
 
-    for (const [filter, callback] of callbacks) {
+    for (let i = 0; i < callbacks.length; i++) {
+      const { 0: filter, 1: callback } = callbacks[i];
       // test() on a /g or /y filter starts at lastIndex, which the previous path's match may have advanced.
       if (filter.global || filter.sticky) filter.lastIndex = 0;
       if (!filter.test(args.path)) continue;
@@ -657,7 +661,7 @@ export function runOnResolvePlugins(
       namespace: inputNamespace,
       resolveDir: inputNamespace === "file" ? require("node:path").dirname(importer) : undefined,
       kind: $ImportKindIdToLabel[kindId],
-      with: $bindgen("bundler_plugin.bind.ts", "importAttributes")(this, internalID) ?? {},
+      with: this.importAttributes(this, internalID) ?? {},
       pluginData: this.dataForOnResolve?.$get($bindgen("bundler_plugin.bind.ts", "importerKey")(this, internalID)),
     };
     const messages = { errors: [], warnings: [] };
@@ -729,12 +733,9 @@ export function runOnLoadPlugins(
       return null;
     }
 
-    const suffix = $bindgen("bundler_plugin.bind.ts", "suffix")(this, internalID);
+    const suffix = this.suffix(this, internalID);
     const moduleKey = `${namespace}:${path}${suffix}`;
-    const attributes =
-      $bindgen("bundler_plugin.bind.ts", "importAttributes")(this, internalID) ??
-      this.lastAttributes?.$get(moduleKey) ??
-      {};
+    const attributes = this.importAttributes(this, internalID) ?? this.lastAttributes?.$get(moduleKey) ?? {};
     if (Object.keys(attributes).length > 0) {
       (this.lastAttributes ??= new Map()).$set(moduleKey, attributes);
     } else {
@@ -742,7 +743,7 @@ export function runOnLoadPlugins(
     }
 
     // Imports with and without such a type share this load, and any of them can come first.
-    const { type, ...withoutType } = attributes;
+    const { type } = attributes;
     const hidesType = type && $bindgen("bundler_plugin.bind.ts", "isRedundantType")(this, internalID, type);
     // Not enumerable: a callback that copies or logs its argument does not depend on the attributes.
     const withProperty = {
@@ -750,14 +751,17 @@ export function runOnLoadPlugins(
       configurable: true,
       get: () => {
         $bindgen("bundler_plugin.bind.ts", "noteAttributesAreRead")(this, internalID);
-        return { ...(hidesType ? withoutType : attributes) };
+        const visible = { ...attributes };
+        if (hidesType) delete visible.type;
+        return visible;
       },
       set(value) {
         Object.defineProperty(this, "with", { value, writable: true, enumerable: true });
       },
     };
 
-    for (let [filter, callback] of results) {
+    for (let i = 0; i < results.length; i++) {
+      const { 0: filter, 1: callback } = results[i];
       if (filter.global || filter.sticky) filter.lastIndex = 0;
       if (filter.test(path)) {
         const args = {

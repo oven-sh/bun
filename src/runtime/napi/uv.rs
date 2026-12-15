@@ -1435,7 +1435,7 @@ impl WorkRef {
             return UV_ECANCELED;
         };
         vm.add_keep_alive(1);
-        let _ = WorkPool::go((self, ticket), |(req, ticket)| {
+        WorkPool::go((self, ticket), |(req, ticket)| {
             req.run();
             ticket.post(ConcurrentTask::create::<WorkRef>(req));
         });

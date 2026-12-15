@@ -285,12 +285,12 @@ impl<'a, 'log> Lexer<'a, 'log> {
         r: Range,
         args: fmt::Arguments<'_>,
         notes: &[bun_ast::Data],
-    ) -> Result<(), Error> {
+    ) {
         if self.is_log_disabled {
-            return Ok(());
+            return;
         }
         if self.prev_error_loc.eql(r.loc) {
-            return Ok(());
+            return;
         }
 
         // The Log API takes an owned `Box<[Data]>` here (error path only,
@@ -299,8 +299,6 @@ impl<'a, 'log> Lexer<'a, 'log> {
         self.log()
             .add_range_error_fmt_with_notes(Some(self.source), r, notes_owned, args);
         self.prev_error_loc = r.loc;
-
-        Ok(())
     }
 
     /// Capture a `Copy` snapshot of all backtrack-relevant state. See
@@ -1115,7 +1113,7 @@ impl<'a, 'log> Lexer<'a, 'log> {
         self.next()
     }
 
-    pub(crate) fn maybe_expand_equals(&mut self) -> Result<(), Error> {
+    pub(crate) fn maybe_expand_equals(&mut self) {
         match self.code_point {
             0x3E => {
                 // "=" + ">" = "=>"
@@ -1135,7 +1133,6 @@ impl<'a, 'log> Lexer<'a, 'log> {
             }
             _ => {}
         }
-        Ok(())
     }
 
     pub(crate) fn expect_less_than<const IS_INSIDE_JSX_ELEMENT: bool>(
@@ -1152,7 +1149,7 @@ impl<'a, 'log> Lexer<'a, 'log> {
             T::TLessThanEquals => {
                 self.token = T::TEquals;
                 self.start += 1;
-                self.maybe_expand_equals()?;
+                self.maybe_expand_equals();
             }
             T::TLessThanLessThan => {
                 self.token = T::TLessThan;
@@ -1184,7 +1181,7 @@ impl<'a, 'log> Lexer<'a, 'log> {
             T::TGreaterThanEquals => {
                 self.token = T::TEquals;
                 self.start += 1;
-                self.maybe_expand_equals()?;
+                self.maybe_expand_equals();
             }
 
             T::TGreaterThanGreaterThanEquals => {
@@ -1859,7 +1856,7 @@ impl<'a, 'log> Lexer<'a, 'log> {
                 self.range(),
                 format_args!("\"await\" can only be used inside an \"async\" function"),
                 notes_ptr,
-            )?;
+            );
             return Ok(());
         }
         if self.contents.len() != self.start {
@@ -2626,12 +2623,7 @@ impl<'a, 'log> Lexer<'a, 'log> {
             debug_assert!(self.temp_buffer_u16.is_empty());
             let mut tmp = core::mem::take(&mut self.temp_buffer_u16);
             tmp.reserve(raw_content_slice.len());
-            let res = self.fix_whitespace_and_decode_jsx_entities(raw_content_slice, &mut tmp);
-            if let Err(e) = res {
-                tmp.clear();
-                self.temp_buffer_u16 = tmp;
-                return Err(e);
-            }
+            self.fix_whitespace_and_decode_jsx_entities(raw_content_slice, &mut tmp);
 
             self.string_literal_raw = StringLiteralRaw::Utf16(self.arena.alloc_slice_copy(&tmp));
             tmp.clear();
@@ -2700,13 +2692,7 @@ impl<'a, 'log> Lexer<'a, 'log> {
                         debug_assert!(self.temp_buffer_u16.is_empty());
                         let mut tmp = core::mem::take(&mut self.temp_buffer_u16);
                         tmp.reserve(raw_content_slice.len());
-                        let res = self
-                            .fix_whitespace_and_decode_jsx_entities(raw_content_slice, &mut tmp);
-                        if let Err(e) = res {
-                            tmp.clear();
-                            self.temp_buffer_u16 = tmp;
-                            return Err(e);
-                        }
+                        self.fix_whitespace_and_decode_jsx_entities(raw_content_slice, &mut tmp);
                         self.string_literal_raw =
                             StringLiteralRaw::Utf16(self.arena.alloc_slice_copy(&tmp));
 
@@ -2733,7 +2719,7 @@ impl<'a, 'log> Lexer<'a, 'log> {
         &mut self,
         text: &[u8],
         decoded: &mut Vec<u16>,
-    ) -> Result<(), Error> {
+    ) {
         let mut after_last_non_whitespace: Option<u32> = None;
 
         // Trim whitespace off the end of the first line
@@ -2754,7 +2740,7 @@ impl<'a, 'log> Lexer<'a, 'log> {
                         }
 
                         // Trim whitespace off the start and end of lines in the middle
-                        self.decode_jsx_entities(&text[start as usize..end as usize], decoded)?;
+                        self.decode_jsx_entities(&text[start as usize..end as usize], decoded);
                     }
 
                     // Reset for the next line
@@ -2778,9 +2764,8 @@ impl<'a, 'log> Lexer<'a, 'log> {
                 decoded.push(b' ' as u16);
             }
 
-            self.decode_jsx_entities(&text[start as usize..text.len()], decoded)?;
+            self.decode_jsx_entities(&text[start as usize..text.len()], decoded);
         }
-        Ok(())
     }
 
     fn maybe_decode_jsx_entity(&mut self, text: &[u8], cursor: &mut strings::Cursor) {
@@ -2853,11 +2838,7 @@ impl<'a, 'log> Lexer<'a, 'log> {
         }
     }
 
-    pub(crate) fn decode_jsx_entities(
-        &mut self,
-        text: &[u8],
-        out: &mut Vec<u16>,
-    ) -> Result<(), Error> {
+    pub(crate) fn decode_jsx_entities(&mut self, text: &[u8], out: &mut Vec<u16>) {
         let iterator = CodepointIterator::init(text);
         let mut cursor = strings::Cursor::default();
 
@@ -2868,7 +2849,6 @@ impl<'a, 'log> Lexer<'a, 'log> {
 
             strings::push_codepoint_utf16(out, cursor.c as u32);
         }
-        Ok(())
     }
 
     pub(crate) fn expect_inside_jsx_element(&mut self, token: T) -> Result<(), Error> {

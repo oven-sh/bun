@@ -266,8 +266,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 ..Default::default()
             }]);
 
-            p.push_scope_for_parse_pass(scope::Kind::FunctionArgs, loc)
-                .expect("unreachable");
+            p.push_scope_for_parse_pass(scope::Kind::FunctionArgs, loc);
             // pop_scope runs before `?` propagates
             let mut fn_or_arrow_data = FnOrArrowDataParse {
                 needs_async_loc: loc,
@@ -557,8 +556,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         p.lexer.next()?;
         let mut name: Option<js_ast::LocRef> = None;
 
-        p.push_scope_for_parse_pass(scope::Kind::ClassName, loc)
-            .expect("unreachable");
+        p.push_scope_for_parse_pass(scope::Kind::ClassName, loc);
 
         // Parse an optional class name
         if p.lexer.token == T::TIdentifier {
@@ -619,8 +617,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         p.lexer.next()?;
         let mut name: Option<js_ast::LocRef> = None;
 
-        p.push_scope_for_parse_pass(scope::Kind::ClassName, loc)
-            .expect("unreachable");
+        p.push_scope_for_parse_pass(scope::Kind::ClassName, loc);
 
         // Parse an optional class name
         if p.lexer.token == T::TIdentifier {

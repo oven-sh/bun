@@ -81,13 +81,8 @@ impl PackageManifestMap {
         )
     }
 
-    pub(crate) fn insert(
-        &mut self,
-        name_hash: PackageNameHash,
-        manifest: npm::PackageManifest,
-    ) -> Result<(), bun_alloc::AllocError> {
+    pub(crate) fn insert(&mut self, name_hash: PackageNameHash, manifest: npm::PackageManifest) {
         self.hash_map.insert(name_hash, Value::Manifest(manifest));
-        Ok(())
     }
 
     pub(crate) fn by_name_hash(

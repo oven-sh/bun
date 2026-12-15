@@ -927,7 +927,7 @@ fn print_exception(
         // `defer formatter.deinit()` → Drop.
     }
 
-    let _ = writer.flush();
+    writer.flush();
 }
 
 /// `vm.timer.insert(timer)` — the heap lives in
@@ -2293,7 +2293,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     use bun_jsc::runtime_transpiler_cache::ModuleType as CacheModuleType;
                     // Register the cached sourcemap so error
                     // stacks remap to original positions even on a cache hit.
-                    let _ = jsc_vm.source_mappings.put_mappings(
+                    jsc_vm.source_mappings.put_mappings(
                         source,
                         bun_core::MutableString {
                             list: core::mem::take(&mut entry.sourcemap).into_vec(),
@@ -4036,7 +4036,6 @@ pub(crate) extern "C" fn Bun__compiledProgramErrorOfRefusedData(
         ..Default::default()
     };
     bun_jsc::BuildMessage::create(global, message)
-        .unwrap_or_else(|error| global.take_exception(error))
 }
 
 /// BunCompiledModules.cpp. The executable of a compiled program holds the file as it is, so the loader of its kind can read it.

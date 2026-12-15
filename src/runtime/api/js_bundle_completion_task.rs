@@ -921,7 +921,7 @@ impl JSBundleCompletionTask {
         };
         transpiler.options.no_macros = config.no_macros;
         transpiler.options.loaders =
-            options::loaders_from_transform_options(config.loaders.as_ref(), config.target)?;
+            options::loaders_from_transform_options(config.loaders.as_ref(), config.target);
         transpiler
             .options
             .entry_naming
@@ -1104,7 +1104,7 @@ impl JSBundleCompletionTask {
             transpiler
                 .options
                 .conditions
-                .append_slice(&[b"development"])?;
+                .append_slice(&[b"development"]);
         }
         // `transpiler.env` is the dotenv loader installed by
         // `Transpiler::init`; non-null and valid for `'a`.

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 8dd9b574576dade25fe6bd4cc01a12d9e78ec055cecc93c379a68f78efbdb83c.
+// Written against that file with the SHA-256 d4a0c13ac0900560c923ea494a1d2eb8b98486be4a39deeb5de65e820fae63ea.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -1308,6 +1308,9 @@ function onReadEnd(self: $Node.Socket, err?: NativeSocketError) {
         transport[kAdoptedFd] ||
         (self as any)._controlReleased === false ||
         (isIdle && !(transport instanceof Socket));
+      // The program can call unref() of the handle. That of TLS over a stream never holds the loop.
+      if (isIdle && !onlyWarns && (transport === self || transport._handle?.[kAdoptedTLSRaw] === self))
+        isUnrefed ||= $bindgen("socket_body.bind.ts", "wasUnrefed")(self._handle);
       require("internal/threads").cutOff(self, !!isUnrefed, !!onlyWarns);
       if (self.destroyed) return;
       // read() fails once it has handed out what has arrived.

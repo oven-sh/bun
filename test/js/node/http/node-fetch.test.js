@@ -1026,3 +1026,17 @@ describe("node-fetch applies the TLS options of the agent", () => {
     }
   });
 });
+
+test("node-fetch does not compress the request's body because of { compress: true }", async () => {
+  using server = Bun.serve({
+    port: 0,
+    async fetch(req) {
+      return Response.json({ encoding: req.headers.get("content-encoding"), body: await req.text() });
+    },
+  });
+  const body = JSON.stringify({ chat_id: 7, text: "hello" });
+  for (const impl of [fetch, fetch2]) {
+    const response = await impl(server.url.href, { method: "POST", body, compress: true });
+    expect(await response.json()).toEqual({ encoding: null, body });
+  }
+});

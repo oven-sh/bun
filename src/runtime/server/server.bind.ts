@@ -86,6 +86,13 @@ function server(name: string) {
         capability: "js",
         throws: true,
       },
+      requestPeerX509Certificate: {
+        args: { request: Request },
+        expected: { request: "server.requestPeerX509Certificate() expects a Request object" },
+        returns: b.any.returning("object", "null"),
+        capability: "js",
+        throws: true,
+      },
       stop: {
         args: { closeActiveConnections: b.any },
         returns: b.any.returning("Promise"),

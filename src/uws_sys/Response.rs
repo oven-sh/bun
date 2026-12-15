@@ -280,6 +280,18 @@ impl<const SSL: bool> Response<SSL> {
         c::uws_res_mark_fixed_length_file_body(&self.as_http1())
     }
 
+    pub(crate) fn peer_ssl(&self) -> Option<*mut bun_boringssl_sys::SSL> {
+        if !SSL {
+            return None;
+        }
+        let handle = c::uws_res_get_native_handle(&self.as_http1());
+        if handle.is_null() {
+            None
+        } else {
+            Some(handle.cast())
+        }
+    }
+
     pub(crate) fn get_native_handle(&self) -> Fd {
         #[cfg(windows)]
         {
@@ -578,6 +590,13 @@ impl<'a> AnyResponse<'a> {
 
     pub fn get_remote_socket_info(self) -> Option<SocketAddress> {
         any_dispatch!(self, |r| r.get_remote_socket_info())
+    }
+
+    pub fn peer_ssl(self) -> Option<*mut bun_boringssl_sys::SSL> {
+        match self {
+            AnyResponse::SSL(response) => response.peer_ssl(),
+            _ => None,
+        }
     }
 
     pub fn flush_headers(self, flush_immediately: bool) {

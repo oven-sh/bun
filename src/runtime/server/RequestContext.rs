@@ -3899,6 +3899,10 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         unsafe { this.cast::<Self>().as_ref() }.on_start_streaming_request_body()
     }
 
+    pub(crate) fn peer_ssl(&self) -> Option<*mut bun_boringssl_sys::SSL> {
+        self.live_resp().and_then(|resp| resp.peer_ssl())
+    }
+
     pub(crate) fn get_remote_socket_info(&self) -> Option<uws::SocketAddress> {
         let resp = self.live_resp()?;
         // `AnyResponse::get_remote_socket_info` returns the uws_sys

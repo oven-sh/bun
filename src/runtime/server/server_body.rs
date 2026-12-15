@@ -1168,6 +1168,23 @@ impl<const SSL: bool> NewServer<SSL> {
         request_ip(self.config.get(), cx, request)
     }
 
+    pub(crate) fn request_peer_x509_certificate(
+        &self,
+        cx: &mut JsScope<'_>,
+        request: &Request,
+    ) -> JsResult<JSValue> {
+        let Some(ssl) = request.request_context.get().peer_ssl() else {
+            return Ok(JSValue::NULL);
+        };
+        let Some(ssl) = (unsafe { ssl.as_ref() }) else {
+            return Ok(JSValue::NULL);
+        };
+        let Some(cert) = ssl.peer_certificate() else {
+            return Ok(JSValue::NULL);
+        };
+        crate::api::bun_x509::to_js_object(cert, cx.global())
+    }
+
     pub(crate) fn timeout<'a>(
         &self,
         heap: &JsHeap<'a>,

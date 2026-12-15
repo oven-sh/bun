@@ -1249,6 +1249,8 @@ declare module "bun" {
      */
     requestIP(request: Request): SocketAddress | null;
 
+    requestPeerX509Certificate(request: Request): import("node:crypto").X509Certificate | null;
+
     /**
      * Reset the idle timeout of the given Request to the given number of seconds. `0` means no timeout.
      * The maximum is `255`, and larger values are clamped to it.

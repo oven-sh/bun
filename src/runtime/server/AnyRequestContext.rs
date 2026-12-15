@@ -181,6 +181,10 @@ impl AnyRequestContext {
         dispatch!(self, None, |ctx| ctx.get_remote_socket_info())
     }
 
+    pub(crate) fn peer_ssl(self) -> Option<*mut bun_boringssl_sys::SSL> {
+        dispatch!(self, None, |ctx| ctx.peer_ssl())
+    }
+
     pub(crate) fn detach_request(self) {
         dispatch!(self, (), |ctx| ctx.detach_request())
     }

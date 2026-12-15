@@ -23,13 +23,13 @@ pub struct LazyTranspiler {
     cli_args: Option<Arc<TransformOptions>>,
     /// `Transpiler::env`
     env: NonNull<bun_dotenv::Loader>,
-    /// What `make` has yet to run.
-    configure: JsCell<Vec<Configure>>,
+    /// Closures that `make` runs on the new transpiler.
+    deferred_configure: JsCell<Vec<Configure>>,
     /// Whether `load_env` has loaded `.env` files.
     loaded_env_files: Cell<bool>,
 }
 
-fn arena() -> &'static Arena {
+fn main_heap() -> &'static Arena {
     // Saves a `mi_heap_new`/`mi_heap_destroy` pair.
     static MAIN_HEAP: bun_core::Once<Arena> = bun_core::Once::new();
     MAIN_HEAP.get_or_init(Arena::borrowing_default)
@@ -43,14 +43,15 @@ impl LazyTranspiler {
         cli_args: Option<Arc<TransformOptions>>,
         env: Option<*mut bun_dotenv::Loader>,
     ) -> crate::CrateResult<Self> {
-        let transpiler = Transpiler::init(arena(), log, options, env)?;
+        let mut transpiler = Transpiler::init(main_heap(), log, options, env)?;
+        transpiler.options.cli_args.clone_from(&cli_args);
         Ok(Self {
             log,
             transform_options: Arc::clone(&transpiler.options.transform_options),
             cli_args,
             env: NonNull::new(transpiler.env).expect("a transpiler has an env loader"),
             made: OnceCell::from(RefCell::new(transpiler)),
-            configure: JsCell::new(Vec::new()),
+            deferred_configure: JsCell::new(Vec::new()),
             loaded_env_files: Cell::new(false),
         })
     }
@@ -68,12 +69,12 @@ impl LazyTranspiler {
             transform_options: Arc::new(options),
             cli_args,
             env: NonNull::new(env).expect("prepare() returns an env loader"),
-            configure: JsCell::new(Vec::new()),
+            deferred_configure: JsCell::new(Vec::new()),
             loaded_env_files: Cell::new(false),
         })
     }
 
-    /// The transpiler, unless nothing has needed it yet.
+    /// The cell of the transpiler, unless nothing has needed it yet.
     #[inline]
     pub fn get_if_made(&self) -> Option<&RefCell<Transpiler<'static>>> {
         self.made.get()
@@ -87,8 +88,8 @@ impl LazyTranspiler {
             })
         };
         match self.made.get() {
-            Some(made) => configure(&mut made.borrow_mut()),
-            None => (self.configure).with_mut(|list| list.push(Box::new(configure))),
+            Some(transpiler) => configure(&mut transpiler.borrow_mut()),
+            None => (self.deferred_configure).with_mut(|list| list.push(Box::new(configure))),
         }
     }
 
@@ -164,7 +165,7 @@ impl LazyTranspiler {
     pub(crate) fn skips_env_files(&self) -> bool {
         !self.loaded_env_files.get()
             && (self.get_if_made())
-                .is_none_or(|made| made.borrow().options.env.disable_default_env_files)
+                .is_none_or(|transpiler| transpiler.borrow().options.env.disable_default_env_files)
     }
 
     /// `BundleOptions::transform_options`
@@ -208,7 +209,7 @@ impl LazyTranspiler {
 
     fn init_deferred(&self) -> RefCell<Transpiler<'static>> {
         let transpiler = Transpiler::init(
-            arena(),
+            main_heap(),
             self.log,
             (*self.transform_options).clone(),
             Some(self.env.as_ptr()),
@@ -216,7 +217,8 @@ impl LazyTranspiler {
         let Ok(mut transpiler) = transpiler else {
             fail(self.log);
         };
-        for configure in self.configure.replace(Vec::new()) {
+        transpiler.options.cli_args.clone_from(&self.cli_args);
+        for configure in self.deferred_configure.replace(Vec::new()) {
             configure(&mut transpiler);
         }
         RefCell::new(transpiler)

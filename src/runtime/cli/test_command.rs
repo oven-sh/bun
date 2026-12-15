@@ -3161,10 +3161,8 @@ impl TestCommand {
                     &mut coverage_options,
                 )?;
             } else {
-                // SAFETY: `vm.transpiler.env` is the process-lifetime DotEnv loader pointer.
-                ParallelRunner::set_ids_without_workers(unsafe {
-                    &mut *vm.transpiler.borrow().env
-                });
+                // SAFETY: the call reaches the loader through this reference alone.
+                ParallelRunner::set_ids_without_workers(unsafe { vm.transpiler.env_mut() });
             }
             if !ran_parallel {
                 crate::run_command::start_profilers(vm, ctx);

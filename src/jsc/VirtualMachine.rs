@@ -1371,7 +1371,7 @@ impl VirtualMachine {
         self.transpiler.env()
     }
 
-    /// Mutably borrows the whole `transpiler` until the guard is dropped.
+    /// Makes the transpiler if it is deferred, and mutably borrows all of it until the guard is dropped.
     #[inline]
     pub fn resolver_mut(&self) -> RefMut<'_, bun_resolver::Resolver<'static>> {
         RefMut::map(self.transpiler.borrow_mut(), |transpiler| {
@@ -2740,6 +2740,7 @@ impl VirtualMachine {
         let mut args = core::mem::take(&mut opts.transform_options);
         let preserve_symlinks = args.preserve_symlinks.unwrap_or(false);
         args.target = Some(bun_options_types::schema::api::Target::Bun);
+        let cli_args = opts.cli_args.take();
         let env_loader = opts.env_loader.map(NonNull::as_ptr);
         // Options that can be wrong are reported before the program runs.
         let defers_transpiler = !matches!(opts.thread, VmThread::Auxiliary)
@@ -2753,17 +2754,17 @@ impl VirtualMachine {
             && args.drop.is_empty()
             && args.env_files.is_empty();
         let transpiler = if defers_transpiler {
-            LazyTranspiler::deferred(log, args, opts.cli_args.clone(), env_loader)
+            LazyTranspiler::deferred(log, args, cli_args, env_loader)
         } else {
             bun_removable_features::call_removable_or!(
                 FileResolution,
                 ReturnDefault,
                 // What the options configure is never used.
-                { LazyTranspiler::deferred(log, args, opts.cli_args.clone(), env_loader) },
+                { LazyTranspiler::deferred(log, args, cli_args, env_loader) },
                 LazyTranspiler::new,
                 log,
                 args,
-                opts.cli_args.clone(),
+                cli_args,
                 env_loader,
             )
         };
@@ -2771,10 +2772,8 @@ impl VirtualMachine {
             bun_ast::expr::data::Store::deinit();
             bun_ast::stmt::data::Store::deinit();
         })?;
-        let cli_args = opts.cli_args.take();
         let global_cache = opts.global_cache;
         transpiler.configure(move |t| {
-            t.options.cli_args = cli_args;
             t.options.emit_dce_annotations = false;
             t.options.global_cache = global_cache;
             t.resolver.opts.global_cache = global_cache;

@@ -896,7 +896,7 @@ impl JSTranspiler {
                 return Err(global.throw_error(err, "Failed to create the transpiler"));
             }
         };
-        transpiler.options.cli_args = Some(Arc::clone(vm.transpiler.borrow().options.cli_args()));
+        transpiler.options.cli_args = Some(Arc::clone(vm.transpiler.cli_args()));
 
         let mut this: Box<JSTranspiler> = Box::new(JSTranspiler {
             config,

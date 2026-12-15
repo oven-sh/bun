@@ -359,7 +359,7 @@ fn build_with_vm(
             renderer,
             &unresolved_view,
             bundler_options,
-            vm.transpiler.borrow().options.cli_args(),
+            vm.transpiler.cli_args(),
         )
     };
     let mut server_transpiler =

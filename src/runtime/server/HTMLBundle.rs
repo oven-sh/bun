@@ -329,9 +329,8 @@ impl Route {
         let vm = global.bun_vm();
 
         let is_development = development.is_development();
-        let transpiler = vm.transpiler.borrow();
-        let xform = &transpiler.options.transform_options;
-        let args = transpiler.options.cli_args();
+        let xform = vm.transpiler.transform_options();
+        let args = vm.transpiler.cli_args();
 
         // Production defaults to no sourcemaps so original sources are not served publicly.
         let source_map = if let Some(mode) = args.serve_sourcemap {
@@ -411,7 +410,6 @@ impl Route {
                 config.define.put(k, v);
             }
         }
-        drop(transpiler);
 
         if !is_development {
             config

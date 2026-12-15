@@ -45,6 +45,7 @@ pub(crate) fn init(options: Options) -> JsResult<Box<DevServer>> {
             renderer,
             &unresolved_view,
             bundler_options,
+            // Also makes the transpiler, which has to happen before another resolver runs.
             global.bun_vm().transpiler.borrow().options.cli_args(),
         );
         initialized.map_err(|err| global.throw_error(err, generic_action))

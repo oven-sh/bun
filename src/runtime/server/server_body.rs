@@ -33,7 +33,7 @@ use bun_jsc::uuid::UUID;
 use bun_jsc::webcore::DOMURL;
 use bun_jsc::{
     self as jsc, ArrayBuffer, GlobalRef, JSGlobalObject, JSPromise, JSValue, JsResult, Node,
-    PendingAbortSignal, StringJsc as _,
+    PendingAbortSignal, StringJsc as _, VirtualMachine,
 };
 use bun_paths as paths;
 use bun_paths::Path;
@@ -153,8 +153,9 @@ pub(crate) mod BunInfo {
         }
     }
 
-    /// Expressions allocate from the global expr `Store` used by `Expr::init`.
-    pub(crate) fn generate() -> Expr {
+    /// `_transpiler` is an unused witness; expressions allocate from the
+    /// global expr `Store` used by `Expr::init`.
+    pub(crate) fn generate<B>(_transpiler: B) -> Expr {
         let info = BunInfo {
             bun_version: Global::package_json_version.as_bytes(),
             platform: generate_platform::for_os(),
@@ -1958,9 +1959,10 @@ impl<const SSL: bool> NewServer<SSL> {
         let buffer_writer = bun_js_printer::BufferWriter::init();
         let mut writer = bun_js_printer::BufferPrinter::init(buffer_writer);
         let source = bun_ast::Source::init_empty_file(b"info.json");
+        let transpiler = &*VirtualMachine::VirtualMachine::get().transpiler;
         let _ = bun_js_printer::print_json(
             &mut writer,
-            BunInfo::generate(),
+            BunInfo::generate(transpiler),
             &source,
             bun_js_printer::PrintJsonOptions {
                 mangled_props: None,

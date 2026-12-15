@@ -330,6 +330,7 @@ impl Debugger {
             // That includes the environment: the debugger VM builds its
             // `process.env` from this copy, not from this thread's loader.
             let env_map = vm.env_loader().map.clone_with_allocator()?;
+            // Also makes the transpiler, which has to happen before another resolver runs.
             let cli_args = Arc::clone(vm.transpiler.borrow().options.cli_args());
             let init = DebuggerThreadInit {
                 debuggee: vm.handle(),

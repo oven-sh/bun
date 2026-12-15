@@ -1,6 +1,18 @@
 import { expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 
+async function run(dir: string, ...args: string[]) {
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), ...args],
+    cwd: dir,
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  return { stdout, stderr, exitCode };
+}
+
 // The transpiler moves what a variable holds to the one place where the variable is used.
 test("a function or a class keeps the name of a variable that is used once", async () => {
   using dir = tempDir("names-from-variables", {
@@ -17,47 +29,29 @@ const names = [arrow().name, expression().name, made().name, readsItsName(), inA
 console.log(names.join());
 `,
   });
-  const names = "held,held,Model,Model,run,handler,Outer,Instance {}\n";
-  const run = async (...args: string[]) => {
-    await using proc = Bun.spawn({
-      cmd: [bunExe(), ...args],
-      cwd: String(dir),
-      env: bunEnv,
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    return { stdout, stderr, exitCode };
-  };
-  const expected = { stdout: names, stderr: "", exitCode: 0 };
-  expect(await run("main.mjs")).toEqual(expected);
+  const expected = { stdout: "held,held,Model,Model,run,handler,Outer,Instance {}\n", stderr: "", exitCode: 0 };
+  expect(await run(String(dir), "main.mjs")).toEqual(expected);
   for (const flags of [[], ["--keep-names", "--minify-syntax"]]) {
-    const built = await run("build", "--target=bun", ...flags, "main.mjs", "--outfile=out.mjs");
+    const built = await run(String(dir), "build", "--target=bun", ...flags, "main.mjs", "--outfile=out.mjs");
     expect(built.exitCode, built.stderr).toBe(0);
-    expect(await run("out.mjs")).toEqual(expected);
+    expect(await run(String(dir), "out.mjs")).toEqual(expected);
   }
 });
 
-test("a function in a block keeps its name with --keep-names", async () => {
-  using dir = tempDir("names-of-functions-in-blocks", {
-    "main.js": `
+test.each([["--keep-names"], ["--keep-names", "--minify-syntax"]])(
+  "a function in a block keeps its name with %s %s",
+  async (...flags) => {
+    using dir = tempDir("names-of-functions-in-blocks", {
+      "main.js": `
 if (1) { function f() {} }
+if (1) { function twice() { return 1; } function twice() { return 2; } }
+if (1) { function called() { return 3; } globalThis.answer = called(); }
 function inFunction() { if (1) { function g() {} } return g.name; }
-console.log(f.name, inFunction());
+console.log(f.name, twice.name, twice(), globalThis.answer, inFunction());
 `,
-  });
-  const run = async (...args: string[]) => {
-    await using proc = Bun.spawn({
-      cmd: [bunExe(), ...args],
-      cwd: String(dir),
-      env: bunEnv,
-      stdout: "pipe",
-      stderr: "pipe",
     });
-    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    return { stdout, stderr, exitCode };
-  };
-  const built = await run("build", "--target=bun", "--keep-names", "--minify-syntax", "main.js", "--outfile=out.js");
-  expect(built.exitCode, built.stderr).toBe(0);
-  expect(await run("out.js")).toEqual({ stdout: "f g\n", stderr: "", exitCode: 0 });
-});
+    const built = await run(String(dir), "build", "--target=bun", ...flags, "main.js", "--outfile=out.js");
+    expect(built.exitCode, built.stderr).toBe(0);
+    expect(await run(String(dir), "out.js")).toEqual({ stdout: "f twice 2 3 g\n", stderr: "", exitCode: 0 });
+  },
+);

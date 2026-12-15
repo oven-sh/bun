@@ -1607,7 +1607,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 let mut let_decls: ListManaged<'a, G::Decl> = ListManaged::new_in(p.arena);
                 let mut var_decls: ListManaged<'a, G::Decl> = ListManaged::new_in(p.arena);
                 let mut non_fn_stmts: ListManaged<'a, Stmt> = ListManaged::new_in(p.arena);
-                let mut fn_stmts: HashMap<Ref, u32> = HashMap::default();
+                let mut fn_stmts: HashMap<Ref, (bool, u32)> = HashMap::default();
 
                 for stmt in before.iter().copied() {
                     match stmt.data {
@@ -1637,19 +1637,38 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             }
 
                             let gpe = fn_stmts.get_or_put(name_ref).expect("oom");
-                            let mut index = *gpe.value_ptr;
+                            let (mut is_hoisted_alone, mut index) = *gpe.value_ptr;
                             if !gpe.found_existing {
-                                index = u32::try_from(let_decls.len()).expect("int cast");
-                                *gpe.value_ptr = index;
-                                let_decls.push(G::Decl {
-                                    binding: p.b(B::Identifier { r#ref: name_ref }, name.loc),
+                                let hoisted_ref = p
+                                    .hoisted_ref_for_sloppy_mode_block_fn
+                                    .get(&name_ref)
+                                    .copied();
+                                // The variable in the block is renamed, and the function would take its new name.
+                                is_hoisted_alone = hoisted_ref.is_some()
+                                    && p.options.features.minify_keep_names
+                                    && p.symbols[name_ref.inner_index() as usize]
+                                        .use_count_estimate
+                                        == 0;
+                                let decls = if is_hoisted_alone {
+                                    &mut var_decls
+                                } else {
+                                    &mut let_decls
+                                };
+                                index = u32::try_from(decls.len()).expect("int cast");
+                                *gpe.value_ptr = (is_hoisted_alone, index);
+                                let declared = match hoisted_ref {
+                                    Some(hoisted_ref) if is_hoisted_alone => hoisted_ref,
+                                    _ => name_ref,
+                                };
+                                decls.push(G::Decl {
+                                    binding: p.b(B::Identifier { r#ref: declared }, name.loc),
                                     value: None,
                                 });
 
                                 // Also write the function to the hoisted sibling symbol if applicable
-                                if let Some(&hoisted_ref) =
-                                    p.hoisted_ref_for_sloppy_mode_block_fn.get(&name_ref)
-                                {
+                                if is_hoisted_alone {
+                                    p.record_scope_use(declared);
+                                } else if let Some(hoisted_ref) = hoisted_ref {
                                     p.record_usage(name_ref);
                                     p.record_scope_use(hoisted_ref);
                                     let value = p.new_expr(
@@ -1669,8 +1688,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                             // The last function statement for a given symbol wins
                             data.func.name = None;
-                            let_decls[index as usize].value =
-                                Some(p.new_expr(E::Function { func: data.func }, stmt.loc));
+                            let value = p.new_expr(E::Function { func: data.func }, stmt.loc);
+                            let decls = if is_hoisted_alone {
+                                &mut var_decls
+                            } else {
+                                &mut let_decls
+                            };
+                            decls[index as usize].value = Some(value);
                         }
                         _ => {
                             non_fn_stmts.push(stmt);
@@ -1990,11 +2014,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     let id = ident_ptr.r#ref;
 
                     // Only a bundle may take away the name that a function or a class gets from its variable.
-                    // A function in a block may move to the `var` that it is hoisted to, which has the same name
-                    // while the variable in the block is renamed.
                     if (!p.options.bundle || p.options.features.minify_keep_names)
                         && replacement.is_anonymous_named()
-                        && !p.hoisted_ref_for_sloppy_mode_block_fn.contains_key(&id)
                     {
                         break;
                     }

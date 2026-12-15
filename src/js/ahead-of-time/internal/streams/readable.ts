@@ -1781,6 +1781,7 @@ function destroysItself(stream: $Node.Readable) {
 function readUnlessDestroyed(stream: $Node.Readable) {
   if (stream._readableState ? isStateDestroyed(stream._readableState) : false) return null;
   const reading = stream.read;
+  if (USES_THREADS && reading === readingMethod) checkOwner(stream, "A stream");
   if (reading === readingMethod) return read.$call(stream, stream._readableState, NaN);
   return typeof reading === "function" ? reading.$call(stream) : readOfNoFunction({ read: reading });
 }

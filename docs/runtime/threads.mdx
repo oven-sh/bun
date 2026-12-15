@@ -642,6 +642,8 @@ for (let i = 0; i < 4; i++) {
 
 When you run from source, only the thread that first imported an HTML file can pass it to `Bun.serve()`. Any other gets a `ConcurrentAccessError`. In a compiled program every thread can serve it.
 
+If a handler on a `Thread` throws and the server has no `error()`, Bun prints the error and the server keeps running. That doesn't change the exit code, except under `bun test`, where it fails the test.
+
 With `--hot`, `Bun.serve()` only reloads a server that the same thread started. Use `--watch` if each run starts new threads.
 
 A server, socket, `Subprocess`, `FileSink`, shell command or `new RedisClient()` is kept to the thread that created it. Other threads can read a server's `url`, `hostname` and `port`, but `reload()` and `stop()` throw a `ConcurrentAccessError`. `Bun.redis` opens one connection for each thread that uses it.

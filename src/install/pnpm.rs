@@ -1,7 +1,7 @@
 use bstr::BStr;
 use bun_alloc::AllocError;
 use bun_ast::{self, self as js_ast, E, Expr, ExprData};
-use bun_collections::{StringArrayHashMap, VecExt};
+use bun_collections::{MapEntry, StringArrayHashMap, VecExt};
 use bun_core::fmt::{escape_control_chars, for_terminal};
 use bun_core::strings;
 use bun_paths::{Path, from_portable};
@@ -571,7 +571,7 @@ pub(crate) fn migrate_pnpm_lockfile(
         };
 
         let path = sbuf!(lockfile).append(path_str)?;
-        patches.get_or_put(hash_str)?.value_ptr.push(Patch {
+        patches.entry_ref(hash_str).or_default().push(Patch {
             path,
             config_key: Box::from(config_key),
         });
@@ -639,8 +639,9 @@ pub(crate) fn migrate_pnpm_lockfile(
             root_pkg.name = sbuf!(lockfile).append_with_hash(name, root_pkg.name_hash)?;
         }
 
-        let importer_versions = importer_dep_res_versions.get_or_put(b".")?;
-        *importer_versions.value_ptr = StringArrayHashMap::new();
+        let importer_versions = importer_dep_res_versions
+            .entry_ref(b".")
+            .insert(StringArrayHashMap::new());
 
         parse_append_importer_dependencies(
             lockfile,
@@ -652,7 +653,7 @@ pub(crate) fn migrate_pnpm_lockfile(
             b".",
             exclude_links,
             log,
-            importer_versions.value_ptr,
+            importer_versions,
         )?;
 
         root_pkg.meta.id = 0;
@@ -688,11 +689,10 @@ pub(crate) fn migrate_pnpm_lockfile(
             ..Default::default()
         };
 
-        let importer_versions = importer_dep_res_versions.get_or_put(path)?;
-        if importer_versions.found_existing {
+        let MapEntry::Vacant(importer_versions) = importer_dep_res_versions.entry_ref(path) else {
             return Err(InvalidPnpmLockfile);
-        }
-        *importer_versions.value_ptr = StringArrayHashMap::new();
+        };
+        let importer_versions = importer_versions.insert(StringArrayHashMap::new());
 
         parse_append_importer_dependencies(
             lockfile,
@@ -704,17 +704,16 @@ pub(crate) fn migrate_pnpm_lockfile(
             path,
             exclude_links,
             log,
-            importer_versions.value_ptr,
+            importer_versions,
         )?;
         parse_manifest_bin(lockfile, &mut pkg, &workspace_root)?;
 
         let pkg_id = lockfile.append_package_dedupe(&mut pkg)?;
 
-        let entry = pkg_map.get_or_put(abs_path.as_bytes())?;
-        if entry.found_existing {
+        let MapEntry::Vacant(entry) = pkg_map.entry_ref(abs_path.as_bytes()) else {
             return Err(InvalidPnpmLockfile);
-        }
-        *entry.value_ptr = pkg_id;
+        };
+        entry.insert(pkg_id);
     }
 
     let workspace_pkgs_end = lockfile.packages.len();
@@ -789,11 +788,10 @@ pub(crate) fn migrate_pnpm_lockfile(
                 );
             };
 
-            let pkg_entry = pkg_map.get_or_put(abs_link_path.as_bytes())?;
-            if pkg_entry.found_existing {
+            let MapEntry::Vacant(pkg_entry) = pkg_map.entry_ref(abs_link_path.as_bytes()) else {
                 // they point to the same package
                 continue;
-            }
+            };
 
             let mut pkg = lockfile::Package {
                 name: dep.name,
@@ -803,7 +801,7 @@ pub(crate) fn migrate_pnpm_lockfile(
                 ),
                 ..Default::default()
             };
-            *pkg_entry.value_ptr = lockfile.append_package_dedupe(&mut pkg)?;
+            pkg_entry.insert(lockfile.append_package_dedupe(&mut pkg)?);
         }
     }
 
@@ -826,10 +824,9 @@ pub(crate) fn migrate_pnpm_lockfile(
         }
 
         // Pruned lockfiles (`turbo prune`) can leave peer-suffixed keys in `packages:`.
-        let entry = packages_by_key.get_or_put(remove_suffix(key_str))?;
-        if !entry.found_existing {
-            *entry.value_ptr = *package_obj;
-        }
+        packages_by_key
+            .entry_ref(remove_suffix(key_str))
+            .or_insert(*package_obj);
     }
 
     for (key, snapshot_obj) in props(&snapshots_obj.unwrap_or_default()) {
@@ -961,8 +958,8 @@ pub(crate) fn migrate_pnpm_lockfile(
                 string_hash(&key),
                 crate::lockfile_real::PatchedDep::with_path(patch.path),
             )?;
-            let found = found_patches.get_or_put(&patch.config_key)?;
-            found.value_ptr.push(key.into_boxed_slice());
+            let found = found_patches.entry_ref(&patch.config_key).or_default();
+            found.push(key.into_boxed_slice());
         }
 
         if let Some(npm) = res.try_npm_mut() {
@@ -980,7 +977,7 @@ pub(crate) fn migrate_pnpm_lockfile(
                             && lockfile::bun_lock::url_is_under_registry(scope_registry, url)
                     });
                     if !is_scope_registry
-                        && !warned_registries.get_or_put(registry_name)?.found_existing
+                        && warned_registries.insert(registry_name, ()).is_none()
                         && !silent
                     {
                         match url {
@@ -1596,11 +1593,10 @@ fn parse_append_importer_dependencies(
                 continue;
             }
 
-            let entry = importer_versions.get_or_put(name_str)?;
-            if entry.found_existing {
+            let MapEntry::Vacant(entry) = importer_versions.entry_ref(name_str) else {
                 continue;
-            }
-            *entry.value_ptr = Box::from(remove_suffix(version_str));
+            };
+            entry.insert(Box::from(remove_suffix(version_str)));
 
             // pnpm records an importer's auto-installed peers under `dependencies`.
             if manifest_peers.contains(name_str)

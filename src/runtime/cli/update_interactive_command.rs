@@ -312,8 +312,8 @@ impl UpdateInteractiveCommand {
         let mut workspace_groups: StringHashMap<Vec<usize>> = StringHashMap::default();
         for (i, update) in updates.iter().enumerate() {
             workspace_groups
-                .get_or_put(&update.workspace_path)?
-                .value_ptr
+                .entry_ref(&update.workspace_path)
+                .or_default()
                 .push(i);
         }
 
@@ -567,8 +567,8 @@ impl UpdateInteractiveCommand {
         for pkg in packages {
             if pkg.catalog.is_some() {
                 catalog_map
-                    .get_or_put(&pkg.catalog_key())?
-                    .value_ptr
+                    .entry_ref(&pkg.catalog_key())
+                    .or_default()
                     .push(pkg);
             } else {
                 result.push(pkg);

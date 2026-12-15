@@ -2442,41 +2442,67 @@ describe("bundler", () => {
   });
 
   // The target of `export *` is not in the bundle: it is external, or a
-  // browser build disables it. With ES module output the kept statement still
-  // needs https://github.com/oven-sh/bun/pull/41220.
-  itBundled("barrel/ExportStarOfExternalFormatCjs", {
+  // browser build disables it.
+  for (const format of ["esm", "cjs"] as const) {
+    const suffix = format === "cjs" ? "FormatCjs" : "";
+
+    itBundled("barrel/ExportStarOfExternal" + suffix, {
+      files: {
+        "/entry.js": /* js */ `
+          import { basename, isAbsolute } from './lib/barrel.js';
+          console.log(basename("/a/b.txt"), isAbsolute("/a"));
+        `,
+        "/lib/package.json": sideEffectFree,
+        "/lib/barrel.js": /* js */ `export * from 'node:path';`,
+      },
+      format,
+      target: "bun",
+      run: { stdout: "b.txt true" },
+      ...printsRead("exports_barrel.basename"),
+    });
+
+    itBundled("barrel/ExportStarOfDisabled" + suffix, {
+      files: {
+        "/entry.js": /* js */ `
+          import { nodeOnly, web } from './lib/barrel.js';
+          console.log(web, typeof nodeOnly);
+        `,
+        "/lib/package.json": JSON.stringify({ name: "lib", sideEffects: false, browser: { "./node.js": false } }),
+        "/lib/barrel.js": /* js */ `
+          export * from './node.js';
+          export * from './web.js';
+        `,
+        "/lib/node.js": /* js */ `export const nodeOnly = "node";`,
+        "/lib/web.js": /* js */ `export const web = "web";`,
+      },
+      format,
+      target: "browser",
+      run: { stdout: "web undefined" },
+      ...printsRead("exports_barrel.nodeOnly"),
+    });
+  }
+
+  // The bundle loads when the read of the external name does not run at
+  // load, and a call after the load reads the name.
+  itBundled("barrel/ExportStarOfExternalReadInUncalledFunction", {
     files: {
       "/entry.js": /* js */ `
-        import { basename, isAbsolute } from './lib/barrel.js';
-        console.log(basename("/a/b.txt"), isAbsolute("/a"));
+        import { basename } from './lib/barrel.js';
+        export function later() { return basename("/a/b.txt"); }
+        console.log("loaded");
       `,
       "/lib/package.json": sideEffectFree,
       "/lib/barrel.js": /* js */ `export * from 'node:path';`,
     },
-    format: "cjs",
     target: "bun",
-    run: { stdout: "b.txt true" },
-    ...printsRead("exports_barrel.basename"),
-  });
-
-  itBundled("barrel/ExportStarOfDisabledFormatCjs", {
-    files: {
-      "/entry.js": /* js */ `
-        import { nodeOnly, web } from './lib/barrel.js';
-        console.log(web, typeof nodeOnly);
+    runtimeFiles: {
+      "/test.js": /* js */ `
+        import { later } from './out.js';
+        console.log(later());
       `,
-      "/lib/package.json": JSON.stringify({ name: "lib", sideEffects: false, browser: { "./node.js": false } }),
-      "/lib/barrel.js": /* js */ `
-        export * from './node.js';
-        export * from './web.js';
-      `,
-      "/lib/node.js": /* js */ `export const nodeOnly = "node";`,
-      "/lib/web.js": /* js */ `export const web = "web";`,
     },
-    format: "cjs",
-    target: "browser",
-    run: { stdout: "web undefined" },
-    ...printsRead("exports_barrel.nodeOnly"),
+    run: { file: "/test.js", stdout: "loaded\nb.txt" },
+    ...printsRead("exports_barrel.basename"),
   });
 
   // Every entry point that reads through the barrel loads it: it goes to a

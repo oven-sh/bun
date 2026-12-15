@@ -739,8 +739,6 @@ console.log("123");
 
 Inlines environment variables matching the given prefix (the part before the `*` character), replacing `process.env.FOO` with the actual environment variable value. Use a prefix to inline public values, like public-facing URLs or client-side tokens, without injecting private credentials into output bundles.
 
-In a build that targets the browser, a prefix also replaces `process.env["PUBLIC_FOO"]` and `process.env?.PUBLIC_FOO`.
-
 <Tabs>
   <Tab title="JavaScript">
     ```ts title="build.ts" icon="/icons/typescript.svg"

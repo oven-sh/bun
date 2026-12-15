@@ -4925,18 +4925,15 @@ describe.concurrent("bundler", () => {
     run: { file: "/test.js", stdout: "1 2" },
   });
   // These forms are how a program reads NODE_ENV at run time.
+  const onlyPlainDot = [`"development"`, `process.env["NODE_ENV"]`, `process.env?.NODE_ENV`];
   for (const [name, options, expected] of [
-    ["Browser", { target: "browser" }, [`"development"`, `"development"`, `"development"`]],
-    ["Node", { target: "node" }, [`"development"`, `process.env["NODE_ENV"]`, `process.env?.NODE_ENV`]],
-    ["NoBundle", { bundling: false }, [`"development"`, `process.env["NODE_ENV"]`, `process.env?.NODE_ENV`]],
+    ["Browser", { target: "browser" }, onlyPlainDot],
+    ["Node", { target: "node" }, onlyPlainDot],
+    ["NoBundle", { bundling: false }, onlyPlainDot],
     ["Asked", { target: "node", define: { 'process.env["NODE_ENV"]': '"a"' } }, [`"a"`, `"a"`, `"a"`]],
-    ["Unset", { env: { NODE_ENV: undefined } }, [`"development"`, `process.env["NODE_ENV"]`, `process.env?.NODE_ENV`]],
-    ["InlineBrowser", { target: "browser", dotenv: "inline" }, [`"development"`, `"development"`, `"development"`]],
-    [
-      "InlineBun",
-      { target: "bun", dotenv: "inline" },
-      [`"development"`, `process.env["NODE_ENV"]`, `process.env?.NODE_ENV`],
-    ],
+    ["Unset", { env: { NODE_ENV: undefined } }, onlyPlainDot],
+    ["InlineBrowser", { target: "browser", dotenv: "inline" }, onlyPlainDot],
+    ["InlineBun", { target: "bun", dotenv: "inline" }, onlyPlainDot],
   ] as const) {
     itBundled(`default/DefineNodeEnvForms${name}`, {
       backend: "cli",
@@ -4952,16 +4949,10 @@ describe.concurrent("bundler", () => {
       capture: [...expected],
     });
   }
-  itBundled("default/DefineEnvForms", {
-    backend: "cli",
-    dotenv: "PUBLIC_*",
-    env: { "PUBLIC_A": "a", "PUBLIC_B-C.D": "b" },
-    files: { "/entry.js": `capture(process?.env?.PUBLIC_A);\ncapture(process.env["PUBLIC_B-C.D"]);` },
-    capture: [`"a"`, `"b"`],
-  });
   for (const [name, options] of [
     ["InlineBrowser", { target: "browser", dotenv: "inline" }],
     ["InlineBun", { target: "bun", dotenv: "inline" }],
+    ["PrefixBrowser", { target: "browser", dotenv: "APP_*" }],
     ["PrefixBun", { target: "bun", dotenv: "APP_*" }],
   ] as const) {
     itBundled(`default/DefineEnvFormsAtRunTime${name}`, {

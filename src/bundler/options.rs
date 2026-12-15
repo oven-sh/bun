@@ -768,7 +768,6 @@ pub(crate) fn defines_from_transform_options(
     log: &bun_ast::Log,
     maybe_input_define: Option<&api::StringMap>,
     target: Target,
-    is_bundling: bool,
     env_loader: Option<&DotEnv::Loader>,
     framework_env: Option<&Env>,
     node_env: Option<&[u8]>,
@@ -797,13 +796,6 @@ pub(crate) fn defines_from_transform_options(
         }
         _ => (api::DotEnvBehavior::disable, Vec::new()),
     };
-
-    // A browser has no "process" to read instead, but it is also the default target
-    let implicit_flags =
-        |is_asked_for: bool| match is_asked_for && is_bundling && target == Target::Browser {
-            true => DefineFlags::empty(),
-            false => DefineFlags::ONLY_MATCHES_PLAIN_DOT,
-        };
 
     // Sorted, so that of two spellings of one key the same one always wins
     let mut raw_defines = std::collections::BTreeMap::<&[u8], (&[u8], DefineFlags)>::new();
@@ -839,9 +831,8 @@ pub(crate) fn defines_from_transform_options(
             Box::from(b"\"development\"".as_slice())
         };
 
-        let flags = implicit_flags(node_env.is_some_and(|it| !it.is_empty()));
-        raw_defines.insert(b"process.env.NODE_ENV", (&quoted_node_env, flags));
         let flags = DefineFlags::ONLY_MATCHES_PLAIN_DOT;
+        raw_defines.insert(b"process.env.NODE_ENV", (&quoted_node_env, flags));
         raw_defines.insert(b"process.env.BUN_ENV", (&quoted_node_env, flags));
 
         // Automatically set `process.browser` to `true` for browsers and false for node+js
@@ -864,9 +855,8 @@ pub(crate) fn defines_from_transform_options(
         insert_define(&mut define, key, data, log);
     }
     for &(name, value) in &env_defines {
-        // Without a prefix, any other variable can be a secret
         let data = DefineData {
-            flags: implicit_flags(behavior == api::DotEnvBehavior::Prefix || name == b"NODE_ENV"),
+            flags: DefineFlags::ONLY_MATCHES_PLAIN_DOT,
             ..defines::string_constant(value, bump)
         };
         define.insert(&[b"process", b"env", name], data);
@@ -1661,14 +1651,12 @@ impl<'a> BundleOptions<'a> {
         let node_env: Option<&[u8]> = match loader_.and_then(DotEnv::Loader::get_node_env) {
             None if self.is_test() => Some(b"test"),
             None if self.production => Some(b"production"),
-            None if self.hot_module_reloading => Some(b"development"),
             node_env => node_env,
         };
         self.define = defines_from_transform_options(
             log,
             self.transform_options.define.as_ref(),
             self.target,
-            !self.transform_only,
             loader_,
             Some(&self.env),
             node_env,

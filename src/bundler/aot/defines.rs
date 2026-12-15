@@ -200,7 +200,6 @@ mod tests {
             &mut Log::default(),
             Some(&input),
             Target::Bun,
-            true,
             None,
             None,
             None,

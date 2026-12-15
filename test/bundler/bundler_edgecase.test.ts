@@ -246,6 +246,8 @@ describe("bundler", () => {
     },
   });
   itBundled("edgecase/NodeEnvOptionalChaining", {
+    // Without a define, these forms read the environment at run time.
+    define: { "process.env.NODE_ENV": '"development"' },
     files: {
       "/entry.js": /* js */ `
         capture(process?.env?.NODE_ENV);

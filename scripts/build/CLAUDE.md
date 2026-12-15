@@ -272,6 +272,7 @@ It is configured by `configureCodegen()`, not `configure()`, and resolves a `Cod
 | `deps/index.ts`                | `allDeps` array — fetch order + link order                                                                                                                              |
 | `shims/*.c`                    | Platform workaround sources                                                                                                                                             |
 | `trim/*.ts`                    | The trimmable link: section graph, partition by feature, layout, the trim table (`link.ts` is the entry)                                                                |
+| `jsc-tests.ts`                 | `--jsc-tests=on`: TestWTF, and what `bun run jsc:test` knows of a build (`vendor/jsc/README.md`)                                                                        |
 
 ## Timings
 

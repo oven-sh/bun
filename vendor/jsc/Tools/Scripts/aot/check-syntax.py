@@ -60,7 +60,7 @@ def all_sources():
 
 
 def sources_changed_since(commit):
-    changed = subprocess.run(["git", "-C", ROOT, "diff", "--name-only", commit, "--", "Source/JavaScriptCore/aot"], capture_output=True, text=True, check=True).stdout.split()
+    changed = subprocess.run(["git", "-C", ROOT, "diff", "--name-only", "--relative", commit, "--", "Source/JavaScriptCore/aot"], capture_output=True, text=True, check=True).stdout.split()
     changed += subprocess.run(["git", "-C", ROOT, "ls-files", "--others", "--exclude-standard", "--", "Source/JavaScriptCore/aot"], capture_output=True, text=True, check=True).stdout.split()
     sources = {os.path.join(ROOT, path) for path in changed if path.endswith(".cpp") and os.path.exists(os.path.join(ROOT, path))}
     headers = {os.path.basename(path) for path in changed if path.endswith((".h", ".inc", ".def"))}

@@ -113,7 +113,7 @@ def main():
         files = [f for f in files if not arguments.headers or ("/generated/" not in f and not f.endswith(INCLUDED_BELOW_DECLARATIONS))]
     else:
         untracked = set(git("ls-files", "--others", "--exclude-standard", "--", *folders).split())
-        changed = git("diff", "--name-only", arguments.base, "--", *folders).split() + sorted(untracked)
+        changed = git("diff", "--name-only", "--relative", arguments.base, "--", *folders).split() + sorted(untracked)
         files = [f for f in changed if f.endswith(suffix) and "/aot/" not in f and os.path.exists(os.path.join(ROOT, f))]
     scratch = tempfile.mkdtemp(prefix="check-includes-")
 

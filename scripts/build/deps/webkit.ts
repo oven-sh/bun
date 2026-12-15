@@ -37,6 +37,7 @@ import { evaluateCMake, evaluateGeneratorExpressions, type CMakeEvaluation } fro
 import type { Config } from "../config.ts";
 import { assert, BuildError } from "../error.ts";
 import { computeCpuTargetFlags, computeHardeningFlags, fuzzilliCoverageFlags, linuxIcuRoot } from "../flags.ts";
+import { withWtfTests } from "../jsc-tests.ts";
 import { quote } from "../shell.ts";
 import {
   depBuildDir,
@@ -1208,6 +1209,11 @@ function bmallocGroup(wk: WebKitBuild, flags: WebKitFlags, lists: LibraryLists):
 
 // ─── WTF ───
 
+const isForWebCore = (source: string): boolean =>
+  /^(URLHelpers|CollatorICU|UnicodeExtras)\.cpp$/.test(basename(source));
+const wtfSourcesForWebCore = (wk: WebKitBuild): string[] =>
+  webkitLists(wk).wtf.paths("WTF_SOURCES").filter(isForWebCore);
+
 function wtfGroup(
   wk: WebKitBuild,
   flags: WebKitFlags,
@@ -1268,7 +1274,7 @@ function wtfGroup(
       sources: lists
         .paths("WTF_SOURCES")
         .filter(s => !(withoutMig && basename(s) === "mach_excUser.c"))
-        .filter(s => !s.endsWith(".mm") && !/^(URLHelpers|CollatorICU|UnicodeExtras)\.cpp$/.test(basename(s))),
+        .filter(s => !s.endsWith(".mm") && !isForWebCore(s)),
       includes: [...lists.paths("WTF_PRIVATE_INCLUDE_DIRECTORIES"), ...flags.bmallocConsumerIncludes],
       cflags: [
         ...flags.common,
@@ -2054,6 +2060,8 @@ export interface JSCProgram {
   /** The text of those of `sources` that configure makes up. */
   files: Record<string, string>;
   cxxflags: string[];
+  /** What one source is compiled with on top of `cxxflags`. */
+  flagsOf?: (source: string) => string[];
   ldflags: string[];
   libs?: string[];
   /** Crates of bun that it links. */
@@ -2249,6 +2257,7 @@ export function jscPrograms(cfg: Config): JSCProgram[] {
     program("testmasm", ["assembler/testmasm.cpp", ...embedder], []),
     program("testRegExp", ["testRegExp.cpp", ...embedder], []),
     { ...readingIcuData(testaot), pch: [{ header: join(wk.JSC, "aot", "tests", "AOTTestPrefix.h") }] },
+    ...(cfg.jscTests ? [withWtfTests(cfg, readingIcuData(program("TestWTF", wtfSourcesForWebCore(wk), [])))] : []),
   ];
 }
 

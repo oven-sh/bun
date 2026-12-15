@@ -1,124 +1,232 @@
-/** Moves changes between vendor/jsc and a clone of oven-sh/WebKit. "Working on JavaScriptCore" in CONTRIBUTING.md has the flow. */
+/** Moves changes between vendor/jsc and WebKit's repositories. vendor/jsc/README.md has the flow. */
 
-import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { hashOfBlobs, isVendored, jscTreePath } from "./build/jsc-tree.ts";
+import { parseArgs } from "node:util";
+import { isTest, isVendored, jscTreePath } from "./build/jsc-tree.ts";
+import type { Files, UpstreamRecord } from "./jsc-upstream.ts";
+import {
+  fail,
+  fetchUpstream,
+  filesOf,
+  git,
+  gitBytes,
+  only,
+  readRecord,
+  recordPath,
+  repo,
+  treeOf,
+  treeWith,
+  upstream,
+  upstreamTests,
+  withUpstreamTests,
+} from "./jsc-upstream.ts";
 
-const usage = `usage: bun run jsc:import <clone> <version>   merge a commit or autobuild-* tag into ${jscTreePath}, and pin it
+const usage = `usage: bun run jsc:merge <commit>             merge upstream WebKit up to a commit (its full id) or branch
+       bun run jsc:apply <commit>             cherry-pick a commit of upstream WebKit (its full id)
+       bun run jsc:apply <clone> <commits>    cherry-pick <commit> or <from>..<to> of a clone of WebKit
+       bun run jsc:patch <commits>            print <commit> or <from>..<to> of this repository as a patch for WebKit
+
+With a clone of oven-sh/WebKit:
+       bun run jsc:import <clone> <version>   merge a commit or autobuild-* tag into ${jscTreePath}, and pin it
+               [--upstream=<commit>]          the commit of upstream WebKit, if the fork has merged a newer one
        bun run jsc:export <clone> <branch>    make a branch in the clone: the pinned commit plus the edits here`;
 
-function fail(message: string): never {
-  console.error(message);
-  process.exit(1);
-}
-
-const scratch = mkdtempSync(join(tmpdir(), "bun-jsc-"));
-process.on("exit", () => rmSync(scratch, { recursive: true, force: true }));
-
-interface GitOptions {
-  input?: string | Buffer;
-  env?: Record<string, string>;
-  /** The highest exit code that is an answer. */
-  upTo?: number;
-}
-
-function gitBytes(cwd: string, args: string[], { input = "", env, upTo = 0 }: GitOptions = {}): Buffer {
-  const run = spawnSync("git", ["-C", cwd, ...args], { input, env: { ...process.env, ...env }, maxBuffer: 1 << 30 });
-  if (run.status === null || run.status > upTo) fail(`git ${args.join(" ")} (in ${cwd}):\n${run.stderr || run.error}`);
-  return run.stdout;
-}
-const git = (cwd: string, args: string[], options?: GitOptions) => gitBytes(cwd, args, options).toString().trim();
-
-const repo = git(process.cwd(), ["rev-parse", "--show-toplevel"]);
 /** The version that was last imported: what the next import merges from. */
 const basePath = "scripts/build/deps/webkit.base";
 const baseVersion = () => readFileSync(join(repo, basePath), "utf8").trim();
 const versionFile = join(repo, "scripts/build/deps/webkit.ts");
 const versionPattern = /(?<=^export const WEBKIT_VERSION = ")[^"]+/m;
 
-interface Entry {
-  mode: string;
-  id: string;
-  path: string;
-}
-
-function entriesOf(cwd: string, tree: string): Entry[] {
-  const listed = git(cwd, ["ls-tree", "-rz", "--full-tree", tree]).matchAll(/(\d+) blob (\w+)\t([^\0]+)\0/g);
-  return Array.from(listed, ([, mode, id, path]) => ({ mode: mode!, id: id!, path: path! }));
-}
-const vendoredPartOf = (clone: string, commit: string) => entriesOf(clone, commit).filter(e => isVendored(e.path));
-const hashOf = (entries: Entry[]) => hashOfBlobs(entries.map(e => [e.path, e.id]));
+const prefix = `${jscTreePath}/`;
+const isTaken = (path: string) => isVendored(path) || isTest(path);
+const ownFiles = ["upstream.json", "README.md", "CLAUDE.md"];
 
 function commitOf(clone: string, version: string): string {
   const commit = git(clone, ["rev-parse", "-q", "--verify", "--end-of-options", `${version}^{commit}`], { upTo: 1 });
   return commit || fail(`${clone} does not have ${version}. Fetch it first.`);
 }
 
-function copyBlobs(from: string, to: string, entries: Entry[], present: Entry[]): void {
-  const known = new Set(present.map(e => e.id));
-  const input = entries.flatMap(e => (known.has(e.id) ? [] : [`${e.id}\n`])).join("");
-  if (input === "") return;
-  git(to, ["index-pack", "--stdin"], { input: gitBytes(from, ["pack-objects", "-q", "--stdout"], { input }) });
+/** The commit that `<commit>` or `<from>..<to>` starts from, and its last. */
+function endsOf(clone: string, commits: string): [string, string] {
+  const [from, to] = commits.includes("..") ? commits.split(/\.{2,3}/) : [`${commits}^`, commits];
+  const last = commitOf(clone, to || "HEAD");
+  const start = git(clone, ["merge-base", commitOf(clone, from || "HEAD"), last], { upTo: 1 });
+  return [start || fail(`${clone} has no history that ${from} and ${to} share. Fetch more of it.`), last];
 }
 
-/** The tree of `commit`, less `removed` and with `added`. The repository's own index is left alone. */
-function treeWith(cwd: string, commit: string, removed: Entry[], added: Entry[], prefix = ""): string {
-  const env = { GIT_INDEX_FILE: join(scratch, "index") };
-  const kept = new Set(added.map(e => e.path));
-  const input = [...removed.filter(e => !kept.has(e.path)).map(e => ({ ...e, mode: "0" })), ...added]
-    .map(e => `${e.mode} ${e.id}\t${prefix}${e.path}\0`)
-    .join("");
-  git(cwd, ["read-tree", commit], { env });
-  git(cwd, ["update-index", "-z", "--index-info"], { env, input });
-  return git(cwd, ["write-tree", "--missing-ok"], { env });
+function differing(a: Files, b: Files): Set<string> {
+  const differs = (path: string) => a.get(path)?.id !== b.get(path)?.id || a.get(path)?.mode !== b.get(path)?.mode;
+  return new Set([...a.keys(), ...b.keys()].filter(differs));
 }
 
-function committedEntries(): Entry[] {
-  const changes = git(repo, ["status", "--porcelain", "--", jscTreePath, basePath]);
+function copyBlobs(to: string, present: Files, ...needed: Files[]): void {
+  const known = new Set(Array.from(present.values(), entry => entry.id));
+  const missing = needed.flatMap(files => [...files.values()]).filter(({ id, from }) => from !== to && !known.has(id));
+  for (const from of new Set(missing.map(entry => entry.from))) {
+    const input = missing.flatMap(entry => (entry.from === from ? [`${entry.id}\n`] : [])).join("");
+    const pack = gitBytes(from, ["pack-objects", "-q", "--stdout"], { input, retries: 2 });
+    git(to, ["index-pack", "--stdin"], { input: pack });
+  }
+}
+
+/** vendor/jsc at a commit of this repository, with all of the tests. */
+function ourFiles(commit: string): Files {
+  const files = filesOf(repo, `${commit}:${jscTreePath}`, path => !ownFiles.includes(path));
+  const strays = [...files.keys()].filter(path => !isTaken(path));
+  if (strays.length > 0) fail(`Outside of what scripts/build/jsc-tree.ts vendors:\n${strays.join("\n")}`);
+  return withUpstreamTests(files, JSON.parse(git(repo, ["cat-file", "blob", `${commit}:${recordPath}`])));
+}
+
+function requireCommitted(): void {
+  const changes = git(repo, ["status", "--porcelain", "--untracked-files=normal", "--", jscTreePath, basePath]);
   if (changes !== "") fail(`Commit these first:\n${changes}`);
-  return git(repo, ["ls-tree", "HEAD", jscTreePath]) === "" ? [] : entriesOf(repo, `HEAD:${jscTreePath}`);
 }
 
-function importVersion(clone: string, name: string): void {
-  const ours = committedEntries();
-  const commit = commitOf(clone, name);
-  const version = name.startsWith("autobuild-") ? name : commit;
-  const theirs = vendoredPartOf(clone, commit);
-  const base = existsSync(join(repo, basePath)) ? vendoredPartOf(clone, commitOf(clone, baseVersion())) : [];
-  copyBlobs(clone, repo, [...base, ...theirs], ours);
+/** Merges the step from one commit of WebKit to another into the index and the working tree, and records `onto`. */
+function mergeStep(clone: string, from: string, to: string, message: string, onto = readRecord().commit): void {
+  const ours = ourFiles("HEAD");
+  const checkedIn = only(ours, path => ours.get(path)!.from === repo);
+  const base = filesOf(clone, from, isTaken);
+  const theirs = filesOf(clone, to, isTaken);
+  const newTests = upstreamTests(onto);
 
-  // The step from the pinned version to the new one as a commit of this repository, for git to merge.
-  const commitWith = (entries: Entry[], parent: string) => {
-    const tree = treeWith(repo, "HEAD", ours, entries, `${jscTreePath}/`);
-    return git(repo, ["commit-tree", "--no-gpg-sign", "-p", parent, "-m", `Update WebKit to ${version}`, tree]);
-  };
-  git(repo, ["cherry-pick", "--no-commit", commitWith(theirs, commitWith(base, "HEAD"))], { upTo: 1 });
+  // The tests that can end up different from upstream's are in vendor/jsc for as long as git merges.
+  const concerned = new Set([...differing(base, theirs), ...differing(ours, newTests), ...checkedIn.keys()]);
+  const concernedOf = (files: Files) => only(files, path => concerned.has(path) || isVendored(path));
+  copyBlobs(repo, checkedIn, ...[ours, base, theirs].map(concernedOf));
+  const treeHere = (files: Files) => treeWith(repo, "HEAD", checkedIn, concernedOf(files), prefix);
+  const commitWith = (files: Files, parent: string) =>
+    git(repo, ["commit-tree", "--no-gpg-sign", "-p", parent, "-m", message, treeHere(files)]);
+  const step = commitWith(theirs, commitWith(base, "HEAD"));
+  git(repo, ["read-tree", "-m", "-u", "HEAD", treeHere(ours)]);
+  // With most of its files missing, a directory of tests would look renamed as soon as one of them moves.
+  git(repo, ["-c", "merge.directoryRenames=false", "cherry-pick", "--no-commit", step], { upTo: 1 });
 
-  writeFileSync(join(repo, basePath), `${version}\n`);
-  writeFileSync(versionFile, readFileSync(versionFile, "utf8").replace(versionPattern, version));
-  console.log(`Imported ${version}. Once its release is published: bun run pin-webkit`);
+  const staged: Files[] = [new Map(), new Map(), new Map(), new Map()];
+  const listed = git(join(repo, jscTreePath), ["ls-files", "-z", "--stage"]);
+  for (const [, mode, id, stage, path] of listed.matchAll(/(\d+) (\w+) (\d)\t([^\0]+)\0/g)) {
+    staged[Number(stage)]!.set(path!, { mode: mode!, id: id!, from: repo });
+  }
+  const [merged, , onOurSide, onTheirSide] = staged as [Files, Files, Files, Files];
+  const different = differing(merged, newTests);
+  const input = [...merged.keys()].flatMap(path => (different.has(path) ? [] : [`${prefix}${path}\0`])).join("");
+  if (input !== "") {
+    git(repo, ["--literal-pathspecs", "rm", "-qf", "--pathspec-from-file=-", "--pathspec-file-nul"], { input });
+  }
+
+  // A test that one side deleted and the other changed is listed: resolved by keeping it, the file here wins.
+  const isKept = (path: string) => merged.has(path) || (onOurSide.has(path) && onTheirSide.has(path));
+  const deletedTests = [...newTests.keys()].filter(path => concerned.has(path) && !isKept(path));
+  const record: UpstreamRecord = { commit: onto, deletedTests };
+  writeFileSync(join(repo, recordPath), JSON.stringify(record, null, 2) + "\n");
+  git(repo, ["add", "--", recordPath]);
+}
+
+/** Says what the step changes that is not merged, and fails if it left conflicts. */
+function report(clone: string, from: string, to: string): void {
+  const changed = git(clone, ["diff-tree", "-r", "-z", "--name-only", from, to]).split("\0").filter(Boolean);
+  const isCMake = (path: string) =>
+    path.startsWith("Source/cmake/") ||
+    (isVendored(path) && /\/(CMakeLists\.txt|PlatformJSCOnly\.cmake|AOT\.cmake)$/.test(path));
+  const cmake = changed.filter(isCMake);
+  if (cmake.length > 0) {
+    console.log("scripts/build/deps/webkit.ts restates WebKit's flags, options and generator commands by hand. Read:");
+    console.log(`  git -C ${clone} diff ${from} ${to} -- ${cmake.join(" ")}`);
+  }
+  const rest = changed.filter(path => !isTaken(path) && !isCMake(path));
+  if (rest.length > 0)
+    console.log(`Not vendored, so left out: ${rest.length > 50 ? `${rest.length} files` : rest.join(", ")}`);
   const conflicts = git(repo, ["diff", "--name-only", "--diff-filter=U"]);
   if (conflicts !== "") fail(`Resolve the conflicts in:\n${conflicts}`);
 }
 
-function exportEdits(clone: string, branch: string): void {
-  const ours = committedEntries();
-  const strays = ours.filter(e => !isVendored(e.path)).map(e => e.path);
-  if (strays.length > 0) fail(`Outside of what scripts/build/jsc-tree.ts vendors:\n${strays.join("\n")}`);
-  const pinned = commitOf(clone, baseVersion());
-  const base = vendoredPartOf(clone, pinned);
-  if (hashOf(ours) === hashOf(base)) fail(`${jscTreePath} has no edits to export.`);
+function mergeUpstream(name: string): void {
+  requireCommitted();
+  const from = fetchUpstream(readRecord().commit);
+  const to = fetchUpstream(name);
+  const times = git(upstream, ["log", "--no-walk", "--format=%ct", from, to]).split("\n").map(Number);
+  fetchUpstream(to, Math.min(...times) - 1);
+  if (git(upstream, ["merge-base", from, to], { upTo: 1 }) !== from) {
+    fail(`${name} does not come after ${from}, the commit in ${recordPath}.`);
+  }
+  mergeStep(upstream, from, to, `Merge upstream WebKit ${to.slice(0, 12)}`, to);
+  console.log(`Merged upstream WebKit ${to}. Nothing was committed. Its commits to the engine:`);
+  console.log(`  git -C ${upstream} log ${from}..${to} -- Source/JavaScriptCore Source/WTF Source/bmalloc`);
+  report(upstream, from, to);
+}
 
-  copyBlobs(repo, clone, ours, base);
+function applyCommits(clone: string, [from, to]: [string, string]): void {
+  requireCommitted();
+  mergeStep(clone, from, to, git(clone, ["log", "-1", "--format=%s", to]));
+  console.log(`Applied ${from}..${to}. Nothing was committed.`);
+  report(clone, from, to);
+}
+
+function applyUpstreamCommit(name: string): void {
+  const commit = fetchUpstream(name);
+  // `<commit>^` does not resolve where a shallow history ends.
+  const parent = /^parent (\w+)$/m.exec(git(upstream, ["cat-file", "commit", commit]))?.[1];
+  applyCommits(upstream, [fetchUpstream(parent ?? fail(`${name} has no parent.`)), commit]);
+}
+
+function printPatch(commits: string): void {
+  const ends = endsOf(repo, commits).map(ourFiles) as [Files, Files];
+  const changed = differing(...ends);
+  if (changed.size === 0) fail(`${commits} changes nothing of WebKit's in ${jscTreePath}.`);
+  const sides = ends.map(files => only(files, path => changed.has(path)));
+  copyBlobs(repo, new Map(), ...sides);
+  process.stdout.write(gitBytes(repo, ["diff-tree", "-p", "--binary", ...sides.map(files => treeOf(repo, files))]));
+}
+
+function importVersion(clone: string, name: string, onto: string | undefined): void {
+  requireCommitted();
+  const from = commitOf(clone, baseVersion());
+  const to = commitOf(clone, name);
+  const version = name.startsWith("autobuild-") ? name : to;
+  mergeStep(clone, from, to, `Update WebKit to ${version}`, onto === undefined ? undefined : fetchUpstream(onto));
+
+  writeFileSync(join(repo, basePath), `${version}\n`);
+  writeFileSync(versionFile, readFileSync(versionFile, "utf8").replace(versionPattern, version));
+  console.log(`Imported ${version}. Once its release is published: bun run pin-webkit`);
+  const newest = git(clone, [
+    "rev-list",
+    "-1",
+    "--grep=^Canonical link: https://commits.webkit.org/",
+    `${from}..${to}`,
+  ]);
+  if (newest !== "" && onto === undefined) {
+    console.log(
+      `${newest} is from upstream. Unless it is a cherry-pick, import again with --upstream=<what was merged>.`,
+    );
+  }
+  report(clone, from, to);
+}
+
+function exportEdits(clone: string, branch: string): void {
+  requireCommitted();
+  const ours = ourFiles("HEAD");
+  const pinned = commitOf(clone, baseVersion());
+  const base = filesOf(clone, pinned, isTaken);
+  if (differing(ours, base).size === 0) fail(`${jscTreePath} has no edits to export.`);
+
+  copyBlobs(clone, base, ours);
   const input = git(repo, ["log", "-1", "--no-merges", "--format=%B", "--", jscTreePath]) + "\n";
   const commit = git(clone, ["commit-tree", "-p", pinned, treeWith(clone, pinned, base, ours)], { input });
   git(clone, ["branch", "--", branch, commit]);
   console.log(`${branch} is at ${commit} in ${clone}. Nothing was pushed.`);
 }
 
-const [command, clone, name] = process.argv.slice(2);
-if (command === "import" && clone && name) importVersion(resolve(clone), name);
-else if (command === "export" && clone && name) exportEdits(resolve(clone), name);
+const { values, positionals } = parseArgs({
+  allowPositionals: true,
+  options: { upstream: { type: "string" }, help: { type: "boolean" } },
+});
+const [command, first, second, ...more] = positionals;
+if (values.help || !first || more.length > 0 || (values.upstream !== undefined && command !== "import")) fail(usage);
+else if (command === "merge" && !second) mergeUpstream(first);
+else if (command === "apply" && !second) applyUpstreamCommit(first);
+else if (command === "apply" && second) applyCommits(resolve(first), endsOf(resolve(first), second));
+else if (command === "patch" && !second) printPatch(first);
+else if (command === "import" && second) importVersion(resolve(first), second, values.upstream);
+else if (command === "export" && second) exportEdits(resolve(first), second);
 else fail(usage);

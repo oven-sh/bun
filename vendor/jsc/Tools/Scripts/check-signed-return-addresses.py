@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# check-signed-return-addresses.py <binary>
+# check-signed-return-addresses.py <binary> [<static library of the toolchain> ..]
 #
 # For a lane with SIGNED_RETURN_ADDRESSES (.github/scripts/lanes.mjs). It reads the machine code of a finished ARM64 binary that has its symbols, because the archives of an LTO lane are
 # bitcode, and checks two things.
@@ -16,6 +16,8 @@ import sys
 
 binary = sys.argv[1]
 objdump = 'llvm-objdump'
+# What is linked from these (libstdc++.a, libgcc_eh.a) was not compiled by the build.
+of_toolchain = {name for library in sys.argv[2:] for name in subprocess.check_output(['llvm-nm', '--quiet', '--defined-only', '--just-symbol-name', library], text=True).split()}
 
 unsigned_by_nature = re.compile('|'.join([
     # The inline assembly of MacroAssemblerARM64.cpp.
@@ -46,7 +48,7 @@ def finish():
     functions += 1
     if not has_saved_unsigned:
         return
-    if unsigned_by_nature.fullmatch(name):
+    if name in of_toolchain or unsigned_by_nature.fullmatch(name):
         by_nature += 1
     else:
         unsigned.append(name)

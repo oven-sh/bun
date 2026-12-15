@@ -262,6 +262,8 @@ export interface Config {
    * `-Z time-passes` are recorded next to each crate (rust/run.ts). `--timings` reads both (timings.ts).
    */
   timeTrace: boolean;
+  /** The graph has what `bun run jsc:test` needs (jsc-tests.ts). */
+  jscTests: boolean;
   /**
    * `codegen-units` of every crate, in place of the release profile's 1. A crate is then that many ThinLTO modules:
    * rustc and the link work on them in parallel, and the link's cache keeps the ones an edit did not reach. For
@@ -495,6 +497,7 @@ export interface PartialConfig {
   unifiedSources?: boolean;
   archiveDeps?: boolean;
   timeTrace?: boolean;
+  jscTests?: boolean;
   rustCodegenUnits?: number;
   rustIncremental?: boolean;
   rustLto?: boolean;
@@ -1568,6 +1571,7 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
     unifiedSources: partial.unifiedSources ?? true,
     archiveDeps: partial.archiveDeps ?? false,
     timeTrace: partial.timeTrace ?? false,
+    jscTests: partial.jscTests ?? false,
     rustCodegenUnits: partial.rustCodegenUnits,
     rustIncremental: partial.rustIncremental ?? false,
     rustLto,

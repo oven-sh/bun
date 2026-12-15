@@ -92,7 +92,8 @@ bun_core::declare_scope!(cache, visible);
 /// Version 54: `return new Error()` keeps its `new`, and `const x = f(); return x` its variable.
 /// Version 55: After `emitDecoratorMetadata` names an export of a merged namespace, later uses are printed as its property.
 /// Version 56: The React Compiler folds numbers as JavaScript computes them.
-const EXPECTED_VERSION: u32 = 56;
+/// Version 57: ModuleInfo has two bits for the phase of a requested module, and a sentinel name for `import source`.
+const EXPECTED_VERSION: u32 = 57;
 
 /// Source files smaller than this are not written to / read from the on-disk
 /// transpiler cache. Originally 50 KiB, which excluded almost every file in a

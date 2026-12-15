@@ -391,15 +391,6 @@ pub(crate) fn scan_imports_and_exports(
                 }
             }
 
-            // The default export of a CommonJS entry point is `module.exports`, lifted or not.
-            if entry_point_kinds[id] == EntryPoint::Kind::UserSpecified
-                && output_format == Format::Esm
-                && ast.flags[id].contains(AstFlags::COMMONJS_LIFTED_TO_ESM)
-                && !ast.named_exports[id].contains(b"default")
-            {
-                meta.flags[id].needs_synthetic_default_export = true;
-            }
-
             let kind = ast.exports_kind[id];
 
             // If the output format doesn't have an implicit CommonJS wrapper, any file

@@ -750,15 +750,16 @@ describe("bundler", () => {
     minifyIdentifiers: true,
     target: "bun",
   });
-  itBundled("cjs2esm/EntryPointHasDefaultExport", {
+  // Bun would start a server for a default export with a `fetch`.
+  itBundled("cjs2esm/EntryPointHasOnlyNamedExports", {
     files: {
-      "/entry.js": `exports.foo = 123`,
+      "/entry.js": `exports.fetch = url => url`,
     },
     runtimeFiles: {
-      "/test.js": `import out, { foo } from "./out.js"; console.log(JSON.stringify(out), foo)`,
+      "/test.js": `import * as out from "./out.js"; console.log(Object.keys(out).join())`,
     },
     cjs2esm: true,
-    run: { file: "/test.js", stdout: `{"foo":123} 123` },
+    run: { file: "/test.js", stdout: "fetch" },
   });
   itBundled("cjs2esm/ModuleExportsRenamingNoDeopt", {
     files: {

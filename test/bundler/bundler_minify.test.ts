@@ -618,16 +618,18 @@ describe("bundler", () => {
             function inner() {}
             return [arrow.name, inner.name, class Local {}.name];
           }
-          class Processor { static id = 1 }
+          class Processor {}
+          class WithStatic { static id = 1 }
           const elsewhere = value => new Function("return " + value)();
-          console.log(worker.name, ...elsewhere(worker)(), elsewhere(Processor).name);
+          console.log(worker.name, ...elsewhere(worker)(), elsewhere(WithStatic).name);
+          console.log(Processor.name, typeof new (elsewhere(Processor))());
         `,
       },
       bundling,
       keepNames: true,
       minifySyntax: true,
       minifyIdentifiers: true,
-      run: { stdout: "worker arrow inner Local Processor" },
+      run: { stdout: "worker arrow inner Local WithStatic\nProcessor object" },
     });
     itBundled(`minify/KeepNamesUsesNoHelperOutsideOfAFunction${bundling ? "" : "NoBundle"}`, {
       files: {

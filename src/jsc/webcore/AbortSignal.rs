@@ -61,6 +61,7 @@ struct Links {
     /// Another thread has aborted it, and a task is to do so here.
     is_in_backlog: Cell<bool>,
     follower: OnceCell<Box<across_threads::Follower>>,
+    deadlines: OnceCell<Box<across_threads::Deadlines>>,
     /// Each with the id of this signal among its `dependents`.
     sources: RefCell<Vec<(Weak<AbortSignal>, u64)>>,
     live_sources: Cell<usize>,
@@ -522,12 +523,17 @@ impl AbortSignal {
             let dependents: Vec<_> = (dependents.into_iter().flat_map(Ordered::into_values))
                 .filter_map(|it| it.upgrade())
                 .map(|it| {
-                    it.publish(&cx.heap, reason);
+                    let reason = it.publish(&cx.heap, reason);
                     Aborting::start(AbortSignalRef(it), &cx.heap, reason, objects)
                 })
                 .collect();
             let mut result = this.run_steps(cx, reason, so_far);
             for dependent in dependents {
+                let reason = if js_threads::enabled() {
+                    dependent.reason(&cx.heap)
+                } else {
+                    reason
+                };
                 result = dependent.run_steps(cx, reason, result);
             }
             result
@@ -765,6 +771,9 @@ impl AbortSignalRef {
 
     pub(crate) fn get_reason<'a>(&self, this: Object<'a>, heap: &JsHeap<'a>) -> JsLocal<'a> {
         if js_threads::enabled() {
+            if !self.across_threads.is_published() && self.look_at_clock() {
+                across_threads::publish_timeout(heap, this);
+            }
             let reason = across_threads::published_reason(heap, this);
             (self.across_threads).did_answer(this.to_js(), reason.is_some());
             return reason.unwrap_or(JsLocal::UNDEFINED);
@@ -817,7 +826,11 @@ impl AbortSignalRef {
         let weak = WeakAbortSignal(Weak::clone(&signal.this));
         let timeout = ArmedTimeout::new(weak, milliseconds);
         signal.links().timeout.replace(Some(timeout));
-        signal.object_in(heap)
+        let object = signal.object_in(heap);
+        if js_threads::enabled() {
+            across_threads::did_create_timeout(object);
+        }
+        object
     }
 
     pub(crate) fn any<'a>(cx: &mut JsScope<'a>, signals: JsLocal<'a>) -> Result<'a, Object<'a>> {
@@ -847,6 +860,9 @@ impl AbortSignalRef {
             signal.links().is_dependent.set(true);
             for source in sources() {
                 signal.add_source(&source);
+            }
+            if js_threads::enabled() {
+                across_threads::did_create_dependent(&cx.heap, object);
             }
             Ok(object)
         })

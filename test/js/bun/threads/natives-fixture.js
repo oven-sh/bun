@@ -33,6 +33,14 @@ const repeatedly = fn =>
     for (let step = 0; step < STEPS; step++) await fn(thread, step);
   });
 
+function spinUntil(condition) {
+  for (const end = performance.now() + 3000; ; ) {
+    const isLate = performance.now() > end;
+    if (condition()) return;
+    assert(!isLate, "it has not happened");
+  }
+}
+
 function countSignals() {
   // The first collection lets go of what a dead signal has kept.
   for (let i = 0; i < 3; i++) Bun.gc(true);
@@ -707,6 +715,82 @@ const cases = {
     await heardHere;
     same([late.aborted, polled.reason.name, state.heard, shutdown.signal.aborted], [false, "TimeoutError", 3, false]);
     assert(count < 100, String(count));
+  },
+
+  async "other threads see a timeout while its thread is blocked"() {
+    const throws = signal => {
+      try {
+        signal.throwIfAborted();
+      } catch (reason) {
+        return same(reason.name, "TimeoutError"), true;
+      }
+    };
+    const late = AbortSignal.timeout(1e9);
+    const check = async ask => {
+      const controller = new AbortController();
+      const timeout = AbortSignal.timeout(2);
+      const any = AbortSignal.any([late, AbortSignal.any([controller.signal, timeout])]);
+      const heard = [];
+      timeout.onabort = () => heard.push("timeout");
+      any.onabort = () => heard.push("any");
+      const last = new Promise(resolve => any.addEventListener("abort", resolve));
+      const toPoll = [() => timeout, () => any, () => AbortSignal.any([AbortSignal.timeout(1e9), any])];
+      const threads = toPoll.map(get => new Thread((signal = get()) => (spinUntil(() => ask(signal)), signal)));
+      const signals = threads.map(thread => thread.join());
+      new Thread(() => controller.abort("too late")).join();
+      same([timeout.aborted, any.aborted, late.aborted, heard], [true, true, false, []]);
+      const { reason } = AbortSignal.any([any]);
+      same(reason.name, "TimeoutError");
+      await last;
+      same(heard.sort(), ["any", "timeout"]);
+      for (const signal of signals) assert.strictEqual(signal.reason, reason);
+    };
+    for (const ask of [signal => signal.aborted, signal => signal.reason, throws]) {
+      await check(ask);
+      await onThread(() => check(ask));
+    }
+
+    // Its own thread waits for the timer, as without threads.
+    const own = AbortSignal.timeout(1);
+    const both = AbortSignal.any([own]);
+    Bun.sleepSync(5);
+    same([own.aborted, own.reason, both.aborted], [false, undefined, false]);
+    const other = AbortSignal.timeout(20);
+    new Thread((signal = AbortSignal.any([AbortSignal.timeout(1), other])) => spinUntil(() => signal.aborted)).join();
+  },
+
+  async "AbortSignal.any() follows its sources while its thread is blocked"() {
+    const [first, second] = [new AbortController(), new AbortController()];
+    const any = AbortSignal.any([second.signal, AbortSignal.any([first.signal])]);
+    const heard = new Promise(resolve => (any.onabort = () => resolve(any.reason)));
+    Bun.gc(true);
+    new Thread(() => {
+      const own = AbortSignal.any([any]);
+      new Thread(() => first.abort("first")).join();
+      same([any.aborted, any.reason, own.aborted, own.reason], [true, "first", true, "first"]);
+      assert.throws(() => any.throwIfAborted(), /^first$/);
+    }).join();
+    second.abort("second");
+    same([await heard, any.reason], ["first", "first"]);
+
+    const controllers = Array.from({ length: STEPS }, () => [new AbortController(), new AbortController()]);
+    const signals = controllers.map(pair => AbortSignal.any(pair.map(it => it.signal)));
+    const reasons = Array.from({ length: THREADS }, (_, id) => {
+      const race = (pair, i) => {
+        const own = AbortSignal.any([signals[i]]);
+        pair[id % 2].abort(id);
+        spinUntil(() => own.aborted);
+        return own.reason;
+      };
+      return new Thread(() => controllers.map(race));
+    }).map(thread => thread.join());
+    await new Promise(setImmediate);
+    same(reasons, Array(THREADS).fill(signals.map(it => it.reason)));
+
+    const lasting = new AbortController();
+    const before = countSignals();
+    for (let i = 0; i < 1000; i++) AbortSignal.any([lasting.signal]);
+    assert(countSignals() < before + 100 && !lasting.signal.aborted);
   },
 
   async "a signal stops what another thread does"() {

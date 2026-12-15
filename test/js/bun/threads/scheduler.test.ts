@@ -25,6 +25,8 @@ const cases = [
   "state of a Thread",
   "preemption",
   "many blocked Threads",
+  "a Thread spins until all that join it have started",
+  "graphs of Threads that join each other",
   "each Thread ends its own holds",
   "a bound function with many arguments blocks",
   "a getter waits under the lock of an emitter",
@@ -98,6 +100,36 @@ function testCases(command: () => string[], takesAnyOption = true) {
   test.concurrent.each(["a Thread spins until the one that it has woken has run"])(
     "one core: %s",
     passesWith({ WTF_numberOfProcessorCores: "1", BUN_JSC_jsThreadTimeSlice: "1000000000" }),
+  );
+  test.concurrent.each(["a Thread spins until the three that it has woken have run"])(
+    "one core: %s",
+    passesWith({ WTF_numberOfProcessorCores: "1" }),
+  );
+  // Without spare carriers, only a few Threads a second would start for being overdue.
+  test.concurrent.if(takesAnyOption).each(["a Thread spins until all that join it have started"])(
+    "four carriers, long slices: %s",
+    passesWith({
+      WTF_numberOfProcessorCores: "8",
+      BUN_JSC_jsThreadCarriers: "4",
+      BUN_JSC_jsThreadSpareCarriers: "0",
+      BUN_JSC_jsThreadTimeSlice: "200000",
+    }),
+  );
+  // With this time slice no Thread is overdue.
+  test.concurrent
+    .if(takesAnyOption)
+    .each([
+      "a carrier leaves the busy ones their part of the Threads that join another",
+      "a carrier that has taken its part still starts the children of a busy Thread",
+      "one carrier takes all of a chain",
+    ])(
+    "four carriers: %s",
+    passesWith({
+      WTF_numberOfProcessorCores: "8",
+      BUN_JSC_jsThreadCarriers: "4",
+      BUN_JSC_jsThreadTimeSlice: "60000000",
+      BUN_JSC_useJSThreadMigration: "0",
+    }),
   );
   test.concurrent.skipIf(process.platform !== "linux").each(["native threads keep their affinity"])(
     "%s",

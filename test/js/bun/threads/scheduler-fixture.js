@@ -24,6 +24,18 @@ function barrier(count) {
   };
 }
 
+// `release(count)` lets so many of the four Threads end. `busy` is the last, and calls `run` first.
+function occupyFourCarriers(run) {
+  const state = { running: 0, released: 0 };
+  const threads = many(4, i => {
+    Atomics.add(state, "running", 1);
+    if (i === 3) run?.();
+    while (Atomics.load(state, "released") <= i);
+  });
+  while (Atomics.load(state, "running") < 4);
+  return { busy: threads[3], release: count => Atomics.store(state, "released", count) };
+}
+
 const waysToGiveWay = [
   () => Bun.sleepSync(1),
   () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1),
@@ -912,6 +924,108 @@ const cases = {
     });
     for (let round = 0; round < 2; Atomics.store(state, "answered", ++round)) Atomics.wait(state, "asked", round);
     asker.join();
+  },
+
+  "a Thread spins until the three that it has woken have run"() {
+    const state = { isOver: false, answers: 0 };
+    const sleepers = many(3, () => {
+      while (Atomics.wait(state, "isOver", false) === "ok") Atomics.add(state, "answers", 1);
+    });
+    for (let rounds = 0, expected = 0; rounds < 5;) {
+      Bun.sleepSync(1);
+      const woken = Atomics.notify(state, "isOver");
+      if (woken === 3) rounds++;
+      for (expected += woken; Atomics.load(state, "answers") < expected;);
+    }
+    Atomics.store(state, "isOver", true);
+    Atomics.notify(state, "isOver");
+    joinAll(sleepers);
+  },
+
+  "a carrier leaves the busy ones their part of the Threads that join another"() {
+    const { busy, release } = occupyFourCarriers();
+    const hasStarted = new Uint8Array(400);
+    const tasks = many(400, i => (Atomics.store(hasStarted, i, 1), busy.join()));
+    const startedOfHundred = i => hasStarted.subarray(100 * i, 100 * i + 100).filter(Boolean).length;
+    release(1);
+    while (startedOfHundred(3) < 20) Bun.sleepSync(1);
+    // Nothing announces that the carrier has stopped.
+    for (let looks = 0; looks < 20 && startedOfHundred(0) <= 35; looks++) Bun.sleepSync(1);
+    const counts = [0, 1, 2, 3].map(startedOfHundred);
+    release(4);
+    joinAll(tasks);
+    for (const count of counts) assert(count >= 20 && count <= 35, String(counts));
+  },
+
+  "a carrier that has taken its part still starts the children of a busy Thread"() {
+    const state = { tasks: 0, children: 0 };
+    const { busy, release } = occupyFourCarriers(() => {
+      while (Atomics.load(state, "tasks") < 90);
+      for (let i = 0; i < 12; i++) {
+        for (const end = performance.now() + 3; performance.now() < end;);
+        new Thread(() => Atomics.add(state, "children", 1));
+        while (Atomics.load(state, "children") === i);
+      }
+    });
+    const tasks = many(400, () => (Atomics.add(state, "tasks", 1), busy.join()));
+    release(1);
+    while (Atomics.load(state, "children") < 12) Bun.sleepSync(1);
+    release(4);
+    joinAll(tasks);
+  },
+
+  "one carrier takes all of a chain"() {
+    const state = { started: 0 };
+    let { busy: last, release } = occupyFourCarriers();
+    for (let i = 0; i < 200; i++) last = new Thread(before => (Atomics.add(state, "started", 1), before.join()), last);
+    release(1);
+    while (Atomics.load(state, "started") < 200) Bun.sleepSync(1);
+    release(4);
+    last.join();
+  },
+
+  "a Thread spins until all that join it have started"() {
+    const state = { started: 0 };
+    const spinner = new Thread(() => {
+      while (Atomics.load(state, "started") < 300);
+    });
+    joinAll(many(300, () => (Atomics.add(state, "started", 1), spinner.join())));
+  },
+
+  "graphs of Threads that join each other"() {
+    const size = 600;
+    const inputsOf = i => (i < 24 ? [] : [1, 5, 11].map(k => i - (i % 24) - 24 + ((i + k) % 24)));
+    const combine = (i, inputs) => inputs.reduce((hash, input) => (Math.imul(hash, 31) + input) | 0, i);
+    const outcomeOf = thread => {
+      try {
+        return thread.join();
+      } catch (thrown) {
+        return thrown;
+      }
+    };
+    const build = () => {
+      const runs = new Int32Array(size);
+      const task = (i, inputs) => {
+        Atomics.add(runs, i, 1);
+        if (i < 24) while (!Atomics.load(runs, 100)) Bun.sleepSync(1);
+        const value = combine(i, inputs.map(outcomeOf));
+        if (i % 7 === 0) throw value;
+        if (i % 5) return value;
+        const meet = barrier(2);
+        const child = new Thread(() => (meet(), value));
+        meet();
+        return child.join();
+      };
+      const threads = [];
+      const threadOf = i => threads[i];
+      for (let i = 0; i < size; i++) threads.push(new Thread(task, i, inputsOf(i).map(threadOf)));
+      return { values: threads.map(outcomeOf), eachRanOnce: runs.every(count => count === 1) };
+    };
+    const values = [];
+    const valueOf = i => values[i];
+    for (let i = 0; i < size; i++) values.push(combine(i, inputsOf(i).map(valueOf)));
+    const other = new Thread(build);
+    for (const result of [build(), other.join()]) assert.deepStrictEqual(result, { values, eachRanOnce: true });
   },
 
   "native threads keep their affinity"() {

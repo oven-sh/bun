@@ -4349,6 +4349,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         &mut self,
         source_index: crate::IndexInt,
     ) -> Result<(), AllocError> {
+        debug!("createLiftedNamespacePart({})", source_index);
         let id = source_index as usize;
         let arena = self.arena();
         let exports_ref = self.graph.ast.items_exports_ref()[id];

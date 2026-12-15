@@ -2699,7 +2699,7 @@ pub(crate) mod __gated_printer {
                 }
             }
 
-            if record.source_index.is_valid() {
+            if record.source_index.is_valid() && record.phase != ImportPhase::Source {
                 let mut meta = self.options.require_or_import_meta_for_source(
                     record.source_index.get(),
                     was_unwrapped_require,
@@ -2956,14 +2956,11 @@ pub(crate) mod __gated_printer {
             let wrap_with_to_esm = record.flags.contains(ImportRecordFlags::WRAP_WITH_TO_ESM);
 
             // Allow it to fail at runtime, if it should
-            if module_type != bundle_opts::Format::InternalBakeDev
-                || record.phase != ImportPhase::Evaluation
-            {
+            if module_type != bundle_opts::Format::InternalBakeDev {
                 self.print_import_call_start(record.phase);
                 self.print_import_record_path(record);
             } else {
-                self.print_symbol(self.options.hmr_ref);
-                self.print(b".dynamicImport(");
+                self.print_dev_server_import_call_start(record.phase);
                 let path = &record.path;
                 self.print_string_literal_utf8(path.pretty, false);
             }
@@ -3000,6 +2997,14 @@ pub(crate) mod __gated_printer {
                 ImportPhase::Evaluation => self.print(b"import("),
                 ImportPhase::Defer => self.print(b"import.defer("),
                 ImportPhase::Source => self.print(b"import.source("),
+            }
+        }
+
+        fn print_dev_server_import_call_start(&mut self, phase: ImportPhase) {
+            self.print_symbol(self.options.hmr_ref);
+            match phase {
+                ImportPhase::Evaluation | ImportPhase::Defer => self.print(b".dynamicImport("),
+                ImportPhase::Source => self.print(b".importSource("),
             }
         }
 
@@ -3612,11 +3617,11 @@ pub(crate) mod __gated_printer {
 
                         self.print_space_before_identifier();
                         self.add_source_mapping(expr.loc);
+                        // On the server, Bun's own loader finds a source that is not in the bundle.
                         if self.options.module_type == bundle_opts::Format::InternalBakeDev
-                            && phase == ImportPhase::Evaluation
+                            && (phase == ImportPhase::Evaluation || self.dialect != Dialect::BunJs)
                         {
-                            self.print_symbol(self.options.hmr_ref);
-                            self.print(b".dynamicImport(");
+                            self.print_dev_server_import_call_start(phase);
                         } else {
                             self.print_import_call_start(phase);
                         }
@@ -6995,6 +7000,13 @@ pub(crate) mod __gated_printer {
                         ExprFlagSet::empty(),
                     );
                     self.print(b"; // bun .s_lazy_export\n");
+                    if self.dialect == Dialect::BunJs && source.path.text.ends_with(b".wasm") {
+                        self.print_indent();
+                        self.print_symbol(self.options.hmr_ref);
+                        self.print(b".wasmPath = ");
+                        self.print_string_literal_utf8(source.path.text, false);
+                        self.print(b";\n");
+                    }
                     self.unindent();
                 }
                 self.print_indent();
@@ -7012,7 +7024,13 @@ pub(crate) mod __gated_printer {
                         self.print_indent();
                         let import = stmt.data.s_import().unwrap();
                         let record = self.import_record(import.import_record_index as usize);
-                        self.print_string_literal_utf8(record.path.pretty, false);
+                        if record.phase == ImportPhase::Source {
+                            // The prefix is `sourceIdPrefix` of hmr-module.ts.
+                            let id = [b"bun:source:", record.path.pretty].concat();
+                            self.print_string_literal_utf8(&id, false);
+                        } else {
+                            self.print_string_literal_utf8(record.path.pretty, false);
+                        }
 
                         let item_count = u32::from(import.default_name.is_some())
                             + u32::try_from(slice_of(import.items).len()).expect("int cast");

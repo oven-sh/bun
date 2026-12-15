@@ -352,6 +352,8 @@ pub(super) struct CodeTarget<'r> {
     pub(super) shared_type: Option<SharedTypeSite>,
     /// The load does not spell the name. The build has followed it through values.
     pub(super) is_name_followed: bool,
+    /// Its types are not those of the file that the specifier names.
+    pub(super) is_module_of_phase: bool,
 }
 
 impl<'r> CodeTarget<'r> {
@@ -366,6 +368,7 @@ impl<'r> CodeTarget<'r> {
             is_loaded_with_importer: false,
             shared_type: None,
             is_name_followed: false,
+            is_module_of_phase: false,
         }
     }
 }

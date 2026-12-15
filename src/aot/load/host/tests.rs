@@ -651,56 +651,6 @@ fn macro_tag_stops_build() {
 }
 
 #[test]
-#[should_panic(
-    expected = "/project/main.ts:1:1: TS100309: --aot does not support an \"import source\" statement yet"
-)]
-fn source_phase_import_stops_build() {
-    let main = "import source other from \"./other.ts\";\nconsole.log(other);";
-    let files = [("main.ts", main), ("other.ts", "export {};")];
-    with_loaded_build(&files, &default_settings(), |_, _| {});
-}
-
-#[test]
-#[should_panic(
-    expected = "/project/main.ts:1:21: TS100309: --aot does not support import.source() yet"
-)]
-fn source_phase_import_call_stops_build() {
-    let main = "const other = await import.source(\"./other.ts\");\nconsole.log(other);";
-    let files = [("main.ts", main), ("other.ts", "export {};")];
-    with_loaded_build(&files, &default_settings(), |_, _| {});
-}
-
-#[test]
-#[should_panic(
-    expected = "/project/lib.ts:2:3: TS100309: --aot does not support import.defer() yet"
-)]
-fn deferred_import_call_of_an_imported_file_stops_build() {
-    let main = "import { load } from \"./lib.ts\";\nconsole.log(load);";
-    let library = "export const load = () =>\n  import.defer(\"./other.ts\");";
-    let files = [
-        ("main.ts", main),
-        ("lib.ts", library),
-        ("other.ts", "export {};"),
-    ];
-    with_loaded_build(&files, &default_settings(), |_, _| {});
-}
-
-#[test]
-#[should_panic(
-    expected = "/project/lib.ts:2:3: TS100309: --aot does not support import.defer() yet"
-)]
-fn deferred_import_call_stops_test_run() {
-    let main = "import { load } from \"./lib.ts\";\nconsole.log(load);";
-    let library = "export const load = () =>\n  import.defer(\"./other.ts\");";
-    let files = [
-        ("main.ts", main),
-        ("lib.ts", library),
-        ("other.ts", "export {};"),
-    ];
-    with_loaded_test_run(&files, &default_settings(), |_, _| {});
-}
-
-#[test]
 fn required_file_without_loader_is_carried_like_an_imported_one() {
     with_host(&[], |fixture| {
         let settings = default_settings();

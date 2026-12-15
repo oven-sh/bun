@@ -15,6 +15,7 @@ import { initWebSocket } from "./client/websocket";
 import "./debug";
 import { MessageId } from "./generated";
 import {
+  compileModuleSources,
   emitEvent,
   fullReload,
   loadModuleAsync,
@@ -367,6 +368,9 @@ try {
     const refreshRuntime = await loadModuleAsync(refresh, false, null);
     setRefreshRuntime(refreshRuntime);
   }
+
+  const compiling = compileModuleSources({ ...unloadedModuleRegistry });
+  if (compiling) await compiling;
 
   await loadModuleAsync(config.main, false, null);
 

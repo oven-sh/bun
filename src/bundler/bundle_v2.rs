@@ -5590,6 +5590,7 @@ pub mod bv2_impl {
             Format::Esm => "unless they are external",
             Format::Cjs => "with the \"cjs\" output format",
             Format::Iife => "with the \"iife\" output format",
+            Format::InternalBakeDev if record.phase == ImportPhase::Source => return,
             Format::InternalBakeDev => "in the development server",
         };
         let text = format_args!("Bundling {phase} imports is not supported {condition}");
@@ -5703,7 +5704,10 @@ pub mod bv2_impl {
                 }
 
                 // The dev server does not call `validate_imports`, and takes any message in this log for a failure.
-                if for_dev_server && needs_its_phase(import_record) {
+                if for_dev_server
+                    && import_record.phase == bun_ast::ImportPhase::Defer
+                    && needs_its_phase(import_record)
+                {
                     report_explicit_phase_import(
                         self.log_for_resolution_failures(source.path.text, ctx.target.bake_graph()),
                         source,

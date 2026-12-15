@@ -364,14 +364,11 @@ impl<'a> ConvertESMExportsForHmr<'a> {
             // named/default imports here as we always rewrite them as
             // full qualified property accesses (needed for live-bindings)
             js_ast::StmtData::SImport(st) => {
-                // The lowered form reads exports of an evaluated module, which `import source` does not have.
+                // To the HMR runtime the source of a module is another module than the module itself.
                 let record = &p.import_records.items()[st.import_record_index as usize];
                 if record.phase == bun_ast::ImportPhase::Source {
-                    p.log().add_range_error(
-                        Some(p.source),
-                        record.range,
-                        b"Bundling source phase imports is not supported in the development server",
-                    );
+                    self.stmts.push(stmt);
+                    return Ok(());
                 }
                 let _ = self.deduplicated_import(
                     p,

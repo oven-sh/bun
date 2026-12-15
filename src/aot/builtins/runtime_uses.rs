@@ -255,11 +255,19 @@ const HELPERS_OF_SYNTAX: &[(SyntaxWithHelpers, &[BuiltinId])] = &[
         SyntaxWithHelpers::IMPORT_CALL,
         &[BuiltinId::CompilerHelpersImportRejectedByLoader],
     ),
+    (
+        SyntaxWithHelpers::SOURCE_IMPORT_CALL,
+        &[BuiltinId::CompilerHelpersImportSourceByName],
+    ),
+    (
+        SyntaxWithHelpers::DEFERRED_IMPORT_CALL,
+        &[BuiltinId::CompilerHelpersImportDeferredByName],
+    ),
 ];
 
 bitflags::bitflags! {
     #[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
-    pub struct SyntaxWithHelpers: u8 {
+    pub struct SyntaxWithHelpers: u16 {
         const DECORATOR = 1 << 0;
         const DISPOSAL = 1 << 1;
         const ITERATION = 1 << 2;
@@ -267,6 +275,8 @@ bitflags::bitflags! {
         const PROMISE = 1 << 4;
         const IMPORT_CALL = 1 << 5;
         const ASYNC_DISPOSAL = 1 << 6;
+        const SOURCE_IMPORT_CALL = 1 << 7;
+        const DEFERRED_IMPORT_CALL = 1 << 8;
     }
 
     #[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]

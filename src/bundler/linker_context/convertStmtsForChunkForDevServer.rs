@@ -7,7 +7,7 @@ use bun_ast::ArrayBinding;
 use bun_ast::ImportRecordFlags;
 use bun_ast::Loc;
 use bun_ast::{Binding, E, Expr, ExprNodeList, G, S, Stmt, StmtData, b};
-use bun_ast::{ImportRecordTag, Loader};
+use bun_ast::{ImportPhase, ImportRecordTag, Loader};
 use bun_collections::VecExt;
 
 use crate::linker_context_mod::{LinkerContext, StmtList, StmtListWhich};
@@ -78,7 +78,9 @@ pub(crate) fn convert_stmts_for_chunk_for_dev_server<'a, 'bump>(
         match &stmt.data {
             StmtData::SImport(st) => {
                 let record = &mut ast.import_records[st.import_record_index as usize];
-                if record.path.is_disabled {
+                // The HMR runtime throws for a module that has no source.
+                let is_source = record.phase == ImportPhase::Source;
+                if record.path.is_disabled && !is_source {
                     continue;
                 }
 
@@ -118,7 +120,7 @@ pub(crate) fn convert_stmts_for_chunk_for_dev_server<'a, 'bump>(
                 let is_bare_import =
                     st.star_name_loc.is_empty() && st.items.len() == 0 && st.default_name.is_none();
 
-                if is_builtin {
+                if is_builtin && !is_source {
                     if !is_bare_import {
                         // hmr.importBuiltin('...') or hmr.require('bun:wrap')
                         let call = Expr::init(

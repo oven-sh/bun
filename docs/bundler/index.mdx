@@ -686,6 +686,7 @@ Builds are for production by default. Pass `development` for a development build
 - Setting `NODE_ENV` or passing `--watch` doesn't change the mode.
 - A [`define`](#define) of `process.env.NODE_ENV` wins. Use it for a value like `"staging"`.
 - [`minify`](#minify) and [`sourcemap`](#sourcemap) are off in both modes until you turn them on.
+- Passing `--env=disable` to the CLI leaves `process.env.NODE_ENV` in the bundle. Bun and Node.js read it at runtime, and a browser throws.
 - Plugins and macros of `Bun.build()` see the environment of your script. If they read `NODE_ENV` or a `.env` file, run the script with `NODE_ENV=production`.
 
 ### env

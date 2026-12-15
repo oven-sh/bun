@@ -1790,23 +1790,39 @@ const cases = {
     assert.deepStrictEqual([found, slow.join()], Array(2).fill([require("node:path").normalize("a/b/c.txt")]));
   },
 
-  async "a Console does not hide that its stream refuses other threads"() {
+  async "a Console whose stream refuses a thread warns on stderr"() {
+    const fs = require("node:fs");
+    const output = fs.createWriteStream("log");
+    const log = new (require("node:console").Console)(output);
+    process.on("warning", warning => output.write(warning.message));
+    if (process.argv[3] === "exit") {
+      process.on("exit", () => log.log("refused"));
+      await new Thread(() => process.exit(0)).asyncJoin();
+    } else if (process.argv[3] === "uncaughtException") {
+      process.on("uncaughtException", error => log.error(error));
+      await new Thread(() => void setTimeout(assert.fail)).asyncJoin();
+    } else {
+      await race(id => id !== 0 && (log.log("refused"), log.error("refused")));
+    }
+    log.log("own");
+    await require("node:events").once(output.end(), "close");
+    assert.strictEqual(fs.readFileSync("log", "utf8"), "own\n");
+  },
+
+  async "a Console does not warn of other errors, or when warnings are off"() {
     const { Console } = require("node:console");
     const { PassThrough, Writable } = require("node:stream");
-    const output = new PassThrough();
-    const logger = new Console(output);
-    refusesOtherThreads(
-      () => logger.log("refused"),
-      () => logger.error("refused"),
-    );
-    logger.log("own");
-    assert.deepStrictEqual([String(output.read()), output.listenerCount("error")], ["own\n", 0]);
     for (const ignored of [new Error(), null]) {
       const write = () => {
         throw ignored;
       };
       new Thread(() => new Console(new Writable({ write })).log("")).join();
     }
+    const stdout = new PassThrough();
+    refusesOtherThreads(() => new Console({ stdout, ignoreErrors: false }).log(""));
+    process.removeAllListeners("warning");
+    new Thread(() => new Console(stdout).log("")).join();
+    assert.deepStrictEqual([stdout.read(), stdout.listenerCount("error")], [null, 0]);
   },
 
   async "util.aborted() removes the listener of an ended thread once its resource is collected"() {

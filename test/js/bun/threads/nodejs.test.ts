@@ -51,6 +51,13 @@ function testCases(command: () => string[]) {
     });
   });
 
+  test.concurrent.each(["calls", "uncaughtException", "exit"])("a refused Console warns once: %s", async where => {
+    expect(await run([...command(), "a Console whose stream refuses a thread warns on stderr", where])).toEqual({
+      ...silent,
+      stderr: "Warning: A Console dropped a message because its stream belongs to another thread\n",
+    });
+  });
+
   // On Windows a write to a pipe is synchronous, also without threads.
   test.concurrent.skipIf(isWindows).each([
     ["socket", 'exec "$@"'],

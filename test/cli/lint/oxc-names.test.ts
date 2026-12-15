@@ -1,7 +1,7 @@
 // Tests for oxlint's errors about names, which ESLint's parsers word differently or don't report: duplicate
 // declarations, undeclared exports in a JavaScript module, and names that are keywords in some contexts. Every
 // expectation is what oxlint 1.87 prints with `-f json`. The tables with every pair of declarations and every
-// assignment target are in lint.test.ts.
+// assignment target are in lint-oxlintrc.test.ts.
 import { afterAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { endChildren, spawn } from "../children";

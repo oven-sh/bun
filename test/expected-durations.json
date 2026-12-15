@@ -49917,12 +49917,19 @@
     "windows": 700,
     "windows-aarch64": 600
   },
+  "cli/lint/lint-oxlintrc.test.ts": {
+    "default": 5700,
+    "asan": 18800,
+    "musl": 12000,
+    "windows": 17700,
+    "windows-aarch64": 24400
+  },
   "cli/lint/lint.test.ts": {
-    "default": 13200,
-    "asan": 51000,
-    "musl": 27800,
-    "windows": 28900,
-    "windows-aarch64": 39800
+    "default": 7500,
+    "asan": 32200,
+    "musl": 15800,
+    "windows": 11200,
+    "windows-aarch64": 15400
   },
   "cli/lint/messages.test.ts": {
     "default": 100,

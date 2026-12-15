@@ -261,7 +261,7 @@ pub fn is_module_exports_inside_parentheses(hir: &File, e: ExprId) -> bool {
 
 /// `GetAssignmentDeclarationKind`, for the kinds that only JavaScript has.
 pub fn assignment_declaration_kind(hir: &File, e: ExprId) -> JsDeclarationKind {
-    if !hir.is_js {
+    if !hir.is_js() {
         return JsDeclarationKind::None;
     }
     let (target, value) = match hir[e].kind {
@@ -866,8 +866,25 @@ pub enum AccessKind {
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum AssignmentKind {
     None,
+    /// The type of such a target is the declared type, regardless of narrowing.
     Definite,
     Compound,
+}
+
+impl AssignmentKind {
+    #[inline]
+    pub(crate) fn of_target(target: Option<AssignmentTarget>) -> AssignmentKind {
+        match target {
+            None => AssignmentKind::None,
+            Some(
+                AssignmentTarget::Assign(None | Some(BinOp::And | BinOp::Or | BinOp::Nullish))
+                | AssignmentTarget::ForInOrOf,
+            ) => AssignmentKind::Definite,
+            Some(AssignmentTarget::Assign(Some(_)) | AssignmentTarget::Unary) => {
+                AssignmentKind::Compound
+            }
+        }
+    }
 }
 
 /// Declares an enum whose variants carry one id or nothing, plus a 32-bit packed form of it. The first variant packs to 0.
@@ -1093,6 +1110,18 @@ impl PatParent {
             PatParent::Prop(_, prop) => hir[prop].default,
             PatParent::Elem(_, elem) => hir[elem].default,
             PatParent::None => ExprId::NONE,
+        }
+    }
+
+    /// What `initializer` has as its parent.
+    #[inline]
+    fn parent_of_initializer(self) -> Parent {
+        match self {
+            PatParent::Var(d) => Parent::VarInit(d),
+            PatParent::Param(p) => Parent::ParamDefault(p),
+            PatParent::Prop(_, prop) => Parent::PatPropDefault(prop),
+            PatParent::Elem(_, elem) => Parent::PatElemDefault(elem),
+            PatParent::None => Parent::None,
         }
     }
 
@@ -1628,6 +1657,7 @@ pub struct BoundIn<S: Storage> {
     pub ran_out_of_stack: bool,
     pub extent: BindExtent,
     /// A name in front of a function's body resolves to a declaration in it: `function f(): typeof a { const a = 1; }`.
+    /// Or a local of a constructor keeps a name in a property from resolving (`property_with_invalid_initializer`).
     pub has_signature_that_names_a_local: bool,
     pub symbols: S::Symbols,
     pub scopes: S::List<Scope>,
@@ -2365,7 +2395,7 @@ impl<S: Storage> BoundIn<S> {
     /// `getExternalModuleMember` looks up. That's the text of `PropertyNameOrName()`, or `NONE` if
     /// it's neither an identifier nor a string literal.
     pub fn required_by(&self, hir: &File, pat: PatId) -> Option<(Atom, Option<Atom>)> {
-        if !hir.is_js {
+        if !hir.is_js() {
             return None;
         }
         cold_path();
@@ -2645,14 +2675,7 @@ impl Bound<'_> {
 
     /// `getAssignmentTargetKind`
     pub fn get_assignment_target_kind(&self, hir: &File, e: ExprId) -> AssignmentKind {
-        match self.get_assignment_target(hir, e) {
-            None => AssignmentKind::None,
-            Some(
-                AssignmentTarget::Assign(None | Some(BinOp::And | BinOp::Or | BinOp::Nullish))
-                | AssignmentTarget::ForInOrOf,
-            ) => AssignmentKind::Definite,
-            Some(_) => AssignmentKind::Compound,
-        }
+        AssignmentKind::of_target(self.get_assignment_target(hir, e))
     }
 
     /// `accessKind`

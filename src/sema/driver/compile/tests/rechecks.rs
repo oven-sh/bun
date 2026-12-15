@@ -1,6 +1,8 @@
 use super::support::rechecks_of_bun_check;
 
-const IN_PROGRAM_ORDER: u32 = 1;
+// For `Request::order`.
+const LARGEST_FILE_FIRST: u32 = 1;
+const IN_PROGRAM_ORDER: u32 = 3;
 const LAST_FILE_FIRST: u32 = u32::MAX;
 
 /// What `bun check` reports for a project with `text` in its second file of three. It has to be the same with one thread
@@ -14,7 +16,7 @@ fn check_in_every_order(text: &str) -> Vec<String> {
     ];
     let mut reported = None;
     for threads in [1, 4] {
-        for order in [IN_PROGRAM_ORDER, LAST_FILE_FIRST] {
+        for order in [LARGEST_FILE_FIRST, IN_PROGRAM_ORDER, LAST_FILE_FIRST] {
             let (rechecks, found) = rechecks_of_bun_check(&files, threads, order);
             assert_eq!(rechecks, 0, "{threads} threads, order {order}");
             let first = reported.get_or_insert_with(|| found.clone());

@@ -113,6 +113,14 @@ impl Walker<'_, '_> {
             }
             ExprKind::PrivateIdentifier(_) => self.record_private_name(expression, context),
             ExprKind::Call(call) | ExprKind::New(call) | ExprKind::TaggedTemplate(call) => {
+                let (file, modules) = (self.input.file, self.input.modules);
+                if matches!(self.hir[expression].kind, ExprKind::TaggedTemplate(_))
+                    && modules.has_template_objects_of_each_run(file)
+                {
+                    let slot = ScopeSlot::TemplateObject(expression);
+                    self.record_slot_use(context.function, self.file_scope, slot);
+                    self.record_slot_store(context, self.file_scope, slot);
+                }
                 self.visit_call(expression, call, context);
             }
             ExprKind::Unary { operand, .. } => self.push_operands_of_store([operand], context),
@@ -262,7 +270,8 @@ impl Walker<'_, '_> {
         binding: Binding,
     ) -> Option<CommonJsVariable> {
         let builtins = self.input.builtins;
-        let has_values_of_run = self.walk.has_values_of_each_run || self.walk.keeps_first_exports;
+        let has_values_of_run =
+            self.walk.has_values_of_each_run || self.walk.wrapper.keeps_first_exports();
         if !has_values_of_run || !matches!(binding, Binding::Symbol(_)) {
             return None;
         }
@@ -274,7 +283,7 @@ impl Walker<'_, '_> {
     }
 
     fn is_value_of_run(&self, variable: CommonJsVariable, context: Context) -> bool {
-        if variable == CommonJsVariable::Exports && self.walk.keeps_first_exports {
+        if variable == CommonJsVariable::Exports && self.walk.wrapper.keeps_first_exports() {
             return true;
         }
         self.walk.has_values_of_each_run
@@ -340,7 +349,7 @@ impl Walker<'_, '_> {
             }
             Binding::Arguments(owner) => self.use_arguments_binding(owner, access, context),
             Binding::CommonJs(variable)
-                if self.walk.wrapper_slots.contains(variable)
+                if self.walk.wrapper.slots().contains(variable)
                     || self.is_value_of_run(variable, context) =>
             {
                 let slot = ScopeSlot::CommonJs(variable);
@@ -463,7 +472,7 @@ impl Walker<'_, '_> {
                 self.record_symbol_use(context, written.name);
             }
             let loads_module = self.evaluates_inner_module(expression, &call)
-                || ((self.walk.has_wrapper_parameters || self.walk.has_values_of_each_run)
+                || ((self.walk.wrapper.has_parameters() || self.walk.has_values_of_each_run)
                     && self.is_bound_module_call(expression, &call));
             let analysis = &self.input.compiled.analysis;
             let is_site_of_require = analysis
@@ -719,7 +728,7 @@ impl Walker<'_, '_> {
     fn declaring_scope(&self, binding: Binding) -> ScopeId {
         match binding {
             Binding::Symbol(symbol) => self.bound.symbol_scope(symbol),
-            Binding::Arguments(CodeUnit::File) if !self.walk.has_wrapper_parameters => {
+            Binding::Arguments(CodeUnit::File) if !self.walk.wrapper.has_parameters() => {
                 ScopeId::NONE
             }
             Binding::Arguments(owner) => self.bound.top_scope(self.hir, owner),

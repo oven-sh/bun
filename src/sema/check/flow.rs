@@ -3,7 +3,6 @@
 
 use super::decl::Predicate;
 use super::errors::Container;
-use super::expr::TargetKind;
 use super::related::FileSpan;
 use super::shape::UntypedProperty;
 use super::unions::Growth;
@@ -14,6 +13,7 @@ use crate::bind::{
 };
 use crate::check::relate::RelationSide;
 use crate::check::services::SignatureKind;
+use crate::program::TransientKind;
 use crate::util::{FxHashSet, SharedSort};
 use bun_sort::{SortByNumber, number_of_pair};
 use smallvec::{SmallVec, smallvec};
@@ -21,6 +21,15 @@ use std::ops::ControlFlow;
 use std::sync::{Arc, OnceLock};
 
 mod dominators;
+
+/// What `getExplicitTypeOfSymbol` is called with.
+#[derive(Copy, Clone)]
+pub(super) enum SymbolInDottedName<'p> {
+    Declared(Sym),
+    /// With the mapper of the type that has it. Each instantiation of a member is another symbol.
+    Property(&'p Prop<'p>, MapperId),
+    ThisParameter(FileId, FnId),
+}
 
 /// See `Checker::access_key`.
 #[derive(Copy, Clone)]
@@ -113,9 +122,6 @@ pub(super) struct Reference {
     /// Without an expression: the pattern, function or name it is, or the parent of the node
     /// synthesized for it.
     node: Node,
-    /// True if `writeFlowCacheKey` reaches its root and has a key for it. It has none for `super`,
-    /// `import.meta` or `new.target`. See `has_flow_reference_key`.
-    has_key: bool,
     /// How many steps of `path` are inside the outermost comma, `satisfies` or assignment in the
     /// reference, which is where `writeFlowCacheKey` fails. `usize::MAX` if there's none.
     unkeyed: usize,
@@ -134,6 +140,16 @@ pub(super) struct Reference {
 }
 
 impl Reference {
+    /// True if `writeFlowCacheKey` reaches its root and has a key for it. It has none for `super`,
+    /// `import.meta` or `new.target`. See `has_flow_reference_key`.
+    fn has_key(&self) -> bool {
+        self.unkeyed == usize::MAX
+            && !matches!(
+                self.root,
+                Root::Super | Root::ImportMeta | Root::NewTarget(_) | Root::Other
+            )
+    }
+
     /// A hash of `path` that agrees with `==`.
     fn path_key(&self) -> u64 {
         self.path.iter().fold(0, |key: u64, step| {
@@ -149,7 +165,6 @@ impl Reference {
     /// `x`, `this`, `x.a.b`: two of them that are equal match the same expressions.
     fn is_plain_chain(&self) -> bool {
         matches!(self.root, Root::Symbol(_) | Root::This)
-            && self.has_key
             && self.unresolved.get() == 0
             && (self.unkeyed, self.satisfies, self.assigned) == (usize::MAX, usize::MAX, usize::MAX)
             && self.accesses == self.path.len()
@@ -175,7 +190,6 @@ impl Reference {
             unresolved: std::cell::Cell::new(0),
             at: ExprId::NONE,
             node,
-            has_key: true,
             unkeyed: usize::MAX,
             satisfies: usize::MAX,
             assigned: usize::MAX,
@@ -713,6 +727,24 @@ enum ExhaustiveState {
     Computing,
     False,
     True,
+}
+
+/// How much of the type of a `switch` expression the cases cover.
+#[derive(Copy, Clone)]
+enum SwitchCoverage {
+    Partial,
+    Exhaustive,
+    /// A query was rejected, which never happens in tsgo.
+    Unresolved,
+}
+
+impl SwitchCoverage {
+    fn exhaustive_if(is_exhaustive: bool) -> SwitchCoverage {
+        match is_exhaustive {
+            true => SwitchCoverage::Exhaustive,
+            false => SwitchCoverage::Partial,
+        }
+    }
 }
 
 impl FlowMemo {
@@ -1915,7 +1947,7 @@ fn declares_function_expression(hir: &File, target: FlowTarget) -> bool {
     };
     let (declaration, init) = (&hir[d], hir[d].init);
     init.is_some()
-        && (hir.is_js
+        && (hir.is_js()
             || matches!(
                 declaration.kind,
                 VarKind::Const | VarKind::Using | VarKind::AwaitUsing
@@ -2565,7 +2597,6 @@ impl<'p, 's> Checker<'p, 's> {
                 unresolved: std::cell::Cell::new(0),
                 at: e,
                 node: Node::NONE,
-                has_key: true,
                 unkeyed: usize::MAX,
                 satisfies: usize::MAX,
                 assigned: usize::MAX,
@@ -2632,11 +2663,6 @@ impl<'p, 's> Checker<'p, 's> {
         let inside = |outside: usize| path.len().checked_sub(outside).unwrap_or(usize::MAX);
         let (unkeyed, satisfies, assigned) =
             (inside(keyed), inside(unsatisfied), inside(unassigned));
-        let has_key = unkeyed == usize::MAX
-            && !matches!(
-                root,
-                Root::Super | Root::ImportMeta | Root::NewTarget(_) | Root::Other
-            );
         Reference {
             file,
             root,
@@ -2645,7 +2671,6 @@ impl<'p, 's> Checker<'p, 's> {
             unresolved: std::cell::Cell::new(unresolved),
             at: e,
             node: Node::NONE,
-            has_key,
             unkeyed,
             satisfies,
             assigned,
@@ -2919,7 +2944,7 @@ impl<'p, 's> Checker<'p, 's> {
                 return false;
             }
         }
-        reference.has_key
+        reference.has_key()
     }
 
     /// `isMatchingReference` of `e` and the first `len` steps of `reference`. `side` is that of `e`.
@@ -6635,9 +6660,9 @@ impl<'p, 's> Checker<'p, 's> {
         prop: Option<&Prop>,
         prop_type: TypeId,
         error_node: FileSpan,
-        target: TargetKind,
+        target: AssignmentKind,
     ) -> TypeId {
-        if target.definite {
+        if target == AssignmentKind::Definite {
             cold_path();
             let is_optional = prop.is_some_and(|prop| prop.flags.contains(PropFlags::OPTIONAL));
             return self.remove_missing_type(prop_type, is_optional);
@@ -6668,7 +6693,7 @@ impl<'p, 's> Checker<'p, 's> {
             // "Return the declared type to reduce follow-on errors"
             return prop_type;
         }
-        if target.written {
+        if target != AssignmentKind::None {
             self.base_of_literal(flow_type)
         } else {
             flow_type
@@ -7702,7 +7727,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
         self.flow_invocation_count += 1;
         let outer = std::mem::replace(&mut self.walk_declared, declared);
-        let is_name = walk.reference.path.is_empty() && walk.reference.has_key;
+        let is_name = walk.reference.path.is_empty() && walk.reference.has_key();
         let begun = (is_name && self.is_automatic_type(declared)).then(|| self.begin_memoizable());
         let is_kept = self.reads_types_alone
             && self.flow_memo.far_walk != Some(u32::MAX)
@@ -10418,12 +10443,72 @@ impl<'p, 's> Checker<'p, 's> {
         diagnostic: Option<&mut Reported>,
     ) -> Option<TypeId> {
         let (prop, mapper) = self.get_property_of_type(obj, name)?;
+        // `createDefaultPropertyWrapperForModule` makes it an alias of the module.
+        if name == known::default
+            && let TypeData::Anon { origin, .. } = *self.data(obj)
+            && let Origin::Namespace {
+                module,
+                default: SyntheticDefault::Overrides | SyntheticDefault::Only,
+                ..
+            } = origin
+        {
+            return self.explicit_type_of_symbol(module, diagnostic);
+        }
         if let PropSource::Symbol(sym) = prop.source
             && let Some(listed) = self.members_that_narrow_of_any(sym)
         {
             return Some(listed);
         }
-        (self.has_explicit_type(prop, diagnostic)).then(|| self.type_of_prop(prop, mapper))
+        self.explicit_type_of_prop(prop, mapper, diagnostic)
+    }
+
+    /// `getExplicitTypeOfSymbol` for a property of a type whose members have `mapper`.
+    fn explicit_type_of_prop(
+        &mut self,
+        prop: &'p Prop<'p>,
+        mapper: MapperId,
+        diagnostic: Option<&mut Reported>,
+    ) -> Option<TypeId> {
+        self.resolve_explicit_type(SymbolInDottedName::Property(prop, mapper), |c| {
+            (c.has_explicit_type(prop, diagnostic)).then(|| c.type_of_prop(prop, mapper))
+        })
+    }
+
+    /// `resolvingExplicitTypeOfSymbol`: `symbol` has no explicit type while `resolve` runs, and that isn't an error.
+    #[inline]
+    fn resolve_explicit_type(
+        &mut self,
+        symbol: SymbolInDottedName<'p>,
+        resolve: impl FnOnce(&mut Self) -> Option<TypeId>,
+    ) -> Option<TypeId> {
+        if !self.explicit_types_in_progress.is_empty() && self.is_resolving_explicit_type(symbol) {
+            return None;
+        }
+        (self.explicit_types_in_progress).push((symbol, self.stack.len()));
+        let ty = resolve(self);
+        self.explicit_types_in_progress.pop();
+        ty
+    }
+
+    #[inline(never)]
+    fn is_resolving_explicit_type(&mut self, symbol: SymbolInDottedName<'p>) -> bool {
+        use SymbolInDottedName::{Declared, Property, ThisParameter};
+        for i in 0..self.explicit_types_in_progress.len() {
+            let (resolving, height) = self.explicit_types_in_progress[i];
+            let is_same = match (resolving, symbol) {
+                (Declared(a), Declared(b)) => a == b,
+                (Property(a, of_a), Property(b, of_b)) => {
+                    a.name == b.name && self.is_same_property_symbol((a, of_a), (b, of_b))
+                }
+                (ThisParameter(of_a, a), ThisParameter(of_b, b)) => (of_a, a) == (of_b, b),
+                _ => false,
+            };
+            if is_same {
+                self.close_cycle_above(height);
+                return true;
+            }
+        }
+        false
     }
 
     /// `Options::declarations_of_last_resort` has `any` for a variable. `any & { .. }` is `any` too, and what stands behind
@@ -10507,8 +10592,9 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let is_annotated = match &prop.source {
             // `Arg::Prop` prints the name of a member.
-            PropSource::Symbol(sym) if diagnostic.is_some() && self.is_member_symbol(*sym) => {
-                self.explicit_type_of_symbol(*sym, None).is_some()
+            PropSource::Symbol(sym) if self.is_member_symbol(*sym) => {
+                let sym = self.files().canonical(*sym);
+                self.explicit_type_of_resolved_symbol(sym, None).is_some()
             }
             PropSource::Symbol(sym) => {
                 return self.explicit_type_of_symbol(*sym, diagnostic).is_some();
@@ -10518,7 +10604,9 @@ impl<'p, 's> Checker<'p, 's> {
             // No `ValueDeclaration`.
             PropSource::Mapped(mapped_type, ..) => {
                 let origin = self.synthetic_origin(*mapped_type, prop);
-                return origin.is_some_and(|origin| self.has_explicit_type(origin, diagnostic));
+                return origin.is_some_and(|(origin, mapper)| {
+                    (self.explicit_type_of_prop(origin, mapper, diagnostic)).is_some()
+                });
             }
             // It has the first one's `ValueDeclaration` and flags.
             PropSource::Copy(_, copied, true) => {
@@ -10584,24 +10672,41 @@ impl<'p, 's> Checker<'p, 's> {
         sym: Sym,
         diagnostic: Option<&mut Reported>,
     ) -> Option<TypeId> {
-        // `for (var a of b) for (var b of a)`
+        // `for (var b of a); for (var c of b); ..`
         if self.is_stack_low() {
             return None;
         }
-        // `resolveSymbol`
-        let sym = match self.files().is_non_local_alias(sym) {
-            true => match self.files().resolve_alias_if_needed(sym) {
-                Some(target) => target,
-                // A target that isn't in the symbol tables is a property.
-                None => {
-                    let AliasTarget::Property(obj, name, _) = self.resolve_alias(sym) else {
-                        return None;
-                    };
-                    return self.explicit_type_of_property(obj, name, diagnostic);
-                }
-            },
-            false => self.files().canonical(sym),
+        let sym = match self.resolve_symbol(sym) {
+            AliasTarget::Symbol(target) => self.files().canonical(target),
+            // `cloneTypeAsModuleType` of a property has that property's flags and declaration.
+            AliasTarget::Property(TypeId::NEVER, _, Some(ty))
+                if let TypeData::Anon { origin, .. } = *self.data(ty)
+                    && let Origin::Namespace { module, .. } = origin =>
+            {
+                return self.explicit_type_of_symbol(module, diagnostic).map(|_| ty);
+            }
+            AliasTarget::Property(obj, name, _) => {
+                return self.explicit_type_of_property(obj, name, diagnostic);
+            }
+            AliasTarget::Unknown => return None,
         };
+        // `combineValueAndTypeSymbols`: the value is a property.
+        if let Some((alias, TransientKind::Combined)) = self.files().alias_of_transient_symbol(sym)
+            && let Some((obj, name)) = self.symbol_from_variable(alias)
+        {
+            return self.explicit_type_of_property(obj, name, diagnostic);
+        }
+        self.resolve_explicit_type(SymbolInDottedName::Declared(sym), |c| {
+            c.explicit_type_of_resolved_symbol(sym, diagnostic)
+        })
+    }
+
+    /// The rest of `getExplicitTypeOfSymbol`, for `sym` or an instantiation of it.
+    fn explicit_type_of_resolved_symbol(
+        &mut self,
+        sym: Sym,
+        diagnostic: Option<&mut Reported>,
+    ) -> Option<TypeId> {
         if let Some(listed) = self.members_that_narrow_of_any(sym) {
             return Some(listed);
         }
@@ -10662,7 +10767,10 @@ impl<'p, 's> Checker<'p, 's> {
             Ok(func) => {
                 let this_ty = self.hir(file)[func].this_ty(self.hir(file));
                 if this_ty.is_some() {
-                    return Some(self.type_from_node(file, this_ty));
+                    let this = SymbolInDottedName::ThisParameter(file, func);
+                    return self.resolve_explicit_type(this, |c| {
+                        Some(c.type_of_this_parameter(file, func))
+                    });
                 }
                 // `getExplicitTypeOfSymbol(signature.thisParameter)`: a `this` parameter without a
                 // type annotation has no explicit type, and the class isn't consulted.
@@ -11848,26 +11956,29 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let depth = self.stack.len();
         self.flow_memo.exhaustive_states_computing.push(depth);
-        let is_exhaustive = self.compute_exhaustive_switch_statement(file, stmt);
+        let coverage = self.compute_exhaustive_switch_statement(file, stmt);
         self.flow_memo.exhaustive_states_computing.pop();
         let links = self.flow_memo.switch_statement_links.entry((file, stmt));
         let links = links.or_default();
         if links.exhaustive_state == ExhaustiveState::Computing {
-            links.exhaustive_state = match is_exhaustive {
-                Some(true) => ExhaustiveState::True,
-                Some(false) => ExhaustiveState::False,
-                None => ExhaustiveState::Unknown,
+            links.exhaustive_state = match coverage {
+                SwitchCoverage::Exhaustive => ExhaustiveState::True,
+                SwitchCoverage::Partial => ExhaustiveState::False,
+                SwitchCoverage::Unresolved => ExhaustiveState::Unknown,
             };
         }
         links.exhaustive_state == ExhaustiveState::True
     }
 
-    /// `computeExhaustiveSwitchStatement`. True if the cases cover every possible value of the
-    /// `switch` expression. Returns `None` if a query was rejected, which never happens in tsgo.
-    fn compute_exhaustive_switch_statement(&mut self, file: FileId, stmt: StmtId) -> Option<bool> {
+    /// `computeExhaustiveSwitchStatement`
+    fn compute_exhaustive_switch_statement(
+        &mut self,
+        file: FileId,
+        stmt: StmtId,
+    ) -> SwitchCoverage {
         let hir = self.hir(file);
         let StmtKind::Switch { expr, cases } = hir[stmt].kind else {
-            return Some(false);
+            return SwitchCoverage::Partial;
         };
         if let ExprKind::Unary {
             op: UnOp::Typeof,
@@ -11876,50 +11987,54 @@ impl<'p, 's> Checker<'p, 's> {
             && !is_parenthesized(hir, expr)
         {
             let Some(witnesses) = self.switch_typeof_witnesses(file, cases) else {
-                return Some(false);
+                return SwitchCoverage::Partial;
             };
             let ty = self.type_of_expr_outside_loops(file, operand);
             let ty = self.base_constraint_of(ty).unwrap_or(ty);
             if ty == TypeId::UNRESOLVED {
-                return None;
+                return SwitchCoverage::Unresolved;
             }
             let not_equal = not_equal_facts_from_typeof_switch(&witnesses, 0, 0);
             // A type that can be anything is covered by all possible `typeof` results.
             if self.has_any_flag(ty) || ty == TypeId::UNKNOWN {
-                return Some(facts::ALL_TYPEOF_NE & not_equal == facts::ALL_TYPEOF_NE);
+                return SwitchCoverage::exhaustive_if(
+                    facts::ALL_TYPEOF_NE & not_equal == facts::ALL_TYPEOF_NE,
+                );
             }
             // `someType` tests `never` itself, which has no facts: the condition holds vacuously.
             if ty.is_never() {
-                return Some(not_equal != 0);
+                return SwitchCoverage::exhaustive_if(not_equal != 0);
             }
             let parts = self.parts(ty);
-            return Some(!(parts.iter()).any(|&m| self.type_facts(m, not_equal) == not_equal));
+            return SwitchCoverage::exhaustive_if(
+                !(parts.iter()).any(|&m| self.type_facts(m, not_equal) == not_equal),
+            );
         }
         let ty = self.type_of_expr_outside_loops(file, expr);
         if ty == TypeId::UNRESOLVED {
-            return None;
+            return SwitchCoverage::Unresolved;
         }
         let ty = self.base_constraint_of(ty).unwrap_or(ty);
         // `isLiteralType`
         if !self.is_every_type_unit(ty) {
-            return Some(false);
+            return SwitchCoverage::Partial;
         }
         let switch_types = self.get_switch_clause_types(file, stmt);
         if switch_types.contains(&TypeId::UNRESOLVED) {
-            return None;
+            return SwitchCoverage::Unresolved;
         }
         let is_neither_unit_type_nor_never = |&t: &TypeId| !self.is_unit(t) && !t.is_never();
         if switch_types.is_empty() || switch_types.iter().any(is_neither_unit_type_nor_never) {
-            return Some(false);
+            return SwitchCoverage::Partial;
         }
         // `eachTypeContainedIn`: by type identity, not by comparability.
         if switch_types.len() < 16 {
-            return Some(self.every_type(ty, |c, m| {
+            return SwitchCoverage::exhaustive_if(self.every_type(ty, |c, m| {
                 switch_types.contains(&c.with_freshness(m, false))
             }));
         }
         let switch_types: crate::util::FxHashSet<TypeId> = switch_types.iter().copied().collect();
-        Some(self.every_type(ty, |c, m| {
+        SwitchCoverage::exhaustive_if(self.every_type(ty, |c, m| {
             switch_types.contains(&c.with_freshness(m, false))
         }))
     }

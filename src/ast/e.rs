@@ -5,7 +5,6 @@ use core::fmt;
 
 use bun_alloc::Arena as Bump;
 
-use bun_alloc::AllocError;
 use bun_collections::{VecExt, index_sort};
 use bun_core::strings;
 
@@ -62,9 +61,8 @@ impl Default for Array {
 impl Array {
     /// `Vec::append` uses the global arena; `_bump` is kept
     /// for call-site shape parity and the eventual bump-arena Vec.
-    pub fn push(&mut self, _bump: &Bump, item: Expr) -> Result<(), AllocError> {
+    pub fn push(&mut self, _bump: &Bump, item: Expr) {
         VecExt::append(&mut self.items, item);
-        Ok(())
     }
 
     #[inline]
@@ -78,7 +76,7 @@ impl Array {
         &mut self,
         _bump: &Bump,
         estimated_count: usize,
-    ) -> Result<ExprNodeList, AllocError> {
+    ) -> ExprNodeList {
         // This over-allocates a little but it's fine
         // `Expr.data` is an enum (validity invariant), so an
         // expand-to-capacity + index-walk pattern would form `&mut [Expr]`
@@ -112,7 +110,7 @@ impl Array {
 
             out.push(item);
         }
-        Ok(out)
+        out
     }
 
     // `toJS` lives in the `js_parser_jsc` crate's extension trait.
@@ -846,7 +844,7 @@ impl BigInt {
     /// one character is a radix literal.
     #[inline]
     pub(crate) fn has_radix(v: &[u8]) -> bool {
-        v.len() >= 2 && v[0] == b'0'
+        matches!(v, [b'0', _, ..])
     }
 
     /// `Some(equal)` when the comparison is decidable from the source text, or
@@ -1066,6 +1064,23 @@ impl<'a> JsonTape<'a> {
         let first = self.items.len() as u32;
         self.items.extend_from_slice(rows);
         self.item_locs.extend_from_slice(item_locs);
+        (first, rows.len() as u32)
+    }
+
+    /// Each value is located at its key.
+    #[inline]
+    pub fn append_props_at_keys(&mut self, rows: &[PropertyJSON]) -> (u32, u32) {
+        let first = self.props.len() as u32;
+        self.props.extend_from_slice(rows);
+        (self.prop_value_locs).extend(rows.iter().map(|row| row.key_loc));
+        (first, rows.len() as u32)
+    }
+
+    #[inline]
+    pub fn append_located_items(&mut self, rows: &[(JsonValue, crate::Loc)]) -> (u32, u32) {
+        let first = self.items.len() as u32;
+        self.items.extend(rows.iter().map(|row| row.0));
+        self.item_locs.extend(rows.iter().map(|row| row.1));
         (first, rows.len() as u32)
     }
 
@@ -1379,7 +1394,7 @@ impl Object {
         false
     }
 
-    pub fn put(&mut self, bump: &Bump, key: &[u8], expr: Expr) -> Result<(), AllocError> {
+    pub fn put(&mut self, bump: &Bump, key: &[u8], expr: Expr) {
         if let Some(q) = self.as_property(key) {
             self.properties.slice_mut()[q.i as usize].value = Some(expr);
         } else {
@@ -1394,10 +1409,9 @@ impl Object {
                 },
             );
         }
-        Ok(())
     }
 
-    pub fn put_string(&mut self, bump: &Bump, key: &[u8], value: &[u8]) -> Result<(), AllocError> {
+    pub fn put_string(&mut self, bump: &Bump, key: &[u8], value: &[u8]) {
         self.put(
             bump,
             key,
@@ -1736,21 +1750,19 @@ impl EString {
         } else {
             // PERF: transcodes to a heap Vec then copies into the bump
             // arena — profile.
-            // `fail_if_invalid = false` means the only possible error is `OutOfMemory`.
-            let utf16 = bun_core::handle_oom(strings::to_utf16_alloc_for_real(utf8, false, false));
+            let utf16 = bun_core::handle_oom(strings::to_utf16_alloc_for_real(utf8, false));
             let arena_slice: &mut [u16] = bump.alloc_slice_copy(&utf16);
             Self::init_utf16(arena_slice)
         }
     }
     /// Ensure `data` is UTF-8 (transcode from UTF-16 rope if needed).
-    pub fn to_utf8(&mut self, bump: &Bump) -> Result<(), AllocError> {
+    pub fn to_utf8(&mut self, bump: &Bump) {
         if !self.is_utf16() {
-            return Ok(());
+            return;
         }
         let v = strings::to_utf8_alloc(self.slice16());
         self.data = Str::new(bump.alloc_slice_copy(&v));
         self.content = StringContent::Utf8;
-        Ok(())
     }
 }
 
@@ -1780,7 +1792,7 @@ impl EString {
     /// Resolves the rope into the bump arena, then transcodes if UTF-16.
     pub fn slice<'b>(&mut self, bump: &'b Bump) -> &'b [u8] {
         self.resolve_rope_if_needed(bump);
-        self.string(bump).expect("OOM")
+        self.string(bump)
     }
 
     pub fn eql_bytes(&self, other: &[u8]) -> bool {
@@ -1853,23 +1865,23 @@ impl EString {
 
     /// Return UTF-8 bytes, transcoding if UTF-16.
     /// The transcode allocates via the global arena then copies into `bump`.
-    pub fn string<'b>(&self, bump: &'b Bump) -> Result<&'b [u8], AllocError> {
+    pub fn string<'b>(&self, bump: &'b Bump) -> &'b [u8] {
         if self.is_utf8() {
             // `self.data` is arena-owned with the same lifetime as `bump`;
             // StoreStr re-borrows under that contract.
-            Ok(self.data.slice())
+            self.data.slice()
         } else {
             let v = strings::to_utf8_alloc(self.slice16());
-            Ok(bump.alloc_slice_copy(&v))
+            bump.alloc_slice_copy(&v)
         }
     }
 
-    pub(crate) fn string_cloned<'b>(&self, bump: &'b Bump) -> Result<&'b [u8], AllocError> {
+    pub(crate) fn string_cloned<'b>(&self, bump: &'b Bump) -> &'b [u8] {
         if self.is_utf8() {
-            Ok(bump.alloc_slice_copy(&self.data))
+            bump.alloc_slice_copy(&self.data)
         } else {
             let v = strings::to_utf8_alloc(self.slice16());
-            Ok(bump.alloc_slice_copy(&v))
+            bump.alloc_slice_copy(&v)
         }
     }
 
@@ -2165,39 +2177,20 @@ impl Template {
                 _ => {}
             }
 
-            if matches!(part.value.data, crate::expr::Data::EString(_))
+            if let crate::expr::Data::EString(value) = part.value.data
                 && part.tail.cooked().is_utf8()
-                && part
-                    .value
-                    .data
-                    .e_string()
-                    .expect("infallible: variant checked")
-                    .is_utf8()
+                && value.is_utf8()
             {
                 if parts.is_empty() {
-                    if part
-                        .value
-                        .data
-                        .e_string()
-                        .expect("infallible: variant checked")
-                        .len()
-                        > 0
-                    {
+                    if value.len() > 0 {
                         head.data
                             .e_string_mut()
                             .expect("infallible: variant checked")
                             .push(
-                                Expr::init(
-                                    part.value
-                                        .data
-                                        .e_string()
-                                        .expect("infallible: variant checked")
-                                        .shallow_clone(),
-                                    crate::Loc::EMPTY,
-                                )
-                                .data
-                                .e_string_mut()
-                                .unwrap(),
+                                Expr::init(value.shallow_clone(), crate::Loc::EMPTY)
+                                    .data
+                                    .e_string_mut()
+                                    .unwrap(),
                             );
                     }
 
@@ -2219,26 +2212,12 @@ impl Template {
                     debug_assert!(matches!(prev_part.tail, TemplateContents::Cooked(_)));
 
                     if prev_part.tail.cooked().is_utf8() {
-                        if part
-                            .value
-                            .data
-                            .e_string()
-                            .expect("infallible: variant checked")
-                            .len()
-                            > 0
-                        {
+                        if value.len() > 0 {
                             prev_part.tail.cooked_mut().push(
-                                Expr::init(
-                                    part.value
-                                        .data
-                                        .e_string()
-                                        .expect("infallible: variant checked")
-                                        .shallow_clone(),
-                                    crate::Loc::EMPTY,
-                                )
-                                .data
-                                .e_string_mut()
-                                .unwrap(),
+                                Expr::init(value.shallow_clone(), crate::Loc::EMPTY)
+                                    .data
+                                    .e_string_mut()
+                                    .unwrap(),
                             );
                         }
 

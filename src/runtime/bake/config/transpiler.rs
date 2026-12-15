@@ -61,18 +61,18 @@ impl Framework {
             out.options.target.default_conditions(),
             out.options.target.is_server_side(),
             &[],
-        )?;
+        );
         if renderer == Graph::Server && self.server_components.is_some() {
-            out.options.conditions.append_slice(&[b"react-server"])?;
+            out.options.conditions.append_slice(&[b"react-server"]);
         }
         if mode == Mode::Development {
             // Support `esm-env` package using this condition.
-            out.options.conditions.append_slice(&[b"development"])?;
+            out.options.conditions.append_slice(&[b"development"]);
         }
         // Ensure "node" condition is included for server-side rendering
         // This helps with package.json imports field resolution
         if renderer == Graph::Server || renderer == Graph::Ssr {
-            out.options.conditions.append_slice(&[b"node"])?;
+            out.options.conditions.append_slice(&[b"node"]);
         }
 
         out.options.production = mode != Mode::Development;
@@ -97,6 +97,7 @@ impl Framework {
             out.options.env.behavior = bundler_options.env;
             out.options.env.prefix = bundler_options.env_prefix.clone().unwrap_or_default();
         }
+        out.options.env.disable_default_env_files = mode == Mode::Development;
         // The resolver crate carries a FORWARD_DECL subset of
         // `BundleOptions`, so re-project via the dedicated helper rather than
         // `Clone`.
@@ -114,7 +115,7 @@ impl Framework {
                 Graph::Client => Side::Client,
                 Graph::Server | Graph::Ssr => Side::Server,
             },
-        )?;
+        );
 
         if !bundler_options.define.keys.is_empty() {
             debug_assert_eq!(
@@ -130,7 +131,7 @@ impl Framework {
             {
                 let parsed =
                     bun_bundler::defines::DefineData::parse(k, v, false, false, log, arena)?;
-                out.options.define.insert(k, parsed)?;
+                out.options.define.insert(k, parsed);
             }
         }
 
@@ -152,7 +153,7 @@ pub(crate) fn add_import_meta_defines(
     define: &mut bun_bundler::options::Define,
     mode: Mode,
     side: Side,
-) -> crate::Result<()> {
+) {
     use bun_ast::E::EString;
 
     use bun_bundler::defines::DefineData;
@@ -169,28 +170,26 @@ pub(crate) fn add_import_meta_defines(
     define.insert(
         b"import.meta.env.DEV",
         DefineData::init_boolean(mode == Mode::Development),
-    )?;
+    );
     define.insert(
         b"import.meta.env.PROD",
         DefineData::init_boolean(mode != Mode::Development),
-    )?;
+    );
     define.insert(
         b"import.meta.env.MODE",
         DefineData::init_static_string(match mode {
             Mode::Development => &MODE_DEVELOPMENT,
             Mode::ProductionStatic => &MODE_PRODUCTION,
         }),
-    )?;
+    );
     define.insert(
         b"import.meta.env.SSR",
         DefineData::init_boolean(side == Side::Server),
-    )?;
+    );
 
     // To indicate a static build, `STATIC` is set to true then.
     define.insert(
         b"import.meta.env.STATIC",
         DefineData::init_boolean(mode == Mode::ProductionStatic),
-    )?;
-
-    Ok(())
+    );
 }

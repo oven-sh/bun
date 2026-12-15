@@ -233,8 +233,17 @@ dependencies = [
  "annotate-snippets",
  "clippy_utils",
  "compiletest_rs",
+ "mordant_world",
  "serde",
  "serde_json",
+ "toml",
+]
+
+[[package]]
+name = "mordant_world"
+version = "0.1.0"
+dependencies = [
+ "serde",
  "toml",
 ]
 

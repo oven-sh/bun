@@ -16,6 +16,7 @@ mod xml;
 use crate::configs::Flavor;
 use crate::results::{Counts, FileResult};
 use crate::run::Pool;
+use crate::suppressions::Saved;
 use bun_core::fmt::TerminalHyperlink;
 use bun_lint::language::Tool;
 use bun_lint::linter::{LintMessage, RuleId};
@@ -182,8 +183,8 @@ pub(crate) struct Meta<'m> {
     pub(crate) found: Counts,
     /// How many files `--fix` wrote.
     pub(crate) fixed: usize,
-    /// Set if this run wrote `oxlint-suppressions.json`. `Some(true)` if the file already existed.
-    pub(crate) updated_suppressions: Option<bool>,
+    /// Set if this run wrote `oxlint-suppressions.json`.
+    pub(crate) saved_suppressions: Option<Saved>,
     /// `--all`: don't group identical problems.
     pub(crate) shows_all: bool,
     /// Also print the `github` format, because this runs in GitHub Actions.
@@ -194,6 +195,22 @@ pub(crate) struct Meta<'m> {
     pub(crate) pool: &'m Pool,
     /// Bun's version.
     pub(crate) version: &'m [u8],
+    /// [`Environment::print_early`](crate::Environment::print_early), if the report goes to standard output.
+    pub(crate) print_early: Option<&'m (dyn Fn(&[u8]) + Sync)>,
+}
+
+impl Meta<'_> {
+    /// Prints and clears `out` if it's long. Call it before a write, so that `out` keeps the end of the report.
+    #[inline]
+    fn make_room(&self, out: &mut Vec<u8>) {
+        const BYTES_HELD_BACK: usize = 1024 * 1024;
+        if out.len() >= BYTES_HELD_BACK
+            && let Some(print) = self.print_early
+        {
+            print(out);
+            out.clear();
+        }
+    }
 }
 
 /// The line and column of `message` for a format that ESLint doesn't have. With [`Tool::Oxlint`],
@@ -228,7 +245,7 @@ pub(crate) fn format(format: Format, results: &[FileResult], meta: &Meta) -> Vec
         Format::Stylish => stylish::write(&mut out, results, meta),
         Format::Json => json::write_results(&mut out, results, meta),
         Format::JsonWithMetadata => json::write_with_metadata(&mut out, results, meta),
-        Format::Unix => unix::write(&mut out, results),
+        Format::Unix => unix::write(&mut out, results, meta),
         Format::Pretty => excerpt::write_pretty(&mut out, results, meta),
         Format::Agent => excerpt::write_agent(&mut out, results, meta),
         Format::Github => excerpt::write_github(&mut out, results, meta),

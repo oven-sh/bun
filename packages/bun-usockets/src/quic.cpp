@@ -15,6 +15,7 @@
 #include <openssl/x509v3.h>
 
 #include <errno.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #ifndef _WIN32
@@ -47,7 +48,7 @@ extern SSL_CTX *us_ssl_ctx_build_raw(
 extern int us_x509_verify_cert(X509_STORE_CTX *ctx, int purpose);
 extern struct us_bun_verify_error_t us_ssl_socket_verify_error_from_ssl(SSL *ssl);
 /* src/boringssl/lib.rs: the name check of every other TLS client. */
-extern bool Bun__X509__checkServerIdentity(X509 *leaf, const char *host, size_t host_len);
+extern bool Bun__X509__checkServerIdentity(X509 *leaf, const char *host);
 
 extern size_t BUN_DEFAULT_MAX_HTTP_HEADER_SIZE;
 
@@ -1024,7 +1025,11 @@ us_quic_socket_context_t *us_create_quic_socket_context(
      * 9218 scheduler and the patched determine_bpt short-circuits the O(N)
      * stream-hash walk on every write. */
     settings.es_ext_http_prio = 0;
-    if (idle_timeout_s) settings.es_idle_timeout = idle_timeout_s > 600 ? 600 : idle_timeout_s;
+    /* 0 is no timeout, for lsquic too. */
+    settings.es_idle_timeout = idle_timeout_s > 600 ? 600 : idle_timeout_s;
+    /* lsquic's other idle timeout, which PINGs don't extend, is 60 seconds. */
+    if (!settings.es_idle_timeout || settings.es_idle_timeout > settings.es_noprogress_timeout)
+        settings.es_noprogress_timeout = settings.es_idle_timeout;
 
     return us_quic_context_create(loop, std::move(ssl), ext_size, LSENG_HTTP_SERVER, &settings);
 }
@@ -1276,10 +1281,10 @@ DEF_CB(on_stream_writable, void (*cb)(us_quic_stream_t *))
 DEF_CB(on_stream_close, void (*cb)(us_quic_stream_t *))
 #undef DEF_CB
 
-int us_quic_stream_write(us_quic_stream_t *s, const char *data, unsigned int len) {
+int us_quic_stream_write(us_quic_stream_t *s, const char *data, size_t len) {
     if (!s->stream) return -1;
-    ssize_t w = lsquic_stream_write(s->stream, data, len);
-    if (w >= 0 && (unsigned int) w < len) lsquic_stream_wantwrite(s->stream, 1);
+    ssize_t w = lsquic_stream_write(s->stream, data, len < INT_MAX ? len : INT_MAX);
+    if (w >= 0 && (size_t) w < len) lsquic_stream_wantwrite(s->stream, 1);
     /* lsquic_stream_write only buffers; without a flush the connection isn't
      * marked tickable and small writes sit until an unrelated alarm fires.
      * flush() schedules the buffered bytes for the next process_conns — it
@@ -1501,7 +1506,7 @@ static enum ssl_verify_result_t us_quic_client_verify(SSL *ssl, uint8_t *out_ale
     if (X509_VERIFY_PARAM_set1(X509_STORE_CTX_get0_param(vctx.get()), SSL_get0_param(ssl)) != 1) return ssl_verify_invalid;
     if (us_x509_verify_cert(vctx.get(), X509_PURPOSE_SSL_SERVER) != 1) return ssl_verify_invalid;
     const char *hostname = qs->hostname.get();
-    return hostname && Bun__X509__checkServerIdentity(leaf, hostname, strlen(hostname)) ? ssl_verify_ok : ssl_verify_invalid;
+    return hostname && Bun__X509__checkServerIdentity(leaf, hostname) ? ssl_verify_ok : ssl_verify_invalid;
 }
 
 void us_quic_prepare_client_ssl_ctx(SSL_CTX *ssl) {
@@ -1544,9 +1549,11 @@ us_quic_socket_context_t *us_create_quic_client_context(
 static us_quic_udp_t *us_quic_client_endpoint(us_quic_socket_context_t *ctx) {
     if (ctx->client_udp) return ctx->client_udp;
     int err = 0;
-    ctx->client_udp = us_quic_udp_create(ctx->driver, "::", 0, 0, &err, us_quic_udp_on_data, NULL);
+    /* Windows lets another socket bind one address of a wildcard's port, and take what is sent there. */
+    const int flags = LIBUS_LISTEN_EXCLUSIVE_PORT;
+    ctx->client_udp = us_quic_udp_create(ctx->driver, "::", 0, flags, &err, us_quic_udp_on_data, NULL);
     if (!ctx->client_udp)
-        ctx->client_udp = us_quic_udp_create(ctx->driver, "0.0.0.0", 0, 0, &err, us_quic_udp_on_data, NULL);
+        ctx->client_udp = us_quic_udp_create(ctx->driver, "0.0.0.0", 0, flags, &err, us_quic_udp_on_data, NULL);
     return ctx->client_udp;
 }
 

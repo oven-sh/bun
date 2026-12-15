@@ -21,7 +21,7 @@ use bun_ast::LexerLog as _;
 use crate::lexer::T;
 use crate::p::P;
 use crate::parser::{
-    AwaitOrYield, DeferredArrowArgErrors, DeferredErrors, ExprListLoc, ExprOrLetStmt,
+    AwaitOrYield, ClassSide, DeferredArrowArgErrors, DeferredErrors, ExprListLoc,
     FnOrArrowDataParse, LexicalDecl, LocList, ParenExprOpts, ParseBindingOptions,
     ParseClassOptions, ParseStatementOptions, ParsedPath, Placement, PropertyOpts,
     SkipTypeParameterResult, StmtList, TypeArgumentsIn, TypeParameterFlag,
@@ -187,8 +187,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         p.allow_private_identifiers = true;
 
         // A scope is needed for private identifiers
-        p.push_scope_for_parse_pass(js_ast::scope::Kind::ClassBody, body_loc)
-            .expect("unreachable");
+        p.push_scope_for_parse_pass(js_ast::scope::Kind::ClassBody, body_loc);
 
         while !p.lexer.token.is_close_brace_or_eof() {
             if p.lexer.token == T::TSemicolon {
@@ -200,7 +199,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             // reinitialized here every iteration before any read, so declare
             // per-iteration.
             let mut opts = PropertyOpts {
-                placement: Placement::Instance,
+                placement: Placement::Class {
+                    side: ClassSide::Instance,
+                    is_ts_abstract: false,
+                },
                 allow_ts_decorators: class_opts.allow_ts_decorators,
                 class_has_extends: extends.is_some(),
                 has_argument_decorators: false,
@@ -436,7 +438,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // values that introduce new scopes and declare new symbols. If this is an
         // arrow function, then those new scopes will need to be parented under the
         // scope of the arrow function itself.
-        p.push_scope_for_parse_pass(js_ast::scope::Kind::FunctionArgs, loc)?;
+        p.push_scope_for_parse_pass(js_ast::scope::Kind::FunctionArgs, loc);
 
         // Allow "in" inside parentheses
         let old_allow_in = p.allow_in;
@@ -721,9 +723,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 ref_: js_ast::Ref::NONE,
             });
             if !opts.is_typescript_declare {
-                name.as_mut().unwrap().ref_ = p
-                    .declare_symbol(js_ast::symbol::Kind::Class, name_loc, name_text)
-                    .expect("unreachable");
+                name.as_mut().unwrap().ref_ =
+                    p.declare_symbol(js_ast::symbol::Kind::Class, name_loc, name_text);
             }
         }
 
@@ -743,8 +744,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             class_opts.ts_decorators = dec.values;
         }
 
-        p.push_scope_for_parse_pass(js_ast::scope::Kind::ClassName, loc)
-            .expect("unreachable");
+        p.push_scope_for_parse_pass(js_ast::scope::Kind::ClassName, loc);
         let class = p.parse_class(class_keyword, name, &class_opts)?;
 
         if Self::IS_TYPESCRIPT_ENABLED {
@@ -791,15 +791,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     pub(crate) fn parse_expr_or_let_stmt(
         &mut self,
         opts: &mut ParseStatementOptions<'a>,
-    ) -> Result<ExprOrLetStmt, Error> {
+    ) -> Result<js_ast::StmtOrExpr, Error> {
         let p = self;
         let token_range = p.lexer.range();
 
         if p.lexer.token != T::TIdentifier {
-            return Ok(ExprOrLetStmt {
-                stmt_or_expr: js_ast::StmtOrExpr::Expr(p.parse_expr(Level::Lowest)?),
-                ..Default::default()
-            });
+            return Ok(js_ast::StmtOrExpr::Expr(p.parse_expr(Level::Lowest)?));
         }
 
         let raw = p.lexer.raw();
@@ -817,19 +814,15 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         }
 
                         let decls = p.parse_and_declare_decls(js_ast::symbol::Kind::Other, opts)?;
-                        let decls_slice = bun_collections::RawSlice::new(decls.slice());
-                        return Ok(ExprOrLetStmt {
-                            stmt_or_expr: js_ast::StmtOrExpr::Stmt(p.s(
-                                S::Local {
-                                    kind: js_ast::LocalKind::KLet,
-                                    decls,
-                                    is_export: opts.is_export(),
-                                    ..Default::default()
-                                },
-                                token_range.loc,
-                            )),
-                            decls: decls_slice,
-                        });
+                        return Ok(js_ast::StmtOrExpr::Stmt(p.s(
+                            S::Local {
+                                kind: js_ast::LocalKind::KLet,
+                                decls,
+                                is_export: opts.is_export(),
+                                ..Default::default()
+                            },
+                            token_range.loc,
+                        )));
                     }
                 }
                 _ => {}
@@ -853,7 +846,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 // p.markSyntaxFeature(.using, token_range.loc);
                 opts.is_using_statement = true;
                 let decls = p.parse_and_declare_decls(js_ast::symbol::Kind::Constant, opts)?;
-                let decls_slice = bun_collections::RawSlice::new(decls.slice());
                 if opts.is_typescript_declare {
                     // TypeScript does not allow "using" declarations in ambient
                     // contexts ("declare using x", "declare namespace { using x }").
@@ -866,20 +858,17 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         b"Cannot use \"declare\" with a \"using\" declaration",
                     );
                 } else if !opts.is_for_loop_init {
-                    p.require_initializers(js_ast::LocalKind::KUsing, decls.slice())?;
+                    p.require_initializers(js_ast::LocalKind::KUsing, decls.slice());
                 }
-                return Ok(ExprOrLetStmt {
-                    stmt_or_expr: js_ast::StmtOrExpr::Stmt(p.s(
-                        S::Local {
-                            kind: js_ast::LocalKind::KUsing,
-                            decls,
-                            is_export: false,
-                            ..Default::default()
-                        },
-                        token_range.loc,
-                    )),
-                    decls: decls_slice,
-                });
+                return Ok(js_ast::StmtOrExpr::Stmt(p.s(
+                    S::Local {
+                        kind: js_ast::LocalKind::KUsing,
+                        decls,
+                        is_export: false,
+                        ..Default::default()
+                    },
+                    token_range.loc,
+                )));
             }
         } else if p.fn_or_arrow_data_parse.allow_await == AwaitOrYield::AllowExpr && raw == b"await"
         {
@@ -913,7 +902,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         opts.is_using_statement = true;
                         let decls =
                             p.parse_and_declare_decls(js_ast::symbol::Kind::Constant, opts)?;
-                        let decls_slice = bun_collections::RawSlice::new(decls.slice());
                         if opts.is_typescript_declare {
                             p.log().add_error(
                                 Some(p.source),
@@ -921,20 +909,17 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 b"Cannot use \"declare\" with an \"await using\" declaration",
                             );
                         } else if !opts.is_for_loop_init {
-                            p.require_initializers(js_ast::LocalKind::KAwaitUsing, decls.slice())?;
+                            p.require_initializers(js_ast::LocalKind::KAwaitUsing, decls.slice());
                         }
-                        return Ok(ExprOrLetStmt {
-                            stmt_or_expr: js_ast::StmtOrExpr::Stmt(p.s(
-                                S::Local {
-                                    kind: js_ast::LocalKind::KAwaitUsing,
-                                    decls,
-                                    is_export: false,
-                                    ..Default::default()
-                                },
-                                token_range.loc,
-                            )),
-                            decls: decls_slice,
-                        });
+                        return Ok(js_ast::StmtOrExpr::Stmt(p.s(
+                            S::Local {
+                                kind: js_ast::LocalKind::KAwaitUsing,
+                                decls,
+                                is_export: false,
+                                ..Default::default()
+                            },
+                            token_range.loc,
+                        )));
                     }
                     let r = p.store_name_in_ref(raw2);
                     break 'value p.new_expr(
@@ -956,33 +941,22 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             p.parse_suffix(&mut value, Level::Prefix, None, EFlags::None)?;
             let mut expr = p.new_expr(E::Await { value }, token_range.loc);
             p.parse_suffix(&mut expr, Level::Lowest, None, EFlags::None)?;
-            return Ok(ExprOrLetStmt {
-                stmt_or_expr: js_ast::StmtOrExpr::Expr(expr),
-                ..Default::default()
-            });
+            return Ok(js_ast::StmtOrExpr::Expr(expr));
         } else {
-            return Ok(ExprOrLetStmt {
-                stmt_or_expr: js_ast::StmtOrExpr::Expr(p.parse_expr(Level::Lowest)?),
-                ..Default::default()
-            });
+            return Ok(js_ast::StmtOrExpr::Expr(p.parse_expr(Level::Lowest)?));
         }
 
         // Parse the remainder of this expression that starts with an identifier
         let ref_ = p.store_name_in_ref(raw);
-        let mut result = ExprOrLetStmt {
-            stmt_or_expr: js_ast::StmtOrExpr::Expr(p.new_expr(
-                E::Identifier {
-                    ref_,
-                    ..Default::default()
-                },
-                token_range.loc,
-            )),
-            ..Default::default()
-        };
-        if let js_ast::StmtOrExpr::Expr(ref mut e) = result.stmt_or_expr {
-            p.parse_suffix(e, Level::Lowest, None, EFlags::None)?;
-        }
-        Ok(result)
+        let mut expr = p.new_expr(
+            E::Identifier {
+                ref_,
+                ..Default::default()
+            },
+            token_range.loc,
+        );
+        p.parse_suffix(&mut expr, Level::Lowest, None, EFlags::None)?;
+        Ok(js_ast::StmtOrExpr::Expr(expr))
     }
 
     pub(crate) fn parse_binding(&mut self, opts: ParseBindingOptions) -> Result<Binding, Error> {
@@ -1291,8 +1265,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             let mut local = p.parse_binding(ParseBindingOptions {
                 is_using_statement: opts.is_using_statement,
             })?;
-            p.declare_binding(kind, &mut local, opts)
-                .expect("unreachable");
+            p.declare_binding(kind, &mut local, opts);
 
             // Skip over types
             if Self::IS_TYPESCRIPT_ENABLED {
@@ -1496,7 +1469,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             // like node ('use asm' prints 'use asm').
             return dropped;
         } else {
-            string.string(p.arena).expect("OOM")
+            string.string(p.arena)
         };
         let directive = S::Directive {
             value: bun_ast::StoreStr::new(value),
@@ -1644,8 +1617,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         p.push_scope_for_parse_pass(
                             js_ast::scope::Kind::FunctionArgs,
                             async_range.loc,
-                        )
-                        .expect("unreachable");
+                        );
                         let mut data = FnOrArrowDataParse {
                             needs_async_loc: async_range.loc,
                             ..Default::default()
@@ -1680,7 +1652,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             p.push_scope_for_parse_pass(
                                 js_ast::scope::Kind::FunctionArgs,
                                 async_range.loc,
-                            )?;
+                            );
 
                             let mut data = FnOrArrowDataParse {
                                 allow_await: AwaitOrYield::AllowExpr,

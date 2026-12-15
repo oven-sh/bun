@@ -333,8 +333,7 @@ fn find_text<'a>(inputs: &ScanInputs<'a, '_>, e: ExprId) -> Option<&'a [u8]> {
 
 pub(super) fn is_relative_path(text: &[u8]) -> bool {
     let is_unusual = |&byte: &u8| byte < b' ' || b"*?#<>|\"".contains(&byte);
-    !text.is_empty()
-        && text[0] != b'/'
+    text.first().is_some_and(|&it| it != b'/')
         && !strings::contains(text, b"://")
         && !text.iter().any(is_unusual)
 }

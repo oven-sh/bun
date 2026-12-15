@@ -11,7 +11,7 @@ use bun_install::package_manager_real::{
     node_can_import_from, package_json_write_back, package_manager_options::LogLevel,
     setup_global_dir,
 };
-use bun_install::{DependencyID, PackageID, PackageManager, ResolutionTag, migration};
+use bun_install::{DependencyID, PackageID, PackageManager, ResolutionKind, migration};
 use bun_paths::Path;
 use bun_resolver::fs as Fs;
 use bun_sys::{self, Dir, Fd, File};
@@ -74,13 +74,13 @@ impl InstalledFilter {
         let resolution = &lockfile.packages.items_resolution()[package_id];
         let buf = lockfile.buffers.string_bytes.as_slice();
         // Local sources live outside of node_modules.
-        match resolution.tag {
-            ResolutionTag::Root | ResolutionTag::Symlink => return true,
+        match resolution.kind() {
+            ResolutionKind::Root | ResolutionKind::Symlink(_) => return true,
             // A pruned checkout (`turbo prune`, a Docker layer) is missing some of the lockfile's
             // workspaces.
-            ResolutionTag::Workspace => {
+            ResolutionKind::Workspace(workspace) => {
                 // Resolve `..`: Windows treats one that is left in an absolute path as a literal name.
-                let workspace = resolution.workspace().slice(buf);
+                let workspace = workspace.slice(buf);
                 return bun_sys::exists_z(&Path::resolve(&[self.top_level_dir, workspace]));
             }
             _ => {}
@@ -153,7 +153,7 @@ impl PackageManagerCommand {
     }
 
     #[cold]
-    pub(crate) fn print_hash(log: &bun_ast::Log, file: &File) -> crate::Result<()> {
+    pub(crate) fn print_hash(log: &bun_ast::Log, file: &File) {
         let bytes = match file.read_to_end() {
             Ok(bytes) => bytes,
             Err(err) => {
@@ -169,7 +169,7 @@ impl PackageManagerCommand {
         Output::flush();
         {
             let _unbuffered = Output::disable_buffering_scope();
-            Output::writer().print(format_args!("{}", lockfile.fmt_meta_hash()))?;
+            Output::writer().print(format_args!("{}", lockfile.fmt_meta_hash()));
         }
         Global::exit(0);
     }
@@ -296,10 +296,10 @@ impl PackageManagerCommand {
         }
 
         if strings::eql_comptime(subcommand, b"scan") {
-            ScanCommand::exec_with_manager(pm, &cwd)?;
+            ScanCommand::exec_with_manager(pm, &cwd);
             Global::exit(0);
         } else if strings::eql_comptime(subcommand, b"pack") {
-            PackCommand::exec_with_manager(ctx, pm, &cwd)?;
+            PackCommand::exec_with_manager(ctx, pm, &cwd);
             Global::exit(0);
         } else if strings::eql_comptime(subcommand, b"whoami") {
             let username = match Npm::whoami(pm) {
@@ -376,12 +376,12 @@ impl PackageManagerCommand {
             if !strings::eql_comptime(subcommand, b"hash-print") {
                 let _ = pm
                     .lockfile
-                    .has_meta_hash_changed(print_string, pm.lockfile.packages.len())?;
+                    .has_meta_hash_changed(print_string, pm.lockfile.packages.len());
             }
             if !print_string {
                 Output::flush();
                 let _unbuffered = Output::disable_buffering_scope();
-                Output::writer().print(format_args!("{}", pm.lockfile.fmt_meta_hash()))?;
+                Output::writer().print(format_args!("{}", pm.lockfile.fmt_meta_hash()));
             }
             Global::exit(0);
         } else if strings::eql_comptime(subcommand, b"cache") {
@@ -415,7 +415,7 @@ impl PackageManagerCommand {
                 // `~/.bunfig.toml` is honored because a project can't write to it. `~/.npmrc`
                 // isn't, because its `cache` setting is npm's cache, which Bun shouldn't delete.
                 let mut process_env = bun_dotenv::Loader::init();
-                process_env.load_process()?;
+                process_env.load_process();
                 let user_cache_dir = match cli.cache_dir {
                     Some(_) => None,
                     None => (bun_bunfig::arguments::load_user_install_section().ok())
@@ -605,10 +605,10 @@ impl PackageManagerCommand {
                 Ok(p) => &p[..],
                 Err(err) => Self::crash_getting_cache_directory(err),
             };
-            let _ = Output::writer().write_all(outpath);
+            Output::writer().write_all(outpath);
             Global::exit(0);
         } else if strings::eql_comptime(subcommand, b"default-trusted") {
-            DefaultTrustedCommand::exec()?;
+            DefaultTrustedCommand::exec();
             Global::exit(0);
         } else if strings::eql_comptime(subcommand, b"untrusted") {
             UntrustedCommand::exec(pm)?;
@@ -691,7 +691,7 @@ impl PackageManagerCommand {
             let mut installed_count: usize = 0;
 
             let mut directories: Vec<NodeModulesFolder> = Vec::new();
-            while let Some(node_modules) = iterator.next(None) {
+            while let Some(node_modules) = iterator.next() {
                 let dir = node_modules.relative_path.as_bytes();
                 let mut dependencies = node_modules.dependencies.to_vec();
                 dependencies.retain(|&dep_id| {
@@ -802,19 +802,13 @@ impl PackageManagerCommand {
                 }
             }
             let log_level = pm.options.log_level;
-            let pm_raw: *mut PackageManager = pm;
-            // SAFETY: same split as `PackageManager::load_lockfile_from_cwd`, with the same FIXME.
-            let load_lockfile = unsafe {
-                let lockfile: *mut Lockfile = &raw mut *(*pm_raw).lockfile;
-                let log = (*pm_raw).log;
-                migration::detect_and_load_other_lockfile(
-                    &mut *lockfile,
-                    Fd::cwd(),
-                    bun_core::top_level_dir(),
-                    &mut *pm_raw,
-                    log,
-                )
-            };
+            let load_lockfile = migration::detect_and_load_other_lockfile(
+                pm,
+                Fd::cwd(),
+                bun_core::top_level_dir(),
+                pm.log,
+                migration::ManifestSource::Registry,
+            );
             if matches!(load_lockfile, LoadResult::NotFound) {
                 bun_core::pretty_errorln!("<r><red>error<r>: could not find any other lockfile");
                 Global::exit(1);
@@ -845,7 +839,7 @@ impl PackageManagerCommand {
             PmDiffCommand::exec(pm, positionals, &cli.diff_args, diff_flags, &cwd)?;
             Global::exit(0);
         } else if strings::eql_comptime(subcommand, b"licenses") {
-            PmLicensesCommand::exec(pm, positionals, &cwd, licenses_flags)?;
+            PmLicensesCommand::exec(pm, positionals, &cwd, licenses_flags);
             Global::exit(0);
         } else if strings::eql_comptime(subcommand, b"pkg") {
             PmPkgCommand::exec(&&mut *ctx, pm, positionals, &cwd)?;

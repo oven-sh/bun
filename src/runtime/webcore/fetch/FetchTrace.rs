@@ -1,5 +1,6 @@
 //! Publishes a `fetch()` to the `undici:*` channels of `node:diagnostics_channel`. See `internal/undici_channels.ts`.
 
+use core::cell::OnceCell;
 use core::net::SocketAddr;
 use std::borrow::Cow;
 
@@ -7,7 +8,7 @@ use bun_core::String as BunString;
 use bun_http::request_trace::{Event, Hop, RequestTrace};
 use bun_http::{AsyncHTTP, Headers, Protocol};
 use bun_jsc::{
-    ArrayBuffer, JSGlobalObject, JSUint8Array, JSValue, JsCell, JsResult, StringJsc as _, Strong,
+    ArrayBuffer, JSGlobalObject, JSUint8Array, JSValue, JsResult, StringJsc as _, Strong,
     StrongOptional, Weak, bun_string_jsc,
 };
 use bun_ptr::RefPtr;
@@ -35,8 +36,8 @@ pub(crate) struct FetchTrace {
     /// Of `AsyncLocalStorage`, as `fetch()` returned.
     stores: Weak<()>,
     /// `stores`, or a `WeakMap` whose keys keep them alive.
-    root_of_stores: JsCell<StrongOptional>,
-    failure: Option<TracedFailure>,
+    root_of_stores: StrongOptional,
+    failure: OnceCell<TracedFailure>,
 }
 
 struct TracedFailure {
@@ -53,12 +54,7 @@ pub(crate) fn hook(global: &JSGlobalObject) -> Option<JSValue> {
 
 impl FetchTrace {
     /// Runs no subscriber.
-    pub(crate) fn new<T>(
-        global: &JSGlobalObject,
-        hook: JSValue,
-        on_event: fn(*mut T),
-        context: *mut T,
-    ) -> JsResult<Box<Self>> {
+    pub(crate) fn new(global: &JSGlobalObject, hook: JSValue) -> JsResult<Box<Self>> {
         let publish = hook.call_for_running_script(global, JSValue::UNDEFINED, &[])?;
         let wanted = publish
             .call_for_running_script(
@@ -68,11 +64,11 @@ impl FetchTrace {
             )?
             .to_int32();
         Ok(Box::new(Self {
-            events: RequestTrace::new(on_event, context, wanted & 1 != 0, wanted & 2 != 0),
+            events: RequestTrace::new(wanted & 1 != 0, wanted & 2 != 0),
             publish: Strong::create(publish, global),
             stores: Weak::default(),
-            root_of_stores: JsCell::new(StrongOptional::empty()),
-            failure: None,
+            root_of_stores: StrongOptional::empty(),
+            failure: OnceCell::new(),
         }))
     }
 
@@ -93,39 +89,33 @@ impl FetchTrace {
 
     pub(crate) fn root_stores(&self, global: &JSGlobalObject) {
         if let Some(stores) = self.stores.get() {
-            self.root_of_stores
-                .with_mut(|root| root.set(global, stores));
+            self.root_of_stores.set(global, stores);
         }
     }
 
     /// For a `reader` whose collection ends the request: the stores may lead to it.
     pub(crate) fn tie_stores_to(&self, global: &JSGlobalObject, reader: JSValue) {
-        if let (Some(stores), Some(root)) = (self.stores.get(), self.root_of_stores.get().get()) {
+        if let (Some(stores), Some(root)) = (self.stores.get(), self.root_of_stores.get()) {
             let map = bun_jsc::cpp::Bun__addToWeakMap(global, root, reader, stores);
-            self.root_of_stores.with_mut(|root| root.set(global, map));
+            self.root_of_stores.set(global, map);
         }
     }
 
     /// The first one counts.
-    pub(crate) fn remember_error(
-        &mut self,
-        global: &JSGlobalObject,
-        error: JSValue,
-        is_abort: bool,
-    ) {
-        self.failure.get_or_insert_with(|| TracedFailure {
+    pub(crate) fn remember_error(&self, global: &JSGlobalObject, error: JSValue, is_abort: bool) {
+        self.failure.get_or_init(|| TracedFailure {
             error: StrongOptional::create(error, global),
             is_abort,
         });
     }
 
     pub(crate) fn has_failed(&self) -> bool {
-        self.failure.is_some()
+        self.failure.get().is_some()
     }
 
-    pub(crate) fn take_error(&mut self) -> Option<(JSValue, bool)> {
-        let failure = self.failure.as_mut()?;
-        Some((failure.error.try_swap()?, failure.is_abort))
+    pub(crate) fn take_error(&self) -> Option<(JSValue, bool)> {
+        let failure = self.failure.get()?;
+        Some((failure.error.take().get()?, failure.is_abort))
     }
 }
 

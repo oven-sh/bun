@@ -516,7 +516,7 @@ impl JSBundleCompletionTask {
         if !compile_options.autoload_package_json {
             flags |= StandaloneFlags::DISABLE_AUTOLOAD_PACKAGE_JSON;
         }
-        if env.is_production() {
+        if env.is_set_to_production() {
             flags |= StandaloneFlags::BUILT_FOR_PRODUCTION;
         }
 
@@ -691,7 +691,7 @@ impl JSBundleCompletionTask {
                 ..
             } => {
                 if deliver {
-                    route.on_complete(self.result, self.log, *started_at_ns);
+                    route.on_complete(self.result, &self.log, *started_at_ns);
                 } else {
                     route.on_build_abandoned();
                 }
@@ -923,7 +923,7 @@ impl JSBundleCompletionTask {
         };
         transpiler.options.no_macros = config.no_macros;
         transpiler.options.loaders =
-            options::loaders_from_transform_options(config.loaders.as_ref(), config.target)?;
+            options::loaders_from_transform_options(config.loaders.as_ref(), config.target);
         transpiler
             .options
             .entry_naming
@@ -1031,22 +1031,8 @@ impl JSBundleCompletionTask {
                 drops_source_maps,
             });
         }
-        let compile_to_standalone_html = 'brk: {
-            if config.compile.is_none() || config.target != bun_ast::Target::Browser {
-                break 'brk false;
-            }
-            // Only activate standalone HTML when all entrypoints are HTML files
-            for ep in config.entry_points.keys() {
-                if !ep.ends_with(b".html") {
-                    break 'brk false;
-                }
-            }
-            config.entry_points.count() > 0
-        };
-        // When compiling to standalone HTML, don't use the bun executable compile path
-        if compile_to_standalone_html {
+        if config.take_standalone_html() {
             transpiler.options.compile_mode = options::CompileMode::StandaloneHtml;
-            config.compile = None;
         }
         let config: &'a JSBundlerConfig = config;
         if let Some(compile) = &config.compile {
@@ -1131,7 +1117,7 @@ impl JSBundleCompletionTask {
             transpiler
                 .options
                 .conditions
-                .append_slice(&[b"development"])?;
+                .append_slice(&[b"development"]);
         }
         // `transpiler.env` is the dotenv loader installed by
         // `Transpiler::init`; non-null and valid for `'a`.
@@ -1155,7 +1141,15 @@ impl JSBundleCompletionTask {
         let _ast_scope = ast_memory_store.enter();
 
         if seat.has_turn() {
-            self.result = self.build(&mut transpiler, &heap, &ticket, seat, generation);
+            let event_loop = bun_event_loop::AnyEventLoop::default();
+            self.result = self.build(
+                &mut transpiler,
+                &heap,
+                &event_loop,
+                &ticket,
+                seat,
+                generation,
+            );
         }
 
         // It knows a source by its address, and the log outlives the sources.
@@ -1188,7 +1182,6 @@ impl JSBundleCompletionTask {
             } else {
                 None
             },
-            inject: Vec::new(),
             external: config.external.keys().to_vec(),
             loaders: config.loaders.clone(),
             main_fields: Vec::new(),
@@ -1217,6 +1210,7 @@ impl JSBundleCompletionTask {
         &'a mut self,
         transpiler: &'a mut Option<Transpiler<'a>>,
         heap: &'a Arena,
+        event_loop: &'a bun_event_loop::AnyEventLoop,
         ticket: &'a jsc::Ticket,
         seat: &'a bundle_thread::Seat,
         generation: bun_core::Generation,
@@ -1229,11 +1223,7 @@ impl JSBundleCompletionTask {
         let config = Self::configure_bundler(&mut self.config, &mut self.declarations, transpiler)?;
         transpiler.resolver.generation = generation;
 
-        // Declared before `bv2` so it outlives the BACKREF in `BundleV2.loop`.
-        let any_loop = bun_event_loop::AnyEventLoop::default();
-        let event_loop: bun_bundler::linker_context_mod::EventLoop = Some(NonNull::from(&any_loop));
-
-        let worker_pool = Some(NonNull::from(WorkPool::get()));
+        let worker_pool = Some(WorkPool::get());
         let plugins = self.plugins.map(JsPtr::as_non_null);
         let completion = dispatch::CompletionHandle {
             cancelled: &seat.cancelled,

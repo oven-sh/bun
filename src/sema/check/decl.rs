@@ -29,6 +29,23 @@ impl Predicate {
     pub const NO_PARAMETER: usize = usize::MAX;
 }
 
+/// What `fillMissingTypeArguments` gives a parameter without a default.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(super) enum MissingTypeArgument {
+    Unknown,
+    /// `isJavaScriptImplicitAny`. Also in place of a default identical to `unknown` or `{}`.
+    Any,
+}
+
+impl MissingTypeArgument {
+    pub(super) fn in_file(hir: &File) -> Self {
+        match hir.is_js() {
+            true => MissingTypeArgument::Any,
+            false => MissingTypeArgument::Unknown,
+        }
+    }
+}
+
 /// `signature.thisParameter` in `Checker::resolved_parameter_types`.
 const THIS_PARAMETER: u32 = u32::MAX;
 
@@ -856,19 +873,18 @@ fn enum_value_key(value: EnumValue) -> EnumValue {
 
 /// `isVariadicTupleElement`: `...T` where `T` isn't an array type node.
 pub(super) fn is_variadic_tuple_element(hir: &hir::File, elem: &TupleElem) -> bool {
-    elem.rest && elem.ty.is_some() && array_element_type_node(hir, elem.ty).is_none()
+    elem.is_rest() && elem.ty.is_some() && array_element_type_node(hir, elem.ty).is_none()
 }
 
 /// `getTupleElementInfo`
 fn tuple_element_info(file: FileId, hir: &hir::File, elem: &TupleElem) -> ElemFlags {
-    let flags = if elem.rest && array_element_type_node(hir, elem.ty).is_none() {
-        ElemFlags::VARIADIC
-    } else if elem.rest {
-        ElemFlags::REST
-    } else if elem.optional {
-        ElemFlags::OPTIONAL
-    } else {
-        ElemFlags::REQUIRED
+    let flags = match elem.form {
+        TupleElemForm::Rest if array_element_type_node(hir, elem.ty).is_none() => {
+            ElemFlags::VARIADIC
+        }
+        TupleElemForm::Rest => ElemFlags::REST,
+        TupleElemForm::Optional | TupleElemForm::OptionalAfterDots => ElemFlags::OPTIONAL,
+        TupleElemForm::Required => ElemFlags::REQUIRED,
     };
     flags.with_label(LabeledDeclaration {
         name: elem.name,
@@ -1188,22 +1204,49 @@ impl<'p, 's> Checker<'p, 's> {
         (first == node).then_some(body)
     }
 
-    pub(super) fn identity_mapper_for_node(
+    /// `Provenance` of the type of `node`, a type literal, a function type or a mapped type whose mapper is `mapper`, if
+    /// it has one. `couldContainTypeVariables` is true for such a type whatever it references, so `instantiateType`
+    /// gets to it. Here `instantiate` returns a type without a mapper as it is. That would skip the first
+    /// `getObjectTypeInstantiation` of a type for which `resolves_names_at_first_instantiation`, which resolves names
+    /// if a type parameter is in scope. So that type gets `ObjectFlags::HAS_OTHER_INSTANTIATION`.
+    #[inline]
+    fn provenance_of_node(
         &mut self,
         file: FileId,
-        scope: ScopeId,
         node: TypeNodeId,
-    ) -> MapperId {
-        let referenced = self.possibly_referenced_type_params(file, scope, node);
-        if !self.resolves_names_at_first_instantiation(file, node) {
-            return referenced;
+        mapper: MapperId,
+    ) -> Option<ProvenanceKey<'static>> {
+        if mapper != MapperId::IDENTITY || !self.resolves_names_at_first_instantiation(file, node) {
+            return None;
         }
-        // Every type parameter in scope, so that `instantiate` gets to the type.
-        let all = self.identity_mapper(file, scope);
-        let mut pairs = self.types().mapping(all).to_vec();
-        let referenced = self.types().mapping(referenced).iter();
-        pairs.extend(referenced.filter(|pair| self.types().map(all, pair.0).is_none()));
-        self.mapper_of_pairs(pairs)
+        cold_path();
+        let scope = self.bound(file).type_scope[node.idx()];
+        (self.identity_mapper(file, scope) != MapperId::IDENTITY).then_some(ProvenanceKey {
+            alias: None,
+            origin: OriginKey::None,
+            is_enum: false,
+            stored_under: None,
+            array_clone: ArrayClone::No,
+            has_other_instantiation: true,
+        })
+    }
+
+    /// Interns the type of `node`, a type literal or a mapped type whose mapper is `mapper`, with `provenance_of_node`.
+    #[inline]
+    pub(super) fn intern_type_of_node(
+        &mut self,
+        file: FileId,
+        node: TypeNodeId,
+        origin: Origin,
+        mapper: MapperId,
+    ) -> TypeId {
+        let created = TypeData::Anon { origin, mapper };
+        match self.provenance_of_node(file, node, mapper) {
+            Some(provenance) => self
+                .types()
+                .intern_key_with(TypeKey::Data(&created), &provenance),
+            None => self.intern(created),
+        }
     }
 
     fn mapper_of_pairs(&self, pairs: Vec<(TypeId, TypeId)>) -> MapperId {
@@ -1261,10 +1304,11 @@ impl<'p, 's> Checker<'p, 's> {
             return;
         };
         if self.is_type_checked {
-            if visited != file {
+            if visited != file && self.are_type_errors_read() {
                 self.mark_tainted_from(0);
             }
         } else if self.is_checked_no_later_than(visited, file) {
+            self.note_effect_on_errors_of(file);
             self.task.commit_after_file_only();
         } else if self.reports_semantic_errors(file) {
             let end = super::commit::end_of_check(file);
@@ -1288,16 +1332,7 @@ impl<'p, 's> Checker<'p, 's> {
         if !self.is_resolved_too_late(file, self.hir(file)[node].pos) {
             (self.p.instantiated_below_import_type_arguments.lock()).insert((file, node));
         }
-        let scope = self.bound(file).type_scope[node.idx()];
-        let referenced = self.possibly_referenced_type_params(file, scope, node);
-        let own = self.types().mapping(own).iter();
-        let own = own.filter(|pair| self.types().map(referenced, pair.0).is_some());
-        let own = self.mapper_of_pairs(own.copied().collect());
-        match self.map_mapper(own, mapper) {
-            // `data.instantiations[getTypeInstantiationKey(typeParameters, target.alias, false)] = target`
-            new if new == referenced => self.identity_mapper_for_node(file, scope, node),
-            new => new,
-        }
+        self.map_mapper(own, mapper)
     }
 
     /// `getObjectTypeInstantiation` has got to the type of `node`. For each type parameter in scope,
@@ -1416,7 +1451,7 @@ impl<'p, 's> Checker<'p, 's> {
         let (file, e) = match node {
             InstantiationExpression::TypeNode(file, node) => {
                 let scope = self.bound(file).type_scope[node.idx()];
-                return self.identity_mapper_for_node(file, scope, node);
+                return self.possibly_referenced_type_params(file, scope, node);
             }
             InstantiationExpression::Expr(file, e) => (file, e),
         };
@@ -1795,8 +1830,10 @@ impl<'p, 's> Checker<'p, 's> {
             TypeNodeKind::Heritage { args, .. } => list(self, args, out),
             TypeNodeKind::Keyword(keyword) => out.this |= keyword == Keyword::This,
             TypeNodeKind::Ref { name, args } => {
-                if name.len() == 1 && args.is_empty() {
-                    let name = hir.texts(name).next().unwrap();
+                if name.len() == 1
+                    && args.is_empty()
+                    && let Some(name) = hir.texts(name).next()
+                {
                     // `getSymbolFromTypeReference`: an inner type parameter can shadow an outer one
                     // of the same name.
                     if out.candidates.contains(&name) {
@@ -2331,7 +2368,7 @@ impl<'p, 's> Checker<'p, 's> {
         theirs: (FileId, Span<TypeParamId>),
         own: (FileId, Span<TypeParamId>),
     ) -> TypeId {
-        if !self.has_type_variables(ty) {
+        if self.is_closed_type(ty) {
             return ty;
         }
         let mut pairs = Vec::with_capacity(theirs.1.len());
@@ -2345,19 +2382,54 @@ impl<'p, 's> Checker<'p, 's> {
         self.instantiate(ty, mapper)
     }
 
+    /// The type parameter list that `tp` is in.
+    fn type_params_declared_with(&self, file: FileId, tp: TypeParamId) -> Span<TypeParamId> {
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let scope = bound.type_param_scope[tp.idx()];
+        match scope.is_some().then(|| bound.scopes[scope.idx()].kind) {
+            Some(ScopeKind::Fn(f)) => hir[f].type_params,
+            Some(ScopeKind::Class(c)) => hir[c].type_params,
+            Some(ScopeKind::Interface(i)) => hir[i].type_params,
+            _ => Span::new(tp.0, 1),
+        }
+    }
+
+    /// The outer type parameters that the constraints and defaults of `param` and its siblings can mention. Empty for a
+    /// clone whose mapper already has them.
+    pub(super) fn unmapped_outer_type_params(&mut self, param: TypeId) -> Vec<TypeId> {
+        let TypeData::TypeParam(file, tp, mapper) = *self.data(param) else {
+            return Vec::new();
+        };
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let scope = bound.type_param_scope[tp.idx()];
+        if scope.is_none()
+            || (self.types().mapping(mapper).iter())
+                .any(|pair| self.flags(pair.0) & tf::TYPE_PARAMETER != 0)
+        {
+            return Vec::new();
+        }
+        let outer = self.identity_mapper(file, bound.scopes[scope.idx()].parent);
+        let referenced: SmallVec<[MapperId; 4]> = (self.type_params_declared_with(file, tp).iter())
+            .flat_map(|it| [hir[it].constraint, hir[it].default])
+            .filter(|node| node.is_some() && outer != MapperId::IDENTITY)
+            .map(|node| self.identity_mapper_of_declared_for_node(file, scope, node))
+            .collect();
+        (self.mapping_in_declaration_order(outer).iter())
+            .map(|pair| pair.0)
+            .filter(|&it| {
+                referenced
+                    .iter()
+                    .any(|&by| self.types().map(by, it).is_some())
+            })
+            .collect()
+    }
+
     /// `instantiateSignatureEx`, the mapper assigned to a cloned type parameter: the mappings of
     /// `enclosing_mapper`, plus the clones for the type parameters declared in the same list as `tp`.
     /// `getUniqueTypeParameters`: its mapper only has the renamed type parameters. The others are
     /// the clones for `enclosing_mapper` without the new names.
     fn clone_mapper(&self, file: FileId, tp: TypeParamId, enclosing_mapper: MapperId) -> MapperId {
-        let (hir, bound) = (self.hir(file), self.bound(file));
-        let scope = bound.type_param_scope[tp.idx()];
-        let list = match scope.is_some().then(|| bound.scopes[scope.idx()].kind) {
-            Some(ScopeKind::Fn(f)) => hir[f].type_params,
-            Some(ScopeKind::Class(c)) => hir[c].type_params,
-            Some(ScopeKind::Interface(i)) => hir[i].type_params,
-            _ => Span::new(tp.0, 1),
-        };
+        let (hir, list) = (self.hir(file), self.type_params_declared_with(file, tp));
         let mapping = self.types().mapping(enclosing_mapper);
         // The entries of a renamed clone: its new name, and the serial that distinguishes its
         // clones (`renamed_type_param`, `unique_type_params`).
@@ -2478,7 +2550,7 @@ impl<'p, 's> Checker<'p, 's> {
                     };
                     // `newDeferredTypeMapper`: the type arguments aren't resolved unless the
                     // constraint references a type parameter.
-                    let constraint = if self.has_type_variables(declared) {
+                    let constraint = if !self.is_closed_type(declared) {
                         let actual = self.types_from_nodes(file, args);
                         let filled = self.fill_type_args(&params, &actual);
                         let mapper = self.mapper_from(&params, &filled);
@@ -2645,18 +2717,17 @@ impl<'p, 's> Checker<'p, 's> {
         params: &[TypeId],
         args: &[TypeId],
     ) -> Vec<TypeId> {
-        self.fill_sig_type_args_as(sig, params, args, false)
+        self.fill_sig_type_args_as(sig, params, args, MissingTypeArgument::Unknown)
     }
 
-    /// For `is_js`, see `fill_type_args_as`.
-    pub fn fill_sig_type_args_as(
+    pub(super) fn fill_sig_type_args_as(
         &mut self,
         sig: SigId,
         params: &[TypeId],
         args: &[TypeId],
-        is_js: bool,
+        missing: MissingTypeArgument,
     ) -> Vec<TypeId> {
-        let mut filled = self.fill_type_args_as(params, args, is_js);
+        let mut filled = self.fill_type_args_as(params, args, missing);
         let outer = self.outer_mapper_of_sig(sig);
         for (ty, &param) in filled.iter_mut().zip(params).skip(args.len()) {
             // A cloned type parameter's default is already instantiated with them.
@@ -2671,16 +2742,14 @@ impl<'p, 's> Checker<'p, 's> {
     /// `fillMissingTypeArguments`: returns `args`, with defaults for the parameters that weren't
     /// given one.
     pub fn fill_type_args(&mut self, params: &[TypeId], args: &[TypeId]) -> Vec<TypeId> {
-        self.fill_type_args_as(params, args, false)
+        self.fill_type_args_as(params, args, MissingTypeArgument::Unknown)
     }
 
-    /// With `is_js` (`isJavaScriptImplicitAny`), a missing argument is `any` if its parameter has
-    /// no default, or a default identical to `unknown` or `{}`.
-    pub fn fill_type_args_as(
+    pub(super) fn fill_type_args_as(
         &mut self,
         params: &[TypeId],
         args: &[TypeId],
-        is_js: bool,
+        missing: MissingTypeArgument,
     ) -> Vec<TypeId> {
         let actual = args.len().min(params.len());
         let mut filled: Vec<TypeId> = Vec::with_capacity(params.len());
@@ -2692,7 +2761,7 @@ impl<'p, 's> Checker<'p, 's> {
         for i in actual..params.len() {
             filled[i] = match self.default_of_type_param(params[i]) {
                 Some(default)
-                    if is_js
+                    if missing == MissingTypeArgument::Any
                         && (default == TypeId::UNKNOWN
                             || self.is_identical(default, TypeId::EMPTY_OBJECT)) =>
                 {
@@ -2718,8 +2787,10 @@ impl<'p, 's> Checker<'p, 's> {
                         self.instantiate(default, mapper)
                     }
                 },
-                None if is_js => TypeId::ANY,
-                None => TypeId::UNKNOWN,
+                None => match missing {
+                    MissingTypeArgument::Any => TypeId::ANY,
+                    MissingTypeArgument::Unknown => TypeId::UNKNOWN,
+                },
             };
         }
         filled
@@ -3594,7 +3665,7 @@ impl<'p, 's> Checker<'p, 's> {
         scope: ScopeId,
         node: TypeNodeId,
     ) -> TypeArguments<'s> {
-        let mapper = self.identity_mapper_for_node(file, scope, node);
+        let mapper = self.possibly_referenced_type_params(file, scope, node);
         TypeArguments::deferred_in(file, node, mapper, self.arena)
     }
 
@@ -3756,11 +3827,13 @@ impl<'p, 's> Checker<'p, 's> {
                 self.intersection_with_alias(&members, alias)
             }
             TypeNodeKind::Fn(func) => {
-                let mapper = self.identity_mapper_for_node(file, scope, node);
-                self.intern_key(TypeKey::Fns {
-                    decls: &[(file, func)],
-                    mapper,
-                })
+                let mapper = self.possibly_referenced_type_params(file, scope, node);
+                let decls = &[(file, func)];
+                let key = TypeKey::Fns { decls, mapper };
+                match self.provenance_of_node(file, node, mapper) {
+                    Some(provenance) => self.types().intern_key_with(key, &provenance),
+                    None => self.intern_key(key),
+                }
             }
             TypeNodeKind::Object(members) => {
                 // `emptyTypeLiteralType`, unless it's the body of an alias. That of a generic alias is instantiated like
@@ -3774,21 +3847,16 @@ impl<'p, 's> Checker<'p, 's> {
                     };
                 }
                 self.get_members_of_type_literal(file, members);
-                let mapper = self.identity_mapper_for_node(file, scope, node);
-                self.intern(TypeData::Anon {
-                    origin: Origin::TypeLiteral(file, node),
-                    mapper,
-                })
+                let mapper = self.possibly_referenced_type_params(file, scope, node);
+                self.intern_type_of_node(file, node, Origin::TypeLiteral(file, node), mapper)
             }
             TypeNodeKind::Mapped(m) => {
                 // `getTypeFromMappedTypeNode` sets `links.resolvedType` before it resolves the
                 // constraint of the key.
                 if (self.mapped_type_nodes_in_progress.iter()).any(|it| it.1 == (file, node)) {
-                    let mapper = self.identity_mapper_for_node(file, scope, node);
-                    return self.intern(TypeData::Anon {
-                        origin: Origin::Mapped(file, node),
-                        mapper,
-                    });
+                    let mapper = self.possibly_referenced_type_params(file, scope, node);
+                    let origin = Origin::Mapped(file, node);
+                    return self.intern_type_of_node(file, node, origin, mapper);
                 }
                 // The constraint is resolved eagerly, through the key's base constraint
                 // (`hasNonCircularBaseConstraint`), which detects a cycle through a type alias.
@@ -3798,14 +3866,14 @@ impl<'p, 's> Checker<'p, 's> {
                     .push((height, (file, node)));
                 self.base_constraint(key);
                 self.mapped_type_nodes_in_progress.pop();
-                let mapper = self.identity_mapper_for_node(file, scope, node);
+                let mapper = self.possibly_referenced_type_params(file, scope, node);
                 self.instantiate_mapped(file, node, mapper)
             }
             TypeNodeKind::Cond { .. } => {
-                if hir.is_js {
+                if hir.is_js() {
                     self.resolve_names_in_conditional_type(file, scope, node);
                 }
-                let mapper = self.identity_mapper_for_node(file, scope, node);
+                let mapper = self.possibly_referenced_type_params(file, scope, node);
                 self.conditional_type(file, node, mapper)
             }
             TypeNodeKind::Infer(param) => self.declared_type_of_type_parameter(file, param),
@@ -4084,7 +4152,7 @@ impl<'p, 's> Checker<'p, 's> {
             let range = hir[node].pos..hir[node].end;
             let mut uses = hir.specifier_uses.iter();
             if reports_errors
-                && hir.is_js
+                && hir.is_js()
                 && let Some(&used) = uses.find(|it| it.spec == spec && range.contains(&it.pos))
             {
                 if self.unchecked_jsdoc_types(file).contain(used.pos) {
@@ -4125,7 +4193,7 @@ impl<'p, 's> Checker<'p, 's> {
             };
             // `getPropertyOfType` resolves the members of the module's type, and with them the aliases that it exports. An alias
             // in a JavaScript file may need types.
-            if is_typeof && container.is_some_and(|it| files.module(it.file).facts.is_js) {
+            if is_typeof && container.is_some_and(|it| files.module(it.file).facts.kind.is_js()) {
                 let ty = self.type_of_alias_target(merged_resolved_symbol);
                 let _ = self.members(ty);
             }
@@ -4232,9 +4300,9 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let mut args = self.types_from_nodes(file, args);
         // In a JavaScript file a generic class or interface accepts any number of type arguments.
-        if hir.is_js && is_class_or_interface && most != 0 {
+        if hir.is_js() && is_class_or_interface && most != 0 {
             let params = self.local_type_params_of_symbol(sym);
-            args = self.fill_type_args_as(&params, &args, true);
+            args = self.fill_type_args_as(&params, &args, MissingTypeArgument::Any);
         }
         if most != 0 && !is_class_or_interface && flags.contains(SymFlags::TYPE_ALIAS) {
             self.type_from_type_alias_reference(file, node, sym, &args)
@@ -4293,7 +4361,7 @@ impl<'p, 's> Checker<'p, 's> {
             return Some(most);
         }
         let hir = self.hir(file);
-        let is_js = hir.is_js && is_class_or_interface && most != 0;
+        let is_js = hir.is_js() && is_class_or_interface && most != 0;
         // `isJsImplicitAny`
         if is_js && !self.module_options(file).no_implicit_any {
             return Some(most);
@@ -4550,7 +4618,7 @@ impl<'p, 's> Checker<'p, 's> {
             scope = s.parent;
         }
         let this = hir.node(node);
-        let container = hir.get_this_container(this, false, false);
+        let container = hir.get_this_container(this);
         if container.is_none() {
             return None;
         }
@@ -4693,7 +4761,7 @@ impl<'p, 's> Checker<'p, 's> {
             TypeNodeKind::Tuple(elems) => elems.iter().any(|e| {
                 let elem = &hir[e];
                 // A rest element without a name is a `RestType` node.
-                if elem.rest && elem.name.is_none() && elem.ty.is_some() {
+                if elem.is_rest() && elem.name.is_none() && elem.ty.is_some() {
                     return match hir[elem.ty].kind {
                         TypeNodeKind::Array(element) => self.may_resolve_type_alias(file, element),
                         _ => true,
@@ -4779,9 +4847,9 @@ impl<'p, 's> Checker<'p, 's> {
             // `append(n.OuterTypeParameters(), c.getEffectiveTypeArguments(node, n.LocalTypeParameters())...)`
             (&TypeData::Ref { target, .. }, TypeNodeKind::Ref { args, .. }) => {
                 let mut args = self.types_from_nodes(file, args);
-                if hir.is_js {
+                if hir.is_js() {
                     let params = self.local_type_params_of_symbol(target);
-                    args = self.fill_type_args_as(&params, &args, true);
+                    args = self.fill_type_args_as(&params, &args, MissingTypeArgument::Any);
                 }
                 let reference = self.type_reference(target, &args);
                 self.type_arguments(reference).to_vec()
@@ -5187,7 +5255,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// when the function is first checked, and the flag stays no matter what's in progress.
     pub(super) fn is_untyped_signature_in_js_file(&mut self, file: FileId, func: FnId) -> bool {
         let (hir, bound) = (self.hir(file), self.bound(file));
-        if !hir.is_js
+        if !hir.is_js()
             || !matches!(
                 hir[func].kind,
                 FnKind::Decl

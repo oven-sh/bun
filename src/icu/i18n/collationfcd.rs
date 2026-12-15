@@ -64,10 +64,17 @@ struct CachedSegments {
     passed_backward: Option<(usize, usize)>,
 }
 
+/// The direction in which a segment is checked.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Direction {
+    Forward,
+    Backward,
+}
+
 #[derive(Clone, Copy)]
 struct Decomposed {
-    /// The direction matters: from the middle of a run of marks the two directions find different segments.
-    is_backward: bool,
+    /// From the middle of a run of marks the two directions find different segments.
+    direction: Direction,
     start: usize,
     limit: usize,
 }
@@ -88,16 +95,15 @@ impl SegmentCache {
         &mut self,
         normalized: &mut Vec<u16>,
         pos: usize,
-        is_backward: bool,
+        direction: Direction,
     ) -> Option<CacheLookup> {
         let segments = self.0.as_deref_mut()?;
         let matches = |segment: &Decomposed| {
-            segment.is_backward == is_backward
+            segment.direction == direction
                 && pos
-                    == if is_backward {
-                        segment.limit
-                    } else {
-                        segment.start
+                    == match direction {
+                        Direction::Forward => segment.start,
+                        Direction::Backward => segment.limit,
                     }
         };
         if segments.previous.as_ref().is_some_and(matches) {
@@ -107,13 +113,12 @@ impl SegmentCache {
         if let Some(current) = segments.current.filter(matches) {
             return Some(CacheLookup::Decomposed(current.start, current.limit));
         }
-        // Going forward, a segment has the same limit from any position in it.
-        let passed = if is_backward {
-            segments.passed_backward.filter(|passed| passed.0 == pos)
-        } else {
-            segments
+        let passed = match direction {
+            // A segment has the same limit from any position in it.
+            Direction::Forward => segments
                 .passed_forward
-                .filter(|passed| (passed.0..passed.1).contains(&pos))
+                .filter(|passed| (passed.0..passed.1).contains(&pos)),
+            Direction::Backward => segments.passed_backward.filter(|passed| passed.0 == pos),
         };
         passed.map(|passed| CacheLookup::Passed(passed.1))
     }
@@ -129,13 +134,12 @@ impl SegmentCache {
         self.0.as_deref_mut()
     }
 
-    pub(crate) fn insert_passed(&mut self, from: usize, to: usize, is_backward: bool) {
+    pub(crate) fn insert_passed(&mut self, from: usize, to: usize, direction: Direction) {
         if let Some(segments) = self.segments_for(from, to) {
-            *(if is_backward {
-                &mut segments.passed_backward
-            } else {
-                &mut segments.passed_forward
-            }) = Some((from, to));
+            *match direction {
+                Direction::Forward => &mut segments.passed_forward,
+                Direction::Backward => &mut segments.passed_backward,
+            } = Some((from, to));
         }
     }
 
@@ -150,10 +154,10 @@ impl SegmentCache {
         }
     }
 
-    pub(crate) fn insert_decomposed(&mut self, start: usize, limit: usize, is_backward: bool) {
+    pub(crate) fn insert_decomposed(&mut self, start: usize, limit: usize, direction: Direction) {
         if let Some(segments) = self.segments_for(start, limit) {
             segments.current = Some(Decomposed {
-                is_backward,
+                direction,
                 start,
                 limit,
             });

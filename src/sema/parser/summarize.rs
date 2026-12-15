@@ -15,7 +15,7 @@ use bun_sema::atom::{Intern, Interner};
 use bun_sema::hir::{
     Diagnostic, DiagnosticKind, ExprKind, File, FileBuilder, FileKind, Stmt, StmtId, StmtKind, rare,
 };
-use bun_sema::resolve::{Dialect, ScriptKind};
+use bun_sema::resolve::{Dialect, JsDocComments, ScriptKind, SummaryOptions};
 use bun_sema::session::Session;
 use core::sync::atomic::AtomicU64;
 use core::sync::atomic::Ordering::Relaxed;
@@ -78,13 +78,6 @@ pub static COUNTS: Counts = Counts {
     refused: [const { AtomicU64::new(0) }; Rejection::COUNT],
 };
 
-/// `Options::reads_jsdoc`
-#[derive(Copy, Clone, PartialEq, Eq)]
-enum JsDoc {
-    Read,
-    Ignored,
-}
-
 /// How to parse a file.
 #[derive(Copy, Clone)]
 struct ParseSettings<'a> {
@@ -93,19 +86,16 @@ struct ParseSettings<'a> {
     script_kind: Option<ScriptKind>,
     experimental_decorators: bool,
     every_file_is_a_module: bool,
-    jsdoc: JsDoc,
+    /// `Options::jsdoc`
+    jsdoc: JsDocComments,
     /// `Options::attach_comments`
     attach_comments: bool,
     /// `Options::is_before_typescript_7_1`
     is_before_typescript_7_1: bool,
     /// `Options::compiles`
-    compiles: bool,
+    compile: Option<CompileSettings>,
     /// `Options::reads_as_bun_run`
     reads_as_bun_run: bool,
-    /// `Options::accepts_legacy_octal`
-    accepts_legacy_octal: bool,
-    /// `Options::ignores_pure_comments`
-    ignores_pure_comments: bool,
     /// `Options::skips_function_blocks`
     skips_function_blocks: bool,
     /// `Options::reads_module_statements_alone`
@@ -116,6 +106,14 @@ struct ParseSettings<'a> {
     drops_comments: bool,
     /// `Options::may_use_helpers`
     may_use_helpers: bool,
+}
+
+#[derive(Copy, Clone)]
+struct CompileSettings {
+    /// `Options::accepts_legacy_octal`
+    accepts_legacy_octal: bool,
+    /// `Options::ignores_pure_comments`
+    ignores_pure_comments: bool,
 }
 
 /// True if `path` ends in `.json` and no `script_kind` overrides that.
@@ -225,8 +223,10 @@ fn parse_file(
         if let Some(at) = html_comment_pos {
             let error = Diagnostic::new(DiagnosticKind::Parse, (at, at + 4), 1109, &[]);
             *file = FileBuilder {
-                kind: FileKind::Tsx,
-                is_js: file.is_js,
+                kind: FileKind::Code(match file.is_js() {
+                    true => ScriptKind::Jsx,
+                    false => ScriptKind::Tsx,
+                }),
                 is_flow: file.is_flow,
                 has_errors: true,
                 has_parse_diagnostics: true,
@@ -263,6 +263,7 @@ fn parse_file_as(
     rejects_top_level_await: bool,
 ) -> Box<FileBuilder> {
     let ParseSettings { dialect, path, .. } = how;
+    let compiles = how.compile.is_some();
     let script_kind = how.script_kind.or_else(|| ScriptKind::from_file_name(path));
     let is_js = script_kind.is_some_and(ScriptKind::is_javascript);
     let is_json = is_json(path, how.script_kind);
@@ -289,18 +290,19 @@ fn parse_file_as(
             && !dialect.script
             && ![&b".mjs"[..], b".mts"].iter().any(|it| path.ends_with(it)),
         recovers: false,
-        reads_jsdoc: how.jsdoc == JsDoc::Read,
+        jsdoc: how.jsdoc,
         dialect,
         part: None,
         attach_comments: how.attach_comments,
         is_before_typescript_7_1: how.is_before_typescript_7_1,
-        compiles: how.compiles,
+        compiles,
         reads_as_bun_run: how.reads_as_bun_run,
-        accepts_legacy_octal: how.compiles
-            && !is_js
-            && !is_json
-            && (how.accepts_legacy_octal || ScriptKind::from_file_name(path).is_none()),
-        ignores_pure_comments: how.ignores_pure_comments,
+        accepts_legacy_octal: how.compile.is_some_and(|it| {
+            !is_js
+                && !is_json
+                && (it.accepts_legacy_octal || ScriptKind::from_file_name(path).is_none())
+        }),
+        ignores_pure_comments: how.compile.is_some_and(|it| it.ignores_pure_comments),
         skips_function_blocks: how.skips_function_blocks,
         reads_module_statements_alone: how.reads_module_statements_alone,
         end_of_head: how.end_of_head,
@@ -312,13 +314,13 @@ fn parse_file_as(
         None => crate::parse_with_own_atoms(text, options, scratch),
     };
     // The language reads `await` as a name at the top of a CommonJS file. A file that has the operator there and no such name keeps it.
-    let may_name_await = how.compiles && is_js && path.ends_with(b".cjs");
+    let may_name_await = compiles && is_js && path.ends_with(b".cjs");
     let attempt = |mut options: Options, scratch: &mut Scratch| {
         // `parseSourceFileWorker`
         let may_follow_first_parse = |options: &Options| {
             !rejects_top_level_await
                 && dialect == Dialect::default()
-                && !how.compiles
+                && !compiles
                 && !how.reads_as_bun_run
                 && options.language != Language::Declaration
                 && !options.await_is_a_name
@@ -437,19 +439,18 @@ fn parse_file_as(
         // TypeScript's parser accepts `var;`, `class {}` and `catch (a = 1)` and leaves them to its
         // checker. acorn and Babel reject them, and only the parser without recovery knows that.
         let is_an_error = |why: Rejection| matches!(why, Rejection::Syntax | Rejection::Reported);
-        let has_error = compile::has_reported_error(&file, how.compiles);
+        let has_error = compile::has_reported_error(&file, compiles);
         if !is_ecmascript || !is_an_error(rejection.0) || has_error {
             return Ok(file);
         }
         // A malformed JSDoc comment is rejected too, and says nothing about the code.
-        let reads_jsdoc = false;
         let without_jsdoc = Options {
-            reads_jsdoc,
+            jsdoc: JsDocComments::Ignored,
             ..options
         };
-        let code = match options.reads_jsdoc {
-            true => attempt(without_jsdoc, scratch),
-            false => Err(rejection),
+        let code = match options.jsdoc {
+            JsDocComments::Read => attempt(without_jsdoc, scratch),
+            JsDocComments::Ignored => Err(rejection),
         };
         match code {
             Err(rejection) if is_an_error(rejection.0) => {
@@ -479,8 +480,10 @@ fn parse_file_as(
             };
             let mut file = scratch.recycled.take().unwrap_or_default();
             *file = FileBuilder {
-                kind: FileKind::Tsx,
-                is_js,
+                kind: FileKind::Code(match script_kind {
+                    Some(ScriptKind::Js | ScriptKind::Jsx) => ScriptKind::Jsx,
+                    Some(ScriptKind::Ts | ScriptKind::Tsx) | None => ScriptKind::Tsx,
+                }),
                 is_flow,
                 has_errors: true,
                 has_parse_diagnostics: !is_too_deep,
@@ -634,13 +637,11 @@ fn summarize_for_checker<'s>(
         script_kind,
         experimental_decorators,
         every_file_is_a_module,
-        jsdoc: JsDoc::Read,
+        jsdoc: JsDocComments::Read,
         attach_comments: false,
         is_before_typescript_7_1,
-        compiles: false,
+        compile: None,
         reads_as_bun_run,
-        accepts_legacy_octal: false,
-        ignores_pure_comments: false,
         skips_function_blocks: false,
         reads_module_statements_alone: false,
         end_of_head,
@@ -670,13 +671,11 @@ pub fn summarize_top_level<'s>(
         script_kind,
         experimental_decorators,
         every_file_is_a_module,
-        jsdoc: JsDoc::Read,
+        jsdoc: JsDocComments::Read,
         attach_comments: false,
         is_before_typescript_7_1: false,
-        compiles: false,
+        compile: None,
         reads_as_bun_run,
-        accepts_legacy_octal: false,
-        ignores_pure_comments: false,
         skips_function_blocks: true,
         reads_module_statements_alone: true,
         end_of_head: None,
@@ -692,52 +691,35 @@ pub fn summarize_top_level<'s>(
 
 /// [`summarize`] for a tool that follows a parser other than `tsc`'s and doesn't read types from JSDoc comments.
 pub fn summarize_as<'s>(
-    dialect: Dialect,
+    options: SummaryOptions,
     arena: &'s Arena,
     path: &[u8],
-    script_kind: Option<ScriptKind>,
     text: &[u8],
     atoms: &Interner<'s>,
-    experimental_decorators: bool,
-    every_file_is_a_module: bool,
 ) -> File<'s> {
-    summarize_in(
-        dialect,
-        (arena, atoms.session()),
-        path,
-        script_kind,
-        text,
-        atoms,
-        experimental_decorators,
-        every_file_is_a_module,
-    )
+    summarize_in(options, (arena, atoms.session()), path, text, atoms)
 }
 
 /// [`summarize_as`] with names that outlive the file. `atoms` can belong to a different session
 /// than the one in `memory`, which owns the arena and is dropped with the file.
 pub fn summarize_in<'s>(
-    dialect: Dialect,
+    options: SummaryOptions,
     memory: (&'s Arena, &'s Session),
     path: &[u8],
-    script_kind: Option<ScriptKind>,
     text: &[u8],
     atoms: &dyn Intern,
-    experimental_decorators: bool,
-    every_file_is_a_module: bool,
 ) -> File<'s> {
     let how = ParseSettings {
-        dialect,
+        dialect: options.dialect,
         path,
-        script_kind,
-        experimental_decorators,
-        every_file_is_a_module,
-        jsdoc: JsDoc::Ignored,
+        script_kind: options.script_kind,
+        experimental_decorators: options.experimental_decorators,
+        every_file_is_a_module: options.every_file_is_a_module,
+        jsdoc: JsDocComments::Ignored,
         attach_comments: false,
         is_before_typescript_7_1: false,
-        compiles: false,
+        compile: None,
         reads_as_bun_run: false,
-        accepts_legacy_octal: false,
-        ignores_pure_comments: false,
         skips_function_blocks: false,
         reads_module_statements_alone: false,
         end_of_head: None,
@@ -776,25 +758,19 @@ impl<'s> Summary<'_, 's> {
 ///
 /// The node lists stay in the parser's buffers. Little else is allocated in `arena`.
 pub fn with_summary<R>(
-    dialect: Dialect,
+    options: SummaryOptions,
     (arena, session): (&Arena, &Session),
     path: &[u8],
-    script_kind: Option<ScriptKind>,
     text: &[u8],
     atoms: &dyn Intern,
-    experimental_decorators: bool,
-    every_file_is_a_module: bool,
     then: impl for<'x> FnOnce(File<'x>, &dyn Intern) -> R,
 ) -> R {
     with_summary_in_place(
-        dialect,
+        options,
         (arena, session),
         path,
-        script_kind,
         text,
         atoms,
-        experimental_decorators,
-        every_file_is_a_module,
         false,
         |file, atoms| match file {
             Summary::InArena(mut file) => {
@@ -802,7 +778,7 @@ pub fn with_summary<R>(
                 then(*file, atoms)
             }
             Summary::InPlace(file) => {
-                let mut file = file.lend(arena, session);
+                let mut file = file.lend(arena);
                 file.finish_nodes();
                 file.text = std::borrow::Cow::Borrowed(text);
                 then(file, atoms)
@@ -813,30 +789,25 @@ pub fn with_summary<R>(
 
 /// [`with_summary`] for a caller that can read the file from the parser's buffers, which saves copying its lists.
 pub fn with_summary_in_place<'s, R>(
-    dialect: Dialect,
+    options: SummaryOptions,
     memory: (&'s Arena, &'s Session),
     path: &[u8],
-    script_kind: Option<ScriptKind>,
     text: &[u8],
     atoms: &dyn Intern,
-    experimental_decorators: bool,
-    every_file_is_a_module: bool,
     attach_comments: bool,
     then: impl FnOnce(Summary<'_, 's>, &dyn Intern) -> R,
 ) -> R {
     let how = ParseSettings {
-        dialect,
+        dialect: options.dialect,
         path,
-        script_kind,
-        experimental_decorators,
-        every_file_is_a_module,
-        jsdoc: JsDoc::Ignored,
+        script_kind: options.script_kind,
+        experimental_decorators: options.experimental_decorators,
+        every_file_is_a_module: options.every_file_is_a_module,
+        jsdoc: JsDocComments::Ignored,
         attach_comments,
         is_before_typescript_7_1: false,
-        compiles: false,
+        compile: None,
         reads_as_bun_run: false,
-        accepts_legacy_octal: false,
-        ignores_pure_comments: false,
         skips_function_blocks: false,
         reads_module_statements_alone: false,
         end_of_head: None,
@@ -915,22 +886,18 @@ impl<'t> Parts<'t> {
 
     /// Calls `then` with the file, which has one statement, the interner of its atoms, the file's text, and the end of
     /// `part`'s last token in that text. The text starts where the part starts and ends with the token after the part,
-    /// so a search in the file's text doesn't scan everything around the part. There's no JSX, `await` is a keyword,
-    /// and there's no error recovery.
+    /// so a search in the file's text doesn't scan everything around the part. `await` is a keyword, and there's no
+    /// error recovery.
     pub fn parse<'s, R>(
         &mut self,
         dialect: Dialect,
-        is_javascript: bool,
+        language: Language,
         part: Part,
         then: impl FnOnce(Summary<'_, 's>, &dyn Intern, &[u8], u32) -> R,
     ) -> Result<R, PartError> {
         let (text, scratch) = (self.text, self.scratch.get_or_insert_default());
         let options = |from: u32, until: u32| Options {
-            language: if is_javascript {
-                Language::Js
-            } else {
-                Language::Ts
-            },
+            language,
             dialect,
             part: Some(Part {
                 from,

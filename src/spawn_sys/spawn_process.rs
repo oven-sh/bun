@@ -14,6 +14,8 @@ use bun_core::CStrList;
 use bun_core::CStrRef;
 #[cfg(target_os = "macos")]
 use bun_core::Output;
+#[cfg(windows)]
+use bun_sys::windows::process::InheritedHandles;
 use bun_sys::{self, Fd, File};
 
 #[cfg(not(windows))]
@@ -305,12 +307,9 @@ pub struct SpawnOptions<'a> {
     pub pseudoconsole: Option<&'a bun_sys::windows::PseudoConsole>,
     #[cfg(windows)]
     pub job: Option<BorrowedHandle<'a>>,
-    /// An inheritable handle. The caller tells the child its value.
+    /// `All` is for commands that only run other commands, one spawn at a time.
     #[cfg(windows)]
-    pub inherited_handle: Option<bun_sys::windows::HANDLE>,
-    /// For commands that only run other commands, one spawn at a time.
-    #[cfg(windows)]
-    pub inherits_all_handles: bool,
+    pub inherited_handles: InheritedHandles,
 }
 
 impl Default for SpawnOptions<'_> {
@@ -344,9 +343,7 @@ impl Default for SpawnOptions<'_> {
             #[cfg(windows)]
             job: None,
             #[cfg(windows)]
-            inherited_handle: None,
-            #[cfg(windows)]
-            inherits_all_handles: false,
+            inherited_handles: InheritedHandles::Explicit(None),
         }
     }
 }
@@ -574,9 +571,9 @@ pub fn spawn_process_posix(
     envp: Option<CStrList<'_>>,
 ) -> crate::Result<bun_sys::Result<SpawnResult>> {
     bun_analytics::features::spawn.fetch_add(1, Ordering::Relaxed);
-    let mut actions = PosixSpawnActions::init()?;
+    let mut actions = PosixSpawnActions::init();
 
-    let mut attr = PosixSpawnAttr::init()?;
+    let mut attr = PosixSpawnAttr::init();
 
     // libc 0.2.x exposes the `POSIX_SPAWN_SETSIG*` flags for glibc/musl/macOS
     // but not for Android. Bionic's `<spawn.h>` uses the same values as glibc
@@ -659,8 +656,8 @@ pub fn spawn_process_posix(
         to_close_at_end: Vec::new(),
     };
 
-    let _ = attr.set(flags as _);
-    let _ = attr.reset_signals();
+    attr.set(flags as _);
+    attr.reset_signals();
 
     // Highest child fd that a file action targets: stderr, or the last extra slot.
     let Ok(max_slot) = FdT::try_from(2 + options.extra_fds.len()) else {
@@ -671,7 +668,7 @@ pub fn spawn_process_posix(
     };
 
     if let Some(ipc) = options.ipc {
-        actions.inherit(ipc)?;
+        actions.inherit(ipc);
         spawned.ipc = Some(ipc);
     }
 
@@ -702,13 +699,12 @@ pub fn spawn_process_posix(
         not(any(target_os = "linux", target_os = "android")),
         allow(unused_labels)
     )]
-    'stdio: for i in 0..3usize {
-        let fileno = Fd::from_native(FdT::try_from(i).unwrap());
-        let flag: u32 = (if i == 0 {
+    'stdio: for (i, fileno) in [0, 1, 2].map(Fd::from_native).into_iter().enumerate() {
+        let flag = if i == 0 {
             bun_sys::O::RDONLY
         } else {
             bun_sys::O::WRONLY
-        }) as u32;
+        };
 
         match stdio_options[i] {
             Stdio::Dup2(dup2) => {
@@ -722,24 +718,24 @@ pub fn spawn_process_posix(
                 if i == 1 && dup2.to == StdioKind::Stderr {
                     dup_stdout_to_stderr = true;
                 } else {
-                    actions.dup2(dup2.to.to_fd(), dup2.out.to_fd())?;
+                    actions.dup2(dup2.to.to_fd(), dup2.out.to_fd());
                 }
             }
             Stdio::Inherit => {
                 // A closed slot would inherit whatever fd is created later at that number (e.g. the ipc socketpair); libuv gives it /dev/null.
                 if closed_stdio[i] {
-                    actions.open_z(fileno, c"/dev/null", flag | bun_sys::O::CREAT as u32, 0o664)?;
+                    actions.open_z(fileno, c"/dev/null", flag | bun_sys::O::CREAT, 0o664);
                 } else {
                     // process.stdout/stderr put O_NONBLOCK on the shared description; libuv clears it for child fds 0-2 too.
                     let _ = bun_sys::update_nonblocking(fileno, false);
-                    actions.inherit(fileno)?;
+                    actions.inherit(fileno);
                 }
             }
             Stdio::Ipc | Stdio::Ignore => {
-                actions.open_z(fileno, c"/dev/null", flag | bun_sys::O::CREAT as u32, 0o664)?;
+                actions.open_z(fileno, c"/dev/null", flag | bun_sys::O::CREAT, 0o664);
             }
             Stdio::Path(path) => {
-                actions.open(fileno, path, flag | bun_sys::O::CREAT as u32, 0o664)?;
+                actions.open(fileno, path, flag | bun_sys::O::CREAT, 0o664)?;
             }
             Stdio::Buffer => {
                 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -767,7 +763,7 @@ pub fn spawn_process_posix(
                             Ok(src) => src,
                             Err(e) => return Ok(Err(e)),
                         };
-                        actions.dup2(src, fileno)?;
+                        actions.dup2(src, fileno);
                         spawned.memfds[i] = true;
                         continue 'stdio;
                     }
@@ -823,9 +819,9 @@ pub fn spawn_process_posix(
                     Ok(src) => src,
                     Err(e) => return Ok(Err(e)),
                 };
-                actions.dup2(src, fileno)?;
+                actions.dup2(src, fileno);
                 if src == fds[1] {
-                    actions.close(fds[1])?;
+                    actions.close(fds[1]);
                 }
             }
             Stdio::Pipe(fd) => {
@@ -834,7 +830,7 @@ pub fn spawn_process_posix(
                     Ok(src) => src,
                     Err(e) => return Ok(Err(e)),
                 };
-                actions.dup2(src, fileno)?;
+                actions.dup2(src, fileno);
             }
             Stdio::SocketFd => {
                 // Rejected at i < 3 in Stdio::extract(); unreachable here.
@@ -845,7 +841,7 @@ pub fn spawn_process_posix(
 
     if dup_stdout_to_stderr {
         if let Stdio::Dup2(d) = stdio_options[1] {
-            actions.dup2(d.to.to_fd(), d.out.to_fd())?;
+            actions.dup2(d.to.to_fd(), d.out.to_fd());
         }
     }
 
@@ -855,23 +851,18 @@ pub fn spawn_process_posix(
         match ipc {
             Stdio::Dup2(_) => panic!("TODO dup2 extra fd"),
             Stdio::Inherit => {
-                actions.inherit(fileno)?;
+                actions.inherit(fileno);
                 extra_fds.push(ExtraPipe::Unavailable);
             }
             Stdio::Ignore => {
                 // Node leaves "ignore" at an extra slot closed in the child;
                 // only fds 0-2 need a /dev/null placeholder. Close explicitly:
                 // the post-exec close-range floor only covers higher fds.
-                actions.close(fileno)?;
+                actions.close(fileno);
                 extra_fds.push(ExtraPipe::Unavailable);
             }
             Stdio::Path(path) => {
-                actions.open(
-                    fileno,
-                    path,
-                    (bun_sys::O::RDWR | bun_sys::O::CREAT) as u32,
-                    0o664,
-                )?;
+                actions.open(fileno, path, bun_sys::O::RDWR | bun_sys::O::CREAT, 0o664)?;
                 extra_fds.push(ExtraPipe::Unavailable);
             }
             Stdio::Ipc | Stdio::Buffer | Stdio::SocketFd => {
@@ -903,9 +894,9 @@ pub fn spawn_process_posix(
                     Ok(src) => src,
                     Err(e) => return Ok(Err(e)),
                 };
-                actions.dup2(src, fileno)?;
+                actions.dup2(src, fileno);
                 if src == fds[1] {
-                    actions.close(fds[1])?;
+                    actions.close(fds[1]);
                 }
             }
             Stdio::Pipe(fd) => {
@@ -913,7 +904,7 @@ pub fn spawn_process_posix(
                     Ok(src) => src,
                     Err(e) => return Ok(Err(e)),
                 };
-                actions.dup2(src, fileno)?;
+                actions.dup2(src, fileno);
                 // The fd was supplied by the caller (a number in the stdio array) and is
                 // not owned by us. Record it so `stdio[N]` returns the caller's fd, but
                 // mark it unowned so it stays open.

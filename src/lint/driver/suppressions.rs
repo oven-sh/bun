@@ -15,6 +15,13 @@ pub(crate) const DEFAULT_FILE_NAME: &[u8] = b"eslint-suppressions.json";
 /// The same file's name with an oxlint config.
 pub(crate) const OXLINT_FILE_NAME: &[u8] = b"oxlint-suppressions.json";
 
+/// What saving the file did to it.
+#[derive(Copy, Clone)]
+pub(crate) enum Saved {
+    Created,
+    Updated,
+}
+
 /// The error count per rule.
 type ByRule = Vec<(Vec<u8>, u64)>;
 
@@ -163,7 +170,7 @@ impl Suppressions {
                             .into_iter()
                             .partition(|it| rule_of(it, tool).as_ref() == Some(rule));
                     for message in &mut hidden {
-                        message.suppressions = vec![Suppression::file()];
+                        message.extras_mut().suppressions = vec![Suppression::file()];
                     }
                     result.messages = remaining;
                     result.suppressed.append(&mut hidden);

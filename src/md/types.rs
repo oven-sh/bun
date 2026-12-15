@@ -245,6 +245,25 @@ pub enum LineType {
     Tableunderline,
 }
 
+/// CommonMark's seven kinds of HTML block, named for what starts them.
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub(crate) enum HtmlBlockType {
+    /// `<script`, `<pre`, `<style`, `<textarea`
+    RawTextTag,
+    Comment,
+    ProcessingInstruction,
+    Declaration,
+    Cdata,
+    BlockLevelTag,
+    CompleteTag,
+}
+
+impl HtmlBlockType {
+    pub(crate) fn ends_at_blank_line(self) -> bool {
+        matches!(self, Self::BlockLevelTag | Self::CompleteTag)
+    }
+}
+
 /// A line analysis result.
 #[derive(Copy, Clone)]
 pub struct Line {
@@ -319,6 +338,13 @@ pub const BLOCK_FOOTNOTE: u32 = 0x200;
 /// Reported as `Quote`: what is between `:::name` and `:::`.
 pub const BLOCK_DIRECTIVE: u32 = 0x400;
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Strikethrough {
+    Off,
+    OneOrTwoTildes,
+    TwoTildes,
+}
+
 /// Parser flags controlling which extensions are enabled.
 #[derive(Copy, Clone)]
 pub struct Flags {
@@ -331,14 +357,13 @@ pub struct Flags {
     pub(crate) no_html_blocks: bool,
     pub(crate) no_html_spans: bool,
     pub(crate) tables: bool,
-    pub(crate) strikethrough: bool,
+    pub(crate) strikethrough: Strikethrough,
     pub(crate) tasklists: bool,
     pub(crate) latex_math: bool,
     pub(crate) wiki_links: bool,
     pub(crate) footnotes: bool,
     pub(crate) math_blocks: bool,
     pub(crate) directives: bool,
-    pub(crate) no_single_tilde: bool,
     pub(crate) micromark: bool,
     pub(crate) micromark_to_the_letter: bool,
     pub(crate) mdx: bool,

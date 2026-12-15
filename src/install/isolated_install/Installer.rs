@@ -1,10 +1,10 @@
 use core::sync::atomic::{AtomicU8, Ordering};
 use std::collections::VecDeque;
-use std::io::Write as _;
 
 use bun_ast::Log;
 use bun_collections::{ArrayHashMap, DynamicBitSet, StringHashMap};
 use bun_core::fmt::EscapeControlChars;
+use bun_core::fmt::PushFmt as _;
 use bun_core::{Environment, Global, Output};
 use bun_core::{ZStr, strings};
 use bun_paths::{self as paths, OSPath, Path};
@@ -37,7 +37,7 @@ use crate::package_manager_real::{INBOX, THREAD_POOL};
 use crate::postinstall_optimizer;
 use crate::postinstall_optimizer::PostinstallOptimizer;
 use crate::prune::LinkedNodeModules;
-use crate::resolution;
+use crate::resolution::{self, Kind as ResolutionKind};
 use crate::{
     self as install, DependencyID, Lockfile, PackageID, PackageManager, Resolution,
     TaskCallbackContext, TruncatedPackageNameHash, bin, invalid_dependency_id,
@@ -391,7 +391,7 @@ impl<'a> Installer<'a> {
                 return Ok(());
             }
         }
-        bun_core::handle_oom(patch_task.apply());
+        patch_task.apply();
 
         if let crate::patch_install::Callback::Apply(apply) = &mut patch_task.callback {
             if apply.logger.has_errors() {
@@ -1199,7 +1199,7 @@ impl Task {
                         if list.first_index == 0 {
                             for (i, item) in list.items[1..].iter().enumerate() {
                                 if item.is_some() {
-                                    list.first_index = u8::try_from(i + 1).expect("int cast");
+                                    list.first_index = i + 1;
                                     break;
                                 }
                             }
@@ -1261,10 +1261,9 @@ impl Task {
                 .should_ignore_lifecycle_scripts(
                     &postinstall_optimizer::PkgInfo {
                         name_hash: pkgs.items_name_hash()[pkg_id as usize],
-                        version: if pkg_res.tag == ResolutionTag::Npm {
-                            Some(pkg_res.npm().version)
-                        } else {
-                            None
+                        version: match pkg_res.kind() {
+                            ResolutionKind::Npm(npm) => Some(npm.version),
+                            _ => None,
                         },
                         version_buf: lockfile.buffers.string_bytes.as_slice(),
                     },
@@ -1435,22 +1434,19 @@ impl<'a> Installer<'a> {
 
         let mut version_buf: Vec<u8> = Vec::new();
 
-        write!(&mut version_buf, "{}@", bstr::BStr::new(pkg_name)).expect("unreachable");
+        version_buf.push_fmt(format_args!("{}@", bstr::BStr::new(pkg_name)));
 
         match pkg_res.tag {
             ResolutionTag::Workspace => {
                 if let Some(workspace_version) = lockfile.workspace_versions.get(&pkg_name_hash) {
-                    write!(&mut version_buf, "{}", workspace_version.fmt(string_buf))
-                        .expect("unreachable");
+                    version_buf.push_fmt(format_args!("{}", workspace_version.fmt(string_buf)));
                 }
             }
             _ => {
-                write!(
-                    &mut version_buf,
+                version_buf.push_fmt(format_args!(
                     "{}",
                     pkg_res.fmt(string_buf, bun_core::fmt::PathSep::Posix),
-                )
-                .expect("unreachable");
+                ));
             }
         }
 
@@ -1495,21 +1491,21 @@ impl<'a> Installer<'a> {
     ) -> &'b ZStr {
         let manager = self.manager();
         let pkg_res = self.resolution(entry_id);
-        match pkg_res.tag {
-            ResolutionTag::Npm => directories::cached_npm_package_folder_name(
+        match pkg_res.kind() {
+            ResolutionKind::Npm(npm) => directories::cached_npm_package_folder_name(
                 manager,
                 buf,
                 self.pkg_name(entry_id),
-                pkg_res.npm().version,
+                npm.version,
                 patch_hash,
             ),
-            ResolutionTag::Git => {
-                directories::cached_git_folder_name(manager, buf, pkg_res.git(), patch_hash)
+            ResolutionKind::Git(git) => {
+                directories::cached_git_folder_name(manager, buf, git, patch_hash)
             }
-            ResolutionTag::Github => {
-                directories::cached_github_folder_name(manager, buf, pkg_res.github(), patch_hash)
+            ResolutionKind::Github(github) => {
+                directories::cached_github_folder_name(manager, buf, github, patch_hash)
             }
-            ResolutionTag::LocalTarball | ResolutionTag::RemoteTarball => {
+            ResolutionKind::LocalTarball(_) | ResolutionKind::RemoteTarball(_) => {
                 let pkg_id = self.store.ids(entry_id).pkg_id;
                 directories::cached_tarball_folder_name(
                     manager,
@@ -1548,8 +1544,7 @@ impl<'a> Installer<'a> {
             let src = long_os_path(&abs_path);
             let dest = OSPath::from(&copy);
 
-            let mut hardlinker =
-                bun_core::handle_oom(Hardlinker::init(folder_dir.fd(), src, dest, skip_dirnames));
+            let mut hardlinker = Hardlinker::init(folder_dir.fd(), src, dest, skip_dirnames);
             match hardlinker.link() {
                 Ok(()) => true,
                 Err(err) if needs_copy(&err) => false,
@@ -1570,12 +1565,12 @@ impl<'a> Installer<'a> {
             #[cfg(not(windows))]
             sys::set_file_offset(folder_dir.fd(), 0)?;
 
-            let mut file_copier = bun_core::handle_oom(FileCopier::init(
+            let mut file_copier = FileCopier::init(
                 folder_dir.fd(),
                 long_os_path(&abs_path),
                 OSPath::from(&copy),
                 skip_dirnames,
-            ));
+            );
             if let Err(err) = file_copier.copy() {
                 print_link_error(
                     "copy package",
@@ -1724,12 +1719,12 @@ impl<'a> Installer<'a> {
                             }
                         };
 
-                        let mut hardlinker = bun_core::handle_oom(Hardlinker::init(
+                        let mut hardlinker = Hardlinker::init(
                             dir.fd(),
                             long_os_path(&Path::join(&[cache_dir_path, &subpath])),
                             dest_subpath,
                             &[],
-                        ));
+                        );
                         let Err(err) = hardlinker.link() else {
                             break 'backend Ok(());
                         };
@@ -1759,12 +1754,12 @@ impl<'a> Installer<'a> {
                             })
                             .map_err(TaskError::LinkPackage)?;
 
-                        let mut file_copier = bun_core::handle_oom(FileCopier::init(
+                        let mut file_copier = FileCopier::init(
                             dir.fd(),
                             OSPath::from_parts(&[cache_dir_path, &subpath]),
                             dest_subpath,
                             &[],
-                        ));
+                        );
                         let Err(err) = file_copier.copy() else {
                             break 'backend Ok(());
                         };
@@ -1958,12 +1953,13 @@ impl<'a> Installer<'a> {
         // A relative symlink is resolved from its real location, so `dest` needs its real path when
         // `node_modules` or the workspace's directory is itself a symlink.
         let is_linked = resolve_linked_node_modules(&mut dest);
-        let linked_member = if !is_linked && pkg_res.tag == ResolutionTag::Workspace {
-            let path = lockfile.str(pkg_res.workspace());
-            lockfile.linked_members.get(path)
-        } else {
-            None
-        };
+        let linked_member =
+            if !is_linked && let ResolutionKind::Workspace(workspace) = pkg_res.kind() {
+                let path = lockfile.str(workspace);
+                lockfile.linked_members.get(path)
+            } else {
+                None
+            };
         if cfg!(not(windows))
             && let Some(member) = linked_member
         {
@@ -2038,18 +2034,24 @@ impl<'a> Installer<'a> {
 
             let dep_pkg_id = self.store.ids(dep.entry_id).pkg_id;
             let dep_res = &pkg_resolutions[dep_pkg_id as usize];
-            let folder_is_inside_this_package = dep_res.tag == ResolutionTag::Folder
-                && super::folder_is_inside_package(lockfile, pkg_id, dep_pkg_id);
+            let folder_inside_this_package = match dep_res.kind() {
+                ResolutionKind::Folder(folder)
+                    if super::folder_is_inside_package(lockfile, pkg_id, dep_pkg_id) =>
+                {
+                    Some(folder)
+                }
+                _ => None,
+            };
             let dep_is_nested_folder =
                 self.store.entries.items_nested_folder()[dep.entry_id.get() as usize];
             // `build_store` only binds a nested folder to the packages containing it.
-            debug_assert!(folder_is_inside_this_package || !dep_is_nested_folder);
+            debug_assert!(folder_inside_this_package.is_some() || !dep_is_nested_folder);
 
-            let dep_store_path = if folder_is_inside_this_package {
+            let dep_store_path = if let Some(folder) = folder_inside_this_package {
                 let Some(package_dir_name) = entry_node_modules_name else {
                     continue;
                 };
-                let folder = dep_res.folder().slice(string_buf);
+                let folder = folder.slice(string_buf);
                 let Some(path) = self.nested_folder_path(entry_id, package_dir_name, folder)?
                 else {
                     continue;
@@ -2082,8 +2084,8 @@ impl<'a> Installer<'a> {
         }
 
         // See `Lockfile::bundled_by_folder`.
-        if pkg_res.tag == ResolutionTag::Folder {
-            let folder = pkg_res.folder().slice(string_buf);
+        if let ResolutionKind::Folder(folder) = pkg_res.kind() {
+            let folder = folder.slice(string_buf);
             for bundled in lockfile.bundled_by_folder(folder) {
                 let dep_name = bundled.name.slice(string_buf);
                 let Ok(shipped) = build_abs_path(|path| {
@@ -2591,10 +2593,10 @@ impl<'a> Installer<'a> {
 
     fn append_store_node_modules_path(&self, buf: &mut Path, entry_id: StoreEntryId) {
         let pkg_res = self.resolution(entry_id);
-        match pkg_res.tag {
-            ResolutionTag::Root => {}
-            ResolutionTag::Workspace => {
-                append_workspace_path(buf, self.lockfile().str(pkg_res.workspace()));
+        match pkg_res.kind() {
+            ResolutionKind::Root => {}
+            ResolutionKind::Workspace(workspace) => {
+                append_workspace_path(buf, self.lockfile().str(workspace));
             }
             _ => self.append_local_store_entry_path(buf, entry_id),
         }
@@ -2679,12 +2681,12 @@ impl<'a> Installer<'a> {
 
     fn append_store_path(&self, buf: &mut Path, entry_id: StoreEntryId) {
         let pkg_res = self.resolution(entry_id);
-        match pkg_res.tag {
-            ResolutionTag::Workspace => {
-                append_workspace_path(buf, self.lockfile().str(pkg_res.workspace()));
+        match pkg_res.kind() {
+            ResolutionKind::Workspace(workspace) => {
+                append_workspace_path(buf, self.lockfile().str(workspace));
             }
-            ResolutionTag::Symlink => {
-                let target = self.lockfile().str(pkg_res.symlink());
+            ResolutionKind::Symlink(symlink) => {
+                let target = self.lockfile().str(symlink);
                 let base: &[u8] = if crate::dependency::is_link_path(target) {
                     bun_fs::FileSystem::get().top_level_dir()
                 } else {

@@ -1,9 +1,7 @@
 // `#[thread_local]` for the per-node-allocation hot-path TLS
-// (`DATA_STORE_OVERRIDE`, `Expr/Stmt::data::Store::{INSTANCE,
-// MEMORY_ALLOCATOR}`, `store_ast_alloc_heap::ARENA`): bare
+// (`NODE_ARENA`, `DATA_STORE_OVERRIDE`, `Expr/Stmt::data::Store::INSTANCE`): bare
 // `__thread` slot, vs the `thread_local!`
-// macro's `LocalKey` wrapper. All are `Cell<*mut _>` (no
-// destructor, const init).
+// macro's `LocalKey` wrapper. No destructor, const init.
 #![feature(thread_local)]
 //! A [`Source`] borrows for `'a`. A diagnostic owns its bytes, so a [`Log`] may outlive the `Source`.
 
@@ -600,16 +598,6 @@ impl Location {
         Ok(())
     }
 
-    pub(crate) fn memory_cost(&self) -> usize {
-        let mut cost: usize = 0;
-        cost += self.file.len();
-        cost += self.namespace.len();
-        if let Some(text) = &self.line_text {
-            cost += text.len();
-        }
-        cost
-    }
-
     pub fn init_or_null(_source: Option<&Source>, r: Range) -> Option<Location> {
         Self::init_or_null_impl(_source, r, None)
     }
@@ -674,8 +662,8 @@ impl Location {
                 namespace,
                 line: usize2loc(data.line_count).start,
                 column: usize2loc(data.column_count).start,
-                length: if r.len > -1 {
-                    u32::try_from(r.len).expect("int cast") as usize
+                length: if let Ok(len) = u32::try_from(r.len) {
+                    len as usize
                 } else {
                     1
                 },
@@ -707,15 +695,6 @@ impl Default for Data {
 }
 
 impl Data {
-    pub(crate) fn memory_cost(&self) -> usize {
-        let mut cost: usize = 0;
-        cost += self.text.len();
-        if let Some(loc) = &self.location {
-            cost += loc.memory_cost();
-        }
-        cost
-    }
-
     pub(crate) fn write_format<const ENABLE_ANSI_COLORS: bool>(
         &self,
         to: &mut impl fmt::Write,
@@ -958,15 +937,6 @@ impl Default for Msg {
 }
 
 impl Msg {
-    pub(crate) fn memory_cost(&self) -> usize {
-        let mut cost: usize = 0;
-        cost += self.data.memory_cost();
-        for note in self.notes.iter() {
-            cost += note.memory_cost();
-        }
-        cost
-    }
-
     // `to_js`/`from_js` live as extension-trait methods in `bun_logger_jsc`.
 
     pub fn write_format<const ENABLE_ANSI_COLORS: bool>(
@@ -1310,10 +1280,6 @@ impl Log {
             text: text.into_text(),
             location,
         }
-    }
-
-    pub fn memory_cost(&self) -> usize {
-        (self.msgs).with_taken(|msgs| msgs.iter().map(Msg::memory_cost).sum())
     }
 
     #[inline]
@@ -3033,7 +2999,7 @@ impl Drop for StoreResetGuard {
 /// no-op once the slab (or an `ASTMemoryAllocator` override) is installed,
 /// so no `Once` guard is needed (and a process-global `Once` would be wrong
 /// anyway: the backing `INSTANCE` is `#[thread_local]`).
-#[inline]
+#[inline(never)]
 pub fn initialize_store() {
     expr::data::Store::create();
     stmt::data::Store::create();

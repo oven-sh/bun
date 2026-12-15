@@ -28,9 +28,6 @@
 #[path = "CPUFeatures.rs"]
 pub mod cpu_features;
 
-#[path = "handle_oom.rs"]
-pub mod handle_oom;
-
 pub mod error;
 pub use error::{Error, Result};
 
@@ -231,15 +228,13 @@ pub mod debug {
         fn lookup_module_dl(&mut self, address: usize) -> Result<&mut Module, Error> {
             let m =
                 bun_sys::elf::find_loaded_module(address).ok_or(crate::Error::MissingDebugInfo)?;
-            if !self.address_map.contains_key(&m.base_address) {
-                let obj_di = Box::new(Module {
+            Ok(self.address_map.entry(m.base_address).or_insert_with(|| {
+                Box::new(Module {
                     base_address: m.base_address,
                     // SAFETY: an object with a frame on the stack is loaded.
                     name: unsafe { m.name() }.into(),
-                });
-                self.address_map.insert(m.base_address, obj_di);
-            }
-            Ok(self.address_map.get_mut(&m.base_address).unwrap())
+                })
+            }))
         }
 
         #[cfg(target_vendor = "apple")]
@@ -252,22 +247,20 @@ pub mod debug {
                 return Err(crate::Error::MissingDebugInfo);
             }
             let base_address = info.dli_fbase as usize;
-            if !self.address_map.contains_key(&base_address) {
+            Ok(self.address_map.entry(base_address).or_insert_with(|| {
                 let name = match info.dli_fname {
                     None => Box::default(),
                     Some(name) => name.to_cstr().to_bytes().to_vec().into_boxed_slice(),
                 };
-                self.address_map
-                    .insert(base_address, Box::new(Module { base_address, name }));
-            }
-            Ok(self.address_map.get_mut(&base_address).unwrap())
+                Box::new(Module { base_address, name })
+            }))
         }
     }
 
     impl Module {
         /// Port of `Module.getSymbolAtAddress`.
         #[cfg(windows)]
-        pub fn get_symbol_at_address(&mut self, address: usize) -> Result<SymbolInfo, Error> {
+        pub fn get_symbol_at_address(&mut self, address: usize) -> SymbolInfo {
             // Windows symbol resolution via the loaded PE's PDB
             // (`dbghelp.dll` `SymFromAddr`) is not implemented yet, so
             // every Windows backtrace currently prints bare addresses even
@@ -276,15 +269,15 @@ pub mod debug {
             // address line, but the dbghelp lookup must be implemented
             // before Windows crash reports are usable.
             let _ = (address, self.base_address);
-            Ok(SymbolInfo {
+            SymbolInfo {
                 name: b"???".to_vec().into_boxed_slice(),
                 compile_unit_name: bun_paths::basename(&self.name).to_vec().into_boxed_slice(),
                 source_location: None,
-            })
+            }
         }
         /// Port of `Module.getSymbolAtAddress`.
         #[cfg(not(windows))]
-        pub fn get_symbol_at_address(&mut self, address: usize) -> Result<SymbolInfo, Error> {
+        pub fn get_symbol_at_address(&mut self, address: usize) -> SymbolInfo {
             let _ = self.base_address;
             let mut info = DlInfo::default();
             // SAFETY: the names are copied before this returns. Nothing stops another thread's dlclose meanwhile.
@@ -292,24 +285,24 @@ pub mod debug {
             let Some(name) = info.dli_sname.filter(|_| rc != 0) else {
                 // Return a default-initialized `Symbol` (name "???") here
                 // rather than erroring, so the caller still prints the address line.
-                return Ok(SymbolInfo {
+                return SymbolInfo {
                     name: b"???".to_vec().into_boxed_slice(),
                     compile_unit_name: bun_paths::basename(&self.name).to_vec().into_boxed_slice(),
                     source_location: None,
-                });
+                };
             };
             let name = name.to_cstr().to_bytes().to_vec().into_boxed_slice();
             let file = info
                 .dli_fname
                 .map_or(&*self.name, |file| file.to_cstr().to_bytes());
             let compile_unit_name = bun_paths::basename(file).to_vec().into_boxed_slice();
-            Ok(SymbolInfo {
+            SymbolInfo {
                 name,
                 compile_unit_name,
                 // DWARF line-table lookup is not ported; dladdr does not provide
                 // file:line. `print_line_info` handles `None` by printing `???:?:?`.
                 source_location: None,
-            })
+            }
         }
     }
 
@@ -1224,7 +1217,7 @@ mod draft {
 
                     bun_removable_features::removable_body!(HotReload, Abort, {
                         IS_RELOADING_PROCESS.store(true, Ordering::Relaxed);
-                        bun_core::reload_process(false, true);
+                        bun_core::reload_process(false, bun_core::OnReloadFailure::Return);
                     });
                 }
             }
@@ -1687,7 +1680,7 @@ mod draft {
     }
 
     #[cfg(unix)]
-    fn update_posix_segfault_handler(mut act: Option<&mut libc::sigaction>) -> crate::Result<()> {
+    fn update_posix_segfault_handler(mut act: Option<&mut libc::sigaction>) {
         if let Some(act_) = act.as_deref_mut() {
             // SAFETY: single global; only mutated during signal-handler setup
             if !DID_REGISTER_SIGALTSTACK.load(Ordering::Relaxed) {
@@ -1716,7 +1709,6 @@ mod draft {
                 libc::sigaction(signal, act_ptr, core::ptr::null_mut());
             }
         }
-        Ok(())
     }
 
     // Windows VEH handle storage lives at T0 (`bun_core::WINDOWS_SEGFAULT_HANDLE`,
@@ -1735,7 +1727,7 @@ mod draft {
         act.sa_sigaction = handle_segfault_posix as *const () as usize;
         act.sa_flags = libc::SA_SIGINFO | libc::SA_RESTART | libc::SA_RESETHAND;
         sigemptyset(&mut act.sa_mask);
-        let _ = update_posix_segfault_handler(Some(&mut act));
+        update_posix_segfault_handler(Some(&mut act));
     }
 
     /// For a process whose threads may crash at the same moment, as the threads of a build do that meet the same broken
@@ -1746,7 +1738,7 @@ mod draft {
         if Environment::ENABLE_ASAN || !bun_core::CRASH_HANDLER_INSTALLED.load(Ordering::Relaxed) {
             return;
         }
-        let _ = update_posix_segfault_handler(Some(&mut repeated_crash_action()));
+        update_posix_segfault_handler(Some(&mut repeated_crash_action()));
     }
 
     #[cfg(unix)]
@@ -2106,8 +2098,7 @@ mod draft {
             let mut act: libc::sigaction = bun_core::ffi::zeroed();
             act.sa_sigaction = libc::SIG_DFL;
             sigemptyset(&mut act.sa_mask);
-            // To avoid a double-panic, do nothing if an error happens here.
-            let _ = update_posix_segfault_handler(Some(&mut act));
+            update_posix_segfault_handler(Some(&mut act));
         }
     }
 
@@ -3395,13 +3386,7 @@ mod draft {
             Err(e) => return Err(e),
         };
 
-        let symbol_info = match module.get_symbol_at_address(address) {
-            Ok(s) => s,
-            Err(crate::Error::MissingDebugInfo) => {
-                return Ok(None);
-            }
-            Err(e) => return Err(e),
-        };
+        let symbol_info = module.get_symbol_at_address(address);
 
         Ok(Some(SourceAtAddress {
             source_location: symbol_info.source_location,
@@ -3427,17 +3412,12 @@ mod draft {
         let base_path: &[u8] = &base_path;
         {
             if let Some(sl) = source_location {
-                if sl.file_name.starts_with(base_path) {
+                if let Some(rest) = sl.file_name.strip_prefix(base_path) {
                     tty_config.set_color(out_stream, Color::Dim)?;
                     out_stream.write_all(base_path)?;
                     tty_config.set_color(out_stream, Color::Reset)?;
                     tty_config.set_color(out_stream, Color::Bold)?;
-                    write!(
-                        out_stream,
-                        "{}",
-                        bstr::BStr::new(&sl.file_name[base_path.len()..])
-                    )
-                    .map_err(fmt_err)?;
+                    write!(out_stream, "{}", bstr::BStr::new(rest)).map_err(fmt_err)?;
                 } else {
                     tty_config.set_color(out_stream, Color::Bold)?;
                     write!(out_stream, "{}", bstr::BStr::new(&sl.file_name)).map_err(fmt_err)?;

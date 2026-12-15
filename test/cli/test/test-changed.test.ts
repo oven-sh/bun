@@ -7,11 +7,14 @@ import {
   isASAN,
   isLinux,
   isWindows,
+  pathWithGit,
   tempDir,
+  testsAtOnce,
   tmpdirSync,
   untilEveryThreadIs,
 } from "harness";
 import { appendFileSync, writeFileSync } from "node:fs";
+import { availableParallelism } from "node:os";
 import { basename, join } from "node:path";
 
 // Each case spawns a full `bun test` process; give the concurrent group
@@ -31,6 +34,7 @@ const emptyGitConfig = join(tmpdirSync(), "empty.gitconfig");
 writeFileSync(emptyGitConfig, "");
 const gitEnv = {
   ...bunEnv,
+  PATH: pathWithGit(),
   GIT_CONFIG_NOSYSTEM: "1",
   GIT_CONFIG_GLOBAL: emptyGitConfig,
   GIT_AUTHOR_NAME: "Test",
@@ -49,9 +53,6 @@ function git(cwd: string, ...args: string[]) {
 
 function initRepo(cwd: string) {
   git(cwd, "init", "-q");
-  git(cwd, "config", "user.name", "Test");
-  git(cwd, "config", "user.email", "test@example.com");
-  git(cwd, "config", "commit.gpgsign", "false");
   git(cwd, "add", "-A");
   git(cwd, "commit", "-q", "-m", "initial");
 }
@@ -81,6 +82,9 @@ function ranFiles(stderr: string, names: string[]): string[] {
 // The --watch test at the end is the slow one; everything else is independent
 // git repos so run them concurrently.
 describe.concurrent("bun test --changed", () => {
+  // On Windows the time goes into starting processes, so more tests at once end no sooner, and each takes longer.
+  if (isWindows) testsAtOnce(2 * availableParallelism());
+
   const fixture = {
     "package.json": JSON.stringify({ name: "changed-test", type: "module" }),
     // a.test.ts -> util.ts -> helper.ts (transitive, two levels)

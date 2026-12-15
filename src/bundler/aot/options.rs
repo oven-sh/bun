@@ -4,7 +4,7 @@ use bun_aot::diagnostic_codes::Code;
 use bun_aot::diagnostics::log_diagnostic;
 use bun_aot::engine::{ExecutableIdentity, TargetImageForm};
 use bun_aot::options::{
-    Externals, LoadOptions, Options, PathFilter, PathOptions, RemovableOptions,
+    Externals, LoadOptions, Options, PathFilter, PathOptions, RemovableOptions, TestRunOptions,
 };
 use bun_ast::{Loader, Loc, Log};
 use bun_core::strings;
@@ -87,7 +87,7 @@ fn report_unsupported_options(options: &BundleOptions<'_>, log: &Log) -> bool {
     // Every field is named: a new bundler option must not compile until it is classified here.
     let BundleOptions {
         banner, footer, output_format, target, bytecode, transform_only,
-        server_components, allow_unresolved, macro_remap, inject, framework, dev_server,
+        server_components, allow_unresolved, macro_remap, inject, framework, has_dev_server,
         hot_module_reloading, ignore_module_resolution_errors, disable_transpilation, repl_mode,
         react_compiler_parse_test_pragmas,
         loaders: _, jsx: _, react_compiler: _, react_compiler_filter: _, root_dir: _, preserve_symlinks: _,
@@ -106,7 +106,7 @@ fn report_unsupported_options(options: &BundleOptions<'_>, log: &Log) -> bool {
         origin: _, output_dir: _, preserve_extensions: _,
         entry_points: _, import_path_format: _, defines_loaded: _, mark_builtins_as_external: _,
         polyfill_node_globals: _, load_tsconfig_json: _, load_package_json: _, conditions: _,
-        extra_cjs_extensions: _, global_cache: _, install_preference: _, install: _,
+        extra_cjs_extensions: _, global_cache: _, install_preference: _,
         inline_entrypoint_import_meta_main: _, type_check: _,
         deprecated_namespace_object_setters: _, bytecode_depth: _, optimize_bytecode: _,
         bytecode_order: _, compile_target_builtins: _, metafile: _, metafile_json_path: _,
@@ -115,7 +115,7 @@ fn report_unsupported_options(options: &BundleOptions<'_>, log: &Log) -> bool {
         test_file_imports_vitest: _, own_test_globals: _, code_coverage: _, defers_requires: _, debugger: _,
     } = options;
 
-    let is_development_server = framework.is_some() || !dev_server.is_null() || *hot_module_reloading;
+    let is_development_server = framework.is_some() || *has_dev_server || *hot_module_reloading;
     let is_other_command = *ignore_module_resolution_errors || *disable_transpilation || *repl_mode;
     let unsupported = [
         has_code(banner).then_some("--banner with code"),
@@ -287,10 +287,11 @@ fn load_options(input: &OptionsInput<'_, '_, '_>) -> LoadOptions {
         in_memory_file_keys: in_memory_file_keys(input),
         entry_texts: Vec::new(),
         omits_builtin_modules: input.aot.omits_builtin_modules,
-        runs_tests: input.aot.runs_tests,
-        has_globals_of_vitest: input.aot.has_globals_of_vitest,
-        // Nobody reads the test files ahead of the build, so any of them may import it. A file that they share asks as it loads.
-        entry_point_imports_vitest: input.aot.runs_tests,
+        test_run: input.aot.runs_tests.then_some(TestRunOptions {
+            has_globals_of_vitest: input.aot.has_globals_of_vitest,
+            // Nobody reads the test files ahead of the build, so any of them may import it. A file that they share asks as it loads.
+            entry_point_imports_vitest: true,
+        }),
         replaced_builtins: sorted_unique(input.aot.replaced_by_tests.builtins.iter().copied()),
         test_files: follow_links(input, input.aot.replaced_by_tests.test_files.clone()),
         paths_of_preloads: paths_of_preloads(input),
@@ -676,7 +677,7 @@ pub fn expand_entry_points<T: AsRef<[u8]>>(
         for file in files {
             let path = absolute_path(working_directory, &file);
             if !absolute_paths.contains(&path) {
-                bun_core::handle_oom(absolute_paths.insert(&path));
+                absolute_paths.insert(&path);
                 expanded.push(file);
             }
         }
@@ -691,14 +692,14 @@ fn is_entry_pattern(file_map: Option<&FileMap>, entry: &[u8], absolute_entry: &[
 }
 
 fn glob_matches(pattern: &[u8], working_directory: &[u8]) -> Option<Vec<Vec<u8>>> {
-    let Ok(Ok(mut walker)) = BunGlobWalker::init_with_cwd(
+    let Ok(mut walker) = BunGlobWalker::init_with_cwd(
         pattern,
         working_directory,
-        false,
-        false,
-        true,
-        false,
-        true,
+        walk::Options {
+            follow_symlinks: true,
+            only_files: true,
+            ..Default::default()
+        },
         None,
     ) else {
         return None;

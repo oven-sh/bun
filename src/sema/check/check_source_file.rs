@@ -84,7 +84,7 @@ impl<'s> Checker<'_, 's> {
 
         self.order_dependent.clear();
         self.unions_awaited.clear();
-        self.cycles_met.clear();
+        self.encounters.clear();
         self.clones_created.clear();
         self.exporting_modules_built = None;
         self.nodes_deferred_in_earlier_files.clear();
@@ -236,7 +236,7 @@ impl<'s> Checker<'_, 's> {
         self.check_names_resolved_on_demand(never_checked);
         if self.never_checked.borrow().len() != never_checked {
             // The check of an earlier file that refers to this one may still resolve what's left.
-            (self.task).wait_for_earlier_files(self.files().module(file).is_closed);
+            (self.task).wait_for_earlier_files(self.files().module(file).is_closed());
         }
     }
 
@@ -502,7 +502,7 @@ impl<'s> Checker<'_, 's> {
 
     /// `checkConstructorDeclaredProperties`
     fn check_constructor_declared_properties(&mut self, file: FileId, class: ClassId) {
-        if !self.hir(file).is_js {
+        if !self.hir(file).is_js() {
             return;
         }
         let class_type = self.declared_type(self.class_sym(file, class));
@@ -608,7 +608,16 @@ impl<'s> Checker<'_, 's> {
             };
             // A distributed type parameter has the symbol of the type parameter.
             let t = self.types().non_distributed(t);
-            if (type_params.iter().skip(index)).any(|p| self.type_param(file, p) == t) {
+            let Some(referenced) = type_params.iter().find(|&p| self.type_param(file, p) == t)
+            else {
+                continue;
+            };
+            // Type parameters with the same name share a symbol.
+            let symbols = &self.bound(file).type_param_symbol;
+            let symbol = symbols[referenced.idx()];
+            if (type_params.iter().skip(index))
+                .any(|p| p == referenced || symbol.is_some() && symbols[p.idx()] == symbol)
+            {
                 self.error(file, node, 2744, &[]);
             }
         }
@@ -779,7 +788,7 @@ impl<'s> Checker<'_, 's> {
 
     /// `shouldCheckErasableSyntax`
     fn should_check_erasable_syntax(&self, file: FileId) -> bool {
-        self.module_options(file).erasable_syntax_only && !self.hir(file).is_js
+        self.module_options(file).erasable_syntax_only && !self.hir(file).is_js()
     }
 
     /// From `checkAssertion`, for `<T>operand`: reports 7059 in a `.mts` or `.cts` file, and 1294 from the `<` up to
@@ -1053,8 +1062,11 @@ impl<'s> Checker<'_, 's> {
             return;
         }
         let type_of_name = self.check_binding_name(file, decl.pat, false);
-        // "Don't validate for-in initializer as it is already an error"
-        if is_in_for_in {
+        // "Don't validate for-in initializer as it is already an error". A later declaration of a name is validated.
+        if is_in_for_in
+            && (!matches!(hir[decl.pat].kind, PatKind::Ident(_))
+                || self.value_declaration_of_variable_name(file, decl.pat) == (file, decl.pat))
+        {
             self.leave_unvisited(file, decl.init);
             return;
         }
@@ -1097,8 +1109,10 @@ impl<'s> Checker<'_, 's> {
             let node = self.hir(file).node(class);
             self.check_object_type_for_duplicate_declarations(file, node, decl.members, true);
             self.check_type_nodes(file, decl.extends_args);
-            // `getBaseConstructorTypeOfClass` checks it.
-            if !self.is_in_flight(Query::BaseConstructor(sym)) {
+            // `getBaseConstructorTypeOfClass` checks it, if this is the first of the classes that share the symbol.
+            if self.extending_declaration(sym) != Some((file, class)) {
+                self.leave_unvisited(file, decl.extends);
+            } else if !self.is_in_flight(Query::BaseConstructor(sym)) {
                 self.check_expression(file, decl.extends);
             }
             self.check_type_arguments_of_base(file, class, sym);
@@ -1559,7 +1573,7 @@ impl<'s> Checker<'_, 's> {
             } => {}
             // `checkJSDocType`: `checkJSDocTypeIsInJsFile`
             TypeNodeKind::JSDoc { ty, .. } => {
-                if !hir.is_js {
+                if !hir.is_js() {
                     self.report_jsdoc_type(file, node, DiagnosticClass::TypeScriptGrammar);
                 }
                 self.check_type_node(file, ty);
@@ -1571,7 +1585,7 @@ impl<'s> Checker<'_, 's> {
                     self.check_type_node(file, elem.ty);
                     // `getTypeFromNamedTupleTypeNode`
                     if !elem.name.is_none() {
-                        let element = match elem.has_dots {
+                        let element = match elem.has_dots() {
                             true => rest_element_type_node(hir, elem),
                             false => None,
                         };
@@ -1698,6 +1712,14 @@ impl<'s> Checker<'_, 's> {
         }
         if !hir.stmt_modifiers(s).is_empty() {
             self.check_grammar_modifiers_of_statement(file, s);
+            // `checkDecorators`: a class is the only statement that can be decorated.
+            for modifier in hir.modifier_list(hir.stmt_modifiers(s)) {
+                if let ModifierKind::Decorator(e) = modifier.kind
+                    && !matches!(hir[s].kind, StmtKind::Class(_))
+                {
+                    self.never_check(file, self.start_of(file, e), self.end_of_expr(file, e));
+                }
+            }
         }
         match hir[s].kind {
             StmtKind::Expr(e) | StmtKind::Directive { expr: e, .. } => {

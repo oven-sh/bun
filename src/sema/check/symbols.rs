@@ -9,18 +9,29 @@ use super::shape::{SpreadSymbolOptions, assignment_declaration};
 use super::*;
 use crate::bind::{Decl, FnOwner, Parent, PatParent, ScopeId, UNREACHABLE};
 use crate::check::services::SignatureKind;
-use crate::program::{EntityNameLookup, TransientKind, alias_like_expression};
+use crate::program::{EntityNameLookup, ExcludedMeanings, TransientKind, alias_like_expression};
 use smallvec::SmallVec;
 use std::rc::Rc;
 
 /// `WideningContext`
 pub(super) struct WideningContext<'p> {
-    parent: Option<usize>,
-    property_name: Atom,
-    siblings: Option<Rc<[TypeId]>>,
+    of: Widened,
     resolved_properties: Option<Rc<[&'p Prop<'p>]>>,
     child_contexts: FxHashMap<Atom, usize>,
     widened_types: FxHashMap<TypeId, TypeId>,
+}
+
+/// What a `WideningContext` is the context of.
+enum Widened {
+    Union {
+        siblings: Rc<[TypeId]>,
+    },
+    Property {
+        parent: usize,
+        name: Atom,
+        /// Filled by `get_siblings_of_context`.
+        siblings: Option<Rc<[TypeId]>>,
+    },
 }
 
 /// The result of `checkAndAggregateReturnExpressionTypes`.
@@ -486,11 +497,11 @@ impl<'p, 's> Checker<'p, 's> {
         // A stale entry above the alias hides it from `findResolutionCycleStartIndex`, so a nested
         // call may have resolved it too.
         let is_hidden_alias = table_flags.contains(SymFlags::ALIAS)
-            && self.hir(sym.file).is_js
+            && self.hir(sym.file).is_js()
             && self.is_below_stale_resolution(self.stack.len() - 1);
         let is_alias_in_cycle = table_flags.contains(SymFlags::ALIAS)
             && self.frames.last().is_some_and(|frame| frame.circular)
-            && self.hir(sym.file).is_js;
+            && self.hir(sym.file).is_js();
         let left = match is_module_exports {
             true => self.leave_without_pop(sym),
             false => self.leave(Query::Symbol(sym)),
@@ -605,7 +616,7 @@ impl<'p, 's> Checker<'p, 's> {
                 // As above. In JavaScript only if a nested call has assigned another type.
                 if table_flags.contains(SymFlags::ALIAS)
                     && ty != TypeId::UNRESOLVED
-                    && (!self.hir(sym.file).is_js
+                    && (!self.hir(sym.file).is_js()
                         || (self.p.symbol_types.get(&self.task, &sym))
                             .is_some_and(|assigned| assigned != ty))
                     && let Some(stored) = self.stored_in_cycle()
@@ -629,7 +640,7 @@ impl<'p, 's> Checker<'p, 's> {
                 let assigned = self.p.symbol_types.get(&self.task, &sym);
                 if assigned.is_none()
                     && table_flags.contains(SymFlags::ALIAS)
-                    && self.hir(sym.file).is_js
+                    && self.hir(sym.file).is_js()
                 {
                     self.provisional_aliases.insert(sym);
                 }
@@ -743,7 +754,7 @@ impl<'p, 's> Checker<'p, 's> {
         stored: Stored,
         serial: u64,
     ) -> TypeId {
-        if self.hir(alias.file).is_js
+        if self.hir(alias.file).is_js()
             && let Some(assigned) = self.p.symbol_types.get(&self.task, &alias)
             && assigned != ty
         {
@@ -1605,7 +1616,9 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `getSymbolFlagsEx(symbol, true /*excludeTypeOnlyMeanings*/, false /*excludeLocalMeanings*/)`
     pub(super) fn get_symbol_flags_ex(&mut self, symbol: Sym) -> SymFlags {
-        let table_flags = self.files().symbol_flags_ex(symbol, true, false);
+        let table_flags = self
+            .files()
+            .symbol_flags_ex(symbol, ExcludedMeanings::TypeOnly);
         self.symbol_flags_by_types(symbol, table_flags, true)
     }
 
@@ -2491,7 +2504,8 @@ impl<'p, 's> Checker<'p, 's> {
                 return;
             }
         }
-        if !self.report_errors_from_widening(ty) || self.hir(file).is_js && !self.is_check_js(file)
+        if !self.report_errors_from_widening(ty)
+            || self.hir(file).is_js() && !self.is_check_js(file)
         {
             return;
         }
@@ -2529,7 +2543,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// whose type resolves to `ty`: 7005, 7006 7019 7051, 7031.
     pub(super) fn report_implicit_any_of_name(&mut self, file: FileId, pat: PatId, ty: TypeId) {
         let (hir, bound) = (self.hir(file), self.bound(file));
-        if !self.module_options(file).no_implicit_any || hir.is_js && !self.is_check_js(file) {
+        if !self.module_options(file).no_implicit_any || hir.is_js() && !self.is_check_js(file) {
             return;
         }
         if let PatParent::Param(root) = root_declaration(bound, pat)
@@ -2539,7 +2553,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
         // `getTypeOfVariableOrParameterOrPropertyWorker` leaves this to `assignParameterType`.
         #[cfg(feature = "baselines")]
-        if self.questions.have_begun && self.is_unassigned_parameter_request(file, pat) {
+        if self.questions.have_begun() && self.is_unassigned_parameter_request(file, pat) {
             return;
         }
         let start = hir[pat].pos;
@@ -2625,6 +2639,7 @@ impl<'p, 's> Checker<'p, 's> {
             } => true,
             TypeData::Synth(shape) => match shape.literal {
                 Literalness::Literal => true,
+                Literalness::Partial => shape.created_from.is_none(),
                 // `createJsxAttributesTypeFromAttributesProperty`: an element's attributes go
                 // through `getSpreadType`, with or without a spread attribute.
                 Literalness::JsxAttributes => shape.props.is_empty(),
@@ -2682,7 +2697,8 @@ impl<'p, 's> Checker<'p, 's> {
         let result = match self.data(ty) {
             TypeData::Union(types) => {
                 let union_context = context.unwrap_or_else(|| {
-                    self.new_widening_context(None, Atom::NONE, Some(Rc::from(&types[..])))
+                    let siblings = Rc::from(&types[..]);
+                    self.new_widening_context(Widened::Union { siblings })
                 });
                 let each_by_itself =
                     context.is_none() && self.are_widened_each_by_itself(types, union_context);
@@ -2796,16 +2812,9 @@ impl<'p, 's> Checker<'p, 's> {
         (widened[..] != *types).then_some(widened)
     }
 
-    fn new_widening_context(
-        &mut self,
-        parent: Option<usize>,
-        property_name: Atom,
-        siblings: Option<Rc<[TypeId]>>,
-    ) -> usize {
+    fn new_widening_context(&mut self, of: Widened) -> usize {
         self.widening_contexts.push(WideningContext {
-            parent,
-            property_name,
-            siblings,
+            of,
             resolved_properties: None,
             child_contexts: FxHashMap::default(),
             widened_types: FxHashMap::default(),
@@ -2862,7 +2871,7 @@ impl<'p, 's> Checker<'p, 's> {
         // The own properties are widened before `getPropertiesOfContext` resolves those of the
         // siblings.
         if let Some(context) = context
-            && self.widening_contexts[context].siblings.is_none()
+            && let Widened::Property { siblings: None, .. } = self.widening_contexts[context].of
             && let Some(members) = self.members(ty)
         {
             let mapper = match self.data(ty) {
@@ -2918,7 +2927,7 @@ impl<'p, 's> Checker<'p, 's> {
                 }),
                 TypeData::Synth(shape) => {
                     let mut shape = shape.to_shape(self.arena);
-                    (shape.literal, shape.is_regular) = shape.literal.widened();
+                    (shape.literal, shape.is_regular) = (shape.literal.widened(), false);
                     shape.contains_widening_type = false;
                     for prop in &mut shape.props {
                         prop.flags.remove(PropFlags::REGULAR);
@@ -2985,11 +2994,11 @@ impl<'p, 's> Checker<'p, 's> {
             shape.has_no_instantiable_symbol = widened.has_no_instantiable_symbol();
             shape.pattern_at = widened.pattern_at();
             shape.default_of = widened.default_of();
-            (shape.literal, shape.is_regular) = widened.literal.widened();
+            shape.literal = widened.literal.widened();
         }
         shape.is_js_literal = self.has_js_literal_flag(ty);
         let result = self.synth(shape);
-        if self.widening_contexts[context].parent.is_some() {
+        if let Widened::Property { .. } = self.widening_contexts[context].of {
             self.widening_contexts[context]
                 .widened_types
                 .insert(ty, result);
@@ -3043,7 +3052,11 @@ impl<'p, 's> Checker<'p, 's> {
         {
             return cached;
         }
-        let result = self.new_widening_context(Some(context), property_name, None);
+        let result = self.new_widening_context(Widened::Property {
+            parent: context,
+            name: property_name,
+            siblings: None,
+        });
         self.widening_contexts[context]
             .child_contexts
             .insert(property_name, result);
@@ -3058,9 +3071,7 @@ impl<'p, 's> Checker<'p, 's> {
         let mut names: Vec<&'p Prop<'p>> = Vec::new();
         let mut name_indexes: FxHashMap<Atom, usize> = FxHashMap::default();
         for &t in self.get_siblings_of_context(context).iter() {
-            if !self.is_closed_object_literal_type(t)
-                && !matches!(self.data(t), TypeData::Synth(shape) if shape.literal == Literalness::Partial)
-            {
+            if !self.is_closed_object_literal_type(t) {
                 continue;
             }
             let Some(members) = self.members(t) else {
@@ -3081,26 +3092,33 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `getSiblingsOfContext`
     fn get_siblings_of_context(&mut self, context: usize) -> Rc<[TypeId]> {
-        let WideningContext {
-            parent,
-            property_name,
-            ref siblings,
-            ..
-        } = self.widening_contexts[context];
-        let (None, Some(parent)) = (siblings, parent) else {
-            return siblings.clone().unwrap_or_default();
+        let (parent, name) = match self.widening_contexts[context].of {
+            Widened::Union { ref siblings }
+            | Widened::Property {
+                siblings: Some(ref siblings),
+                ..
+            } => return Rc::clone(siblings),
+            Widened::Property {
+                parent,
+                name,
+                siblings: None,
+            } => (parent, name),
         };
         let mut siblings: Vec<TypeId> = Vec::new();
         for &t in self.get_siblings_of_context(parent).iter() {
             if self.is_object_literal_type(t)
-                && let Some((prop, mapper)) = self.prop_ref(t, property_name)
+                && let Some((prop, mapper)) = self.prop_ref(t, name)
             {
                 let prop_type = self.type_of_prop(prop, mapper);
                 siblings.extend_from_slice(self.parts(prop_type));
             }
         }
         let siblings: Rc<[TypeId]> = siblings.into();
-        self.widening_contexts[context].siblings = Some(Rc::clone(&siblings));
+        self.widening_contexts[context].of = Widened::Property {
+            parent,
+            name,
+            siblings: Some(Rc::clone(&siblings)),
+        };
         siblings
     }
 
@@ -3798,7 +3816,7 @@ impl<'p, 's> Checker<'p, 's> {
         file: FileId,
         widened: TypeId,
     ) -> Option<TypeId> {
-        if !self.hir(file).is_js {
+        if !self.hir(file).is_js() {
             self.implicit_any_in_non_strict_file(file, widened)
         } else if self.is_empty_literal_type(widened) {
             Some(TypeId::ANY)
@@ -3811,7 +3829,7 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// Without `strictNullChecks`, `getWidenedType` turns `null` and `undefined` into `any`, and `[]` into `any[]`.
     fn implicit_any_in_non_strict_file(&mut self, file: FileId, widened: TypeId) -> Option<TypeId> {
-        if self.hir(file).is_js || !self.is_non_strict_file_in_strict_program(file) {
+        if self.hir(file).is_js() || !self.is_non_strict_file_in_strict_program(file) {
             None
         } else if matches!(widened, TypeId::NULL | TypeId::UNDEFINED) {
             Some(TypeId::ANY)
@@ -5389,7 +5407,7 @@ impl<'p, 's> Checker<'p, 's> {
         self.get_accessor_of_kind(declarations, expected)
     }
 
-    fn declaration_of_accessor(&self, file: FileId, func: FnId) -> Option<Decl> {
+    pub(super) fn declaration_of_accessor(&self, file: FileId, func: FnId) -> Option<Decl> {
         let bound = self.bound(file);
         match bound.fns[func.idx()].owner {
             FnOwner::Member(m) => Some(Decl::Member(m)),
@@ -5498,7 +5516,7 @@ impl<'p, 's> Checker<'p, 's> {
         let closed_a_cycle = closed_a_cycle.map(|frame| frame.serial);
         let left = self.leave(Query::Return(file, func));
         if let Some(serial) = closed_a_cycle
-            && self.hir(file).is_js
+            && self.hir(file).is_js()
         {
             self.keep_types_found_in_cycle(file, func, ty, serial, left.is_err());
         }
@@ -6317,8 +6335,12 @@ impl<'p, 's> Checker<'p, 's> {
         }
         self.task.commit_only_between_files();
         let visited = self.task.file;
+        // Only the first of the files that await it can get the error.
+        if !self.discard_if_ahead() {
+            self.p.files_that_share_errors.lock().extend(visited);
+        }
         self.task.discard_unless_first(|| {
-            visited.is_some_and(|file| self.files().module(file).is_closed)
+            visited.is_some_and(|file| self.files().module(file).is_closed())
                 && (!reports && self.stack.iter().all(|q| q.syntax() == visited)
                     || self.are_reachable_only_by_importers(&[Query::Shape(ty)]))
         });
@@ -7203,7 +7225,7 @@ impl<'p, 's> Checker<'p, 's> {
         if files.options.lib_replacement {
             return false;
         }
-        let is_lib = |file: FileId| files.module(file).is_lib;
+        let is_lib = |file: FileId| files.module(file).is_lib();
         let (Some(iterable), Some(interface)) = (
             files.global_type_of_arity(known::Iterable, 3),
             files.global_type_of_arity(name, arity),

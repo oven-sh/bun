@@ -45,3 +45,28 @@ test.each([
   const passed = { stdout: name + "\n", stderr: "", exitCode: 0 };
   expect({ parallel, preempted }).toEqual({ parallel: passed, preempted: passed });
 });
+
+async function compile(name: string, text: string) {
+  const source = join(String(dir), name);
+  await Bun.write(source, text);
+  expect(await run({}, bunExe(), "compile", source, "--outfile", source + ".exe")).toMatchObject({ exitCode: 0 });
+  return source + ".exe";
+}
+
+test("a loop over a shared list stores to a field that a class without instances has too", async () => {
+  const program = await compile(
+    "unused-class.ts",
+    `interface Counter { n: number }
+    class Reads implements Counter { n = 0; }
+    class Unused implements Counter { n = 0; }
+    class Writes implements Counter { n = 0; }
+    const data = [1, 2, 3];
+    function tally(counter: Counter) {
+      for (let i = 0; i < data.length; i++) if (data[i] === 2) counter.n++;
+      return counter.n;
+    }
+    new Thread(() => void data.push(4)).join();
+    console.log(tally(new Reads()), tally(new Writes()), tally((globalThis as any).counter ?? new Reads()));`,
+  );
+  expect(await run({}, program)).toEqual({ stdout: "1 1 1\n", stderr: "", exitCode: 0 });
+}, 120_000);

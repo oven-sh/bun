@@ -94,6 +94,24 @@ describe.skipIf(!isLinux || process.arch !== "x64" || isASAN || isDebug)("reside
 
     testLimits(() => [executable()], { "has done nothing": 520, "has worked": 750 });
   });
+
+  describe("the table of lookups of a compiled thread", () => {
+    let dir: ReturnType<typeof tempDir>;
+    const executable = () => join(String(dir), "lookups");
+
+    beforeAll(async () => {
+      dir = tempDir("threads-footprint-lookups", {});
+      const source = join(import.meta.dir, "footprint-lookups-fixture.js");
+      expect(await run(bunExe(), "compile", source, "--outfile", executable())).toMatchObject({ exitCode: 0 });
+    }, 120_000);
+
+    afterAll(() => dir[Symbol.dispose]());
+
+    test.concurrent.each([
+      ["does not grow for rare conflicts", "busy", 2800],
+      ["is given back when the thread is idle", "idle", 1800],
+    ])("%s", async (_, mode, limit) => expect(await run(executable(), mode, String(limit))).toEqual(ok), 60_000);
+  });
 });
 
 test.concurrent.skipIf(!isLinux)("the stacks of many threads are released under a seccomp filter", async () => {

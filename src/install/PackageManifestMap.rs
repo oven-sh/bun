@@ -32,6 +32,7 @@ pub enum Value {
 pub struct ReadAhead {
     cache_directory: Fd,
     files: Vec<CacheFile>,
+    /// Only hands out each index once. `CacheFile::content` publishes what was read.
     next: AtomicUsize,
 }
 

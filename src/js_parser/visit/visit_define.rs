@@ -205,6 +205,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // No minified name may capture it. Otherwise, reserving the name would rename the variable that it reaches.
         if self.options.features.minify_identifiers {
             self.module_scope_mut().generated.push(global);
+            if let Some(&member) = self.module_scope().members.get(name) {
+                self.symbols[member.ref_.inner_index() as usize].set_hides_defined_path(true);
+            }
         }
         self.record_usage(global);
         let id = E::Identifier::init(global).with_can_be_removed_if_unused(true);

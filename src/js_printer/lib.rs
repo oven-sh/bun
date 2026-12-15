@@ -7887,12 +7887,16 @@ pub fn print_ast<'a>(
                 .filter(|part| part.tag != js_ast::PartTag::Runtime)
                 .flat_map(|part| part.stmts.iter())
                 .any(|stmt| matches!(stmt.data, js_ast::StmtData::SImport(_)));
-        let globals = (module_scope.members.values()).filter(|_| !is_module);
+        let is_global = |symbol: &js_ast::Symbol| !is_module && !symbol.hides_defined_path();
+        let globals: Vec<Ref> = (module_scope.members.values())
+            .map(|member| member.ref_)
+            .filter(|&ref_| symbols.get_const(ref_).is_some_and(is_global))
+            .collect();
 
         // Pinned before the reserved names are computed so no slot takes one of these names.
         let dont_break_the_code = [tree.module_ref, tree.exports_ref, tree.require_ref]
             .into_iter()
-            .chain(globals.map(|member| member.ref_))
+            .chain(globals)
             .chain(tree.named_exports.values().iter().map(|export| export.ref_));
         for mut ref_ in dont_break_the_code {
             // `export var t; var t` exports a linked ref, and the renamer names the symbol it links to.

@@ -149,6 +149,9 @@ bitflags::bitflags! {
 
         /// The `a` of `a = () => {}` or `a = class {}`. Only set for `--keep-names`.
         const NAMES_ITS_VALUE = 1 << 13;
+
+        /// A top-level `process` in a file that uses the define value "process.env". It is minified out of the way.
+        const HIDES_DEFINED_PATH = 1 << 14;
     }
 }
 
@@ -182,6 +185,7 @@ symbol_flag_accessors! {
     is_default_export_name, set_is_default_export_name => IS_DEFAULT_EXPORT_NAME;
     calls_are_kept, set_calls_are_kept => CALLS_ARE_KEPT;
     names_its_value, set_names_its_value => NAMES_ITS_VALUE;
+    hides_defined_path, set_hides_defined_path => HIDES_DEFINED_PATH;
 }
 
 const _: () = assert!(core::mem::size_of::<Option<bun_alloc::AstBox<G::NamespaceAlias>>>() == 8);

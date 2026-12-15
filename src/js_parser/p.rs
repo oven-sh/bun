@@ -7761,7 +7761,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // files', so they stay renameable (as in esbuild) and eval may not see
         // them. Import bindings are left out: the linker merges them into the
         // exporting file's symbol, which would pin that name in every chunk
-        // that references it. Without bundling, every name is pinned.
+        // that references it. Without bundling, names are pinned in every file.
         if self.module_scope().contains_direct_eval {
             for member in self.current_scope.members.values() {
                 let kind = self.symbols[member.ref_.inner_index() as usize].kind;
@@ -7769,8 +7769,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 if !is_import && kind != js_ast::symbol::Kind::Unbound {
                     Self::record_assignment(&mut self.symbols, member.ref_);
                 }
-                if !bundling || (exports_kind == js_ast::ExportsKind::Cjs && !is_import) {
-                    self.symbols[member.ref_.inner_index() as usize].set_must_not_be_renamed(true);
+                let symbol = &mut self.symbols[member.ref_.inner_index() as usize];
+                let is_pinned = match bundling {
+                    true => exports_kind == js_ast::ExportsKind::Cjs && !is_import,
+                    false => !symbol.hides_defined_path(),
+                };
+                if is_pinned {
+                    symbol.set_must_not_be_renamed(true);
                 }
             }
         }

@@ -2961,6 +2961,18 @@ describe("bundler", () => {
     });
   }
 
+  for (const [name, code] of Object.entries({ Script: ``, DirectEval: `eval(""); export {}` })) {
+    itBundled(`minify/DefinedPathReadsShadowedGlobalNoBundle${name}`, {
+      files: {
+        "/entry.js": `function process() {} function other() {} console.log(typeof import.meta.env, other.name); ${code}`,
+      },
+      define: { "import.meta.env": "process.env" },
+      bundling: false,
+      minifyIdentifiers: true,
+      run: { stdout: "object other" },
+    });
+  }
+
   itMinified("minify/NumberOfDefineWithNonASCIISpace", {
     files: { "/entry.js": `console.log(Number(PORT), +PORT)` },
     define: { PORT: '"80\u00a0"' },

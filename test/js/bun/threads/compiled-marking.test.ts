@@ -66,3 +66,25 @@ describe.each(["full", "eden"])("%s collections miss nothing", scope => {
     });
   });
 });
+
+describe.each(["referencesMoveBetweenThreads", "storesMeetVisits"])("%s", name => {
+  test.each([
+    ["eden", "one marker", "beside mutators=", oneMarker],
+    ["eden", "four markers", "beside markers=", fourMarkers],
+    ["full", "four markers", "beside markers=", fourMarkers],
+    ["eden", "four markers without plans", "", { ...fourMarkers, BUN_JSC_useSoloMarking: "0" }],
+  ])("in %s collections with %s", async (scope, _, company, options) => {
+    const { stdout, stderr, exitCode } = await run([executable, name], {
+      ...marking,
+      ...options,
+      BUN_JSC_useGenerationalGC: scope === "eden" ? "1" : "0",
+      BUN_JSC_verifySoloMarking: "1",
+      BUN_JSC_logGC: "1",
+    });
+    expect({ stdout, hadCompany: stderr.includes(company), exitCode }).toEqual({
+      stdout: name + "\n",
+      hadCompany: true,
+      exitCode: 0,
+    });
+  });
+});

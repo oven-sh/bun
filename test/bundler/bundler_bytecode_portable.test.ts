@@ -522,8 +522,8 @@ describe("bytecode cache portability", () => {
         "bun build --bytecode libraries.js": {
           "js": "0dfadfbf64ade596820ae6768247f9d068a6cceb198b725f8fa9ebc0afba6efc",
           "jsc": {
-            "bytes": 20932120,
-            "sha256": "d7da485b57f9abf1b1bfd40c62bb17525a93961ee90539ad7e45e15d63e4a735",
+            "bytes": 20932128,
+            "sha256": "99a76f6466b95ae0cbc9ac08d400df1e84fead422429a122bd1bab59c5242361",
           },
         },
         "bun build --bytecode lodash/lodash.js": {

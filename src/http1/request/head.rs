@@ -37,6 +37,7 @@ pub struct Request<'a> {
     pub(super) content_length: Option<u64>,
     pub(super) has_transfer_encoding: bool,
     pub(super) ends_connection: bool,
+    pub(super) asks_to_close: bool,
 }
 
 pub(super) enum Stop {
@@ -129,6 +130,7 @@ impl<'a> Request<'a> {
             content_length: None,
             has_transfer_encoding: false,
             ends_connection: false,
+            asks_to_close: false,
         };
         Ok((request, bytes.len() - rest.len()))
     }
@@ -183,6 +185,11 @@ impl<'a> Request<'a> {
     /// Its framing leaves no room for another request (RFC 9112 §6.3).
     pub fn ends_connection(&self) -> bool {
         self.ends_connection
+    }
+
+    /// Whether `Connection` holds `close`. For node:http, `Proxy-Connection` counts too.
+    pub fn asks_to_close(&self) -> bool {
+        self.asks_to_close
     }
 
     #[inline]

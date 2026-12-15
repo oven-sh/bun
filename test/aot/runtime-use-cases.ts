@@ -472,16 +472,11 @@ group("members of built-in classes", () => {
 // Each title says what was once taken for granted of the program. The compiler follows the value all the way instead: nothing blocks --trim, and neither the global object nor process nor Bun
 // counts as handed to code that nobody sees. What such a program uses is what it names.
 group("what the compiler follows, so that it is no longer so:", () => {
-  test.failing.each([
+  test.each([
     [
       "the report is open with createRequire, called at once",
       'import { createRequire } from "node:module";\nconsole.log(typeof createRequire((import.meta as any).url)("node:path").join);',
     ],
-  ])("%s (it is so again: createRequire counts as running code that is not in the executable)", async (_, text) => {
-    expect(completeness(await of(text))).toEqual(closed);
-  });
-
-  test.each([
     ["the report is open with import() of bun:main", 'try { await import("bun:main"); } catch {}\nexport {};'],
     [
       "the base of a class leaves the report closed, and any member of the holder may be used",

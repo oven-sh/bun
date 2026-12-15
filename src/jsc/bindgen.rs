@@ -1906,7 +1906,10 @@ pub mod to_js {
 
     #[inline]
     pub fn date<'a>(heap: &JsHeap<'a>, time_value: f64) -> Result<'a, JsLocal<'a>> {
-        Ok(heap.create_date(time_value))
+        Ok(bun_removable_features::removable_body_behind_value!(
+            Date,
+            { heap.create_date(time_value) }
+        ))
     }
 
     #[inline(always)]

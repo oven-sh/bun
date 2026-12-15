@@ -58,14 +58,11 @@ describe.concurrent("the built-in code that is part of every program", () => {
     );
   });
 
-  test.failing(
-    "the computed keys in what node:events brings leave the report closed (not yet: a listener under the name constructor counts as a call of Function and its kin, and globalThis, process and Bun escape)",
-    async () => {
-      await closedReport(
-        `const { EventEmitter } = require("node:events"); new EventEmitter().on("constructor", () => {}).emit("constructor");`,
-      );
-    },
-  );
+  test("the computed keys in what node:events brings leave the report closed", async () => {
+    await closedReport(
+      `const { EventEmitter } = require("node:events"); new EventEmitter().on("constructor", () => {}).emit("constructor");`,
+    );
+  });
 
   const hostClasses = `declare const URL: any, performance: any;\n`;
   const printed = [

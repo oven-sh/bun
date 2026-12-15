@@ -2857,11 +2857,8 @@ fn expects_continue(value: &[u8]) -> bool {
 /// The bytes for `raw_request_headers`, and what the dispatcher asks of them.
 fn capture_headers(request: &bun_http1::request::Request<'_>) -> (CapturedHeaders, Dispatch) {
     let mut bits = Dispatch::empty();
-    if request.has_in_connection_or_proxy_connection(b"close") || request.ends_connection() {
+    if request.asks_to_close() || request.ends_connection() {
         bits |= Dispatch::CONNECTION_CLOSE;
-    }
-    if request.has_in_connection_or_proxy_connection(b"upgrade") {
-        bits |= Dispatch::CONNECTION_UPGRADE;
     }
     let mut captured = CapturedHeaders::with_room_for(request.fields());
     for Field { name, value } in request.fields() {
@@ -2881,6 +2878,12 @@ fn capture_headers(request: &bun_http1::request::Request<'_>) -> (CapturedHeader
         } else if name.eq_ignore_ascii_case(b"transfer-encoding") {
             bits |= Dispatch::HAS_TRANSFER_ENCODING;
         }
+    }
+    // Only read together with HAS_UPGRADE.
+    if bits.contains(Dispatch::HAS_UPGRADE)
+        && request.has_in_connection_or_proxy_connection(b"upgrade")
+    {
+        bits |= Dispatch::CONNECTION_UPGRADE;
     }
     (captured, bits)
 }

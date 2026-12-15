@@ -691,6 +691,7 @@ export const notCalled: Record<string, string> = {
   "%CompilerHelpers%.plainQueryKeys": ofTheCompiler,
   "%CompilerHelpers%.plainQueryValues": ofTheCompiler,
   "%CompilerHelpers%.toSortedByDifference": ofTheCompiler,
+  "%CompilerHelpers%.toSortedByKeys": ofTheCompiler,
   "%CompilerHelpers%.toSortedByReversedDifference": ofTheCompiler,
   "%DTLSContext%": ofOneModule("node:dtls"),
   "native:Bindgen:node_cluster_binding.bind.ts:clusterSockName": ofOneModule("internal/net/bound_handle"),

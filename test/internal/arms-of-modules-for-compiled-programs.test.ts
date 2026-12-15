@@ -382,7 +382,10 @@ const witnessed: Record<string, [line: string, witness: string][]> = {
     ],
   ],
   "internal/abort_listener.ts": [
-    ["const callAbortListener = IS_COMPILED_AHEAD_OF_TIME", arm("a-listener-for-a-signal-that-has-aborted.cjs")],
+    [
+      'const callAbortListener = IS_COMPILED_AHEAD_OF_TIME ? undefined : $bindgen("EventTarget.bind.ts", "callAbortListener");',
+      arm("a-listener-for-a-signal-that-has-aborted.cjs"),
+    ],
   ],
   "internal/async_hooks.ts": [
     ["if (IS_COMPILED_AHEAD_OF_TIME) return;", hasNoPromiseHooks],

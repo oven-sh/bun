@@ -1437,6 +1437,25 @@ throw error;`,
     expect(await Promise.all([proc.stdout.text(), proc.exited])).toEqual(["undefined\nobject\n", 0]);
   });
 
+  test("the transpiler cache of plain bun goes by the type of the package", async () => {
+    const text = `console.log(${sloppyThis}); //` + Buffer.alloc(64 * 1024, "x");
+    using dir = tempDir("as-bun-cache", {
+      "module/package.json": `{ "type": "module" }`,
+      "module/a.js": text,
+      "commonjs/package.json": `{ "type": "commonjs" }`,
+      "commonjs/a.js": text,
+    });
+    const env = {
+      ...bunEnv,
+      BUN_RUNTIME_TRANSPILER_CACHE_PATH: `${dir}/cache`,
+      BUN_DEBUG_ENABLE_RESTORE_FROM_TRANSPILER_CACHE: "1",
+    };
+    for (const [type, stdout] of Object.entries({ module: "undefined\n", commonjs: "object\n" })) {
+      await using proc = Bun.spawn({ cmd: [bunExe(), `${type}/a.js`], cwd: String(dir), env });
+      expect(await Promise.all([proc.stdout.text(), proc.exited])).toEqual([stdout, 0]);
+    }
+  });
+
   describe("modules", () => {
     const attempt = (code: string) => `try { console.log(${code}); } catch (e) { console.log(e.code); }`;
     const esmPackage = (json: object) => ({

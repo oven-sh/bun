@@ -1,7 +1,10 @@
 #include "root.h"
 
+#include "BunClientData.h"
+#include "CanStayInClone.h"
 #include "MarkedList.h"
 #include "ObjectBindings.h"
+#include "ZigGlobalObject.h"
 #include <JavaScriptCore/AOTHost.h>
 #include <JavaScriptCore/ButterflyInlines.h>
 #include <JavaScriptCore/JSCInlines.h>
@@ -81,6 +84,17 @@ extern "C" ptrdiff_t JSC__CompiledObject__copyEnumerableFields(JSObject* object,
     return -1;
 }
 
+// Negative if it may have other properties.
+extern "C" ptrdiff_t JSC__CompiledObject__stringFields(JSObject* object, void* fields, size_t capacity)
+{
+#if ENABLE(AOT)
+    auto room = unsafeMakeSpan(static_cast<AOT::PropertyWalk::StringField*>(fields), capacity);
+    if (std::optional<size_t> count = AOT::PropertyWalk::tryListStringFields(object, room))
+        return *count;
+#endif
+    return -1;
+}
+
 extern "C" EncodedJSValue JSC__JSFinalObject__slot(JSFinalObject* object, PropertyOffset offset)
 {
     return object->structure()->isValidOffset(offset) ? JSValue::encode(object->getDirect(offset)) : EncodedJSValue {};
@@ -154,6 +168,34 @@ extern "C" Structure* JSC__Structure__createWithPermanentProperties(JSGlobalObje
 extern "C" EncodedJSValue JSC__Structure__emptyWithRoomFor(JSGlobalObject* globalObject, size_t propertyCount)
 {
     return makesDictionary(propertyCount) ? EncodedJSValue {} : JSValue::encode(emptyStructure(globalObject, propertyCount));
+}
+
+extern "C" EncodedJSValue JSC__Structure__forRequestHeaders(JSGlobalObject* globalObject, const FfiSlice<uint8_t>& names)
+{
+    auto& known = WebCore::clientData(globalObject->vm())->requestHeadersStructures();
+    if (known.ofObjectPrototype != globalObject->objectPrototype()->structure())
+        return {};
+    for (auto& entry : known.entries) {
+        if (entry.structure && equalSpans(entry.names.span(), names.span()))
+            return JSValue::encode(entry.structure);
+    }
+    return {};
+}
+
+extern "C" void JSC__Structure__rememberForRequestHeaders(JSGlobalObject* globalObject, const FfiSlice<uint8_t>& names, JSFinalObject* object)
+{
+    Structure* structureOfObject = object->structure();
+    Structure* structureOfPrototype = globalObject->objectPrototype()->structure();
+    // A dictionary gets and loses properties without another structure.
+    if (structureOfObject->isDictionary() || structureOfPrototype->isDictionary())
+        return;
+    auto& known = WebCore::clientData(globalObject->vm())->requestHeadersStructures();
+    if (known.ofObjectPrototype != structureOfPrototype) {
+        for (auto& entry : known.entries)
+            entry.structure = nullptr;
+        known.ofObjectPrototype = structureOfPrototype;
+    }
+    known.entries[known.next++ % known.entries.size()] = { Vector<uint8_t>(names.span()), structureOfObject };
 }
 
 template<typename CharacterType>
@@ -339,6 +381,41 @@ extern "C" EncodedJSValue JSC__JSObject__tryCopyEnumerableProperties(JSObject* s
     copy->putOwnDataPropertyBatching(vm, names.mutableSpan().data(), values.data(), names.size());
     ensureStillAliveHere(source);
     return JSValue::encode(copy);
+}
+
+extern "C" EncodedJSValue JSC__CompiledObject__tryCopy(JSObject* source, JSGlobalObject* globalObject, bool onlyIfFlat)
+{
+#if ENABLE(AOT)
+    VM& vm = globalObject->vm();
+    std::array<EncodedJSValue, JSFinalObject::maxInlineCapacity> values;
+    size_t count;
+    uint64_t keyListID = AOT::PropertyWalk::tryReadOwnValues(source, values, count);
+    if (!keyListID)
+        return {};
+    const auto& cached = WebCore::clientData(vm)->cloneStructureFor(keyListID);
+    Structure* structure = cached.structure;
+    if (!structure || cached.keyListID != keyListID || structure->realm() != globalObject || slotCount(structure) != count)
+        return {};
+    if (onlyIfFlat && !std::ranges::all_of(std::span { values }.first(count), [](EncodedJSValue value) { return canStayInClone(JSValue::decode(value)); }))
+        return {};
+    std::fill(values.begin() + count, values.begin() + structure->inlineCapacity(), EncodedJSValue {});
+    JSObject* copy = JSFinalObject::createWithButterflyCopyingInlineStorage(vm, structure, nullptr, std::bit_cast<const WriteBarrierBase<Unknown>*>(values.data()));
+    ensureStillAliveHere(source);
+    return JSValue::encode(copy);
+#else
+    return {};
+#endif
+}
+
+extern "C" void JSC__CompiledObject__rememberStructureOfCopy(JSObject* source, JSGlobalObject* globalObject, JSFinalObject* copy)
+{
+#if ENABLE(AOT)
+    Structure* structure = copy->structure();
+    if (!checkStructureForClone(structure) || structure->hasAnyKindOfGetterSetterProperties() || structure->isDictionary() || slotCount(structure) > structure->inlineCapacity())
+        return;
+    if (uint64_t keyListID = AOT::PropertyWalk::ownKeyListID(source))
+        WebCore::clientData(globalObject->vm())->cloneStructureFor(keyListID) = { keyListID, structure };
+#endif
 }
 
 // Whether slot n has property n, for every slot.

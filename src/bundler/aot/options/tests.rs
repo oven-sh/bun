@@ -824,7 +824,7 @@ fn first_script_starts_the_program() {
     );
     assert_eq!(
         order(&[b"a.css", b"b.html"]),
-        (None, vec!["No output files to bundle".to_string()])
+        (None, vec![NO_SCRIPT_TO_START.to_string()])
     );
 }
 

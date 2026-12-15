@@ -2,14 +2,7 @@ const { validateAbortSignal, validateFunction } = require("internal/validators")
 const { resistStopPropagation } = require("internal/shared");
 
 // To name the native function would keep Event, and all it leads to, in every compiled program that loads node:events.
-function callThroughSignal(signal: AbortSignal, listener: (event?: object) => void) {
-  if (signal.$callAbortListener === undefined) listener();
-  else signal.$callAbortListener(listener);
-}
-
-const callAbortListener = IS_COMPILED_AHEAD_OF_TIME
-  ? callThroughSignal
-  : $bindgen("EventTarget.bind.ts", "callAbortListener");
+const callAbortListener = IS_COMPILED_AHEAD_OF_TIME ? undefined : $bindgen("EventTarget.bind.ts", "callAbortListener");
 
 function addAbortListener(signal: AbortSignal, listener: (event?: object) => void): Disposable {
   if (signal === undefined) {
@@ -18,26 +11,24 @@ function addAbortListener(signal: AbortSignal, listener: (event?: object) => voi
   validateAbortSignal(signal, "signal");
   validateFunction(listener, "listener");
 
-  let removeEventListener: () => void;
-  if (signal.aborted) {
-    let disposed = false;
+  let disposed = false;
+  const { aborted } = signal;
+  if (aborted) {
     queueMicrotask(() => {
-      if (!disposed) callAbortListener(signal, listener);
+      if (disposed) return;
+      if (callAbortListener !== undefined) callAbortListener(signal, listener);
+      else if (signal.$callAbortListener === undefined) listener();
+      else signal.$callAbortListener(listener);
     });
-    removeEventListener = () => {
-      disposed = true;
-    };
   } else {
     // TODO(atlowChemi) add { subscription: true } and return directly
     signal.addEventListener("abort", listener, resistStopPropagation({ __proto__: null, once: true }));
-    removeEventListener = () => {
-      signal.removeEventListener("abort", listener);
-    };
   }
   return {
     __proto__: null,
     [Symbol.dispose]() {
-      removeEventListener();
+      if (aborted) disposed = true;
+      else signal.removeEventListener("abort", listener);
     },
   } as Disposable;
 }

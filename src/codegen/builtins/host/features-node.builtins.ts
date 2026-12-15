@@ -30,12 +30,22 @@ export default b.declarations(
   ),
 
   extendAll(
-    ["NodeVm", "RuntimeTranspiler", "Macros", "Buffer", "RegExp", "BuiltinSourceText"],
+    ["NodeVm", "RuntimeTranspiler", "Macros", "Buffer", "RegExp", "BuiltinSourceText", "Profilers"],
     ...nativeBindings("Cpp", "NodeVM.cpp", "Bun::createNodeVMBinding"),
   ),
   extendAll(["NodeVm"], "node:vm"),
 
   extendAll(["DataFileLoaders"], "node:module._load"),
+  extendAll(
+    ["FileResolution"],
+    "node:module._resolveFilename",
+    "%ImportMeta%.resolve",
+    "%ImportMeta%.resolveSync",
+    "%ModuleRequire%.resolve",
+    "%ModuleRequirePrototype%.resolve",
+    "Bun.resolve",
+    "Bun.resolveSync",
+  ),
 
   extendAll(
     ["NodeZlib"],
@@ -54,7 +64,7 @@ export default b.declarations(
     ...nativeBindings("Bindgen", "node_zlib_binding.bind.ts", "NativeZstd"),
   ),
   extendAll(
-    ["NodeZlibZip", "LibdeflateCompressor", "ZstdCompressor", "Buffer"],
+    ["NodeZlibZip", "LibdeflateCompressor", "ZstdCompressor", "Buffer", "Date"],
     "%ZipEncoder%",
     "%ZipIndex%",
     "%ZipMember%",

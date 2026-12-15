@@ -298,15 +298,20 @@ child.on("exit", code => console.log("exit", code));
     });
     const [built, warned, code] = await Promise.all([build.stdout.text(), build.stderr.text(), build.exited]);
     if (code !== 0) throw new Error(built + warned);
+    const run = async () => {
+      await using proc = Bun.spawn({
+        cmd: [executable],
+        cwd: String(elsewhere),
+        env: bunEnv,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      return { stdout, stderr, exitCode };
+    };
+    expect(await run()).toEqual({ stdout: "kid\nexit 0\n", stderr: "", exitCode: 0 });
     await rm(join(String(source), "kid.cjs"));
-    await using proc = Bun.spawn({
-      cmd: [executable],
-      cwd: String(elsewhere),
-      env: bunEnv,
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    const { stdout, stderr, exitCode } = await run();
     if (flags.includes("--aot")) {
       expect({ stdout, stderr, exitCode }).toEqual({ stdout: "kid\nexit 0\n", stderr: "", exitCode: 0 });
     } else {

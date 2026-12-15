@@ -488,7 +488,7 @@ pub(crate) fn open_embedded_shell_operand(
     flags: i32,
     error: sys::Error,
 ) -> Maybe<FD> {
-    if error.get_errno() != E::ENOENT || flags & (sys::O::WRONLY | sys::O::RDWR) != 0 {
+    if !is_missing_error(&error) || flags & (sys::O::WRONLY | sys::O::RDWR) != 0 {
         return Err(error);
     }
     open_embedded_path(flags, &resolve_shell_operand(cwd, operand)).unwrap_or(Err(error))
@@ -566,6 +566,42 @@ fn root_to_show<'a>(path: &'a PathLike<'_>, opened: &'a [u8]) -> &'a [u8] {
     }
 }
 
+/// Whether the disk has failed because it does not have the path. It can also have a file at the path of the folder that the executable was built in.
+fn is_missing_error(err: &sys::Error) -> bool {
+    matches!(err.get_errno(), E::ENOENT | E::ENOTDIR)
+}
+
+/// Whether the disk has a file at the path of a folder around `path` that the executable was built in or holds.
+fn is_below_replaced_folder(path: &[u8]) -> bool {
+    let Some(graph) = graph_after_disk(path) else {
+        return false;
+    };
+    let mut around = bun_paths::ancestors(bun_paths::without_trailing_sep(path)).skip(1);
+    let Some(on_disk) = around.find(|it| !it.is_empty() && sys::exists(it)) else {
+        return false;
+    };
+    let folder = bun_core::ZBox::from_vec(on_disk.to_vec());
+    if matches!(sys::directory_exists_at(FD::cwd(), &folder), Ok(true)) {
+        return false;
+    }
+    let program = graph.compiled_program.as_ref();
+    let root = program.and_then(|program| program.root_on_build_machine());
+    let below = root.and_then(|root| root.strip_prefix(on_disk));
+    below.is_some_and(|below| below.is_empty() || below[0] == b'/') || graph.find_dir(on_disk)
+}
+
+/// Below a file that the disk has at the path of a folder of the executable, what neither has is not there: ENOENT.
+pub(crate) fn report_as_missing(err: &mut sys::Error, path: &[u8]) {
+    if cfg!(not(windows))
+        && err.get_errno() == E::ENOTDIR
+        && embedded_file_of_compiled_program(path).is_none()
+        && !(err.syscall == sys::Tag::scandir && is_file_of_compiled_program(path))
+        && is_below_replaced_folder(path)
+    {
+        err.errno = E::ENOENT as _;
+    }
+}
+
 /// An error names each path as the caller wrote it, and nothing lies below a file: ENOTDIR, which Windows reports as ENOENT.
 pub(crate) fn error_for_caller(
     paths: [Option<&PathLike<'_>>; 2],
@@ -580,6 +616,9 @@ pub(crate) fn error_for_caller(
         && (lies_below_embedded_file(&err.path) || lies_below_embedded_file(&err.dest))
     {
         err.errno = E::ENOTDIR as _;
+    } else if err.get_errno() == E::ENOTDIR && err.syscall != sys::Tag::mkdir {
+        let path = err.path.clone();
+        report_as_missing(&mut err, &path);
     }
     for path in paths.into_iter().flatten() {
         let PathLike::Joined(path) = path else {
@@ -630,8 +669,9 @@ fn graph_may_answer_for(path: &[u8]) -> bool {
 
 /// The disk has failed `stat` or `lstat` with `err`; `path` is what the system call was given.
 #[allow(clippy::needless_pass_by_value)] // handed on as the answer
-fn stat_failure(err: sys::Error, path: &[u8], args: &args::Stat) -> Maybe<StatOrNotFound> {
+fn stat_failure(mut err: sys::Error, path: &[u8], args: &args::Stat) -> Maybe<StatOrNotFound> {
     let written = args.path.slice();
+    report_as_missing(&mut err, path);
     if graph_may_answer_for(path) || (written != path && graph_may_answer_for(written)) {
         if let Some(result) = graph_after_disk(path).and_then(|graph| graph.stat(path)) {
             return Ok(stats_of(&result, args.stats_kind));
@@ -722,6 +762,11 @@ fn embedded_file_contents<'a>(
 
 fn embedded_file_of_compiled_program(path: &[u8]) -> Option<&'static bun_standalone_graph::File> {
     compiled_program_graph()?.find_data(path)
+}
+
+fn is_file_of_compiled_program(path: &[u8]) -> bool {
+    compiled_program_graph()
+        .is_some_and(|graph| graph.find_data(path).is_some() || graph.is_source_file(path))
 }
 
 fn is_embedded_in_compiled_program(path: &[u8]) -> bool {
@@ -5216,10 +5261,7 @@ impl NodeFS {
                 {
                     return result;
                 }
-                if err.get_errno() == E::ENOENT
-                    && (mode & sys::posix::W_OK) == 0
-                    && is_source_path(p)
-                {
+                if is_missing_error(&err) && (mode & sys::posix::W_OK) == 0 && is_source_path(p) {
                     return Ok(Null);
                 }
                 Err(err.with_path(p))
@@ -5434,7 +5476,7 @@ impl NodeFS {
         let copied = match self.copy_file_inner(args) {
             Ok(_) => Ok(()),
             Err(err)
-                if err.get_errno() == E::ENOENT
+                if is_missing_error(&err)
                     && embedded_file_of_compiled_program(args.src.slice()).is_some() =>
             {
                 Self::copy_embedded_file(&args.src, &args.dest, args.mode.shouldnt_overwrite())
@@ -6263,7 +6305,7 @@ impl NodeFS {
             self.takes_real_paths,
             open(path, args.flags.as_int(), args.mode)
         ) {
-            Err(err) if err.get_errno() == E::ENOENT && compiled_program_graph().is_some() => {
+            Err(err) if is_missing_error(&err) && compiled_program_graph().is_some() => {
                 open_embedded_path(args.flags.as_int(), path.as_bytes())
                     .unwrap_or_else(|| Err(err.with_path(args.path.slice())))
             }
@@ -6498,7 +6540,10 @@ impl NodeFS {
         match maybe {
             Err(err) => Err(sys::Error {
                 syscall: sys::Tag::scandir,
-                errno: err.errno,
+                errno: match err.get_errno() {
+                    E::ENOENT if is_file_of_compiled_program(args.path.slice()) => E::ENOTDIR as _,
+                    _ => err.errno,
+                },
                 path: match args.recursive && !err.path.is_empty() {
                     true => err.path,
                     false => args.path.slice().into(),
@@ -7735,7 +7780,7 @@ impl NodeFS {
             };
 
             let is_only_in_the_executable = |err: &sys::Error| {
-                err.get_errno() == E::ENOENT
+                is_missing_error(err)
                     && (is_source_path(path.as_bytes())
                         || is_embedded_in_compiled_program(path.as_bytes()))
             };
@@ -8198,8 +8243,7 @@ impl NodeFS {
 
     /// The disk has failed with `err`. Copies the file that the program finds in the executable at `args.src`.
     fn copy_embedded_source(err: sys::Error, args: &args::Cp) -> Maybe<ret::Cp> {
-        if err.get_errno() != E::ENOENT
-            || embedded_file_of_compiled_program(args.src.slice()).is_none()
+        if !is_missing_error(&err) || embedded_file_of_compiled_program(args.src.slice()).is_none()
         {
             return Err(err);
         }

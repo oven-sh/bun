@@ -9,7 +9,6 @@ const {
   validateAbortSignal,
   validateEncoding,
   validateOneOf,
-  warnOnNonPortableTemplate,
 } = require("internal/validators");
 
 const { asyncWrap: asyncResources, optionOf } = require("internal/shared");
@@ -394,11 +393,11 @@ const exports = {
   lstat: statWrap(namesResourceOfLstat ? lstatNamingResource : fs.lstat, "lstat"),
   mkdir: asyncWrap(fs.mkdir, "mkdir"),
   mkdtemp: async function mkdtemp(prefix, options?) {
-    warnOnNonPortableTemplate(prefix);
+    require("internal/fs/validators").warnOnNonPortableTemplate(prefix);
     return request(fs.mkdtemp(prefix, options));
   } as typeof fs.mkdtemp,
   mkdtempDisposable: async function mkdtempDisposable(prefix, options) {
-    warnOnNonPortableTemplate(prefix);
+    require("internal/fs/validators").warnOnNonPortableTemplate(prefix);
     const path = await fs.mkdtemp(prefix, options);
     // Stash the full path in case of process.chdir()
     const fullPath = $bindgen("node_path.bind.ts", "resolveWithRealCwd")(path);

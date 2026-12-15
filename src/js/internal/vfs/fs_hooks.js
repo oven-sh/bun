@@ -4,7 +4,6 @@ const { getOptions, stringToFlags, toUnixTimestamp, vfsState } = require("intern
 const { kEmptyObject } = require("internal/shared");
 const {
   getValidatedFsPath,
-  parseFileMode,
   validateBoolean,
   validateBuffer,
   validateFunction,
@@ -12,6 +11,7 @@ const {
   validateObject,
   validateString,
 } = require("internal/validators");
+const { parseFileMode } = require("internal/fs/validators");
 const { getVirtualFd } = require("internal/vfs/fd");
 const { isArrayBufferView } = require("node:util/types");
 

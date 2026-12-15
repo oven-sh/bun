@@ -9,6 +9,7 @@
  */
 #include "root.h"
 #include "NodeCommandLine.h"
+#include "RemovableFeatures.h"
 
 #include "CodeGenerationFromStrings.h"
 #include <JavaScriptCore/OwedOutOfMemoryError.h>
@@ -4711,7 +4712,7 @@ JSC::EncodedJSValue JSC__JSGlobalObject__generateHeapSnapshot(JSC::JSGlobalObjec
         JSC::throwOutOfMemoryError(globalObject, scope);
         return {};
     }
-    JSC::JSValue result = JSONParseWithException(globalObject, jsonString);
+    JSC::JSValue result = JSC::callRemovable<JSC::RemovableFeature::JSONParse, JSC::RemovedFeatureStub::Throw, JSC::JSONParseWithException>(globalObject, jsonString);
     RETURN_IF_EXCEPTION(scope, {});
     return JSC::JSValue::encode(result);
 }

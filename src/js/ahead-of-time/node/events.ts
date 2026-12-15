@@ -1471,7 +1471,7 @@ Object.assign(EventEmitter, {
 // native methods stay earlier in the chain and keep winning lookups.
 // Compiled ahead of time, a native function does the same three steps: the compiler gives up on `process`, and keeps all that it can do,
 // where a statement asks what stands above it. A test that has replaced a built-in could tell the two apart.
-if (IS_COMPILED_AHEAD_OF_TIME && !CAN_REPLACE_BUILT_INS) {
+if (IS_COMPILED_AHEAD_OF_TIME && !CAN_REPLACE_PROTOTYPE_FUNCTIONS) {
   // From here on an accessor that a program lays on this prototype answers the names that `process` lacks, with `process` as `this`.
   // Where the program asks for such a name the compiler is told that `process` goes out of its sight; the native function does not look at it.
   const processIfReachable = PROCESS_REACHES_CODE_ON_ITS_PROTOTYPES ? process : undefined;

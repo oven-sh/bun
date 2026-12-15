@@ -305,11 +305,11 @@ impl<'a, const IS_NODE: bool> Read<'a, IS_NODE> {
         if len > self.max_head_len {
             return Err(RequestError::HeadTooLarge.into());
         }
-        parser.is_closing = request.is_http_1_0()
-            || match IS_NODE {
-                true => request.has_in_connection_or_proxy_connection(b"close"),
-                false => request.has_in_connection(b"close"),
-            };
+        request.asks_to_close = match IS_NODE {
+            true => request.has_in_connection_or_proxy_connection(b"close"),
+            false => request.has_in_connection(b"close"),
+        };
+        parser.is_closing = request.is_http_1_0() || request.asks_to_close;
 
         let content_length = request.content_length_field()?;
         let framing = request.decide_framing::<IS_NODE>(content_length.is_some(), self.options)?;

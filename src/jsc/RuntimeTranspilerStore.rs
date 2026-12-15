@@ -261,6 +261,9 @@ impl RuntimeTranspilerStore {
         // The source maps switch of `vm` now.
         source_maps_support: SourceMapsSupport,
     ) -> *mut c_void {
+        // The job reads it on another thread, which must not be the one to make it.
+        let _ = vm.transpiler.get();
+
         let path_text = Box::<[u8]>::from(path.text);
         let promise = JSInternalPromise::create(global_object);
 
@@ -576,8 +579,10 @@ impl TranspilerJob {
         // The by-value copy must not be deinitialized; `ManuallyDrop` suppresses Drop so owned
         // fields aren't double-freed against `vm.transpiler`.
         // The copy borrows the JS thread's log in two fields, which are replaced before the copy is used.
-        let mut transpiler_storage =
-            core::mem::ManuallyDrop::new(unsafe { ptr::read((*vm).transpiler.as_ptr()) });
+        let mut transpiler_storage = core::mem::ManuallyDrop::new(unsafe {
+            let transpiler = &(*vm).transpiler;
+            ptr::read(transpiler.as_ptr())
+        });
         let transpiler: &mut Transpiler<'_> = &mut transpiler_storage;
         transpiler.set_arena(&arena);
         transpiler.resolver.log = &log;

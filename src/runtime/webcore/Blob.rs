@@ -146,6 +146,13 @@ use crate::generated_bindgen::blob::{
 // loop / S3 / fs / `VirtualMachine` is here.
 // ──────────────────────────────────────────────────────────────────────────
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JsSource {
+    Move,
+    Clone,
+    CloneArray,
+}
+
 pub(crate) trait BlobExt {
     fn get_form_data_encoding(&self) -> Option<bun_core::form_data::Encoding>;
     // `has_content_type_from_user`/`content_type_or_mime_type`/`is_s3`/
@@ -319,9 +326,10 @@ pub(crate) trait BlobExt {
     fn from_js_clone_optional_array(global: &JSGlobalObject, arg: JSValue) -> JsResult<Blob>
     where
         Self: Sized;
-    fn from_js_without_defer_gc<const MOVE: bool, const REQUIRE_ARRAY: bool>(
+    fn from_js_without_defer_gc(
         global: &JSGlobalObject,
         arg: JSValue,
+        source: JsSource,
     ) -> JsResult<Blob>
     where
         Self: Sized;
@@ -2057,22 +2065,23 @@ impl BlobExt for Blob {
 
     #[inline]
     fn from_js_move(global: &JSGlobalObject, arg: JSValue) -> JsResult<Blob> {
-        Self::from_js_without_defer_gc::<true, false>(global, arg)
+        Self::from_js_without_defer_gc(global, arg, JsSource::Move)
     }
 
     #[inline]
     fn from_js_clone(global: &JSGlobalObject, arg: JSValue) -> JsResult<Blob> {
-        Self::from_js_without_defer_gc::<false, true>(global, arg)
+        Self::from_js_without_defer_gc(global, arg, JsSource::CloneArray)
     }
 
     #[inline]
     fn from_js_clone_optional_array(global: &JSGlobalObject, arg: JSValue) -> JsResult<Blob> {
-        Self::from_js_without_defer_gc::<false, false>(global, arg)
+        Self::from_js_without_defer_gc(global, arg, JsSource::Clone)
     }
 
-    fn from_js_without_defer_gc<const MOVE: bool, const REQUIRE_ARRAY: bool>(
+    fn from_js_without_defer_gc(
         global: &JSGlobalObject,
         arg: JSValue,
+        source: JsSource,
     ) -> JsResult<Blob> {
         let mut current = arg;
         if current.is_undefined_or_null() {
@@ -2097,13 +2106,13 @@ impl BlobExt for Blob {
             }
             _ => {
                 might_only_be_one_thing = true;
-                if REQUIRE_ARRAY {
+                if source == JsSource::CloneArray {
                     fail_if_top_value_is_not_typed_array_like = true;
                 }
             }
         }
 
-        if might_only_be_one_thing || !MOVE {
+        if might_only_be_one_thing || source != JsSource::Move {
             // Fast path: one item, we don't need to join
             match top_value.js_type_loose() {
                 jsc::JSType::Cell
@@ -2130,7 +2139,7 @@ impl BlobExt for Blob {
                 jsc::JSType::DOMWrapper => {
                     if !fail_if_top_value_is_not_typed_array_like {
                         if let Some(blob) = top_value.as_class_ref::<Blob>() {
-                            if MOVE {
+                            if source == JsSource::Move {
                                 // Move the store without bumping its refcount, but take
                                 // independent ownership of name/content_type so the
                                 // source's eventual finalize() doesn't double-free them.
@@ -2165,7 +2174,7 @@ impl BlobExt for Blob {
                             // The previous "move" path here only nulled the store on a
                             // local copy and left `build.blob` fully intact, so it was
                             // never a real move. Share the store and deep-copy owned
-                            // buffers instead — regardless of `MOVE`.
+                            // buffers instead — regardless of `source`.
                             return Ok(artifact.blob.dupe());
                         } else {
                             let view = current.to_js_string_view(global)?;
@@ -2196,7 +2205,8 @@ impl BlobExt for Blob {
         let mut joiner = bun_core::string_joiner::StringJoiner::default();
         let mut could_have_non_ascii = false;
         let mut part_ends: Vec<SizeType> = Vec::new();
-        let streams_by_part = REQUIRE_ARRAY && bun_core::node_module_flags::pretends_to_be_node();
+        let streams_by_part =
+            source == JsSource::CloneArray && bun_core::node_module_flags::pretends_to_be_node();
 
         loop {
             match current.js_type_loose() {
@@ -2451,7 +2461,7 @@ impl BlobExt for Blob {
                     // reference; lift it into the refcounted
                     // `bun_s3_signing::S3Credentials` here at the T6 call site
                     // (dotenv cannot name the s3_signing type — upward dep).
-                    let env_creds = vm.transpiler.get().env_mut().get_s3_credentials();
+                    let env_creds = vm.env_loader().get_s3_credentials();
                     let credentials = crate::webcore::fetch::s3_credentials_from_env(env_creds);
                     let path = core::mem::take(p);
                     return Blob::init_with_store(

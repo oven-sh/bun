@@ -638,7 +638,7 @@ pub fn mappings_of_loaded_module(path: &BunString, source: &mut BunString) -> Bu
 /// have unminified positions.
 fn transpile_for_debugger(vm: &VirtualMachine) {
     crate::runtime_transpiler_cache::IS_DISABLED.store(true, Ordering::Relaxed);
-    vm.transpiler.with_mut(|transpiler| {
+    vm.transpiler.configure(|transpiler| {
         let opts = &mut transpiler.options;
         opts.minify_identifiers = false;
         opts.minify_syntax = false;
@@ -677,10 +677,16 @@ pub(crate) fn worker_will_load_entry_point(
     worker: &crate::web_worker::WebWorker,
     path: &[u8],
 ) {
-    use bun_core::WTFStringImplExt as _;
-    if bun_removable_features::is_removed(bun_removable_features::Feature::Inspector) {
-        return;
+    // `call_removable!` would make every Worker keep the inspector under `--trim`.
+    if !bun_removable_features::is_removed(bun_removable_features::Feature::Inspector) {
+        announce_worker(vm, worker, path);
     }
+}
+
+#[inline(never)]
+fn announce_worker(vm: &VirtualMachine, worker: &crate::web_worker::WebWorker, path: &[u8]) {
+    use bun_core::WTFStringImplExt as _;
+    bun_removable_features::removable_definition!(Inspector, announce_worker);
     let (ctx_id, options) = (worker.execution_context_id(), &worker.options);
     let is_asked_to_wait = options.exec_argv.iter().flatten().any(|word| {
         let word = word.to_utf8();

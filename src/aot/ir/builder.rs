@@ -242,6 +242,11 @@ impl ListInArena {
         self.capacity = capacity;
     }
 
+    pub(super) fn remove<T>(&mut self, arena: &mut [T], index: usize) {
+        self.items_mut(arena)[index..].rotate_left(1);
+        self.length -= 1;
+    }
+
     #[inline]
     pub(super) fn pop<T: Copy>(&mut self, arena: &[T]) -> Option<T> {
         let last = self.items(arena).last().copied()?;

@@ -17,8 +17,9 @@ import {
 import { readFileSync, rmSync } from "node:fs";
 import { constants as osConstants } from "node:os";
 import path from "path";
+import { hasHardenedMalloc } from "../../aot/hardened-malloc";
 import { without } from "../../aot/harness/capabilities";
-import { withoutCoreDump } from "../../aot/harness/commands";
+import { withoutCoreDump, withoutCrashReport } from "../../aot/harness/commands";
 import { unsupported } from "../../aot/harness/compiler";
 import { run } from "../../aot/harness/run";
 const { getMachOImageZeroOffset } = crash_handler;
@@ -138,6 +139,58 @@ console.log(descend(process.argv.length + 9));
     expect(stderr).toMatch(/ x30=code\+0x\w+ sp=stack\+0x0 pc=code\+0x\w+$/m);
   });
 });
+
+const hasBranchTargetIdentification = isLinux && isArm64 && /\bbti\b/.test(readFileSync("/proc/cpuinfo", "utf8"));
+describe.if(hasBranchTargetIdentification && hasHardenedMalloc && !without("hardened build"))(
+  "an indirect call to an instruction that is not a BTI",
+  () => {
+    // Without BTI the call returns, and the program exits with 0.
+    const program = `import { CFunction, toArrayBuffer } from "bun:ffi";
+import { readFileSync } from "node:fs";
+
+const RET = 0xd65f03c0;
+const [code, inChild] = process.argv.slice(2);
+if (inChild) {
+  const { signalCode } = Bun.spawnSync([process.execPath, code]);
+  console.log(signalCode);
+  process.exit(0);
+}
+const mappings = readFileSync("/proc/self/maps", "utf8")
+  .split("\\n")
+  .filter(line => / r-xp /.test(line) && line.endsWith(process.execPath))
+  .map(line => {
+    const [range, , offset] = line.split(" ");
+    const [start, end] = range.split("-").map(digits => parseInt(digits, 16));
+    return { start, end, offset: parseInt(offset, 16) };
+  })
+  .sort((a, b) => a.offset - b.offset);
+const { start, end } = mappings.at(code === "runtime" ? 0 : -1)!;
+const words = new Uint32Array(toArrayBuffer(start as never, 0, end - start));
+CFunction({ ptr: (start + words.indexOf(RET) * words.BYTES_PER_ELEMENT) as never, returns: "void", args: [] })();
+`;
+    let dir: ReturnType<typeof tempDir>;
+
+    beforeAll(async () => {
+      dir = tempDir("branch-target-identification", { "app.ts": program });
+      const cmd = [bunExe(), "build", "--compile", "--aot", "app.ts", "--outfile", "app"];
+      const { stderr, exitCode } = await run(cmd, String(dir));
+      expect({ stderr, exitCode }).toEqual({ stderr: expect.not.stringMatching(/^error\b/m), exitCode: 0 });
+    }, 60_000);
+    afterAll(() => dir?.[Symbol.dispose]());
+
+    const env = { ...bunEnv, ...withoutCrashReport };
+    const runApp = (...args: string[]) =>
+      run(withoutCoreDump([path.join(String(dir), "app"), ...args]), String(dir), env, 20_000);
+
+    test.each(["runtime", "compiled"])("raises SIGILL in %s code", async code => {
+      expect((await runApp(code)).exitCode).toBe(128 + osConstants.signals.SIGILL);
+    });
+
+    test.each(["runtime", "compiled"])("raises SIGILL in %s code under an inherited seccomp filter", async code => {
+      expect(await runApp(code, "in-child")).toMatchObject({ stdout: "SIGILL\n", exitCode: 0 });
+    });
+  },
+);
 
 // `crash()` resets fatal-signal dispositions to SIG_DFL before re-raising so
 // that JS-registered listeners (`process.on("SIGABRT")` etc., installed by

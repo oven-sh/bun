@@ -1441,6 +1441,7 @@ interface $BunModules {
   "internal/fs/file_handles": $ModuleValue<typeof import("./internal/fs/file_handles")>;
   "internal/fs/glob": $ModuleValue<typeof import("./internal/fs/glob")>;
   "internal/fs/streams": $ModuleValue<typeof import("./internal/fs/streams")>;
+  "internal/fs/validators": $ModuleValue<typeof import("./internal/fs/validators")>;
   "internal/fs/watch": $ModuleValue<typeof import("./internal/fs/watch")>;
   "internal/fs/watchfile": $ModuleValue<typeof import("./internal/fs/watchfile")>;
   "internal/html": $ModuleValue<typeof import("./internal/html")>;

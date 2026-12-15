@@ -187,6 +187,7 @@ impl<'a> ReportFixture<'a> {
                 names_bun_build: false,
                 can_reach_test_runner: false,
                 of_modules_in_image: Default::default(),
+                builtin_functions: Vec::new(),
             },
         }
     }

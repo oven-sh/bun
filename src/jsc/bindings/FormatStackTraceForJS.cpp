@@ -1180,10 +1180,14 @@ JSC_DEFINE_HOST_FUNCTION(errorConstructorFuncCaptureStackTrace, (JSC::JSGlobalOb
         return JSC::JSValue::encode(JSC::jsUndefined());
     }
 
+    auto* instance = dynamicDowncast<JSC::ErrorInstance>(errorObject);
+    bool hasReplacedStackTrace = *stackTraceLimit && instance && caller.isObject() && !instance->hasMaterializedErrorInfo() && instance->tryReplaceStackTraceByFramesBelow(vm, caller.getObject(), *stackTraceLimit);
+
     WTF::Vector<JSC::StackFrame> stackTrace;
-    if (*stackTraceLimit)
+    if (*stackTraceLimit && !hasReplacedStackTrace) {
         JSCStackTrace::getFramesForCaller(vm, callFrame, errorObject, caller, stackTrace, *stackTraceLimit);
-    RETURN_IF_EXCEPTION(scope, {});
+        RETURN_IF_EXCEPTION(scope, {});
+    }
 
     // The frame of a function that awaits is not on the machine stack.
     JSC::MarkedArgumentBuffer protectedFrameCells;
@@ -1194,7 +1198,7 @@ JSC_DEFINE_HOST_FUNCTION(errorConstructorFuncCaptureStackTrace, (JSC::JSGlobalOb
         return {};
     }
 
-    if (auto* instance = dynamicDowncast<JSC::ErrorInstance>(errorObject)) {
+    if (instance) {
         if (instance->hasMaterializedErrorInfo()) {
             // Error info was already materialized (e.g. .stack was previously accessed).
             // Don't call setStackFrames — it would leave m_errorInfoMaterialized=true with
@@ -1209,7 +1213,8 @@ JSC_DEFINE_HOST_FUNCTION(errorConstructorFuncCaptureStackTrace, (JSC::JSGlobalOb
             errorObject->putDirect(vm, vm.propertyNames->stack, result, JSC::PropertyAttribute::DontEnum | 0);
         } else {
             // Not yet materialized — safe to install new frames with a lazy getter.
-            instance->setStackFrames(vm, WTF::move(stackTrace));
+            if (!hasReplacedStackTrace)
+                instance->setStackFrames(vm, WTF::move(stackTrace));
 
             {
                 const auto& propertyName = vm.propertyNames->stack;

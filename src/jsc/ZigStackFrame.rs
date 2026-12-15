@@ -23,6 +23,8 @@ pub struct ZigStackFrame<'a> {
 
     /// `remap_stack_frame_positions` went through the module's own source map. `function_name` is the name that the map has there.
     pub by_own_source_map: bool,
+    /// A frame of the stack that the error was thrown with, below those of the stack that it was made with.
+    pub is_of_throw: bool,
 
     /// -1 means not set.
     pub jsc_stack_frame_index: i32,
@@ -34,6 +36,17 @@ impl ZigStackFrame<'_> {
         url.starts_with_ascii(b"bun:")
             || url.starts_with_ascii(b"node:")
             || url.starts_with_ascii(b"internal:")
+    }
+
+    /// Whether the frame can have lines of the program's source, to print above the name of an error.
+    pub(crate) fn has_source(&self) -> bool {
+        let url = &self.source_url;
+        !(self.is_in_builtin_module()
+            || url.is_empty()
+            || url.eq_ascii(b"native")
+            || url.eq_ascii(b"unknown")
+            || url.eq_ascii(b"[unknown]")
+            || url.starts_with_ascii(b"[source:"))
     }
 
     pub(crate) fn snapshot(&self, root_path: &[u8]) -> exception_list::StackFrame {
@@ -63,6 +76,7 @@ impl ZigStackFrame<'_> {
         is_async: false,
         remapped: false,
         by_own_source_map: false,
+        is_of_throw: false,
         jsc_stack_frame_index: -1,
     };
 

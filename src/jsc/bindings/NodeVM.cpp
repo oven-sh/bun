@@ -15,6 +15,7 @@
 #include "BunDebugger.h"
 #include "ErrorStackFrame.h"
 #include "NodeRealmFlags.h"
+#include "RemovableFeatures.h"
 #include "CodeGenerationFromStrings.h"
 #include "NodeVMScript.h"
 #include "NodeVMModule.h"
@@ -2034,6 +2035,7 @@ __attribute__((minsize)) JSC::JSValue createNodeVMBinding(Zig::GlobalObject* glo
 
 void configureNodeVM(JSC::VM& vm, Zig::GlobalObject* globalObject)
 {
+    BUN_BEGIN_REMOVABLE_ENTRY_POINT(NodeVm, ReturnDefault, void)
     globalObject->m_nodeVMDontContextify.initLater([](const LazyProperty<JSC::JSGlobalObject, Symbol>::Initializer& init) {
         init.set(JSC::Symbol::createWithDescription(init.vm, "vm_dont_contextify"_s));
     });
@@ -2085,6 +2087,7 @@ void configureNodeVM(JSC::VM& vm, Zig::GlobalObject* globalObject)
             init.setConstructor(constructor);
             BUN_END_REMOVABLE_ENTRY_POINT
         });
+    BUN_END_REMOVABLE_ENTRY_POINT
 }
 
 BaseVMOptions::BaseVMOptions(String filename)

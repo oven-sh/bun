@@ -200,6 +200,11 @@ impl SsaState {
     }
 
     #[inline]
+    pub(super) fn is_loop_header(&self, block: BlockId) -> bool {
+        self.states[block.index()].is_loop_header
+    }
+
+    #[inline]
     pub(super) fn predecessor_count(&self, block: BlockId) -> usize {
         self.states[block.index()].predecessors.len()
     }

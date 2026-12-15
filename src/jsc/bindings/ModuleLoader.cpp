@@ -1,4 +1,5 @@
 #include "root.h"
+#include "RemovableFeatures.h"
 
 #include "headers-handwritten.h"
 #include "CodeGenerationFromStrings.h"
@@ -44,6 +45,7 @@
 #include "InternalModuleRegistryConstants.h"
 #include "IsolatedModuleCache.h"
 #include "ModuleGraph.h"
+#include "ErrorCode.h"
 #include "../modules/_NativeModule.h"
 
 #include "JSCommonJSExtensions.h"
@@ -65,7 +67,7 @@ static JSC::JSValue parseJSONModule(JSC::JSGlobalObject* globalObject, const WTF
         throwSyntaxError(globalObject, scope, "Unexpected end of JSON input"_s);
         return {};
     }
-    return JSC::JSONParseWithException(globalObject, source);
+    return JSC::callRemovable<JSC::RemovableFeature::JSONParse, JSC::RemovedFeatureStub::Throw, JSC::JSONParseWithException>(globalObject, source);
 }
 
 void nameRequiredJSONFileInError(JSC::VM& vm, JSC::JSValue thrown, const WTF::String& path)

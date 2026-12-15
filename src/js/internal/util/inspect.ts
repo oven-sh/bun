@@ -2566,7 +2566,7 @@ function formatTypedArray(value, length: number, ctx: Context, _ignored: object,
     numericSeparator: boolean,
   ) => string;
   const { stylize, numericSeparator } = ctx;
-  for (let i = 0; i < maxLength; ++i) {
+  for (let i = 0; i < output.length; ++i) {
     output[i] = elementFormatter(stylize, value[i], numericSeparator);
   }
   if (remaining > 0) {

@@ -380,7 +380,7 @@ impl FileLowering<'_, '_, '_, '_> {
                 let layout = self.fragment.declare_layout(layout);
                 DeclaredType::from_compiler(self.fragment.types.intern(Type::environment(layout)))
             }
-            ScopeSlot::Class(ClassSlot::ClassToken) => {
+            ScopeSlot::Class(ClassSlot::ClassToken | ClassSlot::TokenOfMorePrivateNames(_)) => {
                 let token = Type::opaque(OpaqueKind::ClassToken);
                 DeclaredType::from_compiler(self.fragment.types.intern(token))
             }

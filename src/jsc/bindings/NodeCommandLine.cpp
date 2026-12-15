@@ -612,9 +612,13 @@ static void appendFrames(Zig::GlobalObject* globalObject, JSC::Exception* thrown
         stack = error->stackTrace();
     if (!stack || stack->isEmpty()) {
         JSValue url = error ? error->getDirect(vm, vm.propertyNames->sourceURL) : JSValue();
-        if (url && url.isString() && error->line()) {
+        auto position = [&](const Identifier& name) -> unsigned {
+            JSValue number = error->getDirect(vm, name);
+            return number && number.isUInt32() ? number.asUInt32() : 0;
+        };
+        if (unsigned line = url && url.isString() ? position(vm.propertyNames->line) : 0) {
             String path = asString(url)->tryGetValue().data;
-            frames.append(createFrame(globalObject, emptyString(), path, error->line(), error->column(), isLoadedModule(globalObject, path)));
+            frames.append(createFrame(globalObject, emptyString(), path, line, position(vm.propertyNames->column), isLoadedModule(globalObject, path)));
         }
         return;
     }

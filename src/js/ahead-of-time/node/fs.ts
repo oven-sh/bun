@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/fs.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 5a8793be545a4344723b9c075fc32c3d51b2a437e06f1502e77a3f3aa0dc3b94.
+// Written against that file with the SHA-256 d6aff8098886600a30b376896156d2aa28975d9fdaa9e7d5a91ae4f7a9e4fe0c.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:fs"
@@ -12,7 +12,6 @@ type StatsType = $Node.Stats;
 type Callback<Results extends unknown[] = []> = (error: Error | null, ...results: Partial<Results>) => unknown;
 const types = require("node:util/types");
 const {
-  parseFileMode,
   validateAbortSignal,
   validateBuffer,
   validateFunction,
@@ -23,7 +22,6 @@ const {
   getValidatedFsPath,
   getValidatedPath,
   throwIfNullBytesInFileName,
-  warnOnNonPortableTemplate,
 } = require("internal/validators");
 
 const kEmptyObject = Object.freeze(Object.create(null));
@@ -178,6 +176,16 @@ function openAsBlobSync(path, options = kEmptyObject) {
 const kMaxUserId = 2 ** 32 - 1;
 let showExistsDeprecation = true;
 
+// Repeats isURL() of internal/url: to name that module or `URL` would keep node:url and util.inspect in compiled programs.
+function hasInvalidPathType(path: any) {
+  try {
+    const isURL = path?.href && path.protocol && path.auth === undefined && path.path === undefined;
+    return !isURL && !types.isUint8Array(path);
+  } catch {
+    return false;
+  }
+}
+
 interface WriteSyncErrorContext {
   errno?: number;
   syscall?: string;
@@ -264,14 +272,14 @@ var access = function access(path: PathLike, mode?: number | Callback, callback?
   chmod = function chmod(path, mode, callback) {
     if (!$isCallable(callback)) {
       getValidatedFsPath(path);
-      parseFileMode(mode, "mode");
+      require("internal/fs/validators").parseFileMode(mode, "mode");
     }
     callback = ensureCallback(callback);
 
     fs.chmodCb(callback, path, mode);
   },
   fchmod = function fchmod(fd, mode, callback) {
-    if (!$isCallable(callback)) parseFileMode(mode, "mode");
+    if (!$isCallable(callback)) require("internal/fs/validators").parseFileMode(mode, "mode");
     callback = ensureCallback(callback);
 
     fs.fchmodCb(callback, fd, mode);
@@ -355,7 +363,7 @@ var access = function access(path: PathLike, mode?: number | Callback, callback?
 
     callback = ensureCallback(callback);
 
-    warnOnNonPortableTemplate(prefix);
+    require("internal/fs/validators").warnOnNonPortableTemplate(prefix);
     fs.mkdtempCb(callback, prefix, options);
   },
   open = function open(path, flags, mode?, callback?) {
@@ -629,19 +637,13 @@ var access = function access(path: PathLike, mode?: number | Callback, callback?
   // This behavior - never throwing -- matches Node.js behavior.
   // https://github.com/nodejs/node/blob/c82f3c9e80f0eeec4ae5b7aedd1183127abda4ad/lib/fs.js#L275C1-L295C1
   existsSync = function existsSync(_path: string) {
-    if (showExistsDeprecation && typeof _path !== "string") {
-      try {
-        getValidatedFsPath(_path);
-      } catch (err: any) {
-        if (err?.code === "ERR_INVALID_ARG_TYPE") {
-          showExistsDeprecation = false;
-          process.emitWarning(
-            "Passing invalid argument types to fs.existsSync is deprecated",
-            "DeprecationWarning",
-            "DEP0187",
-          );
-        }
-      }
+    if (showExistsDeprecation && typeof _path !== "string" && hasInvalidPathType(_path)) {
+      showExistsDeprecation = false;
+      process.emitWarning(
+        "Passing invalid argument types to fs.existsSync is deprecated",
+        "DeprecationWarning",
+        "DEP0187",
+      );
     }
     try {
       return IS_COMPILED_AHEAD_OF_TIME && !CAN_LOAD_CODE_AT_RUN_TIME
@@ -678,7 +680,7 @@ var access = function access(path: PathLike, mode?: number | Callback, callback?
       : fs.lstatSync.bind(fs),
   mkdirSync = fs.mkdirSync.bind(fs),
   mkdtempSync = function mkdtempSync(prefix, options?) {
-    warnOnNonPortableTemplate(prefix);
+    require("internal/fs/validators").warnOnNonPortableTemplate(prefix);
     return fs.mkdtempSync(prefix, options);
   } as typeof fs.mkdtempSync,
   mkdtempDisposableSync = function mkdtempDisposableSync(prefix, options?) {

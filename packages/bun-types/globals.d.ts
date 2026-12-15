@@ -1705,8 +1705,10 @@ interface Blob {
 
   /**
    * Returns a readable stream of the blob's contents
+   *
+   * @param chunkSize the number of bytes to read at a time
    */
-  stream(): ReadableStream<Uint8Array<ArrayBuffer>>;
+  stream(chunkSize?: number): ReadableStream<Uint8Array<ArrayBuffer>>;
 
   /**
    * Returns a readable stream of the blob's contents decoded as UTF-8 text

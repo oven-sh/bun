@@ -333,7 +333,8 @@ pub(super) fn is_immutable(context: &Context<'_, '_>, binding: BindingRef) -> bo
             slot @ (ClassSlot::ClassObject
             | ClassSlot::ClassToken
             | ClassSlot::ComputedKey(_)
-            | ClassSlot::PrivateMethod(_)),
+            | ClassSlot::PrivateMethod(_)
+            | ClassSlot::TokenOfMorePrivateNames(_)),
         ) => !class::is_filled_by_decorators(context.input.hir, slot),
         ScopeSlot::Class(ClassSlot::StaticField(_) | ClassSlot::DecoratorState)
         | ScopeSlot::TemplateObject(_) => false,
@@ -430,7 +431,8 @@ fn find_initialization(context: &Context<'_, '_>, binding: BindingRef) -> Option
             ClassSlot::ClassObject
             | ClassSlot::ClassToken
             | ClassSlot::ComputedKey(_)
-            | ClassSlot::PrivateMethod(_),
+            | ClassSlot::PrivateMethod(_)
+            | ClassSlot::TokenOfMorePrivateNames(_),
         ) => {
             let time = find_by_key(&walk.slot_initializations, (scope, slot))?;
             Some(Initialization {

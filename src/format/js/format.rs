@@ -1256,10 +1256,27 @@ pub(crate) fn write_type<'a>(ty: TypeNode<'a>, f: &mut Formatter<'a>) {
     }
 }
 
+/// The token that a type annotation starts with.
+#[derive(Copy, Clone)]
+enum Mark {
+    Colon,
+    Arrow,
+}
+
+impl Mark {
+    fn as_str(self) -> &'static str {
+        match self {
+            Mark::Colon => ":",
+            Mark::Arrow => "=>",
+        }
+    }
+}
+
 /// ESTree's `TSTypeAnnotation` around `ty`, which is written after `mark` and a space.
 #[inline]
-fn format_type_annotation<'a>(mark: Option<&'static str>, ty: TypeNode<'a>, f: &mut Formatter<'a>) {
-    let write = |f: &mut Formatter<'a>| write!(f, [mark, mark.map(|_| space()), ty]);
+fn format_type_annotation<'a>(mark: Option<Mark>, ty: TypeNode<'a>, f: &mut Formatter<'a>) {
+    let write =
+        |f: &mut Formatter<'a>| write!(f, [mark.map(Mark::as_str), mark.map(|_| space()), ty]);
     if f.is_quiet() {
         // These start with text, so the space is always printed.
         let starts_with_text = matches!(
@@ -1273,8 +1290,8 @@ fn format_type_annotation<'a>(mark: Option<&'static str>, ty: TypeNode<'a>, f: &
                 | TypeTag::Tuple
         );
         return match (mark, starts_with_text) {
-            (Some(":"), true) => write!(f, [": ", ty]),
-            _ => write(f),
+            (Some(Mark::Colon), true) => write!(f, [": ", ty]),
+            (Some(Mark::Colon), false) | (Some(Mark::Arrow) | None, _) => write(f),
         };
     }
     if f.file().is_flow() && print::flow::is_directly_in_function_type(ty) {
@@ -1330,9 +1347,9 @@ macro_rules! type_annotations {
 
 type_annotations! {
     /// `: T`
-    FormatTypeAnnotation => Some(":"),
+    FormatTypeAnnotation => Some(Mark::Colon),
     /// `=> T`: the return type of a function type or a constructor type.
-    FormatReturnTypeOfFunctionType => Some("=>"),
+    FormatReturnTypeOfFunctionType => Some(Mark::Arrow),
     /// The `T` of `a is T`.
     FormatTypeOfPredicate => None,
 }

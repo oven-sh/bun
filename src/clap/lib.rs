@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![warn(unused_must_use)]
 use bun_core::{self, Output};
 
@@ -917,7 +918,7 @@ mod tests {
         &[parse_param!("-c, --config <STR>  Config")],
         &[parse_param!("--define <K=V>...   Define")],
     );
-    static CT_TABLE: &ConvertedTable = comptime_table!(CT_PARAMS);
+    static CT_TABLE: &ConvertedTable = comptime_table!(CT_PARAMS, cold);
     const CT_HELP_IDX: usize = comptime::find_param_index(CT_TABLE.converted, b"--help");
     const CT_CONFIG_IDX: usize = comptime::find_param_index(CT_TABLE.converted, b"-c");
 

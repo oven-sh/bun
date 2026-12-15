@@ -13,10 +13,6 @@
 # CHECK: = TypeTest {{*}} testedType=Buffer|Uint8Array
 # CHECK: = TypeTest {{*}} testedType=Buffer|Uint8Array
 # CHECK: = StrictEq {{*}} form=Integers
-# RUN(NAMES): walk f2:Body mechanisms=all
-# NAMES: = TypeTest {{*}} testedType=Buffer|Uint8Array
-# NAMES: = TypeTest {{*}} testedType=Buffer|Uint8Array
-# NAMES: = StrictEq {{*}} form=Integers
 # RUN(ANSWERS): run-in-shell mechanisms=all
 # ANSWERS: true:0,false:-1,false:1,true:0,true:0,true:0,true:0,false:1,false:1,true:0,false:-1,true:0,true:0
 # ANSWERS-NEXT: exited with 0

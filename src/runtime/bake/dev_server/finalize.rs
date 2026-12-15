@@ -551,6 +551,7 @@ pub(super) fn finalize_bundle(
     }
 
     dev.graphs.client.settle_unchanged_files(&mut ctx)?;
+    dev.leave_out_pages_that_changed_on_server_only();
 
     // Sized AFTER
     // Pass 1 so server/client bitsets cover files just inserted.
@@ -1088,11 +1089,10 @@ pub(super) fn finalize_bundle(
 
             // Compute a file name to display
             let file_name: Option<&[u8]> = if current_bundle!().had_reload_event {
-                if !bv2.graph.entry_points.is_empty() {
+                if let Some(first) = bv2.graph.entry_points.first() {
                     Some(dev.relative_path(&mut buf, {
                         use bun_bundler::Graph::InputFileColumns as _;
-                        bv2.graph.input_files.items_source()
-                            [bv2.graph.entry_points[0].get() as usize]
+                        bv2.graph.input_files.items_source()[first.get() as usize]
                             .path
                             .text
                     }))

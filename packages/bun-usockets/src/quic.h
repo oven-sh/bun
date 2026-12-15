@@ -201,7 +201,7 @@ void us_quic_socket_context_on_stream_close(us_quic_socket_context_t *ctx,
 /* Stream I/O. Read happens via on_stream_data; write returns bytes accepted
  * (may be < len under flow-control backpressure). -1 isn't backpressure: the
  * send half is reset or finished, so no later write succeeds. */
-int us_quic_stream_write(us_quic_stream_t *s, const char *data, unsigned int len);
+int us_quic_stream_write(us_quic_stream_t *s, const char *data, size_t len);
 /* Receive backpressure, see lsquic_stream_hold_window() in lsquic.h. */
 void us_quic_stream_hold_window(us_quic_stream_t *s, int hold);
 /* -1 when the send half is finished (a FIN or a RESET_STREAM is out): no on_stream_writable follows. */

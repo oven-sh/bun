@@ -1259,10 +1259,10 @@ impl Parser<'_, '_> {
                 let key = key_expr
                     .as_string(self.bump)
                     .expect("infallible: type checked");
-                if key.is_empty() {
+                let Some(&first) = key.first() else {
                     continue;
-                }
-                if key[0] != b'.' {
+                };
+                if first != b'.' {
                     self.add_error(
                         key_expr.loc,
                         b"file extension for loader must start with a '.'",

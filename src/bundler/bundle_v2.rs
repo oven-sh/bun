@@ -534,7 +534,7 @@ pub mod bv2_impl {
 
             /// The `serverExports` of the `clientPages` router whose folder holds `path`: the
             /// deepest, when the folders of routers are nested.
-            pub(crate) fn client_page_server_exports(&self, path: &[u8]) -> Option<&[Box<[u8]>]> {
+            pub fn client_page_server_exports(&self, path: &[u8]) -> Option<&[Box<[u8]>]> {
                 self.client_page_dirs
                     .iter()
                     .filter(|cp| {
@@ -4005,8 +4005,8 @@ pub mod bv2_impl {
                                 template.resolve_dir(&self.transpiler.options.root_dir);
                             }
                             let mut ext: &[u8] = pathname.ext;
-                            if !ext.is_empty() && ext[0] == b'.' {
-                                ext = &ext[1..];
+                            if let [b'.', rest @ ..] = ext {
+                                ext = rest;
                             }
                             template.placeholder.ext = ext.to_vec().into_boxed_slice();
                             template.placeholder.replace_backslashes();
@@ -5806,24 +5806,19 @@ pub mod bv2_impl {
                 let (bake_graph, target) = if import_record.tag
                     == bun_ast::ImportRecordTag::BakeResolveToSsrGraph
                 {
-                    if self.framework.is_none() {
+                    let Some(framework) = self.framework.as_ref() else {
                         self.log_for_resolution_failures(source.path.text, ctx.target.bake_graph()).add_error_fmt(
                             Some(source),
                             import_record.range.loc,
                             format_args!("The 'bunBakeGraph' import attribute cannot be used outside of a Bun Bake bundle"),
                         );
                         continue;
-                    }
+                    };
 
-                    let is_supported = self.framework.as_ref().unwrap().server_components.is_some()
-                        && self
-                            .framework
-                            .as_ref()
-                            .unwrap()
-                            .server_components
-                            .as_ref()
-                            .unwrap()
-                            .separate_ssr_graph;
+                    let is_supported = framework
+                        .server_components
+                        .as_ref()
+                        .is_some_and(|sc| sc.separate_ssr_graph);
                     if !is_supported {
                         self.log_for_resolution_failures(source.path.text, ctx.target.bake_graph()).add_error_fmt(
                             Some(source),
@@ -6180,8 +6175,7 @@ pub mod bv2_impl {
                     'brk: {
                         let is_html_import = path.loader(&self.transpiler.options.loaders)
                             == Some(Loader::Html)
-                            && (import_record.loader.is_none()
-                                || import_record.loader.unwrap() == Loader::Html);
+                            && matches!(import_record.loader, None | Some(Loader::Html));
                         if is_html_import
                             && self.on_load_decides_html_import(&ctx.plugin_answer, path)
                         {

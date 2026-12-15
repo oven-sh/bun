@@ -675,8 +675,9 @@ impl EventLoop {
     }
 
     pub fn tick_concurrent_with_count(&self) -> usize {
-        if crate::js_threads::enabled() {
-            crate::js_threads::runner::will_run_tasks(self.vm_ref());
+        if crate::js_threads::enabled() && !crate::js_threads::runner::will_run_tasks(self.vm_ref())
+        {
+            return 0;
         }
         self.apply_concurrent_ref_delta();
 

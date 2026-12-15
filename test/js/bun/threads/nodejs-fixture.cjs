@@ -987,6 +987,27 @@ const cases = {
     }
   },
 
+  async "a callback that comes while its thread is ending can start a timer"() {
+    const net = require("node:net");
+    const port = await listen(net.createServer(socket => socket.resume().on("error", () => {})).unref());
+    const controller = new AbortController();
+    const events = [];
+    await new Thread(() => {
+      controller.signal.addEventListener("abort", () => {
+        events.push("abort");
+        setTimeout(() => events.push("timer"), 1);
+      });
+      const socket = net.connect(port, "127.0.0.1", () => socket.unref());
+      socket.on("error", () => {
+        // The event comes from a task, after which the event loop looks for more.
+        const { port1 } = new MessageChannel();
+        port1.addEventListener("close", () => new Thread(() => controller.abort()).join());
+        port1.close();
+      });
+    }).asyncJoin();
+    assert.deepStrictEqual(events, ["abort", "timer"]);
+  },
+
   async "a timer to connect again does not keep the thread of an unref'd socket alive"() {
     const net = require("node:net");
     const server = net.createServer(socket => socket.resume().on("error", () => {}));

@@ -466,9 +466,15 @@ fn exit_if_requested(vm: &VirtualMachine) {
     }
 }
 
+/// False if what other threads have posted has to wait.
 #[cold]
-pub(crate) fn will_run_tasks(vm: &VirtualMachine) {
+pub(crate) fn will_run_tasks(vm: &VirtualMachine) -> bool {
     if vm.is_js_thread() && !vm.is_shutting_down() {
+        // `close_what_is_left` would close what such a task starts, so it returns for one. It cannot while a listener waits.
+        if is_ending(vm) && !vm.jsc_vm().is_entered() {
+            vm.event_loop().apply_concurrent_ref_delta();
+            return false;
+        }
         vm.is_idle_js_thread.store(true, Ordering::SeqCst);
         seats::take_news(vm);
     }
@@ -476,6 +482,7 @@ pub(crate) fn will_run_tasks(vm: &VirtualMachine) {
     if !vm.jsc_vm().is_entered() {
         vm.take_realm_settings();
     }
+    true
 }
 
 /// Returns the group, which lives as long as the root.

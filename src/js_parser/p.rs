@@ -5944,7 +5944,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         self.options.features.minify_restructure && !self.react_compiler_may_replace_body
     }
 
-    /// `bun run` has `minify_syntax` too, but it joins no statements and loses no names.
+    /// `bun run` has `minify_syntax` too, but it joins no statements and loses fewer names.
     #[inline]
     pub(crate) fn minifies_for_size(&self) -> bool {
         let features = &self.options.features;

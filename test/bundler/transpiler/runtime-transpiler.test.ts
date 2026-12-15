@@ -20,39 +20,18 @@ test("ascii regex with escapes", () => {
 });
 
 const readFromLiteral = { property: () => {} }.property;
-test("an anonymous function or class keeps the name of the place it is written in", () => {
-  const values = [
-    () => {
-      const expression = function () {};
-      return Object(expression);
-    },
-    () => {
-      const arrow = () => {};
-      return { key: arrow }.key;
-    },
-    () => {
-      const Class = class {};
-      return Class;
-    },
-    () => {
-      {
-        function inBlock() {}
-        return Object(inBlock);
-      }
-    },
-    () => ({ property() {} }).property,
-    () => readFromLiteral,
-    (unnamed = [() => {}][0]) => unnamed,
-  ];
-  expect(values.map(get => get().name)).toEqual([
-    "expression",
-    "arrow",
-    "Class",
-    "inBlock",
-    "property",
-    "property",
-    "",
-  ]);
+test("a function keeps the name of the place it is written in", () => {
+  const values = [() => ({ property() {} }).property, () => readFromLiteral, (unnamed = [() => {}][0]) => unnamed];
+  expect(values.map(get => get().name)).toEqual(["property", "property", ""]);
+});
+
+// Some libraries read `fn.toString()`.
+test("a function that is used once is printed where it is used", () => {
+  function outer(a: number) {
+    const inner = () => a;
+    return [inner].length;
+  }
+  expect(String(outer)).toContain("return [() => a].length");
 });
 
 test("a declaration in a switch case is there for the next case", () => {

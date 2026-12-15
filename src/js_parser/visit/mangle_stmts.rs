@@ -265,9 +265,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         let must_stay = match last.value {
             Some(value) => {
-                self.must_stay_for_its_name(&value)
-                    && !(self.may_lose_name_for_text()
-                        && self.starts_returned_value(stmt, id, value))
+                self.options.features.minify_keep_names
+                    && value.is_anonymous_named()
+                    && !(self.may_lose_name_for_text() && starts_returned_value(stmt, id, value))
             }
             None => !self.should_mangle(),
         };
@@ -294,26 +294,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             result.pop();
         }
         true
-    }
-
-    /// Whether inlining `function` for `ref_` can leave a "(" in the first word of a return. See `may_lose_name_for_text`.
-    fn starts_returned_value(&self, stmt: Stmt, ref_: bun_ast::Ref, function: Expr) -> bool {
-        let StmtData::SReturn(s) = stmt.data else {
-            return false;
-        };
-        let first_part = |expr: &Expr| match expr.data {
-            // `bun run` has to agree with `--aot`.
-            ExprData::EArray(array) if self.options.bundle || self.options.transform_only => {
-                array.items.first().copied()
-            }
-            _ => first_operand(expr),
-        };
-        core::iter::successors(s.value, first_part)
-            .skip(usize::from(!matches!(
-                function.data,
-                ExprData::EFunction(_)
-            )))
-            .any(|it| it.data.e_identifier().is_some_and(|id| id.ref_.eql(ref_)))
     }
 
     /// The last statement, if it can be joined to the next one with a comma.
@@ -873,6 +853,23 @@ fn case_body_without_break(case: &Case) -> Option<&[Stmt]> {
         )
     });
     can_be_inlined.then_some(stmts)
+}
+
+/// Whether inlining `function` for `ref_` can leave a "(" in the first word of a return. See `may_lose_name_for_text`.
+fn starts_returned_value(stmt: Stmt, ref_: bun_ast::Ref, function: Expr) -> bool {
+    let StmtData::SReturn(s) = stmt.data else {
+        return false;
+    };
+    let first_part = |expr: &Expr| match expr.data {
+        ExprData::EArray(array) => array.items.first().copied(),
+        _ => first_operand(expr),
+    };
+    core::iter::successors(s.value, first_part)
+        .skip(usize::from(!matches!(
+            function.data,
+            ExprData::EFunction(_)
+        )))
+        .any(|it| it.data.e_identifier().is_some_and(|id| id.ref_.eql(ref_)))
 }
 
 /// Putting an operand in front of "a && b && c" copies all of it.

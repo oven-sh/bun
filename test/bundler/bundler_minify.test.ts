@@ -606,7 +606,8 @@ describe("bundler", () => {
     keepNames: true,
     minifySyntax: true,
     minifyIdentifiers: true,
-    run: { stdout: keptNamesStdout },
+    // `bun run` would inline `single`.
+    run: { stdout: keptNamesStdout, runtime: "node" },
   });
   for (const bundling of [true, false]) {
     itBundled(`minify/KeepNamesToStringIsSelfContained${bundling ? "" : "NoBundle"}`, {

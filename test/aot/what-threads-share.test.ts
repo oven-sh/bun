@@ -474,6 +474,13 @@ inBothModes("the engine itself uses", flags => {
     "the value of a promise that an async function returns": adopting(`(async () => promise)()`),
     "the value of a promise that asyncHold() waits for": adopting(`new Lock().asyncHold(() => promise)`),
     "the value of a promise that asyncJoin() waits for": adopting(`new Thread(() => promise).asyncJoin()`),
+    "the value that finally() passes on after a promise": `
+      const value = {}, { promise, resolve } = Promise.withResolvers();
+      Promise.resolve(value).finally(() => promise);
+      await Bun.sleep(0);
+      const thread = new Thread(() => resolve());
+      value.added = 1; // shared
+      console.log(!thread.join());`,
     "the reason of a promise that join() returns": rejecting(`() => Promise.reject({ inner: {} })`, `thread`),
     "the reason of an async function that is joined": rejecting(`async () => { throw { inner: {} }; }`, `thread`),
     "the reason of a promise that untracked code joins": rejecting(
@@ -590,12 +597,114 @@ inBothModes("an error that nothing handles is printed", flags => {
     });
   });
 
+  test.each([
+    ["Worker", "new Thread(() => queueMicrotask(() => { throw new Failure(); }))"],
+    ["Worker", "new Thread(() => void Promise.reject(new Failure()))"],
+    ["(lose(Worker))", "new Thread(() => { throw new Failure(); })"],
+  ])("with its custom inspect method in a new %s: %s", async (worker, fail) => {
+    const program = `${lose}
+      const list = [];
+      class Failure { [Symbol.for("nodejs.util.inspect.custom")]() {
+        return list.push(1) > 0; // shared
+      } }
+      if (Bun.isMainThread) new ${worker}(import.meta.url).onerror = event => console.log(event.message);
+      else {
+        new Thread(() =>
+          list.length).join(); // shared
+        ${fail};
+      }`;
+    expect(await analyze(program, ...flags)).toMatchObject({ missed: [], run: passed });
+  });
+
   test("by the library under --unhandled-rejections", async () => {
     const program = `new Thread(() => void Promise.reject(1)).join();`;
     // The check at run time fails if the library was compiled for the main thread alone.
     const { run } = await analyze(program, "--compile-exec-argv=--unhandled-rejections=warn", ...flags);
     expect(run).toMatchObject({ stderr: expect.stringContaining("UnhandledPromiseRejectionWarning"), exitCode: 0 });
   });
+});
+
+describe.concurrent.each([
+  ["with many objects", 600, []],
+  ["with FollowCoarsely", 8, ["--aot-testing=FollowCoarsely"]],
+])("a full set hides nothing %s", (_, count, flags) => {
+  const others = "new Map(), ".repeat(count);
+  // The flow finds it after the others.
+  const last = (value: string) => `(() => (() => ${value})())()`;
+  // A module that does not name Thread is followed coarsely first.
+  const withoutNameOfThread = (text: string) => ({
+    "main.mjs": `import { Start } from "./start.mjs"; ${text}`,
+    "start.mjs": `export const Start = Thread;`,
+  });
+  const programs: Record<string, Program> = {
+    "of a timer in a result": `
+      const ticks = new Int32Array(1);
+      const { list, timer } = new Thread(() => {
+        const list = [];
+        const timer = setTimeout(() => {
+          list.push(1); // shared
+          Atomics.add(ticks, 0, 1);
+        });
+        return [${others} ${last("({ list, timer })")}];
+      }).join()[${count}];
+      timer.refresh();
+      list.push(2); // shared
+      while (Atomics.load(ticks, 0) < 2) await Bun.sleep(1);
+      console.log(list.length === 3);`,
+    "of a promise that join() returns": withoutNameOfThread(`
+      [${others}].pop();
+      const promise = new Start(n => {
+        ${"if (n++ > 8) return new Map(); ".repeat(8)}
+        return ${last("Promise.reject({ inner: {} })")};
+      }, 0).join();
+      promise.catch(({ inner }) =>
+        void (inner.added = 1)); // shared
+      console.log(true);`),
+    "of a getter": `
+      let handed;
+      const thread = new Thread(n => {
+        const list = [];
+        handed = { ${"get [++n]() {}, ".repeat(count)} get [n - n]() { return list.push(1); } };
+        list.push(2); // shared
+      }, 0);
+      while (!handed);
+      handed[0];
+      thread.join();
+      console.log(handed[0] === 3);`,
+    "of an object that a thread only throws": `
+      let handed;
+      const thread = new Thread(() => {
+        const thrown = new Map();
+        handed = [${others} ${last("thrown")}];
+        try { "a".replace("a", () => { throw thrown; }); } catch {}
+      });
+      while (!handed);
+      const thrown = handed[${count}];
+      thrown.set(1, 1); // shared
+      console.log(!thread.join());`,
+  };
+  test.each(Object.keys(programs))("%s", async name => {
+    expect(await analyze(programs[name], ...flags)).toMatchObject({ missed: [], run: passed });
+  });
+});
+
+test.concurrent("a full set hides nothing of what a method has captured", async () => {
+  const program = `
+    let handed;
+    const thread = new Thread(n => {
+      const list = [], other = {}, own = {};
+      ${["abs", "cbrt", "cos", "exp", "log", "sin", "sqrt", "tan"].map(name => `other.run = Math.${name};`).join(" ")}
+      own.run = (() => () => {
+        list.push(1); // shared
+      })();
+      handed = list;
+      (n ? other : own).run();
+    }, 0);
+    while (!handed);
+    handed.push(2);
+    thread.join();
+    console.log(handed.length === 2);`;
+  expect(await analyze(program, "--aot-testing=FollowCoarsely")).toMatchObject({ missed: [], run: passed });
 });
 
 test.concurrent("no object hides among the elements of a typed array or a built-in prototype", async () => {

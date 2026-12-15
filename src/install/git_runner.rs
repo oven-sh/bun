@@ -1405,14 +1405,14 @@ impl GitSubprocess {
         }
         if !stderr.is_empty() {
             let ew = Output::error_writer();
-            let _ = ew.print(format_args!(
+            ew.print(format_args!(
                 "{}",
                 bun_core::fmt::EscapeControlCharsMultiline(bun_core::fmt::redacted(BStr::new(
                     stderr
                 )))
             ));
             if stderr.last() != Some(&b'\n') {
-                let _ = ew.write_all(b"\n");
+                ew.write_all(b"\n");
             }
         }
         Output::flush();

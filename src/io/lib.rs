@@ -447,7 +447,7 @@ pub mod closer {
             if bun_sys::windows::is_disk_file(file.fd()) {
                 return drop(file);
             }
-            let _ = WorkPool::go(file, drop);
+            WorkPool::go(file, drop);
         }
     }
 }

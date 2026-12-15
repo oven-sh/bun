@@ -628,11 +628,7 @@ impl NameMinifier {
         }
     }
 
-    pub fn number_to_minified_name(
-        &self,
-        name: &mut Vec<u8>,
-        i_: isize,
-    ) -> core::result::Result<(), bun_alloc::AllocError> {
+    pub fn number_to_minified_name(&self, name: &mut Vec<u8>, i_: isize) {
         name.clear();
         let mut i = i_;
         let mut j = usize::try_from(i.rem_euclid(54)).expect("int cast");
@@ -645,7 +641,6 @@ impl NameMinifier {
             name.extend_from_slice(&self.tail[j..j + 1]);
             i = i.div_euclid(CHAR_FREQ_COUNT as isize);
         }
-        Ok(())
     }
 }
 

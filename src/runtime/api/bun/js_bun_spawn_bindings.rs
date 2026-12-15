@@ -1607,7 +1607,7 @@ fn spawn_maybe_sync(
     let stderr = subprocess
         .stderr
         .with_mut(|s| s.to_buffered_value(cx.global()))?;
-    let resource_usage = subprocess.create_resource_usage_object(cx.global())?;
+    let resource_usage = subprocess.create_resource_usage_object(cx.global());
     let exited_due_to_timeout = did_timeout;
     let exited_due_to_max_buffer = subprocess.exited_due_to_maxbuf.get();
     let result_pid = JSValue::js_number_from_int32(subprocess.pid());

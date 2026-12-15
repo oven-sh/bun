@@ -1369,8 +1369,7 @@ fn find_require_in_all_stores(
         && !bound.is_visible_to_eval(holder)
         && !bound.is_appended_symbol(holder)
         && !bound.runtime.is_stored_by_function_of_block(holder)
-        && !(bound.runtime.redeclared_commonjs_variables().iter()).any(|it| it.0 == holder)
-        && !is_exported(bound, holder);
+        && !(bound.runtime.redeclared_commonjs_variables().iter()).any(|it| it.0 == holder);
     if !is_stored_as_written {
         return None;
     }
@@ -1414,8 +1413,10 @@ fn find_require_in_all_stores(
             _ => return None,
         }
     }
-    held.flatten()
-        .filter(|_| !is_used_otherwise_than_called(hir, bound, holder))
+    // `is_exported` goes through every export of the file, so it comes last.
+    held.flatten().filter(|_| {
+        !is_used_otherwise_than_called(hir, bound, holder) && !is_exported(bound, holder)
+    })
 }
 
 fn return_value_of_function(hir: &File<'_>, call: Call, function: FnId) -> Option<ExprId> {

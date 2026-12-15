@@ -560,7 +560,7 @@ impl ServerConfig {
             bundler_options,
         };
 
-        let o = &vm.transpiler.get().options.transform_options;
+        let o = vm.transpiler.transform_options();
 
         match o.serve_env_behavior {
             DotEnvBehavior::prefix => {
@@ -655,14 +655,14 @@ impl ServerConfig {
                 }
             }
 
-            if let Some(port) = vm.transpiler.get().options.transform_options.port {
+            if let Some(port) = vm.transpiler.transform_options().port {
                 break 'brk port;
             }
 
             3000
         };
 
-        if let Some(origin) = &vm.transpiler.get().options.transform_options.origin {
+        if let Some(origin) = &vm.transpiler.transform_options().origin {
             args.base_uri = Box::<[u8]>::from(origin.as_ref());
         }
 

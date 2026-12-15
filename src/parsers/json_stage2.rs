@@ -86,6 +86,16 @@ pub(crate) fn is_exotic_whitespace(cp: CodePoint) -> bool {
         || strings::is_unicode_space_separator(cp as u32)
 }
 
+/// Most gaps between tokens are one byte at most, or start with the newline.
+#[inline(always)]
+fn has_newline(gap: &[u8]) -> bool {
+    match gap {
+        [b'\n' | b'\r', ..] => true,
+        [] | [_] => false,
+        _ => strings::contains_any(gap, b"\n\r"),
+    }
+}
+
 impl<'a, 's, 'i, 't> Parser<'a, 's, 'i, 't> {
     pub(crate) fn new(
         source: &'s Source<'s>,
@@ -312,6 +322,18 @@ impl<'a, 's, 'i, 't> Parser<'a, 's, 'i, 't> {
     }
 
     fn newline_in_gap_before(&mut self, p: usize) -> bool {
+        let Some(previous) = self.cursor.checked_sub(1) else {
+            return true;
+        };
+        let q = self.pos_at(previous);
+        match self.contents[q] {
+            0x80.. | 0x0B | 0x0C => self.newline_in_unusual_space_before(p),
+            _ => has_newline(&self.contents[q + 1..p]),
+        }
+    }
+
+    #[cold]
+    fn newline_in_unusual_space_before(&mut self, p: usize) -> bool {
         let mut hi = p;
         for step in 1..=(jidx::LOOKBEHIND - 2) {
             if self.cursor < step {
@@ -320,15 +342,17 @@ impl<'a, 's, 'i, 't> Parser<'a, 's, 'i, 't> {
             let j = self.cursor - step;
             let q = self.pos_at(j);
             let b = self.contents[q];
-            let run = self.run(j);
-            if (b >= 0x80 || b == 0x0B || b == 0x0C) && self.rest_is_ws_cold(run) {
+            if (b >= 0x80 || b == 0x0B || b == 0x0C)
+                && let run = self.run(j)
+                && self.rest_is_ws_cold(run)
+            {
                 if strings::contains_any(&self.contents[q..hi], b"\n\r") {
                     return true;
                 }
                 hi = q;
                 continue;
             }
-            return strings::contains_any(&self.contents[q + 1..hi], b"\n\r");
+            return has_newline(&self.contents[q + 1..hi]);
         }
         false
     }

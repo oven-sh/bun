@@ -1,0 +1,45 @@
+# A bundle prints what a module of CommonJS names this as the parameter for its exports: a class made by a helper that stands behind it has the fields of its parent, and another helper there is the one that is called.
+# -- source: main.mjs
+# var __commonJS = (cb, mod) => () => (mod || cb((mod = { exports: {} }).exports, mod), mod.exports);
+# var __getOwnPropNames = Object.getOwnPropertyNames;
+# var __commonJSAgain = (cb, mod) => function __require() {
+#   try {
+#     return mod || (0, cb[__getOwnPropNames(cb)[0]])((mod = { exports: {} }).exports, mod), mod.exports;
+#   } catch (e) {
+#     throw mod = 0, e;
+#   }
+# };
+# var require_kept = __commonJS(function(exports, module) {
+#   var __extends = exports && exports.__extends || function(d, b) { Object.setPrototypeOf(d, b); function __() { this.constructor = d; } __.prototype = b.prototype; d.prototype = new __(); };
+#   var Base = function() { function Base(n) { this.n = n; } Base.prototype.name = function() { return "base" + this.n; }; return Base; }();
+#   var Kept = function(_super) { __extends(Kept, _super); function Kept(n) { var _this = _super.call(this, n) || this; _this.more = n + 1; return _this; } return Kept; }(Base);
+#   module.exports = Kept;
+# });
+# var require_replaced = __commonJS(function(exports, module) {
+#   exports.__extends = function(d, b) { d.prototype = Object.create(b.prototype); d.prototype.name = function() { return "replaced" + this.n; }; };
+#   var __extends = exports && exports.__extends || function(d, b) { Object.setPrototypeOf(d, b); function __() { this.constructor = d; } __.prototype = b.prototype; d.prototype = new __(); };
+#   var Base = function() { function Base(n) { this.n = n; } Base.prototype.name = function() { return "base" + this.n; }; return Base; }();
+#   var Replaced = function(_super) { __extends(Replaced, _super); function Replaced(n) { var _this = _super.call(this, n) || this; _this.more = n + 1; return _this; } return Replaced; }(Base);
+#   module.exports = Replaced;
+# });
+# var times = 0;
+# var require_again = __commonJSAgain({ "again.js"(exports, module) {
+#   var __extends = exports && exports.__extends || function(d, b) { Object.setPrototypeOf(d, b); function __() { this.constructor = d; } __.prototype = b.prototype; d.prototype = new __(); };
+#   if (!times++) { exports.__extends = 5; throw new Error("halfway"); }
+#   var Base = function() { function Base(n) { this.n = n; } Base.prototype.name = function() { return "base" + this.n; }; return Base; }();
+#   var Again = function(_super) { __extends(Again, _super); function Again(n) { var _this = _super.call(this, n) || this; _this.more = n + 1; return _this; } return Again; }(Base);
+#   module.exports = Again;
+# } });
+# function show(Class) { let text = ""; for (let n = 0; n < 3; n++) { const made = new Class(n); text += made.name() + made.more + " "; } return text; }
+# print(show(require_kept()));
+# print(show(require_replaced()));
+# try { require_again(); } catch (e) { print(e.message); }
+# print(show(require_again()));
+# -- end of source
+# RUN(LAYOUTS): print
+# LAYOUTS: layout {{*}}name="Kept"{{*}} base=L0
+# RUN: run-in-shell mechanisms=all
+# CHECK: base01 base12 base23
+# CHECK-NEXT: replaced01 replaced12 replaced23
+# CHECK-NEXT: halfway
+# CHECK-NEXT: base01 base12 base23

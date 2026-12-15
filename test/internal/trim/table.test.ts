@@ -188,7 +188,7 @@ const tables: [name: string, table: TrimTable][] = [
 
 const inRoom = (bytes: Buffer) => Buffer.concat([bytes, Buffer.alloc(roomFor(bytes.length) - bytes.length)]);
 const directoryOf = (bytes: Buffer) =>
-  Array.from({ length: 9 }, (_, index) => [bytes.readUInt32LE(32 + index * 8), bytes.readUInt32LE(36 + index * 8)]);
+  Array.from({ length: 11 }, (_, index) => [bytes.readUInt32LE(32 + index * 8), bytes.readUInt32LE(36 + index * 8)]);
 
 function elfWith(section: Buffer | undefined): Buffer {
   const contents = section ?? Buffer.alloc(0);
@@ -235,57 +235,59 @@ const read = (bytes: Buffer) => {
 
 describe("encodeTable", () => {
   test("byte layout of the small table", () => {
-    expect([trimTableMagic, trimTableVersion, trimTableHeaderBytes]).toEqual(["BUNTRIM\0", 5, 104]);
+    expect([trimTableMagic, trimTableVersion, trimTableHeaderBytes]).toEqual(["BUNTRIM\0", 6, 120]);
     const bytes = encodeTable(small);
-    expect(bytes.length).toBe(248);
-    expect(bytes.readUInt32LE(12)).toBe(248);
+    expect(bytes.length).toBe(264);
+    expect(bytes.readUInt32LE(12)).toBe(264);
     expect(bytes.toString("latin1", 0, 8)).toBe("BUNTRIM\0");
-    expect(bytes.readUInt32LE(8)).toBe(5);
+    expect(bytes.readUInt32LE(8)).toBe(6);
     expect(bytes.readBigUInt64LE(16)).toBe(model.hash);
     expect(bytes.readBigUInt64LE(24)).toBe(0x200000n);
     expect(directoryOf(bytes)).toEqual([
-      [104, 3],
-      [124, 3],
-      [148, 4],
-      [156, 3],
-      [192, 1],
-      [208, 2],
-      [232, 2],
-      [248, 0],
-      [248, 0],
+      [120, 3],
+      [140, 3],
+      [164, 4],
+      [172, 3],
+      [208, 1],
+      [224, 2],
+      [248, 2],
+      [264, 0],
+      [264, 0],
+      [264, 0],
+      [264, 0],
     ]);
-    expect(bytes.toString("hex", 104, 124)).toBe("000001000001" + "010080000101" + "800000000200" + "0000");
-    expect(bytes.toString("hex", 156, 168)).toBe("004000000040000000000101");
-    expect([bytes[167], bytes[179], bytes[191]]).toEqual([1, 2, 0]);
-    expect(bytes.toString("hex", 208, 232)).toBe("020000000300000000000000" + "050000000100000001000200");
-    expect(bytes.toString("hex", 232, 248)).toBe("6465000000000000" + "66696c0001000000");
+    expect(bytes.toString("hex", 120, 140)).toBe("000001000001" + "010080000101" + "800000000200" + "0000");
+    expect(bytes.toString("hex", 172, 184)).toBe("004000000040000000000101");
+    expect([bytes[183], bytes[195], bytes[207]]).toEqual([1, 2, 0]);
+    expect(bytes.toString("hex", 224, 248)).toBe("020000000300000000000000" + "050000000100000001000200");
+    expect(bytes.toString("hex", 248, 264)).toBe("6465000000000000" + "66696c0001000000");
   });
 
   test("byte layout of the module texts", () => {
     const bytes = encodeTable(withModuleTexts);
-    expect(bytes.length).toBe(280);
-    expect(directoryOf(bytes).slice(-2)).toEqual([
-      [248, 2],
-      [280, 0],
+    expect(bytes.length).toBe(296);
+    expect(directoryOf(bytes).slice(7, 9)).toEqual([
+      [264, 2],
+      [296, 0],
     ]);
-    expect(bytes.subarray(104, 248).equals(encodeTable(small).subarray(104, 248))).toBe(true);
-    expect(bytes.toString("hex", 248, 264)).toBe("00003000" + "40000000" + "0700" + "0100" + "0100" + "01" + "00");
-    expect(bytes.toString("hex", 264, 280)).toBe("40003000" + "10000000" + "0300" + "0200" + "0000" + "00" + "00");
+    expect(bytes.subarray(120, 264).equals(encodeTable(small).subarray(120, 264))).toBe(true);
+    expect(bytes.toString("hex", 264, 280)).toBe("00003000" + "40000000" + "0700" + "0100" + "0100" + "01" + "00");
+    expect(bytes.toString("hex", 280, 296)).toBe("40003000" + "10000000" + "0300" + "0200" + "0000" + "00" + "00");
   });
 
   test("byte layout of the entry points that need features", () => {
     const bytes = encodeTable(withEntryPointNeeds);
-    expect(bytes.length).toBe(280);
-    expect(directoryOf(bytes).at(-1)).toEqual([248, 2]);
-    expect(bytes.subarray(104, 248).equals(encodeTable(small).subarray(104, 248))).toBe(true);
-    expect(bytes.toString("hex", 248, 264)).toBe("00410000" + "40000000" + "0000" + "0300" + "0000" + "0000");
-    expect(bytes.toString("hex", 264, 280)).toBe("40410000" + "08000000" + "0000" + "0000" + "0200" + "0000");
+    expect(bytes.length).toBe(296);
+    expect(directoryOf(bytes)[8]).toEqual([264, 2]);
+    expect(bytes.subarray(120, 264).equals(encodeTable(small).subarray(120, 264))).toBe(true);
+    expect(bytes.toString("hex", 264, 280)).toBe("00410000" + "40000000" + "0000" + "0300" + "0000" + "0000");
+    expect(bytes.toString("hex", 280, 296)).toBe("40410000" + "08000000" + "0000" + "0000" + "0200" + "0000");
   });
 
-  test("the empty table is a header with nine empty sections", () => {
+  test("the empty table is a header with eleven empty sections", () => {
     const bytes = encodeTable(empty);
-    expect(bytes.length).toBe(104);
-    expect(directoryOf(bytes)).toEqual(Array.from({ length: 9 }, () => [104, 0]));
+    expect(bytes.length).toBe(120);
+    expect(directoryOf(bytes)).toEqual(Array.from({ length: 11 }, () => [120, 0]));
   });
 
   test("roomFor adds one sixteenth and rounds up to whole kilobytes", () => {
@@ -460,7 +462,7 @@ describe("readTrimTable", () => {
     expect(() => read(elfWith(bytes))).toThrow("(FeatureListMismatch)");
   });
 
-  test.each([4, 6])("a table of version %d is unusable by this Bun", version => {
+  test.each([5, 7])("a table of version %d is unusable by this Bun", version => {
     const bytes = encodeTable(small);
     bytes.writeUInt32LE(version, 8);
     expect(() => read(elfWith(bytes))).toThrow("(FeatureListMismatch)");
@@ -468,13 +470,13 @@ describe("readTrimTable", () => {
 
   test("the reader rejects an undeclared feature index in a set", () => {
     const bytes = encodeTable(small);
-    bytes.writeUInt16LE(127, 152);
+    bytes.writeUInt16LE(127, 168);
     expect(() => read(elfWith(bytes))).toThrow("(MalformedTable)");
   });
 
   test("the reader rejects an undeclared feature index in an edge", () => {
     const bytes = encodeTable(small);
-    bytes.writeUInt16LE(127, 112);
+    bytes.writeUInt16LE(127, 128);
     expect(() => read(elfWith(bytes))).toThrow("(MalformedTable)");
   });
 });

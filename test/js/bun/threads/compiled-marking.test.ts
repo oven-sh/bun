@@ -67,13 +67,21 @@ describe.each(["full", "eden"])("%s collections miss nothing", scope => {
   });
 });
 
-describe.each(["referencesMoveBetweenThreads", "storesMeetVisits"])("%s", name => {
-  test.each([
-    ["eden", "one marker", "beside mutators=", oneMarker],
-    ["eden", "four markers", "beside markers=", fourMarkers],
-    ["full", "four markers", "beside markers=", fourMarkers],
-    ["eden", "four markers without plans", "", { ...fourMarkers, BUN_JSC_useSoloMarking: "0" }],
-  ])("in %s collections with %s", async (scope, _, company, options) => {
+const busy = [
+  ["eden", "one marker", "beside mutators=", oneMarker],
+  ["eden", "four markers", "beside markers=", fourMarkers],
+  ["full", "four markers", "beside markers=", fourMarkers],
+  ["eden", "four markers without plans", "", { ...fourMarkers, BUN_JSC_useSoloMarking: "0" }],
+] as const;
+
+describe.each([
+  ["referencesMoveBetweenThreads", busy],
+  ["storesMeetVisits", busy],
+  ["sparseElementsComeAndGo", busy.slice(2)],
+  ["buildersOutliveWaits", busy.slice(2)],
+  ["nativeObjectsAreKeptToTheirThreads", busy.slice(2)],
+])("%s", (name, settings) => {
+  test.each(settings)("in %s collections with %s", async (scope, _, company, options) => {
     const { stdout, stderr, exitCode } = await run([executable, name], {
       ...marking,
       ...options,

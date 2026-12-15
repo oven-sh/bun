@@ -135,7 +135,10 @@ pub(crate) fn add_messages(plugin: JsLocal<'_>, id: u64, messages: &PluginMessag
 
 pub(crate) fn import_attributes(plugin: JsLocal<'_>, id: u64) -> Option<With> {
     with_request(plugin, id, |request| match request {
-        Request::Resolve(resolve) => Some(resolve.import_record.with.clone()),
+        Request::Resolve(resolve) => {
+            let with = &resolve.import_record.with;
+            (!with.is_empty()).then(|| with.clone())
+        }
         Request::Load(load) => load.owner.with(),
     })?
 }

@@ -372,7 +372,15 @@ export function runSetupFunction(
       if (filter.global || filter.sticky) filter.lastIndex = 0;
       if (!filter.test(args.path)) continue;
 
-      let result: ReturnType<OnResolveCallback> = callback({ ...args, with: { ...args.with } });
+      let result: ReturnType<OnResolveCallback> = callback({
+        path: args.path,
+        importer: args.importer,
+        namespace: args.namespace,
+        resolveDir: args.resolveDir,
+        kind: args.kind,
+        with: { ...args.with },
+        pluginData: args.pluginData,
+      });
 
       while (result && $isPromise(result) && $peekPromiseStatus(result) === 1) {
         result = $peekPromiseSettledValue(result);

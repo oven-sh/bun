@@ -615,8 +615,11 @@ function manyPositionsInOrder(source: any, length: number, comparator: unknown):
 function sortedCopyByPositions(view: any, comparator: unknown): any {
   // Behind the values, the scratch array of a merge holds 73 more.
   const mostValuesInArray = 0x10000000 - 73;
-  const length = $typedArrayLength(view);
+  const lengthOfView = $typedArrayLength(view);
   const source = $call<any>(Int32Array.prototype.toReversed, view);
+  // Another thread may have resized the buffer in between.
+  const length = USES_THREADS ? $typedArrayLength(source) : lengthOfView;
+  if (USES_THREADS && length < 2) return source;
   $call<void>(Int32Array.prototype.reverse, source);
   const positions: any =
     length > mostValuesInArray
@@ -672,9 +675,10 @@ export function toSortedTypedArray(this: any, comparator: unknown): any {
   const mostValuesInArray = 0x10000000 - 73;
   if (typeof comparator !== "function" && comparator !== undefined)
     $throwTypeError("TypedArray.prototype.toSorted requires the comparator argument to be a function or undefined");
-  const length = $typedArrayLength(this);
+  const lengthOfView = $typedArrayLength(this);
   if (comparator === undefined) return $call<any>(Int32Array.prototype.toSorted, this);
   const sorted = $call<any>(Int32Array.prototype.toReversed, this);
+  const length = USES_THREADS ? $typedArrayLength(sorted) : lengthOfView;
   if (length < 2) return sorted;
   const from =
     length > mostValuesInArray

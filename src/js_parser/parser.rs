@@ -348,7 +348,7 @@ pub mod Runtime {
             bun_collections::index_sort::sort_slice_unstable_by(&mut sorted, |a, b| a.cmp(b));
             let mut set = StringSet::new();
             for flag in sorted {
-                let _ = set.insert(flag);
+                set.insert(flag);
             }
             Some(Box::new(set))
         }
@@ -1084,7 +1084,7 @@ impl StringVoidMap {
     pub(crate) fn get_or_put_contains(&mut self, key: &[u8]) -> bool {
         // StringHashMap copies keys into owned heap allocations on insert,
         // so the pooled map outliving any one source is fine.
-        let entry = self.map.get_or_put(key).expect("unreachable");
+        let entry = self.map.get_or_put(key);
         entry.found_existing
     }
 
@@ -1667,7 +1667,7 @@ pub fn new_lazy_export_ast<'bump>(
     expr: Expr,
     source: &'bump bun_ast::Source<'bump>,
     runtime_api_call: &'static [u8],
-) -> crate::CrateResult<Option<js_ast::Ast<'bump>>> {
+) -> Option<js_ast::Ast<'bump>> {
     new_lazy_export_ast_impl(
         bump,
         define,
@@ -1689,7 +1689,7 @@ pub fn new_lazy_export_ast_impl<'bump>(
     source: &'bump bun_ast::Source<'bump>,
     runtime_api_call: &'static [u8],
     symbols: js_ast::symbol::List<'bump>,
-) -> crate::CrateResult<Option<js_ast::Ast<'bump>>> {
+) -> Option<js_ast::Ast<'bump>> {
     let temp_log = bun_ast::Log::init();
     let lexer = js_lexer::Lexer::init_without_reading(&temp_log, source, bump);
     let range = lexer.range();
@@ -1705,13 +1705,13 @@ pub fn new_lazy_export_ast_impl<'bump>(
                 log_to_copy_into.add_range_error(Some(source), range, err.name().as_bytes());
             }
             temp_log.append_to(log_to_copy_into);
-            return Ok(None);
+            return None;
         }
     };
 
     temp_log.append_to(log_to_copy_into);
     ast.has_lazy_export = true;
-    Ok(Some(*ast))
+    Some(*ast)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -1846,10 +1846,7 @@ impl ReactRefresh {
 
     /// https://github.com/facebook/react/blob/d1afcb43fd506297109c32ff462f6f659f9110ae/packages/react-refresh/src/ReactFreshBabelPlugin.js#L42
     pub(crate) fn is_componentish_name(id: &[u8]) -> bool {
-        if id.is_empty() {
-            return false;
-        }
-        id[0].is_ascii_uppercase()
+        id.first().is_some_and(u8::is_ascii_uppercase)
     }
 
     /// https://github.com/facebook/react/blob/d1afcb43fd506297109c32ff462f6f659f9110ae/packages/react-refresh/src/ReactFreshBabelPlugin.js#L408

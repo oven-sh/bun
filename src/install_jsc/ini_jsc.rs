@@ -38,7 +38,7 @@ pub(crate) fn load_npmrc<'a>(
             bun_jsc::JSPropertyIteratorOptions::with_values(),
         )?;
 
-        envmap.ensure_total_capacity(object_iter.len)?;
+        envmap.ensure_total_capacity(object_iter.len);
 
         while let Some((key, value)) = object_iter.next()? {
             let keyslice = key.to_owned_slice();
@@ -53,7 +53,7 @@ pub(crate) fn load_npmrc<'a>(
                 dotenv::map::Entry {
                     value: slice.into_boxed_slice(),
                 },
-            )?;
+            );
         }
 
         env_storage.insert(dotenv::Loader::init_with_map(dotenv::Map { map: envmap }))

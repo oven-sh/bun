@@ -1,7 +1,9 @@
 use bun_collections::VecExt;
 use core::mem;
 
-use bun_collections::{ArrayHashMap, AutoBitSet, MultiArrayList, StringSet, index_sort};
+use bun_collections::{
+    ArrayHashMap, AutoBitSet, MapEntry, MultiArrayList, StringSet, index_sort, zig_hash_map,
+};
 use bun_core::strings;
 use bun_core::{Global, Output};
 use bun_paths::{self as path, Path};
@@ -51,7 +53,7 @@ impl ExprStr for Expr {
     #[inline]
     fn as_utf8<'b>(&self, bump: &'b bun_alloc::Arena) -> Option<&'b [u8]> {
         if let ExprData::EString(s) = &self.data {
-            return Some(s.string(bump).expect("OOM"));
+            return Some(s.string(bump));
         }
         None
     }
@@ -189,7 +191,7 @@ pub(crate) fn parse_append_trusted_dependencies(
         _ => return Err(invalid_trusted_dependencies(log, source, q.loc)),
     };
     let trusted = trusted_dependencies.get_or_insert_with(Default::default);
-    trusted.ensure_unused_capacity(count)?;
+    trusted.ensure_unused_capacity(count);
     if let Some(mut items) = q.expr.as_array() {
         while let Some(item) = items.next() {
             let Some(name) = item.as_string(bump) else {
@@ -210,9 +212,9 @@ pub(crate) fn append_patched_dependencies(
     lockfile: &mut Lockfile,
     json: Expr,
     bump: &bun_alloc::Arena,
-) -> Result<(), bun_alloc::AllocError> {
+) {
     let Some(q) = json.as_property(b"patchedDependencies") else {
-        return Ok(());
+        return;
     };
     for (key, value, _) in JsonObjectStringRows::new(&q.expr, bump)
         .into_iter()
@@ -220,13 +222,12 @@ pub(crate) fn append_patched_dependencies(
     {
         let hash = semver::string::Builder::string_hash(key);
         if let Some(value) = value.filter(|_| !lockfile.patched_dependencies.contains(&hash)) {
-            let path = lockfile.string_buf().append(value)?;
+            let path = lockfile.string_buf().append(value);
             lockfile
                 .patched_dependencies
-                .put(hash, PatchedDep::with_path(path))?;
+                .put(hash, PatchedDep::with_path(path));
         }
     }
-    Ok(())
 }
 
 // `SemverIntType` defaults to `u64`, the only instantiation the lockfile/PM
@@ -545,25 +546,22 @@ impl Package<u64> {
 
         let package_version = *package_version_ptr;
 
-        let dependency_groups: &[(&DependencyGroup, &ExternalStringMap)] = &{
+        let dependency_groups: &[(DependencyGroup, &ExternalStringMap)] = &{
             let mut out = Vec::with_capacity(4);
             if FEATURES.dependencies {
-                out.push((
-                    &DependencyGroup::DEPENDENCIES,
-                    &package_version.dependencies,
-                ));
+                out.push((DependencyGroup::Dependencies, &package_version.dependencies));
             }
             if FEATURES.dev_dependencies {
-                out.push((&DependencyGroup::DEV, &package_version.dev_dependencies));
+                out.push((DependencyGroup::Dev, &package_version.dev_dependencies));
             }
             if FEATURES.optional_dependencies {
                 out.push((
-                    &DependencyGroup::OPTIONAL,
+                    DependencyGroup::Optional,
                     &package_version.optional_dependencies,
                 ));
             }
             if FEATURES.peer_dependencies {
-                out.push((&DependencyGroup::PEER, &package_version.peer_dependencies));
+                out.push((DependencyGroup::Peer, &package_version.peer_dependencies));
             }
             out
         };
@@ -604,11 +602,11 @@ impl Package<u64> {
             let dependencies = &mut dependencies_list[dep_start..total_len];
 
             total_dependencies_count = 0;
-            for (group, map) in dependency_groups {
+            for &(group, map) in dependency_groups {
                 let keys = map.name.get(&manifest.external_strings);
                 let version_strings = map.value.get(&manifest.external_strings_for_versions);
 
-                let is_peer = group.field == b"peer_dependencies";
+                let is_peer = group == DependencyGroup::Peer;
 
                 debug_assert_eq!(keys.len(), version_strings.len());
                 'list: for (i, (key, version_string_)) in
@@ -629,7 +627,7 @@ impl Package<u64> {
                                     bun_core::fmt::escape_control_chars(manifest.name()),
                                     version.fmt(&manifest.string_buf),
                                     bun_core::fmt::escape_control_chars(declared),
-                                    bstr::BStr::new(group.prop),
+                                    bstr::BStr::new(group.prop()),
                                 ),
                             );
                         }
@@ -639,16 +637,16 @@ impl Package<u64> {
                     // Duplicate peer & dev dependencies are promoted to whichever appeared first
                     // In practice, npm validates this so it shouldn't happen
                     let mut duplicate_at: Option<usize> = None;
-                    if group.behavior.is_peer()
-                        || group.behavior.is_dev()
-                        || group.behavior.is_optional()
-                    {
+                    if matches!(
+                        group,
+                        DependencyGroup::Peer | DependencyGroup::Dev | DependencyGroup::Optional
+                    ) {
                         for (j, dependency) in dependencies[0..total_dependencies_count as usize]
                             .iter()
                             .enumerate()
                         {
                             if dependency.name_hash == key.hash {
-                                if group.behavior.is_optional() {
+                                if group == DependencyGroup::Optional {
                                     duplicate_at = Some(j);
                                     break;
                                 }
@@ -664,7 +662,7 @@ impl Package<u64> {
                         .append::<String>(version_string_.slice(&manifest.string_buf));
                     let sliced = dep_version.sliced(string_builder.string_bytes.as_slice());
 
-                    let mut behavior = group.behavior;
+                    let mut behavior = group.behavior();
                     if is_peer {
                         // The running runtime is the `bun` a package asks for.
                         behavior.set(
@@ -700,7 +698,7 @@ impl Package<u64> {
                     lockfile::CatalogMap::strip_reference(&mut dependency);
 
                     // If a dependency appears in both "dependencies" and "optionalDependencies", it is considered optional!
-                    if group.behavior.is_optional() {
+                    if group == DependencyGroup::Optional {
                         if let Some(j) = duplicate_at {
                             // need to shift dependencies after the duplicate to maintain sort order
                             // (in-place left-rotate by 1 over `[j .. total_dependencies_count)`)
@@ -1483,8 +1481,7 @@ impl Diff {
                 && to_lockfile.trusted_dependencies.is_none()
                 && let Some(recorded) = &pm.lockfile.trusted_dependencies
             {
-                to_lockfile.trusted_dependencies =
-                    Some(Lockfile::recorded_default_trust(recorded)?);
+                to_lockfile.trusted_dependencies = Some(Lockfile::recorded_default_trust(recorded));
             }
             // A frozen install can't record that the scripts ran, so every frozen install would run
             // them again.
@@ -1493,7 +1490,7 @@ impl Diff {
                     &mut summary,
                     pm.lockfile.trusted_dependencies.as_ref(),
                     to_lockfile.trusted_dependencies.as_ref(),
-                )?;
+                );
             }
         }
 
@@ -1870,7 +1867,7 @@ impl Diff {
         summary: &mut DiffSummary,
         from: Option<&TrustedDependenciesSet>,
         to: Option<&TrustedDependenciesSet>,
-    ) -> crate::Result<()> {
+    ) {
         // An empty name is the legacy bun.lockb hash-only sentinel.
         let same = |a: &[u8], b: &[u8]| a.is_empty() || b.is_empty() || a == b;
         let added = &mut summary.added_trusted_dependencies;
@@ -1879,7 +1876,7 @@ impl Diff {
             (Some(from), Some(to)) => {
                 for (hash, to_name) in to.iter() {
                     if !from.get(hash).is_some_and(|name| same(name, to_name)) {
-                        added.put(*hash, to_name.clone())?;
+                        added.put(*hash, to_name.clone());
                     }
                 }
                 summary.removed_trusted_dependencies = from
@@ -1889,7 +1886,7 @@ impl Diff {
             (Some(from), None) => {
                 for (hash, key) in default_trusted_dependencies::entries() {
                     if !from.contains(&hash) {
-                        added.put(hash, Box::from(key))?;
+                        added.put(hash, Box::from(key));
                     }
                 }
                 summary.removed_trusted_dependencies = from
@@ -1901,13 +1898,12 @@ impl Diff {
             // it.
             (None, Some(to)) => {
                 for (hash, to_name) in to.iter() {
-                    added.put(*hash, to_name.clone())?;
+                    added.put(*hash, to_name.clone());
                 }
                 // `[]` adds no name and takes the default list away, which the lockfile records.
                 summary.removed_trusted_dependencies = to.count() == 0;
             }
         }
-        Ok(())
     }
 }
 
@@ -1981,6 +1977,14 @@ impl PackageManager {
     }
 }
 
+/// Where package.json names a dependency.
+#[derive(Clone, Copy)]
+enum Listed {
+    /// A directory that "workspaces" leads to, with the version in its own package.json.
+    Member(Option<SemverVersion>),
+    In(DependencyGroup),
+}
+
 impl Package<u64> {
     pub fn parse<R: ResolverContext>(
         &mut self,
@@ -2018,17 +2022,22 @@ impl Package<u64> {
         ctx: &mut PackageParseContext<'_>,
         log: &bun_ast::Log,
         source: &bun_ast::Source,
-        group: &DependencyGroup,
+        listed: Listed,
         string_builder: &mut StringBuilder<'_>,
         kind: &PackageKind<'_>,
         features: Features,
         package_dependencies: &mut [Dependency],
-        tag: Option<dependency::version::Tag>,
-        workspace_ver: Option<SemverVersion>,
         external_alias: ExternalString,
         version: &[u8],
         key_loc: bun_ast::Loc,
     ) -> crate::Result<Option<Dependency>> {
+        let (group, tag) = match listed {
+            Listed::Member(_) => (
+                DependencyGroup::Workspaces,
+                Some(dependency::version::Tag::Workspace),
+            ),
+            Listed::In(group) => (group, None),
+        };
         let nameless_alias = dependency::nameless_npm_alias(version);
         if external_alias.value.is_empty() || nameless_alias.is_some() {
             // Packages that others publish do have these, and that is not this project's error.
@@ -2039,7 +2048,7 @@ impl Package<u64> {
                     format_args!(
                         "skipping unnamed dependency (\"{}\" in \"{}\")",
                         bun_core::fmt::escape_control_chars(version),
-                        bstr::BStr::new(group.prop),
+                        bstr::BStr::new(group.prop()),
                     ),
                 );
                 return Ok(None);
@@ -2059,7 +2068,7 @@ impl Package<u64> {
                     key_loc,
                     format_args!(
                         "empty dependency name (in \"{}\")",
-                        bstr::BStr::new(group.prop)
+                        bstr::BStr::new(group.prop())
                     ),
                 ),
             }
@@ -2125,9 +2134,8 @@ impl Package<u64> {
             }
             dependency::Value::Workspace(_) => {
                 let literal = dependency::trim_literal(sliced.slice);
-                if strings::has_prefix(literal, b"workspace:") {
+                if let Some(input) = literal.strip_prefix(b"workspace:") {
                     'brk: {
-                        let input = &literal[b"workspace:".len()..];
                         let trimmed = strings::trim(input, &strings::WHITESPACE_CHARS);
                         if trimmed.len() != 1
                             || (trimmed[0] != b'*' && trimmed[0] != b'^' && trimmed[0] != b'~')
@@ -2135,20 +2143,13 @@ impl Package<u64> {
                             let at = strings::last_index_of_char(input, b'@').unwrap_or(0);
                             if at > 0 {
                                 let range = &input[at as usize + 1..];
-                                workspace_range = Some((
-                                    semver::query::parse(range, sliced)
-                                        .unwrap_or_else(|_| bun_core::out_of_memory()),
-                                    range,
-                                ));
+                                workspace_range =
+                                    Some((semver::query::parse(range, sliced), range));
                                 break 'brk semver::string::Builder::string_hash(
                                     &input[0..at as usize],
                                 );
                             }
-                            workspace_range = Some((
-                                semver::query::parse(input, sliced)
-                                    .unwrap_or_else(|_| bun_core::out_of_memory()),
-                                input,
-                            ));
+                            workspace_range = Some((semver::query::parse(input, sliced), input));
                         }
                         external_alias.hash
                     }
@@ -2159,14 +2160,15 @@ impl Package<u64> {
             _ => external_alias.hash,
         };
 
-        let mut workspace_path: Option<String> = None;
-        let mut workspace_version = workspace_ver;
-        if tag.is_none() {
-            workspace_path = workspace_paths.get(&name_hash).copied();
-            workspace_version = workspace_versions.get(&name_hash).copied();
-        }
+        let (mut workspace_path, mut workspace_version) = match listed {
+            Listed::Member(version) => (None, version),
+            Listed::In(_) => (
+                workspace_paths.get(&name_hash).copied(),
+                workspace_versions.get(&name_hash).copied(),
+            ),
+        };
 
-        if tag.is_some() {
+        if let Listed::Member(_) = listed {
             debug_assert!(
                 dependency_version.tag() != dependency::version::Tag::Npm
                     && dependency_version.tag() != dependency::version::Tag::DistTag
@@ -2258,7 +2260,7 @@ impl Package<u64> {
                 let mut version_buf: &[u8] = buf;
                 if workspace_path.is_none()
                     && kind.is_project()
-                    && tag.is_none()
+                    && matches!(listed, Listed::In(_))
                     && name_hash != 0
                     && name_hash == *ctx.workspace_root_name_hash
                 {
@@ -2318,7 +2320,7 @@ impl Package<u64> {
                     } else {
                         let dir = workspace_map::package_json_dir(source);
                         // `.` for `workspace:.` in the root package.json
-                        let Some(path) = (if tag.is_some() {
+                        let Some(path) = (if let Listed::Member(_) = listed {
                             // The path of a directory that "workspaces" led to, not a spelling.
                             let member_dir = path::Path::resolve(&[dir, workspace]);
                             folder_relative_to_top_level_dir(&member_dir, b".")
@@ -2341,17 +2343,16 @@ impl Package<u64> {
                         break 'workspace;
                     }
 
-                    // With a `tag`, the path comes from "workspaces", and the caller has already
-                    // checked whether that path goes through a symlink.
-                    if tag.is_none() && relative != b"*" {
+                    // The caller has already checked whether the path of a member goes through a symlink.
+                    if matches!(listed, Listed::In(_)) && relative != b"*" {
                         linked_members.look_at(relative);
                     }
 
-                    let workspace_entry = workspace_paths.get_or_put(name_hash)?;
-                    let found_matching_workspace = workspace_entry.found_existing;
+                    let workspace_entry = workspace_paths.entry(name_hash);
+                    let found_matching_workspace = matches!(workspace_entry, MapEntry::Occupied(_));
 
                     if let Some(ver) = workspace_version {
-                        workspace_versions.put(name_hash, ver)?;
+                        workspace_versions.put(name_hash, ver);
                         for package_dep in package_dependencies.iter_mut() {
                             if match &package_dep.version.value {
                                 // `dependencies` & `workspaces` defined within the same `package.json`
@@ -2371,11 +2372,11 @@ impl Package<u64> {
                                 _ => false,
                             } {
                                 package_dep.version = dependency_version;
-                                *workspace_entry.value_ptr = path;
+                                workspace_entry.insert(path);
                                 return Ok(None);
                             }
                         }
-                    } else if workspace_entry.found_existing {
+                    } else if found_matching_workspace {
                         for package_dep in package_dependencies.iter_mut() {
                             if package_dep.version.tag() == dependency::version::Tag::Workspace
                                 && semver::string::Builder::string_hash(
@@ -2389,7 +2390,7 @@ impl Package<u64> {
                         return Err(crate::Error::InstallFailed);
                     }
 
-                    *workspace_entry.value_ptr = path;
+                    workspace_entry.insert(path);
                 }
             }
             _ => {}
@@ -2397,7 +2398,7 @@ impl Package<u64> {
         let buf = string_builder.string_bytes.as_slice();
 
         let mut this_dep = Dependency {
-            behavior: group.behavior,
+            behavior: group.behavior(),
             name: external_alias.value,
             name_hash: external_alias.hash,
             version: dependency_version,
@@ -2409,13 +2410,12 @@ impl Package<u64> {
         // `peerDependencies` may be specified on existing dependencies. Packages in `workspaces` are deduplicated when
         // the array is processed
         if FEATURES.check_for_duplicate_dependencies
-            && !group.behavior.is_peer()
-            && !group.behavior.is_workspace()
+            && !matches!(group, DependencyGroup::Peer | DependencyGroup::Workspaces)
         {
-            let entry = duplicate_checker_map.get_or_put(external_alias.hash)?;
-            if entry.found_existing {
+            let entry = duplicate_checker_map.entry(external_alias.hash);
+            if let zig_hash_map::MapEntry::Occupied(original) = &entry {
                 // duplicate dependencies are allowed in optionalDependencies
-                if group.behavior.is_optional() {
+                if group == DependencyGroup::Optional {
                     for package_dep in package_dependencies.iter_mut() {
                         if package_dep.name_hash == this_dep.name_hash
                             && !package_dep.behavior.is_workspace()
@@ -2441,7 +2441,7 @@ impl Package<u64> {
                         text: text.into(),
                         location: bun_ast::Location::init_or_null(
                             Some(source),
-                            source.range_of_string(value_loc_of(source, *entry.value_ptr)),
+                            source.range_of_string(value_loc_of(source, *original.get())),
                         ),
                         ..Default::default()
                     });
@@ -2458,7 +2458,7 @@ impl Package<u64> {
                 }
             }
 
-            *entry.value_ptr = key_loc;
+            entry.insert(key_loc);
         }
 
         Ok(Some(this_dep))
@@ -2528,19 +2528,19 @@ impl Package<u64> {
             if is_main && FEATURES.workspaces {
                 // `parse_context_split` never sets `SkipIfInLockfile`, which finds nothing in an empty lockfile.
                 debug_assert_eq!(lockfile.packages.len(), 0);
-                out.push(DependencyGroup::WORKSPACES);
+                out.push(DependencyGroup::Workspaces);
             }
             if FEATURES.dependencies {
-                out.push(DependencyGroup::DEPENDENCIES);
+                out.push(DependencyGroup::Dependencies);
             }
             if FEATURES.dev_dependencies {
-                out.push(DependencyGroup::DEV);
+                out.push(DependencyGroup::Dev);
             }
             if FEATURES.optional_dependencies {
-                out.push(DependencyGroup::OPTIONAL);
+                out.push(DependencyGroup::Optional);
             }
             if FEATURES.peer_dependencies {
-                out.push(DependencyGroup::PEER);
+                out.push(DependencyGroup::Peer);
             }
             out
         };
@@ -2561,7 +2561,7 @@ impl Package<u64> {
         if FEATURES.peer_dependencies {
             if let Some(peer_dependencies_meta) = json.as_property(b"peerDependenciesMeta") {
                 optional_peer_dependencies
-                    .ensure_unused_capacity(peer_dependencies_meta.expr.property_count())?;
+                    .ensure_unused_capacity(peer_dependencies_meta.expr.property_count());
                 peer_dependencies_meta
                     .expr
                     .for_each_property(|key, _key_loc, meta| {
@@ -2583,10 +2583,12 @@ impl Package<u64> {
             }
         }
 
-        for group in &dependency_groups {
-            if let Some(dependencies_q) = json.as_property(group.prop) {
+        for &group in &dependency_groups {
+            if let Some(dependencies_q) = json.as_property(group.prop()) {
                 let root_ctx = match &mut kind {
-                    PackageKind::Main(root_ctx) if group.behavior.is_workspace() => Some(root_ctx),
+                    PackageKind::Main(root_ctx) if group == DependencyGroup::Workspaces => {
+                        Some(root_ctx)
+                    }
                     _ => None,
                 };
                 'brk: {
@@ -2597,7 +2599,7 @@ impl Package<u64> {
                                 source,
                                 dependencies_q.loc,
                                 "{0} expects a map of specifiers, e.g.\n  <r><green>\"{0}\"<r>: {{\n    <green>\"bun\"<r>: <green>\"latest\"<r>\n  }}",
-                                bstr::BStr::new(group.prop)
+                                bstr::BStr::new(group.prop())
                             );
                             return Err(crate::Error::InvalidPackageJSON);
                         };
@@ -2714,7 +2716,7 @@ impl Package<u64> {
                                     source,
                                     value_loc_of(source, key_loc),
                                     "{0} expects a map of specifiers, e.g.\n  <r><green>\"{0}\"<r>: {{\n    <green>\"bun\"<r>: <green>\"latest\"<r>\n  }}",
-                                    bstr::BStr::new(group.prop)
+                                    bstr::BStr::new(group.prop())
                                 );
                                 return Err(crate::Error::InvalidPackageJSON);
                             }
@@ -2723,7 +2725,7 @@ impl Package<u64> {
                         break 'brk;
                     }
 
-                    if group.behavior.is_workspace() {
+                    if group == DependencyGroup::Workspaces {
                         let _ = bun_ast::add_error_pretty!(
                             log,
                             source,
@@ -2736,7 +2738,7 @@ impl Package<u64> {
                             source,
                             dependencies_q.loc,
                             "{0} expects a map of specifiers, e.g.\n  <r><green>\"{0}\"<r>: {{\n    <green>\"bun\"<r>: <green>\"latest\"<r>\n  }}",
-                            bstr::BStr::new(group.prop)
+                            bstr::BStr::new(group.prop())
                         );
                     }
                     return Err(crate::Error::InvalidPackageJSON);
@@ -2762,7 +2764,7 @@ impl Package<u64> {
             install::postinstall_optimizer::PostinstallOptimizer::from_package_json(
                 root_ctx.postinstall_optimizer,
                 &json,
-            )?;
+            );
         }
 
         lockfile
@@ -2801,8 +2803,7 @@ impl Package<u64> {
                 if let Some(rows) = JsonObjectStringRows::new(&patched_deps.expr, &bump) {
                     lockfile
                         .patched_dependencies
-                        .ensure_total_capacity(rows.len())
-                        .expect("unreachable");
+                        .ensure_total_capacity(rows.len());
                     for (key, value, _) in rows {
                         let Some(value) = value else {
                             continue;
@@ -2811,8 +2812,7 @@ impl Package<u64> {
                         let patch_path = string_builder.append::<String>(value);
                         lockfile
                             .patched_dependencies
-                            .put(keyhash, PatchedDep::with_path(patch_path))
-                            .expect("unreachable");
+                            .put(keyhash, PatchedDep::with_path(patch_path));
                     }
                 }
             }
@@ -2946,7 +2946,7 @@ impl Package<u64> {
                                 let Some(s) = item.as_string(&bump) else {
                                     continue;
                                 };
-                                bundled_deps.insert(s)?;
+                                bundled_deps.insert(s);
                             }
                         }
                     }
@@ -2960,8 +2960,8 @@ impl Package<u64> {
             *ctx.workspace_root_version = version.unwrap_or_default().into();
         }
 
-        for group in &dependency_groups {
-            if group.behavior.is_workspace() {
+        for &group in &dependency_groups {
+            if group == DependencyGroup::Workspaces {
                 let mut seen_workspace_names = StringSet::init();
                 for (entry, path_) in workspace_names
                     .values()
@@ -2969,11 +2969,7 @@ impl Package<u64> {
                     .zip(workspace_names.keys().iter())
                 {
                     // workspace names from their package jsons. duplicates not allowed
-                    if seen_workspace_names
-                        .map
-                        .get_or_put(&entry.name)?
-                        .found_existing
-                    {
+                    if seen_workspace_names.map.insert(&entry.name, ()).is_some() {
                         // this path does alot of extra work to format the error message
                         // but this is ok because the install is going to fail anyways, so this
                         // has zero effect on the happy path.
@@ -3056,7 +3052,7 @@ impl Package<u64> {
                     if entry.hoisting_limits {
                         lockfile
                             .self_contained_workspaces
-                            .put(external_name.hash, ())?;
+                            .put(external_name.hash, ());
                     }
                     lockfile.linked_members.see(path_, entry.is_behind_link);
                     if let Some(v) = &entry.unsupported_hoisting_limits {
@@ -3087,7 +3083,7 @@ impl Package<u64> {
                         None
                     };
 
-                    if let Some(dep_) = Self::parse_dependency(
+                    if let Some(dep) = Self::parse_dependency(
                         &mut lockfile.workspace_paths,
                         &mut lockfile.workspace_versions,
                         &mut lockfile.linked_members,
@@ -3095,39 +3091,28 @@ impl Package<u64> {
                         &mut ctx,
                         log,
                         source,
-                        group,
+                        Listed::Member(workspace_version),
                         &mut string_builder,
                         &kind,
                         FEATURES,
                         package_dependencies.as_mut_slice(),
-                        Some(dependency::version::Tag::Workspace),
-                        workspace_version,
                         external_name,
                         path_,
                         bun_ast::Loc::EMPTY,
                     )? {
-                        let mut dep = dep_;
-                        if group.behavior.is_peer()
-                            && optional_peer_dependencies.swap_remove(&external_name.hash)
-                        {
-                            dep.behavior = dep.behavior.add(Behavior::OPTIONAL);
-                        }
-
                         let dependency::Value::Workspace(ws_path) = dep.version.value else {
                             unreachable!("parsed with `Tag::Workspace`");
                         };
                         package_dependencies.push(dep);
 
-                        lockfile.workspace_paths.put(external_name.hash, ws_path)?;
+                        lockfile.workspace_paths.put(external_name.hash, ws_path);
                         if let Some(version) = workspace_version {
-                            lockfile
-                                .workspace_versions
-                                .put(external_name.hash, version)?;
+                            lockfile.workspace_versions.put(external_name.hash, version);
                         }
                     }
                 }
             } else {
-                if let Some(dependencies_q) = json.as_property(group.prop) {
+                if let Some(dependencies_q) = json.as_property(group.prop()) {
                     let rows = JsonObjectStringRows::new(&dependencies_q.expr, &bump)
                         .expect("validated above: a dependency group is an object");
                     for (key, version, key_loc) in rows {
@@ -3142,19 +3127,17 @@ impl Package<u64> {
                             &mut ctx,
                             log,
                             source,
-                            group,
+                            Listed::In(group),
                             &mut string_builder,
                             &kind,
                             FEATURES,
                             package_dependencies.as_mut_slice(),
-                            None,
-                            None,
                             external_name,
                             version,
                             key_loc,
                         )? {
                             let mut dep = dep_;
-                            if group.behavior.is_peer()
+                            if group == DependencyGroup::Peer
                                 && (optional_peer_dependencies.swap_remove(&external_name.hash)
                                     || (!kind.is_project() && key == b"bun"))
                             {
@@ -3193,13 +3176,11 @@ impl Package<u64> {
                 &mut ctx,
                 log,
                 source,
-                &DependencyGroup::PEER,
+                Listed::In(DependencyGroup::Peer),
                 &mut string_builder,
                 &kind,
                 FEATURES,
                 package_dependencies.as_mut_slice(),
-                None,
-                None,
                 external_name,
                 b"*",
                 bun_ast::Loc::EMPTY,
@@ -3304,17 +3285,17 @@ pub mod serializer {
         // `align_of::<*mut u8>()` on every supported target.
         stream.write_int_le::<u64>(mem::align_of::<*mut u8>() as u64)?;
         stream.write_int_le::<u64>(FIELD_COUNT as u64)?;
-        let begin_at = stream.get_pos()?;
+        let begin_at = stream.get_pos();
         stream.write_int_le::<u64>(0)?;
-        let end_at = stream.get_pos()?;
+        let end_at = stream.get_pos();
         stream.write_int_le::<u64>(0)?;
 
         // `*mut u8` carries the pointer alignment, matching the
         // `@alignOf(@TypeOf(list.bytes))` value serialized above.
-        let pos = stream.get_pos()? as u64;
+        let pos = stream.get_pos() as u64;
         let _ = Aligner::write::<*mut u8, _>(&mut *stream, pos)?;
 
-        let really_begin_at = stream.get_pos()?;
+        let really_begin_at = stream.get_pos();
 
         for field in PackageField::ALL {
             if matches!(field, PackageField::Resolution) {
@@ -3334,7 +3315,7 @@ pub mod serializer {
                             (&raw const copy).cast::<u8>(),
                             mem::size_of_val(&copy),
                         )
-                    })?;
+                    });
                 }
             } else {
                 // SAFETY: these fields have explicit padding.
@@ -3345,11 +3326,11 @@ pub mod serializer {
                     bstr::BStr::new(field.name()),
                     bytes.len(),
                 );
-                stream.write_all(bytes)?;
+                stream.write_all(bytes);
             }
         }
 
-        let really_end_at = stream.get_pos()?;
+        let really_end_at = stream.get_pos();
 
         let _ = stream.pwrite(&really_begin_at.to_ne_bytes(), begin_at);
         let _ = stream.pwrite(&really_end_at.to_ne_bytes(), end_at);

@@ -297,9 +297,8 @@ pub struct OffsetByteList {
 }
 
 impl OffsetByteList {
-    pub fn write(&mut self, bytes: &[u8]) -> Result<(), AllocError> {
+    pub fn write(&mut self, bytes: &[u8]) {
         self.byte_list.extend_from_slice(bytes);
-        Ok(())
     }
 
     pub fn remaining(&self) -> &[u8] {

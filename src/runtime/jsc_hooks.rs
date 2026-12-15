@@ -927,7 +927,7 @@ fn print_exception(
         // `defer formatter.deinit()` → Drop.
     }
 
-    let _ = writer.flush();
+    writer.flush();
 }
 
 /// `vm.timer.insert(timer)` — the heap lives in
@@ -1056,13 +1056,13 @@ mod without_on_load_plugins {
 
         let host = jsc_vm.origin.host;
         let opath = jsc_vm.origin.path;
-        if slice.starts_with(host) {
-            slice = &slice[host.len()..];
+        if let Some(rest) = slice.strip_prefix(host) {
+            slice = rest;
         }
 
         if opath.len() > 1 {
-            if slice.starts_with(opath) {
-                slice = &slice[opath.len()..];
+            if let Some(rest) = slice.strip_prefix(opath) {
+                slice = rest;
             }
         }
 
@@ -2197,16 +2197,15 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                 }
 
                 // disable_transpiling: return raw source.
-                if disable_transpilying {
-                    let source_code = match args.flags {
-                        FetchFlags::PrintSource => bun_core::String::clone_utf8(&source.contents),
-                        FetchFlags::Transpile => unreachable!(),
-                    };
-                    return Ok(ResolvedSource {
-                        source_code,
-                        source_url: input_specifier.create_if_different(path.text),
-                        ..Default::default()
-                    });
+                match args.flags {
+                    FetchFlags::PrintSource => {
+                        return Ok(ResolvedSource {
+                            source_code: bun_core::String::clone_utf8(&source.contents),
+                            source_url: input_specifier.create_if_different(path.text),
+                            ..Default::default()
+                        });
+                    }
+                    FetchFlags::Transpile => {}
                 }
 
                 if matches!(loader, L::Text)
@@ -2316,7 +2315,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     use bun_jsc::runtime_transpiler_cache::ModuleType as CacheModuleType;
                     // Register the cached sourcemap so error
                     // stacks remap to original positions even on a cache hit.
-                    let _ = jsc_vm.source_mappings.put_mappings(
+                    jsc_vm.source_mappings.put_mappings(
                         source,
                         bun_core::MutableString {
                             list: core::mem::take(&mut entry.sourcemap).into_vec(),
@@ -3211,8 +3210,8 @@ fn normalize_specifier_for_loader<'a>(
     }
     let host = origin.host;
     let opath = origin.path;
-    if slice.starts_with(host) {
-        slice = &slice[host.len()..];
+    if let Some(rest) = slice.strip_prefix(host) {
+        slice = rest;
     }
     if opath.len() > 1 && slice.starts_with(opath) {
         slice = &slice[opath.len()..];
@@ -4109,7 +4108,6 @@ pub(crate) extern "C" fn Bun__compiledProgramErrorOfRefusedData(
         ..Default::default()
     };
     bun_jsc::BuildMessage::create(global, message)
-        .unwrap_or_else(|error| global.take_exception(error))
 }
 
 /// BunCompiledModules.cpp. The executable of a compiled program holds the file as it is, so the loader of its kind can read it.

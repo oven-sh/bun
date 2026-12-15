@@ -135,7 +135,7 @@ fn code_from_js(
 /// is needed wherever the map is assigned by value.
 fn clone_macro_map(src: &MacroMap) -> MacroMap {
     let mut out = MacroMap::default();
-    bun_core::handle_oom(out.ensure_unused_capacity(src.count()));
+    out.ensure_unused_capacity(src.count());
     for (k, v) in src.keys().iter().zip(src.values().iter()) {
         // inner map: `StringArrayHashMap<&'static [u8]>` — `&[u8]: Clone` ⇒ inherent `clone()` works.
         let inner = v.clone().expect("OOM");
@@ -333,7 +333,7 @@ impl Config {
                         bun_resolver::tsconfig_json::JsonMode::Json,
                     )
                 });
-                let Ok(Some(json)) = parsed else {
+                let Some(json) = parsed else {
                     break 'macros;
                 };
                 self.macro_map = PackageJSON::parse_macros_json(json, &self.log, &source);
@@ -445,9 +445,7 @@ impl Config {
                 if total_name_buf_len > 0 {
                     let mut buf: Vec<u8> = Vec::with_capacity(total_name_buf_len as usize);
                     // errdefer buf.deinit(allocator) → Drop
-                    bun_core::handle_oom(
-                        replacements.ensure_unused_capacity(string_count as usize),
-                    );
+                    replacements.ensure_unused_capacity(string_count as usize);
                     {
                         let mut length_iter = JSArrayIterator::init(eliminate, global)?;
                         while let Some(value) = length_iter.next()? {
@@ -486,7 +484,7 @@ impl Config {
                 let iter = JSPropertyIterator::init(global, replace_obj, PROP_ITER_OPTS)?;
 
                 if iter.len > 0 {
-                    bun_core::handle_oom(replacements.ensure_unused_capacity(iter.len));
+                    replacements.ensure_unused_capacity(iter.len);
 
                     // Exception cleanup is covered by RAII: a pending exception
                     // always surfaces as `Err(JsError::Thrown)` through `?`, and
@@ -516,8 +514,7 @@ impl Config {
                         // slot).
                         if let Some(expr) = export_replacement_value(value, global, arena)? {
                             replacements
-                                .put(&key, bun_ast::runtime::ReplaceableExport::Replace(expr))
-                                .map_err(|_| bun_jsc::JsError::OutOfMemory)?;
+                                .put(&key, bun_ast::runtime::ReplaceableExport::Replace(expr));
                             continue;
                         }
 
@@ -537,15 +534,13 @@ impl Config {
                                     )));
                                 }
 
-                                replacements
-                                    .put(
-                                        &key,
-                                        bun_ast::runtime::ReplaceableExport::Inject {
-                                            name: replacement_name.into(),
-                                            value: to_replace,
-                                        },
-                                    )
-                                    .map_err(|_| bun_jsc::JsError::OutOfMemory)?;
+                                replacements.put(
+                                    &key,
+                                    bun_ast::runtime::ReplaceableExport::Inject {
+                                        name: replacement_name.into(),
+                                        value: to_replace,
+                                    },
+                                );
                                 continue;
                             }
                         }
@@ -600,7 +595,6 @@ pub(crate) struct TransformTask {
 // borrow; `run` replaces the copy's `resolver.log` before using it; everything else is owned.
 unsafe impl Send for TransformTask {}
 
-#[derive(bun_jsc::JsAffine)]
 pub(crate) struct TransformJs {
     promise: jsc::JSPromiseStrong,
     /// The `JSTranspiler` wrapper whose config the task reads.
@@ -771,7 +765,7 @@ impl TransformTask {
             let error_value: JsResult<JSValue> = 'brk: {
                 if let Some(err) = &self.err {
                     if !self.log.has_any() {
-                        break 'brk bun_jsc::BuildMessage::create(
+                        break 'brk Ok(bun_jsc::BuildMessage::create(
                             global,
                             bun_ast::Msg {
                                 data: bun_ast::Data {
@@ -780,7 +774,7 @@ impl TransformTask {
                                 },
                                 ..Default::default()
                             },
-                        );
+                        ));
                     }
                 }
 

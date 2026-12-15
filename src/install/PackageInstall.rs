@@ -18,9 +18,10 @@ use bun_threading::wait_group::{Pending, WaitGroup};
 use bun_threading::work_pool::{OwnedTask, Task as WorkPoolTask};
 
 use crate::package_installer::NodeModulesFolder;
+use crate::package_manager::package_manager_lifecycle::PreinstallStates;
 use crate::package_manager::{INBOX, THREAD_POOL};
 use crate::{
-    BuntagHashBuf, DependencyID, Integrity, Lockfile, Npm, PackageID, PackageManager, Resolution,
+    BuntagHashBuf, DependencyID, Integrity, Lockfile, Npm, PackageID, Resolution,
     TruncatedPackageNameHash, bun_fs, bun_json, buntaghashbuf_make, initialize_store, resolution,
 };
 
@@ -814,7 +815,7 @@ impl HardLinkWindowsInstallTask {
             return None;
         }
 
-        if PackageManager::verbose_install() {
+        if crate::PackageManager::verbose_install() {
             bun_core::run_once! {{
                 bun_core::warn!(
                     "CreateHardLinkW failed, falling back to CopyFileW: {} -> {}\n",
@@ -1239,14 +1240,8 @@ impl PackageFiles<'_> {
             Ok(d) => d,
             Err(err) => return Ok(InstallResult::fail(err, Step::OpeningCacheDir)),
         };
-        let mut walker_ = match walker_skippable::walk_owned(
-            cached_package_dir,
-            &[] as &[&OSPathSlice],
-            skip_dirs,
-        ) {
-            Ok(w) => w,
-            Err(err) => return Ok(InstallResult::fail(err.into(), Step::OpeningCacheDir)),
-        };
+        let mut walker_ =
+            walker_skippable::walk_owned(cached_package_dir, &[] as &[&OSPathSlice], skip_dirs);
         walker_.resolve_unknown_entry_types = true;
 
         fn copy(destination_dir_: &Dir, walker: &mut Walker) -> crate::Result<()> {
@@ -1387,11 +1382,8 @@ impl PackageFiles<'_> {
             Err(err) => return Err(Failure::boxed(err, Step::OpeningCacheDir)),
         };
 
-        let mut walker = bun_core::handle_oom(walker_skippable::walk_owned(
-            cached_package_dir,
-            &[] as &[&OSPathSlice],
-            skip_dirs,
-        ));
+        let mut walker =
+            walker_skippable::walk_owned(cached_package_dir, &[] as &[&OSPathSlice], skip_dirs);
         walker.resolve_unknown_entry_types = true;
 
         #[cfg(not(windows))]
@@ -1624,14 +1616,15 @@ impl PackageFiles<'_> {
         }
     }
 
+    #[must_use]
     fn install_with_symlink(
         &mut self,
         dest_dir: &Dir,
         skip_dirs: &[&OSPathSlice],
-    ) -> crate::Result<InstallResult> {
+    ) -> InstallResult {
         let mut state = match self.init_install_dir(dest_dir, Method::Symlink, skip_dirs) {
             Ok(state) => state,
-            Err(failure) => return Ok(InstallResult::Failure(failure)),
+            Err(failure) => return InstallResult::Failure(failure),
         };
 
         #[cfg(not(windows))]
@@ -1681,10 +1674,10 @@ impl PackageFiles<'_> {
         #[cfg(not(windows))]
         let result = copy(&state.subdir, &mut state.walker, &mut self.source_path());
 
-        Ok(match result {
+        match result {
             Ok(()) => InstallResult::Success,
             Err(err) => InstallResult::fail(err, Step::CopyingFiles),
-        })
+        }
     }
 }
 
@@ -1908,11 +1901,11 @@ impl<'a> PackageInstall<'a> {
 
     pub(crate) fn package_missing_from_cache(
         &mut self,
-        manager: &mut PackageManager,
+        preinstall_state: &mut PreinstallStates,
         package_id: PackageID,
         resolution_tag: resolution::Tag,
     ) -> bool {
-        match manager.get_preinstall_state(package_id) {
+        match preinstall_state.get(package_id) {
             // A tarball has no cache entry name until extraction records its integrity.
             _ if self.cache_dir_subpath.is_empty() => true,
             crate::PreinstallState::Done => false,
@@ -1936,7 +1929,7 @@ impl<'a> PackageInstall<'a> {
                     resolution_tag,
                 );
                 if exists {
-                    manager.set_preinstall_state(package_id, crate::PreinstallState::Done);
+                    preinstall_state.set(self.lockfile, package_id, crate::PreinstallState::Done);
                 }
                 !exists
             }
@@ -1945,13 +1938,13 @@ impl<'a> PackageInstall<'a> {
 
     pub(crate) fn patched_package_missing_from_cache(
         &mut self,
-        manager: &mut PackageManager,
+        preinstall_state: &mut PreinstallStates,
         package_id: PackageID,
     ) -> bool {
         let exists =
             sys::directory_exists_at(self.cache_dir, self.cache_dir_subpath).unwrap_or(false);
         if exists {
-            manager.set_preinstall_state(package_id, crate::PreinstallState::Done);
+            preinstall_state.set(self.lockfile, package_id, crate::PreinstallState::Done);
         }
         !exists
     }
@@ -2134,7 +2127,7 @@ impl PackageFiles<'_> {
             #[cfg(not(target_os = "macos"))]
             Method::Clonefile | Method::ClonefileEachDir => Ok(InstallResult::Success),
             Method::Hardlink => self.install_with_hardlink(destination_dir, skip_dirs),
-            Method::Symlink => self.install_with_symlink(destination_dir, skip_dirs),
+            Method::Symlink => Ok(self.install_with_symlink(destination_dir, skip_dirs)),
             // TODO: linux io_uring
             Method::Copyfile => Ok(self.install_with_copyfile(destination_dir, skip_dirs)),
         };

@@ -183,11 +183,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 StrictModeFeature::ReservedWord,
                 js_lexer::range_of_identifier(p.source, expr.loc),
                 name,
-            )
-            .expect("unreachable");
+            );
         }
 
-        let result = p.find_symbol(expr.loc, name).expect("unreachable");
+        let result = p.find_symbol(expr.loc, name);
 
         // Order matters: assigning a fresh `Ref` clears the packed user-bit
         // flags (intentional — the parse-time ref carries no flags), so set
@@ -421,7 +420,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         // for the Automatic + key-after-spread path and discard the result.
                         if let Some(first) = p.options.jsx.factory.first() {
                             let name: &'a [u8] = p.arena.alloc_slice_copy(first);
-                            let _ = p.find_symbol(expr.loc, name).expect("unreachable");
+                            let _ = p.find_symbol(expr.loc, name);
                         }
                         p.jsx_import(JSXImport::CreateElement, expr.loc)
                     };
@@ -940,7 +939,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         match e_.index.data {
             Data::EPrivateIdentifier(mut private) => {
                 let name = p.load_name_from_ref(private.ref_);
-                let result = p.find_symbol(e_.index.loc, name).expect("unreachable");
+                let result = p.find_symbol(e_.index.loc, name);
                 private.ref_ = result.r#ref;
 
                 // Unlike regular identifiers, there are no unbound private identifiers
@@ -1144,16 +1143,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // errors.
         if p.options.bundle
             && used_as.is_assigned_or_deleted()
-            && matches!(e_.target.data.tag(), Tag::EIdentifier)
-            && p.symbols[e_
-                .target
-                .data
-                .e_identifier()
-                .expect("infallible: variant checked")
-                .ref_
-                .inner_index() as usize]
-                .kind
-                == js_ast::symbol::Kind::Import
+            && let Data::EIdentifier(id) = &e_.target.data
+            && p.symbols[id.ref_.inner_index() as usize].kind == js_ast::symbol::Kind::Import
         {
             let r = js_lexer::range_of_identifier(p.source, e_.target.loc);
             p.log().add_range_error_fmt(
@@ -1161,16 +1152,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 r,
                 format_args!(
                     "Cannot assign to property on import \"{}\"",
-                    BStr::new(
-                        p.symbols[e_
-                            .target
-                            .data
-                            .e_identifier()
-                            .expect("infallible: variant checked")
-                            .ref_
-                            .inner_index() as usize]
-                            .original_name,
-                    )
+                    BStr::new(p.symbols[id.ref_.inner_index() as usize].original_name)
                 ),
             );
         }
@@ -1449,8 +1431,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         loc: e_.name_loc,
                         ref_: js_ast::Ref::NONE,
                     },
-                )
-                .expect("oom");
+                );
                 p.note_tracked_namespace_use(id.ref_);
             }
         }
@@ -1472,13 +1453,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if Self::ALLOW_MACROS {
                 if !p.options.features.is_macro_runtime {
                     if p.macro_call_count > 0
-                        && matches!(e_.target.data, Data::EObject(..))
-                        && e_
-                            .target
-                            .data
-                            .e_object()
-                            .expect("infallible: variant checked")
-                            .was_originally_macro
+                        && let Data::EObject(object) = e_.target.data
+                        && object.was_originally_macro
                     {
                         if let Some(obj) = e_.target.get(&e_.name) {
                             *e = obj;
@@ -1639,9 +1615,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         // "[1, ...[2, 3], 4]" => "[1, 2, 3, 4]"
         if p.options.features.minify_syntax && spread_item_count > 0 && !used_as.is_assigned() {
-            if let Ok(items) = e_.inline_spread_of_array_literals(p.arena, spread_item_count) {
-                e_.items = items;
-            }
+            e_.items = e_.inline_spread_of_array_literals(p.arena, spread_item_count);
         }
     }
 
@@ -1668,12 +1642,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     && !property.flags.contains(Flags::Property::WasShorthand)
                     && !property.flags.contains(Flags::Property::IsMethod)
                     && !used_as.is_assigned()
-                    && key.data.is_string_value()
-                    && key
-                        .data
-                        .e_string()
-                        .expect("infallible: variant checked")
-                        .eql_comptime(b"__proto__")
+                    && let Data::EString(key_str) = key.data
+                    && key_str.eql_comptime(b"__proto__")
                 {
                     if has_proto {
                         let r = js_lexer::range_of_identifier(p.source, key.loc);
@@ -1690,10 +1660,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
 
             // Extract the initializer for expressions like "({ a: b = c } = d)"
-            if used_as.is_assigned() && property.initializer.is_none() && property.value.is_some() {
-                if let Data::EBinary(bin) =
-                    &property.value.expect("infallible: prop has value").data
-                {
+            if used_as.is_assigned()
+                && property.initializer.is_none()
+                && let Some(value) = property.value
+            {
+                if let Data::EBinary(bin) = &value.data {
                     if bin.op == Op::BinAssign {
                         property.initializer = Some(bin.right);
                         property.value = Some(bin.left);
@@ -2064,7 +2035,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 _ => None,
             };
 
-            possible_macro_ref.is_some() && p.macro_.refs.contains_key(&possible_macro_ref.unwrap())
+            possible_macro_ref.is_some_and(|ref_| p.macro_.refs.contains_key(&ref_))
         } else {
             false
         };
@@ -2215,8 +2186,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
 
             if e_.args.len_u32() >= 1 {
-                p.check_dynamic_specifier(e_.args.slice()[0], e_.target.loc, "require()")
-                    .expect("unreachable");
+                p.check_dynamic_specifier(e_.args.slice()[0], e_.target.loc, "require()");
             }
 
             if p.options.features.allow_runtime {
@@ -2259,8 +2229,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
 
             if e_.args.len_u32() >= 1 {
-                p.check_dynamic_specifier(e_.args.slice()[0], e_.target.loc, "require.resolve()")
-                    .expect("unreachable");
+                p.check_dynamic_specifier(e_.args.slice()[0], e_.target.loc, "require.resolve()");
             }
 
             return;
@@ -2458,7 +2427,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             _ => None,
         };
 
-        if target_ref.is_none() || !target_ref.unwrap().eql(p.bundler_feature_flag_ref) {
+        if !target_ref.is_some_and(|ref_| ref_.eql(p.bundler_feature_flag_ref)) {
             return None;
         }
 
@@ -2480,19 +2449,18 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let arg = e_.args.slice()[0];
 
         // Validate: argument must be a string literal
-        if !matches!(arg.data, Data::EString(..)) {
+        let Data::EString(flag_string) = arg.data else {
             p.log().add_error(
                 Some(p.source),
                 arg.loc,
                 b"feature() argument must be a string literal",
             );
             return Some(p.new_expr(E::Boolean { value: false }, loc));
-        }
+        };
 
         // Check if the feature flag is enabled
         // Use the underlying string data directly without allocation.
         // Feature flag names should be ASCII identifiers, so UTF-16 is unexpected.
-        let flag_string = arg.data.e_string().expect("infallible: variant checked");
         if flag_string.is_utf16() {
             p.log().add_error(
                 Some(p.source),
@@ -2539,8 +2507,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         };
         let entered = p.while_loading.enter_function(expr.loc);
 
-        p.push_scope_for_visit_pass(js_ast::scope::Kind::FunctionArgs, expr.loc)
-            .expect("unreachable");
+        p.push_scope_for_visit_pass(js_ast::scope::Kind::FunctionArgs, expr.loc);
         let dupe: &'a mut [Stmt] = p.arena.alloc_slice_copy(e_.body.stmts.slice());
         let rc_candidate = p.enter_react_compiler_candidate(
             false,
@@ -2560,8 +2527,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 is_unique_formal_parameters: true,
             },
         );
-        p.push_scope_for_visit_pass(js_ast::scope::Kind::FunctionBody, e_.body.loc)
-            .expect("unreachable");
+        p.push_scope_for_visit_pass(js_ast::scope::Kind::FunctionBody, e_.body.loc);
 
         let prev_hook_calls = p.react_refresh.replace_hook_calls(HookCalls::NoneSeen);
 
@@ -2594,8 +2560,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 is_top_level: taken.is_top_level,
             });
         }
-        p.visit_stmts_and_prepend_temp_refs(&mut stmts_list, &mut temp_opts)
-            .expect("unreachable");
+        p.visit_stmts_and_prepend_temp_refs(&mut stmts_list, &mut temp_opts);
         p.react_compiler_pending = None;
         if let Some(result) = p.react_compiler_result.take() {
             e_.args = result.args;
@@ -2682,9 +2647,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             && p.options.bundle
             && !p.options.features.minify_keep_names
             && !p.current_scope.contains_direct_eval
-            && e_.func.name.is_some()
-            && !e_.func.name.unwrap().ref_.is_empty()
-            && p.symbols[e_.func.name.unwrap().ref_.inner_index() as usize].use_count_estimate == 0
+            && let Some(name) = e_.func.name
+            && !name.ref_.is_empty()
+            && p.symbols[name.ref_.inner_index() as usize].use_count_estimate == 0
         {
             e_.func.name = None;
         }
@@ -2759,9 +2724,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             && p.options.bundle
             && !p.options.features.minify_keep_names
             && !p.current_scope.contains_direct_eval
-            && e_.class_name.is_some()
-            && !e_.class_name.unwrap().ref_.is_empty()
-            && p.symbols[e_.class_name.unwrap().ref_.inner_index() as usize].use_count_estimate == 0
+            && let Some(name) = e_.class_name
+            && !name.ref_.is_empty()
+            && p.symbols[name.ref_.inner_index() as usize].use_count_estimate == 0
         {
             e_.class_name = None;
         }

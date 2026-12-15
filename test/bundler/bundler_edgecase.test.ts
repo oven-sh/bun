@@ -4272,6 +4272,41 @@ describe("bundler", () => {
     },
   });
 
+  for (const minify of [false, true]) {
+    itBundled(`edgecase/CommonJSEntryPointRunsInIIFE${minify ? "Minified" : ""}`, {
+      files: {
+        "/entry.js": /* js */ `
+          console.log("entry", require("./dep.js").x);
+          module.exports = { y: 1 };
+        `,
+        "/dep.js": `exports.x = 1; console.log("dep");`,
+      },
+      format: "iife",
+      minifyWhitespace: minify,
+      minifyIdentifiers: minify,
+      minifySyntax: minify,
+      run: { stdout: "dep\nentry 1" },
+    });
+  }
+  itBundled("edgecase/RequiredESMEntryPointRunsInIIFE", {
+    files: {
+      "/a.js": /* js */ `
+        export const x = 1;
+        console.log("a");
+      `,
+      "/b.js": /* js */ `
+        const { x } = require("./a.js");
+        console.log("b", x);
+      `,
+    },
+    entryPoints: ["/a.js", "/b.js"],
+    format: "iife",
+    run: [
+      { file: "/out/a.js", stdout: "a" },
+      { file: "/out/b.js", stdout: "a\nb 1" },
+    ],
+  });
+
   // Without code splitting, each entry point gets its own output file, even when
   // entry points import each other. Each file runs its modules in the order that
   // its own entry point imports them, so it prints what the unbundled entry prints.

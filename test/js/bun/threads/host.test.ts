@@ -175,6 +175,19 @@ describe("the event loop of a thread", () => {
   );
 
   prints(
+    "a Redis client that connects again from onclose is refused once",
+    `using server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data(socket) { socket.write("+OK\\r\\n"); } } });
+     const { port } = server, errors = [];
+     await new Thread(() => {
+       const client = new Bun.RedisClient("redis://127.0.0.1:" + port);
+       client.onclose = () => errors.length < 5 && client.connect().catch(error => errors.push(error));
+       return client.ping();
+     }).asyncJoin();
+     for (const { code } of errors) console.log(code);`,
+    ["ERR_REDIS_CONNECTION_CLOSED"],
+  );
+
+  prints(
     "does not hold up a collection while it sleeps",
     `${gate}
      const woken = gate(), state = { done: 0 };

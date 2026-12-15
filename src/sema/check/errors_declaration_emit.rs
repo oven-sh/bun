@@ -406,7 +406,7 @@ fn should_write_comment(comment: &[u8]) -> bool {
 
 /// `IsPinnedComment`
 fn is_pinned_comment(comment: &[u8]) -> bool {
-    comment.starts_with(b"/*") && comment.len() > 5 && comment[2] == b'!'
+    matches!(comment, [b'/', b'*', b'!', _, _, _, ..])
 }
 
 /// `CommentRange.HasTrailingNewLine` for a comment that ends at `end`.
@@ -1064,17 +1064,27 @@ impl<'p, 's> Checker<'p, 's> {
         at: Enclosing,
         fake_locals: Vec<(Atom, SymFlags, Option<Sym>)>,
     ) -> (bool, Vec<Sym>) {
-        // A nested query has its own locals.
-        let outer = std::mem::replace(&mut self.emit_resolver_links.fake_locals, fake_locals);
-        let mut chain =
-            self.symbol_chain_ex(symbol, at, meaning, yield_module_symbol, EndOfChain::Yes);
-        self.emit_resolver_links.fake_locals = outer;
+        let mut chain = self.with_fake_locals(fake_locals, |c| {
+            c.symbol_chain_ex(symbol, at, meaning, yield_module_symbol, EndOfChain::Yes)
+        });
         let starts_with_global_this =
             chain.len() > 1 && chain[0] == self.files().global_this_symbol;
         if starts_with_global_this {
             chain.remove(0);
         }
         (starts_with_global_this, chain)
+    }
+
+    pub(super) fn with_fake_locals<T>(
+        &mut self,
+        fake_locals: Vec<(Atom, SymFlags, Option<Sym>)>,
+        query: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        // A nested query has its own locals.
+        let outer = std::mem::replace(&mut self.emit_resolver_links.fake_locals, fake_locals);
+        let result = query(self);
+        self.emit_resolver_links.fake_locals = outer;
+        result
     }
 
     /// `IsTypeSymbolAccessible`

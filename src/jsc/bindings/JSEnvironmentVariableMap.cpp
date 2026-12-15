@@ -34,8 +34,8 @@
 
 using namespace JSC;
 
-extern "C" size_t Bun__getEnvCount(JSGlobalObject* globalObject, void** list_ptr);
-extern "C" size_t Bun__getEnvKey(void* list, size_t index, unsigned char** out);
+extern "C" size_t Bun__getEnvCount(JSGlobalObject* globalObject);
+extern "C" FfiSlice<uint8_t> Bun__getEnvKeyAt(JSGlobalObject* globalObject, size_t index);
 extern "C" void Bun__getEnvValueAt(JSGlobalObject* globalObject, size_t index, EncodedSlice* value);
 
 extern "C" bool Bun__getEnvValue(JSGlobalObject* globalObject, const EncodedSlice* name, EncodedSlice* value);
@@ -1087,8 +1087,7 @@ JSObject* createEnvironmentVariablesMap(Zig::GlobalObject* globalObject)
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    void* list;
-    size_t count = Bun__getEnvCount(globalObject, &list);
+    size_t count = Bun__getEnvCount(globalObject);
 #if OS(WINDOWS)
     // On Windows the windowsEnv Proxy intercepts every operation before the exotic
     // method table, and its internal setup (Bun.inspect.custom symbol, toJSON) would hit
@@ -1134,12 +1133,10 @@ JSObject* createEnvironmentVariablesMap(Zig::GlobalObject* globalObject)
     };
 
     for (size_t i = 0; i < count; i++) {
-        unsigned char* chars;
-        size_t len = Bun__getEnvKey(list, i, &chars);
         // We can't really trust that the OS gives us valid UTF-8
-        auto name = String::fromUTF8ReplacingInvalidSequences(std::span { chars, len });
+        auto name = String::fromUTF8ReplacingInvalidSequences(Bun__getEnvKeyAt(globalObject, i).span());
 #if OS(WINDOWS)
-        // Avoid [[Set]], which can run an indexed setter on Object.prototype while `list` points into the env table.
+        // Avoid [[Set]], which can run an indexed setter on Object.prototype that changes the env table.
         keyArray->putDirectIndex(globalObject, (unsigned)i, jsString(vm, name));
         RETURN_IF_EXCEPTION(scope, nullptr);
 #endif
@@ -1155,7 +1152,7 @@ JSObject* createEnvironmentVariablesMap(Zig::GlobalObject* globalObject)
             hasBunConfigVerboseFetch = true;
             continue;
         }
-        ASSERT(len > 0);
+        ASSERT(!name.isEmpty());
 #if OS(WINDOWS)
         String idName = name.convertToASCIIUppercase();
 #else

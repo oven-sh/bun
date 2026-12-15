@@ -1,4 +1,4 @@
-use bun_collections::{StringArrayHashMap, VecExt};
+use bun_collections::{MapEntry, StringArrayHashMap, VecExt};
 
 use bun_ast as js_ast;
 use bun_ast::{E, Expr, G, StoreRef};
@@ -20,10 +20,10 @@ use super::{CatalogUpdateInfo, PackageManager, PackageUpdateInfo, Subcommand, Up
 type ExprDisabler = bun_ast::expr::Disabler;
 
 const DEPENDENCY_GROUPS: [DependencyGroup; 4] = [
-    DependencyGroup::OPTIONAL,
-    DependencyGroup::DEV,
-    DependencyGroup::DEPENDENCIES,
-    DependencyGroup::PEER,
+    DependencyGroup::Optional,
+    DependencyGroup::Dev,
+    DependencyGroup::Dependencies,
+    DependencyGroup::Peer,
 ];
 
 #[derive(Default, Clone, Copy)]
@@ -376,7 +376,7 @@ pub(crate) fn edit_update_entries(
 
     for group in DEPENDENCY_GROUPS {
         let Some(mut entries) = current_package_json
-            .as_property(group.prop)
+            .as_property(group.prop())
             .and_then(|root| root.expr.data.e_object())
         else {
             continue;
@@ -396,17 +396,13 @@ pub(crate) fn edit_update_entries(
                 {
                     continue;
                 }
-                let entry = updating_packages.get_or_put(key_str)?;
-
                 // The first of `dependency_groups` wins, as when picking the installed version.
-                if entry.found_existing {
-                    continue;
-                }
-
-                *entry.value_ptr = PackageUpdateInfo {
-                    original_version_literal: Box::from(version_literal),
-                    ..Default::default()
-                };
+                updating_packages
+                    .entry_ref(key_str)
+                    .or_insert_with(|| PackageUpdateInfo {
+                        original_version_literal: Box::from(version_literal),
+                        ..Default::default()
+                    });
             }
             continue;
         }
@@ -466,7 +462,7 @@ pub(crate) fn edit_update_entries(
 
             // A peer range states which versions the package works with, so `--exact` never pins
             // it, and `--latest` leaves it alone when it already allows the resolved version.
-            let is_peer = group.prop == DependencyGroup::PEER.prop;
+            let is_peer = group == DependencyGroup::Peer;
             let resolved = resolution.npm().version;
             // A package in both devDependencies and peerDependencies has two lockfile entries, so
             // check the peer one.
@@ -642,7 +638,7 @@ pub(crate) fn steer_used_catalogs_to_latest(
             pool: &mut lockfile.string_pool,
         };
         for group in DependencyGroup::FOUR {
-            let Some(dependencies) = package_json.get(group.prop) else {
+            let Some(dependencies) = package_json.get(group.prop()) else {
                 continue;
             };
             dependencies.try_for_each_property(|name, _, value| {
@@ -695,16 +691,14 @@ pub(crate) fn record_catalog_originals(
             continue;
         };
         let key = PackageUpdateInfo::catalog_row_key(dep_name, catalog_name);
-        let entry = updating_packages.get_or_put(&key)?;
-        if entry.found_existing {
+        let MapEntry::Vacant(entry) = updating_packages.entry_ref(&key) else {
             continue;
-        }
-        *entry.value_ptr = PackageUpdateInfo {
-            original_version_literal: info.original_version_literal.clone(),
-            ..Default::default()
         };
         entry
-            .value_ptr
+            .insert(PackageUpdateInfo {
+                original_version_literal: info.original_version_literal.clone(),
+                ..Default::default()
+            })
             .set_original_version(resolution.npm().version, string_buf);
     }
     Ok(())
@@ -772,7 +766,7 @@ impl CatalogInfoIndex {
     fn init(infos: &[CatalogUpdateInfo]) -> Result<CatalogInfoIndex, bun_alloc::AllocError> {
         let mut map = StringArrayHashMap::<Vec<usize>>::with_capacity(infos.len());
         for (i, info) in infos.iter().enumerate() {
-            map.get_or_put(&info.dep_name)?.value_ptr.push(i);
+            map.entry_ref(&info.dep_name).or_default().push(i);
         }
         Ok(CatalogInfoIndex(map))
     }
@@ -906,10 +900,13 @@ pub(crate) fn remove_entry(package_json: &mut Expr, list: &[u8], name: &[u8]) ->
 
 fn string_entry(
     package_json: &Expr,
-    list: &[u8],
+    list: DependencyGroup,
     name: &[u8],
 ) -> Option<bun_ast::StoreRef<E::EString>> {
-    let entry = package_json.as_property(list)?.expr.as_property(name)?;
+    let entry = package_json
+        .as_property(list.prop())?
+        .expr
+        .as_property(name)?;
     entry.expr.data.e_string()
 }
 
@@ -925,21 +922,25 @@ pub(crate) enum Declared {
 
 /// Decides what happens to the entry that `list` already has for a package that `bun add` puts into
 /// `target`.
-pub(crate) fn fate_of_declared(list: &[u8], target: &[u8], move_to_target: bool) -> Declared {
-    let peer = DependencyGroup::PEER.prop;
+pub(crate) fn fate_of_declared(
+    list: DependencyGroup,
+    target: DependencyGroup,
+    move_to_target: bool,
+) -> Declared {
+    use DependencyGroup::{Dev, Peer};
     if list == target {
         Declared::TakesSpec
     } else if !move_to_target {
         // A peer entry and an entry in another list can have the same name. Neither replaces the
         // other.
-        if (list == peer) == (target == peer) {
+        if (list == Peer) == (target == Peer) {
             Declared::TakesSpec
         } else {
             Declared::Stays
         }
-    } else if list == peer {
+    } else if list == Peer {
         Declared::Stays
-    } else if target == peer && list == DependencyGroup::DEV.prop {
+    } else if target == Peer && list == Dev {
         // The entry that provides the peer during development follows the peer's range.
         Declared::TakesSpec
     } else {
@@ -953,7 +954,7 @@ pub(crate) fn edit(
     // Pointer-to-slice whose `.len` is shrunk in place.
     updates: &mut &mut [UpdateRequest],
     current_package_json: &mut Expr,
-    dependency_list: &[u8],
+    dependency_list: DependencyGroup,
     options: EditOptions,
 ) -> Result<bool, bun_alloc::AllocError> {
     // using data store is going to result in undefined memory issues as
@@ -1041,8 +1042,8 @@ pub(crate) fn edit(
                             matches!(&optional.expr.data, bun_ast::ExprData::EBoolean(b) if b.value)
                         });
                     let mut slot = None;
-                    for list in DependencyGroup::FOUR.map(|g| g.prop) {
-                        if optional_peer && list == DependencyGroup::PEER.prop {
+                    for list in DependencyGroup::FOUR {
+                        if optional_peer && list == DependencyGroup::Peer {
                             continue;
                         }
                         let Some(declared) = string_entry(current_package_json, list, name) else {
@@ -1051,7 +1052,7 @@ pub(crate) fn edit(
                         match fate_of_declared(list, dependency_list, move_to_target) {
                             Declared::Stays => {}
                             Declared::Removed => {
-                                changed |= remove_entry(current_package_json, list, name);
+                                changed |= remove_entry(current_package_json, list.prop(), name);
                             }
                             // The dev entry beside a new peer entry follows it at the end.
                             Declared::TakesSpec if move_to_target && list != dependency_list => {}
@@ -1064,7 +1065,7 @@ pub(crate) fn edit(
                     if let Some(slot) = slot {
                         remove_entry(
                             current_package_json,
-                            dependency_list,
+                            dependency_list.prop(),
                             request.get_name(lockfile),
                         );
                         request.e_string = Some(slot);
@@ -1075,8 +1076,8 @@ pub(crate) fn edit(
                     }
                 }
                 // Unless `move_to_target` is set, the scan stops at the first group with the name.
-                'dependency_group: for list in lists.map(|g| g.prop) {
-                    if let Some(query) = current_package_json.as_property(list) {
+                'dependency_group: for list in lists {
+                    if let Some(query) = current_package_json.as_property(list.prop()) {
                         if let Some(declared) = query.expr.data.e_object() {
                             let name = request.get_name(lockfile);
 
@@ -1091,7 +1092,7 @@ pub(crate) fn edit(
                                                     == dependency::Tag::Catalog
                                             },
                                         );
-                                    let in_target_list = strings::eql_long(list, dependency_list);
+                                    let in_target_list = list == dependency_list;
 
                                     // `bun update <name>` edits the slot in place; the rebuild below re-sorts the keys.
                                     if request.package_id != INVALID_PACKAGE_ID
@@ -1104,8 +1105,11 @@ pub(crate) fn edit(
                                         if let Declared::Removed =
                                             fate_of_declared(list, dependency_list, true)
                                         {
-                                            changed |=
-                                                remove_entry(current_package_json, list, name);
+                                            changed |= remove_entry(
+                                                current_package_json,
+                                                list.prop(),
+                                                name,
+                                            );
                                         }
                                     } else {
                                         if manager.subcommand == Subcommand::Update
@@ -1130,18 +1134,17 @@ pub(crate) fn edit(
                                                 // `manager.updating_packages` mutably.
                                                 let version_literal_owned =
                                                     Box::<[u8]>::from(version_literal);
-                                                let entry =
-                                                    manager.updating_packages.get_or_put(name)?;
-
                                                 // first come, first serve
-                                                if entry.found_existing {
+                                                let MapEntry::Vacant(entry) =
+                                                    manager.updating_packages.entry_ref(name)
+                                                else {
                                                     break 'add_packages_to_update;
-                                                }
+                                                };
 
-                                                *entry.value_ptr = PackageUpdateInfo {
+                                                entry.insert(PackageUpdateInfo {
                                                     original_version_literal: version_literal_owned,
                                                     ..Default::default()
-                                                };
+                                                });
                                             }
                                         }
                                         if !only_add_missing {
@@ -1223,7 +1226,7 @@ pub(crate) fn edit(
         changed = true;
         let mut new_dependencies: Vec<G::Property> = {
             let mut dependencies: Vec<G::Property> = Vec::new();
-            if let Some(query) = current_package_json.as_property(dependency_list) {
+            if let Some(query) = current_package_json.as_property(dependency_list.prop()) {
                 if let bun_ast::ExprData::EObject(obj) = &query.expr.data {
                     for p in obj.properties.slice() {
                         dependencies.push(copy_property(p));
@@ -1331,7 +1334,7 @@ pub(crate) fn edit(
         }
 
         let existing = current_package_json
-            .get(dependency_list)
+            .get(dependency_list.prop())
             .and_then(|list| list.data.e_object());
         let needs_new_dependency_list = existing.is_none();
         let mut obj =
@@ -1349,7 +1352,7 @@ pub(crate) fn edit(
             root_properties.push(G::Property {
                 key: Some(Expr::allocate(
                     arena,
-                    E::EString::init(arena_dup(arena, dependency_list)),
+                    E::EString::init(dependency_list.prop()),
                     bun_ast::Loc::EMPTY,
                 )),
                 value: Some(Expr {
@@ -1454,7 +1457,7 @@ pub(crate) fn edit(
                             let is_peer = request.e_string
                                 == string_entry(
                                     current_package_json,
-                                    DependencyGroup::PEER.prop,
+                                    DependencyGroup::Peer,
                                     request.name,
                                 );
                             match updated_version_literal(
@@ -1515,13 +1518,13 @@ pub(crate) fn edit(
             }
         }
     }
-    if move_to_target && dependency_list == DependencyGroup::PEER.prop {
+    if move_to_target && dependency_list == DependencyGroup::Peer {
         for request in updates.iter() {
             let name = request.get_resolved_name(lockfile);
             also_declared.extend(
                 string_entry(current_package_json, dependency_list, name).zip(string_entry(
                     current_package_json,
-                    DependencyGroup::DEV.prop,
+                    DependencyGroup::Dev,
                     name,
                 )),
             );
@@ -1534,16 +1537,15 @@ pub(crate) fn edit(
         for request in updates.iter() {
             let name = request.get_resolved_name(lockfile);
             let groups = [
-                (DependencyGroup::DEPENDENCIES, true),
-                (DependencyGroup::DEV, features.dev_dependencies),
-                (DependencyGroup::OPTIONAL, features.optional_dependencies),
+                (DependencyGroup::Dependencies, true),
+                (DependencyGroup::Dev, features.dev_dependencies),
+                (DependencyGroup::Optional, features.optional_dependencies),
             ];
-            let entry =
-                |group: &DependencyGroup| string_entry(current_package_json, group.prop, name);
-            if (groups.iter()).any(|(group, followed)| !*followed && entry(group).is_some()) {
+            let entry = |group| string_entry(current_package_json, group, name);
+            if (groups.iter()).any(|&(group, followed)| !followed && entry(group).is_some()) {
                 continue;
             }
-            let mut declared = groups.iter().filter_map(|(group, _)| entry(group));
+            let mut declared = groups.iter().filter_map(|&(group, _)| entry(group));
             if let Some(slot) = declared
                 .next()
                 .filter(|slot| request.e_string == Some(*slot))

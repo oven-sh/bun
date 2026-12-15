@@ -59,7 +59,7 @@ pub fn format(
     let mut normalized = Vec::new();
     let mut text = text;
     if bun_core::strings::contains_char(text, b'\r') {
-        write_with_line_ending(text, b"\n", &mut normalized);
+        write_with_line_ending(text, LineEnding::Lf, &mut normalized);
         text = &normalized;
     }
 
@@ -116,7 +116,7 @@ fn format_range(
     let alignment = alignment_size(before, options.indent_width.value());
     format_normalized(slice, alignment, &slice_options, scratch, &mut formatted)?;
 
-    let line_ending = options.line_ending.as_bytes();
+    let line_ending = options.line_ending;
     write_with_line_ending(before, line_ending, out);
     write_with_line_ending(
         bun_core::strings::trim_js_whitespace(&formatted),

@@ -507,13 +507,12 @@ impl ReadOrder {
                     }
                     continue;
                 }
-                let entry = bun_core::handle_oom(node_of_part.get_or_put(dependent));
-                if !entry.found_existing {
-                    *entry.value_ptr = edges.len() as u32;
-                    pending.push((*entry.value_ptr, dependent));
+                let reader = *node_of_part.entry(dependent).or_insert_with(|| {
+                    let reader = edges.len() as u32;
+                    pending.push((reader, dependent));
                     edges.push(Vec::new());
-                }
-                let reader = *entry.value_ptr;
+                    reader
+                });
                 edges[node as usize].push(reader);
             }
         }

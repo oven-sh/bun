@@ -9,7 +9,7 @@ use bun_core::{Global, Output};
 use bun_core::{ZStr, strings};
 use bun_semver::String as SemverString;
 
-use super::{Command, PackageJSONEditor};
+use super::{Command, PackageJSONEditor, PackageUpdateInfo};
 use crate::GetJsonResult as WorkspacePackageJsonCacheResult;
 use crate::PackageManager;
 use crate::Subcommand;
@@ -735,7 +735,7 @@ pub fn install_with_manager(
         && !matches!(load_result, lockfile::LoadResult::NotFound)
     {
         'frozen_lockfile: {
-            let mut changed_section = frozen_changed_section(manager, root_package_json_path);
+            let changed_section = frozen_changed_section(manager, root_package_json_path);
             if changed_section.is_none() {
                 // Only an install stores a hash in bun.lockb. The hash covers lifecycle scripts
                 // too.
@@ -763,32 +763,23 @@ pub fn install_with_manager(
                 }
             }
 
-            if changed_section.is_none() && manager.summary.first_change.is_some() {
-                changed_section = Some("dependencies");
-            }
             if log_level != Options::LogLevel::Silent {
                 bun_core::pretty_errorln!(
                     "<r><red>error<r><d>:<r> lockfile had changes, but lockfile is frozen"
                 );
+                let lockfile_name = loaded_lockfile_name(&load_result);
                 if let Some(section) = changed_section {
-                    let lockfile_name = loaded_lockfile_name(&load_result);
-                    match &manager.summary.first_change {
-                        Some(change) if section == "dependencies" => {
-                            bun_core::note!(
-                                "{} in package.json changed since {} was saved: {}",
-                                section,
-                                lockfile_name,
-                                change
-                            );
-                        }
-                        _ => {
-                            bun_core::note!(
-                                "{} in package.json changed since {} was saved",
-                                section,
-                                lockfile_name
-                            );
-                        }
-                    }
+                    bun_core::note!(
+                        "{} in package.json changed since {} was saved",
+                        section,
+                        lockfile_name
+                    );
+                } else if let Some(change) = &manager.summary.first_change {
+                    bun_core::note!(
+                        "dependencies in package.json changed since {} was saved: {}",
+                        lockfile_name,
+                        change
+                    );
                 }
                 bun_core::note!(
                     "try re-running without <d>--frozen-lockfile<r> and commit the updated lockfile"
@@ -1941,12 +1932,14 @@ fn record_updating_package_versions(manager: &mut PackageManager) {
                 if dep.version.tag() == DependencyVersionTag::DistTag && !update_to_latest {
                     continue;
                 }
-                let entry = updating_packages.get_or_put(name).unwrap_or_oom();
-                if !entry.found_existing {
-                    entry.value_ptr.original_version_literal =
-                        Box::from(dep.version.literal.slice(&lockfile.buffers.string_bytes));
-                }
-                entry.value_ptr
+                updating_packages
+                    .entry_ref(name)
+                    .or_insert_with(|| PackageUpdateInfo {
+                        original_version_literal: Box::from(
+                            dep.version.literal.slice(&lockfile.buffers.string_bytes),
+                        ),
+                        ..Default::default()
+                    })
             } else {
                 let Some(entry_ptr) = updating_packages.get_mut(name) else {
                     continue;
@@ -2222,10 +2215,10 @@ fn clean_lockfile(
     // a lockfile turns such a row into a workspace dependency, so the same is done here.
     (manager.lockfile).tag_workspace_links(manager.options.link_workspace_packages);
     // Non-npm packages do not use preinstall state before the linking stage.
-    manager.ensure_preinstall_state_list_capacity(manager.lockfile.packages.len());
+    (manager.preinstall_state).ensure_len(manager.lockfile.packages.len());
     let new_lockfile = manager.lockfile.clean_with_logger(
         &manager.options,
-        &mut manager.preinstall_state,
+        &mut manager.preinstall_state.0,
         &mut manager.known_npm_aliases,
         manager.log,
         log_level,

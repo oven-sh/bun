@@ -2005,6 +2005,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         Ok(map)
     }
 
+    /// See `used_by_deleted_exports`.
+    pub(crate) fn record_usage_by_deleted_export(&mut self, ref_: Ref) {
+        let index = ref_.inner_index();
+        if !self.used_by_deleted_exports.contains(&index) {
+            self.used_by_deleted_exports.push(index);
+        }
+    }
+
     /// `scope_use = false`: the reference can never be captured by renaming
     /// another binding (an unbound global, whose name every scope already
     /// avoids), so `scope_uses` skips it.
@@ -2015,11 +2023,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // The use count stored in the symbol is used for generating symbol names
         // during minification. These counts shouldn't include references inside dead
         // code regions since those will be culled.
-        if self.is_control_flow_dead
-            && self.in_deleted_export
-            && !self.used_by_deleted_exports.contains(&ref_.inner_index())
-        {
-            self.used_by_deleted_exports.push(ref_.inner_index());
+        if self.is_control_flow_dead && self.in_deleted_export {
+            self.record_usage_by_deleted_export(ref_);
         }
         if !self.is_control_flow_dead {
             debug_assert!(self.symbols.len() > ref_.inner_index() as usize);
@@ -3720,13 +3725,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 let mut is_spread = false;
                 for i in 0..ex.items.len_u32() as usize {
                     let mut item = ex.items.slice()[i];
-                    if matches!(item.data, js_ast::ExprData::ESpread(_)) {
+                    if let Some(spread) = item.data.e_spread() {
                         is_spread = true;
-                        item = item
-                            .data
-                            .e_spread()
-                            .expect("infallible: variant checked")
-                            .value;
+                        item = spread.value;
                     }
                     let res = self.convert_expr_to_binding_and_initializer(
                         &mut item,
@@ -5535,10 +5536,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 js_ast::StmtData::STry(try_) => {
                     // arena-owned `StoreSlice<Stmt>` valid for parser 'a; no aliasing &mut outstanding
                     if !self.stmts_can_be_removed_if_unused_without_dce_check(try_.body.slice())
-                        || (try_.finally.is_some()
-                            && !self.stmts_can_be_removed_if_unused_without_dce_check(
-                                try_.finally.as_ref().unwrap().stmts.slice(),
-                            ))
+                        || try_.finally.as_ref().is_some_and(|finally| {
+                            !self.stmts_can_be_removed_if_unused_without_dce_check(
+                                finally.stmts.slice(),
+                            )
+                        })
                     {
                         return false;
                     }

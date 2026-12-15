@@ -276,8 +276,8 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         // an internal non-wrapped file. These will be ignored anyway and it's a
         // performance hit to include the part only to discover it's unnecessary later.
         let stmts: &[Stmt] = part.stmts.slice();
-        if stmts.len() == 1 {
-            if let Some(s_import) = stmts[0].data.s_import() {
+        if let [only] = stmts {
+            if let Some(s_import) = only.data.s_import() {
                 let record = &self.graph.ast.items_import_records()[source_index as usize]
                     [s_import.import_record_index as usize];
                 if record.source_index.is_valid()
@@ -665,9 +665,9 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                 for bits in file_entry_bits.iter_mut() {
                     *bits = AutoBitSet::init_empty(entry_points_len)?;
                 }
-            } else if !file_entry_bits.is_empty() {
+            } else if let Some(first) = file_entry_bits.first() {
                 // assert that the tag is correct
-                debug_assert!(matches!(&file_entry_bits[0], AutoBitSet::Static(_)));
+                debug_assert!(matches!(first, AutoBitSet::Static(_)));
             }
 
             let mut queue = std::collections::VecDeque::new();
@@ -1803,8 +1803,7 @@ impl<'a> LinkerContext<'_, 'a> {
                             break 'follow r#ref;
                         };
 
-                        let entry = local_css_names.get_or_put(r#ref).expect("OOM");
-                        if entry.found_existing {
+                        if local_css_names.insert(r#ref, ()).is_some() {
                             continue;
                         }
 
@@ -2440,13 +2439,13 @@ impl LinkerContext<'_, '_> {
                         .pretty
                 ),
                 part_index,
-                if !stmts.is_empty() {
-                    stmts[0].loc.start
+                if let Some(first) = stmts.first() {
+                    first.loc.start
                 } else {
                     Loc::EMPTY.start
                 },
-                if !stmts.is_empty() {
-                    <&'static str>::from(stmts[0].data.tag())
+                if let Some(first) = stmts.first() {
+                    <&'static str>::from(first.data.tag())
                 } else {
                     "s_empty"
                 },
@@ -4133,9 +4132,8 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                     self.graph.ast.items_parts_mut()[source_index as usize].as_mut_slice()
                         [part_index as usize]
                         .symbol_uses
-                        .get_or_put_value(namespace_ref, Default::default())
-                        .expect("OOM")
-                        .value_ptr
+                        .entry(namespace_ref)
+                        .or_default()
                         .merge(SymbolUse::unscoped(count));
                 } else {
                     self.graph
@@ -4263,9 +4261,8 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                 // `name` points into `resolved_exports` keys, which outlive printing.
                 self.graph
                     .import_member_bindings
-                    .get_or_put_value(base, Default::default())
-                    .expect("OOM")
-                    .value_ptr
+                    .entry(base)
+                    .or_default()
                     .put_static_key(name.slice(), binding)
                     .expect("OOM");
 
@@ -4279,9 +4276,8 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                     let uses = part.import_symbol_property_uses.as_mut().unwrap();
                     let _ = uses.get_ptr_mut(&base).unwrap().remove(name.slice());
                     part.symbol_uses
-                        .get_or_put_value(used_ref, Default::default())
-                        .expect("OOM")
-                        .value_ptr
+                        .entry(used_ref)
+                        .or_default()
                         .merge(SymbolUse::unscoped(count));
                 }
                 if used_source != source_index && !imports_to_bind.contains(&used_ref) {

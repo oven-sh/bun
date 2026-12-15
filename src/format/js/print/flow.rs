@@ -111,20 +111,33 @@ pub(crate) fn is_interface_type(ty: TypeNode<'_>) -> bool {
     ty.tag() == TypeTag::Intersection && ty.first_token() == b"interface"
 }
 
-/// Returns `hook` or `component` if the function type `ty` starts with that keyword.
+/// What a function or a function type can start with in Flow only.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(crate) enum FunctionKeyword {
+    Hook,
+    Component,
+}
+
+impl FunctionKeyword {
+    pub(crate) fn of(word: &[u8]) -> Option<FunctionKeyword> {
+        match word {
+            b"hook" => Some(FunctionKeyword::Hook),
+            b"component" => Some(FunctionKeyword::Component),
+            _ => None,
+        }
+    }
+}
+
+/// The keyword that the function type `ty` starts with.
 pub(crate) fn keyword_of_function_type<'a>(
     ty: TypeNode<'a>,
     func: Func<'a>,
-) -> Option<&'static str> {
+) -> Option<FunctionKeyword> {
     // In `hook => void` it's the type of the parameter.
     if func.open_paren() == Some(ty.span().start) {
         return None;
     }
-    match ty.first_token() {
-        b"hook" => Some("hook"),
-        b"component" => Some("component"),
-        _ => None,
-    }
+    FunctionKeyword::of(ty.first_token())
 }
 
 /// True if `ty` is an `OptionalIndexedAccessType`: `A?.[B]`, or the `A?.[B][C]` around it.
@@ -278,9 +291,9 @@ pub(crate) fn needs_parentheses(ty: TypeNode<'_>) -> bool {
 
 fn function_type_needs_parentheses<'a>(ty: TypeNode<'a>, func: Func<'a>) -> bool {
     match keyword_of_function_type(ty, func) {
-        Some("hook") => return false,
-        Some(_) if func.return_type().is_none() => return false,
-        _ => {}
+        Some(FunctionKeyword::Hook) => return false,
+        Some(FunctionKeyword::Component) if func.return_type().is_none() => return false,
+        Some(FunctionKeyword::Component) | None => {}
     }
     if is_return_type_of_arrow(ty) {
         return true;
@@ -469,11 +482,11 @@ pub(crate) fn write_function_type_keyword<'a>(
     f: &mut Formatter<'a>,
 ) -> bool {
     match keyword_of_function_type(ty, func) {
-        Some("hook") => {
+        Some(FunctionKeyword::Hook) => {
             write!(f, "hook ");
             false
         }
-        Some(_) => {
+        Some(FunctionKeyword::Component) => {
             write!(
                 f,
                 [
@@ -505,7 +518,7 @@ fn write_component_parameters_and_renders<'a>(func: Func<'a>, f: &mut Formatter<
 pub(crate) fn is_component<'a>(func: Func<'a>, f: &Formatter<'a>) -> bool {
     match func.owner() {
         Node::Stmt(statement) => has_word(statement.modifiers(), b"component", f),
-        Node::Type(ty) => keyword_of_function_type(ty, func) == Some("component"),
+        Node::Type(ty) => keyword_of_function_type(ty, func) == Some(FunctionKeyword::Component),
         _ => false,
     }
 }
@@ -549,7 +562,8 @@ pub(crate) fn arrow_after_parameters(func: Func<'_>) -> Option<u32> {
     let is_function_type = func.file().is_flow()
         && func.kind() == FnKind::FunctionType
         && !func.params().is_empty()
-        && matches!(func.owner(), Node::Type(ty) if keyword_of_function_type(ty, func) != Some("component"));
+        && matches!(func.owner(), Node::Type(ty)
+            if keyword_of_function_type(ty, func) != Some(FunctionKeyword::Component));
     match is_function_type {
         true => Some(func.return_type()?.annotation_span().start),
         false => None,

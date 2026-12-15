@@ -6,7 +6,7 @@
 //! a browser tab if it has a callback to a previously loaded chunk; so DevServer
 //! should be aware of it.
 
-use bun_collections::{ArrayHashMap, LinearFifo, linear_fifo::StaticBuffer};
+use bun_collections::{ArrayHashMap, LinearFifo, MapEntry, linear_fifo::StaticBuffer};
 use bun_core::string_joiner::StringJoiner;
 use bun_core::{Timespec, TimespecMockMode};
 use bun_sourcemap::{self as source_map, SourceMapState};
@@ -392,20 +392,22 @@ impl SourceMapStore {
         script_id: Key,
         ref_count: u32,
     ) -> Result<PutOrIncrementRefCount<'_>, bun_alloc::AllocError> {
-        let gop = self.entries.get_or_put(script_id)?;
-        if !gop.found_existing {
-            debug_assert!(ref_count > 0); // invalid state
-            *gop.value_ptr = Entry {
-                ref_count,
-                // Caller fills these.
-                overlapping_memory_cost: 0,
-                paths: Box::default(),
-                files: Vec::new(),
-            };
-            Ok(PutOrIncrementRefCount::Uninitialized(gop.value_ptr))
-        } else {
-            gop.value_ptr.ref_count += ref_count;
-            Ok(PutOrIncrementRefCount::Shared(gop.value_ptr))
+        match self.entries.entry(script_id) {
+            MapEntry::Vacant(entry) => {
+                debug_assert!(ref_count > 0); // invalid state
+                Ok(PutOrIncrementRefCount::Uninitialized(entry.insert(Entry {
+                    ref_count,
+                    // Caller fills these.
+                    overlapping_memory_cost: 0,
+                    paths: Box::default(),
+                    files: Vec::new(),
+                })))
+            }
+            MapEntry::Occupied(entry) => {
+                let entry = entry.into_mut();
+                entry.ref_count += ref_count;
+                Ok(PutOrIncrementRefCount::Shared(entry))
+            }
         }
     }
 

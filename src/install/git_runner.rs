@@ -265,8 +265,7 @@ fn stays_in_checkout(path: &[u8]) -> bool {
     if cfg!(windows) {
         return bun_patch::is_safe_patch_path(path);
     }
-    !path.is_empty()
-        && path[0] != b'/'
+    path.first().is_some_and(|&it| it != b'/')
         && !strings::contains_char(path, 0)
         && !strings::split(path, b"/").any(|part| part == b"..")
 }
@@ -672,7 +671,7 @@ fn has_no_links(dir: &bun_sys::Dir) -> bool {
                 Err(_) => return false,
             };
             let name = entry.name.slice_u8();
-            let kind = match entry.kind {
+            let kind = match entry.kind() {
                 EntryKind::Unknown => match bun_sys::lstatat(fd, entry.name.as_zstr()) {
                     Ok(stat) => bun_sys::kind_from_mode(stat.st_mode as bun_sys::Mode),
                     Err(_) => return false,

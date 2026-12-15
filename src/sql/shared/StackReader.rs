@@ -64,7 +64,7 @@ impl<'a> StackReader<'a> {
         let remaining = self.peek();
         if let Some(zero) = strings::index_of_char(remaining, 0) {
             let zero = zero as usize;
-            self.skip(isize::try_from(zero + 1).expect("int cast"));
+            self.offset.set(self.offset.get() + zero + 1);
             return Ok(&remaining[0..zero]);
         }
 

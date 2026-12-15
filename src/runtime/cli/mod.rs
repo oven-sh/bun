@@ -500,7 +500,7 @@ pub(crate) mod help_command {
     #[inline(never)]
     pub(crate) fn print_with_reason(reason: Reason, show_all_flags: bool) {
         let mut rand = bun_core::rand::DefaultPrng::init(
-            u64::try_from(bun_core::time::milli_timestamp().max(0)).expect("int cast"),
+            bun_core::time::milli_timestamp().max(0).unsigned_abs(),
         );
         // xoshiro256++ next_u64() % len is close
         // enough for filler-word selection (no rejection sampling needed here).
@@ -577,7 +577,7 @@ pub(crate) mod reserved_command {
             if i == 0 {
                 continue;
             }
-            if arg.len() > 1 && arg[0] == b'-' {
+            if matches!(arg, [b'-', _, ..]) {
                 continue;
             }
             command_name = arg;
@@ -600,13 +600,9 @@ pub(crate) use reserved_command as ReservedCommand;
 pub(crate) mod command {
     use super::*;
 
-    /// Collect `bun::argv()` into an indexable slice of `&'static ZStr`.
-    /// `Argv` only exposes `.get(i)` / `.iter() -> &[u8]`; several call
-    /// sites need a sliceable `&[&ZStr]`.
     #[inline]
     fn argv_zslice() -> Vec<&'static bun_core::ZStr> {
-        let a = bun::argv();
-        (0..a.len()).map(|i| a.get(i).unwrap()).collect()
+        bun::argv().to_vec()
     }
 
     pub(crate) use bun_options_types::command_tag::Tag;
@@ -728,7 +724,7 @@ pub(crate) mod command {
         };
         while !first_arg_name.is_empty()
             && first_arg_name[0] == b'-'
-            && !(first_arg_name.len() > 1 && first_arg_name[1] == b'e')
+            && first_arg_name.get(1) != Some(&b'e')
         {
             // `--interactive` stays on AutoCommand: Arguments.rs parses it and the no-target check
             // routes to RunCommand::exec_node_repl. An early ReplCommand return here would bypass
@@ -1330,9 +1326,12 @@ pub(crate) mod command {
 
         if !ctx.positionals.is_empty() {
             let cfg = run_command::ExecCfg {
-                bin_dirs_only: tag == Tag::AutoCommand,
+                invocation: if tag == Tag::AutoCommand {
+                    run_command::Invocation::Bare
+                } else {
+                    run_command::Invocation::Run
+                },
                 log_errors: tag != Tag::AutoCommand || !ctx.runtime_options.if_present,
-                allow_fast_run_for_extensions: tag == Tag::AutoCommand,
             };
             if run_command::RunCommand::exec_with_cfg(ctx, cfg)? {
                 return Ok(());

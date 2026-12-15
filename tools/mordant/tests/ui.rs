@@ -51,13 +51,15 @@ fn ui() {
             unchecked-input-len-enabled = true
             parallel-params-enabled = true
             some-still-unchecked-enabled = true
-            generic-body-not-generic-enabled = true
+            copied-code-min-statements = 100
+            debug-only-code = ["trace", "check_owner"]
             thread-affine-types = ["JsHandle"]
             freed-while-borrowed-releases = ["Pool::release"]
             lock-guard-types = ["Held"]
             lock-methods = ["RawLock::lock"]
             unlock-methods = ["RawLock::unlock"]
             reentrant-lock-types = ["Shared"]
+            opposite-names = ["port/(starboard)"]
 
             [[mordant.forbidden-reach]]
             from = "hot_path"

@@ -4,18 +4,12 @@
 /// Every lint of the pack, in exactly one family. A family is a lint group
 /// to rustc (`-A mordant_naming`, `#![warn(mordant_state)]`; see `group_id`)
 /// and a `group:naming` entry in `disabled`.
-pub const GROUPS: &[(&str, &[&str])] = &[
+const GROUPS: &[(&str, &[&str])] = &[
     (
         "state",
         &[
-            "options_as_enum",
-            "parallel_bools",
-            "bool_cluster",
             "runtime_typestate",
             "always_unwrapped_option",
-            "derived_field",
-            "field_valid_only_when",
-            "bool_beside_option",
             "parallel_vecs",
             "parallel_params",
             "stringly_state",
@@ -55,18 +49,10 @@ pub const GROUPS: &[(&str, &[&str])] = &[
             "return_wider_than_body",
         ],
     ),
-    (
-        "duplication",
-        &[
-            "same_match_twice",
-            "reimplemented_helper",
-            "generic_body_not_generic",
-        ],
-    ),
+    ("duplication", &["same_match_twice"]),
     (
         "naming",
         &[
-            "bare_bool_args",
             "arg_named_like_other_param",
             "interchangeable_aliases",
             "index_of_other_kind",
@@ -95,6 +81,15 @@ pub const GROUPS: &[(&str, &[&str])] = &[
     ("custom", &["forbidden_reach"]),
 ];
 
+/// Each family with all of its lints. The lints of `mordant_world` name their own.
+pub fn groups() -> impl Iterator<Item = (&'static str, Vec<&'static str>)> {
+    GROUPS.iter().map(|&(group, members)| {
+        let world = (mordant_world::LINTS.iter()).filter(|it| it.group == group);
+        let world = world.map(|it| it.name);
+        (group, members.iter().copied().chain(world).collect())
+    })
+}
+
 /// The group's name to rustc. rustc keeps every lint and group, its own and
 /// every tool's, in one flat namespace, and a bare `errors` or `naming` in it
 /// would read as anyone's, so the id carries the pack's name.
@@ -104,12 +99,9 @@ pub fn group_id(group: &str) -> String {
 
 /// The lints a `disabled` entry spelled `group:<name>` stands for; `None`
 /// for any other entry, including a `group:` naming no family.
-pub fn group_members(entry: &str) -> Option<&'static [&'static str]> {
+pub fn group_members(entry: &str) -> Option<Vec<&'static str>> {
     let name = entry.strip_prefix("group:")?;
-    GROUPS
-        .iter()
-        .find(|(g, _)| *g == name)
-        .map(|(_, members)| *members)
+    groups().find(|(g, _)| *g == name).map(|it| it.1)
 }
 
 #[cfg(test)]
@@ -127,12 +119,14 @@ mod tests {
     #[test]
     fn group_members_reads_only_the_group_spelling() {
         assert_eq!(
-            group_members("group:duplication"),
+            group_members("group:duplication").as_deref(),
             Some(
                 &[
                     "same_match_twice",
-                    "reimplemented_helper",
+                    "const_param_copies_code",
+                    "duplicate_body",
                     "generic_body_not_generic",
+                    "reimplemented_helper",
                 ][..]
             )
         );

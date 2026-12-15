@@ -119,6 +119,8 @@ pub(super) struct Inference {
     pub(super) skipped_generic_function: bool,
     /// `InferenceFlagsNoConstraintChecks`
     pub(super) no_constraint_checks: bool,
+    /// `chooseOverload` has already tried the signature with the subtype relation.
+    pub(super) is_second_pass: bool,
     /// `inferredTypeParameters`
     pub(super) inferred_type_params: Vec<TypeId>,
     /// `intraExpressionInferenceSites`
@@ -156,6 +158,7 @@ impl Inference {
             no_default: false,
             skipped_generic_function: false,
             no_constraint_checks: false,
+            is_second_pass: false,
             inferred_type_params: Vec::new(),
             intra_expression_inference_sites: Vec::new(),
             level: 0,
@@ -197,6 +200,7 @@ impl Inference {
             no_default,
             skipped_generic_function,
             no_constraint_checks,
+            is_second_pass,
             inferred_type_params,
             intra_expression_inference_sites,
             level,
@@ -215,6 +219,7 @@ impl Inference {
         (*contra, *bivariant) = (false, false);
         (*any_default, *no_default, *skipped_generic_function) = (false, false, false);
         (*no_constraint_checks, *is_state_only, *is_of_call) = (false, false, false);
+        *is_second_pass = false;
         *level = 0;
         (*priority, *inference_priority) = (0, PRIORITY_MAX);
         *expanding = 0;
@@ -2274,6 +2279,10 @@ impl<'p, 's> Checker<'p, 's> {
                     && self.with_candidates(n, |_, n| n.candidates[index].fixed.is_none())
                     && let Some(inferred) = self.reverse_mapped_type(source, target, of)
                 {
+                    let inferred = match n.is_second_pass {
+                        true => self.reverse_mapped_type_of_second_pass(inferred),
+                        false => inferred,
+                    };
                     let priority = if self.is_non_inferrable(source) {
                         PRIORITY_PARTIAL_HOMOMORPHIC
                     } else {
@@ -2389,7 +2398,49 @@ impl<'p, 's> Checker<'p, 's> {
             source,
             mapped: target,
             of,
+            is_of_second_pass: false,
         }))
+    }
+
+    /// A property that's read during its own inference is `unknown`, and what was instantiated with that is cached.
+    /// tsgo recovers in the second pass over the overloads, where an object literal has a new type. Here it has the same.
+    fn reverse_mapped_type_of_second_pass(&mut self, ty: TypeId) -> TypeId {
+        match *self.data(ty) {
+            TypeData::ReverseMapped {
+                source, mapped, of, ..
+            } if self.is_fresh_object_literal_type(source) => {
+                self.intern(TypeData::ReverseMapped {
+                    source,
+                    mapped,
+                    of,
+                    is_of_second_pass: true,
+                })
+            }
+            TypeData::Ref {
+                args: TypeArguments::Given(ref elements),
+                ..
+            }
+            | TypeData::Tuple {
+                elems: TypeArguments::Given(ref elements),
+                ..
+            } if (self.is_array(ty) || self.is_tuple(ty)) && !self.is_stack_low() => {
+                let new: Parts = elements
+                    .iter()
+                    .map(|&it| self.reverse_mapped_type_of_second_pass(it))
+                    .collect();
+                match self.data(ty) {
+                    _ if new[..] == elements[..] => ty,
+                    TypeData::Tuple {
+                        flags, readonly, ..
+                    } => self.normalized_tuple(&new, flags, *readonly),
+                    _ if self.is_reference_to_global(ty, known::ReadonlyArray, 1) => {
+                        self.readonly_array_of(new[0])
+                    }
+                    _ => self.array_of(new[0]),
+                }
+            }
+            _ => ty,
+        }
     }
 
     /// `t.objectFlags&ObjectFlagsNonInferrableType != 0`: `ty` is, or contains, `autoType`,
@@ -2440,7 +2491,11 @@ impl<'p, 's> Checker<'p, 's> {
         if !self.is_non_inferrable(ty) {
             return true;
         }
-        if self.is_object_literal_type(ty) {
+        // `getWidenedTypeOfObjectLiteral` drops `ObjectFlagsObjectLiteral`, but `Literalness::Partial` stays.
+        // `getRegularTypeOfObjectLiteral` keeps the flag, and its properties have `PropFlags::REGULAR`.
+        let is_widened = matches!(self.data(ty), TypeData::Synth(shape)
+            if shape.is_regular && !shape.props.iter().any(|it| it.flags.contains(PropFlags::REGULAR)));
+        if self.is_object_literal_type(ty) && !is_widened {
             return self.members(ty).is_some_and(|members| {
                 members.shape().props.iter().any(|p| {
                     let ty = self.type_of_prop(p, members.mapper);
@@ -2535,7 +2590,13 @@ impl<'p, 's> Checker<'p, 's> {
         if let Some(resolved) = (self.p.reverse_mapped_prop_types).get(&self.task, &(ty, name)) {
             return resolved;
         }
-        let TypeData::ReverseMapped { source, mapped, of } = *self.data(ty) else {
+        let TypeData::ReverseMapped {
+            source,
+            mapped,
+            of,
+            is_of_second_pass,
+        } = *self.data(ty)
+        else {
             return TypeId::UNRESOLVED;
         };
         let Some(members) = self.members_of_reduced_apparent_type(source) else {
@@ -2563,9 +2624,10 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let scope = self.begin_scope();
         let before = self.interruptions();
-        let resolved = self
-            .infer_reverse_mapped_type(property_type, mapped, of)
-            .unwrap_or(TypeId::UNKNOWN);
+        let resolved = match self.infer_reverse_mapped_type(property_type, mapped, of) {
+            Some(it) if is_of_second_pass => self.reverse_mapped_type_of_second_pass(it),
+            inferred => inferred.unwrap_or(TypeId::UNKNOWN),
+        };
         // `links.resolvedType = ..` at every return, so the outermost call for a property assigns last. What that call
         // infers later doesn't change a property that was read while it was in progress.
         let is_cut_short = before != self.interruptions();
@@ -2883,8 +2945,8 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `getCommonSupertype`
     fn common_supertype(&mut self, types: &[TypeId]) -> TypeId {
-        if types.len() == 1 {
-            return types[0];
+        if let &[only] = types {
+            return only;
         }
         // Nullable members are set aside and added back at the end.
         let is_nullable = |m: TypeId| m.is_undefined() || m.is_null();
@@ -3137,7 +3199,7 @@ impl<'p, 's> Checker<'p, 's> {
                 // A default may mention the preceding parameters. This parameter and the ones after
                 // it have no type yet.
                 let mut default = self.instantiate(default, outer);
-                if self.has_type_variables(default) {
+                if !self.is_closed_type(default) {
                     let unknowns: SmallVec<[TypeId; 4]> =
                         smallvec![TypeId::UNKNOWN; n.params.len() - index];
                     let backreference = self.mapper_from(&n.params[index..], &unknowns);
@@ -3257,7 +3319,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// Returns an inference context's mapper for a `ty` that mentions none of its type parameters.
     /// It isn't nil, so `instantiateType` replaces what has `ObjectFlags::HAS_OTHER_INSTANTIATION`.
     /// Only type parameters are looked up in a mapper, so the pair maps nothing.
-    fn mapper_of_context_not_mentioned_in(&self, ty: TypeId) -> MapperId {
+    pub(super) fn mapper_of_context_not_mentioned_in(&self, ty: TypeId) -> MapperId {
         let flags = self.types().object_flags(ty);
         if flags.contains(ObjectFlags::HAS_OTHER_INSTANTIATION) {
             self.types().mapper_of(&[(TypeId::NEVER, TypeId::UNKNOWN)])
@@ -3306,6 +3368,7 @@ impl<'p, 's> Checker<'p, 's> {
         (state.candidates).resize_with(n.params.len(), Candidate::default);
         (state.sig, state.source_outer_mapper) = (n.sig, n.source_outer_mapper);
         (state.level, state.is_state_only) = (level, true);
+        state.is_second_pass = n.is_second_pass;
         let sites = n.intra_expression_inference_sites.clone();
         self.swap_with_inference_context(level, n);
         for (file, e, ty) in sites {
@@ -3565,7 +3628,7 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// Where `any_type_in` goes on from `ty`. True where it can't tell. `signatures` is empty before and behind.
-    #[inline(always)]
+    #[inline(never)]
     pub(super) fn list_parts(
         &self,
         ty: TypeId,
@@ -3609,7 +3672,9 @@ impl<'p, 's> Checker<'p, 's> {
             TypeData::IndexedAccess { obj, index, .. } => left.extend([*obj, *index]),
             TypeData::Substitution { base, constraint } => left.extend([*base, *constraint]),
             // `instantiateReverseMappedType` instantiates all three.
-            TypeData::ReverseMapped { source, mapped, of } => {
+            TypeData::ReverseMapped {
+                source, mapped, of, ..
+            } => {
                 left.extend([*source, *mapped, *of]);
             }
             TypeData::Keyof(t)

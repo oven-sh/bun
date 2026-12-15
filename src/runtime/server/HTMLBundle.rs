@@ -40,7 +40,6 @@ use debug_scope::HTMLBundle as debug;
 // hence the ref count alongside the JS wrapper.
 /// `HTMLBundle`, declared in `HTMLBundle.bind.ts`.
 #[derive(bun_ptr::RefCounted)]
-#[ref_count(debug_name = "HTMLBundle")]
 pub(crate) struct HTMLBundle {
     ref_count: RefCount<HTMLBundle>,
     pub global: bun_ptr::BackRef<JSGlobalObject>,
@@ -94,7 +93,6 @@ pub(crate) type HTMLBundleRoute = Route;
 // `JSBundleCompletionTask` while a prior `&Route` may still be on the
 // stack — `&mut self` would alias (UB); `&self` + `UnsafeCell` is sound.
 #[derive(bun_ptr::RefCounted)]
-#[ref_count(debug_name = "HTMLBundleRoute")]
 pub(crate) struct Route {
     pub(crate) bundle: RefPtr<HTMLBundle>,
     /// One HTMLBundle.Route can be specified multiple times
@@ -331,7 +329,19 @@ impl Route {
         let development = server.config().development;
         let vm = global.bun_vm();
 
-        let mut config = JSBundlerConfig::default();
+        let is_development = development.is_development();
+        let xform = &vm.transpiler.get().options.transform_options;
+        let args = vm.transpiler.get().options.cli_args();
+
+        // Production defaults to no sourcemaps so original sources are not served publicly.
+        let source_map = if let Some(mode) = args.serve_sourcemap {
+            bundler_options::SourceMapOption::from_api(Some(mode))
+        } else if is_development {
+            bundler_options::SourceMapOption::Linked
+        } else {
+            bundler_options::SourceMapOption::None
+        };
+        let mut config = JSBundlerConfig::for_html_route(xform.serve_splitting, source_map);
         // `Config` owns its fields and
         // drops on early-return.
         config.entry_points.insert(&this.bundle.path)?;
@@ -342,7 +352,6 @@ impl Route {
             )],
             loaders: vec![bun_options_types::schema::api::Loader::html],
         });
-        let xform = &vm.transpiler.get().options.transform_options;
         if let Some(public_path) = xform.serve_public_path.as_deref() {
             if !public_path.is_empty() {
                 config.public_path.append_slice(public_path)?;
@@ -362,14 +371,6 @@ impl Route {
             }
         }
 
-        if xform.serve_splitting {
-            config.code_splitting = xform.serve_splitting;
-        }
-
-        config.target = bun_ast::Target::Browser;
-        let is_development = development.is_development();
-
-        let args = vm.transpiler.get().options.cli_args();
         if let Some(minify_identifiers) = args.serve_minify_identifiers {
             config.minify.identifiers = minify_identifiers;
         } else if !is_development {
@@ -420,14 +421,6 @@ impl Route {
             config.force_node_env = bundler_options::ForceNodeEnv::Development;
             config.jsx.development = true;
         }
-        // Production defaults to no sourcemaps so original sources are not served publicly.
-        config.source_map = if let Some(mode) = args.serve_sourcemap {
-            bundler_options::SourceMapOption::from_api(Some(mode))
-        } else if is_development {
-            bundler_options::SourceMapOption::Linked
-        } else {
-            bundler_options::SourceMapOption::None
-        };
 
         this.state.set(State::Building);
         let owner = BuildOwner::Route {
@@ -472,7 +465,6 @@ impl Route {
                     bun_output::scoped_log!(debug, "onComplete: success");
                 }
                 // Find the HTML entry point and create static routes
-                let global_this = server.global_this();
                 let output_files = &mut bundle.output_files;
 
                 if server.config().is_development() {
@@ -503,7 +495,7 @@ impl Route {
                     break 'bundle;
                 };
 
-                // The HTML entry point is registered after the loop: `clone()`
+                // The HTML entry point is registered after the loop: `dupe()`
                 // needs it by `&mut` before it is shared. Static routes are keyed
                 // by `dest_path`, so registration order is immaterial.
                 let mut this_html_route: Option<(StaticRoute, Box<[u8]>)> = None;
@@ -512,8 +504,7 @@ impl Route {
                 // Create static routes for each output file
                 // Index loop because the SourceMap branch reads a sibling entry.
                 for i in 0..output_files.len() {
-                    let blob =
-                        AnyBlob::Blob(bun_core::handle_oom(output_files[i].to_blob(global_this)));
+                    let blob = AnyBlob::Blob(bun_core::handle_oom(output_files[i].to_blob()));
                     let mut headers = Headers::default();
                     let fallback_mime;
                     let content_type: &[u8] = match &blob {
@@ -588,7 +579,7 @@ impl Route {
 
                 let (mut html_route, html_route_path) =
                     this_html_route.expect("the loop above visited html_index");
-                let html_route_clone = html_route.clone(global_this);
+                let duped = html_route.dupe();
                 // This copy would replace an HTML route mounted at the same path, and the page would never build again.
                 if !server.config().static_routes.iter().any(|entry| {
                     matches!(entry.route, AnyRoute::Html(_)) && *entry.path == *html_route_path
@@ -599,7 +590,7 @@ impl Route {
                         MethodOptional::Any,
                     );
                 }
-                self.state.set(State::Html(html_route_clone));
+                self.state.set(State::Html(duped));
 
                 server.reload_static_routes();
             }

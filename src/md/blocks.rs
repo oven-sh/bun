@@ -28,8 +28,8 @@ impl Parser<'_> {
         }
 
         self.end_current_block()?;
-        if self.track {
-            self.renderer.ptr.line_starts(&self.line_starts);
+        if let Some(track) = &self.track {
+            self.renderer.ptr.line_starts(&track.line_starts);
         }
 
         // Build ref def hashtable
@@ -53,8 +53,8 @@ impl Parser<'_> {
     ) -> Result<(), parser::Error> {
         let mut off = off_start;
         self.line_beg = off_start;
-        if self.track {
-            self.line_starts.push(off_start);
+        if let Some(track) = &mut self.track {
+            track.line_starts.push(off_start);
         }
         let mut total_indent: u32 = 0;
         let mut n_parents: u32 = 0;
@@ -620,14 +620,14 @@ impl Parser<'_> {
                     line.enforce_new_block = true;
                     line.r#type = LineType::Html;
                     let end = end.clamp(off, self.size);
-                    while self.track
+                    while let Some(track) = &mut self.track
                         && let Some(len) = bun_core::strings::index_of_char_usize(
                             &self.text[off as usize..end as usize],
                             b'\n',
                         )
                     {
                         off += len as OFF + 1;
-                        self.line_starts.push(off);
+                        track.line_starts.push(off);
                     }
                     off = end;
                     break;
@@ -712,7 +712,7 @@ impl Parser<'_> {
                         &mut container
                     };
                     task_container.task_mark = Some(self.text[(tmp + 1) as usize]);
-                    off = OFF::try_from(tmp + 3).expect("int cast");
+                    off = tmp + 3;
                     while off < self.size && helpers::is_blank(self.text[off as usize]) {
                         off += 1;
                     }
@@ -834,7 +834,7 @@ impl Parser<'_> {
             self.enter_child_containers(n_children)?;
         }
 
-        if self.track {
+        if self.track.is_some() {
             let count = match is_empty {
                 true => self.containers_up_to_quote(),
                 false => self.n_containers,
@@ -1121,7 +1121,7 @@ impl Parser<'_> {
             if end_pos >= merged.len() && (end_pos == pos || merged[end_pos - 1] != b'\n') {
                 newlines += 1;
             }
-            if self.track {
+            if self.track.is_some() {
                 let lines = &self.block_lines[self.current_block_first_line..];
                 let first = lines.get(lines_consumed as usize);
                 let last = lines.get((lines_consumed + newlines).saturating_sub(1) as usize);

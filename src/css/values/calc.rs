@@ -860,8 +860,8 @@ impl<V: CalcValue> Calc<V> {
             return Some(v);
         }
 
-        if args.len() == 2 {
-            return Self::apply_op(&args[0], &args[1], (), |_, a, b| hypot((), a, b));
+        if let [first, second] = args {
+            return Self::apply_op(first, second, (), |_, a, b| hypot((), a, b));
         }
 
         let mut i: usize = 0;

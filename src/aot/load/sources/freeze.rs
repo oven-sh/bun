@@ -269,7 +269,7 @@ fn freeze_file(
             canonical_path: module.path.text,
             host_loader: compiled.map_or(BY_NAME, |compiled| compiled.loader),
             is_linkable: is_linkable(files, file),
-            is_default_library: module.is_lib,
+            is_default_library: module.is_lib(),
         },
     );
     let (diagnostic_path, display_path): (Box<[u8]>, _) = match (kind, plugin_module) {
@@ -313,6 +313,7 @@ fn find_entry_points_found_by_computed_names(input: &FreezeInput<'_, '_>) -> Vec
         matches!(
             found.because,
             FoundBecause::NamedByData
+                | FoundBecause::StartsProcess
                 | FoundBecause::MayStartWorker
                 | FoundBecause::PassedForParameter
                 | FoundBecause::WrittenInArm

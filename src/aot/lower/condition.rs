@@ -2,7 +2,7 @@ mod leaf_test;
 mod tested_field;
 
 use bun_sema::atom::{Atom, known};
-use bun_sema::bind::SymbolId;
+use bun_sema::bind::{Binding, SymbolId};
 use bun_sema::hir::{BinOp, ExprId, ExprKind, UnOp};
 use smallvec::SmallVec;
 
@@ -215,7 +215,18 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         if_true: BlockId,
         if_false: BlockId,
     ) {
-        self.lower_taken_value_for_effect(callee);
+        let file = &*self.file;
+        let is_array_of_global = match file.hir[file.skip_type_syntax(callee)].kind {
+            ExprKind::Dot { obj, .. } => {
+                let object = file.skip_type_syntax(obj);
+                matches!(file.hir[object].kind, ExprKind::Ident(_))
+                    && file.bound.binding(object) == Binding::Free
+            }
+            _ => false,
+        };
+        if !is_array_of_global {
+            self.lower_taken_value_for_effect(callee);
+        }
         let value = self.read_local(local);
         self.set_position(self.file.hir[call].pos);
         let is_list = self.split_on_type(value, TypeTable::ARRAY);
@@ -361,7 +372,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     }
 
     fn lower_leaf_test(&mut self, expression: ExprId, if_true: BlockId, if_false: BlockId) {
-        match self.classify_test(expression) {
+        match self.classify_test_here(expression) {
             LeafTest::Truthiness => self.lower_truthiness(expression, if_true, if_false),
             LeafTest::Type {
                 operand,

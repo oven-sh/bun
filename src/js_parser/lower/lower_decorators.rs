@@ -783,7 +783,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     ) -> Expr {
         let lowered = self.lower_class_body(class, expr.loc, name_from_context);
         let has_own_stmt_list = !self.is_param_default_or_field_initializer();
-        if let Some(stmt_list) = self.nearest_stmt_list_mut() {
+        if let Some(stmt_list) = &mut self.nearest_stmt_list {
             stmt_list.extend(lowered.temps);
             if has_own_stmt_list {
                 stmt_list.extend(lowered.inner_binding);

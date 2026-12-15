@@ -6,12 +6,12 @@ use std::collections::VecDeque;
 use bun_jsc::bindgen::{self, JsHeap, JsLocal, JsPayload as _, JsScope, JsWrapper};
 use bun_jsc::{
     ArrayBuffer, ErrorCode, JSGlobalObject, JSType, JSValue, JsCell, JsRef, JsResult, StringJsc,
-    Strong,
+    Strong, StrongOptional,
 };
 use bun_lsquic_sys as lsquic;
 
 use super::endpoint::alloc_exposed_array_buffer;
-use super::session::{H3_INTERNAL_ERROR, QuicSession, SessionEvent};
+use super::session::{H3_INTERNAL_ERROR, Initiator, QuicSession, SessionEvent};
 
 const QUIC_STREAM_HEADERS_KIND_HINTS: u32 = 0;
 const QUIC_STREAM_HEADERS_KIND_INITIAL: u32 = 1;
@@ -114,13 +114,29 @@ impl Outbound {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum InboundState {
+    #[default]
+    Open,
+    Ended,
+    Errored,
+}
+
 #[derive(Default)]
 pub(super) struct Inbound {
     pub chunks: VecDeque<Vec<u8>>,
     pub unread: usize,
     pub window_held: bool,
-    pub ended: bool,
-    pub errored: bool,
+    pub state: InboundState,
+}
+
+impl Inbound {
+    /// An error outlasts the end.
+    fn end(&mut self) {
+        if self.state == InboundState::Open {
+            self.state = InboundState::Ended;
+        }
+    }
 }
 
 /// `#[repr(C)]` so `vtable` is at offset 0 — the C shim reads it via
@@ -134,13 +150,13 @@ pub(crate) struct QuicStream {
     /// Owning session (raw pointer; the JS-side Strong keeps it alive).
     session: Cell<*mut QuicSession>,
     pub(super) key: Key,
-    session_js: JsCell<Option<Strong>>,
-    pub(crate) this_value: JsCell<JsRef>,
+    session_js: StrongOptional,
+    pub(crate) this_value: JsRef,
     state: Cell<*mut StreamState>,
     stats: Cell<*mut u64>,
     pub(super) outbound: JsCell<Outbound>,
     inbound: JsCell<Inbound>,
-    wakeup: JsCell<Option<Strong>>,
+    wakeup: Cell<Option<Strong>>,
     peer_stop_sending_code: Cell<Option<u64>>,
     /// The codes of resetStream() and stopSending() calls made before the stream opened. on_open() applies them.
     reset_at_open: Cell<Option<u64>>,
@@ -184,13 +200,13 @@ impl QuicStream {
             raw: lsquic::HandleCell::empty(),
             session: Cell::new(core::ptr::from_ref(session).cast_mut()),
             key,
-            session_js: JsCell::new(Some(Strong::create(session_handle, global))),
-            this_value: JsCell::new(JsRef::empty()),
+            session_js: StrongOptional::create(session_handle, global),
+            this_value: JsRef::empty(),
             state: Cell::new(null_mut()),
             stats: Cell::new(null_mut()),
             outbound: JsCell::new(Outbound::default()),
             inbound: JsCell::new(Inbound::default()),
-            wakeup: JsCell::new(None),
+            wakeup: Cell::new(None),
             peer_stop_sending_code: Cell::new(None),
             reset_at_open: Cell::new(None),
             stop_sending_at_open: Cell::new(None),
@@ -291,7 +307,7 @@ impl QuicStream {
                 self.with_state(|s| s.write_ended = 1);
                 s.want_read(true);
             } else {
-                self.inbound.with_mut(|i| i.ended = true);
+                self.inbound.with_mut(Inbound::end);
                 self.with_state(|s| s.read_ended = 1);
             }
         } else {
@@ -417,7 +433,7 @@ impl QuicStream {
     }
 
     pub(super) fn handle(&self) -> JSValue {
-        self.this_value.get().get()
+        self.this_value.get_or_undefined()
     }
     pub(super) fn pre_reset_code(&self) -> Option<u64> {
         self.with_state(|s| (s.reset != 0).then_some(s.reset_code))
@@ -434,7 +450,7 @@ impl QuicStream {
         self.was_pending.get()
     }
     pub(super) fn release_close_root(&self) {
-        self.this_value.with_mut(|r| r.downgrade());
+        self.this_value.downgrade();
     }
 
     pub(super) fn mark_wrote_to_lsquic(&self) {
@@ -494,7 +510,7 @@ impl QuicStream {
                 inbound.unread += data.len();
             }
             if fin {
-                inbound.ended = true;
+                inbound.end();
             }
         });
         if !data.is_empty() {
@@ -590,8 +606,7 @@ impl QuicStream {
         self.inbound.with_mut(|inbound| {
             inbound.chunks.clear();
             inbound.unread = 0;
-            inbound.errored = true;
-            inbound.ended = true;
+            inbound.state = InboundState::Errored;
         });
         self.with_state(|s| {
             s.reset = 1;
@@ -763,7 +778,7 @@ impl QuicStream {
     }
 
     pub(super) fn end_read_side(&self, global: &JSGlobalObject) {
-        self.inbound.with_mut(|i| i.ended = true);
+        self.inbound.with_mut(Inbound::end);
         self.with_state(|s| s.read_ended = 1);
         if let Some(wakeup) = self.take_wakeup() {
             let vm = global.bun_vm();
@@ -798,7 +813,7 @@ impl QuicStream {
         self.outbound.with_mut(Outbound::free);
         self.pending_headers.set(Vec::new());
         // Received bytes stay readable, as in Node. Only a peer's reset discards them.
-        self.inbound.with_mut(|i| i.ended = true);
+        self.inbound.with_mut(Inbound::end);
         self.with_state(|s| s.read_ended = 1);
         if let Some(wakeup) = self.take_wakeup() {
             let vm = global.bun_vm();
@@ -811,8 +826,8 @@ impl QuicStream {
             );
         }
         self.wakeup.set(None);
-        self.session_js.set(None);
-        self.this_value.with_mut(|r| r.downgrade());
+        self.session_js.clear();
+        self.this_value.downgrade();
     }
 
     /// Replaces `on_stream_close` after `QuicEndpoint::detach_for_finalize`.
@@ -845,12 +860,12 @@ impl QuicStream {
             return Ok(());
         }
         let (status, buffer) = self.inbound.with_mut(|inbound| {
-            if inbound.errored {
+            if inbound.state == InboundState::Errored {
                 (PULL_STATUS_ERROR, None)
             } else if let Some(chunk) = inbound.chunks.pop_front() {
                 inbound.unread -= chunk.len();
                 (PULL_STATUS_DATA, Some(chunk))
-            } else if inbound.ended {
+            } else if inbound.state == InboundState::Ended {
                 (PULL_STATUS_EOS, None)
             } else {
                 (PULL_STATUS_BLOCKED, None)
@@ -981,7 +996,7 @@ impl QuicStream {
             return Ok(());
         }
         let arg = error.to_js();
-        let cascading = arg.is_boolean() && arg.to_boolean();
+        let cascading = arg.get_boolean() == Some(true);
         let code = if arg.is_object() {
             arg.get(global, "code")?.map(error_code_arg).unwrap_or(0)
         } else if arg.is_boolean() {
@@ -1060,7 +1075,7 @@ impl QuicStream {
             Some(s) => s.stop_sending(code),
             None => self.stop_sending_at_open.set(Some(code)),
         }
-        self.inbound.with_mut(|i| i.ended = true);
+        self.inbound.with_mut(Inbound::end);
         self.with_state(|s| {
             s.read_ended = 1;
             // Mirrors Node treating the local stop as the close error.
@@ -1088,7 +1103,7 @@ impl QuicStream {
         let reset =
             (!reset_code.is_empty_or_undefined_or_null()).then(|| error_code_arg(reset_code));
         if let Some(code) = stop {
-            self.inbound.with_mut(|i| i.ended = true);
+            self.inbound.with_mut(Inbound::end);
             self.with_state(|s| {
                 s.read_ended = 1;
                 if s.reset_code == 0 {
@@ -1216,8 +1231,8 @@ impl QuicStream {
 }
 
 fn error_code_arg(value: JSValue) -> u64 {
-    if value.is_number() {
-        value.as_number().max(0.0) as u64
+    if let Some(number) = value.get_number() {
+        number.max(0.0) as u64
     } else if value.is_big_int() {
         value.to_uint64_no_truncate()
     } else {
@@ -1304,7 +1319,11 @@ pub(super) unsafe extern "C" fn on_new_stream(
     let id = s.id();
     let is_local = (id & 1 == 0) != session.is_server();
     let qs = if is_local {
-        let Some(qs) = session.take_pending_local_stream(id & STREAM_ID_UNI_BIT as u64 != 0) else {
+        let kind = match id & STREAM_ID_UNI_BIT as u64 {
+            0 => lsquic::StreamKind::Bidirectional,
+            _ => lsquic::StreamKind::Unidirectional,
+        };
+        let Some(qs) = session.take_pending_local_stream(kind) else {
             s.shutdown_internal();
             return null_mut();
         };
@@ -1322,7 +1341,7 @@ pub(super) unsafe extern "C" fn on_new_stream(
     if is_local {
         session.push_event(SessionEvent::StreamReady {
             stream: qs.key,
-            remote: false,
+            initiator: Initiator::Local,
         });
     } else {
         session.on_remote_stream(qs, id);
@@ -1344,7 +1363,7 @@ pub(super) extern "C" fn on_stream_read(qs: &QuicStream, stream: &lsquic::Stream
             // 1xx interim responses are HINTS (RFC 9114 §4.1).
             let is_interim = !peer_is_client
                 && !qs.headers_received.get()
-                && status.is_some_and(|status| status.len() == 3 && status[0] == b'1');
+                && matches!(status, Some([b'1', _, _]));
             let section = if qs.headers_received.get() {
                 FieldSection::Trailers
             } else if peer_is_client {

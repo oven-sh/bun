@@ -4,8 +4,8 @@ use core::ptr::NonNull;
 
 use bun_alloc::Arena as Bump;
 use bun_ast::LexerLog;
-use bun_ast::expr::Data;
-use bun_ast::{E, Expr, Loc, Log, Range, Source, usize2loc};
+use bun_ast::expr::{Data, Store};
+use bun_ast::{E, Expr, Loc, Log, Range, Source, StoreRef, usize2loc};
 use bun_core::StackCheck;
 use bun_core::strings;
 use bun_core::strings::CodePoint;
@@ -363,8 +363,14 @@ impl<'a, 's, 'i, 't> Parser<'a, 's, 'i, 't> {
         let loc = usize2loc(start);
         self.token_start = start;
         match self.contents[start] {
-            b'{' => self.parse_object(loc),
-            b'[' => self.parse_array(loc),
+            b'{' => Ok(Expr {
+                data: Data::EObjectJSON(self.parse_object(loc)?),
+                loc,
+            }),
+            b'[' => Ok(Expr {
+                data: Data::EArrayJSON(self.parse_array(loc)?),
+                loc,
+            }),
             b'"' | b'\'' => {
                 let s = self.parse_string()?;
                 Ok(Expr::init(s, loc))
@@ -434,20 +440,8 @@ impl<'a, 's, 'i, 't> Parser<'a, 's, 'i, 't> {
         let loc = usize2loc(start);
         self.token_start = start;
         match self.contents[start] {
-            b'{' => {
-                let e = self.parse_object(loc)?;
-                let Data::EObjectJSON(r) = e.data else {
-                    unreachable!()
-                };
-                Ok((E::JsonValue::Object(r), e.loc))
-            }
-            b'[' => {
-                let e = self.parse_array(loc)?;
-                let Data::EArrayJSON(r) = e.data else {
-                    unreachable!()
-                };
-                Ok((E::JsonValue::Array(r), e.loc))
-            }
+            b'{' => Ok((E::JsonValue::Object(self.parse_object(loc)?), loc)),
+            b'[' => Ok((E::JsonValue::Array(self.parse_array(loc)?), loc)),
             b'"' | b'\'' => Ok((E::JsonValue::String(self.parse_string_utf8_at(start)?), loc)),
             _ => {
                 let e = self.parse_scalar(loc)?;
@@ -468,24 +462,6 @@ impl<'a, 's, 'i, 't> Parser<'a, 's, 'i, 't> {
         }
     }
 
-    #[inline(always)]
-    fn string_body_at(&mut self, open: usize) -> PResult<(&'s [u8], bool)> {
-        let i = self.cursor;
-        debug_assert_eq!(open, self.pos_at(i));
-        let close = self.pos_at(i + 1);
-        let quote = self.contents[open];
-        self.token_start = open;
-        if close >= self.contents.len() || self.contents[close] != quote {
-            self.add_default_error(b"Unterminated string literal")?;
-            unreachable!()
-        }
-        self.cursor = i + 2;
-        let body = &self.contents[open + 1..close];
-        let dirty =
-            self.any_string_needs_scan() && self.idx.is_dirty(open + 1, close.max(open + 1));
-        Ok((body, dirty))
-    }
-
     fn parse_string(&mut self) -> PResult<E::EString> {
         let open = self.pos_at(self.cursor);
         Ok(E::EString::init(self.parse_string_utf8_at(open)?.slice()))
@@ -493,8 +469,17 @@ impl<'a, 's, 'i, 't> Parser<'a, 's, 'i, 't> {
 
     #[inline(always)]
     fn parse_string_utf8_at(&mut self, open: usize) -> PResult<E::Str> {
-        let (body, dirty) = self.string_body_at(open)?;
-        if dirty {
+        let i = self.cursor;
+        debug_assert_eq!(open, self.pos_at(i));
+        let close = self.pos_at(i + 1);
+        let quote = self.contents[open];
+        self.token_start = open;
+        if close >= self.contents.len() || self.contents[close] != quote {
+            return Err(self.log_default_error(b"Unterminated string literal"));
+        }
+        self.cursor = i + 2;
+        let body = &self.contents[open + 1..close];
+        if self.any_string_needs_scan() && self.idx.is_dirty(open + 1, close.max(open + 1)) {
             return Ok(self.parse_string_slow(body)?.data);
         }
         Ok(E::Str::new(body))
@@ -530,15 +515,9 @@ impl<'a, 's, 'i, 't> Parser<'a, 's, 'i, 't> {
     #[cold]
     fn string_control_char_error(&mut self, c: u8) -> crate::Error {
         if c == b'\r' || c == b'\n' {
-            match self.add_default_error(b"Unterminated string literal") {
-                Err(e) => e,
-                Ok(()) => unreachable!(),
-            }
+            self.log_default_error(b"Unterminated string literal")
         } else {
-            match self.syntax_error() {
-                Err(e) => e,
-                Ok(()) => unreachable!(),
-            }
+            self.log_syntax_error()
         }
     }
 
@@ -552,15 +531,15 @@ impl<'a, 's, 'i, 't> Parser<'a, 's, 'i, 't> {
         let run = self.run(cursor);
         debug_assert!(!run.is_empty());
         match run[0] {
-            b't' if run.len() >= 4 && &run[..4] == b"true" && self.run_rest_is_ws(cursor, 4) => {
+            b't' if run.starts_with(b"true") && self.run_rest_is_ws(cursor, 4) => {
                 self.cursor += 1;
                 Ok(Expr::init(E::Boolean { value: true }, loc))
             }
-            b'f' if run.len() >= 5 && &run[..5] == b"false" && self.run_rest_is_ws(cursor, 5) => {
+            b'f' if run.starts_with(b"false") && self.run_rest_is_ws(cursor, 5) => {
                 self.cursor += 1;
                 Ok(Expr::init(E::Boolean { value: false }, loc))
             }
-            b'n' if run.len() >= 4 && &run[..4] == b"null" && self.run_rest_is_ws(cursor, 4) => {
+            b'n' if run.starts_with(b"null") && self.run_rest_is_ws(cursor, 4) => {
                 self.cursor += 1;
                 Ok(Expr::init(E::Null {}, loc))
             }
@@ -613,7 +592,7 @@ impl<'a, 's, 'i, 't> Parser<'a, 's, 'i, 't> {
         true
     }
 
-    fn parse_array(&mut self, loc: Loc) -> PResult<Expr> {
+    fn parse_array(&mut self, loc: Loc) -> PResult<StoreRef<E::ArrayJSON>> {
         if !self.stack_check.is_safe_to_recurse() {
             return Err(self.too_deeply_nested(loc));
         }
@@ -691,15 +670,14 @@ impl<'a, 's, 'i, 't> Parser<'a, 's, 'i, 't> {
             return Err(e);
         }
         let (first, count) = self.push_items_block(mark);
-        Ok(Expr::init(
+        Ok(Store::append(
             // SAFETY: `tape_ptr` is the tape allocation's own pointer, and the
             // tape outlives the AST (`into_tape` hands it to the caller).
             unsafe { E::ArrayJSON::new(self.tape_ptr(), first, count, is_single_line, close_loc) },
-            loc,
         ))
     }
 
-    fn parse_object(&mut self, loc: Loc) -> PResult<Expr> {
+    fn parse_object(&mut self, loc: Loc) -> PResult<StoreRef<E::ObjectJSON>> {
         if !self.stack_check.is_safe_to_recurse() {
             return Err(self.too_deeply_nested(loc));
         }
@@ -821,10 +799,9 @@ impl<'a, 's, 'i, 't> Parser<'a, 's, 'i, 't> {
         }
 
         let (first, count) = self.push_props_block(mark);
-        Ok(Expr::init(
+        Ok(Store::append(
             // SAFETY: see `parse_array`.
             unsafe { E::ObjectJSON::new(self.tape_ptr(), first, count, is_single_line, close_loc) },
-            loc,
         ))
     }
 
@@ -928,11 +905,7 @@ impl<'a, 's, 'i, 't> Parser<'a, 's, 'i, 't> {
     fn number_trailing_junk(&mut self, pos: usize) -> crate::Error {
         let c = self.contents[pos];
         if is_identifier_start(c) || c == b'\\' {
-            self.token_start = pos;
-            match self.syntax_error() {
-                Err(e) => e,
-                Ok(()) => unreachable!(),
-            }
+            self.syntax_err_at(pos)
         } else {
             self.junk_byte_error(self.cursor, pos, c)
         }
@@ -1138,10 +1111,7 @@ impl<'a, 's, 'i, 't> Parser<'a, 's, 'i, 't> {
     #[cold]
     fn syntax_err_at(&mut self, pos: usize) -> crate::Error {
         self.token_start = pos;
-        match self.syntax_error() {
-            Err(e) => e,
-            Ok(()) => unreachable!(),
-        }
+        self.log_syntax_error()
     }
 
     #[cold]
@@ -1229,12 +1199,12 @@ impl<'a, 's, 'i, 't> Parser<'a, 's, 'i, 't> {
             let c = run[i];
             if c == b'\\' {
                 if run.get(i + 1) != Some(&b'u') {
-                    return self.syntax_error().map(|_| unreachable!());
+                    return Err(self.log_syntax_error());
                 }
                 i += 2;
                 for _ in 0..4 {
                     if !run.get(i).is_some_and(|c| c.is_ascii_hexdigit()) {
-                        return self.syntax_error().map(|_| unreachable!());
+                        return Err(self.log_syntax_error());
                     }
                     i += 1;
                 }
@@ -1320,11 +1290,9 @@ fn decode_string_escapes<'s, const ALLOW_RAW_CONTROL: bool, L: LexerLog<'s, Err 
         if c != '\\' as CodePoint {
             if !ALLOW_RAW_CONTROL && (0..0x20).contains(&c) {
                 if c == 0x0A || c == 0x0D {
-                    l.add_default_error(b"Unterminated string literal")?;
-                } else {
-                    l.syntax_error()?;
+                    return l.add_default_error(b"Unterminated string literal");
                 }
-                unreachable!()
+                return l.syntax_error();
             }
             push_codepoint(buf, c);
             continue;

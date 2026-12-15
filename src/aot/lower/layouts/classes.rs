@@ -194,7 +194,7 @@ impl FileLowering<'_, '_, '_, '_> {
                     continue;
                 }
                 ClassMemberSource::Member(_) | ClassMemberSource::ParameterProperty(_) => true,
-                ClassMemberSource::ThisStore(_) => false,
+                ClassMemberSource::ThisStore { .. } => false,
                 ClassMemberSource::PrototypeStore(_) | ClassMemberSource::StaticStore(_) => {
                     continue;
                 }
@@ -215,7 +215,7 @@ impl FileLowering<'_, '_, '_, '_> {
             if !entry.is_optional {
                 flags |= FieldFlags::IS_REQUIRED;
             }
-            if entry.may_be_defined_above {
+            if entry.source.may_be_defined_above() {
                 flags |= FieldFlags::MAY_BE_DEFINED_ABOVE;
             }
             let declared_member = match (is_declared, declared_this) {
@@ -501,7 +501,7 @@ impl FileLowering<'_, '_, '_, '_> {
     }
 
     fn find_value_of_store(&self, source: ClassMemberSource) -> Option<ExprId> {
-        let ClassMemberSource::ThisStore(store) = source else {
+        let ClassMemberSource::ThisStore { store, .. } = source else {
             return None;
         };
         let assignment = match self.bound.parent_of_expr(store) {
@@ -739,12 +739,7 @@ impl FileLowering<'_, '_, '_, '_> {
         for name in self.queries.names_used_off_instances(class) {
             let name = self.name_key(name);
             if can_be_field(self, name) {
-                let parent_is_parameter = parent == UnknownParent::Parameter;
-                self.fragment.note_name_of_heir(NameOfHeir {
-                    heir,
-                    parent_is_parameter,
-                    name,
-                });
+                (self.fragment).note_name_of_heir(NameOfHeir { heir, parent, name });
             }
         }
     }

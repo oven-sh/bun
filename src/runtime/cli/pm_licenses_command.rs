@@ -9,7 +9,7 @@ use bun_core::{FileKind, Global, Output, strings};
 use bun_install::isolated_install::store::entry::fmt_store_key;
 use bun_install::lockfile::{Lockfile, package::PackageColumns as _, reachable, tree};
 use bun_install::package_manager::{LogLevel, workspace_selection};
-use bun_install::{PackageID, PackageManager, Resolution, ResolutionTag};
+use bun_install::{PackageID, PackageManager, Resolution, ResolutionKind, ResolutionTag};
 use bun_install_types::NodeLinker::NodeLinker;
 use bun_parsers::json as JSON;
 use bun_paths::Path;
@@ -70,8 +70,7 @@ impl PmLicensesCommand {
         let log_level = pm.options.log_level;
         let not_silent = log_level != LogLevel::Silent;
 
-        if positionals.len() > 1 {
-            let subcommand = positionals[1];
+        if let Some(&subcommand) = positionals.get(1) {
             if !strings::eql_comptime(subcommand, b"list")
                 && !strings::eql_comptime(subcommand, b"ls")
             {
@@ -121,11 +120,10 @@ impl PmLicensesCommand {
         }
 
         let filter_patterns = pm.options.filter_patterns;
-        let (roots, follow_workspace_edges): (Vec<PackageID>, bool) = if filter_patterns.is_empty()
-        {
+        let (roots, skip): (Vec<PackageID>, _) = if filter_patterns.is_empty() {
             (
                 vec![pm.root_package_id.get(lockfile, pm.workspace_name_hash)],
-                true,
+                reachable::Skip::Nothing,
             )
         } else {
             let selection = workspace_selection::select_lockfile_workspaces(
@@ -148,7 +146,7 @@ impl PmLicensesCommand {
             if not_silent {
                 workspace_selection::warn_unmatched(filter_patterns, &selection.unmatched_patterns);
             }
-            (selection.ids, false)
+            (selection.ids, reachable::Skip::WorkspaceEdges)
         };
 
         // After the exits above so error output keeps a clean stdout.
@@ -175,20 +173,14 @@ impl PmLicensesCommand {
         } else {
             reachable::packages_from
         };
-        let wanted = walk(
-            lockfile,
-            resolutions,
-            &roots,
-            follow_workspace_edges,
-            options,
-        );
+        let wanted = walk(lockfile, resolutions, &roots, skip, options);
         let production: Option<DynamicBitSet> =
             (!json_output && features.dev_dependencies).then(|| {
                 reachable::packages_from(
                     lockfile,
                     resolutions,
                     &roots,
-                    follow_workspace_edges,
+                    skip,
                     reachable::Options {
                         dev: false,
                         ..options
@@ -275,7 +267,10 @@ impl PmLicensesCommand {
                 name: pkg_names[pkg_id].slice(buf).into(),
                 version: version.into_boxed_slice(),
                 path: info.path,
-                semver: is_npm.then(|| resolution.npm().version),
+                semver: match resolution.kind() {
+                    ResolutionKind::Npm(npm) => Some(npm.version),
+                    _ => None,
+                },
                 homepage: info.homepage,
                 author: info.author,
                 description: info.description,
@@ -546,7 +541,7 @@ fn list_dir(path: &[u8]) -> Vec<(Box<[u8]>, FileKind)> {
     };
     let mut iter = bun_sys::iterate_dir(dir.fd());
     while let Ok(Some(entry)) = iter.next() {
-        out.push((entry.name.slice_u8().into(), entry.kind));
+        out.push((entry.name.slice_u8().into(), entry.kind()));
     }
     index_sort::sort_slice_unstable_by(&mut out, |a, b| a.0.cmp(&b.0));
     out

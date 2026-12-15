@@ -6,7 +6,7 @@ use bun_core;
 use crate::lexer as js_lexer;
 use crate::p::P;
 use crate::parser::{
-    AwaitOrYield, DeferredErrors, FnOrArrowDataParse, ParseStatementOptions, Placement,
+    AwaitOrYield, ClassSide, DeferredErrors, FnOrArrowDataParse, ParseStatementOptions, Placement,
     PropertyOpts, SkipTypeParameterResult, TypeParameterFlag,
 };
 use bun_ast as js_ast;
@@ -133,8 +133,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // Enforce argument rules for accessors
         match kind {
             PropertyKind::Get => {
-                if args.len() > 0 {
-                    let r = js_lexer::range_of_identifier(p.source, args[0].binding.loc);
+                if let Some(first) = args.first() {
+                    let r = js_lexer::range_of_identifier(p.source, first.binding.loc);
                     let key_name = p.key_name_for_error(key);
                     p.log().add_range_error_fmt(
                         Some(p.source),
@@ -150,14 +150,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 if args.len() != 1 {
                     let mut r = js_lexer::range_of_identifier(
                         p.source,
-                        if args.len() > 0 {
-                            args[0].binding.loc
+                        if let Some(first) = args.first() {
+                            first.binding.loc
                         } else {
                             loc
                         },
                     );
-                    if args.len() > 1 {
-                        r = js_lexer::range_of_identifier(p.source, args[1].binding.loc);
+                    if let Some(second) = args.get(1) {
+                        r = js_lexer::range_of_identifier(p.source, second.binding.loc);
                     }
                     let key_name = p.key_name_for_error(key);
                     p.log().add_range_error_fmt(
@@ -396,12 +396,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                         }
                                     }
                                     PropertyModifierKeyword::PStatic => {
-                                        if opts.placement == Placement::Instance
+                                        if let Placement::Class { side, .. } = &mut opts.placement
+                                            && *side == ClassSide::Instance
                                             && !opts.is_async
                                             && PropertyModifierKeyword::find(raw)
                                                 == Some(PropertyModifierKeyword::PStatic)
                                         {
-                                            opts.placement = Placement::Static;
+                                            *side = ClassSide::Static;
                                             kind = PropertyKind::Normal;
                                             errors = None;
                                             continue 'restart;
@@ -434,13 +435,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                         }
                                     }
                                     PropertyModifierKeyword::PAbstract => {
-                                        if opts.is_class()
+                                        if let Placement::Class { is_ts_abstract, .. } =
+                                            &mut opts.placement
                                             && Self::IS_TYPESCRIPT_ENABLED
                                             && !p.lexer.has_newline_before
-                                            && !opts.is_ts_abstract
+                                            && !*is_ts_abstract
                                             && raw == b"abstract"
                                         {
-                                            opts.is_ts_abstract = true;
+                                            *is_ts_abstract = true;
                                             let scope_index = p.current_scope.children.len();
                                             if let Some(prop) =
                                                 p.parse_property(kind, opts, None)?

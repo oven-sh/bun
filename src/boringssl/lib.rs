@@ -196,9 +196,6 @@ struct MatchOpts {
     /// A full-label `*` may span multiple host labels
     /// (OpenSSL `X509_CHECK_FLAG_MULTI_LABEL_WILDCARDS`).
     pub multi_label_wildcards: bool,
-    /// Strip one trailing `.` from both the pattern and the host before
-    /// matching (Node.js `checkServerIdentity`).
-    pub strip_trailing_dot: bool,
 }
 
 impl MatchOpts {
@@ -207,7 +204,6 @@ impl MatchOpts {
     const TLS_CHECK: Self = Self {
         wildcards: Wildcards::Anywhere,
         multi_label_wildcards: false,
-        strip_trailing_dot: true,
     };
 }
 
@@ -248,17 +244,18 @@ fn openssl_valid_pattern(pattern: &[u8]) -> bool {
 /// share; [`MatchOpts`] selects between Node.js lib/tls.js `check()` semantics
 /// and OpenSSL `X509_check_host` semantics where they differ.
 fn match_hostname(pattern: &[u8], hostname: &[u8], opts: MatchOpts) -> bool {
-    let (pattern, hostname) = if opts.strip_trailing_dot {
-        (unfqdn(pattern), unfqdn(hostname))
-    } else {
+    // Only `Anywhere` is Node lib/tls.js check(); every other variant is
+    // reached from Bun__X509__checkHost and follows OpenSSL X509_check_host.
+    let openssl_mode = opts.wildcards != Wildcards::Anywhere;
+
+    let (pattern, hostname) = if openssl_mode {
         (pattern, hostname)
+    } else {
+        (unfqdn(pattern), unfqdn(hostname))
     };
     if pattern.is_empty() {
         return false;
     }
-    // Only `Anywhere` is Node lib/tls.js check(); every other variant is
-    // reached from Bun__X509__checkHost and follows OpenSSL X509_check_host.
-    let openssl_mode = opts.wildcards != Wildcards::Anywhere;
 
     // Pattern-side validation. OpenSSL `valid_star` falls through to
     // `equal_nocase` on any failure; Node lib/tls.js `check()` hard-rejects on
@@ -555,9 +552,8 @@ pub unsafe extern "C" fn Bun__X509__checkHost(
             Wildcards::EdgePartial
         },
         multi_label_wildcards: flags & host_check::MULTI_LABEL_WILDCARDS != 0,
-        strip_trailing_dot: false,
     };
-    let dot_host = host.len() > 1 && host[0] == b'.';
+    let dot_host = matches!(host, [b'.', _, ..]);
     let single_label = flags & host_check::SINGLE_LABEL_SUBDOMAINS != 0;
 
     let matches = |name: &[u8]| {

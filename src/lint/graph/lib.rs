@@ -15,7 +15,7 @@
 //! Specifiers are resolved the way `bun check` resolves them, with the `tsconfig.json` closest to the file. That covers
 //! `paths`, `./a.js` for `./a.ts`, `exports` and `imports` in `package.json`, and symbolic links. Each directory is
 //! listed only once. For oxlint, specifiers are resolved the way Node.js resolves them, after `paths`. See
-//! [`AsRequire::as_import`].
+//! [`LinterResolver::Oxc`].
 
 #![forbid(unsafe_code)]
 #![deny(clippy::iter_over_hash_type)]
@@ -38,7 +38,8 @@ use bun_sema::config::{
 use bun_sema::hir::ResolutionMode;
 use bun_sema::json::Json;
 use bun_sema::resolve::{
-    AsRequire, CaseSensitivity, Host, Resolver, ScriptKind, ancestors, join, typescript_path,
+    AsRequire, CaseSensitivity, Host, LinterResolver, Resolver, ScriptKind, ancestors, join,
+    typescript_path,
 };
 use bun_sema::session::Session;
 use bun_sema::util::{FxHashMap, ShardedMap};
@@ -156,6 +157,8 @@ struct Caches<'h> {
     /// The resolution of a non-relative specifier, keyed by the `tsconfig.json`, the directory, the kind of import and
     /// the specifier.
     non_relative: ShardedMap<Vec<u8>, Option<(Vec<u8>, bool)>>,
+    /// Caches [`Graph::resolve_relative_as_node`], keyed by the directory and the specifier.
+    relative: ShardedMap<Vec<u8>, Option<Option<Vec<u8>>>>,
     /// Maps a path to its real path, with symbolic links followed.
     real_paths: ShardedMap<Vec<u8>, Vec<u8>>,
     /// The closest `package.json`, by directory.
@@ -197,16 +200,7 @@ fn with_file<R>(
     let atoms = Interner::new_in(&session);
     let arena = session.arena();
     let how = language.parse_options(path);
-    let mut hir = bun_sema_parser::summarize_as(
-        how.dialect,
-        arena,
-        path,
-        how.script_kind,
-        text,
-        &atoms,
-        how.experimental_decorators,
-        how.every_file_is_a_module,
-    );
+    let mut hir = bun_sema_parser::summarize_as(how, arena, path, text, &atoms);
     hir.text = Cow::Borrowed(text);
     let bind_options = BindOptions {
         emit_standard_class_fields: true,
@@ -472,7 +466,14 @@ impl<'h> Graph<'h> {
             let is_ignored = |name: &[u8]| name == b"node_modules";
             let (cwd, is_ignored) = (typescript_path(cwd), Some(is_ignored as fn(&[u8]) -> bool));
             let walker = BunGlobWalker::init_with_cwd(
-                project, cwd, true, true, false, false, false, is_ignored,
+                project,
+                cwd,
+                bun_glob::walk::Options {
+                    dot: true,
+                    absolute: true,
+                    ..Default::default()
+                },
+                is_ignored,
             );
             let Ok(Ok(mut walker)) = walker else {
                 continue;
@@ -668,9 +669,7 @@ impl<'h> Graph<'h> {
             extensions,
             module_directories,
             paths: &paths,
-            through_paths: false,
-            as_import: false,
-            base_url: None,
+            like: LinterResolver::EslintNode,
         };
         // No TypeScript config applies here.
         let plain = self.resolver_of(b"", cwd);
@@ -700,9 +699,7 @@ impl<'h> Graph<'h> {
             extensions,
             module_directories: &[b"node_modules"],
             paths: &[],
-            through_paths: true,
-            as_import: false,
-            base_url: None,
+            like: LinterResolver::EslintTypeScript,
         };
         let from_base_url = || {
             let base_url = base_url
@@ -747,13 +744,13 @@ impl<'h> Graph<'h> {
             let found = (by.resolve)(self, typescript_path(from), specifier, module_system)?;
             return Some((Cow::Owned(join(&self.store.cwd, &found)), false));
         }
-        self.resolve_any_path(self.config_of(from), from, specifier, module_system)
+        self.resolve_any_path(&|| self.config_of(from), from, specifier, module_system)
             .filter(|it| !self.flavor().resolves_as_node() || is_read_by_oxlint(&it.0))
     }
 
-    fn resolve_any_path(
+    fn resolve_any_path<'c>(
         &self,
-        config: &[u8],
+        config: &dyn Fn() -> &'c [u8],
         from: &[u8],
         specifier: &[u8],
         module_system: ModuleSystem,
@@ -762,15 +759,27 @@ impl<'h> Graph<'h> {
             || specifier.starts_with(b"../")
             || matches!(specifier, b"." | b"..");
         if is_relative {
-            if self.flavor().resolves_as_node()
-                && let Some(found) = self.resolve_relative_as_node(from, specifier)
-            {
-                return found.map(|it| (Cow::Owned(it), false));
+            if self.flavor().resolves_as_node() {
+                let key = [directory_of(from), b"\0", specifier].concat();
+                let found = match self.caches().relative.get_ref(&key[..]) {
+                    Some(found) => found,
+                    None => {
+                        // Lists the directories above, from which `realpath` takes the case of a name.
+                        config();
+                        let found = self.resolve_relative_as_node(from, specifier);
+                        self.caches().relative.insert_ref(key, found)
+                    }
+                };
+                if let Some(found) = found {
+                    return found.clone().map(|it| (Cow::Owned(it), false));
+                }
             }
+            let config = config();
             return self.resolve_with_project(config, from, specifier, module_system);
         }
         // A non-relative specifier resolves the same way in every file of a directory with the same `tsconfig.json`,
         // and it's slow to resolve.
+        let config = config();
         let key = [
             config,
             b"\0",
@@ -867,9 +876,9 @@ impl<'h> Graph<'h> {
                 extensions: &EXTENSIONS,
                 module_directories: &[b"node_modules"],
                 paths: &[],
-                through_paths: true,
-                as_import: true,
-                base_url: base_url.map(Vec::as_slice),
+                like: LinterResolver::Oxc {
+                    base_url: base_url.map(Vec::as_slice),
+                },
             };
             let code = self.real(resolver.resolve_as_require(specifier, from, &how)?.0);
             let is_external = is_in_package(&code);
@@ -1413,7 +1422,7 @@ impl Modules for Graph<'_> {
                     if let Some(exact_file) = exact_file.filter(is_exact_name) {
                         return Some((Cow::Owned(exact_file), false));
                     }
-                    let found = self.resolve_any_path(config, &real, specifier, module_system);
+                    let found = self.resolve_any_path(&|| config, &real, specifier, module_system);
                     let added: &[&[u8]] = match is_script {
                         true => &[b".json", b".node"],
                         false => &[

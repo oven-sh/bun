@@ -71,9 +71,7 @@ impl Parser<'_> {
             }
         }
         // Strip trailing space
-        if !result.is_empty() && result[result.len() - 1] == b' ' {
-            result.truncate(result.len() - 1);
-        }
+        result.pop_if(|last| *last == b' ');
         result
     }
 
@@ -371,7 +369,7 @@ impl Parser<'_> {
                 {
                     newlines += 1;
                 }
-                if self.track {
+                if self.track.is_some() {
                     let first = lines.get(lines_consumed as usize);
                     let last = lines.get((lines_consumed + newlines).saturating_sub(1) as usize);
                     if let (Some(first), Some(last)) = (first, last) {

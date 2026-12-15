@@ -7,7 +7,7 @@ use bun_collections::{DynamicBitSet, index_sort};
 use bun_core::{Global, Output, UnwrapOrOom as _, strings};
 
 use crate::lockfile::override_map::OverrideRule;
-use crate::lockfile::package::PackageColumns as _;
+use crate::lockfile::package::{PackageColumns as _, PackageKind};
 use crate::lockfile::{LoadResult, Lockfile, Package, PackageIndexEntry, print_log_errors};
 use crate::package_manager::Options::{Enable, LogLevel};
 use crate::{
@@ -575,7 +575,7 @@ fn dedupe_lockfile(lockfile: &mut Lockfile, frozen_below: Option<PackageID>) -> 
                 lockfile,
                 &lockfile.buffers.resolutions,
                 core::slice::from_ref(&v),
-                true,
+                crate::lockfile::reachable::Skip::Nothing,
                 crate::lockfile::reachable::Options::all(0),
             );
             let needed: Vec<PackageID> = orphaned
@@ -837,13 +837,15 @@ fn package_json_declares_dependencies(manager: &mut PackageManager) -> crate::Re
     let mut lockfile = Lockfile::default();
     let mut root = Package::default();
     let mut resolver: () = ();
+    let (root_ctx, ctx) = manager.root_parse_context();
     if let Err(err) = root.parse_with_json(
         &mut lockfile,
-        manager,
+        ctx,
         log,
         &source,
         json,
         &mut resolver,
+        PackageKind::Main(root_ctx),
         Features::main(),
     ) {
         if !quiet {

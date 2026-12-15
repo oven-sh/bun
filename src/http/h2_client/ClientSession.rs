@@ -144,8 +144,7 @@ pub(super) fn stream_mut<'a>(ptr: *mut Stream) -> &'a mut Stream {
 /// Shared variant of [`stream_mut`]. Returns a [`bun_ptr::ParentRef`] so the
 /// shared deref goes through the safe `Deref` impl instead of an open-coded
 /// raw-ptr reborrow; same INVARIANT as [`stream_mut`] (heap-boxed, owned by
-/// `streams`, HTTP-thread-only) ⇒ the stream outlives the handle. Mirrors
-/// [`crate::http_context::HTTPContext::h2_session_ref`].
+/// `streams`, HTTP-thread-only) ⇒ the stream outlives the handle.
 #[inline(always)]
 fn stream_ref(ptr: *const Stream) -> bun_ptr::ParentRef<Stream> {
     bun_ptr::ParentRef::from(NonNull::new(ptr.cast_mut()).expect("streams entry is non-null"))
@@ -300,8 +299,8 @@ impl ClientSession {
             decoder: bun_hpack::Decoder::new(),
             socket,
             ctx,
-            hostname: Box::<[u8]>::from(client.connected_url.hostname),
-            port: client.connected_url.get_port_auto(),
+            hostname: Box::<[u8]>::from(client.connected_url().hostname),
+            port: client.connected_url().get_port_auto(),
             ssl_config: client.tls_props.clone(),
             did_have_handshaking_error: client.flags.did_have_handshaking_error,
             verification: client.socket_verification(),
@@ -493,22 +492,22 @@ impl ClientSession {
             return client.fail(e);
         }
         let mut buffer = RequestBuffer::default();
-        let request = client.build_request(&mut buffer);
-        if let Err(err) = encode::write_request(self, &mut client, stream_ref, &request) {
+        let (request, sender) = client.build_request(&mut buffer);
+        if let Err(err) = encode::write_request(self, sender, stream_ref, &request) {
             // No RST: the server never saw this stream id, and RST_STREAM on an idle stream is a connection error (RFC 9113 §5.1).
             self.remove_stream(stream);
             client.fail(err);
             let _ = self.flush();
             return;
         }
-        if client.verbose != HTTPVerboseLevel::None {
+        if sender.verbose != HTTPVerboseLevel::None {
             crate::print_request(
                 Protocol::Http2,
                 &request,
-                client.url.href,
-                !client.flags.reject_unauthorized,
-                client.state.request_body.slice(),
-                client.verbose == HTTPVerboseLevel::Curl,
+                sender.url.get().href,
+                !sender.flags.reject_unauthorized,
+                sender.state.request_body.slice(),
+                sender.verbose == HTTPVerboseLevel::Curl,
             );
         }
         client.state.request_stage = if stream_ref.local_closed() {

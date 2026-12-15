@@ -1064,7 +1064,8 @@ describe("the next reader of stdin after process.stdin lets go of it", () => {
       ["with a read pending", "await reader.read(); reader.read();"],
     ])("%s", async (_, reads) => {
       const script = `const reader = (globalThis.reader = Bun.stdin.stream().getReader()); ${reads} ${call};`;
-      expect(await run(script, [[null, "one\n"]], { end: false })).toEqual({
+      // A program that reads nothing can be gone by the time of a write.
+      expect(await run(script, reads ? [[null, "one\n"]] : [], { end: false })).toEqual({
         stdout: "",
         stderr: "",
         exitCode: 0,
@@ -1688,7 +1689,7 @@ test.skipIf(!isWindows).each([
     `,
   });
   let receivedCount = 0;
-  for (let i = 0; i < 24 && receivedCount < 3; i++) {
+  for (let i = 0; i < 60 && receivedCount < 10; i++) {
     await using proc = Bun.spawn({ cmd: [bunExe(), "main.js"], env: bunEnv, cwd: String(dir), stdin: "pipe" });
     proc.stdin.write("one");
     proc.stdin.flush();
@@ -1701,6 +1702,6 @@ test.skipIf(!isWindows).each([
     }
     if (stdout === "ready\ngot two\n") receivedCount++;
   }
-  // As in Node.js, the order is not certain. On a busy machine, it is one in two.
-  expect(receivedCount).toBe(3);
+  // As in Node.js, the order is not certain: one in three on a busy machine. If the parent does not hold back, it is one in 15 at most.
+  expect(receivedCount).toBe(10);
 });

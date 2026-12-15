@@ -59,9 +59,7 @@ pub(super) fn compute_references(input: &mut RuntimeInput<'_, '_>, scopes: &Runt
         may_read_above_arguments: Vec::new(),
         mentions_own_name: Vec::new(),
         has_direct_eval: Vec::new(),
-        import_meta_may_be_modified: false,
-        writes_import_meta_path: false,
-        has_import_meta: false,
+        import_meta: None,
     };
     pass.resolve_idents();
     pass.collect_eval_scopes();
@@ -88,9 +86,7 @@ pub(super) fn compute_references(input: &mut RuntimeInput<'_, '_>, scopes: &Runt
         may_read_above_arguments,
         mentions_own_name,
         has_direct_eval,
-        import_meta_may_be_modified,
-        writes_import_meta_path,
-        has_import_meta,
+        import_meta,
         ..
     } = pass;
     let bound = &mut *input.bound;
@@ -107,7 +103,7 @@ pub(super) fn compute_references(input: &mut RuntimeInput<'_, '_>, scopes: &Runt
     };
     let mut named = references.ident_bindings.iter();
     let mut redeclared = references.redeclared_commonjs_variables.iter();
-    bound.runtime.may_name_own_require = has_import_meta
+    bound.runtime.may_name_own_require = import_meta.is_some()
         || named.any(names_require_or_own_path)
         || redeclared.any(|it| it.1 == CommonJsVariable::Require);
     let names_own_path = |&(_, binding): &(ExprId, Binding)| {
@@ -117,12 +113,12 @@ pub(super) fn compute_references(input: &mut RuntimeInput<'_, '_>, scopes: &Runt
         )
     };
     let mut named = references.ident_bindings.iter();
-    bound.runtime.may_name_own_path = has_import_meta || named.any(names_own_path);
+    bound.runtime.may_name_own_path = import_meta.is_some() || named.any(names_own_path);
     bound.runtime.references = references;
     exported_block_bindings.record(&mut bound.runtime.declarations);
     bound.runtime.depends_on_sloppy_mode |= has_sloppy_eval;
-    bound.runtime.import_meta_may_be_modified = import_meta_may_be_modified;
-    bound.runtime.writes_import_meta_path = writes_import_meta_path;
+    bound.runtime.import_meta_may_be_modified = import_meta.is_some_and(|it| it.may_be_modified);
+    bound.runtime.writes_import_meta_path = import_meta.is_some_and(|it| it.has_path_written);
     bound.ids.extend(eval_symbol_ids);
     for unit in uses_arguments {
         match unit {
@@ -205,9 +201,13 @@ pub(super) struct ReferencePass<'a, 's> {
     pub(super) may_read_above_arguments: Vec<FnId>,
     pub(super) mentions_own_name: Vec<FnId>,
     pub(super) has_direct_eval: Vec<FnId>,
-    pub(super) import_meta_may_be_modified: bool,
-    pub(super) writes_import_meta_path: bool,
-    pub(super) has_import_meta: bool,
+    pub(super) import_meta: Option<ImportMetaUse>,
+}
+
+#[derive(Copy, Clone, Default)]
+pub(super) struct ImportMetaUse {
+    pub(super) may_be_modified: bool,
+    pub(super) has_path_written: bool,
 }
 
 impl ReferencePass<'_, '_> {

@@ -1,6 +1,6 @@
 use std::io::Write as _;
 
-use bun_core::ZBox;
+use bun_core::{LosslessFrom, ZBox};
 
 use bun_collections::StringHashMap;
 use bun_core::strings;
@@ -12,7 +12,7 @@ use bun_wyhash::Wyhash;
 
 use bun_http_types::Method as http_method;
 use bun_removable_features::{Feature, is_removed};
-use bun_url::URL;
+use bun_url::{HttpScheme, URL};
 pub(crate) use http_method::{Method, Optional as MethodOptional};
 
 use super::server_body::ServerInitContext;
@@ -42,6 +42,13 @@ pub(crate) enum ServerTls {
 impl ServerTls {
     pub(crate) fn is_on(&self) -> bool {
         !matches!(self, Self::Off)
+    }
+
+    fn scheme(&self) -> HttpScheme {
+        match self {
+            Self::Off => HttpScheme::Http,
+            Self::Options { .. } | Self::Context(_) => HttpScheme::Https,
+        }
     }
 }
 
@@ -486,7 +493,7 @@ fn validate_route_name(global: &JSGlobalObject, path: &[u8]) -> JsResult<()> {
         let Some(route_name) = segment.strip_prefix(b":") else {
             continue;
         };
-        if !route_name.is_empty() && route_name[0].is_ascii_digit() {
+        if route_name.first().is_some_and(u8::is_ascii_digit) {
             return Err(global.throw_todo(
                 b"Route parameter names cannot start with a number.\n\n\
                   If you run into this, please file an issue and we will add support for it.",
@@ -534,8 +541,8 @@ fn get_routes_object(global: &JSGlobalObject, arg: JSValue) -> JsResult<Option<J
 }
 
 /// `protocol://hostname[:port]/pathname`, without the protocol's default port.
-fn format_base_uri(tls: bool, hostname: &[u8], port: u16, pathname: &[u8]) -> Box<[u8]> {
-    let (protocol, default_port) = if tls { ("https", 443) } else { ("http", 80) };
+fn format_base_uri(scheme: HttpScheme, hostname: &[u8], port: u16, pathname: &[u8]) -> Box<[u8]> {
+    let (protocol, default_port) = (scheme.as_str(), scheme.default_port());
     let (open, close) = if bun_core::ip_address::is_ipv6_address(hostname) && hostname[0] != b'[' {
         ("[", "]")
     } else {
@@ -783,7 +790,7 @@ impl ServerConfig {
                     continue;
                 }
 
-                if path.is_empty() || path[0] != b'/' {
+                if path.first() != Some(&b'/') {
                     return Err(global.throw_invalid_arguments(format_args!(
                         "Invalid route {}. Path must start with '/'",
                         bun_fmt::quote(&path),
@@ -949,7 +956,7 @@ impl ServerConfig {
             {
                 if args.development.is_hmr_enabled() {
                     let mut bundler_options = crate::bake::SplitBundlerOptions::default();
-                    let bake_framework = vm.bake_framework.get().get();
+                    let bake_framework = vm.bake_framework.get();
                     let transpiler = &vm.transpiler;
                     let framework = match bake_framework {
                         Some(object) if bake_pages => {
@@ -985,14 +992,13 @@ impl ServerConfig {
                 }
                 args.has_idle_timeout = true;
 
-                let idle_timeout: u64 = u64::try_from(value.to_int64().max(0)).expect("int cast");
-                if idle_timeout > 255 {
+                let Ok(idle_timeout) = u8::try_from(value.to_int64().max(0)) else {
                     return Err(global.throw_invalid_arguments(format_args!(
                         "Bun.serve expects idleTimeout to be 255 or less",
                     )));
-                }
+                };
 
-                args.idle_timeout = idle_timeout as u8;
+                args.idle_timeout = idle_timeout;
             }
         }
 
@@ -1134,8 +1140,8 @@ impl ServerConfig {
 
         if let Some(max_request_body_size) = arg.get_truthy(global, "maxRequestBodySize")? {
             if max_request_body_size.is_number() {
-                args.max_request_body_size = u64::try_from(max_request_body_size.to_int64().max(0))
-                    .expect("int cast") as usize;
+                args.max_request_body_size =
+                    usize::lossless_from(max_request_body_size.to_int64().max(0).unsigned_abs());
             }
         }
 
@@ -1283,7 +1289,7 @@ impl ServerConfig {
             if base_url.protocol.is_empty() {
                 let pathname = strings::trim_leading_char(base_url.pathname, b'/');
                 args.base_uri =
-                    format_base_uri(args.tls.is_on(), base_url.hostname, port, pathname);
+                    format_base_uri(args.tls.scheme(), base_url.hostname, port, pathname);
             }
         } else {
             let hostname: &[u8] = match &args.address {
@@ -1293,7 +1299,7 @@ impl ServerConfig {
                 } => hostname.as_bytes(),
                 Address::Tcp { hostname: None, .. } | Address::Unix(_) => b"0.0.0.0",
             };
-            args.base_uri = format_base_uri(args.tls.is_on(), hostname, port, b"");
+            args.base_uri = format_base_uri(args.tls.scheme(), hostname, port, b"");
 
             if !strings::is_all_ascii(hostname) {
                 args.base_uri = Box::default();

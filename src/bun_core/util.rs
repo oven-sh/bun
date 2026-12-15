@@ -130,7 +130,7 @@ impl ZBox {
         ZBox(v.into_boxed_slice())
     }
     /// Copy `bytes` into a new NUL-terminated allocation.
-    #[inline]
+    #[inline(never)]
     pub fn from_bytes(bytes: impl AsRef<[u8]>) -> ZBox {
         let bytes = bytes.as_ref();
         let mut v = Vec::with_capacity(bytes.len() + 1);
@@ -631,6 +631,11 @@ impl core::ops::DerefMut for WPathBuffer {
 type FdBacking = i32;
 #[cfg(windows)]
 type FdBacking = u64;
+
+#[cfg(not(windows))]
+pub type AtomicFd = core::sync::atomic::AtomicI32;
+#[cfg(windows)]
+pub type AtomicFd = core::sync::atomic::AtomicU64;
 
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -2694,17 +2699,17 @@ impl<H: core::hash::Hasher> Hasher for H {
 
 // ─── plain-old-data casts ─────────────────────────────────────────────────────
 pub use bun_pod::{
-    AnyBitPattern, NoUninit, Pod, Unaligned, bytes_of, bytes_of_mut, cast_slice, cast_slice_mut,
-    impl_any_bit_pattern, impl_no_uninit, impl_pod, impl_zeroable, read_prefix, slice_as_bytes,
-    slice_as_bytes_mut, try_cast_slice, try_cast_slice_mut, vec_from_bytes,
+    AnyBitPattern, NoUninit, Pod, Unaligned, bytes_at, bytes_of, bytes_of_mut, cast_slice,
+    cast_slice_mut, impl_any_bit_pattern, impl_no_uninit, impl_pod, impl_zeroable, read_prefix,
+    slice_as_bytes, slice_as_bytes_mut, try_cast_slice, try_cast_slice_mut, vec_from_bytes,
 };
 
 // ─── extern_union_accessors! ──────────────────────────────────────────────────
 // Wraps each bare-union field read in a tag-asserted `unsafe` accessor so call
 // sites stay safe.
 //
-// Emits, per arm, `pub fn $field(&self) -> &$Ty` and optionally
-// `pub fn $field_mut(&mut self) -> &mut $Ty`, each guarded by
+// Emits, per arm, `$vis fn $field(&self) -> &$Ty` and optionally
+// `$vis fn $field_mut(&mut self) -> &mut $Ty`, each guarded by
 // `debug_assert!(self.$tag_field == $TagTy::$Variant)`.
 //
 // Projection uses `addr_of!`/`addr_of_mut!` so no intermediate `&Union` is
@@ -2713,8 +2718,8 @@ pub use bun_pod::{
 // Syntax:
 //   extern_union_accessors! {
 //       tag: <tag_field> as <TagTy>, value: <union_field>;
-//       Variant => accessor: Ty;                          // ro, accessor==union field
-//       Variant => accessor: Ty, mut accessor_mut;        // ro+rw
+//       Variant => pub accessor: Ty;                       // ro, accessor==union field
+//       Variant => pub accessor: Ty, pub mut accessor_mut; // ro+rw
 //   }
 #[macro_export]
 macro_rules! extern_union_accessors {
@@ -2727,35 +2732,35 @@ macro_rules! extern_union_accessors {
 
     // arm: ro only
     (@arms [$tf:ident, $TT:ident, $vf:ident]
-        $Variant:ident => $field:ident: $Ty:ty;
+        $Variant:ident => $vis:vis $field:ident: $Ty:ty;
         $($rest:tt)*
     ) => {
-        $crate::extern_union_accessors!(@emit_ro [$tf, $TT, $vf] $Variant, $field, $Ty);
+        $crate::extern_union_accessors!(@emit_ro [$tf, $TT, $vf] $Variant, $vis $field, $Ty);
         $crate::extern_union_accessors!(@arms [$tf, $TT, $vf] $($rest)*);
     };
     // arm: ro + rw
     (@arms [$tf:ident, $TT:ident, $vf:ident]
-        $Variant:ident => $field:ident: $Ty:ty, mut $field_mut:ident;
+        $Variant:ident => $vis:vis $field:ident: $Ty:ty, $vis_mut:vis mut $field_mut:ident;
         $($rest:tt)*
     ) => {
-        $crate::extern_union_accessors!(@emit_ro [$tf, $TT, $vf] $Variant, $field, $Ty);
-        $crate::extern_union_accessors!(@emit_rw [$tf, $TT, $vf] $Variant, $field, $field_mut, $Ty);
+        $crate::extern_union_accessors!(@emit_ro [$tf, $TT, $vf] $Variant, $vis $field, $Ty);
+        $crate::extern_union_accessors!(@emit_rw [$tf, $TT, $vf] $Variant, $field, $vis_mut $field_mut, $Ty);
         $crate::extern_union_accessors!(@arms [$tf, $TT, $vf] $($rest)*);
     };
     (@arms [$tf:ident, $TT:ident, $vf:ident]) => {};
 
-    (@emit_ro [$tf:ident, $TT:ident, $vf:ident] $Variant:ident, $field:ident, $Ty:ty) => {
+    (@emit_ro [$tf:ident, $TT:ident, $vf:ident] $Variant:ident, $vis:vis $field:ident, $Ty:ty) => {
         #[inline]
-        pub fn $field(&self) -> &$Ty {
+        $vis fn $field(&self) -> &$Ty {
             debug_assert!(self.$tf == $TT::$Variant);
             // SAFETY: tag-guarded; `addr_of!` projects without forming an
             // intermediate `&Union`.
             unsafe { &*::core::ptr::addr_of!(self.$vf.$field) }
         }
     };
-    (@emit_rw [$tf:ident, $TT:ident, $vf:ident] $Variant:ident, $field:ident, $field_mut:ident, $Ty:ty) => {
+    (@emit_rw [$tf:ident, $TT:ident, $vf:ident] $Variant:ident, $field:ident, $vis:vis $field_mut:ident, $Ty:ty) => {
         #[inline]
-        pub fn $field_mut(&mut self) -> &mut $Ty {
+        $vis fn $field_mut(&mut self) -> &mut $Ty {
             debug_assert!(self.$tf == $TT::$Variant);
             // SAFETY: tag-guarded; `&mut self` exclusive over union storage.
             unsafe { &mut *::core::ptr::addr_of_mut!(self.$vf.$field) }
@@ -2937,6 +2942,23 @@ macro_rules! impl_integer {
     )* };
 }
 impl_integer!(i8, i16, i32, i64, isize, u8, u16, u32, u64, usize);
+
+/// The `From` conversions that hold because `usize` has 64 bits on every target.
+pub trait LosslessFrom<T> {
+    fn lossless_from(value: T) -> Self;
+}
+const _: () = assert!(usize::BITS == u64::BITS);
+macro_rules! impl_lossless_from {
+    ($($from:ty => $to:ty),*) => { $(
+        impl LosslessFrom<$from> for $to {
+            #[inline(always)]
+            fn lossless_from(value: $from) -> Self {
+                value as Self
+            }
+        }
+    )* };
+}
+impl_lossless_from!(u32 => usize, u64 => usize, usize => u64);
 
 /// Primitive integers transcodable as native-endian raw bytes.
 ///
@@ -3795,16 +3817,24 @@ pub fn replace_restart_arguments(replace: impl Fn(&[u8]) -> Option<&'static [u8]
     });
 }
 
-/// Port of `bun.reloadProcess`. `may_return == true` → returns on failure; `false` → exits with 1.
+/// What `reload_process` does when its call does not replace the process.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum OnReloadFailure {
+    Return,
+    /// Exits with 1, panics on Windows, and parks when another thread is reloading.
+    Exit,
+}
+
+/// Port of `bun.reloadProcess`.
 /// `on_before_reload_process_posix` clears CLOEXEC on stdio/IPC and resets caught signal
 /// dispositions on all POSIX; the close_range sweep is Linux/BSD only.
-pub fn reload_process(clear_terminal: bool, may_return: bool) {
+pub fn reload_process(clear_terminal: bool, on_failure: OnReloadFailure) {
     // Exactly one thread may perform the reload: the JS thread and the watcher's grace-window
     // fallback can both reach here, and concurrent execve prep crashes on musl. The swap elects a
     // winner; a loser parks or returns. A thread that already owns the reload may re-enter.
     let owns_reload = RELOAD_IN_PROGRESS_ON_CURRENT_THREAD.with(|c| c.get());
     if !owns_reload && RELOAD_IN_PROGRESS.swap(true, AOrdering::SeqCst) {
-        if may_return {
+        if on_failure == OnReloadFailure::Return {
             return;
         }
         park_until_reloaded();
@@ -3828,13 +3858,13 @@ pub fn reload_process(clear_terminal: bool, may_return: bool) {
         let rc = TerminateProcess(GetCurrentProcess(), WATCHER_RELOAD_EXIT);
         if rc == 0 {
             let err = GetLastError();
-            if may_return {
+            if on_failure == OnReloadFailure::Return {
                 crate::output::err_generic("Failed to reload process: {}", (err,));
                 return;
             }
             panic!("Error while reloading process: {}", err);
         } else {
-            if may_return {
+            if on_failure == OnReloadFailure::Return {
                 crate::output::err_generic("Failed to reload process", ());
                 return;
             }
@@ -3892,7 +3922,7 @@ pub fn reload_process(clear_terminal: bool, may_return: bool) {
             bstr::BStr::new(exec_path.as_bytes()),
             crate::system_errno_name(errno).unwrap_or("unknown error"),
         );
-        if may_return {
+        if on_failure == OnReloadFailure::Return {
             return;
         }
         crate::Global::exit(1);
@@ -3902,7 +3932,7 @@ pub fn reload_process(clear_terminal: bool, may_return: bool) {
     {
         // Bun only targets POSIX + Windows; any other target
         // is a build-time error, not a runtime panic.
-        let _ = (clear_terminal, may_return);
+        let _ = (clear_terminal, on_failure);
         compile_error!("unsupported platform for reload_process");
     }
 }

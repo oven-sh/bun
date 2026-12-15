@@ -29,6 +29,7 @@ use crate::linker_context::generate_compile_result_for_css_chunk::{
 };
 use crate::linker_context::generate_compile_result_for_html_chunk::generate_compile_result_for_html_chunk;
 use crate::linker_context::generate_compile_result_for_js_chunk::generate_compile_result_for_js_chunk;
+use crate::linker_context::metafile_builder::asset_of;
 use crate::linker_context::output_file_list_builder::OutputFileList as OutputFileListBuilder;
 use crate::linker_context::post_process_css_chunk::post_process_css_chunk;
 use crate::linker_context::post_process_html_chunk::post_process_html_chunk;
@@ -451,6 +452,21 @@ pub(crate) fn generate_chunks_in_parallel<'a>(
                 resolved.extend_from_slice(normalizer[0]);
                 resolved.extend_from_slice(normalizer[1]);
                 unique_key_to_path.put(ch.unique_key, resolved.into_boxed_slice());
+            }
+        }
+        // The paths that `point_imports_at_copied_files` gave to imports.
+        let files = &c.parse_graph().input_files;
+        for (index, loader) in files.items_loader().iter().enumerate() {
+            if *loader == Loader::Copy
+                && let Some(copy) = asset_of(c, index as u32)
+            {
+                let key = &files.items_unique_key_for_additional_file()[index];
+                let suffix = files.items_source()[index].path.ignored_suffix();
+                let dest_path = path::Path::from(&copy.dest_path[..]).into_portable();
+                let [prefix, rest] =
+                    cheap_prefix_normalizer(&c.bundle.transpiler().options.public_path, &dest_path);
+                let resolved = [prefix, rest, suffix].concat();
+                unique_key_to_path.put(&[key, suffix].concat(), resolved.into_boxed_slice());
             }
         }
 

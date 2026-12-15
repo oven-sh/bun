@@ -235,7 +235,7 @@ fn assets_are_outputs(c: &LinkerContext) -> bool {
 }
 
 /// The copy that the "file" loader made of an input.
-fn asset_of<'c>(c: &'c LinkerContext, source_index: u32) -> Option<&'c OutputFile> {
+pub(crate) fn asset_of<'c>(c: &'c LinkerContext, source_index: u32) -> Option<&'c OutputFile> {
     let additional_files = c.parse_graph().input_files.items_additional_files();
     match *additional_files.get(source_index as usize)?.last()? {
         AdditionalFile::OutputFile(index) => c.graph.additional_output_files.get(index as usize),

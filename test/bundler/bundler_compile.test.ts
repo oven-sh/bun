@@ -167,6 +167,40 @@ describe("bundler", () => {
     loader: { ".json": "copy" },
     run: { stdout: "1 3 62" },
   });
+  for (const bytecode of [false, true]) {
+    itBundled(`compile/CopyLoaderStaticImports${bytecode ? "+bytecode" : ""}`, {
+      compile: true,
+      format: "esm",
+      bytecode,
+      files: {
+        "/entry.ts": /* js */ `
+          import data from "./data.json";
+          import twin from "./twin/data.json";
+          import queried from "./queried.json?x";
+          console.log(data.a, twin.a, queried.a);
+        `,
+        "/data.json": `{ "a": 1 }`,
+        "/twin/data.json": `{ "a": 1 }`,
+        "/queried.json": `{ "a": 2 }`,
+      },
+      loader: { ".json": "copy" },
+      run: { stdout: "1 1 2" },
+    });
+    itBundled(`compile/CopyLoaderSourcePhaseImport${bytecode ? "+bytecode" : ""}`, {
+      compile: true,
+      format: "esm",
+      bytecode,
+      files: {
+        "/entry.ts": /* js */ `
+          import source mod from "./empty.wasm";
+          console.log(mod instanceof WebAssembly.Module, mod === (await import.source("./empty.wasm")));
+        `,
+        "/empty.wasm": Buffer.from("\0asm\x01\0\0\0"),
+      },
+      loader: { ".wasm": "copy" },
+      run: { stdout: "true true" },
+    });
+  }
   // `import defer * as ns from "..."` must not break bytecode generation.
   // The bundler inlines the deferred module into the entry chunk (documented
   // out-of-scope limitation — same as esbuild), so the defer semantics are

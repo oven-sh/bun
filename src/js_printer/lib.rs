@@ -686,12 +686,22 @@ pub mod analyze_transpiled_module {
             }
             self.strings_buf = buf;
             for (index, new) in rewritten {
-                let previous = self.strings_map.insert(new.to_vec(), index);
-                debug_assert!(
-                    previous.is_none(),
-                    "rewrite_strings: two ids now hold {:?}",
-                    bstr::BStr::new(new)
-                );
+                // Copied files with the same name and contents get the same path.
+                if let Some(previous) = self.strings_map.insert(new.to_vec(), index) {
+                    self.replace_specifier(StringID(previous), StringID(index));
+                }
+            }
+        }
+
+        fn replace_specifier(&mut self, from: StringID, to: StringID) {
+            let mut old = core::mem::take(&mut self.requested_modules);
+            for id in self.buffer.iter_mut().chain(&mut old.keys) {
+                if *id == from {
+                    *id = to;
+                }
+            }
+            for ((&key, &value), &phase) in old.keys.iter().zip(&old.values).zip(&old.phases) {
+                self.requested_modules.insert_if_absent(key, value, phase);
             }
         }
 

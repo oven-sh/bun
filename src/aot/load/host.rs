@@ -1907,6 +1907,7 @@ impl CodeHost for LoadHost<'_> {
                         payload: Some(Box::new(ParsedSource {
                             plugin_module: source.plugin_module.take(),
                             parse_failure: Some(failure),
+                            is_language_assumed: is_page_named_otherwise,
                             refused_at: (source.refused_at.take())
                                 .filter(|_| is_read_by_nobody_later),
                             said_where_type_is_written: source.said_where_type_is_written.take(),

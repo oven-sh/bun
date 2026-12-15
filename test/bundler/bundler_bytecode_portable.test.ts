@@ -440,8 +440,8 @@ describe("bytecode cache portability", () => {
     expectOutputs(outputs);
   });
 
-  // Last moved on every platform at once by a new operand of op_new_promise, which every async function has now, also
-  // one without an await. Only the sources with an async function or a top-level await.
+  // Last moved on every platform at once by a new operand of op_new_promise (the sources with an async function or a
+  // top-level await), and by import() passing its phase as a number (the sources with an import()).
   function expectOutputs(outputs: Record<string, unknown>) {
     expect(
       outputs,
@@ -522,8 +522,8 @@ describe("bytecode cache portability", () => {
         "bun build --bytecode libraries.js": {
           "js": "0dfadfbf64ade596820ae6768247f9d068a6cceb198b725f8fa9ebc0afba6efc",
           "jsc": {
-            "bytes": 20933232,
-            "sha256": "a5521d3148e04250f7f42e1f79ca67602b0e6f9310b2f73c7b79073bcb17f81d",
+            "bytes": 20933240,
+            "sha256": "2a7f489000616498f64163250fc579ff238c9ededec2a2993323c14b65d20958",
           },
         },
         "bun build --bytecode lodash/lodash.js": {
@@ -602,7 +602,7 @@ describe("bytecode cache portability", () => {
         },
         "vm.SourceTextModule module.js": {
           "bytes": 8384,
-          "sha256": "a3ade2537127ba1adbf7e652962051976ef8184d3fa4ea0d4f187cdbe4fb68bd",
+          "sha256": "984eb44ca4d42545130898eb666cbc432178a9369dea88b365db21ef67b45d1d",
         },
       }
     `);

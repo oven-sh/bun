@@ -76,16 +76,31 @@ fn is_type_argument_for_tsgolint(reference: Reference) -> bool {
     }
 }
 
-/// `own_base` is the expression that the type parameter's own class extends, as in `class A<T> extends (B<T>) {}`.
-/// TypeScript doesn't resolve a type parameter there, so tsgolint doesn't find a reference in it.
-fn counts_as_reference(reference: Reference, own_base: Option<Expr>, tool: Tool) -> bool {
+/// `own_class` is the class that declares the type parameter.
+fn counts_as_reference(reference: Reference, own_class: Option<Class>, tool: Tool) -> bool {
     match tool {
         Tool::Oxlint => {
             is_identifier_of_type_node(reference)
-                && !own_base.is_some_and(|base| base.span().contains(reference.span()))
+                && !own_class.is_some_and(|class| is_out_of_scope_in_class(reference, class))
         }
         Tool::Eslint => reference.is_type(),
     }
+}
+
+/// True where TypeScript doesn't resolve a type parameter of the class, so tsgolint finds no reference to it: in the
+/// expression that the class extends, as in `class A<T> extends (B<T>) {}`, in a static member, and in the computed
+/// name of a member.
+fn is_out_of_scope_in_class(reference: Reference, class: Class) -> bool {
+    let span = reference.span();
+    if class.extends().is_some_and(|base| base.span().contains(span)) {
+        return true;
+    }
+    let Some(member) = class.members().around(span.start) else {
+        return false;
+    };
+    member.kind() == MemberKind::StaticBlock
+        || member.is_static()
+        || matches!(member.key().map(|key| key.kind()), Some(KeyKind::Computed(name)) if name.span().contains(span))
 }
 
 /// True if tsgolint counts it as a reference: an identifier whose parent is a type node. Not the `T` in `T.Member`,
@@ -163,7 +178,7 @@ fn is_type_parameter_repeated_in_ast<'a>(
     node: TypeParam<'a>,
     references: impl Iterator<Item = Reference<'a>>,
     start_of_body: u32,
-    own_base: Option<Expr<'a>>,
+    own_class: Option<Class<'a>>,
     tool: Tool,
     in_jsdoc: usize,
 ) -> bool {
@@ -182,7 +197,7 @@ fn is_type_parameter_repeated_in_ast<'a>(
         {
             continue;
         }
-        let is_reference = counts_as_reference(reference, own_base, tool);
+        let is_reference = counts_as_reference(reference, own_class, tool);
         if !is_reference {
             continue;
         }
@@ -455,7 +470,7 @@ fn replace_usages_with_constraint<'a>(
     type_parameters: List<'a, TypeParam<'a>>,
     es_type_parameter: TypeParam<'a>,
     variable: Symbol<'a>,
-    own_base: Option<Expr<'a>>,
+    own_class: Option<Class<'a>>,
 ) -> Option<Vec<Fix>> {
     let file = fixer.file();
     let constraint = es_type_parameter.constraint();
@@ -491,7 +506,7 @@ fn replace_usages_with_constraint<'a>(
 
     let mut fixes = Vec::new();
     for reference in variable.references() {
-        let is_reference = counts_as_reference(reference, own_base, tool);
+        let is_reference = counts_as_reference(reference, own_class, tool);
         let type_reference = match reference.node() {
             Node::Type(type_reference) if is_reference => type_reference,
             // tsgolint replaces the identifier's parent, which is the `typeof T` for a value with that name.
@@ -535,7 +550,7 @@ fn check_node<'a>(
     declaration: TsNode<'a>,
     type_parameters: List<'a, TypeParam<'a>>,
     start_of_body: u32,
-    own_base: Option<Expr<'a>>,
+    own_class: Option<Class<'a>>,
     descriptor: &'static str,
     count_type_parameter_usage: impl Fn(&mut State<'a>) -> Rc<Counts<'a>>,
 ) {
@@ -554,7 +569,7 @@ fn check_node<'a>(
             Tool::Eslint => 0,
         };
         let references = variable.references();
-        if is_type_parameter_repeated_in_ast(type_parameter, references, start_of_body, own_base, tool, count_in_jsdoc) {
+        if is_type_parameter_repeated_in_ast(type_parameter, references, start_of_body, own_class, tool, count_in_jsdoc) {
             continue;
         }
         // Inferred types need the type checker.
@@ -575,7 +590,7 @@ fn check_node<'a>(
         // oxlint points at the first use.
         let report_span = match tool {
             Tool::Oxlint => {
-                let is_counted = |reference: &Reference| counts_as_reference(*reference, own_base, tool);
+                let is_counted = |reference: &Reference| counts_as_reference(*reference, own_class, tool);
                 let in_ast = || variable.references().find(is_counted);
                 let first = in_jsdoc().next().or_else(|| in_ast().map(|reference| reference.span()));
                 first.unwrap_or_else(|| name.span())
@@ -593,7 +608,7 @@ fn check_node<'a>(
                 labels.push(type_parameter.span(), "");
             })
             .suggest(REPLACE_USAGES_WITH_CONSTRAINT, |fixer| {
-                replace_usages_with_constraint(fixer, type_parameters, type_parameter, variable, own_base)
+                replace_usages_with_constraint(fixer, type_parameters, type_parameter, variable, own_class)
             });
     }
 }
@@ -656,7 +671,7 @@ impl Rule for NoUnnecessaryTypeParameters {
         }
         let is_oxlint = cx.language().is_oxlint();
         let start_of_body = node.body_span().start;
-        check_node(cx, node.ts_node(), type_parameters, start_of_body, node.extends(), "class", |known| {
+        check_node(cx, node.ts_node(), type_parameters, start_of_body, Some(node), "class", |known| {
             let (mut counts, known) = (Counts::default(), &mut known.without_type_parameters);
             for type_parameter in type_parameters {
                 collect_type_parameter_usage_counts(type_parameter.ts_node(), &mut counts, true, known);

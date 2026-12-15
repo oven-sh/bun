@@ -480,10 +480,14 @@ describe.concurrent("no-unnecessary-type-parameters with an oxlint config", () =
       const file = it.filename.slice(name.length + 1);
       const { line, column, length } = it.labels[0].span;
       reports[name].push(`${file}:${line}:${column}+${length} ${it.code}`);
-      labels[name].push(`${file} ${it.code} ${labelsOf(it)}`);
+      // The labels file has neither a report with one label without text nor a project without labels.
+      const marks = labelsOf(it);
+      if (marks) labels[name].push(`${file} ${it.code} ${marks}`);
     }
     for (const name of names) (reports[name].sort(), labels[name].sort());
-    expect({ reports, labels }).toEqual({ reports: typeArgumentsExpected, labels: typeArgumentsLabels });
+    const recordedLabels: Record<string, string[]> = typeArgumentsLabels;
+    const expectedLabels = Object.fromEntries(names.map(it => [it, recordedLabels[it] ?? []]));
+    expect({ reports, labels }).toEqual({ reports: typeArgumentsExpected, labels: expectedLabels });
     expect(exitCode).toBe(1);
   });
 

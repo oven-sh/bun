@@ -1889,8 +1889,8 @@ impl CodeHost for LoadHost<'_> {
                     && load.runs_tests()
                     && self.default_loader(path) != Loader::Html;
                 let failure = source.parse_failure.take();
-                let failure =
-                    failure.or_else(|| is_page_named_otherwise.then(|| PAGE_NOT_NAMED_AS_ONE.to_vec()));
+                let failure = failure
+                    .or_else(|| is_page_named_otherwise.then(|| PAGE_NOT_NAMED_AS_ONE.to_vec()));
                 if let Some(failure) = failure {
                     let options = CompileParseOptions {
                         path,

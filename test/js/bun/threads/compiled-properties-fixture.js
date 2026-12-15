@@ -605,6 +605,37 @@ const cases = {
     );
   },
 
+  sparseElementsAreEnumerated() {
+    const list = hide((object, visit = () => {}) => {
+      const entries = [];
+      for (const key in object) (entries.push(key + "=" + object[key]), visit(key));
+      return entries.join();
+    });
+    const make = hide(() => fill(hide({ x: 1 }), [100000, 200000, 300000, 400000]));
+    // Keys come and go, so each takes over the bucket of another.
+    const keys = Array.from({ length: 64 }, (_, i) => String(500000 + 1000 * i));
+    const rehashed = make();
+    const read = (_, { key = keys[0] }) => check(get(rehashed, key) ?? key, key);
+    race(
+      () => check(list(rehashed).slice(0, 27), "100000=100000,200000=200000"),
+      read,
+      read,
+      (i, box) => (fill(rehashed, [(box.key = keys[i & 63])]), remove(rehashed, box.key)),
+    );
+
+    const [changed, restricted] = [make(), make()];
+    Thread[hide("restrict")](restricted);
+    new Thread(() => {
+      const change = () => {
+        remove(changed, 200000);
+        Object.defineProperty(changed, 300000, { get: () => "got" });
+      };
+      check(list(changed, change), "100000=100000,300000=got,400000=400000,x=1");
+      for (const access of [() => list(restricted), () => get(restricted, 100000), () => get(restricted, "100000")])
+        check(outcomes(4, access), "ConcurrentAccessError");
+    }).join();
+  },
+
   linkChangesAboveInstance() {
     for (const create of [
       Object.create,

@@ -1985,7 +1985,7 @@ describe("Alt-Svc upgrade (--experimental-http3-fetch)", () => {
     });
   });
 
-  // Each response to /<n> carries the n-th list of Alt-Svc fields, and the request after it shows what fetch() kept.
+  // A response carries the Alt-Svc fields of a row, and the request after it shows what fetch() kept.
   test("an Alt-Svc field replaces what the origin advertised before", async () => {
     const fixture = `
       import { once } from "node:events";

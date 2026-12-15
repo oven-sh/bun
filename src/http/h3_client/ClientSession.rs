@@ -349,7 +349,7 @@ impl ClientSession {
             }
             Ok(StreamProgress::Redirect) => {
                 // Nothing reads the rest of the body, and it may never end.
-                self.detach_with(stream, !done);
+                self.detach_with(stream, true);
                 client.follow_redirect();
             }
             Err(err) => {

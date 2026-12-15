@@ -234,6 +234,7 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
         })
     }
 
+    #[inline(always)]
     fn is_use_of(&self, expr: &Expr, ref_: Ref) -> bool {
         matches!(expr.data, ExprData::EIdentifier(id) if id.ref_.eql(ref_)
             || self.symbols[id.ref_.inner_index() as usize].link.get().eql(ref_))
@@ -587,7 +588,7 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
             );
         }
 
-        if sub.replacement.is_primitive_literal() && self.should_mangle() {
+        if self.should_mangle() && sub.replacement.is_primitive_literal() {
             if (sub.resolves || !sub.is_limited) && !self.expr_can_be_removed_if_unused(expr) {
                 sub.resolves = false;
                 sub.is_limited = true;

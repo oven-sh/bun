@@ -2078,7 +2078,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 (p.is_control_flow_dead, p.is_in_dead_clause) = was_dead;
 
                 // A later case can run without the declarations of this one.
-                if is_in_prefix {
+                if is_in_prefix && p.const_values.count() > 0 {
                     p.take_const_values(&cases[i].body, &mut constants);
                 }
             }
@@ -2091,8 +2091,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
             if p.options.features.minify_syntax && p.options.features.dead_code_elimination {
                 for case in cases.iter_mut() {
-                    let body = p.mangle_stmts(case.body.slice_mut(), StmtsKind::SwitchStmt);
-                    case.body = list_to_stmts(body);
+                    if p.may_mangle_stmts(&case.body) {
+                        let body = p.mangle_stmts(case.body.slice_mut(), StmtsKind::SwitchStmt);
+                        case.body = list_to_stmts(body);
+                    }
                 }
             }
 

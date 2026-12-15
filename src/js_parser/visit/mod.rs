@@ -1522,7 +1522,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
 
         // The cases of a "switch" share one scope, so `s_switch` does this once it has seen every use.
-        if kind != StmtsKind::SwitchStmt {
+        if kind != StmtsKind::SwitchStmt && p.may_mangle_stmts(stmts) {
             *stmts = p.mangle_stmts(stmts, kind);
         }
     }

@@ -25,6 +25,18 @@ pub(crate) enum CaseLiveness {
 }
 
 impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
+    /// Whether `mangle_stmts` can change them.
+    #[inline]
+    pub(crate) fn may_mangle_stmts(&self, stmts: &[Stmt]) -> bool {
+        match stmts {
+            [] => false,
+            [only] if !self.should_mangle() => {
+                matches!(only.data, StmtData::SLocal(_) | StmtData::SEmpty(_))
+            }
+            _ => true,
+        }
+    }
+
     pub(crate) fn mangle_stmts(
         &mut self,
         stmts: &mut [Stmt],

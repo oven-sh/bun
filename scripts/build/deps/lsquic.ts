@@ -241,6 +241,10 @@ export const lsquic: Dependency = {
     // learned the final size, so it kept the stream and its MAX_STREAMS credit
     // until the connection ended. Applies on top of node-quic-accessors.
     "patches/lsquic/stop-sending-after-fin.patch",
+    // A client connection is LSCONN_NEVER_TICKABLE while it is being created.
+    "patches/lsquic/client-not-tickable-until-created.patch",
+    // HANDSHAKE_DONE calls ignore_init() first, as process_ack() does.
+    "patches/lsquic/handshake-done-ignores-initial-packets.patch",
     // The code of a CONNECTION_CLOSE was cut to 32 of its 62 bits, and the code 0
     // of a STOP_SENDING went out as H3_NO_ERROR.
     "patches/lsquic/wide-error-codes.patch",
@@ -255,6 +259,12 @@ export const lsquic: Dependency = {
     // lsquic_http1x_if.c includes the header of ls-hpack, a submodule for gQUIC,
     // only for the lsxpack_header.h behind it.
     "patches/lsquic/http1x-lsxpack-include.patch",
+    // From 4.12.1: the Advisory Tick Time Queue honors LSCONN_NEVER_TICKABLE.
+    "patches/lsquic/advisory-tick-queue-never-tickable.patch",
+    // From 4.13.0: read_data_frames() checks HQFI_FLAG_ERROR in both branches.
+    "patches/lsquic/read-stops-on-filter-error.patch",
+    // ci_destroy() marks the non-critical streams done before it destroys any.
+    "patches/lsquic/streams-done-before-destroy.patch",
     // As in Node, only a datagram that starts with a short header gets a
     // stateless reset, not a handshake flight that the peer sends again.
     "patches/lsquic/reset-short-header-datagram.patch",

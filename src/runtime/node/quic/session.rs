@@ -11,7 +11,7 @@ use bun_jsc::bindgen::{JsLocal, JsPayload as _, JsScope, JsWrapper};
 use bun_jsc::bun_string_jsc;
 use bun_jsc::{
     ArrayBuffer, JSGlobalObject, JSValue, JsCell, JsClass as _, JsRef, JsResult, StringJsc, Strong,
-    StrongOptional,
+    StrongOptional, WrapperGuard,
 };
 
 use bun_lsquic_sys::{self as lsquic, ErrorKind, PathAddr, StreamKind};
@@ -19,8 +19,9 @@ use bun_ptr::{OptionCellExt as _, VecCellExt as _};
 use bun_uws::TlsRole;
 
 use super::callbacks;
-use super::endpoint::{Engine, MS_PER_SEC, QuicEndpoint, alloc_exposed_array_buffer};
+use super::endpoint::{Engine, MS_PER_SEC, QuicEndpoint};
 use super::now_ns;
+use super::state_and_stats::StateAndStatsBuffer;
 use super::tls;
 
 bun_core::declare_scope!(quic_session, hidden);
@@ -75,7 +76,7 @@ const DEFAULT_MAX_HEADER_LENGTH: u64 = 16384;
 
 const TICKET_DELIVERY_DELAY_NS: u64 = 500_000_000;
 
-/// Indices into the session stats buffer — must match
+/// Indices into the session's `stats` array — must match
 /// [`SESSION_STATS_FIELDS`] positions exactly (the JS layer reads the
 /// buffer through the same table).
 const IDX_STATS_SESSION_CREATED_AT: usize = 0;
@@ -135,6 +136,7 @@ pub(super) fn to_js_socket_address(addr: &PathAddr, global: &JSGlobalObject) -> 
 /// into this struct, so the layout must stay in sync with what the JS layer
 /// reads (`src/js/internal/quic/state.ts`).
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub(crate) struct SessionState {
     pub(crate) listener_flags: u32,
     pub(crate) closing: u8,
@@ -153,9 +155,12 @@ pub(crate) struct SessionState {
     pub(crate) internal_error_code: u64,
     pub(crate) request_rejected_code: u64,
     pub(crate) max_datagram_size: u16,
+    _padding_after_max_datagram_size: [u8; 6],
     pub(crate) last_datagram_id: u64,
     pub(crate) max_pending_datagrams: u16,
+    _padding_tail: [u8; 6],
 }
+bun_core::impl_pod!(SessionState);
 
 /// Node's `SESSION_STATS` field names, in declaration order.
 pub(crate) const SESSION_STATS_FIELDS: &[&str] = &[
@@ -333,9 +338,7 @@ pub(crate) struct QuicSession {
     engine: Option<Rc<Engine>>,
     local_addr: Cell<PathAddr>,
     pub(super) remote_addr: Cell<PathAddr>,
-    /// Borrowed views into JSC-owned ArrayBuffers (see endpoint.rs `state`).
-    state: Cell<*mut SessionState>,
-    stats: Cell<*mut u64>,
+    state_and_stats: StateAndStatsBuffer<SessionState, { SESSION_STATS_FIELDS.len() }>,
     events: JsCell<Vec<SessionEvent>>,
     origin_buf: Cell<Vec<u8>>,
     deferred_aborts: JsCell<Vec<DeferredAbort>>,
@@ -382,12 +385,14 @@ pub(crate) struct QuicSession {
 }
 
 impl QuicSession {
-    fn new(
-        global: &JSGlobalObject,
+    pub(super) fn create<'a>(
+        global: &'a JSGlobalObject,
         vtable: *const lsquic::NqVtable,
+        endpoint: &QuicEndpoint,
+        endpoint_handle: JSValue,
         engine: Option<Rc<Engine>>,
-    ) -> Self {
-        Self {
+    ) -> JsResult<WrapperGuard<'a, QuicSession>> {
+        let session = QuicSession {
             vtable,
             conn: lsquic::HandleCell::empty(),
             mini_conn: lsquic::HandleCell::empty(),
@@ -396,8 +401,7 @@ impl QuicSession {
             engine,
             local_addr: Cell::new(PathAddr::default()),
             remote_addr: Cell::new(PathAddr::default()),
-            state: Cell::new(null_mut()),
-            stats: Cell::new(null_mut()),
+            state_and_stats: StateAndStatsBuffer::new(global)?,
             events: JsCell::new(Vec::new()),
             origin_buf: Cell::new(Vec::new()),
             deferred_aborts: JsCell::new(Vec::new()),
@@ -434,46 +438,11 @@ impl QuicSession {
             application_options_js: StrongOptional::empty(),
             this_value: JsRef::empty(),
             global: Cell::new(core::ptr::from_ref(global)),
-        }
-    }
-
-    pub(super) fn create<'a>(
-        global: &JSGlobalObject,
-        vtable: *const lsquic::NqVtable,
-        endpoint: &'a QuicEndpoint,
-        endpoint_handle: JSValue,
-        engine: Option<Rc<Engine>>,
-    ) -> JsResult<(&'a QuicSession, JSValue)> {
-        let this_value = Self::new(global, vtable, engine).into_js_wrapper(global);
-        let handle = this_value.to_js();
-        let raw = this_value.payload_ptr().as_ptr();
-
-        let state_ptr = alloc_exposed_array_buffer(
-            global,
-            handle,
-            b"state",
-            core::mem::size_of::<SessionState>(),
-        )?;
-        let stats_ptr = alloc_exposed_array_buffer(
-            global,
-            handle,
-            b"stats",
-            SESSION_STATS_FIELDS.len() * core::mem::size_of::<u64>(),
-        )?;
-        handle.put(global, b"stateByteOffset", JSValue::js_number(0.0));
-        handle.put(global, b"statsByteOffset", JSValue::js_number(0.0));
-
-        // SAFETY: the payload of `handle`, which this frame holds. The strong ref set below roots
-        // it until `teardown`; after that the frame that has the reference holds it. Only `&` is
-        // formed to the payload before the sweeper drops it.
-        let this = unsafe { &*raw };
-        #[expect(
-            clippy::cast_ptr_alignment,
-            reason = "`state_ptr` is the base of a fresh JSC ArrayBuffer (byteOffset 0); JSC allocates its backing store through Gigacage/fastMalloc, which is at least 16-byte aligned"
-        )]
-        this.state.set(state_ptr.cast::<SessionState>());
+        };
+        let this = session.into_js_wrapper(global).payload_guard();
+        this.state_and_stats.expose_on(global, this.to_js());
         // This is the only write to the application fields, like node's `Session::SetApplication`.
-        this.with_state(|s| {
+        this.state_and_stats.with_state(|s| {
             s.no_error_code = 0;
             s.internal_error_code = 1;
             s.stream_open_allowed = 1;
@@ -495,17 +464,12 @@ impl QuicSession {
                 }
             }
         });
-        #[expect(
-            clippy::cast_ptr_alignment,
-            reason = "`stats_ptr` is the base of a fresh JSC ArrayBuffer (byteOffset 0), 16-byte aligned as above"
-        )]
-        this.stats.set(stats_ptr.cast::<u64>());
         this.endpoint.set(core::ptr::from_ref(endpoint).cast_mut());
         this.endpoint_js.set(global, endpoint_handle);
-        this_value.set_js_ref_strong(global);
-        this.write_stat(IDX_STATS_SESSION_CREATED_AT, now_ns());
+        this.set_js_ref_strong(global);
+        this.state_and_stats.stats[IDX_STATS_SESSION_CREATED_AT].set(now_ns());
         let _ = this.vtable;
-        Ok((this, handle))
+        Ok(this)
     }
 
     /// Node announces a session at its first Initial, after a Retry validated the address. Bun sends no Retry.
@@ -561,38 +525,8 @@ impl QuicSession {
         self.remote_addr.set(peer);
     }
 
-    fn state_mut(&self) -> *mut SessionState {
-        self.state.get()
-    }
-    /// Run `f` against the shared state buffer. The buffer is a JSC
-    /// ArrayBuffer owned by the JS wrapper: it is allocated in `create()`
-    /// before any other method can run, outlives `self` (the wrapper keeps
-    /// both alive), and is only touched from the JS thread — so the single
-    /// raw access below is in-bounds and unaliased.
-    fn with_state<R>(&self, f: impl FnOnce(&mut SessionState) -> R) -> R {
-        // SAFETY: see doc comment.
-        unsafe { f(&mut *self.state_mut()) }
-    }
     fn has_listener(&self, flag: u32) -> bool {
-        self.with_state(|s| s.listener_flags & flag != 0)
-    }
-    fn add_stat(&self, idx: usize, delta: u64) {
-        let stats = self.stats.get();
-        if !stats.is_null() && idx < SESSION_STATS_FIELDS.len() {
-            // SAFETY: as in write_stat.
-            unsafe {
-                stats
-                    .add(idx)
-                    .write_unaligned(stats.add(idx).read_unaligned().wrapping_add(delta))
-            };
-        }
-    }
-    fn write_stat(&self, idx: usize, value: u64) {
-        let stats = self.stats.get();
-        if !stats.is_null() && idx < SESSION_STATS_FIELDS.len() {
-            // SAFETY: `stats` is a live `[u64; N]` view into a JSC-owned buffer.
-            unsafe { *stats.add(idx) = value };
-        }
+        self.state_and_stats.state.get().listener_flags & flag != 0
     }
     pub(super) fn handle(&self) -> JSValue {
         self.this_value.get_or_undefined()
@@ -723,17 +657,15 @@ impl QuicSession {
         }
     }
     /// Creates a stream for this session and registers it.
-    fn create_stream(
+    fn create_stream<'a>(
         &self,
-        global: &JSGlobalObject,
+        global: &'a JSGlobalObject,
         session_handle: JSValue,
-    ) -> JsResult<(&super::stream::QuicStream, JSValue)> {
+    ) -> JsResult<WrapperGuard<'a, super::stream::QuicStream>> {
         let key = super::stream::Key(self.next_stream_key.replace(self.next_stream_key.get() + 1));
-        let (qs, handle) =
-            super::stream::QuicStream::create(global, self.vtable, self, key, session_handle)?;
-        self.streams
-            .with_mut(|v| v.push((key, core::ptr::from_ref(qs).cast_mut())));
-        Ok((qs, handle))
+        let qs = super::stream::QuicStream::create(global, self.vtable, self, key, session_handle)?;
+        self.streams.with_mut(|v| v.push((key, qs.as_ptr())));
+        Ok(qs)
     }
     pub(super) fn remove_stream(&self, key: super::stream::Key) {
         self.streams.with_mut(|v| v.retain(|&(k, _)| k != key));
@@ -750,20 +682,23 @@ impl QuicSession {
         }
     }
     fn bump_stream_stat(&self, id: u64, initiator: Initiator) {
-        let idx = match (id & STREAM_ID_UNI_BIT != 0, initiator) {
-            (false, Initiator::Remote) => IDX_STATS_SESSION_BIDI_IN_STREAM_COUNT,
-            (false, Initiator::Local) => IDX_STATS_SESSION_BIDI_OUT_STREAM_COUNT,
-            (true, Initiator::Remote) => IDX_STATS_SESSION_UNI_IN_STREAM_COUNT,
-            (true, Initiator::Local) => IDX_STATS_SESSION_UNI_OUT_STREAM_COUNT,
+        let stats = &self.state_and_stats.stats;
+        let stat = match (id & STREAM_ID_UNI_BIT != 0, initiator) {
+            (false, Initiator::Remote) => &stats[IDX_STATS_SESSION_BIDI_IN_STREAM_COUNT],
+            (false, Initiator::Local) => &stats[IDX_STATS_SESSION_BIDI_OUT_STREAM_COUNT],
+            (true, Initiator::Remote) => &stats[IDX_STATS_SESSION_UNI_IN_STREAM_COUNT],
+            (true, Initiator::Local) => &stats[IDX_STATS_SESSION_UNI_OUT_STREAM_COUNT],
         };
-        self.add_stat(idx, 1);
+        stat.add(1);
     }
 
-    pub(super) fn create_remote_stream(&self) -> Option<&super::stream::QuicStream> {
+    pub(super) fn create_remote_stream(
+        &self,
+    ) -> Option<WrapperGuard<'_, super::stream::QuicStream>> {
         // SAFETY: sessions only exist on the JS thread of this realm.
         let global = unsafe { self.global.get().as_ref() }?;
         match self.create_stream(global, self.handle()) {
-            Ok((qs, _)) => Some(qs),
+            Ok(qs) => Some(qs),
             Err(e) => {
                 crate::dispatch::fold(Err(e));
                 None
@@ -794,20 +729,21 @@ impl QuicSession {
         // lsquic reports RTT in microseconds; Node's session.stats are
         // BigInt nanoseconds.
         let us_to_ns = |us: u32| u64::from(us) * 1000;
-        self.write_stat(IDX_STATS_SESSION_BYTES_RECEIVED, info.bytes_rcvd);
-        self.write_stat(IDX_STATS_SESSION_BYTES_SENT, info.bytes_sent);
-        self.write_stat(IDX_STATS_SESSION_LOSS_RETRANSMIT_COUNT, info.pkts_retx);
-        self.write_stat(IDX_STATS_SESSION_CWND, u64::from(info.cwnd));
-        self.write_stat(IDX_STATS_SESSION_LATEST_RTT, us_to_ns(info.rtt));
-        self.write_stat(IDX_STATS_SESSION_MIN_RTT, us_to_ns(info.rtt_min));
-        self.write_stat(IDX_STATS_SESSION_RTTVAR, us_to_ns(info.rttvar));
-        self.write_stat(IDX_STATS_SESSION_SMOOTHED_RTT, us_to_ns(info.rtt));
-        self.write_stat(IDX_STATS_SESSION_PKT_SENT, info.pkts_sent);
-        self.write_stat(IDX_STATS_SESSION_PKT_RECV, info.pkts_rcvd);
-        self.write_stat(IDX_STATS_SESSION_PKT_LOST, info.pkts_lost);
-        self.write_stat(IDX_STATS_SESSION_BYTES_RECV, info.bytes_rcvd);
+        let stats = &self.state_and_stats.stats;
+        stats[IDX_STATS_SESSION_BYTES_RECEIVED].set(info.bytes_rcvd);
+        stats[IDX_STATS_SESSION_BYTES_SENT].set(info.bytes_sent);
+        stats[IDX_STATS_SESSION_LOSS_RETRANSMIT_COUNT].set(info.pkts_retx);
+        stats[IDX_STATS_SESSION_CWND].set(u64::from(info.cwnd));
+        stats[IDX_STATS_SESSION_LATEST_RTT].set(us_to_ns(info.rtt));
+        stats[IDX_STATS_SESSION_MIN_RTT].set(us_to_ns(info.rtt_min));
+        stats[IDX_STATS_SESSION_RTTVAR].set(us_to_ns(info.rttvar));
+        stats[IDX_STATS_SESSION_SMOOTHED_RTT].set(us_to_ns(info.rtt));
+        stats[IDX_STATS_SESSION_PKT_SENT].set(info.pkts_sent);
+        stats[IDX_STATS_SESSION_PKT_RECV].set(info.pkts_rcvd);
+        stats[IDX_STATS_SESSION_PKT_LOST].set(info.pkts_lost);
+        stats[IDX_STATS_SESSION_BYTES_RECV].set(info.bytes_rcvd);
         if let Some(conn) = self.conn() {
-            self.write_stat(IDX_STATS_SESSION_PING_RECV, conn.pings_received());
+            stats[IDX_STATS_SESSION_PING_RECV].set(conn.pings_received());
         }
     }
 
@@ -825,7 +761,8 @@ impl QuicSession {
         let Some(tp) = self.conn().and_then(|c| c.peer_transport_params()) else {
             return;
         };
-        self.with_state(|s| s.max_datagram_size = datagram_budget(&tp));
+        self.state_and_stats
+            .with_state(|s| s.max_datagram_size = datagram_budget(&tp));
     }
 
     fn deliver_pending_tickets(&self, global: &JSGlobalObject) {
@@ -834,7 +771,7 @@ impl QuicSession {
         }
         if self.destroyed.get()
             || self.close_reported.get()
-            || self.with_state(|s| s.graceful_close) != 0
+            || self.state_and_stats.state.get().graceful_close != 0
         {
             self.pending_tickets.with_mut(VecDeque::clear);
             return;
@@ -940,7 +877,8 @@ impl QuicSession {
                 }
             }
             SessionEvent::HandshakeConfirmed => {
-                self.with_state(|s| s.handshake_confirmed = 1);
+                self.state_and_stats
+                    .with_state(|s| s.handshake_confirmed = 1);
                 if self.handshake_pending_ok.get() {
                     let close_wins = self.streams.get().is_empty()
                         && self.events.with_mut(|e| {
@@ -1005,7 +943,7 @@ impl QuicSession {
                 // Already closing: the CONNECTION_CLOSE precedes this
                 // stream's packet and a closing endpoint discards new
                 // streams (RFC 9000 s10.2.1). Raw QUIC only.
-                if self.with_state(|st| st.graceful_close == 1) && !self.is_http() {
+                if self.state_and_stats.state.get().graceful_close == 1 && !self.is_http() {
                     stream.suppress_announce();
                     stream.close_raw_silently();
                     return Ok(());
@@ -1146,7 +1084,7 @@ impl QuicSession {
                 }
             }
             SessionEvent::Datagram { payload, early } => {
-                self.add_stat(IDX_STATS_SESSION_DATAGRAMS_RECEIVED, 1);
+                self.state_and_stats.stats[IDX_STATS_SESSION_DATAGRAMS_RECEIVED].add(1);
                 if !self.has_listener(LISTENER_FLAG_DATAGRAM) || self.peer_cert_rejected.get() {
                     return Ok(());
                 }
@@ -1163,16 +1101,19 @@ impl QuicSession {
                 count,
                 status,
             } => {
+                let stats = &self.state_and_stats.stats;
                 let stat = match status {
-                    DatagramStatus::Acknowledged => Some(IDX_STATS_SESSION_DATAGRAMS_ACKNOWLEDGED),
-                    DatagramStatus::Lost => Some(IDX_STATS_SESSION_DATAGRAMS_LOST),
+                    DatagramStatus::Acknowledged => {
+                        Some(&stats[IDX_STATS_SESSION_DATAGRAMS_ACKNOWLEDGED])
+                    }
+                    DatagramStatus::Lost => Some(&stats[IDX_STATS_SESSION_DATAGRAMS_LOST]),
                     DatagramStatus::Abandoned => None,
                 };
                 // Count each datagram even if its status can't be delivered.
                 let mut undelivered = Ok(());
                 for id in first_id..first_id + count {
                     if let Some(stat) = stat {
-                        self.add_stat(stat, 1);
+                        stat.add(1);
                     }
                     if undelivered.is_ok() {
                         undelivered = self.emit_datagram_status(global, id, status);
@@ -1187,13 +1128,7 @@ impl QuicSession {
             SessionEvent::EarlyDataFailed => {
                 // Node parity: their `closed` promises reject with an
                 // application error.
-                let code = self.with_state(|s| {
-                    if s.internal_error_code != 0 {
-                        s.internal_error_code
-                    } else {
-                        1
-                    }
-                });
+                let code = self.state_and_stats.state.get().internal_error_code.max(1);
                 let keys: Vec<super::stream::Key> =
                     self.streams.get().iter().map(|&(key, _)| key).collect();
                 for key in keys {
@@ -1416,7 +1351,7 @@ impl QuicSession {
             .filter(|_| ok)
             .and_then(|s| s.peer_transport_params.as_ref())
             .map_or(0, datagram_budget);
-        self.with_state(|s| {
+        self.state_and_stats.with_state(|s| {
             s.handshake_completed = ok as u8;
             s.handshake_confirmed = ok as u8;
             s.stream_open_allowed = open_allowed as u8;
@@ -1428,8 +1363,8 @@ impl QuicSession {
         // Below the bail: a failed handshake sets handshake_completed = 0, so
         // stamping these would show `handshakeCompleted === false` next to a
         // non-zero `handshakeCompletedAt`. Node stamps them only on success.
-        self.write_stat(IDX_STATS_SESSION_HANDSHAKE_COMPLETED_AT, now_ns());
-        self.write_stat(IDX_STATS_SESSION_HANDSHAKE_CONFIRMED_AT, now_ns());
+        self.state_and_stats.stats[IDX_STATS_SESSION_HANDSHAKE_COMPLETED_AT].set(now_ns());
+        self.state_and_stats.stats[IDX_STATS_SESSION_HANDSHAKE_CONFIRMED_AT].set(now_ns());
         let (snap_sni, snap_cipher, alpn_bytes, snap_validation, early_data, have_peer_cert) =
             match self.hsk_snapshot.get() {
                 Some(s) => (
@@ -1581,8 +1516,8 @@ impl QuicSession {
         if self.close_reported.replace(true) {
             return;
         }
-        self.with_state(|s| s.closing = 1);
-        self.write_stat(IDX_STATS_SESSION_DESTROYED_AT, now_ns());
+        self.state_and_stats.with_state(|s| s.closing = 1);
+        self.state_and_stats.stats[IDX_STATS_SESSION_DESTROYED_AT].set(now_ns());
         // Take the close reason before emit_qlog: that runs onSessionQlog,
         // which is user JS and drains microtasks, so a destroy() from inside
         // it would swap the reason this close reports.
@@ -1794,7 +1729,7 @@ impl QuicSession {
             // untouched, not marked gracefully-closing with no close sent.
             // All three branches below want the same values.
             let (kind, code, reason) = self.parse_close_options(global, options.to_js())?;
-            self.with_state(|s| s.graceful_close = 1);
+            self.state_and_stats.with_state(|s| s.graceful_close = 1);
             if self.conn.get().is_none() {
                 if self.is_server() && !self.close_reported.get() {
                     self.pending_graceful.set(Some((kind, code, reason)));
@@ -1870,7 +1805,7 @@ impl QuicSession {
         let direction = direction.to_js();
         let body = body.to_js();
         let unidirectional = direction.get_number() == Some(1.0);
-        let (qs, handle) = self.create_stream(global, this_value.to_js())?;
+        let qs = self.create_stream(global, this_value.to_js())?;
         let key = qs.key;
         if unidirectional {
             self.pending_local_uni.with_mut(|q| q.push_back(key));
@@ -1888,7 +1823,7 @@ impl QuicSession {
                 o.end = super::stream::PendingEnd::Fin;
             });
             // As in attach_source: a later setOutbound() throws instead of adding a second body.
-            qs.with_state(|s| s.has_outbound = 1);
+            qs.state_and_stats.with_state(|s| s.has_outbound = 1);
         }
         if let Some(conn) = self.conn() {
             if unidirectional {
@@ -1901,7 +1836,7 @@ impl QuicSession {
             stream.mark_pending_if_unbound();
         }
         self.schedule_process();
-        Ok(handle)
+        Ok(qs.to_js())
     }
     pub(crate) fn send_datagram(
         &self,
@@ -1922,8 +1857,7 @@ impl QuicSession {
             return JSValue::from_uint64_no_truncate(global, 0);
         }
         // Oversized for the negotiated budget: not sent (Node returns 0n).
-        // SAFETY: state buffer is live.
-        let max_size = self.with_state(|s| s.max_datagram_size);
+        let max_size = self.state_and_stats.state.get().max_datagram_size;
         if max_size == 0 || buf.byte_slice().len() > max_size as usize {
             return JSValue::from_uint64_no_truncate(global, 0);
         }
@@ -1934,15 +1868,13 @@ impl QuicSession {
         let id = self
             .next_datagram_id
             .replace(self.next_datagram_id.get() + 1);
-        // SAFETY: state buffer is live.
-        let max_pending = self.with_state(|s| s.max_pending_datagrams);
+        let max_pending = self.state_and_stats.state.get().max_pending_datagrams;
         if max_pending > 0 && self.datagram_queue.get().len() >= max_pending as usize {
             // Node reports the abandonment synchronously from within
             // sendDatagram.
             if self.datagram_drop_newest.get() {
                 self.emit_datagram_status(global, id, DatagramStatus::Abandoned)?;
-                // SAFETY: as above.
-                unsafe { (&raw mut (*self.state_mut()).last_datagram_id).write_unaligned(id) };
+                self.state_and_stats.with_state(|s| s.last_datagram_id = id);
                 return JSValue::from_uint64_no_truncate(global, id);
             }
             if let Some((dropped_id, _)) = self.datagram_queue.with_mut(VecDeque::pop_front) {
@@ -1955,8 +1887,7 @@ impl QuicSession {
             }
         }
         self.datagram_queue.with_mut(|q| q.push_back((id, payload)));
-        // SAFETY: state buffer is live; ArrayBuffer storage is byte-aligned.
-        unsafe { (&raw mut (*self.state_mut()).last_datagram_id).write_unaligned(id) };
+        self.state_and_stats.with_state(|s| s.last_datagram_id = id);
         if let Some(c) = self.conn() {
             c.want_datagram_write(true);
         }
@@ -2031,7 +1962,7 @@ impl QuicSession {
         if let Some((servername, protocol)) = self.client_hello.get() {
             return Some(f(servername.as_deref(), Some(protocol)));
         }
-        if self.with_state(|s| s.handshake_completed) == 0 {
+        if self.state_and_stats.state.get().handshake_completed == 0 {
             return None;
         }
         let snapshot = self.hsk_snapshot.get()?;
@@ -2378,7 +2309,7 @@ impl QuicSession {
             return -1;
         };
         if len > sz {
-            let max = self.with_state(|s| s.max_datagram_size) as usize;
+            let max = self.state_and_stats.state.get().max_datagram_size as usize;
             if max == 0 || len > max {
                 self.datagram_queue.with_mut(VecDeque::pop_front);
                 self.push_event(SessionEvent::DatagramStatus {
@@ -2399,7 +2330,7 @@ impl QuicSession {
         unsafe {
             core::ptr::copy_nonoverlapping(payload.as_ptr(), buf.cast::<u8>(), payload.len())
         };
-        self.add_stat(IDX_STATS_SESSION_DATAGRAMS_SENT, 1);
+        self.state_and_stats.stats[IDX_STATS_SESSION_DATAGRAMS_SENT].add(1);
         if let Some(c) = self.conn() {
             c.set_datagram_id(id);
             if !self.datagram_queue.get().is_empty() {

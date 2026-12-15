@@ -53,10 +53,10 @@ fn is_type_argument(reference: Reference) -> bool {
     }
 }
 
-/// tsgolint's version of it: a whole type argument of a type that isn't an array, of what a class or an interface
-/// extends or implements, of an `import()` type, or of a `typeof`, which an instantiation expression also is for
-/// TypeScript. Not of a call.
-fn is_type_argument_for_tsgolint(reference: Reference) -> bool {
+/// What tsgolint's `isTypeParameterRepeatedInAST` takes for it: a whole type argument of a type that isn't an array, of
+/// what a class or an interface extends or implements, of an `import()` type, or of a `typeof`, which an instantiation
+/// expression also is for TypeScript. Not of a call.
+fn tsgolint_is_type_argument(reference: Reference) -> bool {
     let Node::Type(type_reference) = reference.node() else {
         return false;
     };
@@ -212,7 +212,7 @@ fn is_type_parameter_repeated_in_ast<'a>(
     }
     // tsgolint asks each reference that it counts. Two of them are repeated anyway, so only a single one needs the type
     // of what it's an argument of.
-    tool == Tool::Oxlint && only.is_some_and(is_type_argument_for_tsgolint)
+    tool == Tool::Oxlint && only.is_some_and(tsgolint_is_type_argument)
 }
 
 /// Keyed by the type parameter's declaration.

@@ -8,7 +8,7 @@ use bun_semver::String as SemverString;
 use bun_wyhash::Wyhash;
 
 use crate::lockfile::Lockfile;
-use crate::{Dependency, DependencyID, PackageID, Resolution};
+use crate::{Dependency, DependencyID, OptionalDependencyID, PackageID, Resolution};
 
 pub use super::installer::Installer;
 
@@ -181,6 +181,9 @@ pub mod entry {
     }
     impl Id {
         pub(crate) const ROOT: Self = Self::new(0);
+    }
+    bun_collections::define_optional_id! {
+        pub struct OptionalId(Id);
     }
 
     pub type List = MultiArrayList<Entry>;
@@ -484,9 +487,6 @@ pub mod node {
     }
     bun_collections::define_optional_id! {
         pub struct OptionalId(Id);
-    }
-    bun_collections::define_optional_id! {
-        pub struct OptionalDependencyID(DependencyID);
     }
 
     pub type List = MultiArrayList<Node>;

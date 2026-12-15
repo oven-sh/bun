@@ -809,8 +809,26 @@ pub(crate) fn initialize_mini_store() {
 
 // They live in `bun_install_types::resolver_hooks`, which `bun_resolver` shares.
 pub use bun_install_types::{
-    DependencyID, OptionalPackageID, PackageID, PackageNameHash, TruncatedPackageNameHash,
+    DependencyID, OptionalDependencyID, OptionalPackageID, PackageID, PackageNameHash,
+    TruncatedPackageNameHash,
 };
+
+/// An index into a list that has no id type. It is never zero inside, so an `Option` of it takes
+/// four bytes.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Position(core::num::NonZero<u32>);
+
+impl Position {
+    #[inline(always)]
+    pub(crate) const fn new(index: usize) -> Self {
+        Self(core::num::NonZero::<u32>::MIN.saturating_add(index as u32))
+    }
+    #[inline(always)]
+    pub(crate) const fn index(self) -> usize {
+        self.0.get() as usize - 1
+    }
+}
+
 pub(crate) const bun_hash_tag: &[u8] = BUN_HASH_TAG;
 
 pub(crate) type PackageNameAndVersionHash = u64;

@@ -8,7 +8,8 @@ pub use resolver_hooks::{
     DependencySlice, DependencyVersion, DependencyVersionTag, DependencyVersionValue,
     EnqueueResult, ExternalPackageNameHashList, ExternalSlice, ExternalStringList,
     ExternalStringMap, Features, Libc, Negatable, NegatableEnum, NegatableExt, NpmInfo,
-    OperatingSystem, OptionalPackageID, PackageID, PackageNameHash, PreinstallState, Repository,
-    Resolution, ResolutionSlice, ResolutionTag, ResolutionValue, TagInfo, TarballInfo,
-    TruncatedPackageNameHash, URI, VersionSlice, VersionedURL, VersionedURLType,
+    OperatingSystem, OptionalDependencyID, OptionalPackageID, PackageID, PackageNameHash,
+    PreinstallState, Repository, Resolution, ResolutionSlice, ResolutionTag, ResolutionValue,
+    TagInfo, TarballInfo, TruncatedPackageNameHash, URI, VersionSlice, VersionedURL,
+    VersionedURLType,
 };

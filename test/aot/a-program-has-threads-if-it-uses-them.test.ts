@@ -115,6 +115,11 @@ describe("has no threads", () => {
     expect(await hasThreads(main, { flags: ["--define", "Thread=undefined"] })).toBe(false);
   });
 
+  test.concurrent("where globalThis.Thread is defined away", async () => {
+    const main = `const previous = globalThis.Thread; new (globalThis.Thread || Map)(previous);`;
+    expect(await hasThreads(main, { flags: ["--define", "globalThis.Thread=undefined"] })).toBe(false);
+  });
+
   test.skipIf(!without("locked environment"))(
     "whatever the options of the engine are, in the build and in the run",
     async () => {

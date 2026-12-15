@@ -608,6 +608,8 @@ struct us_loop_t *us_create_loop(void (*pre_cb)(us_loop_r loop), void (*post_cb)
 struct us_loop_t *us_create_unopened_loop(void (*pre_cb)(us_loop_r loop), void (*post_cb)(us_loop_r loop), unsigned int ext_size);
 #ifndef _WIN32
 int us_loop_try_open(us_loop_r loop);
+/* Undoes that for a loop without polls. Other threads may be waking it. One from us_create_loop stays open. */
+void us_loop_close_descriptors(us_loop_r loop);
 #endif
 
 /* Frees the loop immediately */

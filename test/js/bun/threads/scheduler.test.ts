@@ -53,6 +53,8 @@ const cases = [
   "a Lock has waiters below native code and others",
   "a Thread does not end before what it has started",
   "a getter takes a Lock",
+  "a paused read goes on when its Thread has ended and later Threads are blocked",
+  ...(isWindows ? [] : ["a paused pipe does not start one heir after another"]),
   "a rewrite goes on when its Thread has ended and later Threads are blocked",
   "a Thread has the rest of its turn to handle what another has rejected",
   "a rejection is reported while the other Threads are blocked",
@@ -107,6 +109,19 @@ function testCases(command: () => string[], takesAnyOption = true) {
     async limit => {
       const cmd = ["sh", "-c", `ulimit -n ${limit} && exec "$@"`, "sh", ...command()];
       expect(await run([...cmd, "Threads listen until there is no descriptor left"], oneCarrier)).toEqual({
+        stdout: "ok\n",
+        stderr: "",
+        exitCode: 0,
+      });
+    },
+  );
+  test.concurrent
+    .skipIf(isWindows)
+    .each(["a closed socket", "an unref'd listener", "a child that has exited", "a child that outlives its Thread"])(
+    "Threads that have ended give their descriptors back: %s",
+    async job => {
+      const cmd = ["sh", "-c", 'ulimit -n 256 && exec "$@"', "sh", ...command()];
+      expect(await run([...cmd, "Threads that have ended give their descriptors back", job], oneCarrier)).toEqual({
         stdout: "ok\n",
         stderr: "",
         exitCode: 0,

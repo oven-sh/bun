@@ -1637,11 +1637,12 @@ fn array_items(expr: &Expr) -> &[JSON::E::JsonValue] {
     }
 }
 
-/// The number of properties in the objects that are values of the object `info`. Its dependencies
-/// are among them.
-fn grandchildren(info: &JSON::E::JsonValue) -> usize {
-    let groups = info.as_object().map_or(&[][..], |info| info.properties());
-    (groups.iter())
+fn count_dependencies(info: &JSON::E::JsonValue) -> usize {
+    let rows = info.as_object().map_or(&[][..], |info| info.properties());
+    (rows.iter())
+        .filter(|row| {
+            (WORKSPACE_DEPENDENCY_GROUPS.iter()).any(|(name, _)| name.as_bytes() == row.key.slice())
+        })
         .filter_map(|group| group.value.as_object())
         .map(|group| group.properties().len())
         .sum()
@@ -2155,7 +2156,9 @@ pub(crate) fn parse_into_binary_lockfile(
     let pkg_infos = (pkg_rows.iter())
         .filter_map(|row| row.value.as_array())
         .flat_map(|info| info.items());
-    let listed: usize = workspace_infos.chain(pkg_infos).map(grandchildren).sum();
+    let listed: usize = (workspace_infos.chain(pkg_infos))
+        .map(count_dependencies)
+        .sum();
     (lockfile.buffers.dependencies).reserve_exact(listed + member_rows.len());
     (lockfile.packages).ensure_total_capacity(1 + member_rows.len() + pkg_rows.len())?;
 

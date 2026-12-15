@@ -287,6 +287,7 @@ const testPlatforms: Platform[] = [
             "aot/heap-limit",
             "aot/loops-inside-a-try-that-fill-the-memory",
             "cli/check/errors-in-a-file-that-runs-out-of-stack",
+            "js/bun/threads/compiled-heap",
           ]
         : []),
       "aot/the-build-under-test",

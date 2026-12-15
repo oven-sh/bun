@@ -153,9 +153,12 @@ impl ContentsScan<'_, '_> {
             ExprKind::Template { exprs } if exprs.is_empty() => {
                 self.look_at_text(expression, hir.id_at(hir.template_texts(exprs), 0));
             }
-            ExprKind::Template { .. } | ExprKind::Binary { op: BinOp::Add, .. } => {
+            ExprKind::Template { exprs } => {
+                let begins_with = hir.id_at(hir.template_texts(exprs), 0);
+                self.look_at_folder_of_template(begins_with);
                 self.look_at_folded_text(expression);
             }
+            ExprKind::Binary { op: BinOp::Add, .. } => self.look_at_folded_text(expression),
             ExprKind::New(_) => self.look_at_construction(expression),
             ExprKind::Assign { op, target, .. } => self.look_at_path_stored(op, target),
             ExprKind::Object(properties) => self.look_at_keys(properties),

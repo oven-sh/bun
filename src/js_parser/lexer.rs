@@ -1047,7 +1047,7 @@ impl<'a, 'log> Lexer<'a, 'log> {
             &result.contents[1..]
         };
 
-        if !is_identifier(identifier) {
+        if !is_identifier_name(identifier) {
             self.add_range_error(
                 Range {
                     loc: bun_ast::usize2loc(self.start),
@@ -3319,13 +3319,31 @@ impl<'a, 'log> Lexer<'a, 'log> {
 #[inline]
 pub fn is_identifier_start(codepoint: i32) -> bool {
     js_identifier::is_identifier_start(codepoint)
+        || (codepoint > 0x7F && bun_core::lexer::is_recent_identifier_start(codepoint))
 }
 #[inline]
 pub fn is_identifier_continue(codepoint: i32) -> bool {
     js_identifier::is_identifier_part(codepoint)
+        || (codepoint > 0x7F
+            && (bun_core::lexer::is_type_script_identifier_part(codepoint)
+                || bun_core::lexer::is_recent_identifier_part(codepoint)))
 }
 
 pub use bun_core::identifier::{is_identifier, is_identifier_utf16};
+
+fn is_identifier_name(text: &[u8]) -> bool {
+    let iter = CodepointIterator::init(text);
+    let mut cursor = strings::Cursor::default();
+    if !iter.next(&mut cursor) || !is_identifier_start(cursor.c) {
+        return false;
+    }
+    while iter.next(&mut cursor) {
+        if !is_identifier_continue(cursor.c) {
+            return false;
+        }
+    }
+    true
+}
 
 pub fn range_of_identifier(source: &Source, loc: Loc) -> Range {
     let contents = &source.contents;

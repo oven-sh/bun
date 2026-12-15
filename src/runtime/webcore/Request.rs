@@ -309,7 +309,7 @@ impl Request {
 
     pub(crate) fn calculate_estimated_byte_size(&self) {
         self.reported_estimated_size
-            .set(self.body_value().estimated_size() + self.size_of_url());
+            .set(self.body_value().estimated_size() + self.estimated_size_of_url());
     }
 }
 
@@ -541,7 +541,18 @@ impl Request {
         self.url.get().to_js(cx.global())
     }
 
-    pub(crate) fn size_of_url(&self) -> usize {
+    /// Without the host, which would have to be searched for among the headers.
+    fn estimated_size_of_url(&self) -> usize {
+        let url = self.url.get();
+        if url.length() > 0 {
+            return url.byte_slice().len();
+        }
+        AnyRequestContext::get_request(&self.request_context)
+            .map_or(0, |req| self.get_protocol().len() + req.url().len())
+    }
+
+    #[cfg(debug_assertions)]
+    fn size_of_url(&self) -> usize {
         let url = self.url.get();
         if url.length() > 0 {
             return url.byte_slice().len();
@@ -647,7 +658,8 @@ impl Request {
                     let protocol = self.get_protocol();
                     let url_bytelength = protocol.len() + host.len() + req_url.len();
 
-                    debug_assert!(self.size_of_url() == url_bytelength);
+                    #[cfg(debug_assertions)]
+                    assert_eq!(self.size_of_url(), url_bytelength);
 
                     if url_bytelength < 128 {
                         let mut buffer = [0u8; 128];
@@ -662,7 +674,15 @@ impl Request {
                             &buffer[..at]
                         };
 
-                        debug_assert!(self.size_of_url() == url.len());
+                        #[cfg(debug_assertions)]
+                        assert_eq!(self.size_of_url(), url.len());
+
+                        if is_canonical_host(host, self.flags.scheme.default_port())
+                            && is_canonical_target(&req_url)
+                        {
+                            self.url.set(BunString::clone_latin1(url));
+                            return;
+                        }
 
                         let href = bun_url::href_from_string(&StringView::from_bytes(url));
                         if !href.is_empty() {
@@ -709,10 +729,103 @@ impl Request {
                 }
             }
 
-            debug_assert!(self.size_of_url() == req_url.len());
+            #[cfg(debug_assertions)]
+            assert_eq!(self.size_of_url(), req_url.len());
             self.url.set(BunString::clone_utf8(&req_url));
         }
     }
+}
+
+/// Whether the URL parser is known to leave the host of an `http` or `https` URL as it is: names in lowercase letters and IPv4 addresses.
+fn is_canonical_host(host: &[u8], default_port: u16) -> bool {
+    let (name, port) = match strings::index_of_char(host, b':') {
+        Some(colon) => (&host[..colon as usize], Some(&host[colon as usize + 1..])),
+        None => (host, None),
+    };
+    let is_canonical_port = port.is_none_or(|port| {
+        let number = (port.iter().take(5)).fold(0, |number, &byte| {
+            number * 10 + u32::from(byte.wrapping_sub(b'0'))
+        });
+        matches!(port, [b'1'..=b'9', ..])
+            && port.len() <= 5
+            && port.iter().all(u8::is_ascii_digit)
+            && u16::try_from(number).is_ok_and(|number| number != default_port)
+    });
+    if !is_canonical_port {
+        return false;
+    }
+
+    let is_letter_or_digit = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+    let mut previous = b'.';
+    let mut start_of_last_label = 0;
+    for (at, &byte) in name.iter().enumerate() {
+        match byte {
+            b'.' | b'-' if is_letter_or_digit(previous) => {}
+            _ if is_letter_or_digit(byte) => {}
+            _ => return false,
+        }
+        if previous == b'.' {
+            start_of_last_label = at;
+        }
+        previous = byte;
+    }
+    if !is_letter_or_digit(previous) {
+        return false;
+    }
+    // A name whose last label begins with a digit may be a number that is written another way.
+    name[start_of_last_label].is_ascii_lowercase() || is_canonical_ipv4_address(name)
+}
+
+fn is_canonical_ipv4_address(name: &[u8]) -> bool {
+    let mut count = 0;
+    let is_canonical_part = |part: &[u8]| {
+        count += 1;
+        matches!(part, [b'0'..=b'9'] | [b'1'..=b'9', b'0'..=b'9'])
+            || matches!(part, [b'1', b'0'..=b'9', b'0'..=b'9'])
+            || matches!(
+                part,
+                [b'2', b'0'..=b'4', b'0'..=b'9'] | [b'2', b'5', b'0'..=b'5']
+            )
+    };
+    strings::split(name, b".").all(is_canonical_part) && count == 4
+}
+
+/// Whether the URL parser is known to leave `target`, which begins with a `/`, as it is.
+fn is_canonical_target(target: &[u8]) -> bool {
+    let mut previous = 0;
+    let mut is_query = false;
+    target.iter().all(|&byte| {
+        let is_kept = match byte {
+            b'a'..=b'z'
+            | b'A'..=b'Z'
+            | b'0'..=b'9'
+            | b'/'
+            | b'-'
+            | b'_'
+            | b'~'
+            | b'!'
+            | b'$'
+            | b'&'
+            | b'('
+            | b')'
+            | b'*'
+            | b'+'
+            | b','
+            | b';'
+            | b'='
+            | b':'
+            | b'@' => true,
+            b'.' => is_query || previous != b'/',
+            b'%' => is_query,
+            b'?' => {
+                is_query = true;
+                true
+            }
+            _ => false,
+        };
+        previous = byte;
+        is_kept
+    })
 }
 
 /// A Request or Response that nothing has tampered with is copied from its fields, not through its getters.

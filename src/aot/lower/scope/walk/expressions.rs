@@ -706,7 +706,15 @@ impl Walker<'_, '_> {
         let scope = bound.class_scope[name.class.idx()];
         let brand = match name.side {
             ClassSide::Static => ClassSlot::ClassObject,
-            ClassSide::Instance => ClassSlot::ClassToken,
+            ClassSide::Instance => {
+                let first = match name.members {
+                    PrivateMembers::Field(member) | PrivateMembers::AutoAccessor(member) => {
+                        class::find_first_of_more_private_names(hir, name.class, member)
+                    }
+                    PrivateMembers::Method(_) | PrivateMembers::Accessor { .. } => None,
+                };
+                first.map_or(ClassSlot::ClassToken, ClassSlot::TokenOfMorePrivateNames)
+            }
         };
         self.record_slot_use(function, scope, ScopeSlot::Class(brand));
         let (functions, field): ([Option<MemberId>; 2], Option<MemberId>) = match name.members {

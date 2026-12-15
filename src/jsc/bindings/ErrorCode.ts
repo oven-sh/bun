@@ -374,5 +374,6 @@ const errors: ErrorCodeMapping = [
   ["ERR_ZIP_UNSUPPORTED_FEATURE", Error],
   ["ERR_ZIP_INVALID_PASSWORD", Error],
   ["ERR_ZIP_MISSING_PASSWORD", Error],
+  ["ERR_REQUIRE_ASYNC_MODULE", TypeError],
 ];
 export default errors;

@@ -1,5 +1,7 @@
 #include "root.h"
 #include "BunBuiltinNames.h"
+#include "BunAOTCompile.h"
+#include <JavaScriptCore/AOTHost.h>
 #include <algorithm>
 #include <string_view>
 
@@ -47,7 +49,11 @@ BunBuiltinNames::BunBuiltinNames(JSC::VM& vm)
     : m_vm(vm)
 {
     for (size_t i = 0; i < count; ++i) {
+#if ENABLE(AOT)
+        m_publicNames[i] = JSC::AOT::identifierOfNameOfHost(vm, i, builtinNameStrings[i]);
+#else
         m_publicNames[i] = JSC::Identifier::fromString(vm, builtinNameStrings[i]);
+#endif
         m_privateNames[i] = JSC::Identifier::fromUid(*builtinPrivateNames[i]);
     }
     for (size_t i = 0; i < count; ++i)
@@ -57,3 +63,11 @@ BunBuiltinNames::BunBuiltinNames(JSC::VM& vm)
 BunBuiltinNames::~BunBuiltinNames() = default;
 
 } // namespace WebCore
+
+#if ENABLE(AOT)
+extern "C" void Bun__AOT__setNamesOfHost()
+{
+    static constexpr uint32_t fingerprint = JSC::AOT::fingerprintOfNames(WebCore::builtinNameStrings);
+    JSC::AOT::setNamesOfHost(WebCore::builtinNameStrings, fingerprint);
+}
+#endif

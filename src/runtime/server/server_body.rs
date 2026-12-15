@@ -156,7 +156,7 @@ pub(crate) mod BunInfo {
 
     /// `_transpiler` is an unused witness; expressions allocate from the
     /// global expr `Store` used by `Expr::init`.
-    pub(crate) fn generate<B>(_transpiler: B) -> Result<Expr, crate::Error> {
+    pub(crate) fn generate<B>(_transpiler: B) -> Expr {
         let info = BunInfo {
             bun_version: Global::package_json_version.as_bytes(),
             platform: generate_platform::for_os(),
@@ -184,14 +184,14 @@ pub(crate) mod BunInfo {
             prop(b"bun_version", str_expr(info.bun_version)),
             prop(b"platform", platform_expr),
         ]);
-        Ok(Expr::init(
+        Expr::init(
             E::Object {
                 properties: root_props,
                 is_single_line: false,
                 ..E::Object::default()
             },
             Loc::EMPTY,
-        ))
+        )
     }
 }
 
@@ -713,11 +713,11 @@ impl ServePlugins {
         let loaded = self.loaded.get_or_init(|| plugin).as_non_null();
 
         for route in html_bundle_routes {
-            bun_core::handle_oom(html_bundle::Route::on_plugins_resolved(route, Some(loaded)));
+            html_bundle::Route::on_plugins_resolved(route, Some(loaded));
         }
         if let Some(server) = dev_server {
             if let Some(dev) = server.dev_server_mut() {
-                bun_core::handle_oom(dev.on_plugins_resolved(loaded));
+                dev.on_plugins_resolved(loaded);
             }
         }
     }
@@ -738,11 +738,11 @@ impl ServePlugins {
         drop(promise); // Drop on JscStrong releases the slot.
 
         for route in html_bundle_routes {
-            bun_core::handle_oom(route.on_plugins_rejected());
+            route.on_plugins_rejected();
         }
         if let Some(server) = dev_server {
             if let Some(dev) = server.dev_server_mut() {
-                bun_core::handle_oom(dev.on_plugins_rejected());
+                dev.on_plugins_rejected();
             }
         }
 
@@ -866,7 +866,7 @@ fn copy_url_and_headers_of_mux_request(request_object: &Request, req: &uws::H3::
         .filter(|host| Request::is_valid_host_header(host))
         .map(|host| [request_object.get_protocol(), host].concat());
     let path = req.url();
-    if !path.is_empty() && path[0] == b'/' {
+    if path.first() == Some(&b'/') {
         if let Some(mut s) = prefix {
             s.extend_from_slice(path);
             // Same WHATWG pass as `Request::ensure_url` for HTTP/1.
@@ -1312,9 +1312,7 @@ impl<const SSL: bool> NewServer<SSL> {
             let base_ref = upgrader.resp.detach();
 
             // Snapshot the lazy url before detaching (mirrors to_async_without_abort_handler).
-            if request.ensure_url().is_err() {
-                request.url.set(BunString::EMPTY);
-            }
+            request.ensure_url();
 
             request.request_context.set(AnyRequestContext::NULL);
             upgrader.request_weakref.set(request::WeakRef::EMPTY);
@@ -1994,7 +1992,7 @@ impl<const SSL: bool> NewServer<SSL> {
         let transpiler = VirtualMachine::VirtualMachine::get().transpiler.get();
         let _ = bun_js_printer::print_json(
             &mut writer,
-            BunInfo::generate(transpiler).expect("unreachable"),
+            BunInfo::generate(transpiler),
             &source,
             bun_js_printer::PrintJsonOptions {
                 mangled_props: None,

@@ -163,7 +163,7 @@ fn parse(args: &[&ZStr]) -> Options {
     let parsed = match parsed {
         Ok(parsed) => parsed,
         Err(err) => {
-            let _ = diagnostic.report(Output::error_writer(), err);
+            diagnostic.report(Output::error_writer(), err);
             bun_core::note!("run 'bun check --help' for more information");
             Global::exit(1);
         }
@@ -346,7 +346,7 @@ fn show_progress(
         if draws && began.elapsed() >= initial_delay {
             let mut line = Vec::new();
             format::write_progress(&mut line, progress, style, tick);
-            let _ = Output::error_writer().write_all(&line);
+            Output::error_writer().write_all(&line);
             Output::flush();
             first_frame.set();
             tick += 1;
@@ -357,7 +357,7 @@ fn show_progress(
         std::thread::park_timeout(BETWEEN);
     }
     if tick > 0 {
-        let _ = Output::error_writer().write_all(format::ERASE_LINE);
+        Output::error_writer().write_all(format::ERASE_LINE);
         Output::flush();
     }
 }
@@ -785,7 +785,7 @@ fn script_kinds_by_extension(loaders: &bun_ast::LoaderHashTable) -> Vec<(Vec<u8>
 }
 
 fn loaders_of_the_runtime(args: &TransformOptions) -> bun_ast::LoaderHashTable {
-    loaders_from_transform_options(args.loaders.as_ref(), bun_ast::Target::Bun).unwrap_or_default()
+    loaders_from_transform_options(args.loaders.as_ref(), bun_ast::Target::Bun)
 }
 
 fn schema_extensions(loaders: &bun_ast::LoaderHashTable) -> Option<Vec<Vec<u8>>> {
@@ -1032,7 +1032,7 @@ fn pages_of(cwd: &[u8], page: &[u8]) -> Vec<Vec<u8>> {
     let mut pages = Vec::new();
     if !bun_core::strings::contains_any(page, b"*{") {
         pages.push(page.to_vec());
-    } else if let Ok(Ok(mut walker)) =
+    } else if let Ok(mut walker) =
         // `scanSync`'s defaults: files only.
         BunGlobWalker::init_with_cwd(
             page,
@@ -1128,7 +1128,7 @@ fn check_and_report(args: &TransformOptions, paths: &Paths, provided: Provided) 
     if !report.is_ok() {
         format::write_summary(&mut out, &report, &style);
     }
-    let _ = Output::error_writer().write_all(&out);
+    Output::error_writer().write_all(&out);
     Output::flush();
     report.is_ok()
 }

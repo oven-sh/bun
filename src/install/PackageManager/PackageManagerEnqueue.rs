@@ -3,6 +3,7 @@ use core::sync::atomic::Ordering;
 
 use crate::bun_fs::FileSystem;
 use bun_collections::DynamicBitSet;
+use bun_collections::zig_hash_map::MapEntry;
 use bun_core::{Output, UnwrapOrOom, fmt as bun_fmt};
 use bun_core::{StringOrTinyString, strings};
 use bun_paths::portable::from_portable_rooted;
@@ -59,16 +60,13 @@ fn bind_existing(
     dependency_id: DependencyID,
     package_id: PackageID,
     success_fn: SuccessFn,
-) -> crate::Result<Option<ResolvedPackageResult>> {
+) -> Option<ResolvedPackageResult> {
     success_fn(this, dependency_id, package_id);
-    Ok(Some(ResolvedPackageResult::default()))
+    Some(ResolvedPackageResult::default())
 }
 
 fn task_callback_list(this: &mut PackageManager, task_id: Task::Id) -> &mut TaskCallbackList {
-    this.task_queue
-        .get_or_put(task_id)
-        .expect("unreachable")
-        .value_ptr
+    this.task_queue.entry(task_id).or_default()
 }
 
 /// Makes a git, GitHub or tarball dependency wait for the task that fetches its package.
@@ -92,9 +90,10 @@ fn push_task_callback(
     task_id: Task::Id,
     callback: TaskCallbackContext,
 ) -> bool {
-    let entry = this.task_queue.get_or_put(task_id).expect("unreachable");
-    entry.value_ptr.push(callback);
-    !entry.found_existing
+    let entry = this.task_queue.entry(task_id);
+    let is_first = matches!(entry, MapEntry::Vacant(_));
+    entry.or_default().push(callback);
+    is_first
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -904,7 +903,7 @@ fn refetch_stale_manifest(
         return Ok(false);
     }
     let task_id = Task::Id::for_manifest(name);
-    let entry = this.network_dedupe_map.get_or_put(task_id)?.value_ptr;
+    let entry = this.network_dedupe_map.entry(task_id).or_default();
     match entry.manifest {
         ManifestOrigin::Registry => return Ok(false),
         ManifestOrigin::Refetching => return Ok(true),
@@ -1057,7 +1056,7 @@ fn followed_npm_alias(
         .first()
         .filter(|root| asked_by == AskedBy::PackageJson && root.contains(id))
     else {
-        let literal = lockfile.string_buf().append(known).unwrap_or_oom();
+        let literal = lockfile.string_buf().append(known);
         let sliced = literal.sliced(lockfile.buffers.string_bytes.as_slice());
         return dependency::parse_with_tag(
             name,
@@ -3236,7 +3235,7 @@ fn get_or_put_resolved_package_with_find_result(
     if should_update && !latest_for_target && !behavior.is_peer() {
         if let Some(id) = this.lockfile.patched_package_satisfying(name_hash, version) {
             this.kept_patched.push(id);
-            return bind_existing(this, dependency_id, id, success_fn);
+            return Ok(bind_existing(this, dependency_id, id, success_fn));
         }
     }
     let patched = if latest_for_target || behavior.is_peer() || !has_patched_versions(this) {
@@ -3282,7 +3281,7 @@ fn get_or_put_resolved_package_with_find_result(
                 meta.libc = find_result.package.libc;
             }
         }
-        return bind_existing(this, dependency_id, id, success_fn);
+        return Ok(bind_existing(this, dependency_id, id, success_fn));
     }
 
     // A damaged file in the cache is fetched again.
@@ -3316,7 +3315,7 @@ fn get_or_put_resolved_package_with_find_result(
             package
         } else {
             let log = this.log;
-            this.lockfile.extend_new_package(log, package.meta.id)?
+            this.lockfile.extend_new_package(log, package.meta.id)
         };
 
         let unplaced = is_row_unplaced(this, &package, behavior, dependency_id, inside_bundle);
@@ -3503,7 +3502,9 @@ fn get_or_put_resolved_package(
         latest_for_target,
     ) {
         // make sure verifyResolutions sees this resolution as a valid package id
-        Some(Settled::Package(id)) => return bind_existing(this, dependency_id, id, success_fn),
+        Some(Settled::Package(id)) => {
+            return Ok(bind_existing(this, dependency_id, id, success_fn));
+        }
         Some(Settled::Resolved | Settled::ProvidedLocally) => {
             return Ok(Some(ResolvedPackageResult::default()));
         }
@@ -3536,7 +3537,7 @@ fn get_or_put_resolved_package(
                     && this.network_task_has_failed(Task::Id::for_manifest(name_str))
                     && let Some(id) = root_workspace_package_id(&this.lockfile, name_hash)
                 {
-                    return bind_existing(this, dependency_id, id, success_fn);
+                    return Ok(bind_existing(this, dependency_id, id, success_fn));
                 }
                 return Ok(None); // manifest might still be downloading. This feels unreliable.
             };
@@ -3567,7 +3568,7 @@ fn get_or_put_resolved_package(
                         )
                     })
             {
-                return bind_existing(this, dependency_id, id, success_fn);
+                return Ok(bind_existing(this, dependency_id, id, success_fn));
             } else {
                 manifest.find_for_dependency(
                     version,
@@ -3616,7 +3617,7 @@ fn get_or_put_resolved_package(
                     if install_peer && behavior.is_peer() {
                         if let Some(id) = highest_peer_candidate(&this.lockfile, name_hash, version)
                         {
-                            return bind_existing(this, dependency_id, id, success_fn);
+                            return Ok(bind_existing(this, dependency_id, id, success_fn));
                         }
                     }
                     match err_type {
@@ -3649,7 +3650,7 @@ fn get_or_put_resolved_package(
                     if version.tag() == dependency::version::Tag::DistTag
                         && let Some(id) = root_workspace_package_id(&this.lockfile, name_hash)
                     {
-                        return bind_existing(this, dependency_id, id, success_fn);
+                        return Ok(bind_existing(this, dependency_id, id, success_fn));
                     }
 
                     // A mirror that lags behind its own dist-tags, or a registry that serves none.
@@ -3814,7 +3815,7 @@ fn get_or_put_resolved_package(
                 ) {
                     let workspace_id = root_workspace_package_id(&this.lockfile, name_hash)
                         .ok_or(crate::Error::MissingPackageJSON)?;
-                    return bind_existing(this, dependency_id, workspace_id, success_fn);
+                    return Ok(bind_existing(this, dependency_id, workspace_id, success_fn));
                 }
             }
             let folder = workspace_folder(
@@ -3861,7 +3862,7 @@ fn resolved_folder_package(
     match res {
         FolderResolutionValue::Err(err) => Err(err),
         FolderResolutionValue::PackageId(package_id) => {
-            bind_existing(this, dependency_id, package_id, success_fn)
+            Ok(bind_existing(this, dependency_id, package_id, success_fn))
         }
         FolderResolutionValue::NewPackageId(package_id) => {
             success_fn(this, dependency_id, package_id);

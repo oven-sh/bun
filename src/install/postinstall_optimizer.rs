@@ -42,14 +42,15 @@ static DEFAULT_IGNORE: LazyLock<[DefaultIgnore; 1]> = LazyLock::new(|| {
 });
 
 impl PostinstallOptimizer {
+    #[must_use]
     fn from_string_array_group(
         list: &mut List,
         expr: &js_ast::Expr,
         value: PostinstallOptimizer,
-    ) -> Result<bool, bun_alloc::AllocError> {
+    ) -> bool {
         // `as_array` returns `None` for `[]`, but an empty list still replaces the built-in list.
         let Some(mut array) = expr.as_array() else {
-            return Ok(expr.is_array());
+            return expr.is_array();
         };
 
         while let Some(entry) = array.next() {
@@ -63,31 +64,27 @@ impl PostinstallOptimizer {
                 continue;
             }
             list.dynamic
-                .put(semver::string::Builder::string_hash(str), value)?;
+                .put(semver::string::Builder::string_hash(str), value);
         }
 
-        Ok(true)
+        true
     }
 
-    pub(crate) fn from_package_json(
-        list: &mut List,
-        expr: &js_ast::Expr,
-    ) -> Result<(), bun_alloc::AllocError> {
+    pub(crate) fn from_package_json(list: &mut List, expr: &js_ast::Expr) {
         if let Some(native_deps_expr) = expr.get(b"nativeDependencies") {
             list.disable_default_native_binlinks = Self::from_string_array_group(
                 list,
                 &native_deps_expr,
                 PostinstallOptimizer::NativeBinlink,
-            )?;
+            );
         }
         if let Some(ignored_scripts_expr) = expr.get(b"ignoreScripts") {
             list.disable_default_ignore = Self::from_string_array_group(
                 list,
                 &ignored_scripts_expr,
                 PostinstallOptimizer::Ignore,
-            )?;
+            );
         }
-        Ok(())
     }
 
     pub(crate) fn get_native_binlink_replacement_package_id(
@@ -155,11 +152,11 @@ impl List {
     /// project whose package.json is `root`.
     pub fn is_native_dependency(root: &js_ast::Expr, name: &[u8]) -> bool {
         let mut list = List::default();
-        PostinstallOptimizer::from_package_json(&mut list, root).is_ok()
-            && list.get(&PkgInfo {
-                name_hash: semver::string::Builder::string_hash(name),
-                ..Default::default()
-            }) == Some(PostinstallOptimizer::NativeBinlink)
+        PostinstallOptimizer::from_package_json(&mut list, root);
+        list.get(&PkgInfo {
+            name_hash: semver::string::Builder::string_hash(name),
+            ..Default::default()
+        }) == Some(PostinstallOptimizer::NativeBinlink)
     }
 
     pub(crate) fn is_native_binlink_enabled(&self) -> bool {

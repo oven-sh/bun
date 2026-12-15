@@ -32,14 +32,14 @@ impl JavaScript {
         source: &'a bun_ast::Source<'a>,
         host: &mut dyn js_parser::Host,
         cache: Option<&mut dyn js_parser::TranspilerCache>,
-    ) -> Result<Option<js_parser::Result<'a>>, crate::Error> {
+    ) -> Option<js_parser::Result<'a>> {
         let temp_log = bun_ast::Log::init();
         temp_log.level.set(log.level.get());
         let parser = match js_parser::Parser::init(opts, &temp_log, source, defines, bump) {
             Ok(p) => p,
             Err(_) => {
                 temp_log.append_to(log);
-                return Ok(None);
+                return None;
             }
         };
 
@@ -58,12 +58,12 @@ impl JavaScript {
                     log.add_range_error(Some(source), bun_ast::Range::None, err.name().as_bytes());
                 }
                 temp_log.append_to(log);
-                return Ok(None);
+                return None;
             }
         };
 
         temp_log.append_to(log);
-        Ok(Some(result))
+        Some(result)
     }
 
     pub fn scan<'a>(

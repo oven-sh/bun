@@ -37,8 +37,6 @@ use bun_resolver::DirInfoRef;
 use bun_resolver::fs as Fs;
 use bun_resolver::fs::FileSystem;
 
-type CoreError = crate::Error;
-
 use bun_collections::index_sort;
 use bun_ptr::Interned;
 
@@ -75,15 +73,15 @@ pub struct Router {
 }
 
 impl Router {
-    pub fn init(config: RouteConfig) -> Result<Router, CoreError> {
-        Ok(Router {
+    pub fn init(config: RouteConfig) -> Router {
+        Router {
             routes: Routes {
                 static_: StringHashMap::new(),
                 ..Routes::default()
             },
             loaded_routes: false,
             config,
-        })
+        }
     }
 
     pub fn get_entry_points(&self) -> &[&'static [u8]] {
@@ -102,14 +100,13 @@ impl Router {
         root_dir_info: &DirInfo,
         resolver: &mut R,
         base_dir: &[u8],
-    ) -> Result<(), CoreError> {
+    ) {
         if self.loaded_routes {
-            return Ok(());
+            return;
         }
         self.routes =
             RouteLoader::load_all(self.config.clone(), log, resolver, root_dir_info, base_dir);
         self.loaded_routes = true;
-        Ok(())
     }
 }
 
@@ -123,11 +120,10 @@ struct RouteIndexList {
 }
 
 impl RouteIndexList {
-    pub(crate) fn set_capacity(&mut self, cap: usize) -> Result<(), CoreError> {
+    pub(crate) fn set_capacity(&mut self, cap: usize) {
         self.route.reserve_exact(cap);
         self.name.reserve_exact(cap);
         self.filepath.reserve_exact(cap);
-        Ok(())
     }
     fn push(&mut self, route: Route) {
         self.route.push(route);
@@ -195,16 +191,16 @@ impl Routes {
 
         // Normalize trailing slash
         // "/foo/bar/index/" => "/foo/bar/index"
-        if !path.is_empty() && path[path.len() - 1] == b'/' {
-            path = &path[0..path.len() - 1];
+        if let [rest @ .., b'/'] = path {
+            path = rest;
             redirect = true;
         }
 
         // Normal case: "/foo/bar/index" => "/foo/bar"
         // Pathological: "/foo/bar/index/index/index/index/index/index" => "/foo/bar"
         // Extremely pathological: "/index/index/index/index/index/index/index" => "index"
-        while path.ends_with(b"/index") {
-            path = &path[0..path.len() - b"/index".len()];
+        while let Some(rest) = path.strip_suffix(b"/index") {
+            path = rest;
             redirect = true;
         }
 
@@ -214,8 +210,8 @@ impl Routes {
         }
 
         // one final time, trim trailing slash
-        while !path.is_empty() && path[path.len() - 1] == b'/' {
-            path = &path[0..path.len() - 1];
+        while let [rest @ .., b'/'] = path {
+            path = rest;
             redirect = true;
         }
 
@@ -413,9 +409,7 @@ impl<'a> RouteLoader<'a> {
         index_sort::sort_slice_unstable_by(&mut this.all_routes, sorter::sort_by_name_cmp);
 
         let mut route_list = RouteIndexList::default();
-        route_list
-            .set_capacity(this.all_routes.len())
-            .expect("unreachable");
+        route_list.set_capacity(this.all_routes.len());
 
         let mut dynamic_start: Option<usize> = None;
         let mut index_id: Option<usize> = None;
@@ -658,8 +652,8 @@ impl Route {
 
         name = &name[routes_dirname_len as usize..];
 
-        if name.ends_with(b"/index") {
-            name = &name[0..name.len() - 6];
+        if let Some(rest) = name.strip_suffix(b"/index") {
+            name = rest;
         }
 
         name = strings::trim_right(name, b"/");

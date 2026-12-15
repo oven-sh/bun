@@ -76,10 +76,10 @@ impl PatchCommitResult {
         &self,
         manager: &mut PackageManager,
         package_json: &mut bun_ast::Expr,
-    ) -> Result<(), bun_alloc::AllocError> {
+    ) {
         if self.removes_patch {
             remove_entry(package_json, b"patchedDependencies", &self.patch_key);
-            return Ok(());
+            return;
         }
         edit_patched_dependencies(manager, package_json, &self.patch_key, &self.patchfile_path)
     }
@@ -443,7 +443,7 @@ fn folder_lookup_error(
 pub fn do_patch_commit(
     manager: &mut PackageManager,
     log_level: LogLevel,
-) -> Result<Option<PatchCommitResult>, crate::Error> {
+) -> Option<PatchCommitResult> {
     let cwd = FileSystem::get().top_level_dir();
     let migrate = Some(ManifestSource::Cache);
     let load_result = manager.load_lockfile_from_dir(Fd::cwd(), cwd, manager.log, migrate);
@@ -534,12 +534,12 @@ pub fn do_patch_commit(
                 Global::exit(0);
             }
             manager.pending_patch_commit.stale_folder = copy_at_link_position(linker, new_folder);
-            return Ok(Some(PatchCommitResult {
+            return Some(PatchCommitResult {
                 patch_key: patch_key.into_boxed_slice(),
                 patchfile_path,
                 not_in_workspace_root: target.not_in_workspace_root,
                 removes_patch: true,
-            }));
+            });
         }
         bun_core::pretty!(
             "\n<r>No changes detected, comparing <red>{}<r> to <green>{}<r>\n",
@@ -566,7 +566,7 @@ pub fn do_patch_commit(
         if !manager.options.dry_run && has_trusted_scripts(manager, &pkg, &name, &new_folder) {
             manager.pending_patch_commit.stale_folder = Some(new_folder);
         }
-        return Ok(None);
+        return None;
     }
 
     // A "Binary files ... differ" line does not contain the change itself, so an install would skip
@@ -655,12 +655,12 @@ pub fn do_patch_commit(
         stale_folder: copy_at_link_position(linker, new_folder),
     };
 
-    Ok(Some(PatchCommitResult {
+    Some(PatchCommitResult {
         patch_key: patch_key.into_boxed_slice(),
         patchfile_path,
         not_in_workspace_root: target.not_in_workspace_root,
         removes_patch: false,
-    }))
+    })
 }
 
 /// Returns `folder` if it is a copy that `bun patch` made where the isolated linker puts a symlink.
@@ -771,15 +771,8 @@ fn diff_against_cache(old_folder: &[u8], new_folder: &[u8]) -> Option<Vec<u8>> {
     };
 
     match bun_patch::diff_post_process(&mut spawn_result, &paths[0], &paths[1]) {
-        Err(e) => {
-            bun_core::pretty_error!(
-                "<r><red>error<r>: failed to create the diff: {}<r>\n",
-                e.name(),
-            );
-            None
-        }
-        Ok(Ok(stdout)) => Some(stdout),
-        Ok(Err(mut stderr)) => {
+        Ok(stdout) => Some(stdout),
+        Err(mut stderr) => {
             if stderr.len() > 256 {
                 let more = stderr.len() - 256;
                 stderr.truncate(256);
@@ -1138,7 +1131,7 @@ fn apply_patch_if_not_cached(
     if sys::directory_exists_at(apply.cache_dir, patched_entry).unwrap_or(false) {
         return Ok(());
     }
-    handle_oom(task.apply());
+    task.apply();
     let log_level = manager.options.log_level;
     task.run_from_main_thread(manager, log_level)?;
     if task.callback.apply_mut().logger.has_errors() {
@@ -1525,7 +1518,7 @@ fn copy_cache_entry(
     let dest_subpath = OSPath::from_parts(&[to]);
     let src_path = OSPath::from_parts(&[cache_path, cache_dir_subpath]);
 
-    FileCopier::init(cached_package_folder.fd, src_path, dest_subpath, &[])?.copy()?;
+    FileCopier::init(cached_package_folder.fd, src_path, dest_subpath, &[]).copy()?;
     Ok(())
 }
 
@@ -1751,7 +1744,7 @@ fn pkg_info_for_name_and_version(
     // The package may be hoisted, so this takes the first dependent whose node_modules has it.
     let mut iterator = NodeModulesIterator::init(lockfile);
     let ((dep_id, pkg_id), node_modules) = loop {
-        let Some(node_modules) = iterator.next(None) else {
+        let Some(node_modules) = iterator.next() else {
             bun_core::pretty_error!(
                 "<r><red>error<r>: could not find the folder for <b>{}<r> in node_modules<r>\n<r>",
                 bun_fmt::for_terminal(bstr::BStr::new(pkg_maybe_version_to_patch)),

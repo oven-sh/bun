@@ -1480,8 +1480,7 @@ pub(crate) mod serialize {
 }
 
 pub(crate) fn should_unwrap_is(selectors: &[parser::Selector]) -> bool {
-    if selectors.len() == 1 {
-        let first = &selectors[0];
+    if let [first] = selectors {
         if !has_type_selector(first) && is_simple(first) {
             return true;
         }

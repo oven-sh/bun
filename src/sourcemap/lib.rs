@@ -686,15 +686,12 @@ impl SourceMapPieces {
         SourceMapPieces::default()
     }
 
-    pub fn finalize(
-        &mut self,
-        shifts_: &[SourceMapShifts],
-    ) -> Result<Box<[u8]>, bun_alloc::AllocError> {
+    pub fn finalize(&mut self, shifts_: &[SourceMapShifts]) -> Box<[u8]> {
         // Nothing to splice: avoid re-joining (and re-allocating) the entire
         // source-map JSON when there are no mappings or suffix to merge in.
         if self.mappings.is_empty() && self.suffix.is_empty() {
             debug_assert!(self.prefix.first() == Some(&b'{')); // invalid json
-            return Ok(core::mem::take(&mut self.prefix).into_boxed_slice());
+            return core::mem::take(&mut self.prefix).into_boxed_slice();
         }
 
         let mut shifts = shifts_;
@@ -777,9 +774,9 @@ impl SourceMapPieces {
 
         j.push_static(&mappings[start_of_run..]);
 
-        let str = j.done_with_end(&self.suffix)?;
+        let str = j.done_with_end(&self.suffix);
         debug_assert!(str[0] == b'{'); // invalid json
-        Ok(str)
+        str
     }
 }
 
@@ -960,7 +957,7 @@ pub(crate) fn parse_json(source: &[u8], hint: ParseUrlResultHint) -> crate::Resu
                             names_list.push(bun_semver::String::init_append_if_needed(
                                 &mut names_buffer,
                                 str,
-                            )?);
+                            ));
                         }
 
                         map_data.mappings.names = names_list.into_boxed_slice();
@@ -1033,7 +1030,7 @@ pub fn append_source_map_chunk<'a>(
     prev_end_state_: SourceMapState,
     start_state_: SourceMapState,
     source_map_: &'a [u8],
-) -> crate::Result<()> {
+) {
     let mut prev_end_state = prev_end_state_;
     let mut start_state = start_state_;
     // Handle line breaks in between this mapping and the previous one
@@ -1041,7 +1038,7 @@ pub fn append_source_map_chunk<'a>(
         j.push_owned(bun_core::strings::repeating_alloc(
             usize::try_from(start_state.generated_line).expect("int cast"),
             b';',
-        )?);
+        ));
         prev_end_state.generated_column = 0;
     }
 
@@ -1086,7 +1083,6 @@ pub fn append_source_map_chunk<'a>(
 
     // Then append everything after that without modification.
     j.push_static(source_map);
-    Ok(())
 }
 
 /// Always returns UTF-8.

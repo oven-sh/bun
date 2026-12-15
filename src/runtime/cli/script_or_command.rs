@@ -4,7 +4,7 @@
 //! A `package.json` that names the script and can't be parsed stops `bun lint` and `bun fmt`, which can write files.
 
 use bun_core::strings::without_trailing_slash;
-use bun_core::{Global, UnwrapOrOom, env_var};
+use bun_core::{Global, env_var};
 
 use super::check_command::working_directory;
 use super::command::Tag;
@@ -576,7 +576,7 @@ pub(crate) fn note_package_script(env: &mut bun_dotenv::Loader, name: &[u8], dir
         note(command, dir);
     }
     if !running.is_empty() {
-        env.map.put(key, &running).unwrap_or_oom();
+        env.map.put(key, &running);
     }
 }
 
@@ -599,7 +599,7 @@ pub(crate) fn with_package_script<R>(
     note_package_script(env, name, dir);
     let result = with(env);
     match before {
-        Some(before) => env.map.put(key, &before).unwrap_or_oom(),
+        Some(before) => env.map.put(key, &before),
         None => env.map.remove(key),
     }
     result

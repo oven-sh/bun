@@ -6,7 +6,7 @@ import { isASAN, isDebug, tempDir } from "harness";
 import { mkdirSync, readFileSync, symlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { endChildren, spawn } from "../children";
-import { command, env, lint } from "./lint";
+import { command, env, lint } from "./lint-helpers";
 import { configurations } from "./oracle/plugins/oxlint/compare-options";
 import whatOxlintReports from "./oracle/plugins/oxlint/expected.json";
 import { directoryOf, filesOf, cases as fixCases, flagSets } from "./oracle/plugins/oxlint/fixes";

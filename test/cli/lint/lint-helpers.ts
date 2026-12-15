@@ -1,4 +1,5 @@
-// What lint.test.ts and lint-oxlintrc.test.ts share.
+// What lint.test.ts and lint-oxlintrc.test.ts share. Its name is not lint.ts, because `bun lint` in this directory would
+// run a file of that name and not the linter.
 import { bunEnv, bunExe, normalizeBunSnapshot, tempDir } from "harness";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";

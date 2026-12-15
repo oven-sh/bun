@@ -37,7 +37,7 @@ import {
 } from "node:fs";
 import { basename, dirname, join, parse, posix, sep, win32 } from "node:path";
 import { endChildren, spawn } from "../children";
-import { command, env, lint, type Options } from "./lint";
+import { command, env, lint, type Options } from "./lint-helpers";
 
 afterAll(endChildren);
 

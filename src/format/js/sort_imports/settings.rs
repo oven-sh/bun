@@ -1,5 +1,6 @@
 //! The options as they appear in a configuration file.
 
+use super::generator::AttributesKeyword;
 use super::ianvs::{self, Matcher};
 use super::organize::{self, TypeOrder};
 use super::trivago::{self, ByLength, Exclude, Group};
@@ -200,9 +201,9 @@ impl Settings {
             },
             side_effects: self.boolean(b"importOrderSideEffects", true)?,
             attributes_keyword: match self.get(b"importOrderImportAttributesKeyword") {
-                None | Some(b"with") => b"with",
-                Some(b"assert") => b"assert",
-                Some(b"with-legacy") => b"with-legacy",
+                None | Some(b"with") => AttributesKeyword::With,
+                Some(b"assert") => AttributesKeyword::Assert,
+                Some(b"with-legacy") => AttributesKeyword::WithLegacy,
                 Some(value) => return Err(invalid(b"importOrderImportAttributesKeyword", value)),
             },
             exclude: (self

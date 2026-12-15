@@ -272,25 +272,14 @@ impl<'a, const PATH_STYLE: IteratorPathStyle> Iterator<'a, PATH_STYLE> {
         self.tree_id = 0;
     }
 
-    // `Option<&mut DynamicBitSet>` is accepted unconditionally; callers with PkgPath must pass None.
-    pub fn next(
-        &mut self,
-        completed_trees: Option<&mut DynamicBitSet>,
-    ) -> Option<IteratorNext<'_>> {
+    pub fn next(&mut self) -> Option<IteratorNext<'_>> {
         let trees = self.trees;
 
         if (self.tree_id as usize) >= trees.len() {
             return None;
         }
 
-        let mut completed_trees = completed_trees;
-
         while trees[self.tree_id as usize].dependencies.len == 0 {
-            if PATH_STYLE == IteratorPathStyle::NodeModules {
-                if let Some(ct) = completed_trees.as_deref_mut() {
-                    ct.set(self.tree_id as usize);
-                }
-            }
             self.tree_id += 1;
             if (self.tree_id as usize) >= trees.len() {
                 return None;

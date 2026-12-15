@@ -366,17 +366,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             //  delete module.exports = {};
                             //  module.exports()
                             if used_as == UsedAs::AssignTarget
-                                && matches!(p.stmt_expr_value, js_ast::ExprData::EBinary(_))
-                                && p.stmt_expr_value
-                                    .e_binary()
-                                    .expect("infallible: variant checked")
-                                    .op
-                                    == js_ast::OpCode::BinAssign
+                                && let js_ast::ExprData::EBinary(stmt_bin) = p.stmt_expr_value
+                                && stmt_bin.op == js_ast::OpCode::BinAssign
                             {
-                                let stmt_bin = p
-                                    .stmt_expr_value
-                                    .e_binary()
-                                    .expect("infallible: variant checked");
                                 let deopt =
                                     // if it's not top-level, don't do this
                                     !p.is_in_module_scope()
@@ -389,23 +381,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                     || p.commonjs_named_exports.count() > 0
                                     // anything which is not module.exports = {} is a de-opt.
                                     || !matches!(stmt_bin.right.data, js_ast::ExprData::EObject(_))
-                                    || !matches!(stmt_bin.left.data, js_ast::ExprData::EDot(_))
-                                    || stmt_bin.left.data.e_dot().expect("infallible: variant checked").name != b"exports"
-                                    || !matches!(
-                                        stmt_bin.left.data.e_dot().expect("infallible: variant checked").target.data,
-                                        js_ast::ExprData::EIdentifier(_)
-                                    )
-                                    || !stmt_bin
-                                        .left
-                                        .data
-                                        .e_dot()
-                                        .unwrap()
-                                        .target
-                                        .data
-                                        .e_identifier()
-                                        .unwrap()
-                                        .ref_
-                                        .eql(p.module_ref);
+                                    || !stmt_bin.left.data.e_dot().is_some_and(|dot| {
+                                        dot.name == b"exports"
+                                            && dot.target.data.e_identifier().is_some_and(|id| id.ref_.eql(p.module_ref))
+                                    });
                                 if deopt {
                                     p.deoptimize_common_js_named_exports();
                                     return None;
@@ -420,8 +399,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 for prop in props {
                                     // if it's not a trivial object literal, de-opt
                                     if prop.kind != G::PropertyKind::Normal
-                                        || prop.key.is_none()
-                                        || !matches!(prop.key.expect("infallible: prop has key").data, js_ast::ExprData::EString(_))
+                                        || !prop.key.is_some_and(|key| matches!(key.data, js_ast::ExprData::EString(_)))
                                         || prop.flags.contains(Flags::Property::IsMethod)
                                         || prop.flags.contains(Flags::Property::IsComputed)
                                         || prop.flags.contains(Flags::Property::IsSpread)

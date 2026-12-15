@@ -358,7 +358,11 @@ impl BuildCommand {
         this_transpiler.options.deprecated_namespace_object_setters =
             ctx.bundler_options.deprecated_namespace_object_setters;
         this_transpiler.options.ignore_dce_annotations = ctx.bundler_options.ignore_dce_annotations;
-        this_transpiler.options.preserve_symlinks = ctx.args.preserve_symlinks == Some(true);
+        // In `BUN_OPTIONS`, the flag is for the runtime.
+        this_transpiler.options.preserve_symlinks = ctx.args.preserve_symlinks == Some(true)
+            && (bun_core::argv().iter())
+                .skip(1 + bun_core::bun_options_argc())
+                .any(|arg| arg == b"--preserve-symlinks");
 
         this_transpiler.options.banner =
             std::borrow::Cow::Owned(ctx.bundler_options.banner.clone().into_vec());

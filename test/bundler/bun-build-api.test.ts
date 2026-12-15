@@ -118,6 +118,9 @@ describe("Bun.build", () => {
         bundles.push(await (await Bun.build({ entrypoints: [entry], preserveSymlinks })).outputs[0].text());
       }
       expect(bundles.map(code => code.match(/beside the (\w+)/)?.[1])).toEqual(["link", "link", "target", "link"]);
+
+      const forRuntime = { BUN_OPTIONS: "--preserve-symlinks", NODE_PRESERVE_SYMLINKS: "1" };
+      expect((await bunRun(["build", entry], forRuntime)).stdout).toContain("beside the target");
     },
   );
 

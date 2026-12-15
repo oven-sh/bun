@@ -709,13 +709,8 @@ function newAbortedRegistry(): typeof lazyAbortedRegistry {
     if (signal) signal.removeEventListener("abort", listener);
   });
 }
-function abortedRegistry() {
-  return USES_THREADS
-    ? require("internal/threads").ofThread(newAbortedRegistry)
-    : (lazyAbortedRegistry ??= newAbortedRegistry());
-}
 function onAbortedCallback(promise: Promise<void>) {
-  abortedRegistry().unregister(promise);
+  lazyAbortedRegistry.unregister(promise);
 
   $resolvePromiseWithFirstResolvingFunctionCallCheck(promise, undefined);
 }
@@ -725,7 +720,7 @@ function onAbortedCallback(promise: Promise<void>) {
 function createAbortedListener(promise: Promise<void>) {
   if (USES_THREADS) {
     // The listener can outlive its thread, which drops the registry.
-    const registry = abortedRegistry();
+    const registry = require("internal/threads").ofThread(newAbortedRegistry);
     const listener = () => {
       registry.unregister(promise);
       $resolvePromiseWithFirstResolvingFunctionCallCheck(promise, undefined);
@@ -751,13 +746,16 @@ function aborted(signal: AbortSignal, resource: object) {
   }
 
   const promise = $newPromise<void>();
+  const registry = USES_THREADS
+    ? require("internal/threads").ofThread(newAbortedRegistry)
+    : (lazyAbortedRegistry ??= newAbortedRegistry());
   const listener = createAbortedListener(promise);
   signal.addEventListener("abort", listener, resistStopPropagation({ __proto__: null, once: true }));
 
   // When the resource is garbage collected, clear the listener from the
   // AbortSignal so we do not cause the AbortSignal itself to leak (AbortSignal
   // keeps alive until it is signaled).
-  abortedRegistry().register(
+  registry.register(
     resource,
     {
       ref: new WeakRef(signal),

@@ -291,13 +291,17 @@ const observerCounts = new Map<string, number>();
 const kObservers = new Set<NodeEntryObserver>();
 
 // An observer is told of the entries of its own thread.
-function newObservers() {
-  return { counts: new Map<string, number>(), all: new Set<NodeEntryObserver>() };
-}
+const newObservers = USES_THREADS
+  ? function newObservers() {
+      return { counts: new Map<string, number>(), all: new Set<NodeEntryObserver>() };
+    }
+  : (undefined as never);
 
-function observersOfThread() {
-  return require("internal/threads").ofThread(newObservers);
-}
+const observersOfThread = USES_THREADS
+  ? function observersOfThread() {
+      return require("internal/threads").ofThread(newObservers);
+    }
+  : (undefined as never);
 
 /** Entry types routed through this JS-side registry instead of the native observer. */
 const kNodeEntryTypes = new Set(["net", "dns", "http", "http2", "function", "quic"]);

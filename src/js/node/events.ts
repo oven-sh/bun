@@ -349,21 +349,25 @@ const emitWithRejectionCapture = function emit(type, ...args) {
 
 EventEmitterPrototype.emit = emitWithoutRejectionCapture;
 
-function keepsKeys(emitter) {
-  return emitter[kShapeMode];
-}
+const keepsKeys = USES_THREADS
+  ? function keepsKeys(emitter) {
+      return emitter[kShapeMode];
+    }
+  : (undefined as never);
 
-function addListenerAmongThreads(target, type, fn, prepend): void {
-  const { add } = require("internal/shared_events");
-  let handlers = add(target, type, fn, prepend, false);
-  if (handlers === false) {
-    target.emit("newListener", type, fn.listener ?? fn);
-    handlers = add(target, type, fn, prepend, true);
-  }
-  if (!handlers) return;
-  const m = _getMaxListeners(target);
-  if (m > 0 && handlers.length > m && !handlers.warned) overflowWarning(target, type, handlers);
-}
+const addListenerAmongThreads = USES_THREADS
+  ? function addListenerAmongThreads(target, type, fn, prepend): void {
+      const { add } = require("internal/shared_events");
+      let handlers = add(target, type, fn, prepend, false);
+      if (handlers === false) {
+        target.emit("newListener", type, fn.listener ?? fn);
+        handlers = add(target, type, fn, prepend, true);
+      }
+      if (!handlers) return;
+      const m = _getMaxListeners(target);
+      if (m > 0 && handlers.length > m && !handlers.warned) overflowWarning(target, type, handlers);
+    }
+  : (undefined as never);
 
 function _addListener(target, type, fn, prepend) {
   checkListener(fn);

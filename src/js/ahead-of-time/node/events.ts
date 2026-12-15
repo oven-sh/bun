@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/events.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 671dff2dce8ab62341cfd9d70f9c79ba48f7e56177a7275e54f35731679bf940.
+// Written against that file with the SHA-256 1dcdaafd3c84245e7dbb9840ca7ef175e41924fba90c83dffc18eedec3e5e40d.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Reimplementation of https://nodejs.org/api/events.html
@@ -570,25 +570,29 @@ function storeEmitWithRejectionCapture(emitter: $Node.EventEmitter) {
   }
 }
 
-function keepsKeys(emitter: $Node.EventEmitter) {
-  return emitter[kShapeMode];
-}
+const keepsKeys = USES_THREADS
+  ? function keepsKeys(emitter: $Node.EventEmitter) {
+      return emitter[kShapeMode];
+    }
+  : (undefined as never);
 
-function addListenerAmongThreads(
-  target: $Node.EventEmitter,
-  type: $Node.EventName,
-  fn: $Node.Listener,
-  prepend: boolean,
-): void {
-  let handlers = addUnderLock(target, type, fn, prepend, false);
-  if (handlers === false) {
-    target.emit("newListener", type, fn.listener ?? fn);
-    handlers = addUnderLock(target, type, fn, prepend, true);
-  }
-  if (!handlers) return;
-  const m = _getMaxListeners(target);
-  if (m > 0 && handlers.length > m && !handlers.warned) overflowWarning(target, type, handlers);
-}
+const addListenerAmongThreads = USES_THREADS
+  ? function addListenerAmongThreads(
+      target: $Node.EventEmitter,
+      type: $Node.EventName,
+      fn: $Node.Listener,
+      prepend: boolean,
+    ): void {
+      let handlers = addUnderLock(target, type, fn, prepend, false);
+      if (handlers === false) {
+        target.emit("newListener", type, fn.listener ?? fn);
+        handlers = addUnderLock(target, type, fn, prepend, true);
+      }
+      if (!handlers) return;
+      const m = _getMaxListeners(target);
+      if (m > 0 && handlers.length > m && !handlers.warned) overflowWarning(target, type, handlers);
+    }
+  : (undefined as never);
 
 function _addListener(target: $Node.EventEmitter, type: $Node.EventName, fn: $Node.Listener, prepend: boolean) {
   checkListener(fn);

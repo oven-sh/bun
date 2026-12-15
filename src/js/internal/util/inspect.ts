@@ -1097,10 +1097,12 @@ function initializeWellKnownPrototypes() {
 }
 
 let hasAllWellKnownPrototypes = false;
-function initializeWellKnownPrototypesOnce() {
-  if (!wellKnownPrototypes) initializeWellKnownPrototypes();
-  hasAllWellKnownPrototypes = true;
-}
+const initializeWellKnownPrototypesOnce = USES_THREADS
+  ? function initializeWellKnownPrototypesOnce() {
+      if (!wellKnownPrototypes) initializeWellKnownPrototypes();
+      hasAllWellKnownPrototypes = true;
+    }
+  : (undefined as never);
 
 function getConstructorName(obj, ctx: Context, recurseTimes: number, protoProps?: string[]): string | null {
   let firstProto;

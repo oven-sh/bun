@@ -680,6 +680,7 @@ Every flag that makes sense as a default is also a key, in camelCase: `--max-war
 | `fixType`                       | array                                 | `--fix-type`                                        |
 | `config`                        | path                                  | `-c`, `--config`                                    |
 | `configLookup`                  | boolean                               | `--no-config-lookup`                                |
+| `flavor`                        | `"eslint"`, `"oxlint"`                | `--flavor`                                          |
 | `disableNestedConfig`           | boolean                               | `--disable-nested-config`                           |
 | `allowUnsupported`              | boolean                               | `--allow-unsupported`                               |
 | `nativePluginRules`             | boolean, or an array of plugin names  | `--native-plugin-rules`, `--no-native-plugin-rules` |
@@ -697,6 +698,8 @@ Every flag that makes sense as a default is also a key, in camelCase: `--max-war
 `bun lint --help --all` says what each flag does.
 
 `[lint]` also applies next to an `eslint.config.js` or an `.oxlintrc.json`. There, a key overrides the config file the way its flag does.
+
+`flavor = "eslint"` makes Bun skip oxlint's config files, and `flavor = "oxlint"` makes Bun skip ESLint's, including the ones in directories above the project.
 
 ## Formatter
 

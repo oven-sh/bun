@@ -109,6 +109,8 @@ impl<'a> ImportScanner<'a> {
                     //     should omit unused imports.
                     //
                     let mut did_remove_star_loc = false;
+                    // Without its binding, `import defer` or `import source` would evaluate the module.
+                    let has_phase = record.phase != js_ast::ImportPhase::Evaluation;
                     let keep_unused_imports = !p.options.features.trim_unused_imports;
                     // Without trimming (JavaScript), exports deleted on request
                     // (`replace_exports`) still take the imports that only they used: a binding
@@ -142,7 +144,7 @@ impl<'a> ImportScanner<'a> {
                             }
 
                             // Remove the symbol if it's never used outside a dead code region
-                            if removable!(default_name.ref_) {
+                            if removable!(default_name.ref_) && !has_phase {
                                 st.default_name = None;
                             }
                         }
@@ -158,16 +160,8 @@ impl<'a> ImportScanner<'a> {
                                 is_unused_in_typescript = false;
                             }
 
-                            // Remove the symbol if it's never used outside a dead code region.
-                            //
-                            // Never strip the namespace binding from an `import defer`
-                            // statement: the grammar requires `* as ns`, so dropping
-                            // it would force the printer to emit a bare side-effect
-                            // import — eagerly evaluating a module the user asked to
-                            // defer. Keeping the binding preserves the intended
-                            // semantics (the module is linked but never evaluated,
-                            // since nothing touches `ns` at runtime).
-                            if removable!(st.namespace_ref) && !st.phase_defer {
+                            // Remove the symbol if it's never used outside a dead code region
+                            if removable!(st.namespace_ref) && !has_phase {
                                 // Make sure we don't remove this if it was used for a property
                                 // access while bundling
                                 let mut has_any = false;
@@ -283,7 +277,7 @@ impl<'a> ImportScanner<'a> {
                     // (see the matching guard above): converting it to a
                     // clause import would lose the defer phase entirely.
                     let convert_star_to_clause = !p.options.bundle
-                        && !st.phase_defer
+                        && !has_phase
                         && (p.symbols[namespace_ref.inner_index() as usize].use_count_estimate
                             == 0);
 

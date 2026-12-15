@@ -733,7 +733,9 @@ pub fn download_missing_package(
     this: &mut PackageManager,
     package_id: PackageID,
 ) -> crate::Result<()> {
-    let dependency_id = (this.lockfile.buffers).legacy_package_to_dependency_id(package_id)?;
+    let dependency_id = (this.lockfile.buffers.resolutions)
+        .find_id(|&resolution| resolution == package_id)
+        .ok_or(crate::Error::LockfileIsMissingResolutionData)?;
     let name = this.lockfile.packages.items_name()[package_id];
     let resolution = &this.lockfile.packages.items_resolution()[package_id];
 

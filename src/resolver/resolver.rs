@@ -2959,7 +2959,7 @@ impl<'a> Resolver<'a> {
                     {
                         // check if this package.json was already added to the lockfile
                         // and try to look up the dependency from there
-                        let id_in_lockfile = package_json.package_manager_package_id;
+                        let id_in_lockfile = package_json.package_manager_package_id.get();
 
                         let dependencies_list: &[Dependency::Dependency] =
                             if let Some(id) = id_in_lockfile {

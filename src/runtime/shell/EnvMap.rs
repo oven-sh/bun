@@ -72,7 +72,7 @@ impl<'a> EnvMap<'a> {
     }
 
     pub(crate) fn insert(&mut self, key: EnvStr<'a>, val: EnvStr<'a>) {
-        self.map.put(key, val).expect("OOM");
+        self.map.put(key, val);
     }
 
     pub(crate) fn iterator(&mut self) -> Iterator<'_, 'a> {
@@ -84,7 +84,7 @@ impl<'a> EnvMap<'a> {
     }
 
     pub(crate) fn ensure_total_capacity(&mut self, new_capacity: usize) {
-        self.map.ensure_total_capacity(new_capacity).expect("OOM");
+        self.map.ensure_total_capacity(new_capacity);
     }
 
     pub(crate) fn get<'s>(&'s self, key: &'s [u8]) -> Option<&'s [u8]> {

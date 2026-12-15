@@ -308,13 +308,13 @@ impl PmVersionCommand {
         ];
         for (key, value) in variables {
             if let Some(value) = value {
-                pm.env_mut().map.put(key, value)?;
+                pm.env_mut().map.put(key, value);
             }
         }
 
         run_script(b"preversion")?;
 
-        root_object.put_string(&json_bump, b"version", &new_version_str)?;
+        root_object.put_string(&json_bump, b"version", &new_version_str);
 
         let mut buffer_writer = JSPrinter::BufferWriter::init();
         buffer_writer.append_newline = package_json_contents.ends_with(b"\n");
@@ -345,7 +345,7 @@ impl PmVersionCommand {
 
         pm.env_mut()
             .map
-            .put(b"npm_package_version", &new_version_str)?;
+            .put(b"npm_package_version", &new_version_str);
         run_script(b"version")?;
 
         if pm.options.git_tag_version {

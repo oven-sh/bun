@@ -2731,6 +2731,8 @@ struct Lane {
     finished: usize,
     /// Counted like `finished`: every item before this one has started its downloads.
     requested: usize,
+    /// Counted like `finished`: `take_unread` has returned every item before this one.
+    read: usize,
 }
 
 impl Lane {
@@ -2739,6 +2741,7 @@ impl Lane {
             items: LinearFifo::<QueuedRows, DynamicBuffer<QueuedRows>>::init(),
             finished: 0,
             requested: 0,
+            read: 0,
         }
     }
 
@@ -2852,6 +2855,19 @@ impl DependencyQueue {
     #[inline]
     pub(crate) fn has_commanded_rows(&self) -> bool {
         !self.commanded.is_empty()
+    }
+
+    /// The dependencies that were found and whose manifests nothing has looked for. Empty until the
+    /// first of them is at the front, so that they come in batches.
+    pub(crate) fn take_unread(&mut self) -> Vec<DependencySlice> {
+        let lane = &mut self.found;
+        if lane.finished < lane.read.max(lane.requested) {
+            return Vec::new();
+        }
+        lane.read = lane.finished + lane.items.readable_length();
+        (0..lane.items.readable_length())
+            .map(|index| lane.items.peek_item(index).rows)
+            .collect()
     }
 
     /// Returns the item at the front. Its first row is the next one to resolve.

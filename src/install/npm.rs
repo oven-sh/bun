@@ -266,7 +266,7 @@ pub mod registry {
     }
 
     /// What a cached manifest records about the registry's URL.
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, PartialEq, Eq)]
     pub struct ManifestCacheKey {
         pub(crate) url_hash: u64,
         pub(crate) url_len: u64,
@@ -1439,26 +1439,23 @@ pub mod package_manifest {
             Self::write_file(this, registry, tmp_path, temp_dir, &out_path)
         }
 
+        /// `file_id` is a hash, so the manifest can be that of another name.
         pub(crate) fn load_by_file_id(
-            scope: &registry::Scope,
+            registry: registry::ManifestCacheKey,
             cache_dir: Fd,
-            name: &[u8],
             file_id: u64,
         ) -> Option<PackageManifest> {
-            let file_name = Self::manifest_file_name(file_id, scope.url_hash);
+            let file_name = Self::manifest_file_name(file_id, registry.url_hash);
             let cache_file = bun_sys::openat(cache_dir, &file_name, bun_sys::O::RDONLY, 0);
             let cache_file = File::from_fd(cache_file.ok()?);
 
             // A file that cannot be used is not deleted. Another version of bun may have written
             // it, and the next download of the manifest replaces it.
-            Self::load_by_file(scope, &cache_file)
-                .ok()
-                .flatten()
-                .filter(|manifest| manifest.name() == name)
+            Self::load_by_file(registry, &cache_file).ok().flatten()
         }
 
         pub fn load_by_file(
-            scope: &registry::Scope,
+            registry: registry::ManifestCacheKey,
             manifest_file: &File,
         ) -> Result<Option<PackageManifest>, Error> {
             let _tracer = bun_core::perf::trace("PackageManifest.Serializer.loadByFile");
@@ -1469,7 +1466,7 @@ pub mod package_manifest {
                 return Ok(None);
             }
 
-            let Some(manifest) = Self::read_all(&bytes, scope)? else {
+            let Some(manifest) = Self::read_all(&bytes, registry)? else {
                 return Ok(None);
             };
 
@@ -1484,7 +1481,7 @@ pub mod package_manifest {
 
         fn read_all(
             bytes: &[u8],
-            scope: &registry::Scope,
+            key: registry::ManifestCacheKey,
         ) -> Result<Option<PackageManifest>, Error> {
             if &bytes[..Self::HEADER_BYTES.len()] != Self::HEADER_BYTES.as_bytes() {
                 return Ok(None);
@@ -1492,7 +1489,6 @@ pub mod package_manifest {
             let mut pkg_stream = bun_io::FixedBufferStream::new(bytes);
             pkg_stream.pos = Self::HEADER_BYTES.len();
 
-            let key = scope.manifest_cache_key();
             let registry_hash = pkg_stream.read_int_le::<u64>()?;
             if key.url_hash != registry_hash {
                 return Ok(None);

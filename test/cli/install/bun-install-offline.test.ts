@@ -96,6 +96,33 @@ it("--prefer-offline resolves from cached manifests without touching the network
   expect(await readdirSorted(join(dir2, "node_modules", "baz"))).toContain("package.json");
 });
 
+// Enough names for the manifests to be read on another thread.
+it("--prefer-offline with many dependencies requests only the manifests that the cache cannot serve", async () => {
+  const urls: string[] = [];
+  setHandler(dummyRegistry(urls, { "0.0.3": {}, "0.0.5": {} }));
+  const names = Array.from({ length: 70 }, (_, i) => `package-${String(i).padStart(3, "0")}`);
+  const dependencies = Object.fromEntries(names.map(name => [name, "<=0.0.3"]));
+  const first = await newProject(dependencies);
+  expect(await install(first, ["--lockfile-only"])).toMatchObject({ code: 0 });
+
+  const files = new Map<string, string>();
+  for (const entry of await readdirSorted(cache_dir)) {
+    if (!entry.endsWith(".npm")) continue;
+    const path = join(cache_dir, entry);
+    files.set((await readFile(path, "latin1")).match(/package-\d{3}/)![0], path);
+  }
+  expect([...files.keys()].sort()).toEqual(names);
+  await rm(files.get("package-000")!);
+  await writeFile(files.get("package-032")!, (await readFile(files.get("package-032")!)).subarray(0, 100));
+  await writeFile(files.get("package-069")!, await readFile(files.get("package-068")!));
+
+  urls.length = 0;
+  const second = await newProject(dependencies);
+  expect(await install(second, ["--lockfile-only", "--prefer-offline"])).toMatchObject({ code: 0 });
+  expect(urls.sort()).toEqual(["package-000", "package-032", "package-069"].map(name => `${root_url}/${name}`));
+  expect(await readFile(join(second, "bun.lock"), "utf8")).toBe(await readFile(join(first, "bun.lock"), "utf8"));
+});
+
 // bun-musl is statically linked: LD_PRELOAD cannot load the shim.
 it.skipIf(!isLinux || isMusl || !(Bun.which("cc") || Bun.which("clang") || Bun.which("gcc")))(
   "an install does not exit before the manifests it fetched are in the cache",

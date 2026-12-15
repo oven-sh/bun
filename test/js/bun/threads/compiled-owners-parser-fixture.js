@@ -217,5 +217,10 @@ cases.baseClassKeepsFieldsOfOthers = () => {
   markWhileTheyAreMade(i => (i & 1 ? new Answer(i) : new Question(i)), "finished,id,mark,writable");
 };
 
+cases.heirOfUnknownClassKeepsFieldsOfOthers = () => {
+  class Notice extends hide(Message) {}
+  markWhileTheyAreMade(i => new Notice(i), "finished,id,mark,writable");
+};
+
 cases[process.argv[2]]();
 console.log(process.argv[2]);

@@ -202,7 +202,12 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
 
     /// The file of a page's `record`, if that is a script that is bundled in a function.
     pub(crate) fn wrapped_script(&self, record: &ImportRecord) -> Option<u32> {
-        if record.kind != ImportKind::Stmt || !record.source_index.is_valid() {
+        if record.kind != ImportKind::Stmt
+            || !record.source_index.is_valid()
+            || record
+                .flags
+                .contains(bun_ast::ImportRecordFlags::IS_PRELOADED_WORKER)
+        {
             return None;
         }
         let script = record.source_index.get();

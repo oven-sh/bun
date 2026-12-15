@@ -1421,14 +1421,33 @@ body {
       "/index.html": `
 <!DOCTYPE html>
 <script type="module" src="./first.js"></script>
-<script type="module" src="./second.js"></script>`,
+<script type="module" src="./second.js"></script>
+<script type="module" src="./imports.js"></script>`,
       "/first.js": `export const x = await Promise.resolve(1); console.log("first");`,
-      "/second.js": `const { x } = await import("./first.js"); console.log("second", x);`,
+      "/second.js": `console.log("second"); export {};`,
+      "/imports.js": `console.log("imports", (await import("./first.js")).x);`,
     },
     entryPoints: ["/index.html"],
     format: "esm",
     chunkNaming: "[name].[ext]",
-    run: { file: "out/index.js", stdout: "first\nsecond 1" },
+    run: { file: "out/index.js", stdout: "first\nsecond\nimports 1" },
+  });
+  itBundled("html/wrapped-worker-runs-only-if-it-is-a-script-too", {
+    outdir: "out/",
+    files: {
+      "/index.html": `
+<!DOCTYPE html>
+<link rel="preload" as="worker" href="./worker.js">
+<link rel="preload" as="worker" href="./common.js">
+<script type="module" src="./common.js"></script>
+<script type="module" src="./last.js"></script>`,
+      "/worker.js": `console.log("worker"); module.exports = 1;`,
+      "/common.js": `console.log("common"); module.exports = 1;`,
+      "/last.js": `console.log("last"); export {};`,
+    },
+    entryPoints: ["/index.html"],
+    chunkNaming: "[name].[ext]",
+    run: { file: "out/index.js", stdout: "common\nlast" },
   });
   itBundled("html/wrapped-scripts-run-from-a-shared-chunk", {
     outdir: "out/",
@@ -1445,7 +1464,7 @@ body {
       const run = async (page: string) => {
         const script = api.readFile(`out/${page}`).match(/src="([^"]+)"/)![1];
         await using proc = Bun.spawn({
-          cmd: [bunExe(), api.join("out", script)],
+          cmd: [bunExe(), api.join(`out/${script}`)],
           env: bunEnv,
           stdout: "pipe",
           stderr: "pipe",

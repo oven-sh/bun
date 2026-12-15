@@ -16,15 +16,13 @@ Bun.serve({
 });
 ```
 
-Only this option turns it on. `NODE_ENV`, `bun --hot` and `bun --watch` don't. To follow an environment variable, read it yourself.
+Without that option, the command decides.
 
-```ts title="server.ts" icon="/icons/typescript.svg"
-Bun.serve({
-  development: Bun.env.NODE_ENV === "development", // [!code ++]
-  fetch(req) {
-    throw new Error("woops!");
-  },
-});
+```bash terminal icon="terminal"
+bun server.ts                           # production
+bun --hot server.ts                     # development, also with --watch
+NODE_ENV=production bun --hot server.ts # production
+NODE_ENV=development bun server.ts      # production
 ```
 
 In development mode, when a request handler throws and no `error` handler returns a response, Bun responds with a built-in error page that includes the error message, stack trace, source code around each frame, and file paths. This is meant for debugging locally.
@@ -33,7 +31,7 @@ In development mode, when a request handler throws and no `error` handler return
 
 <Warning>
   The development error page sends source code and file paths to whoever made the request. Don't deploy with
-  `development: true`.
+  `development: true`, `--hot` or `--watch`.
 </Warning>
 
 ### `error` callback

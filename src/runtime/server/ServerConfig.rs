@@ -1,3 +1,4 @@
+use core::sync::atomic::Ordering;
 use std::io::Write as _;
 
 use bun_core::{LosslessFrom, ZBox};
@@ -11,6 +12,7 @@ use bun_uws_sys::router::Routes;
 use bun_wyhash::Wyhash;
 
 use bun_http_types::Method as http_method;
+use bun_jsc::virtual_machine::{HotReload, isBunTest};
 use bun_removable_features::{Feature, is_removed};
 use bun_url::{HttpScheme, URL};
 pub(crate) use http_method::{Method, Optional as MethodOptional};
@@ -510,6 +512,40 @@ fn validate_route_name(global: &JSGlobalObject, path: &[u8]) -> JsResult<()> {
     Ok(())
 }
 
+/// Returns true if JavaScript set `process.env.NODE_ENV` or `BUN_ENV` to "production". `env_loader()` only has the values from startup.
+fn process_env_is_production(global: &JSGlobalObject) -> JsResult<bool> {
+    let Some(process_env) = global.process_env_if_created() else {
+        return Ok(false);
+    };
+    for key in ["NODE_ENV", "BUN_ENV"] {
+        if let Some(value) = process_env.get(global, key)?
+            && value.is_string()
+            && value.to_js_string_view(global)?.eq_ascii(b"production")
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The mode of a server that has no `development` option.
+fn default_development(global: &JSGlobalObject) -> JsResult<DevelopmentOption> {
+    let vm = global.bun_vm();
+    // A test gets the same server with `--watch` and without.
+    if vm.hot_reload.get() == HotReload::None
+        || isBunTest.load(Ordering::Relaxed)
+        || vm.env_loader().get(b"NODE_ENV") == Some(b"production")
+        || vm.transpiler.is_production()
+        || process_env_is_production(global)?
+    {
+        return Ok(DevelopmentOption::Production);
+    }
+    Ok(match vm.transpiler.transform_options().serve_hmr {
+        Some(false) => DevelopmentOption::DevelopmentWithoutHmr,
+        _ => DevelopmentOption::Development,
+    })
+}
+
 fn get_routes_object(global: &JSGlobalObject, arg: JSValue) -> JsResult<Option<JSValue>> {
     for key in ["routes", "static"] {
         if let Some(routes) = arg.get(global, key)? {
@@ -633,7 +669,10 @@ impl ServerConfig {
         let bake_pages = vm.bake_pages.take();
 
         let mut args = ServerConfig {
-            development: (opts.previous_development).unwrap_or(DevelopmentOption::Production),
+            development: match opts.previous_development {
+                Some(development) => development,
+                None => default_development(global)?,
+            },
 
             // If this is a node:cluster child, let's default to SO_REUSEPORT.
             // That way you don't have to remember to set reusePort: true in Bun.serve() when using node:cluster.

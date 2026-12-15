@@ -467,20 +467,28 @@ describe("Bun.serve development options", () => {
     [[], { SET_BY_SCRIPT: "development" }, plainError],
     [["--env-file=development.env"], {}, plainError],
     [['--define=process.env.NODE_ENV="development"'], {}, plainError],
-    [["--hot"], {}, plainError],
-    [["--watch"], {}, plainError],
     [["test"], {}, plainError],
+    [["test", "--watch"], {}, plainError],
+    [["--hot"], {}, errorPage],
+    [["--watch"], {}, errorPage],
+    [["--hot"], { NODE_ENV: "production" }, plainError],
+    [["--hot"], { NODE_ENV: "production", BUN_ENV: "development" }, plainError],
+    [["--watch"], { BUN_ENV: "production" }, plainError],
+    [["--watch"], { SET_BY_SCRIPT: "production" }, plainError],
+    [["--hot", "--env-file=production.env"], {}, plainError],
+    [["--hot"], { OPTION: "false" }, plainError],
     [[], { OPTION: "true" }, errorPage],
     [[], { OPTION: "true", NODE_ENV: "production" }, errorPage],
-  ])("only the option chooses the mode: bun %j with %j", async (flags, env, expected) => {
+  ])("the mode of a server under bun %j with %j", async (flags, env, expected) => {
     using dir = tempDir("serve-default-mode", {
       "server.test.js": `if (process.env.SET_BY_SCRIPT) process.env.NODE_ENV = process.env.SET_BY_SCRIPT;
-        const options = process.env.OPTION ? { development: true } : {};
+        const options = process.env.OPTION ? { development: process.env.OPTION === "true" } : {};
         using server = Bun.serve({ port: 0, ...options, fetch() { throw new Error("private"); } });
         const text = await (await fetch(server.url)).text();
         const mode = server.development ? "development" : "production";
         console.log(mode + ", " + (text.includes("private") ? "the error page" : text));`,
       "development.env": "NODE_ENV=development\n",
+      "production.env": "NODE_ENV=production\n",
     });
     await using proc = Bun.spawn({
       cmd: [bunExe(), ...flags, "./server.test.js"],

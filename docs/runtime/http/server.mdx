@@ -94,7 +94,7 @@ const server = Bun.serve({
 
 Import HTML files directly into your server code to build full-stack applications with both server-side and client-side code. HTML imports work in two modes:
 
-**Development (`development: true`):** Bun bundles assets on demand at runtime and enables hot module replacement (HMR): when you change your frontend code, the browser updates without a full page reload.
+**Development (`bun --hot`):** Bun bundles assets on demand at runtime and enables hot module replacement (HMR): when you change your frontend code, the browser updates without a full page reload.
 
 **Production (`bun build`):** When you build with `bun build --target=bun`, the `import index from "./index.html"` statement resolves to a pre-built manifest object containing all bundled client assets. `Bun.serve` serves the assets from this manifest with no bundling at runtime.
 

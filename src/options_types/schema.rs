@@ -113,6 +113,7 @@ pub mod api {
         pub serve_env_prefix: Option<Box<[u8]>>,
         pub serve_splitting: bool,
         pub serve_public_path: Option<Box<[u8]>>,
+        pub serve_hmr: Option<bool>,
         pub serve_define: Option<StringMap>,
         pub serve_sourcemap: Option<SourceMapMode>,
 

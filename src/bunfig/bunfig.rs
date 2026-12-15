@@ -1763,6 +1763,12 @@ impl Parser<'_, '_> {
             self.ctx.args.serve_plugins = plugins;
         }
 
+        if let Some(hmr) = serve_obj.get(b"hmr") {
+            if let Some(v) = hmr.as_bool() {
+                self.ctx.args.serve_hmr = Some(v);
+            }
+        }
+
         if let Some(minify) = serve_obj.get(b"minify") {
             if let Some(v) = minify.as_bool() {
                 self.ctx.args.serve_minify_syntax = Some(v);

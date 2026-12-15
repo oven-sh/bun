@@ -39,7 +39,6 @@ import html from './index.html';
 // Create a server to prove things are running
 const server = Bun.serve({
   port: 0,
-  development: true,
   routes: {
     "/": html,
   },

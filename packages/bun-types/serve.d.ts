@@ -880,7 +880,7 @@ declare module "bun" {
 
       /**
        * Whether to render contextual errors with Bun's error page, and hot reload HTML imports
-       * @default false
+       * @default false, or true under `bun --hot` and `bun --watch` unless `NODE_ENV` is `production`
        */
       development?: Development;
 

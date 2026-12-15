@@ -608,28 +608,28 @@ describe.skipIf(!isLinux).each([
   });
 });
 
-const rewritePathRegister = isLinux
-  ? tryCompile(
-      join(import.meta.dir, "rewrite-path-register.c"),
-      join(tempDirWithFiles("rewrite-path-register", {}), "rewrite-path-register"),
-    )
-  : null;
-const canTrace = rewritePathRegister != null && spawnSync(rewritePathRegister, ["/dev/null", "true"]).status !== 77;
-
 // Termux runs the Linux build under PRoot, which points the path register of a syscall at a copy of the path and
 // leaves it there. An optimized build went on using the register: it freed the copy, or tried again with it.
-describe.skipIf(!canTrace)("a tracer leaves the path register of a syscall changed, like PRoot", () => {
+describe("a tracer leaves the path register of a syscall changed, like PRoot", () => {
+  const helperBin = isLinux
+    ? tryCompile(
+        join(import.meta.dir, "rewrite-path-register.c"),
+        join(tempDirWithFiles("rewrite-path-register", {}), "rewrite-path-register"),
+      )
+    : null;
+  const it = test.concurrent.skipIf(helperBin == null || spawnSync(helperBin, ["/dev/null", "true"]).status === 77);
   const files = { "system/bin/linker64": "" };
 
   /** `missing` has those of `expected` that were not both interrupted and tried again. */
   async function run(cwd: string, argv: string[], expected: string[], env: Record<string, string | undefined> = {}) {
     const log = join(cwd, "calls.log");
     await using proc = Bun.spawn({
-      cmd: [rewritePathRegister!, log, bunExe(), ...argv],
+      cmd: [helperBin!, log, bunExe(), ...argv],
       cwd,
       env: {
         ...bunEnv,
         BUN_INSTALL_CACHE_DIR: join(cwd, ".bun-cache"),
+        BUN_FEATURE_FLAG_DISABLE_RESOLVE_BENEATH: undefined,
         // LeakSanitizer does not work under ptrace.
         ASAN_OPTIONS: [bunEnv.ASAN_OPTIONS, "detect_leaks=0"].filter(Boolean).join(":"),
         LSAN_OPTIONS: "detect_leaks=0",
@@ -645,7 +645,7 @@ describe.skipIf(!canTrace)("a tracer leaves the path register of a syscall chang
     return {
       stdout,
       stderr,
-      missing: expected.filter(call => calls.filter(it => it === call).length < 2),
+      missing: expected.filter(call => calls.filter(line => line === call).length < 2),
       staleRetries: calls.filter(call => call.endsWith(" ./overwritten")),
       exitCode,
     };
@@ -654,7 +654,7 @@ describe.skipIf(!canTrace)("a tracer leaves the path register of a syscall chang
   describe.each(["linux", "android"])("%s kernel", kernel => {
     const env = (cwd: string) => ({ ANDROID_ROOT: kernel === "android" ? join(cwd, "system") : undefined });
 
-    test.concurrent.each(["hoisted", "isolated"])("bun install --linker=%s of a tarball with a bin", async linker => {
+    it.each(["hoisted", "isolated"])("bun install --linker=%s of a tarball with a bin", async linker => {
       using dir = tempDir("path-register-install", {
         ...files,
         "package.json": JSON.stringify({ name: "app", dependencies: { dep: "file:./dep.tgz" } }),
@@ -681,7 +681,7 @@ describe.skipIf(!canTrace)("a tracer leaves the path register of a syscall chang
       expect(statSync(join(cwd, "node_modules/.bin/dep")).mode & 0o100).toBe(0o100);
     });
 
-    test.concurrent("Bun.Archive.extract()", async () => {
+    it("Bun.Archive.extract()", async () => {
       using dir = tempDir("path-register-extract", {
         ...files,
         "a.zip": Buffer.from(await new Bun.Archive({ "a.txt": "a" }, { format: "zip" }).bytes()),
@@ -700,7 +700,7 @@ describe.skipIf(!canTrace)("a tracer leaves the path register of a syscall chang
     });
   });
 
-  test.concurrent("bun pm pack", async () => {
+  it("bun pm pack", async () => {
     using dir = tempDir("path-register-pack", { "package.json": JSON.stringify({ name: "app", version: "1.0.0" }) });
     expect(await run(String(dir), ["pm", "pack", "--quiet"], ["newfstatat package.json"])).toEqual({
       stdout: expect.stringContaining("app-1.0.0.tgz"),
@@ -711,7 +711,7 @@ describe.skipIf(!canTrace)("a tracer leaves the path register of a syscall chang
     });
   });
 
-  test.concurrent("the shell's cp", async () => {
+  it("the shell's cp", async () => {
     using dir = tempDir("path-register-cp", { "from.txt": "text" });
     const argv = ["exec", "cp from.txt to.txt"];
     expect(

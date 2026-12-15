@@ -8,7 +8,7 @@
 // EINTR. The register then points at the name "overwritten", since the frame of a signal lands on the copy. These calls
 // go to <log> as "<syscall> <path>".
 //
-// Exits with 77 if it may not trace or filter.
+// Exits with 77 if it may not trace, filter or call openat2.
 #define _GNU_SOURCE
 #include <elf.h>
 #include <errno.h>
@@ -134,6 +134,9 @@ int main(int argc, char **argv) {
   char self[16] = {0}, cwd[PATH_MAX];
   // The /proc of another pid namespace has other processes under these numbers.
   if (readlink("/proc/self", self, sizeof self - 1) < 0 || atoi(self) != getpid()) return 77;
+  // The errno of another filter comes before SECCOMP_RET_TRACE.
+  unsigned long long open_how[3] = {O_PATH | O_CLOEXEC};
+  if (syscall(__NR_openat2, AT_FDCWD, ".", open_how, sizeof open_how) < 0) return 77;
   if (getcwd(cwd, sizeof cwd) == NULL) return perror("getcwd"), 2;
   FILE *log = fopen(argv[1], "we");
   if (log == NULL) return perror("fopen"), 2;

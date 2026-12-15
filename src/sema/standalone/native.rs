@@ -572,7 +572,7 @@ unsafe extern "C" fn highway_index_of_newline_or_non_ascii_or_hash_or_at(
 ) -> usize {
     // SAFETY: the caller passes a slice, as a pointer and a length.
     first(unsafe { bytes(p, len) }, |c| {
-        c == b'#' || c == b'@' || !(0x20..=0x7E).contains(&c)
+        c == b'#' || c == b'@' || !(0x20..=0x7F).contains(&c)
     })
 }
 #[unsafe(no_mangle)]
@@ -1197,4 +1197,34 @@ unsafe extern "C" fn WTF__parseDouble(p: *const u8, len: usize, counted: *mut us
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(0.0)
+}
+
+#[cfg(test)]
+mod tests {
+    /// `highway_index_of_newline_or_non_ascii_or_hash_or_at` in highway_strings.cpp stops at `#`, at `@`, at a control
+    /// byte and at a byte over 0x7F. DEL (0x7F) does not stop it.
+    #[test]
+    fn comment_scan_stops_where_the_kernel_stops() {
+        for len in [1, 31, 32, 33, 70] {
+            for at in [0, len / 2, len - 1] {
+                for byte in 0..=u8::MAX {
+                    let mut text = vec![b'a'; len];
+                    text[at] = byte;
+                    let stops = byte == b'#' || byte == b'@' || byte < 0x20 || byte > 0x7F;
+                    // SAFETY: `text` is readable for `len` bytes.
+                    let found = unsafe {
+                        super::highway_index_of_newline_or_non_ascii_or_hash_or_at(
+                            text.as_ptr(),
+                            len,
+                        )
+                    };
+                    assert_eq!(
+                        found,
+                        if stops { at } else { len },
+                        "byte {byte:#04x} at {at} of {len}"
+                    );
+                }
+            }
+        }
+    }
 }

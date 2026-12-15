@@ -1225,8 +1225,10 @@ size_t IndexOfNewlineOrNonASCIIOrHashOrAtImpl(const uint8_t* HWY_RESTRICT start_
 
     const auto vec_hash = hn::Set(d, '#');
     const auto vec_at = hn::Set(d, '@');
+    // One bound for the vector loop and for the scalar tail: DEL is ASCII.
+    constexpr uint8_t max_ascii = 0x7F;
     const auto vec_min_ascii = hn::Set(d, uint8_t { 0x20 });
-    const auto vec_max_ascii = hn::Set(d, uint8_t { 0x7E });
+    const auto vec_max_ascii = hn::Set(d, max_ascii);
 
     size_t i = 0;
     const size_t simd_text_len = search_len - (search_len % N);
@@ -1248,7 +1250,7 @@ size_t IndexOfNewlineOrNonASCIIOrHashOrAtImpl(const uint8_t* HWY_RESTRICT start_
 
     for (; i < search_len; ++i) {
         const uint8_t char_ = start_ptr[i];
-        if (char_ == '#' || char_ == '@' || char_ < 0x20 || char_ > 127) {
+        if (char_ == '#' || char_ == '@' || char_ < 0x20 || char_ > max_ascii) {
             return i;
         }
     }
@@ -2698,12 +2700,14 @@ void BSwap16Impl(uint8_t* HWY_RESTRICT data, size_t len) { BSwapImpl<uint16_t>(d
 void BSwap32Impl(uint8_t* HWY_RESTRICT data, size_t len) { BSwapImpl<uint32_t>(data, len); }
 void BSwap64Impl(uint8_t* HWY_RESTRICT data, size_t len) { BSwapImpl<uint64_t>(data, len); }
 
-// Implementation for WebSocket mask application
+// Implementation for WebSocket mask application. `output` must not overlap `input`.
 void FillWithSkipMaskImpl(const uint8_t* HWY_RESTRICT mask, size_t mask_len, uint8_t* HWY_RESTRICT output, const uint8_t* HWY_RESTRICT input, size_t length, bool skip_mask)
 {
     ASSERT(mask_len == 4);
 
     ASSERT(length > 0);
+
+    ASSERT(output + length <= input || input + length <= output);
 
     // If we're skipping masking or there's no data, return early
     if (skip_mask) {
@@ -3052,10 +3056,10 @@ size_t highway_index_of_space_or_newline_or_non_ascii(const uint8_t* HWY_RESTRIC
 }
 
 void highway_fill_with_skip_mask(
-    const uint8_t* mask, // 4-byte mask array
+    const uint8_t* HWY_RESTRICT mask, // 4-byte mask array
     size_t mask_len, // Should be 4
-    uint8_t* output, // Output buffer
-    const uint8_t* input, // Input buffer
+    uint8_t* HWY_RESTRICT output, // Output buffer, must not overlap the input
+    const uint8_t* HWY_RESTRICT input, // Input buffer
     size_t length, // Length of input/output
     bool skip_mask) // Whether to skip masking
 {

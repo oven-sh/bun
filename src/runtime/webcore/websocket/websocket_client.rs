@@ -992,7 +992,7 @@ impl<const SSL: bool> Client<SSL> {
         let mut payload = self.control_payload.get();
         if self.options.role == Role::Server {
             let key = self.unmask.get().key;
-            bun_highway::fill_with_skip_mask_inplace(key, &mut payload[..payload_len], false);
+            Mask::apply_in_place(key, &mut payload[..payload_len]);
         }
         self.control_frame_started.set(false);
         Some((payload, payload_len))
@@ -1791,16 +1791,15 @@ impl Mask {
         bun_highway::fill_with_skip_mask(*mask_buf, output, input, skip_mask);
     }
 
-    /// In-place variant for when output and input alias the same buffer
-    /// (borrowck forbids `&mut [u8]` + `&[u8]` aliasing in `fill`).
+    /// Masks a payload that is already in the frame buffer.
     fn fill_in_place(mask_buf: &mut [u8; 4], buf: &mut [u8]) {
         *mask_buf = Self::generate();
-        let skip_mask = u32::from_ne_bytes(*mask_buf) == 0;
-        if buf.is_empty() {
-            bun_core::hint::cold();
-            return;
-        }
-        bun_highway::fill_with_skip_mask_inplace(*mask_buf, buf, skip_mask);
+        Self::apply_in_place(*mask_buf, buf);
+    }
+
+    /// `buf[i] ^= key[i % 4]`. To unmask is the same operation.
+    fn apply_in_place(key: [u8; 4], buf: &mut [u8]) {
+        bun_websocket::reader::unmask(buf, u32::from_le_bytes(key));
     }
 }
 
@@ -2078,13 +2077,13 @@ impl Copy<'_> {
                 debug_assert_eq!(encoded.written, content_byte_len);
                 debug_assert_eq!(encoded.read, utf16.len());
             }
-            Copy::Latin1(latin1) => {
+            Copy::Latin1(latin1) if latin1.len() != content_byte_len => {
                 let encoded = strings::copy_latin1_into_utf8(parts.payload, latin1);
                 debug_assert_eq!(encoded.written, content_byte_len);
-                // latin1 can contain non-ascii
                 debug_assert_eq!(encoded.read, latin1.len());
             }
-            Copy::Bytes(bytes) => {
+            // Latin-1 that is as long as its UTF-8 is ASCII: one pass copies and masks it.
+            Copy::Latin1(bytes) | Copy::Bytes(bytes) => {
                 match parts.mask {
                     Some(mask) => Mask::fill(mask, parts.payload, bytes),
                     None => parts.payload.copy_from_slice(bytes),

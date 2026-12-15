@@ -357,8 +357,10 @@ impl Reader {
     }
 }
 
+/// XORs `payload` with the masking key, in place. To mask is the same operation.
+/// `mask` is the 4 bytes of the key as a little-endian number: its lowest byte applies to `payload[0]`.
 #[inline]
-fn unmask(payload: &mut [u8], mask: u32) {
+pub fn unmask(payload: &mut [u8], mask: u32) {
     fn words(block: &mut [u8], mask: u32) {
         for word in block.as_chunks_mut::<4>().0 {
             *word = (u32::from_le_bytes(*word) ^ mask).to_le_bytes();

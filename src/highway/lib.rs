@@ -1281,6 +1281,9 @@ pub fn decode_hex_u16(src: &[u16], dst: &mut [u8]) -> usize {
 
 /// Apply a WebSocket mask to data using SIMD acceleration
 /// If skip_mask is true, data is copied without masking
+///
+/// `output` and `input` are `restrict` in the kernel, so there is no in-place
+/// form. `bun_websocket::reader::unmask` masks one slice in place.
 #[inline(always)]
 pub fn fill_with_skip_mask(mask: [u8; 4], output: &mut [u8], input: &[u8], skip_mask: bool) {
     if input.is_empty() {
@@ -1289,6 +1292,7 @@ pub fn fill_with_skip_mask(mask: [u8; 4], output: &mut [u8], input: &[u8], skip_
     let output = &mut output[..input.len()];
 
     // SAFETY: mask is 4 bytes; input.ptr/len readable; output.ptr writable for input.len() bytes.
+    // The kernel needs `output` and `input` apart: a `&mut` and a `&` slice do not overlap.
     unsafe {
         highway_fill_with_skip_mask(
             mask.as_ptr(),
@@ -1296,33 +1300,6 @@ pub fn fill_with_skip_mask(mask: [u8; 4], output: &mut [u8], input: &[u8], skip_
             output.as_mut_ptr(),
             input.as_ptr(),
             input.len(),
-            skip_mask,
-        );
-    }
-}
-
-/// In-place variant of [`fill_with_skip_mask`] for `output == input`.
-///
-/// Callers routinely pass the same buffer for both; the safe wrapper above
-/// can't express that without violating `&mut`/`&` aliasing. The C++ kernel
-/// reads-before-writes per lane (it's `dst[i] = src[i] ^ mask[i&3]`), so
-/// feeding it `src == dst` is sound.
-#[inline(always)]
-pub fn fill_with_skip_mask_inplace(mask: [u8; 4], buf: &mut [u8], skip_mask: bool) {
-    if buf.is_empty() {
-        return;
-    }
-
-    // SAFETY: mask is 4 readable bytes; `buf` is exclusively borrowed so its
-    // range is both readable and writable for `buf.len()` bytes. The FFI
-    // kernel tolerates `output == input` (load-xor-store per element).
-    unsafe {
-        highway_fill_with_skip_mask(
-            mask.as_ptr(),
-            4,
-            buf.as_mut_ptr(),
-            buf.as_ptr(),
-            buf.len(),
             skip_mask,
         );
     }

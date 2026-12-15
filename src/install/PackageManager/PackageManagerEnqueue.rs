@@ -1,4 +1,5 @@
 use crate::lockfile::package::PackageColumns as _;
+use core::cell::LazyCell;
 use core::sync::atomic::Ordering;
 
 use crate::bun_fs::FileSystem;
@@ -4252,15 +4253,16 @@ fn index_peer_askers(this: &mut PackageManager) {
     // but the others still have to agree with its range, because they can be loaded together.
     // A project's own peer dependency is resolved like one of its regular dependencies.
     let packages = lockfile.packages.items_resolution();
+    let providers = LazyCell::new(|| reachable::PeerProviders::new(lockfile, resolutions));
     let mut unprovided = Vec::new();
     for named in askers
         .chunk_by(|a, b| a.0 == b.0)
         .filter(|named| named.len() > 1)
     {
-        let name_hash = named[0].0;
-        let nowhere = reachable::packages_without_peer_provider(lockfile, resolutions, name_hash);
-        let somewhere =
-            reachable::packages_reached_without_peer_provider(lockfile, resolutions, name_hash);
+        let reachable::PeerProvided {
+            nowhere,
+            not_everywhere: somewhere,
+        } = providers.of(named[0].0);
         unprovided.extend(
             (named.iter().copied())
                 .filter(|&(_, _, owner, _)| {

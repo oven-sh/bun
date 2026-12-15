@@ -37,6 +37,7 @@ use super::PackageIDSlice;
 use super::override_map::ScopedOverride;
 use super::override_selector::{PackageSelector, parse_package_segment};
 use super::package::{Meta, PackageColumns as _, value_loc_of};
+use super::reachable::{PeerProvided, PeerProviders};
 use super::{
     CatalogMap, DependencySlice, LoadResult, Lockfile as BinaryLockfile, OverrideMap, Package,
     PackageIndexMap, PatchedDep, TrustedDependenciesSet, VersionHashMap, tree,
@@ -3115,13 +3116,10 @@ impl PeerRanges<'_> {
         let dependencies = lockfile.buffers.dependencies.as_slice();
         let packages = lockfile.packages.items_resolution();
         let resolutions = lockfile.buffers.resolutions.as_slice();
-        let missing =
-            super::reachable::packages_without_peer_provider(lockfile, resolutions, name_hash);
-        let somewhere = super::reachable::packages_reached_without_peer_provider(
-            lockfile,
-            resolutions,
-            name_hash,
-        );
+        let PeerProvided {
+            nowhere: missing,
+            not_everywhere: somewhere,
+        } = PeerProviders::new(lockfile, resolutions).of(name_hash);
         let mut rows: Vec<(u64, DependencyID)> = Vec::new();
         for (owner, list) in lockfile.packages.items_dependencies().iter().enumerate() {
             if !somewhere.is_set(owner) || packages[owner].tag != ResolutionTag::Npm {

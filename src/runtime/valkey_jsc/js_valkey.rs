@@ -1272,13 +1272,13 @@ impl<const SSL: bool> SocketHandler<SSL> {
             ssl_error.error_no,
             bstr::BStr::new(
                 ssl_error
-                    .reason()
-                    .map_or(b"no reason" as &[u8], |c| c.to_bytes())
+                    .reason
+                    .map_or(b"no reason" as &[u8], |c| c.to_cstr().to_bytes())
             ),
             bstr::BStr::new(
                 ssl_error
-                    .code()
-                    .map_or(b"no code" as &[u8], |c| c.to_bytes())
+                    .code
+                    .map_or(b"no code" as &[u8], |c| c.to_cstr().to_bytes())
             ),
         );
         let this = &hold.client;

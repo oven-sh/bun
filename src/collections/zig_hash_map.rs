@@ -101,7 +101,7 @@ pub struct HashMap<K, V, C = AutoHashContext> {
     metadata: Vec<u8>,
     slots: Vec<Option<(K, V)>>,
     size: u32,
-    /// Slots writable before a grow (counts free *and* tombstone consumption).
+    /// Free slots writable before a rehash. A tombstone counts as load: only a free slot ends a probe.
     available: u32,
     _ctx: PhantomData<C>,
 }
@@ -216,22 +216,20 @@ impl<K, V, C: HashContext<K>> HashMap<K, V, C> {
         self.ensure_unused_capacity(additional);
     }
 
-    fn load(&self) -> u32 {
-        let max_load = ((self.metadata.len() as u64 * MAX_LOAD_PERCENTAGE) / 100) as u32;
-        debug_assert!(max_load >= self.available);
-        max_load - self.available
-    }
-
     fn grow_if_needed(&mut self, new_count: u32) {
         if new_count > self.available {
-            self.grow(capacity_for_size(self.load() + new_count));
+            self.grow(self.size + new_count);
         }
     }
 
     #[cold]
-    fn grow(&mut self, new_capacity: u32) {
-        let new_cap = new_capacity.max(MINIMAL_CAPACITY);
-        debug_assert!(new_cap as usize > self.metadata.len());
+    fn grow(&mut self, new_size: u32) {
+        let capacity = self.metadata.len() as u32;
+        let mut new_cap = capacity_for_size(new_size).max(MINIMAL_CAPACITY);
+        if new_cap <= capacity {
+            // Tombstones took the room. Without headroom, a nearly full map would rehash on every insert.
+            new_cap = capacity_for_size(new_size + new_size / 4).max(capacity);
+        }
         debug_assert!(new_cap.is_power_of_two());
 
         let mut map = Self {
@@ -444,7 +442,17 @@ impl<K, V, C: HashContext<K>> HashMap<K, V, C> {
         self.metadata[idx] = SLOT_TOMBSTONE;
         let kv = self.slots[idx].take();
         self.size -= 1;
-        self.available += 1;
+
+        // No probe has to pass the tombstones at the end of a run.
+        let mask = self.metadata.len() - 1;
+        if meta_is_free(self.metadata[(idx + 1) & mask]) {
+            let mut idx = idx;
+            while meta_is_tombstone(self.metadata[idx]) {
+                self.metadata[idx] = SLOT_FREE;
+                self.available += 1;
+                idx = idx.wrapping_sub(1) & mask;
+            }
+        }
         kv
     }
 
@@ -669,7 +677,7 @@ impl<'a, V> OccupiedEntry<'a, V> {
 
 impl<'a, K, V, C: HashContext<K>> VacantEntry<'a, K, V, C> {
     pub fn insert(self, value: V) -> &'a mut V {
-        self.map.available -= 1;
+        self.map.available -= u32::from(meta_is_free(self.map.metadata[self.idx]));
         self.map.metadata[self.idx] = meta_fill(self.fp);
         self.map.size += 1;
         &mut self.map.slots[self.idx].insert((self.key, value)).1
@@ -749,6 +757,35 @@ mod entry_tests {
         assert_eq!(*map.entry(18).or_insert(2), 2);
         assert_eq!(keys(&map), [18, 10]);
         assert_eq!((map.get(&10), map.get(&18)), (Some(&1), Some(&2)));
+    }
+
+    #[test]
+    fn removing_the_end_of_a_run_frees_its_tombstones() {
+        let mut map = Map::new();
+        // The run wraps: 6 in slot 6, 14 in slot 7, 22 in slot 0.
+        for key in [6, 14, 22] {
+            map.insert(key, 0);
+        }
+        map.remove(&14);
+        assert_eq!((map.available, map.get(&22)), (3, Some(&0)));
+        map.remove(&22);
+        assert_eq!((map.available, map.get(&6)), (5, Some(&0)));
+    }
+
+    #[test]
+    fn churn_leaves_free_slots_to_end_a_probe() {
+        for (live, capacity) in [(1, 8), (30, 64), (50, 128)] {
+            let mut map = Map::new();
+            for key in 0..600 {
+                map.insert(key, 0);
+                if key >= live {
+                    assert_eq!(map.remove(&(key - live)), Some(0));
+                }
+                let free = map.metadata.iter().filter(|&&m| meta_is_free(m)).count();
+                assert!(free * 5 >= map.capacity());
+            }
+            assert_eq!((map.len(), map.capacity()), (live as usize, capacity));
+        }
     }
 
     #[test]

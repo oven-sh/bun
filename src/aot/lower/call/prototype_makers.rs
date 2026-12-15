@@ -6,8 +6,8 @@ use bun_sema::bind::{
 use bun_sema::check::aot::{ClassDeclaration, FunctionRef, function_of_this};
 use bun_sema::fold::FoldedValue;
 use bun_sema::hir::{
-    Call, Chain, ExprId, ExprKind, Flags, FnBody, FnId, MemberKey, NodeData, PatKind, PropKey,
-    PropKind, StmtKind, is_proto_setter,
+    BinOp, Call, Chain, ExprId, ExprKind, Flags, FnBody, FnId, MemberKey, NodeData, PatKind,
+    PropKey, PropKind, StmtKind, is_proto_setter,
 };
 use bun_sema::program::Sym;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -68,6 +68,11 @@ impl FileLowering<'_, '_, '_, '_> {
                     _ => None,
                 }
             }
+            ExprKind::Binary {
+                op: BinOp::Comma,
+                right,
+                ..
+            } => self.find_function_held(right, depth),
             ExprKind::Call(number) => {
                 let callee = self.skip_type_syntax(hir[number].callee);
                 let ExprKind::Fn(factory) = hir[callee].kind else {
@@ -973,7 +978,7 @@ impl FileLowering<'_, '_, '_, '_> {
         self.fragment.define_layout(layout, definition);
     }
 
-    pub(in crate::lower) fn lower_prototype_maker(&mut self, function: FunctionId) {
+    pub(in crate::lower) fn lower_function_that_does_nothing(&mut self, function: FunctionId) {
         let mut lowering = FunctionLowering::begin(self, function);
         let nothing = lowering.builder.undefined();
         lowering.emit_return(nothing, None);

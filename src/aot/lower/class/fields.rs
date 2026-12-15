@@ -64,9 +64,19 @@ pub(super) fn member_field_position(
     if hir[member].flags.contains(Flags::STATIC) {
         return static_field_position(file, class, member);
     }
-    let layout = file.own_class_layout(class);
+    let layout = match hir.runtime_member_key(member) {
+        PropKey::Private(_) => file.layout_of_private_storage(class, member),
+        PropKey::Name(_) | PropKey::Computed(_) | PropKey::None => file.own_class_layout(class),
+    };
     let field = match is_auto_accessor(hir, member) {
-        true => layouts::own_fields(file, layout).find_accessor_storage(member),
+        true => {
+            let layout = file.layout_of_private_storage(class, member);
+            let field = layouts::own_fields(file, layout).find_accessor_storage(member);
+            return match field {
+                Some(field) => file.field_position(layout, field),
+                None => file.member_annotation_position(member),
+            };
+        }
         false => file.find_named_field(layout, member),
     };
     match field {

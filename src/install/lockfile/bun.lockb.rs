@@ -7,7 +7,7 @@ use super::PatchedDep;
 use super::buffers::write_array;
 use super::override_map::ScopedOverride;
 use super::{
-    FormatVersion, Lockfile, Scratch, Stream, StringPool, Tree, buffers, package,
+    FormatVersion, Lockfile, Scratch, Stream, StringPool, buffers, package,
     package_index as PackageIndex, tree,
 };
 use crate::ALIGNMENT_BYTES_TO_REPEAT_BUFFER;
@@ -653,12 +653,12 @@ fn ids_and_windows_are_in_range(lockfile: &mut Lockfile) -> bool {
         })
         // A tree follows its parent, which rules out cycles.
         && buffers.trees.iter_enumerated().all(|(position, tree)| {
-            tree.id == position
-                && fits(tree.dependencies.off, tree.dependencies.len, hoisted_len)
-                && if position == tree::Id::ROOT {
-                    tree.parent == Tree::INVALID_ID
-                } else {
-                    tree.parent < position && buffers.dependencies.has(tree.dependency_id)
+            fits(tree.dependencies.off, tree.dependencies.len, hoisted_len)
+                && match tree.owner {
+                    None => position == tree::Id::ROOT,
+                    Some(owner) => {
+                        owner.parent < position && buffers.dependencies.has(owner.dependency_id)
+                    }
                 }
         })
 }

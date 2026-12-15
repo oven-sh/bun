@@ -126,6 +126,8 @@ pub(crate) struct CompileOutcome {
     pub(crate) unverified_dependency_file_count: u64,
     /// `Compilation::names_added_to_builtins`
     pub(crate) names_added_to_builtins: Vec<(u32, Vec<u8>)>,
+    /// `Compilation::importers`
+    pub(crate) importers: Vec<(Vec<u8>, Vec<u8>)>,
     /// `nano_timestamp()` at the call of the compiler.
     pub(crate) compiler_called_at: i128,
     pub(crate) load_time: Duration,

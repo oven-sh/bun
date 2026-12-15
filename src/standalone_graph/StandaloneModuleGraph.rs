@@ -2383,7 +2383,7 @@ impl CompileErrorReason {
     pub fn message(self) -> &'static [u8] {
         match self {
             CompileErrorReason::NoEntryPoint => b"No entry point found for compilation",
-            CompileErrorReason::NoOutputFiles => b"No output files to bundle",
+            CompileErrorReason::NoOutputFiles => options::NO_SCRIPT_TO_START.as_bytes(),
         }
     }
 }

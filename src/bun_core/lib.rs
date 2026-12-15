@@ -1296,12 +1296,11 @@ pub(crate) mod strings_impl {
 
     /// Port of `toUTF8FromLatin1` — None if input is already ASCII.
     pub fn to_utf8_from_latin1(latin1: &[u8]) -> Option<Vec<u8>> {
-        let input = WithUtf8Len::latin1(latin1);
-        if input.utf8_len() == latin1.len() {
+        if is_all_ascii(latin1) {
             return None;
         }
         let mut utf8 = Vec::new();
-        append_latin1_as_utf8(&mut utf8, input);
+        append_latin1_as_utf8(&mut utf8, WithUtf8Len::latin1(latin1));
         Some(utf8)
     }
 

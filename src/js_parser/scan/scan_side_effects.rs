@@ -148,13 +148,18 @@ impl SideEffects {
             | ExprData::ENumber(_)
             | ExprData::EBigInt(_)
             | ExprData::EString(_)
-            | ExprData::EThis(_)
             | ExprData::ERegExp(_)
             | ExprData::EDecimal(_)
             | ExprData::EFunction(_)
             | ExprData::EArrow(_)
             | ExprData::EImportMeta(_)
             | ExprData::EInlinedEnum(_) => return None,
+
+            ExprData::EThis(_) => {
+                if !p.fn_only_data_visit.is_this_possibly_uninitialized {
+                    return None;
+                }
+            }
 
             ExprData::EDot(dot) => {
                 if dot.can_be_removed_if_unused {
@@ -232,18 +237,12 @@ impl SideEffects {
                 // can be removed. The annotation causes us to ignore the target.
                 if call.can_be_unwrapped_if_unused != CallUnwrap::Never {
                     if call.args.len_u32() > 0 {
-                        let joined = Self::join_all_simplified(p, &call.args);
-                        if let Some(j) = &joined {
-                            if call.can_be_unwrapped_if_unused
-                                == CallUnwrap::IfUnusedAndToStringSafe
-                            {
-                                // For now, only support this for 1 argument.
-                                if j.data.is_safe_to_string() {
-                                    return None;
-                                }
-                            }
+                        if call.can_be_unwrapped_if_unused == CallUnwrap::IfUnusedAndToStringSafe
+                            && !call.args.slice()[0].data.is_safe_to_string()
+                        {
+                            return Some(expr);
                         }
-                        return joined;
+                        return Self::join_all_simplified(p, &call.args);
                     } else {
                         return None;
                     }
@@ -254,18 +253,12 @@ impl SideEffects {
                 // can be removed. The annotation causes us to ignore the target.
                 if call.can_be_unwrapped_if_unused != CallUnwrap::Never {
                     if call.args.len_u32() > 0 {
-                        let joined = Self::join_all_simplified(p, &call.args);
-                        if let Some(j) = &joined {
-                            if call.can_be_unwrapped_if_unused
-                                == CallUnwrap::IfUnusedAndToStringSafe
-                            {
-                                // For now, only support this for 1 argument.
-                                if j.data.is_safe_to_string() {
-                                    return None;
-                                }
-                            }
+                        if call.can_be_unwrapped_if_unused == CallUnwrap::IfUnusedAndToStringSafe
+                            && !call.args.slice()[0].data.is_safe_to_string()
+                        {
+                            return Some(expr);
                         }
-                        return joined;
+                        return Self::join_all_simplified(p, &call.args);
                     } else {
                         return None;
                     }

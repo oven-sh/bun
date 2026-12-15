@@ -703,7 +703,7 @@ pub struct VisitArgsOpts<'a> {
 
 #[derive(Clone, Copy)]
 pub struct VisitDeclOpts {
-    pub(crate) was_anonymous_named_expr: bool,
+    pub(crate) was_function_or_class: bool,
     pub(crate) could_be_const_value: bool,
     pub(crate) could_be_macro: bool,
 }
@@ -1153,6 +1153,7 @@ pub struct FnOrArrowDataParse {
     pub(crate) allow_super_call: bool,
     pub(crate) allow_super_property: bool,
     pub(crate) is_top_level: bool,
+    pub(crate) is_field_initializer: bool,
     pub(crate) is_constructor: bool,
     pub(crate) is_typescript_declare: bool,
 
@@ -1181,6 +1182,7 @@ impl Default for FnOrArrowDataParse {
             allow_super_call: false,
             allow_super_property: false,
             is_top_level: false,
+            is_field_initializer: false,
             is_constructor: false,
             is_typescript_declare: false,
             has_argument_decorators: false,
@@ -1227,6 +1229,8 @@ pub struct FnOnlyDataVisit {
     /// or a class declaration). That means the top-level module scope "this" value
     /// has been shadowed and is now inaccessible.
     pub(crate) is_this_nested: bool,
+    pub(crate) is_this_possibly_uninitialized: bool,
+    pub(crate) is_async_generator: bool,
 }
 
 /// Due to ES6 destructuring patterns, there are many cases where it's

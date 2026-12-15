@@ -1,5 +1,5 @@
 use bun_collections::VecExt;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use crate::Error;
 use crate::bun_json as JSON;
@@ -1069,7 +1069,12 @@ impl NpmPackage {
 #[derive(Default, Clone)]
 pub struct PackageManifest {
     pub(crate) pkg: NpmPackage,
+    /// Up to megabytes, and the resolver, a request and a save can each hold the manifest.
+    buffers: Arc<ManifestBuffers>,
+}
 
+#[derive(Default)]
+pub struct ManifestBuffers {
     pub string_buf: Box<[u8]>,
     pub versions: Box<[Semver::Version]>,
     pub(crate) external_strings: Box<[ExternalString]>,
@@ -1078,6 +1083,15 @@ pub struct PackageManifest {
     pub(crate) package_versions: Box<[PackageVersion]>,
     pub(crate) extern_strings_bin_entries: Box<[ExternalString]>,
     pub(crate) bundled_deps_buf: Box<[PackageNameHash]>,
+}
+
+impl core::ops::Deref for PackageManifest {
+    type Target = ManifestBuffers;
+
+    #[inline]
+    fn deref(&self) -> &ManifestBuffers {
+        &self.buffers
+    }
 }
 
 impl PackageManifest {
@@ -1564,13 +1578,15 @@ pub mod package_manifest {
 
             Ok(Some(PackageManifest {
                 pkg,
-                string_buf: string_buf.into(),
-                versions: versions.into(),
-                external_strings: external_strings.into(),
-                external_strings_for_versions: external_strings_for_versions.into(),
-                package_versions: package_versions.into(),
-                extern_strings_bin_entries: extern_strings_bin_entries.into(),
-                bundled_deps_buf: bundled_deps_buf.into(),
+                buffers: Arc::new(ManifestBuffers {
+                    string_buf: string_buf.into(),
+                    versions: versions.into(),
+                    external_strings: external_strings.into(),
+                    external_strings_for_versions: external_strings_for_versions.into(),
+                    package_versions: package_versions.into(),
+                    extern_strings_bin_entries: extern_strings_bin_entries.into(),
+                    bundled_deps_buf: bundled_deps_buf.into(),
+                }),
             }))
         }
     }
@@ -2329,7 +2345,7 @@ impl PackageManifest {
         // For cache determinism the serialized `NpmPackage` has explicit
         // `_padding_*` fields zeroed by `Default`, so plain `default()` is
         // already deterministic here.
-        let mut result: PackageManifest = PackageManifest::default();
+        let mut package = NpmPackage::default();
 
         let mut all_extern_strings_dedupe_map = ExternalStringMapDeduper::default();
         let mut version_extern_strings_dedupe_map = ExternalStringMapDeduper::default();
@@ -2614,7 +2630,7 @@ impl PackageManifest {
 
         // Using `expected_name` instead of the name from the manifest. Custom registries might
         // have a different name than the dependency name in package.json.
-        result.pkg.name = string_builder.append::<ExternalString>(expected_name);
+        package.name = string_builder.append::<ExternalString>(expected_name);
 
         // Cursors into all_extern_strings / version_extern_strings for dependency name/value writes.
         let mut dependency_names_cursor: usize = 0; // into all_extern_strings[0..dependency_sum]
@@ -3192,7 +3208,7 @@ impl PackageManifest {
                     dist_tag_i += 1;
                 }
 
-                result.pkg.dist_tags = DistTagMap {
+                package.dist_tags = DistTagMap {
                     tags: ExternalStringList::init(
                         &all_extern_strings,
                         &all_extern_strings
@@ -3210,32 +3226,32 @@ impl PackageManifest {
         }
 
         if !last_modified.is_empty() {
-            result.pkg.last_modified = string_builder.append::<SemverString>(last_modified);
+            package.last_modified = string_builder.append::<SemverString>(last_modified);
         }
 
         if !etag.is_empty() {
-            result.pkg.etag = string_builder.append::<SemverString>(etag);
+            package.etag = string_builder.append::<SemverString>(etag);
         }
 
         if let Some(name_q) = json.as_property(b"modified") {
             let field = name_q.expr.as_utf8_string_literal()?;
-            result.pkg.modified = string_builder.append::<SemverString>(field);
+            package.modified = string_builder.append::<SemverString>(field);
         }
 
-        result.pkg.releases.keys = VersionSlice::init(
+        package.releases.keys = VersionSlice::init(
             &all_semver_versions,
             &all_semver_versions[all_release_versions_range.clone()],
         );
-        result.pkg.releases.values = PackageVersionList::init(
+        package.releases.values = PackageVersionList::init(
             &versioned_packages,
             &versioned_packages[all_versioned_package_releases_range],
         );
 
-        result.pkg.prereleases.keys = VersionSlice::init(
+        package.prereleases.keys = VersionSlice::init(
             &all_semver_versions,
             &all_semver_versions[all_prerelease_versions_range.clone()],
         );
-        result.pkg.prereleases.values = PackageVersionList::init(
+        package.prereleases.values = PackageVersionList::init(
             &versioned_packages,
             &versioned_packages[all_versioned_package_prereleases_range],
         );
@@ -3258,7 +3274,7 @@ impl PackageManifest {
             let mut all_cloned_packages: Vec<PackageVersion> =
                 vec![PackageVersion::default(); max_versions_count];
 
-            let releases_list = [result.pkg.releases, result.pkg.prereleases];
+            let releases_list = [package.releases, package.prereleases];
 
             for release_i in 0..2usize {
                 let release = releases_list[release_i];
@@ -3337,35 +3353,40 @@ impl PackageManifest {
             all_extern_strings = v.into_boxed_slice();
         }
 
-        result.pkg.string_lists_buf.off = 0;
-        result.pkg.string_lists_buf.len = all_extern_strings.len() as u32;
+        package.string_lists_buf.off = 0;
+        package.string_lists_buf.len = all_extern_strings.len() as u32;
 
-        result.pkg.versions_buf.off = 0;
-        result.pkg.versions_buf.len = all_semver_versions.len() as u32;
+        package.versions_buf.off = 0;
+        package.versions_buf.len = all_semver_versions.len() as u32;
 
-        result.versions = all_semver_versions;
-        result.external_strings = all_extern_strings;
-        result.external_strings_for_versions = {
-            let mut v = version_extern_strings.into_vec();
-            v.truncate(version_extern_strings_len);
-            v.into_boxed_slice()
-        };
-        result.package_versions = versioned_packages;
-        result.extern_strings_bin_entries = {
-            let mut v = all_extern_strings_bin_entries.into_vec();
-            v.truncate(extern_strings_bin_entries_cursor);
-            v.into_boxed_slice()
-        };
-        result.bundled_deps_buf = bundled_deps_buf;
-        result.pkg.public_max_age = public_max_age;
-        result.pkg.has_extended_manifest = u8::from(format == ManifestFormat::Extended);
+        package.public_max_age = public_max_age;
+        package.has_extended_manifest = u8::from(format == ManifestFormat::Extended);
 
-        if let Some(buf) = string_builder.ptr.take() {
-            let mut v = buf.into_vec();
-            v.truncate(string_builder.len);
-            result.string_buf = v.into_boxed_slice();
-        }
+        let buffers = Arc::new(ManifestBuffers {
+            string_buf: string_builder.ptr.take().map_or_else(Box::default, |buf| {
+                let mut v = buf.into_vec();
+                v.truncate(string_builder.len);
+                v.into_boxed_slice()
+            }),
+            versions: all_semver_versions,
+            external_strings: all_extern_strings,
+            external_strings_for_versions: {
+                let mut v = version_extern_strings.into_vec();
+                v.truncate(version_extern_strings_len);
+                v.into_boxed_slice()
+            },
+            package_versions: versioned_packages,
+            extern_strings_bin_entries: {
+                let mut v = all_extern_strings_bin_entries.into_vec();
+                v.truncate(extern_strings_bin_entries_cursor);
+                v.into_boxed_slice()
+            },
+            bundled_deps_buf,
+        });
 
-        Some(result)
+        Some(PackageManifest {
+            pkg: package,
+            buffers,
+        })
     }
 }

@@ -66,13 +66,8 @@ const versionDefaults = {
   webkitVersion: WEBKIT_VERSION,
 };
 
-/**
- * Returns the `process.versions.webkit` string for `webkitVersion`. A tag
- * becomes the bare sha and a preview becomes `preview-pr-<N>-<sha8>`.
- */
-export function webkitVersionName(webkitVersion: string): string {
-  return webkitVersion.startsWith("autobuild-") ? webkitVersion.slice("autobuild-".length) : webkitVersion;
-}
+/** `Config.jscHash`, once it has been read. */
+let knownJscHash: string | undefined;
 
 /**
  * The full resolved build configuration. Every field is concrete — no
@@ -167,7 +162,7 @@ export interface Config {
   /** With `fuzzilli`: only the ahead-of-time compiler reports coverage (scripts/build/fuzzilli-compiler-coverage.txt). */
   fuzzilliCompilerOnly: boolean;
   /**
-   * Compile everything with `hardeningFlags` (flags.ts), JSC included: selects the `-hardened` WebKit prebuilt.
+   * Compile everything with `hardeningFlags` (flags.ts), JSC included (a prebuilt WebKit: the `-hardened` one).
    * The link makes a position-independent executable with full RELRO, eager binding and code in pages of its own.
    * Defines BUN_HARDENED for C and C++ and `bun_hardened` for Rust. Costs file size, startup time and private memory.
    * Leaves out one thing that any other build can do: an executable that it compiles ahead of time does not start where
@@ -286,7 +281,7 @@ export interface Config {
   webkit: WebKitMode;
   /** `webkit` is "local", with vendor/jsc and the ICU that ships (deps/icu.ts) in place of the system's. */
   vendoredJsc: boolean;
-  /** Of vendor/jsc, for the builds that need the engine's key: CI's, and those with `engineCache`. */
+  /** Of vendor/jsc, with `vendoredJsc`: the engine's version. It runs git, so it is computed when first read. */
   jscHash: string | undefined;
   /** Where to look for an archive of the engine before compiling it (ENGINE.md). */
   engineStore: EngineStore | undefined;
@@ -1036,8 +1031,6 @@ export type CodegenFields = Pick<
   | "revision"
   | "revisionPin"
   | "nodejsVersion"
-  | "webkitVersion"
-  | "jscHash"
   | keyof JsToolchain
 >;
 
@@ -1050,7 +1043,7 @@ export function resolveCodegenConfig(partial: PartialConfig, toolchain: JsToolch
   const arch = partial.arch ?? host.arch;
   const { linux, darwin, windows, freebsd, darwinCross, buildType, release, ci, buildkite, asan, ...base } =
     resolveBase(partial, host, os, arch, toolchain);
-  return { ...base, mode: "codegen", host, os, x64: arch === "x64", jscHash: undefined };
+  return { ...base, mode: "codegen", host, os, x64: arch === "x64" };
 }
 
 export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Config {
@@ -1119,8 +1112,8 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
 
   // LTO (ThinLTO across bun, JSC and the Rust side): on for every release
   // build without assertions or ASAN, locally as in CI, so a local release
-  // binary has the codegen CI ships. `--lto=off` for faster relinks. JSC
-  // takes part through the prebuilt: `lto` selects the `-lto` WebKit tarball
+  // binary has the codegen CI ships. `--lto=off` for faster relinks.
+  // With `--webkit=prebuilt`, `lto` selects the `-lto` WebKit tarball
   // (deps/webkit.ts prebuiltSuffix), whose archives hold the LLVM bitcode
   // oven-sh/WebKit's CI emitted. The linker here has to read it, which rests
   // on both repos pinning the same LLVM: tools.ts enforces LLVM_VERSION on
@@ -1212,6 +1205,11 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
   // ─── Paths ───
   const vendorDir = resolve(cwd, "vendor");
 
+  assert(
+    partial.webkit === undefined || ["vendored", "prebuilt", "local"].includes(partial.webkit),
+    `Unknown webkit mode: "${partial.webkit}"`,
+    { hint: `Use vendored (${jscTreePath}), prebuilt (a release of oven-sh/WebKit) or local ($BUN_WEBKIT_PATH)` },
+  );
   const localDeps = parseLocalDeps(partial.localDeps, cwd);
   const ownCheckout = partial.webkit === "local" || (partial.webkit !== "prebuilt" && "WebKit" in localDeps);
   const vendoredJsc = partial.webkit === "vendored" && !ownCheckout && partial.webkitVersion === undefined;
@@ -1222,7 +1220,6 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
   // What is released is compiled from the reviewed sources.
   const storeFile = partial.engineStore ?? (ci && !canary ? "off" : defaultStoreFile);
   const engineStore = vendoredJsc && storeFile !== "off" ? readStore(resolve(cwd, storeFile)) : undefined;
-  const jscHash = vendoredJsc ? hashOfJscTree(cwd) : undefined;
 
   // ─── Validation ───
   assert(!baseline || x64, "baseline=true requires arch=x64 (baseline disables AVX which is x64-only)");
@@ -1424,7 +1421,7 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
       }
     }
     if (ownCheckout) {
-      throw new BuildError("Cross-compiling for Windows requires the prebuilt WebKit (webkit=local needs msbuild)", {
+      throw new BuildError("Cross-compiling for Windows requires webkit=vendored or prebuilt (local needs msbuild)", {
         hint: "Drop --webkit=local or build on a Windows host.",
       });
     }
@@ -1450,7 +1447,7 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
     osxSysroot = resolveNativeMacosSdkPath({
       installed: osxInstalledSysroot,
       explicit: partial.macosSdk,
-      linksPrebuiltBitcode: lto && webkit === "prebuilt",
+      linksPrebuiltBitcode: lto && !ownCheckout,
       cacheDir,
       cwd,
     });
@@ -1476,7 +1473,7 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
   let ld64StripSwap: { ld: string; strip: string } | undefined;
   if (darwinCross) {
     if (ownCheckout) {
-      throw new BuildError("Cross-compiling for macOS requires the prebuilt WebKit", {
+      throw new BuildError("Cross-compiling for macOS requires webkit=vendored or prebuilt", {
         hint: "Drop --webkit=local or build on a macOS host.",
       });
     }
@@ -1581,8 +1578,10 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
     buildkite,
     webkit,
     vendoredJsc,
-    jscHash,
     engineStore,
+    get jscHash() {
+      return vendoredJsc ? (knownJscHash ??= hashOfJscTree(cwd)) : undefined;
+    },
     localDeps,
     packageManager,
     cwd,

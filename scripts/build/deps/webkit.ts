@@ -1,6 +1,6 @@
 /**
- * WebKit commit — determines prebuilt download URL + what to checkout
- * for local mode. Override via `--webkit-version=<hash>` to test a branch.
+ * WebKit commit — determines the download URL of `--webkit=prebuilt`.
+ * Override via `--webkit-version=<hash>` to test a branch.
  * From https://github.com/oven-sh/WebKit releases.
  *
  * `bun run jsc:import` changes it, together with vendor/jsc.
@@ -28,7 +28,7 @@ export const WEBKIT_VERSION = "6b9bb889bd65b790a1c2b4ca0bad8f9f58797d92";
 
 import { spawnSync } from "node:child_process";
 import { hash } from "node:crypto";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { findAotSourceListProblems, handwrittenAotFiles } from "../aot-source-lists.ts";
@@ -180,6 +180,19 @@ export function webkitAotFile(cfg: Config, name: WebKitAotFile): string {
 
 const engineDeclarations = "AOTBuiltinEngineDeclarations.json";
 
+/** A checkout need not be git's, so it is told from another as the build tells a changed file: by name, size and mtime. */
+function versionOfCheckout(wk: WebKitBuild): string {
+  const filesUnder = (dir: string): string[] =>
+    readdirSync(dir, { withFileTypes: true }).flatMap(entry => {
+      if (entry.name.startsWith(".") || entry.name === "__pycache__") return [];
+      const path = dir + sep + entry.name;
+      if (!entry.isFile()) return entry.isDirectory() ? filesUnder(path) : [];
+      const { size, mtimeMs } = statSync(path);
+      return `${path}\0${size}\0${mtimeMs}\n`;
+    });
+  return `local-${hash("sha256", [wk.JSC, wk.WTF, wk.BM].flatMap(filesUnder).sort().join("")).slice(0, 16)}`;
+}
+
 /** What Bun's code generators read and write in the engine (../aot.ts). With the prebuilt, one file stands for each folder: the fetch edge extracts all of the tarball. */
 export function webkitEngineSources(cfg: Config): EngineSources {
   const schema = webkitAotFile(cfg, "AOTSchema.def");
@@ -190,6 +203,8 @@ export function webkitEngineSources(cfg: Config): EngineSources {
   if (cfg.webkit === "prebuilt") {
     return {
       ...common,
+      // A tag becomes the bare sha, and a preview `preview-pr-<N>-<sha8>`.
+      version: cfg.webkitVersion.replace(/^autobuild-/, ""),
       javaScriptCore: undefined,
       schemaInputs: [schema, schemaGenerator],
       schemaGeneratedDirectory: undefined,
@@ -203,6 +218,7 @@ export function webkitEngineSources(cfg: Config): EngineSources {
   const lists = checkoutLists(wk).jsc;
   return {
     ...common,
+    version: cfg.jscHash ?? versionOfCheckout(wk),
     javaScriptCore: wk.JSC,
     schemaInputs: [
       ...lists.paths("JavaScriptCore_AOT_SCHEMA_INPUTS"),
@@ -536,10 +552,8 @@ function buildOptions(cfg: Config): Array<[name: string, value: number]> {
 }
 
 /**
- * No BUN_WEBKIT_VERSION, which the prebuilt's has: bun keys the bytecode cache
- * on it, and a checkout being edited has no version (ZigGlobalObject.cpp then
- * falls back to the time of the build). Only CI puts the hash of vendor/jsc
- * there: every source includes this header, so each edit would recompile all.
+ * BUN_WEBKIT_VERSION keys the bytecode cache of JSC's own programs (bun sets its own key). Only in CI: every source
+ * includes this header, so each edit would recompile all.
  */
 function cmakeConfigHeader(cfg: Config): string {
   const defines = buildOptions(cfg).map(([name, value]) => `#define ${name} ${value}\n`);
@@ -2260,7 +2274,6 @@ function prebuiltSource(cfg: Config): Extract<Source, { kind: "prebuilt" }> {
 
 export const webkit: Dependency = {
   name: "WebKit",
-  versionMacro: "WEBKIT",
 
   source: cfg => {
     if (cfg.webkit === "prebuilt") return { ...prebuiltSource(cfg), contentsDecideGraph: true };

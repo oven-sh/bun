@@ -12,6 +12,8 @@ on:
       - "src/pod/README.md"
       - "src/**/*.bind.ts"
       - "src/codegen/**"
+      - "vendor/jsc/Source/JavaScriptCore/aot/builtins/**"
+      - "vendor/jsc/Source/JavaScriptCore/aot/ir/**"
       - "scripts/build/**"
       - "scripts/build.ts"
       - "scripts/rust-miri.ts"

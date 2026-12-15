@@ -101,7 +101,7 @@ export function macosSdkVersion(sdk: string): string | undefined {
 
 /**
  * The SDK of a build on a Mac. Bitcode names the version it was compiled against, and ThinLTO warns at every import
- * between two that differ, so what is linked with the prebuilt WebKit's takes the pinned one, as in CI.
+ * between two that differ, so what may link an engine archive or the prebuilt WebKit takes the pinned one, as in CI.
  * Not where that is the newer: Apple's linker reads the stubs of an older SDK, and may not those of a newer one.
  */
 export function resolveNativeMacosSdkPath(opts: {

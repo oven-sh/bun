@@ -38,6 +38,8 @@ After Visual Studio, you need the following:
 - Rust (via rustup)
 - NASM
 - Ruby
+- Python
+- Perl
 - Node.js
 
 <Note>rustup installs the Rust nightly toolchain pinned in `rust-toolchain.toml` on the first build.</Note>
@@ -46,7 +48,7 @@ Use [Scoop](https://scoop.sh) to install these remaining tools.
 
 ```ps1 Scoop (x64)
 irm https://get.scoop.sh | iex
-scoop install nodejs-lts go rustup nasm ruby ccache
+scoop install nodejs-lts go rustup nasm ruby python perl ccache
 # scoop seems to be buggy if you install llvm and the rest at the same time
 scoop install llvm@23.1.1
 ```
@@ -59,19 +61,19 @@ Invoke-WebRequest -Uri "https://github.com/llvm/llvm-project/releases/download/l
 Start-Process msiexec.exe -ArgumentList "/i `"$env:TEMP\LLVM-23.1.1-woa64.msi`" /qn" -Wait
 ```
 
-To build WebKit locally (optional, x64 only), install these packages:
+To build with `--webkit=local` (optional, x64 only), install these packages:
 
 ```ps1 Scoop
-scoop install make cygwin python perl
+scoop install make cygwin
 ```
 
 <Note>
-  Do not install these with WinGet or another package manager: you will likely get Strawberry Perl instead of a more
+  Do not install Perl with WinGet or another package manager: you will likely get Strawberry Perl instead of a more
   minimal installation of Perl. Strawberry Perl adds many other utilities to `$Env:PATH` that conflict with MSVC and
   break the build.
 </Note>
 
-<Note>ARM64 builds do not need Cygwin because WebKit is provided as a pre-built binary.</Note>
+<Note>The default build does not need Cygwin.</Note>
 
 From here on out, **use a PowerShell terminal with `.\scripts\vs-shell.ps1` sourced**. Load the script by running it:
 
@@ -101,7 +103,8 @@ Add this folder to `$Env:PATH`: open the Start menu, type "Path", and use the en
 
 ## Extra paths
 
-- The build extracts WebKit to `$Env:BUN_INSTALL\build-cache\webkit-<version>-debug` (`webkit-<version>-arm64-debug` on ARM64); `BUN_INSTALL` defaults to `~\.bun`. Set `$Env:BUN_BUILD_CACHE_DIR` to put the build cache somewhere else.
+- JavaScriptCore's source is in `vendor\jsc`.
+- With `--webkit=prebuilt`, the build extracts WebKit to `$Env:BUN_INSTALL\build-cache\webkit-<version>-debug` (`webkit-<version>-arm64-debug` on ARM64); `BUN_INSTALL` defaults to `~\.bun`. Set `$Env:BUN_BUILD_CACHE_DIR` to put the build cache somewhere else.
 
 ## Tests
 
@@ -170,5 +173,5 @@ Release cross builds use ThinLTO with cross-language (Rust↔C++) LTO, like ever
 
 - Bun's C/C++ compiles with `-flto=thin`
 - rustc emits LLVM bitcode (`-Clinker-plugin-lto`)
-- the `-lto` ThinLTO prebuilt (`bun-webkit-windows-amd64-lto`, `bun-webkit-windows-arm64-lto`) is the WebKit that gets linked
+- JavaScriptCore is ThinLTO bitcode too
 - everything links with LLVM's `lld-link`, which reads both compilers' bitcode: the build requires clang's LLVM and rustc's to be the same major version

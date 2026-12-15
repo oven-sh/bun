@@ -5,8 +5,7 @@
   // - FORCE_COLOR=1 forces colors in the terminal
   // - "${workspaceFolder}/test" is the cwd for `bun test` so it matches CI, we should fix this later
   // - "cppvsdbg" is used instead of "lldb" on Windows, because "lldb" is too slow
-  //   Run `bun sync-webkit-source` to ensure that folder is at the right commit. If you haven't
-  //   cloned it at all, that script will suggest how.
+  // - "sourceMap" is for `--webkit=prebuilt`, whose debug info names the directories it was built in
   "version": "0.2.0",
   "configurations": [
     // bun test [file]

@@ -22,8 +22,8 @@ import { allDeps, engineDeps } from "./deps/index.ts";
 import { lolhtml } from "./deps/lolhtml.ts";
 import { rustArgon2 } from "./deps/rust-argon2.ts";
 import { jscPrograms, webkitEngineSources } from "./deps/webkit.ts";
-import { generateDepVersionsHeader } from "./depVersionsHeader.ts";
 import { asPartOf, emitEngineCache, type EngineOutput, type EnginePart } from "./engine-cache.ts";
+import { generateDepVersionsHeader, generateWebKitVersionSource } from "./depVersionsHeader.ts";
 import { assert } from "./error.ts";
 import {
   bunIncludes,
@@ -162,7 +162,8 @@ export function emitBun(n: Graph, cfg: Config, sources: Sources): BunOutput {
 
   // ─── Step 1: codegen + rust ───
   // Emitted before the deps: scheduling ties go by emission order, and the Rust crate chain is the critical path (see the compile pool in compile.ts).
-  const codegen = emitCodegen(n, cfg, sources, webkitEngineSources(cfg));
+  const engineSources = webkitEngineSources(cfg);
+  const codegen = emitCodegen(n, cfg, sources, engineSources);
   const depsByName = new Map<DepName, ResolvedDep>();
 
   // Each Rust crate produces an rlib the link takes beside the C/C++
@@ -264,7 +265,7 @@ export function emitBun(n: Graph, cfg: Config, sources: Sources): BunOutput {
   // --unifiedSources=false.
   const split = generateUnifiedSources(n, cfg, sources.cxx);
   const cxxSources = [...split.unified, ...split.standalone];
-  const cSources = [...sources.c];
+  const cSources = [...sources.c, generateWebKitVersionSource(n, cfg, engineSources.version)];
 
   // Sources that must NOT use the PCH. Anything that needs to set defines
   // before <Windows.h> (UNICODE, WIN32_LEAN_AND_MEAN opt-outs, etc.) goes

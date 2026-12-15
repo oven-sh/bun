@@ -72,7 +72,12 @@ pub const fn decode_lenient_len(source_len: usize) -> usize {
 /// Returns the number of bytes written to `destination`.
 pub fn decode_lenient(destination: &mut [u8], source: &[u8], alphabet: Alphabet) -> usize {
     let mut destination = BorrowedBuf::from(destination);
-    decode_lenient_buf(destination.unfilled(), source, alphabet);
+    // Fast path: the common case is strictly valid base64 for the requested
+    // alphabet (possibly with whitespace and padding), which simdutf decodes
+    // with its fastest kernel. This is the same first attempt Node.js makes.
+    if !simdutf::base64::decode(source, destination.unfilled(), alphabet).is_successful() {
+        decode_lenient_fallback(destination.unfilled(), source);
+    }
     destination.len()
 }
 
@@ -82,13 +87,12 @@ pub fn decode_lenient_buf(
     source: &[u8],
     alphabet: Alphabet,
 ) {
-    // Fast path: the common case is strictly valid base64 for the requested
-    // alphabet (possibly with whitespace and padding), which simdutf decodes
-    // with its fastest kernel. This is the same first attempt Node.js makes.
-    if simdutf::base64::decode(source, destination.reborrow(), alphabet).is_successful() {
-        return;
+    if !simdutf::base64::decode(source, destination.reborrow(), alphabet).is_successful() {
+        decode_lenient_fallback(destination, source);
     }
+}
 
+fn decode_lenient_fallback(mut destination: BorrowedCursor<'_, u8>, source: &[u8]) {
     // simdutf only honors the accept-garbage stop-at-'=' rule when the
     // destination can hold the worst-case decode; with a smaller destination
     // (e.g. `buf.write` into a short buffer) it switches to a chunked strategy

@@ -1161,8 +1161,8 @@ impl<const SSL: bool> Client<SSL> {
 
         let frame_size = WebsocketHeader::frame_size(compressed.len(), kind.masked);
         let mut send_buffer = self.send_buffer.borrow_mut();
-        bun_core::handle_oom(send_buffer.append_with(frame_size, |frame| {
-            Copy::copy_compressed(frame, &compressed, kind)
+        bun_core::handle_oom(send_buffer.append_with(frame_size, |buf| {
+            Copy::copy_compressed(buf, &compressed, kind)
         }));
     }
 
@@ -1172,7 +1172,7 @@ impl<const SSL: bool> Client<SSL> {
 
         let mut send_buffer = self.send_buffer.borrow_mut();
         bun_core::handle_oom(
-            send_buffer.append_with(write_len, |frame| bytes.copy(frame, content_byte_len, kind)),
+            send_buffer.append_with(write_len, |buf| bytes.copy(buf, content_byte_len, kind)),
         );
     }
 
@@ -2004,18 +2004,18 @@ impl Copy<'_> {
         }
     }
 
-    fn copy(&self, frame: BorrowedCursor<'_, u8>, content_byte_len: usize, kind: FrameKind) {
-        self.copy_with_rsv1(frame, content_byte_len, kind, false);
+    fn copy(&self, buf: BorrowedCursor<'_, u8>, content_byte_len: usize, kind: FrameKind) {
+        self.copy_with_rsv1(buf, content_byte_len, kind, false);
     }
 
     /// Frame an already-deflated message.
-    fn copy_compressed(frame: BorrowedCursor<'_, u8>, compressed_data: &[u8], kind: FrameKind) {
-        Copy::Bytes(compressed_data).copy_with_rsv1(frame, compressed_data.len(), kind, true);
+    fn copy_compressed(buf: BorrowedCursor<'_, u8>, compressed_data: &[u8], kind: FrameKind) {
+        Copy::Bytes(compressed_data).copy_with_rsv1(buf, compressed_data.len(), kind, true);
     }
 
     fn copy_with_rsv1(
         &self,
-        mut frame: BorrowedCursor<'_, u8>,
+        mut buf: BorrowedCursor<'_, u8>,
         content_byte_len: usize,
         kind: FrameKind,
         compressed: bool,
@@ -2028,28 +2028,28 @@ impl Copy<'_> {
         header.set_final(kind.fin);
         header.set_compressed(compressed);
 
-        frame.append(&header.to_bytes());
+        buf.append(&header.to_bytes());
         match WebsocketHeader::length_byte_count(content_byte_len) {
             0 => {}
-            2 => frame.append(&(content_byte_len as u16).to_be_bytes()),
-            _ => frame.append(&(content_byte_len as u64).to_be_bytes()),
+            2 => buf.append(&(content_byte_len as u16).to_be_bytes()),
+            _ => buf.append(&(content_byte_len as u64).to_be_bytes()),
         }
         let mask = kind.masked.then(Mask::generate);
         if let Some(mask) = mask {
-            frame.append(&mask);
+            buf.append(&mask);
         }
-        debug_assert_eq!(frame.capacity(), content_byte_len);
+        debug_assert_eq!(buf.capacity(), content_byte_len);
 
-        frame.with_unfilled_buf(|payload| {
+        buf.with_unfilled_buf(|payload| {
             match *self {
                 Copy::Utf16(utf16) => {
-                    let text = WithUtf8Len::utf16_worst_case(utf16, content_byte_len)
+                    let input = WithUtf8Len::utf16_worst_case(utf16, content_byte_len)
                         .unwrap_or_else(|| WithUtf8Len::utf16_with_replacement(utf16));
-                    strings::write_utf16_as_utf8(payload.unfilled(), text);
+                    strings::write_utf16_as_utf8(payload.unfilled(), input);
                 }
                 Copy::Latin1(latin1) if latin1.len() != content_byte_len => {
-                    let text = WithUtf8Len::latin1(latin1);
-                    simdutf::convert::latin1::to::utf8(text, payload.unfilled());
+                    let input = WithUtf8Len::latin1(latin1);
+                    simdutf::convert::latin1::to::utf8(input, payload.unfilled());
                 }
                 // ASCII is UTF-8 already.
                 Copy::Latin1(bytes) | Copy::Bytes(bytes) => {
@@ -2063,6 +2063,6 @@ impl Copy<'_> {
                 Mask::fill_in_place(mask, payload.filled_mut());
             }
         });
-        debug_assert_eq!(frame.capacity(), 0);
+        debug_assert_eq!(buf.capacity(), 0);
     }
 }

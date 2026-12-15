@@ -1361,14 +1361,18 @@ pub(crate) mod strings_impl {
         let (mut rest, mut bytes) = (utf16.slice(), [0; 4]);
         while let [first, ..] = *rest {
             let units = if first < 0x80 {
-                let run = crate::strings::first_non_ascii16(rest);
-                let run = run.map_or(rest.len(), |len| len as usize);
-                bun_highway::copy_u16_to_u8(&rest[..run], to.reborrow());
-                run
+                let ascii_len = crate::strings::first_non_ascii16(rest);
+                let ascii_len = ascii_len.map_or(rest.len(), |len| len as usize);
+                bun_highway::copy_u16_to_u8(&rest[..ascii_len], to.reborrow());
+                ascii_len
             } else {
                 let (code_point, units) = decode_utf16_with_fffd(rest);
-                let length = encode_wtf8_rune(&mut bytes, code_point);
-                to.append(&bytes[..length]);
+                // A constant length avoids one `memcpy` call per code point.
+                match encode_wtf8_rune(&mut bytes, code_point) {
+                    2 => to.append(&bytes[..2]),
+                    3 => to.append(&bytes[..3]),
+                    _ => to.append(&bytes),
+                }
                 units as usize
             };
             rest = &rest[units..];

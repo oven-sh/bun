@@ -1400,13 +1400,13 @@ pub fn decode_hex_to_bytes_truncate_buf<Char: HexChar>(
         return Char::decode_hex_highway(source, destination);
     }
 
-    for (written, &[a, b]) in source.as_chunks().0[..pairs].iter().enumerate() {
-        let a = HEX_TABLE[a.hex_byte() as usize];
-        let b = HEX_TABLE[b.hex_byte() as usize];
-        if a == INVALID_CHAR || b == INVALID_CHAR {
+    for (written, &[hi, lo]) in (0..pairs).zip(source.as_chunks().0) {
+        let hi = HEX_TABLE[hi.hex_byte() as usize];
+        let lo = HEX_TABLE[lo.hex_byte() as usize];
+        if hi == INVALID_CHAR || lo == INVALID_CHAR {
             return written;
         }
-        destination.append(&[(a << 4) | b]);
+        destination.append(&[(hi << 4) | lo]);
     }
     pairs
 }

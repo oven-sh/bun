@@ -4,7 +4,7 @@ use core::hash::Hash;
 use bun_aot_interface::report::SourceChanged;
 use bun_base64::VLQ;
 use bun_collections::ArrayHashMap;
-use bun_sema::util::SharedSort;
+use bun_sort::SortByNumber;
 
 use super::format::PathPrinter;
 use super::json::JsonWriter;
@@ -141,7 +141,7 @@ fn site_key(record: &ObfuscatedSiteRecord) -> (u32, u32) {
 
 fn sort_records(records: &[ObfuscatedSiteRecord]) -> Vec<ObfuscatedSiteRecord> {
     let mut sorted = records.to_vec();
-    sorted.shared_sort_by_key(site_key);
+    sorted.sort_by_number(site_key);
     sorted.dedup_by_key(|record| site_key(record));
     sorted
 }
@@ -238,7 +238,10 @@ fn write_function_maps(
 }
 
 fn keep_name_changes(starts: &mut Vec<FunctionStart>) {
-    starts.shared_sort_unstable_by_key(|start| (start.line, start.column, Reverse(start.name)));
+    starts.sort_by_number(|start| {
+        let name = start.name.map_or(0, |name| name + 1);
+        (start.line, start.column, Reverse(name))
+    });
     starts.dedup_by_key(|start| (start.line, start.column));
     starts.dedup_by_key(|start| start.name);
 }

@@ -12,6 +12,7 @@ export const {
   any,
   anyKey,
   anyMadeOf,
+  arraysAmongContentsFlattened,
   assignedFrom,
   workerEntryPath,
   bigint,

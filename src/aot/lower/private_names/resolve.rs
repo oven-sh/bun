@@ -12,7 +12,14 @@ impl FileLowering<'_, '_, '_, '_> {
         let holder = if declared.side == ClassSide::Static {
             PrivateHolder::ClassObject
         } else {
-            let layout = self.own_class_layout(declared.class);
+            let layout = match declared.members {
+                PrivateMembers::Field(member) | PrivateMembers::AutoAccessor(member) => {
+                    self.layout_of_private_storage(declared.class, member)
+                }
+                PrivateMembers::Method(_) | PrivateMembers::Accessor { .. } => {
+                    self.own_class_layout(declared.class)
+                }
+            };
             let own = layouts::own_fields(self, layout);
             let field = match declared.members {
                 PrivateMembers::Field(_) | PrivateMembers::AutoAccessor(_) => {
@@ -37,7 +44,7 @@ impl FileLowering<'_, '_, '_, '_> {
         let holder = if self.hir[member].flags.contains(Flags::STATIC) {
             PrivateHolder::ClassObject
         } else {
-            let layout = self.own_class_layout(class);
+            let layout = self.layout_of_private_storage(class, member);
             let field = layouts::own_fields(self, layout).find_accessor_storage(member);
             let field = field.expect("the layout lists the private state of its class");
             PrivateHolder::Instance { layout, field }

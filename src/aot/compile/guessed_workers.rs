@@ -26,7 +26,7 @@ pub(super) fn find_guessed_files(
         let found = place.checked_sub(written_entry_point_count);
         found
             .and_then(|found| found_entry_points.get(found))
-            .is_some_and(|found| found.is_guess)
+            .is_some_and(|found| found.is_guess || found.only_matches_pattern)
     };
     let entry_points = files.entry_points().iter().copied().enumerate();
     let (guessed, sure): (Vec<_>, Vec<_>) = entry_points.partition(|it| is_guess(it.0));

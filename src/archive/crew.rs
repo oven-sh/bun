@@ -50,7 +50,7 @@ impl Shift<'_> {
         self.crew.changed.notify_one();
         for _ in 0..count {
             // Those who are there do without.
-            let _ = WorkPool::go(Arc::clone(self.crew), help);
+            WorkPool::go(Arc::clone(self.crew), help);
         }
     }
 }

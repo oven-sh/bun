@@ -712,11 +712,11 @@ impl ServePlugins {
         let loaded = self.loaded.get_or_init(|| plugin).as_non_null();
 
         for route in html_bundle_routes {
-            bun_core::handle_oom(html_bundle::Route::on_plugins_resolved(route, Some(loaded)));
+            html_bundle::Route::on_plugins_resolved(route, Some(loaded));
         }
         if let Some(server) = dev_server {
             if let Some(dev) = server.dev_server_mut() {
-                bun_core::handle_oom(dev.on_plugins_resolved(loaded));
+                dev.on_plugins_resolved(loaded);
             }
         }
     }
@@ -737,11 +737,11 @@ impl ServePlugins {
         drop(promise); // Drop on JscStrong releases the slot.
 
         for route in html_bundle_routes {
-            bun_core::handle_oom(route.on_plugins_rejected());
+            route.on_plugins_rejected();
         }
         if let Some(server) = dev_server {
             if let Some(dev) = server.dev_server_mut() {
-                bun_core::handle_oom(dev.on_plugins_rejected());
+                dev.on_plugins_rejected();
             }
         }
 
@@ -1311,9 +1311,7 @@ impl<const SSL: bool> NewServer<SSL> {
             let base_ref = upgrader.resp.detach();
 
             // Snapshot the lazy url before detaching (mirrors to_async_without_abort_handler).
-            if request.ensure_url().is_err() {
-                request.url.set(BunString::EMPTY);
-            }
+            request.ensure_url();
 
             request.request_context.set(AnyRequestContext::NULL);
             upgrader.request_weakref.set(request::WeakRef::EMPTY);

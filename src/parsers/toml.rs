@@ -29,7 +29,7 @@ use bun_alloc::ArenaVecExt as _;
 use bun_ast::expr::Store;
 use bun_ast::{self, E, Expr, ExprData, Loc, Log, Source, StoreRef};
 use bun_collections::HashMap;
-use bun_core::{self, StackCheck, handle_oom};
+use bun_core::{self, StackCheck};
 
 /// Tracks how a table or array came to exist, which decides whether later
 /// syntax may extend it. See "Table" and "Array of Tables" in the spec.
@@ -1786,7 +1786,7 @@ impl<'a, 'log> Parser<'a, 'log> {
                 None => {
                     if last && header == HeaderKind::ArrayOfTables {
                         let array = self.new_array(seg.pos, Kind::AotArray);
-                        let elem = self.append_aot_elem(array.1, seg.pos)?;
+                        let elem = self.append_aot_elem(array.1, seg.pos);
                         self.insert_key(cur, *seg, array.0)?;
                         cur = elem;
                     } else {
@@ -1870,7 +1870,7 @@ impl<'a, 'log> Parser<'a, 'log> {
                                     " as a table",
                                 ));
                             }
-                            cur = self.append_aot_elem(arr, seg.pos)?;
+                            cur = self.append_aot_elem(arr, seg.pos);
                         } else {
                             // Descend into the most recent element.
                             let items = arr.items.as_slice();
@@ -1994,7 +1994,7 @@ impl<'a, 'log> Parser<'a, 'log> {
                 }
                 ArrayItem::Value(token) => {
                     let value = self.parse_value(token)?;
-                    ptr.push(self.bump, value)?;
+                    ptr.push(self.bump, value);
                 }
             }
             match self
@@ -2090,10 +2090,10 @@ impl<'a, 'log> Parser<'a, 'log> {
         &mut self,
         mut array: StoreRef<E::Array>,
         pos: usize,
-    ) -> PResult<StoreRef<E::Object>> {
+    ) -> StoreRef<E::Object> {
         let (elem, ptr) = self.new_table(pos, Kind::ArrayElem);
-        array.push(self.bump, elem)?;
-        Ok(ptr)
+        array.push(self.bump, elem);
+        ptr
     }
 
     fn insert_key(
@@ -2145,7 +2145,7 @@ impl<'a, 'log> Parser<'a, 'log> {
                 continue;
             };
             let text = key.data.e_string().expect("a TOML key is a string");
-            keys.insert(handle_oom(text.string(self.bump)), value);
+            keys.insert(text.string(self.bump), value);
         }
         self.key_index.insert(address, keys);
     }

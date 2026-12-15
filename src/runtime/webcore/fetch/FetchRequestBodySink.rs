@@ -171,9 +171,9 @@ impl FetchRequestBodySink {
         None
     }
 
-    pub(crate) fn end_from_js(&self, _cx: &bun_jsc::JsThread<'_>) -> bun_sys::Result<JSValue> {
+    pub(crate) fn end_from_js(&self, _cx: &bun_jsc::JsThread<'_>) -> JSValue {
         let _ = self.end(None);
-        bun_sys::Result::Ok(JSValue::js_number(0.0))
+        JSValue::js_number(0.0)
     }
 
     /// HTTP-thread drain ack: resolves the pending write/flush promise and wakes source.ready().
@@ -199,7 +199,7 @@ impl crate::webcore::sink::JsSinkType for FetchRequestBodySink {
     crate::impl_js_sink_forwarders!();
 
     fn end_from_js(&self, cx: &bun_jsc::JsThread<'_>) -> bun_sys::Result<JSValue> {
-        Self::end_from_js(self, cx)
+        Ok(Self::end_from_js(self, cx))
     }
 }
 

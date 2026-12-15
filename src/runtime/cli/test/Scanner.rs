@@ -2,10 +2,9 @@ use core::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
 
-use bun_alloc::AllocError;
 use bun_bundler::Transpiler;
 use bun_collections::{StringSet, index_sort};
-use bun_core::{StringOrTinyString, UnwrapOrOom as _, strings};
+use bun_core::{StringOrTinyString, strings};
 use bun_output::{declare_scope, scoped_log};
 use bun_paths::{Path, basename, components, dirname_or_root, strip_prefix};
 use bun_ptr::Interned;
@@ -121,9 +120,9 @@ impl<'a> Scanner<'a> {
     pub(crate) fn init(
         transpiler: &'a RefCell<Transpiler<'static>>,
         initial_results_capacity: usize,
-    ) -> Result<Scanner<'a>, AllocError> {
+    ) -> Scanner<'a> {
         let results = Vec::with_capacity(initial_results_capacity);
-        Ok(Scanner {
+        Scanner {
             exclusion_names: &[],
             filter_names: &[],
             path_ignore_patterns: &[],
@@ -139,7 +138,7 @@ impl<'a> Scanner<'a> {
             current_symlinked_dir: None,
             dirs_in_cycles: StringSet::new(),
             scanned_target_keys: StringSet::new(),
-        })
+        }
     }
 
     #[inline]
@@ -159,8 +158,8 @@ impl<'a> Scanner<'a> {
 
     /// Take the list of test files out of this scanner. Caller owns the returned
     /// allocation.
-    pub(crate) fn take_found_test_files(&mut self) -> Result<Box<[Interned]>, AllocError> {
-        Ok(core::mem::take(&mut self.test_files).into_boxed_slice())
+    pub(crate) fn take_found_test_files(&mut self) -> Box<[Interned]> {
+        core::mem::take(&mut self.test_files).into_boxed_slice()
     }
 
     #[optimize(size)]
@@ -251,7 +250,7 @@ impl<'a> Scanner<'a> {
                 continue;
             }
             if let SymlinkedScanEntryKind::SymlinkToAncestor { target_key } = &entry.kind {
-                self.scanned_target_keys.insert(target_key)?;
+                self.scanned_target_keys.insert(target_key);
             }
             if let Ok(dir) = open_dir(Fd::cwd(), &dir_path) {
                 self.current_symlinked_dir = Some(entry.dir);
@@ -296,7 +295,7 @@ impl<'a> Scanner<'a> {
                 (parent.ancestors()).position(|ancestor| ancestor.real_path == entry.dir.real_path)
             {
                 for dir in parent.ancestors().take(cycle_start + 1) {
-                    self.dirs_in_cycles.insert(&dir.real_path).unwrap_or_oom();
+                    self.dirs_in_cycles.insert(&dir.real_path);
                 }
                 return;
             }

@@ -1952,12 +1952,13 @@ impl VirtualMachine {
     }
 
     /// The key in [`Self::hot_map`] of a server. A Thread reloads only its own.
-    pub fn hot_map_key<'a>(&self, id: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
+    pub fn hot_map_key(&self, id: &[u8]) -> crate::rare_data::HotKey {
+        use crate::rare_data::HotKey;
         if !self.is_js_thread {
-            return id.into();
+            return HotKey::Server(id.into());
         }
         let thread = crate::js_threads::runner::current_id(self);
-        [&thread.to_ne_bytes(), id].concat().into()
+        HotKey::Server([&thread.to_ne_bytes(), id].concat().into())
     }
 
     pub fn on_before_exit(&self) {

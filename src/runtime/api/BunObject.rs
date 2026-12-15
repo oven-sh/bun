@@ -1118,7 +1118,7 @@ pub(crate) fn serve(cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<JSVa
             if server_ref.config.get().allow_hot {
                 if let Some(hot) = vm.hot_map() {
                     hot.insert_raw(
-                        &vm.hot_map_key(&server_ref.config.get().id),
+                        vm.hot_map_key(&server_ref.config.get().id),
                         HotMapEntry {
                             tag: $tag as u8,
                             ptr: server.as_ptr().cast::<()>(),

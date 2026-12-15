@@ -57,7 +57,7 @@ impl StdinPipe {
         };
         let done = piped.map_err(|err| global.throw_value(err))?;
         let pipe = StdinPipe { sink, done };
-        if let Some(err) = pipe.source_error(global) {
+        if let Some(err) = pipe.error(global) {
             return Err(global.throw_value(err));
         }
         Ok(Some((pipe, theirs)))
@@ -65,7 +65,7 @@ impl StdinPipe {
 
     /// The command is over. Cancels a body that it did not read to the end, and throws if the body failed.
     pub(crate) fn finish(self, global: &JSGlobalObject) -> JsResult<()> {
-        if let Some(err) = self.source_error(global) {
+        if let Some(err) = self.error(global) {
             return Err(global.throw_value(err));
         }
         self.cancel();
@@ -83,11 +83,11 @@ impl StdinPipe {
         Some(self.done.get().as_any_promise()?.status())
     }
 
-    /// A failed write is not one: the command may stop reading early.
-    fn source_error(&self, global: &JSGlobalObject) -> Option<JSValue> {
+    /// The command may stop reading early, so a write that finds its end closed is not one.
+    fn error(&self, global: &JSGlobalObject) -> Option<JSValue> {
         let done = self.done.get();
         let promise = done.as_any_promise()?;
-        (promise.status() == Status::Rejected && !self.sink.write_failed())
+        (promise.status() == Status::Rejected && !self.sink.reader_closed())
             .then(|| promise.result(global.vm()))
     }
 }
@@ -98,6 +98,14 @@ fn create_pipe() -> bun_sys::Result<[File; 2]> {
     let pair = bun_sys::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, false)?;
     let pair = pair.map(File::from_fd);
     bun_sys::set_nonblocking(pair[0].fd())?;
+    // The default is 8 KB.
+    #[cfg(target_os = "macos")]
+    {
+        use bun_sys::net::setsockopt_int;
+        let size = 1024 * 512;
+        let _ = setsockopt_int(pair[0].fd(), libc::SOL_SOCKET, libc::SO_SNDBUF, size);
+        let _ = setsockopt_int(pair[1].fd(), libc::SOL_SOCKET, libc::SO_RCVBUF, size);
+    }
     Ok(pair)
 }
 

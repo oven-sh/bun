@@ -1872,7 +1872,7 @@ describe.concurrent("a handler redirects the output body to a command while it i
         const out = new HTMLRewriter()
           .on("b", {
             element() {
-              shell = Bun.$\`\${process.execPath} --version < \${out}\`.quiet().then(() => {}, () => {});
+              shell = Bun.$\`\${process.execPath} --version < \${out}\`.quiet().then(() => "ran", () => "failed");
             },
           })
           .transform(input);
@@ -1882,7 +1882,7 @@ describe.concurrent("a handler redirects the output body to a command while it i
         return { ranInside: !ranBefore && !!shell, bodyUsed: out.bodyUsed, result };
       }
       const { ranInside, bodyUsed, result } = run();
-      const [reader] = await Promise.all([result, shell]);
+      const [reader, command] = await Promise.all([result, shell]);
       // The body's root goes with the Response.
       let rootedStreams;
       for (let i = 0; i < 20 && rootedStreams !== 0; i++) {
@@ -1890,7 +1890,7 @@ describe.concurrent("a handler redirects the output body to a command while it i
         Bun.gc(true);
         rootedStreams = heapStats().protectedObjectTypeCounts.ReadableStream ?? 0;
       }
-      process.stdout.write(JSON.stringify({ ranInside, bodyUsed, reader, rootedStreams }));
+      process.stdout.write(JSON.stringify({ ranInside, bodyUsed, reader, command, rootedStreams }));
     `;
 
     await using proc = Bun.spawn({
@@ -1906,6 +1906,7 @@ describe.concurrent("a handler redirects the output body to a command while it i
         ranInside: true,
         bodyUsed: true,
         reader: method === "text" ? "AbortError" : "TypeError",
+        command: method === "text" ? "ran" : "failed",
         rootedStreams: 0,
       }),
     );

@@ -606,8 +606,8 @@ describe("bunshell", () => {
     });
 
     test("over a file", async () => {
-      const path = join(temp_dir, "response-body.txt");
-      await Bun.write(path, "from a file\n");
+      using dir = tempDir("shell-response-file", { "body.txt": "from a file\n" });
+      const path = join(String(dir), "body.txt");
       expect(await $`${cat} < ${new Response(Bun.file(path))}`.env(bunEnv).text()).toBe("from a file\n");
     });
 
@@ -661,6 +661,60 @@ describe("bunshell", () => {
       expect(error).toMatchObject({ code: "ERR_BODY_ALREADY_USED" });
       await cancelled.promise;
     });
+  });
+
+  // Elsewhere the rows above run the system's `cat`.
+  test("redirect stdin of the builtin cat from a Response", async () => {
+    using dir = tempDir("shell-builtin-cat-response", { "body.txt": "from a file\n" });
+    const script = /* js */ `
+      import { $ } from "bun";
+      const stream = fail =>
+        new Response(
+          new ReadableStream({
+            async pull(controller) {
+              controller.enqueue("from a ");
+              await Bun.sleep(1);
+              if (fail) return controller.error(new RangeError("the body failed"));
+              controller.enqueue("stream");
+              controller.close();
+            },
+          }),
+        );
+      const large = new Response(async function* () {
+        for (let i = 0; i < 32; i++) yield Buffer.alloc(64 * 1024, "x");
+      });
+      const { promise: cancelled, resolve: cancel } = Promise.withResolvers();
+      const endless = new Response(new ReadableStream({ pull: () => new Promise(() => {}), cancel }));
+      const used = new Response("used");
+      await used.text();
+      const error = promise => promise.then(() => "no error", e => e.message);
+      const results = [
+        await $\`cat < \${stream(false)}\`.text(),
+        await $\`cat < \${new Response(Bun.file("body.txt"))}\`.text(),
+        (await $\`cat < \${large}\`.quiet()).stdout.length,
+        await error($\`cat < \${stream(true)}\`.quiet()),
+        await error($\`cat < \${endless} | cat < \${used}\`.quiet()),
+      ];
+      await cancelled;
+      console.log(JSON.stringify(results));
+    `;
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", script],
+      env: { ...bunEnv, BUN_ENABLE_EXPERIMENTAL_SHELL_BUILTINS: "1" },
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toBe("");
+    expect(JSON.parse(stdout)).toEqual([
+      "from a stream",
+      "from a file\n",
+      32 * 64 * 1024,
+      "the body failed",
+      "Body already used",
+    ]);
+    expect(exitCode).toBe(0);
   });
 
   test.each([

@@ -57,8 +57,8 @@ pub(crate) struct FileSink {
     /// A write or source failure that is not a JS value; a JS one lives on `pipe` and sets `stream_js_error`.
     stream_error: JsCell<Option<streams::StreamError>>,
     stream_js_error: Cell<bool>,
-    /// A write failed before the source did.
-    write_failed: Cell<bool>,
+    /// A write found the other end closed, before anything else failed.
+    reader_closed: Cell<bool>,
     /// `Bun.write` only: why a `flush()` lost its bytes. The source got it too, so an error of its own goes first.
     flush_error: Cell<Option<streams::StreamError>>,
     /// Bytes accepted since `pipe_stream` (`written` counts buffered bytes again when flushed).
@@ -793,7 +793,7 @@ impl FileSink {
             }
             WriteResult::Err(err) => {
                 if self.counting_stream_bytes() && self.flush_error.is_none() {
-                    self.write_failed.set(!self.has_stream_error());
+                    self.note_write_error(&err);
                     self.flush_error
                         .set(Some(streams::StreamError::Error(err.clone())));
                 }
@@ -880,15 +880,20 @@ impl FileSink {
     }
 
     fn record_write_error(&self, err: &sys::Error) {
-        if !self.has_stream_error() {
-            self.write_failed.set(true);
-            self.record_stream_error(streams::StreamError::Error(err.clone()));
+        self.note_write_error(err);
+        self.record_stream_error(streams::StreamError::Error(err.clone()));
+    }
+
+    fn note_write_error(&self, err: &sys::Error) {
+        if !self.has_stream_error() && matches!(err.get_errno(), sys::E::EPIPE | sys::E::ECONNRESET)
+        {
+            self.reader_closed.set(true);
         }
     }
 
-    /// `pipe_stream`'s promise rejected because nothing reads this sink any more, not because the source failed.
-    pub(crate) fn write_failed(&self) -> bool {
-        self.write_failed.get()
+    /// Why `pipe_stream`'s promise rejected: nothing reads this sink any more.
+    pub(crate) fn reader_closed(&self) -> bool {
+        self.reader_closed.get()
     }
 
     fn record_stream_error(&self, err: streams::StreamError) {
@@ -1275,7 +1280,7 @@ impl FileSink {
             pipe: streams::PipeCell::default(),
             stream_error: JsCell::new(None),
             stream_js_error: Cell::new(false),
-            write_failed: Cell::new(false),
+            reader_closed: Cell::new(false),
             flush_error: Cell::new(None),
             stream_bytes: Cell::new(None),
             pump_promise_ref: Cell::new(None),

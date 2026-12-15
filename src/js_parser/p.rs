@@ -795,11 +795,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             // is this a require("something")
             if self.load_name_from_ref(ident.ref_) == b"require" && call.args.len_u32() == 1 {
                 if let js_ast::ExprData::EString(s) = call.args.at(0).data {
-                    let _ = self.add_import_record(
-                        ImportKind::Require,
-                        loc,
-                        s.string(self.arena).expect("unreachable"),
-                    );
+                    let _ = self.add_import_record(ImportKind::Require, loc, s.string(self.arena));
                 }
             }
         }
@@ -846,29 +842,29 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         &mut self,
         arg: Expr,
         buf: &'b mut BumpVec<'a, u8>,
-    ) -> Result<&'b [u8], crate::Error> {
+    ) -> &'b [u8] {
         if let Some(tmpl) = arg.data.e_template() {
             if tmpl.tag.is_some() {
-                return Ok(b""); // tagged template — opaque
+                return b""; // tagged template — opaque
             }
             match &tmpl.head {
                 js_ast::e::TemplateContents::Cooked(head) => {
-                    buf.extend_from_slice(head.string(self.arena)?);
+                    buf.extend_from_slice(head.string(self.arena));
                 }
-                js_ast::e::TemplateContents::Raw(_) => return Ok(b""), // shouldn't happen post-visit but be safe
+                js_ast::e::TemplateContents::Raw(_) => return b"", // shouldn't happen post-visit but be safe
             }
             for part in tmpl.parts().iter() {
                 buf.push(0); // \x00 placeholder per interpolation
                 match &part.tail {
                     js_ast::e::TemplateContents::Cooked(tail) => {
-                        buf.extend_from_slice(tail.string(self.arena)?);
+                        buf.extend_from_slice(tail.string(self.arena));
                     }
-                    js_ast::e::TemplateContents::Raw(_) => return Ok(b""), // raw tail — treat as opaque
+                    js_ast::e::TemplateContents::Raw(_) => return b"", // raw tail — treat as opaque
                 }
             }
-            return Ok(buf.as_slice());
+            return buf.as_slice();
         }
-        Ok(b"")
+        b""
     }
 
     pub(crate) fn check_dynamic_specifier(
@@ -876,18 +872,18 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         arg: Expr,
         loc: bun_ast::Loc,
         kind: &'static str,
-    ) -> Result<(), crate::Error> {
+    ) {
         if !self.options.bundle
             || matches!(
                 self.options.allow_unresolved,
                 crate::parser::options::AllowUnresolved::All
             )
         {
-            return Ok(());
+            return;
         }
 
         let mut shape_buf = BumpVec::new_in(self.arena);
-        let shape = self.extract_dynamic_specifier_shape(arg, &mut shape_buf)?;
+        let shape = self.extract_dynamic_specifier_shape(arg, &mut shape_buf);
         if !self.options.allow_unresolved.allows(shape) {
             let r = js_lexer::range_of_identifier(self.source, loc);
             if !shape.is_empty() {
@@ -927,7 +923,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     );
             }
         }
-        Ok(())
     }
 
     // ───────────────────────────────────────────────────────────────────────
@@ -1058,7 +1053,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 // does off a namespace object, rather than failing the build.
                 self.symbols[item.local.inner_index() as usize].import_item_status =
                     bun_ast::ImportItemStatus::Generated;
-                bun_core::handle_oom(self.named_imports.put(
+                self.named_imports.put(
                     item.local,
                     js_ast::NamedImport {
                         alias: Some(item.alias),
@@ -1069,7 +1064,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         alias_is_star: false,
                         is_exported: false,
                     },
-                ));
+                );
             }
         }
     }
@@ -1462,7 +1457,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 );
         }
 
-        let _ = self.check_dynamic_specifier(arg, arg.loc, "import()");
+        self.check_dynamic_specifier(arg, arg.loc, "import()");
 
         self.new_expr(
             E::Import {
@@ -1496,7 +1491,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 );
         }
 
-        let _ = self.check_dynamic_specifier(arg, arg.loc, "require.resolve()");
+        self.check_dynamic_specifier(arg, arg.loc, "require.resolve()");
 
         self.new_expr(
             E::Call {
@@ -1529,8 +1524,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             arg.data
                 .e_string()
                 .expect("infallible: variant checked")
-                .string(self.arena)
-                .expect("unreachable"),
+                .string(self.arena),
         );
         self.import_records.items_mut()[import_record_index as usize]
             .flags
@@ -1575,7 +1569,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 }
 
                 str_.resolve_rope_if_needed(self.arena);
-                let pathname = str_.string(self.arena).expect("unreachable");
+                let pathname = str_.string(self.arena);
                 let path = fs::Path::init(pathname);
 
                 let handles_import_errors = self.fn_or_arrow_data_visit.try_body_count != 0;
@@ -1684,7 +1678,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 )
             }
             _ => {
-                let _ = self.check_dynamic_specifier(arg, arg.loc, "require()");
+                self.check_dynamic_specifier(arg, arg.loc, "require()");
                 self.record_usage_of_runtime_require();
                 self.new_expr(
                     E::Call {
@@ -1858,8 +1852,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             js_ast::b::B::BIdentifier(ident) => {
                 let ident = ident.get();
                 let name = self.symbols[ident.r#ref.inner_index() as usize].original_name;
-                self.record_export(binding.loc, name, ident.r#ref)
-                    .expect("unreachable");
+                self.record_export(binding.loc, name, ident.r#ref);
             }
             js_ast::b::B::BArray(array) => {
                 for prop in array.items.slice() {
@@ -1874,12 +1867,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
     }
 
-    pub(crate) fn record_export(
-        &mut self,
-        loc: bun_ast::Loc,
-        alias: &'a [u8],
-        r#ref: Ref,
-    ) -> Result<(), crate::Error> {
+    pub(crate) fn record_export(&mut self, loc: bun_ast::Loc, alias: &'a [u8], r#ref: Ref) {
         if let Some(name) = self.named_exports.get(alias) {
             // Duplicate exports are an error
             let notes: Box<[bun_ast::Data]> = Box::new([bun_ast::Data {
@@ -1912,9 +1900,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     alias_loc: loc,
                     ref_: r#ref,
                 },
-            )?;
+            );
         }
-        Ok(())
     }
 
     pub(crate) fn is_deoptimized_common_js(&self) -> bool {
@@ -1998,10 +1985,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     }
 
     /// The current part's uses as a map; starts the next part.
-    pub(crate) fn take_symbol_uses(&mut self) -> Result<SymbolUseMap, bun_alloc::AllocError> {
+    pub(crate) fn take_symbol_uses(&mut self) -> SymbolUseMap {
         let mut map = core::mem::take(&mut self.symbol_uses);
         map.clear_retaining_capacity();
-        map.ensure_total_capacity(self.part_uses.len())?;
+        map.ensure_total_capacity(self.part_uses.len());
         let generation = u64::from(self.part_generation) << 32;
         for (at, &(ref_, use_)) in self.part_uses.iter().enumerate() {
             if self.part_use_slot[ref_.inner_index() as usize] == generation | at as u64 {
@@ -2010,7 +1997,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
         self.part_uses.clear();
         self.part_generation += 1;
-        Ok(map)
+        map
     }
 
     /// See `used_by_deleted_exports`.
@@ -2104,7 +2091,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     #[inline(never)]
     pub(crate) fn key_name_for_error(&mut self, key: &js_ast::Expr) -> &'a [u8] {
         match &key.data {
-            js_ast::ExprData::EString(s) => s.string(self.arena).expect("unreachable"),
+            js_ast::ExprData::EString(s) => s.string(self.arena),
             js_ast::ExprData::EPrivateIdentifier(private) => self.load_name_from_ref(private.ref_),
             _ => b"property",
         }
@@ -2276,7 +2263,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
 
         if let Some(name) = original_name {
-            let result = self.find_symbol(loc, name).expect("unreachable");
+            let result = self.find_symbol(loc, name);
             let mut id_clone = ident;
             // Flags ride in `ref_`'s user-bit lane, so re-apply
             // them across the identity write or the visitor's
@@ -2474,7 +2461,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     alias_is_star: false,
                     is_exported: false,
                 },
-            )?;
+            );
         }
 
         let import_stmt = self.s(
@@ -2614,7 +2601,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         alias_is_star: false,
                         is_exported: false,
                     },
-                )?;
+                );
             }
         }
 
@@ -3206,7 +3193,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
     }
 
-    pub(crate) fn prepare_for_visit_pass(&mut self) -> Result<(), crate::Error> {
+    pub(crate) fn prepare_for_visit_pass(&mut self) {
         self.is_file_considered_to_have_esm_exports = !self.top_level_await_keyword.is_empty()
             || !self.esm_export_keyword.is_empty()
             || self.options.module_type == options::ModuleType::Esm;
@@ -3312,17 +3299,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             .generated
             .ensure_unused_capacity(generated_symbols_count as usize * 3);
 
-        self.exports_ref =
-            self.declare_common_js_symbol(js_ast::symbol::Kind::Hoisted, b"exports")?;
-        self.module_ref =
-            self.declare_common_js_symbol(js_ast::symbol::Kind::Hoisted, b"module")?;
+        self.exports_ref = self.declare_common_js_symbol(js_ast::symbol::Kind::Hoisted, b"exports");
+        self.module_ref = self.declare_common_js_symbol(js_ast::symbol::Kind::Hoisted, b"module");
 
-        self.require_ref =
-            self.declare_common_js_symbol(js_ast::symbol::Kind::Unbound, b"require")?;
+        self.require_ref = self.declare_common_js_symbol(js_ast::symbol::Kind::Unbound, b"require");
         self.dirname_ref =
-            self.declare_common_js_symbol(js_ast::symbol::Kind::Unbound, b"__dirname")?;
+            self.declare_common_js_symbol(js_ast::symbol::Kind::Unbound, b"__dirname");
         self.filename_ref =
-            self.declare_common_js_symbol(js_ast::symbol::Kind::Unbound, b"__filename")?;
+            self.declare_common_js_symbol(js_ast::symbol::Kind::Unbound, b"__filename");
 
         if self.options.features.react_fast_refresh {
             self.react_refresh.create_signature_ref =
@@ -3347,10 +3331,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
 
         if self.options.features.hot_module_reloading {
-            self.hmr_api_ref =
-                self.declare_common_js_symbol(js_ast::symbol::Kind::Unbound, b"hmr")?;
+            self.hmr_api_ref = self.declare_common_js_symbol(js_ast::symbol::Kind::Unbound, b"hmr");
         }
-        Ok(())
     }
 
     fn ensure_require_symbol(&mut self) {
@@ -3610,7 +3592,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         &mut self,
         kind: js_ast::scope::Kind,
         loc: bun_ast::Loc,
-    ) -> Result<(), crate::Error> {
+    ) {
         let found = self.index_of_scope_at(loc).and_then(|index| {
             self.current_scope.next_child = index as u32 + 1;
             self.current_scope.children[index].take_if(|scope| scope.kind == kind)
@@ -3631,7 +3613,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         scope.visit_span[0] = self.visit_scope_count;
         self.visit_scope_count += 1;
         self.enter_scope(scope);
-        Ok(())
     }
 
     // All call sites pass a literal so the branch on `kind` is trivially predicted.
@@ -3640,7 +3621,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         &mut self,
         KIND: js_ast::scope::Kind,
         loc: bun_ast::Loc,
-    ) -> Result<(), crate::Error> {
+    ) {
         let strict_mode = self.current_scope.strict_mode;
         let scope = self.arena.alloc(Scope::new(KIND, loc, strict_mode));
 
@@ -3700,7 +3681,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
 
         self.enter_scope(scope);
-        Ok(())
     }
 
     // Note: do not write to "p.log" in this function. Any errors due to conversion
@@ -3935,7 +3915,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         path: ParsedPath<'a>,
         loc: bun_ast::Loc,
         was_originally_bare_import: bool,
-    ) -> Result<Stmt, crate::Error> {
+    ) -> Stmt {
         let is_macro =
             Self::ALLOW_MACROS && (path.is_macro || crate::Macro::is_macro_path(path.text));
         let mut stmt = stmt_;
@@ -3948,7 +3928,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
             if let Some(name_loc) = stmt.default_name {
                 let name = self.load_name_from_ref(name_loc.ref_);
-                let r#ref = self.declare_symbol(js_ast::symbol::Kind::Other, name_loc.loc, name)?;
+                let r#ref = self.declare_symbol(js_ast::symbol::Kind::Other, name_loc.loc, name);
                 self.is_import_item.insert(r#ref, ());
                 self.macro_.refs.put(
                     r#ref,
@@ -3956,12 +3936,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         import_record_id: id,
                         name: Some(b"default"),
                     },
-                )?;
+                );
             }
 
             if let Some(star) = stmt.star_name_loc.to_nullable() {
                 let name = self.load_name_from_ref(stmt.namespace_ref);
-                let r#ref = self.declare_symbol(js_ast::symbol::Kind::Other, star, name)?;
+                let r#ref = self.declare_symbol(js_ast::symbol::Kind::Other, star, name);
                 stmt.namespace_ref = r#ref;
                 self.macro_.refs.put(
                     r#ref,
@@ -3969,14 +3949,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         import_record_id: id,
                         name: None,
                     },
-                )?;
+                );
             }
 
             // arena-owned `StoreSlice<ClauseItem>` valid for parser 'a.
             for item in stmt.items.iter() {
                 let name = self.load_name_from_ref(item.name.ref_);
-                let r#ref =
-                    self.declare_symbol(js_ast::symbol::Kind::Other, item.name.loc, name)?;
+                let r#ref = self.declare_symbol(js_ast::symbol::Kind::Other, item.name.loc, name);
                 self.is_import_item.insert(r#ref, ());
                 // `ClauseItem.alias` is an arena-owned `StoreStr` valid for 'a.
                 self.macro_.refs.put(
@@ -3985,10 +3964,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         import_record_id: id,
                         name: Some(item.alias.slice()),
                     },
-                )?;
+                );
             }
 
-            return Ok(self.s(S::Empty {}, loc));
+            return self.s(S::Empty {}, loc);
         }
 
         // Handle `import { feature } from "bun:bundle"` - this is a special import
@@ -4019,7 +3998,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     // Declare the symbol and store the ref
                     let name = self.load_name_from_ref(item.name.ref_);
                     let r#ref =
-                        self.declare_symbol(js_ast::symbol::Kind::Other, item.name.loc, name)?;
+                        self.declare_symbol(js_ast::symbol::Kind::Other, item.name.loc, name);
                     self.bundler_feature_flag_ref = r#ref;
                 } else {
                     self.log().add_error_fmt(
@@ -4033,7 +4012,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 }
             }
             // Return empty statement - the import is completely removed
-            return Ok(self.s(S::Empty {}, loc));
+            return self.s(S::Empty {}, loc);
         }
 
         let macro_remap = if Self::ALLOW_MACROS {
@@ -4070,7 +4049,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         if let Some(star) = stmt.star_name_loc.to_nullable() {
             let name = self.load_name_from_ref(stmt.namespace_ref);
-            stmt.namespace_ref = self.declare_symbol(js_ast::symbol::Kind::Import, star, name)?;
+            stmt.namespace_ref = self.declare_symbol(js_ast::symbol::Kind::Import, star, name);
 
             if let Some(uses) = &mut self.parse_pass_symbol_uses {
                 uses.put(
@@ -4079,8 +4058,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         used: false,
                         import_record_index: stmt.import_record_index,
                     },
-                )
-                .expect("unreachable");
+                );
             }
 
             // TODO: not sure how to handle macro remappings for namespace imports
@@ -4101,7 +4079,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // arena-owned `StoreSlice<ClauseItem>` valid for parser 'a.
         let count_excluding_namespace = stmt.items.len() + usize::from(stmt.default_name.is_some());
 
-        item_refs.ensure_unused_capacity(count_excluding_namespace)?;
+        item_refs.ensure_unused_capacity(count_excluding_namespace);
         // Even though we allocate ahead of time here
         // we cannot use putAssumeCapacity because a symbol can have existing links
         // those may write to this hash table, so this estimate may be innaccurate
@@ -4111,8 +4089,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         if let Some(name_loc) = &mut stmt.default_name {
             'outer: {
                 let name = self.load_name_from_ref(name_loc.ref_);
-                let r#ref =
-                    self.declare_symbol(js_ast::symbol::Kind::Import, name_loc.loc, name)?;
+                let r#ref = self.declare_symbol(js_ast::symbol::Kind::Import, name_loc.loc, name);
                 name_loc.ref_ = r#ref;
                 self.is_import_item.insert(r#ref, ());
 
@@ -4139,7 +4116,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 import_record_id: new_import_id,
                                 name: Some(b"default"),
                             },
-                        )?;
+                        );
 
                         self.import_records.items_mut()[new_import_id as usize]
                             .path
@@ -4168,8 +4145,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             used: false,
                             import_record_index: stmt.import_record_index,
                         },
-                    )
-                    .expect("unreachable");
+                    );
                 }
 
                 // No need to add the `default_name` to `item_refs` because
@@ -4183,7 +4159,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         for i in 0..items_slice.len() {
             let mut item = items_slice[i];
             let name = self.load_name_from_ref(item.name.ref_);
-            let r#ref = self.declare_symbol(js_ast::symbol::Kind::Import, item.name.loc, name)?;
+            let r#ref = self.declare_symbol(js_ast::symbol::Kind::Import, item.name.loc, name);
             item.name.ref_ = r#ref;
 
             self.is_import_item.insert(r#ref, ());
@@ -4223,7 +4199,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             import_record_id: new_import_id,
                             name: Some(alias),
                         },
-                    )?;
+                    );
 
                     self.import_records.items_mut()[new_import_id as usize]
                         .path
@@ -4251,8 +4227,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         used: false,
                         import_record_index: stmt.import_record_index,
                     },
-                )
-                .expect("unreachable");
+                );
             }
 
             item_refs.put_assume_capacity(alias, item.name);
@@ -4282,14 +4257,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     .insert(bun_ast::ImportRecordFlags::IS_INTERNAL);
             }
 
-            return Ok(self.s(S::Empty {}, loc));
+            return self.s(S::Empty {}, loc);
         } else if remap_count > 0 {
             // arena-owned `StoreSlice<ClauseItem>` valid for parser 'a.
             item_refs.shrink_and_free(stmt.items.len() + usize::from(stmt.default_name.is_some()));
         }
 
         if path.import_tag != bun_ast::ImportRecordTag::None || path.loader.is_some() {
-            self.validate_and_set_import_type(&path, &mut stmt)?;
+            self.validate_and_set_import_type(&path, &mut stmt);
         }
 
         if self.options.features.test_role.injects_globals() && is_test_module(path.text) {
@@ -4303,15 +4278,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // Track the items for this namespace
         self.import_items_for_namespace
             .insert(stmt.namespace_ref, item_refs);
-        Ok(self.s(stmt, loc))
+        self.s(stmt, loc)
     }
 
     #[cold]
-    fn validate_and_set_import_type(
-        &mut self,
-        path: &ParsedPath,
-        stmt: &mut S::Import,
-    ) -> Result<(), crate::Error> {
+    fn validate_and_set_import_type(&mut self, path: &ParsedPath, stmt: &mut S::Import) {
         if let Some(loader) = path.loader {
             self.import_records.items_mut()[stmt.import_record_index as usize].loader =
                 Some(loader);
@@ -4351,7 +4322,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             self.import_records.items_mut()[stmt.import_record_index as usize].tag =
                 path.import_tag;
         }
-        Ok(())
     }
 
     pub(crate) fn create_default_name(&mut self, loc: bun_ast::Loc) -> js_ast::LocRef {
@@ -4425,7 +4395,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         &mut self,
         exported_members: &mut js_ast::TSNamespaceMemberMap,
         binding: Binding,
-    ) -> Result<(), crate::Error> {
+    ) {
         match binding.data {
             js_ast::b::B::BMissing(_) => {}
             js_ast::b::B::BIdentifier(id) => {
@@ -4437,22 +4407,21 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         loc: binding.loc,
                         data: js_ast::ts::Data::Property,
                     },
-                )?;
+                );
                 self.ref_to_ts_namespace_member
                     .insert(id.r#ref, js_ast::ts::Data::Property);
             }
             js_ast::b::B::BObject(obj) => {
                 for prop in obj.properties.slice() {
-                    self.define_exported_namespace_binding(exported_members, prop.value)?;
+                    self.define_exported_namespace_binding(exported_members, prop.value);
                 }
             }
             js_ast::b::B::BArray(obj) => {
                 for prop in obj.items.slice() {
-                    self.define_exported_namespace_binding(exported_members, prop.binding)?;
+                    self.define_exported_namespace_binding(exported_members, prop.binding);
                 }
             }
         }
-        Ok(())
     }
 
     pub(crate) fn forbid_initializers(
@@ -4460,7 +4429,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         decls: &[G::Decl],
         loop_type: &'static str,
         is_var: bool,
-    ) -> Result<(), crate::Error> {
+    ) {
         match decls.len() {
             0 => {}
             1 => {
@@ -4468,7 +4437,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     if is_var && matches!(decls[0].binding.data, js_ast::b::B::BIdentifier(_)) {
                         // This is a weird special case. Initializers are allowed in "var"
                         // statements with identifier bindings.
-                        return Ok(());
+                        return;
                     }
                     self.log().add_error_fmt(
                         Some(self.source),
@@ -4488,15 +4457,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 );
             }
         }
-        Ok(())
     }
 
     #[allow(non_snake_case)]
-    pub(crate) fn require_initializers(
-        &mut self,
-        KIND: js_ast::s::Kind,
-        decls: &[G::Decl],
-    ) -> Result<(), crate::Error> {
+    pub(crate) fn require_initializers(&mut self, KIND: js_ast::s::Kind, decls: &[G::Decl]) {
         let what = match KIND {
             js_ast::s::Kind::KAwaitUsing | js_ast::s::Kind::KUsing => "declaration",
             js_ast::s::Kind::KConst => "constant",
@@ -4531,7 +4495,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 }
             }
         }
-        Ok(())
     }
 
     // Generate a TypeScript namespace object for this namespace's scope. If this
@@ -4582,7 +4545,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             && self.current_scope.strict_mode == js_ast::StrictModeKind::ExplicitStrictMode
         {
             // It adds to the log, and nothing in it fails.
-            let _ = self.mark_strict_mode_feature(feature, r, detail);
+            self.mark_strict_mode_feature(feature, r, detail);
         }
     }
 
@@ -4591,7 +4554,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         feature: StrictModeFeature,
         r: bun_ast::Range,
         detail: &[u8],
-    ) -> Result<(), crate::Error> {
+    ) {
         let text: &'a [u8] = match feature {
             StrictModeFeature::DeleteBareName => b"Delete of a bare identifier",
             StrictModeFeature::WithStatement => b"With statements",
@@ -4662,7 +4625,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 ),
             );
         }
-        Ok(())
     }
 
     #[inline]
@@ -4701,7 +4663,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         &mut self,
         kind: js_ast::symbol::Kind,
         name: &'static [u8],
-    ) -> Result<Ref, crate::Error> {
+    ) -> Ref {
         let name_hash = Scope::get_member_hash(name);
         let member = self.module_scope().get_member_with_hash(name, name_hash);
 
@@ -4729,7 +4691,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 && kind == js_ast::symbol::Kind::Hoisted
                 && !self.has_es_module_syntax
             {
-                return Ok(_member.ref_);
+                return _member.ref_;
             }
         }
 
@@ -4744,7 +4706,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     loc: bun_ast::Loc::EMPTY,
                 },
             );
-            return Ok(ref_);
+            return ref_;
         }
 
         // If the variable was declared, then it shadows this symbol. The code in
@@ -4752,7 +4714,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // still add the symbol to the scope so it gets minified (automatically-
         // generated code may still reference the symbol).
         VecExt::append(&mut self.module_scope_mut().generated, ref_);
-        Ok(ref_)
+        ref_
     }
 
     /// Hashed generated-symbol name; arena-owned for symbol lifetime.
@@ -4807,7 +4769,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         kind: js_ast::symbol::Kind,
         loc: bun_ast::Loc,
         name: &'a [u8],
-    ) -> Result<Ref, crate::Error> {
+    ) -> Ref {
         // p.checkForNonBMPCodePoint(loc, name)
 
         // Forbid declaring a symbol with a reserved word in strict mode
@@ -4819,7 +4781,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 StrictModeFeature::ReservedWord,
                 js_lexer::range_of_identifier(self.source, loc),
                 name,
-            )?;
+            );
         }
 
         // Allocate a new symbol
@@ -4850,7 +4812,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         loc,
                         existing.loc,
                     );
-                    return Ok(existing.ref_);
+                    return existing.ref_;
                 }
                 MR::KeepExisting => {
                     ref_ = existing.ref_;
@@ -4883,7 +4845,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
         }
         *entry.value_ptr = js_ast::scope::Member { ref_, loc };
-        Ok(ref_)
+        ref_
     }
 
     pub(crate) fn validate_function_name(&mut self, func: &G::Fn) {
@@ -4912,32 +4874,26 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         kind: js_ast::symbol::Kind,
         binding: &mut BindingNodeIndex,
         opts: &ParseStatementOptions,
-    ) -> Result<(), crate::Error> {
+    ) {
         match &mut binding.data {
             js_ast::b::B::BMissing(_) => {}
             js_ast::b::B::BIdentifier(bind) => {
                 if !opts.is_typescript_declare || (opts.scope.is_namespace() && opts.is_export()) {
-                    bind.r#ref = self.declare_symbol(
-                        kind,
-                        binding.loc,
-                        self.load_name_from_ref(bind.r#ref),
-                    )?;
+                    bind.r#ref =
+                        self.declare_symbol(kind, binding.loc, self.load_name_from_ref(bind.r#ref));
                 }
             }
             js_ast::b::B::BArray(bind) => {
                 for item in bind.items_mut().iter_mut() {
-                    self.declare_binding(kind, &mut item.binding, opts)
-                        .expect("unreachable");
+                    self.declare_binding(kind, &mut item.binding, opts);
                 }
             }
             js_ast::b::B::BObject(bind) => {
                 for prop in bind.properties_mut().iter_mut() {
-                    self.declare_binding(kind, &mut prop.value, opts)
-                        .expect("unreachable");
+                    self.declare_binding(kind, &mut prop.value, opts);
                 }
             }
         }
-        Ok(())
     }
 
     #[cold]
@@ -5147,8 +5103,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         &mut self,
         loc: bun_ast::Loc,
         parts: &[&'a [u8]],
-    ) -> Result<Expr, crate::Error> {
-        let result = self.find_symbol(loc, parts[0])?;
+    ) -> Expr {
+        let result = self.find_symbol(loc, parts[0]);
 
         let value = self.handle_identifier(
             loc,
@@ -5164,10 +5120,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             true,
         );
         if parts.len() > 1 {
-            return Ok(self.member_expression(loc, value, &parts[1..]));
+            return self.member_expression(loc, value, &parts[1..]);
         }
 
-        Ok(value)
+        value
     }
 
     /// The classic runtime's `options.jsx.factory` / `options.jsx.fragment` as
@@ -5187,7 +5143,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 .map(|b| -> &'a [u8] { arena.alloc_slice_copy(b) }),
         );
         self.jsx_strings_to_member_expression(loc, parts)
-            .expect("unreachable")
     }
 
     fn member_expression(
@@ -5264,7 +5219,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let mut opts = PrependTempRefsOpts::default();
         let mut part_stmts = bun_alloc::vec_from_iter_in(stmts.iter().copied(), arena);
 
-        self.visit_stmts_and_prepend_temp_refs(&mut part_stmts, &mut opts)?;
+        self.visit_stmts_and_prepend_temp_refs(&mut part_stmts, &mut opts);
 
         // The end of what is printed is no place for a counter: it moves if a source map or a wrapper is added.
         if let ([_, removed], [left]) = (&*stmts, &*part_stmts)
@@ -5323,7 +5278,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             let final_stmts = bun_ast::StoreSlice::from_bump(part_stmts);
             let can_be_removed_if_unused = self.stmts_can_be_removed_if_unused(final_stmts.slice());
 
-            let symbol_uses = self.take_symbol_uses()?;
+            let symbol_uses = self.take_symbol_uses();
             parts.push(js_ast::Part {
                 stmts: final_stmts,
                 symbol_uses,
@@ -5357,7 +5312,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             self.had_commonjs_named_exports_this_visit = false;
         } else if self.declared_symbols.len() > 0 || !self.part_uses.is_empty() {
             // if the part is dead, invalidate all the usage counts
-            let symbol_uses = self.take_symbol_uses()?;
+            let symbol_uses = self.take_symbol_uses();
             self.clear_symbol_usages_from_dead_part(&js_ast::Part {
                 declared_symbols: self.declared_symbols.clone()?,
                 symbol_uses,
@@ -5624,10 +5579,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 let call = self
                     .import_symbol_property_uses
                     .get_or_put_value(self.exports_ref, Default::default())
-                    .expect("OOM")
                     .value_ptr
-                    .get_or_put_value(name, Default::default())
-                    .expect("OOM");
+                    .get_or_put_value(name, Default::default());
                 call.count_estimate += 1;
                 call.is_call_target = true;
             }
@@ -5685,7 +5638,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if count > 0 {
                 part.symbol_uses
                     .get_or_put_value(self.exports_ref, Default::default())
-                    .expect("OOM")
                     .value_ptr
                     .merge(js_ast::symbol::Use::unscoped(count));
             }
@@ -6373,12 +6325,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         let gop = self
             .import_symbol_property_uses
-            .get_or_put_value(base, Default::default())
-            .expect("unreachable");
-        let inner_use = gop
-            .value_ptr
-            .get_or_put_value(name, Default::default())
-            .expect("unreachable");
+            .get_or_put_value(base, Default::default());
+        let inner_use = gop.value_ptr.get_or_put_value(name, Default::default());
         inner_use.count_estimate += 1;
         inner_use.is_call_target |= used_as.is_callee();
         true
@@ -6454,8 +6402,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     },
                     loc,
                 );
-                self.visit_and_append_stmt(stmts, &mut local)
-                    .expect("unreachable");
+                self.visit_and_append_stmt(stmts, &mut local);
                 count != stmts.len()
             }
             crate::parser::Runtime::ReplaceableExport::Inject { value, .. }
@@ -6468,9 +6415,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 // `ReplaceableExport::Inject` boxes the name, so copy into the bump
                 // arena to satisfy `declare_symbol`'s `&'a [u8]`.
                 let name: &'a [u8] = self.arena.alloc_slice_copy(name);
-                let inject_ref = self
-                    .declare_symbol(js_ast::symbol::Kind::Other, loc, name)
-                    .expect("unreachable");
+                let inject_ref = self.declare_symbol(js_ast::symbol::Kind::Other, loc, name);
                 let decls = js_ast::g::DeclList::from_slice(&[G::Decl {
                     binding: self.b(B::Identifier { r#ref: inject_ref }, loc),
                     value: Some(*value),
@@ -6483,8 +6428,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     },
                     loc,
                 );
-                self.visit_and_append_stmt(stmts, &mut local)
-                    .expect("unreachable");
+                self.visit_and_append_stmt(stmts, &mut local);
                 count != stmts.len()
             }
         }
@@ -6508,8 +6452,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let replace_exports = self.options.replace_exports.take();
         // The export that this one replaces is visited as dead code.
         let was_dead = core::mem::replace(&mut self.is_control_flow_dead, false);
-        self.visit_and_append_stmt(stmts, &mut export_default)
-            .expect("unreachable");
+        self.visit_and_append_stmt(stmts, &mut export_default);
         self.is_control_flow_dead = was_dead;
         self.options.replace_exports = replace_exports;
         count != stmts.len()
@@ -6537,9 +6480,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 // declare_symbol stores the name in the symbol table for the parser lifetime;
                 // arena-copy the boxed `name` so it lives for `'a`.
                 let name: &'a [u8] = self.arena.alloc_slice_copy(name);
-                let r#ref = self
-                    .declare_symbol(js_ast::symbol::Kind::Other, bind_loc, name)
-                    .expect("unreachable");
+                let r#ref = self.declare_symbol(js_ast::symbol::Kind::Other, bind_loc, name);
                 // Preserve pre-refactor evaluation order: original by-value form built the
                 // G::Decl struct literal field-order (binding via self.b() first, then
                 // visit_expr for value). P::b is a pure arena alloc so the order is not
@@ -6572,7 +6513,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         &mut self,
         stmts: &mut ListManaged<'a, Stmt>,
         body: Stmt,
-    ) -> Result<(), crate::Error> {
+    ) {
         if let js_ast::StmtData::SBlock(block) = &body.data {
             // `S::Block.stmts` is `StoreSlice<Stmt>` arena-owned for parser 'a; no aliasing &mut.
             let block_stmts: &[Stmt] = block.stmts.slice();
@@ -6585,7 +6526,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
             if !keep_block && !block_stmts.is_empty() {
                 stmts.extend_from_slice(block_stmts);
-                return Ok(());
+                return;
             }
         }
 
@@ -6598,11 +6539,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 },
                 body.loc,
             ));
-            return Ok(());
+            return;
         }
 
         stmts.push(body);
-        Ok(())
     }
 
     #[cold]
@@ -6639,7 +6579,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         arg_ref: Ref,
         stmts_inside_closure: &'a mut [Stmt],
         all_values_are_pure: bool,
-    ) -> Result<(), crate::Error> {
+    ) {
         // Follow the link chain in case symbols were merged
         let name_ref = js_ast::symbol::follow_symbols(&self.symbols, original_name_ref);
         let symbol_kind = self.symbols[name_ref.inner_index() as usize].kind;
@@ -6651,9 +6591,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             || symbol_kind == js_ast::symbol::Kind::TsEnum)
             && !self.emitted_namespace_vars.contains_key(&name_ref)
         {
-            self.emitted_namespace_vars
-                .put_no_clobber(name_ref, ())
-                .expect("oom");
+            self.emitted_namespace_vars.put_no_clobber(name_ref, ());
 
             let decls = js_ast::g::DeclList::from_slice(&[G::Decl {
                 binding: self.b(B::Identifier { r#ref: name_ref }, name_loc),
@@ -6788,7 +6726,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         );
 
         stmts.push(closure);
-        Ok(())
     }
 
     // ─── helpers extracted from the gated impl block below ───
@@ -6937,10 +6874,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         return false;
                     }
 
-                    let Ok(result) = self.find_symbol_with_record_usage::<false>(expr.loc, name)
-                    else {
-                        return false;
-                    };
+                    let result = self.find_symbol_with_record_usage::<false>(expr.loc, name);
 
                     // We must not be in a "with" statement scope
                     if result.is_inside_with_scope {
@@ -7366,9 +7300,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                     .arena
                                     .alloc_slice_fill_default::<Expr>(constructor_args.len());
                                 for (i, ca) in constructor_args.iter().enumerate() {
-                                    param_array[i] = self
-                                        .serialize_metadata(ca.ts_metadata)
-                                        .expect("unreachable");
+                                    param_array[i] = self.serialize_metadata(ca.ts_metadata);
                                 }
                                 let items = ExprNodeList::from_arena_slice(param_array);
                                 self.new_expr(
@@ -7463,9 +7395,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             PropertyKind::Normal | PropertyKind::Abstract => {
                 {
                     // design:type
-                    let v = self
-                        .serialize_metadata(prop.ts_metadata)
-                        .expect("unreachable");
+                    let v = self.serialize_metadata(prop.ts_metadata);
                     push_metadata!(b"design:type", v);
                 }
                 // design:paramtypes and design:returntype if method
@@ -7482,9 +7412,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 .arena
                                 .alloc_slice_fill_default::<Expr>(method_args.len());
                             for (entry, method_arg) in args_array.iter_mut().zip(method_args) {
-                                *entry = self
-                                    .serialize_metadata(method_arg.ts_metadata)
-                                    .expect("unreachable");
+                                *entry = self.serialize_metadata(method_arg.ts_metadata);
                             }
                             let items = ExprNodeList::from_arena_slice(args_array);
                             let arr = self.new_expr(
@@ -7497,9 +7425,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             push_metadata!(b"design:paramtypes", arr);
                         }
                         {
-                            let v = self
-                                .serialize_metadata(func.func.return_ts_metadata)
-                                .expect("unreachable");
+                            let v = self.serialize_metadata(func.func.return_ts_metadata);
                             push_metadata!(b"design:returntype", v);
                         }
                     }
@@ -7514,9 +7440,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             .e_function()
                             .expect("infallible: variant checked");
                         {
-                            let v = self
-                                .serialize_metadata(func.func.return_ts_metadata)
-                                .expect("unreachable");
+                            let v = self.serialize_metadata(func.func.return_ts_metadata);
                             push_metadata!(b"design:type", v);
                         }
                         {
@@ -7549,9 +7473,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 .arena
                                 .alloc_slice_fill_default::<Expr>(method_args.len());
                             for (entry, method_arg) in args_array.iter_mut().zip(method_args) {
-                                *entry = self
-                                    .serialize_metadata(method_arg.ts_metadata)
-                                    .expect("unreachable");
+                                *entry = self.serialize_metadata(method_arg.ts_metadata);
                             }
                             let items = ExprNodeList::from_arena_slice(args_array);
                             let arr = self.new_expr(
@@ -7564,9 +7486,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             push_metadata!(b"design:paramtypes", arr);
                         }
                         if !method_args.is_empty() {
-                            let v = self
-                                .serialize_metadata(method_args[0].ts_metadata)
-                                .expect("unreachable");
+                            let v = self.serialize_metadata(method_args[0].ts_metadata);
                             push_metadata!(b"design:type", v);
                         }
                     }
@@ -7577,22 +7497,16 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
     }
 
-    fn serialize_metadata(
-        &mut self,
-        ts_metadata: bun_ast::ts::Metadata,
-    ) -> Result<Expr, crate::Error> {
+    fn serialize_metadata(&mut self, ts_metadata: bun_ast::ts::Metadata) -> Expr {
         use bun_ast::ts::Metadata as M;
         // Local: `find_symbol` for a builtin name as an E::Identifier expr.
         macro_rules! ident {
             ($name:expr) => {{
-                let r = self
-                    .find_symbol(bun_ast::Loc::EMPTY, $name)
-                    .expect("unreachable")
-                    .r#ref;
+                let r = self.find_symbol(bun_ast::Loc::EMPTY, $name).r#ref;
                 self.new_expr(E::Identifier::init(r), bun_ast::Loc::EMPTY)
             }};
         }
-        Ok(match ts_metadata {
+        match ts_metadata {
             M::MNone | M::MAny | M::MUnknown | M::MObject => ident!(b"Object"),
             M::MNever | M::MUndefined | M::MNull | M::MVoid => {
                 self.new_expr(E::Undefined {}, bun_ast::Loc::EMPTY)
@@ -7604,11 +7518,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             M::MArray => ident!(b"Array"),
             M::MBigint => {
                 let e = ident!(b"BigInt");
-                self.maybe_defined_helper(e)?
+                self.maybe_defined_helper(e)
             }
             M::MSymbol => {
                 let e = ident!(b"Symbol");
-                self.maybe_defined_helper(e)?
+                self.maybe_defined_helper(e)
             }
             M::MPromise => ident!(b"Promise"),
             M::MIdentifier(ref_) => {
@@ -7694,7 +7608,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 let dot_identifier = *current_expr;
                 let mut current_dot = dots;
 
-                let right0 = self.check_if_defined_helper(current_dot)?;
+                let right0 = self.check_if_defined_helper(current_dot);
                 let mut maybe_defined_dots = self.new_expr(
                     E::Binary {
                         op: js_ast::OpCode::BinLogicalOr,
@@ -7720,7 +7634,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 );
 
                 while i < refs.len() - 2 {
-                    let right_n = self.check_if_defined_helper(current_dot)?;
+                    let right_n = self.check_if_defined_helper(current_dot);
                     *current_expr = self.new_expr(
                         E::Binary {
                             op: js_ast::OpCode::BinLogicalOr,
@@ -7747,7 +7661,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     }
                 }
 
-                *current_expr = self.check_if_defined_helper(dot_identifier)?;
+                *current_expr = self.check_if_defined_helper(dot_identifier);
 
                 let yes = ident!(b"Object");
                 let root = self.new_expr(
@@ -7759,9 +7673,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     bun_ast::Loc::EMPTY,
                 );
 
-                return Ok(root);
+                return root;
             }
-        })
+        }
     }
 
     #[cold]
@@ -7871,7 +7785,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     pub(crate) fn extract_decls_for_binding(
         binding: Binding,
         decls: &mut ListManaged<'a, G::Decl>,
-    ) -> Result<(), crate::Error> {
+    ) {
         match binding.data {
             js_ast::b::B::BMissing(_) => {}
             js_ast::b::B::BIdentifier(_) => {
@@ -7882,16 +7796,15 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
             js_ast::b::B::BArray(arr) => {
                 for item in arr.items().iter() {
-                    Self::extract_decls_for_binding(item.binding, decls).expect("unreachable");
+                    Self::extract_decls_for_binding(item.binding, decls);
                 }
             }
             js_ast::b::B::BObject(obj) => {
                 for prop in obj.properties().iter() {
-                    Self::extract_decls_for_binding(prop.value, decls).expect("unreachable");
+                    Self::extract_decls_for_binding(prop.value, decls);
                 }
             }
         }
-        Ok(())
     }
 
     #[inline]
@@ -8159,7 +8072,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         str_: &mut E::String,
         loc: bun_ast::Loc,
     ) -> Option<js_ast::ExprData> {
-        let _ = str_.to_utf8(self.arena);
+        str_.to_utf8(self.arena);
         let specifier = str_.data;
 
         let import_record_index = 'found: {
@@ -8221,14 +8134,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         original_name: &'a [u8],
         r#ref: Ref,
         export_kind: ReactRefreshExportKind,
-    ) -> Result<(), crate::Error> {
+    ) {
         debug_assert!(self.options.features.react_fast_refresh);
         debug_assert!(self.is_in_module_scope());
 
         if ReactRefresh::is_componentish_name(original_name) {
-            self.emit_react_refresh_register(stmts, original_name, r#ref, export_kind)?;
+            self.emit_react_refresh_register(stmts, original_name, r#ref, export_kind);
         }
-        Ok(())
     }
 
     pub(crate) fn emit_react_refresh_register(
@@ -8237,7 +8149,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         original_name: &'a [u8],
         r#ref: Ref,
         export_kind: ReactRefreshExportKind,
-    ) -> Result<(), crate::Error> {
+    ) {
         debug_assert!(self.options.features.react_fast_refresh);
         debug_assert!(self.is_in_module_scope());
 
@@ -8270,7 +8182,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         self.record_usage(r#ref);
         self.react_refresh.register_used = true;
-        Ok(())
     }
 
     pub(crate) fn wrap_value_for_server_component_reference(
@@ -8342,7 +8253,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         } else {
             match &hook_call.target.data {
                 js_ast::ExprData::EIdentifier(id) => {
-                    let gop = ctx.user_hooks.get_or_put(id.ref_).expect("oom");
+                    let gop = ctx.user_hooks.get_or_put(id.ref_);
                     if !gop.found_existing {
                         *gop.value_ptr = Expr {
                             data: js_ast::ExprData::EIdentifier(*id),
@@ -8351,7 +8262,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     }
                 }
                 js_ast::ExprData::EImportIdentifier(id) => {
-                    let gop = ctx.user_hooks.get_or_put(id.ref_).expect("oom");
+                    let gop = ctx.user_hooks.get_or_put(id.ref_);
                     if !gop.found_existing {
                         *gop.value_ptr = Expr {
                             data: js_ast::ExprData::EImportIdentifier(*id),
@@ -8360,7 +8271,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     }
                 }
                 js_ast::ExprData::ECommonjsExportIdentifier(id) => {
-                    let gop = ctx.user_hooks.get_or_put(id.ref_).expect("oom");
+                    let gop = ctx.user_hooks.get_or_put(id.ref_);
                     if !gop.found_existing {
                         *gop.value_ptr = Expr {
                             data: js_ast::ExprData::ECommonjsExportIdentifier(*id),
@@ -8865,7 +8776,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         if self.options.repl_mode {
             // `apply_repl_transforms` is declared in ast::repl_transforms as an
             // `impl P` mixin.
-            if self.apply_repl_transforms(parts, arena, directives)? {
+            if self.apply_repl_transforms(parts, arena, directives) {
                 directives = &[];
             }
         }
@@ -8951,7 +8862,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             js_ast::SlotCounts::default()
         };
 
-        let ts_enums = self.compute_ts_enums_map(arena)?;
+        let ts_enums = self.compute_ts_enums_map(arena);
 
         let char_freq = self.compute_character_frequency().map(bun_alloc::ast_box);
         let scope_uses = self.take_scope_uses();
@@ -9067,19 +8978,16 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
     #[cold]
     #[inline(never)]
-    pub(crate) fn compute_ts_enums_map(
-        &self,
-        _arena: &'a Bump,
-    ) -> Result<bun_ast::ast_result::TsEnumsMap, crate::Error> {
+    pub(crate) fn compute_ts_enums_map(&self, _arena: &'a Bump) -> bun_ast::ast_result::TsEnumsMap {
         // When hot module reloading is enabled, we disable enum inlining
         // to avoid making the HMR graph more complicated.
         if self.options.features.hot_module_reloading {
-            return Ok(Default::default());
+            return Default::default();
         }
 
         use bun_ast::{InlinedEnumValue, InlinedEnumValueDecoded};
         let mut map = bun_ast::ast_result::TsEnumsMap::default();
-        map.ensure_total_capacity(self.top_level_enums.len())?;
+        map.ensure_total_capacity(self.top_level_enums.len());
         for r#ref in self.top_level_enums.iter() {
             // Only the newest symbol of a merged `enum E {} enum E {}` is looked up. It has no link.
             if self.symbols[r#ref.inner_index() as usize].has_link() {
@@ -9093,7 +9001,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             };
             let ns: &js_ast::TSNamespaceMemberMap = namespace;
             let mut inner_map = StringHashMap::<InlinedEnumValue, bun_alloc::AstAlloc>::default();
-            inner_map.ensure_total_capacity(ns.count())?;
+            inner_map.ensure_total_capacity(ns.count());
             for i in 0..ns.count() {
                 let key = &ns.keys()[i];
                 let val = &ns.values()[i];
@@ -9117,7 +9025,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
             map.put_assume_capacity(*r#ref, inner_map);
         }
-        Ok(map)
+        map
     }
 
     /// The bundler will generate wrappers to contain top-level side effects using
@@ -9273,7 +9181,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
         }
 
         let mut symbol_uses = SymbolUseMap::default();
-        let _ = symbol_uses.ensure_total_capacity(estimated_symbol_count);
+        symbol_uses.ensure_total_capacity(estimated_symbol_count);
 
         // JSX transform mode — was the `<J: JsxT>` const-generic parameter,
         // now a runtime field (matches `Parser::parse`'s own `if jsx.parse`
@@ -9463,12 +9371,12 @@ pub(crate) struct LowerUsingDeclarationsContext {
 }
 
 impl LowerUsingDeclarationsContext {
-    pub(crate) fn init<'a, const T: bool>(p: &mut P<'a, '_, T>) -> Result<Self, crate::Error> {
-        Ok(Self {
+    pub(crate) fn init<'a, const T: bool>(p: &mut P<'a, '_, T>) -> Self {
+        Self {
             first_using_loc: bun_ast::Loc::EMPTY,
             stack_ref: p.generate_temp_ref(Some(b"__stack")),
             has_await_using: false,
-        })
+        }
     }
 
     pub(crate) fn scan_stmts<'a, const T: bool>(
@@ -9924,8 +9832,7 @@ fn record_destructured_aliases(
                 loc: prop.key.loc,
                 ref_: local_ref,
             },
-        )
-        .expect("oom");
+        );
     }
     Some(rest_ref)
 }

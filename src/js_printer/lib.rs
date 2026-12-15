@@ -770,7 +770,7 @@ pub mod analyze_transpiled_module {
         }
 
         /// find any exports marked as 'local' that are actually 'indirect' and fix them
-        pub fn finalize(&mut self) -> Result<(), ()> {
+        pub fn finalize(&mut self) {
             debug_assert!(!self.finalized);
             #[derive(Clone, Copy)]
             enum Imported {
@@ -858,7 +858,6 @@ pub mod analyze_transpiled_module {
                 }
             }
             self.finalized = true;
-            Ok(())
         }
     }
 }
@@ -1235,9 +1234,9 @@ pub fn quote_for_json(
     // slack would under-shoot and force a 2x doubling memcpy of the whole
     // source. The writer still grows on demand if this under-shoots.
     bytes.grow_if_needed(text.len() + (text.len() >> 3) + 8)?;
-    bytes.append_char(b'"')?;
+    bytes.append_char(b'"');
     write_pre_quoted_string_inner::<_, { Encoding::Utf8 }>(text, bytes, b'"', ascii_only, true)?;
-    bytes.append_char(b'"').expect("unreachable");
+    bytes.append_char(b'"');
     Ok(())
 }
 
@@ -2075,7 +2074,7 @@ pub(crate) mod __gated_printer {
                 _ => {
                     self.print_newline();
                     self.indent();
-                    self.print_stmt(stmt).expect("unreachable");
+                    self.print_stmt(stmt);
                     self.unindent();
                 }
             }
@@ -2084,7 +2083,7 @@ pub(crate) mod __gated_printer {
         pub(crate) fn print_block_body(&mut self, stmts: &[Stmt]) {
             for stmt in stmts {
                 self.print_semicolon_if_needed();
-                self.print_stmt(*stmt).expect("unreachable");
+                self.print_stmt(*stmt);
             }
         }
 
@@ -5032,8 +5031,7 @@ pub(crate) mod __gated_printer {
                     {
                         self.print_space_before_identifier();
                         self.add_source_mapping(key.loc);
-                        self.print_identifier_utf16(key_str.slice16())
-                            .expect("unreachable");
+                        self.print_identifier_utf16(key_str.slice16());
 
                         // Use a shorthand property if the names are the same
                         if let Some(val) = &item.value {
@@ -5287,8 +5285,7 @@ pub(crate) mod __gated_printer {
                                             }
                                         } else if self.can_print_identifier_utf16(str.slice16()) {
                                             self.print_space_before_identifier();
-                                            self.print_identifier_utf16(str.slice16())
-                                                .expect("unreachable");
+                                            self.print_identifier_utf16(str.slice16());
 
                                             // Use a shorthand property if the names are the same
                                             if let BindingData::BIdentifier(id) =
@@ -5301,9 +5298,7 @@ pub(crate) mod __gated_printer {
                                                 ) {
                                                     if tlm.is_export && self.module_info.is_some() {
                                                         // reshaped for borrowck — bump access first.
-                                                        let str8 = bun_core::handle_oom(
-                                                            str.string(self.bump),
-                                                        );
+                                                        let str8 = str.string(self.bump);
                                                         if let Some(mi) = self.module_info() {
                                                             let name_id = mi.str(str8);
                                                             mi.add_export_info_local(
@@ -5367,10 +5362,10 @@ pub(crate) mod __gated_printer {
             }
         }
 
-        pub(crate) fn print_stmt(&mut self, stmt: Stmt) -> crate::Result<()> {
+        pub(crate) fn print_stmt(&mut self, stmt: Stmt) {
             if !self.stack_check.is_safe_to_recurse() {
                 self.stack_overflowed = true;
-                return Ok(());
+                return;
             }
 
             let prev_stmt_tag = self.prev_stmt_tag;
@@ -5457,7 +5452,7 @@ pub(crate) mod __gated_printer {
                 StmtData::SEmpty(_) => {
                     if prev_stmt_tag == StmtTag::SEmpty && self.options.indent.count == 0 {
                         self.prev_stmt_tag = new_tag;
-                        return Ok(());
+                        return;
                     }
                     self.print_indent();
                     self.add_source_mapping(stmt.loc);
@@ -5487,7 +5482,7 @@ pub(crate) mod __gated_printer {
                                 );
                             }
                             self.prev_stmt_tag = new_tag;
-                            return Ok(());
+                            return;
                         }
                         js_ast::StmtOrExpr::Stmt(s2) => {
                             self.add_source_mapping(s2.loc);
@@ -5632,7 +5627,7 @@ pub(crate) mod __gated_printer {
                         self.print(b"{}");
                         self.print_semicolon_after_statement();
                         self.prev_stmt_tag = new_tag;
-                        return Ok(());
+                        return;
                     }
 
                     // No need to copy the items: build a Vec of arena
@@ -5679,7 +5674,7 @@ pub(crate) mod __gated_printer {
 
                         if array.is_empty() {
                             self.prev_stmt_tag = new_tag;
-                            return Ok(());
+                            return;
                         }
                         // The write-back into the AST is intentionally skipped (see note above).
                     }
@@ -5842,7 +5837,7 @@ pub(crate) mod __gated_printer {
                         _ => {
                             self.print_newline();
                             self.indent();
-                            self.print_stmt(body).expect("unreachable");
+                            self.print_stmt(body);
                             self.print_semicolon_if_needed();
                             self.unindent();
                             self.print_indent();
@@ -6034,7 +6029,7 @@ pub(crate) mod __gated_printer {
                         self.indent();
                         for st in c_body.iter() {
                             self.print_semicolon_if_needed();
-                            self.print_stmt(*st).expect("unreachable");
+                            self.print_stmt(*st);
                         }
                         self.unindent();
                     }
@@ -6058,7 +6053,7 @@ pub(crate) mod __gated_printer {
                         if record.tag == ImportRecordTag::Bun {
                             self.print_global_bun_import_statement(s);
                             self.prev_stmt_tag = new_tag;
-                            return Ok(());
+                            return;
                         }
                     }
 
@@ -6123,7 +6118,7 @@ pub(crate) mod __gated_printer {
                         }
 
                         self.prev_stmt_tag = new_tag;
-                        return Ok(());
+                        return;
                     }
 
                     self.print(b"import");
@@ -6452,7 +6447,7 @@ pub(crate) mod __gated_printer {
                 StmtData::SExpr(s) => {
                     if let Some(counter) = s.value.as_count() {
                         self.print_counter(counter, Event::Reached, 0);
-                        return Ok(());
+                        return;
                     }
                     if !self.options.minify_whitespace && self.options.indent.count > 0 {
                         self.print_indent();
@@ -6467,7 +6462,6 @@ pub(crate) mod __gated_printer {
                 }
             }
             self.prev_stmt_tag = new_tag;
-            Ok(())
         }
 
         pub(crate) fn print_import_record_path(&mut self, import_record: &ImportRecord) {
@@ -6548,7 +6542,7 @@ pub(crate) mod __gated_printer {
                         self.print_newline();
 
                         self.indent();
-                        self.print_stmt(yes).expect("unreachable");
+                        self.print_stmt(yes);
                         self.unindent();
                         self.needs_semicolon = false;
 
@@ -6563,7 +6557,7 @@ pub(crate) mod __gated_printer {
                     } else {
                         self.print_newline();
                         self.indent();
-                        self.print_stmt(yes).expect("unreachable");
+                        self.print_stmt(yes);
                         self.unindent();
 
                         if no.is_some() {
@@ -6592,7 +6586,7 @@ pub(crate) mod __gated_printer {
                     _ => {
                         self.print_newline();
                         self.indent();
-                        self.print_stmt(*no_block).expect("unreachable");
+                        self.print_stmt(*no_block);
                         self.unindent();
                     }
                 }
@@ -6828,7 +6822,7 @@ pub(crate) mod __gated_printer {
             }
         }
 
-        pub(crate) fn print_identifier_utf16(&mut self, name: &[u16]) -> crate::Result<()> {
+        pub(crate) fn print_identifier_utf16(&mut self, name: &[u16]) {
             let n = name.len();
             let mut i: usize = 0;
 
@@ -6862,7 +6856,6 @@ pub(crate) mod __gated_printer {
                     self.print(&tmp[..len]);
                 }
             }
-            Ok(())
         }
 
         pub(crate) fn print_number(&mut self, value: f64, level: Level) {
@@ -7423,7 +7416,7 @@ impl BufferWriter {
     /// is a no-op when `capacity == 0`.)
     pub(crate) fn with_capacity(capacity: usize) -> BufferWriter {
         BufferWriter {
-            buffer: MutableString::init(capacity).unwrap_or_else(|_| MutableString::init_empty()),
+            buffer: MutableString::init(capacity),
             written_len: 0,
             append_newline: false,
         }
@@ -7649,10 +7642,10 @@ pub fn print_ast<'a>(
             }
         }
 
-        let mut reserved_names = rename::compute_initial_reserved_names(opts.module_type)?;
+        let mut reserved_names = rename::compute_initial_reserved_names(opts.module_type);
         rename::compute_reserved_names_for_scope(module_scope, &symbols, &mut reserved_names);
         minify_renamer =
-            rename::MinifyRenamer::init(&tree.nested_scope_slot_counts, reserved_names)?;
+            rename::MinifyRenamer::init(&tree.nested_scope_slot_counts, reserved_names);
 
         let mut top_level_symbols = rename::StableSymbolCountArray::new();
 
@@ -7669,7 +7662,7 @@ pub fn print_ast<'a>(
                 exports_ref,
                 1,
                 &stable_source_indices,
-            )?;
+            );
         }
         if uses_module_ref {
             minify_renamer.accumulate_symbol_use_count(
@@ -7678,7 +7671,7 @@ pub fn print_ast<'a>(
                 module_ref,
                 1,
                 &stable_source_indices,
-            )?;
+            );
         }
 
         for part in parts.iter() {
@@ -7687,7 +7680,7 @@ pub fn print_ast<'a>(
                 &mut top_level_symbols,
                 &part.symbol_uses,
                 &stable_source_indices,
-            )?;
+            );
             for declared_ref in part.declared_symbols.refs() {
                 minify_renamer.accumulate_symbol_use_count(
                     &symbols,
@@ -7695,7 +7688,7 @@ pub fn print_ast<'a>(
                     *declared_ref,
                     1,
                     &stable_source_indices,
-                )?;
+                );
             }
         }
 
@@ -7704,7 +7697,7 @@ pub fn print_ast<'a>(
         minify_renamer.allocate_top_level_symbol_slots(&symbols, &top_level_symbols)?;
         // `None` if the JS parser did not build `tree`: an empty file, a data loader.
         let char_freq = tree.char_freq.as_deref().copied().unwrap_or_default();
-        minify_renamer.assign_names_by_frequency(&char_freq.compile())?;
+        minify_renamer.assign_names_by_frequency(&char_freq.compile());
 
         minify_renamer.as_renamer(&symbols)
     } else {
@@ -7751,7 +7744,7 @@ pub fn print_ast<'a>(
 
     // The directive prologue comes ahead of every statement the printer adds.
     for stmt in tree.directives.slice() {
-        printer.print_stmt(*stmt)?;
+        printer.print_stmt(*stmt);
         printer.print_semicolon_if_needed();
     }
 
@@ -7777,16 +7770,14 @@ pub fn print_ast<'a>(
 
     for part in tree.parts.iter() {
         for stmt in slice_of(part.stmts).iter() {
-            printer.print_stmt(*stmt)?;
+            printer.print_stmt(*stmt);
             printer.print_semicolon_if_needed();
         }
     }
     printer.check_stack_overflow()?;
 
     if let Some(module_info) = &mut printer.module_info {
-        module_info
-            .finalize()
-            .map_err(|()| crate::Error::Alloc(bun_alloc::AllocError))?;
+        module_info.finalize();
     }
 
     if let Some(coverage) = &mut printer.options.coverage {
@@ -7954,9 +7945,7 @@ pub fn print_with_writer<'a, W: WriterTrait>(
 
         for part in parts {
             for stmt in slice_of(part.stmts).iter() {
-                if let Err(err) = printer.print_stmt(*stmt) {
-                    return PrintResult::Err(err);
-                }
+                printer.print_stmt(*stmt);
                 printer.print_semicolon_if_needed();
             }
         }
@@ -7999,9 +7988,7 @@ pub fn serialize_module_info(
 ) -> Option<Box<[u8]>> {
     let mi = module_info?;
     if !mi.finalized {
-        if mi.finalize().is_err() {
-            return None;
-        }
+        mi.finalize();
     }
     let deserialized = mi.as_deserialized();
     let mut buf: Vec<u8> = Vec::new();

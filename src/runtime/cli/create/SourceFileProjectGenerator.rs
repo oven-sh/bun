@@ -37,7 +37,7 @@ pub(crate) fn generate(
               \x20    return <div>Hello World</div>;\n\
               \x20  }\n\
               \n",
-        )?;
+        );
 
         Output::flush();
         Global::crash();
@@ -48,21 +48,21 @@ pub(crate) fn generate(
     let needs_to_inject_tailwind = !has_tailwind_in_dependencies
         && has_any_tailwind_classes_in_source_files(result.bundle_v2, result.reachable_files);
 
-    let shadcn = get_shadcn_components(result.bundle_v2, result.reachable_files)?;
+    let shadcn = get_shadcn_components(result.bundle_v2, result.reachable_files);
     let needs_to_inject_shadcn_ui = !shadcn.keys().is_empty();
 
     if needs_to_inject_tailwind {
-        result.dependencies.insert(b"tailwindcss")?;
-        result.dependencies.insert(b"bun-plugin-tailwind")?;
+        result.dependencies.insert(b"tailwindcss");
+        result.dependencies.insert(b"bun-plugin-tailwind");
     }
 
     if needs_to_inject_shadcn_ui {
         // https://ui.shadcn.com/docs/installation/manual
-        result.dependencies.insert(b"tw-animate-css")?;
-        result.dependencies.insert(b"class-variance-authority")?;
-        result.dependencies.insert(b"clsx")?;
-        result.dependencies.insert(b"tailwind-merge")?;
-        result.dependencies.insert(b"lucide-react")?;
+        result.dependencies.insert(b"tw-animate-css");
+        result.dependencies.insert(b"class-variance-authority");
+        result.dependencies.insert(b"clsx");
+        result.dependencies.insert(b"tailwind-merge");
+        result.dependencies.insert(b"lucide-react");
     }
 
     let uses_tailwind = has_tailwind_in_dependencies || needs_to_inject_tailwind;
@@ -70,8 +70,8 @@ pub(crate) fn generate(
     // JSX-only for now. The versions of react & react-dom need to match up.
     let _ = result.dependencies.swap_remove(b"react");
     let _ = result.dependencies.swap_remove(b"react-dom");
-    result.dependencies.insert(b"react-dom@19")?;
-    result.dependencies.insert(b"react@19")?;
+    result.dependencies.insert(b"react-dom@19");
+    result.dependencies.insert(b"react@19");
 
     let dev_dependencies: &[&[u8]] = &[b"@types/bun", b"@types/react@19", b"@types/react-dom@19"];
 
@@ -412,10 +412,7 @@ fn has_any_tailwind_classes_in_source_files(
 }
 
 // Get list of shadcn components used in source files
-fn get_shadcn_components(
-    bundler: &BundleV2,
-    reachable_files: &[bun_ast::Index],
-) -> Result<StringSet, bun_alloc::AllocError> {
+fn get_shadcn_components(bundler: &BundleV2, reachable_files: &[bun_ast::Index]) -> StringSet {
     let input_files = &bundler.graph.input_files;
     let loaders = input_files.items_loader();
     let all = bundler.graph.ast.items_import_records();
@@ -429,12 +426,12 @@ fn get_shadcn_components(
         }
         for import_record in all[file.get() as usize].as_slice() {
             if let Some(rest) = import_record.path.text.strip_prefix(b"@/components/ui/") {
-                icons.insert(rest)?;
+                icons.insert(rest);
             }
         }
     }
 
-    Ok(icons)
+    icons
 }
 
 fn find_react_component_export<'r>(
@@ -526,9 +523,7 @@ fn find_react_component_export<'r>(
                 }
             }
 
-            let Ok(name_to_try) = MutableString::ensure_valid_identifier(filename) else {
-                return None;
-            };
+            let name_to_try = MutableString::ensure_valid_identifier(filename);
             if exports.contains(&name_to_try) {
                 return Some(crate::cli::cli_dupe(&name_to_try));
             }

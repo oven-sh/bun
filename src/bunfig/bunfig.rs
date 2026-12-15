@@ -40,15 +40,15 @@ pub(crate) struct Bunfig;
 /// Owned clone of an `EString` payload (transcoding UTF-16 → UTF-8 if needed).
 #[inline]
 fn estring_to_owned(s: &E::EString, bump: &Bump) -> Box<[u8]> {
-    Box::<[u8]>::from(s.string(bump).expect("OOM"))
+    Box::<[u8]>::from(s.string(bump))
 }
 
 fn estring_to_path(s: &E::EString, bump: &Bump) -> Box<[u8]> {
-    from_portable(s.string(bump).expect("OOM")).into()
+    from_portable(s.string(bump)).into()
 }
 
 fn estring_to_specifier(s: &E::EString, bump: &Bump) -> Box<[u8]> {
-    let text = s.string(bump).expect("OOM");
+    let text = s.string(bump);
     let query = bun_core::strings::index_of_char_usize(text, b'?').unwrap_or(text.len());
     let (path, query) = text.split_at(query);
     [&from_portable_specifier(path), query].concat().into()
@@ -1487,7 +1487,7 @@ impl SectionParser<'_> {
 
     fn parse_registry(&self, expr: &Expr) -> crate::Result<api::NpmRegistry> {
         match &expr.data {
-            ExprData::EString(s) => Ok(api::NpmRegistry::from_url(s.string(self.bump)?)),
+            ExprData::EString(s) => Ok(api::NpmRegistry::from_url(s.string(self.bump))),
             ExprData::EObject(o) => self.parse_registry_object(o),
             _ => {
                 self.add_error(
@@ -1920,7 +1920,7 @@ impl Parser<'_, '_> {
                     };
                 }
                 ExprData::EString(str) => {
-                    let slice = str.string(self.bump)?;
+                    let slice = str.string(self.bump);
                     match api::DotEnvBehavior::parse_str(slice) {
                         Ok((behavior, prefix)) => {
                             if let Some(prefix) = prefix {

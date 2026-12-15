@@ -87,7 +87,7 @@ pub(crate) struct Files(StringArrayHashMap<Vec<Counts>>);
 
 impl Files {
     pub(crate) fn add(&mut self, new: Counts) {
-        let versions = bun_core::handle_oom(self.0.get_or_put(&new.text.path)).value_ptr;
+        let versions = self.0.get_or_put(&new.text.path).value_ptr;
         let Some(same) = (versions.iter_mut())
             .find(|it| it.text.is_same(&new.text) && it.counts.len() == new.counts.len())
         else {

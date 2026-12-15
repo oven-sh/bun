@@ -179,7 +179,7 @@ fn find_files(folder: &[u8], glob: &[u8]) -> Vec<Box<[u8]>> {
         Some(|name| name == b"node_modules" || name == b".git"),
     );
     let mut files = Vec::new();
-    let Ok(Ok(mut walker)) = walker else {
+    let Ok(mut walker) = walker else {
         return files;
     };
     let mut matches = walk::Iterator::new(&mut walker);
@@ -363,8 +363,9 @@ impl Filter {
         }
         let mut seen = StringSet::new();
         for path in loaded {
-            let file = real_path(path).or_else(|| real_path(split_at_query(path)?.0));
-            bun_core::handle_oom(file.map_or(Ok(()), |it| seen.insert(&it)));
+            if let Some(file) = real_path(path).or_else(|| real_path(split_at_query(path)?.0)) {
+                seen.insert(&file);
+            }
         }
         let reports = real_path_or_same(&Path::resolve(&[self.project.root, reports_directory]));
         let is_among_reports = |it: &[u8]| bun_paths::strip_prefix(it, &reports).is_some();
@@ -385,7 +386,7 @@ impl Filter {
                 {
                     continue;
                 }
-                bun_core::handle_oom(seen.insert(&path));
+                seen.insert(&path);
                 let path = self.by_way_of_root(&path);
                 if self.is_source_file(&path) && !self.is_ignored(&path) {
                     others.push(path);

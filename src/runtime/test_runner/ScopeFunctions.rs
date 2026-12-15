@@ -575,7 +575,7 @@ impl ScopeFunctions {
                     InheritedOptions { shuffle: options.inherited.shuffle, ..bun_test.active_scope().inherited }
                 };
                 let new_scope = bun_test.append_describe(description, base, inherited);
-                Collection::enqueue_describe_callback(bun_test, new_scope, callback)?;
+                Collection::enqueue_describe_callback(bun_test, new_scope, callback);
             }
             Mode::Test => {
                 // check for filter match

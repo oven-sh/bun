@@ -157,12 +157,11 @@ impl AdvisoryIndex {
             .iter()
             .map(|&(start, len)| {
                 let input = &range_buf[start..start + len];
-                Semver::query::parse_including_prerelease(
+                let group = Semver::query::parse_including_prerelease(
                     input,
                     SlicedString::init(&range_buf, input),
-                )
-                .ok()
-                .filter(|group| !group.is_empty())
+                );
+                (!group.is_empty()).then_some(group)
             })
             .collect();
         let mut by_name: HashMap<PackageNameHash, Vec<usize>> = HashMap::new();
@@ -788,7 +787,7 @@ pub fn plan_fixes(manager: &mut PackageManager, advisories: &[Advisory]) -> crat
             caret = Some(Semver::query::parse(
                 &caret_buf,
                 SlicedString::init(&caret_buf, &caret_buf),
-            )?);
+            ));
         }
         let range_accepts = |edge: &Edge, v: Semver::Version| -> bool {
             !edge.bundled

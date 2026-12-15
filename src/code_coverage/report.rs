@@ -120,7 +120,7 @@ impl Summary {
 /// lcov knows a function by its name.
 fn make_unique(name: &mut Vec<u8>, uses_of_names: &mut StringHashMap<u32>) {
     loop {
-        let uses = bun_core::handle_oom(uses_of_names.get_or_put_value(name, 0));
+        let uses = uses_of_names.get_or_put_value(name, 0);
         *uses += 1;
         if *uses == 1 {
             return;

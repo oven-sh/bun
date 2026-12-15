@@ -677,7 +677,7 @@ pub fn expand_entry_points<T: AsRef<[u8]>>(
         for file in files {
             let path = absolute_path(working_directory, &file);
             if !absolute_paths.contains(&path) {
-                bun_core::handle_oom(absolute_paths.insert(&path));
+                absolute_paths.insert(&path);
                 expanded.push(file);
             }
         }
@@ -692,7 +692,7 @@ fn is_entry_pattern(file_map: Option<&FileMap>, entry: &[u8], absolute_entry: &[
 }
 
 fn glob_matches(pattern: &[u8], working_directory: &[u8]) -> Option<Vec<Vec<u8>>> {
-    let Ok(Ok(mut walker)) = BunGlobWalker::init_with_cwd(
+    let Ok(mut walker) = BunGlobWalker::init_with_cwd(
         pattern,
         working_directory,
         walk::Options {

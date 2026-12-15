@@ -410,7 +410,7 @@ impl Collector {
             table.write_rule(&mut out);
             Output::flush();
             // A closed stderr is not a reason to fail the run.
-            let _ = Output::error_writer().write_all(&out);
+            Output::error_writer().write_all(&out);
         }
         let mut is_ok = failures.is_empty();
         for (name, error) in failures {

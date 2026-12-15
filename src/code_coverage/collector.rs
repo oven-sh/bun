@@ -277,7 +277,7 @@ struct Counters {
 extern "C" fn Bun__CountedText__start(this: &mut CountedText) -> Counters {
     removable_definition!(CodeCoverage, Bun__CountedText__start);
     let mut running = this.collector.running.lock();
-    let versions = bun_core::handle_oom(running.get_or_put(&this.text.path)).value_ptr;
+    let versions = running.get_or_put(&this.text.path).value_ptr;
     let is_same = |it: &Running| {
         it.text.is_same(&this.text) && it.counts[0].1.len() == this.placed.counters as usize + 1
     };

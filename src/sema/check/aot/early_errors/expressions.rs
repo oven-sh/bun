@@ -1,7 +1,6 @@
 use crate::bind::Parent;
 use crate::check::errors::operator_text;
 use crate::check::*;
-use crate::hir::ImportPhase;
 
 pub(super) fn is_reached(bound: &Bound<'_>, e: ExprId) -> bool {
     !matches!(bound.parent_of_expr(e), Parent::None)
@@ -346,23 +345,13 @@ impl Checker<'_, '_> {
 
     fn check_import_call_early_errors(&mut self, file: FileId, e: ExprId) {
         let hir = self.hir(file);
-        let ExprKind::ImportCall { args, phase } = hir[e].kind else {
+        let ExprKind::ImportCall { args, .. } = hir[e].kind else {
             return;
         };
         if is_operand_of_new(hir, e) {
             self.early_grammar_error_at((file, hir[e].pos, 0), 1109, &[]);
         }
         let specifier = hir.id_at(args, 0);
-        let written = match phase {
-            ImportPhase::Evaluation => None,
-            ImportPhase::Defer => Some(b"defer".as_slice()),
-            ImportPhase::Source => Some(b"source".as_slice()),
-        };
-        if let Some(written) = written {
-            let name = hir.node(e).with(Part::Name);
-            let words = [written, b"import", b"meta"].map(Arg::Bytes);
-            self.early_grammar_error_on_node(file, name, 17012, &words);
-        }
         if args.len() > 2 || matches!(hir[specifier].kind, ExprKind::Missing) {
             self.early_grammar_error_on_node(file, e, 1450, &[]);
             return;

@@ -1,8 +1,11 @@
-import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+// Runs alone: macOS checks new executables one at a time, and the `gh` and `bk` scripts below would wait behind those of other files.
+import { afterAll, beforeAll, describe, expect, jest, spyOn, test } from "bun:test";
+import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { chmodSync, existsSync, readdirSync, readFileSync } from "node:fs";
+import { createServer, type AddressInfo, type Socket } from "node:net";
+import { delimiter, dirname, join } from "node:path";
 import { isPhaseGroupHeader } from "../../scripts/ci-log-phase.mjs";
-import { parseLog } from "../../scripts/ci-slowest-tests";
+import { fetchLog, parseLog } from "../../scripts/ci-slowest-tests";
 import { entryOfProgram, parseLog as parseDurations } from "../../scripts/update-test-durations.mjs";
 
 // Buildkite prefixes each line with an APC timestamp: ESC `_bk;t=<ms>` BEL.
@@ -242,5 +245,452 @@ describe("scripts/update-test-durations.mjs parseLog", () => {
     expect(entryOfProgram({ default: 900, asan: 4000 }, undefined)).toEqual({ default: 900, asan: 4000 });
     // It shares a build since it has the entry, and takes little there.
     expect(entryOfProgram({ default: 300, asan: 1200 }, { default: 900 })).toEqual({ default: 900 });
+  });
+});
+
+describe("scripts/ci-slowest-tests.ts fetchLog", () => {
+  type Answer = (socket: Socket) => void;
+  const respond =
+    (status: number, body: string): Answer =>
+    socket =>
+      socket.end(`HTTP/1.1 ${status} Status\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n${body}`);
+  const theLog = respond(200, "the log");
+  // The 429 that api.buildkite.com sent on 2026-12-15. It has no Retry-After: the wait is `reset` in the body.
+  const refused = (reset: unknown) =>
+    respond(
+      429,
+      JSON.stringify({
+        message: `You have exceeded your rest API rate limit. Please wait ${reset} seconds before making more requests.`,
+        scope: "rest",
+        limit: 200,
+        current: 200,
+        reset,
+      }),
+    );
+  const dropped: Answer = socket => socket.destroy();
+  const droppedInBody: Answer = socket =>
+    socket.write("HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nthe", () => socket.destroy());
+
+  // Asks fetchLog for the log of job `a`. A raw TCP server stands in for api.buildkite.com, because Bun.serve does
+  // not drop a connection on request. Request N gets answers[N - 1], and each later request gets the last answer.
+  // The waits run on the fake clock, so no test waits for real. The requests are real.
+  async function download(
+    answers: Answer[],
+    {
+      deadlineMs = 180_000,
+      files = {},
+      cacheDir = "",
+    }: { deadlineMs?: number; files?: Record<string, string>; cacheDir?: string } = {},
+  ) {
+    let requests = 0;
+    const server = createServer(socket => {
+      socket.on("error", () => {});
+      socket.once("data", head => {
+        const hasToken = /^Authorization: Bearer secret\r$/im.test(String(head));
+        (hasToken ? answers[Math.min(++requests, answers.length) - 1] : respond(401, ""))(socket);
+      });
+    });
+    await new Promise<void>((resolve, reject) => server.once("error", reject).listen(0, "127.0.0.1", resolve));
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/log.txt`;
+    using dir = tempDir("ci-slowest-cache", files);
+    const cache = join(String(dir), cacheDir);
+    const lines: string[] = [];
+    using stderr = spyOn(console, "error").mockImplementation(line => void lines.push(line.replace(url, "<url>")));
+    jest.useFakeTimers();
+    try {
+      const start = Date.now();
+      let result: { log: string } | { error: string } | undefined;
+      fetchLog({ id: "a", raw_log_url: url }, cache, "secret", start + deadlineMs).then(
+        log => (result = { log }),
+        // The code of a system error, which does not change with the wording of its message.
+        error => (result = { error: error.code ?? error.message.replace(url, "<url>") }),
+      );
+      while (!result) {
+        await new Promise(resolve => setImmediate(resolve));
+        jest.advanceTimersToNextTimer();
+      }
+      return {
+        ...result,
+        requests,
+        waitedMs: Date.now() - start,
+        waits: lines,
+        cached: Object.fromEntries(
+          (existsSync(cache) ? readdirSync(cache) : []).map(name => [name, readFileSync(join(cache, name), "utf8")]),
+        ),
+      };
+    } finally {
+      jest.useRealTimers();
+      server.close();
+    }
+  }
+
+  test("waits the `reset` of each 429 and one second, then asks again", async () => {
+    expect(await download([refused(42), refused(0), theLog])).toEqual({
+      log: "the log",
+      requests: 3,
+      waitedMs: 43_000 + 1000,
+      waits: ["  waiting 43s to ask again for a: 429 <url>", "  waiting 1s to ask again for a: 429 <url>"],
+      cached: { "a.log": "the log" },
+    });
+  });
+
+  test.each<[string, Answer]>([
+    ["a connection that drops before the response", dropped],
+    ["a connection that drops inside the body", droppedInBody],
+    ["a 500", respond(500, "")],
+    ["a 503", respond(503, "<html>Service Unavailable</html>")],
+    ["a 429 with a body that is not JSON", respond(429, "Too Many Requests")],
+    ["a 429 with no `reset`", respond(429, JSON.stringify({ message: "slow down" }))],
+    ["a 429 with a `reset` that is not a number", refused("42")],
+    ["a 429 with a negative `reset`", refused(-1)],
+    ["a 429 with `null` as its body", respond(429, "null")],
+  ])("%s is asked again after 1 s, then after 2 s", async (_, failing) => {
+    expect(await download([failing, failing, theLog])).toMatchObject({
+      log: "the log",
+      requests: 3,
+      waitedMs: 1000 + 2000,
+      cached: { "a.log": "the log" },
+    });
+  });
+
+  test("the wait after a failure does not come from the failure before it", async () => {
+    const { waits, ...rest } = await download([refused(9), dropped, theLog]);
+    expect(rest).toEqual({ log: "the log", requests: 3, waitedMs: 10_000 + 2000, cached: { "a.log": "the log" } });
+    expect(waits).toEqual([
+      "  waiting 10s to ask again for a: 429 <url>",
+      expect.stringMatching(/^  waiting 2s to ask again for a: ECONNRESET\b/),
+    ]);
+  });
+
+  test.each<[string, Answer, string, number]>([
+    ["a 503", respond(503, ""), "503 <url>", 7000],
+    ["a 429", refused(9), "429 <url>", 30_000],
+    ["a connection that drops before the response", dropped, "ECONNRESET", 7000],
+    ["a connection that drops inside the body", droppedInBody, "ECONNRESET", 7000],
+  ])("gives up on %s after 4 requests", async (_, failing, error, waitedMs) => {
+    expect(await download([failing])).toMatchObject({ error, requests: 4, waitedMs, cached: {} });
+  });
+
+  test("backs off 1 s, 2 s and 4 s, and the last failure is the error", async () => {
+    expect(await download([respond(502, ""), respond(502, ""), respond(502, ""), respond(503, "")])).toEqual({
+      error: "503 <url>",
+      requests: 4,
+      waitedMs: 7000,
+      waits: [
+        "  waiting 1s to ask again for a: 502 <url>",
+        "  waiting 2s to ask again for a: 502 <url>",
+        "  waiting 4s to ask again for a: 502 <url>",
+      ],
+      cached: {},
+    });
+  });
+
+  test.each<[string, Answer, string]>([
+    ["a 404", respond(404, JSON.stringify({ message: "Not Found" })), "404 <url>"],
+    ["a 401", respond(401, ""), "401 <url>"],
+    ["a 499", respond(499, ""), "499 <url>"],
+    ["a response that is not HTTP", socket => socket.end("NOT-HTTP/1.1 200 OK\r\n\r\n"), "Malformed_HTTP_Response"],
+  ])("%s is final", async (_, failing, error) => {
+    expect(await download([failing, theLog])).toEqual({ error, requests: 1, waitedMs: 0, waits: [], cached: {} });
+  });
+
+  test("does not start a wait that ends after the deadline", async () => {
+    // Each wait is 60 s. The third would end 180 s after the start.
+    expect(await download([refused(59)], { deadlineMs: 179_999 })).toMatchObject({
+      error: "429 <url>",
+      requests: 3,
+      waitedMs: 120_000,
+    });
+    expect(await download([refused(59), refused(59), refused(59), theLog], { deadlineMs: 180_000 })).toMatchObject({
+      log: "the log",
+      requests: 4,
+      waitedMs: 180_000,
+    });
+  });
+
+  test("does not ask for a log that is in the cache", async () => {
+    expect(await download([respond(500, "")], { files: { "a.log": "the cached log" } })).toEqual({
+      log: "the cached log",
+      requests: 0,
+      waitedMs: 0,
+      waits: [],
+      cached: { "a.log": "the cached log" },
+    });
+  });
+
+  test("does not ask again when the cache cannot be written", async () => {
+    expect(await download([theLog], { cacheDir: "no-such-folder" })).toEqual({
+      error: "ENOENT",
+      requests: 1,
+      waitedMs: 0,
+      waits: [],
+      cached: {},
+    });
+  });
+});
+
+// `gh` and `bk` are shell scripts on PATH that print canned JSON. Windows does not run them.
+describe.skipIf(isWindows)("bun scripts/ci-slowest-tests.ts", () => {
+  const script = join(import.meta.dir, "../../scripts/ci-slowest-tests.ts");
+  const logOf = (job: string, padding = "") =>
+    new Response(
+      [bk(0, `--- [1/1] test/${job}.test.ts`), padding, bk(job === "a" ? 2000 : 3000, "--- End")].join("\n"),
+    );
+  const notFound = () => Response.json({ message: "Not Found" }, { status: 404 });
+  const refused = (reset: number) => Response.json({ scope: "rest", limit: 200, current: 200, reset }, { status: 429 });
+  const a = { file: "test/a.test.ts", maxMs: 2000, maxPlat: "debian 13 x64" };
+  const b = { file: "test/b.test.ts", maxMs: 3000, maxPlat: "darwin 14 aarch64" };
+  const twoJobs = { a: ":debian: 13 x64", b: ":darwin: 14 aarch64" };
+  const errorAndNote = (build: number, missing: string, args: string) => [
+    `error: no table for build #${build}: ${missing}`,
+    `note: the \`failed\` lines above say why. To download only the missing logs, run \`bun run ci:slowest ${args}\` again`,
+  ];
+
+  let bin: ReturnType<typeof tempDir>;
+  beforeAll(() => {
+    bin = tempDir("ci-slowest-bin", {
+      // `gh pr list --state merged ...`
+      "gh": `#!/bin/sh\necho '[{"number":7,"headRefName":"a-branch"}]'\n`,
+      // `bk build list --branch <branch>` and `bk build view <number>`
+      "bk": `#!/bin/sh\nif [ "$2" = list ]; then printf '[%s]' "$(cat "$BK_BUILD")"; else cat "$BK_BUILD"; fi\n`,
+      // Preloaded into the script: its clock stands still, and a sleep moves the clock on at once.
+      "clock.ts": `let now = Date.now();\nDate.now = () => now;\nBun.sleep = async ms => void (now += ms);\n`,
+    });
+    chmodSync(join(String(bin), "gh"), 0o755);
+    chmodSync(join(String(bin), "bk"), 0o755);
+  });
+  afterAll(() => bin[Symbol.dispose]());
+
+  // Build `number` with one test-bun job for each entry of `platforms`, and a server that stands in for
+  // api.buildkite.com. `respond` answers request `n` (from 1) for the log of `job`.
+  function build(
+    number: number,
+    platforms: Record<string, string>,
+    respond: (job: string, n: number) => Response | Promise<Response>,
+  ) {
+    const requests: Record<string, number> = {};
+    const requested: string[] = [];
+    const server = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const job = new URL(req.url).pathname.slice(1);
+        requested.push(job);
+        if (req.headers.get("authorization") !== "Bearer secret") return new Response("", { status: 401 });
+        return respond(job, (requests[job] = (requests[job] ?? 0) + 1));
+      },
+    });
+    const jobs = Object.entries(platforms).map(([id, platform]) => ({
+      id,
+      name: `${platform} - test-bun`,
+      raw_log_url: `${server.url}${id}`,
+      started_at: "2026-12-15T07:00:00.000Z",
+      finished_at: "2026-12-15T07:10:00.000Z",
+    }));
+    const dir = tempDir("ci-slowest-build", {
+      "build.json": JSON.stringify({ number, state: "passed", finished_at: "2026-12-15T07:10:00.000Z", jobs }),
+    });
+    // `clock`: with the clock that stands still. `fileBlocks`: with this limit on the size of a file it writes.
+    async function run(args: string[], { clock = false, fileBlocks = 0 } = {}) {
+      await using proc = Bun.spawn({
+        cmd: [
+          ...(fileBlocks ? ["sh", "-c", `ulimit -f ${fileBlocks} && exec "$@"`, "sh"] : []),
+          bunExe(),
+          ...(clock ? ["--preload", join(String(bin), "clock.ts")] : []),
+          script,
+          ...args,
+        ],
+        env: {
+          ...bunEnv,
+          PATH: String(bin) + delimiter + bunEnv.PATH,
+          BK_BUILD: join(String(dir), "build.json"),
+          // The script keeps its log cache under os.tmpdir().
+          TMPDIR: String(dir),
+          BUILDKITE_TOKEN: "secret",
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      return {
+        stdout,
+        // What the script says about the logs, sorted: the order of the jobs changes from run to run.
+        stderr: stderr
+          .replaceAll(String(server.url), "<api>/")
+          .split("\n")
+          .filter(line => /^(error|note|  failed|  waiting|  \d+\/\d+ logs)/.test(line))
+          .sort(),
+        exitCode,
+        requested: requested.splice(0).sort(),
+        cached: readdirSync(join(String(dir), `bun-ci-logs-${number}`)).sort(),
+      };
+    }
+    return { run, [Symbol.asyncDispose]: async () => (await server.stop(true), dir[Symbol.dispose]()) };
+  }
+
+  test.concurrent.each<[string, string[], string]>([
+    ["--json", ["1234", "--json"], JSON.stringify({ build: "1234", count: 2, top: [b, a] }, null, 2) + "\n"],
+    [
+      "TSV and a row limit",
+      ["1234", "1"],
+      "rank\tseconds\tfile\tslowest_platform\n1\t3.00\ttest/b.test.ts\tdarwin 14 aarch64\n",
+    ],
+  ])("a log that fails: no table and exit 1, and the next run asks only for that log (%s)", async (_, args, table) => {
+    await using build1234 = build(1234, twoJobs, (job, n) => (job === "b" && n === 1 ? notFound() : logOf(job)));
+
+    expect(await build1234.run(args)).toEqual({
+      stdout: "",
+      stderr: [
+        "  failed b: 404 <api>/b",
+        ...errorAndNote(1234, "1 of 2 job logs missing (darwin 14 aarch64)", args.join(" ")),
+      ],
+      exitCode: 1,
+      requested: ["a", "b"],
+      cached: ["a.log"],
+    });
+    expect(await build1234.run(args)).toEqual({
+      stdout: table,
+      stderr: ["  2/2 logs"],
+      exitCode: 0,
+      requested: ["b"],
+      cached: ["a.log", "b.log"],
+    });
+  });
+
+  test.concurrent("names the build that it picked in the command to run again", async () => {
+    await using build777 = build(777, twoJobs, job => (job === "b" ? notFound() : logOf(job)));
+
+    expect(await build777.run(["--json"])).toEqual({
+      stdout: "",
+      stderr: [
+        "  failed b: 404 <api>/b",
+        ...errorAndNote(777, "1 of 2 job logs missing (darwin 14 aarch64)", "777 --json"),
+      ],
+      exitCode: 1,
+      requested: ["a", "b"],
+      cached: ["a.log"],
+    });
+  });
+
+  test.concurrent("counts the logs that fail, and names each of their platforms once", async () => {
+    const platforms = {
+      a: ":debian: 13 x64",
+      b: ":windows: 2019 x64",
+      c: ":darwin: 14 aarch64",
+      d: ":windows: 2019 x64",
+    };
+    await using build1234 = build(1234, platforms, job => (job === "a" ? logOf(job) : notFound()));
+
+    expect(await build1234.run(["1234"])).toEqual({
+      stdout: "",
+      stderr: [
+        "  failed b: 404 <api>/b",
+        "  failed c: 404 <api>/c",
+        "  failed d: 404 <api>/d",
+        ...errorAndNote(1234, "3 of 4 job logs missing (darwin 14 aarch64, windows 2019 x64)", "1234"),
+      ],
+      exitCode: 1,
+      requested: ["a", "b", "c", "d"],
+      cached: ["a.log"],
+    });
+  });
+
+  test.concurrent("goes on with the other jobs after a log fails", async () => {
+    // 16 downloads run at a time. Each of them fails, and then one of them has to take the last job.
+    const failing = Array.from({ length: 16 }, (_, i) => `f${i}`);
+    const platforms = Object.fromEntries([...failing, "z"].map(job => [job, ":debian: 13 x64"]));
+    await using build1234 = build(1234, platforms, job => (job === "z" ? logOf(job) : notFound()));
+
+    expect(await build1234.run(["1234"])).toMatchObject({
+      stdout: "",
+      stderr: expect.arrayContaining(errorAndNote(1234, "16 of 17 job logs missing (debian 13 x64)", "1234")),
+      exitCode: 1,
+      requested: [...failing, "z"].sort(),
+      cached: ["z.log"],
+    });
+  });
+
+  // The clock of these runs stands still and a sleep moves it on at once, so they wait for no real time.
+  test.concurrent.each<[string, number, Awaited<ReturnType<ReturnType<typeof build>["run"]>>]>([
+    [
+      "waits for a 429 when the wait ends 150 s after the start",
+      149,
+      {
+        stdout: JSON.stringify({ build: "1234", count: 2, top: [b, a] }, null, 2) + "\n",
+        stderr: ["  2/2 logs", "  waiting 150s to ask again for b: 429 <api>/b"],
+        exitCode: 0,
+        requested: ["a", "b", "b"],
+        cached: ["a.log", "b.log"],
+      },
+    ],
+    [
+      "does not wait for a 429 when the wait ends 151 s after the start",
+      150,
+      {
+        stdout: "",
+        stderr: [
+          "  failed b: 429 <api>/b",
+          ...errorAndNote(1234, "1 of 2 job logs missing (darwin 14 aarch64)", "1234 --json"),
+        ],
+        exitCode: 1,
+        requested: ["a", "b"],
+        cached: ["a.log"],
+      },
+    ],
+  ])("%s", async (_, reset, expected) => {
+    await using build1234 = build(1234, twoJobs, (job, n) => (job === "b" && n === 1 ? refused(reset) : logOf(job)));
+
+    expect(await build1234.run(["1234", "--json"], { clock: true })).toEqual(expected);
+  });
+
+  test.concurrent("the deadline is of the run, not of each job", async () => {
+    // 16 downloads run at a time, so job `z` starts after one of the first 16 ends. The first of them waits 100 s,
+    // and the server holds the other 15 until that wait is over. So `z` starts 100 s into the run.
+    const held = Array.from({ length: 15 }, (_, i) => `h${i}`);
+    const platforms = Object.fromEntries(
+      ["a", ...held, "z"].map(job => [job, `:${job === "z" ? "darwin" : "debian"}: 13 x64`]),
+    );
+    const waitIsOver = Promise.withResolvers<void>();
+    await using build1234 = build(1234, platforms, async (job, n) => {
+      if (job === "a" && n === 2) waitIsOver.resolve();
+      if ((job === "a" || job === "z") && n === 1) return refused(99);
+      if (job !== "a") await waitIsOver.promise;
+      return logOf(job);
+    });
+
+    expect(await build1234.run(["1234"], { clock: true })).toEqual({
+      stdout: "",
+      stderr: [
+        "  failed z: 429 <api>/z",
+        "  waiting 100s to ask again for a: 429 <api>/a",
+        ...errorAndNote(1234, "1 of 17 job logs missing (darwin 13 x64)", "1234"),
+      ],
+      exitCode: 1,
+      requested: ["a", "a", ...held, "z"].sort(),
+      cached: ["a.log", ...held.map(job => `${job}.log`)].sort(),
+    });
+  });
+
+  test.concurrent("a log that the cache cannot hold is not left there cut short", async () => {
+    // With a limit of 16 blocks the write of the second log stops after 8 KB (or 16 KB, by the shell).
+    const padding = Buffer.alloc(64 * 1024, "x").toString();
+    await using build1234 = build(1234, twoJobs, job => logOf(job, job === "b" ? padding : ""));
+
+    expect(await build1234.run(["1234"], { fileBlocks: 16 })).toEqual({
+      stdout: "",
+      stderr: [
+        expect.stringMatching(/^  failed b: EFBIG\b/),
+        ...errorAndNote(1234, "1 of 2 job logs missing (darwin 14 aarch64)", "1234"),
+      ],
+      exitCode: 1,
+      requested: ["a", "b"],
+      cached: ["a.log"],
+    });
+    expect(await build1234.run(["1234"])).toMatchObject({
+      stdout:
+        "rank\tseconds\tfile\tslowest_platform\n1\t3.00\ttest/b.test.ts\tdarwin 14 aarch64\n2\t2.00\ttest/a.test.ts\tdebian 13 x64\n",
+      exitCode: 0,
+      requested: ["b"],
+      cached: ["a.log", "b.log"],
+    });
   });
 });

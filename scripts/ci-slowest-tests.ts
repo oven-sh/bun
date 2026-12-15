@@ -6,6 +6,10 @@
 // `[N/TOTAL] <file>` header, aggregates as MAX across all platforms, and
 // prints the top N.
 //
+// If a log is still missing after the retries, the script prints no table and
+// exits 1. Run the command of its `note:` line: it has the build number, so it
+// downloads only the logs that are missing.
+//
 // Usage:
 //   bun scripts/ci-slowest-tests.ts                 # auto-pick a recent merged-PR build, top 500
 //   bun scripts/ci-slowest-tests.ts 47324           # specific build
@@ -15,7 +19,7 @@
 // Requires BUILDKITE_TOKEN (or BUILDKITE_API_TOKEN) and `bk` + `gh` CLIs.
 
 import { $, spawn } from "bun";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { isPhaseGroupHeader } from "./ci-log-phase.mjs";
@@ -78,7 +82,77 @@ export function parseLog(text: string): Map<string, number> {
   return out;
 }
 
+// Buildkite's 429 has no Retry-After. Its body has `reset`: the seconds until
+// the limit that was exceeded resets (https://buildkite.com/docs/apis/rest-api/rate-limits).
+function secondsUntilReset(body: string): number | undefined {
+  try {
+    const { reset } = JSON.parse(body);
+    if (typeof reset === "number" && reset >= 0) return reset;
+  } catch {
+    // Not Buildkite's JSON: the caller backs off.
+  }
+}
+
+// The log of `job`: from `cacheDir`, or from Buildkite and then into `cacheDir`.
+//
+// Do NOT use `bk job log`: it hangs indefinitely on some Windows/alpine jobs.
+// Fetching raw_log_url directly with the token works for all of them.
+//
+// A build has up to 190 logs and Buildkite allows 200 requests per minute, so
+// a 429 is routine. A 429, a 5xx and a dropped connection get the same request
+// again: 4 requests at most, and no wait that ends after `deadline` (ms since
+// the epoch).
+export async function fetchLog(
+  job: { id: string; raw_log_url: string },
+  cacheDir: string,
+  token: string,
+  deadline: number,
+): Promise<string> {
+  const path = join(cacheDir, `${job.id}.log`);
+  if (existsSync(path)) return readFileSync(path, "utf8");
+  let log: string;
+  for (let attempt = 1; ; attempt++) {
+    let failure: unknown;
+    let reset: number | undefined;
+    try {
+      const res = await fetch(job.raw_log_url, { headers: { Authorization: `Bearer ${token}` } });
+      const body = await res.text();
+      if (res.ok) {
+        log = body;
+        break;
+      }
+      failure = new Error(`${res.status} ${job.raw_log_url}`);
+      if (res.status === 429) reset = secondsUntilReset(body);
+      else if (res.status < 500) throw failure;
+    } catch (error) {
+      // A connection that drops rejects fetch() or, inside the body, text().
+      // Every other error is final, the status above included.
+      if ((error as { code?: unknown }).code !== "ECONNRESET") throw error;
+      failure = error;
+    }
+    // `reset` counts whole seconds, so one more. Without it: 1 s, 2 s, 4 s.
+    const waitSeconds = reset === undefined ? 2 ** (attempt - 1) : reset + 1;
+    if (attempt === 4 || Date.now() + waitSeconds * 1000 > deadline) throw failure;
+    console.error(`  waiting ${waitSeconds}s to ask again for ${job.id}: ${(failure as Error).message}`);
+    await Bun.sleep(waitSeconds * 1000);
+  }
+  // A later run takes a file with this name for the whole log, so it gets the name last.
+  const partial = `${path}.${process.pid}.partial`;
+  try {
+    writeFileSync(partial, log);
+    renameSync(partial, path);
+  } catch (error) {
+    rmSync(partial, { force: true });
+    throw error;
+  }
+  return log;
+}
+
 if (import.meta.main) {
+  // No wait for Buildkite ends later than this. The requests that are left
+  // then take seconds, so a caller that allows 3 minutes gets the error and
+  // not a kill.
+  const deadline = Date.now() + 150_000;
   const args = process.argv.slice(2);
   const json = args.includes("--json");
   const positional = args.filter(a => !a.startsWith("-"));
@@ -136,29 +210,18 @@ if (import.meta.main) {
       .replace(/^:([a-z]+):/, "$1")
       .trim();
 
-  // Do NOT use `bk job log` — it hangs indefinitely on some Windows/alpine jobs.
-  // Fetching raw_log_url directly with the token works for all of them.
-  async function fetchLog(job: Job): Promise<string> {
-    const path = join(CACHE, `${job.id}.log`);
-    if (existsSync(path)) return readFileSync(path, "utf8");
-    const res = await fetch(job.raw_log_url, { headers: { Authorization: `Bearer ${TOKEN}` } });
-    if (!res.ok) throw new Error(`${res.status} ${job.raw_log_url}`);
-    const out = await res.text();
-    writeFileSync(path, out);
-    return out;
-  }
-
   type Agg = { maxMs: number; maxPlat: string; perPlat: Map<string, number> };
   const agg = new Map<string, Agg>();
 
   let done = 0;
+  const missing: typeof jobs = [];
   const queue = [...jobs];
   async function worker() {
     for (;;) {
       const job = queue.shift();
       if (!job) return;
       try {
-        const log = await fetchLog(job);
+        const log = await fetchLog(job, CACHE, TOKEN!, deadline);
         const plat = platOf(job.name);
         for (const [file, ms] of parseLog(log)) {
           let a = agg.get(file);
@@ -172,12 +235,25 @@ if (import.meta.main) {
         }
       } catch (e) {
         console.error(`  failed ${job.id}: ${(e as Error).message}`);
+        missing.push(job);
+        continue;
       }
       done++;
       if (done % 20 === 0 || done === jobs.length) console.error(`  ${done}/${jobs.length} logs`);
     }
   }
   await Promise.all(Array.from({ length: 16 }, worker));
+
+  // The table is a MAX across platforms. Without the log of a job it is wrong, and nothing in it says so.
+  if (missing.length) {
+    const platforms = [...new Set(missing.map(job => platOf(job.name)))].sort().join(", ");
+    const rerun = ["bun run ci:slowest", BUILD, ...positional.slice(1), ...(json ? ["--json"] : [])].join(" ");
+    console.error(
+      `error: no table for build #${BUILD}: ${missing.length} of ${jobs.length} job logs missing (${platforms})\n` +
+        `note: the \`failed\` lines above say why. To download only the missing logs, run \`${rerun}\` again`,
+    );
+    process.exit(1);
+  }
 
   // `package.json` / `test/package.json` are setup steps, not tests.
   const isTest = (f: string) => /\.(m|c)?(j|t)sx?$/.test(f);

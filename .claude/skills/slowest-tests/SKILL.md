@@ -17,6 +17,12 @@ bun run ci:slowest 47324 100       # specific build, top 100
 bun run ci:slowest --json > /tmp/slow.json
 ```
 
+**The script reads the log of every job that it lists, or it prints no table.** If a job log is still missing at the end, the script prints `error: no table for build #<N>: ...` and a `note:` on stderr, nothing on stdout, and exits 1. The table is a max across platforms, so without that log it is wrong and nothing in it says so. Run the command of the `note:` line: it has the build number, so it downloads only the missing logs. A run without the number can pick another build.
+
+A table can still lack times. A job that never started has an empty log, and the log of a job that was killed mid-run stops early. The script reads both as logs.
+
+Allow the command 3 minutes, and give that limit to the tool that runs it. A build has up to 190 logs and Buildkite allows 200 requests per minute, so a 429 is routine. The script asks again for a log that gets a 429, a 5xx or a dropped connection (4 requests at most), and it starts no wait that ends later than 150 seconds after its start.
+
 The script (`scripts/ci-slowest-tests.ts`) does the heavy lifting:
 
 - Lists `test-bun` jobs from `bk build view <N>`, skipping `retried: true`.

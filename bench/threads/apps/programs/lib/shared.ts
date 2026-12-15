@@ -7,7 +7,7 @@ const loops = { count: 0 };
 /** Round numbers until the time is up. The first such loop of a process prints the samples that run.mjs judges. */
 export async function* rounds() {
   const takesSamples = Atomics.add(loops, "count", 1) === 0;
-  for (let round = 0, nextSample = 0; round === 0 || performance.now() < duration; round++) {
+  for (let round = 0, nextSample = 0, samples = 0; round === 0 || performance.now() < duration; round++) {
     yield round;
     if (!takesSamples || performance.now() < nextSample) continue;
     nextSample += duration / 40;
@@ -16,6 +16,8 @@ export async function* rounds() {
       await Bun.sleep(5);
       Bun.gc(true);
     }
+    // Idle native threads free their garbage a little later. Only the lowest samples count, so not all have to wait.
+    if (samples++ % 3 === 0) await Bun.sleep(400);
     const status = readFileSync("/proc/self/status", "latin1");
     const field = (name: string) => parseInt(status.split(name + ":")[1]);
     const megabytes = (field("RssAnon") + field("RssShmem") + field("VmSwap")) >> 10;

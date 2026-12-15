@@ -537,6 +537,7 @@ Loading has these other limits. To avoid them, load the modules before you start
 - If another thread settles a module's top-level `await` while its importer is still evaluating other imports, a thread that the module starts then waits for that importer in `import()`. If the importer awaits the thread, the program hangs without an error.
 - `import defer` and `import.defer()` don't wait for a module with a top-level `await` that another thread is starting, whether it's the deferred module or one of its dependencies. Reading an export can then throw `Unable to synchronously evaluate deferred module`, and the import succeeds even if that module fails later. Use `import()` instead, or await `import.defer()` before you start the threads.
 - The first use of a deferred namespace throws the same `TypeError`, without any top-level `await`, while another thread is evaluating a module that it reaches through a further `import defer`.
+- If an `import defer` closes a cycle and two threads enter that cycle at once, a module in it can run, and its import can succeed, before one of its own imports has finished.
 - A plugin's `onLoad` callback can run more than once for a module that several loads ask for at once.
 - On a thread, `import()` fetches a module's imports one at a time. If a plugin's asynchronous `onLoad` or `module` callback waits for the callback of a later import to start, the `import()` hangs without an error.
 

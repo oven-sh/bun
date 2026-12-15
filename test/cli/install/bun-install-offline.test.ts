@@ -112,9 +112,9 @@ it("--prefer-offline with many dependencies requests only the manifests that the
     files.set((await readFile(path, "latin1")).match(/package-\d{3}/)![0], path);
   }
   expect([...files.keys()].sort()).toEqual(names);
-  await rm(files.get("package-000")!);
+  await writeFile(files.get("package-000")!, await readFile(files.get("package-001")!));
   await writeFile(files.get("package-032")!, (await readFile(files.get("package-032")!)).subarray(0, 100));
-  await writeFile(files.get("package-069")!, await readFile(files.get("package-068")!));
+  await rm(files.get("package-069")!);
 
   urls.length = 0;
   const second = await newProject(dependencies);

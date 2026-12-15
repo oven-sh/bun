@@ -175,8 +175,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             &DefineExpr::Constant(data) => Expr { data, loc },
             DefineExpr::Parts(parts) => {
                 let parts = copy_parts(self.arena, parts.iter().map(|part| &**part));
-                self.path_from_shadowed_global(loc, parts)
-                    .unwrap_or_else(|| self.instantiate_define_parts(loc, parts, used_as))
+                match parts {
+                    [name, members @ ..]
+                        if !members.is_empty() && crate::lexer::keyword(name).is_none() =>
+                    {
+                        self.unbound_path(loc, name, members)
+                    }
+                    _ => self.instantiate_define_parts(loc, parts, used_as),
+                }
             }
             &DefineExpr::Injected(data) => (Expr { data, loc })
                 .deep_clone_no_detach(self.arena, self.stack_check)
@@ -191,21 +197,15 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
     }
 
-    /// Unlike in esbuild, the value "process.env" reads the global once a variable named "process" is minified.
+    /// Unlike in esbuild, "process.env" is printed as it is, whatever becomes of a variable named "process".
+    #[inline(never)]
     #[optimize(size)]
-    fn path_from_shadowed_global(&mut self, loc: Loc, parts: &[&'a [u8]]) -> Option<Expr> {
-        let (&name, members) = parts.split_first()?;
-        if members.is_empty() || !self.options.features.minify_identifiers {
-            return None;
-        }
-        let found = (self.find_symbol_with_record_usage::<false>(loc, name).r#ref).to_nullable()?;
-        if self.symbols[found.inner_index() as usize].kind == symbol::Kind::Unbound
-            || [self.module_ref, self.exports_ref].contains(&found)
-        {
-            return None;
-        }
+    fn unbound_path(&mut self, loc: Loc, name: &'a [u8], members: &[&'a [u8]]) -> Expr {
         let global = self.new_symbol(symbol::Kind::Unbound, name);
-        self.module_scope_mut().generated.push(global);
+        // No minified name may capture it. Otherwise, reserving the name would rename the variable that it reaches.
+        if self.options.features.minify_identifiers {
+            self.module_scope_mut().generated.push(global);
+        }
         self.record_usage(global);
         let id = E::Identifier::init(global).with_can_be_removed_if_unused(true);
         let mut path = self.new_expr(id, loc);
@@ -219,16 +219,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             };
             path = self.new_expr(dot, loc);
         }
-        Some(path)
-    }
-
-    fn can_name_module_of_output(&mut self, loc: Loc) -> bool {
-        self.options.bundle
-            && self.options.output_format == Format::Cjs
-            && self
-                .find_symbol_with_record_usage::<false>(loc, b"module")
-                .r#ref
-                .eql(self.module_ref)
+        path
     }
 
     /// "a.b.c" as if it were written at `loc`, except that no define applies to it.
@@ -261,16 +252,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 self.has_import_meta = true;
                 self.note_import_meta(loc);
                 (self.new_expr(E::ImportMeta {}, loc), rest)
-            }
-            // What Bun makes of a written "module.path" or "module.require" is about the source file
-            [b"module", member, ..]
-                if (*member != b"exports" || self.why_es_module().is_some())
-                    && self.can_name_module_of_output(loc) =>
-            {
-                let ref_ = self.new_symbol(symbol::Kind::Unbound, b"module");
-                self.record_usage(ref_);
-                let id = E::Identifier::init(ref_).with_can_be_removed_if_unused(true);
-                (self.new_expr(id, loc), &parts[1..])
             }
             [name, rest @ ..] => {
                 let used_as = use_before(rest);

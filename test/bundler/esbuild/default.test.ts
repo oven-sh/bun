@@ -4870,53 +4870,59 @@ describe.concurrent("bundler", () => {
   });
   // TODO: this doesnt warn in esbuild ???
   for (const minify of [false, true]) {
-    itBundled(`default/DefineValueIsBoundLikeSourceCode${minify ? "Minified" : ""}`, {
+    itBundled(`default/DefineIdentifierIsBoundLikeSourceCode${minify ? "Minified" : ""}`, {
       files: {
         "/entry.ts": /* ts */ `
-          import config, * as ns from "./config.js";
-          import * as required from "./required.cjs";
-          enum Kind { A, B }
+          import config from "./config.js";
           let count = 0;
-          const nested = (config, a, b, c) => [LEVEL, a, b, c, GLOBAL];
+          const nested = (config, a, b, c) => [CONFIG.level, a, b, c, GLOBAL];
           globalThis.e = { value: "global" };
           app.count++;
-          LEVEL += 1;
-          console.log(LEVEL, NAMED.level, METHOD(), REQUIRED(), KIND, count, nested({ level: 7 }, 1, 2, 3).join());
+          CONFIG.level += 1;
+          console.log(CONFIG.method(), count, nested({ level: 7 }, 1, 2, 3).join());
         `,
-        "/config.js": `export const named = { level: 1, method() { return this.level } }; export default named;`,
-        "/required.cjs": `module.exports = { level: 5, method() { return this.level } };`,
+        "/config.js": `export default { level: 1, method() { return this.level } };`,
       },
-      define: {
-        "LEVEL": "config.level",
-        "NAMED": "ns.named",
-        "METHOD": "config.method",
-        "REQUIRED": "required.method",
-        "KIND": "Kind.B",
-        "GLOBAL": "e.value",
-        "app.count": "count",
-      },
+      define: { "CONFIG": "config", "GLOBAL": "e.value", "app.count": "count" },
       minifySyntax: minify,
-      run: { stdout: "2 2 2 5 1 1 7,1,2,3,global" },
+      minifyIdentifiers: minify,
+      run: { stdout: "2 1 7,1,2,3,global" },
     });
   }
+  itBundled("default/DefinePathIsPrintedAsItIs", {
+    files: {
+      "/entry.js": /* js */ `
+        import { run as process } from "./parameter.js";
+        import { read } from "./function.js";
+        import "./other.js";
+        console.log(import.meta.env.FOO, process({}), read(), LEVEL, (local => LOCAL)({ level: 2 }));
+      `,
+      "/parameter.js": `export function run(process) { return import.meta.env.FOO }`,
+      "/function.js": `function process() { return import.meta.env.FOO } export { process as read }`,
+      "/other.js": `process.env.FOO = "global"; const config = {}; config.level = 1; export {}`,
+    },
+    define: { "import.meta.env": "process.env", "LEVEL": "config.level", "LOCAL": "local.level" },
+    target: "bun",
+    run: { stdout: "global global global 1 2" },
+  });
   itBundled("default/DefineValueNamesModuleOfOutput", {
     files: {
       "/entry.js": /* js */ `
         import name from "./commonjs.js";
         export const never = () => LOAD("./missing");
-        console.log(LOAD("node:path").basename(__filename), name === __filename, (module => __filename)({ filename: 1 }));
+        console.log(LOAD("node:path").basename(__filename), name === __filename, (module => __filename)({}) === name);
       `,
       "/commonjs.js": `module.exports = __filename;`,
     },
     define: { __filename: "module.filename", LOAD: "module.require" },
     format: "cjs",
     target: "bun",
-    run: { stdout: "out.js true 1" },
+    run: { stdout: "out.js true true" },
   });
   itBundled("default/DefineValueNamesExportsOfOutputInESM", {
     files: {
       "/entry.js": `export { own } from "./commonjs.js"; EXPORTS.added = 1;`,
-      "/commonjs.js": `exports.own = 0; EXPORTS.own = 2;`,
+      "/commonjs.js": `exports.own = 2;`,
     },
     runtimeFiles: { "/test.js": `const { added, own } = require("./out.js"); console.log(added, own);` },
     define: { EXPORTS: "module.exports" },

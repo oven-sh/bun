@@ -390,6 +390,46 @@ These work in `bun run` and `bun test`. `bun build` doesn't resolve import paths
 
 ---
 
+## Import phases
+
+`import source` gives you the compiled [`WebAssembly.Module`](https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/JavaScript_interface/Module) of a `.wasm` file. Bun compiles the file, but doesn't instantiate it and doesn't load what the module itself imports.
+
+```ts
+import source addModule from "./add.wasm";
+
+const { exports } = new WebAssembly.Instance(addModule);
+const add = exports.add as (a: number, b: number) => number;
+add(1, 2); // 3
+
+// The dynamic form gives the same object
+const again = await import.source("./add.wasm");
+again === addModule; // true
+```
+
+`bun check` type-checks both forms. `tsc` 6.0 doesn't parse them.
+
+A plain `import path from "./add.wasm"` of the same file still gives its path.
+
+Only a WebAssembly module has a module source. For any other module, `import source` throws a `SyntaxError` with the code `ERR_SOURCE_PHASE_NOT_DEFINED`, and the source import doesn't run that module. In a TypeScript file, Bun removes an `import source` whose binding you never use, as it removes any unused import. Then there is no error.
+
+`import defer * as ns from "./heavy.ts"` and `await import.defer("./heavy.ts")` load a module and the modules it imports. Bun runs the ES modules among them the first time you read one of the module's exports. Bun runs built-in modules and modules with top-level `await` while the import loads. The same goes for CommonJS modules that use `require`, `module` or `exports`. An error from one of those modules fails the import, not the first read.
+
+`bun build` doesn't bundle what `import source`, `import.source()` or `import.defer()` imports. If the specifier is a string, the import has to be [external](/bundler#external) and the output format has to be `esm`. `bun build` then keeps the import as written, and reports an error otherwise. If the specifier of a call is not a string at build time, `bun build` keeps the call as written in every output format.
+
+`bun build` does bundle a module that `import defer * as ns` imports, as it bundles the module of a plain import. That module runs when the bundle loads.
+
+To get the module source of a file that `bun build --compile` embeds, import the file's path and pass the path to `import.source()`:
+
+```js
+import path from "./add.wasm";
+
+const mod = await import.source(path);
+```
+
+[`--aot`](/compiler/compatibility) doesn't support `import source`, `import.source()` or `import.defer()` yet.
+
+---
+
 ## `import.meta`
 
 The `import.meta` object exposes information about the current module. It's part of the JavaScript language, but its contents are not standardized: each "host" (browser or runtime) implements its own properties on the `import.meta` object.

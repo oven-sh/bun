@@ -10,7 +10,7 @@ use bun_install::dependency::{self, DependencyExt as _, TagExt as _};
 use bun_install::lockfile::CatalogMap;
 use bun_install::lockfile::package::PackageColumns as _;
 use bun_install::{
-    Dependency, INVALID_PACKAGE_ID, Lockfile, PackageID, PackageNameHash, resolution,
+    Dependency, Lockfile, OptionalPackageID, PackageID, PackageNameHash, resolution,
 };
 use bun_install_types::DependencyGroup;
 
@@ -608,7 +608,7 @@ pub(crate) fn refuse_declared_positionals(manager: &PackageManager) {
         .filter(|request| !request.is_aliased())
     {
         let literal = request.literal(lockfile);
-        for (pkg_id, list) in dependency_lists.iter().enumerate() {
+        for (pkg_id, list) in dependency_lists.iter_enumerated() {
             if !matches!(
                 resolutions[pkg_id].tag,
                 resolution::Tag::Root | resolution::Tag::Workspace
@@ -648,6 +648,7 @@ pub(crate) fn refuse_declared_positionals(manager: &PackageManager) {
 fn settle_resolved_positional(
     state: &mut State,
     request: &UpdateRequest,
+    package_id: PackageID,
     lockfile: &Lockfile,
     package_json: &Expr,
     dependency_list: DependencyGroup,
@@ -657,7 +658,7 @@ fn settle_resolved_positional(
     quiet: bool,
 ) -> Decision {
     let name: &[u8] = request.get_resolved_name(lockfile);
-    let name_hash = lockfile.packages.items_name_hash()[request.package_id as usize];
+    let name_hash = lockfile.packages.items_name_hash()[package_id];
     let literal: &[u8] = e_string.data.slice();
 
     if keys_named(package_json, dependency_list, name) > 1 {
@@ -745,12 +746,13 @@ pub(crate) fn edit_target(
             let Some((flag, flag_literal)) = flag else {
                 continue;
             };
-            if options.before_install || request.package_id == INVALID_PACKAGE_ID {
+            let Some(package_id) = request.package_id().filter(|_| !options.before_install) else {
                 continue;
-            }
+            };
             let decision = settle_resolved_positional(
                 state,
                 request,
+                package_id,
                 lockfile,
                 package_json,
                 dependency_list,
@@ -958,7 +960,7 @@ pub(crate) fn edit_root_after_install(manager: &PackageManager, root_package_jso
     let buf = lockfile.buffers.string_bytes.as_slice();
     let resolutions = lockfile.packages.items_resolution();
 
-    let mut resolved: Vec<PackageID> = vec![INVALID_PACKAGE_ID; adds.len()];
+    let mut resolved = vec![OptionalPackageID::NONE; adds.len()];
     let mut missing = adds
         .iter()
         .filter(|add| matches!(add.outcome, Outcome::Seeded))
@@ -973,10 +975,7 @@ pub(crate) fn edit_root_after_install(manager: &PackageManager, root_package_jso
             let dependency::Value::Catalog(catalog) = &dep.version.value else {
                 continue;
             };
-            if pkg_id == INVALID_PACKAGE_ID
-                || (pkg_id as usize) >= resolutions.len()
-                || resolutions[pkg_id as usize].tag != resolution::Tag::Npm
-            {
+            if (resolutions.get(pkg_id)).is_none_or(|res| res.tag != resolution::Tag::Npm) {
                 continue;
             }
             let Some(i) = adds.iter().position(|add| {
@@ -986,7 +985,7 @@ pub(crate) fn edit_root_after_install(manager: &PackageManager, root_package_jso
             }) else {
                 continue;
             };
-            if resolved[i] != INVALID_PACKAGE_ID {
+            if resolved[i].is_some() {
                 continue;
             }
             resolved[i] = pkg_id;
@@ -1025,9 +1024,9 @@ pub(crate) fn edit_root_after_install(manager: &PackageManager, root_package_jso
             Outcome::Reused => continue,
             Outcome::Moved { entry } => entry.to_vec(),
             Outcome::Seeded => {
-                if pkg_id == INVALID_PACKAGE_ID {
+                let Some(pkg_id) = pkg_id.get() else {
                     continue;
-                }
+                };
                 // The seed is read back from the lockfile catalog: the requests were rebound to the `catalog:` rows by `bind_update_requests`.
                 let Some(seed) = lockfile.catalogs.find(buf, &add.group, &add.name) else {
                     continue;
@@ -1049,7 +1048,7 @@ pub(crate) fn edit_root_after_install(manager: &PackageManager, root_package_jso
                 literal.push_fmt(format_args!(
                     "{}{}",
                     if exact { "" } else { "^" },
-                    resolutions[pkg_id as usize].npm().version.fmt(buf)
+                    resolutions[pkg_id].npm().version.fmt(buf)
                 ));
                 literal
             }

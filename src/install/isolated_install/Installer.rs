@@ -2,7 +2,7 @@ use core::sync::atomic::{AtomicU8, Ordering};
 use std::collections::VecDeque;
 
 use bun_ast::Log;
-use bun_collections::{ArrayHashMap, DynamicBitSet, StringHashMap};
+use bun_collections::{ArrayHashMap, IdSet, StringHashMap};
 use bun_core::fmt::EscapeControlChars;
 use bun_core::fmt::PushFmt as _;
 use bun_core::{Environment, Global, Output};
@@ -46,8 +46,6 @@ use crate::{
 /// The enum lives at module level in `crate::resolution`.
 type ResolutionTag = resolution::Tag;
 
-type Bitset = DynamicBitSet;
-
 // ── Store id aliases ───────────────────────────────────────────────────────
 type StoreEntryId = store::entry::Id;
 
@@ -56,7 +54,7 @@ pub struct Installer<'a> {
     pub lockfile: *mut Lockfile,
 
     pub(crate) summary: InstallSummary,
-    pub(crate) installed: Bitset,
+    pub(crate) installed: IdSet<PackageID>,
     pub(crate) is_new_bun_modules: bool,
     /// Set when the project's root `node_modules` is a symlink.
     pub(crate) linked: Option<LinkedNodeModules>,
@@ -127,13 +125,13 @@ impl<'a> Installer<'a> {
     }
 
     fn resolution(&self, entry_id: StoreEntryId) -> &'a Resolution {
-        &self.lockfile().packages.items_resolution()[self.store.ids(entry_id).pkg_id as usize]
+        &self.lockfile().packages.items_resolution()[self.store.ids(entry_id).pkg_id]
     }
 
     fn pkg_name(&self, entry_id: StoreEntryId) -> &'a [u8] {
         let pkg_id = self.store.ids(entry_id).pkg_id;
         self.lockfile()
-            .str(&self.lockfile().packages.items_name()[pkg_id as usize])
+            .str(&self.lockfile().packages.items_name()[pkg_id])
     }
 
     /// Only called on the main thread while the entry's task isn't running, so relaxed ordering is
@@ -223,14 +221,11 @@ impl<'a> Installer<'a> {
             return false;
         }
         let lockfile = self.lockfile();
-        let dep = &lockfile.buffers.dependencies[dep_id as usize];
+        let dep = &lockfile.buffers.dependencies[dep_id];
         let pkgs = &lockfile.packages;
-        let (name, name_hash) = pkgs.items_resolution()[pkg_id as usize].trusted_name(
+        let (name, name_hash) = pkgs.items_resolution()[pkg_id].trusted_name(
             (dep.name, dep.name_hash),
-            (
-                pkgs.items_name()[pkg_id as usize],
-                pkgs.items_name_hash()[pkg_id as usize],
-            ),
+            (pkgs.items_name()[pkg_id], pkgs.items_name_hash()[pkg_id]),
         );
         added
             .get(&(name_hash as TruncatedPackageNameHash))
@@ -269,7 +264,7 @@ impl<'a> Installer<'a> {
     /// to name a tarball's cache entry.
     fn record_extracted_integrity(&mut self, pkg_id: PackageID, integrity: &install::Integrity) {
         let pkgs = &self.lockfile().packages;
-        assert!((pkg_id as usize) < pkgs.len());
+        assert!(pkg_id.index() < pkgs.len());
         // SAFETY: in bounds; raw column pointer, so no `&mut Lockfile` is formed. Only this
         // package's tasks read its `integrity` and none has started; other tasks' `&[Meta]`
         // borrows never touch these bytes.
@@ -277,7 +272,7 @@ impl<'a> Installer<'a> {
             core::ptr::addr_of_mut!(
                 (*pkgs
                     .items_raw::<"meta", package::Meta>()
-                    .add(pkg_id as usize))
+                    .add(pkg_id.index()))
                 .integrity
             )
         };
@@ -566,7 +561,7 @@ impl<'a> Installer<'a> {
             let entry_id = task.entry_id;
             if task.scripts.is_some()
                 && self.is_member(entry_id)
-                && pkg_bins[store.ids(entry_id).pkg_id as usize].tag != bin::Tag::None
+                && pkg_bins[store.ids(entry_id).pkg_id].tag != bin::Tag::None
                 && !self.left_out_entries.contains(&entry_id)
             {
                 members.push(store.ids(entry_id).pkg_id);
@@ -580,7 +575,7 @@ impl<'a> Installer<'a> {
         // entry.
         let dependents: Vec<StoreEntryId> = (store.entries.items_dependencies().iter().enumerate())
             .filter(|(_, deps)| {
-                (deps.slice().iter()).any(|dep| members.contains(&store.ids(dep.entry_id).pkg_id))
+                (deps.slice().iter()).any(|dep| store.ids(dep.entry_id).pkg_id.is_in(&members))
             })
             .map(|(index, _)| StoreEntryId::from(index as u32))
             .collect();
@@ -645,7 +640,7 @@ impl<'a> Installer<'a> {
 
         let state = if matches!(relink, Relink::Unchanged | Relink::ChangedOptional)
             || dep_id == invalid_dependency_id
-            || dependencies[dep_id as usize].behavior.is_workspace()
+            || dependencies[dep_id].behavior.is_workspace()
             || self.is_member(entry_id)
         {
             CompleteState::Skipped
@@ -664,9 +659,9 @@ impl<'a> Installer<'a> {
             }
         }
 
-        let is_duplicate = self.installed.is_set(pkg_id as usize);
+        let is_duplicate = self.installed.is_set(pkg_id);
         self.summary.success += (!is_duplicate) as u32;
-        self.installed.set(pkg_id as usize);
+        self.installed.set(pkg_id);
 
         // Count once per package, like `success`. A package has one store entry per set of peers.
         let blocked_scripts = self.tasks[entry_id.get() as usize].blocked_scripts;
@@ -674,7 +669,7 @@ impl<'a> Installer<'a> {
             *self
                 .summary
                 .packages_with_blocked_scripts
-                .entry(dependencies[dep_id as usize].name_hash as TruncatedPackageNameHash)
+                .entry(dependencies[dep_id].name_hash as TruncatedPackageNameHash)
                 .or_default() += usize::from(blocked_scripts);
         }
     }
@@ -796,7 +791,7 @@ impl<'a> Installer<'a> {
             .contains(&pkg_id)
             || lockfile.has_trusted_dependency(
                 &self.manager().options,
-                lockfile.str(&lockfile.buffers.dependencies[dep_id as usize].name),
+                lockfile.str(&lockfile.buffers.dependencies[dep_id].name),
                 self.pkg_name(entry_id),
                 self.resolution(entry_id),
             )
@@ -824,9 +819,9 @@ impl<'a> Installer<'a> {
                 continue;
             }
             let dep_id = self.store.nodes.items_dep_id()[node_id.get() as usize];
-            let name = pkg_resolutions[pkg_id as usize].trusted_name(
-                lockfile.buffers.dependencies[dep_id as usize].name,
-                pkg_names[pkg_id as usize],
+            let name = pkg_resolutions[pkg_id].trusted_name(
+                lockfile.buffers.dependencies[dep_id].name,
+                pkg_names[pkg_id],
             );
             names.push(Box::from(name.slice(string_buf)));
         }
@@ -1140,7 +1135,7 @@ impl Task {
 
                     // The main thread holds back a workspace that may have scripts. See
                     // `release_members`.
-                    let scripts = &pkgs.items_scripts()[pkg_id as usize];
+                    let scripts = &pkgs.items_scripts()[pkg_id];
                     let is_held = pkg_res.tag == ResolutionTag::Workspace
                         && installer.manager().options.do_.contains(Do::RUN_SCRIPTS)
                         && (scripts.has_any() || !scripts.filled);
@@ -1176,7 +1171,7 @@ impl Task {
 
                 Step::Binaries => {
                     // A tarball without a package name has no folder and no bin.
-                    if pkgs.items_bin()[pkg_id as usize].tag != bin::Tag::None
+                    if pkgs.items_bin()[pkg_id].tag != bin::Tag::None
                         && let Some(own_name) = installer
                             .entry_store_node_modules_package_name(entry_id)
                             .filter(|name| !name.is_empty())
@@ -1235,8 +1230,8 @@ impl Task {
 
         let pkgs = &lockfile.packages;
         let pkg_metas = pkgs.items_meta();
-        let mut pkg_scripts: package::scripts::Scripts = pkgs.items_scripts()[pkg_id as usize];
-        let dep_name = lockfile.str(&lockfile.buffers.dependencies[dep_id as usize].name);
+        let mut pkg_scripts: package::scripts::Scripts = pkgs.items_scripts()[pkg_id];
+        let dep_name = lockfile.str(&lockfile.buffers.dependencies[dep_id].name);
         let is_trusted = installer.is_trusted(self.entry_id);
 
         if pkg_res.tag != ResolutionTag::Workspace && !is_trusted {
@@ -1260,15 +1255,14 @@ impl Task {
                 .postinstall_optimizer
                 .should_ignore_lifecycle_scripts(
                     &postinstall_optimizer::PkgInfo {
-                        name_hash: pkgs.items_name_hash()[pkg_id as usize],
+                        name_hash: pkgs.items_name_hash()[pkg_id],
                         version: match pkg_res.kind() {
                             ResolutionKind::Npm(npm) => Some(npm.version),
                             _ => None,
                         },
                         version_buf: lockfile.buffers.string_bytes.as_slice(),
                     },
-                    pkgs.items_resolutions()[pkg_id as usize]
-                        .get(lockfile.buffers.resolutions.as_slice()),
+                    pkgs.items_resolutions()[pkg_id].get(lockfile.buffers.resolutions.as_slice()),
                     pkg_metas,
                     manager.options.cpu,
                     manager.options.os,
@@ -1304,11 +1298,11 @@ impl Task {
         let (manager, lockfile) = (installer.manager(), installer.lockfile());
         let store::Ids { dep_id, pkg_id } = installer.store.ids(entry_id);
         let pkgs = &lockfile.packages;
-        if !pkgs.items_meta()[pkg_id as usize].has_install_script() {
+        if !pkgs.items_meta()[pkg_id].has_install_script() {
             return 0;
         }
-        let mut pkg_scripts: package::scripts::Scripts = pkgs.items_scripts()[pkg_id as usize];
-        let dep_name = lockfile.str(&lockfile.buffers.dependencies[dep_id as usize].name);
+        let mut pkg_scripts: package::scripts::Scripts = pkgs.items_scripts()[pkg_id];
+        let dep_name = lockfile.str(&lockfile.buffers.dependencies[dep_id].name);
         let pkg_res = installer.resolution(entry_id);
 
         let log = Log::init();
@@ -1428,9 +1422,9 @@ impl<'a> Installer<'a> {
 
         let string_buf = lockfile.buffers.string_bytes.as_slice();
         let pkgs = &lockfile.packages;
-        let pkg_name = pkgs.items_name()[pkg_id as usize].slice(string_buf);
-        let pkg_name_hash = pkgs.items_name_hash()[pkg_id as usize];
-        let pkg_res = &pkgs.items_resolution()[pkg_id as usize];
+        let pkg_name = pkgs.items_name()[pkg_id].slice(string_buf);
+        let pkg_name_hash = pkgs.items_name_hash()[pkg_id];
+        let pkg_res = &pkgs.items_resolution()[pkg_id];
 
         let mut version_buf: Vec<u8> = Vec::new();
 
@@ -1510,7 +1504,7 @@ impl<'a> Installer<'a> {
                 directories::cached_tarball_folder_name(
                     manager,
                     buf,
-                    &self.lockfile().packages.items_meta()[pkg_id as usize].integrity,
+                    &self.lockfile().packages.items_meta()[pkg_id].integrity,
                     pkg_res,
                     patch_hash,
                 )
@@ -1812,7 +1806,7 @@ impl<'a> Installer<'a> {
                     .filter(move |key| key.entry_id == entry_id)
                     .map(|key| key.dep_id),
             )
-            .map(move |dep_id| lockfile.str(&lockfile.buffers.dependencies[dep_id as usize].name))
+            .map(move |dep_id| lockfile.str(&lockfile.buffers.dependencies[dep_id].name))
     }
 
     pub(crate) fn link_to_hidden_node_modules(&self, entry_id: StoreEntryId) {
@@ -1837,7 +1831,7 @@ impl<'a> Installer<'a> {
         strategy: symlinker::Strategy,
     ) -> sys::Result<bool> {
         let pkg_id = store.ids(entry_id).pkg_id;
-        let pkg_name = lockfile.str(&lockfile.packages.items_name()[pkg_id as usize]);
+        let pkg_name = lockfile.str(&lockfile.packages.items_name()[pkg_id]);
         let pkg_name = bstr::BStr::new(pkg_name);
         let store_path = store::entry::fmt_store_path(entry_id, store, lockfile);
 
@@ -1883,7 +1877,7 @@ impl<'a> Installer<'a> {
         }
         let pkgs = &lockfile.packages;
         let pkg_info = postinstall_optimizer::PkgInfo {
-            name_hash: pkgs.items_name_hash()[pkg_id as usize],
+            name_hash: pkgs.items_name_hash()[pkg_id],
             ..postinstall_optimizer::PkgInfo::default()
         };
         let Some(PostinstallOptimizer::NativeBinlink) =
@@ -1892,7 +1886,7 @@ impl<'a> Installer<'a> {
             return None;
         };
         let replacement_pkg_id = PostinstallOptimizer::get_native_binlink_replacement_package_id(
-            pkgs.items_resolutions()[pkg_id as usize].get(lockfile.buffers.resolutions.as_slice()),
+            pkgs.items_resolutions()[pkg_id].get(lockfile.buffers.resolutions.as_slice()),
             pkgs.items_meta(),
             manager.options.cpu,
             manager.options.os,
@@ -1942,7 +1936,7 @@ impl<'a> Installer<'a> {
         let pkg_resolutions = lockfile.packages.items_resolution();
 
         let pkg_id = self.store.ids(entry_id).pkg_id;
-        let pkg_res = &pkg_resolutions[pkg_id as usize];
+        let pkg_res = &pkg_resolutions[pkg_id];
         let entry_node_modules_name = self.entry_store_node_modules_package_name(entry_id);
         let uses_global_store = self.entry_uses_global_store(entry_id);
 
@@ -2021,7 +2015,7 @@ impl<'a> Installer<'a> {
 
         let mut changed = Relink::Unchanged;
         for dep in self.store.entries.items_dependencies()[entry_id.get() as usize].slice() {
-            let dep_name = dependencies[dep.dep_id as usize].name.slice(string_buf);
+            let dep_name = dependencies[dep.dep_id].name.slice(string_buf);
 
             dest.truncate(base_len);
             append_dependency_link_name(&mut dest, dep_name, entry_node_modules_name);
@@ -2033,7 +2027,7 @@ impl<'a> Installer<'a> {
             }
 
             let dep_pkg_id = self.store.ids(dep.entry_id).pkg_id;
-            let dep_res = &pkg_resolutions[dep_pkg_id as usize];
+            let dep_res = &pkg_resolutions[dep_pkg_id];
             let folder_inside_this_package = match dep_res.kind() {
                 ResolutionKind::Folder(folder)
                     if super::folder_is_inside_package(lockfile, pkg_id, dep_pkg_id) =>
@@ -2074,7 +2068,7 @@ impl<'a> Installer<'a> {
                     .unwrap_or(b"");
             }
             if written {
-                let behavior = dependencies[dep.dep_id as usize].behavior;
+                let behavior = dependencies[dep.dep_id].behavior;
                 if !(behavior.is_optional() || behavior.is_optional_peer()) {
                     changed = Relink::Changed;
                 } else if changed == Relink::Unchanged {
@@ -2177,7 +2171,7 @@ impl<'a> Installer<'a> {
             ResolutionTag::Root | ResolutionTag::Workspace
         );
         let parent_dependencies = if is_importer {
-            pkgs.items_dependencies()[store.ids(parent_entry_id).pkg_id as usize]
+            pkgs.items_dependencies()[store.ids(parent_entry_id).pkg_id]
         } else {
             Default::default()
         };
@@ -2192,11 +2186,11 @@ impl<'a> Installer<'a> {
         let mut deps_with_bins: Vec<_> = entry_deps[parent_entry_id.get() as usize]
             .slice()
             .iter()
-            .filter(|dep| pkg_bins[store.ids(dep.entry_id).pkg_id as usize].tag != bin::Tag::None)
+            .filter(|dep| pkg_bins[store.ids(dep.entry_id).pkg_id].tag != bin::Tag::None)
             .collect();
         bun_collections::index_sort::sort_slice_by(&mut deps_with_bins, |a, b| {
             let [a, b] = [a, b].map(|dep| {
-                let dependency = &dependencies[dep.dep_id as usize];
+                let dependency = &dependencies[dep.dep_id];
                 bin_real::LinkOrder::new(
                     is_direct(dependency.name_hash),
                     self.resolution(dep.entry_id).tag,
@@ -2222,7 +2216,7 @@ impl<'a> Installer<'a> {
                 continue;
             }
 
-            let alias = dependencies[dep.dep_id as usize].name.slice(string_buf);
+            let alias = dependencies[dep.dep_id].name.slice(string_buf);
             if let Err(err) = self.link_bins(&mut links, pkg_id, alias, global) {
                 failed.push((dep.entry_id, err));
             }
@@ -2285,7 +2279,7 @@ impl<'a> Installer<'a> {
             None => (None, package_name),
         };
         let mut bin_linker = bin_real::Linker {
-            bin: lockfile.packages.items_bin()[pkg_id as usize],
+            bin: lockfile.packages.items_bin()[pkg_id],
             global_bin_path: self.manager().options.bin_path,
             package_name,
             target_package_name,
@@ -2618,7 +2612,7 @@ impl<'a> Installer<'a> {
             self.append_store_node_modules_path(path, entry_id);
             append_dependency_link_name(
                 path,
-                lockfile.str(&lockfile.buffers.dependencies[dep_id as usize].name),
+                lockfile.str(&lockfile.buffers.dependencies[dep_id].name),
                 self.entry_store_node_modules_package_name(entry_id),
             );
         })

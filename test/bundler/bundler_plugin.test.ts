@@ -1513,11 +1513,16 @@ describe("bundler", () => {
     });
 
     test.each([
-      ["./b.json", `import"./b.json"with{type:"json"};`],
-      ["./b.js", `import"./b.js";`],
-    ])("the attributes of an external that becomes %s", async (path, code) => {
-      const result = await build({ "entry.js": `import "./a.json" with { type: "json" }` }, build => {
-        build.onResolve({ filter: /\.json$/ }, () => ({ path, external: true }));
+      ["./a.json", "./b.json", `import"./b.json"with{type:"json"};`],
+      ["./a.json", "./a.json?v=1.2", `import"./a.json?v=1.2"with{type:"json"};`],
+      ["./a.json", "./a.json#b", `import"./a.json#b"with{type:"json"};`],
+      ["pkg/a", "./a.json", `import"./a.json"with{type:"json"};`],
+      ["pkg/a", "pkg/a", `import"pkg/a"with{type:"json"};`],
+      ["./a.json", "./b.js", `import"./b.js";`],
+      ["./a.json", "./b.js?from=a.json", `import"./b.js?from=a.json";`],
+    ])("the attributes of the external %s once it is %s", async (specifier, path, code) => {
+      const result = await build({ "entry.js": `import "${specifier}" with { type: "json" }` }, build => {
+        build.onResolve({ filter: /\/a(\.json)?$/ }, () => ({ path, external: true }));
       });
       expect(result).toEqual({ success: true, logs: [], code });
     });

@@ -99,6 +99,10 @@ function testCases(command: () => string[], takesAnyOption = true) {
     "one core: %s",
     passesWith({ WTF_numberOfProcessorCores: "1", BUN_JSC_jsThreadTimeSlice: "1000000000" }),
   );
+  test.concurrent.each(["a Thread spins until the three that it has woken have run"])(
+    "one core: %s",
+    passesWith({ WTF_numberOfProcessorCores: "1" }),
+  );
   test.concurrent.skipIf(process.platform !== "linux").each(["native threads keep their affinity"])(
     "%s",
     passesWith(eightCarriers),

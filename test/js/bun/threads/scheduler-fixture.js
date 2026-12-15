@@ -914,6 +914,22 @@ const cases = {
     asker.join();
   },
 
+  "a Thread spins until the three that it has woken have run"() {
+    const state = { isOver: false, answers: 0 };
+    const sleepers = many(3, () => {
+      while (Atomics.wait(state, "isOver", false) === "ok") Atomics.add(state, "answers", 1);
+    });
+    for (let rounds = 0, expected = 0; rounds < 5;) {
+      Bun.sleepSync(1);
+      const woken = Atomics.notify(state, "isOver");
+      if (woken === 3) rounds++;
+      for (expected += woken; Atomics.load(state, "answers") < expected;);
+    }
+    Atomics.store(state, "isOver", true);
+    Atomics.notify(state, "isOver");
+    joinAll(sleepers);
+  },
+
   "native threads keep their affinity"() {
     const affinityOf = task => fs.readFileSync(`/proc/self/task/${task}/status`, "utf8").match(/Cpus_allowed:.*/)[0];
     const spin = () => {

@@ -4,13 +4,15 @@
  */
 
 import { hash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { basename, join, sep } from "node:path";
 import { pins } from "./ci-images/spec.ts";
 import type { Config } from "./config.ts";
 import { buildsIcu, builtIcu } from "./deps/icu.ts";
 import type { EngineList } from "./engine-cli.ts";
+import { cachedRecord, engineCacheDir } from "./engine-store.ts";
+import { computeDepFlags } from "./flags.ts";
 import type { Edge, Graph } from "./graph.ts";
 import { jscTreePath } from "./jsc-tree.ts";
 import { quoteArgs, slash } from "./shell.ts";
@@ -31,9 +33,11 @@ export function asPartOf<T>(part: EnginePart, n: Graph, emit: () => T): T {
   return result;
 }
 
+const sdkPins = (cfg: Config) => (cfg.darwin ? pins.macosSdk : cfg.windows ? pins.windowsSysroot : null);
 const inputsOf = (edge: Edge) => [...edge.inputs, ...edge.implicitInputs, ...edge.orderOnlyInputs];
 
-function engineKey(n: Graph, cfg: Config, edges: Edge[], files: string[]): string {
+/** For CI's builds: the same key is the same bytes. */
+function exactKey(n: Graph, cfg: Config, edges: Edge[], files: string[]): string {
   const tree = join(cfg.cwd, jscTreePath) + sep;
   // A fetch is decided by the checksum in its command.
   const read = edges.filter(edge => edge.rule !== "dep_fetch_prebuilt").flatMap(inputsOf);
@@ -45,7 +49,7 @@ function engineKey(n: Graph, cfg: Config, edges: Edge[], files: string[]): strin
     cfg.jscHash,
     // The sysroots and the generators' interpreters. The name of a CI image is a hash of what is on it.
     process.env.BUN_CI_IMAGE ?? hostname(),
-    JSON.stringify(cfg.darwin ? pins.macosSdk : cfg.windows ? pins.windowsSysroot : null),
+    JSON.stringify(sdkPins(cfg)),
     ...edges
       .filter(edge => edge.rule !== "phony")
       .map(edge => n.commandLine({ ...edge, env: { ...edge.env, BUN_BUILD_DEPFILE: "" } })),
@@ -55,8 +59,33 @@ function engineKey(n: Graph, cfg: Config, edges: Edge[], files: string[]): strin
   return hash("sha256", text.replaceAll(cfg.cwd, "<repo>"));
 }
 
+const wordsOf = (flags: string): string[] => flags.match(/(?:"[^"]*"|'[^']*'|\S)+/g) ?? [];
+
+/**
+ * For developers' builds, which take what CI cross-compiled with their options: it leaves out where the tools and the
+ * SDK are. Commands are spelled differently on each host, so the scripts that write them stand in for them.
+ */
+function portableKey(n: Graph, cfg: Config, edges: Edge[], files: string[]): string {
+  const ofHost = { crossTarget: undefined, sysroot: undefined, winsysroot: undefined, osxSysroot: undefined };
+  const common = new Set(wordsOf(Object.values(computeDepFlags(cfg)).flat().join(" ")));
+  const own = [...new Set(edges.map(edge => edge.vars.cxxflags ?? edge.vars.cflags ?? ""))].flatMap(wordsOf);
+  const scripts = ["deps/webkit.ts", "deps/icu.ts", "icu-cli.ts", "engine-cli.ts"];
+  return JSON.stringify([
+    [cfg.jscHash, cfg.os, cfg.arch, pins.llvm.version, sdkPins(cfg)],
+    computeDepFlags({ ...cfg, ...ofHost }),
+    [...new Set(own)].filter(word => !common.has(word) && !word.startsWith("-I")).sort(),
+    files.filter(path => /^(cmakeconfig\.h|mach_excServer\.c)$/.test(basename(path))).map(path => n.files.get(path)),
+    scripts.map(name => readFileSync(join(import.meta.dirname, name), "utf8")),
+  ]);
+}
+
+export interface EngineOutput {
+  key: string;
+  fromArchive: boolean;
+}
+
 /** Call it last: what goes into the archive is what the rest of the graph reads. */
-export function emitEngineCache(n: Graph, cfg: Config, part: EnginePart): void {
+export function emitEngineCache(n: Graph, cfg: Config, part: EnginePart): EngineOutput {
   // A step that checks Bun's own sources has to run either way.
   const src = join(cfg.cwd, "src") + sep;
   const edges = part.edges.filter(edge => !inputsOf(edge).some(path => path.startsWith(src)));
@@ -78,17 +107,17 @@ export function emitEngineCache(n: Graph, cfg: Config, part: EnginePart): void {
   );
 
   const script = join(import.meta.dirname, "engine-cli.ts");
-  const inBuildDir = (paths: string[]) => paths.map(path => slash(n.rel(path)));
+  const inBuildDir = (paths: string[]) => paths.map(path => slash(n.rel(path))).sort();
   const contents = {
     files: inBuildDir(outputs),
     directories: inBuildDir(buildsIcu(cfg) ? [builtIcu(cfg).headers] : []),
     compiledWith: inBuildDir(generated),
   };
-  const key = hash("sha256", engineKey(n, cfg, edges, [...part.files, script]) + JSON.stringify(contents)).slice(0, 40);
+  const keyOf = !cfg.ci && (cfg.darwin || cfg.windows || cfg.abi === "gnu") ? portableKey : exactKey;
+  const key = hash("sha256", keyOf(n, cfg, edges, [...part.files, script]) + JSON.stringify(contents)).slice(0, 40);
   const list = n.file("engine-list.json", JSON.stringify({ key, ...contents } satisfies EngineList));
   const manifest = n.abs("engine-manifest.json");
-  const archive = join(cfg.engineCache ?? cfg.buildDir, `engine-${key}.tar.gz`);
-  const step = (command: string, outputs: string[], inputs: string[]) =>
+  const step = (command: string, outputs: string[], inputs: string[], ...args: string[]) =>
     n.build({
       rule: "dep_gen",
       outputs,
@@ -97,17 +126,28 @@ export function emitEngineCache(n: Graph, cfg: Config, part: EnginePart): void {
         name: "engine",
         cwd: cfg.buildDir,
         desc: `engine ${command}`,
-        cmd: `${cfg.jsRuntime} ${quoteArgs([script, command, archive], cfg.host.os === "windows")}`,
+        cmd: `${cfg.jsRuntime} ${quoteArgs([script, command, ...args], cfg.host.os === "windows")}`,
       },
     });
 
-  if (cfg.engineCache !== undefined && existsSync(archive)) {
+  const record = cfg.engineStore && cachedRecord(cfg.engineStore, cfg.cacheDir, key);
+  if (record !== undefined) {
+    const name = `${record.sha256}.tar.gz`;
     n.removeEdges(engine);
-    step("unpack", [manifest, ...outputs], [archive, ...generated]);
+    step(
+      "unpack",
+      [manifest, ...outputs],
+      generated,
+      join(engineCacheDir(cfg.cacheDir), name),
+      `${cfg.engineStore!.url}/${name}`,
+      record.sha256,
+    );
     n.phony("WebKit", outputs);
   } else {
+    const archive = n.abs(`engine-${key}.tar.gz`);
     step("manifest", [manifest], [...outputs, ...generated]);
-    step("pack", [archive], [manifest]);
+    step("pack", [archive], [manifest], archive);
+    n.phony("engine-archive", [archive]);
   }
-  n.phony("engine-archive", [archive]);
+  return { key, fromArchive: record !== undefined };
 }

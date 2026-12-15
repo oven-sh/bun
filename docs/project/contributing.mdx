@@ -272,7 +272,7 @@ CI runs the test suite with at least one target built with AddressSanitizer.
 
 JavaScriptCore, WTF and bmalloc are in `vendor/jsc`. Edit them there, run `bun bd`, and send the change in the same pull request as the rest.
 
-With `--engine-cache=<dir>`, a build unpacks the compiled engine from that directory if it has an archive for the same sources, flags and toolchain, and compiles it otherwise. `--target=engine-archive` writes that archive.
+While `vendor/jsc` is as on `main`, a build downloads the compiled engine. After your first edit it compiles the engine once, and incrementally from then on. [`scripts/build/ENGINE.md`](https://github.com/oven-sh/bun/blob/main/scripts/build/ENGINE.md) explains how.
 
 `bun run jsc:import <clone> <commit>` merges a commit of [oven-sh/WebKit](https://github.com/oven-sh/WebKit) into `vendor/jsc`. `bun run jsc:export <clone> <branch>` makes a branch there with the edits made here.
 

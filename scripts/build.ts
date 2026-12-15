@@ -39,6 +39,7 @@ import {
 } from "./build/ci.ts";
 import { formatConfig, formatConfigUnchanged, type Config, type PartialConfig } from "./build/config.ts";
 import {
+  checkEngineGenerators,
   codegenConfigOf,
   configOf,
   configure,
@@ -48,6 +49,7 @@ import {
   summaryFiles,
   type ConfigureInput,
 } from "./build/configure.ts";
+import { lookUpEngine } from "./build/engine-lookup.ts";
 import { BuildError } from "./build/error.ts";
 import { build } from "./build/execute.ts";
 import type { Graph } from "./build/graph.ts";
@@ -167,7 +169,14 @@ async function main(): Promise<void> {
     validateBunConfig(wanted);
     const unlock = await lock(wanted);
     const cfg = asking ? wanted : await provision(wanted);
-    const result = configure(cfg, toolchain);
+    let result = configure(cfg, toolchain);
+    const { engine } = result.output;
+    if (!asking && cfg.engineStore !== undefined && engine?.fromArchive === false) {
+      const warn = (text: string) => status(`[engine] ${text}. Compiling it instead.`);
+      if (await lookUpEngine(cfg.engineStore, cfg.cacheDir, engine.key, warn)) result = configure(cfg, toolchain);
+    }
+    const buildsBun = !asking && !configureOnly && args.targets.length === 0;
+    if (buildsBun && cfg.webkit === "local" && !result.output.engine?.fromArchive) checkEngineGenerators();
     const written = writeFiles(result.graph);
     return {
       ...result,
@@ -481,7 +490,8 @@ const configFlags: { [K in keyof Required<PartialConfig>]: ConfigFlagKind<NonNul
   ci: "boolean",
   buildkite: "boolean",
   webkit: "string",
-  engineCache: "string",
+  engineStore: "string",
+  engineOnly: "boolean",
   localDeps: "string",
   packageManager: "string",
   buildDir: "string",

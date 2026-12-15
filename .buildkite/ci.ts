@@ -1656,16 +1656,68 @@ async function darwinBetaQueueIdle(): Promise<boolean> {
   }
 }
 
+const engineScript = "bun .buildkite/scripts/engine.ts";
+
+/** What developers build, each cross-compiled with the options it has on their machines. */
+function getDeveloperEngines(): { name: string; os: Os; arch: Arch; profile: string; args: string }[] {
+  return (["linux", "darwin", "windows"] as const).flatMap(os =>
+    (["x64", "aarch64"] as const).flatMap(arch => {
+      const hasAsan = os === "linux" || (os === "darwin" && arch === "aarch64");
+      return ["debug", "release", ...(hasAsan ? ["debug-no-asan", "release-asan"] : [])].map(profile => ({
+        name: `${os}-${arch}-developer-${profile}`,
+        os,
+        arch,
+        profile,
+        args: `--profile=${profile} --os=${os} --arch=${arch} --engine-only=on`,
+      }));
+    }),
+  );
+}
+
+function getEngineStep(name: string, command: string, args: string, platform = buildHostPlatform): CommandStep {
+  return {
+    ...getBuildBunStep(platform, {}),
+    key: `${name}-engine-${command}`,
+    label: `${name} - engine-${command}`,
+    command: `${engineScript} ${command} ${args}`,
+  };
+}
+
+/** The pipeline that publishes engine archives (scripts/build/ENGINE.md). */
+function getEngineStorePipeline(): Pipeline {
+  const engines = [
+    ...buildPlatforms.map(platform => ({ name: getTargetKey(platform), args: getBuildArgs(platform, {}) })),
+    ...getDeveloperEngines(),
+  ];
+  const steps = engines.map(({ name, args }) => ({ args, step: getEngineStep(name, "publish", args) }));
+  const plan = getEngineStep("all", "plan", "");
+  const agents = getEc2Agent(buildHostPlatform, { instanceType: "c8g.large" });
+  return {
+    priority: getPriority(),
+    steps: [{ ...plan, agents, env: { ...plan.env, ENGINE_STEPS: JSON.stringify(steps) } }],
+  };
+}
+
 function getEngineCheckSteps(platforms: Platform[], options: PipelineOptions): CommandStep[] {
-  const script = "node .buildkite/scripts/engine-check.ts";
   const targets = platforms.map(getTargetKey);
+  const developerMachines: Record<string, CommandStep["agents"]> = {
+    "linux-x64": getEc2Agent(cargoTestPlatform, { instanceType: "c7i.4xlarge" }),
+    "windows-x64": getEc2Agent(
+      { os: "windows", arch: "x64", release: "2019" },
+      { instanceType: getAzureVmSize("windows", "x64") },
+    ),
+    "darwin-aarch64": getTestAgent({ os: "darwin", arch: "aarch64", release: "26", tier: "latest" }),
+  };
   return [
-    ...platforms.map(platform => ({
-      ...getBuildBunStep(platform, options),
-      key: `${getTargetKey(platform)}-engine-check`,
-      label: `${getTargetLabel(platform)} - engine-check`,
-      command: `${script} build ${getBuildArgs(platform, options)}`,
-    })),
+    ...platforms.map(platform =>
+      getEngineStep(getTargetKey(platform), "check", getBuildArgs(platform, options), platform),
+    ),
+    ...getDeveloperEngines().flatMap(({ name, os, arch, profile, args }) => {
+      const offer = getEngineStep(name, "offer", args);
+      const agents = developerMachines[`${os}-${arch}`];
+      if (agents === undefined || profile !== "debug") return [offer];
+      return [offer, { ...getEngineStep(name, "take", `${offer.key} ${profile}`), agents, depends_on: [offer.key] }];
+    }),
     {
       key: "engine-check-report",
       label: "engine-check report",
@@ -1673,7 +1725,7 @@ function getEngineCheckSteps(platforms: Platform[], options: PipelineOptions): C
       depends_on: targets.flatMap(target => [`${target}-build-bun`, `${target}-engine-check`]),
       allow_dependency_failure: true,
       timeout_in_minutes: 10,
-      command: `${script} report ${targets.join(" ")}`,
+      command: `${engineScript} report ${targets.join(" ")}`,
     },
   ];
 }
@@ -2080,7 +2132,7 @@ async function main() {
   }
 
   startGroup("Generating pipeline...");
-  const pipeline = await getPipeline(options);
+  const pipeline = process.argv.includes("--engine-store") ? getEngineStorePipeline() : await getPipeline(options);
   if (!pipeline) {
     console.log("Generated pipeline is empty, skipping...");
     return;

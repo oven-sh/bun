@@ -810,7 +810,13 @@ function webkitBuildSpec(cfg: Config): DirectBuild {
   return {
     kind: "direct",
     sources: [],
-    headers: { "cmakeconfig.h": cmakeConfigHeader(cfg), ...forwarding, ...jscSources.files, ...wtf.headers },
+    headers: {
+      "cmakeconfig.h": cmakeConfigHeader(cfg),
+      ...forwarding,
+      ...jscSources.files,
+      ...wtf.headers,
+      ...fortifyHeaders(cfg),
+    },
     stale: [...staleFrameworkHeaders(wk, forwarding), ...generatedFilesThatHideSources(wk)],
     groups: [
       bmallocGroup(wk, flags, lists.bmalloc),
@@ -986,6 +992,17 @@ const webkitWarningFlags: readonly string[] = [
   "-Wno-character-conversion",
 ];
 
+/** musl has no _FORTIFY_SOURCE of its own. On Alpine, clang brings these headers; a sysroot does not have them. */
+const takesFortifyHeaders = (cfg: Config): boolean => cfg.abi === "musl" && cfg.release && cfg.sysroot !== undefined;
+
+/** Alpine's package fortify-headers 1.1-r5, as `headers` entries so that the engine's key has them. */
+function fortifyHeaders(cfg: Config): Record<string, string> {
+  if (!takesFortifyHeaders(cfg)) return {};
+  const dir = join(import.meta.dirname, "fortify-headers");
+  const files = [dir, join(dir, "sys")].flatMap(d => filesIn(d, ".h"));
+  return Object.fromEntries(files.map(file => [join("fortify", relative(dir, file)), readFileSync(file, "utf8")]));
+}
+
 function webkitFlags(wk: WebKitBuild): WebKitFlags {
   const { cfg, q, WTF } = wk;
   // WebKit's own additions on top of the dep-global flags
@@ -1051,6 +1068,7 @@ function webkitFlags(wk: WebKitBuild): WebKitFlags {
         ...(cfg.abi === "musl" && cfg.release ? ["-Os"] : []),
         // The defaults of Alpine's clang, which those builds had.
         ...(cfg.abi === "musl" ? ["-fstack-protector-strong", "-fstack-clash-protection"] : []),
+        ...(takesFortifyHeaders(cfg) ? ["-D_FORTIFY_SOURCE=2", "-isystem", q(join(wk.B, "fortify"))] : []),
       ];
   // Release: WebKit's <iostream> ban (an #error stub found before the real
   // header — OptionsJSCOnly.cmake), so no TU drags std::ios_base::Init in.

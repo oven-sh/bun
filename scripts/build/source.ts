@@ -1173,7 +1173,11 @@ function emitDirect(
     });
     const exe = link(n, cfg, step.output, exeObjects, {
       libs: [],
-      flags: computeTargetLinkFlags(cfg),
+      // It is read, not run, and this host has no sanitizer runtime for macOS.
+      flags:
+        cfg.asan && cfg.darwin && cfg.host.os !== "darwin"
+          ? [...computeTargetLinkFlags({ ...cfg, asan: false }), "-Wl,-undefined,dynamic_lookup"]
+          : computeTargetLinkFlags(cfg),
       implicitInputs: machoPostlinkImplicitInputs(cfg),
     });
     n.phony(basename(step.output), [exe]);

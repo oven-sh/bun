@@ -13,6 +13,7 @@ import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { locations, pins } from "./ci-images/spec.ts";
 import { NODEJS_ABI_VERSION, NODEJS_V8_VERSION, NODEJS_VERSION } from "./deps/nodejs-headers.ts";
 import { WEBKIT_VERSION } from "./deps/webkit.ts";
+import { defaultStoreFile, readStore, type EngineStore } from "./engine-store.ts";
 import { assert, BuildError } from "./error.ts";
 import { hashOfJscTree, jscTreePath } from "./jsc-tree.ts";
 import { MACOS_SDK_VERSION, macosSdkVersion, resolveMacosSdkPath, resolveNativeMacosSdkPath } from "./macos-sdk.ts";
@@ -287,8 +288,8 @@ export interface Config {
   vendoredJsc: boolean;
   /** Of vendor/jsc, for the builds that need the engine's key: CI's, and those with `engineCache`. */
   jscHash: string | undefined;
-  /** A directory of engine archives (engine-cache.ts). They are not signed: whoever can write there is trusted. */
-  engineCache: string | undefined;
+  /** Where to look for an archive of the engine before compiling it (ENGINE.md). */
+  engineStore: EngineStore | undefined;
   /**
    * Deps built from a local checkout instead of the pinned tarball, keyed by
    * dep name → absolute source dir. Set via `--local-deps=name=path[,...]`;
@@ -506,7 +507,10 @@ export interface PartialConfig {
   linkerMap?: boolean;
   ci?: boolean;
   buildkite?: boolean;
-  engineCache?: string;
+  /** "off", or a file like engine-store.json. */
+  engineStore?: string;
+  /** For `--target=engine-archive`: Bun is not linked, so ASAN for macOS needs no runtime on this host. */
+  engineOnly?: boolean;
   webkit?: WebKitMode | "vendored";
   /**
    * `name=path[,name=path...]` — build these deps from a local checkout
@@ -909,7 +913,7 @@ function resolveBase(partial: PartialConfig, host: Host, os: OS, arch: Arch, js:
   // Windows cross: force off. The host clang doesn't ship the windows
   // clang_rt.asan runtime libs, so the link would fail.
   const asan =
-    abi === "android" || freebsd || darwinCross || (windows && host.os !== "windows")
+    abi === "android" || freebsd || (darwinCross && !partial.engineOnly) || (windows && host.os !== "windows")
       ? false
       : (partial.asan ?? asanDefault);
 
@@ -1215,9 +1219,10 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
   if (webkit === "local") {
     localDeps.WebKit ??= expandLocalPath((ownCheckout && process.env.BUN_WEBKIT_PATH) || jscTreePath, cwd);
   }
-  const engineCache = partial.engineCache === undefined ? undefined : expandLocalPath(partial.engineCache, cwd);
-  assert(engineCache === undefined || vendoredJsc, "engineCache requires webkit=vendored");
-  const jscHash = vendoredJsc && (ci || engineCache !== undefined) ? hashOfJscTree(cwd) : undefined;
+  // What is released is compiled from the reviewed sources.
+  const storeFile = partial.engineStore ?? (ci && !canary ? "off" : defaultStoreFile);
+  const engineStore = vendoredJsc && storeFile !== "off" ? readStore(resolve(cwd, storeFile)) : undefined;
+  const jscHash = vendoredJsc ? hashOfJscTree(cwd) : undefined;
 
   // ─── Validation ───
   assert(!baseline || x64, "baseline=true requires arch=x64 (baseline disables AVX which is x64-only)");
@@ -1577,7 +1582,7 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
     webkit,
     vendoredJsc,
     jscHash,
-    engineCache,
+    engineStore,
     localDeps,
     packageManager,
     cwd,

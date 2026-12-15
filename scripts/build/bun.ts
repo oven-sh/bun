@@ -23,7 +23,7 @@ import { lolhtml } from "./deps/lolhtml.ts";
 import { rustArgon2 } from "./deps/rust-argon2.ts";
 import { jscPrograms, webkitEngineSources } from "./deps/webkit.ts";
 import { generateDepVersionsHeader } from "./depVersionsHeader.ts";
-import { asPartOf, emitEngineCache, type EnginePart } from "./engine-cache.ts";
+import { asPartOf, emitEngineCache, type EngineOutput, type EnginePart } from "./engine-cache.ts";
 import { assert } from "./error.ts";
 import {
   bunIncludes,
@@ -146,6 +146,7 @@ export interface BunOutput {
   deps: ResolvedDep[];
   /** All codegen outputs. */
   codegen: CodegenOutputs;
+  engine: EngineOutput | undefined;
   /** All compiled .o files. */
   objects: string[];
 }
@@ -410,9 +411,9 @@ export function emitBun(n: Graph, cfg: Config, sources: Sources): BunOutput {
     ...depLibs,
   ]);
 
-  if (cfg.jscHash !== undefined) emitEngineCache(n, cfg, engine);
+  const engineOutput = cfg.vendoredJsc ? emitEngineCache(n, cfg, engine) : undefined;
 
-  return { exe, strippedExe, dsym, deps, codegen, objects: allObjects };
+  return { exe, strippedExe, dsym, deps, codegen, objects: allObjects, engine: engineOutput };
 }
 
 /**
@@ -455,7 +456,11 @@ function emitJscPrograms(
       prefixes.unshift({ prefix: archived ? asPartOf(engine, n, emit) : emit(), files });
     }
     const objects = program.sources.map(src => {
-      const prefix = prefixes.find(({ files }) => files === undefined || files.test(slash(src)))?.prefix;
+      // A precompiled header is of no use on another machine, so nothing outside the engine's archive takes one.
+      const prefix =
+        src in program.files
+          ? undefined
+          : prefixes.find(({ files }) => files === undefined || files.test(slash(src)))?.prefix;
       const emit = () =>
         cxx(n, cfg, src, {
           flags: program.cxxflags,

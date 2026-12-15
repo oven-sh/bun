@@ -1,9 +1,21 @@
-/** The steps of engine-cache.ts, run in the build directory: `engine-cli.ts <manifest|pack|unpack> <archive>`. */
+/** The steps of engine-cache.ts, run in the build directory: `manifest`, `pack <archive>`, `unpack <archive> <url> <sha256>`. */
 
 import { execFileSync } from "node:child_process";
 import { hash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
+import { downloadRetry, downloadWithRetry, extractTarGz, sha256OfFile } from "./download.ts";
+import { BuildError } from "./error.ts";
 
 export interface EngineList {
   key: string;
@@ -20,7 +32,9 @@ export interface EngineManifest {
   compiledWith: Record<string, string>;
 }
 
-const [command, archive] = process.argv.slice(2) as [string, string];
+const ARCHIVES_KEPT = 4;
+
+const [command, archive, url, archiveSha256] = process.argv.slice(2) as [string, string, string, string];
 const manifestName = "engine-manifest.json";
 const list = JSON.parse(readFileSync("engine-list.json", "utf8")) as EngineList;
 const sha256 = (path: string) => hash("sha256", readFileSync(path));
@@ -36,6 +50,30 @@ const filesIn = (root: string) => [
   ]),
 ];
 
+async function download(): Promise<void> {
+  if (existsSync(archive) && sha256OfFile(archive) === archiveSha256)
+    return utimesSync(archive, new Date(), new Date());
+  console.log(`fetching ${url}`);
+  mkdirSync(dirname(archive), { recursive: true });
+  try {
+    await downloadWithRetry(url, archive, downloadRetry, archiveSha256);
+  } catch (cause) {
+    process.stderr.write(
+      new BuildError(`Could not get ${url}`, {
+        cause,
+        hint: "--engine-store=off compiles the engine instead",
+      }).format(),
+    );
+    process.exit(1);
+  }
+  const lastUsed = (path: string) => statSync(path, { throwIfNoEntry: false })?.mtimeMs ?? 0;
+  const archives = readdirSync(dirname(archive))
+    .filter(name => name.endsWith(".tar.gz"))
+    .map(name => join(dirname(archive), name));
+  for (const old of archives.sort((a, b) => lastUsed(b) - lastUsed(a)).slice(ARCHIVES_KEPT))
+    rmSync(old, { force: true });
+}
+
 if (command === "manifest") {
   const manifest: EngineManifest = {
     key: list.key,
@@ -44,19 +82,21 @@ if (command === "manifest") {
   };
   writeFileSync(manifestName, JSON.stringify(manifest, null, 1));
 } else if (command === "pack") {
-  const partial = `${archive}.${process.pid}`;
+  // Relative: GNU tar takes a drive letter for a host.
+  const partial = "engine.partial";
   execFileSync("tar", ["-czf", partial, "-T", "-"], { input: [manifestName, ...filesIn(".")].join("\n") });
   renameSync(partial, archive);
 } else if (command === "unpack") {
   const staging = "engine-unpacked";
   rmSync(staging, { recursive: true, force: true });
   mkdirSync(staging);
-  execFileSync("tar", ["-xzmf", archive, "-C", staging]);
+  await download();
+  await extractTarGz(archive, staging, 0);
   const manifest = JSON.parse(readFileSync(join(staging, manifestName), "utf8")) as EngineManifest;
   if (manifest.key !== list.key) throw new Error(`${archive} has the key ${manifest.key}`);
   for (const path of list.compiledWith) {
     if (sha256(path) !== manifest.compiledWith[path]) {
-      throw new Error(`${archive} was compiled with another ${path}. Build without --engine-cache.`);
+      throw new Error(`${archive} was compiled with another ${path}. Build with --engine-store=off.`);
     }
   }
   for (const path of [...filesIn(staging), manifestName]) {

@@ -262,16 +262,23 @@ export function configure(cfg: Config, toolchain: Toolchain): ConfigureResult {
   const identities = toolIdentities(cfg);
   mark("toolIdentities");
 
-  if (cfg.webkit === "local" && findSystemTool("perl") === undefined) {
-    throw new BuildError("perl not found in PATH", { hint: "JavaScriptCore's code generators need it" });
-  }
-
   // Glob all source lists — one pass, consistent filesystem snapshot.
   const sources = globAllSources();
   mark("globAllSources");
 
   const emit = () => emitGraph(cfg, sources, identities, mark);
   return { ...emit(), again: () => emit().graph, env: ccacheEnv(cfg), exe: exeOf(cfg) };
+}
+
+/** For a build that compiles the engine. One that unpacks it runs none of its generators. */
+export function checkEngineGenerators(): void {
+  for (const tool of ["perl", "ruby"]) {
+    if (findSystemTool(tool) === undefined) {
+      throw new BuildError(`${tool} not found in PATH`, {
+        hint: "This build compiles JavaScriptCore, whose code generators need it",
+      });
+    }
+  }
 }
 
 const exeOf = (cfg: Config): string => bunExeName(cfg) + (shouldStrip(cfg) ? " → bun (stripped)" : "");

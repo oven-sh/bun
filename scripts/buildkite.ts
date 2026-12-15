@@ -232,7 +232,7 @@ interface GithubEvent {
   };
 }
 
-function isPullRequest(): boolean {
+export function isPullRequest(): boolean {
   if (isBuildkite) {
     return !isNaN(parseInt(process.env.BUILDKITE_PULL_REQUEST ?? ""));
   }

@@ -3,6 +3,7 @@ use core::sync::atomic::Ordering;
 
 use crate::bun_fs::FileSystem;
 use bun_collections::DynamicBitSet;
+use bun_collections::zig_hash_map::MapEntry;
 use bun_core::{Output, UnwrapOrOom, fmt as bun_fmt};
 use bun_core::{StringOrTinyString, strings};
 use bun_paths::portable::from_portable_rooted;
@@ -65,10 +66,7 @@ fn bind_existing(
 }
 
 fn task_callback_list(this: &mut PackageManager, task_id: Task::Id) -> &mut TaskCallbackList {
-    this.task_queue
-        .get_or_put(task_id)
-        .expect("unreachable")
-        .value_ptr
+    this.task_queue.entry(task_id).or_default()
 }
 
 /// Makes a git, GitHub or tarball dependency wait for the task that fetches its package.
@@ -92,9 +90,10 @@ fn push_task_callback(
     task_id: Task::Id,
     callback: TaskCallbackContext,
 ) -> bool {
-    let entry = this.task_queue.get_or_put(task_id).expect("unreachable");
-    entry.value_ptr.push(callback);
-    !entry.found_existing
+    let entry = this.task_queue.entry(task_id);
+    let is_first = matches!(entry, MapEntry::Vacant(_));
+    entry.or_default().push(callback);
+    is_first
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -904,7 +903,7 @@ fn refetch_stale_manifest(
         return Ok(false);
     }
     let task_id = Task::Id::for_manifest(name);
-    let entry = this.network_dedupe_map.get_or_put(task_id)?.value_ptr;
+    let entry = this.network_dedupe_map.entry(task_id).or_default();
     match entry.manifest {
         ManifestOrigin::Registry => return Ok(false),
         ManifestOrigin::Refetching => return Ok(true),

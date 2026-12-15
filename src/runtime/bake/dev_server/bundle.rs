@@ -190,7 +190,7 @@ pub(crate) struct EntryPointList {
 
 pub(crate) mod entry_point_list {
     bitflags::bitflags! {
-        #[derive(Default, Copy, Clone)]
+        #[derive(Copy, Clone)]
         #[repr(transparent)]
         pub struct Flags: u8 {
             const CLIENT = 1 << 0;
@@ -241,12 +241,7 @@ impl EntryPointList {
         abs_path: &[u8],
         flags: entry_point_list::Flags,
     ) -> crate::Result<()> {
-        let gop = self.set.get_or_put(abs_path)?;
-        if gop.found_existing {
-            *gop.value_ptr |= flags;
-        } else {
-            *gop.value_ptr = flags;
-        }
+        *self.set.entry_ref(abs_path).or_insert(flags) |= flags;
         Ok(())
     }
 }

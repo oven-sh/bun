@@ -816,7 +816,7 @@ fn add_ancestor_directories(dirs: &mut StringArrayHashMap<()>, path: &[u8]) {
     let mut rest = path;
     while let Some(separator) = strings::last_index_of_char(rest, b'/') {
         rest = &rest[..separator];
-        if rest.len() <= root_length || dirs.get_or_put(rest).is_ok_and(|dir| dir.found_existing) {
+        if rest.len() <= root_length || dirs.insert(rest, ()).is_some() {
             return;
         }
     }

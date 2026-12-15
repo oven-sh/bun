@@ -9,6 +9,7 @@
 
 use super::doc::{self, Doc, Elements, Group, IndentCommand, Line};
 use crate::FormatError;
+use crate::options::LineEnding;
 
 /// The separator between two items of a `fill`.
 #[derive(Copy, Clone)]
@@ -233,9 +234,16 @@ impl<'o> Sink<'o> {
         Some((printer.out.get(len..)?, self.has_group_in_line))
     }
 
-    /// Writes output that `written_since` returned earlier.
-    pub(crate) fn replay_output(&mut self, text: &[u8], has_group: bool) {
-        self.text(text);
+    /// What a line break inside a text becomes in the output, or `None` if there is no output.
+    pub(crate) fn literal_new_line(&self) -> Option<LineEnding> {
+        Some(self.printer.as_ref()?.literal_new_line)
+    }
+
+    /// Writes output that `written_since` returned earlier. Its line breaks are converted already.
+    pub(crate) fn replay_output(&mut self, output: &[u8], has_group: bool) {
+        if let Some(printer) = &mut self.printer {
+            printer.out.extend_from_slice(output);
+        }
         self.has_group_in_line |= has_group;
     }
 

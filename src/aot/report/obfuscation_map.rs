@@ -4,7 +4,6 @@ use core::hash::Hash;
 use bun_aot_interface::report::SourceChanged;
 use bun_base64::VLQ;
 use bun_collections::ArrayHashMap;
-use bun_core::handle_oom;
 use bun_sema::util::SharedSort;
 
 use super::format::PathPrinter;
@@ -130,7 +129,10 @@ fn source_without_text(record: &ObfuscatedSiteRecord) -> Source {
 }
 
 fn intern<K: Eq + Hash>(keys: &mut ArrayHashMap<K, ()>, key: K) -> u32 {
-    handle_oom(keys.get_or_put(key)).index as u32
+    let entry = keys.entry(key);
+    let index = entry.index();
+    entry.insert(());
+    index as u32
 }
 
 fn site_key(record: &ObfuscatedSiteRecord) -> (u32, u32) {

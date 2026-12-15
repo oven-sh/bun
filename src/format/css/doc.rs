@@ -1161,7 +1161,7 @@ pub(crate) struct Printer<'o> {
     tab_width: usize,
     new_line: LineEnding,
     /// Printed for a line break inside a text and for a literal line. See `FormatOptions::is_in_markdown`.
-    literal_new_line: LineEnding,
+    pub(crate) literal_new_line: LineEnding,
     pub(crate) out: &'o mut Vec<u8>,
     /// Trailing whitespace isn't trimmed past this offset. Starts as `out`'s initial length.
     start: usize,

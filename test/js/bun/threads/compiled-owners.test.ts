@@ -16,6 +16,7 @@ describe.each([
   let dir: ReturnType<typeof tempDir>;
   let executable: string;
   let symbols: string;
+  let parser: string;
 
   beforeAll(async () => {
     dir = tempDir("threads-compiled-owners", {});
@@ -25,9 +26,10 @@ describe.each([
       expect(result).toMatchObject({ exitCode: 0 });
       return outfile;
     }
-    [executable, symbols] = await Promise.all([
+    [executable, symbols, parser] = await Promise.all([
       compile("compiled-owners-fixture.js"),
       compile("compiled-owners-symbols-fixture.ts"),
+      compile("compiled-owners-parser-fixture.js"),
     ]);
   }, 120_000);
 
@@ -76,6 +78,10 @@ describe.each([
     "reservationHidesNoEntry",
   ])("%s", async name => {
     expect(await run([symbols, name])).toEqual({ stdout: name + "\n", stderr: "", exitCode: 0 });
+  });
+
+  test.each(["textIsReplacedAndResolved"])("%s", async name => {
+    expect(await run([parser, name])).toEqual({ stdout: name + "\n", stderr: "", exitCode: 0 });
   });
 
   // Each makes over 30,000 stores.

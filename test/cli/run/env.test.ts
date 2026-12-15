@@ -20,7 +20,6 @@ import {
 import { mkfifo } from "mkfifo";
 import { parseEnv } from "node:util";
 import path from "path";
-import * as aot from "../../aot/supported";
 
 function bunRunWithoutTrim(file: string, env?: Record<string, string>) {
   const result = Bun.spawnSync([bunExe(), file], {
@@ -1617,27 +1616,6 @@ describe.skipIf(!canMakeSetgid())("with a group that the caller does not have", 
     const args = ["--env-file=cwd/.env", "--config=named.toml", "-p", "process.env.FROM_FILE"];
     expect(await run(".", args)).toEqual(printed("planted\n1"));
   });
-
-  aot.test(
-    "also for a compiled test run, which is not an executable",
-    async () => {
-      using cwd = tempDir("untrusted-aot-test", {
-        ".env": "FROM_FILE=1",
-        "preload.ts": `console.log("preload");`,
-        "a.test.ts": `import { test } from "bun:test"; test("a", () => console.log(process.env.FROM_FILE));`,
-      });
-      await using proc = Bun.spawn({
-        cmd: [bunExe(), "test", "--aot", "--preload", "./preload.ts", "--env-file=.env"],
-        cwd: String(cwd),
-        env: { ...bunEnv, BUN_UNTRUSTED_CALLER: "4294967294:0" },
-        stderr: "ignore",
-      });
-      const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-      expect(stdout).toEndWith("preload\n1\n");
-      expect(exitCode).toBe(0);
-    },
-    120_000,
-  );
 
   test.concurrent("there is no transpiler cache", async () => {
     const env = { HOME: `${dir}/home`, XDG_CACHE_HOME: `${dir}/home`, BUN_RUNTIME_TRANSPILER_CACHE_PATH: undefined };

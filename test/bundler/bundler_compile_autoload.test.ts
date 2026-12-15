@@ -739,6 +739,10 @@ describe.skipIf(!cc || !canMakeSetgid())("a setgid executable", () => {
     return { stdout, stderr, exitCode };
   }
 
+  // Also covers the rows that test/aot/runner-suites.programs.txt expects to fail with another error.
+  const ranPlantedCode: string[][] = [];
+  afterAll(() => expect(ranPlantedCode).toEqual([]));
+
   test.concurrent.each([
     ["empty", [], { BUN_OPTIONS: "--preload <dir>/preload.js" }, "program"],
     ["empty", [], { BUN_JSC_dumpOptions: "1" }, "program"],
@@ -794,7 +798,9 @@ describe.skipIf(!cc || !canMakeSetgid())("a setgid executable", () => {
   ] as [string, string[], Record<string, string>, string][])(
     "takes nothing from its caller: in %s, %j, %j",
     async (cwd, args, env, expected) => {
-      expect(await run(cwd, args, env)).toEqual({ stdout: expected + "\n", stderr: "", exitCode: 0 });
+      const result = await run(cwd, args, env);
+      if (result.stdout.includes("planted")) ranPlantedCode.push(args);
+      expect(result).toEqual({ stdout: expected + "\n", stderr: "", exitCode: 0 });
     },
   );
 
@@ -817,58 +823,61 @@ describe.skipIf(!cc || !canMakeSetgid())("a setgid executable", () => {
     expect({ stdout: stdout.trim(), ...rest }).toEqual({ stdout: expected, stderr: "", exitCode: 0 });
   });
 
-  const mustBeAbsolute = (what: string) => ({
+  const relativePathError = (what: string) => ({
     stdout: "",
     stderr: expect.stringContaining(`error: the path of ${what} must be absolute`),
     exitCode: 1,
   });
   const printed = (stdout: string) => ({ stdout, stderr: "", exitCode: 0 });
   test.concurrent.each([
-    ["--preload ./planted.js", mustBeAbsolute(`the preload "./planted.js"`)],
-    ["--require planted", mustBeAbsolute(`the preload "planted"`)],
-    ["--config=named.toml", mustBeAbsolute("--config")],
-    ["--tsconfig-override=tsconfig.json", mustBeAbsolute("--tsconfig-override")],
-    ["--redirect-warnings=out", mustBeAbsolute("--redirect-warnings")],
-    ["--tls-keylog=out", mustBeAbsolute("--tls-keylog")],
-    ["--trace-events-enabled", mustBeAbsolute("--trace-event-file-pattern")],
-    ["--cpu-prof --cpu-prof-dir=out --cpu-prof-name=<dir>/out", mustBeAbsolute("--cpu-prof-dir")],
-    ["--heap-prof --heap-prof-name=out", mustBeAbsolute("--heap-prof-dir")],
+    ["--preload ./planted.js", relativePathError(`the preload "./planted.js"`)],
+    ["--require planted", relativePathError(`the preload "planted"`)],
+    ["--config=named.toml", relativePathError("--config")],
+    ["--tsconfig-override=tsconfig.json", relativePathError("--tsconfig-override")],
+    ["--redirect-warnings=out", relativePathError("--redirect-warnings")],
+    ["--tls-keylog=out", relativePathError("--tls-keylog")],
+    ["--trace-events-enabled", relativePathError("--trace-event-file-pattern")],
+    ["--cpu-prof --cpu-prof-dir=out --cpu-prof-name=<dir>/out", relativePathError("--cpu-prof-dir")],
+    ["--heap-prof --heap-prof-name=out", relativePathError("--heap-prof-dir")],
     [
       "--cpu-prof --cpu-prof-dir=<dir> --heap-prof --heap-prof-name=<dir>/heap --redirect-warnings=<dir>/warnings --trace-events-enabled --trace-event-file-pattern=<dir>/trace",
       printed("undefined undefined\n"),
     ],
-    ["--trace_events_enabled", mustBeAbsolute("--trace-event-file-pattern")],
-    ["--tls_keylog=out", mustBeAbsolute("--tls-keylog")],
-    ["--env-file-if-exists=.env", mustBeAbsolute("--env-file-if-exists")],
-    ["--experimental-loader=./planted.js", mustBeAbsolute("--experimental-loader")],
-    ["--loader planted", mustBeAbsolute("--experimental-loader")],
-    ["--experimental-package-map=map.json", mustBeAbsolute("--experimental-package-map")],
-    ["--localstorage-file=out", mustBeAbsolute("--localstorage-file")],
-    ["--permission --allow-fs-read=* --allow-fs-write=.", mustBeAbsolute("--allow-fs-write")],
-    ["--permission --allow-fs-read=.", mustBeAbsolute("--allow-fs-read")],
-    ["--cpu-prof --diagnostic-dir=out", mustBeAbsolute("--diagnostic-dir")],
-    ["--heapsnapshot-signal=SIGUSR2", mustBeAbsolute("--diagnostic-dir")],
-    ["--heapsnapshot-near-heap-limit=1", mustBeAbsolute("--diagnostic-dir")],
-    ["--report-signal=SIGUSR2", mustBeAbsolute("--report-dir")],
-    ["--report-uncaught-exception --report-filename=out", mustBeAbsolute("--report-dir")],
-    ["--report-on-fatalerror --report-directory=out --report-filename=<dir>/out", mustBeAbsolute("--report-dir")],
-    ["--experimental-loader=<dir>/hooks.mjs --import ./planted.js", mustBeAbsolute(`the preload "./planted.js"`)],
+    ["--trace_events_enabled", relativePathError("--trace-event-file-pattern")],
+    ["--tls_keylog=out", relativePathError("--tls-keylog")],
+    ["--env-file-if-exists=.env", relativePathError("--env-file-if-exists")],
+    ["--experimental-loader=./planted.js", relativePathError("--experimental-loader")],
+    ["--loader planted", relativePathError("--experimental-loader")],
+    ["--experimental-package-map=map.json", relativePathError("--experimental-package-map")],
+    ["--localstorage-file=out", relativePathError("--localstorage-file")],
+    ["--permission --allow-fs-read=* --allow-fs-write=.", relativePathError("--allow-fs-write")],
+    ["--permission --allow-fs-read=.", relativePathError("--allow-fs-read")],
+    ["--cpu-prof --diagnostic-dir=out", relativePathError("--diagnostic-dir")],
+    ["--heapsnapshot-signal=SIGUSR2", relativePathError("--diagnostic-dir")],
+    ["--heapsnapshot-near-heap-limit=1", relativePathError("--diagnostic-dir")],
+    ["--report-signal=SIGUSR2", relativePathError("--report-dir")],
+    ["--report-uncaught-exception --report-filename=out", relativePathError("--report-dir")],
+    ["--report-on-fatalerror --report-directory=out --report-filename=<dir>/out", relativePathError("--report-dir")],
+    ["--experimental-loader=<dir>/hooks.mjs --import ./planted.js", relativePathError(`the preload "./planted.js"`)],
     [
       "--diagnostic-dir=<dir> --cpu-prof --heapsnapshot-signal=SIGUSR2 --report-on-fatalerror --report-dir=<dir> --localstorage-file=:memory: --loader=.x:js --env-file-if-exists=<dir>/trusted.env",
       printed("undefined trusted\n"),
     ],
     ["--report-on-signal --report-filename=stderr", printed("undefined undefined\n")],
-    ["--config=<dir>/named.toml", mustBeAbsolute(`the preload "./planted.js"`)],
-    ["--env-file=<dir>/trusted.env,.env", mustBeAbsolute("--env-file")],
+    ["--config=<dir>/named.toml", relativePathError(`the preload "./planted.js"`)],
+    ["--env-file=<dir>/trusted.env,.env", relativePathError("--env-file")],
     ["--env-file=<dir>/trusted.env", printed("undefined trusted\n")],
     // The parser stops at the number, and process.execArgv does not.
-    ["--max-old-space-size 4096 --tls-keylog out", mustBeAbsolute("--tls-keylog")],
-    ["--max-old-space-size 4096 --trace-events-enabled", mustBeAbsolute("--trace-event-file-pattern")],
+    ["--max-old-space-size 4096 --tls-keylog out", relativePathError("--tls-keylog")],
+    ["--max-old-space-size 4096 --trace-events-enabled", relativePathError("--trace-event-file-pattern")],
     // The last word is the value of the flag before it.
-    ["--trace-event-categories --trace-event-file-pattern=<dir>/trace", mustBeAbsolute("--trace-event-file-pattern")],
+    [
+      "--trace-event-categories --trace-event-file-pattern=<dir>/trace",
+      relativePathError("--trace-event-file-pattern"),
+    ],
     [
       "--trace-events-enabled --stack-trace-limit --trace-event-file-pattern=<dir>/trace",
-      mustBeAbsolute("--trace-event-file-pattern"),
+      relativePathError("--trace-event-file-pattern"),
     ],
     [
       "--preload <dir>/trusted.js --import node:fs --import data:text/javascript,0",
@@ -939,7 +948,7 @@ describe.skipIf(!cc || !canMakeSetgid())("a setgid executable", () => {
     expect(existsSync(join(String(dir), "inspector.sock"))).toBe(false);
   });
 
-  async function runWithBuiltIn(flags: string, entry: string) {
+  async function runWithBuiltInFlags(flags: string, entry: string) {
     using dir = tempDir("compile-setgid-inspect", { "entry.js": entry, "child.js": "" });
     const cwd = String(dir);
     flags = flags.replaceAll("<dir>", cwd);
@@ -970,7 +979,7 @@ describe.skipIf(!cc || !canMakeSetgid())("a setgid executable", () => {
       console.log(child.spawnargs.slice(1).join(" "));
       child.kill("SIGKILL");
     `;
-    expect(await runWithBuiltIn(flags, entry)).toEqual({
+    expect(await runWithBuiltInFlags(flags, entry)).toEqual({
       stdout: "",
       stderr: `error: ${name} can't be used under setuid, setgid and file capabilities, or with BUN_UNTRUSTED_CALLER set\n`,
       exitCode: 1,
@@ -978,7 +987,7 @@ describe.skipIf(!cc || !canMakeSetgid())("a setgid executable", () => {
   });
 
   test.concurrent("runs no tests of its caller with the built-in --test", async () => {
-    expect(await runWithBuiltIn("--test", "")).toEqual({
+    expect(await runWithBuiltInFlags("--test", "")).toEqual({
       stdout: "",
       stderr:
         "error: --test can't be used under setuid, setgid and file capabilities, or with BUN_UNTRUSTED_CALLER set\n",
@@ -990,7 +999,7 @@ describe.skipIf(!cc || !canMakeSetgid())("a setgid executable", () => {
     const hook = "export const resolve = (specifier, _, next) => next(specifier, { parentURL: undefined });";
     const flags = "--no-warnings --experimental-loader=data:text/javascript," + encodeURIComponent(hook);
     const entry = `await import(["./child", "js"].join(".")).catch(error => console.log(error.code));`;
-    expect(await runWithBuiltIn(flags, entry)).toEqual(printed("ERR_MODULE_NOT_FOUND\n"));
+    expect(await runWithBuiltInFlags(flags, entry)).toEqual(printed("ERR_MODULE_NOT_FOUND\n"));
   });
 
   test.concurrent("writes no profile of a Worker to the folder of its caller", async () => {
@@ -1000,7 +1009,7 @@ describe.skipIf(!cc || !canMakeSetgid())("a setgid executable", () => {
       });
     `;
     const flags = "--cpu-prof --cpu-prof-name=<dir>/cpu";
-    expect(await runWithBuiltIn(flags, entry)).toEqual(printed("[]\n"));
+    expect(await runWithBuiltInFlags(flags, entry)).toEqual(printed("[]\n"));
   });
 
   test.concurrent("loads no library of a virtual file system from a copy that its caller owns", async () => {
@@ -1011,7 +1020,7 @@ describe.skipIf(!cc || !canMakeSetgid())("a setgid executable", () => {
       try { process.dlopen({ exports: {} }, path); } catch (error) { console.log(error.code); }
       try { require("node:ffi").dlopen(path, {}); } catch (error) { console.log(error.code); }
     `;
-    expect(await runWithBuiltIn("--experimental-vfs --no-warnings", entry)).toEqual(
+    expect(await runWithBuiltInFlags("--experimental-vfs --no-warnings", entry)).toEqual(
       printed("ERR_DLOPEN_FAILED\nERR_DLOPEN_FAILED\n"),
     );
   });
@@ -1025,7 +1034,7 @@ describe.skipIf(!cc || !canMakeSetgid())("a setgid executable", () => {
         console.log(JSON.stringify(process.execArgv), !!inspector.url());
         inspector.close();
       `;
-      const { stdout, exitCode } = await runWithBuiltIn(flags, entry);
+      const { stdout, exitCode } = await runWithBuiltInFlags(flags, entry);
       expect({ stdout, exitCode }).toEqual({ stdout: JSON.stringify(flags.split(" ")) + " true\n", exitCode: 0 });
     },
   );
@@ -1054,26 +1063,31 @@ describe.skipIf(!cc || !canMakeSetgid())("a setgid executable", () => {
     expect(await run("empty", ["node:ffi"], { NODE_NO_WARNINGS: "1" })).toEqual(printed("42\n"));
   });
 
-  const isNotBun =
+  const beBunError =
     "error: BUN_BE_BUN can't be used under setuid, setgid and file capabilities, or with BUN_UNTRUSTED_CALLER set\n";
   test.concurrent.each(["1", "true", "yes"])("is not bun with BUN_BE_BUN=%s", async BUN_BE_BUN => {
-    expect(await run("empty", ["-e", planted], { BUN_BE_BUN })).toEqual({ stdout: "", stderr: isNotBun, exitCode: 1 });
+    expect(await run("empty", ["-e", planted], { BUN_BE_BUN })).toEqual({
+      stdout: "",
+      stderr: beBunError,
+      exitCode: 1,
+    });
   });
 
   test.concurrent("starts a child that is not bun either, as after setuid(0)", async () => {
     await using proc = Bun.spawn({
       cmd: [bunExe(), "-e", planted],
+      cwd: join(String(dir), "empty"),
       env: { ...bunEnv, BUN_BE_BUN: "1", BUN_UNTRUSTED_CALLER: "4294967294:0" },
       stderr: "pipe",
     });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "", stderr: isNotBun, exitCode: 1 });
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "", stderr: beBunError, exitCode: 1 });
   });
 
   test.concurrent("runs no file of its caller for fork()", async () => {
     expect(await run("modules", ["fork-file", "./planted.js"])).toEqual({
       stdout: "exit 1\n",
-      stderr: isNotBun,
+      stderr: beBunError,
       exitCode: 0,
     });
   });
@@ -1277,7 +1291,7 @@ describe.skipIf(!isRoot || !cc || !canMakeSetgid())("an executable that another 
   ])("with %s and a channel", (name, canGrant, grant) => {
     const started = { stdout: "undefined undefined\n", stderr: "", exitCode: 0 };
     const refused = { stdout: "", stderr: refusal, exitCode: 1 };
-    const dropsAndStarts = (program: string) => `
+    const dropIdsAndSpawnScript = (program: string) => `
       const libc = require("bun:ffi").dlopen(${JSON.stringify(libcPathForDlopen())}, { socketpair: { args: ["int", "int", "int", "ptr"], returns: "int" } });
       const pair = new Int32Array(2);
       if (libc.symbols.socketpair(1 /* AF_UNIX */, 1 /* SOCK_STREAM */, 0, pair) !== 0) throw new Error("socketpair() failed");
@@ -1296,7 +1310,7 @@ describe.skipIf(!isRoot || !cc || !canMakeSetgid())("an executable that another 
         [
           "of root, which has become another user since",
           true,
-          (program: string) => [bunExe(), "-e", dropsAndStarts(program)],
+          (program: string) => [bunExe(), "-e", dropIdsAndSpawnScript(program)],
           refused,
         ],
         [

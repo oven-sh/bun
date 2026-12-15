@@ -166,6 +166,7 @@ pub(crate) struct Context {
 
 impl Context {
     /// `bun publish path/to/tarball.tgz`
+    #[optimize(size)]
     pub(crate) fn from_tarball_path(
         manager: &mut PackageManager,
         original_cwd: &[u8],
@@ -760,6 +761,7 @@ impl PublishCommand {
 
     /// Returns false if `--tolerate-republish` is set and the registry already had this
     /// `name@version`, so nothing was sent.
+    #[optimize(size)]
     fn publish(manager: &PackageManager, ctx: &Context) -> Result<bool, AllocError> {
         let registry = manager.scope_for_package_name(&ctx.package_name);
         let registry_url = registry.url.url();
@@ -920,6 +922,7 @@ impl PublishCommand {
         }
     }
 
+    #[optimize(size)]
     fn get_otp(
         manager: &PackageManager,
         ctx: &Context,
@@ -1091,6 +1094,7 @@ impl PublishCommand {
         }
     }
 
+    #[optimize(size)]
     pub(crate) fn normalized_package(
         manager: &PackageManager,
         files: PackageFiles<'_>,
@@ -1230,6 +1234,7 @@ impl PublishCommand {
         bin_props.push(string_property(cli_dupe(key), cli_dupe(target.as_bytes())));
     }
 
+    #[optimize(size)]
     fn normalize_bin(
         json: &mut Expr,
         bump: &bun_alloc::Arena,

@@ -282,6 +282,7 @@ pub(crate) struct CreateCommand;
 
 impl CreateCommand {
     #[cold]
+    #[optimize(size)]
     pub(crate) fn exec(
         ctx: Command::Context<'_>,
         example_tag: ExampleTag,
@@ -1324,6 +1325,7 @@ fn exit_copy_failed(err: bun_sys::Error, path: &[u8], progress: &Progress) -> ! 
     Global::crash();
 }
 
+#[optimize(size)]
 fn run_on_entry_point(
     ctx: Command::Context<'_>,
     overwrite: bool,
@@ -1438,6 +1440,7 @@ impl Example {
         Ok(examples)
     }
 
+    #[optimize(size)]
     pub(crate) fn fetch_from_github(
         env_loader: &mut DotEnv::Loader,
         name: &[u8],
@@ -1569,6 +1572,7 @@ impl Example {
         Ok(mutable)
     }
 
+    #[optimize(size)]
     pub(crate) fn fetch(
         ctx: &Command::Context,
         env_loader: &mut DotEnv::Loader,
@@ -1822,6 +1826,7 @@ impl Example {
 struct CreateListExamplesCommand;
 
 impl CreateListExamplesCommand {
+    #[optimize(size)]
     fn exec(ctx: &Command::Context) -> crate::Result<()> {
         fs::FileSystem::init(None)?;
         let filesystem = fs::FileSystem::get();

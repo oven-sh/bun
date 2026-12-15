@@ -232,6 +232,7 @@ impl PackageManagerCommand {
         subcommand
     }
 
+    #[optimize(size)]
     pub(crate) fn exec(ctx: Command::Context) -> crate::Result<()> {
         // "bun whoami" instead of "bun pm whoami"
         let is_direct_whoami = bun_core::argv()
@@ -863,6 +864,7 @@ impl PackageManagerCommand {
     }
 }
 
+#[optimize(size)]
 fn print_node_modules_folder_structure(
     directory: &NodeModulesFolder,
     directory_package_id: Option<PackageID>,

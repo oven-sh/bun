@@ -54,6 +54,7 @@ fn to_json_text(value: ast::Expr, source: &bun_ast::Source) -> Result<Vec<u8>, c
     Ok(printer.ctx.get_written().to_vec())
 }
 
+#[optimize(size)]
 pub(crate) fn view(
     manager: &mut PackageManager,
     spec_: &[u8],

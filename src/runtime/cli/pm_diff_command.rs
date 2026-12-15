@@ -72,6 +72,7 @@ struct Tree {
 
 /// `original_cwd` is the folder the user ran the command from; inside a workspace the manager has since `chdir`ed
 /// to its root, so relative paths and the no-argument form resolve against it.
+#[optimize(size)]
 pub(crate) fn exec(
     pm: &mut PackageManager,
     positionals: &[&[u8]],
@@ -505,6 +506,7 @@ impl Drop for Status {
     }
 }
 
+#[optimize(size)]
 fn materialize(
     pm: &mut PackageManager,
     spec: &Spec,
@@ -1875,6 +1877,7 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
     }
 }
 
+#[optimize(size)]
 fn print_diff(left: &Tree, right: &Tree, flags: DiffFlags, threads: Threads) {
     let style = Style::detect(flags);
     let mut changes: Vec<FileChange> = Vec::new();

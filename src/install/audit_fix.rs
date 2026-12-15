@@ -536,6 +536,7 @@ fn pin_for(
     }
 }
 
+#[optimize(size)]
 pub fn plan_fixes(manager: &mut PackageManager, advisories: &[Advisory]) -> crate::Result<FixPlan> {
     let latest = manager.options.do_.update_to_latest();
     let exact = manager.options.enable.exact_versions();
@@ -1018,6 +1019,7 @@ pub fn plan_fixes(manager: &mut PackageManager, advisories: &[Advisory]) -> crat
 }
 
 impl FixPlan {
+    #[optimize(size)]
     pub fn print_sections(&self) {
         if self.quiet {
             return;

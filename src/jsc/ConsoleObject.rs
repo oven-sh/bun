@@ -533,7 +533,7 @@ fn with_console_sink(
     (crate::virtual_machine::runtime_hooks().console_on_before_print)();
     let mut native = vm_console(global).writer_for(stream);
     let result = f(&mut native);
-    let _ = native.flush();
+    native.flush();
     result
 }
 
@@ -5699,7 +5699,7 @@ pub(crate) extern "C" fn Bun__ConsoleObject__takeHeapSnapshot(global_this: &JSGl
 pub(crate) extern "C" fn Bun__ConsoleObject__writeToStderr(text: &bun_core::String) {
     let _stream_lock = ConsoleStreamLock::acquire(Destination::Stderr);
     Output::flush();
-    let _ = Output::error_writer().write_all(text.to_utf8().slice());
+    Output::error_writer().write_all(text.to_utf8().slice());
 }
 
 #[unsafe(no_mangle)]

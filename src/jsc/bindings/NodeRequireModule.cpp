@@ -133,7 +133,7 @@ struct GraphWalk {
             asyncModules.append(jsString(vm, importer));
         bool hasRun = record->status() > Status::Evaluating;
 
-        for (auto& request : record->requestedModules()) {
+        for (auto& request : record->requestedModulesToLink()) {
             if (request.type() != ScriptFetchParameters::Type::JavaScript)
                 continue;
             auto message = [&](ASCIILiteral kind) {

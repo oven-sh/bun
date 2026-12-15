@@ -87,8 +87,14 @@ function throwAsyncModule(filename: string, requireStack: string[], asyncModules
     }
   }
   const error = $ERR_REQUIRE_ASYNC_MODULE(message);
-  Object.defineProperty(error, "code", { value: error.code, writable: true, enumerable: true, configurable: true });
-  const hidden = value => ({ value, writable: true, configurable: true });
+  Object.defineProperty(error, "code", {
+    __proto__: null,
+    value: error.code,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+  const hidden = value => ({ __proto__: null, value, writable: true, configurable: true });
   Object.defineProperty(error, "requireStack", hidden(requireStack));
   if (locations.length > 0) Object.defineProperty(error, "topLevelAwaitLocations", hidden(locations));
   throw error;

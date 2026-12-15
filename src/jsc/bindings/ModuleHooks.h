@@ -3,6 +3,7 @@
 #include "root.h"
 #include "InternalModuleRegistry.h"
 #include "ModuleLoader.h"
+#include <JavaScriptCore/AbstractModuleRecord.h>
 #include <JavaScriptCore/ScriptFetchParameters.h>
 
 // The native half of module.registerHooks() and module.register(). The other half is internal/modules/hooks.ts.
@@ -34,7 +35,7 @@ JSValue callExportOfInternalModule(JSC::JSGlobalObject*, InternalModuleRegistry:
 JSValue callExportForCommandLine(JSC::JSGlobalObject*, InternalModuleRegistry::Field, ASCIILiteral name, const JSC::ArgList&);
 
 // What `import source` binds.
-JSValue loadModuleSourceObject(Zig::GlobalObject*, JSString* key);
+JSObject* moduleLoaderModuleSource(JSGlobalObject*, JSModuleLoader*, const Identifier& key, AbstractModuleRecord*);
 // In the shape of what loadImportWithHooks() answers.
 JSValue wrapWasmModule(Zig::GlobalObject*, JSString* key, JSValue source = JSC::jsUndefined());
 void initializeImportMetaOfWasmWrapper(Zig::GlobalObject*, JSValue key, JSObject* importMeta, JSC::JSModuleRecord*);

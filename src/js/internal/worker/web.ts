@@ -75,13 +75,22 @@ function installGlobalScope({ url, type, name, source }: Script) {
         throw $ERR_ILLEGAL_CONSTRUCTOR();
       }
     };
-    Object.defineProperty(constructor, "name", { value: interfaceName });
+    Object.defineProperty(constructor, "name", { __proto__: null, value: interfaceName });
     if (parent) {
       Object.setPrototypeOf(constructor, parent);
       Object.setPrototypeOf(constructor.prototype, parent.prototype);
     }
-    Object.defineProperty(constructor.prototype, Symbol.toStringTag, { configurable: true, value: interfaceName });
-    Object.defineProperty(scope, interfaceName, { configurable: true, writable: true, value: constructor });
+    Object.defineProperty(constructor.prototype, Symbol.toStringTag, {
+      __proto__: null,
+      configurable: true,
+      value: interfaceName,
+    });
+    Object.defineProperty(scope, interfaceName, {
+      __proto__: null,
+      configurable: true,
+      writable: true,
+      value: constructor,
+    });
     return constructor;
   }
 
@@ -113,7 +122,14 @@ function installGlobalScope({ url, type, name, source }: Script) {
       scope,
       key,
       () => original,
-      value => Object.defineProperty(scope, key, { configurable: true, enumerable: true, writable: true, value }),
+      value =>
+        Object.defineProperty(scope, key, {
+          __proto__: null,
+          configurable: true,
+          enumerable: true,
+          writable: true,
+          value,
+        }),
     );
   }
 
@@ -212,7 +228,7 @@ function installGlobalScope({ url, type, name, source }: Script) {
   Object.setPrototypeOf(scope, Object.create(DedicatedWorkerGlobalScope.prototype));
   if (type === "classic" && source === undefined) {
     const value = require("node:module").createRequire(locationURL);
-    Object.defineProperty(scope, "require", { configurable: true, writable: true, value });
+    Object.defineProperty(scope, "require", { __proto__: null, configurable: true, writable: true, value });
   }
   process.argv.length = 1;
   // The thread lives until close() or terminate().

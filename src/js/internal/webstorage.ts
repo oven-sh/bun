@@ -268,7 +268,11 @@ class Storage {
 const ShownStorage = class Storage {};
 
 for (const name of ["length", "clear", "getItem", "key", "removeItem", "setItem"]) {
-  Object.defineProperty(Storage.prototype, name, { enumerable: true, configurable: name !== "length" });
+  Object.defineProperty(Storage.prototype, name, {
+    __proto__: null,
+    enumerable: true,
+    configurable: name !== "length",
+  });
 }
 
 // https://github.com/nodejs/node/blob/v26.12.1/lib/internal/inspector/webstorage.js

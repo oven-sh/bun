@@ -78,13 +78,21 @@ function enableDerivedOverrides(object) {
     const get = () => value;
     get.value = value;
     defineProperty(object, key, {
+      __proto__: null,
       get,
       set(newValue) {
         if (object === this) {
           throw new TypeError(`Cannot assign to read only property '${String(key)}' of object '${object}'`);
         }
         if (hasOwn(this, key)) this[key] = newValue;
-        else defineProperty(this, key, { value: newValue, writable: true, enumerable: true, configurable: true });
+        else
+          defineProperty(this, key, {
+            __proto__: null,
+            value: newValue,
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          });
       },
       enumerable: descriptor.enumerable,
       configurable: true,
@@ -148,7 +156,7 @@ for (const object of reached) {
   }
 }
 
-defineProperty(globalThis, "globalThis", { configurable: false, writable: false, value: globalThis });
+defineProperty(globalThis, "globalThis", { __proto__: null, configurable: false, writable: false, value: globalThis });
 
 process.emitWarning("Frozen intristics is an experimental feature and might change at any time", "ExperimentalWarning");
 

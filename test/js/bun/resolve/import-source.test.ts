@@ -6,9 +6,15 @@ import { bunEnv, bunExe, tempDir } from "harness";
 const wasm = Buffer.from("AGFzbQEAAAABBwFgAn9/AX8DAgEABwcBA2FkZAAACgkBBwAgACABags=", "base64");
 
 async function run(main: string, ...args: string[]) {
-  using dir = tempDir("import-source", { "main.js": main, "add.wasm": wasm, "dep.js": `export default "dep";` });
+  using dir = tempDir("import-source", {
+    "main.js": main,
+    "add.wasm": wasm,
+    "dep.js": `export default "dep";`,
+    "list.json": "[1]",
+    "wrapper.js": `import source mod from "./add.wasm" with { type: "wasm" }; export { mod };`,
+  });
   await using proc = Bun.spawn({
-    cmd: [bunExe(), ...args, "main.js"],
+    cmd: [bunExe(), ...args, "./main.js"],
     env: bunEnv,
     cwd: String(dir),
     stdout: "pipe",
@@ -23,9 +29,9 @@ describe.concurrent("import source", () => {
     const { stdout, exitCode } = await run(`
       import source mod from "./add.wasm";
       console.log(new WebAssembly.Instance(mod).exports.add(1, 2), mod === (await import.source("./add.wasm")));
-      console.log(Object.getPrototypeOf(WebAssembly.Module) === Function.prototype);
+      console.log(Object.getPrototypeOf(WebAssembly.Module).name);
     `);
-    expect(stdout).toBe("3 true\ntrue\n");
+    expect(stdout).toBe("3 true\nAbstractModuleSource\n");
     expect(exitCode).toBe(0);
   });
 
@@ -36,6 +42,48 @@ describe.concurrent("import source", () => {
       console.log(typeof mod, typeof path);
     `);
     expect(stdout).toBe("object string\n");
+    expect(exitCode).toBe(0);
+  });
+
+  test("require() of the same file gives what it gives without it", async () => {
+    const { stdout, exitCode } = await run(`
+      import source mod from "./add.wasm";
+      await import.source("./list.json").catch(() => {});
+      console.log(typeof mod, typeof require("./add.wasm"), Array.isArray(require("./list.json")));
+    `);
+    expect(stdout).toBe("object string true\n");
+    expect(exitCode).toBe(0);
+  });
+
+  test.each(["test", "test --isolate"])("a re-exported binding can be spied on and mocked in bun %s", async command => {
+    const { stderr, exitCode } = await run(
+      `
+      import { expect, mock, spyOn, test } from "bun:test";
+      import * as wrapper from "./wrapper.js";
+      test("binding", async () => {
+        const mod = await import.source("./add.wasm");
+        expect(wrapper.mod).toBe(mod);
+        const spy = spyOn(wrapper, "mod");
+        expect(wrapper.mod).not.toBe(mod);
+        spy.mockRestore();
+        expect(wrapper.mod).toBe(mod);
+        mock.module("./wrapper.js", () => ({ mod: Math }));
+        expect(wrapper.mod).toBe(Math);
+      });
+    `,
+      ...command.split(" "),
+    );
+    expect(stderr).toContain(" 1 pass");
+    expect(exitCode).toBe(0);
+  });
+
+  test.each(["Error", "TypeError"])("the %s of a failed load has its code in either phase", async type => {
+    const { stdout, exitCode } = await run(`
+      Bun.plugin({ setup: build => build.onLoad({ filter: /add\\.wasm$/ }, () => { throw Object.assign(new ${type}("no"), { code: "MINE" }); }) });
+      await Bun.write("first.js", 'import "./add.wasm";');
+      for (const importer of ["./first.js", "./wrapper.js"]) await import(importer).catch(error => console.log(error.code));
+    `);
+    expect(stdout).toBe("MINE\nMINE\n");
     expect(exitCode).toBe(0);
   });
 

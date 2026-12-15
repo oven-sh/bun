@@ -163,7 +163,7 @@ pub mod analyze_transpiled_module {
         /// (NodesAnalyzeModule's no-attribute default). JSC's `Text` (4) is never
         /// produced: with BUN_JSC_ADDITIONS `type: "text"` is host-defined like
         /// every other non-json/wasm type. Pinned by the static_asserts in
-        /// BunAnalyzeTranspiledModule.cpp.
+        /// BunAnalyzeTranspiledModule.cpp, where 7 is `sourcePhaseRequestType`.
         #[inline]
         pub fn to_script_fetch_parameters_type(self) -> u8 {
             match self {
@@ -176,8 +176,8 @@ pub mod analyze_transpiled_module {
         }
     }
 
-    /// `AbstractModuleRecord::ModulePhase` — only `Evaluation` and `Defer`
-    /// exist. Stored as a `u8` parallel to `requested_modules_keys` so the
+    /// `JSC::ModulePhase` without `Source`, which `FetchParameters`
+    /// has. Stored as a `u8` parallel to `requested_modules_keys` so the
     /// serialized format stays dense.
     #[repr(u8)]
     #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -6184,7 +6184,7 @@ pub(crate) mod __gated_printer {
 
                     // backwards compatibility: previously, we always stripped type
                     if self.dialect == Dialect::BunJs {
-                        if let Some(loader) = record.loader {
+                        if let Some(loader) = record.loader.filter(|_| !phase_source) {
                             use bun_ast::Loader;
                             match loader {
                                 Loader::Jsx => {

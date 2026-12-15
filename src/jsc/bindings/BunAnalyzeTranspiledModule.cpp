@@ -98,8 +98,13 @@ extern "C" JSModuleRecord* JSC_JSModuleRecord__create(JSGlobalObject* globalObje
     return result;
 }
 
+// What to_script_fetch_parameters_type() gives for `import source`. It is no ScriptFetchParameters::Type.
+static constexpr uint8_t sourcePhaseRequestType = 7;
+
 extern "C" void JSC_JSModuleRecord__addIndirectExport(JSModuleRecord* moduleRecord, const Identifier& exportName, const Identifier& importName, const Identifier& moduleName, uint8_t moduleRequestType)
 {
+    if (moduleRequestType == sourcePhaseRequestType) [[unlikely]]
+        return moduleRecord->addExportEntry(JSModuleRecord::ExportEntry::createSource(exportName, moduleName, ScriptFetchParameters::Type::JavaScript));
     moduleRecord->addExportEntry(JSModuleRecord::ExportEntry::createIndirect(exportName, importName, moduleName, static_cast<JSC::ScriptFetchParameters::Type>(moduleRequestType)));
 }
 extern "C" void JSC_JSModuleRecord__addLocalExport(JSModuleRecord* moduleRecord, const Identifier& exportName, const Identifier& localName)
@@ -114,9 +119,9 @@ extern "C" void JSC_JSModuleRecord__addStarExport(JSModuleRecord* moduleRecord, 
 {
     moduleRecord->addStarExportEntry(moduleName, static_cast<JSC::ScriptFetchParameters::Type>(moduleRequestType));
 }
-static inline AbstractModuleRecord::ModulePhase toModulePhase(bool phaseDefer)
+static inline ModulePhase toModulePhase(bool phaseDefer)
 {
-    return phaseDefer ? AbstractModuleRecord::ModulePhase::Defer : AbstractModuleRecord::ModulePhase::Evaluation;
+    return phaseDefer ? ModulePhase::Defer : ModulePhase::Evaluation;
 }
 
 extern "C" void JSC_JSModuleRecord__addRequestedModuleNullAttributesPtr(JSModuleRecord* moduleRecord, const Identifier& moduleName, bool phaseDefer)
@@ -141,7 +146,7 @@ extern "C" void JSC_JSModuleRecord__addRequestedModuleJSON(JSModuleRecord* modul
 }
 extern "C" void JSC_JSModuleRecord__addRequestedModuleSource(JSModuleRecord* moduleRecord, const Identifier& moduleName)
 {
-    moduleRecord->appendRequestedModule(moduleName, JSC::ScriptFetchParameters::create(JSC::ScriptFetchParameters::Type::Source), AbstractModuleRecord::ModulePhase::Evaluation);
+    moduleRecord->appendRequestedModule(moduleName, nullptr, ModulePhase::Source);
 }
 extern "C" void JSC_JSModuleRecord__addRequestedModuleHostDefined(JSModuleRecord* moduleRecord, const Identifier& moduleName, const Identifier& hostDefinedImportType, bool phaseDefer)
 {
@@ -154,10 +159,23 @@ static_assert(static_cast<uint8_t>(JSC::ScriptFetchParameters::Type::WebAssembly
 static_assert(static_cast<uint8_t>(JSC::ScriptFetchParameters::Type::JSON) == 3, "ScriptFetchParameters::Type tag drift vs to_script_fetch_parameters_type()");
 static_assert(static_cast<uint8_t>(JSC::ScriptFetchParameters::Type::Text) == 4, "ScriptFetchParameters::Type tag drift vs to_script_fetch_parameters_type()");
 static_assert(static_cast<uint8_t>(JSC::ScriptFetchParameters::Type::HostDefined) == 5, "ScriptFetchParameters::Type tag drift vs to_script_fetch_parameters_type()");
-static_assert(static_cast<uint8_t>(JSC::ScriptFetchParameters::Type::Source) == 7, "ScriptFetchParameters::Type tag drift vs to_script_fetch_parameters_type()");
+
+static void addSourceImportEntry(JSModuleRecord* moduleRecord, const Identifier& localName, const Identifier& moduleName)
+{
+    moduleRecord->addImportEntry(JSModuleRecord::ImportEntry {
+        .type = JSModuleRecord::ImportEntryType::Source,
+        .phase = ModulePhase::Source,
+        .moduleRequestType = ScriptFetchParameters::Type::JavaScript,
+        .moduleRequest = moduleName,
+        .importName = moduleRecord->vm().propertyNames->starSourcePrivateName,
+        .localName = localName,
+    });
+}
 
 extern "C" void JSC_JSModuleRecord__addImportEntrySingle(JSModuleRecord* moduleRecord, const Identifier& importName, const Identifier& localName, const Identifier& moduleName, uint8_t moduleRequestType)
 {
+    if (moduleRequestType == sourcePhaseRequestType) [[unlikely]]
+        return addSourceImportEntry(moduleRecord, localName, moduleName);
     moduleRecord->addImportEntry(JSModuleRecord::ImportEntry {
         .type = JSModuleRecord::ImportEntryType::Single,
         .moduleRequestType = static_cast<JSC::ScriptFetchParameters::Type>(moduleRequestType),
@@ -168,6 +186,8 @@ extern "C" void JSC_JSModuleRecord__addImportEntrySingle(JSModuleRecord* moduleR
 }
 extern "C" void JSC_JSModuleRecord__addImportEntrySingleTypeScript(JSModuleRecord* moduleRecord, const Identifier& importName, const Identifier& localName, const Identifier& moduleName, uint8_t moduleRequestType)
 {
+    if (moduleRequestType == sourcePhaseRequestType) [[unlikely]]
+        return addSourceImportEntry(moduleRecord, localName, moduleName);
     moduleRecord->addImportEntry(JSModuleRecord::ImportEntry {
         .type = JSModuleRecord::ImportEntryType::SingleTypeScript,
         .moduleRequestType = static_cast<JSC::ScriptFetchParameters::Type>(moduleRequestType),
@@ -190,7 +210,7 @@ extern "C" void JSC_JSModuleRecord__addImportEntryNamespaceDefer(JSModuleRecord*
 {
     moduleRecord->addImportEntry(JSModuleRecord::ImportEntry {
         .type = JSModuleRecord::ImportEntryType::Namespace,
-        .phase = AbstractModuleRecord::ModulePhase::Defer,
+        .phase = ModulePhase::Defer,
         .moduleRequestType = static_cast<JSC::ScriptFetchParameters::Type>(moduleRequestType),
         .moduleRequest = moduleName,
         .importName = moduleRecord->vm().propertyNames->starNamespacePrivateName,
@@ -311,7 +331,7 @@ String dumpRecordInfo(JSModuleRecord* moduleRecord)
                 line.print("      module(", request.m_specifier, ")");
             else
                 line.print("      module(", request.m_specifier, "),attributes(", (uint8_t)request.m_attributes->type(), ", ", request.m_attributes->hostDefinedImportType(), ")");
-            if (request.m_phase == AbstractModuleRecord::ModulePhase::Defer)
+            if (request.m_phase == ModulePhase::Defer)
                 line.print(",phase(defer)");
             line.print("\n");
             sortedDeps.append(line.toString());
@@ -330,7 +350,7 @@ String dumpRecordInfo(JSModuleRecord* moduleRecord)
             WTF::StringPrintStream line;
             auto& importEntry = pair.value;
             line.print("      import(", importEntry.importName, "), local(", importEntry.localName, "), module(", importEntry.moduleRequest, "), type(", (uint8_t)importEntry.moduleRequestType, ")");
-            if (importEntry.phase == AbstractModuleRecord::ModulePhase::Defer)
+            if (importEntry.phase == ModulePhase::Defer)
                 line.print(", phase(defer)");
             line.print("\n");
             sortedImports.append(line.toString());
@@ -358,6 +378,10 @@ String dumpRecordInfo(JSModuleRecord* moduleRecord)
 
         case AbstractModuleRecord::ExportEntry::Type::Namespace:
             line.print("      [Namespace] ", "export(", exportEntry.exportName, "), module(", exportEntry.moduleName, "), type(", (uint8_t)exportEntry.moduleRequestType, ")\n");
+            break;
+
+        case AbstractModuleRecord::ExportEntry::Type::Source:
+            line.print("      [Source] ", "export(", exportEntry.exportName, "), module(", exportEntry.moduleName, "), type(", (uint8_t)exportEntry.moduleRequestType, ")\n");
             break;
         }
         sortedEntries.append(line.toString());

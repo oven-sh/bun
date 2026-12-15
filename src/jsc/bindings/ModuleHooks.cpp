@@ -144,11 +144,17 @@ JSValue createEvaluateSourceBinding(Zig::GlobalObject* globalObject)
     return binding;
 }
 
-JSValue loadModuleSourceObject(Zig::GlobalObject* globalObject, JSString* key)
+JSObject* moduleLoaderModuleSource(JSGlobalObject* globalObject, JSModuleLoader*, const Identifier& key, AbstractModuleRecord* record)
 {
+    VM& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
     MarkedArgumentBuffer args;
-    args.append(key);
-    return callExportOfInternalModule(globalObject, InternalModuleRegistry::InternalModulesEsmSourcePhase, "loadModuleSourceObject"_s, args);
+    args.append(jsString(vm, StringView(key.impl()).toString()));
+    // A mock has live exports.
+    args.append(jsBoolean(record && !record->hasLiveExports()));
+    JSValue source = callExportOfInternalModule(static_cast<Zig::GlobalObject*>(globalObject), InternalModuleRegistry::InternalModulesEsmSourcePhase, "loadModuleSourceObject"_s, args);
+    RETURN_IF_EXCEPTION(scope, nullptr);
+    return source.getObject();
 }
 
 static bool mayBeWasm(StringView key)

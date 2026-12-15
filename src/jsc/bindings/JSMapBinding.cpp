@@ -72,7 +72,8 @@ template<typename Collection>
 static EncodedJSValue tryCopy(JSGlobalObject* globalObject, Collection* source, Structure* structure)
 {
 #if ENABLE(AOT)
-    if (!source->hasCompactStorage())
+    // Another thread could store an object between the test and the copy.
+    if (threadsEnabled() || !source->hasCompactStorage())
         return {};
     VM& vm = globalObject->vm();
     for (auto entry = AOT::CompactStorage::transitAndNext(vm, source->storage(), 0); entry.storage; entry = AOT::CompactStorage::transitAndNext(vm, entry.storage, entry.entry + 1)) {

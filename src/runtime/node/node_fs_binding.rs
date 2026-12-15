@@ -114,6 +114,9 @@ fn dispatch_with_threads(
         js_threads::blocking(|| dispatch_here(vm, dispatch))
     };
     let Err(err) = result else { return Ok(()) };
+    if Bun__AOT__tryThrowWithoutError(global) {
+        return Err(JsError::Thrown);
+    }
     let err = match &opened {
         Some((_, PathOrFileDescriptor::Path(path))) => err.with_path(path.slice()),
         _ => err,

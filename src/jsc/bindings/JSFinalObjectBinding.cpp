@@ -197,6 +197,9 @@ extern "C" void JSC__Structure__rememberForRequestHeaders(JSGlobalObject* global
         for (auto& entry : known.entries)
             entry.structure = nullptr;
         known.ofObjectPrototype = structureOfPrototype;
+        // Another thread may have added one of the names since the caller looked for it.
+        if (threadsEnabled()) [[unlikely]]
+            return;
     }
     known.entries[known.next++ % known.entries.size()] = { Vector<uint8_t>(names.span()), structureOfObject };
 }

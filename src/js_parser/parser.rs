@@ -1848,10 +1848,7 @@ impl ReactRefresh {
 
     /// https://github.com/facebook/react/blob/d1afcb43fd506297109c32ff462f6f659f9110ae/packages/react-refresh/src/ReactFreshBabelPlugin.js#L42
     pub(crate) fn is_componentish_name(id: &[u8]) -> bool {
-        if id.is_empty() {
-            return false;
-        }
-        id[0].is_ascii_uppercase()
+        id.first().is_some_and(u8::is_ascii_uppercase)
     }
 
     /// https://github.com/facebook/react/blob/d1afcb43fd506297109c32ff462f6f659f9110ae/packages/react-refresh/src/ReactFreshBabelPlugin.js#L408

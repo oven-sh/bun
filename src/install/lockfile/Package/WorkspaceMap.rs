@@ -211,7 +211,7 @@ fn process_workspace_name(
         );
         let json = &workspace_json.root;
         let declares_dependencies = DependencyGroup::FOUR.iter().any(|group| {
-            json.get(group.prop)
+            json.get(group.prop())
                 .is_some_and(|deps| deps.property_count() > 0)
         });
         // Overlapping patterns match the same directory more than once.

@@ -23,8 +23,8 @@ use bun_core::StackCheck;
 use super::helpers;
 use super::html_renderer::HtmlRenderer;
 use super::types::{
-    Align, BlockType, Container, ContainerEnds, Extensions, Flags, OFF, Renderer, Strikethrough,
-    TABLE_MAXCOLCOUNT, VerbatimLine,
+    Align, BlockType, Container, ContainerEnds, Extensions, Flags, HtmlBlockType, OFF, Renderer,
+    Strikethrough, TABLE_MAXCOLCOUNT, VerbatimLine,
 };
 use crate::RenderOptions;
 
@@ -99,7 +99,7 @@ pub(crate) struct Parser<'a> {
     pub(crate) current_block_first_line: usize,
 
     // HTML block tracking
-    pub(crate) html_block_type: u8,
+    pub(crate) html_block_type: Option<HtmlBlockType>,
     // Fenced code block indent
     pub(crate) fence_indent: u32,
 
@@ -185,7 +185,7 @@ impl core::fmt::Display for ParserError {
 impl core::error::Error for ParserError {}
 
 /// The longest `OFF`-typed fixed lookahead the parser performs from an
-/// in-bounds offset: the `<![CDATA[` probe in `is_html_block_start_condition`
+/// in-bounds offset: the `<![CDATA[` probe in `match_html_block_start`
 /// checks `off + MAX_LOOKAHEAD <= size`.
 pub(crate) const MAX_LOOKAHEAD: OFF = 1 + crate::line_analysis::CDATA_OPEN.len() as OFF;
 
@@ -292,7 +292,7 @@ impl<'a> Parser<'a> {
             container_ends: VecDeque::new(),
             current_block: None,
             current_block_first_line: 0,
-            html_block_type: 0,
+            html_block_type: None,
             fence_indent: 0,
             table_alignments: [Align::Default; TABLE_MAXCOLCOUNT as usize],
             ref_defs: Vec::new(),
@@ -413,7 +413,7 @@ impl<'a> Parser<'a> {
     // line_analysis.rs — impl Parser:
     //   match_setext_underline, is_hr_line, match_atx_header_line,
     //   match_opening_code_fence, is_closing_code_fence,
-    //   is_html_block_start_condition, is_html_block_end_condition,
+    //   match_html_block_start, is_html_block_end_condition,
     //   html_tag_name, is_block_level_html_tag, is_complete_html_tag,
     //   match_table_underline, count_table_row_columns, match_container_mark
     //

@@ -563,7 +563,7 @@ impl Request {
 
         if let Some(req) = AnyRequestContext::get_request(&self.request_context) {
             let req_url = Self::request_target_path(req.url());
-            if !req_url.is_empty() && req_url[0] == b'/' {
+            if req_url.first() == Some(&b'/') {
                 if let Some(host) = req
                     .header(b"host")
                     .filter(|host| Self::is_valid_host_header(host))
@@ -649,7 +649,7 @@ impl Request {
 
         if let Some(req) = AnyRequestContext::get_request(&self.request_context) {
             let req_url = Self::request_target_path(req.url());
-            if !req_url.is_empty() && req_url[0] == b'/' {
+            if req_url.first() == Some(&b'/') {
                 if let Some(host) = req
                     .header(b"host")
                     .filter(|host| Self::is_valid_host_header(host))

@@ -766,12 +766,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // Is this a binding pattern?
         if p.will_need_binding_pattern() {
             // noop
-        } else if errors.is_none() {
+        } else if let Some(errors) = errors {
+            // In this case, we can't distinguish between the two yet
+            self_errors.merge_into(errors);
+        } else {
             // Is this an expression?
             p.log_expr_errors(&mut self_errors);
-        } else {
-            // In this case, we can't distinguish between the two yet
-            self_errors.merge_into(errors.unwrap());
         }
         let items_list = ExprNodeList::from_arena_slice(&items);
         Ok(p.new_expr(
@@ -852,12 +852,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         if p.will_need_binding_pattern() {
             // Is this a binding pattern?
-        } else if errors.is_none() {
+        } else if let Some(errors) = errors {
+            // In this case, we can't distinguish between the two yet
+            self_errors.merge_into(errors);
+        } else {
             // Is this an expression?
             p.log_expr_errors(&mut self_errors);
-        } else {
-            // In this case, we can't distinguish between the two yet
-            self_errors.merge_into(errors.unwrap());
         }
 
         // BumpVec → Vec via arena slice; see pfx_t_open_bracket.

@@ -99,16 +99,15 @@ impl PercentEncoding {
                 && path[i + 1].is_ascii_hexdigit()
                 && path[i + 2].is_ascii_hexdigit()
             {
-                if ret.is_none() {
+                let buf = ret.get_or_insert_with(|| {
                     let mut buf = vec![0u8; path.len()];
                     buf[..i].copy_from_slice(&path[0..i]);
-                    ret = Some(buf);
                     ret_index = i;
-                }
+                    buf
+                });
 
                 // charToDigit can't fail because the chars are validated earlier
-                ret.as_mut().unwrap()[ret_index] =
-                    bun_core::fmt::hex_pair_value(path[i + 1], path[i + 2]).unwrap();
+                buf[ret_index] = bun_core::fmt::hex_pair_value(path[i + 1], path[i + 2]).unwrap();
                 ret_index += 1;
                 i += 2;
             } else if path[i] != b'/' && !Self::is_pchar(&path[i..]) && strict {

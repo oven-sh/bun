@@ -341,7 +341,7 @@ impl colon_list_type::ColonListValue for &'static [u8] {
 
 #[cold]
 fn invalid_target(diag: &mut bun_clap::Diagnostic, _target: &[u8]) -> ! {
-    let _ = diag.report(Output::error_writer(), bun_clap::Error::InvalidArgument);
+    diag.report(Output::error_writer(), bun_clap::Error::InvalidArgument);
     Global::exit(1);
 }
 
@@ -404,7 +404,7 @@ pub(crate) mod help_command {
     }
 
     #[cold]
-    pub(crate) fn exec() -> crate::Result<()> {
+    pub(crate) fn exec() {
         exec_with_reason(Reason::Explicit)
     }
 
@@ -500,7 +500,7 @@ pub(crate) mod help_command {
     #[inline(never)]
     pub(crate) fn print_with_reason(reason: Reason, show_all_flags: bool) {
         let mut rand = bun_core::rand::DefaultPrng::init(
-            u64::try_from(bun_core::time::milli_timestamp().max(0)).expect("int cast"),
+            bun_core::time::milli_timestamp().max(0).unsigned_abs(),
         );
         // xoshiro256++ next_u64() % len is close
         // enough for filler-word selection (no rejection sampling needed here).
@@ -571,13 +571,13 @@ pub(crate) mod reserved_command {
     use super::*;
 
     #[cold]
-    pub(crate) fn exec() -> crate::Result<()> {
+    pub(crate) fn exec() {
         let mut command_name: &[u8] = b"";
         for (i, arg) in bun::argv().iter().enumerate() {
             if i == 0 {
                 continue;
             }
-            if arg.len() > 1 && arg[0] == b'-' {
+            if matches!(arg, [b'-', _, ..]) {
                 continue;
             }
             command_name = arg;
@@ -724,7 +724,7 @@ pub(crate) mod command {
         };
         while !first_arg_name.is_empty()
             && first_arg_name[0] == b'-'
-            && !(first_arg_name.len() > 1 && first_arg_name[1] == b'e')
+            && first_arg_name.get(1) != Some(&b'e')
         {
             // `--interactive` stays on AutoCommand: Arguments.rs parses it and the no-target check
             // routes to RunCommand::exec_node_repl. An early ReplCommand return here would bypass
@@ -1056,7 +1056,8 @@ pub(crate) mod command {
                 };
                 if empty_eval {
                     Output::flush();
-                    return HelpCommand::exec();
+                    HelpCommand::exec();
+                    return Ok(());
                 }
 
                 // `bun <path>` / `bun .` — the dominant run shape. argv[1] is
@@ -1097,8 +1098,14 @@ pub(crate) mod command {
             Tag::AutoCommand | Tag::RunCommand => {
                 call_removable!(Tools, Abort, exec_auto_or_run, tag, uninit)
             }
-            Tag::HelpCommand => HelpCommand::exec(),
-            Tag::ReservedCommand => ReservedCommand::exec(),
+            Tag::HelpCommand => {
+                HelpCommand::exec();
+                Ok(())
+            }
+            Tag::ReservedCommand => {
+                ReservedCommand::exec();
+                Ok(())
+            }
             Tag::DiscordCommand => {
                 call_removable!(Tools, Abort, super::discord_command::DiscordCommand::exec)
             }
@@ -1344,7 +1351,8 @@ pub(crate) mod command {
 
         if tag == Tag::AutoCommand {
             Output::flush();
-            return HelpCommand::exec();
+            HelpCommand::exec();
+            return Ok(());
         }
         Ok(())
     }
@@ -1624,30 +1632,30 @@ pub(crate) mod command {
                 ctx,
                 Some(DEFAULT_COMPLETIONS_LIST),
                 REJECT_LIST,
-            )?;
+            );
         } else if filter[0] == b"s" {
-            completions = RunCommand::completions::<{ Filter::Script }>(ctx, None, REJECT_LIST)?;
+            completions = RunCommand::completions::<{ Filter::Script }>(ctx, None, REJECT_LIST);
         } else if filter[0] == b"i" {
             completions = RunCommand::completions::<{ Filter::ScriptExclude }>(
                 ctx,
                 Some(DEFAULT_COMPLETIONS_LIST),
                 REJECT_LIST,
-            )?;
+            );
         } else if filter[0] == b"b" {
-            completions = RunCommand::completions::<{ Filter::Bin }>(ctx, None, REJECT_LIST)?;
+            completions = RunCommand::completions::<{ Filter::Bin }>(ctx, None, REJECT_LIST);
         } else if filter[0] == b"r" {
-            completions = RunCommand::completions::<{ Filter::All }>(ctx, None, REJECT_LIST)?;
+            completions = RunCommand::completions::<{ Filter::All }>(ctx, None, REJECT_LIST);
         } else if filter[0] == b"g" {
             completions =
-                RunCommand::completions::<{ Filter::AllPlusBunJs }>(ctx, None, REJECT_LIST)?;
+                RunCommand::completions::<{ Filter::AllPlusBunJs }>(ctx, None, REJECT_LIST);
         } else if filter[0] == b"j" {
-            completions = RunCommand::completions::<{ Filter::BunJs }>(ctx, None, REJECT_LIST)?;
+            completions = RunCommand::completions::<{ Filter::BunJs }>(ctx, None, REJECT_LIST);
         } else if filter[0] == b"z" {
             completions = RunCommand::completions::<{ Filter::ScriptAndDescriptions }>(
                 ctx,
                 None,
                 REJECT_LIST,
-            )?;
+            );
         } else if filter[0] == b"a" {
             use add_completions::FirstLetter;
             'outer: {
@@ -1825,7 +1833,7 @@ To create a project with the official Next.js scaffolding tool, run
             // `ZBox` in a `OnceLock` so the `&'static ZStr` borrow is sound
             // without leaking (PORTING.md §Forbidden patterns).
             static CREATE_PREFIX: std::sync::OnceLock<bun_core::ZBox> = std::sync::OnceLock::new();
-            let prefixed = BunxCommand::add_create_prefix(template_name)?;
+            let prefixed = BunxCommand::add_create_prefix(template_name);
             bunx_args.push(CREATE_PREFIX.get_or_init(|| prefixed).as_zstr());
             for src in &args[template_name_start..] {
                 bunx_args.push(*src);
@@ -1859,9 +1867,8 @@ To create a project with the official Next.js scaffolding tool, run
                         Global::crash();
                     }
                 };
-                return super::package_manager_command::PackageManagerCommand::print_hash(
-                    log, &file,
-                );
+                super::package_manager_command::PackageManagerCommand::print_hash(log, &file);
+                return Ok(());
             }
         }
 
@@ -2359,7 +2366,7 @@ pub(crate) use command as Command;
 pub(crate) fn print_version_and_exit() -> ! {
     // One `write_all` (the `\n` is baked into the constant) → one syscall.
     let w = Output::writer();
-    let _ = w.write_all(Global::package_json_version_nl.as_bytes());
+    w.write_all(Global::package_json_version_nl.as_bytes());
     Output::flush();
     Global::exit(0);
 }
@@ -2367,8 +2374,8 @@ pub(crate) fn print_version_and_exit() -> ! {
 #[cold]
 pub(crate) fn print_revision_and_exit() -> ! {
     let w = Output::writer();
-    let _ = w.write_all(Global::package_json_version_with_revision.as_bytes());
-    let _ = w.write_all(b"\n");
+    w.write_all(Global::package_json_version_with_revision.as_bytes());
+    w.write_all(b"\n");
     Output::flush();
     Global::exit(0);
 }

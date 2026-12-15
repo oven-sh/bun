@@ -160,7 +160,9 @@ impl<'a> Emitter<'a, '_> {
         callee.kind == K::Dot
             && !call.has(flag::CHAIN)
             && match object.kind {
-                K::Meta => object.end - object.start == 11 && self.is_name(callee.b, b"resolve"),
+                K::Meta => {
+                    self.text_of(callee.a) == b"import.meta" && self.is_name(callee.b, b"resolve")
+                }
                 K::Ident => is_require(object) && self.is_name(callee.b, b"resolve"),
                 K::Dot => {
                     is_require(self.node(object.a))

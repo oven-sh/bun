@@ -176,7 +176,7 @@ fn writes_root(cx: &LateContext<'_>, e: &Expr<'_>, root: HirId) -> bool {
     }
 }
 
-fn has_range_pat(pat: &Pat<'_>) -> bool {
+pub(crate) fn has_range_pat(pat: &Pat<'_>) -> bool {
     let mut found = false;
     pat.walk_always(|p| found |= matches!(p.kind, PatKind::Range(..)));
     found

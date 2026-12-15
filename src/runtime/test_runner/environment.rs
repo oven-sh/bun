@@ -187,8 +187,8 @@ impl Environment {
                 Err(err) => return rejected(vm, err).map(Some),
             };
             vm.set_main(Some(path));
-            let _ = vm.ensure_debugger(true);
-            let hooks = runtime_hooks().expect("RuntimeHooks not installed");
+            vm.ensure_debugger(true);
+            let hooks = runtime_hooks();
             let load = (hooks.load_preloads)(vm, bun_jsc::virtual_machine::AfterPreloads::Nothing)?;
             let load = vm.wait_for_test_runner_load(path).unwrap_or(load);
             if let Some(project) = project {

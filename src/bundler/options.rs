@@ -142,12 +142,12 @@ pub(crate) fn init_external_modules(
     match target {
         Target::Node => {
             // TODO: fix this stupid copy
-            let _ = result
+            result
                 .node_modules
                 .map
                 .ensure_total_capacity(NODE_BUILTIN_PATTERNS.len());
             for pattern in NODE_BUILTIN_PATTERNS {
-                result.node_modules.insert(pattern).expect("unreachable");
+                result.node_modules.insert(pattern);
             }
         }
         Target::Bun => {}
@@ -182,7 +182,7 @@ pub(crate) fn init_external_modules(
                 suffix: Box::from(&external[i + 1..]),
             });
         } else if bun_paths::is_package_path(external) {
-            result.node_modules.insert(external).expect("unreachable");
+            result.node_modules.insert(external);
         } else {
             // On POSIX `import` reads `\` as `/`, and `require()` does not.
             let mut imported = path.to_vec();
@@ -191,7 +191,7 @@ pub(crate) fn init_external_modules(
             strings::replace_char_in_place(&mut imported[start..], b'\\', bun_paths::SEP);
             for spelling in [path, &imported] {
                 let normalized = bun_resolver::resolve_keeping_sep(&[cwd, spelling]);
-                result.abs_paths.insert(&normalized).expect("unreachable");
+                result.abs_paths.insert(&normalized);
             }
         }
     }
@@ -321,19 +321,17 @@ impl TargetExt for Target {
         ];
 
         if self == Target::Node {
-            exts.ensure_total_capacity(OUT_EXTENSIONS_LIST.len() * 2)
-                .expect("OOM");
+            exts.ensure_total_capacity(OUT_EXTENSIONS_LIST.len() * 2);
             for &ext in OUT_EXTENSIONS_LIST {
-                exts.put_static_key(ext, b".mjs").expect("OOM");
+                exts.put_static_key(ext, b".mjs");
             }
         } else {
-            exts.ensure_total_capacity(OUT_EXTENSIONS_LIST.len() + 1)
-                .expect("OOM");
-            exts.put_static_key(b".mjs", b".js").expect("OOM");
+            exts.ensure_total_capacity(OUT_EXTENSIONS_LIST.len() + 1);
+            exts.put_static_key(b".mjs", b".js");
         }
 
         for &ext in OUT_EXTENSIONS_LIST {
-            exts.put_static_key(ext, b".js").expect("OOM");
+            exts.put_static_key(ext, b".js");
         }
 
         exts
@@ -667,11 +665,7 @@ pub struct ESMConditions {
 }
 
 impl ESMConditions {
-    pub fn init(
-        defaults: &[&[u8]],
-        allow_addons: bool,
-        conditions: &[&[u8]],
-    ) -> Result<ESMConditions, bun_alloc::AllocError> {
+    pub fn init(defaults: &[&[u8]], allow_addons: bool, conditions: &[&[u8]]) -> ESMConditions {
         let mut default_condition_amp = ConditionsMap::default();
 
         let mut import_condition_map = ConditionsMap::default();
@@ -722,15 +716,15 @@ impl ESMConditions {
         require_condition_map.insert(b"default".as_slice(), ());
         style_condition_map.insert(b"default".as_slice(), ());
 
-        Ok(ESMConditions {
+        ESMConditions {
             default: default_condition_amp,
             import: import_condition_map,
             require: require_condition_map,
             style: style_condition_map,
-        })
+        }
     }
 
-    pub fn append_slice(&mut self, conditions: &[&[u8]]) -> Result<(), bun_alloc::AllocError> {
+    pub fn append_slice(&mut self, conditions: &[&[u8]]) {
         self.default.reserve(conditions.len());
         self.import.reserve(conditions.len());
         self.require.reserve(conditions.len());
@@ -742,7 +736,6 @@ impl ESMConditions {
             self.require.insert(*condition, ());
             self.style.insert(*condition, ());
         }
-        Ok(())
     }
 }
 
@@ -820,7 +813,7 @@ pub(crate) fn defines_from_transform_options(
             behavior,
             &framework.prefix,
             bump,
-        )?;
+        );
         for key in input_keys {
             environment_defines.swap_remove(key);
         }
@@ -857,8 +850,8 @@ pub(crate) fn defines_from_transform_options(
             Box::from(b"\"development\"".as_slice())
         };
 
-        user_defines.get_or_put_value(b"process.env.NODE_ENV", quoted_node_env.clone())?;
-        user_defines.get_or_put_value(b"process.env.BUN_ENV", quoted_node_env)?;
+        user_defines.get_or_put_value(b"process.env.NODE_ENV", quoted_node_env.clone());
+        user_defines.get_or_put_value(b"process.env.BUN_ENV", quoted_node_env);
 
         // Automatically set `process.browser` to `true` for browsers and false for node+js
         // This enables some extra dead code elimination
@@ -866,7 +859,7 @@ pub(crate) fn defines_from_transform_options(
             user_defines.get_or_put_value(
                 default_user_defines::process_browser_define::KEY,
                 Box::from(value.as_bytes()),
-            )?;
+            );
         }
     }
 
@@ -880,7 +873,7 @@ pub(crate) fn defines_from_transform_options(
                     value: defines::DefineValue::EUndefined(Default::default()),
                     ..Default::default()
                 }),
-            )?;
+            );
         }
     }
 
@@ -973,7 +966,7 @@ impl Default for ResolveFileExtensionsGroup {
 pub fn loaders_from_transform_options(
     loaders: Option<&api::LoaderMap>,
     target: Target,
-) -> Result<StringArrayHashMap<Loader>, bun_alloc::AllocError> {
+) -> StringArrayHashMap<Loader> {
     // Borrow the caller's `LoaderMap` (a `Vec<u8>` + `Vec<Box<[u8]>>`); this fn
     // only reads from it, so there's no need to clone it on every call.
     let empty = api::LoaderMap::default();
@@ -1028,7 +1021,7 @@ pub fn loaders_from_transform_options(
         }
     }
 
-    Ok(loaders)
+    loaders
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1284,14 +1277,6 @@ pub struct BundleOptions<'a> {
 
     pub global_cache: GlobalCache,
     pub install_preference: OfflineMode,
-    /// Stored as a raw
-    /// `NonNull` (not `Option<&'a _>`) because every CLI caller borrows the
-    /// process-lifetime `ctx.install: Box<BunInstall>` whose lifetime is
-    /// unrelated to `'a`; a typed reference forced an `unsafe { &*(p as *const _) }`
-    /// lifetime-extension cast at every call site (PORTING.md §Forbidden).
-    /// The sole consumer (`PackageManager::init_with_runtime` via the resolver's
-    /// `BundleOptions.install`) only reads through it.
-    pub install: Option<core::ptr::NonNull<api::BunInstall>>,
 
     pub inlining: bool,
     pub inline_entrypoint_import_meta_main: bool,
@@ -1356,9 +1341,7 @@ pub struct BundleOptions<'a> {
     pub metafile_markdown_path: Box<[u8]>,
 
     /// Set when bake.DevServer is bundling.
-    // SAFETY: erased bun_runtime::bake::DevServer (T6). bundler never dereferences fields
-    // directly — all access goes through crate::dispatch::DevServerVTable.
-    pub dev_server: *const (),
+    pub has_dev_server: bool,
     /// Set when Bake is bundling. Affects module resolution.
     pub framework: Option<std::sync::Arc<crate::bake_types::Framework>>,
 
@@ -1403,7 +1386,7 @@ pub use bun_options_types::ForceNodeEnv;
 fn clone_macro_remap(src: &MacroRemap) -> MacroRemap {
     let mut out = MacroRemap::default();
     for (k, v) in src.iter() {
-        bun_core::handle_oom(out.put(k, bun_core::handle_oom(v.clone())));
+        out.put(k, bun_core::handle_oom(v.clone()));
     }
     out
 }
@@ -1526,7 +1509,6 @@ impl<'a> BundleOptions<'a> {
             disable_transpilation: self.disable_transpilation,
             global_cache: self.global_cache,
             install_preference: self.install_preference,
-            install: self.install,
             inlining: self.inlining,
             inline_entrypoint_import_meta_main: self.inline_entrypoint_import_meta_main,
             minify_whitespace: self.minify_whitespace,
@@ -1558,7 +1540,7 @@ impl<'a> BundleOptions<'a> {
             metafile: self.metafile,
             metafile_json_path: self.metafile_json_path.clone(),
             metafile_markdown_path: self.metafile_markdown_path.clone(),
-            dev_server: self.dev_server,
+            has_dev_server: self.has_dev_server,
             framework: self.framework.clone(),
             serve_plugins: self.serve_plugins.clone(),
             bunfig_path: self.bunfig_path.clone(),
@@ -1568,14 +1550,6 @@ impl<'a> BundleOptions<'a> {
             ignore_module_resolution_errors: self.ignore_module_resolution_errors,
             optimize_imports: self.optimize_imports,
         }
-    }
-
-    /// Whether `bake.DevServer` is driving this bundle. The stored pointer is
-    /// erased (`*const ()` — runtime type lives behind `dispatch::DevServerVTable`),
-    /// so no `&T` accessor is possible; bundler code only ever tests presence.
-    #[inline]
-    pub(crate) fn has_dev_server(&self) -> bool {
-        !self.dev_server.is_null()
     }
 
     pub(crate) const DEFAULT_UNWRAP_COMMONJS_PACKAGES: &'static [&'static [u8]] = &[
@@ -1658,7 +1632,7 @@ impl<'a> BundleOptions<'a> {
     pub(crate) fn from_api(
         log: &bun_ast::Log,
         transform: api::TransformOptions,
-    ) -> Result<BundleOptions<'a>, crate::Error> {
+    ) -> BundleOptions<'a> {
         use core::sync::atomic::Ordering;
 
         // Keep `transform` behind an `Arc` so stashing it in `transform_options`
@@ -1668,7 +1642,7 @@ impl<'a> BundleOptions<'a> {
         let transform = std::sync::Arc::new(transform);
 
         let target = <Target as bun_options_types::TargetExt>::from_api(transform.target);
-        let loaders = loaders_from_transform_options(transform.loaders.as_ref(), target)?;
+        let loaders = loaders_from_transform_options(transform.loaders.as_ref(), target);
         let bundler_feature_flags = Runtime::Features::init_bundler_feature_flags(
             &transform
                 .feature_flags
@@ -1759,7 +1733,6 @@ impl<'a> BundleOptions<'a> {
             disable_transpilation: false,
             global_cache: GlobalCache::disable,
             install_preference: OfflineMode::Online,
-            install: None,
             inlining: false,
             inline_entrypoint_import_meta_main: false,
             minify_whitespace: false,
@@ -1785,7 +1758,7 @@ impl<'a> BundleOptions<'a> {
             metafile: false,
             metafile_json_path: Box::default(),
             metafile_markdown_path: Box::default(),
-            dev_server: core::ptr::null(),
+            has_dev_server: false,
             framework: None,
             serve_plugins: None,
             bunfig_path: Box::default(),
@@ -1852,7 +1825,7 @@ impl<'a> BundleOptions<'a> {
                     .iter()
                     .map(|s| &**s)
                     .collect::<Vec<&[u8]>>(),
-            )?;
+            );
         }
 
         match opts.target {
@@ -1936,7 +1909,7 @@ impl<'a> BundleOptions<'a> {
                 Ordering::Relaxed,
             );
         }
-        Ok(opts)
+        opts
     }
 }
 
@@ -1986,18 +1959,18 @@ impl TransformResult {
         outbase: Box<[u8]>,
         output_files: Box<[OutputFile]>,
         log: &bun_ast::Log,
-    ) -> Result<TransformResult, crate::Error> {
+    ) -> TransformResult {
         let mut errors: Vec<bun_ast::Msg> = Vec::with_capacity(log.errors.get() as usize);
         log.msgs.with_taken(|msgs| {
             let msgs = msgs.iter().filter(|msg| msg.kind == bun_ast::Kind::Err);
             errors.extend(msgs.cloned());
         });
 
-        Ok(TransformResult {
+        TransformResult {
             outbase,
             output_files,
             errors: errors.into_boxed_slice(),
-        })
+        }
     }
 }
 

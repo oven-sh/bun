@@ -45,7 +45,7 @@ pub(super) fn remove_dependencies_from_package_json(
     let mut any_changes = false;
     for request in updates.iter() {
         for list in DependencyGroup::FOUR {
-            any_changes |= PackageJSONEditor::remove_entry(package_json, list.prop, request.name);
+            any_changes |= PackageJSONEditor::remove_entry(package_json, list.prop(), request.name);
         }
     }
     any_changes
@@ -99,14 +99,10 @@ pub fn update_package_json_and_install_with_manager(
 
     let mut update_requests = UpdateRequestArray::with_capacity(64);
     if subcommand != Subcommand::PatchCommit && subcommand != Subcommand::Patch {
-        // `&'static`, so the sub-slice does not borrow `*manager`.
-        let positionals: &'static [&'static [u8]] = &manager.options.positionals[1..];
         UpdateRequest::parse(
-            // `dependency::parse_with_tag` is the only consumer of `pm`; it inserts
-            // into `pm.known_npm_aliases` for `npm:`-aliased positionals.
-            Some(manager),
+            &mut manager.known_npm_aliases,
             ctx.log,
-            positionals,
+            &manager.options.positionals[1..],
             &mut update_requests,
             subcommand,
         );
@@ -221,7 +217,7 @@ fn update_package_json_and_install_with_manager_with_updates(
     // root package.json.
     let patch_commit: Option<PatchCommitResult> =
         if matches!(manager.options.patch_features, PatchFeatures::Commit { .. }) {
-            patch_package::do_patch_commit(manager, log_level)?
+            patch_package::do_patch_commit(manager, log_level)
         } else {
             None
         };
@@ -242,26 +238,21 @@ fn update_package_json_and_install_with_manager_with_updates(
     }
 
     if subcommand == Subcommand::Remove {
-        if !current_package_json_root.data.is_e_object() {
+        let Some(object) = current_package_json_root.data.e_object() else {
             Output::err_generic(
                 "package.json is not an Object {{}}, so there's nothing to {s}!",
                 (<&'static str>::from(subcommand),),
             );
             Global::crash();
-        } else if current_package_json_root
-            .data
-            .as_e_object()
-            .properties
-            .len_u32()
-            == 0
-        {
+        };
+        if object.properties.len_u32() == 0 {
             Output::err_generic(
                 "package.json is empty {{}}, so there's nothing to {s}!",
                 (<&'static str>::from(subcommand),),
             );
             Global::crash();
         } else if (DependencyGroup::FOUR.iter())
-            .all(|list| current_package_json_root.as_property(list.prop).is_none())
+            .all(|list| current_package_json_root.as_property(list.prop()).is_none())
         {
             bun_core::pretty_errorln!(
                 "package.json doesn't have dependencies, there's nothing to {}!",
@@ -271,7 +262,7 @@ fn update_package_json_and_install_with_manager_with_updates(
         }
     }
 
-    let dependency_list: &'static [u8] = manager.options.update.prop;
+    let dependency_list = manager.options.update;
     let mut any_changes = false;
 
     let mut not_in_workspace_root: Option<&PatchCommitResult> = None;
@@ -297,12 +288,12 @@ fn update_package_json_and_install_with_manager_with_updates(
                         before_install: true,
                         ..Default::default()
                     },
-                )?;
+                );
                 // `edit_target` may shrink the slice.
                 let new_len = updates_slice.len();
                 updates.truncate(new_len);
                 if manager.options.add_catalog.is_some() && manager.workspace_name_hash.is_none() {
-                    add_catalog::edit_root_before_install(manager, &current_package_json_root)?;
+                    add_catalog::edit_root_before_install(manager, &current_package_json_root);
                 }
             } else if subcommand == Subcommand::Update && manager.update_target_workspaces.is_none()
             {
@@ -314,7 +305,7 @@ fn update_package_json_and_install_with_manager_with_updates(
                         before_install: true,
                         ..Default::default()
                     },
-                )?;
+                );
             }
         }
         _ => {
@@ -323,7 +314,7 @@ fn update_package_json_and_install_with_manager_with_updates(
                 if stuff.not_in_workspace_root {
                     not_in_workspace_root = Some(stuff);
                 } else {
-                    stuff.edit_package_json(manager, &mut current_package_json_root)?;
+                    stuff.edit_package_json(manager, &mut current_package_json_root);
                     any_changes = true;
                 }
             }
@@ -376,7 +367,7 @@ fn update_package_json_and_install_with_manager_with_updates(
         if let Some(stuff) = not_in_workspace_root {
             let root_target = WorkspaceTarget::root();
             let mut root = fetch_entry_root(manager, &root_target);
-            stuff.edit_package_json(manager, &mut root)?;
+            stuff.edit_package_json(manager, &mut root);
             store_entry(manager, &root_target, root);
             super::package_json_write_back::record(manager, root_target, false);
         } else if subcommand == Subcommand::Update
@@ -385,7 +376,7 @@ fn update_package_json_and_install_with_manager_with_updates(
         {
             PackageJSONEditor::record_catalog_entries(manager, &root)?;
         } else if manager.options.add_catalog.is_some() && manager.workspace_name_hash.is_some() {
-            add_catalog::edit_root_entry_before_install(manager, root, root_package_json_path)?;
+            add_catalog::edit_root_entry_before_install(manager, root, root_package_json_path);
         }
     }
 
@@ -394,7 +385,7 @@ fn update_package_json_and_install_with_manager_with_updates(
     if received_requests && manager.update_requests.iter().any(|request| request.failed) {
         Global::exit(1);
     }
-    super::package_json_write_back::flush(manager)?;
+    super::package_json_write_back::flush(manager);
     if let Some(stuff) = &patch_commit {
         stuff.delete_removed_patch(manager);
     }
@@ -425,7 +416,7 @@ pub(super) fn remove_leftover_node_modules(manager: &mut PackageManager) {
                 && !manager
                     .options
                     .update
-                    .behavior
+                    .behavior()
                     .is_enabled(manager.options.local_package_features) =>
         {
             let Some(placed) = crate::prune::top_level_names(manager) else {

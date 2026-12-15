@@ -1,6 +1,6 @@
 //! https://developer.mozilla.org/en-US/docs/Web/API/Request
 
-use core::cell::Cell;
+use core::cell::{Cell, OnceCell};
 use std::borrow::Cow;
 
 use bun_jsc::JsCell;
@@ -13,7 +13,6 @@ use crate::webcore::body::{self, BodyHiveHandle, BodyMixin, Value as BodyValue};
 use crate::webcore::fetch::request_init::{self, HeadersInit, InitSources};
 use crate::webcore::jsc::{HTTPHeaderName, JSGlobalObject, JSValue, JsError, JsRef, JsResult};
 use crate::webcore::{AbortSignal, Blob, FetchHeaders, ReadableStream, Response};
-use bun_alloc::AllocError;
 use bun_core::fmt as bun_fmt;
 use bun_core::{String as BunString, StringView, WTFString, strings};
 use bun_http_jsc::fetch_enums_jsc::{
@@ -54,8 +53,7 @@ impl bun_jsc::JsClass for Request {
 /// Every JS-facing member takes `&Request` (not
 /// `&mut Request`) so re-entrant JS calls cannot stack two `&mut` to the same
 /// instance. Fields the members mutate are wrapped in `Cell` (Copy scalars)
-/// or `JsCell` (Drop types). Both are `#[repr(transparent)]`, so `#[repr(C)]`
-/// field layout is unchanged. `method`/`flags`/`body` are only written during construction or via raw-ptr
+/// or `OnceCell`/`JsCell` (Drop types). `method`/`flags`/`body` are only written during construction or via raw-ptr
 /// `destroy`, so stay plain.
 #[repr(C)]
 #[derive(bun_ptr::CellRefCounted)]
@@ -63,17 +61,17 @@ impl bun_jsc::JsClass for Request {
 pub(crate) struct Request {
     pub(crate) url: JsCell<BunString>,
 
-    headers: JsCell<Option<HeadersRef>>,
+    headers: OnceCell<HeadersRef>,
     // AbortSignal is an opaque C++ handle with intrusive WebCore refcounting —
     // `Arc` of an opaque ZST is meaningless (its payload address is not the
     // C++ object). `AbortSignalRef` wraps `NonNull<AbortSignal>` and routes
     // Clone/Drop to the C++ ref/unref.
-    signal: JsCell<Option<AbortSignalRef>>,
+    signal: OnceCell<AbortSignalRef>,
     /// Owning `+1` handle into the per-VM `Body::Value` hive pool. The
     /// `Request` and (when served by `Bun.serve`) the `RequestContext` each
     /// hold their own `+1` on the same slot.
     body: BodyHiveHandle,
-    pub(crate) js_ref: JsCell<JsRef>,
+    pub(crate) js_ref: JsRef,
     pub method: OwnedMethod,
     pub(crate) request_context: Cell<AnyRequestContext>,
     /// The JS wrapper holds the only ref.
@@ -116,7 +114,7 @@ impl Default for Flags {
 impl crate::webcore::body::BodyOwnerJs for Request {
     #[inline]
     fn js_ref(&self) -> Option<JSValue> {
-        self.js_ref.get().try_get()
+        self.js_ref.try_get()
     }
     #[inline]
     fn body_get_cached(this: JSValue) -> Option<JSValue> {
@@ -175,28 +173,21 @@ impl Request {
         unsafe { &mut (*self.body.as_ptr()).value }
     }
 
-    // Returns if the request has headers already cached/set.
-    pub(crate) fn has_fetch_headers(&self) -> bool {
-        self.headers.get().is_some()
-    }
-
-    /// Sets the headers of the request. This will take ownership of the headers.
-    /// it will deref the previous headers if they exist.
-    pub(crate) fn set_fetch_headers(&self, headers: Option<HeadersRef>) {
-        self.headers.set(headers);
+    pub(crate) fn get_or_copy_headers<'a>(
+        &self,
+        req: impl Into<bun_uws::AnyRequest<'a>>,
+    ) -> &HeadersRef {
+        self.headers
+            .get_or_init(|| HeadersRef::create_from_request(req))
     }
 
     /// Copies the URL and headers out of `req`, which is `None` for HTTP/2 and HTTP/3.
     pub(crate) fn detach_uws_request(&self, req: Option<&bun_uws::Request>) {
-        if self.ensure_url().is_err() {
-            self.url.set(BunString::EMPTY);
-        }
+        self.ensure_url();
 
         // we have to clone the request headers here since they will soon belong to a different request
-        if !self.has_fetch_headers()
-            && let Some(req) = req
-        {
-            self.set_fetch_headers(Some(HeadersRef::create_from_request(req)));
+        if let Some(req) = req {
+            self.get_or_copy_headers(req);
         }
 
         self.request_context.get().detach_request();
@@ -216,7 +207,7 @@ impl Request {
 
         if let Some(req) = AnyRequestContext::get_request(&self.request_context) {
             // we have a request context, so we can get the headers from it
-            self.headers.set(Some(HeadersRef::create_from_request(req)));
+            Ok(self.get_or_copy_headers(req))
         } else {
             // we don't have a request context, so we need to create an empty headers object
             let headers = HeadersRef::create_empty();
@@ -236,22 +227,18 @@ impl Request {
                     global_this,
                 );
             }
-            self.headers.set(Some(headers));
-            result?;
+            let headers = self.headers.get_or_init(|| headers);
+            result.map(|()| headers)
         }
-
-        Ok(self.headers.get().as_ref().unwrap())
     }
 
     pub(crate) fn get_fetch_headers_unless_empty(&self) -> Option<&FetchHeaders> {
-        if self.headers.get().is_none() {
-            if let Some(req) = AnyRequestContext::get_request(&self.request_context) {
-                // we have a request context, so we can get the headers from it
-                self.headers.set(Some(HeadersRef::create_from_request(req)));
+        let headers = match self.headers.get() {
+            Some(headers) => headers,
+            None => {
+                self.get_or_copy_headers(AnyRequestContext::get_request(&self.request_context)?)
             }
-        }
-
-        let headers = self.headers.get().as_deref()?;
+        };
         if headers.is_empty() {
             return None;
         }
@@ -303,10 +290,10 @@ impl Request {
     ) -> Request {
         Request {
             url: JsCell::new(url),
-            headers: JsCell::new(headers),
-            signal: JsCell::new(None),
+            headers: headers.map_or_default(OnceCell::from),
+            signal: OnceCell::new(),
             body,
-            js_ref: JsCell::new(JsRef::empty()),
+            js_ref: JsRef::empty(),
             method,
             flags: Flags::default(),
             request_context: Cell::new(AnyRequestContext::NULL),
@@ -401,7 +388,7 @@ impl Request {
 
             formatter.write_indent(writer)?;
             bun_core::write_pretty!(writer, ENABLE_ANSI_COLORS, "<r>url<d>:<r> ")?;
-            self.ensure_url().map_err(|_| core::fmt::Error)?;
+            self.ensure_url();
             bun_core::write_pretty!(writer, ENABLE_ANSI_COLORS, "\"<b>{}<r>\"", self.url.get())?;
             formatter
                 .print_comma::<_, ENABLE_ANSI_COLORS>(writer)
@@ -451,7 +438,7 @@ impl Request {
                     formatter.write_indent(writer)?;
                     let size = self.body_value_mut().size();
                     if size == 0 {
-                        let empty = Blob::init_empty(formatter.global_this());
+                        let empty = Blob::default();
                         empty.write_format::<F, W, ENABLE_ANSI_COLORS>(&mut formatter, writer)?;
                     } else {
                         crate::webcore::blob::write_format_for_size::<W, ENABLE_ANSI_COLORS>(
@@ -503,7 +490,7 @@ impl Request {
     /// The `AbortSignal` this request was constructed with or lazily created
     /// for its `signal` getter, if any.
     pub(crate) fn abort_signal(&self) -> Option<&AbortSignalRef> {
-        self.signal.get().as_ref()
+        self.signal.get()
     }
 
     pub(crate) fn get_signal(&self, cx: &mut JsScope<'_>) -> JSValue {
@@ -517,7 +504,8 @@ impl Request {
         js_signal.ensure_still_alive();
         if let Some(signal) = AbortSignal::ref_from_js(js_signal) {
             // `ref_from_js` already bumped the C++ refcount.
-            self.signal.set(Some(signal));
+            let set = self.signal.set(signal);
+            debug_assert!(set.is_ok());
         }
         js_signal
     }
@@ -538,7 +526,7 @@ impl Request {
     }
 
     pub(crate) fn get_referrer(&self, cx: &mut JsScope<'_>) -> JSValue {
-        let referrer = (self.headers.get().as_ref()).and_then(|it| it.get_other(b"referrer"));
+        let referrer = self.headers.get().and_then(|it| it.get_other(b"referrer"));
         (cx.heap
             .adopt_string(referrer.unwrap_or_else(WTFString::empty)))
         .to_js()
@@ -549,7 +537,7 @@ impl Request {
     }
 
     pub(crate) fn get_url(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
-        self.ensure_url()?;
+        self.ensure_url();
         self.url.get().to_js(cx.global())
     }
 
@@ -561,7 +549,7 @@ impl Request {
 
         if let Some(req) = AnyRequestContext::get_request(&self.request_context) {
             let req_url = Self::request_target_path(req.url());
-            if !req_url.is_empty() && req_url[0] == b'/' {
+            if req_url.first() == Some(&b'/') {
                 if let Some(host) = req
                     .header(b"host")
                     .filter(|host| Self::is_valid_host_header(host))
@@ -640,14 +628,14 @@ impl Request {
             })
     }
 
-    pub(crate) fn ensure_url(&self) -> Result<(), AllocError> {
+    pub(crate) fn ensure_url(&self) {
         if !self.url.get().is_empty() {
-            return Ok(());
+            return;
         }
 
         if let Some(req) = AnyRequestContext::get_request(&self.request_context) {
             let req_url = Self::request_target_path(req.url());
-            if !req_url.is_empty() && req_url[0] == b'/' {
+            if req_url.first() == Some(&b'/') {
                 if let Some(host) = req
                     .header(b"host")
                     .filter(|host| Self::is_valid_host_header(host))
@@ -688,7 +676,7 @@ impl Request {
                             self.url.set(BunString::clone_utf8(url));
                         }
 
-                        return Ok(());
+                        return;
                     }
 
                     if strings::is_all_ascii(host) && strings::is_all_ascii(&req_url) {
@@ -717,14 +705,13 @@ impl Request {
                         self.url.set(href);
                     }
 
-                    return Ok(());
+                    return;
                 }
             }
 
             debug_assert!(self.size_of_url() == req_url.len());
             self.url.set(BunString::clone_utf8(&req_url));
         }
-        Ok(())
     }
 }
 
@@ -775,10 +762,10 @@ impl Request {
     ) -> Request {
         Request {
             url: JsCell::new(url),
-            headers: JsCell::new(headers),
-            signal: JsCell::new(signal),
+            headers: headers.map_or_default(OnceCell::from),
+            signal: signal.map_or_default(OnceCell::from),
             body: body::hive_alloc(body),
-            js_ref: JsCell::new(JsRef::empty()),
+            js_ref: JsRef::empty(),
             method,
             flags,
             request_context: Cell::new(AnyRequestContext::NULL),
@@ -989,14 +976,14 @@ impl Request {
 
     /// A copy with its own headers and body, at `url` if there is one.
     fn cloned(&self, cx: &bun_jsc::JsThread<'_>, url: Option<BunString>) -> JsResult<Request> {
-        let _ = self.ensure_url();
+        self.ensure_url();
         let body = self.clone_body_value_via_cached_stream(cx)?;
         let headers = self.clone_headers();
         Ok(Self::from_members(
             url.unwrap_or_else(|| self.url.get().clone()),
             self.method.clone(),
             headers,
-            self.signal.get().clone(),
+            self.signal.get().cloned(),
             body,
             self.flags,
         ))
@@ -1017,10 +1004,10 @@ impl Request {
     ) -> Request {
         Request {
             url: JsCell::new(BunString::EMPTY),
-            headers: JsCell::new(None),
-            signal: JsCell::new(signal),
+            headers: OnceCell::new(),
+            signal: signal.map_or_default(OnceCell::from),
             body,
-            js_ref: JsCell::new(JsRef::empty()),
+            js_ref: JsRef::empty(),
             method: method.into(),
             flags: Flags {
                 scheme,

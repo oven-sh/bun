@@ -289,6 +289,7 @@ pub use package_manager::{
     GetJsonOptions, GetJsonResult, WorkspaceFilter, WorkspacePackageJsonCacheEntry,
 };
 pub use repository::{Repository, RepositoryExt};
+pub use resolution::Kind as ResolutionKind;
 pub use resolution::Tag as ResolutionTag;
 
 // Real types — previously shadowed by inline ZST stubs in this file.
@@ -717,13 +718,13 @@ impl RunCommand {
         // loader snapshots `environ` before flag parsing runs, so the
         // `setenv()` in `enable()` isn't reflected here.
         if bun_io::parent_death_watchdog::is_enabled() {
-            let _ = env_loader.map.put(b"BUN_FEATURE_FLAG_NO_ORPHANS", b"1");
+            env_loader.map.put(b"BUN_FEATURE_FLAG_NO_ORPHANS", b"1");
         }
 
         // we have no way of knowing what version they're expecting without
         // running the node executable; running the node executable is too
         // slow, so we will just hardcode it to LTS
-        let _ = env_loader.map.put_default(
+        env_loader.map.put_default(
             b"npm_config_user_agent",
             // the use of npm/? is copying yarn
             // e.g.
@@ -744,7 +745,7 @@ impl RunCommand {
         if env_loader.get(b"npm_execpath").is_none() {
             // we don't care if this fails
             if let Ok(self_exe) = bun_core::self_exe_path() {
-                let _ = env_loader
+                env_loader
                     .map
                     .put_default(b"npm_execpath", self_exe.as_bytes());
             }
@@ -785,47 +786,24 @@ pub(crate) fn initialize_store() {
 /// That adds up in multi-threaded scenarios.
 /// ASTMemoryAllocator uses a smaller fixed buffer allocator
 pub(crate) fn initialize_mini_store() {
-    use bun_alloc::Arena;
+    use bun_ptr::{AliasableBox, CellExt as _};
+    use core::mem::ManuallyDrop;
 
-    struct MiniStore {
-        heap: Arena,
-        memory_store: bun_ast::ASTMemoryAllocator,
-    }
-
+    type MiniStore = AliasableBox<bun_ast::ASTMemoryAllocator<'static>>;
     thread_local! {
-        static INSTANCE: Cell<Option<*mut MiniStore>> = const { Cell::new(None) };
+        /// The allocator is never popped, so it must not be dropped at thread exit.
+        static INSTANCE: ManuallyDrop<Cell<Option<MiniStore>>> =
+            const { ManuallyDrop::new(Cell::new(None)) };
     }
 
     INSTANCE.with(|instance| {
-        let Some(mini_store) = instance.get() else {
-            let heap = Arena::new();
-            let memory_store = bun_ast::ASTMemoryAllocator::new(&heap);
-            let mini_store = bun_core::heap::into_raw(Box::new(MiniStore { heap, memory_store }));
-            // SAFETY: just allocated, non-null, thread-local exclusive access
-            unsafe {
-                (*mini_store).memory_store.reset();
-                (*mini_store).memory_store.push();
-            }
-            instance.set(Some(mini_store));
-            return;
-        };
-        // SAFETY: pointer was heap-allocated on this thread in the branch above and is
-        // never freed; INSTANCE is thread-local and `Cell::get` copies the raw pointer
-        // out (no borrow of the Cell is held), so this `&mut` is the sole live reference
-        // to the allocation for its entire scope — no aliasing.
-        let mini_store = unsafe { &mut *mini_store };
-        // `ASTMemoryAllocator` collapses SFA+fallback into a single bumpalo arena,
-        // so there is no stack-buffer watermark to inspect — `reset()` already
-        // releases all bump allocations. The size gate is
-        // `reset_retain_with_limit` — only pay `mi_heap_destroy + mi_heap_new`
-        // once accumulated bytes exceed 8 MiB. The `AstAlloc` state stays
-        // installed across the re-arm (`push()` without `pop()`), so
-        // `reset_retain_with_limit` resets it in place when it recycles.
-        let _ = &mini_store.heap;
-        mini_store
-            .memory_store
-            .reset_retain_with_limit(8 * 1024 * 1024);
-        mini_store.memory_store.push();
+        let mut memory_store = instance
+            .take()
+            .unwrap_or_else(|| MiniStore::new(Default::default()));
+        // The `AstAlloc` state stays installed, so this resets it in place when it recycles the heap.
+        memory_store.reset_retain_with_limit(8 * 1024 * 1024);
+        memory_store.push();
+        instance.put_back(Some(memory_store));
     });
 }
 
@@ -897,7 +875,7 @@ pub enum Origin {
 // `bun_install_types::resolver_hooks` so `Behavior::is_enabled` (also moved
 // down) can name a single shared `Features` without a `bun_install` upward
 // edge. Re-exported here for existing `crate::Features` callers.
-pub use bun_install_types::resolver_hooks::{Features, PackageKind, PreinstallState};
+pub use bun_install_types::resolver_hooks::{Features, PreinstallState};
 
 #[derive(Default)]
 pub struct ExtractDataJson {

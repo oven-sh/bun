@@ -27,7 +27,7 @@
 use bun_alloc::Arena as Bump;
 use bun_alloc::ArenaVec;
 use bun_alloc::ArenaVecExt as _;
-use bun_ast::expr::Data;
+use bun_ast::expr::{Data, Store};
 use bun_ast::{self as ast, E, Expr, Loc, Log, Source, StoreRef};
 use bun_collections::HashMap;
 use bun_core::vec::{BorrowedBuf, BorrowedCursor};
@@ -393,6 +393,11 @@ pub fn is_xml_char(cp: u32) -> bool {
     matches!(cp, 0x9 | 0xA | 0xD | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF)
 }
 
+/// `S` (§2.3 [3]) for any code point.
+pub fn is_whitespace(cp: u32) -> bool {
+    cp < 0x80 && is_ws(cp as u8)
+}
+
 /// `NameStartChar` (§2.3 [4]) for any code point; used by `XML.stringify`
 /// to refuse names the parser would reject.
 pub fn is_name_start_char(cp: u32) -> bool {
@@ -439,30 +444,6 @@ fn is_pubid_char(c: u8) -> bool {
                 | b'_'
                 | b'%'
         )
-}
-
-/// `text` with `S` trimmed from both ends.
-#[inline]
-fn trim_ws<U: Unit>(text: &[U]) -> &[U] {
-    trim_ws_end(trim_ws_start(text))
-}
-
-#[inline]
-fn trim_ws_start<U: Unit>(text: &[U]) -> &[U] {
-    let mut a = 0;
-    while a < text.len() && is_ws(text[a].low()) {
-        a += 1;
-    }
-    &text[a..]
-}
-
-#[inline]
-fn trim_ws_end<U: Unit>(text: &[U]) -> &[U] {
-    let mut b = text.len();
-    while b > 0 && is_ws(text[b - 1].low()) {
-        b -= 1;
-    }
-    &text[..b]
 }
 
 /// `a == b` for the short slices names are, without a `memcmp` call.
@@ -1273,10 +1254,10 @@ impl<'a, 'log, U: Unit> Scanner<'a, 'log, U> {
                 self.saw_utf8_bom = true;
             } else if matches!(self.encoding, InputEncoding::Text | InputEncoding::Latin1) {
                 // A JS string is characters, not bytes: nothing to detect.
-            } else if bytes.starts_with(b"\xFE\xFF") {
-                self.transcode_utf16(&bytes[2..], ByteOrder::BigEndian)?;
-            } else if bytes.starts_with(b"\xFF\xFE") {
-                self.transcode_utf16(&bytes[2..], ByteOrder::LittleEndian)?;
+            } else if let [0xFE, 0xFF, rest @ ..] = bytes {
+                self.transcode_utf16(rest, ByteOrder::BigEndian)?;
+            } else if let [0xFF, 0xFE, rest @ ..] = bytes {
+                self.transcode_utf16(rest, ByteOrder::LittleEndian)?;
             } else if bytes.starts_with(b"\x00<") {
                 self.transcode_utf16(bytes, ByteOrder::BigEndian)?;
                 self.needs_utf16_declaration = true;
@@ -1881,17 +1862,13 @@ impl<'a, 'log, U: Unit> Scanner<'a, 'log, U> {
         out.into_bump_slice()
     }
 
-    /// The rest of a processing instruction after `<?` (§2.6 [16]): its
-    /// target and data. Returns `None` instead, leaving the
-    /// pseudo-attributes unread, when this is the XML declaration: `<?xml`
-    /// as the very first thing in the document.
-    fn scan_pi(&mut self, start_pos: usize) -> PResult<Option<(&'a [U], &'a [U])>> {
-        let at_document_start = self.in_document() && start_pos == self.content_start;
-        let target =
-            self.scan_name("Expected a processing instruction target after '<?' but found")?;
-        if eq_ascii(target, b"xml") && at_document_start {
-            return Ok(None);
-        }
+    /// The name after `<?`.
+    fn scan_pi_target(&mut self) -> PResult<&'a [U]> {
+        self.scan_name("Expected a processing instruction target after '<?' but found")
+    }
+
+    /// The rest of a processing instruction (§2.6 [16]) after its target.
+    fn finish_pi(&mut self, start_pos: usize, target: &'a [U]) -> PResult<Kind<'a, U>> {
         if eq_ascii_ignore_case(target, b"xml") {
             return Err(self.err(
                 start_pos,
@@ -1900,7 +1877,7 @@ impl<'a, 'log, U: Unit> Scanner<'a, 'log, U> {
         }
         if self.starts_with(b"?>") {
             self.pos += 2;
-            return Ok(Some((target, &[])));
+            return Ok(Kind::Pi(target, &[]));
         }
         if !is_ws(self.peek()) {
             return Err(self.err_here(
@@ -1917,7 +1894,7 @@ impl<'a, 'log, U: Unit> Scanner<'a, 'log, U> {
             None => Err(self.err(start_pos, "Unterminated processing instruction")),
             Some(end) => {
                 self.pos = end + 2;
-                Ok(Some((target, self.kept(data_start, end))))
+                Ok(Kind::Pi(target, self.kept(data_start, end)))
             }
         }
     }
@@ -1993,10 +1970,12 @@ impl<'a, 'log, U: Unit> Scanner<'a, 'log, U> {
                     match self.peek_at(self.pos + 1) {
                         b'?' => {
                             self.pos += 2;
-                            match self.scan_pi(pos)? {
-                                None => break (Kind::XmlDecl, pos),
-                                Some((target, data)) => break (Kind::Pi(target, data), pos),
+                            let at_document_start = self.in_document() && pos == self.content_start;
+                            let target = self.scan_pi_target()?;
+                            if eq_ascii(target, b"xml") && at_document_start {
+                                break (Kind::XmlDecl, pos);
                             }
+                            break (self.finish_pi(pos, target)?, pos);
                         }
                         b'/' => {
                             self.pos += 2;
@@ -2326,10 +2305,8 @@ impl<'a, 'log, U: Unit> Scanner<'a, 'log, U> {
                         let frame = self.frame_id;
                         let kind = if next == b'?' {
                             self.pos += 2;
-                            let Some((target, data)) = self.scan_pi(pos)? else {
-                                unreachable!("content never starts the document");
-                            };
-                            Kind::Pi(target, data)
+                            let target = self.scan_pi_target()?;
+                            self.finish_pi(pos, target)?
                         } else {
                             self.pos += 4;
                             Kind::Comment(self.scan_comment(pos)?)
@@ -2551,10 +2528,7 @@ impl<'a> Tape<'a> {
         self.props.truncate(mark);
         // SAFETY: as above — the tape's own pointer, and it outlives the node.
         let object = unsafe { E::ObjectJSON::new(self.tape, first, count, false, loc) };
-        let Data::EObjectJSON(row) = Expr::init(object, loc).data else {
-            unreachable!()
-        };
-        row
+        Store::append(object)
     }
 
     /// Moves the items staged since `mark` to the tape as one array.
@@ -2582,10 +2556,7 @@ impl<'a> Tape<'a> {
         let (first, count) = unsafe { tape.as_mut() }.append_located_items(items);
         // SAFETY: see `object_from`.
         let array = unsafe { E::ArrayJSON::new(tape, first, count, false, loc) };
-        let Data::EArrayJSON(row) = Expr::init(array, loc).data else {
-            unreachable!()
-        };
-        row
+        Store::append(array)
     }
 
     fn root(object: StoreRef<E::ObjectJSON>, loc: Loc) -> Expr {
@@ -3299,7 +3270,7 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
         // prolog: Misc* (doctypedecl Misc*)?
         let mut seen_doctype = false;
         let mut attlists = AttLists::default();
-        loop {
+        let root = loop {
             match self.scanner.tok.kind {
                 Kind::Comment(_) | Kind::Pi(..) => {}
                 Kind::Decl(DeclKind::Doctype) if !seen_doctype => {
@@ -3312,7 +3283,7 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
                         "Only one document type declaration is allowed",
                     ));
                 }
-                Kind::StartTag(_) => break,
+                Kind::StartTag(name) => break name,
                 Kind::Eof(_) => {
                     return Err(self.scanner.err(
                         self.scanner.tok.pos,
@@ -3328,9 +3299,9 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
                 _ => return Err(self.unexpected("the root element")),
             }
             self.advance()?;
-        }
+        };
 
-        self.parse_tree(&attlists)?;
+        self.parse_tree(root, &attlists)?;
 
         // Misc*
         loop {
@@ -3949,8 +3920,8 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
 
     /// The root `element` (§3.1 [39]) and everything inside it; the current
     /// token is its `<Name`. Iterative: `open` is the element stack.
-    fn parse_tree(&mut self, attlists: &AttLists<'a, U>) -> PResult<()> {
-        self.open_element(attlists)?;
+    fn parse_tree(&mut self, root: &'a [U], attlists: &AttLists<'a, U>) -> PResult<()> {
+        self.open_element(root, attlists)?;
         while let Some(&(name, frame)) = self.open.last() {
             // The common shapes straight off the index; everything else
             // through `next_content`'s tokens.
@@ -3966,7 +3937,7 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
                     let loc = self.scanner.loc(self.scanner.tok.pos);
                     self.sink.text(text, loc);
                 }
-                Kind::StartTag(_) => self.open_element(attlists)?,
+                Kind::StartTag(child) => self.open_element(child, attlists)?,
                 Kind::EndTag(end_name) => {
                     let pos = self.scanner.tok.pos;
                     let end_frame = self.scanner.tok.frame;
@@ -3997,16 +3968,8 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
     /// The start tag whose `<Name` is the current token: attributes, then
     /// push the element (or finish it, for an empty-element tag).
     #[inline]
-    fn open_element(&mut self, attlists: &AttLists<'a, U>) -> PResult<()> {
-        let Token {
-            kind: Kind::StartTag(name),
-            pos,
-            frame,
-            ..
-        } = self.scanner.tok
-        else {
-            unreachable!("open_element is called on a start tag");
-        };
+    fn open_element(&mut self, name: &'a [U], attlists: &AttLists<'a, U>) -> PResult<()> {
+        let Token { pos, frame, .. } = self.scanner.tok;
         if self.open.len() >= MAX_DEPTH {
             return Err(self.stack_overflow());
         }
@@ -4015,7 +3978,7 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
         let empty = self.parse_attributes(name, attlists)?;
         if empty {
             self.sink.end_element();
-        } else if !self.leaf_fast(name, frame)? {
+        } else if !self.leaf_fast(name, frame) {
             self.open.push((name, frame));
         }
         Ok(())
@@ -4026,10 +3989,11 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
     /// that is what followed (and it is consumed), `false` (cursor unmoved)
     /// for the loop to take over.
     #[inline]
-    fn leaf_fast(&mut self, name: &'a [U], frame: u32) -> PResult<bool> {
+    #[must_use]
+    fn leaf_fast(&mut self, name: &'a [U], frame: u32) -> bool {
         let sc = &mut self.scanner;
         if !sc.in_document() || sc.idx.is_none() || sc.frame_id != frame {
-            return Ok(false);
+            return false;
         }
         let src = sc.src;
         let start = sc.pos;
@@ -4046,9 +4010,9 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
             sc.tag_degraded = false;
             let loc = sc.loc(start);
             self.sink.end_leaf(&src[start..stop], loc);
-            return Ok(true);
+            return true;
         }
-        Ok(false)
+        false
     }
 
     /// The checks on an end tag `</end_name` at `pos` for the open element
@@ -4142,7 +4106,7 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
             frame: sc.frame_id,
             spaced: false,
         };
-        self.open_element(attlists)?;
+        self.open_element(child, attlists)?;
         Ok(Step::Handled)
     }
 
@@ -4253,11 +4217,18 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
 }
 
 /// The extra normalization for attributes declared with a tokenized or
-/// enumerated type (§3.3.3): leading and trailing spaces removed, runs of
-/// spaces collapsed. All whitespace in `value` is already #x20.
+/// enumerated type (§3.3.3): leading and trailing #x20 removed, runs of
+/// #x20 collapsed.
 fn collapse_spaces<'a, U: Unit>(bump: &'a Bump, value: &'a [U]) -> &'a [U] {
-    // All whitespace in `value` is already #x20, so `trim_ws` trims spaces.
-    let trimmed = trim_ws(value);
+    let mut a = 0;
+    while a < value.len() && value[a].low() == b' ' {
+        a += 1;
+    }
+    let mut b = value.len();
+    while b > a && value[b - 1].low() == b' ' {
+        b -= 1;
+    }
+    let trimmed = &value[a..b];
     if find_ascii(trimmed, b"  ").is_none() {
         return trimmed;
     }

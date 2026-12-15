@@ -8,7 +8,7 @@ use crate::span::Span;
 use crate::tokens::skip_trivia;
 use bun_collections::ByteSet;
 use bun_sema::bind::{ClassOwner, FnOwner, MemberOwner};
-use bun_sema::hir::{self, NameKind};
+use bun_sema::hir::{self, ImportPhase, NameKind};
 
 // ───────────────────────────── functions ─────────────────────────────
 
@@ -631,7 +631,7 @@ impl<'a> Key<'a> {
     }
 
     /// True if the property is named `name`.
-    #[inline]
+    #[inline(never)]
     pub fn is(self, name: &str) -> bool {
         self.name().is_some_and(|it| it.is(name))
     }
@@ -1242,7 +1242,7 @@ impl<'a> Prop<'a> {
 
     /// The object literal or the JSX element. For an [import attribute](Prop::is_import_attribute),
     /// the `Stmt` of the import or the export, or the `TypeNode` of the import type.
-    #[inline]
+    #[inline(never)]
     pub fn parent(self) -> Node<'a> {
         match self.file.bound.prop_owner.get(self.id.idx()) {
             Some(&owner) if owner.is_some() && self.file.hir.import_attributes.is_empty() => {
@@ -1615,12 +1615,12 @@ impl<'a> Import<'a> {
     /// `import source ..`
     #[inline]
     pub fn is_source_phase(self) -> bool {
-        self.raw().phase == hir::ImportPhase::Source
+        self.phase() == ImportPhase::Source
     }
 
-    /// `"defer"` for `import defer ..`, `"source"` for `import source ..`.
-    pub fn phase(self) -> Option<&'static str> {
-        super::expr::phase_name(self.raw().phase)
+    #[inline]
+    pub fn phase(self) -> ImportPhase {
+        self.raw().phase
     }
 
     /// `import "spec"`

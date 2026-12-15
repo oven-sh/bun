@@ -53,14 +53,14 @@ impl VersionInt for u32 {
 
 #[repr(C)]
 #[derive(Copy, Clone)]
-pub struct VersionType<T: VersionInt> {
+pub struct VersionType<T: VersionInt, TagPadding = <T as VersionInt>::TagPadding> {
     pub major: T,
     pub minor: T,
     pub patch: T,
     // Explicit zeroed bytes so the alignment gap before `tag` is deterministic
     // for lockfile serialization.
     #[doc(hidden)]
-    pub _tag_padding: T::TagPadding,
+    pub _tag_padding: TagPadding,
     pub tag: Tag,
 }
 
@@ -74,20 +74,8 @@ const _: () = {
     assert!(core::mem::offset_of!(VersionType<u32>, tag) == 16);
 };
 
-bun_core::impl_pod!(Tag);
-// `impl_pod!` cannot see through the `T::TagPadding` projection.
-macro_rules! impl_pod_for_version {
-    ($($T:ty),+) => {$(
-        // SAFETY: every field is `Pod`.
-        unsafe impl bun_core::Zeroable for VersionType<$T> {}
-        // SAFETY: every field is `Pod`.
-        unsafe impl bun_core::AnyBitPattern for VersionType<$T> {}
-        // SAFETY: every field is `Pod`, and the asserts above put `tag` right
-        // after 3 x `T` + `TagPadding` and the end of the struct right after `tag`.
-        unsafe impl bun_core::NoUninit for VersionType<$T> {}
-    )+};
-}
-impl_pod_for_version!(u32, u64);
+// `TagPadding` is a type parameter because `impl_pod!` rejects a field whose type is an associated type.
+bun_core::impl_pod!(Tag, VersionType<u32>, VersionType<u64>);
 
 impl<T: VersionInt> Default for VersionType<T> {
     fn default() -> Self {

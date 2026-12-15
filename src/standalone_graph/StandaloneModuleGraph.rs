@@ -12,6 +12,7 @@ use bun_ast::Loader;
 use bun_bundler::bytecode_order::Goal;
 use bun_bundler::options::{self, OutputFile};
 use bun_collections::StringArrayHashMap;
+use bun_core::bytes_at;
 use bun_core::strings;
 use bun_core::unfinished_file::UnfinishedFile;
 use bun_core::{Environment, Output};
@@ -326,11 +327,11 @@ impl StandaloneModuleGraph {
             }
             let rel = &key[prefix.len()..];
             if recursive {
-                let _ = seen.put(rel, kind);
+                seen.put(rel, kind);
             } else if let Some(sep) = strings::index_of_char(rel, b'/') {
-                let _ = seen.put(&rel[..sep as usize], SourcePathKind::Directory);
+                seen.put(&rel[..sep as usize], SourcePathKind::Directory);
             } else {
-                let _ = seen.put(rel, kind);
+                seen.put(rel, kind);
             }
         };
         // An entry point that was compiled ahead of time is listed below, under the name of its source, and so is an embedded copy of that source, which has a later record with the same module.
@@ -466,8 +467,7 @@ pub(crate) fn normalize_windows_key(key: &mut [u8]) -> usize {
 // SAFETY: the graph is the process-global INSTANCE singleton (set once at
 // startup, never freed) shared by the main VM, Workers and resolver threads.
 // The raw pointers in `File` point into the immortal section; `cached_blob`
-// and `wtf_string` are `OnceLock`s holding VM-independent state only (null
-// `global_this`, shared string impls); `sourcemap` is mutated only under
+// and `wtf_string` are `OnceLock`s of VM-independent state (shared string impls); `sourcemap` is mutated only under
 // its lock.
 unsafe impl Send for StandaloneModuleGraph {}
 // SAFETY: see `Send` impl.
@@ -1534,7 +1534,7 @@ impl StandaloneModuleGraph {
                     slice_to_z(raw_const, raw_len, module.bytecode_origin_path),
                 )
             };
-            let _ = modules.put(
+            modules.put(
                 name.as_bytes(),
                 File {
                     name: name.as_bytes(),
@@ -1575,9 +1575,8 @@ impl StandaloneModuleGraph {
                     } else {
                         b""
                     },
-                    source_hash: source_hashes.map_or(0, |h| {
-                        u32::from_le_bytes(h[i * 4..i * 4 + 4].try_into().expect("4 bytes"))
-                    }),
+                    source_hash: source_hashes
+                        .map_or(0, |h| u32::from_le_bytes(bytes_at(h, i * 4))),
                     module_format: module.module_format,
                     side: module.side,
                     cached_blob: std::sync::OnceLock::new(),
@@ -1608,7 +1607,7 @@ impl StandaloneModuleGraph {
                 if rest.len() < BASE_PUBLIC_PATH.len() || dirs.contains_key(rest) {
                     break;
                 }
-                let _ = dirs.put(rest, ());
+                dirs.put(rest, ());
             }
         }
         if let Some(program) = &compiled_program {
@@ -1875,7 +1874,7 @@ pub(crate) fn to_bytes(
         string_builder.cap += compiled_program::capacity(program);
     }
 
-    string_builder.allocate()?;
+    string_builder.allocate();
 
     let mut module_files: Vec<&OutputFile> = Vec::with_capacity(module_count);
     let mut entry_point_file: Option<&OutputFile> = None;
@@ -1893,8 +1892,8 @@ pub(crate) fn to_bytes(
 
         // Same `[name]` and `[hash]` means the same bytes: keep the first copy.
         if seen_paths
-            .get_or_put(module_dest_path(output_file))?
-            .found_existing
+            .insert(module_dest_path(output_file), ())
+            .is_some()
         {
             continue;
         }
@@ -2116,7 +2115,7 @@ pub(crate) fn to_bytes(
     if linked_payload.is_some() {
         // `u32 count`, then `{ u32 id, StringPointer bytes }` each.
         for record in builtin_bytecode_table[4..].as_chunks_mut::<12>().0 {
-            let entry_offset = u32::from_le_bytes(record[4..8].try_into().expect("4 bytes"));
+            let entry_offset = u32::from_le_bytes(bytes_at(record, 4));
             record[4..8].copy_from_slice(&(linked_payload_ptr.offset + entry_offset).to_le_bytes());
             record[8..12]
                 .copy_from_slice(&(linked_payload_ptr.length - entry_offset).to_le_bytes());
@@ -2482,30 +2481,23 @@ pub(crate) fn inject(
 
     let cloned_executable_fd = temporary.file.fd();
     if !temporary.is_clone {
-        let template = 'brk2: {
-            for retry in 0..3 {
-                match Syscall::open(self_exe, bun_sys::O::CLOEXEC | bun_sys::O::RDONLY, 0) {
-                    Ok(res) => break 'brk2 Syscall::CloseOnDrop::new(res),
-                    Err(err) => {
-                        if retry < 2 {
-                            match err.get_errno() {
-                                // try again
-                                bun_sys::E::EPERM | bun_sys::E::EAGAIN | bun_sys::E::EBUSY => {
-                                    continue;
-                                }
-                                _ => {}
-                            }
-                        }
-
-                        bun_core::pretty_errorln!(
-                            "<r><red>error<r><d>:<r> failed to open bun executable to copy from as read-only\n{}",
-                            err
-                        );
-                        return None;
-                    }
+        let mut retries = 0..2;
+        let template = loop {
+            match Syscall::open(self_exe, bun_sys::O::CLOEXEC | bun_sys::O::RDONLY, 0) {
+                Ok(res) => break Syscall::CloseOnDrop::new(res),
+                Err(err)
+                    if matches!(
+                        err.get_errno(),
+                        bun_sys::E::EPERM | bun_sys::E::EAGAIN | bun_sys::E::EBUSY
+                    ) && retries.next().is_some() => {}
+                Err(err) => {
+                    bun_core::pretty_errorln!(
+                        "<r><red>error<r><d>:<r> failed to open bun executable to copy from as read-only\n{}",
+                        err
+                    );
+                    return None;
                 }
             }
-            unreachable!()
         };
 
         // From the template's bytes: every executable for Windows, and a trimmed one, for ELF if it has compiled code.
@@ -2774,17 +2766,13 @@ pub(crate) fn inject(
             }
             #[cfg(not(windows))]
             {
-                let seek_position: u64 = u64::try_from('brk: {
-                    let fstat = match Syscall::fstat(cloned_executable_fd) {
-                        Ok(res) => res,
-                        Err(err) => {
-                            bun_core::pretty_errorln!("{}", err);
-                            return None;
-                        }
-                    };
-                    break 'brk fstat.st_size.max(0);
-                })
-                .unwrap();
+                let seek_position: u64 = match Syscall::get_file_size(cloned_executable_fd) {
+                    Ok(size) => size,
+                    Err(err) => {
+                        bun_core::pretty_errorln!("{}", err);
+                        return None;
+                    }
+                };
 
                 total_byte_count = seek_position as usize + bytes.len() + 8;
 
@@ -2852,7 +2840,7 @@ pub(crate) fn download_to_path(
 
         // TODO: This is way too much code necessary to send a single HTTP request...
         let mut compressed_archive_bytes =
-            Box::new(bun_core::MutableString::init(24 * 1024 * 1024)?);
+            Box::new(bun_core::MutableString::init(24 * 1024 * 1024));
         let mut url_buffer = [0u8; 2048];
         let url_str = match target.to_npm_registry_url(&mut url_buffer) {
             Ok(s) => s,

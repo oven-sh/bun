@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 ff8a89a11ff32b8db2eb8713b60d8607327eca17fd2890567402eb17465dfca1.
+// Written against that file with the SHA-256 133079fd188b0613c2ca5d89aec0fb02ea24145ec6dff949fc24eb92a2abc340.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"

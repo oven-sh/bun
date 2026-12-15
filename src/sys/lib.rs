@@ -621,7 +621,8 @@ pub mod dir_iterator {
                         return Ok(None);
                     }
                     self.index = 0;
-                    self.end_index = filled;
+                    // Some drivers report more bytes than the buffer holds.
+                    self.end_index = filled.min(BUF_SIZE);
                 }
 
                 let entry_offset = self.index;
@@ -631,7 +632,12 @@ pub mod dir_iterator {
                 // initialized for the iterator's lifetime once we reach here.
                 let buf = unsafe { self.buf.filled(BUF_SIZE) };
                 // Faulty VM and sandboxing tools misalign records, so the fields are read as bytes.
-                let (header, name) = buf[entry_offset..].split_at(offset_of!(Record, FileName));
+                let Some((header, name)) =
+                    buf[entry_offset..].split_at_checked(offset_of!(Record, FileName))
+                else {
+                    self.index = BUF_SIZE;
+                    return Err(Error::from_code(super::E::EIO, Tag::NtQueryDirectoryFile));
+                };
                 let field = |offset| u32::from_ne_bytes(bun_core::bytes_at(header, offset));
                 let next_off = field(offset_of!(Record, NextEntryOffset)) as usize;
                 let file_attrs = field(offset_of!(Record, FileAttributes));

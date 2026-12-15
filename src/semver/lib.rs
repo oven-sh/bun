@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 // These are all extern so they can't be top-level structs.
 pub use crate::external_string::ExternalString;
 pub use crate::semver_string::String;
@@ -876,18 +878,13 @@ pub mod semver_string {
             debug_assert!(self.len <= self.cap); // didn't count everything
             debug_assert!(self.ptr.is_some()); // must call allocate first
 
-            // reshaped for borrowck
             let start = self.len;
-            let end = self.cap;
-            {
-                let dst = &mut self.ptr.as_mut().unwrap()[start..end];
-                dst[..slice_.len()].copy_from_slice(slice_);
-            }
+            let allocated = &mut self.ptr.as_mut().unwrap()[0..self.cap];
+            allocated[start..start + slice_.len()].copy_from_slice(slice_);
             self.len += slice_.len();
 
             debug_assert!(self.len <= self.cap);
 
-            let allocated = &self.ptr.as_ref().unwrap()[0..self.cap];
             let final_slice = &allocated[start..start + slice_.len()];
             T::from_init(allocated, final_slice, hash)
         }
@@ -904,24 +901,17 @@ pub mod semver_string {
             debug_assert!(self.len <= self.cap); // didn't count everything
             debug_assert!(self.ptr.is_some()); // must call allocate first
 
-            // reshaped for borrowck — get_or_put borrows self.string_pool while we also need
-            // &mut self.ptr; capture scalars first, then re-borrow.
             let start = self.len;
-            let cap = self.cap;
+            let allocated = &mut self.ptr.as_mut().unwrap()[0..self.cap];
             let string_entry = self.string_pool.get_or_put(hash).expect("unreachable");
             if string_entry.found_existing {
-                let allocated = &self.ptr.as_ref().unwrap()[0..cap];
                 if !strings::eql(string_entry.value_ptr.slice(allocated), slice_) {
                     return self.append_without_pool::<T>(slice_, hash);
                 }
             } else {
-                {
-                    let dst = &mut self.ptr.as_mut().unwrap()[start..cap];
-                    dst[..slice_.len()].copy_from_slice(slice_);
-                }
+                allocated[start..start + slice_.len()].copy_from_slice(slice_);
                 self.len += slice_.len();
 
-                let allocated = &self.ptr.as_ref().unwrap()[0..cap];
                 let final_slice = &allocated[start..start + slice_.len()];
                 *string_entry.value_ptr = String::init(allocated, final_slice);
             }

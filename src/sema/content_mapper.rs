@@ -69,7 +69,7 @@ const SUPPORTED_VIRTUAL_EXTENSIONS: [&[u8]; 9] = [
 
 /// `IsValidExtension`
 pub(crate) fn is_valid_extension(extension: &[u8]) -> bool {
-    extension.len() > 1 && extension[0] == b'.' && !contains_path_separator(extension)
+    matches!(extension, [b'.', _, ..]) && !contains_path_separator(extension)
 }
 
 pub(crate) fn contains_path_separator(extension: &[u8]) -> bool {
@@ -667,14 +667,41 @@ const INITIALIZE_TIMEOUT_SECONDS: u32 = 5;
 /// `maxContentMapperFailures`: after this many failed transforms in a program, a mapper isn't used anymore.
 const MAX_CONTENT_MAPPER_FAILURES: u32 = 5;
 
+#[derive(Copy, Clone)]
+pub enum Method {
+    Initialize,
+    OpenProject,
+    Transform,
+    CloseProject,
+}
+
+impl Method {
+    fn name(self) -> &'static [u8] {
+        match self {
+            Method::Initialize => b"initialize",
+            Method::OpenProject => b"openProject",
+            Method::Transform => b"transform",
+            Method::CloseProject => b"closeProject",
+        }
+    }
+
+    /// How long to wait for the response. `None`: until the process answers or exits.
+    pub fn timeout_seconds(self) -> Option<u32> {
+        match self {
+            Method::Initialize => Some(INITIALIZE_TIMEOUT_SECONDS),
+            Method::OpenProject | Method::Transform => None,
+            // Nothing depends on the answer. The original waits for it, after it has printed the errors, and never
+            // exits if the mapper doesn't answer.
+            Method::CloseProject => Some(0),
+        }
+    }
+}
+
 /// A request to a mapper's process.
 pub struct Call<'a> {
     pub mapper: &'a Mapper,
-    /// `initialize`, `openProject`, `transform` or `closeProject`
-    pub method: &'static str,
+    pub method: Method,
     pub params: Json,
-    /// How long to wait for the response. `None`: until the process answers or exits.
-    pub timeout_seconds: Option<u32>,
 }
 
 /// Why a [`Call`] has no result.
@@ -866,7 +893,7 @@ pub struct Connection {
 
 impl Connection {
     /// The first half of `Call`.
-    pub fn begin(&self, method: &str, params: &Json) -> Result<BegunCall, CallError> {
+    pub fn begin(&self, method: Method, params: &Json) -> Result<BegunCall, CallError> {
         let id = {
             let mut state = self.state.lock();
             if let Some(terminal) = &state.terminal {
@@ -881,7 +908,7 @@ impl Connection {
             b"{\"jsonrpc\":\"2.0\",\"id\":\"api",
             &number(id)[..],
             b"\",\"method\":\"",
-            method.as_bytes(),
+            method.name(),
             b"\",\"params\":",
         ]
         .concat();
@@ -1328,12 +1355,11 @@ impl Processes {
         let encodings = [&b"utf-8"[..], b"utf-16"].map(|it| Json::String(it.to_vec()));
         let response = self.transport.call(&Call {
             mapper,
-            method: "initialize",
+            method: Method::Initialize,
             params: Json::Object(vec![(
                 b"positionEncodings".to_vec(),
                 Json::Array(encodings.into()),
             )]),
-            timeout_seconds: Some(INITIALIZE_TIMEOUT_SECONDS),
         });
         let response = response.map_err(|error| match error {
             CallError::NotStarted { detail } => InitializeError::ProcessStart {
@@ -1535,13 +1561,12 @@ impl<'a> Project<'a> {
         })?;
         let response = self.processes.transport.call(&Call {
             mapper,
-            method: "transform",
+            method: Method::Transform,
             params: Json::Object(vec![
                 (b"fileName".to_vec(), path_value(file_name)),
                 (b"content".to_vec(), Json::String(content.to_vec())),
                 (b"projectHandle".to_vec(), Json::String(handle)),
             ]),
-            timeout_seconds: None,
         });
         let response = response.map_err(|_| TransformError::Request)?;
         let response = response.ok_or(TransformError::Response)?;
@@ -1578,9 +1603,8 @@ impl<'a> Project<'a> {
         params.push((b"compilerOptions".to_vec(), self.compiler_options.clone()));
         let response = self.processes.transport.call(&Call {
             mapper,
-            method: "openProject",
+            method: Method::OpenProject,
             params: Json::Object(params),
-            timeout_seconds: None,
         });
         let response = response.map_err(|_| TransformError::Project(ProjectError::Failed))?;
         let response = response.ok_or(TransformError::Project(ProjectError::MalformedResponse))?;
@@ -1607,13 +1631,10 @@ impl<'a> Project<'a> {
                 } => option_diagnostics.append(of_project),
             }
             let handle = Json::String(std::mem::take(&mut entry.handle));
-            // Nothing depends on the answer, so this doesn't wait for it. The original does, after it has printed
-            // the errors, and never exits if the mapper doesn't answer.
             let _ = self.processes.transport.call(&Call {
                 mapper,
-                method: "closeProject",
+                method: Method::CloseProject,
                 params: Json::Object(vec![(b"projectHandle".to_vec(), handle)]),
-                timeout_seconds: Some(0),
             });
         }
         Closed {

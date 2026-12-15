@@ -63,13 +63,16 @@ const NO_TRUNCATION_MAXIMUM_TRUNCATION_LENGTH: usize = 1_000_000;
 const ELIDED: &[u8] = b"/*elided*/ any";
 
 /// `ast.TypePrecedence`
-const CONDITIONAL: u8 = 0;
-const FUNCTION: u8 = 2;
-const UNION: u8 = 3;
-const INTERSECTION: u8 = 4;
-const TYPE_OPERATOR: u8 = 5;
-const POSTFIX: u8 = 6;
-const NON_ARRAY: u8 = 7;
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum TypePrecedence {
+    Conditional,
+    Function,
+    Union,
+    Intersection,
+    TypeOperator,
+    Postfix,
+    NonArray,
+}
 
 impl Checker<'_, '_> {
     /// `DeclarationNameToString(GetNonAssignedNameOfDeclaration(e))` for an assignment or a call
@@ -783,7 +786,7 @@ fn call_with_printer<'p>(
 struct Node {
     text: Vec<u8>,
     /// `GetTypeNodePrecedence`
-    precedence: u8,
+    precedence: TypePrecedence,
     /// `isIdentifierTypeReference`: the name of a type reference whose name is a single identifier.
     reference: Option<Vec<u8>>,
     /// `UnionTypeNode.Types`, each as it is emitted.
@@ -823,7 +826,7 @@ impl Node {
         self
     }
 
-    fn new(text: impl Into<Vec<u8>>, precedence: u8) -> Node {
+    fn new(text: impl Into<Vec<u8>>, precedence: TypePrecedence) -> Node {
         Node {
             text: text.into(),
             precedence,
@@ -837,8 +840,9 @@ impl Node {
     fn function(head: &[u8], returned: Node) -> Node {
         // `emitReturnType`, `emitTypeNode`: in the `extends` clause of a conditional type, a
         // conditional type and an `infer` type with a constraint are parenthesized.
-        let in_extends = if returned.precedence == CONDITIONAL
-            || returned.precedence == FUNCTION && returned.text.starts_with(b"infer ")
+        let in_extends = if returned.precedence == TypePrecedence::Conditional
+            || returned.precedence == TypePrecedence::Function
+                && returned.text.starts_with(b"infer ")
         {
             Some(cat!(head, b"(", returned.text, b")"))
         } else {
@@ -846,7 +850,7 @@ impl Node {
         };
         Node {
             in_extends,
-            ..Node::new(cat!(head, returned.text), FUNCTION)
+            ..Node::new(cat!(head, returned.text), TypePrecedence::Function)
         }
     }
 
@@ -854,21 +858,21 @@ impl Node {
     fn union(types: Vec<Node>) -> Node {
         let types: Vec<Vec<u8>> = types
             .into_iter()
-            .map(|node| node.emit(TYPE_OPERATOR))
+            .map(|node| node.emit(TypePrecedence::TypeOperator))
             .collect();
         let text = types.join(&b" | "[..]);
         Node {
             types,
-            ..Node::new(text, UNION)
+            ..Node::new(text, TypePrecedence::Union)
         }
     }
 
     fn simple(text: impl Into<Vec<u8>>) -> Node {
-        Node::new(text, NON_ARRAY)
+        Node::new(text, TypePrecedence::NonArray)
     }
 
     /// `emitTypeNode(node, precedence)`
-    fn emit(self, at_least: u8) -> Vec<u8> {
+    fn emit(self, at_least: TypePrecedence) -> Vec<u8> {
         if self.precedence < at_least {
             cat!(b"(", self.text, b")")
         } else {
@@ -881,11 +885,11 @@ impl Node {
         if let Some(text) = self.in_extends.take() {
             self.text = text;
         }
-        self.emit(FUNCTION)
+        self.emit(TypePrecedence::Function)
     }
 }
 
-fn join_nodes(nodes: Vec<Node>, separator: &[u8], at_least: u8) -> Vec<u8> {
+fn join_nodes(nodes: Vec<Node>, separator: &[u8], at_least: TypePrecedence) -> Vec<u8> {
     let parts: Vec<Vec<u8>> = nodes.into_iter().map(|node| node.emit(at_least)).collect();
     parts.join(separator)
 }
@@ -895,7 +899,11 @@ fn type_arguments_text(nodes: Vec<Node>) -> Vec<u8> {
     if nodes.is_empty() {
         Vec::new()
     } else {
-        cat!(b"<", join_nodes(nodes, b", ", CONDITIONAL), b">")
+        cat!(
+            b"<",
+            join_nodes(nodes, b", ", TypePrecedence::Conditional),
+            b">"
+        )
     }
 }
 
@@ -1859,7 +1867,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                     self.report(Report::InaccessibleUniqueSymbol);
                 }
                 self.approximate_length += 13;
-                return Node::new(b"unique symbol", TYPE_OPERATOR);
+                return Node::new(b"unique symbol", TypePrecedence::TypeOperator);
             }
             TypeData::ThisParam(_) => {
                 if self.flags & IN_OBJECT_TYPE_LITERAL != 0 {
@@ -1945,7 +1953,10 @@ impl<'p, 's> Printer<'_, 'p, 's> {
             TypeData::Keyof(of) => {
                 self.approximate_length += 6;
                 let of = self.type_to_node(*of);
-                Node::new(cat!(b"keyof ", of.emit(TYPE_OPERATOR)), TYPE_OPERATOR)
+                Node::new(
+                    cat!(b"keyof ", of.emit(TypePrecedence::TypeOperator)),
+                    TypePrecedence::TypeOperator,
+                )
             }
             TypeData::Template { texts, types } => self.template_to_node(texts, types),
             TypeData::StringMapping { kind, ty: of } => {
@@ -1971,7 +1982,10 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                 let object = self.type_to_node(*obj);
                 let index = self.type_to_node(*index);
                 self.approximate_length += 2;
-                Node::new(cat!(object.emit(POSTFIX), b"[", index.text, b"]"), POSTFIX)
+                Node::new(
+                    cat!(object.emit(TypePrecedence::Postfix), b"[", index.text, b"]"),
+                    TypePrecedence::Postfix,
+                )
             }
             TypeData::Cond { file, node, .. } => {
                 let (file, node) = (*file, *node);
@@ -2295,12 +2309,12 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         if parent_name.text.starts_with(b"import(") {
             Node::new(
                 cat!(b"typeof ", parent_name.text, b"[", literal, b"]"),
-                POSTFIX,
+                TypePrecedence::Postfix,
             )
         } else {
             Node::new(
                 cat!(b"(typeof ", parent_name.text, b")[", literal, b"]"),
-                POSTFIX,
+                TypePrecedence::Postfix,
             )
         }
     }
@@ -2808,7 +2822,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                     let (qualifier, index) = text[..end].split_at(object_type_end);
                     Node::new(
                         cat!(import, b".", qualifier, type_arguments, index),
-                        POSTFIX,
+                        TypePrecedence::Postfix,
                     )
                 }
             };
@@ -2816,11 +2830,11 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         let entity_name = self.create_access_from_symbol_chain(chain, last, 0);
         // "Indexed accesses can never be `typeof`"
         if entity_name.topmost_indexed_access.is_some() {
-            return Node::new(entity_name.text, POSTFIX);
+            return Node::new(entity_name.text, TypePrecedence::Postfix);
         }
         if mask == SymbolMeaning::Value {
             let text = cat!(b"typeof ", entity_name.text, type_arguments);
-            return Node::new(text, TYPE_OPERATOR);
+            return Node::new(text, TypePrecedence::TypeOperator);
         }
         let text = cat!(entity_name.text, type_arguments);
         Node {
@@ -3305,11 +3319,11 @@ impl<'p, 's> Printer<'_, 'p, 's> {
             };
             return Node::simple(cat!(name, type_arguments_text(vec![element])));
         }
-        let array = cat!(element.emit(POSTFIX), b"[]");
+        let array = cat!(element.emit(TypePrecedence::Postfix), b"[]");
         if is_readonly {
-            Node::new(cat!(b"readonly ", array), TYPE_OPERATOR)
+            Node::new(cat!(b"readonly ", array), TypePrecedence::TypeOperator)
         } else {
-            Node::new(array, POSTFIX)
+            Node::new(array, TypePrecedence::Postfix)
         }
     }
 
@@ -3418,7 +3432,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                     b""
                 };
                 let ty = if flag.contains(ElemFlags::REST) {
-                    cat!(node.emit(POSTFIX), b"[]")
+                    cat!(node.emit(TypePrecedence::Postfix), b"[]")
                 } else {
                     node.text
                 };
@@ -3426,18 +3440,18 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                 continue;
             }
             parts.push(if flag.contains(ElemFlags::REST) {
-                cat!(b"...", node.emit(POSTFIX), b"[]")
+                cat!(b"...", node.emit(TypePrecedence::Postfix), b"[]")
             } else if flag.contains(ElemFlags::VARIADIC) {
                 cat!(b"...", node.text)
             } else if flag.contains(ElemFlags::OPTIONAL) {
-                cat!(node.emit(POSTFIX), b"?")
+                cat!(node.emit(TypePrecedence::Postfix), b"?")
             } else {
                 node.text
             });
         }
         let tuple = cat!(b"[", parts.join(&b", "[..]), b"]");
         if readonly {
-            Node::new(cat!(b"readonly ", tuple), TYPE_OPERATOR)
+            Node::new(cat!(b"readonly ", tuple), TypePrecedence::TypeOperator)
         } else {
             Node::simple(tuple)
         }
@@ -3640,6 +3654,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                                 let declared = self.c.type_of_pat(file, pat);
                                 !self.c.types().object_flags(declared).intersects(
                                     ObjectFlags::COULD_CONTAIN_TYPE_VARIABLES
+                                        | ObjectFlags::HAS_OTHER_INSTANTIATION
                                         | ObjectFlags::HAS_REVERSE_MAPPED,
                                 )
                             };
@@ -3739,11 +3754,11 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                 let constraint = self.type_to_node(constraint);
                 return Node::new(
                     cat!(b"infer ", name, b" extends ", constraint.emit_in_extends()),
-                    FUNCTION,
+                    TypePrecedence::Function,
                 );
             }
         }
-        Node::new(cat!(b"infer ", name), TYPE_OPERATOR)
+        Node::new(cat!(b"infer ", name), TypePrecedence::TypeOperator)
     }
 
     /// The constraint of `parameter` in its declaration. `typeToTypeNodeHelperWithPossibleReusableTypeNode`
@@ -3822,7 +3837,10 @@ impl<'p, 's> Printer<'_, 'p, 's> {
             UnionOrigin::Keyof(of) => {
                 self.approximate_length += 6;
                 let of = self.type_to_node(*of);
-                return Node::new(cat!(b"keyof ", of.emit(TYPE_OPERATOR)), TYPE_OPERATOR);
+                return Node::new(
+                    cat!(b"keyof ", of.emit(TypePrecedence::TypeOperator)),
+                    TypePrecedence::TypeOperator,
+                );
             }
             UnionOrigin::Intersection(origin) => return self.intersection_to_node(origin),
             UnionOrigin::Union(_) | UnionOrigin::None => {}
@@ -3840,7 +3858,10 @@ impl<'p, 's> Printer<'_, 'p, 's> {
             return self.type_to_node(only);
         }
         let nodes = self.map_to_type_nodes(members, true);
-        Node::new(join_nodes(nodes, b" & ", TYPE_OPERATOR), INTERSECTION)
+        Node::new(
+            join_nodes(nodes, b" & ", TypePrecedence::TypeOperator),
+            TypePrecedence::Intersection,
+        )
     }
 
     /// True if this prints a type for a message, and `Checker::names_members_as_met`.
@@ -4263,7 +4284,10 @@ impl<'p, 's> Printer<'_, 'p, 's> {
             return to_node(self, 0);
         }
         let nodes = self.map_to_nodes(count, true, to_node).0;
-        Node::new(join_nodes(nodes, b" & ", TYPE_OPERATOR), INTERSECTION)
+        Node::new(
+            join_nodes(nodes, b" & ", TypePrecedence::TypeOperator),
+            TypePrecedence::Intersection,
+        )
     }
 
     /// `propertySymbol.Flags&SymbolFlagsPrototype != 0` for a property of `owner`.
@@ -6216,7 +6240,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
             (None, Some((declared, true))) => {
                 let of = self.c.instantiate(declared, mapper);
                 let of = self.type_to_node(of);
-                cat!(b"keyof ", of.emit(TYPE_OPERATOR))
+                cat!(b"keyof ", of.emit(TypePrecedence::TypeOperator))
             }
             _ => {
                 let keys = self.c.mapped_keys(ty);
@@ -6281,15 +6305,18 @@ impl<'p, 's> Printer<'_, 'p, 's> {
             let modifiers = self.type_to_node(modifiers);
             (
                 check,
-                cat!(b" extends keyof ", modifiers.emit(TYPE_OPERATOR)),
+                cat!(
+                    b" extends keyof ",
+                    modifiers.emit(TypePrecedence::TypeOperator)
+                ),
             )
         };
         Node::new(
             cat! {
-                check.emit(UNION), b" extends infer ", new_name, infer_constraint, b" ? ", result,
-                b" : never"
+                check.emit(TypePrecedence::Union), b" extends infer ", new_name, infer_constraint,
+                b" ? ", result, b" : never"
             },
-            CONDITIONAL,
+            TypePrecedence::Conditional,
         )
     }
 
@@ -6360,15 +6387,18 @@ impl<'p, 's> Printer<'_, 'p, 's> {
             // type, and the third is the test.
             Some(t) => {
                 let constraint = check.clone().emit_in_extends();
-                let check = check.emit(UNION);
+                let check = check.emit(TypePrecedence::Union);
                 cat! {
                     check, b" extends infer ", t, b" ? ", t, b" extends ", constraint, b" ? ", t,
                     b" extends ", extends, b" ? ", yes, b" : ", no, b" : never : never"
                 }
             }
-            None => cat! { check.emit(UNION), b" extends ", extends, b" ? ", yes, b" : ", no },
+            None => {
+                let check = check.emit(TypePrecedence::Union);
+                cat!(check, b" extends ", extends, b" ? ", yes, b" : ", no)
+            }
         };
-        Node::new(text, CONDITIONAL)
+        Node::new(text, TypePrecedence::Conditional)
     }
 
     // ───────────────────────────── type nodes ─────────────────────────────

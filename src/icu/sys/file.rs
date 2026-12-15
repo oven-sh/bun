@@ -185,8 +185,6 @@ mod windows {
     }
 }
 
-// SAFETY: it owns the pages, which any thread can unmap.
-unsafe impl Send for Mapping {}
 // SAFETY: the pages are only read.
 unsafe impl Sync for Mapping {}
 

@@ -33,17 +33,14 @@ fn white_space_len(text: &[u8], at: usize) -> usize {
     }
 }
 
-/// `IsLineBreak`: the length in bytes of the line break at `at`, or 0 if there's none. `\r\n`
-/// counts as two line breaks.
-pub(super) fn line_break_len(text: &[u8], at: usize) -> usize {
+/// `IsLineBreak` of the character at `at`.
+pub(super) fn is_line_break_at(text: &[u8], at: usize) -> bool {
     match text.get(at) {
-        Some(b'\n' | b'\r') => 1,
-        Some(0xE2)
-            if text.get(at + 1) == Some(&0x80) && matches!(text.get(at + 2), Some(0xA8 | 0xA9)) =>
-        {
-            3
+        Some(b'\n' | b'\r') => true,
+        Some(0xE2) => {
+            text.get(at + 1) == Some(&0x80) && matches!(text.get(at + 2), Some(0xA8 | 0xA9))
         }
-        _ => 0,
+        _ => false,
     }
 }
 
@@ -112,7 +109,7 @@ fn push_start_behind_line_break(text: &[u8], at: usize, starts: &mut Vec<u32>) {
         b'\n' => 1,
         b'\r' if text.get(at + 1) != Some(&b'\n') => 1,
         // 0xE2 starts U+2028 and U+2029, which end a line too.
-        0xE2 if line_break_len(text, at) == 3 => 3,
+        0xE2 if is_line_break_at(text, at) => 3,
         _ => return,
     };
     starts.push((at + len) as u32);
@@ -169,7 +166,7 @@ pub fn normalize_jsdoc_type_source_text(text: &[u8]) -> Cow<'_, [u8]> {
 /// End of the line that contains `at`, before its line break.
 pub(crate) fn line_end(text: &[u8], mut at: usize) -> usize {
     while let Some(found) = index_of_line_break_byte(text, at) {
-        if line_break_len(text, found) != 0 {
+        if is_line_break_at(text, found) {
             return found;
         }
         at = found + 1;

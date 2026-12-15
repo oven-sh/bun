@@ -340,11 +340,11 @@ impl ValueIds {
                 return Err(global.throw_out_of_memory());
             }
             // To a `Map`, NaN is the same as NaN.
-            let is_nan = element.is_number() && element.as_number().is_nan();
+            let is_nan = element.get_number().is_some_and(f64::is_nan);
             if !is_nan {
                 let known = map.get(global, element)?;
-                if known.is_number() {
-                    ids.push(known.as_number() as u32);
+                if let Some(id) = known.get_number() {
+                    ids.push(id as u32);
                     continue;
                 }
                 map.set(global, element, JSValue::js_number(self.distinct.into()))?;

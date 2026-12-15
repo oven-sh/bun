@@ -1345,10 +1345,9 @@ fn write_to_socket<const IS_SSL: bool>(
         if send_error != 0 && !IS_SSL {
             stop_sending(socket, send_error);
         }
-        if amount < 0 {
+        let Ok(wrote) = usize::try_from(amount) else {
             return Err(crate::Error::WriteFailed);
-        }
-        let wrote = usize::try_from(amount).expect("int cast");
+        };
         total_written += wrote;
         remaining = &remaining[wrote..];
         if wrote == 0 {
@@ -4033,6 +4032,10 @@ impl<'a> HTTPClient<'a> {
         socket: HttpSocket<IS_SSL>,
     ) -> ControlFlow<NextStep> {
         bun_core::scoped_log!(fetch, "onPreconnect({})", BStr::new(self.url.get().href));
+        if socket.is_closed_or_has_error() {
+            GenHttpContext::<IS_SSL>::close_socket(socket);
+            return Break(NextStep::Finish);
+        }
         let ctx = self.get_ssl_ctx::<IS_SSL>();
         Self::ssl_ctx_mut(ctx).release_socket(
             socket,
@@ -4227,8 +4230,7 @@ impl<'a> HTTPClient<'a> {
         self.report_progress(total_received);
 
         // done or streaming
-        let is_done =
-            content_length.is_some() && self.state.total_body_received >= content_length.unwrap();
+        let is_done = content_length.is_some_and(|len| self.state.total_body_received >= len);
         let is_streaming = self.streams_response_body();
         if is_done || is_streaming || content_length.is_none() {
             let processed = self.process_received_body(is_done)?;
@@ -4323,7 +4325,7 @@ impl<'a> HTTPClient<'a> {
         }
         let mut location: &[u8] = b"";
         let mut pretend_304 = false;
-        let mut content_codings: u32 = 0;
+        let mut has_content_coding = false;
         let mut has_keep_alive_token = false;
         let mut has_transfer_encoding = false;
         for header in response.headers.iter() {
@@ -4358,18 +4360,15 @@ impl<'a> HTTPClient<'a> {
                 Some(KnownHeader::ContentEncoding) => {
                     if !self.flags.disable_decompression {
                         for token in HeaderValueIterator::init(header.value()) {
-                            match Encoding::from_token(token) {
-                                Some(Encoding::Identity) => {}
-                                Some(coding) if coding.is_compressed() && content_codings == 0 => {
-                                    self.state.encoding = coding;
-                                    content_codings = 1;
+                            self.state.encoding = match Encoding::from_token(token) {
+                                Some(Encoding::Identity) => continue,
+                                Some(coding) if coding.is_compressed() && !has_content_coding => {
+                                    coding
                                 }
                                 // Stacked or unknown codings: we can only strip one layer, so pass through raw.
-                                _ => {
-                                    self.state.encoding = Encoding::Identity;
-                                    content_codings = u32::MAX;
-                                }
-                            }
+                                _ => Encoding::Identity,
+                            };
+                            has_content_coding = true;
                         }
                     }
                 }
@@ -4645,9 +4644,7 @@ impl<'a> HTTPClient<'a> {
         // alone. `Connection: close` only means the socket won't be reused, so a
         // `Content-Length: 0` response is still complete.
         if self.method.has_body()
-            && (content_length.is_none()
-                || content_length.unwrap() > 0
-                || self.state.transfer_encoding == Encoding::Chunked)
+            && (content_length != Some(0) || self.state.transfer_encoding == Encoding::Chunked)
         {
             if follows_redirect {
                 // WHATWG HTTP-redirect fetch runs on the response head; the 3xx

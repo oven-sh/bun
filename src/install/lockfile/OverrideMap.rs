@@ -3,14 +3,17 @@ use core::cmp::Ordering;
 
 use crate::DependencyID;
 use crate::Error;
-use crate::package_manager::workspace_package_json_cache::{GetJSONOptions, GetResult};
+use crate::package_manager::workspace_package_json_cache::{
+    GetJSONOptions, GetResult, WorkspacePackageJSONCache,
+};
+use crate::package_manager_real::NpmAliasMap;
 use crate::{PackageID, invalid_package_id};
 use bun_collections::{ArrayHashMap, index_sort};
+use bun_install::PackageNameHash;
 use bun_install::dependency::{
     self, Behavior, Dependency, DependencyExt as _, NpmAliasRegistry, Tag as VersionTag,
     VersionExt as _,
 };
-use bun_install::{PackageManager, PackageNameHash};
 use bun_output::{declare_scope, scoped_log};
 use bun_semver::String as SemverString;
 use bun_semver::Version as SemverVersion;
@@ -22,7 +25,7 @@ use super::override_selector::{
 use super::package::PackageColumns as _;
 use super::package::workspace_map::{WorkspaceMap, package_json_dir};
 use super::package::{DependencyGroup, value_loc_of};
-use super::{CatalogMap, Lockfile, StringBuilder, package::Package};
+use super::{CatalogMap, Lockfile, StringBuilder};
 use crate::bun_json::Expr;
 
 declare_scope!(OverrideMap, visible);
@@ -205,9 +208,9 @@ fn is_comment_key(key: &[u8]) -> bool {
 
 struct ParseContext<'a, 'b> {
     field: Field,
-    pm: &'a mut PackageManager,
-    lockfile_dependencies: &'a [Dependency],
-    root_package: &'a Package,
+    json_cache: &'a mut WorkspacePackageJSONCache,
+    aliases: &'a mut NpmAliasMap,
+    root_dependencies: &'a [Dependency],
     log: &'a bun_ast::Log,
     source: &'a bun_ast::Source<'a>,
     workspace_names: &'a WorkspaceMap,
@@ -576,9 +579,9 @@ impl OverrideMap {
         });
     }
 
-    pub(crate) fn clone<PM: NpmAliasRegistry>(
+    pub(crate) fn clone(
         &self,
-        pm: &mut PM,
+        aliases: &mut NpmAliasMap,
         old_string_bytes: &[u8],
         new_builder: &mut StringBuilder,
     ) -> Result<OverrideMap, Error> {
@@ -587,7 +590,7 @@ impl OverrideMap {
 
         for (k, v) in self.map.keys().iter().zip(self.map.values()) {
             new.map
-                .put_assume_capacity(*k, v.clone_in(pm, old_string_bytes, new_builder)?);
+                .put_assume_capacity(*k, v.clone_in(aliases, old_string_bytes, new_builder)?);
         }
 
         if !self.scoped.is_empty() {
@@ -731,9 +734,9 @@ impl OverrideMap {
 
     pub(crate) fn parse_append(
         &mut self,
-        pm: &mut PackageManager,
-        lockfile_dependencies: &[Dependency],
-        root_package: &Package,
+        json_cache: &mut WorkspacePackageJSONCache,
+        aliases: &mut NpmAliasMap,
+        root_dependencies: &[Dependency],
         log: &bun_ast::Log,
         json_source: &bun_ast::Source,
         workspace_names: &WorkspaceMap,
@@ -746,9 +749,9 @@ impl OverrideMap {
         };
         let mut ctx = ParseContext {
             field,
-            pm,
-            lockfile_dependencies,
-            root_package,
+            json_cache,
+            aliases,
+            root_dependencies,
             log,
             source: json_source,
             workspace_names,
@@ -1043,14 +1046,7 @@ fn lockfile_range(
     let range = buf.append(range)?;
     let sliced = range.sliced(buf.bytes.as_slice());
     Ok(
-        match dependency::parse(
-            name,
-            name_hash,
-            sliced.slice,
-            &sliced,
-            log,
-            None::<&mut PackageManager>,
-        ) {
+        match dependency::parse(name, name_hash, sliced.slice, &sliced, log, None) {
             Some(version) if is_selector_range(&version, role) => Some(version),
             _ => None,
         },
@@ -1168,14 +1164,7 @@ fn parse_range(
     }
     let appended = ctx.builder.append::<SemverString>(range);
     let sliced = appended.sliced(ctx.builder.string_bytes.as_slice());
-    match dependency::parse(
-        name,
-        name_hash,
-        sliced.slice,
-        &sliced,
-        ctx.log,
-        None::<&mut PackageManager>,
-    ) {
+    match dependency::parse(name, name_hash, sliced.slice, &sliced, ctx.log, None) {
         Some(version) if is_selector_range(&version, role) => Some(version),
         _ => {
             ctx.log.add_warning_fmt(
@@ -1234,9 +1223,7 @@ fn parse_override_value(
         // to a workspace is still that range here (and in bun.lock), and the root's `workspaces`
         // entries are not declarations.
         let root_ref = ctx
-            .root_package
-            .dependencies
-            .get(ctx.lockfile_dependencies)
+            .root_dependencies
             .iter()
             .find(|dep| {
                 !dep.behavior.is_workspace()
@@ -1249,7 +1236,7 @@ fn parse_override_value(
         match root_ref {
             Some(root_ref) => root_ref,
             None => match workspace_ref_literal(
-                ctx.pm,
+                ctx.json_cache,
                 ctx.log,
                 ctx.source,
                 ctx.workspace_names,
@@ -1287,11 +1274,7 @@ fn parse_override_value(
     };
 
     let sliced = literal.sliced(ctx.builder.string_bytes.as_slice());
-    let alias_registry: Option<&mut PackageManager> = if register_aliases {
-        Some(&mut *ctx.pm)
-    } else {
-        None
-    };
+    let alias_registry = register_aliases.then_some(&mut *ctx.aliases);
     let Some(version) = Dependency::parse(
         name,
         name_hash,
@@ -1323,14 +1306,14 @@ fn parse_override_value(
 /// First string-valued entry for `name` across the four dependency sections of a package.json object.
 fn declared_dependency(root: &Expr, name: &[u8]) -> Option<Expr> {
     DependencyGroup::FOUR.iter().find_map(|group| {
-        root.get(group.prop)
+        root.get(group.prop())
             .and_then(|deps| deps.get(name))
             .filter(|value| value.as_utf8_string_literal().is_some())
     })
 }
 
 fn workspace_ref_literal(
-    pm: &mut PackageManager,
+    json_cache: &mut WorkspacePackageJSONCache,
     log: &bun_ast::Log,
     source: &bun_ast::Source,
     workspace_names: &WorkspaceMap,
@@ -1342,7 +1325,7 @@ fn workspace_ref_literal(
     let root_dir: &[u8] = package_json_dir(source);
     let mut found: Option<Vec<u8>> = None;
     for relative_dir in workspace_names.keys() {
-        let GetResult::Entry(entry) = pm.workspace_package_json_cache.get_with_path(
+        let GetResult::Entry(entry) = json_cache.get_with_path(
             log,
             &bun_paths::Path::resolve(&[root_dir, relative_dir, b"package.json"]),
             GetJSONOptions {

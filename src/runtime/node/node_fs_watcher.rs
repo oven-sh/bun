@@ -18,7 +18,7 @@ use bun_jsc::{
     CommonAbortReasonExt as _, GlobalRef, JSGlobalObject, JSValue, JsRef, JsResult,
     VirtualMachineRef as VirtualMachine,
 };
-use bun_jsc::{JsCell, JsCellRefExt as _, WrapperGuard};
+use bun_jsc::{JsCell, WrapperGuard};
 use bun_ptr::{RefPtr, ThreadSafeRefCount};
 use bun_sys::{self, SystemErrno};
 use bun_threading::Mutex;
@@ -60,7 +60,7 @@ pub(crate) struct FSWatcher {
     poll_ref: KeepAlive,
     global_this: GlobalRef,
     /// The JS wrapper, held strong while the watcher is open so that the listener stays callable.
-    pub(crate) js_this: JsCell<JsRef>,
+    pub(crate) js_this: JsRef,
     encoding: Encoding,
 
     /// User can call close and pre-detach so we need to track this
@@ -250,21 +250,21 @@ impl EventType {
 impl FSWatcher {
     /// Recover the `FSWatcher` from the `*mut c_void` userdata stashed in `init`.
     ///
-    /// Centralises the set-once `Option<*mut c_void> → &RefPtr` cast so the
+    /// Centralises the set-once `*mut c_void → &RefPtr` cast so the
     /// watcher-backend callbacks (`on_path_update`, `on_pathless_event`, `on_update_end`)
     /// stay safe at the call site. R-2: deref as shared — all `FSWatcher`
     /// mutation goes through `Cell`/`JsCell`.
     #[inline]
-    fn from_ctx(ctx: &Option<*mut c_void>) -> &RefPtr<FSWatcher> {
+    fn from_ctx(ctx: &*mut c_void) -> &RefPtr<FSWatcher> {
         // SAFETY: ctx was registered as `*mut FSWatcher` cast to `*mut c_void`
         // in `init`. The FSWatcher is heap-stable and
         // outlives every watcher callback — it owns the `path_watcher`
         // registration, which is dropped before the wrapper's ref in `finalize`.
         // `RefPtr` is a transparent pointer.
-        unsafe { &*core::ptr::from_ref(ctx.as_ref().unwrap()).cast() }
+        unsafe { &*core::ptr::from_ref(ctx).cast() }
     }
 
-    pub(crate) fn on_path_update(ctx: Option<*mut c_void>, event: Event, kind: WatchItemKind) {
+    pub(crate) fn on_path_update(ctx: *mut c_void, event: Event, kind: WatchItemKind) {
         let this = Self::from_ctx(&ctx);
 
         if this.verbose {
@@ -290,11 +290,11 @@ impl FSWatcher {
     }
 
     #[cfg(not(target_os = "macos"))]
-    pub(crate) fn on_pathless_event(ctx: Option<*mut c_void>, event: Event) {
+    pub(crate) fn on_pathless_event(ctx: *mut c_void, event: Event) {
         Self::from_ctx(&ctx).append_event(event);
     }
 
-    pub(crate) fn on_update_end(ctx: Option<*mut c_void>) {
+    pub(crate) fn on_update_end(ctx: *mut c_void) {
         let this = Self::from_ctx(&ctx);
         if this.verbose {
             Output::flush();
@@ -337,29 +337,29 @@ impl<'a> Arguments<'a> {
         let mut verbose = false;
         if let Some(options_or_callable) = arguments.next_eat() {
             // options
-            if options_or_callable.is_object() {
+            if let Some(options) = options_or_callable.get_object() {
                 if let Some(persistent_) =
                     options_or_callable.get_truthy(cx.global(), "persistent")?
                 {
-                    if !persistent_.is_boolean() {
+                    let Some(persistent_) = persistent_.get_boolean() else {
                         return Err(cx.global().throw_invalid_arguments(format_args!(
                             "persistent must be a boolean"
                         )));
-                    }
-                    persistent = persistent_.to_boolean();
+                    };
+                    persistent = persistent_;
                 }
 
                 if let Some(verbose_) = options_or_callable.get_truthy(cx.global(), "verbose")? {
-                    if !verbose_.is_boolean() {
+                    let Some(verbose_) = verbose_.get_boolean() else {
                         return Err(cx
                             .global()
                             .throw_invalid_arguments(format_args!("verbose must be a boolean")));
-                    }
-                    verbose = verbose_.to_boolean();
+                    };
+                    verbose = verbose_;
                 }
 
                 if let Some(encoding_) =
-                    options_or_callable.fast_get(cx.global(), jsc::BuiltinName::encoding)?
+                    options.fast_get(cx.global(), jsc::BuiltinName::encoding)?
                 {
                     encoding = Encoding::assert(encoding_, cx.global(), encoding)?;
                 }
@@ -367,12 +367,12 @@ impl<'a> Arguments<'a> {
                 if let Some(recursive_) =
                     options_or_callable.get_truthy(cx.global(), "recursive")?
                 {
-                    if !recursive_.is_boolean() {
+                    let Some(recursive_) = recursive_.get_boolean() else {
                         return Err(cx
                             .global()
                             .throw_invalid_arguments(format_args!("recursive must be a boolean")));
-                    }
-                    recursive = recursive_.to_boolean();
+                    };
+                    recursive = recursive_;
                 }
 
                 // abort signal
@@ -650,11 +650,11 @@ impl FSWatcher {
         if !self.closed.get() {
             self.closed.set(true);
             // Taken before `detach()` clears it: roots the wrapper while 'close' is emitted.
-            let js_this = self.js_this.replace(JsRef::empty());
+            let root = self.js_this.take_root();
             drop(guard);
             self.detach();
 
-            if let Some(js_this) = js_this.try_get() {
+            if let Some(js_this) = root.get() {
                 if let Some(listener) = js::listener_get_cached(js_this) {
                     bun_output::scoped_log!(fs_watch, "emit('close')");
                     // Reported here rather than returned: `close()` runs from
@@ -704,7 +704,7 @@ impl FSWatcher {
         self.signal.set(None);
 
         // Idempotent: `detach()` can run more than once (close + finalize).
-        self.js_this.set(JsRef::empty());
+        drop(self.js_this.take_root());
     }
 
     pub(crate) fn do_close(&self, _: &mut JsScope<'_>) {
@@ -748,7 +748,7 @@ impl FSWatcher {
             persistent: Cell::new(args.persistent),
             path_watcher: Cell::new(None),
             global_this: GlobalRef::from(args.global_this),
-            js_this: JsCell::new(JsRef::empty()),
+            js_this: JsRef::empty(),
             encoding: args.encoding,
             closed: Cell::new(false),
             verbose: args.verbose,

@@ -846,7 +846,7 @@ impl BigInt {
     /// one character is a radix literal.
     #[inline]
     pub(crate) fn has_radix(v: &[u8]) -> bool {
-        v.len() >= 2 && v[0] == b'0'
+        matches!(v, [b'0', _, ..])
     }
 
     /// `Some(equal)` when the comparison is decidable from the source text, or
@@ -1066,6 +1066,23 @@ impl<'a> JsonTape<'a> {
         let first = self.items.len() as u32;
         self.items.extend_from_slice(rows);
         self.item_locs.extend_from_slice(item_locs);
+        (first, rows.len() as u32)
+    }
+
+    /// Each value is located at its key.
+    #[inline]
+    pub fn append_props_at_keys(&mut self, rows: &[PropertyJSON]) -> (u32, u32) {
+        let first = self.props.len() as u32;
+        self.props.extend_from_slice(rows);
+        (self.prop_value_locs).extend(rows.iter().map(|row| row.key_loc));
+        (first, rows.len() as u32)
+    }
+
+    #[inline]
+    pub fn append_located_items(&mut self, rows: &[(JsonValue, crate::Loc)]) -> (u32, u32) {
+        let first = self.items.len() as u32;
+        self.items.extend(rows.iter().map(|row| row.0));
+        self.item_locs.extend(rows.iter().map(|row| row.1));
         (first, rows.len() as u32)
     }
 

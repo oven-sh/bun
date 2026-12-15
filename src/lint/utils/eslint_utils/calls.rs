@@ -9,6 +9,7 @@ use super::static_value::{
 };
 use crate::regex::{Ignore, Mode, Options, escape_source, validate_pattern};
 use crate::utils::text;
+use bun_ast::math::libm_pow;
 use bun_core::fmt::{FormatDouble, hex_byte_upper};
 use bun_core::strings;
 use std::borrow::Cow;
@@ -869,14 +870,6 @@ fn set_method<'a>(
     }
 }
 
-/// `base ** exponent`
-pub(super) fn pow(base: f64, exponent: f64) -> f64 {
-    if exponent.is_nan() || (base.abs() == 1.0 && exponent.is_infinite()) {
-        return f64::NAN;
-    }
-    base.powf(exponent)
-}
-
 /// The nearest number with 11 significant bits and a 5-bit exponent.
 fn round_to_half_precision(x: f64) -> f64 {
     if !x.is_finite() || x == 0.0 {
@@ -964,7 +957,7 @@ fn math<'a>(name: &str, args: Args<'_, 'a>) -> Eval<StaticValue<'a>> {
                 min
             }
         }),
-        "pow" => pow(x, y),
+        "pow" => libm_pow(x, y),
         "round" => {
             let floor = x.floor();
             (if x - floor >= 0.5 { floor + 1.0 } else { floor }).copysign(x)

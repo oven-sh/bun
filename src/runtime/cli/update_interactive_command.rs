@@ -362,7 +362,7 @@ impl UpdateInteractiveCommand {
                     E::EString::init(cli_dupe(&version_with_prefix)),
                     version_query.expr.loc,
                 );
-                dep_obj.put(bump, &update.name, new_expr)?;
+                dep_obj.put(bump, &update.name, new_expr);
                 modified = true;
             }
 
@@ -397,7 +397,7 @@ impl UpdateInteractiveCommand {
                 package_name,
                 new_version,
                 *in_range,
-            )?;
+            );
         }
 
         Self::save_package_json(package_json, package_json_path, log)
@@ -438,7 +438,7 @@ impl UpdateInteractiveCommand {
         }
 
         let (mut outdated_packages, checked) =
-            Self::get_outdated_packages(manager, &workspace_pkg_ids, groups)?;
+            Self::get_outdated_packages(manager, &workspace_pkg_ids, groups);
 
         if outdated_packages.is_empty() {
             if not_silent {
@@ -558,9 +558,7 @@ impl UpdateInteractiveCommand {
     }
 
     /// One row per catalog entry, with the workspaces that use it in `workspace_name`.
-    fn group_catalog_dependencies(
-        packages: Vec<OutdatedPackage>,
-    ) -> crate::Result<Vec<OutdatedPackage>> {
+    fn group_catalog_dependencies(packages: Vec<OutdatedPackage>) -> Vec<OutdatedPackage> {
         let mut catalog_map: StringHashMap<Vec<OutdatedPackage>> = StringHashMap::default();
         let mut result: Vec<OutdatedPackage> = Vec::new();
 
@@ -598,14 +596,14 @@ impl UpdateInteractiveCommand {
             result.push(first);
         }
 
-        Ok(result)
+        result
     }
 
     fn get_outdated_packages(
         manager: &mut PackageManager,
         workspace_pkg_ids: &[PackageID],
         groups: UpdateGroups,
-    ) -> crate::Result<(Vec<OutdatedPackage>, usize)> {
+    ) -> (Vec<OutdatedPackage>, usize) {
         // By value, so that the loop body holds only disjoint borrows of `manager`.
         let cache_ctx = manager.manifest_disk_cache_ctx();
         let min_age_ms = manager.options.minimum_release_age_ms;
@@ -701,7 +699,7 @@ impl UpdateInteractiveCommand {
             });
         }
 
-        let mut grouped_result = Self::group_catalog_dependencies(outdated_packages)?;
+        let mut grouped_result = Self::group_catalog_dependencies(outdated_packages);
 
         index_sort::sort_slice_by(&mut grouped_result, |a, b| {
             a.dependency_type
@@ -715,7 +713,7 @@ impl UpdateInteractiveCommand {
                 })
         });
 
-        Ok((grouped_result, checked))
+        (grouped_result, checked)
     }
 
     fn calculate_column_widths(packages: &[OutdatedPackage]) -> ColumnWidths {
@@ -1408,21 +1406,20 @@ fn update_catalog(
     package_name: &[u8],
     new_version: &[u8],
     in_range: bool,
-) -> crate::Result<()> {
+) {
     let Some(mut catalog) = catalog_object_of(package_json, catalog_name, package_name) else {
-        return Ok(());
+        return;
     };
     let Some(literal) = (*catalog)
         .get(package_name)
         .and_then(|declared| declared.data.e_string())
         .and_then(|declared| chosen_version_literal(declared.data.slice(), new_version, in_range))
     else {
-        return Ok(());
+        return;
     };
     let bump = crate::cli::cli_arena();
     let literal = Expr::allocate(bump, E::EString::init(cli_dupe(&literal)), Loc::EMPTY);
-    catalog.put(bump, package_name, literal)?;
-    Ok(())
+    catalog.put(bump, package_name, literal);
 }
 
 /// Returns what `bun update` would write in place of `declared`, or what `bun update --latest`

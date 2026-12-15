@@ -46,24 +46,23 @@ impl File {
     }
     /// Write all bytes (best-effort: errors are swallowed). Progress.rs uses this.
     #[inline]
-    pub(crate) fn write_all(self, bytes: &[u8]) -> crate::CrateResult<()> {
+    pub(crate) fn write_all(self, bytes: &[u8]) {
         let _ = crate::__bun_sys_write_all_to_stdio(self.0, bytes);
-        Ok(())
     }
     #[inline]
-    pub fn write(self, bytes: &[u8]) -> crate::CrateResult<usize> {
-        self.write_all(bytes).map(|_| bytes.len())
+    pub fn write(self, bytes: &[u8]) -> usize {
+        self.write_all(bytes);
+        bytes.len()
     }
-    pub fn write_fmt(self, args: core::fmt::Arguments<'_>) -> crate::CrateResult<()> {
+    pub fn write_fmt(self, args: core::fmt::Arguments<'_>) {
         struct Adapter(File);
         impl core::fmt::Write for Adapter {
             fn write_str(&mut self, s: &str) -> core::fmt::Result {
-                let _ = self.0.write_all(s.as_bytes());
+                self.0.write_all(s.as_bytes());
                 Ok(())
             }
         }
         let _ = core::fmt::write(&mut Adapter(self), args);
-        Ok(())
     }
 }
 impl From<Fd> for File {
@@ -821,7 +820,7 @@ pub fn reset_terminal() {
         return;
     }
     let writer = if stderr { error_writer() } else { writer() };
-    let _ = writer.write_all(b"\x1B[2J\x1B[3J\x1B[H");
+    writer.write_all(b"\x1B[2J\x1B[3J\x1B[H");
 }
 
 pub fn reset_terminal_all() {
@@ -831,10 +830,10 @@ pub fn reset_terminal_all() {
         return;
     }
     if ENABLE_ANSI_COLORS_STDERR.load(Ordering::Relaxed) {
-        let _ = error_writer().write_all(b"\x1B[2J\x1B[3J\x1B[H");
+        error_writer().write_all(b"\x1B[2J\x1B[3J\x1B[H");
     }
     if ENABLE_ANSI_COLORS_STDOUT.load(Ordering::Relaxed) {
-        let _ = writer().write_all(b"\x1B[2J\x1B[3J\x1B[H");
+        writer().write_all(b"\x1B[2J\x1B[3J\x1B[H");
     }
 }
 
@@ -844,8 +843,8 @@ pub fn reset_terminal_all() {
 #[inline(never)]
 pub fn flush() {
     if Environment::IS_NATIVE && SOURCE_SET.get() {
-        let _ = writer_buffered().flush();
-        let _ = error_writer_buffered().flush();
+        writer_buffered().flush();
+        error_writer_buffered().flush();
     }
 }
 
@@ -999,13 +998,13 @@ fn dest_writer(dest: Destination) -> &'static io::Writer {
 /// Single shared write path for pre-formatted bytes.
 #[inline(never)]
 fn write_bytes(dest: Destination, bytes: &[u8]) {
-    let _ = dest_writer(dest).write_all(bytes);
+    dest_writer(dest).write_all(bytes);
 }
 
 /// Single shared write path for what is still to be formatted.
 #[inline(never)]
 fn write_args(dest: Destination, args: fmt::Arguments<'_>) {
-    let _ = dest_writer(dest).print(args);
+    dest_writer(dest).print(args);
 }
 
 #[inline]

@@ -168,7 +168,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
     /// `new WeakMap` / `new WeakSet`
     fn new_global_expr(&mut self, name: &'static [u8], l: bun_ast::Loc) -> Expr {
-        let ref_ = self.find_symbol(l, name).expect("unreachable").r#ref;
+        let ref_ = self.find_symbol(l, name).r#ref;
         let target = self.new_expr(E::Identifier::init(ref_), l);
         self.new_expr(
             E::New {

@@ -1,7 +1,7 @@
 use core::cell::Cell;
 use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
-use bun_collections::{ArrayHashMap, DynamicBitSet};
+use bun_collections::{ArrayHashMap, IdSet};
 use bun_core::fmt::PushFmt as _;
 use bun_core::strings;
 use bun_core::{MutableString, ZStr};
@@ -66,7 +66,7 @@ pub struct Summary {
     pub(crate) fail: u32,
     pub(crate) success: u32,
     pub(crate) skipped: u32,
-    pub(crate) successfully_installed: Option<DynamicBitSet>,
+    pub(crate) successfully_installed: Option<IdSet<PackageID>>,
 
     /// Package name hash -> number of scripts skipped.
     /// Multiple versions of the same package might add to the count, and each version
@@ -77,7 +77,7 @@ pub struct Summary {
     pub(crate) old_modules: Option<crate::prune::OldModules>,
 
     /// Set by the hoisted linker only. A copy of `tree::Builder::places`.
-    pub(crate) places: Vec<(u64, PackageID)>,
+    pub(crate) places: Vec<(u64, crate::OptionalPackageID)>,
 
     pub(crate) offline_misses: OfflineMisses,
 }
@@ -857,6 +857,7 @@ pub(crate) struct LinkJob {
     /// A package that is nested in two places has its dependencies, with the same ids, in two trees.
     pub(crate) tree_id: crate::lockfile::tree::Id,
     pub(crate) dependency_id: DependencyID,
+    pub(crate) package_id: PackageID,
     /// The `node_modules` to install into. The creator of the batch keeps it open.
     pub(crate) tree_dir: Fd,
     #[cfg(windows)]

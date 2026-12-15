@@ -1153,6 +1153,11 @@ mod without_on_load_plugins {
             is_blob,
             specifier,
             package_json,
+            contents: if virtual_source.is_some() || is_blob {
+                Contents::Other
+            } else {
+                Contents::OfFile
+            },
         })
     }
 
@@ -1197,6 +1202,7 @@ mod without_on_load_plugins {
                 Loader::File
             })),
             module_type: Cell::new(module_type),
+            contents: lr.contents,
         };
         let args = TranspileArgs {
             specifier: lr.specifier,
@@ -1752,6 +1758,18 @@ struct TranspileExtra<'a> {
     /// `Cell`s so the `.wasm` re-entry can change them and recurse.
     loader: Cell<Loader>,
     module_type: Cell<ModuleType>,
+    contents: Contents,
+}
+
+/// What the contents of a module are, for the path that its key names.
+#[derive(Clone, Copy, PartialEq)]
+enum Contents {
+    /// Those of the file at the path: on disk, or where the executable holds or has written that file. Or those in the path, which is a `data:` URL.
+    OfFile,
+    /// Those of a file of the executable's graph that is not a module of it: static code, as the modules of the graph are.
+    OfGraphFile,
+    /// Not those of a file at the path: a blob's, a plugin's, text made for an import suffix or given with `-e`.
+    Other,
 }
 
 /// `ModuleLoader.transpileSourceCode(...)` — the runtime-transpiler path:
@@ -1776,12 +1794,15 @@ fn create_html_bundle(global_object: &JSGlobalObject, path: &[u8]) -> JSValue {
 fn is_input_static(vm: &VirtualMachine, args: &TranspileArgs<'_>) -> bool {
     let path = &args.extra.path;
     match args.virtual_source {
-        // The program itself, from `-e` or stdin. Any other is a plugin's text or a blob.
-        Some(source) => vm
-            .module_loader
-            .eval_source
-            .get()
-            .is_some_and(|eval_source| core::ptr::eq(&raw const **eval_source, source)),
+        // The program itself: from `-e` or stdin, or a file of the executable's graph. Any other is a plugin's text or a blob.
+        Some(source) => {
+            args.extra.contents == Contents::OfGraphFile
+                || vm
+                    .module_loader
+                    .eval_source
+                    .get()
+                    .is_some_and(|eval_source| core::ptr::eq(&raw const **eval_source, source))
+        }
         None => {
             VirtualMachine::is_file_on_disk_static(vm.standalone_module_graph.is_some(), path.text)
         }
@@ -2098,6 +2119,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                         path: *path,
                         loader: Cell::new(L::Wasm),
                         module_type: Cell::new(ModuleType::Unknown),
+                        contents: extra.contents,
                     };
                     // Re-enter with `&parse_result.source` as `virtual_source`.
                     return transpile_source_code::<DATA_ONLY>(
@@ -2551,7 +2573,11 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
             // Recurse as `.file`.
             extra.loader.set(L::File);
             extra.module_type.set(ModuleType::Unknown);
-            transpile_source_code::<DATA_ONLY>(jsc_vm, args)
+            let mut resolved_source = transpile_source_code::<DATA_ONLY>(jsc_vm, args)?;
+            // `Bun__webAssemblyModuleSourceOfFile` reads the bytes again by the module key, so a module of other contents has no module source.
+            resolved_source.has_module_source =
+                extra.contents != Contents::Other && ModuleSourceBytes::at(path.text).is_some();
+            Ok(resolved_source)
         }
 
         // ────────────────────────────────────────────────────────────────────
@@ -3000,14 +3026,11 @@ fn __bun_fetch_builtin_module(
     // `files.get` (no virtual-root prefix check), not `find_ref`.
     // The loader of its extension reads an asset of a compiled program: `Graph::find_at_source_path`, `Graph::find_asset_under_root`.
     // Of an entry point of a compiled program the graph holds the name and no text. The engine answers for it, and leaves it to this loader once a test has taken it out of `require.cache`: then it is read from disk.
-    if let Some(file) = bun_standalone_graph::Graph::get_ref().and_then(|graph| {
-        graph
-            .files
-            .get(spec)
-            .filter(|file| !graph.is_asset_of_compiled_program(spec, file))
-            .filter(|_| !bun_jsc::compiled_program::is_compiled_module(spec))
-            .filter(|_| !bun_jsc::compiled_program::is_entry_point_beside_thread(spec))
-    }) {
+    // A WebAssembly file is no module of the graph (`is_module_of_graph`): the loader of its path reads it from the executable (`contents_in_executable`).
+    if let Some(file) = bun_standalone_graph::Graph::get_ref()
+        .and_then(|graph| graph_file_of_key(graph, spec))
+        .filter(|file| is_module_of_graph(file, &jsc_vm.transpiler.borrow().options.loaders))
+    {
         use bun_standalone_graph::StandaloneModuleGraph::ModuleFormat;
 
         if matches!(file.loader, Loader::Sqlite | Loader::SqliteEmbedded) {
@@ -3063,16 +3086,14 @@ export default db;
             bytecode_cache: Bytecode::persistent_at(file.bytecode, file.bytecode_entry_offset),
             source_code_hash: file.source_hash,
             module_info: if !file.module_info.is_empty() {
-                let decoded = bun_bundler::analyze_transpiled_module::ModuleInfoSlotTable::parse(
+                bun_bundler::analyze_transpiled_module::ModuleInfoSlotTable::parse(
                     module_info_strings,
                 )
                 .ok()
                 .and_then(|table| {
                     bun_bundler::analyze_transpiled_module::ModuleInfoDeserialized
                             ::create_with_table(&table, file.module_info)
-                });
-                debug_assert!(decoded.is_some(), "embedded module_info does not decode");
-                decoded
+                })
             } else {
                 None
             },
@@ -3200,6 +3221,75 @@ struct LoaderResult<'a> {
     specifier: &'a [u8],
     /// Always `None` for non-JS-like loaders (not needed there).
     package_json: Option<&'a bun_resolver::package_json::PackageJSON>,
+    contents: Contents,
+}
+
+/// A file of the executable's graph under the very key that a module has.
+fn graph_file_of_key(
+    graph: &'static bun_standalone_graph::Graph,
+    key: &[u8],
+) -> Option<&'static bun_standalone_graph::File> {
+    graph
+        .files
+        .get(key)
+        .filter(|file| !graph.is_asset_of_compiled_program(key, file))
+        .filter(|_| !bun_jsc::compiled_program::is_compiled_module(key))
+        .filter(|_| !bun_jsc::compiled_program::is_entry_point_beside_thread(key))
+}
+
+/// Whether `__bun_fetch_builtin_module` serves a file of the executable's graph. The loader of a WebAssembly file reads it, as it reads a file on disk.
+fn is_module_of_graph(
+    file: &bun_standalone_graph::File,
+    loaders: &bun_ast::LoaderHashTable,
+) -> bool {
+    match file.loader {
+        Loader::Wasm => false,
+        // What `type: "file"` or `--asset` embedded is a WebAssembly file by its name.
+        Loader::File => loader_for_path(&Fs::Path::init(file.name), loaders) != Some(Loader::Wasm),
+        _ => true,
+    }
+}
+
+/// The contents of the file at `path` where the executable holds them, for `loader` to read. `None`: the file is on disk.
+fn contents_in_executable(
+    path: &[u8],
+    loader: Option<Loader>,
+    loaders: &bun_ast::LoaderHashTable,
+) -> Option<(std::borrow::Cow<'static, [u8]>, Contents)> {
+    let written = match loader {
+        Some(
+            Loader::Json
+            | Loader::Jsonc
+            | Loader::Json5
+            | Loader::Toml
+            | Loader::Yaml
+            | Loader::Xml
+            | Loader::Md
+            | Loader::Text
+            | Loader::Css,
+        ) => bun_standalone_graph::find_written_file(path),
+        _ => bun_standalone_graph::find_written_code(path),
+    };
+    if let Some(written) = written
+        && let Ok(contents) = bun_sys::File::read_from(bun_sys::Fd::cwd(), &*written)
+    {
+        // What the program has written is on the disk.
+        return Some((std::borrow::Cow::Owned(contents), Contents::OfFile));
+    }
+    let graph = bun_standalone_graph::Graph::get_ref()?;
+    // An executable compiled in place serves an embedded file that is no longer on disk, on every load of the module. Any other compiled program serves what is embedded under its own root.
+    if let Some(file) = graph
+        .find_at_source_path(path)
+        .or_else(|| graph.find_asset_under_root(path))
+    {
+        let contents = std::borrow::Cow::Borrowed(file.utf8_contents());
+        return Some((contents, Contents::OfFile));
+    }
+    let file = graph_file_of_key(graph, path).filter(|file| !is_module_of_graph(file, loaders))?;
+    Some((
+        std::borrow::Cow::Borrowed(file.utf8_contents()),
+        Contents::OfGraphFile,
+    ))
 }
 
 fn get_loader_and_virtual_source<'a>(
@@ -3220,6 +3310,7 @@ fn get_loader_and_virtual_source<'a>(
         loader_for_path(&path, &jsc_vm.transpiler.borrow().options.loaders)
     };
     let mut virtual_source: Option<&'a bun_ast::Source<'a>> = None;
+    let mut contents = Contents::OfFile;
     let attribute_loader = type_attribute_str.and_then(Loader::from_string);
     let suffix = match attribute_loader {
         Some(_) => None,
@@ -3239,12 +3330,15 @@ fn get_loader_and_virtual_source<'a>(
         if is_eval || is_stdin {
             virtual_source = Some(eval_source);
             loader = Some(Loader::Tsx);
+            contents = Contents::Other;
         }
     }
 
     // `blob:` ObjectURL → in-memory virtual source.
     let is_blob = crate::webcore::object_url_registry::is_blob_url(specifier);
     if is_blob {
+        // The key names no file, also where the blob is a `Bun.file()`.
+        contents = Contents::Other;
         match crate::webcore::object_url_registry::ObjectURLRegistry::singleton()
             .resolve_and_dupe(&specifier[b"blob:".len()..])
         {
@@ -3273,48 +3367,23 @@ fn get_loader_and_virtual_source<'a>(
         *virtual_source_to_use = Some(module);
         virtual_source = virtual_source_to_use.as_ref();
         path = Fs::Path::init(specifier);
+        contents = Contents::Other;
     } else if virtual_source.is_none()
-        && let Some(written) = match attribute_loader
-            .or_else(|| suffix.map(options::ImportSuffix::loader))
-            .or(loader)
-        {
-            Some(
-                Loader::Json
-                | Loader::Jsonc
-                | Loader::Json5
-                | Loader::Toml
-                | Loader::Yaml
-                | Loader::Xml
-                | Loader::Md
-                | Loader::Text
-                | Loader::Css,
-            ) => bun_standalone_graph::find_written_file(path.text),
-            _ => bun_standalone_graph::find_written_code(path.text),
-        }
-        && let Ok(contents) = bun_sys::File::read_from(bun_sys::Fd::cwd(), &*written)
+        && let Some((held, held_as)) = contents_in_executable(
+            path.text,
+            attribute_loader
+                .or_else(|| suffix.map(options::ImportSuffix::loader))
+                .or(loader),
+            &jsc_vm.transpiler.borrow().options.loaders,
+        )
     {
-        // What the program has written is on the disk.
         *virtual_source_to_use = Some(bun_ast::Source {
             path: bun_paths::fs::Path::init(path.text),
-            contents: std::borrow::Cow::Owned(contents),
+            contents: held,
             ..Default::default()
         });
         virtual_source = virtual_source_to_use.as_ref();
-    } else if virtual_source.is_none()
-        && let Some(file) = bun_standalone_graph::Graph::get_ref().and_then(|graph| {
-            graph
-                .find_at_source_path(path.text)
-                .or_else(|| graph.find_asset_under_root(path.text))
-        })
-    {
-        // An executable compiled in place serves an embedded file that is no longer on disk, on every load of the module.
-        // Any other compiled program serves what is embedded under its own root.
-        *virtual_source_to_use = Some(bun_ast::Source {
-            path: bun_paths::fs::Path::init(path.text),
-            contents: std::borrow::Cow::Borrowed(file.utf8_contents()),
-            ..Default::default()
-        });
-        virtual_source = virtual_source_to_use.as_ref();
+        contents = held_as;
     }
 
     loader = attribute_loader
@@ -3341,6 +3410,7 @@ fn get_loader_and_virtual_source<'a>(
         is_blob,
         specifier,
         package_json,
+        contents,
     })
 }
 
@@ -3895,6 +3965,7 @@ fn transpile_file<const DATA_ONLY: bool>(
         path: lr.path,
         loader: Cell::new(synchronous_loader),
         module_type: Cell::new(module_type),
+        contents: lr.contents,
     };
     let args = TranspileArgs {
         specifier: lr.specifier,
@@ -3968,6 +4039,7 @@ pub(crate) fn transpile_as_loaded(
         path: fs_path,
         loader: Cell::new(loader),
         module_type: Cell::new(ModuleType::Unknown),
+        contents: Contents::Other,
     };
     let specifier = bun_core::StringView::from_bytes(path);
     let args = TranspileArgs {
@@ -4042,6 +4114,132 @@ pub(crate) extern "C" fn Bun__compiledProgramDataFileIsPrintedAsJavaScript(
     )
 }
 
+/// Where the bytes of a module are, by the path that the loader gave it, for `Bun__webAssemblyModuleSourceOfFile` to read them again.
+enum ModuleSourceBytes {
+    /// In the `data:` URL that the path is.
+    InDataUrl,
+    /// In the file at the path: in the executable or on disk.
+    InFile,
+}
+
+impl ModuleSourceBytes {
+    /// `None`: the path names no bytes that are the same in every working directory, so a module at it has no module source.
+    fn at(path: &[u8]) -> Option<Self> {
+        if path.starts_with(b"data:") {
+            Some(Self::InDataUrl)
+        } else if bun_paths::is_fully_qualified(path) {
+            Some(Self::InFile)
+        } else {
+            None
+        }
+    }
+}
+
+/// BunModuleSource.cpp. The module source object of a module that `has_module_source`: the `WebAssembly.Module` of the bytes that its key names, read at each call. Empty when it has thrown.
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn Bun__webAssemblyModuleSourceOfFile(
+    global: &JSGlobalObject,
+    module_key: &bun_core::String,
+) -> JSValue {
+    bun_jsc::to_js_host_call(global, || {
+        web_assembly_module_source_of_file(global, module_key)
+    })
+}
+
+fn web_assembly_module_source_of_file(
+    global: &JSGlobalObject,
+    module_key: &bun_core::String,
+) -> JsResult<JSValue> {
+    bun_removable_features::call_removable_or!(
+        WebAssembly,
+        Throw,
+        {
+            Err(crate::removed_feature::throw_for_removed_feature(
+                global,
+                bun_removable_features::Feature::WebAssembly,
+            ))
+        },
+        compile_web_assembly_module_source,
+        global,
+        module_key
+    )
+}
+
+#[inline(never)] // --trim cuts WebAssembly at the call.
+fn compile_web_assembly_module_source(
+    global: &JSGlobalObject,
+    module_key: &bun_core::String,
+) -> JsResult<JSValue> {
+    use bun_resolver::data_url::DataURL;
+    use bun_sys_jsc::ErrorJsc as _;
+    use std::borrow::Cow;
+    unsafe extern "C" {
+        fn Bun__createWebAssemblyModuleFromBytes(
+            global: &JSGlobalObject,
+            bytes: *const u8,
+            length: usize,
+            path: &bun_core::String,
+        ) -> JSValue;
+    }
+
+    let vm = VirtualMachine::get();
+    let module_key = module_key.to_utf8();
+    // The path that the loader gave the module: `./a.wasm?x` is another module of the same file.
+    let (path, _, _) = normalize_specifier_for_loader(&vm.origin, module_key.slice());
+    let contents = match ModuleSourceBytes::at(path) {
+        Some(ModuleSourceBytes::InDataUrl) => {
+            let body = DataURL::parse_without_check(path)
+                .map_err(|error| error.name())
+                .and_then(|url| url.decode_data().map_err(|error| error.name()));
+            match body {
+                Ok(body) => Cow::Owned(body),
+                Err(reason) => {
+                    return Err(global.throw(format_args!(
+                        "Could not decode the data URL \"{}\": {reason}",
+                        bstr::BStr::new(path),
+                    )));
+                }
+            }
+        }
+        Some(ModuleSourceBytes::InFile) => {
+            let held = contents_in_executable(
+                path,
+                Some(Loader::Wasm),
+                &vm.transpiler.borrow().options.loaders,
+            );
+            match held {
+                Some((contents, _)) => contents,
+                None => match bun_sys::File::read_from(bun_sys::Fd::cwd(), path) {
+                    Ok(contents) => Cow::Owned(contents),
+                    Err(error) => {
+                        return Err(global.throw_value(error.with_path(path).to_js(global)?));
+                    }
+                },
+            }
+        }
+        None => {
+            return Err(global
+                .err(
+                    bun_jsc::ErrCode::ERR_SOURCE_PHASE_NOT_DEFINED,
+                    format_args!(
+                        "Source phase import object is not defined for module '{}'",
+                        bstr::BStr::new(module_key.slice()),
+                    ),
+                )
+                .throw());
+        }
+    };
+    // SAFETY: `contents` and `path` outlive the call, which keeps no pointer into them.
+    bun_jsc::call_zero_is_throw(global, || unsafe {
+        Bun__createWebAssemblyModuleFromBytes(
+            global,
+            contents.as_ptr(),
+            contents.len(),
+            &bun_core::StringView::from_bytes(path),
+        )
+    })
+}
+
 /// Transpiles plugin-provided source, writing the result into `ret`.
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn Bun__transpileVirtualModule(
@@ -4102,6 +4300,7 @@ pub(crate) extern "C" fn Bun__transpileVirtualModule(
         path,
         loader: Cell::new(loader),
         module_type: Cell::new(module_type),
+        contents: Contents::Other,
     };
     let args = TranspileArgs {
         specifier,

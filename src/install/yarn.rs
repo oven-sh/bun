@@ -254,7 +254,7 @@ impl<'a> Entry<'a> {
 }
 
 impl<'a> YarnLock<'a> {
-    fn parse(&mut self, content: &'a [u8]) -> Result<(), Error> {
+    fn parse(&mut self, content: &'a [u8]) {
         let mut lines = strings::split(content, b"\n");
         let mut current_entry: Option<Entry<'a>> = None;
         let mut current_specs: Vec<&'a [u8]> = Vec::new();
@@ -279,7 +279,7 @@ impl<'a> YarnLock<'a> {
 
             if indent == 0 && trimmed.ends_with(b":") {
                 if let Some(entry) = current_entry.take() {
-                    self.consolidate_and_append_entry(entry)?;
+                    self.consolidate_and_append_entry(entry);
                 }
 
                 current_specs.clear();
@@ -341,7 +341,7 @@ impl<'a> YarnLock<'a> {
                         let key = strings::trim(&trimmed[0..space_idx], b" \"");
                         let value = strings::trim(&trimmed[space_idx + 1..], b" \"");
                         let map = entry.dependencies[dep_type].get_or_insert_default();
-                        map.put(key, value)?;
+                        map.put(key, value);
                     }
                     continue;
                 }
@@ -392,15 +392,13 @@ impl<'a> YarnLock<'a> {
         }
 
         if let Some(entry) = current_entry.take() {
-            self.consolidate_and_append_entry(entry)?;
+            self.consolidate_and_append_entry(entry);
         }
-
-        Ok(())
     }
 
-    fn consolidate_and_append_entry(&mut self, new_entry: Entry<'a>) -> Result<(), Error> {
+    fn consolidate_and_append_entry(&mut self, new_entry: Entry<'a>) {
         if new_entry.specs.is_empty() {
-            return Ok(());
+            return;
         }
         // Every `link:` entry has version 0.0.0, so the key needs the path to tell them apart.
         let link = new_entry.link.as_deref().unwrap_or(b"");
@@ -430,12 +428,12 @@ impl<'a> YarnLock<'a> {
         .concat();
         let index = *self
             .entry_by_name_version
-            .get_or_put_value(&key, self.entries.len())?;
+            .entry_ref(&key)
+            .or_insert(self.entries.len());
         match self.entries.get_mut(index) {
             Some(existing_entry) => existing_entry.specs.extend_from_slice(&new_entry.specs),
             None => self.entries.push(new_entry),
         }
-        Ok(())
     }
 }
 
@@ -611,7 +609,7 @@ pub(crate) fn migrate_yarn_lockfile(
     }
 
     let mut yarn_lock = YarnLock::default();
-    yarn_lock.parse(data)?;
+    yarn_lock.parse(data);
 
     manager.lockfile.init_empty();
     install::initialize_store();
@@ -630,7 +628,7 @@ pub(crate) fn migrate_yarn_lockfile(
             continue;
         };
         let workspace = append_package_json(manager, log, Some(workspace_path))?;
-        workspace_id_by_path.put(manager.lockfile.str(&workspace_path), workspace.meta.id)?;
+        workspace_id_by_path.put(manager.lockfile.str(&workspace_path), workspace.meta.id);
     }
     let this = &mut *manager.lockfile;
     let importer_count = this.packages.len();
@@ -655,24 +653,22 @@ pub(crate) fn migrate_yarn_lockfile(
 
         let name_hash = string_hash(name_to_use);
 
-        let pkg_name = sbuf!(this).append_with_hash(name_to_use, name_hash)?;
+        let pkg_name = sbuf!(this).append_with_hash(name_to_use, name_hash);
         let resolution = 'blk: {
             if entry.workspace {
                 break 'blk Resolution::init(ResolutionValue::Workspace(
-                    sbuf!(this).append(base_name)?,
+                    sbuf!(this).append(base_name),
                 ));
             } else if let Some(file) = entry.file.as_deref() {
                 if is_tarball(file) {
                     break 'blk Resolution::init(ResolutionValue::LocalTarball(
-                        sbuf!(this).append(file)?,
+                        sbuf!(this).append(file),
                     ));
                 } else {
-                    break 'blk Resolution::init(ResolutionValue::Folder(
-                        sbuf!(this).append(file)?,
-                    ));
+                    break 'blk Resolution::init(ResolutionValue::Folder(sbuf!(this).append(file)));
                 }
             } else if let Some(link) = entry.link.as_deref() {
-                break 'blk Resolution::init(ResolutionValue::Symlink(sbuf!(this).append(link)?));
+                break 'blk Resolution::init(ResolutionValue::Symlink(sbuf!(this).append(link)));
             } else if let Some(commit) = entry.commit {
                 let Some(resolved) = entry.resolved.as_deref() else {
                     break 'blk Resolution::default();
@@ -694,16 +690,16 @@ pub(crate) fn migrate_yarn_lockfile(
                 };
                 let package_name = entry.git_repo_name.as_deref().unwrap_or(repo_str);
                 let mut repository = Repository {
-                    owner: sbuf!(this).append(owner_str)?,
-                    repo: sbuf!(this).append(repo_str)?,
-                    committish: sbuf!(this).append(committish)?,
+                    owner: sbuf!(this).append(owner_str),
+                    repo: sbuf!(this).append(repo_str),
+                    committish: sbuf!(this).append(committish),
                     resolved: SemverString::default(),
-                    package_name: sbuf!(this).append(package_name)?,
+                    package_name: sbuf!(this).append(package_name),
                 };
                 // `resolved` names the cache folder, and is the commit that a git checkout uses.
                 let value = if is_github {
                     if let Some(tag) = github_tarball_tag(owner_str, repo_str, commit) {
-                        repository.resolved = sbuf!(this).append(&tag)?;
+                        repository.resolved = sbuf!(this).append(&tag);
                     }
                     ResolutionValue::Github
                 } else {
@@ -717,14 +713,14 @@ pub(crate) fn migrate_yarn_lockfile(
                 match resolved_url {
                     Some(resolved) if is_direct_url_dep || !is_registry_entry => {
                         break 'blk Resolution::init(ResolutionValue::RemoteTarball(
-                            sbuf!(this).append(resolved)?,
+                            sbuf!(this).append(resolved),
                         ));
                     }
                     None if !is_registry_entry => break 'blk Resolution::default(),
                     _ => {}
                 }
 
-                let version = sbuf!(this).append(entry.version)?;
+                let version = sbuf!(this).append(entry.version);
                 let result =
                     Semver::Version::parse(version.sliced(this.buffers.string_bytes.as_slice()));
                 if !result.is_valid() {
@@ -737,7 +733,7 @@ pub(crate) fn migrate_yarn_lockfile(
                         ))
                     {
                         break 'blk Resolution::init(ResolutionValue::RemoteTarball(
-                            sbuf!(this).append(resolved)?,
+                            sbuf!(this).append(resolved),
                         ));
                     }
                     break 'blk Resolution::default();
@@ -749,7 +745,7 @@ pub(crate) fn migrate_yarn_lockfile(
                         if !(resolved.starts_with(b"https://registry.yarnpkg.com/")
                             || resolved.starts_with(b"https://registry.npmjs.org/")) =>
                     {
-                        sbuf!(this).append(resolved)?
+                        sbuf!(this).append(resolved)
                     }
                     _ => SemverString::default(),
                 };
@@ -821,7 +817,7 @@ pub(crate) fn migrate_yarn_lockfile(
             crate::migration::parse_manifest_bin(this, &mut package, &manifest)?;
         }
         this.packages.append(package)?;
-        this.get_or_put_id(appended_id, name_hash)?;
+        this.get_or_put_id(appended_id, name_hash);
     }
 
     let mut spec_to_package_id: StringHashMap<PackageID> = StringHashMap::new();
@@ -830,14 +826,14 @@ pub(crate) fn migrate_yarn_lockfile(
             continue;
         }
         for spec in entry.specs.iter() {
-            spec_to_package_id.put(spec, package_id)?;
+            spec_to_package_id.put(spec, package_id);
         }
         // yarn.lock spells the path as package.json does, with or without `./`.
         // `bind_importer_dependency` looks it up in normalized form, so that form is added too.
         if let Some(file) = entry.file.as_deref() {
-            spec_to_package_id.put(&[entry.name, b"@file:", file].concat(), package_id)?;
+            spec_to_package_id.put(&[entry.name, b"@file:", file].concat(), package_id);
         } else if let Some(link) = entry.link.as_deref() {
-            spec_to_package_id.put(&[entry.name, b"@link:", link].concat(), package_id)?;
+            spec_to_package_id.put(&[entry.name, b"@link:", link].concat(), package_id);
         }
     }
 
@@ -866,8 +862,8 @@ pub(crate) fn migrate_yarn_lockfile(
                 let dep_version_literal: &[u8] = *dep_version_ref;
 
                 let name_hash = string_hash(dep_name);
-                let dep_name_string = sbuf!(this).append_with_hash(dep_name, name_hash)?;
-                let dep_version_string = sbuf!(this).append(dep_version_literal)?;
+                let dep_name_string = sbuf!(this).append_with_hash(dep_name, name_hash);
+                let dep_version_string = sbuf!(this).append(dep_version_literal);
                 let string_bytes = this.buffers.string_bytes.as_slice();
                 let sliced_string = dep_version_string.sliced(string_bytes);
                 let mut parsed_version = Dependency::parse(
@@ -934,7 +930,7 @@ pub(crate) fn migrate_yarn_lockfile(
         true,  // update_os_cpu
         false, // fill_integrity
         None,
-    )?;
+    );
 
     Ok(LoadResult::Ok(lockfile::LoadResultOk {
         migrated: lockfile::Migrated::Yarn,

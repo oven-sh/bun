@@ -223,7 +223,7 @@ impl PmPkgCommand {
                             cli_arena().alloc_slice_copy(replaced.as_bytes())
                         }
                     };
-                    object.put(cli_arena(), label, *value)?;
+                    object.put(cli_arena(), label, *value);
                 }
                 Expr::init(object, Loc::EMPTY)
             }
@@ -397,7 +397,8 @@ impl PmPkgCommand {
         if path.iter().any(|segment| segment.is_append()) {
             return Err(crate::Error::InvalidPath);
         }
-        Self::query_in(root, &path, key, &mut Vec::new(), false, out)
+        Self::query_in(root, &path, key, &mut Vec::new(), false, out);
+        Ok(())
     }
 
     /// `label` is the path walked so far. Once an array was `expanded`, the value is labeled with
@@ -409,10 +410,10 @@ impl PmPkgCommand {
         label: &mut Vec<u8>,
         expanded: bool,
         out: &mut StringArrayHashMap<Expr>,
-    ) -> Result<(), Error> {
+    ) {
         let [segment, rest @ ..] = path else {
-            out.put(if expanded { label.as_slice() } else { key }, value)?;
-            return Ok(());
+            out.put(if expanded { label.as_slice() } else { key }, value);
+            return;
         };
         let label_len = label.len();
         match &value.data {
@@ -420,13 +421,13 @@ impl PmPkgCommand {
                 Some(index) => {
                     if let Some(item) = array.items.slice().get(index) {
                         let _ = write!(label, "[{index}]");
-                        Self::query_in(*item, rest, key, label, expanded, out)?;
+                        Self::query_in(*item, rest, key, label, expanded, out);
                     }
                 }
                 None => {
                     for (index, item) in array.items.slice().iter().enumerate() {
                         let _ = write!(label, "[{index}]");
-                        Self::query_in(*item, path, key, label, true, out)?;
+                        Self::query_in(*item, path, key, label, true, out);
                         label.truncate(label_len);
                     }
                 }
@@ -442,13 +443,12 @@ impl PmPkgCommand {
                     if segment.bracketed {
                         label.push(b']');
                     }
-                    Self::query_in(next, rest, key, label, expanded, out)?;
+                    Self::query_in(next, rest, key, label, expanded, out);
                 }
             }
             _ => {}
         }
         label.truncate(label_len);
-        Ok(())
     }
 
     /// `[...]` holds one literal name, dots included. `E::Object::put` keeps the slices of `key`.
@@ -490,7 +490,8 @@ impl PmPkgCommand {
         }
 
         let expr = Self::parse_value(key, value, parse_json);
-        Self::set_in_container(root, b"package.json", key, &path, expr)
+        Self::set_in_container(root, b"package.json", key, &path, expr);
+        Ok(())
     }
 
     /// Like in npm, only the final segment may replace a value. Any other value in the way is an
@@ -501,9 +502,9 @@ impl PmPkgCommand {
         key: &[u8],
         path: &[Segment<'_>],
         value: Expr,
-    ) -> Result<(), Error> {
+    ) {
         let [segment, rest @ ..] = path else {
-            return Ok(());
+            return;
         };
         let slot_name = &key[..segment.end];
 
@@ -532,11 +533,11 @@ impl PmPkgCommand {
                 }
             };
             if index == len {
-                array.push(cli_arena(), Expr::init(E::Null {}, Loc::EMPTY))?;
+                array.push(cli_arena(), Expr::init(E::Null {}, Loc::EMPTY));
             }
             let Some(next) = rest.first() else {
                 array.items[index] = value;
-                return Ok(());
+                return;
             };
             let mut child = Self::child_container(Some(array.items[index]), *next, key, slot_name);
             array.items[index] = child;
@@ -556,11 +557,11 @@ impl PmPkgCommand {
             .e_object_mut()
             .expect("set_value checks the root and child_container only returns arrays or objects");
         let Some(next) = rest.first() else {
-            object.put(cli_arena(), name, value)?;
-            return Ok(());
+            object.put(cli_arena(), name, value);
+            return;
         };
         let mut child = Self::child_container(object.get(name), *next, key, slot_name);
-        object.put(cli_arena(), name, child)?;
+        object.put(cli_arena(), name, child);
         Self::set_in_container(&mut child, slot_name, key, rest, value)
     }
 
@@ -726,9 +727,9 @@ impl PmPkgCommand {
 
         let content = writer.ctx.written_without_trailing_zero();
         if dry_run {
-            let _ = Output::writer().write_all(content);
+            Output::writer().write_all(content);
             if !preserve_newline {
-                let _ = Output::writer().write_all(b"\n");
+                Output::writer().write_all(b"\n");
             }
             Output::flush();
             return;

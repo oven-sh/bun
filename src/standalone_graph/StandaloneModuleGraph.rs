@@ -327,11 +327,11 @@ impl StandaloneModuleGraph {
             }
             let rel = &key[prefix.len()..];
             if recursive {
-                let _ = seen.put(rel, kind);
+                seen.put(rel, kind);
             } else if let Some(sep) = strings::index_of_char(rel, b'/') {
-                let _ = seen.put(&rel[..sep as usize], SourcePathKind::Directory);
+                seen.put(&rel[..sep as usize], SourcePathKind::Directory);
             } else {
-                let _ = seen.put(rel, kind);
+                seen.put(rel, kind);
             }
         };
         // An entry point that was compiled ahead of time is listed below, under the name of its source, and so is an embedded copy of that source, which has a later record with the same module.
@@ -1534,7 +1534,7 @@ impl StandaloneModuleGraph {
                     slice_to_z(raw_const, raw_len, module.bytecode_origin_path),
                 )
             };
-            let _ = modules.put(
+            modules.put(
                 name.as_bytes(),
                 File {
                     name: name.as_bytes(),
@@ -1607,7 +1607,7 @@ impl StandaloneModuleGraph {
                 if rest.len() < BASE_PUBLIC_PATH.len() || dirs.contains_key(rest) {
                     break;
                 }
-                let _ = dirs.put(rest, ());
+                dirs.put(rest, ());
             }
         }
         if let Some(program) = &compiled_program {
@@ -1873,7 +1873,7 @@ pub(crate) fn to_bytes(
         string_builder.cap += compiled_program::capacity(program);
     }
 
-    string_builder.allocate()?;
+    string_builder.allocate();
 
     let mut module_files: Vec<&OutputFile> = Vec::with_capacity(module_count);
     let mut entry_point_file: Option<&OutputFile> = None;
@@ -1891,8 +1891,8 @@ pub(crate) fn to_bytes(
 
         // Same `[name]` and `[hash]` means the same bytes: keep the first copy.
         if seen_paths
-            .get_or_put(module_dest_path(output_file))?
-            .found_existing
+            .insert(module_dest_path(output_file), ())
+            .is_some()
         {
             continue;
         }
@@ -2840,7 +2840,7 @@ pub(crate) fn download_to_path(
 
         // TODO: This is way too much code necessary to send a single HTTP request...
         let mut compressed_archive_bytes =
-            Box::new(bun_core::MutableString::init(24 * 1024 * 1024)?);
+            Box::new(bun_core::MutableString::init(24 * 1024 * 1024));
         let mut url_buffer = [0u8; 2048];
         let url_str = match target.to_npm_registry_url(&mut url_buffer) {
             Ok(s) => s,

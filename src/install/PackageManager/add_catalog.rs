@@ -1,5 +1,4 @@
 use bstr::BStr;
-use bun_alloc::AllocError;
 use bun_ast::{E, Expr, ExprData, Loc, StoreRef, StoreStr};
 use bun_collections::VecExt as _;
 use bun_core::fmt::PushFmt as _;
@@ -702,10 +701,10 @@ pub(crate) fn edit_target(
     package_json: &mut Expr,
     dependency_list: DependencyGroup,
     options: EditOptions,
-) -> Result<(), AllocError> {
+) {
     if !manager.catalog_add.enabled {
-        PackageJSONEditor::edit(manager, updates, package_json, dependency_list, options)?;
-        return Ok(());
+        PackageJSONEditor::edit(manager, updates, package_json, dependency_list, options);
+        return;
     }
     let quiet = manager.options.log_level == LogLevel::Silent;
     let flag = manager.options.add_catalog;
@@ -731,7 +730,7 @@ pub(crate) fn edit_target(
         })
         .collect();
 
-    PackageJSONEditor::edit(manager, updates, package_json, dependency_list, options)?;
+    PackageJSONEditor::edit(manager, updates, package_json, dependency_list, options);
 
     let arena = &manager.ast_arena;
     let lockfile: &Lockfile = &manager.lockfile;
@@ -812,20 +811,16 @@ pub(crate) fn edit_target(
         };
         e_string.data = literal;
     }
-    Ok(())
 }
 
 fn exact_within(wanted: &[u8], entry: &[u8]) -> bool {
-    let Some(version) = Semver::query::parse(wanted, SlicedString::init(wanted, wanted))
-        .ok()
-        .and_then(|group| group.get_exact_version())
+    let Some(version) =
+        Semver::query::parse(wanted, SlicedString::init(wanted, wanted)).get_exact_version()
     else {
         return false;
     };
-    match Semver::query::parse(entry, SlicedString::init(entry, entry)) {
-        Ok(group) => !group.is_empty() && group.satisfies(version, entry, wanted),
-        Err(_) => false,
-    }
+    let group = Semver::query::parse(entry, SlicedString::init(entry, entry));
+    !group.is_empty() && group.satisfies(version, entry, wanted)
 }
 
 fn alphabetize_appended(root: &Expr, adds: &[Add], appended: &[usize]) {
@@ -845,10 +840,7 @@ fn alphabetize_appended(root: &Expr, adds: &[Add], appended: &[usize]) {
     }
 }
 
-pub(crate) fn edit_root_before_install(
-    manager: &mut PackageManager,
-    root_package_json: &Expr,
-) -> Result<(), AllocError> {
+pub(crate) fn edit_root_before_install(manager: &mut PackageManager, root_package_json: &Expr) {
     let quiet = manager.options.log_level == LogLevel::Silent;
     let mut replaced: Vec<(usize, Box<[u8]>)> = Vec::new();
     {
@@ -904,7 +896,6 @@ pub(crate) fn edit_root_before_install(
         let add = &manager.catalog_add.adds[i];
         note_replaced(&add.name, &entry, add.candidate.literal(), &also_used_by);
     }
-    Ok(())
 }
 
 /// Labels of the packages whose declaration follows the replaced entry but that were not targets of this add.
@@ -944,24 +935,20 @@ pub(crate) fn edit_root_entry_before_install(
     manager: &mut PackageManager,
     root: Expr,
     path: &[u8],
-) -> Result<(), crate::Error> {
+) {
     if manager.catalog_add.adds.is_empty() {
-        return Ok(());
+        return;
     }
-    edit_root_before_install(manager, &root)?;
+    edit_root_before_install(manager, &root);
     let log = manager.log;
     save_entry(package_json_entry_or_crash(manager, log, path), root, log);
-    Ok(())
 }
 
 /// Runs after `clean_with_logger`: puts moved entries back, replaces dist-tag seeds with the resolved range and writes the entries of nameless positionals; the lockfile catalog is re-derived from the file by `package_json_write_back`.
-pub(crate) fn edit_root_after_install(
-    manager: &PackageManager,
-    root_package_json: &Expr,
-) -> Result<bool, AllocError> {
+pub(crate) fn edit_root_after_install(manager: &PackageManager, root_package_json: &Expr) -> bool {
     let adds = &manager.catalog_add.adds;
     if adds.is_empty() {
-        return Ok(false);
+        return false;
     }
     let _guard = ExprDisabler::scope();
 
@@ -1081,5 +1068,5 @@ pub(crate) fn edit_root_after_install(
         changed = true;
     }
     alphabetize_appended(root_package_json, adds, &appended);
-    Ok(changed)
+    changed
 }

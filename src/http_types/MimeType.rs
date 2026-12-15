@@ -1726,7 +1726,7 @@ pub fn serialize_mime_type(input: &[u8]) -> Option<Vec<u8>> {
 
         if !is_token(name)
             || !value.iter().all(|&c| is_http_quoted_string_token(c))
-            || bun_core::handle_oom(seen.get_or_put(name)).found_existing
+            || seen.get_or_put(name).found_existing
         {
             continue;
         }

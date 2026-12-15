@@ -33,7 +33,7 @@ impl Parser<'_> {
         }
 
         // Build ref def hashtable
-        self.build_ref_def_hashtable()?;
+        self.build_ref_def_hashtable();
 
         // Process all blocks
         self.line_beg = OFF::MAX;
@@ -444,7 +444,7 @@ impl Parser<'_> {
                             }
 
                             n_children += 1;
-                            self.push_container(&container)?;
+                            self.push_container(&container);
                             continue;
                         }
                     } else {
@@ -487,7 +487,7 @@ impl Parser<'_> {
                         }
 
                         n_children += 1;
-                        self.push_container(&container)?;
+                        self.push_container(&container);
                         continue;
                     }
                 }
@@ -1103,7 +1103,7 @@ impl Parser<'_> {
             // First definition wins
             let label = norm_label.into_boxed_slice();
             if !self.ref_def_labels.contains(&label) {
-                let _ = self.ref_def_labels.insert(&label);
+                self.ref_def_labels.insert(&label);
                 self.ref_defs.push(crate::ref_defs::RefDef {
                     dest: dest_dupe,
                     title: title_dupe,

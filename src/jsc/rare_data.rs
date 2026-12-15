@@ -413,7 +413,7 @@ impl ProxyEnvSlots {
     pub(crate) fn sync_into(&self, map: &mut bun_dotenv::Map) {
         for (key, value) in PROXY_ENV_KEYS.iter().zip(&self.0) {
             if let Some(value) = value {
-                bun_core::handle_oom(map.put(key, &value.bytes));
+                map.put(key, &value.bytes);
             }
         }
     }
@@ -425,7 +425,7 @@ impl ProxyEnvSlots {
         self.0 = Default::default();
         for (key, value) in &snapshot.entries {
             match value {
-                Some(value) => bun_core::handle_oom(map.put(key, value)),
+                Some(value) => map.put(key, value),
                 None => map.remove(key),
             }
         }

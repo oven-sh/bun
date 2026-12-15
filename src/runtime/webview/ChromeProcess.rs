@@ -26,6 +26,7 @@ use std::io::Write as _;
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use bun_core::ZStr;
+use bun_core::ffi::FfiSlice;
 use bun_core::{self, CStrList, CStrRef, ZBox, env_var, getenv_z, strings, zstr};
 #[cfg(windows)]
 use bun_io::{
@@ -128,16 +129,12 @@ extern "C" fn Bun__Chrome__retire() {
 }
 
 /// Returns the parent's socketpair fd (POSIX, owned by usockets from then on), 0 (Windows), or -1 on failure.
-///
-/// # Safety
-/// `extra_argv` must be null or point to `extra_argv_len` valid NUL-terminated string pointers.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn Bun__Chrome__ensure(
+extern "C" fn Bun__Chrome__ensure(
     global: &JSGlobalObject,
     user_data_dir: Option<CStrRef<'_>>,
     path: Option<CStrRef<'_>>,
-    extra_argv: *const CStrRef<'_>, // ?[*]const [*:0]const u8
-    extra_argv_len: u32,
+    extra_argv: FfiSlice<'_, CStrRef<'_>>,
     stdout_inherit: bool,
     stderr_inherit: bool,
 ) -> i32 {
@@ -146,18 +143,12 @@ unsafe extern "C" fn Bun__Chrome__ensure(
             return -1; // C++ already holds the transport
         }
 
-        let extra: &[CStrRef<'_>] = if extra_argv.is_null() {
-            &[]
-        } else {
-            // SAFETY: caller guarantees extra_argv points to extra_argv_len C strings.
-            unsafe { core::slice::from_raw_parts(extra_argv, extra_argv_len as usize) }
-        };
         let vm = global.bun_vm();
         match spawn(
             vm,
             user_data_dir.map(CStrRef::to_cstr),
             path.map(CStrRef::to_cstr),
-            extra,
+            extra_argv.as_slice(),
             stdout_inherit,
             stderr_inherit,
         ) {
@@ -799,7 +790,7 @@ impl bun_event_loop::BoxedTask for QueuedEvent {
 #[cfg(windows)]
 impl QueuedEvent {
     #[allow(clippy::boxed_local, reason = "reclaim point for the boxed task")]
-    pub(crate) fn deliver(self: Box<Self>) -> bun_jsc::JsResult<()> {
+    pub(crate) fn deliver(self: Box<Self>) {
         let queued = self;
         if queued.generation != GENERATION.load(Ordering::Relaxed) {
             scoped_log!(
@@ -807,7 +798,7 @@ impl QueuedEvent {
                 "dropping event from replaced chrome (generation {})",
                 queued.generation
             );
-            return Ok(());
+            return;
         }
         // SAFETY: plain FFI; onData copies `bytes` before returning.
         unsafe {
@@ -817,21 +808,19 @@ impl QueuedEvent {
                 PipeEvent::Exited { signo } => Bun__Chrome__died(signo),
             }
         }
-        Ok(())
     }
 }
 
-/// Transport::writeRaw on Windows. A write that fails surfaces as a Closed event, like any other loss of the transport. Safety: `data` points to `len` readable bytes.
+/// Transport::writeRaw on Windows. A write that fails surfaces as a Closed event, like any other loss of the transport.
 #[cfg(windows)]
 #[unsafe(no_mangle)]
-unsafe extern "C" fn Bun__Chrome__writePipe(data: *const u8, len: usize) {
-    // SAFETY: caller contract.
-    let bytes = unsafe { bun_core::ffi::slice(data, len) };
+extern "C" fn Bun__Chrome__writePipe(bytes: FfiSlice<'_>) {
+    let bytes = bytes.as_slice();
     unreaped().with_taken(|unreaped| {
         let Some(chrome) = unreaped.last().filter(|chrome| !chrome.retired) else {
             return; // Chrome already exited; the Exited event is on its way to C++
         };
-        scoped_log!(Chrome, "write {} bytes", len);
+        scoped_log!(Chrome, "write {} bytes", bytes.len());
         let cmd = &chrome.pipes.cmd;
         if cmd.has_pending_data() {
             cmd.enqueue(bytes);
@@ -961,21 +950,13 @@ fn read_dev_tools_active_port(out_buf: &mut Vec<u8>) -> Option<()> {
 /// fails with a close code; C++ falls back to spawn in that case
 /// (m_wasAutoDetected gate in onWebSocketClose). We don't pre-validate here
 /// because that'd need a network round-trip which defeats the file.
-///
-/// # Safety
-/// `out_buf` must point to at least `out_cap` writable bytes.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn Bun__Chrome__autoDetect(out_buf: *mut u8, out_cap: usize) -> usize {
+// HOST_EXPORT(Bun__Chrome__autoDetect, c)
+pub(crate) fn auto_detect(out_buf: &mut [core::mem::MaybeUninit<u8>]) -> usize {
     let mut buf: Vec<u8> = Vec::new();
-    if read_dev_tools_active_port(&mut buf).is_some() {
-        if buf.len() > out_cap {
-            return 0;
-        }
-        // SAFETY: caller guarantees out_buf points to at least out_cap writable bytes.
-        unsafe {
-            core::ptr::copy_nonoverlapping(buf.as_ptr(), out_buf, buf.len());
-        }
-        return buf.len();
+    if read_dev_tools_active_port(&mut buf).is_some()
+        && let Some(out) = out_buf.get_mut(..buf.len())
+    {
+        return out.write_copy_of_slice(&buf).len();
     }
     0
 }

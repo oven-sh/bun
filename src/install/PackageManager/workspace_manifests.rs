@@ -2,7 +2,7 @@ use core::fmt;
 
 use bstr::BStr;
 use bun_collections::HashMap;
-use bun_core::{Global, Output, UnwrapOrOom as _};
+use bun_core::{Global, Output};
 use bun_semver as Semver;
 
 use crate::dependency::{
@@ -82,7 +82,7 @@ impl ScratchManifests {
             .zip(installed.workspace_paths.values())
         {
             let path = builder.append::<Semver::String>(path.slice(buf));
-            scratch.workspace_paths.put(*name_hash, path)?;
+            scratch.workspace_paths.put(*name_hash, path);
         }
 
         self.parse_root(
@@ -403,21 +403,19 @@ impl WorkspaceManifests {
         if root_name_hash != 0 && !lockfile.workspace_paths.contains(&root_name_hash) {
             lockfile
                 .workspace_paths
-                .put(root_name_hash, Semver::String::from(b"."))
-                .unwrap_or_oom();
+                .put(root_name_hash, Semver::String::from(b"."));
             let version = fetch_entry(manager, &WorkspaceTarget::root())
                 .root
                 .get(b"version");
             if let Some(version) = version.as_ref().and_then(|v| v.as_utf8_string_literal()) {
-                let version = lockfile.string_buf().append(version).unwrap_or_oom();
+                let version = lockfile.string_buf().append(version);
                 let parsed = Semver::Version::parse(
                     version.sliced(lockfile.buffers.string_bytes.as_slice()),
                 );
                 if parsed.is_valid() && parsed.wildcard == Semver::query::token::Wildcard::None {
                     lockfile
                         .workspace_versions
-                        .put(root_name_hash, parsed.version.min())
-                        .unwrap_or_oom();
+                        .put(root_name_hash, parsed.version.min());
                 }
             }
         }
@@ -564,13 +562,7 @@ pub fn selected_in_dependency_order(
     manager: &mut PackageManager,
     original_cwd: &[u8],
 ) -> Vec<Box<[u8]>> {
-    let targets = match super::add_remove_with_filter::select_targets(manager, original_cwd) {
-        Ok(targets) => targets,
-        Err(err) => {
-            Output::err_generic("failed to select workspaces: {}", (err.name(),));
-            Global::crash();
-        }
-    };
+    let targets = super::add_remove_with_filter::select_targets(manager, original_cwd);
     let pattern = manager.options.filter_patterns.first().copied();
     let graph = relation_graph(
         manager,

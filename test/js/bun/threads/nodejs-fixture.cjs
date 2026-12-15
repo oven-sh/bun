@@ -1770,6 +1770,26 @@ const cases = {
     assert(getGlobalDispatcher() === own);
   },
 
+  async "the first fs.glob() of a thread does not disturb one that is under way"() {
+    const fs = require("node:fs");
+    fs.mkdirSync("a/b", { recursive: true });
+    fs.writeFileSync("a/b/c.txt", "");
+    const state = { step: 0 };
+    const advance = () => (Atomics.add(state, "step", 1), Atomics.notify(state, "step"));
+    process.env = {
+      ...process.env,
+      // minimatch reads it while it is evaluated.
+      get __MINIMATCH_TESTING_PLATFORM__() {
+        if (Thread.current.id !== 0) (advance(), Atomics.wait(state, "step", 1));
+        return undefined;
+      },
+    };
+    const slow = new Thread(() => fs.globSync("**/*.txt"));
+    await pollUntil(() => Atomics.load(state, "step") === 1);
+    const found = fs.globSync("**/*.txt", { exclude: () => (advance(), slow.join(), false) });
+    assert.deepStrictEqual([found, slow.join()], Array(2).fill([require("node:path").normalize("a/b/c.txt")]));
+  },
+
   async "node:domain"() {
     await race(() => {
       const domain = require("node:domain");

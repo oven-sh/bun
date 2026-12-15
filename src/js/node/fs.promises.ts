@@ -1787,6 +1787,7 @@ async function writeFileAsyncIterator(fdOrPath, iterable, optionsOrEncoding, fla
     flag = optionsOrEncoding?.flag ?? (flag || "w");
     mode = optionsOrEncoding?.mode ?? (mode || 0o666);
     signal = optionsOrEncoding?.signal ?? null;
+    if (USES_THREADS) require("internal/threads").followSignal(signal);
     if (signal?.aborted) {
       throw $makeAbortError(undefined, { cause: signal.reason });
     }

@@ -5785,24 +5785,19 @@ pub mod bv2_impl {
                 let (bake_graph, target) = if import_record.tag
                     == bun_ast::ImportRecordTag::BakeResolveToSsrGraph
                 {
-                    if self.framework.is_none() {
+                    let Some(framework) = self.framework.as_ref() else {
                         self.log_for_resolution_failures(source.path.text, ctx.target.bake_graph()).add_error_fmt(
                             Some(source),
                             import_record.range.loc,
                             format_args!("The 'bunBakeGraph' import attribute cannot be used outside of a Bun Bake bundle"),
                         );
                         continue;
-                    }
+                    };
 
-                    let is_supported = self.framework.as_ref().unwrap().server_components.is_some()
-                        && self
-                            .framework
-                            .as_ref()
-                            .unwrap()
-                            .server_components
-                            .as_ref()
-                            .unwrap()
-                            .separate_ssr_graph;
+                    let is_supported = framework
+                        .server_components
+                        .as_ref()
+                        .is_some_and(|sc| sc.separate_ssr_graph);
                     if !is_supported {
                         self.log_for_resolution_failures(source.path.text, ctx.target.bake_graph()).add_error_fmt(
                             Some(source),
@@ -6151,8 +6146,7 @@ pub mod bv2_impl {
                     'brk: {
                         let is_html_import = path.loader(&self.transpiler.options.loaders)
                             == Some(Loader::Html)
-                            && (import_record.loader.is_none()
-                                || import_record.loader.unwrap() == Loader::Html);
+                            && matches!(import_record.loader, None | Some(Loader::Html));
                         if is_html_import
                             && self.on_load_decides_html_import(&ctx.plugin_answer, path)
                         {

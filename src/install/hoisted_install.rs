@@ -1,7 +1,6 @@
-use crate::lockfile::package::PackageColumns as _;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use bun_collections::{DynamicBitSet as Bitset, DynamicBitSetList, StringHashMap};
+use bun_collections::{DynamicBitSetList, IdSet, IdVec, StringHashMap};
 use bun_core::{Global, Output};
 use bun_sys::{self as sys, Dir, Fd};
 
@@ -23,19 +22,16 @@ use crate::{DependencyID, PackageID};
 
 /// Restores the trees that `filter_lockfile` replaced for the install pass, and ends the progress
 /// bar.
-struct RestoreManager {
-    manager: *mut PackageManager,
-    trees: Vec<tree::Tree>,
+struct RestoreManager<'a> {
+    manager: &'a mut PackageManager,
+    trees: tree::List,
     hoisted_dependencies: Vec<DependencyID>,
     log_level: package_manager::Options::LogLevel,
 }
 
-impl Drop for RestoreManager {
+impl Drop for RestoreManager<'_> {
     fn drop(&mut self) {
-        // SAFETY: `manager` is the provenance root for every access of
-        // `install_hoisted_packages` to its `this`; this runs after all of
-        // its borrows have ended.
-        let this = unsafe { &mut *self.manager };
+        let this = &mut *self.manager;
         if self.log_level.show_progress() {
             this.progress.end();
             this.progress = Progress::default();
@@ -50,20 +46,18 @@ impl Drop for RestoreManager {
 
 /// Runs tasks whenever the event loop wakes up, until `links` is 0 or (`None`) nothing is pending or links wait.
 fn run_tasks_until_done(
-    mgr: *mut PackageManager,
+    manager: &mut PackageManager,
     installer: &mut PackageInstaller<'_>,
     links: Option<&AtomicUsize>,
 ) -> crate::Result<()> {
     // Not `sleep()`, which would run no task until all current lifecycle scripts have finished.
     Output::flush();
     loop {
-        // SAFETY: `mgr` is the caller's provenance root for its live exclusive borrow.
-        let manager = unsafe { &mut *mgr };
         let log_level = manager.options.log_level;
         run_tasks(manager, Caller::HoistedLinker(installer), true, log_level)?;
 
         // A script that has ended makes room for one that waits.
-        installer.run_available_scripts(log_level);
+        installer.run_available_scripts(manager, log_level);
         manager.report_slow_lifecycle_scripts();
 
         let pending_task_count = manager.pending_task_count();
@@ -88,30 +82,30 @@ fn run_tasks_until_done(
         if is_done {
             return Ok(());
         }
-        installer.manager().event_loop.tick(core::ptr::null_mut());
+        manager.tick();
     }
 }
 
 /// Has the thread pool link the waiting packages, including the ones that start waiting in the
 /// meantime. Must not be called from inside `run_tasks`.
 fn link_deferred(
-    mgr: *mut PackageManager,
+    manager: &mut PackageManager,
     installer: &mut PackageInstaller<'_>,
     log_level: package_manager::Options::LogLevel,
 ) -> crate::Result<()> {
-    while let Some((links, events)) = installer.take_deferred_links() {
+    while let Some((links, events)) = installer.take_deferred_links(manager) {
         // Tasks that were already started keep running while the pool links.
         let mut ran_tasks = Ok(());
         links.run(&mut |until| {
             if ran_tasks.is_ok() {
-                ran_tasks = run_tasks_until_done(mgr, installer, Some(until));
+                ran_tasks = run_tasks_until_done(manager, installer, Some(until));
             }
         });
         ran_tasks?;
-        if !installer.manager().options.do_.install_packages() {
+        if !manager.options.do_.install_packages() {
             return Err(crate::Error::InstallFailed);
         }
-        installer.finish_links(links, events, log_level);
+        installer.finish_links(manager, links, events, log_level);
     }
     Ok(())
 }
@@ -124,12 +118,6 @@ pub(crate) fn install_hoisted_packages(
     packages_to_install: Option<&[PackageID]>,
 ) -> crate::Result<package_install::Summary> {
     analytics::features::hoisted_bun_install.fetch_add(1, Ordering::Relaxed);
-
-    let mgr_ptr: *mut PackageManager = this;
-    // SAFETY: `mgr_ptr` is freshly derived from the unique `&mut` fn param;
-    // shadowing `this` with a reborrow through it makes every body access a
-    // child of `mgr_ptr`, so the guard's later derefs keep provenance.
-    let this = unsafe { &mut *mgr_ptr };
 
     // `filter_lockfile()` replaces the live ones.
     let original_trees = this.lockfile.buffers.trees.clone();
@@ -148,12 +136,13 @@ pub(crate) fn install_hoisted_packages(
         this.start_install_progress_bar(hoisted_len);
     }
 
-    let _restore_manager = RestoreManager {
-        manager: mgr_ptr,
+    let restore_manager = RestoreManager {
+        manager: this,
         trees: original_trees,
         hoisted_dependencies: original_tree_dep_ids,
         log_level,
     };
+    let this = &mut *restore_manager.manager;
 
     // A partial install (for the security scanner) runs before the real one, so it leaves the
     // layout alone.
@@ -246,29 +235,10 @@ pub(crate) fn install_hoisted_packages(
     };
 
     {
-        // SAFETY: `mgr_ptr` is the provenance root; `lockfile` is heap-owned
-        // via `Box`, so deref the Box for the heap addr.
-        let lockfile_ptr: *mut crate::lockfile::Lockfile = unsafe { &raw mut *(*mgr_ptr).lockfile };
-        // BACKREF — outlives this install pass; `PackageInstaller` reaches `this` at the same time.
-        let lockfile_ref = bun_ptr::BackRef::<crate::lockfile::Lockfile>::from(
-            core::ptr::NonNull::new(lockfile_ptr).expect("lockfile BACKREF non-null"),
-        );
-
-        // `filter_lockfile()` (the only mutator of these buffers) has already run.
-        let mut iterator = tree::Iterator::<{ tree::IteratorPathStyle::NodeModules }>::from_slices(
-            lockfile_ref.buffers.trees.as_slice(),
-            lockfile_ref.buffers.hoisted_dependencies.as_slice(),
-            lockfile_ref.buffers.dependencies.as_slice(),
-            lockfile_ref.buffers.string_bytes.as_slice(),
-        );
-
-        // Outlives `installer`, whose bin queues point at it.
-        let direct_packages = bin::LinkOrder::direct_packages(&lockfile_ref)?;
-
         let mut installer: PackageInstaller = 'brk: {
             let (completed_trees, tree_ids_to_trees_the_id_depends_on) = 'trees: {
                 let trees = this.lockfile.buffers.trees.as_slice();
-                let completed_trees = Bitset::init_empty(trees.len())?;
+                let completed_trees = IdSet::init_empty(trees.len())?;
                 let mut tree_ids_to_trees_the_id_depends_on = DynamicBitSetList::init_empty(
                     trees.len(),
                     u32::try_from(trees.len()).expect("int cast"),
@@ -277,19 +247,18 @@ pub(crate) fn install_hoisted_packages(
                 {
                     // For each tree id, traverse through it's parents and mark all visited tree
                     // ids as dependents for the current tree parent
-                    let mut deps = Bitset::init_empty(trees.len())?;
-                    for _curr in trees {
-                        let mut curr = *_curr;
+                    let mut deps = IdSet::init_empty(trees.len())?;
+                    for mut curr in trees.ids() {
                         tree_ids_to_trees_the_id_depends_on
-                            .at_mut(curr.id)
-                            .set(curr.id as usize);
+                            .at_mut(curr.get())
+                            .set(curr.index());
 
-                        while curr.parent != tree::Tree::INVALID_ID {
-                            deps.set(curr.id as usize);
+                        while let Some(parent) = trees[curr].parent() {
+                            deps.set(curr);
                             tree_ids_to_trees_the_id_depends_on
-                                .at_mut(curr.parent)
-                                .set_union(&deps);
-                            curr = trees[curr.parent as usize];
+                                .at_mut(parent.get())
+                                .set_union(deps.raw());
+                            curr = parent;
                         }
 
                         deps.set_all(false);
@@ -299,55 +268,30 @@ pub(crate) fn install_hoisted_packages(
                 break 'trees (completed_trees, tree_ids_to_trees_the_id_depends_on);
             };
 
-            // These slices potentially get resized during iteration
-            // so we want to make sure they're not accessible to the rest of this function
-            // to make mistakes harder
-            //
-            // RawSlice invariant: on growth `fix_cached_lockfile_package_slices` re-snapshots.
-            let parts = &lockfile_ref.packages;
-            let metas = bun_ptr::RawSlice::new(parts.items_meta());
-            let bins = bun_ptr::RawSlice::new(parts.items_bin());
-            let names = bun_ptr::RawSlice::new(parts.items_name());
-            let pkg_name_hashes = bun_ptr::RawSlice::new(parts.items_name_hash());
-            let resolutions = bun_ptr::RawSlice::new(parts.items_resolution());
-
             let pkg_len = this.lockfile.packages.len();
             let trees_count = this.lockfile.buffers.trees.len();
             let trusted_deps = this.find_trusted_dependencies_from_update_requests();
 
             break 'brk PackageInstaller {
-                manager: mgr_ptr,
-                metas,
-                bins,
-                names,
-                pkg_name_hashes,
-                resolutions,
-                lockfile: lockfile_ptr,
                 root_node_modules_folder: node_modules_folder,
                 staging_lock: None,
                 tree_dir: None,
                 // Disabled on Windows, where the hardlink backend has its own queue. A batch keeps
                 // up to 64 directories open.
                 deferred: (cfg!(not(windows)) && !FileSystem::get().fs.need_to_close_files())
-                    .then(|| DeferredLinks::init(&lockfile_ref)),
-                node_modules: NodeModulesFolder {
-                    tree_id: tree::INVALID_ID,
-                    path: Vec::new(),
-                },
+                    .then(|| DeferredLinks::init(&this.lockfile)),
+                node_modules: NodeModulesFolder::default(),
                 root_contents,
                 summary: &mut summary,
-                successfully_installed: Bitset::init_empty(pkg_len)?,
+                successfully_installed: IdSet::init_empty(pkg_len)?,
                 tree_ids_to_trees_the_id_depends_on,
                 completed_trees,
                 pending_install_count: 0,
                 trees: 'trees: {
-                    let mut trees: Vec<TreeContext> = Vec::with_capacity(trees_count);
+                    let mut trees = IdVec::with_capacity(trees_count);
                     for _i in 0..trees_count {
                         trees.push(TreeContext {
-                            binaries: bin::PriorityQueue::init(bin::PriorityQueueContext {
-                                lockfile: lockfile_ref,
-                                direct_packages: bun_ptr::BackRef::new(&direct_packages),
-                            }),
+                            binaries: bin::PriorityQueue::init(),
                             pending_installs: Vec::new(),
                             bins_after_scripts: Vec::new(),
                             install_count: 0,
@@ -356,7 +300,7 @@ pub(crate) fn install_hoisted_packages(
                             outlived_root: false,
                         });
                     }
-                    break 'trees trees.into_boxed_slice();
+                    break 'trees trees;
                 },
                 trusted_dependencies_from_update_requests: trusted_deps,
                 seen_bin_links: StringHashMap::<()>::default(),
@@ -364,14 +308,16 @@ pub(crate) fn install_hoisted_packages(
                 folder_path_buf: bun_paths::PathBuffer::ZEROED,
                 pending_lifecycle_scripts: Vec::new(),
                 unfinished_scripts: Default::default(),
-                direct_packages: bun_ptr::BackRef::new(&direct_packages),
+                direct_packages: bin::LinkOrder::direct_packages(&this.lockfile)?,
                 copy_trees: {
                     let self_contained = this.lockfile.self_contained_workspace_ids();
-                    let mut set = Bitset::init_empty(trees_count)?;
+                    let mut set = IdSet::init_empty(trees_count)?;
                     if !self_contained.is_empty() {
-                        for tid in 0..trees_count {
-                            let owner = this.lockfile.owning_workspace_of_tree(tid as tree::Id);
-                            if owner != 0 && self_contained.contains(&owner) {
+                        for tid in tree::Id::range(0..trees_count) {
+                            if let Some(owner) = this.lockfile.owning_workspace_of_tree(tid)
+                                && owner != PackageID::ROOT
+                                && owner.is_in(&self_contained)
+                            {
                                 set.set(tid);
                             }
                         }
@@ -381,16 +327,33 @@ pub(crate) fn install_hoisted_packages(
             };
         };
 
-        while let Some(node_modules) = iterator.next(Some(&mut installer.completed_trees)) {
-            if installer.must_link_before(node_modules.tree_id) {
-                link_deferred(mgr_ptr, &mut installer, log_level)?;
+        let (mut path, mut depth_buf) = (bun_paths::Path::new(), tree::depth_buf_uninit());
+        for tree_id in installer.trees.ids() {
+            let buffers = &this.lockfile.buffers;
+            let dependencies = buffers.trees[tree_id].dependencies;
+            if dependencies.len == 0 {
+                installer.completed_trees.set(tree_id);
+                continue;
+            }
+            let mut remaining = dependencies.begin() as usize..dependencies.end() as usize;
+            let (relative_path, _) =
+                tree::relative_path_and_depth::<{ tree::IteratorPathStyle::NodeModules }>(
+                    &buffers.trees,
+                    &buffers.hoisted_dependencies,
+                    &buffers.dependencies,
+                    &buffers.string_bytes,
+                    tree_id,
+                    &mut path,
+                    &mut depth_buf,
+                );
+            if installer.must_link_before(&this.lockfile, tree_id) {
+                link_deferred(this, &mut installer, log_level)?;
             }
 
-            installer.node_modules.set_path(node_modules.relative_path);
-            installer.node_modules.tree_id = node_modules.tree_id;
-            let mut remaining: &[DependencyID] = node_modules.dependencies;
-            installer.set_inside_replaced_folder(node_modules.tree_id);
-            installer.set_outlived_root(node_modules.tree_id, node_modules.relative_path);
+            installer.node_modules.set_path(relative_path);
+            installer.node_modules.tree_id = tree_id;
+            installer.set_inside_replaced_folder(&this.lockfile, tree_id);
+            installer.set_outlived_root(&this.lockfile, tree_id, relative_path);
 
             // cache line is 64 bytes on ARM64 and x64
             // PackageIDs are 4 bytes
@@ -398,12 +361,10 @@ pub(crate) fn install_hoisted_packages(
             const UNROLL_COUNT: usize = 64 / core::mem::size_of::<PackageID>();
 
             while remaining.len() > UNROLL_COUNT {
-                let mut i: usize = 0;
-                while i < UNROLL_COUNT {
-                    installer.install_package(remaining[i], log_level);
-                    i += 1;
+                for i in remaining.by_ref().take(UNROLL_COUNT) {
+                    let dep_id = this.lockfile.buffers.hoisted_dependencies[i];
+                    installer.install_package(this, dep_id, log_level);
                 }
-                remaining = &remaining[UNROLL_COUNT..];
 
                 // We want to minimize how often we call this function
                 // That's part of why we unroll this loop
@@ -417,8 +378,9 @@ pub(crate) fn install_hoisted_packages(
                 this.report_slow_lifecycle_scripts();
             }
 
-            for dependency_id in remaining {
-                installer.install_package(*dependency_id, log_level);
+            for i in remaining {
+                let dep_id = this.lockfile.buffers.hoisted_dependencies[i];
+                installer.install_package(this, dep_id, log_level);
             }
 
             run_tasks(this, Caller::HoistedLinker(&mut installer), true, log_level)?;
@@ -431,11 +393,11 @@ pub(crate) fn install_hoisted_packages(
         }
 
         loop {
-            link_deferred(mgr_ptr, &mut installer, log_level)?;
+            link_deferred(this, &mut installer, log_level)?;
             if this.pending_task_count() == 0 || !this.options.do_.install_packages() {
                 break;
             }
-            run_tasks_until_done(mgr_ptr, &mut installer, None)?;
+            run_tasks_until_done(this, &mut installer, None)?;
         }
         installer.deferred = None;
         this.tick_lifecycle_scripts();
@@ -443,7 +405,7 @@ pub(crate) fn install_hoisted_packages(
 
         // A tree never completes if one of its packages failed to download. Install everything
         // that was still waiting on it (force = true).
-        installer.install_available_packages::<true>(log_level);
+        installer.install_available_packages::<true>(this, log_level);
         // Every package is linked. The scripts that still have to run don't need the lock.
         installer.staging_lock = None;
         installer.tree_dir = None;
@@ -460,8 +422,8 @@ pub(crate) fn install_hoisted_packages(
 
         // need to make sure bins are linked before completing any remaining scripts.
         // this can happen if a package fails to download
-        installer.link_remaining_bins();
-        installer.complete_remaining_scripts(log_level);
+        installer.link_remaining_bins(this);
+        installer.complete_remaining_scripts(this, log_level);
 
         // .monotonic is okay because this value is only accessed on this thread.
         while this.pending_lifecycle_script_tasks.load(Ordering::Relaxed) > 0 {
@@ -469,7 +431,7 @@ pub(crate) fn install_hoisted_packages(
 
             this.sleep();
         }
-        installer.link_bins_after_scripts();
+        installer.link_bins_after_scripts(this);
         // Bin linking reads `successfully_installed`, so move it into the summary only afterwards.
         installer.summary.successfully_installed =
             Some(core::mem::take(&mut installer.successfully_installed));

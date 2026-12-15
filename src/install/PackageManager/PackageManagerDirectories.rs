@@ -1,5 +1,3 @@
-use bun_alloc::AllocError;
-
 use crate::Error;
 use crate::bun_fs::FileSystem;
 use crate::lockfile_real::package::PackageColumns;
@@ -393,7 +391,7 @@ pub enum CacheEntryKind {
 
 impl CacheEntryKind {
     pub fn from_name(name: &[u8], kind: sys::EntryKind, in_scope: bool) -> CacheEntryKind {
-        if kind != sys::EntryKind::Directory || name.is_empty() || name[0] == b'.' {
+        if kind != sys::EntryKind::Directory || matches!(name.first(), None | Some(b'.')) {
             return CacheEntryKind::Other;
         }
         if name[0] == b'@' {
@@ -826,9 +824,7 @@ impl PackageManager {
         self.lockfile
             .packages
             .items_resolution()
-            .iter()
-            .position(|locked| locked.eql(resolution, buf, buf))
-            .map(|id| id as PackageID)
+            .find_id(|locked| locked.eql(resolution, buf, buf))
     }
 }
 
@@ -960,7 +956,7 @@ pub(crate) fn path_for_resolution(
     // const folder_name = this.cachedNPMPackageFolderName(name, version);
     match resolution.kind() {
         ResolutionKind::Npm(&npm) => {
-            let package_name_ = this.lockfile.packages.items_name()[package_id as usize];
+            let package_name_ = this.lockfile.packages.items_name()[package_id];
             // borrowck — `path_for_cached_npm_path` reborrows `this`
             // mutably (for `get_cache_directory`), so the `&this.lockfile`
             // borrow can't be held across it. Copy the name out first.
@@ -974,7 +970,7 @@ pub(crate) fn path_for_resolution(
             path_for_cached_folder(this, folder_name, resolution.tag)
         }
         ResolutionKind::LocalTarball(_) | ResolutionKind::RemoteTarball(_) => {
-            let integrity = this.lockfile.packages.items_meta()[package_id as usize].integrity;
+            let integrity = this.lockfile.packages.items_meta()[package_id].integrity;
             let mut name_buf = bun_paths::path_buffer_pool::get();
             let folder_name =
                 cached_tarball_folder_name(this, &mut name_buf, &integrity, resolution, None);
@@ -1002,7 +998,7 @@ pub(crate) fn folder_in<'a>(
     strings::copy_z(buf, &path).ok_or(bun_paths::NameTooLong)
 }
 
-/// this is copy pasted from `installPackageWithNameAndResolution()`
+/// this is copy pasted from `install_package_with_name()`
 /// it's not great to do this
 pub fn compute_cache_dir_and_subpath<'a>(
     manager: &mut PackageManager,
@@ -1046,7 +1042,7 @@ pub fn compute_cache_dir_and_subpath<'a>(
             // Handle when a package depends on itself via file:
             // example:
             //   "mineflayer": "file:."
-            if folder.is_empty() || (folder.len() == 1 && folder[0] == b'.') {
+            if matches!(folder, [] | [b'.']) {
                 cache_dir_subpath = bun_core::zstr!(".");
             } else {
                 cache_dir_subpath =
@@ -1085,7 +1081,7 @@ pub fn compute_cache_dir_and_subpath<'a>(
             let buf = manager.lockfile.buffers.string_bytes.as_slice();
             let folder = workspace.slice(buf);
             // Handle when a package depends on itself
-            if folder.is_empty() || (folder.len() == 1 && folder[0] == b'.') {
+            if matches!(folder, [] | [b'.']) {
                 cache_dir_subpath = bun_core::zstr!(".");
             } else {
                 cache_dir_subpath =
@@ -1101,7 +1097,7 @@ pub fn compute_cache_dir_and_subpath<'a>(
                 .slice(manager.lockfile.buffers.string_bytes.as_slice())
                 .to_vec();
 
-            if folder.is_empty() || (folder.len() == 1 && folder[0] == b'.') {
+            if matches!(folder[..], [] | [b'.']) {
                 cache_dir_subpath = bun_core::zstr!(".");
                 cache_dir = Fd::cwd();
             } else {
@@ -1171,7 +1167,7 @@ pub fn save_lockfile(
     // now that git dependnecies don't append to lockfile during installation.
     packages_len_before_install: usize,
     log_level: LogLevel,
-) -> Result<bool, AllocError> {
+) -> bool {
     if this.lockfile.is_empty() {
         if !this.options.dry_run {
             'delete: {
@@ -1194,7 +1190,7 @@ pub fn save_lockfile(
                         // we don't care
                         if err.get_errno() == sys::E::ENOENT {
                             if had_any_diffs {
-                                return Ok(false);
+                                return false;
                             }
                             break 'delete;
                         }
@@ -1202,7 +1198,7 @@ pub fn save_lockfile(
                         if log_level != LogLevel::Silent {
                             Output::err(err, "failed to delete empty lockfile", ());
                         }
-                        return Ok(false);
+                        return false;
                     }
                 }
             }
@@ -1220,7 +1216,7 @@ pub fn save_lockfile(
             }
         }
 
-        return Ok(false);
+        return false;
     }
 
     if log_level.show_progress() {
@@ -1232,8 +1228,7 @@ pub fn save_lockfile(
 
     if this.lockfile.converted_rows.take().is_some() {
         let packages_len = packages_len_before_install.min(this.lockfile.packages.len());
-        this.lockfile.meta_hash =
-            (this.lockfile.generate_meta_hash(false, packages_len)).unwrap_or_default();
+        this.lockfile.meta_hash = this.lockfile.generate_meta_hash(false, packages_len);
     }
 
     let wrote = this.lockfile.save_to_disk(load_result, &this.options);
@@ -1247,14 +1242,13 @@ pub fn save_lockfile(
         if !matches!(load_result, LoadResult::NotFound) {
             if load_result.loaded_from_text_lockfile() {
                 // Against itself: fails only if a placement uses a package appended during the install.
-                if !Lockfile::eql(&this.lockfile, &this.lockfile, packages_len_before_install)? {
+                if !Lockfile::eql(&this.lockfile, &this.lockfile, packages_len_before_install) {
                     Output::panic(format_args!("Lockfile non-deterministic after saving"));
                 }
             } else {
                 if this
                     .lockfile
                     .has_meta_hash_changed(false, packages_len_before_install)
-                    .unwrap_or(false)
                 {
                     Output::panic(format_args!(
                         "Lockfile metahash non-deterministic after saving"
@@ -1274,7 +1268,7 @@ pub fn save_lockfile(
         Output::flush();
     }
 
-    Ok(wrote)
+    wrote
 }
 
 pub fn update_lockfile_if_needed(
@@ -1282,23 +1276,21 @@ pub fn update_lockfile_if_needed(
     // The caller continues using
     // `load_result` after this call, so take it by shared reference.
     load_result: &LoadResult,
-) -> Result<(), Error> {
+) {
     if let LoadResult::Ok(ok) = load_result {
         if ok.serializer_result.packages_need_update {
-            for meta in manager.lockfile.packages.items_meta_mut() {
+            for meta in manager.lockfile.packages.items_meta_mut().iter_mut() {
                 // these are possibly updated later, but need to make sure non are zero
                 meta.set_has_install_script(false);
             }
         }
     }
-
-    Ok(())
 }
 
 pub fn write_yarn_lock(this: &mut PackageManager) -> Result<(), Error> {
     // Printed in the header. A lockfile that was loaded from bun.lock has none.
     let packages_len = this.lockfile.packages.len();
-    this.lockfile.meta_hash = this.lockfile.generate_meta_hash(false, packages_len)?;
+    this.lockfile.meta_hash = this.lockfile.generate_meta_hash(false, packages_len);
     let mut buf: Vec<u8> = Vec::with_capacity(4096);
     crate::lockfile_real::printer::Yarn::print(&this.lockfile, &mut buf)?;
     crate::lockfile_real::replace_in_cwd(bun_core::zstr!("yarn.lock"), &buf, 0o666);

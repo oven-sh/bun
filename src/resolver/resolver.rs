@@ -472,6 +472,17 @@ impl HasDebugLogs for Resolver<'_> {
     }
 }
 
+/// The module of `CompiledProgram::entry_point_from_working_directory`.
+pub fn entry_point_from_working_directory(
+    graph: &'static dyn StandaloneModuleGraph,
+    specifier: &[u8],
+) -> Option<&'static [u8]> {
+    let public_root = graph.base_public_path_with_default_suffix();
+    let program = graph.compiled_program()?;
+    let entry_point = program.entry_point_from_working_directory(public_root, specifier)?;
+    Some(entry_point.module_path)
+}
+
 impl<'a> Resolver<'a> {
     /// Per-worker constructor — replaces the bundler's prior bitwise
     /// copy-from-`from` for the resolver
@@ -493,7 +504,7 @@ impl<'a> Resolver<'a> {
             opts,
             log,
             extension_order: from.extension_order,
-            timer: Timer::start().unwrap_or_else(|_| panic!("Timer fail")),
+            timer: Timer::start(),
             care_about_bin_folder: from.care_about_bin_folder,
             care_about_scripts: from.care_about_scripts,
             care_about_browser_field: from.care_about_browser_field,
@@ -692,7 +703,7 @@ impl<'a> Resolver<'a> {
             mutex: &RESOLVER_MUTEX,
             caches: CacheSet::init(),
             opts,
-            timer: Timer::start().unwrap_or_else(|_| panic!("Timer fail")),
+            timer: Timer::start(),
             log,
             extension_order: options::ExtOrder::DefaultDefault,
             care_about_browser_field,
@@ -773,7 +784,7 @@ impl<'a> Resolver<'a> {
             .is_success()
     }
 
-    pub(crate) fn flush_debug_logs(&mut self, flush_mode: FlushMode) -> crate::CrateResult<()> {
+    pub(crate) fn flush_debug_logs(&mut self, flush_mode: FlushMode) {
         let log = self.log;
         if let Some(debug) = self.debug_logs.as_mut() {
             // NOTE: only consume `what`/`notes` inside
@@ -820,7 +831,6 @@ impl<'a> Resolver<'a> {
                 }
             }
         }
-        Ok(())
     }
 
     // var tracing_start: i128 — unused; dropped.
@@ -1055,11 +1065,7 @@ impl<'a> Resolver<'a> {
         &self,
         specifier: &[u8],
     ) -> Option<&'static [u8]> {
-        let graph = self.standalone_module_graph?;
-        let public_root = graph.base_public_path_with_default_suffix();
-        let program = graph.compiled_program()?;
-        let entry_point = program.entry_point_from_working_directory(public_root, specifier)?;
-        Some(entry_point.module_path)
+        entry_point_from_working_directory(self.standalone_module_graph?, specifier)
     }
 
     /// What an executable compiled in place holds under the path that `specifier` names from `source_dir`: a compiled module, then a file that `--asset` gave it.
@@ -1164,7 +1170,7 @@ impl<'a> Resolver<'a> {
                 // deinit → drop
                 this.debug_logs = None;
             }
-            this.debug_logs = Some(DebugLogs::init().expect("unreachable"));
+            this.debug_logs = Some(DebugLogs::init());
         }
 
         if import_path.is_empty() {
@@ -1220,7 +1226,7 @@ impl<'a> Resolver<'a> {
                             .to_vec(),
                     );
                 }
-                let _ = this.flush_debug_logs(FlushMode::Success);
+                this.flush_debug_logs(FlushMode::Success);
                 return ResultUnion::Success(Result {
                     import_kind: kind,
                     path_pair: res.path_pair,
@@ -1249,7 +1255,7 @@ impl<'a> Resolver<'a> {
             if let Some(debug) = this.debug_logs.as_mut() {
                 debug.add_note(b"Marking this path as implicitly external".to_vec());
             }
-            let _ = this.flush_debug_logs(FlushMode::Success);
+            this.flush_debug_logs(FlushMode::Success);
 
             return ResultUnion::Success(Result {
                 import_kind: kind,
@@ -1276,7 +1282,7 @@ impl<'a> Resolver<'a> {
                     if let Some(debug) = this.debug_logs.as_mut() {
                         debug.add_note(b"Marking malformed \"dataurl\" as external".to_vec());
                     }
-                    let _ = this.flush_debug_logs(FlushMode::Success);
+                    this.flush_debug_logs(FlushMode::Success);
                     return ResultUnion::Success(Result {
                         import_kind: kind,
                         path_pair: PathPair {
@@ -1302,7 +1308,7 @@ impl<'a> Resolver<'a> {
                     if let Some(debug) = this.debug_logs.as_mut() {
                         debug.add_note(b"Putting this path in the \"dataurl\" namespace".to_vec());
                     }
-                    let _ = this.flush_debug_logs(FlushMode::Success);
+                    this.flush_debug_logs(FlushMode::Success);
 
                     return ResultUnion::Success(Result {
                         path_pair: PathPair {
@@ -1317,7 +1323,7 @@ impl<'a> Resolver<'a> {
                 if let Some(debug) = this.debug_logs.as_mut() {
                     debug.add_note(b"Marking this \"dataurl\" as external".to_vec());
                 }
-                let _ = this.flush_debug_logs(FlushMode::Success);
+                this.flush_debug_logs(FlushMode::Success);
 
                 return ResultUnion::Success(Result {
                     path_pair: PathPair {
@@ -1427,7 +1433,7 @@ impl<'a> Resolver<'a> {
         // A path with a null byte cannot exist on the filesystem. Continuing
         // anyways would cause assertion failures.
         if strings::index_of_char(import_path, 0).is_some() {
-            let _ = this.flush_debug_logs(FlushMode::Fail);
+            this.flush_debug_logs(FlushMode::Fail);
             return ResultUnion::NotFound;
         }
 
@@ -1519,7 +1525,7 @@ impl<'a> Resolver<'a> {
                     }
                 }
 
-                let _ = this.flush_debug_logs(FlushMode::Success);
+                this.flush_debug_logs(FlushMode::Success);
                 result.import_kind = kind;
                 if cfg!(debug_assertions) {
                     // `debuglog!` self-gates on `debug_assertions`, the outer `if`
@@ -1549,11 +1555,11 @@ impl<'a> Resolver<'a> {
                 ResultUnion::Success(result)
             }
             ResultUnion::Failure(e) => {
-                let _ = this.flush_debug_logs(FlushMode::Fail);
+                this.flush_debug_logs(FlushMode::Fail);
                 ResultUnion::Failure(e)
             }
             ResultUnion::NotFound => {
-                let _ = this.flush_debug_logs(FlushMode::Fail);
+                this.flush_debug_logs(FlushMode::Fail);
                 ResultUnion::NotFound
             }
         }
@@ -2829,9 +2835,9 @@ impl<'a> Resolver<'a> {
 
             // The walk ended at a package in the global cache, which has no parent directory info.
             // Any `node_modules` seen on the way came in its tarball, so auto-install stays on.
-            if dir_info.package_json.is_some_and(|package_json| {
-                package_json.package_manager_package_id != Install::INVALID_PACKAGE_ID
-            }) {
+            if (dir_info.package_json)
+                .is_some_and(|package_json| package_json.package_manager_package_id.is_some())
+            {
                 any_node_modules_folder = false;
             }
         }
@@ -2949,7 +2955,7 @@ impl<'a> Resolver<'a> {
                 let mut package_json_dir: Option<&[u8]> = None;
 
                 // const initial_pending_tasks = manager.pending_tasks;
-                let mut resolved_package_id: Install::PackageID = 'brk: {
+                let listed_package_id: Option<Install::PackageID> = 'brk: {
                     // A version in the import specifier takes priority over package.json and the
                     // lockfile.
                     let mut listing_dir = esm_ref.version.is_empty().then_some(dir_info);
@@ -2960,23 +2966,20 @@ impl<'a> Resolver<'a> {
                     {
                         // check if this package.json was already added to the lockfile
                         // and try to look up the dependency from there
-                        let resolve_from_lockfile =
-                            package_json.package_manager_package_id != Install::INVALID_PACKAGE_ID;
+                        let id_in_lockfile = package_json.package_manager_package_id.get();
 
-                        let dependencies_list: &[Dependency::Dependency] = if resolve_from_lockfile
-                        {
-                            let dependencies = manager!().lockfile_package_dependencies(
-                                package_json.package_manager_package_id,
-                            );
+                        let dependencies_list: &[Dependency::Dependency] =
+                            if let Some(id) = id_in_lockfile {
+                                let dependencies = manager!().lockfile_package_dependencies(id);
 
-                            // try to find this package name in the dependencies of the enclosing package
-                            string_buf = manager!().lockfile_string_bytes();
-                            dependencies.get(manager!().lockfile_dependencies_buf())
-                        } else {
-                            // If you don't specify a version, default to the one chosen in your package.json
-                            string_buf = &package_json.dependencies.source_buf;
-                            package_json.dependencies.map.values()
-                        };
+                                // try to find this package name in the dependencies of the enclosing package
+                                string_buf = manager!().lockfile_string_bytes();
+                                dependencies.get(manager!().lockfile_dependencies_buf())
+                            } else {
+                                // If you don't specify a version, default to the one chosen in your package.json
+                                string_buf = &package_json.dependencies.source_buf;
+                                package_json.dependencies.map.values()
+                            };
 
                         for (dependency_id, dependency) in dependencies_list.iter().enumerate() {
                             if !strings::eql_long(dependency.name.slice(string_buf), esm.name) {
@@ -2986,25 +2989,24 @@ impl<'a> Resolver<'a> {
                             dependency_version = dependency.version.clone();
                             dependency_behavior = dependency.behavior;
 
-                            if resolve_from_lockfile {
-                                let resolutions = manager!().lockfile_package_resolutions(
-                                    package_json.package_manager_package_id,
-                                );
+                            if let Some(id) = id_in_lockfile {
+                                let resolutions = manager!().lockfile_package_resolutions(id);
 
                                 // found it!
                                 break 'brk resolutions.get(manager!().lockfile_resolutions_buf())
-                                    [dependency_id];
+                                    [dependency_id]
+                                    .get();
                             }
 
                             if !package_json.source.path.is_node_module() {
                                 package_json_dir =
                                     bun_paths::dirname(package_json.source.path.text);
                             }
-                            break 'brk Install::INVALID_PACKAGE_ID;
+                            break 'brk None;
                         }
 
                         let installed = package_json.installed_dependency_versions(esm.name);
-                        for (range, behavior) in installed.filter(|_| !resolve_from_lockfile) {
+                        for (range, behavior) in installed.filter(|_| id_in_lockfile.is_none()) {
                             let buf = [esm.name, range].concat();
                             let (name, range) = buf.split_at(esm.name.len());
                             let version = bun_removable_features::call_removable!(
@@ -3022,7 +3024,7 @@ impl<'a> Resolver<'a> {
                                 dependency_behavior = behavior;
                                 installed_buf = buf;
                                 string_buf = &installed_buf;
-                                break 'brk Install::INVALID_PACKAGE_ID;
+                                break 'brk None;
                             }
                         }
 
@@ -3035,7 +3037,7 @@ impl<'a> Resolver<'a> {
 
                     // If we get here, it means that the lockfile doesn't have this package at all.
                     // we know nothing
-                    break 'brk Install::INVALID_PACKAGE_ID;
+                    break 'brk None;
                 };
 
                 // Now, there are two possible states:
@@ -3055,7 +3057,7 @@ impl<'a> Resolver<'a> {
                 let package_dir_info = 'package_dir_info: {
                     // A workspace, a `file:` folder or a `link:` target is loaded from where it is
                     // on disk, so there is nothing to resolve or download.
-                    if resolved_package_id == Install::INVALID_PACKAGE_ID
+                    if listed_package_id.is_none()
                         && esm_ref.version.is_empty()
                         && let Some(folder) = manager!().project_folder(
                             esm.name,
@@ -3080,35 +3082,31 @@ impl<'a> Resolver<'a> {
                         break 'package_dir_info found;
                     }
 
-                    let resolution: Resolution = 'brk: {
-                        if resolved_package_id == Install::INVALID_PACKAGE_ID {
-                            if dependency_version.tag() == Dependency::version::Tag::Uninitialized {
-                                let sliced_string =
-                                    Semver::SlicedString::init(esm.version, esm.version);
-                                string_buf = esm.version;
-                                dependency_version = match manager!().parse_dependency(
-                                    Semver::String::init(esm.name, esm.name),
-                                    None,
-                                    esm.version,
-                                    &sliced_string,
-                                    Some(this.log),
-                                ) {
-                                    Some(v) => v,
-                                    None => break 'load_module_from_cache,
-                                };
-                            }
-
-                            if let Some(id) = manager!().lockfile_resolve(
-                                esm.name,
-                                &dependency_version,
-                                string_buf,
-                            ) {
-                                resolved_package_id = id;
-                            }
+                    let (resolved_package_id, resolution) = 'brk: {
+                        if let Some(id) = listed_package_id {
+                            break 'brk (id, manager!().lockfile_package_resolution(id));
                         }
 
-                        if resolved_package_id != Install::INVALID_PACKAGE_ID {
-                            break 'brk manager!().lockfile_package_resolution(resolved_package_id);
+                        if dependency_version.tag() == Dependency::version::Tag::Uninitialized {
+                            let sliced_string =
+                                Semver::SlicedString::init(esm.version, esm.version);
+                            string_buf = esm.version;
+                            dependency_version = match manager!().parse_dependency(
+                                Semver::String::init(esm.name, esm.name),
+                                None,
+                                esm.version,
+                                &sliced_string,
+                                Some(this.log),
+                            ) {
+                                Some(v) => v,
+                                None => break 'load_module_from_cache,
+                            };
+                        }
+
+                        if let Some(id) =
+                            manager!().lockfile_resolve(esm.name, &dependency_version, string_buf)
+                        {
+                            break 'brk (id, manager!().lockfile_package_resolution(id));
                         }
 
                         // unsupported or not found dependency, we might need to install it to the cache
@@ -3116,7 +3114,6 @@ impl<'a> Resolver<'a> {
                             package_json_dir,
                             &esm,
                             dependency_behavior,
-                            &mut resolved_package_id,
                             &dependency_version,
                             string_buf,
                         ) {
@@ -3335,7 +3332,7 @@ impl<'a> Resolver<'a> {
         // the `dir_info_uncached` call, mirroring `dir_info_cached_miss`: the
         // route loaders iterate the `DirEntry.data` map under this lock.
         let mut entries_map = self.rfs().entries.lock();
-        let mut cached_dir_entry_result = entries_map.get_or_put(dir_path)?;
+        let mut cached_dir_entry_result = entries_map.get_or_put(dir_path);
 
         // NOTE: always assigned by either the cached-hit arm or the
         // `needs_iter` block below; null-init so rustc accepts the proof.
@@ -3472,10 +3469,9 @@ impl<'a> Resolver<'a> {
         package_json_dir: Option<&[u8]>,
         esm: &crate::package_json::Package<'_>,
         behavior: Dependency::Behavior,
-        input_package_id_: &mut Install::PackageID,
         version: &Dependency::Version,
         version_buf: &[u8],
-    ) -> Option<Resolution> {
+    ) -> Option<(Install::PackageID, Resolution)> {
         if let Some(debug) = self.debug_logs.as_mut() {
             debug.add_note_fmt(format_args!(
                 "Enqueueing pending dependency \"{}@{}\"",
@@ -3484,7 +3480,6 @@ impl<'a> Resolver<'a> {
             ));
         }
 
-        let input_package_id = *input_package_id_;
         // NOTE: see `manager_ptr` note in `load_node_modules` — split the
         // `&mut self` borrow by holding the PackageManager via raw pointer.
         // Init failure is unreachable in practice (`load_node_modules`
@@ -3504,29 +3499,21 @@ impl<'a> Resolver<'a> {
                 .is_none()
         );
 
-        if input_package_id == Install::INVALID_PACKAGE_ID || input_package_id == 0 {
-            // All packages are enqueued to the root
-            // because we download all the npm package dependencies
-            return match pm!().enqueue_dependency_to_root(
-                esm.name,
-                version,
-                version_buf,
-                package_json_dir,
-                behavior,
-            ) {
-                Install::EnqueueResult::Resolution {
-                    package_id,
-                    resolution,
-                } => {
-                    *input_package_id_ = package_id;
-                    Some(resolution)
-                }
-                Install::EnqueueResult::NotFound | Install::EnqueueResult::Failure(_) => None,
-            };
+        // All packages are enqueued to the root
+        // because we download all the npm package dependencies
+        match pm!().enqueue_dependency_to_root(
+            esm.name,
+            version,
+            version_buf,
+            package_json_dir,
+            behavior,
+        ) {
+            Install::EnqueueResult::Resolution {
+                package_id,
+                resolution,
+            } => Some((package_id, resolution)),
+            Install::EnqueueResult::NotFound | Install::EnqueueResult::Failure(_) => None,
         }
-
-        // NOTE: the non-root path is genuinely unimplemented; this is not a stub.
-        unreachable!("TODO: implement enqueueDependencyToResolve for non-root packages")
     }
 
     fn handle_esm_resolution(
@@ -3983,7 +3970,7 @@ impl<'a> Resolver<'a> {
         file: &[u8],
         dirname_fd: FD,
         package_id: Option<Install::PackageID>,
-    ) -> crate::CrateResult<Option<&'static PackageJSON>> {
+    ) -> Option<&'static PackageJSON> {
         use crate::package_json::{IncludeDependencies, IncludeScripts};
         // NOTE: `IncludeDependencies` is a
         // const generic on `PackageJSON::parse`, `IncludeScripts` is runtime (it only
@@ -4010,9 +3997,9 @@ impl<'a> Resolver<'a> {
                 include_scripts,
             )
         };
-        let Some(pkg) = pkg else { return Ok(None) };
+        let pkg = pkg?;
 
-        Ok(Some(intern_package_json(pkg)))
+        Some(intern_package_json(pkg))
     }
 
     fn dir_info_cached(&mut self, path: &[u8]) -> crate::CrateResult<Option<DirInfoRef>> {
@@ -4297,8 +4284,7 @@ impl<'a> Resolver<'a> {
                                 );
                                 break 'open_dir FD::INVALID;
                             }
-                            let cached_dir_entry_result =
-                                entries_map.get_or_put(queue_top_path).expect("unreachable");
+                            let cached_dir_entry_result = entries_map.get_or_put(queue_top_path);
                             // If we don't properly cache not found, then we repeatedly attempt to open the same directories,
                             // which causes a perf trace that looks like this stupidity;
                             //
@@ -4368,8 +4354,7 @@ impl<'a> Resolver<'a> {
                 &safe_path[..end]
             };
 
-            let mut cached_dir_entry_result =
-                entries_map.get_or_put(dir_path).expect("unreachable");
+            let mut cached_dir_entry_result = entries_map.get_or_put(dir_path);
 
             let mut dir_entries_option: *mut Fs::file_system::real_fs::EntriesOption =
                 core::ptr::null_mut();
@@ -5580,9 +5565,7 @@ impl<'a> Resolver<'a> {
             // Start watching it automatically,
             if let Some(watcher) = this.watcher.as_ref() {
                 if let Some(dir) = dir_entry.get().dir() {
-                    bun_removable_features::removable_body_of_either!(HotReload, Bundler, {
-                        watcher.on_maybe_watch_directory(dir)
-                    });
+                    watch_directory(watcher, dir);
                 }
             }
         }
@@ -5791,8 +5774,6 @@ impl<'a> Resolver<'a> {
                             },
                             package_id,
                         )
-                        .ok()
-                        .flatten()
                     } else {
                         self.parse_package_json::<false>(
                             path,
@@ -5803,8 +5784,6 @@ impl<'a> Resolver<'a> {
                             },
                             None,
                         )
-                        .ok()
-                        .flatten()
                     };
 
                     if let Some(pkg) = info.package_json {
@@ -6027,7 +6006,7 @@ impl<'a> Resolver<'a> {
         // Not under the lock: this takes the resolver's own.
         let found = self.find_aot_package_config(directory);
         let mut all = AOT_PACKAGE_CONFIGS.lock();
-        let _ = all.get_or_insert_default().put(directory, found.clone());
+        all.get_or_insert_default().put(directory, found.clone());
         found
     }
 
@@ -6239,4 +6218,12 @@ pub(crate) fn rewritten_file_extensions(
         b".cjs" => &[b".cts"],
         _ => &[],
     }
+}
+
+// Only the code of these features sets `Resolver::watcher`.
+#[inline(never)]
+fn watch_directory(watcher: &bun_watcher::Watcher, directory: &'static [u8]) {
+    bun_removable_features::removable_definition!(HotReload, watch_directory);
+    bun_removable_features::removable_definition!(Bundler, watch_directory);
+    watcher.on_maybe_watch_directory(directory);
 }

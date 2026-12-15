@@ -972,6 +972,7 @@ fn with_compile_inputs<'s, R>(
         code: &build.code,
         fold: &fold,
         atoms: Interner::new_in(session),
+        run: None,
     })
 }
 

@@ -1036,7 +1036,7 @@ fn collect_paths_created(files: &Files<'_>) -> Vec<Vec<u8>> {
 
 fn is_at_or_below(descendant: &[u8], ancestor: &[u8]) -> bool {
     (descendant.strip_prefix(ancestor))
-        .is_some_and(|below| below.is_empty() || below[0] == b'/' || ancestor.ends_with(b"/"))
+        .is_some_and(|below| matches!(below.first(), None | Some(b'/')) || ancestor.ends_with(b"/"))
 }
 
 /// The folders of the installed packages that list a folder whose path is not known: `fs.readdirSync(folder)`.
@@ -1441,10 +1441,7 @@ impl Build<'_> {
         self.options.load.runs_tests()
     }
 
-    pub(crate) fn bind_modules(
-        &mut self,
-        loaded: &LoadedBuild<'_, '_>,
-    ) -> Result<BoundBuild, Stage> {
+    pub(crate) fn bind_modules(&mut self, loaded: &LoadedBuild<'_, '_>) -> BoundBuild {
         self.clock.start(Stage::BindModules);
         let platform = self.platform;
         let mut steps = StepClock::new(Stage::BindModules);
@@ -1484,7 +1481,7 @@ impl Build<'_> {
             self.diagnostics.add_load_messages(loaded.messages);
         }
         steps.end("pages, embedded files");
-        Ok(BoundBuild {
+        BoundBuild {
             projects: PerProject {
                 application: BoundProject {
                     page_manifests,
@@ -1492,7 +1489,7 @@ impl Build<'_> {
                 },
                 runtime: runtime.with_builtin_types(builtin_types.runtime),
             },
-        })
+        }
     }
 
     fn say_why_forms_under_written_types_are_refused(
@@ -1559,7 +1556,7 @@ impl Build<'_> {
             return Vec::new();
         }
         let found = contents.found_entry_points.iter();
-        let is_guess = found.map(|it| it.is_guess);
+        let is_guess = found.map(|it| it.is_guess || it.only_matches_pattern);
         let written = self.options.entry_points.iter().map(|_| false);
         let entry_points = files.entry_points().iter().zip(written.chain(is_guess));
         let sure = entry_points.filter(|it| !it.1).map(|it| *it.0).collect();
@@ -1922,6 +1919,7 @@ impl Build<'_> {
                             view.files(),
                             loaded.can_load_code_at_run_time(),
                         ),
+                        classes_passed_to_mixins: None,
                     };
                     for &(file, place) in &reached.places_that_hand_module_cache_on {
                         if !hands_module_cache_to_code_out_of_sight(&linked, file, place) {

@@ -113,6 +113,14 @@ impl Walker<'_, '_> {
             }
             ExprKind::PrivateIdentifier(_) => self.record_private_name(expression, context),
             ExprKind::Call(call) | ExprKind::New(call) | ExprKind::TaggedTemplate(call) => {
+                let (file, modules) = (self.input.file, self.input.modules);
+                if matches!(self.hir[expression].kind, ExprKind::TaggedTemplate(_))
+                    && modules.has_template_objects_of_each_run(file)
+                {
+                    let slot = ScopeSlot::TemplateObject(expression);
+                    self.record_slot_use(context.function, self.file_scope, slot);
+                    self.record_slot_store(context, self.file_scope, slot);
+                }
                 self.visit_call(expression, call, context);
             }
             ExprKind::Unary { operand, .. } => self.push_operands_of_store([operand], context),
@@ -697,7 +705,15 @@ impl Walker<'_, '_> {
         let scope = bound.class_scope[name.class.idx()];
         let brand = match name.side {
             ClassSide::Static => ClassSlot::ClassObject,
-            ClassSide::Instance => ClassSlot::ClassToken,
+            ClassSide::Instance => {
+                let first = match name.members {
+                    PrivateMembers::Field(member) | PrivateMembers::AutoAccessor(member) => {
+                        class::find_first_of_more_private_names(hir, name.class, member)
+                    }
+                    PrivateMembers::Method(_) | PrivateMembers::Accessor { .. } => None,
+                };
+                first.map_or(ClassSlot::ClassToken, ClassSlot::TokenOfMorePrivateNames)
+            }
         };
         self.record_slot_use(function, scope, ScopeSlot::Class(brand));
         let (functions, field): ([Option<MemberId>; 2], Option<MemberId>) = match name.members {

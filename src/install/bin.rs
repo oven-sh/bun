@@ -4,7 +4,7 @@ use std::borrow::Cow;
 
 use crate::Error;
 use bun_alloc::AllocError;
-use bun_collections::{DynamicBitSet, StringHashMap, VecExt};
+use bun_collections::{IdSet, StringHashMap, VecExt};
 use bun_core::ZStr;
 use bun_core::strings;
 #[cfg(windows)]
@@ -176,7 +176,7 @@ impl Bin {
         }
         if let Some(str_) = bin_expr.as_utf8_string_literal() {
             if !str_.is_empty() {
-                return Ok(Bin::new(Tag::File, Value::init_file(buf.append(str_)?)));
+                return Ok(Bin::new(Tag::File, Value::init_file(buf.append(str_))));
             }
         }
         Ok(Bin::default())
@@ -195,7 +195,7 @@ impl Bin {
                 if let Some((bin_name, value)) = entries.next() {
                     return Ok(Bin::new(
                         Tag::NamedFile,
-                        Value::init_named_file([buf.append(bin_name)?, buf.append(value)?]),
+                        Value::init_named_file([buf.append(bin_name), buf.append(value)]),
                     ));
                 }
             }
@@ -206,8 +206,8 @@ impl Bin {
                     .try_reserve_exact(num_props)
                     .map_err(|_| AllocError)?;
                 for (key_str, value_str) in entries {
-                    extern_strings.push(buf.append_external(key_str)?);
-                    extern_strings.push(buf.append_external(value_str)?);
+                    extern_strings.push(buf.append_external(key_str));
+                    extern_strings.push(buf.append_external(value_str));
                 }
                 debug_assert!(extern_strings.len() == current_len + num_props);
                 let new = &extern_strings[current_len..current_len + num_props];
@@ -223,11 +223,11 @@ impl Bin {
     pub(crate) fn parse_append_from_directories(
         bin_expr: &Expr,
         buf: &mut bun_semver::string::Buf,
-    ) -> Result<Bin, AllocError> {
+    ) -> Bin {
         if let Some(bin_str) = bin_expr.as_utf8_string_literal() {
-            return Ok(Bin::new(Tag::Dir, Value::init_dir(buf.append(bin_str)?)));
+            return Bin::new(Tag::Dir, Value::init_dir(buf.append(bin_str)));
         }
-        Ok(Bin::default())
+        Bin::default()
     }
 
     /// On a single line if there is no `indent`.
@@ -567,9 +567,9 @@ impl<'a> LinkOrder<'a> {
 
     /// Compares by package, because a hoisted package keeps the id of the first dependency that
     /// reached it.
-    pub fn direct_packages(lockfile: &Lockfile) -> Result<DynamicBitSet, AllocError> {
+    pub fn direct_packages(lockfile: &Lockfile) -> Result<IdSet<PackageID>, AllocError> {
         let pkgs = &lockfile.packages;
-        let mut direct = DynamicBitSet::init_empty(pkgs.len())?;
+        let mut direct = IdSet::init_empty(pkgs.len())?;
         for ((resolution, dependencies), resolutions) in pkgs
             .items_resolution()
             .iter()
@@ -587,8 +587,10 @@ impl<'a> LinkOrder<'a> {
                 .iter()
                 .zip(resolutions.get(lockfile.buffers.resolutions.as_slice()))
             {
-                if Self::declares(dependency.behavior) && (package_id as usize) < pkgs.len() {
-                    direct.set(package_id as usize);
+                if Self::declares(dependency.behavior)
+                    && let Some(package_id) = package_id.within_set(&direct)
+                {
+                    direct.set(package_id);
                 }
             }
         }
@@ -596,39 +598,36 @@ impl<'a> LinkOrder<'a> {
     }
 }
 
-// BACKREF — the `PackageInstaller` that owns these queues also borrows the `Lockfile` mutably.
-pub struct PriorityQueueContext {
-    pub(crate) lockfile: bun_ptr::BackRef<Lockfile>,
-    pub(crate) direct_packages: bun_ptr::BackRef<DynamicBitSet>,
+pub(crate) struct PriorityQueueContext<'a> {
+    pub(crate) lockfile: &'a Lockfile,
+    pub(crate) direct_packages: &'a IdSet<PackageID>,
 }
 
-impl PriorityQueueContext {
-    fn link_order(&self, dependency_id: DependencyID) -> LinkOrder<'_> {
-        // Read these again on every comparison, because the buffers and the package list can grow
-        // during the install.
-        let lockfile = self.lockfile.get();
-        let package_id = lockfile.buffers.resolutions.as_slice()[dependency_id as usize] as usize;
+impl PriorityQueueContext<'_> {
+    fn link_order(&self, (dependency_id, package_id): QueuedBin) -> LinkOrder<'_> {
+        let lockfile = self.lockfile;
         LinkOrder::new(
             self.direct_packages
                 .is_set_allow_out_of_bound(package_id, false),
             lockfile.packages.items_resolution()[package_id].tag,
-            lockfile.buffers.dependencies.as_slice()[dependency_id as usize]
+            lockfile.buffers.dependencies.as_slice()[dependency_id]
                 .name
                 .slice(lockfile.buffers.string_bytes.as_slice()),
         )
     }
 }
 
-impl bun_collections::PriorityCompare<DependencyID> for PriorityQueueContext {
+impl bun_collections::PriorityCompare<QueuedBin> for PriorityQueueContext<'_> {
     #[inline]
-    fn compare(&self, a: &DependencyID, b: &DependencyID) -> core::cmp::Ordering {
+    fn compare(&self, a: &QueuedBin, b: &QueuedBin) -> core::cmp::Ordering {
         self.link_order(*a).cmp(&self.link_order(*b))
     }
 }
 
-// Port of `std.PriorityQueue(DependencyID, PriorityQueueContext, lessThan)`.
+pub(crate) type QueuedBin = (DependencyID, PackageID);
+
 // Min-heap keyed by `LinkOrder`.
-pub(crate) type PriorityQueue = bun_collections::PriorityQueue<DependencyID, PriorityQueueContext>;
+pub(crate) type PriorityQueue = bun_collections::PriorityQueue<QueuedBin>;
 
 // https://github.com/npm/npm-normalize-package-bin/blob/574e6d7cd21b2f3dee28a216ec2053c2551f7af9/lib/index.js#L38
 fn normalized_bin_name(name: &[u8]) -> &[u8] {
@@ -875,8 +874,7 @@ impl<'a> Linker<'a> {
         }
 
         if let Some(seen) = self.seen.as_deref_mut() {
-            // StringHashMap::get_or_put boxes the key on insert.
-            let _ = seen.get_or_put(abs_dest.as_bytes());
+            seen.fetch_put(abs_dest.as_bytes(), ());
         }
 
         bun_core::analytics::Features::binlinks_inc();
@@ -956,9 +954,7 @@ impl<'a> Linker<'a> {
         };
         let newline = newline as usize;
         let chunk_without_newline = &chunk[0..newline];
-        if !(!chunk_without_newline.is_empty()
-            && chunk_without_newline[chunk_without_newline.len() - 1] == b'\r')
-        {
+        if chunk_without_newline.last() != Some(&b'\r') {
             // Nothing to do!
             return;
         }
@@ -1106,8 +1102,7 @@ impl<'a> Linker<'a> {
 
         // Loop-fill via `read_all` so a short read can't truncate the shebang sniff.
         let shebang = match target.read_all(&mut read_in_buf) {
-            Ok(read) if read > 0 => WinShimShebang::parse(&read_in_buf[0..read], bin_path_w)
-                .map_err(|_| crate::Error::InvalidBinCount)?,
+            Ok(read) if read > 0 => WinShimShebang::parse(&read_in_buf[0..read], bin_path_w),
             _ => WinShimShebang::parse_from_bin_path(bin_path_w),
         };
 
@@ -1513,7 +1508,7 @@ pub(crate) fn link_free_global_bins(lockfile: &Lockfile, global_bin_path: &ZStr)
     let dependencies = dependencies.get(lockfile.buffers.dependencies.as_slice());
     let resolutions = resolutions.get(lockfile.buffers.resolutions.as_slice());
     let placed: Vec<(&[u8], crate::PackageID)> = (dependencies.iter().zip(resolutions))
-        .map(|(dependency, &package_id)| (dependency.name.slice(string_buf), package_id))
+        .filter_map(|(dependency, id)| Some((dependency.name.slice(string_buf), id.get()?)))
         .collect();
     link_free_bins(lockfile, b"node_modules", Some(global_bin_path), &placed);
 }
@@ -1530,7 +1525,7 @@ fn see_names_in(bin_path: &[u8], seen: &mut StringHashMap<()>) -> sys::Maybe<()>
         let name = (name.strip_suffix(b".bunx"))
             .or_else(|| name.strip_suffix(b".exe"))
             .unwrap_or(name);
-        let _ = seen.put(&bin_path.push_scoped(name), ());
+        seen.put(&bin_path.push_scoped(name), ());
     }
     Ok(())
 }
@@ -1560,7 +1555,7 @@ pub(crate) fn link_free_bins(
     }
 
     for &(folder, package_id) in placed {
-        let Some(&bin) = lockfile.packages.items_bin().get(package_id as usize) else {
+        let Some(&bin) = lockfile.packages.items_bin().get(package_id) else {
             continue;
         };
         if bin.tag == Tag::None {
@@ -1597,7 +1592,7 @@ pub struct BinConflict {
 /// it does not depend on. `tree_id` is the hoisted tree it is placed in.
 pub fn find_bin_conflicts(
     lockfile: &Lockfile,
-    direct_packages: &DynamicBitSet,
+    direct_packages: &IdSet<PackageID>,
     tree_id: tree::Id,
     dependency_id: DependencyID,
 ) -> Vec<BinConflict> {
@@ -1609,42 +1604,40 @@ pub fn find_bin_conflicts(
     let string_buf = buffers.string_bytes.as_slice();
 
     // The trees that the package resolves its dependencies in, nearest first.
-    let alias = dependencies[dependency_id as usize].name.slice(string_buf);
-    let nested_id = (trees.iter())
-        .find(|tree| {
-            tree.parent == tree_id
-                && tree.folder_name(dependencies, string_buf) == alias
-                && !tree.is_unlinked_member(trees, hoisted, dependencies)
-        })
-        .map(|tree| tree.id);
-    let mut ancestors: Vec<tree::Id> = nested_id.into_iter().collect();
-    let mut current = tree_id;
-    while current != tree::INVALID_ID {
-        ancestors.push(current);
-        current = trees[current as usize].parent;
-    }
+    let alias = dependencies[dependency_id].name.slice(string_buf);
+    let nested_id = trees.find_id(|tree| {
+        tree.owner.is_some_and(|owner| {
+            owner.parent == tree_id && owner.folder_name(dependencies, string_buf) == alias
+        }) && !tree.is_unlinked_member(trees, hoisted, dependencies)
+    });
+    let ancestors: Vec<tree::Id> = (nested_id.into_iter())
+        .chain(tree::ancestors(trees, Some(tree_id)).map(|(id, _)| id))
+        .collect();
 
-    let package_id = resolutions[dependency_id as usize];
+    let Some(package_id) = resolutions[dependency_id].get() else {
+        return Vec::new();
+    };
     let mut conflicts = dependency_bins(lockfile, package_id, &ancestors);
     if conflicts.is_empty() {
         return conflicts;
     }
 
-    let rows = lockfile.packages.items_dependencies()[package_id as usize];
-    let is_own = |owner: PackageID| {
-        owner == package_id
-            || (rows.begin()..rows.end()).any(|row| resolutions[row as usize] == owner)
-    };
+    let rows = lockfile.packages.items_dependencies()[package_id];
+    let is_own =
+        |owner: PackageID| owner == package_id || rows.ids().any(|row| resolutions[row] == owner);
     let owners: Vec<StringHashMap<PackageID>> = (ancestors.iter().enumerate())
         .map(|(i, &id)| {
             let mut owners = bin_owners(lockfile, direct_packages, id, package_id);
             // The package that a tree is nested in may link its dependencies into the tree's `.bin`.
-            if Some(id) != nested_id && !lockfile.is_importer_tree_id(id) {
-                let parent_id = resolutions[trees[id as usize].dependency_id as usize];
+            if Some(id) != nested_id
+                && !lockfile.is_importer_tree_id(id)
+                && let Some(owner) = trees[id].owner
+                && let Some(parent_id) = resolutions[owner.dependency_id].get()
+            {
                 for bins in dependency_bins(lockfile, parent_id, &ancestors[i..]) {
                     if !is_own(bins.package_id) {
                         for name in &bins.names {
-                            bun_core::handle_oom(owners.put(name, bins.package_id));
+                            owners.put(name, bins.package_id);
                         }
                     }
                 }
@@ -1677,29 +1670,28 @@ fn dependency_bins(
     let resolutions = buffers.resolutions.as_slice();
     let string_buf = buffers.string_bytes.as_slice();
     let bins = lockfile.packages.items_bin();
-    let Some(rows) = (lockfile.packages.items_dependencies()).get(package_id as usize) else {
+    let Some(rows) = (lockfile.packages.items_dependencies()).get(package_id) else {
         return Vec::new();
     };
 
     let mut result = Vec::new();
-    for row in rows.begin()..rows.end() {
-        let dependency_package_id = resolutions[row as usize];
-        let Some(&bin) = bins.get(dependency_package_id as usize) else {
+    for row in rows.ids() {
+        let Some(dependency_package_id) = resolutions[row].within(bins) else {
             continue;
         };
-        if bin.tag == Tag::None {
+        if bins[dependency_package_id].tag == Tag::None {
             continue;
         }
-        let name_hash = dependencies[row as usize].name_hash;
+        let name_hash = dependencies[row].name_hash;
         let Some((placed_in, placed)) = ancestors.iter().find_map(|&tree_id| {
-            let tree = &trees[tree_id as usize];
+            let tree = &trees[tree_id];
             (tree.dependencies.get(hoisted).iter())
-                .find(|&&id| dependencies[id as usize].name_hash == name_hash)
+                .find(|&&id| dependencies[id].name_hash == name_hash)
                 .map(|&id| (tree_id, id))
         }) else {
             continue;
         };
-        if resolutions[placed as usize] != dependency_package_id {
+        if resolutions[placed] != dependency_package_id {
             continue;
         }
         let Some(node_modules) =
@@ -1707,7 +1699,7 @@ fn dependency_bins(
         else {
             continue;
         };
-        let alias = dependencies[placed as usize].name;
+        let alias = dependencies[placed].name;
         let mut names = Vec::new();
         for_each_bin_name(
             lockfile,
@@ -1729,7 +1721,7 @@ fn dependency_bins(
 /// The package other than `excluded` that is first in `LinkOrder` for each name in a tree's `.bin`.
 fn bin_owners(
     lockfile: &Lockfile,
-    direct_packages: &DynamicBitSet,
+    direct_packages: &IdSet<PackageID>,
     tree_id: tree::Id,
     excluded: PackageID,
 ) -> StringHashMap<PackageID> {
@@ -1743,18 +1735,18 @@ fn bin_owners(
     };
     let bins = lockfile.packages.items_bin();
     let package_resolutions = lockfile.packages.items_resolution();
-    let tree = &buffers.trees.as_slice()[tree_id as usize];
+    let tree = &buffers.trees.as_slice()[tree_id];
     let mut packages: Vec<(LinkOrder, PackageID, &String)> = (tree
         .dependencies
         .get(buffers.hoisted_dependencies.as_slice())
         .iter())
     .filter_map(|&dependency_id| {
-        let package_id = buffers.resolutions.as_slice()[dependency_id as usize];
-        let bin = bins.get(package_id as usize)?;
-        let alias = &buffers.dependencies.as_slice()[dependency_id as usize].name;
+        let package_id = buffers.resolutions.as_slice()[dependency_id].within(bins)?;
+        let bin = &bins[package_id];
+        let alias = &buffers.dependencies.as_slice()[dependency_id].name;
         let order = LinkOrder::new(
-            direct_packages.is_set_allow_out_of_bound(package_id as usize, false),
-            package_resolutions[package_id as usize].tag,
+            direct_packages.is_set_allow_out_of_bound(package_id, false),
+            package_resolutions[package_id].tag,
             alias.slice(string_buf),
         );
         (bin.tag != Tag::None && package_id != excluded).then_some((order, package_id, alias))
@@ -1763,10 +1755,7 @@ fn bin_owners(
     packages.shared_sort_by_key(|&(order, ..)| order);
     for (_, package_id, alias) in packages {
         for_each_bin_name(lockfile, package_id, *alias, &node_modules, |name| {
-            let entry = bun_core::handle_oom(owners.get_or_put(name));
-            if !entry.found_existing {
-                *entry.value_ptr = package_id;
-            }
+            owners.entry_ref(name).or_insert(package_id);
         });
     }
     owners
@@ -1780,7 +1769,7 @@ fn for_each_bin_name(
     node_modules: &[u8],
     mut callback: impl FnMut(&[u8]),
 ) {
-    let bin = lockfile.packages.items_bin()[package_id as usize];
+    let bin = lockfile.packages.items_bin()[package_id];
     let string_buf = lockfile.buffers.string_bytes.as_slice();
     let dir = match bin.kind() {
         Kind::Dir(dir)
@@ -1836,13 +1825,13 @@ pub(crate) fn link_conflicting_bins(
                 let is_conflict = (conflict.names.iter()).any(|conflict| **conflict == *name)
                     && bun_which::which(env_path, cwd, name).is_none();
                 if !is_conflict {
-                    let _ = seen.put(&bin_dir.push_scoped(name), ());
+                    seen.put(&bin_dir.push_scoped(name), ());
                 }
             },
         );
         let package_name = (conflict.alias).slice(lockfile.buffers.string_bytes.as_slice());
         let mut linker = Linker {
-            bin: lockfile.packages.items_bin()[conflict.package_id as usize],
+            bin: lockfile.packages.items_bin()[conflict.package_id],
             target_node_modules_path: Some(&conflict.node_modules),
             target_package_name: package_name,
             seen: Some(&mut seen),

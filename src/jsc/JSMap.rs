@@ -95,6 +95,14 @@ unsafe extern "C" {
         heap: &JsHeap<'_>,
         keys: &FfiSlice<'_, JSValue>,
     ) -> bool;
+    safe fn JSC__JSMap__tryCopy<'h, 'a>(
+        map: JsLocal<'a, JSMap>,
+        heap: &'h JsHeap<'a>,
+    ) -> Maybe<'a, Fresh<'h, JSMap>>;
+    safe fn JSC__JSSet__tryCopy<'h, 'a>(
+        set: JsLocal<'a, JSSet>,
+        heap: &'h JsHeap<'a>,
+    ) -> Maybe<'a, Fresh<'h, JSSet>>;
     safe fn JSC__JSMap__entries<'a>(map: JsLocal<'a, JSMap>, heap: &JsHeap<'a>) -> Entries<'a>;
     safe fn JSC__JSMap__keys<'a>(map: JsLocal<'a, JSMap>, heap: &JsHeap<'a>) -> Entries<'a>;
     safe fn JSC__JSMap__values<'a>(map: JsLocal<'a, JSMap>, heap: &JsHeap<'a>) -> Entries<'a>;
@@ -161,6 +169,12 @@ impl<'a> JsLocal<'a, Fresh<'_, JSSet>> {
 }
 
 impl<'a> JsLocal<'a, JSMap> {
+    /// `None` if a key or a value is an object, or if there is no quick way.
+    #[inline]
+    pub fn try_copy<'h>(self, heap: &'h JsHeap<'a>) -> Option<JsLocal<'a, Fresh<'h, JSMap>>> {
+        JSC__JSMap__tryCopy(self, heap).get()
+    }
+
     #[inline]
     pub fn entries(self, heap: &JsHeap<'a>) -> Entries<'a> {
         JSC__JSMap__entries(self, heap)
@@ -198,6 +212,12 @@ impl<'a> JsLocal<'a, JSMap> {
 }
 
 impl<'a> JsLocal<'a, JSSet> {
+    /// As for a `Map`.
+    #[inline]
+    pub fn try_copy<'h>(self, heap: &'h JsHeap<'a>) -> Option<JsLocal<'a, Fresh<'h, JSSet>>> {
+        JSC__JSSet__tryCopy(self, heap).get()
+    }
+
     #[inline]
     pub fn keys(self, heap: &JsHeap<'a>) -> Entries<'a> {
         JSC__JSSet__keys(self, heap)

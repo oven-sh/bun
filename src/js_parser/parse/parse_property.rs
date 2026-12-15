@@ -38,8 +38,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
 
         let loc = p.lexer.loc();
-        p.push_scope_for_parse_pass(ScopeKind::FunctionArgs, loc)
-            .expect("unreachable");
+        p.push_scope_for_parse_pass(ScopeKind::FunctionArgs, loc);
         let mut is_constructor = false;
 
         // Forbid the names "constructor" and "prototype" in some cases
@@ -133,8 +132,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // Enforce argument rules for accessors
         match kind {
             PropertyKind::Get => {
-                if args.len() > 0 {
-                    let r = js_lexer::range_of_identifier(p.source, args[0].binding.loc);
+                if let Some(first) = args.first() {
+                    let r = js_lexer::range_of_identifier(p.source, first.binding.loc);
                     let key_name = p.key_name_for_error(key);
                     p.log().add_range_error_fmt(
                         Some(p.source),
@@ -150,14 +149,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 if args.len() != 1 {
                     let mut r = js_lexer::range_of_identifier(
                         p.source,
-                        if args.len() > 0 {
-                            args[0].binding.loc
+                        if let Some(first) = args.first() {
+                            first.binding.loc
                         } else {
                             loc
                         },
                     );
-                    if args.len() > 1 {
-                        r = js_lexer::range_of_identifier(p.source, args[1].binding.loc);
+                    if let Some(second) = args.get(1) {
+                        r = js_lexer::range_of_identifier(p.source, second.binding.loc);
                     }
                     let key_name = p.key_name_for_error(key);
                     p.log().add_range_error_fmt(
@@ -209,9 +208,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         b"Invalid method name \"#constructor\"",
                     );
                 }
-                private.ref_ = p
-                    .declare_symbol(declare, key.loc, name)
-                    .expect("unreachable");
+                private.ref_ = p.declare_symbol(declare, key.loc, name);
             }
             _ => {}
         }
@@ -348,6 +345,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 p.lexer.token,
                                 T::TOpenBracket
                                     | T::TNumericLiteral
+                                    | T::TBigIntegerLiteral
                                     | T::TStringLiteral
                                     | T::TPrivateIdentifier
                             )
@@ -512,7 +510,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 ..Default::default()
                             };
 
-                            p.push_scope_for_parse_pass(ScopeKind::ClassStaticInit, loc)?;
+                            p.push_scope_for_parse_pass(ScopeKind::ClassStaticInit, loc);
                             let mut _parse_opts = ParseStatementOptions::default();
                             let stmts = p.parse_stmts_up_to(T::TCloseBrace, &mut _parse_opts)?;
 
@@ -561,8 +559,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         && js_lexer::keyword(name).is_none();
 
                     if is_shorthand_property {
-                        if (p.fn_or_arrow_data_parse.allow_await != AwaitOrYield::AllowIdent
-                            && name == b"await")
+                        if (p.is_await_reserved() && name == b"await")
                             || (p.fn_or_arrow_data_parse.allow_yield != AwaitOrYield::AllowIdent
                                 && name == b"yield")
                         {
@@ -700,8 +697,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     let old_allow_super_property = p.fn_or_arrow_data_parse.allow_super_property;
                     p.fn_or_arrow_data_parse.is_this_disallowed = false;
                     p.fn_or_arrow_data_parse.allow_super_property = true;
+                    let old_is_field_initializer = core::mem::replace(
+                        &mut p.fn_or_arrow_data_parse.is_field_initializer,
+                        true,
+                    );
 
                     initializer = Some(p.parse_expr(Level::Comma)?);
+
+                    p.fn_or_arrow_data_parse.is_field_initializer = old_is_field_initializer;
 
                     p.fn_or_arrow_data_parse.is_this_disallowed = old_is_this_disallowed;
                     p.fn_or_arrow_data_parse.allow_super_property = old_allow_super_property;
@@ -725,9 +728,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             symbol::Kind::PrivateField
                         };
 
-                        private.ref_ = p
-                            .declare_symbol(declare, key.loc, name)
-                            .expect("unreachable");
+                        private.ref_ = p.declare_symbol(declare, key.loc, name);
                     }
                     _ => {}
                 }

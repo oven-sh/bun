@@ -5,7 +5,6 @@ use super::bindings::{
     AccessedModule, AnswerMember, AskingExport, ExportStatement, Holder, ImportBinding,
     RequiredName,
 };
-use super::commonjs_exports::collect_seen_namespaces;
 use super::deferred_exports::mirrors_an_object;
 use super::evicted::EvictedModules;
 use super::exports::{ExportTables, Requirement, Resolution, ResolvedName};
@@ -30,13 +29,10 @@ use crate::known_helpers::KnownHelpers;
 use crate::load::runtime_modules::find_module_named;
 use crate::load::sources::parsed_source;
 use bun_sema::atom::{Atom, known};
-use bun_sema::bind::{
-    Binding, BindingKind, Bound, CommonJsVariable, Decl, FunctionFlags, SymFlags, SymbolId,
-};
+use bun_sema::bind::{BindingKind, Bound, Decl, SymFlags, SymbolId};
 use bun_sema::file_analysis::FileAnalysis;
-use bun_sema::hir::{self, ExprId, ExprKind, FnId, FnKind, ImportId, MemberKey, PatId};
+use bun_sema::hir::{self, ExprId, ImportId, PatId};
 use bun_sema::import_sites::{ImportSiteKind, ImportSpecifier, JsxImport};
-use bun_sema::module_format::ThisPositions;
 use bun_sema::program::{FileId, FileRole, Files, Sym};
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
 use core::ops::Range;
@@ -74,6 +70,7 @@ pub(super) struct FileImports {
     pub members: Vec<(ExprId, PendingBinding)>,
     pub accessed: Vec<(ExprId, AccessedModule)>,
     pub fixed_members: Vec<(ExprId, (ModuleRef, Member))>,
+    pub namespaces_spread: Vec<(ExprId, Vec<(Atom, SymbolId)>)>,
     pub named_members: Vec<((ModuleRef, Atom), NamedMember)>,
     pub called_members: Vec<(ModuleRef, ModuleRef, Atom)>,
     pub called_namespace_members: Vec<(ModuleRef, Atom)>,
@@ -84,9 +81,8 @@ pub(super) struct FileImports {
     pub holders: Vec<Holder>,
     pub answer_members: Vec<(ExprId, AnswerMember)>,
     pub names_read_on_answers: Vec<(SymbolId, Atom)>,
-    pub copies_called_through: Vec<SymbolId>,
+    pub copies_called_through: Vec<(SymbolId, ModuleRef, Atom)>,
     pub unread_sites: Vec<(ExprId, bool)>,
-    pub libraries_relied_on: Vec<ModuleRef>,
     pub destructured_holders: Vec<(ExprId, (SymbolId, ModuleRef))>,
     pub patterns_of_import_calls: Vec<(PatId, ModuleRef)>,
     pub members_of_import_calls: Vec<ExprId>,
@@ -108,8 +104,6 @@ pub(super) struct FileImports {
 pub(super) type FindMarker<'a> = &'a (dyn Fn(ModuleRef) -> Option<KnownMarker> + Sync);
 pub(super) type IsRequiredByStar<'a> = &'a (dyn Fn(FileId, ExprId) -> bool + Sync);
 pub(super) type IsHolderInErasedGetter<'a> = &'a (dyn Fn(FileId, ExprId) -> bool + Sync);
-pub(super) type FindFunctionExported<'a> =
-    &'a (dyn Fn(ModuleRef, Atom) -> Option<(FileId, FnId)> + Sync);
 
 pub(super) fn bind_imports(
     input: &BindInput<'_, '_>,
@@ -121,9 +115,7 @@ pub(super) fn bind_imports(
     marker: FindMarker<'_>,
     is_required_by_star: IsRequiredByStar<'_>,
     is_holder_in_erased_getter: IsHolderInErasedGetter<'_>,
-    find_function_exported: FindFunctionExported<'_>,
     evicted: &EvictedModules,
-    libraries_used_whole: &FxHashSet<ModuleRef>,
 ) -> Vec<FileImports> {
     let context = BindContext {
         files: input.files,
@@ -141,17 +133,14 @@ pub(super) fn bind_imports(
         marker,
         is_required_by_star,
         is_holder_in_erased_getter,
-        find_function_exported,
         purpose: match input.runs_tests {
             true => Purpose::TestRun,
             false => Purpose::Program {
                 files_that_sites_name: OnceLock::new(),
-                names_stored_on_objects: OnceLock::new(),
             },
         },
         typescript_drops_absent_exports: input.typescript_drops_absent_exports,
         evicted,
-        libraries_used_whole,
         mocked: find_mocked_modules(input, scans, modules),
         input,
         exported_by_mocked_modules: OnceLock::new(),
@@ -169,66 +158,6 @@ pub(super) fn bind_imports(
         .into_iter()
         .map(|(_, imports)| imports.expect("a compiled file was not bound"))
         .collect()
-}
-
-pub(super) fn find_libraries_used_whole(
-    files: &Files<'_>,
-    modules: &ModuleSet,
-    tables: &ExportTables,
-    find_function_exported: FindFunctionExported<'_>,
-    imports: &[FileImports],
-) -> Vec<ModuleRef> {
-    let relied_on = imports.iter().flat_map(|it| &it.libraries_relied_on);
-    let relied_on: FxHashSet<ModuleRef> = relied_on.copied().collect();
-    if relied_on.is_empty() {
-        return Vec::new();
-    }
-    let may_read_this = |owner: ModuleRef, name: Atom| {
-        let Some((file, function)) = find_function_exported(owner, name) else {
-            return true;
-        };
-        let (hir, bound) = (files.hir(file), files.bound(file));
-        match hir[function].kind {
-            FnKind::Arrow => false,
-            FnKind::Decl | FnKind::Expr => {
-                let jsx_takes_this = files.analysis(file).jsx_takes_this();
-                let flags = bound.function_flags(function);
-                flags.contains(FunctionFlags::HAS_DIRECT_EVAL)
-                    || ThisPositions::of(hir, jsx_takes_this).evaluates_own_this(hir, function)
-            }
-            _ => true,
-        }
-    };
-    let mut used: FxHashSet<ModuleRef> = FxHashSet::default();
-    for file_imports in imports {
-        used.extend(file_imports.exports_values.iter().copied());
-        let bindings = file_imports.bindings.iter().map(|it| it.1);
-        let members = file_imports.members.iter().map(|it| it.1);
-        let jsx = file_imports.jsx.iter().map(|it| it.binding);
-        for binding in bindings.chain(members).chain(jsx) {
-            if let PendingBinding::Synthetic { module, name } = binding
-                && name == known::default
-            {
-                used.insert(module);
-            }
-        }
-        let calls = file_imports.called_members.iter();
-        let calls = calls.filter(|it| relied_on.contains(&it.0) && may_read_this(it.1, it.2));
-        used.extend(calls.map(|it| it.0));
-    }
-    for &file in &modules.record_files {
-        for &(_, resolved) in tables.names(file) {
-            if let Resolution::Synthetic { module, name } = resolved.resolution
-                && name == known::default
-            {
-                used.insert(module);
-            }
-        }
-    }
-    let seen = collect_seen_namespaces(modules, tables, imports);
-    used.extend(seen.into_iter().map(ModuleRef::File));
-    used.retain(|module| relied_on.contains(module));
-    used.into_iter().collect()
 }
 
 pub(super) fn may_name_value(files: &Files<'_>, alias: Sym) -> bool {
@@ -312,11 +241,9 @@ pub(super) struct BindContext<'a, 's> {
     pub(super) marker: FindMarker<'a>,
     pub(super) is_required_by_star: IsRequiredByStar<'a>,
     pub(super) is_holder_in_erased_getter: IsHolderInErasedGetter<'a>,
-    pub(super) find_function_exported: FindFunctionExported<'a>,
     purpose: Purpose,
     typescript_drops_absent_exports: bool,
     pub(super) evicted: &'a EvictedModules,
-    pub(super) libraries_used_whole: &'a FxHashSet<ModuleRef>,
     pub(super) mocked: MockedModules,
     pub(super) input: &'a BindInput<'a, 's>,
     exported_by_mocked_modules: OnceLock<ExportedByMockedModules>,
@@ -329,7 +256,6 @@ enum Purpose {
     TestRun,
     Program {
         files_that_sites_name: OnceLock<Vec<bool>>,
-        names_stored_on_objects: OnceLock<FxHashSet<Atom>>,
     },
 }
 
@@ -455,52 +381,6 @@ pub(super) fn find_names_spied_on(context: &BindContext<'_, '_>) -> SpiedNames {
         names.extend(in_texts.map(|it| it.1));
     }
     spied
-}
-
-/// Whether `object.name = value` or `define(object, "name", value)` stands anywhere, but for the stores of a file
-/// into its own exports. A test run may store any name.
-pub(super) fn may_be_stored_on_object(context: &BindContext<'_, '_>, name: Atom) -> bool {
-    let Purpose::Program {
-        names_stored_on_objects,
-        ..
-    } = &context.purpose
-    else {
-        return true;
-    };
-    let files = context.files;
-    let find_names = || {
-        let mut names = FxHashSet::default();
-        for &file in &context.modules.compiled_files {
-            let (hir, bound) = (files.hir(file), files.bound(file));
-            let mut add_stored = |target: ExprId| {
-                let target = hir.skip_type_assertions(target);
-                let Some((object, MemberKey::Name(name))) = hir.member_key(target) else {
-                    return;
-                };
-                let is_of_exports = matches!(hir[object].kind, ExprKind::Ident(_))
-                    && bound.binding(object) == Binding::CommonJs(CommonJsVariable::Exports);
-                if !is_of_exports {
-                    names.insert(name);
-                }
-            };
-            for expression in hir.exprs.iter() {
-                if let ExprKind::Assign { target, .. } = expression.kind {
-                    add_stored(target);
-                }
-            }
-            for expression in hir.exprs.iter() {
-                if let ExprKind::Call(call) = expression.kind
-                    && let Some(key) = hir.ids(hir[call].args).nth(1)
-                    && let ExprKind::String(text) = hir[hir.skip_type_assertions(key)].kind
-                {
-                    names.insert(text);
-                }
-            }
-        }
-        names
-    };
-    let names = names_stored_on_objects.get_or_init(find_names);
-    names.contains(&name)
 }
 
 fn find_defaults_spied_on(context: &BindContext<'_, '_>) -> FxHashSet<ModuleRef> {
@@ -786,7 +666,7 @@ pub(super) fn find_modules_of_alternatives(
 }
 
 pub(super) enum ImportedItem {
-    Namespace(ImportPhase),
+    Namespace,
     Name {
         name: Atom,
         part: SitePart,
@@ -809,10 +689,8 @@ pub(super) fn imported_items(
         };
         (Decl::ImportDefault(id), item)
     });
-    let namespace = import.namespace.is_some().then(|| {
-        let item = ImportedItem::Namespace(import_phase(hir, id));
-        (Decl::ImportNamespace(id), item)
-    });
+    let namespace = (Decl::ImportNamespace(id), ImportedItem::Namespace);
+    let namespace = import.namespace.is_some().then_some(namespace);
     let named = (1..).zip(import.named.iter());
     let named = named.map(move |(position, specifier_id)| {
         let specifier = hir[specifier_id];
@@ -922,13 +800,19 @@ impl<'a, 's> FileBinder<'a, 's> {
         }
         let (files, file, scan) = (self.context.files, self.file, self.scan);
         let binding = match find_imported_value_site(files, file, scan, import, symbol) {
-            Some(site) => self.bind_item(site, item, symbol),
+            Some(site) => self.bind_item(site, import, item, symbol),
             None => UNUSED,
         };
         self.imports.bindings.push((symbol, binding));
     }
 
-    fn bind_item(&mut self, site: usize, item: ImportedItem, symbol: SymbolId) -> PendingBinding {
+    fn bind_item(
+        &mut self,
+        site: usize,
+        import: ImportId,
+        item: ImportedItem,
+        symbol: SymbolId,
+    ) -> PendingBinding {
         let scan = self.scan;
         if let (&ScannedSite::Module(exporter), &ImportedItem::Name { name, .. }) =
             (&scan.sites[site], &item)
@@ -937,7 +821,8 @@ impl<'a, 's> FileBinder<'a, 's> {
             return PendingBinding::Bound(binding);
         }
         match (&scan.sites[site], item) {
-            (&ScannedSite::Module(module), ImportedItem::Namespace(phase)) => {
+            (&ScannedSite::Module(module), ImportedItem::Namespace) => {
+                let phase = import_phase(self.hir, import);
                 match phase {
                     ImportPhase::Evaluation => self.imports.imported_namespaces.push(module),
                     ImportPhase::Defer => {

@@ -86,7 +86,7 @@ impl HotReloadEvent {
                             // cached, anyways.
                             // Note: inlined `append_file` body for disjoint borrow
                             // (`self.dirs.keys()` is held immutably across this loop).
-                            bun_core::handle_oom(self.files.get_or_put(source_file_path));
+                            self.files.insert(source_file_path, ());
                             dev.directory_watchers.free_dependency_index(index);
                         } else {
                             // rebuild a new linked list for unaffected files
@@ -108,24 +108,20 @@ impl HotReloadEvent {
 
         let mut rest_extra: &[u8] = &self.extra_files;
         while let Some(str_idx) = bun_core::strings::index_of_char_usize(rest_extra, 0) {
-            bun_core::handle_oom(self.files.put(&rest_extra[0..str_idx as usize], ()));
+            self.files.put(&rest_extra[0..str_idx as usize], ());
             rest_extra = &rest_extra[str_idx as usize + 1..];
         }
         if !rest_extra.is_empty() {
-            bun_core::handle_oom(self.files.put(rest_extra, ()));
+            self.files.put(rest_extra, ());
         }
 
         let changed_file_paths = self.files.keys();
-        bun_core::handle_oom(
-            dev.graphs
-                .server
-                .invalidate(changed_file_paths, entry_points),
-        );
-        bun_core::handle_oom(
-            dev.graphs
-                .client
-                .invalidate(changed_file_paths, entry_points),
-        );
+        dev.graphs
+            .server
+            .invalidate(changed_file_paths, entry_points);
+        dev.graphs
+            .client
+            .invalidate(changed_file_paths, entry_points);
 
         if entry_points.set.count() == 0 {
             bun_core::debug_warn!("nothing to bundle");
@@ -156,7 +152,7 @@ impl HotReloadEvent {
                     continue;
                 };
                 if file.file_kind() == FileKind::Css {
-                    bun_core::handle_oom(entry_points.append_css(abs_path));
+                    entry_points.append_css(abs_path);
                 }
             }
         }
@@ -170,7 +166,7 @@ impl HotReloadEvent {
 
     /// Records a changed file path in the pending hot-reload event (deduplicated).
     pub(crate) fn append_file(&mut self, file_path: &[u8]) {
-        bun_core::handle_oom(self.files.get_or_put(file_path));
+        self.files.insert(file_path, ());
     }
 
     /// Records a changed directory (and, when present, the changed entry
@@ -179,7 +175,7 @@ impl HotReloadEvent {
         if dir_path.is_empty() {
             return;
         }
-        bun_core::handle_oom(self.dirs.get_or_put(dir_path));
+        self.dirs.insert(dir_path, ());
 
         let Some(sub_path) = maybe_sub_path else {
             return;
@@ -237,7 +233,7 @@ impl PendingReloadEvent {
         match &mut dev.testing_batch_events {
             TestingBatchEvents::Disabled => {}
             TestingBatchEvents::Enabled(ev) | TestingBatchEvents::ReleaseAfterBundle(ev) => {
-                bun_core::handle_oom(ev.append(&entry_points));
+                ev.append(&entry_points);
                 dev.publish(
                     HmrTopic::TestingWatchSynchronization,
                     &[MessageId::TestingWatchSynchronization.char(), 1],

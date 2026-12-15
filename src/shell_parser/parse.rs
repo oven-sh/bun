@@ -124,12 +124,9 @@ pub mod ast {
     }
 
     impl<'arena> CondExpr<'arena> {
-        pub(crate) fn to_expr(
-            self,
-            bump: &'arena Bump,
-        ) -> Result<Expr<'arena>, bun_alloc::AllocError> {
+        pub(crate) fn to_expr(self, bump: &'arena Bump) -> Expr<'arena> {
             let condexpr = bump.alloc(self);
-            Ok(Expr::CondExpr(condexpr))
+            Expr::CondExpr(condexpr)
         }
     }
 
@@ -341,12 +338,9 @@ pub mod ast {
     }
 
     impl<'arena> If<'arena> {
-        pub(crate) fn to_expr(
-            self,
-            bump: &'arena Bump,
-        ) -> Result<Expr<'arena>, bun_alloc::AllocError> {
+        pub(crate) fn to_expr(self, bump: &'arena Bump) -> Expr<'arena> {
             let i = bump.alloc(self);
-            Ok(Expr::If(i))
+            Expr::If(i)
         }
     }
 
@@ -381,16 +375,13 @@ pub mod ast {
     }
 
     impl<'arena> CmdOrAssigns<'arena> {
-        pub(crate) fn to_expr(
-            self,
-            bump: &'arena Bump,
-        ) -> Result<Expr<'arena>, bun_alloc::AllocError> {
+        pub(crate) fn to_expr(self, bump: &'arena Bump) -> Expr<'arena> {
             match self {
                 CmdOrAssigns::Cmd(cmd) => {
                     let cmd_ptr = bump.alloc(cmd);
-                    Ok(Expr::Cmd(cmd_ptr))
+                    Expr::Cmd(cmd_ptr)
                 }
-                CmdOrAssigns::Assigns(assigns) => Ok(Expr::Assign(assigns)),
+                CmdOrAssigns::Assigns(assigns) => Expr::Assign(assigns),
             }
         }
     }
@@ -565,11 +556,7 @@ pub mod ast {
     }
 
     impl<'arena> Atom<'arena> {
-        pub(crate) fn merge(
-            self,
-            right: &Atom<'arena>,
-            bump: &'arena Bump,
-        ) -> Result<Atom<'arena>, bun_alloc::AllocError> {
+        pub(crate) fn merge(self, right: &Atom<'arena>, bump: &'arena Bump) -> Atom<'arena> {
             use SimpleAtom as SA;
             match (&self, right) {
                 (Atom::Simple(l), Atom::Simple(r)) => {
@@ -582,46 +569,46 @@ pub mod ast {
                         || matches!(r, SA::BraceBegin | SA::BraceEnd);
                     let glob = matches!(l, SA::Asterisk | SA::DoubleAsterisk)
                         || matches!(r, SA::Asterisk | SA::DoubleAsterisk);
-                    Ok(Atom::Compound(CompoundAtom {
+                    Atom::Compound(CompoundAtom {
                         atoms,
                         brace_expansion_hint: brace,
                         glob_hint: glob,
-                    }))
+                    })
                 }
                 (Atom::Compound(l), Atom::Compound(r)) => {
                     let total = l.atoms.len() + r.atoms.len();
                     let atoms = bump.alloc_slice_fill_with(total, |_| SimpleAtom::QuotedEmpty);
                     atoms[..l.atoms.len()].clone_from_slice(l.atoms);
                     atoms[l.atoms.len()..].clone_from_slice(r.atoms);
-                    Ok(Atom::Compound(CompoundAtom {
+                    Atom::Compound(CompoundAtom {
                         atoms,
                         brace_expansion_hint: l.brace_expansion_hint || r.brace_expansion_hint,
                         glob_hint: l.glob_hint || r.glob_hint,
-                    }))
+                    })
                 }
                 (Atom::Simple(l), Atom::Compound(r)) => {
                     let atoms =
                         bump.alloc_slice_fill_with(1 + r.atoms.len(), |_| SimpleAtom::QuotedEmpty);
                     atoms[0] = l.clone();
                     atoms[1..].clone_from_slice(r.atoms);
-                    Ok(Atom::Compound(CompoundAtom {
+                    Atom::Compound(CompoundAtom {
                         atoms,
                         brace_expansion_hint: matches!(l, SA::BraceBegin | SA::BraceEnd)
                             || r.brace_expansion_hint,
                         glob_hint: matches!(l, SA::Asterisk | SA::DoubleAsterisk) || r.glob_hint,
-                    }))
+                    })
                 }
                 (Atom::Compound(l), Atom::Simple(r)) => {
                     let atoms =
                         bump.alloc_slice_fill_with(1 + l.atoms.len(), |_| SimpleAtom::QuotedEmpty);
                     atoms[..l.atoms.len()].clone_from_slice(l.atoms);
                     atoms[l.atoms.len()] = r.clone();
-                    Ok(Atom::Compound(CompoundAtom {
+                    Atom::Compound(CompoundAtom {
                         atoms,
                         brace_expansion_hint: matches!(r, SA::BraceBegin | SA::BraceEnd)
                             || l.brace_expansion_hint,
                         glob_hint: matches!(r, SA::Asterisk | SA::DoubleAsterisk) || l.glob_hint,
-                    }))
+                    })
                 }
             }
         }
@@ -808,7 +795,7 @@ impl<'bump> Parser<'bump> {
 
     pub(crate) fn parse_stmt(&mut self) -> ParseResult<ast::Stmt<'bump>> {
         if !self.stack_check.is_safe_to_recurse() {
-            self.add_error(format_args!("Nesting depth exceeded"))?;
+            self.add_error(format_args!("Nesting depth exceeded"));
             return Err(ParseError::NestingTooDeep.into());
         }
 
@@ -827,7 +814,7 @@ impl<'bump> Parser<'bump> {
             if self.r#match(TokenTag::Ampersand) {
                 self.add_error(format_args!(
                     "Background commands \"&\" are not supported yet."
-                ))?;
+                ));
                 return Err(ParseError::Unsupported.into());
             }
             exprs.push(expr);
@@ -867,7 +854,7 @@ impl<'bump> Parser<'bump> {
             let item = match expr.as_pipeline_item() {
                 Some(i) => i,
                 None => {
-                    self.add_error_expected_pipeline_item(expr.tag())?;
+                    self.add_error_expected_pipeline_item(expr.tag());
                     return Err(ParseError::Expected.into());
                 }
             };
@@ -878,7 +865,7 @@ impl<'bump> Parser<'bump> {
                 let item = match expr.as_pipeline_item() {
                     Some(i) => i,
                     None => {
-                        self.add_error_expected_pipeline_item(expr.tag())?;
+                        self.add_error_expected_pipeline_item(expr.tag());
                         return Err(ParseError::Expected.into());
                     }
                 };
@@ -941,7 +928,7 @@ impl<'bump> Parser<'bump> {
             if !subshell.redirect_flags.is_empty() {
                 self.add_error(format_args!(
                     "Subshells with redirections are currently not supported. Please open a GitHub issue."
-                ))?;
+                ));
                 return Err(ParseError::Unsupported.into());
             }
 
@@ -949,25 +936,17 @@ impl<'bump> Parser<'bump> {
         }
 
         if self.is_if_clause_text_token(IfClauseTok::If) {
-            return self
-                .parse_if_clause()?
-                .to_expr(self.alloc)
-                .map_err(Into::into);
+            return Ok(self.parse_if_clause()?.to_expr(self.alloc));
         }
 
         match self.peek().tag() {
             TokenTag::DoubleBracketOpen => {
-                return self
-                    .parse_cond_expr()?
-                    .to_expr(self.alloc)
-                    .map_err(Into::into);
+                return Ok(self.parse_cond_expr()?.to_expr(self.alloc));
             }
             _ => {}
         }
 
-        self.parse_simple_cmd()?
-            .to_expr(self.alloc)
-            .map_err(Into::into)
+        Ok(self.parse_simple_cmd()?.to_expr(self.alloc))
     }
 
     fn parse_subshell(&mut self) -> ParseResult<ast::Subshell<'bump>> {
@@ -1009,13 +988,13 @@ impl<'bump> Parser<'bump> {
                             self.add_error(format_args!(
                                 "Conditional expression operation: {}, is not supported right now. Please open a GitHub issue if you would like it to be supported.",
                                 name
-                            ))?;
+                            ));
                             return Err(ParseError::Unsupported.into());
                         }
 
                         let _ = self.expect(TokenTag::Text);
                         if !self.r#match(TokenTag::Delimit) {
-                            self.add_error(format_args!("Expected a single, simple word"))?;
+                            self.add_error(format_args!("Expected a single, simple word"));
                             return Err(ParseError::Expected.into());
                         }
 
@@ -1025,7 +1004,7 @@ impl<'bump> Parser<'bump> {
                                 self.add_error(format_args!(
                                     "Expected a word, but got: {}",
                                     bstr::BStr::new(self.peek().as_human_readable(self.strpool))
-                                ))?;
+                                ));
                                 return Err(ParseError::Expected.into());
                             }
                         };
@@ -1034,7 +1013,7 @@ impl<'bump> Parser<'bump> {
                             self.add_error(format_args!(
                                 "Expected \"]]\" but got: {}",
                                 bstr::BStr::new(self.peek().as_human_readable(self.strpool))
-                            ))?;
+                            ));
                             return Err(ParseError::Expected.into());
                         }
 
@@ -1048,7 +1027,7 @@ impl<'bump> Parser<'bump> {
                 self.add_error(format_args!(
                     "Unknown conditional expression operation: {}",
                     bstr::BStr::new(txt)
-                ))?;
+                ));
                 return Err(ParseError::Unknown.into());
             }
         }
@@ -1063,7 +1042,7 @@ impl<'bump> Parser<'bump> {
                 self.add_error(format_args!(
                     "Expected a conditional expression operand, but got: {}",
                     bstr::BStr::new(self.peek().as_human_readable(self.strpool))
-                ))?;
+                ));
                 return Err(ParseError::Expected.into());
             }
         };
@@ -1073,13 +1052,13 @@ impl<'bump> Parser<'bump> {
             self.add_error(format_args!(
                 "Expected a conditional expression operator, but got: {}",
                 bstr::BStr::new(self.peek().as_human_readable(self.strpool))
-            ))?;
+            ));
             return Err(ParseError::Expected.into());
         };
 
         let _ = self.advance();
         if !self.r#match(TokenTag::Delimit) {
-            self.add_error(format_args!("Expected a single, simple word"))?;
+            self.add_error(format_args!("Expected a single, simple word"));
             return Err(ParseError::Expected.into());
         }
         let txt = self.text(range);
@@ -1091,7 +1070,7 @@ impl<'bump> Parser<'bump> {
                     self.add_error(format_args!(
                         "Conditional expression operation: {}, is not supported right now. Please open a GitHub issue if you would like it to be supported.",
                         name
-                    ))?;
+                    ));
                     return Err(ParseError::Unsupported.into());
                 }
 
@@ -1101,7 +1080,7 @@ impl<'bump> Parser<'bump> {
                         self.add_error(format_args!(
                             "Expected a word, but got: {}",
                             bstr::BStr::new(self.peek().as_human_readable(self.strpool))
-                        ))?;
+                        ));
                         return Err(ParseError::Expected.into());
                     }
                 };
@@ -1110,7 +1089,7 @@ impl<'bump> Parser<'bump> {
                     self.add_error(format_args!(
                         "Expected \"]]\" but got: {}",
                         bstr::BStr::new(self.peek().as_human_readable(self.strpool))
-                    ))?;
+                    ));
                     return Err(ParseError::Expected.into());
                 }
 
@@ -1124,7 +1103,7 @@ impl<'bump> Parser<'bump> {
         self.add_error(format_args!(
             "Unknown conditional expression operation: {}",
             bstr::BStr::new(txt)
-        ))?;
+        ));
         Err(ParseError::Unknown.into())
     }
 
@@ -1161,7 +1140,7 @@ impl<'bump> Parser<'bump> {
             self.add_error(format_args!(
                 "Expected \"then\" but got: {}",
                 <&'static str>::from(self.peek().tag())
-            ))?;
+            ));
             return Err(ParseError::Expected.into());
         }
 
@@ -1175,7 +1154,7 @@ impl<'bump> Parser<'bump> {
                 self.add_error(format_args!(
                     "Expected \"else\", \"elif\", or \"fi\" but got: {}",
                     <&'static str>::from(self.peek().tag())
-                ))?;
+                ));
                 return Err(ParseError::Expected.into());
             }
         };
@@ -1185,7 +1164,7 @@ impl<'bump> Parser<'bump> {
                 self.add_error(format_args!(
                     "Expected \"else\", \"elif\", or \"fi\" but got: {}",
                     <&'static str>::from(self.peek().tag())
-                ))?;
+                ));
                 Err(ParseError::Expected.into())
             }
             IfClauseTok::Else => {
@@ -1195,7 +1174,7 @@ impl<'bump> Parser<'bump> {
                     self.add_error(format_args!(
                         "Expected \"fi\" but got: {}",
                         <&'static str>::from(self.peek().tag())
-                    ))?;
+                    ));
                     return Err(ParseError::Expected.into());
                 }
                 else_parts.append(else_, self.alloc);
@@ -1213,7 +1192,7 @@ impl<'bump> Parser<'bump> {
                         self.add_error(format_args!(
                             "Expected \"then\" but got: {}",
                             <&'static str>::from(self.peek().tag())
-                        ))?;
+                        ));
                         return Err(ParseError::Expected.into());
                     }
                     let then_part = self.parse_if_body(&[
@@ -1240,7 +1219,7 @@ impl<'bump> Parser<'bump> {
                     self.add_error(format_args!(
                         "Expected \"fi\" but got: {}",
                         <&'static str>::from(self.peek().tag())
-                    ))?;
+                    ));
                     return Err(ParseError::Expected.into());
                 }
                 Ok(ast::If {
@@ -1273,11 +1252,12 @@ impl<'bump> Parser<'bump> {
                 kind.closing_tok(),
             ]),
         } {
-            if let Some(assign) = self.parse_assign()? {
-                assigns.push(assign);
-            } else {
+            let Some((label, txt_value)) = self.peek_assign() else {
                 break;
-            }
+            };
+            let _ = self.expect(TokenTag::Text);
+            let value = self.parse_assign_value(txt_value)?;
+            assigns.push(ast::Assign { label, value });
         }
 
         let at_end = if let Some(subshell) = self.inside_subshell {
@@ -1292,7 +1272,7 @@ impl<'bump> Parser<'bump> {
         };
         if at_end {
             if assigns.is_empty() {
-                self.add_error(format_args!("expected a command or assignment"))?;
+                self.add_error(format_args!("expected a command or assignment"));
                 return Err(ParseError::Expected.into());
             }
             return Ok(ast::CmdOrAssigns::Assigns(assigns.into_bump_slice()));
@@ -1305,7 +1285,7 @@ impl<'bump> Parser<'bump> {
                     self.add_error(format_args!(
                         "expected a command or assignment but got: {}",
                         bstr::BStr::new(self.peek().as_human_readable(self.strpool))
-                    ))?;
+                    ));
                     return Err(ParseError::Expected.into());
                 }
                 return Ok(ast::CmdOrAssigns::Assigns(assigns.into_bump_slice()));
@@ -1343,7 +1323,7 @@ impl<'bump> Parser<'bump> {
                 Some(file) => Some(ast::Redirect::Atom(file)),
                 None if redirect.duplicate_out() => None,
                 None => {
-                    self.add_error(format_args!("Redirection with no file"))?;
+                    self.add_error(format_args!("Redirection with no file"));
                     return Err(ParseError::Expected.into());
                 }
             }
@@ -1357,83 +1337,38 @@ impl<'bump> Parser<'bump> {
 
     /// Try to parse an assignment. If no assignment could be parsed then return
     /// None and backtrack the parser state
-    fn parse_assign(&mut self) -> ParseResult<Option<ast::Assign<'bump>>> {
-        match self.peek() {
-            Token::Text(txtrng) => {
-                let start_idx = self.current;
-                let _ = self.expect(TokenTag::Text);
-                let txt = self.text(txtrng);
-                let var_decl: Option<ast::Assign<'bump>> = 'var_decl: {
-                    if let Some(eq_idx) = has_eq_sign(txt) {
-                        // If it starts with = then it's not valid assignment (e.g. `=FOO`)
-                        if eq_idx == 0 {
-                            break 'var_decl None;
-                        }
-                        // An `=` that came from an interpolated JS value is data, not
-                        // shell syntax — it must not turn the word into an env
-                        // assignment (e.g. interpolating "LD_PRELOAD=/evil.so").
-                        if self.is_interpolated_position(txtrng.start + eq_idx) {
-                            break 'var_decl None;
-                        }
-                        let label = &txt[..eq_idx as usize];
-                        if !is_valid_var_name(label) {
-                            break 'var_decl None;
-                        }
-
-                        if eq_idx as usize == txt.len() - 1 {
-                            if self.delimits(self.peek()) {
-                                let _ = self.expect_delimit();
-                                break 'var_decl Some(ast::Assign {
-                                    label,
-                                    value: ast::Atom::Simple(ast::SimpleAtom::Text(b"")),
-                                });
-                            }
-                            let atom = match self.parse_atom()? {
-                                Some(a) => a,
-                                None => {
-                                    self.add_error(format_args!("Expected an atom"))?;
-                                    return Err(ParseError::Expected.into());
-                                }
-                            };
-                            break 'var_decl Some(ast::Assign { label, value: atom });
-                        }
-
-                        let txt_value = &txt[eq_idx as usize + 1..];
-                        if self.delimits(self.peek()) {
-                            let _ = self.expect_delimit();
-                            break 'var_decl Some(ast::Assign {
-                                label,
-                                value: ast::Atom::Simple(ast::SimpleAtom::Text(txt_value)),
-                            });
-                        }
-
-                        let right = match self.parse_atom()? {
-                            Some(a) => a,
-                            None => {
-                                self.add_error(format_args!("Expected an atom"))?;
-                                return Err(ParseError::Expected.into());
-                            }
-                        };
-                        let left = ast::Atom::Simple(ast::SimpleAtom::Text(txt_value));
-                        let merged = left.merge(&right, self.alloc)?;
-                        break 'var_decl Some(ast::Assign {
-                            label,
-                            value: merged,
-                        });
-                    }
-                    None
-                };
-
-                if let Some(vd) = var_decl {
-                    return Ok(Some(vd));
-                }
-
-                // Rollback
-                self.current = start_idx;
-                Ok(None)
-            }
-            _ => Ok(None),
+    /// The name and the text after the `=`, if the next token starts an assignment.
+    fn peek_assign(&self) -> Option<(&'bump [u8], &'bump [u8])> {
+        let Token::Text(txtrng) = self.peek() else {
+            return None;
+        };
+        let txt = self.text(txtrng);
+        let eq_idx = has_eq_sign(txt)?;
+        let (label, txt_value) = (&txt[..eq_idx as usize], &txt[eq_idx as usize + 1..]);
+        // An `=` that came from an interpolated JS value is data, not
+        // shell syntax — it must not turn the word into an env
+        // assignment (e.g. interpolating "LD_PRELOAD=/evil.so").
+        if self.is_interpolated_position(txtrng.start + eq_idx) || !is_valid_var_name(label) {
+            return None;
         }
+        Some((label, txt_value))
+    }
+
+    /// The rest of the word that starts with `txt_value`.
+    fn parse_assign_value(&mut self, txt_value: &'bump [u8]) -> ParseResult<ast::Atom<'bump>> {
+        let left = ast::Atom::Simple(ast::SimpleAtom::Text(txt_value));
+        if self.delimits(self.peek()) {
+            let _ = self.expect_delimit();
+            return Ok(left);
+        }
+        let Some(right) = self.parse_atom()? else {
+            self.add_error(format_args!("Expected an atom"));
+            return Err(ParseError::Expected.into());
+        };
+        Ok(match txt_value {
+            [] => right,
+            _ => left.merge(&right, self.alloc),
+        })
     }
 
     fn parse_atom(&mut self) -> ParseResult<Option<ast::Atom<'bump>>> {
@@ -1584,7 +1519,7 @@ impl<'bump> Parser<'bump> {
                             } else {
                                 ")"
                             }
-                        ))?;
+                        ));
                         return Err(ParseError::Unexpected.into());
                     }
                     Token::Pipe
@@ -1794,17 +1729,16 @@ impl<'bump> Parser<'bump> {
         join_error_msgs(self.alloc, self.errors[..].iter().map(|e| e.msg))
     }
 
-    fn add_error(&mut self, args: fmt::Arguments<'_>) -> ParseResult<()> {
+    fn add_error(&mut self, args: fmt::Arguments<'_>) {
         // bumpalo::collections::Vec<u8> doesn't impl io::Write.
         // Format into a stack String, then bump-copy. TODO: collapse to
         // a bumpalo `String` writer once available.
         let s = bun_alloc::ArenaString::from_str_in(&std::fmt::format(args), self.alloc);
         let msg = s.into_bump_str().as_bytes();
         self.errors.push(ParserError { msg });
-        Ok(())
     }
 
-    fn add_error_expected_pipeline_item(&mut self, kind: ast::ExprTag) -> ParseResult<()> {
+    fn add_error_expected_pipeline_item(&mut self, kind: ast::ExprTag) {
         self.add_error(format_args!(
             "Expected a command, assignment, or subshell but got: {}",
             <&'static str>::from(kind)
@@ -2319,7 +2253,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
             let input = match self.eat() {
                 Some(i) => i,
                 None => {
-                    self.break_word(AddDelimiter::AfterText)?;
+                    self.break_word(AddDelimiter::AfterText);
                     break;
                 }
             };
@@ -2331,8 +2265,8 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
             if char == u32::from(SPECIAL_JS_CHAR) {
                 if self.looks_like_js_string_ref() {
                     if let Some(bunstr) = self.eat_js_string_ref() {
-                        self.break_word(AddDelimiter::No)?;
-                        self.handle_js_string_ref(bunstr)?;
+                        self.break_word(AddDelimiter::No);
+                        self.handle_js_string_ref(bunstr);
                         continue;
                     }
                 } else if self.looks_like_js_obj_ref() {
@@ -2341,7 +2275,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                             self.add_error(b"JS object reference not allowed in double quotes");
                             return Ok(());
                         }
-                        self.break_word(AddDelimiter::No)?;
+                        self.break_word(AddDelimiter::No);
                         self.tokens.push(tok);
                         continue;
                     }
@@ -2373,7 +2307,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                                     let p2 = match self.peek() {
                                         Some(p2) => p2,
                                         None => {
-                                            self.break_word(AddDelimiter::AfterText)?;
+                                            self.break_word(AddDelimiter::AfterText);
                                             self.tokens.push(Token::DoubleBracketClose);
                                             fell_through = true;
                                             break 'escaped;
@@ -2388,7 +2322,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                                             || c2 == u32::from(b'\n')
                                             || c2 == u32::from(b'\t') =>
                                         {
-                                            self.break_word(AddDelimiter::AfterText)?;
+                                            self.break_word(AddDelimiter::AfterText);
                                             self.tokens.push(Token::DoubleBracketOpen);
                                         }
                                         _ => break 'do_backtrack,
@@ -2417,7 +2351,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                                     let p2 = match self.peek() {
                                         Some(p2) => p2,
                                         None => {
-                                            self.break_word(AddDelimiter::AfterText)?;
+                                            self.break_word(AddDelimiter::AfterText);
                                             self.tokens.push(Token::DoubleBracketClose);
                                             fell_through = true;
                                             break 'escaped;
@@ -2439,7 +2373,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                                                 | b'>')
                                         ) =>
                                         {
-                                            self.break_word(AddDelimiter::AfterText)?;
+                                            self.break_word(AddDelimiter::AfterText);
                                             self.tokens.push(Token::DoubleBracketClose);
                                         }
                                         _ => break 'do_backtrack,
@@ -2466,7 +2400,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                             if !whitespace_preceding {
                                 break 'escaped;
                             }
-                            self.break_word(AddDelimiter::AfterText)?;
+                            self.break_word(AddDelimiter::AfterText);
                             self.eat_comment();
                             fell_through = true;
                         }
@@ -2477,7 +2411,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                             {
                                 break 'escaped;
                             }
-                            self.break_word(AddDelimiter::AfterText)?;
+                            self.break_word(AddDelimiter::AfterText);
                             self.tokens.push(Token::Semicolon);
                             fell_through = true;
                         }
@@ -2488,7 +2422,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                             {
                                 break 'escaped;
                             }
-                            self.break_word(AddDelimiter::AfterWord)?;
+                            self.break_word(AddDelimiter::AfterWord);
                             self.tokens.push(Token::Newline);
                             fell_through = true;
                         }
@@ -2503,13 +2437,13 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                             if let Some(next) = self.peek() {
                                 if !next.escaped && next.char == u32::from(b'*') {
                                     let _ = self.eat();
-                                    self.break_word(AddDelimiter::No)?;
+                                    self.break_word(AddDelimiter::No);
                                     self.tokens.push(Token::DoubleAsterisk);
                                     fell_through = true;
                                     break 'escaped;
                                 }
                             }
-                            self.break_word(AddDelimiter::No)?;
+                            self.break_word(AddDelimiter::No);
                             self.tokens.push(Token::Asterisk);
                             fell_through = true;
                         }
@@ -2521,7 +2455,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                             {
                                 break 'escaped;
                             }
-                            self.break_word(AddDelimiter::No)?;
+                            self.break_word(AddDelimiter::No);
                             self.tokens.push(Token::BraceBegin);
                             fell_through = true;
                         }
@@ -2532,7 +2466,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                             {
                                 break 'escaped;
                             }
-                            self.break_word(AddDelimiter::No)?;
+                            self.break_word(AddDelimiter::No);
                             self.tokens.push(Token::Comma);
                             fell_through = true;
                         }
@@ -2543,7 +2477,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                             {
                                 break 'escaped;
                             }
-                            self.break_word(AddDelimiter::No)?;
+                            self.break_word(AddDelimiter::No);
                             self.tokens.push(Token::BraceEnd);
                             fell_through = true;
                         }
@@ -2554,7 +2488,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                                 break 'escaped;
                             }
                             if self.in_subshell == Some(SubShellKind::Backtick) {
-                                self.break_word(AddDelimiter::AfterWord)?;
+                                self.break_word(AddDelimiter::AfterWord);
                                 if let Some(toktag) = self.last_tok_tag() {
                                     if toktag != TokenTag::Delimit {
                                         self.tokens.push(Token::Delimit);
@@ -2579,20 +2513,20 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                                 escaped: false,
                             });
                             if !peeked.escaped && peeked.char == u32::from(b'(') {
-                                self.break_word(AddDelimiter::No)?;
+                                self.break_word(AddDelimiter::No);
                                 self.eat_subshell(SubShellKind::Dollar)?;
                                 fell_through = true;
                                 break 'escaped;
                             }
 
                             // Handle variable
-                            self.break_word(AddDelimiter::No)?;
-                            let var_tok = self.eat_var()?;
+                            self.break_word(AddDelimiter::No);
+                            let var_tok = self.eat_var();
 
                             match var_tok.len() {
                                 0 => {
-                                    self.append_char_to_str_pool(u32::from(b'$'))?;
-                                    self.break_word(AddDelimiter::No)?;
+                                    self.append_char_to_str_pool(u32::from(b'$'));
+                                    self.break_word(AddDelimiter::No);
                                 }
                                 1 => 'blk: {
                                     let c = self.strpool[var_tok.start as usize];
@@ -2616,7 +2550,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                             {
                                 break 'escaped;
                             }
-                            self.break_word(AddDelimiter::AfterText)?;
+                            self.break_word(AddDelimiter::AfterText);
                             self.eat_subshell(SubShellKind::Normal)?;
                             fell_through = true;
                         }
@@ -2635,7 +2569,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                                 break 'escaped;
                             }
 
-                            self.break_word(AddDelimiter::AfterText)?;
+                            self.break_word(AddDelimiter::AfterText);
                             // Command substitution can be put in a word so need to add delimiter
                             if self.in_subshell == Some(SubShellKind::Dollar) {
                                 if let Some(toktag) = self.last_tok_tag() {
@@ -2664,7 +2598,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                             }
                             let snapshot = self.make_snapshot();
                             if let Some(redirect) = self.eat_redirect(input) {
-                                self.break_word(AddDelimiter::AfterText)?;
+                                self.break_word(AddDelimiter::AfterText);
                                 self.tokens.push(Token::Redirect(redirect));
                                 fell_through = true;
                                 break 'escaped;
@@ -2680,7 +2614,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                             {
                                 break 'escaped;
                             }
-                            self.break_word(AddDelimiter::AfterWord)?;
+                            self.break_word(AddDelimiter::AfterWord);
 
                             let next = match self.peek() {
                                 Some(n) => n,
@@ -2708,7 +2642,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                             {
                                 break 'escaped;
                             }
-                            self.break_word(AddDelimiter::AfterWord)?;
+                            self.break_word(AddDelimiter::AfterWord);
                             let redirect = self.eat_simple_redirect(RedirectDirection::Out);
                             self.tokens.push(Token::Redirect(redirect));
                             fell_through = true;
@@ -2720,7 +2654,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                             {
                                 break 'escaped;
                             }
-                            self.break_word(AddDelimiter::AfterWord)?;
+                            self.break_word(AddDelimiter::AfterWord);
                             let redirect = self.eat_simple_redirect(RedirectDirection::In);
                             self.tokens.push(Token::Redirect(redirect));
                             fell_through = true;
@@ -2732,7 +2666,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                             {
                                 break 'escaped;
                             }
-                            self.break_word(AddDelimiter::AfterWord)?;
+                            self.break_word(AddDelimiter::AfterWord);
 
                             let next = match self.peek() {
                                 Some(n) => n,
@@ -2764,13 +2698,13 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                         c if c == u32::from(b'\'') => {
                             const _: () = assert!(SPECIAL_CHARS_TABLE.is_set(b'\'' as usize));
                             if self.chars.state == CharState::Single {
-                                self.break_word(AddDelimiter::No)?;
+                                self.break_word(AddDelimiter::No);
                                 self.chars.state = CharState::Normal;
                                 fell_through = true;
                                 break 'escaped;
                             }
                             if self.chars.state == CharState::Normal {
-                                self.break_word(AddDelimiter::No)?;
+                                self.break_word(AddDelimiter::No);
                                 self.chars.state = CharState::Single;
                                 fell_through = true;
                                 break 'escaped;
@@ -2783,10 +2717,10 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                                 break 'escaped;
                             }
                             if self.chars.state == CharState::Normal {
-                                self.break_word(AddDelimiter::No)?;
+                                self.break_word(AddDelimiter::No);
                                 self.chars.state = CharState::Double;
                             } else if self.chars.state == CharState::Double {
-                                self.break_word(AddDelimiter::No)?;
+                                self.break_word(AddDelimiter::No);
                                 self.chars.state = CharState::Normal;
                             }
                             fell_through = true;
@@ -2795,7 +2729,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                         c if c == u32::from(b' ') => {
                             const _: () = assert!(SPECIAL_CHARS_TABLE.is_set(b' ' as usize));
                             if self.chars.state == CharState::Normal {
-                                self.break_word(AddDelimiter::AfterWord)?;
+                                self.break_word(AddDelimiter::AfterWord);
                                 fell_through = true;
                                 break 'escaped;
                             }
@@ -2814,12 +2748,12 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
             else if char == u32::from(b'\n') {
                 debug_assert!(input.escaped);
                 if self.chars.state != CharState::Double {
-                    self.break_word(AddDelimiter::AfterWord)?;
+                    self.break_word(AddDelimiter::AfterWord);
                 }
                 continue;
             }
 
-            self.append_char_to_str_pool(char)?;
+            self.append_char_to_str_pool(char);
         }
 
         if let Some(subshell_kind) = self.in_subshell {
@@ -2836,7 +2770,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
         Ok(())
     }
 
-    fn append_char_to_str_pool(&mut self, char: u32) -> Result<(), LexerError> {
+    fn append_char_to_str_pool(&mut self, char: u32) {
         if ENCODING == StringEncoding::Ascii {
             // ENCODING==Ascii guarantees char < 256
             self.strpool.push(u8::try_from(char).expect("int cast"));
@@ -2845,21 +2779,19 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
             if let Ok(ascii @ ..=0x7F) = u8::try_from(char) {
                 self.strpool.push(ascii);
                 self.j += 1;
-                return Ok(());
+                return;
             } else {
-                self.append_unicode_char_to_str_pool(char)?;
+                self.append_unicode_char_to_str_pool(char);
             }
         }
-        Ok(())
     }
 
     #[cold]
-    fn append_unicode_char_to_str_pool(&mut self, char: u32) -> Result<(), LexerError> {
+    fn append_unicode_char_to_str_pool(&mut self, char: u32) {
         let mut bytes = [0u8; 4];
         let n = bun_core::encode_wtf8_rune(&mut bytes, char);
         self.j += n as u32;
         self.strpool.extend_from_slice(&bytes[..n]);
-        Ok(())
     }
 
     #[inline]
@@ -2884,7 +2816,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                     .is_some_and(|p| !p.escaped && p.char == u32::from(b'\'')))
     }
 
-    fn break_word(&mut self, add_delimiter: AddDelimiter) -> Result<(), LexerError> {
+    fn break_word(&mut self, add_delimiter: AddDelimiter) {
         let start: u32 = self.word_start;
         let end: u32 = self.j;
         if start != end || self.is_immediately_escaped_quote() {
@@ -2934,7 +2866,6 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
             self.delimit_quote = false;
         }
         self.word_start = self.j;
-        Ok(())
     }
 
     fn eat_simple_redirect(&mut self, dir: RedirectDirection) -> ast::RedirectFlags {
@@ -3076,7 +3007,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
         Ok(())
     }
 
-    fn append_string_to_str_pool(&mut self, bunstr: &BunString) -> Result<(), LexerError> {
+    fn append_string_to_str_pool(&mut self, bunstr: &BunString) {
         let start = self.strpool.len();
         if bunstr.is_utf16() {
             let utf16 = bunstr.utf16();
@@ -3114,10 +3045,9 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
         }
         let end = self.strpool.len();
         self.j += u32::try_from(end - start).expect("int cast");
-        Ok(())
     }
 
-    fn handle_js_string_ref(&mut self, bunstr: &bun_core::String) -> Result<(), LexerError> {
+    fn handle_js_string_ref(&mut self, bunstr: &bun_core::String) {
         if bunstr.length() == 0 {
             // Empty JS string ref: emit a zero-length DoubleQuotedText token directly.
             // The parser converts this to a quoted_empty atom, preserving the empty arg.
@@ -3128,10 +3058,10 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                 start: pos,
                 end: pos,
             }));
-            return Ok(());
+            return;
         }
         let start = self.j;
-        self.append_string_to_str_pool(bunstr)?;
+        self.append_string_to_str_pool(bunstr);
         self.js_string_ranges.push(TextRange { start, end: self.j });
         // Interpolated values are data, not shell syntax. If the value would
         // begin its Text token with `~`, flush it as a quoted-text token so the
@@ -3145,7 +3075,6 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                 .push(Token::DoubleQuotedText(TextRange { start, end: self.j }));
             self.word_start = self.j;
         }
-        Ok(())
     }
 
     fn looks_like_js_obj_ref(&mut self) -> bool {
@@ -3319,7 +3248,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
         true
     }
 
-    fn eat_var(&mut self) -> Result<TextRange, LexerError> {
+    fn eat_var(&mut self) -> TextRange {
         let start = self.j;
         let mut i: usize = 0;
         let mut is_int = false;
@@ -3331,24 +3260,24 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
             if i == 0 {
                 match char {
                     c if c == u32::from(b'=') => {
-                        return Ok(TextRange { start, end: self.j });
+                        return TextRange { start, end: self.j };
                     }
                     c if (u32::from(b'0')..=u32::from(b'9')).contains(&c) => {
                         is_int = true;
                         let _ = self.eat();
-                        self.append_char_to_str_pool(char)?;
+                        self.append_char_to_str_pool(char);
                         i += 1;
                         continue;
                     }
                     c if (u32::from(b'a')..=u32::from(b'z')).contains(&c)
                         || (u32::from(b'A')..=u32::from(b'Z')).contains(&c)
                         || c == u32::from(b'_') => {}
-                    _ => return Ok(TextRange { start, end: self.j }),
+                    _ => return TextRange { start, end: self.j },
                 }
             }
             i += 1;
             if is_int {
-                return Ok(TextRange { start, end: self.j });
+                return TextRange { start, end: self.j };
             }
 
             match char {
@@ -3357,7 +3286,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                     b'{' | b'}' | b';' | b'\'' | b'"' | b' ' | b'|' | b'&' | b'>' | b',' | b'$'
                 ) =>
                 {
-                    return Ok(TextRange { start, end: self.j });
+                    return TextRange { start, end: self.j };
                 }
                 _ => {
                     if !escaped
@@ -3368,7 +3297,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                             || (self.in_subshell == Some(SubShellKind::Normal)
                                 && char == u32::from(b')')))
                     {
-                        return Ok(TextRange { start, end: self.j });
+                        return TextRange { start, end: self.j };
                     }
                     match char {
                         c if (u32::from(b'0')..=u32::from(b'9')).contains(&c)
@@ -3377,14 +3306,14 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                             || c == u32::from(b'_') =>
                         {
                             let _ = self.eat();
-                            self.append_char_to_str_pool(char)?;
+                            self.append_char_to_str_pool(char);
                         }
-                        _ => return Ok(TextRange { start, end: self.j }),
+                        _ => return TextRange { start, end: self.j },
                     }
                 }
             }
         }
-        Ok(TextRange { start, end: self.j })
+        TextRange { start, end: self.j }
     }
 
     fn eat(&mut self) -> Option<InputChar> {
@@ -3756,10 +3685,10 @@ pub(crate) fn is_valid_var_name(var_name: &[u8]) -> bool {
 }
 
 fn is_valid_var_name_ascii(var_name: &[u8]) -> bool {
-    if var_name.is_empty() {
+    let Some(&first) = var_name.first() else {
         return false;
-    }
-    match var_name[0] {
+    };
+    match first {
         b'=' | b'0'..=b'9' => return false,
         b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
             if var_name.len() == 1 {
@@ -3869,31 +3798,26 @@ pub(crate) const SPECIAL_CHARS_TABLE: ByteTable = {
 /// Characters that need to be backslashed inside double quotes
 pub(crate) const BACKSLASHABLE_CHARS: [u8; 4] = *b"$`\"\\";
 
-pub fn escape_bun_str<const ADD_QUOTES: bool>(
-    bunstr: &BunString,
-    outbuf: &mut Vec<u8>,
-) -> Result<bool, bun_alloc::AllocError> {
+#[must_use]
+pub fn escape_bun_str<const ADD_QUOTES: bool>(bunstr: &BunString, outbuf: &mut Vec<u8>) -> bool {
     if bunstr.is_utf16() {
-        let res = escape_utf16::<ADD_QUOTES>(bunstr.utf16(), outbuf)?;
-        return Ok(!res.is_invalid);
+        let res = escape_utf16::<ADD_QUOTES>(bunstr.utf16(), outbuf);
+        return !res.is_invalid;
     }
     if bunstr.is_utf8() {
-        escape_8bit::<ADD_QUOTES, false>(bunstr.byte_slice(), outbuf)?;
-        return Ok(true);
+        escape_8bit::<ADD_QUOTES, false>(bunstr.byte_slice(), outbuf);
+        return true;
     }
     // Otherwise 8-bit (Latin-1/ASCII). `outbuf` is consumed as UTF-8, so
     // Latin-1 code units 0x80..=0xFF must be re-encoded, not copied verbatim.
-    escape_8bit::<ADD_QUOTES, true>(bunstr.byte_slice(), outbuf)?;
-    Ok(true)
+    escape_8bit::<ADD_QUOTES, true>(bunstr.byte_slice(), outbuf);
+    true
 }
 
 /// Escapes an 8-bit byte string into UTF-8 output. `LATIN1` selects how bytes
 /// >= 0x80 are interpreted: Latin-1 code units (re-encoded as 2-byte UTF-8) or
 /// bytes of an already-UTF-8 string (copied verbatim).
-pub fn escape_8bit<const ADD_QUOTES: bool, const LATIN1: bool>(
-    str: &[u8],
-    outbuf: &mut Vec<u8>,
-) -> Result<(), bun_alloc::AllocError> {
+pub fn escape_8bit<const ADD_QUOTES: bool, const LATIN1: bool>(str: &[u8], outbuf: &mut Vec<u8>) {
     outbuf.reserve(str.len());
 
     if ADD_QUOTES {
@@ -3921,17 +3845,17 @@ pub fn escape_8bit<const ADD_QUOTES: bool, const LATIN1: bool>(
     if ADD_QUOTES {
         outbuf.push(b'"');
     }
-    Ok(())
 }
 
 pub(crate) struct EscapeUtf16Result {
     pub(crate) is_invalid: bool,
 }
 
+#[must_use]
 pub(crate) fn escape_utf16<const ADD_QUOTES: bool>(
     str: &[u16],
     outbuf: &mut Vec<u8>,
-) -> Result<EscapeUtf16Result, bun_alloc::AllocError> {
+) -> EscapeUtf16Result {
     if ADD_QUOTES {
         outbuf.push(b'"');
     }
@@ -3972,7 +3896,7 @@ pub(crate) fn escape_utf16<const ADD_QUOTES: bool>(
     if ADD_QUOTES {
         outbuf.push(b'"');
     }
-    Ok(EscapeUtf16Result { is_invalid: false })
+    EscapeUtf16Result { is_invalid: false }
 }
 
 pub fn needs_escape_bunstr(bunstr: &BunString) -> bool {

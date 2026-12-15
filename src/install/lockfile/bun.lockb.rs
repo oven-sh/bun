@@ -7,8 +7,8 @@ use super::PatchedDep;
 use super::buffers::write_array;
 use super::override_map::ScopedOverride;
 use super::{
-    FormatVersion, Lockfile, Scratch, Stream, StringPool, Tree, buffers, package,
-    package_index as PackageIndex,
+    FormatVersion, Lockfile, Scratch, Stream, StringPool, buffers, package,
+    package_index as PackageIndex, tree,
 };
 use crate::ALIGNMENT_BYTES_TO_REPEAT_BUFFER;
 use crate::Error;
@@ -20,7 +20,7 @@ use crate::resolution_real::{Kind as ResolutionKind, Tag as ResolutionTag};
 use bun_ast::Log;
 use bun_collections::{ArrayHashMap, ArrayIdentityContextU64};
 use bun_core::strings;
-use bun_install::{PackageID, PackageNameAndVersionHash, PackageNameHash};
+use bun_install::{OptionalPackageID, PackageID, PackageNameAndVersionHash, PackageNameHash};
 use bun_io::Write as _;
 use bun_semver::{self as semver, String as SemverString};
 
@@ -46,8 +46,8 @@ pub(crate) struct StreamType<'a> {
 
 impl<'a> StreamType<'a> {
     #[inline]
-    pub(crate) fn get_pos(&self) -> Result<usize, Error> {
-        Ok(self.bytes.len())
+    pub(crate) fn get_pos(&self) -> usize {
+        self.bytes.len()
     }
 
     pub(crate) fn pwrite(&mut self, data: &[u8], index: usize) -> usize {
@@ -56,9 +56,8 @@ impl<'a> StreamType<'a> {
     }
 
     #[inline]
-    pub(crate) fn write_all(&mut self, data: &[u8]) -> Result<(), Error> {
+    pub(crate) fn write_all(&mut self, data: &[u8]) {
         self.bytes.extend_from_slice(data);
-        Ok(())
     }
 }
 
@@ -148,12 +147,12 @@ pub(crate) fn save(
 ) -> Result<(), Error> {
     let mut stream = StreamType { bytes };
 
-    stream.write_all(HEADER_BYTES)?;
+    stream.write_all(HEADER_BYTES);
     stream.write_int_le::<u32>(this.format.0)?;
 
-    stream.write_all(&this.meta_hash)?;
+    stream.write_all(&this.meta_hash);
 
-    *end_pos = stream.get_pos()?;
+    *end_pos = stream.get_pos();
     stream.write_int_le(0u64)?;
 
     if cfg!(all(windows, debug_assertions)) {
@@ -176,7 +175,7 @@ pub(crate) fn save(
     // < Bun v1.0.4 stopped right here when reading the lockfile
     // So we add an extra 8 byte tag to say "hey, there's more data here"
     if this.workspace_versions.count() > 0 {
-        stream.write_all(&HAS_WORKSPACE_PACKAGE_IDS_TAG.to_ne_bytes())?;
+        stream.write_all(&HAS_WORKSPACE_PACKAGE_IDS_TAG.to_ne_bytes());
 
         // We need to track the "version" field in "package.json" of workspace member packages
         // We do not necessarily have that in the Resolution struct. So we store it here.
@@ -197,23 +196,23 @@ pub(crate) fn save(
 
     if let Some(trusted_dependencies) = &this.trusted_dependencies {
         if trusted_dependencies.count() > 0 {
-            stream.write_all(&HAS_TRUSTED_DEPENDENCIES_TAG.to_ne_bytes())?;
+            stream.write_all(&HAS_TRUSTED_DEPENDENCIES_TAG.to_ne_bytes());
 
             write_array(&mut stream, trusted_dependencies.keys(), PREFIX_U32)?;
         } else {
-            stream.write_all(&HAS_EMPTY_TRUSTED_DEPENDENCIES_TAG.to_ne_bytes())?;
+            stream.write_all(&HAS_EMPTY_TRUSTED_DEPENDENCIES_TAG.to_ne_bytes());
         }
     }
 
     if this.overrides.map.count() > 0 {
-        stream.write_all(&HAS_OVERRIDES_TAG.to_ne_bytes())?;
+        stream.write_all(&HAS_OVERRIDES_TAG.to_ne_bytes());
 
         write_array(&mut stream, this.overrides.map.keys(), PREFIX_U64)?;
         write_dependencies(&mut stream, this.overrides.map.values().iter())?;
     }
 
     if this.patched_dependencies.count() > 0 {
-        stream.write_all(&HAS_PATCHED_DEPENDENCIES_TAG.to_ne_bytes())?;
+        stream.write_all(&HAS_PATCHED_DEPENDENCIES_TAG.to_ne_bytes());
 
         write_array(&mut stream, this.patched_dependencies.keys(), PREFIX_U64)?;
         write_array(
@@ -224,7 +223,7 @@ pub(crate) fn save(
     }
 
     if this.catalogs.has_any() {
-        stream.write_all(&HAS_CATALOGS_TAG.to_ne_bytes())?;
+        stream.write_all(&HAS_CATALOGS_TAG.to_ne_bytes());
 
         write_array(
             &mut stream,
@@ -244,11 +243,11 @@ pub(crate) fn save(
         }
     }
 
-    stream.write_all(&HAS_CONFIG_VERSION_TAG.to_ne_bytes())?;
+    stream.write_all(&HAS_CONFIG_VERSION_TAG.to_ne_bytes());
     stream.write_int_le::<u64>(config_version as u64)?;
 
     if this.overrides.has_scoped() {
-        stream.write_all(&HAS_SCOPED_OVERRIDES_TAG.to_ne_bytes())?;
+        stream.write_all(&HAS_SCOPED_OVERRIDES_TAG.to_ne_bytes());
 
         let scoped = &this.overrides.scoped;
         let no_parent = Dependency::default();
@@ -270,7 +269,7 @@ pub(crate) fn save(
     }
 
     if !this.package_extensions.applied.is_empty() {
-        stream.write_all(&HAS_PACKAGE_EXTENSIONS_TAG.to_ne_bytes())?;
+        stream.write_all(&HAS_PACKAGE_EXTENSIONS_TAG.to_ne_bytes());
         write_array(
             &mut stream,
             &this.package_extensions.applied_words(),
@@ -278,9 +277,9 @@ pub(crate) fn save(
         )?;
     }
 
-    *total_size = stream.get_pos()?;
+    *total_size = stream.get_pos();
 
-    stream.write_all(&ALIGNMENT_BYTES_TO_REPEAT_BUFFER)?;
+    stream.write_all(&ALIGNMENT_BYTES_TO_REPEAT_BUFFER);
 
     Ok(())
 }
@@ -312,7 +311,7 @@ fn fill_map<V: Copy>(
     if keys.len() != values.len() {
         return Err(crate::Error::InvalidLockfile);
     }
-    map.ensure_total_capacity(values.len())?;
+    map.ensure_total_capacity(values.len());
     map.set_entries(keys, values.iter().copied());
     Ok(())
 }
@@ -325,7 +324,7 @@ pub(crate) fn load(
 ) -> Result<SerializerLoadResult, Error> {
     let mut res = SerializerLoadResult::default();
     let mut header_buf_: [u8; HEADER_BYTES.len()] = [0; HEADER_BYTES.len()];
-    let n = stream.read_all(&mut header_buf_)?;
+    let n = stream.read_all(&mut header_buf_);
     let header_buf = &header_buf_[..n];
 
     if header_buf != HEADER_BYTES {
@@ -349,7 +348,7 @@ pub(crate) fn load(
 
     lockfile.format = FormatVersion::current();
 
-    let _ = stream.read_all(&mut lockfile.meta_hash)?;
+    let _ = stream.read_all(&mut lockfile.meta_hash);
 
     let total_buffer_size = stream.read_int_le::<u64>()?;
     if total_buffer_size > stream.buffer.len() as u64 {
@@ -415,7 +414,7 @@ pub(crate) fn load(
                 let trusted_dependencies_hashes: Vec<u32> = buffers::read_array(stream)?;
 
                 let td = lockfile.trusted_dependencies.insert(Default::default());
-                td.ensure_total_capacity(trusted_dependencies_hashes.len())?;
+                td.ensure_total_capacity(trusted_dependencies_hashes.len());
                 // The binary lockfile only stores the truncated hashes, not the
                 // names they were computed from. The empty value is the
                 // "name unknown, hash-only match" sentinel.
@@ -437,7 +436,7 @@ pub(crate) fn load(
         lockfile
             .overrides
             .map
-            .ensure_total_capacity(overrides_name_hashes.len())?;
+            .ensure_total_capacity(overrides_name_hashes.len());
         let override_versions_external: Vec<dependency::External> = buffers::read_array(stream)?;
         let mut context = dependency::Context {
             log,
@@ -462,7 +461,7 @@ pub(crate) fn load(
 
         let map = &mut lockfile.patched_dependencies;
 
-        map.ensure_total_capacity(patched_dependencies_name_and_version_hashes.len())?;
+        map.ensure_total_capacity(patched_dependencies_name_and_version_hashes.len());
         let patched_dependencies_paths: Vec<PatchedDepExternal> = buffers::read_array(stream)?;
 
         debug_assert_eq!(
@@ -489,7 +488,7 @@ pub(crate) fn load(
         } = &mut *lockfile;
         let string_bytes: &[u8] = buffers.string_bytes.as_slice();
 
-        catalogs.default.ensure_total_capacity(default_deps.len())?;
+        catalogs.default.ensure_total_capacity(default_deps.len());
 
         let str_ctx = semver::string::ArrayHashContext {
             arg_buf: string_bytes,
@@ -513,15 +512,15 @@ pub(crate) fn load(
 
         let catalog_names: Vec<SemverString> = buffers::read_array(stream)?;
 
-        catalogs.groups.ensure_total_capacity(catalog_names.len())?;
+        catalogs.groups.ensure_total_capacity(catalog_names.len());
 
         for catalog_name in &catalog_names {
             let catalog_dep_names: Vec<SemverString> = buffers::read_array(stream)?;
 
             let catalog_deps: Vec<dependency::External> = buffers::read_array(stream)?;
 
-            let group = catalogs.get_or_put_group(string_bytes, *catalog_name)?;
-            group.ensure_total_capacity(catalog_deps.len())?;
+            let group = catalogs.get_or_put_group(string_bytes, *catalog_name);
+            group.ensure_total_capacity(catalog_deps.len());
 
             debug_assert_eq!(catalog_dep_names.len(), catalog_deps.len());
             for (dep_name, dep) in catalog_dep_names.iter().zip(catalog_deps.iter()) {
@@ -580,12 +579,12 @@ pub(crate) fn load(
     lockfile.string_pool = StringPool::default();
     lockfile
         .package_index
-        .ensure_total_capacity(lockfile.packages.len())?;
+        .ensure_total_capacity(lockfile.packages.len());
 
-    for id in 0..lockfile.packages.len() {
+    for id in PackageID::range(0..lockfile.packages.len()) {
         let name_hash = lockfile.packages.items_name_hash()[id];
         let resolution = lockfile.packages.items_resolution()[id];
-        lockfile.get_or_put_id(id as PackageID, name_hash)?;
+        lockfile.get_or_put_id(id, name_hash);
 
         if let ResolutionKind::Git(repo) | ResolutionKind::Github(repo) = resolution.kind() {
             let resolved = lockfile.str(&repo.resolved);
@@ -604,7 +603,7 @@ pub(crate) fn load(
 
         // compatibility with < Bun v1.0.4
         if let ResolutionKind::Workspace(&path) = resolution.kind() {
-            lockfile.workspace_paths.put(name_hash, path)?;
+            lockfile.workspace_paths.put(name_hash, path);
         }
     }
 
@@ -613,7 +612,7 @@ pub(crate) fn load(
 
 /// Everything after the load indexes with these unchecked. Not `String`s: `slice` checks them.
 fn ids_and_windows_are_in_range(lockfile: &mut Lockfile) -> bool {
-    let packages_len = lockfile.packages.len();
+    let metas = lockfile.packages.items_meta();
     let dependencies_len = lockfile.buffers.dependencies.len();
     // One dependency id indexes both `dependencies` and `resolutions`.
     if lockfile.buffers.resolutions.len() != dependencies_len {
@@ -622,12 +621,12 @@ fn ids_and_windows_are_in_range(lockfile: &mut Lockfile) -> bool {
     for (package_id, dependency) in
         (lockfile.buffers.resolutions.iter_mut()).zip(lockfile.buffers.dependencies.iter())
     {
-        if *package_id as usize >= packages_len && *package_id != crate::invalid_package_id {
+        if package_id.within(metas).is_none() && package_id.is_some() {
             // Writers before v0.6.11 left the id of a peer they did not resolve uninitialized.
             if !dependency.behavior.is_peer() {
                 return false;
             }
-            *package_id = crate::invalid_package_id;
+            *package_id = OptionalPackageID::NONE;
         }
     }
 
@@ -637,7 +636,7 @@ fn ids_and_windows_are_in_range(lockfile: &mut Lockfile) -> bool {
     let fits = |off: u32, len: u32, buffer_len: usize| off as usize + len as usize <= buffer_len;
 
     (packages.items_resolution().first()).is_some_and(|root| root.tag == ResolutionTag::Root)
-        && (packages.items_meta().iter().enumerate()).all(|(id, meta)| meta.id as usize == id)
+        && (packages.items_meta().iter_enumerated()).all(|(id, meta)| meta.id == id)
         && (packages.items_dependencies().iter())
             .zip(packages.items_resolutions())
             .all(|(dependencies, resolutions)| {
@@ -648,19 +647,18 @@ fn ids_and_windows_are_in_range(lockfile: &mut Lockfile) -> bool {
             })
         // Their names are joined into paths; only an install hoists again, which checks them.
         && buffers.hoisted_dependencies.iter().all(|&id| {
-            (buffers.dependencies.get(id as usize)).is_some_and(|row| {
+            (buffers.dependencies.get(id)).is_some_and(|row| {
                 dependency::is_safe_install_folder_name(row.name.slice(&buffers.string_bytes))
             })
         })
         // A tree follows its parent, which rules out cycles.
-        && buffers.trees.iter().enumerate().all(|(position, tree)| {
-            tree.id as usize == position
-                && fits(tree.dependencies.off, tree.dependencies.len, hoisted_len)
-                && if position == 0 {
-                    tree.parent == Tree::INVALID_ID
-                } else {
-                    (tree.parent as usize) < position
-                        && (tree.dependency_id as usize) < dependencies_len
+        && buffers.trees.iter_enumerated().all(|(position, tree)| {
+            fits(tree.dependencies.off, tree.dependencies.len, hoisted_len)
+                && match tree.owner {
+                    None => position == tree::Id::ROOT,
+                    Some(owner) => {
+                        owner.parent < position && buffers.dependencies.has(owner.dependency_id)
+                    }
                 }
         })
 }

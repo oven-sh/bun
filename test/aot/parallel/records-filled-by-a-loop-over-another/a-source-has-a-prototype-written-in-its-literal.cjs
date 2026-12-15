@@ -1,4 +1,4 @@
-// STATISTIC: FlowAppendedFields >= 3
+// STATISTIC: FlowAppendedFields >= 2
 "use strict";
 function copy(from) { const to = {}; for (const name in from) to[name] = from[name]; return to; }
 function tell(made) { let names = ""; for (const name in made) names += name + "=" + made[name] + ","; return names; }

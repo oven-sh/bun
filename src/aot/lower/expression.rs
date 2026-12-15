@@ -26,6 +26,7 @@ use crate::ir::{BlockId, DeclaredType, ValueId};
 
 pub(in crate::lower) use self::assignment::AssignmentTarget;
 pub(in crate::lower) use self::chain::{ShortCircuit, is_link_in_brackets};
+pub(in crate::lower) use self::logical::is_written_as_boolean;
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub(in crate::lower) enum UpdateStep {

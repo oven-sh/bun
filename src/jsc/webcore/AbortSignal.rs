@@ -60,6 +60,7 @@ struct Links {
     is_dependent: Cell<bool>,
     /// Another thread has aborted it, and a task is to do so here.
     is_in_backlog: Cell<bool>,
+    follower: OnceCell<Box<across_threads::Follower>>,
     /// Each with the id of this signal among its `dependents`.
     sources: RefCell<Vec<(Weak<AbortSignal>, u64)>>,
     live_sources: Cell<usize>,
@@ -278,7 +279,7 @@ impl AbortSignal {
     fn has_listener(&self) -> bool {
         self.has_js_listener.get()
             || !self.followers.is_empty()
-            || self.across_threads.has_stand_ins()
+            || self.across_threads.is_followed_elsewhere()
     }
 
     /// Something that script cannot reach from it can abort it, and that would be noticed.
@@ -302,6 +303,9 @@ impl AbortSignal {
     }
 
     pub(crate) fn did_gain_observer(&self) {
+        if js_threads::enabled() {
+            across_threads::did_gain_observer(self);
+        }
         if !self.must_keep_object() || self.kept_object.is_some() {
             return;
         }
@@ -315,6 +319,9 @@ impl AbortSignal {
 
     /// The sweeper calls this, too.
     pub(crate) fn did_lose_observer(&self) {
+        if js_threads::enabled() {
+            across_threads::did_lose_observer(self);
+        }
         if self.kept_object.is_some() && !self.must_keep_object() {
             self.kept_object.clear();
         }

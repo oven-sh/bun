@@ -304,3 +304,35 @@ testProgram(
   "2 refused, 1 refused, 3 refused",
   "4 refused",
 );
+
+testProgram(
+  "the prototype of a class or of a function is restricted",
+  `
+    class BeforeThreads { method() { return 1; } }
+    Thread.restrict(BeforeThreads.prototype);
+    hereAndElsewhere(() => new BeforeThreads().method());
+
+    class Top { inherited() { return 1; } }
+    class Middle extends Top { method() { return super.inherited() + 1; } }
+    class Bottom extends Middle { own() { return 3; } }
+    const bottom = new Bottom();
+    Thread.restrict(Middle.prototype);
+    hereAndElsewhere(() => bottom.inherited(), () => bottom.method(), () => bottom.own());
+
+    class Frozen { method() { return 1; } }
+    Thread.restrict(Object.freeze(Frozen.prototype));
+    hereAndElsewhere(() => new Frozen().method());
+
+    function Used() {}
+    Used.prototype.method = function () { return 1; };
+    function Unused() {}
+    Unused.prototype.method = function () { return 2; };
+    const used = new Used();
+    Thread.restrict(Used.prototype);
+    Thread.restrict(Unused.prototype);
+    hereAndElsewhere(() => used.method(), () => new Unused().method());`,
+  "1 refused",
+  "1 refused, 2 refused, 3 3",
+  "1 refused",
+  "1 refused, 2 refused",
+);

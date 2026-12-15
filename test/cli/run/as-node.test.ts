@@ -1176,6 +1176,15 @@ throw error;`,
         "1\n",
       ],
       [
+        "require() of a module with top-level await, with a get on Object.prototype",
+        {
+          "a.cjs": `import("./b.mjs").then(() => { Object.prototype.get = () => {}; ${attempt(`require("./b.mjs").b`)} })`,
+          "b.mjs": "export const b = await 1",
+        },
+        "ERR_REQUIRE_ASYNC_MODULE\n",
+        "1\n",
+      ],
+      [
         "require() adds the extensions of Bun",
         { "a.cjs": attempt(`require("./b").b`), "b.ts": "export const b: number = 1" },
         "1\n",

@@ -25,6 +25,7 @@ function emitImportAssertionWarning() {
 
 function defineImportAssertionAlias(context) {
   return Object.defineProperty(context, "importAssertions", {
+    __proto__: null,
     configurable: true,
     get() {
       emitImportAssertionWarning();
@@ -73,7 +74,7 @@ function nextHookFactory({ fn: hook, url: hookFilePath, next }: KeyedHook, meta,
       return output;
     },
     "name",
-    { value: nextHookName },
+    { __proto__: null, value: nextHookName },
   );
 }
 
@@ -279,16 +280,17 @@ function serializeError(error, seen = new Set()) {
 }
 
 function deserializeError(serialized) {
-  if ("symbol" in serialized) return Symbol.for(serialized.symbol);
-  if ("inspected" in serialized) {
+  if (Object.hasOwn(serialized, "symbol")) return Symbol.for(serialized.symbol);
+  if (Object.hasOwn(serialized, "inspected")) {
     return { __proto__: null, [Symbol.for("nodejs.util.inspect.custom")]: () => serialized.inspected };
   }
-  if ("value" in serialized) return serialized.value;
+  if (Object.hasOwn(serialized, "value")) return serialized.value;
   const { constructor, properties } = serialized;
   const error = constructor === "AggregateError" ? new AggregateError([]) : new errorConstructors[constructor]();
   for (const key of Object.keys(properties)) {
     const { value, enumerable } = properties[key];
     Object.defineProperty(error, key, {
+      __proto__: null,
       value: key === "cause" ? deserializeError(value) : value,
       enumerable,
       configurable: true,

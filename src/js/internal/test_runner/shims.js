@@ -48,13 +48,14 @@ function ERR_TEST_FAILURE(cause, failureType) {
       if (lines[i] !== "" && !kInternalFrame.test(lines[i])) $arrayPush(frames, `\n${lines[i]}`);
     }
   }
-  const hidden = { __proto__: null, enumerable: false, writable: true, configurable: true };
+  const hidden = { enumerable: false, writable: true, configurable: true };
   ObjectDefineProperty(error, "stack", {
+    __proto__: null,
     ...hidden,
     value: `Error [ERR_TEST_FAILURE]: ${message}${frames.join("")}`,
   });
-  ObjectDefineProperty(error, kIsNodeError, { ...hidden, writable: false, value: true });
-  ObjectDefineProperty(error, "toString", { ...hidden, value: nodeErrorToString });
+  ObjectDefineProperty(error, kIsNodeError, { __proto__: null, ...hidden, writable: false, value: true });
+  ObjectDefineProperty(error, "toString", { __proto__: null, ...hidden, value: nodeErrorToString });
   error.code = "ERR_TEST_FAILURE";
   error.failureType = failureType;
   error.cause = cause;

@@ -15,6 +15,6 @@ consoleAPIModule.paths = [...Module._nodeModulePaths(cwd), ...Module.globalPaths
 const { resolve, cache, extensions, main } = Module.createRequire(consoleAPIModule.filename);
 
 const requireOfConsole = (id: string) => Module.prototype.require.$call(consoleAPIModule, id);
-Object.defineProperty(requireOfConsole, "name", { value: "require" });
+Object.defineProperty(requireOfConsole, "name", { __proto__: null, value: "require" });
 
 export default Object.assign(requireOfConsole, { resolve, main, extensions, cache });

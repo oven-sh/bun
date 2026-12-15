@@ -22,7 +22,7 @@ function ERR_SCRIPT_EXECUTION_INTERRUPTED() {
   const err = $ERR_SCRIPT_EXECUTION_INTERRUPTED();
   // JSC makes no stack when there are no frames to list.
   if (err.stack === undefined) {
-    Object.defineProperty(err, "stack", { value: err.toString(), writable: true, configurable: true });
+    Object.defineProperty(err, "stack", { __proto__: null, value: err.toString(), writable: true, configurable: true });
   }
   return err;
 }

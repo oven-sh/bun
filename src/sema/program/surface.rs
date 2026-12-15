@@ -267,6 +267,7 @@ impl Files<'_> {
         let path = |file: FileId| replaced(self.module(file).file_name());
         let mut format = hash_of(&(
             !self.skips_type_checking(file) && crate::check::only_checked_file(self).is_some(),
+            crate::check::creation_order::is_checked_first(self, file),
             (module.is_lib(), module.is_esm, module.specifies_esm),
             (module.implied_format as u8, module.default_mode as u8),
             module

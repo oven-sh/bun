@@ -2639,6 +2639,7 @@ impl<'p, 's> Checker<'p, 's> {
             } => true,
             TypeData::Synth(shape) => match shape.literal {
                 Literalness::Literal => true,
+                Literalness::Partial => shape.created_from.is_none(),
                 // `createJsxAttributesTypeFromAttributesProperty`: an element's attributes go
                 // through `getSpreadType`, with or without a spread attribute.
                 Literalness::JsxAttributes => shape.props.is_empty(),
@@ -2926,7 +2927,7 @@ impl<'p, 's> Checker<'p, 's> {
                 }),
                 TypeData::Synth(shape) => {
                     let mut shape = shape.to_shape(self.arena);
-                    (shape.literal, shape.is_regular) = shape.literal.widened();
+                    (shape.literal, shape.is_regular) = (shape.literal.widened(), false);
                     shape.contains_widening_type = false;
                     for prop in &mut shape.props {
                         prop.flags.remove(PropFlags::REGULAR);
@@ -2993,11 +2994,7 @@ impl<'p, 's> Checker<'p, 's> {
             shape.has_no_instantiable_symbol = widened.has_no_instantiable_symbol();
             shape.pattern_at = widened.pattern_at();
             shape.default_of = widened.default_of();
-            (shape.literal, shape.is_regular) = widened.literal.widened();
-            // See `is_partially_inferable`.
-            if shape.is_regular {
-                (shape.props.iter_mut()).for_each(|it| it.flags.remove(PropFlags::REGULAR));
-            }
+            shape.literal = widened.literal.widened();
         }
         shape.is_js_literal = self.has_js_literal_flag(ty);
         let result = self.synth(shape);
@@ -3074,9 +3071,7 @@ impl<'p, 's> Checker<'p, 's> {
         let mut names: Vec<&'p Prop<'p>> = Vec::new();
         let mut name_indexes: FxHashMap<Atom, usize> = FxHashMap::default();
         for &t in self.get_siblings_of_context(context).iter() {
-            if !self.is_closed_object_literal_type(t)
-                && !matches!(self.data(t), TypeData::Synth(shape) if shape.literal == Literalness::Partial)
-            {
+            if !self.is_closed_object_literal_type(t) {
                 continue;
             }
             let Some(members) = self.members(t) else {

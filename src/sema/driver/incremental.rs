@@ -366,12 +366,16 @@ impl Check<'_> {
         let roots: Vec<u32> = self.project.files.iter().map(|it| index(it)).collect();
         let mut is_root = vec![false; files.len()];
         (roots.iter().filter(|&&it| it != NO_FILE)).for_each(|&it| is_root[it as usize] = true);
-        let needs = needs(&files, &is_affected, &|it| {
+        let mut needs = needs(&files, &is_affected, &|it| {
             let path = &files[it].path;
             is_root[it]
                 && (path.ends_with(b".ts") || path.ends_with(b".tsx"))
                 && bun_core::strings::index_of_any(path, b"\"\\\r\n").is_none()
         });
+        // `is_checked_first` has to be as in the whole program.
+        if let Some(need) = roots.first().and_then(|&it| needs.get_mut(it as usize)) {
+            *need = Need::Name.max(*need);
+        }
         let need_of = |index: u32| needs.get(index as usize).copied().unwrap_or(Need::All);
         let mut references: FxHashMap<u32, Vec<u8>> = FxHashMap::default();
         for (file, _) in files.iter().zip(&needs).filter(|it| *it.1 >= Need::Place) {

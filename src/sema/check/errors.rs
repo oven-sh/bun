@@ -412,8 +412,8 @@ impl Checker<'_, '_> {
     /// Begins a visit of `file` that only calls `infer_ahead`, while another task checks that file.
     pub fn begin_ahead_of(&mut self, file: FileId) {
         self.begin_stack_of_file();
-        self.begin_visit(file);
         self.is_ahead = true;
+        self.begin_visit(file);
         self.set_precedence(Precedence::Behind);
         self.set_first_in_round(false);
         self.wait_for_evaluations(true);
@@ -438,7 +438,13 @@ impl Checker<'_, '_> {
         self.task
             .begin_file(file, !self.files().module(file).is_leaf());
         self.note_visited_trees(file);
-        if self.keeps_bodies_private && !self.files().module(file).is_leaf() {
+        let is_leaf = self.files().module(file).is_leaf();
+        let is_private =
+            !self.is_ahead && !self.is_asked_in_any_order() && self.files().exposes_nothing(file);
+        self.visited_file_without_exports = is_private.then_some(file);
+        self.task.own.notes_every_creation = is_private && !is_leaf;
+        // `is_created_after_in_file` can't order a bound type and a published one.
+        if self.keeps_bodies_private && !is_leaf && !is_private {
             let trees = self.module_trees(file);
             self.task.own.add_private_bodies(file, trees);
         }
@@ -447,19 +453,21 @@ impl Checker<'_, '_> {
         self.forget_unwound();
         self.side_effect_free.get_mut().clear();
         self.task.work_trap.set(WORK_TRAP_DISARMED);
-        self.limits_in_earlier_files += self.limits + self.instantiation_limit_hits;
+        self.limits_in_earlier_files += self.limits;
         self.limits = 0;
         // tsgo never resets it. Once a module body gets 2563, each of its checkers stops reporting anything that needs
         // a reference's type in all later files.
         self.flow_analysis_disabled.clear();
         self.outermost_comparison = None;
         self.checked_type_references.0 = None;
-        self.instantiation_limit_hits = 0;
-        self.skipped_instantiations.clear();
-        self.instantiations_up_to_a_limit.clear();
-        self.mapped_constraints_up_to_a_limit.clear();
+        // What tsgo has stored at a limit stays, so a later file doesn't get to that limit again.
+        if self.instantiation_limit_hits == 0 {
+            self.skipped_instantiations.clear();
+        }
+        (self.instantiations_up_to_a_limit).retain(|_, &mut (under, ..)| under == 0);
+        (self.mapped_constraints_up_to_a_limit).retain(|_, &mut (under, ..)| under == 0);
+        // These point into `provisional_shapes`.
         self.members_up_to_a_limit.clear();
-        self.property_types_up_to_a_limit.clear();
         self.relations_cut_short.clear();
         self.variances_cut_short.clear();
         self.generic_mapped_types_cut_short.clear();

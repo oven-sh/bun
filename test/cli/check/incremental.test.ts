@@ -198,6 +198,24 @@ describe.concurrent("an edit that no other file is checked for", () => {
     it.edit({ "a.tsx": edit });
     expect(await it.check()).toMatchObject({ codes: ["TS2304"], checked: 1, loaded: before.loaded - 1 });
   });
+
+  test("a new import, beside a file that imports second copies of packages", async () => {
+    const names = Array.from({ length: 12 }, (_, i) => `dep${i}`);
+    const imports = `import "./one";\nimport "./two";\n`;
+    const files: Files = { "tsconfig.json": config({}, { files: ["a.ts"] }), "a.ts": imports };
+    for (const directory of ["one", "two"]) {
+      files[`${directory}/index.ts`] = names.map(name => `import "${name}";`).join("\n");
+      for (const name of names) {
+        files[`${directory}/node_modules/${name}/package.json`] = JSON.stringify({ name, version: "1.0.0" });
+        files[`${directory}/node_modules/${name}/index.d.ts`] = "export {};";
+      }
+    }
+    using it = project(files);
+    expect(await it.check("--threads=1")).toMatchObject({ codes: [] });
+    // The specifiers are interned in another order, as they are in any two runs on several threads.
+    it.edit({ "a.ts": `let ${names.toReversed().join(", ")};\n${imports}import "./one/index";` });
+    expect(await it.check("--threads=1")).toMatchObject({ checked: 1 });
+  });
 });
 
 describe.concurrent("a checkout at another path", () => {
@@ -475,6 +493,25 @@ describe.concurrent("the saved state", () => {
     expect(await it.check()).toMatchObject({ output, checked: 1, loaded: loaded - 2 });
   });
 
+  test("only the first file of the whole program stops an inference through a nested type", async () => {
+    using it = project({
+      "a.ts": `export {};`,
+      "b.ts": `interface Tray<T> { get(): T }
+interface Crate<T> { get(): T }
+declare function open<T>(crate: Crate<Crate<T>>): T;
+declare const tray: Tray<Tray<string>>;
+export function f(): void { open(tray).length; "old"; }`,
+      "c.ts": `export {};`,
+      "d.ts": `export {};`,
+    });
+    const before = await it.check();
+    expect(before.codes).toEqual([]);
+    it.edit({ "b.ts": ["old", "new"] });
+    expect(await it.check()).toMatchObject({ codes: [], checked: 1, loaded: before.loaded - 1 });
+    it.edit({ "a.ts": null });
+    expect((await it.check()).codes).toEqual(["TS2571"]);
+  });
+
   /** Keeps a file's check busy, so that other threads get to its imports first. */
   const busy = Array.from({ length: isDebug ? 100 : 2000 }, (_, i) => `[${i}].map(it => it);`).join("\n");
 
@@ -497,7 +534,7 @@ export function f(): void { "old"; ${busy} }`,
     expect(await it.check("--threads=4")).toMatchObject({ output, checked: 1 });
   });
 
-  // The check of `user.ts` never asks for `cycle` or `awaited`.
+  // The check of `user.ts` never asks for the members of `Lazy`.
   test("what other threads infer for the edited file changes no error, and has no other file checked", async () => {
     const chain = Array.from({ length: 20 }, (_, i) => [
       `v${i + 1}.ts`,
@@ -510,7 +547,9 @@ export function f(): void { "old"; ${busy} }`,
       "wrong.ts": `declare const u: { then(): void } | string;
 const cycle = [cycle];
 async function awaited() { return await u; }
-export interface Lazy { cycle: typeof cycle; awaited: typeof awaited }`,
+const ring = () => [ring()];
+const arrow = async () => await u;
+export interface Lazy { cycle: typeof cycle; awaited: typeof awaited; ring: typeof ring; arrow: typeof arrow }`,
       "user.ts": `import { v } from "./v20";
 import type { Lazy } from "./wrong";
 export declare const lazy: Lazy;
@@ -520,7 +559,7 @@ export const shown: never = v.first;`,
     await it.check("--threads=4");
     it.edit({ "user.ts": ["v.first", "v"] });
     const [after, full] = [await it.check("--threads=4"), await it.check("--threads=4", "--force")];
-    expect(full.codes).toEqual(expect.arrayContaining(["TS2322", "TS7022", "TS1320"]));
+    expect(full.codes).toEqual(expect.arrayContaining(["TS2322", "TS7022", "TS7023", "TS1320"]));
     expect(after).toMatchObject({ output: full.output, checked: 1 });
   });
 

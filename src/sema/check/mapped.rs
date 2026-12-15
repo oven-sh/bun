@@ -464,7 +464,7 @@ impl<'p, 's> Checker<'p, 's> {
             let name = match name_type {
                 Some((param, declared)) => {
                     let with_key = self.mapper_with_pair(mapper, param, key);
-                    self.instantiate(declared, with_key)
+                    self.instantiate_name_type(declared, with_key)
                 }
                 None => key,
             };
@@ -1738,7 +1738,9 @@ impl<'p, 's> Checker<'p, 's> {
             return self.excessively_deep();
         }
         let mark = self.non_cacheable_mark();
+        let outer = self.begin_height();
         let ty = self.conditional_type_uncached(file, node, mapper, false, alias);
+        self.end_height(&(file, node, mapper), outer);
         // A call that ends at `tailCount == 1000` reports that every time.
         let is_repeatable = self.non_cacheable_mark() == mark && !self.is_error_type(ty);
         match (self.leave(q), request) {
@@ -2051,8 +2053,8 @@ impl<'p, 's> Checker<'p, 's> {
                 if !check_is_generic {
                     // The `infer` positions are found in the `extends` type with everything else
                     // instantiated.
-                    let target = self.instantiate(extends_declared, mapper);
-                    let inferred = self.infer_from_types(&params, check_ty, target, mapper);
+                    let inferred =
+                        self.infer_from_types(&params, check_ty, extends_before_inference, mapper);
                     let mut pairs: SmallVec<[(TypeId, TypeId); 8]> =
                         SmallVec::from_slice(self.types().mapping(mapper));
                     // `combineTypeMappers(context.mapper, mapper)`: an inferred type is
@@ -2074,7 +2076,10 @@ impl<'p, 's> Checker<'p, 's> {
                     }
                 }
             }
-            let extends_ty = self.instantiate(extends_declared, combined);
+            let extends_ty = match combined == mapper {
+                true => extends_before_inference,
+                false => self.instantiate(extends_declared, combined),
+            };
             if extends_ty == TypeId::UNRESOLVED {
                 return TypeId::UNRESOLVED;
             }
@@ -3404,7 +3409,11 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `links.syntheticOrigin` of the symbol that `prop` represents: `modifiersProp` of
     /// `addMemberForKeyTypeWorker`. `build_mapped_shape` created `prop` for the mapped type `of`.
-    pub(super) fn synthetic_origin(&mut self, of: TypeId, prop: &Prop) -> Option<&'p Prop<'p>> {
+    pub(super) fn synthetic_origin(
+        &mut self,
+        of: TypeId,
+        prop: &Prop,
+    ) -> Option<(&'p Prop<'p>, MapperId)> {
         let of = self.containing_type_of_mapped_prop(of, prop);
         let (file, node, mapper) = self.mapped_origin(of)?;
         let param = self.type_param(file, self.mapped_decl(file, node).param);
@@ -3425,8 +3434,28 @@ impl<'p, 's> Checker<'p, 's> {
         };
         let name = self.property_name_of_type(key)?;
         let modifiers_type = self.mapped_modifiers_type(of).unwrap_or(TypeId::UNKNOWN);
-        let (origin, _) = self.get_property_of_type(modifiers_type, name)?;
-        Some(origin)
+        self.get_property_of_type(modifiers_type, name)
+    }
+
+    /// `type_of_mapped_prop` in the instantiation of the base type `of` with `outer` (`resolveObjectTypeMembers`). That's
+    /// not the instantiation of `prop`'s type: `-?` leaves a `T` as it is, but removes `undefined` from its type argument.
+    #[inline(never)]
+    pub(super) fn type_of_inherited_mapped_prop(
+        &mut self,
+        of: TypeId,
+        prop: &Prop,
+        strips: bool,
+        outer: MapperId,
+    ) -> TypeId {
+        let mut inherited = Prop {
+            name: prop.name,
+            flags: prop.flags,
+            source: PropSource::Mapped(of, strips, None),
+            mapper: prop.mapper,
+            name_type: prop.name_type,
+        };
+        self.instantiate_prop(&mut inherited, outer);
+        self.type_of_mapped_prop(of, &inherited, strips)
     }
 
     /// `getTypeOfMappedSymbol`: the type of `prop`, which `build_mapped_shape` created for the
@@ -3498,7 +3527,9 @@ impl<'p, 's> Checker<'p, 's> {
             TypeId::ERROR
         };
         let with_key = self.mapper_of_prop(prop);
+        let outer = self.begin_height();
         let ty = self.instantiate(template, with_key);
+        self.end_height(&(of, prop.name), outer);
         let ty = self.mapped_property_type(
             ty,
             mapped.optional(),

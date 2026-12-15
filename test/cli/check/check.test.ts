@@ -4053,6 +4053,35 @@ export const a: number[] = [file, one, two];
       );
     });
 
+    test("a name in the declaration file isn't captured by a parameter or a type parameter of an inferred signature", async () => {
+      const compilerOptions = JSON.parse(tsconfig).compilerOptions;
+      using dir = project({
+        "tsconfig.json": JSON.stringify({ compilerOptions, files: ["b.ts"], references: [{ path: "./a" }] }),
+        "a/tsconfig.json": JSON.stringify({
+          compilerOptions: { ...compilerOptions, noEmit: false, composite: true, outDir: "dist", rootDir: "src" },
+          include: ["src"],
+        }),
+        "a/src/x.ts": `export type Id = number;
+type Local = string;
+const local = true;
+declare const inner: { id: Id; name: Local; flag: typeof local };
+export const outer = <Id, Local>(local: [Id, Local]) => inner;
+declare function wrap<P>(f: (p: P) => void): (p: P, id: Id, name: Local) => void;
+export const wrapped = wrap(<Id, Local>(p: [Id, Local]) => {});
+`,
+        "b.ts": `import { outer, wrapped } from "./a/src/x";
+export const a: 0 = outer([null, null]);
+export const b: 0 = wrapped<null, null>;
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "b.ts(2,14): error TS2322: Type '{ id: number; name: string; flag: true; }' is not assignable to type '0'.
+        b.ts(3,14): error TS2322: Type '(p: [null, null], id: number, name: string) => void' is not assignable to type '0'."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
     // `SerializeTypeParametersForSignature` takes the type parameters of the symbol of the function. Those of a type
     // alias come first, so the declaration file has `f<A, B>(x: U): U`, `g(x: U): U` and `h<U>(x: U): U`.
     test("a JavaScript function with a `@type` tag has the type parameters of the `@typedef` of its name in the declaration file", async () => {
@@ -5616,6 +5645,90 @@ f(${argument.replace("ENTRY", `{ query: q, args: () => ({ id: "" }) }`)});`,
       expect(exitCode).toBe(1);
     });
 
+    test.each([
+      ["", "", ["TS2313", "TS2345", "TS7023"]],
+      ["", " as const", []],
+      [" | string", "", []],
+    ])("infers through a mapped type%s from a literal with a computed key%s", async (union, assertion, codes) => {
+      using dir = project({
+        "a.ts": `type Args<R> = R extends { a: infer A } ? A : never;
+declare const q: { a: { id: number } };
+declare function f<S>(o: { [K in keyof S]: { query: S[K]; args: () => Args<S[K]> } }${union}): S;
+f({ [String()]: { query: q, args: () => ({ id: 1 }) } }${assertion});`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout.match(/TS\d+/g) ?? []).toEqual(codes);
+      expect(exitCode).toBe(codes.length ? 1 : 0);
+    });
+
+    test.each(["", "b.ts", "--no-follow-imports b.ts"])("infers from a nested iterable: bun check %s", async args => {
+      using dir = project({
+        "a.ts": `export declare function first<T>(all: Iterable<T>): T;
+first(["a"] as string[]);`,
+        "b.ts": `declare function flat<T>(all: Iterable<Iterable<T>>): T[];
+declare const rows: string[][];
+export const length = flat(rows)[0].length;`,
+      });
+      expect(await check(dir, args ? args.split(" ") : [])).toMatchObject({ stdout: "", exitCode: 0 });
+    });
+
+    test.each(withAndWithoutSecondFile)("a comparison of builders ends below a mapped one, %s", async (_, second) => {
+      const builder = (name: string) => `interface ${name}<T, Dynamic, Used> {
+  where(): Omit<${name}<T, Dynamic, "where">, "where">;
+  dynamic(): ${name}<T, true, never>;
+  value: T;
+}
+declare function make${name}<T>(value: T): ${name}<T, false, never>;`;
+      using dir = project({
+        ...second,
+        "a.ts": `${builder("A")}\n${builder("B")}\nlet a = makeA(1);\na = makeB("");`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout.split("\n")[1]).toBe(
+        "  The types returned by 'where().value' are incompatible between these types.",
+      );
+      expect(exitCode).toBe(1);
+    });
+
+    test.each(withAndWithoutSecondFile)(
+      "the parts of finite types are not deeply nested in them, %s",
+      async (_, otherFiles) => {
+        using dir = project({
+          ...otherFiles,
+          "a.ts": `type Empty = { empty?: never };
+type OrEmpty<T> = keyof T extends never ? Empty : T;
+type IfOptional<C, Yes, No> = undefined extends C ? Yes : No;
+type RequiredNames<T> = { [K in keyof T]: IfOptional<T[K], never, K> }[keyof T];
+type Inputs<P> = OrEmpty<{ [K in keyof P]: P[K] }>;
+type Creation<T> = OrEmpty<{ [K in RequiredNames<T>]: T[K] }> & Partial<T>;
+interface Model<P> { props: P; snapshot: OrEmpty<keyof P extends never ? Empty : Creation<Inputs<P>>> }
+declare const required: Model<{ a: string }>;
+export const keys: Model<{}> = required;
+
+type Sink<T> = [T] extends [never] ? never : (value: T) => void;
+declare const sink: Sink<Sink<Sink<string>>>;
+export const swapped: Sink<Sink<Sink<number>>> = sink;
+
+type Get<T> = () => T;
+type Lazy<T> = () => T;
+declare const twice: Get<Get<1>>, inLiteral: Get<{ all: Get<2>[] }>;
+declare function force<U>(lazy: Lazy<Lazy<U>>): [U];
+declare function forceAll<U>(lazy: Lazy<{ all: Lazy<U>[] }>): [U];
+export const argument: null = force(twice);
+export const written: null = forceAll(inLiteral);
+`,
+        });
+        const { stdout, exitCode } = await check(dir);
+        expect(stdout.split("\n").filter(line => !line.startsWith(" "))).toEqual([
+          "a.ts(9,14): error TS2322: Type 'Model<{ a: string; }>' is not assignable to type 'Model<{}>'.",
+          "a.ts(13,14): error TS2322: Type '(value: (value: (value: string) => void) => void) => void' is not assignable to type '(value: (value: (value: number) => void) => void) => void'.",
+          "a.ts(20,14): error TS2322: Type '[1]' is not assignable to type 'null'.",
+          "a.ts(21,14): error TS2322: Type '[2]' is not assignable to type 'null'.",
+        ]);
+        expect(exitCode).toBe(1);
+      },
+    );
+
     test.each(withAndWithoutSecondFile)(
       "infers through an alias of a recursive intersection, %s",
       async (_, second) => {
@@ -5691,6 +5804,34 @@ export function g(a: { n: number }) {
       const { stdout, exitCode } = await check(dir, ["--noUncheckedIndexedAccess"]);
       expect(stdout).toBe("");
       expect(exitCode).toBe(0);
+    });
+
+    test("a literal in an evolving array only lends its properties to other literals if it has no spread and isn't widened", async () => {
+      using dir = project({
+        "a.ts": `export function f(a: { n: number }) {
+  const spread = [], plain = [];
+  spread.push({ ...a, m: (x = 1) => x });
+  plain.push({ n: 1, m: (x = 1) => x });
+  const widened = plain[0];
+  const b = a.n ? spread[0] : { z: 1 }, c = a.n ? plain[0] : { z: 1 }, d = a.n ? widened : { z: 1 };
+  b.m;
+  c.m;
+  d.m;
+  (a.n ? spread[0] : { z: 1 }).z;
+  (a.n ? plain[0] : { z: 1 }).z;
+}
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(7,5): error TS2339: Property 'm' does not exist on type '{ n: number; m: {}; z?: undefined; } | { z: number; }'.
+          Property 'm' does not exist on type '{ z: number; }'.
+        a.ts(9,5): error TS2339: Property 'm' does not exist on type '{ n: number; m: {}; } | { z: number; }'.
+          Property 'm' does not exist on type '{ z: number; }'.
+        a.ts(10,32): error TS2339: Property 'z' does not exist on type '{ n: number; m: {}; } | { z: number; }'.
+          Property 'z' does not exist on type '{ n: number; m: {}; }'."
+      `);
+      expect(exitCode).toBe(1);
     });
 
     // With a second file, `bun check` takes the plain `T[K]` for the older type, and misses these.
@@ -6981,6 +7122,39 @@ export class Unlisted { static [regular] = 1; static method() { this[fresh] = 2;
         a.ts(15,40): error TS2322: Type 'E.A' is not assignable to type 'never'.
         a.ts(15,44): error TS2322: Type 'string' is not assignable to type 'never'.
         a.ts(15,48): error TS2322: Type 'string' is not assignable to type 'never'."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
+    test("a namespace import of a module with a default export has what `export type *` exports until a type is named in it", async () => {
+      using dir = project({
+        "config.ts": `export interface Options {}
+export const value = 1;
+`,
+        "core.ts": `export type * from "./config";
+export default 1;
+`,
+        "plain.ts": `export type * from "./config";
+`,
+        "a.ts": `import * as core from "./core";
+import * as plain from "./plain";
+export const whole: typeof import("./core") = core;
+export const deferred = () => { core.value; };
+core.value;
+plain.value;
+export let options: core.Options;
+core.value;
+export let queried: typeof core.value;
+export const hiddenInBoth: typeof plain = await import("./core");
+export const hiddenInSource: { value: 1 } = plain;
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(4,38): error TS2339: Property 'value' does not exist on type 'typeof import("<dir>/core")'.
+        a.ts(6,7): error TS2339: Property 'value' does not exist on type 'typeof import("<dir>/plain")'.
+        a.ts(8,6): error TS2339: Property 'value' does not exist on type 'typeof import("<dir>/core")'.
+        a.ts(11,14): error TS2741: Property 'value' is missing in type 'typeof import("<dir>/plain")' but required in type '{ value: 1; }'."
       `);
       expect(exitCode).toBe(1);
     });
@@ -8741,6 +8915,24 @@ export {};
         expect(stdout).toBe("");
         expect(exitCode).toBe(0);
       });
+    });
+
+    test("finds no properties in an intersection whose apparent type is never or unresolved", async () => {
+      using dir = project({
+        "a.ts": `import type { Missing } from "missing";
+type Target = { a: 1 } & { b?: 1 };
+export const unresolved = <T>(value: { a: 1 } & (T extends 1 ? Missing : Missing)): Target => value;
+export const never = <T extends never>(value: { a: 1 } & T): Target => value;
+export const object = <T extends object>(value: { a: 1 } & T): Target => value;
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(1,30): error TS2307: Cannot find module 'missing' or its corresponding type declarations.
+        a.ts(3,95): error TS2741: Property 'a' is missing in type '{ a: 1; } & (T extends 1 ? Missing : Missing)' but required in type 'Target'.
+        a.ts(4,72): error TS2741: Property 'a' is missing in type '{ a: 1; } & T' but required in type 'Target'."
+      `);
+      expect(exitCode).toBe(1);
     });
 
     test("accepts an intersection with a conditional type whose constraint is any", async () => {
@@ -14668,6 +14860,29 @@ ss.length = 2;
       expect(exitCode).toBe(1);
     });
 
+    test("a property inherited from a generic mapped type is that of the instantiated mapped type", async () => {
+      using dir = project({
+        "a.ts": `interface Config<T> { theme?: T; other: 1 }
+interface Resolved<T> extends Omit<Required<Config<T>>, "other"> {}
+declare const resolved: Resolved<string | undefined>;
+resolved.theme.length;
+resolved.theme = undefined;
+declare function outer<T = string>(config: Resolved<T>): [T];
+declare function inner<T = number>(): { theme: T };
+outer(inner()) satisfies 1;
+function mixin<T>(base: (new () => {}) & Required<Config<T>>) { return class extends base {}; }
+mixin<string | undefined>(null!).theme.length;
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(5,1): error TS2322: Type 'undefined' is not assignable to type 'string'.
+        a.ts(8,16): error TS1360: Type '[never]' does not satisfy the expected type '1'.
+        a.ts(10,1): error TS2532: Object is possibly 'undefined'."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
     // TypeScript 7.0 computes `Style`'s property list once. If that happens while the mapped type's members are being
     // resolved, the list never gets them, and the error in y.ts is missing when y.ts comes first. TypeScript 7.1
     // reports it in either order, and so does `bun check`, on any thread count. The files are large enough to get a
@@ -16720,6 +16935,52 @@ export function g<A extends V, B extends V>(x: [...A, ...B]) {
       `);
       expect(exitCode).toBe(1);
     });
+
+    test("reports TS2590 at the object literal whose contextual type is discriminated", async () => {
+      using dir = project({
+        "a.ts": `type D = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9;
+type Many = \`\${0 | 1 | 2 | 3}\${D}\${D}\`;
+type A<T = Many> = T extends unknown ? { a: T } : never;
+type B<T = Many> = T extends unknown ? { b: T } : never;
+type Paint<T> = ({ big?: A; value: T } & { big?: B } & { big?: { c?: T } }) | { big?: 1; value: T };
+export const array: { paint: Paint<number[]> } = { paint: { value: [1] } };
+export const arrow: { paint: Paint<() => 1> } = { paint: { value: () => 1 } };
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(6,59): error TS2590: Expression produces a union type that is too complex to represent.
+        a.ts(7,58): error TS2590: Expression produces a union type that is too complex to represent."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
+    // With `unknown` among them, the members of a union are sorted another way.
+    test.skipIf(isDebug || isASAN).each(["never", "unknown[]"])(
+      "doesn't copy a large union for each tuple of a contextual type that has it as an element, next to %s",
+      async other => {
+        async function peakMegabytes(value: string) {
+          using dir = project({
+            "a.ts": `type D = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9;
+type Left = \`l\${D}\${D}\${D}\${D}\`;
+type Right = \`r\${D}\${D}\${D}\${D}\`;
+type Pair<N> = N extends \`\${string}\${0 | 2 | 4 | 6 | 8}\` ? [N, Left] : [N, Right];
+export const pair: Pair<\`\${0 | 1}\${D}\${D}\${D}\`> | ${other} = ${value};
+`,
+          });
+          const { stdout, exitCode, maxRSS } = await runCommandMaxRSS({
+            cmd: [bunExe(), "check"],
+            cwd: String(dir),
+            env,
+          });
+          expect(stdout).toBe("");
+          expect(exitCode).toBe(0);
+          return maxRSS / 1024 / 1024;
+        }
+        const [literal, none] = await Promise.all([peakMegabytes(`["0001", "r0001"]`), peakMegabytes("null!")]);
+        expect(literal - none).toBeLessThan(80);
+      },
+    );
 
     // A union that is too complex to distribute stays a spread element if one of its members is generic. The constraint
     // of the tuple, the rest of a rest parameter and the mutable copy for a spread argument are tuples built from its
@@ -20235,6 +20496,46 @@ export declare const a4: A4; export const n4: never = a4;
       expect(exitCode).toBe(1);
     });
 
+    test("doesn't report TS2589 again in a later file for a conditional type that ended at the depth limit", async () => {
+      using dir = project({
+        "a.ts": `import type { Inputs } from "missing";
+type Topics<T extends Inputs> = T extends readonly [infer Head, ...infer Tail extends Inputs]
+  ? Head extends { indexed: true } ? [1, ...Topics<Tail>] : Topics<Tail>
+  : [];
+export interface Log<T> { topics: Topics<T> }
+`,
+        "b.ts": `import type { Log } from "./a";
+export function widen<T>(log: Log<T>): Log<unknown> { return log; }
+export const topics = (log: Log<any>) => log.topics;
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(1,29): error TS2307: Cannot find module 'missing' or its corresponding type declarations.
+        a.ts(3,38): error TS2589: Type instantiation is excessively deep and possibly infinite."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
+    test("reports the depth limit at the argument of a generic call whose members reach it", async () => {
+      using dir = project({
+        "a.ts": `type Grow<T> = T extends \`\${infer S}\` ? Grow<\`\${S}.\`> | 1 : 0;
+interface Base<T> { base: T }
+interface Derived<T> extends Base<Grow<T>> {}
+declare function id<T>(value: T): T;
+declare const one: Derived<"a">, two: Derived<"b">;
+id(one);
+id({ two: [two] });
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(6,4): error TS5114: Instantiations of type 'Grow' appear infinitely circular.
+        a.ts(7,12): error TS5114: Instantiations of type 'Grow' appear infinitely circular."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
     test("reports TS2589 only once for a conditional type that ended at the limit of 1,000 tail calls", async () => {
       using dir = project({
         "a.ts": `type Tn<T, N extends number, A extends 0[] = []> = T extends unknown ? A["length"] extends N ? T : Tn<T, N, [...A, 0]> : never;
@@ -23275,6 +23576,45 @@ export function use(x) {
       expect(exitCode).toBe(1);
     });
 
+    test("a call statement has no effect while the explicit type of its target is being resolved", async () => {
+      using dir = project({
+        "a.ts": `export const variable = () => {
+  const holds: ReturnType<typeof hold>[] = [];
+  function hold(message: string) {
+    holds.push({ message });
+    return { message };
+  }
+  holds.forEach(it => it.nope);
+};
+export const property = () => {
+  const state: { holds: ReturnType<typeof hold>[] } = { holds: [] };
+  function hold(message: string) {
+    state.holds.push({ message });
+    return { message };
+  }
+  state.holds.forEach(it => it.nope);
+};
+// The annotation is checked first here, and that's a cycle.
+export function declared() {
+  const holds: ReturnType<typeof hold>[] = [];
+  function hold(message: string) {
+    holds.push({ message });
+    return { message };
+  }
+  holds.pop();
+}
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(7,26): error TS2339: Property 'nope' does not exist on type '{ message: string; }'.
+        a.ts(15,32): error TS2339: Property 'nope' does not exist on type '{ message: string; }'.
+        a.ts(19,9): error TS2502: 'holds' is referenced directly or indirectly in its own type annotation.
+        a.ts(20,12): error TS7023: 'hold' implicitly has return type 'any' because it does not have a return type annotation and is referenced directly or indirectly in one of its return expressions."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
     test("reports TS2775 for an assertion call unless every name in the call target has an explicit type", async () => {
       using dir = project({
         "a.ts": `interface A<T> {
@@ -23400,6 +23740,38 @@ export function t2(x: unknown, fs: ((x: unknown) => asserts x is string)[], { g 
         b.ts(35,3): error TS2775: Assertions require every name in the call target to be declared with an explicit type annotation.
         b.ts(37,26): error TS2775: Assertions require every name in the call target to be declared with an explicit type annotation.
         b.ts(38,3): error TS2775: Assertions require every name in the call target to be declared with an explicit type annotation."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
+    test("`import * as` of an assertion function asserts nothing, but its members and its `default` do", async () => {
+      using dir = project({
+        "fn.d.ts": `declare function assert(value: unknown): asserts value;
+declare namespace assert { function ok(value: unknown): asserts value; }
+export = assert;
+`,
+        "property.d.ts": `declare const all: { strict: { (): void; ok(value: unknown): asserts value } };
+export = all.strict;
+`,
+        "combined.d.ts": `declare const all: { ok(value: unknown): asserts value };
+declare namespace all { interface ok {} }
+export = all;
+`,
+        "a.ts": `import * as assert from "./fn";
+import * as strict from "./property";
+import { ok } from "./combined";
+export function a(x?: string) { assert(x); x.length; }
+export function b(x?: string) { assert.ok(x); x.length; }
+export function c(x?: string) { assert.default(x); x.length; }
+export function d(x?: string) { strict.ok(x); x.length; }
+export function e(x?: string) { ok(x); x.length; }
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(4,33): error TS2349: This expression is not callable.
+          Type 'typeof assert' has no call signatures.
+        a.ts(4,44): error TS18048: 'x' is possibly 'undefined'."
       `);
       expect(exitCode).toBe(1);
     });
@@ -25669,6 +26041,34 @@ export class B {}
       expect(exitCode).toBe(1);
     });
 
+    test("TS2428 for an augmentation through a re-export is not reported in earlier files", async () => {
+      using dir = project({
+        "expect.ts": `export interface Later<T = any> { own: T }
+export interface Earlier<T = any> { own: T }
+`,
+        "vitest.ts": `export type { Earlier, Later } from "./expect";
+declare module "./expect" {
+  interface Later<T> { direct: T }
+  interface Earlier<T = string> { direct: T }
+}
+`,
+        "z.ts": `import "./vitest";
+declare module "./vitest" {
+  interface Later<T = unknown> { added: T }
+  interface Earlier<T> { added: T }
+}
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "expect.ts(2,18): error TS2428: All declarations of 'Earlier' must have identical type parameters.
+        vitest.ts(4,13): error TS2428: All declarations of 'Earlier' must have identical type parameters.
+        z.ts(3,13): error TS2428: All declarations of 'Later' must have identical type parameters.
+        z.ts(4,13): error TS2428: All declarations of 'Earlier' must have identical type parameters."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
     test("the checks of an interface are those of its first clone if two re-exports clone the second one", async () => {
       using dir = project({
         "expect.ts": `export interface Base { a(): void }
@@ -26462,6 +26862,49 @@ export type V2<A = (b: B) => b is B, B = 1> = [A, B];
         a.ts(24,49): error TS2744: Type parameter defaults can only reference previously declared type parameters.
         a.ts(25,24): error TS2744: Type parameter defaults can only reference previously declared type parameters.
         a.ts(25,35): error TS2744: Type parameter defaults can only reference previously declared type parameters."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
+    test("names the member of a union that lacks a property if its constraint is an unresolved type", async () => {
+      using dir = project({
+        "a.ts": `import type { Missing } from "missing";
+export const a = <T extends Missing>(x: T | T["id"]) => x.id;
+export const b = <T extends Missing>(x: T | { other: 1 }) => x.id;
+export const c = <T extends Record<string, 1>>(x: T | { other: 1 }) => x.id;
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(1,30): error TS2307: Cannot find module 'missing' or its corresponding type declarations.
+        a.ts(2,59): error TS2339: Property 'id' does not exist on type 'T | T["id"]'.
+          Property 'id' does not exist on type 'T'.
+        a.ts(3,64): error TS2339: Property 'id' does not exist on type 'T | { other: 1; }'.
+          Property 'id' does not exist on type 'T'.
+        a.ts(4,74): error TS2339: Property 'id' does not exist on type 'T | { other: 1; }'.
+          Property 'id' does not exist on type '{ other: 1; }'."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
+    test("orders unresolved types by their last name, then by their type arguments", async () => {
+      using dir = project({
+        "a.ts": `import type * as a from "missing";
+import type * as z from "missing";
+declare const names: any[] | a.D[] | z.A[] | a.b.C[] | z.B[];
+declare const instances: a.G<1, 2>[] | a.G<3>[] | a.G<"x">[] | a.G[];
+export const x: 0 = names;
+export const y: 0 = instances;
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(1,25): error TS2307: Cannot find module 'missing' or its corresponding type declarations.
+        a.ts(2,25): error TS2307: Cannot find module 'missing' or its corresponding type declarations.
+        a.ts(5,14): error TS2322: Type 'z.A[] | z.B[] | a.b.C[] | a.D[] | any[]' is not assignable to type '0'.
+          Type 'z.A[]' is not assignable to type '0'.
+        a.ts(6,14): error TS2322: Type 'a.G[] | a.G<"x">[] | a.G<3>[] | a.G<1, 2>[]' is not assignable to type '0'.
+          Type 'a.G[]' is not assignable to type '0'."
       `);
       expect(exitCode).toBe(1);
     });
@@ -28242,6 +28685,76 @@ two(E.A, (() => 1) satisfies unknown);
       expect(exitCode).toBe(1);
     });
 
+    test("a function that gets its type parameters from an argument keeps the parameters of its declaration", async () => {
+      using dir = project({
+        "a.ts": `interface Ref { ref?: 1 }
+interface Elements { a: { href: 1 }; img: { src: 1 } }
+type Props<As extends keyof Elements> = Elements[As] & { as?: As };
+declare function Card<As extends keyof Elements>(props: Props<As>): void;
+declare function forward<P>(render: (props: P) => void): (this: P & Ref, props: P & Ref) => P & Ref;
+const withDefault = <P>(render: (props: P) => void) => ({ ref }: Ref, props: P, count = 1) => {};
+const forwarded = forward(Card);
+export const a: 0 = forwarded<"a" | "img">;
+export const b: 0 = withDefault(Card);
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(8,14): error TS2322: Type '(this: Props<"a" | "img"> & Ref, props: Props<"a" | "img"> & Ref) => ({ href: 1; } | { src: 1; }) & { as?: "a" | "img" | undefined; } & Ref' is not assignable to type '0'.
+        a.ts(9,14): error TS2322: Type '<As extends keyof Elements>({ ref }: Ref, props: Props<As>, count?: number) => void' is not assignable to type '0'."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
+    test("instantiates the constraints and defaults of type parameters that a function gets from an argument", async () => {
+      using dir = project({
+        "a.ts": `declare function debounce<A extends unknown[], R>(f: (...args: A) => R): (...args: A) => R;
+declare function both<A, B, C, D>(f: (a: A) => B, g: (c: C) => D): (a: A, c: C) => [B, D];
+class Store<S> {
+  set = debounce(<K extends keyof S, V extends S[K]>(key: K, value: V) => {});
+  make = debounce(<T = S>() => null! as T);
+  renamed = both(<K>(key: K) => key, <K extends keyof S>(key: K) => null! as S[K]);
+}
+const store = new Store<{ a: 1; b: 2 }>();
+store.set("a", 1);
+store.set("a", 2);
+store.set("c", 1);
+const made = store.make();
+const pair = store.renamed(true, "b");
+export const wrong: 0 = { made, pair };
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(10,16): error TS2345: Argument of type '2' is not assignable to parameter of type '1'.
+        a.ts(11,11): error TS2345: Argument of type '"c"' is not assignable to parameter of type '"a" | "b"'.
+        a.ts(14,14): error TS2322: Type '{ made: { a: 1; b: 2; }; pair: [boolean, 2]; }' is not assignable to type '0'."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
+    test("erases the type parameters that two instantiated functions got from an argument to compare them", async () => {
+      using dir = project({
+        "a.ts": `declare function debounce<A extends unknown[], R>(f: (...args: A) => R): (...args: A) => R;
+const getter = <S>() => debounce(<K extends keyof S>(key: K) => null! as S[K]);
+declare const flag: boolean;
+(flag ? getter<{ a: 1 }>() : getter<{ a: 1; b: 2 }>())("a");
+let instantiated = (<S>() => debounce(<T>(x: T, s: S) => x))<1>();
+const other = (<S>() => debounce(<T>(x: T, s: S) => [x]))<1>();
+const asCreated = debounce(<T>(x: T, s: 1) => [x]);
+instantiated = other;
+instantiated = asCreated;
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(9,1): error TS2322: Type '<T>(x: T, s: 1) => T[]' is not assignable to type '<T>(x: T, s: 1) => T'.
+          Type 'T[]' is not assignable to type 'T'.
+            'T' could be instantiated with an arbitrary type which could be unrelated to 'T[]'."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
     test("orders instantiated generic functions in a union like tsc", async () => {
       using dir = project({
         "a.ts": `declare function box<T>(v: T): { v: T };
@@ -29184,6 +29697,48 @@ export function extended() {
         a.js(39,20): error TS2749: 'ns.value' refers to a value, but is being used as a type here. Did you mean 'typeof ns.value'?
         a.js(45,17): error TS2749: 'ns.value' refers to a value, but is being used as a type here. Did you mean 'typeof ns.value'?
         a.js(45,20): error TS8023: JSDoc '@extends value' does not match the 'extends Outer' clause."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
+    test("JSDoc: an import type loads its file even if its tag has no effect", async () => {
+      using dir = project({
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, checkJs: true },
+          files: ["a.js"],
+        }),
+        "a.js": `/** @type {import("./call").T} */
+String();
+/** @throws {import("./throws").T | import("./unresolved").T} */
+export const a = {
+  /** @type {import("./spread").T} */
+  ...{},
+};
+/** @see {import("./unused").T} */
+String();
+/**
+ * @callback F
+ * @template {import("./unused").T} T
+ */
+String();
+/** @type {import("./unused").T} */
+`,
+        "call.ts": `export type T = Missing;
+`,
+        "throws.ts": `export type T = Missing;
+`,
+        "spread.ts": `export type T = Missing;
+`,
+        "unused.ts": `export type T = Missing;
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.js(8,17): error TS1005: '}' expected.
+        a.js(12,5): error TS8039: A JSDoc '@template' tag may not follow a '@typedef', '@callback', or '@overload' tag
+        call.ts(1,17): error TS2304: Cannot find name 'Missing'.
+        spread.ts(1,17): error TS2304: Cannot find name 'Missing'.
+        throws.ts(1,17): error TS2304: Cannot find name 'Missing'."
       `);
       expect(exitCode).toBe(1);
     });
@@ -32536,6 +33091,26 @@ export const a = @dec(import("./b")) 1;
       expect(stdout).toMatchInlineSnapshot(`
         "a.ts(2,37): error TS1109: Expression expected.
         a.ts(2,38): error TS1005: ',' expected."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
+    test("the functions in a decorator of a statement that isn't a class aren't checked", async () => {
+      using dir = project({
+        "a.ts": `declare const dec: any;
+class A { #a = 1; }
+@dec(x => x.#a) export {};
+@dec((x: A) => x.#a) function f() {}
+@dec({ m() { return new A().b; } }) enum E {}
+@dec((x: A) => x.#a) class B {}
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(3,1): error TS1206: Decorators are not valid here.
+        a.ts(4,1): error TS1206: Decorators are not valid here.
+        a.ts(5,1): error TS1206: Decorators are not valid here.
+        a.ts(6,18): error TS18013: Property '#a' is not accessible outside class 'A' because it has a private identifier."
       `);
       expect(exitCode).toBe(1);
     });
@@ -36015,6 +36590,183 @@ export function f<P>(two: Two<"x", P>) {
       expect(exitCode).toBe(1);
     });
 
+    // TypeScript infers nothing from a `Box` inside a `Box` if the inner one is the newer type on both sides.
+    test.each([
+      ["nothing imports", {}],
+      ["is imported", { "c.ts": `import "./b";\n` }],
+    ])(
+      "an inference through a nested return type goes on if that was asked for first, in a file that %s",
+      async (_, otherFiles) => {
+        using dir = project({
+          "box.ts": `export interface Box<A, R = never> { a: A; r: R }
+interface Impl<X, R> { m(): Box<X, R> }
+interface ImplOr<X, R> { m(): Box<X, R | "other"> }
+export declare function gen<A>(f: () => A): Box<A>;
+export declare function need<A>(a: A): Box<A, "needed">;
+export declare function fn<A>(f: () => A): () => Box<A, "needed">;
+export declare function use<X>(): <R>(box: Box<Impl<X, R>>) => [R];
+export declare function useOr<X>(): <R>(box: Box<ImplOr<X, R>>) => [R];
+export declare function useTwo<X>(): <R>(box: Box<Impl<X, R>>, other: Box<X, R> | 0) => [R];
+`,
+          "a.ts": `import { fn, gen, need, use, useOr, useTwo } from "./box";
+export const lazy = use()(gen(() => ({ m: fn(() => ({ n: 1 })) })));
+export const called = use()(gen(() => { const m = fn(() => ({ n: 1 })); return m(), { m }; }));
+export const compared = use()(gen(() => ({ m: fn(() => ({ n: 1 })) satisfies () => { a: {} } })));
+export const second = useTwo()(gen(() => ({ m: fn(() => ({ n: 1 })) })), 0);
+export const higher = useOr()(gen(() => { const m = () => need({ n: [[1]] }); return m(), { m }; }));
+`,
+          "b.ts": `import { called, compared, higher, lazy, second } from "./a";
+import { fn, gen, need, use, useOr } from "./box";
+lazy satisfies never;
+called satisfies never;
+compared satisfies never;
+second satisfies never;
+higher satisfies never;
+class Own {}
+use()(gen(() => ({ m: fn(() => new Own()) }))) satisfies never;
+use()(gen(() => ({ m: fn(() => new Own()) }))) satisfies never;
+const m = () => need([[new Own()]]);
+m();
+useOr()(gen(() => ({ m }))) satisfies never;
+`,
+          ...otherFiles,
+        });
+        const { stdout, exitCode } = await check(dir);
+        expect(stdout).toMatchInlineSnapshot(`
+          "b.ts(3,6): error TS1360: Type '[unknown]' does not satisfy the expected type 'never'.
+          b.ts(4,8): error TS1360: Type '["needed"]' does not satisfy the expected type 'never'.
+          b.ts(5,10): error TS1360: Type '["needed"]' does not satisfy the expected type 'never'.
+          b.ts(6,8): error TS1360: Type '["needed"]' does not satisfy the expected type 'never'.
+          b.ts(7,8): error TS1360: Type '["needed"]' does not satisfy the expected type 'never'.
+          b.ts(9,48): error TS1360: Type '[unknown]' does not satisfy the expected type 'never'.
+          b.ts(10,48): error TS1360: Type '["needed"]' does not satisfy the expected type 'never'.
+          b.ts(13,29): error TS1360: Type '["needed"]' does not satisfy the expected type 'never'."
+        `);
+        expect(exitCode).toBe(1);
+      },
+    );
+
+    test("an inference stops at a nested return type where a recursive parameter type comes back to itself", async () => {
+      using dir = project({
+        "schema.ts": `export interface Box<A> { a: A }
+export type Schema<T> = { all: Box<Schema<T>> } | { one(): Box<T> };
+export declare function box<A>(a: A): Box<A>;
+export declare function parse<T>(schema: Schema<T>): [T];
+`,
+        "a.ts": `import { box, parse } from "./schema";
+const schema = { all: box({ one: () => box({ n: 1 }) }) };
+parse(schema) satisfies never;
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toBe("a.ts(3,15): error TS1360: Type '[unknown]' does not satisfy the expected type 'never'.");
+      expect(exitCode).toBe(1);
+    });
+
+    test("infers through a type that is nested in itself if something has used the inner one before", async () => {
+      using dir = project({
+        "a.ts": `import type { Leaf } from "./lib";
+declare const list: string[];
+for (const item of list) item;
+export const iterable: Iterable<Leaf> = new Set<Leaf>();
+`,
+        "b.ts": `import { flatten, nest, one, type Cell, type Leaf } from "./lib";
+declare const lists: string[][], sets: Set<Set<Leaf>>;
+export const iterated: null = flatten(lists);
+export const compared: null = flatten(sets);
+export const passed: null = [sets].map(flatten);
+declare function open<Y>(y: Y): Y extends Cell<{ p: Cell<infer U> }> ? [U] : never;
+export const conditional: null = open(nest(one));
+export const here: Iterable<bigint> = new Set<bigint>();
+export const comparedHere: null = flatten(new Set<Set<bigint>>());
+`,
+        "c.ts": `interface Own { own: 1 }
+type Box<T> = { v: T };
+interface Holder<X> { m: Box<Generator<Box<X>>> }
+type Open<Y> = Y extends Box<Iterable<Box<infer U>>> ? [U] : never;
+declare const opened: Open<Holder<Own>["m"]>;
+const deferred: null = opened;
+export {};
+`,
+        "d.ts": `type Steps<S extends string, T> = { value: T; next: () => Steps<\`\${S}.\`, T> };
+type Stairs<S extends string, T> = { value: T; next: () => Stairs<\`\${S}.\`, T> };
+declare function climb<U>(stairs: Stairs<"", U>): [U];
+export const endless: null = climb(null! as Steps<"", 1>);
+`,
+        "lib.ts": `export interface Leaf { leaf: 1 }
+export type Box<T> = { v: T };
+export type Cell<T> = { v: T };
+export declare const one: Leaf;
+export declare function flatten<T>(lists: Iterable<Iterable<T>>): T[];
+export declare function nest<X>(x: X): Box<{ p: Box<X> }>;
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "b.ts(3,14): error TS2322: Type 'string[]' is not assignable to type 'null'.
+        b.ts(4,14): error TS2322: Type 'Leaf[]' is not assignable to type 'null'.
+        b.ts(5,14): error TS2322: Type 'Leaf[][]' is not assignable to type 'null'.
+        b.ts(7,14): error TS2322: Type '[Leaf]' is not assignable to type 'null'.
+        b.ts(9,14): error TS2322: Type 'bigint[]' is not assignable to type 'null'.
+        c.ts(6,7): error TS2322: Type '[Own]' is not assignable to type 'null'.
+        d.ts(4,14): error TS2322: Type '[1]' is not assignable to type 'null'."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
+    test.each([
+      [
+        "ends between a mapped type of nested intersections and a growing conditional type",
+        `type Same<T> = { [K in keyof T]: T[K] };
+type Source = Same<Same<{ a: 1 } & { b: 1 }> & Same<{ c: 1 } & { d: 1 }>>;
+type Unwrap<T> = T extends Map<any, any> ? Unwrap<Omit<T, "get">> : T extends Set<any> ? Unwrap<Omit<T, "add">> : T;
+declare function unwrap<T>(value: Unwrap<T>): [T];
+export const shown: null = unwrap(null! as Source);
+`,
+        "b.ts(5,14): error TS2322: Type '[Same<Same<{ a: 1; } & { b: 1; }> & Same<{ c: 1; } & { d: 1; }>>]' is not assignable to type 'null'.",
+      ],
+      [
+        "ends between a return type that an earlier call has created and a growing type",
+        `interface Box<T> { a: T }
+interface Service { next: () => Box<this["next"]> }
+declare const Service: Service;
+type Chain<T> = (() => Box<Chain<T[]>>) | (() => Box<Chain<[T]>>);
+declare function follow<T>(chain: Box<Chain<T>>): [T];
+Service.next();
+export const shown: null = follow(Service.next());
+`,
+        "b.ts(7,14): error TS2322: Type '[unknown]' is not assignable to type 'null'.",
+      ],
+      [
+        "takes no candidate from a generic mapped type that TypeScript stops at",
+        `type Tag = "div" | ((props: any) => unknown);
+type AllProps<T> = T extends (props: infer P) => unknown ? P : { id?: string };
+type PropsOf<T> = T extends Tag ? Omit<AllProps<T>, "ref"> : never;
+type Props<T> = Omit<PropsOf<T>, "as" | "open"> & { as?: T } & { open?: boolean };
+declare function Inner<T extends Tag = "div">(props: Props<T>): [T];
+export function Outer<T extends Tag>({ open, ...rest }: Props<T>) {
+  const shown: null = Inner({ ...rest, open });
+}
+`,
+        "b.ts(7,9): error TS2322: Type '[Tag]' is not assignable to type 'null'.",
+      ],
+      [
+        "still gets to a conditional type by another path",
+        `type Same<T> = T extends object ? { [K in keyof T]: T[K] } : T;
+interface Tray<T> { get(): T }
+interface Crate<T> { get(): T }
+declare function open<T>(crates: { twice: Crate<Crate<Same<T>>>; once: Same<T> }): [T];
+export const shown: null = open(null! as { twice: Tray<Tray<1>>; once: 1 });
+`,
+        "b.ts(5,14): error TS2322: Type '[1]' is not assignable to type 'null'.",
+      ],
+    ])("an inference that may go on past a deeply nested type %s", async (_, text, expected) => {
+      using dir = project({ "a.ts": "export {};\n", "b.ts": text });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toBe(expected);
+      expect(exitCode).toBe(1);
+    });
+
     // To infer `T` from `A[][]`, TypeScript goes through `[Symbol.iterator]` of `A[][]` and then of `A[]`. It stops there if
     // the type of the second is the newer one, and it creates the type of a method when something first asks for it.
     test.each(withAndWithoutSecondFile)(
@@ -36070,7 +36822,7 @@ export const afterFirst: null = flatten(untouched);
 
     // Nothing notes what a comparison, a conditional type with `infer`, a generic function argument or a type literal
     // asks for. There the type of a member is newer than the type of the same member that the walk passed further out, as
-    // it is in TypeScript when the walk is the first to ask.
+    // it is in TypeScript when the walk is the first to ask. Unlike in TypeScript, an inference goes on if another file may have asked.
     test("a walk that isn't noted stops at a member that it passed in an enclosing instantiation", async () => {
       using dir = project({
         "a.ts": `interface Tray<T> { get(): T }
@@ -36102,17 +36854,24 @@ export const applied: 0 = apply(flat, lists);
         "a.ts(8,1): error TS2322: Type 'Tray<Tray<string>>' is not assignable to type 'Crate<Crate<number>>'.
           The types returned by 'get().get()' are incompatible between these types.
             Type 'string' is not assignable to type 'number'.
-        b.ts(3,14): error TS2322: Type 'unknown' is not assignable to type '0'.
+        b.ts(3,14): error TS2322: Type 'boolean' is not assignable to type '0'.
+        b.ts(8,14): error TS2322: Type 'string' is not assignable to type '0'.
+        b.ts(12,14): error TS2322: Type 'bigint[]' is not assignable to type '0'."
+      `);
+      expect(exitCode).toBe(1);
+
+      using alone = project({ "b.ts": await Bun.file(join(String(dir), "b.ts")).text() });
+      expect((await check(alone)).stdout).toMatchInlineSnapshot(`
+        "b.ts(3,14): error TS2322: Type 'unknown' is not assignable to type '0'.
         b.ts(8,14): error TS2322: Type 'Src<string>' is not assignable to type '0'.
         b.ts(12,14): error TS2322: Type 'unknown[]' is not assignable to type '0'."
       `);
-      expect(exitCode).toBe(1);
     });
 
     // The check of a generator compares its type with its return type annotation, and that asks for the types of the
     // annotation's methods. An inference that gets to them later goes on. TypeScript stores the comparison of two
     // references with their type parameters by position, so only the first `function*<T>(): Iterable<T>` of a program
-    // asks. `b.ts` is checked by the checker of `a.ts`, as with `tsc --singleThreaded`.
+    // asks. In `b.ts` both inferences go on, because an earlier file may have asked. TypeScript's second one doesn't.
     test("an inference through a method of a generator's return type goes on if the generator was checked first", async () => {
       using dir = project({
         "a.ts": `declare const rows: ReadonlyArray<ReadonlyArray<string>>;
@@ -36143,7 +36902,7 @@ a.ts(13,14): error TS2322: Type 'Iterable<string>' is not assignable to type 'nu
 a.ts(14,14): error TS2322: Type 'Iterable<unknown>' is not assignable to type 'null'.
 a.ts(15,14): error TS2322: Type 'Chunks<unknown>' is not assignable to type 'null'.
 b.ts(3,14): error TS2322: Type 'Iterable<number>' is not assignable to type 'null'.
-b.ts(4,14): error TS2322: Type 'Iterable<unknown>' is not assignable to type 'null'.`);
+b.ts(4,14): error TS2322: Type 'Iterable<number>' is not assignable to type 'null'.`);
         expect(exitCode).toBe(1);
       }
     });

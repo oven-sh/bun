@@ -7,6 +7,13 @@ use crate::check::services::SignatureKind;
 use bun_sort::{SharedSort, SortByNumber};
 use smallvec::SmallVec;
 
+/// After this many instantiations for one statement, its results wait for the commit. If it gets to the limit of 5,000,000,
+/// they're discarded with the task. The last round would find them, and get twice as far as tsc.
+const INSTANTIATIONS_SHARED_RIGHT_AWAY: u32 = 250_000;
+
+/// See `Checker::end_height`. Nearly every evaluation nests fewer instantiations.
+const LEAST_HEIGHT_ALWAYS_SHARED: u32 = 16;
+
 /// A set of function types with their mappers, at one bit each. The functions are numbered in the order in which they're
 /// added, so the methods of one type share a few words.
 #[derive(Default)]
@@ -435,7 +442,7 @@ impl<'p, 's> Checker<'p, 's> {
     fn instantiates_only_type_parameters(&self, pairs: &[(TypeId, TypeId)]) -> bool {
         let types = self.types();
         self.instantiation_depth < 100
-            && self.instantiation_count as usize + pairs.len() < 5_000_000
+            && self.instantiation_count < 5_000_000
             && pairs.iter().all(|pair| {
                 matches!(
                     types.instantiation_class(pair.1),
@@ -790,6 +797,25 @@ impl<'p, 's> Checker<'p, 's> {
         instantiated
     }
 
+    /// `instantiateType(nameType, appendTypeMapping(..))` in `getIndexTypeForMappedType`. tsgo caches nothing there, and
+    /// `keyof` of a union of intersections gets to the same mapped type in member after member. So the type arguments of
+    /// a conditional type count even on a hit in `recent_instantiations`.
+    pub(super) fn instantiate_name_type(&mut self, name_type: TypeId, mapper: MapperId) -> TypeId {
+        let (count, computed) = (self.instantiation_count, self.instantiations_computed);
+        let name = self.instantiate(name_type, mapper);
+        if (self.instantiation_count, self.instantiations_computed) == (count + 1, computed)
+            && let TypeData::Cond { mapper: own, .. } = *self.data(name_type)
+        {
+            let pairs = self.types().mapping(own);
+            for (at, &(param, value)) in pairs.iter().enumerate() {
+                let is_new = pairs[..at].iter().all(|earlier| earlier.1 != value);
+                self.instantiation_count +=
+                    u32::from(value != param && is_new && !self.is_closed_type(value));
+            }
+        }
+        name
+    }
+
     /// `c.instantiationStack = append(c.instantiationStack, t)`
     #[inline]
     fn push_instantiation(&mut self, ty: TypeId) {
@@ -797,6 +823,26 @@ impl<'p, 's> Checker<'p, 's> {
             *entry = ty;
         }
         self.instantiation_depth += 1;
+    }
+
+    /// Call before the evaluation of a conditional type or a mapped property. Pass the result to `end_height`.
+    #[inline]
+    pub(super) fn begin_height(&mut self) -> u32 {
+        std::mem::replace(&mut self.deepest_instantiation, self.instantiation_depth)
+    }
+
+    /// Call before the query with `key` is left. An entry about a visited file stays in the task unless it's held back,
+    /// and a later file may need a deep one to stay below the depth limit.
+    #[inline]
+    pub(super) fn end_height(&mut self, key: &impl crate::types::Follow, outer: u32) {
+        let height = (self.deepest_instantiation).saturating_sub(self.instantiation_depth);
+        self.deepest_instantiation = self.deepest_instantiation.max(outer);
+        if height >= LEAST_HEIGHT_ALWAYS_SHARED {
+            cold_path();
+            if key.is_of_visited_file(&self.task.own) && !key.is_bound(&self.task.own) {
+                self.task.hold_back();
+            }
+        }
     }
 
     /// Runs `worker` inside `instantiateTypeWithAlias`'s bookkeeping for `ty`. `worker` instantiates with
@@ -1315,6 +1361,16 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
+    /// True if `ty` is a function type whose instantiation only looks up type parameters.
+    #[inline]
+    fn is_function_as_declared(&self, ty: TypeId) -> bool {
+        let TypeData::Fns { mapper, .. } = *self.data(ty) else {
+            return false;
+        };
+        self.stored_alias(ty).is_none()
+            && (self.types().mapping(mapper).iter()).all(|(param, value)| param == value)
+    }
+
     /// `type_of_instantiated_symbol` for a caller that has no use for a function type: counts the instantiation and
     /// creates nothing. Returns false, and does nothing, unless `declared` is a function type whose instantiation only
     /// looks up type parameters, and so neither resolves another type nor fails at a limit.
@@ -1323,17 +1379,16 @@ impl<'p, 's> Checker<'p, 's> {
         declared: TypeId,
         mapper: MapperId,
     ) -> bool {
-        let TypeData::Fns { mapper: own, .. } = *self.data(declared) else {
+        if !matches!(self.data(declared), TypeData::Fns { .. }) {
             return false;
-        };
+        }
         if self.skipped_instantiations.contains(declared, mapper) {
             return true;
         }
         if mapper == MapperId::IDENTITY
             || self.instantiation_depth >= 100
             || self.instantiation_count >= 5_000_000
-            || self.stored_alias(declared).is_some()
-            || (self.types().mapping(own).iter()).any(|(param, value)| param != value)
+            || !self.is_function_as_declared(declared)
         {
             return false;
         }
@@ -1375,7 +1430,9 @@ impl<'p, 's> Checker<'p, 's> {
             // tsgo has resolved this symbol's type, so neither limit applies.
             let count = std::mem::take(&mut self.instantiation_count);
             let depth = std::mem::take(&mut self.instantiation_depth);
+            let outermost = self.instantiation_stack[0];
             let ty = self.instantiate_and_cache_after_recent_miss(declared, mapper);
+            self.instantiation_stack[0] = outermost;
             (self.instantiation_count, self.instantiation_depth) = (count, depth);
             return ty;
         }
@@ -1390,6 +1447,13 @@ impl<'p, 's> Checker<'p, 's> {
             }
         } else if self.instantiations_computed == computed {
             self.instantiation_count = count;
+        } else if count > INSTANTIATIONS_SHARED_RIGHT_AWAY
+            && self.instantiation_depth < 100
+            && self.is_function_as_declared(declared)
+        {
+            cold_path();
+            // Such a statement requests more methods than `recent_instantiations` holds. Each counts only once.
+            self.skipped_instantiations.insert(declared, mapper);
         }
         ty
     }
@@ -1600,6 +1664,10 @@ impl<'p, 's> Checker<'p, 's> {
         let scope = self.begin_scope();
 
         self.instantiations_computed += 1;
+        if self.instantiation_count > INSTANTIATIONS_SHARED_RIGHT_AWAY {
+            cold_path();
+            self.task.stop_writing_immediately();
+        }
         // See `instantiations_in_progress`. A call that stores nothing in the table doesn't need to be listed.
         let is_listed = !skips_table && self.task.writes_immediately();
         let is_inner = is_listed && self.instantiations_in_progress.contains(&(ty, mapper));
@@ -1664,7 +1732,7 @@ impl<'p, 's> Checker<'p, 's> {
                 // like any other, at any depth, so the next caller doesn't reach the limit and 2589
                 // is reported once. `type A = [F<X>]; type B = F<X>;` meet at the object type in
                 // `F`, not at `F<X>`, whose key has the alias `B`. The entry is valid until the end
-                // of the file, because no activation has the serial number 0.
+                // of the task, because no activation has the serial number 0.
                 let has_instantiations = self.instantiation_depth == 0
                     || matches!(self.data(ty), TypeData::Anon { .. } | TypeData::Cond { .. })
                     || self.types().deferred(ty).is_some();
@@ -1997,10 +2065,14 @@ impl<'p, 's> Checker<'p, 's> {
                 new.is_object_rest_type = shape.is_object_rest_type();
                 new.mapper = new_mapper;
                 let stored = self.end_scope_by_counters(scope);
+                let is_unchanged =
+                    *new.call == *shape.call() && *new.construct == *shape.construct();
+                if self.signature_with_inferred_type_params(shape).is_some() {
+                    let created = (!is_unchanged).then_some(ty);
+                    new.instantiation_target = shape.instantiation_target().or(created);
+                }
                 if let Some(arguments) = shape.single_signature_arguments() {
                     // `new` has no arguments, so it never equals `shape`.
-                    let is_unchanged =
-                        *new.call == *shape.call() && *new.construct == *shape.construct();
                     let instantiated = if is_unchanged { ty } else { self.synth(new) };
                     return self.single_signature_instantiation(
                         ty,
@@ -2238,12 +2310,17 @@ impl<'p, 's> Checker<'p, 's> {
         let TypeData::Fns { mapper: outer, .. } = self.data(returned) else {
             return created;
         };
-        let arguments: Vec<TypeId> = (self.mapping_in_declaration_order(*outer).iter())
+        let mut arguments: Vec<TypeId> = (self.mapping_in_declaration_order(*outer).iter())
             .filter(|pair| !self.is_distributed_pair(**pair))
             .map(|&(param, _)| self.types().map(inferred, param).unwrap_or(param))
             .collect();
         if arguments.is_empty() || !self.has_type_variables(created) {
             return created;
+        }
+        // tsgo leaves these out, so every instantiation has the constraints of the first. Here timing would decide which
+        // that is.
+        for &param in self.sig_type_params(sig).iter() {
+            arguments.extend(self.unmapped_outer_type_params(param));
         }
         let flags = vec![ElemFlags::REQUIRED; arguments.len()];
         let arguments = self.tuple(&arguments, &flags, false);
@@ -2251,6 +2328,35 @@ impl<'p, 's> Checker<'p, 's> {
             single_signature_arguments: Some(arguments),
             ..shape.to_shape(self.arena)
         })
+    }
+
+    /// The signature of a `single_signature_type`, or of an instantiation of one.
+    fn signature_with_inferred_type_params(&self, shape: &StoredShape) -> Option<SigId> {
+        let ((&[sig], []) | ([], &[sig])) = (shape.call(), shape.construct()) else {
+            return None;
+        };
+        let is_generic_clone = matches!(self.types().sig(sig),
+            SigData::Synth(it) if it.of.len() == 1 && !it.type_params.is_empty());
+        (is_generic_clone && shape.mapper == MapperId::IDENTITY).then_some(sig)
+    }
+
+    /// The declaration of `t.symbol`, if `data` is a function type or a `single_signature_type` that has
+    /// `ObjectFlagsInstantiated`.
+    pub(super) fn declaration_of_instantiated_function(
+        &self,
+        data: &TypeData,
+    ) -> Option<(FileId, FnId)> {
+        match data {
+            TypeData::Fns { decls, mapper } if self.is_instantiating(*mapper) => {
+                decls.first().copied()
+            }
+            TypeData::Synth(shape) if shape.instantiation_target().is_some() => {
+                let sig = self.signature_with_inferred_type_params(shape)?;
+                let (file, func, _) = self.sig_decl(self.types().sig_origin(sig))?;
+                Some((file, func))
+            }
+            _ => None,
+        }
     }
 
     /// `getObjectTypeInstantiation` of a type with `single_signature_arguments`.
@@ -2325,6 +2431,11 @@ impl<'p, 's> Checker<'p, 's> {
                 composite,
                 ..
             }) => {
+                // The signature that `getSignatureInstantiation` cloned to give it the `inferredTypeParameters`.
+                let original = match of[..] {
+                    [it] if self.sig_type_params(it).is_empty() => Some(it),
+                    _ => None,
+                };
                 // `instantiateSignatureEx`: the type parameters that have no type arguments yet are
                 // cloned where their outer mapping changes, and everything in the signature refers
                 // to the clones.
@@ -2335,11 +2446,19 @@ impl<'p, 's> Checker<'p, 's> {
                         continue;
                     }
                     let mut new = param;
-                    if let TypeData::TypeParam(file, tp, outer_mapper) = *self.data(param)
-                        && outer_mapper != MapperId::IDENTITY
-                    {
-                        let outer_mapper = self.map_mapper(outer_mapper, mapper);
-                        new = self.cloned_type_param(file, tp, outer_mapper);
+                    if let TypeData::TypeParam(file, tp, mut outer_mapper) = *self.data(param) {
+                        if original.is_some()
+                            && let outer = self.unmapped_outer_type_params(param)
+                            && !outer.is_empty()
+                        {
+                            let mut pairs = self.types().mapping(outer_mapper).to_vec();
+                            pairs.extend(outer.into_iter().map(|it| (it, it)));
+                            outer_mapper = self.types().mapper(pairs);
+                        }
+                        let mapped = self.map_mapper(outer_mapper, mapper);
+                        if mapped != outer_mapper {
+                            new = self.cloned_type_param(file, tp, mapped);
+                        }
                     }
                     if new != param {
                         fresh.push((param, new));
@@ -2353,9 +2472,20 @@ impl<'p, 's> Checker<'p, 's> {
                     self.compose(fresh, mapper)
                 };
                 let arena = self.arena;
-                let params = params.iter().map(|p| SigParam {
-                    ty: self.instantiate(p.ty, mapper),
-                    ..*p
+                // `cloneSignature` shares the parameter symbols, for which `instantiateSymbol` goes back to the declared
+                // type and combines the mappers. In two steps, `P & X` would lose the alias of an intersection `P`.
+                let original = original.map(|it| (it, self.instantiate_sig(it, mapper)));
+                let params = params.iter().enumerate().map(|(i, p)| match original {
+                    Some((original, instantiated))
+                        if self.could_contain_type_variables(p.ty)
+                            && self.sig_params(original).get(i) == Some(p) =>
+                    {
+                        self.sig_params(instantiated)[i]
+                    }
+                    _ => SigParam {
+                        ty: self.instantiate(p.ty, mapper),
+                        ..*p
+                    },
                 });
                 let params = ArenaBox::from_iter_in(params, arena);
                 // `getReturnTypeOfSignature`, `case sig.target != nil`
@@ -2364,11 +2494,22 @@ impl<'p, 's> Checker<'p, 's> {
                     type_params: remaining.into(),
                     params,
                     ret: self.instantiate(ret, mapper),
-                    this: this.map(|t| self.instantiate(t, mapper)),
-                    of: ArenaBox::from_iter_in(
-                        of.iter().map(|&part| self.instantiate_sig(part, mapper)),
-                        arena,
-                    ),
+                    this: this.and_then(|this| match original {
+                        Some((original, instantiated))
+                            if self.could_contain_type_variables(this)
+                                && self.sig_this_type(original) == Some(this) =>
+                        {
+                            self.sig_this_type(instantiated)
+                        }
+                        _ => Some(self.instantiate(this, mapper)),
+                    }),
+                    of: match original {
+                        Some((_, instantiated)) => self.list(&[instantiated]),
+                        None => ArenaBox::from_iter_in(
+                            of.iter().map(|&part| self.instantiate_sig(part, mapper)),
+                            arena,
+                        ),
+                    },
                     composite: *composite,
                 }))
             }
@@ -2459,7 +2600,7 @@ impl<'p, 's> Checker<'p, 's> {
         // The pairs of `own` for which `is_distributed_pair`.
         let mut distributed: SmallVec<[(TypeId, TypeId); 2]> = SmallVec::new();
         if second != MapperId::IDENTITY && self.instantiates_only_type_parameters(stored) {
-            let active = self.active_mappers.find(second);
+            // tsgo only combines the mappers, which adds nothing to `instantiationCount`.
             for &(param, value) in stored {
                 if !type_params.is_empty() && self.is_declared_among(param, file, type_params) {
                     continue;
@@ -2470,10 +2611,6 @@ impl<'p, 's> Checker<'p, 's> {
                 }
                 let mut new = value;
                 if types.instantiation_class(value) != InstantiationClass::Unchanged {
-                    let seen = active.map(|at| &mut self.active_mappers.activations[at].params);
-                    if seen.is_none_or(|seen| seen.insert(value)) {
-                        self.instantiation_count += 1;
-                    }
                     new = types.map(second, value).unwrap_or(value);
                     if new != value && self.is_this_of_thisless_interface(value) {
                         new = value;

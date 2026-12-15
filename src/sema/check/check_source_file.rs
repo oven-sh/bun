@@ -1712,6 +1712,14 @@ impl<'s> Checker<'_, 's> {
         }
         if !hir.stmt_modifiers(s).is_empty() {
             self.check_grammar_modifiers_of_statement(file, s);
+            // `checkDecorators`: a class is the only statement that can be decorated.
+            for modifier in hir.modifier_list(hir.stmt_modifiers(s)) {
+                if let ModifierKind::Decorator(e) = modifier.kind
+                    && !matches!(hir[s].kind, StmtKind::Class(_))
+                {
+                    self.never_check(file, self.start_of(file, e), self.end_of_expr(file, e));
+                }
+            }
         }
         match hir[s].kind {
             StmtKind::Expr(e) | StmtKind::Directive { expr: e, .. } => {

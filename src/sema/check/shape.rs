@@ -2092,6 +2092,16 @@ impl<'p, 's> Checker<'p, 's> {
             &TypeData::ReverseMapped {
                 source, mapped, of, ..
             } => {
+                // `resolveReverseMappedTypeMembers` has no guard. While it infers the index signature, a request resolves
+                // the members again, with `unknown` there. Whatever is computed from those stays as it is.
+                if (self.reverse_mapped_inferences_from.iter())
+                    .any(|&from| from > 0 && self.stack.get(from - 1) == Some(&Query::Shape(ty)))
+                    && !self.is_stack_low()
+                {
+                    self.note_members_in_place_of(ty);
+                    let shape = self.build_reverse_mapped_shape(ty, source, mapped, of);
+                    return Some((self.provisional_shape(shape), MapperId::IDENTITY));
+                }
                 let resolved =
                     self.shape_memo(ty, |c| c.build_reverse_mapped_shape(ty, source, mapped, of));
                 Some((resolved, MapperId::IDENTITY))
@@ -5392,6 +5402,9 @@ impl<'p, 's> Checker<'p, 's> {
                             if !b.has(prop.name) && !self.is_static_private_name(prop) {
                                 let mut prop = prop.clone_in(self.arena);
                                 self.compose_mapper_of_prop(&mut prop, members.mapper);
+                                if matches!(prop.source, PropSource::Mapped(..)) {
+                                    prop.flags |= PropFlags::MAPPED_STATIC;
+                                }
                                 b.add(prop);
                             }
                         }
@@ -6965,7 +6978,14 @@ impl<'p, 's> Checker<'p, 's> {
             // `getTypeOfMappedSymbol` instantiates the template with `prop.mapper` before it adjusts for optionality.
             PropSource::Mapped(of, strips_optional, _) => {
                 own_mapper = MapperId::IDENTITY;
-                self.type_of_mapped_prop(*of, prop, *strips_optional)
+                let ty = self.type_of_mapped_prop(*of, prop, *strips_optional);
+                has_resolved_type = outer != MapperId::IDENTITY
+                    && self.has_type_variables(ty)
+                    && !prop.flags.contains(PropFlags::MAPPED_STATIC);
+                match has_resolved_type {
+                    true => self.type_of_inherited_mapped_prop(*of, prop, *strips_optional, outer),
+                    false => ty,
+                }
             }
             PropSource::Literal(file, p) => self.type_of_literal_prop(*file, *p),
             PropSource::Symbol(sym) => {
@@ -8967,7 +8987,7 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `getPropertyOfTypeEx`: true if `ty` is the object type of a module that has `name` only
     /// through `export type *`. It's listed among the properties, but a lookup doesn't find it, and
-    /// nothing substitutes for it.
+    /// nothing substitutes for it. For a clone of the module, see `check_access_to_module_clone`.
     #[inline(always)]
     pub(super) fn is_type_only_member(&self, ty: TypeId, name: Atom) -> bool {
         self.types().is_module_object(ty) && self.is_type_only_member_of_module(ty, name)
@@ -8975,7 +8995,7 @@ impl<'p, 's> Checker<'p, 's> {
 
     #[inline(never)]
     fn is_type_only_member_of_module(&self, ty: TypeId, name: Atom) -> bool {
-        matches!(*self.data(ty), TypeData::Anon { origin: Origin::Module(module) | Origin::Namespace { module, .. }, .. } if self.files().is_type_only_star_export(module, name))
+        matches!(*self.data(ty), TypeData::Anon { origin: Origin::Module(module), .. } if self.files().is_type_only_star_export(module, name))
     }
 
     /// `getSymbolOfDeclaration(member)`. A late-bound symbol is identified by the symbol the binder

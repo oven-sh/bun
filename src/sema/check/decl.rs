@@ -2381,19 +2381,54 @@ impl<'p, 's> Checker<'p, 's> {
         self.instantiate(ty, mapper)
     }
 
+    /// The type parameter list that `tp` is in.
+    fn type_params_declared_with(&self, file: FileId, tp: TypeParamId) -> Span<TypeParamId> {
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let scope = bound.type_param_scope[tp.idx()];
+        match scope.is_some().then(|| bound.scopes[scope.idx()].kind) {
+            Some(ScopeKind::Fn(f)) => hir[f].type_params,
+            Some(ScopeKind::Class(c)) => hir[c].type_params,
+            Some(ScopeKind::Interface(i)) => hir[i].type_params,
+            _ => Span::new(tp.0, 1),
+        }
+    }
+
+    /// The outer type parameters that the constraints and defaults of `param` and its siblings can mention. Empty for a
+    /// clone whose mapper already has them.
+    pub(super) fn unmapped_outer_type_params(&mut self, param: TypeId) -> Vec<TypeId> {
+        let TypeData::TypeParam(file, tp, mapper) = *self.data(param) else {
+            return Vec::new();
+        };
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let scope = bound.type_param_scope[tp.idx()];
+        if scope.is_none()
+            || (self.types().mapping(mapper).iter())
+                .any(|pair| self.flags(pair.0) & tf::TYPE_PARAMETER != 0)
+        {
+            return Vec::new();
+        }
+        let outer = self.identity_mapper(file, bound.scopes[scope.idx()].parent);
+        let referenced: SmallVec<[MapperId; 4]> = (self.type_params_declared_with(file, tp).iter())
+            .flat_map(|it| [hir[it].constraint, hir[it].default])
+            .filter(|node| node.is_some() && outer != MapperId::IDENTITY)
+            .map(|node| self.identity_mapper_of_declared_for_node(file, scope, node))
+            .collect();
+        (self.mapping_in_declaration_order(outer).iter())
+            .map(|pair| pair.0)
+            .filter(|&it| {
+                referenced
+                    .iter()
+                    .any(|&by| self.types().map(by, it).is_some())
+            })
+            .collect()
+    }
+
     /// `instantiateSignatureEx`, the mapper assigned to a cloned type parameter: the mappings of
     /// `enclosing_mapper`, plus the clones for the type parameters declared in the same list as `tp`.
     /// `getUniqueTypeParameters`: its mapper only has the renamed type parameters. The others are
     /// the clones for `enclosing_mapper` without the new names.
     fn clone_mapper(&self, file: FileId, tp: TypeParamId, enclosing_mapper: MapperId) -> MapperId {
-        let (hir, bound) = (self.hir(file), self.bound(file));
-        let scope = bound.type_param_scope[tp.idx()];
-        let list = match scope.is_some().then(|| bound.scopes[scope.idx()].kind) {
-            Some(ScopeKind::Fn(f)) => hir[f].type_params,
-            Some(ScopeKind::Class(c)) => hir[c].type_params,
-            Some(ScopeKind::Interface(i)) => hir[i].type_params,
-            _ => Span::new(tp.0, 1),
-        };
+        let (hir, list) = (self.hir(file), self.type_params_declared_with(file, tp));
         let mapping = self.types().mapping(enclosing_mapper);
         // The entries of a renamed clone: its new name, and the serial that distinguishes its
         // clones (`renamed_type_param`, `unique_type_params`).

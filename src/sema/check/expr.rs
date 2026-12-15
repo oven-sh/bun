@@ -225,6 +225,23 @@ impl<'p, 's> Checker<'p, 's> {
         ty: TypeId,
         check_mode: CheckMode,
     ) -> TypeId {
+        // `checkExpressionEx` restores `currentNode` after this function returns.
+        let outer_expression = self
+            .expression_without_query
+            .replace((CurrentNode::Expr(file, e), self.stack.len()));
+        let ty = self.instantiate_single_generic_signature(file, e, ty, check_mode);
+        self.expression_without_query = outer_expression;
+        ty
+    }
+
+    #[inline]
+    fn instantiate_single_generic_signature(
+        &mut self,
+        file: FileId,
+        e: ExprId,
+        ty: TypeId,
+        check_mode: CheckMode,
+    ) -> TypeId {
         self.signature_requests_for_inference.push(self.stack.len());
         let call_signature = self.single_signature(ty, SignatureKind::Call, AllowMembers::Yes);
         let kind = match call_signature {
@@ -268,10 +285,6 @@ impl<'p, 's> Checker<'p, 's> {
         let Some(level) = level else {
             return ty;
         };
-        // `checkExpressionEx` restores `currentNode` after this function returns.
-        let outer_expression = self
-            .expression_without_query
-            .replace((CurrentNode::Expr(file, e), self.stack.len()));
         let instantiated = self.with_inference_context(level, |c, n| {
             let returns_plain_function = n.sig.is_some_and(|sig| {
                 let returned = c.sig_return(sig);
@@ -325,7 +338,6 @@ impl<'p, 's> Checker<'p, 's> {
                 c.is_assignable(s, t)
             })
         });
-        self.expression_without_query = outer_expression;
         match instantiated {
             Some(instantiated) => self.type_of_signature(instantiated, kind),
             None => ty,
@@ -481,6 +493,10 @@ impl<'p, 's> Checker<'p, 's> {
         // A required expression is missing from the source.
         if e.is_none() {
             return TypeId::UNRESOLVED;
+        }
+        // tsgo gets to `checkExpressionEx` even if `e` is only checked once here.
+        if self.is_rechecking() {
+            self.reset_instantiation_count();
         }
         let is_rechecked = self.is_rechecked(file, e);
         if !is_rechecked
@@ -695,6 +711,8 @@ impl<'p, 's> Checker<'p, 's> {
             cold_path();
             self.keep_until_checked();
         }
+        // `checkExpressionEx`
+        self.reset_instantiation_count();
         let (ty, stored, may_be_nested) = match self.type_of_plain_literal(hir, kind) {
             Some(ty) => (ty, Some(Stored::new()), true),
             None => {
@@ -705,8 +723,6 @@ impl<'p, 's> Checker<'p, 's> {
                 if !IS_PLAIN {
                     self.resolution_start = visible_from;
                 }
-                // `checkExpressionEx`
-                self.reset_instantiation_count();
                 let entered = self.enter(Query::Expr(file, e));
                 if !IS_PLAIN {
                     self.resolution_start = resolution_start;
@@ -1822,6 +1838,9 @@ impl<'p, 's> Checker<'p, 's> {
             // The error type isn't narrowed.
             return (TypeId::ERROR, may_short_circuit);
         };
+        if self.types().is_module_object(apparent) {
+            self.check_access_to_module_clone(file, e, apparent, name);
+        }
         let prop = match how {
             Found::ByIndex => {
                 cold_path();
@@ -3668,21 +3687,14 @@ impl<'p, 's> Checker<'p, 's> {
                 Some(assigned) if !is_without_context => return assigned,
                 // What is reported while type arguments are inferred is dropped.
                 Some(_) => {}
-                None => {
-                    // `pushTypeResolution` finds the parameter: after type argument inference the function can be its
-                    // own contextual type. `reportCircularityError` reports nothing for a parameter without an
-                    // initializer.
-                    if self.this_parameters_in_progress.contains(&(file, func)) {
+                None => match self.type_of_this_parameter_from_context(file, func, owner) {
+                    Some(this) => return this,
+                    // `isParameterOfContextSensitiveSignature`: only `assignParameterType` reports it.
+                    None if self.is_context_sensitive_function_or_method(file, func, owner) => {
                         return TypeId::ANY;
                     }
-                    self.this_parameters_in_progress.push((file, func));
-                    let contextual = self.contextual_this_parameter_type(file, func, owner);
-                    self.this_parameters_in_progress.pop();
-                    if let Some(this) = contextual {
-                        return this;
-                    }
-                    self.this_parameters_without_context.insert((file, func));
-                }
+                    None => {}
+                },
             }
         }
         // `reportImplicitAny`. The binder doesn't bind the name, so `report_implicit_any_of_name`
@@ -3700,6 +3712,25 @@ impl<'p, 's> Checker<'p, 's> {
             self.error_at((file, start, start + 4), 7006, &args);
         }
         TypeId::ANY
+    }
+
+    /// `getContextualThisParameterType`, for the type of a `this` parameter without an annotation.
+    fn type_of_this_parameter_from_context(
+        &mut self,
+        file: FileId,
+        func: FnId,
+        owner: ExprId,
+    ) -> Option<TypeId> {
+        // `pushTypeResolution` finds the parameter: after type argument inference the function can be its
+        // own contextual type. `reportCircularityError` reports nothing for a parameter without an
+        // initializer.
+        if self.this_parameters_in_progress.contains(&(file, func)) {
+            return Some(TypeId::ANY);
+        }
+        self.this_parameters_in_progress.push((file, func));
+        let contextual = self.contextual_this_parameter_type(file, func, owner);
+        self.this_parameters_in_progress.pop();
+        contextual
     }
 
     /// `getTypeOfVariableOrParameterOrProperty` for the `this` parameter `p`, whose type annotation
@@ -4836,6 +4867,29 @@ impl<'p, 's> Checker<'p, 's> {
             .1
     }
 
+    /// `checkObjectLiteral` calls `isConstContext` first, which resolves the keys of a mapped type before a computed name asks
+    /// for its members. `keyof` of a reverse mapped type infers the index signature, so in that order it can close a cycle.
+    fn resolve_keys_of_contextual_type(&mut self, file: FileId, literal: ExprId) {
+        if let Some(expected) = self.contextual_type(file, literal, ContextFlags::empty())
+            && (self.types().object_flags(expected)).contains(ObjectFlags::HAS_REVERSE_MAPPED)
+            && (self.const_context_parent(file, literal) != ControlFlow::Break(true)
+                || is_parenthesized(self.hir(file), literal))
+        {
+            self.apparent_type_of_contextual_type(file, literal, ContextFlags::empty());
+            self.resolve_keys_of_mapped_members(expected);
+        }
+    }
+
+    fn resolve_keys_of_mapped_members(&mut self, ty: TypeId) {
+        if let TypeData::Union(parts) | TypeData::Intersection(parts) = self.data(ty) {
+            for &part in parts.iter() {
+                self.resolve_keys_of_mapped_members(part);
+            }
+        } else if let Some((file, node, mapper)) = self.mapped_origin(ty) {
+            self.mapped_constraint(file, node, mapper);
+        }
+    }
+
     /// `checkObjectLiteral`
     fn type_of_object_literal(&mut self, file: FileId, e: ExprId, props: Span<PropId>) -> TypeId {
         let hir = self.hir(file);
@@ -4852,6 +4906,7 @@ impl<'p, 's> Checker<'p, 's> {
         // "Spreads may cause an early bail; ensure computed names are always checked (this is cached)"
         for p in props.iter() {
             if let PropKey::Computed(key) = hir[p].key {
+                self.resolve_keys_of_contextual_type(file, e);
                 self.type_of_expr(file, key);
             }
         }
@@ -5084,7 +5139,7 @@ impl<'p, 's> Checker<'p, 's> {
                 });
                 let return_only_type = self.synth(Shape {
                     call: vec_from_iter_in([return_only_signature], self.arena),
-                    literal: Literalness::Partial,
+                    literal: Literalness::SkippedFunction,
                     ..Shape::new_in(self.arena)
                 });
                 // A result that depends on a circular query is provisional.
@@ -5244,11 +5299,16 @@ impl<'p, 's> Checker<'p, 's> {
             // is resolved, and `getContextualSignature` is another.
             if contextual_signature.is_none() && f.this_param.is_some() {
                 self.assigned_parameters.push(self.stack.len());
-                let this = self.type_of_this_parameter(file, func);
-                self.assigned_parameters.pop();
                 if f.this_ty(hir).is_none() && f.kind != FnKind::Setter {
-                    self.context_checking.checks[checking].assigned_this = Some(this);
+                    let this = self.type_of_this_parameter_from_context(file, func, e);
+                    if this.is_none() {
+                        self.this_parameters_without_context.insert((file, func));
+                    }
+                    self.context_checking.checks[checking].assigned_this =
+                        Some(this.unwrap_or(TypeId::ANY));
                 }
+                self.type_of_this_parameter(file, func);
+                self.assigned_parameters.pop();
             }
             for (i, p) in f.params.iter().enumerate() {
                 self.assigned_parameters.push(self.stack.len());

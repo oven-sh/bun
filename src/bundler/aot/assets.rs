@@ -114,7 +114,10 @@ fn create_embedded_file(
     };
     let path = match runs_in_place {
         true => bun_paths::to_native(file.path).into_owned(),
-        false => embedded_path(&context.module_prefix, &dest_path),
+        false => embedded_path(
+            &context.module_prefix,
+            &spell_folders_above_root(&dest_path),
+        ),
     };
     let output = OutputFile::init(Options {
         data: OptionsData::Buffer {
@@ -197,6 +200,14 @@ fn name_under_root(
         .filter(|()| file.loader == Loader::Napi)
         .and_then(|()| path_from_root());
     kept.unwrap_or_else(|| print_embedded_name(template))
+}
+
+/// With `_.._` for each `..` at the start: code that normalizes the path of an embedded file would leave the executable by a `..`.
+fn spell_folders_above_root(path: &[u8]) -> Vec<u8> {
+    let folders = bun_core::strings::split(path, b"/");
+    let levels = folders.take_while(|&folder| folder == b"..").count();
+    let below = &path[path.len().min(3 * levels)..];
+    [&b"_.._/".repeat(levels)[..], below].concat()
 }
 
 fn posix_path(path: &[u8]) -> Vec<u8> {

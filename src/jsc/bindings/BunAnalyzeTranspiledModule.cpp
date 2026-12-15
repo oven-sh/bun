@@ -354,6 +354,10 @@ String dumpRecordInfo(JSModuleRecord* moduleRecord)
         case AbstractModuleRecord::ExportEntry::Type::Namespace:
             line.print("      [Namespace] ", "export(", exportEntry.exportName, "), module(", exportEntry.moduleName, "), type(", (uint8_t)exportEntry.moduleRequestType, ")\n");
             break;
+
+        case AbstractModuleRecord::ExportEntry::Type::Source:
+            line.print("      [Source] ", "export(", exportEntry.exportName, "), module(", exportEntry.moduleName, "), type(", (uint8_t)exportEntry.moduleRequestType, ")\n");
+            break;
         }
         sortedEntries.append(line.toString());
     }

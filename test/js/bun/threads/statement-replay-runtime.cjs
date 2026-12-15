@@ -158,10 +158,11 @@ function meet({ below }) {
   for (let delay = below(1 << below(11)); delay > 0; delay--);
 }
 
-let round;
+// Compiled tests are in this scope. A name that starts with $ is never taken for one of their operands.
+let $round;
 
 function move(run) {
-  const helper = helpers[round.moves++ % 2];
+  const helper = helpers[$round.moves++ % 2];
   let result;
   let threw = false;
   start(helper, () => {
@@ -178,7 +179,7 @@ function move(run) {
 }
 
 function race(run, operands) {
-  const { recent, random } = round;
+  const { recent, random } = $round;
   const state = { isOver: false };
   if (recent.push(run) > 6) recent.shift();
   arrivals[0] = 0;
@@ -192,7 +193,7 @@ function race(run, operands) {
       for (let i = 0; i < 300 && !(i && Atomics.load(state, "isOver")); i++) steps.forEach(step => step());
     });
   });
-  round.isRacing = true;
+  $round.isRacing = true;
   try {
     const repeats = mode === "mutate" && random.below(3) ? 25 : 0;
     const end = Date.now() + 2;
@@ -202,7 +203,7 @@ function race(run, operands) {
   } finally {
     Atomics.store(state, "isOver", true);
     helpers.forEach(finish);
-    round.isRacing = false;
+    $round.isRacing = false;
   }
 }
 
@@ -211,22 +212,22 @@ function hasStack(depth) {
 }
 
 function $value(site, run, operands) {
-  if (Thread.current.id || round.isRacing) return run();
+  if (Thread.current.id || $round.isRacing) return run();
   // What is passed over here gives the expressions inside it their turn.
-  if ((round.visits[site] = (round.visits[site] ?? 0) + 1) > 6 || round.random.below(5) < 2) return run();
+  if (($round.visits[site] = ($round.visits[site] ?? 0) + 1) > 6 || $round.random.below(5) < 2) return run();
   if (mode === "restrict") {
     // Reading an operand can call a getter, so the control reads them too.
     const objects = objectsAmong(operands);
-    if (!round.isControl) objects.forEach(object => attempt(() => Thread.restrict(object)));
+    if (!$round.isControl) objects.forEach(object => attempt(() => Thread.restrict(object)));
     return run();
   }
   // An overflow between start() and meet() would leave the helpers waiting.
-  if (round.isControl || !hasStack(100)) return run();
+  if ($round.isControl || !hasStack(100)) return run();
   return mode === "move" ? move(run) : race(run, operands);
 }
 
 function $checkTime() {
-  if (Date.now() > round.deadline) throw outOfTime;
+  if (Date.now() > $round.deadline) throw outOfTime;
 }
 
 // A test goes on after an assertion that a race has broken.
@@ -237,7 +238,7 @@ function $statement(site, run, operands) {
 }
 
 function collect() {
-  if (round.collections++ < 2) Bun.gc(true);
+  if ($round.collections++ < 2) Bun.gc(true);
 }
 
 // Stands in for the globals of the jsc shell.
@@ -266,7 +267,7 @@ function createRealm(vm) {
 async function outcomeOf(test, seed, isControl) {
   const deadline = Date.now() + 400;
   const random = randomFrom(seed);
-  round = { deadline, random, isControl, isRacing: false, visits: [], recent: [], moves: 0, collections: 0 };
+  $round = { deadline, random, isControl, isRacing: false, visits: [], recent: [], moves: 0, collections: 0 };
   let outcome = "passed";
   try {
     test();
@@ -274,7 +275,7 @@ async function outcomeOf(test, seed, isControl) {
     outcome = attempt(() => `threw ${error}`.slice(0, 200).replaceAll("\n", " ")) ?? "threw";
   }
   await new Promise(setImmediate);
-  round.isControl = true;
+  $round.isControl = true;
   for (const helper of helpers) {
     start(helper, ignore);
     finish(helper);

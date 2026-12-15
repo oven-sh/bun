@@ -24,8 +24,8 @@ use bun_install::package_manager_real::package_json_editor::{
 };
 use bun_install::update_scope::selects;
 use bun_install::{
-    CommandLineArguments, GetJsonOptions, GetJsonResult, INVALID_PACKAGE_ID, PackageID,
-    PackageManager, WorkspacePackageJsonCacheEntry, resolution,
+    CommandLineArguments, GetJsonOptions, GetJsonResult, PackageID, PackageManager,
+    WorkspacePackageJsonCacheEntry, resolution,
 };
 use bun_install_types::DependencyGroup;
 use bun_paths::Path;
@@ -423,9 +423,6 @@ impl UpdateInteractiveCommand {
                 let root_pkg_id = manager
                     .root_package_id
                     .get(&manager.lockfile, manager.workspace_name_hash);
-                if root_pkg_id == INVALID_PACKAGE_ID {
-                    return Ok(());
-                }
                 vec![root_pkg_id]
             };
 
@@ -509,7 +506,7 @@ impl UpdateInteractiveCommand {
 
             let string_buf = manager.lockfile.buffers.string_bytes.as_slice();
             let workspace_resolution =
-                manager.lockfile.packages.items_resolution()[pkg.workspace_pkg_id as usize];
+                manager.lockfile.packages.items_resolution()[pkg.workspace_pkg_id];
             let workspace_path: &[u8] = match workspace_resolution.kind() {
                 resolution::Kind::Workspace(workspace) => workspace.slice(string_buf),
                 _ => b"", // Root workspace
@@ -627,11 +624,10 @@ impl UpdateInteractiveCommand {
             if !selects(groups, dep.behavior) {
                 continue;
             }
-            let resolution = manager.lockfile.packages.items_resolution()[package_id as usize];
+            let resolution = manager.lockfile.packages.items_resolution()[package_id];
 
             let name_slice = dep.name.slice(json_buf);
-            let package_name =
-                manager.lockfile.packages.items_name()[package_id as usize].slice(string_buf);
+            let package_name = manager.lockfile.packages.items_name()[package_id].slice(string_buf);
 
             let scope = manager.options.scope_for_package_name(package_name).clone();
             let uses_default_registry = global_uses_default_registry
@@ -667,9 +663,9 @@ impl UpdateInteractiveCommand {
 
             // The root is not shown as a workspace.
             let workspace_resolution =
-                manager.lockfile.packages.items_resolution()[workspace_pkg_id as usize];
+                manager.lockfile.packages.items_resolution()[workspace_pkg_id];
             let workspace_name: &[u8] = if workspace_resolution.tag == resolution::Tag::Workspace {
-                manager.lockfile.packages.items_name()[workspace_pkg_id as usize].slice(string_buf)
+                manager.lockfile.packages.items_name()[workspace_pkg_id].slice(string_buf)
             } else {
                 b""
             };

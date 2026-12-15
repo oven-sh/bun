@@ -465,7 +465,7 @@ impl DevServer {
         if let Some(html) = self.html_router.get(pattern) {
             return Some(
                 self.get_or_put_route_bundle(route_bundle::UnresolvedIndex::Html(&html))
-                    .expect("oom"),
+                    .unwrap_or_oom(),
             );
         }
         let matched = self.router.match_slow(pattern, &mut Default::default());

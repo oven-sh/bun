@@ -673,7 +673,7 @@ for (let i = 0; i < 4; i++) {
 
 When you run from source, only the thread that first imported an HTML file can pass it to `Bun.serve()`. Any other gets a `ConcurrentAccessError`. In a compiled program every thread can serve it.
 
-If a handler on a `Thread` throws and the server has no `error()`, Bun prints the error and the server keeps running. That doesn't change the exit code, except under `bun test`, where it fails the test.
+If a handler on a `Thread` throws and the server has no `error()`, Bun prints the error and the server keeps running. That doesn't change the exit code, except under `bun test`, where it fails the test unless the `Thread` is inside a `Worker`.
 
 With `--hot`, `Bun.serve()` only reloads a server that the same thread started. Use `--watch` if each run starts new threads.
 
@@ -683,7 +683,9 @@ That still holds after the thread has ended. If one of its callbacks is needed t
 
 A thread closes its connections when it ends. A `node:net` socket or a download that is waiting for a slow reader doesn't keep its thread alive, and neither does a promise that another thread will settle. So if the reader waits for only such a promise, the thread ends and the read fails, with `ECONNRESET` or an `AbortError`. That happens even while the thread's own `async` function is awaiting the transfer. A `node:net` socket first hands out what has arrived. If nothing listens for the error then, as with `pipe()`, it's uncaught. A socket that a server accepted or that was made from a descriptor prints a warning instead, so that a client can't end the process.
 
-To avoid it, have the reader wait with `asyncJoin()`, `asyncWait()` or `Atomics.waitAsync()`, which keep the thread alive. Or keep a timer until the transfer is over:
+A `node:net` socket whose peer has finished sending doesn't keep its thread alive either. If the thread ends while a source that's piped into the socket is waiting for another thread, Bun sends what has been written and closes the connection normally, with a FIN. The peer gets `"end"` and can't tell that the rest is missing.
+
+To avoid both, have the reader or the source wait with `asyncJoin()`, `asyncWait()` or `Atomics.waitAsync()`, which keep the thread alive. Or keep a timer until the transfer is over:
 
 ```ts
 await new Thread(async () => {
@@ -852,6 +854,7 @@ While the main thread has fake timers, other threads see the fake `Date`. Their 
 - **Priority on Linux.** On a thread, `os.setPriority()` without a process ID changes the priority of its native thread. Unrelated threads that run there later get that priority, and so do their child processes. Set the priority on the main thread before you start any thread.
 - **Settings of a native thread.** `Bun.unsafe.gcAggressionLevel()` and `setRandomSeed()` from `bun:jsc` apply to the caller's native thread. Threads that share it or run there later share the level and the sequence of `Math.random()`, and other threads get neither.
 - **File descriptors.** Each thread that uses a socket, a pipe or a child process holds up to two more descriptors for its event loop, and one that waits in `Bun.spawnSync()` holds a few. Many at once can fail with `EMFILE`, so limit how many run together or raise `ulimit -n`. A pipe, a writer or a child process that outlives its thread keeps those two open. Each native thread also keeps up to two, and Bun keeps up to a sixteenth of the limit open for later threads.
+- **Unflushed writers.** A `Bun.file().writer()` with buffered data keeps the data and its file descriptor until its thread returns to the event loop. On a thread that only blocks, such as a worker of a pool, call `end()`.
 - **Many writers for one pipe.** On Linux, about 500 threads at once can have a writer open for the same pipe or socket, as with `Bun.stdout.writer()`. More can fail with `EINVAL`. A writer counts until it has ended or been garbage collected, even after its thread has ended. To print from that many threads, use `console.log()` or `process.stdout.write()`.
 - **Test isolation.** At the end of a file, `bun test --isolate` doesn't kill an unref'd child process of a thread that has already ended. Kill it before the thread ends. Work that such a thread left unfinished, like an `HTMLRewriter` transform, can be dropped or can reject during a later file and fail it. Await its result before the file ends. `--isolate=modules` doesn't end a file's threads: they keep running with their timers and callbacks, and an error that one throws fails a later file. Join them before the file ends.
 - **A full heap.** In a compiled executable all threads share one limit of 32 GB for objects, which `--aot-huge-heap` removes. Their uncollected garbage counts towards it. A thread that reaches the limit usually gets a `RangeError`. One call that creates many objects, such as `Array.from(map)`, can end the process instead.

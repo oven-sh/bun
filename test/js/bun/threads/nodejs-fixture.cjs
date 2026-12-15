@@ -916,6 +916,69 @@ const cases = {
     assert.deepStrictEqual([hadError, warnings], [true, ["ECONNRESET"]]);
   },
 
+  async "what an idle pipe has written arrives after its thread has ended"() {
+    const net = require("node:net");
+    const { once } = require("node:events");
+    const { PassThrough } = require("node:stream");
+    const server = net.createServer({ allowHalfOpen: true, pauseOnConnect: true });
+    const port = await listen(server);
+    const thread = new Thread(() => {
+      const source = new PassThrough();
+      source.pipe(net.connect(port, "127.0.0.1"));
+      source.write("answer");
+    });
+    const [peer] = await once(server, "connection");
+    const seen = [];
+    peer.on("error", error => seen.push(error.code)).end("request");
+    const closed = new Promise(resolve => peer.on("close", resolve));
+    await thread.asyncJoin();
+    // A reset would come in one of these turns, and drop what has not been read.
+    for (let turn = 0; turn < 3; turn++) await new Promise(setImmediate);
+    peer.on("data", chunk => seen.push(String(chunk))).resume();
+    await closed;
+    assert.deepStrictEqual(seen, ["answer"]);
+    server.close();
+  },
+
+  async "a pipe into a socket is cut short with its thread, unless that is kept alive"() {
+    const net = require("node:net");
+    const { once } = require("node:events");
+    const { Readable } = require("node:stream");
+    const received = {};
+    for (const keptBy of ["nothing", "timer", "waitAsync"]) {
+      const server = net.createServer({ allowHalfOpen: true }, peer => peer.end());
+      const port = await listen(server);
+      const more = Promise.withResolvers();
+      const state = { hasEnd: false, hasMore: false };
+      async function* source() {
+        yield "a";
+        await (keptBy === "waitAsync" ? Atomics.waitAsync(state, "hasMore", false).value : more.promise);
+        yield "b";
+      }
+      const thread = new Thread(() => {
+        const timer = keptBy === "timer" ? setInterval(() => {}, 1000) : undefined;
+        const socket = net.connect({ port, host: "127.0.0.1", allowHalfOpen: true }).resume();
+        socket.on("close", () => clearInterval(timer));
+        socket.on("end", () => (Atomics.store(state, "hasEnd", true), Atomics.notify(state, "hasEnd")));
+        Readable.from(source()).pipe(socket);
+      });
+      const [peer] = await once(server, "connection");
+      const chunks = peer.toArray();
+      if (keptBy !== "nothing") {
+        await Atomics.waitAsync(state, "hasEnd", false).value;
+        // Time for the thread to end, which it must not.
+        await Promise.race([thread.asyncJoin(), Bun.sleep(50)]);
+        Atomics.store(state, "hasMore", true);
+        Atomics.notify(state, "hasMore");
+        more.resolve();
+      }
+      received[keptBy] = (await chunks).join("");
+      await thread.asyncJoin();
+      server.close();
+    }
+    assert.deepStrictEqual(received, { nothing: "a", timer: "ab", waitAsync: "ab" });
+  },
+
   async "a socket whose handle is unref'd closes quietly with its thread"() {
     const net = require("node:net");
     const tls = require("node:tls");

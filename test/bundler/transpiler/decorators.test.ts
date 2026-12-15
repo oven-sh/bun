@@ -842,23 +842,40 @@ describe("members of a decorated class", () => {
     expect({ keys, count }).toEqual({ keys: ["k0", "k1", "k2", "k4", "k5"], count: 6 });
   });
 
-  test("the class name is the class that the decorators return, once they have run", () => {
+  test("the class name is the class as written", () => {
+    @replace
+    class A {
+      static #count = 1;
+      values = [A.name, A.#count];
+    }
+    expect(new A().values).toEqual(["A", 1]);
+  });
+
+  test("the text of the class names nothing outside of it", () => {
+    @dec
+    class A {
+      static self = () => A;
+    }
+    class B {
+      @dec static field = 1;
+    }
+    const [a, b] = new Function(`return [${A}, ${B}]`)();
+    expect([a.self(), b.name]).toEqual([a, "B"]);
+  });
+
+  test("in a decorated static field, the class name is the class that the decorators return", () => {
     const classes = [];
     for (let i = 0; i < 2; i++) {
       @replace
       class A {
-        static early = A.replaced;
-        static late = () => A;
-        field = A;
-        method() {
-          return A;
-        }
+        @dec static early = A.replaced;
+        @dec static late = () => A;
       }
       classes.push(A);
     }
     for (const A of classes) {
       expect([A.early, A.replaced]).toEqual([undefined, true]);
-      expect([A.late(), new A().field, new A().method()].map(Class => Class === A)).toEqual([true, true, true]);
+      expect(A.late()).toBe(A);
     }
   });
 

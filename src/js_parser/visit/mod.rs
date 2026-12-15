@@ -1000,7 +1000,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             form,
             name_from_context,
         );
-        let inner_class_name_ref = lowering.as_ref().and_then(|it| it.inner_class_name_ref);
+        let inner_class_name_ref = lowering.as_ref().and_then(|it| it.name_in_class_body());
 
         if let Some(name) = class.class_name {
             self.record_declared_symbol_in(name.ref_, form == Form::Expression);
@@ -1021,7 +1021,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // Use "const" for this symbol to match JavaScript run-time semantics. You
         // are not allowed to assign to this symbol (it throws a TypeError).
         //
-        // With class decorators the body reads the class through
+        // With standard class decorators the body reads the class through
         // `inner_class_name_ref`, which is set to what the decorators return.
         if let Some(name) = class.class_name {
             if let Some(inner_ref) = inner_class_name_ref {

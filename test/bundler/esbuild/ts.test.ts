@@ -948,7 +948,8 @@ describe("bundler", () => {
           const replace = Class => class extends Class { static replaced = true }
           @replace
           class Foo extends class {} {
-            [key] = [args, _, _Foo, Foo.replaced]
+            @(() => {}) static names = () => [_Foo, Foo.replaced];
+            [key] = [args, _, ...Foo.names()]
             #a = 1
             accessor a = 2
             constructor(public __super, _computedKey, _Foo2) {

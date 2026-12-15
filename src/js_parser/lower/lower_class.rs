@@ -109,8 +109,8 @@ pub(crate) struct LowerClassContext<'a, const TYPESCRIPT: bool> {
     /// Empty if a computed key names the class.
     name_to_keep: Option<&'a [u8]>,
     default_name: Ref,
-    /// What the name of a class with class decorators means inside the class.
-    pub(crate) inner_class_name_ref: Option<Ref>,
+    /// Stands for the name of a class with class decorators, and holds what they return.
+    inner_class_name_ref: Option<Ref>,
     super_ctor: Option<SuperCtor>,
     ctor: Option<StoreRef<E::Function>>,
     /// The names that the initializers which may move into the constructor read.
@@ -565,6 +565,20 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         }
     }
 
+    /// With experimental decorators, unlike in tsc, the name is the class as written: programs rely on `Foo.#x` and `Foo.name`.
+    pub(crate) fn name_in_class_body(&self) -> Option<Ref> {
+        (self.inner_class_name_ref).filter(|_| self.info.decorators == Decorators::Standard)
+    }
+
+    /// Returns what the name of the class meant until now.
+    fn rebind_class_name(&self, p: &mut P<'a, '_, TYPESCRIPT>, ref_: Ref) -> Option<Ref> {
+        let name = self.name_to_keep?;
+        let scope = (p.open_scopes_mut()).find(|it| it.kind == js_ast::scope::Kind::ClassName)?;
+        let old = *scope.members.get(name)?;
+        (scope.members).put(name, js_ast::scope::Member { ref_, ..old });
+        Some(old.ref_)
+    }
+
     pub(crate) fn visit_constructor(&mut self, p: &mut P<'a, '_, TYPESCRIPT>, ctor: &mut Expr) {
         p.super_ctor = self.super_ctor;
         p.visit_expr(ctor);
@@ -588,6 +602,16 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             && matches!(value.data, ExprData::EClass(class) if class.ts_decorators.is_empty())
         {
             p.name_to_keep = None;
+        }
+        // `@dec static f = () => Foo` means what the class decorators return.
+        if analysis.decorators == Decorators::Experimental
+            && analysis.side == ClassSide::Static
+            && let Some(decorated) = self.inner_class_name_ref
+            && let Some(written) = self.rebind_class_name(p, decorated)
+        {
+            p.visit_expr(value);
+            self.rebind_class_name(p, written);
+            return;
         }
         if self.ctor.is_none() || p.will_use_renamer() || !analysis.may_move_initializer_into_ctor()
         {
@@ -709,10 +733,12 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             self.process_properties(p, class, &elements);
         }
 
-        if elements.iter().any(|Element { analysis, .. }| {
+        if elements.iter().any(|Element { analysis, prop, .. }| {
             analysis.decorators == Decorators::Experimental
                 && analysis.side == ClassSide::Static
                 && !analysis.should_omit_field_initializer
+                && (self.info.may_have_static_setters
+                    || prop.initializer.is_some_and(|it| !it.can_be_moved()))
         }) {
             self.initialize_outer_name_early(p, class);
         }
@@ -1345,7 +1371,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         let args = [array(&values, loc), self.outer_class_name(p, class)];
         let mut value = Self::call_runtime(p, loc, b"__legacyDecorateClassTS", &args);
 
-        // Inside the class, its name is the class as written until the decorators replace it.
+        // It holds the class as written until the decorators replace it.
         if let Some(ref_) = self.inner_class_name_ref
             && p.ts_use_counts.get(ref_.inner_index() as usize) != Some(&0)
         {

@@ -95,11 +95,7 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
 
             for part in parts {
                 let part_stmts: &[Stmt] = part.stmts.slice();
-                if let Err(err) =
-                    convert_stmts_for_chunk_for_dev_server(c, stmts, part_stmts, arena, &mut ast)
-                {
-                    return PrintResult::Err(err.into());
-                }
+                convert_stmts_for_chunk_for_dev_server(c, stmts, part_stmts, arena, &mut ast);
             }
 
             let main_stmts_len =
@@ -283,7 +279,7 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
         {
             ns_part_stmts = rest;
         }
-        if let Err(err) = convert_stmts_for_chunk(
+        convert_stmts_for_chunk(
             c,
             source_index as u32,
             stmts,
@@ -292,9 +288,7 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
             temp_arena,
             flags.wrap,
             &ast,
-        ) {
-            return PrintResult::Err(err.into());
-        }
+        );
 
         match flags.wrap {
             WrapKind::Esm => {
@@ -308,8 +302,7 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                 let suffix = core::mem::take(&mut stmts.inside_wrapper_suffix);
                 stmts
                     .inside_wrapper_prefix
-                    .append_non_dependency_slice(suffix.as_slice())
-                    .expect("unreachable");
+                    .append_non_dependency_slice(suffix.as_slice());
                 stmts.inside_wrapper_suffix = suffix;
             }
         }
@@ -341,7 +334,7 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                 if let Some(call) =
                     call_of_wrapped_script(c, &ast.import_records[record_index as usize])
                 {
-                    bun_core::handle_oom(stmts.inside_wrapper_prefix.append_non_dependency(call));
+                    stmts.inside_wrapper_prefix.append_non_dependency(call);
                 }
             }
         }
@@ -403,7 +396,7 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                 for prop in new_properties.slice_mut() {
                     let name: &[u8] = match prop.key.as_ref().map(|key| &key.data) {
                         Some(ExprData::EString(s)) if prop.value.is_some() => {
-                            bun_core::handle_oom(s.flattened(temp_arena).string(temp_arena))
+                            s.flattened(temp_arena).string(temp_arena)
                         }
                         _ => continue,
                     };
@@ -451,7 +444,7 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
             part_stmts = &single_stmts_list[..];
         }
 
-        if let Err(err) = convert_stmts_for_chunk(
+        convert_stmts_for_chunk(
             c,
             source_index as u32,
             stmts,
@@ -460,9 +453,7 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
             temp_arena,
             flags.wrap,
             &ast,
-        ) {
-            return PrintResult::Err(err.into());
-        }
+        );
     }
 
     // Hoist all import statements before any normal statements. ES6 imports

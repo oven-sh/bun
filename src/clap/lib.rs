@@ -314,7 +314,7 @@ impl Diagnostic {
     /// in `.text.unlikely`, away from the cold-start working set.
     #[cold]
     #[inline(never)]
-    pub fn report<W>(&self, _stream: W, err: crate::Error) -> crate::Result<()> {
+    pub fn report<W>(&self, _stream: W, err: crate::Error) {
         let mut name_buf = [0u8; 1024];
         let name: &[u8] = if let Some(s) = self.short {
             name_buf[0] = b'-';
@@ -346,7 +346,6 @@ impl Diagnostic {
             }
         }
         bun_core::Output::flush();
-        Ok(())
     }
 }
 
@@ -561,7 +560,7 @@ where
 
 #[cold]
 #[inline(never)]
-pub(crate) fn simple_print_param(param: &Param<Help>) -> crate::Result<()> {
+pub(crate) fn simple_print_param(param: &Param<Help>) {
     bun_core::pretty!("\n");
     if let Some(s) = param.names.short {
         if param.takes_value != Values::None && param.names.long.is_none() {
@@ -587,7 +586,6 @@ pub(crate) fn simple_print_param(param: &Param<Help>) -> crate::Result<()> {
     } else {
         bun_core::pretty!("    ");
     }
-    Ok(())
 }
 
 /// Display width of a single param's flag column: `--long` plus the literal
@@ -640,7 +638,7 @@ pub fn simple_help(params: &[Param<Help>]) {
         let num_spaces_after = max_spacing - total_len;
         let spaces_after = vec![b' '; num_spaces_after];
 
-        simple_print_param(param).expect("unreachable");
+        simple_print_param(param);
         let desc = pretty_help_desc(param);
         bun_core::pretty!(
             "  {}  {}",
@@ -669,7 +667,7 @@ pub fn simple_help_bun_top_level(params: &[Param<Help>]) {
         if !(param.names.short.is_none() && param.names.long.is_none()) {
             let desc_text = get_help_simple(param);
             if !desc_text.is_empty() {
-                simple_print_param(param).expect("unreachable");
+                simple_print_param(param);
 
                 let total_len = param_display_width(param);
                 let num_spaces_after = MAX_SPACING - total_len;

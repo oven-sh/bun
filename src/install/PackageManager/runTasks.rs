@@ -830,7 +830,7 @@ pub(crate) fn run_tasks(
                     && !matches!(caller, Caller::ManifestCache))
                 .then(|| manifest.name().to_vec());
 
-                manager.manifests.insert(name_hash, manifest)?;
+                manager.manifests.insert(name_hash, manifest);
                 manager.look_ahead.arrived.push(task.id);
                 if let Some(entry) = manager.network_dedupe_map.get_mut(&task.id) {
                     entry.manifest = crate::network_task::ManifestOrigin::Registry;

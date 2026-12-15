@@ -475,7 +475,7 @@ impl<'h> Graph<'h> {
                 },
                 is_ignored,
             );
-            let Ok(Ok(mut walker)) = walker else {
+            let Ok(mut walker) = walker else {
                 continue;
             };
             let mut matches = bun_glob::walk::Iterator::new(&mut walker);

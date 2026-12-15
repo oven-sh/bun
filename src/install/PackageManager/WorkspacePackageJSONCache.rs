@@ -233,7 +233,7 @@ impl WorkspacePackageJSONCache {
             stale_contents: Vec::new(),
         };
 
-        bun_core::handle_oom(self.map.put(path, value));
+        self.map.put(path, value);
         GetResult::Entry(self.map.get_mut(path).unwrap())
     }
 }

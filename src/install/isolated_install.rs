@@ -184,15 +184,16 @@ impl<'a, 'b> Wait<'a, 'b> {
 }
 
 /// Grants `node_modules/.bun/node_modules/<dep_name>` to the first dependency that asks for it.
+#[must_use]
 fn claim_hidden_hoist(
     manager: &PackageManager,
     hidden_hoisted: &mut StringArrayHashMap<()>,
     dep_name: &[u8],
-) -> Result<bool, AllocError> {
-    Ok(manager.options.hoist
+) -> bool {
+    manager.options.hoist
         && (manager.options.hoist_pattern.as_ref())
             .is_none_or(|hoist_pattern| hoist_pattern.is_match(dep_name))
-        && hidden_hoisted.insert(dep_name, ()).is_none())
+        && hidden_hoisted.insert(dep_name, ()).is_none()
 }
 
 /// Every `(peer edge, package)` pair the isolated store wires, one per peer context of the owner.
@@ -539,7 +540,7 @@ fn build_store(
     let mut peer_name_idx: ArrayHashMap<PackageNameHash, ()> = ArrayHashMap::default();
     for dep in dependencies {
         if dep.behavior.is_peer() {
-            peer_name_idx.put(dep.name_hash, ())?;
+            peer_name_idx.put(dep.name_hash, ());
         }
     }
     let peer_name_count: u32 = u32::try_from(peer_name_idx.count()).expect("int cast");
@@ -883,7 +884,7 @@ fn build_store(
                             }
                             // A package is never its own peer.
                             if node_pkg_ids[curr_id.get() as usize] != peer.pkg_id {
-                                node_peers[curr_id.get() as usize].insert(peer, &peer_ctx)?;
+                                node_peers[curr_id.get() as usize].insert(peer, &peer_ctx);
                             }
                             curr_id = node_parent_ids[curr_id.get() as usize];
                         }
@@ -1155,7 +1156,7 @@ fn build_store(
                     pkg_id: resolved_pkg_id,
                     auto_installed,
                 };
-                node_peers[visited_parent_id.get() as usize].insert(peer, &peer_ctx)?;
+                node_peers[visited_parent_id.get() as usize].insert(peer, &peer_ctx);
             }
 
             if !visited_parent_node_ids.is_empty() {
@@ -1266,7 +1267,7 @@ fn build_store(
                                 manager,
                                 &mut hidden_hoisted,
                                 curr_dep.name.slice(string_buf),
-                            )?
+                            )
                         {
                             hidden_hoist_keys.push(item);
                         }
@@ -1283,7 +1284,7 @@ fn build_store(
                         || !dependencies[curr_dep_id as usize].behavior.is_workspace()
                     {
                         entry_dependencies[entry.entry_parent_id.get() as usize]
-                            .insert(item, &dependencies_ctx)?;
+                            .insert(item, &dependencies_ctx);
                     }
                     continue 'next_entry;
                 }
@@ -1337,7 +1338,7 @@ fn build_store(
             } else {
                 store::entry::Dependencies::init_capacity(
                     node_nodes[entry.node_id.get() as usize].len(),
-                )?
+                )
             };
 
         // never hoisted, so it must not claim the hoist slots for its name below
@@ -1351,7 +1352,7 @@ fn build_store(
                 manager,
                 &mut hidden_hoisted,
                 lockfile.str(&dependencies[new_entry_dep_id as usize].name),
-            )?;
+            );
 
         let new_entry_id: store::entry::Id =
             store::entry::Id::from(u32::try_from(store_entries.len()).expect("int cast"));
@@ -1376,19 +1377,19 @@ fn build_store(
                 dep_id: new_entry_dep_id,
             };
             let entry_dependencies = store_entries.items_dependencies_mut();
-            entry_dependencies[entry_parent_id as usize].insert(item, &dependencies_ctx)?;
+            entry_dependencies[entry_parent_id as usize].insert(item, &dependencies_ctx);
 
             let dep_name = new_entry_dep.name.slice(string_buf);
             if entry.entry_parent_id == store::entry::Id::ROOT {
                 // make sure direct dependencies are not replaced
-                public_hoisted.put(dep_name, ())?;
+                public_hoisted.put(dep_name, ());
             } else if !new_entry_nested_folder
                 && (manager.options.public_hoist_pattern.as_ref())
                     .is_some_and(|pattern| pattern.is_match(dep_name))
                 && public_hoisted.insert(dep_name, ()).is_none()
             {
                 // transitive dependencies (also direct dependencies of workspaces!)
-                entry_dependencies[0].insert(item, &dependencies_ctx)?;
+                entry_dependencies[0].insert(item, &dependencies_ctx);
             }
         }
 
@@ -1730,7 +1731,7 @@ pub(crate) fn install_isolated_packages(
                 ArrayHashMap::default();
             for (name, &name_hash) in pkg_names.iter().zip(pkgs.items_name_hash()) {
                 if name.slice(string_buf).starts_with(b"@types/") {
-                    types_pkg_name_hashes.put(name_hash, ())?;
+                    types_pkg_name_hashes.put(name_hash, ());
                 }
             }
 

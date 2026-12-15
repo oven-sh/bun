@@ -6372,6 +6372,18 @@ impl<'p, 's> Checker<'p, 's> {
         if let Some(resolved) = self.p.resolved_return_types.get(&self.task, &sig) {
             return resolved;
         }
+        // The type that a nested resolution has assigned stays, as in `resolve_return_type_of_fn_once`.
+        let ty = if self.signature_return_types_assigned_within.is_empty() {
+            ty
+        } else {
+            let assigned_within = match self.is_in_flight(Query::ReturnOfSignature(sig)) {
+                true => (self.signature_return_types_assigned_within)
+                    .get(&sig)
+                    .copied(),
+                false => self.signature_return_types_assigned_within.remove(&sig),
+            };
+            assigned_within.unwrap_or(ty)
+        };
         match left {
             Ok(stored) => {
                 self.p
@@ -6379,19 +6391,36 @@ impl<'p, 's> Checker<'p, 's> {
                     .insert(&self.task, sig, ty, stored);
             }
             Err(open) => {
-                // As `note_return_type_assigned_within` does.
-                if ty != TypeId::UNRESOLVED
-                    && self.is_in_flight(Query::ReturnOfSignature(sig))
-                    && self.stored_in_cycle().is_some()
-                {
-                    (self.signature_return_types_assigned_within)
-                        .entry(sig)
-                        .or_insert(ty);
+                let is_nested = self.is_in_flight(Query::ReturnOfSignature(sig));
+                let is_assigned = ty != TypeId::UNRESOLVED
+                    && (is_nested || self.is_clone_without_return_type(sig));
+                // `if sig.resolvedReturnType == nil`: also a type that was derived from a loop's temporary types.
+                let stored = (self.left_frame.map(|frame| frame.serial))
+                    .filter(|_| is_assigned)
+                    .and_then(|serial| self.stored_in_cycle_since(serial));
+                match stored {
+                    // As `note_return_type_assigned_within` does.
+                    Some(_) if is_nested => {
+                        (self.signature_return_types_assigned_within)
+                            .entry(sig)
+                            .or_insert(ty);
+                    }
+                    // Nothing but this entry has the return type of a clone, so its first answer stays.
+                    Some(stored) => {
+                        return (self.p.resolved_return_types).insert(&self.task, sig, ty, stored);
+                    }
+                    None => {}
                 }
                 self.cache_provisionally(Query::ReturnOfSignature(sig), u64::from(ty.0), open);
             }
         }
         ty
+    }
+
+    /// True for `cloneSignature(sig)` without `resolvedReturnType`, as `optional_call_signature` makes it.
+    fn is_clone_without_return_type(&self, sig: SigId) -> bool {
+        let unresolved = TypeId::UNRESOLVED;
+        matches!(*self.types().sig(sig), SigData::WithReturn { ret, .. } if ret == unresolved)
     }
 
     /// `getReturnTypeOfSignature` for the instantiation `sig` of the signature of `func` that

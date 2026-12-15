@@ -291,8 +291,141 @@ struct ContextCheck {
     assigned_parameter_count: usize,
     /// What `assignNonContextualParameterTypes` has assigned to a `this` parameter without an annotation.
     assigned_this: Option<TypeId>,
+    /// `signature.resolvedReturnType` as a request inside this check has assigned it, from queries in progress.
+    returned_within: Option<TypeId>,
     /// False for `CheckModeNormal`.
     has_check_mode: bool,
+}
+
+/// An entry of `Checker::context_checked_under`.
+#[derive(Copy, Clone)]
+struct KeptContextCheck {
+    /// The lowest tainted frame at the check, or the resolution of `keep_context_checks_for_enclosing_resolution`.
+    under: FrameId,
+    function: (FileId, FnId),
+    assigned: AssignedSignature,
+    /// See `ContextCheck::assigned_this`.
+    assigned_this: Option<TypeId>,
+    /// `Checker::call_around_function` of `function`.
+    call: crate::hir::Node,
+    after_pop: AfterPop,
+    /// A cycle cut the check short. What a resolution of `call` reports in a loop is then logged at once.
+    is_cut_short: bool,
+}
+
+/// What becomes of a `KeptContextCheck` when `under` is popped.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum AfterPop {
+    /// The next resolution of the call checks the function again.
+    CheckedAgain,
+    /// tsgo makes the check once: it's published, with the first look's return type if that one stays.
+    Published(Option<TypeId>),
+}
+
+/// `Checker::context_checked_under`, in the order of the checks. No function is twice.
+#[derive(Default)]
+struct KeptContextChecks {
+    checks: Vec<KeptContextCheck>,
+    /// Empty unless there are more than `ContextChecks::FEW` checks.
+    positions: FxHashMap<(FileId, FnId), usize>,
+    /// No check is under a frame above this one. While it's on the stack, the frame of every check is.
+    highest: Option<FrameId>,
+    /// By function, the types that `assignParameterType` took from an initializer, where `assigned` has no parameter.
+    parameter_types: Vec<((FileId, FnId), PatId, TypeId)>,
+}
+
+impl std::ops::Deref for KeptContextChecks {
+    type Target = [KeptContextCheck];
+
+    fn deref(&self) -> &[KeptContextCheck] {
+        &self.checks
+    }
+}
+
+impl KeptContextChecks {
+    fn find(&self, function: (FileId, FnId)) -> Option<KeptContextCheck> {
+        if self.positions.is_empty() {
+            let mut checks = self.checks.iter();
+            return checks.find(|it| it.function == function).copied();
+        }
+        self.positions.get(&function).map(|&at| self.checks[at])
+    }
+
+    fn push(&mut self, check: KeptContextCheck) {
+        debug_assert!(self.find(check.function).is_none());
+        if (self.highest).is_none_or(|highest| highest.at < check.under.at) {
+            self.highest = Some(check.under);
+        }
+        self.checks.push(check);
+        self.index();
+    }
+
+    fn set_under(&mut self, at: usize, under: FrameId) {
+        debug_assert!(under.at < self.checks[at].under.at);
+        self.checks[at].under = under;
+    }
+
+    fn check_again(&mut self, at: usize) {
+        self.checks[at].after_pop = AfterPop::CheckedAgain;
+    }
+
+    fn keep_parameter_types(
+        &mut self,
+        function: (FileId, FnId),
+        types: impl IntoIterator<Item = (PatId, TypeId)>,
+    ) {
+        let types = types.into_iter();
+        (self.parameter_types).extend(types.map(|(pat, ty)| (function, pat, ty)));
+    }
+
+    /// Removes and returns what `keep_parameter_types` kept for `function`.
+    fn take_parameter_types(
+        &mut self,
+        function: (FileId, FnId),
+    ) -> smallvec::SmallVec<[(PatId, TypeId); 2]> {
+        let mut taken = smallvec::SmallVec::new();
+        if !self.parameter_types.is_empty() {
+            self.parameter_types.retain(|&(of, pat, ty)| {
+                if of == function {
+                    taken.push((pat, ty));
+                }
+                of != function
+            });
+        }
+        taken
+    }
+
+    /// Removes the checks that `is_kept` is false for, and returns them in their order.
+    fn remove_unless(
+        &mut self,
+        is_kept: impl Fn(&KeptContextCheck) -> bool,
+    ) -> smallvec::SmallVec<[KeptContextCheck; 4]> {
+        let mut removed = smallvec::SmallVec::new();
+        self.checks.retain(|check| {
+            let is_kept = is_kept(check);
+            if !is_kept {
+                removed.push(*check);
+            }
+            is_kept
+        });
+        if !removed.is_empty() {
+            self.positions.clear();
+            self.index();
+        }
+        let frames = self.checks.iter().map(|it| it.under);
+        self.highest = frames.max_by_key(|under| under.at);
+        removed
+    }
+
+    /// `positions` has every check or none.
+    fn index(&mut self) {
+        if self.checks.len() > ContextChecks::FEW {
+            let known = self.positions.len();
+            let checks = self.checks.iter().enumerate().skip(known);
+            (self.positions).extend(checks.map(|(position, check)| (check.function, position)));
+        }
+        debug_assert!(self.positions.is_empty() || self.positions.len() == self.checks.len());
+    }
 }
 
 /// A stack in which no function is twice.
@@ -342,6 +475,7 @@ impl ContextChecks {
             assigned,
             assigned_parameter_count: 0,
             assigned_this: None,
+            returned_within: None,
             has_check_mode: false,
         });
         if position >= Self::FEW {
@@ -1250,7 +1384,7 @@ impl<'s> Program<'s> {
             lowest_taint: usize::MAX,
             taints_not_by_circular_returns: 0,
             returns_inferred: 0,
-            context_checked_under: Vec::new(),
+            context_checked_under: Default::default(),
             function_without_parameter_types: None,
             this_parameters_in_progress: Default::default(),
             this_parameters_without_context: Default::default(),
@@ -1604,6 +1738,9 @@ impl<'s> Program<'s> {
             literal_members_assigned_within: Default::default(),
             signature_return_types_assigned_within: Default::default(),
             errors_of_nested_resolutions: Vec::new(),
+            calls_with_arguments_in_flow_loop_check: Vec::new(),
+            calls_failed_unstored: Default::default(),
+            unstored_resolution_in_flow_loop_at: 0,
             restrictive_instantiations: Default::default(),
             unresolved_renamed_params: Default::default(),
             pinned_restrictive_instantiations: Default::default(),
@@ -2901,8 +3038,7 @@ pub struct Checker<'p, 's> {
     apparent_types_with_this_argument: FxHashMap<(TypeId, TypeId), TypeId>,
     /// What `apparent_contextual_type` makes of a union of many types, by the union and the outer mapper.
     apparent_contextual_unions: FxHashMap<(TypeId, MapperId), TypeId>,
-    /// The functions whose entry in `Program::context_checked` this checker wrote or tried to
-    /// write. See `is_context_checked`.
+    /// The functions whose entry in `Program::context_checked` counts here: this checker wrote, tried or used it.
     context_checked_here: crate::util::FxHashSet<(FileId, crate::hir::FnId)>,
     /// The parameters of instantiated signatures, by index, whose `links.resolvedType` is assigned.
     /// `sig_params` computes the types of all parameters at once. See
@@ -3569,13 +3705,8 @@ pub struct Checker<'p, 's> {
     /// The functions whose first check isn't published because a frame in progress is tainted, with the index and
     /// serial of the lowest such frame. tsgo sets `NodeCheckFlagsContextChecked` and assigns the parameter types no
     /// matter what's in progress. So until that frame is popped, the function counts as checked, with that signature.
-    context_checked_under: Vec<(
-        usize,
-        u64,
-        (FileId, crate::hir::FnId),
-        AssignedSignature,
-        Option<TypeId>,
-    )>,
+    /// `AfterPop` says what becomes of the check then.
+    context_checked_under: KeptContextChecks,
     /// The function whose body is checked before `assignContextualParameterTypes`. See
     /// `is_checked_before_failed_call`.
     function_without_parameter_types: Option<(FileId, crate::hir::FnId)>,
@@ -3628,6 +3759,12 @@ pub struct Checker<'p, 's> {
     frames_with_result: std::cell::RefCell<std::collections::BinaryHeap<(u32, u64)>>,
     /// What becomes an entry of `diagnostics_of_re_resolved_calls` when the outermost resolution returns.
     errors_of_nested_resolutions: Vec<(FileId, ExprId, Vec<Reported>)>,
+    /// The calls whose arguments `check_expression_in_flow_loop` is visiting: in tsgo a part of their resolution.
+    calls_with_arguments_in_flow_loop_check: Vec<(FileId, ExprId)>,
+    /// The calls whose last resolution here failed, where no stored signature says it. See `is_call_failed_unstored`.
+    calls_failed_unstored: crate::util::FxHashSet<(FileId, ExprId)>,
+    /// `work` where a resolution of a call last ended inside another resolution of that call while a loop was visible.
+    unstored_resolution_in_flow_loop_at: u64,
     /// During declaration emit: the indentation depth of the current line.
     declaration_indent: Option<usize>,
     /// `varianceTypeParameter`: its name.
@@ -5099,7 +5236,9 @@ impl<'p, 's> Checker<'p, 's> {
             has_flow_loops: !self.flow_loops.is_empty(),
             inference_context: last_entry(&self.inference_contexts, |it| (it.file, it.node)),
             context_check: last_entry(&self.context_checking.checks, |it| it.function),
-            context_checked_under: last_entry(&self.context_checked_under, |it| (it.1, it.2)),
+            context_checked_under: last_entry(&self.context_checked_under, |it| {
+                (it.under.serial, it.function)
+            }),
             quick_initializer: last_entry(&self.quick_initializers, |it| *it),
             barrier: self.innermost_barrier(),
         }
@@ -5131,7 +5270,7 @@ impl<'p, 's> Checker<'p, 's> {
             }
             Some(ContextInProgress::CheckedUnder(at)) => {
                 let it = &self.context_checked_under[at];
-                contexts.context_checked_under = Some((at, (it.1, it.2)));
+                contexts.context_checked_under = Some((at, (it.under.serial, it.function)));
                 return Some(contexts);
             }
             None => {}
@@ -5231,7 +5370,7 @@ impl<'p, 's> Checker<'p, 's> {
             && still_has(
                 &self.context_checked_under,
                 contexts.context_checked_under,
-                |it| (it.1, it.2),
+                |it| (it.under.serial, it.function),
             )
             && still_has(&self.quick_initializers, contexts.quick_initializer, |it| {
                 *it
@@ -5293,7 +5432,7 @@ impl<'p, 's> Checker<'p, 's> {
                 if function.1.is_some() {
                     check = check.or_else(|| self.context_checking.position(file, function.1));
                     let mut entries = self.context_checked_under.iter();
-                    under = under.or_else(|| entries.position(|it| it.2 == function));
+                    under = under.or_else(|| entries.position(|it| it.function == function));
                 }
                 check.is_some()
             });
@@ -7990,6 +8129,14 @@ impl<'p, 's> Checker<'p, 's> {
         // Every entry of `loop_values` is an entry of `eager` too.
         let above = |barriers: &[usize]| barriers.len() - barriers.partition_point(|&at| at < from);
         above(&self.eager) > above(&self.loop_values)
+    }
+
+    /// The type that `cache_provisionally` has for the parameter `pat` since `assignParameterType`. Nothing is marked.
+    fn provisional_type_of_assigned_parameter(&self, file: FileId, pat: PatId) -> Option<TypeId> {
+        let entry = self.provisional.get(&Query::Pat(file, pat))?;
+        let frame = self.frames.get(entry.depth as usize)?;
+        let is_assigned = frame.serial == entry.serial && entry.event_bits & 256 == 0;
+        is_assigned.then_some(TypeId(entry.raw as u32))
     }
 
     /// Returns the result that `cache_provisionally` stored for `q`, if it's still valid.

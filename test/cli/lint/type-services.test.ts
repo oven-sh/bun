@@ -212,3 +212,17 @@ test.concurrent(
 
 // It prints `Map<unknown, unknown>`.
 test.todo("a type that is inferred from a file with an error later in an import cycle, with --type-check");
+
+// No candidate accepts `pred({ v: b }, ..)`, so TypeScript never checks `y => y` without a contextual type: `y` is not `any`.
+test.concurrent("a callback of a call in a loop that no candidate accepts returns nothing unsafe", async () => {
+  const files = {
+    "tsconfig.json": JSON.stringify({ compilerOptions: { ...options, strict: true, noEmit: true } }),
+    "a.ts":
+      "interface A { k: 1 }\ninterface B { k: 2 }\ndeclare const c: boolean;\ndeclare const second: B;\n" +
+      "declare function pred<T, S extends T>(xs: T[], p: (v: T) => v is S): S[];\n" +
+      "export function f0() {\n  let b: A | B = second;\n  while (c) {\n    b = pred({ v: b }, y => y);\n  }\n}\n",
+  };
+  const { errors, exitCode } = await lint(files, [...rule("no-unsafe-return"), "--tsconfig", "tsconfig.json", "a.ts"]);
+  expect(errors).toEqual([]);
+  expect(exitCode).toBe(0);
+});

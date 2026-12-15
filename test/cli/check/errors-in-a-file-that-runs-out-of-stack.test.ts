@@ -96,6 +96,26 @@ test.skipIf(!isRead)("a ring of 7,000 generic functions in little address space 
   });
 });
 
+// A task that runs out of stack is discarded, and what it knew about the calls in the loops goes with it: the next
+// task resolves them itself, and checks the callbacks. With one thread, no larger stack fits in this address space on any
+// number of processors. A hardened allocator takes another amount of it, which nothing has measured.
+test.skipIf(!isRead || hasHardenedMalloc)(
+  "a ring of 280 functions with a callback in a loop in little address space",
+  async () => {
+    const size = 280;
+    const link = (i: number) =>
+      `export function f${i}() { let d = null; for (const x of [1, 2]) { d; const t = gen(d); d = [t]; d = gen(cb2(d, y => f${(i + 1) % size}())); } return d; }\n`;
+    const declarations = "declare function gen<T>(x: T): T;\ndeclare function cb2<T, U>(x: T, f: (x: T) => U): U;\n";
+    const text = declarations + Array.from({ length: size }, (_, i) => link(i)).join("");
+    const { counts, told, exitCode } = await check({ "main.ts": text }, 1_700_000, ["--threads=1"]);
+    expect({ counts, told, exitCode }).toEqual({
+      counts: { "main.ts": { TS7022: size, TS7023: size, TS7024: size } },
+      told: ["main.ts"],
+      exitCode: 1,
+    });
+  },
+);
+
 test.skipIf(!isRead)("a ring that doesn't fit takes no stack from the next file's", async () => {
   const size = 12_000;
   const { counts, told, exitCode } = await check({

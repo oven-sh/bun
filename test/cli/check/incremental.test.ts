@@ -681,6 +681,48 @@ export const shown: never = v.first;`,
     expect(after).toMatchObject({ output: full.output, checked: 1 });
   });
 
+  // `keepf` is resolved again while its own argument is read in the loop. That resolution ends without a stored signature,
+  // and what the checker stores from there on is only what the check of the file itself would store.
+  test("what other threads infer about a callback in a loop is what the file's own check infers", async () => {
+    using it = project({
+      "tsconfig.json": config({ strict: true }),
+      "lib.ts": `interface A { k: 1 }
+interface B { k: 2 }
+interface C { k: 3 }
+declare const c: boolean;
+declare const first: A;
+declare function keepf<T, F extends (x: T) => unknown>(x: T, f: F): F;
+declare function keepg<T, F extends (x: T) => unknown>(x: T, f: F): { x: T; f: F };
+export function f0() {
+  let d = null;
+  let e = null;
+  let a: A | B | C = first;
+  for (const x of [1, 2]) {
+    e = keepf({ v: a }, y => [1]);
+    while (c) {}
+    a = [e];
+    switch (a.k) {
+      case 1: {
+        [d] = [keepg({ v: e }, p => true)];
+      }
+    }
+  }
+  return d;
+}`,
+      ...Object.fromEntries(Array.from({ length: 8 }, (_, i) => [`fill${i}.ts`, `export const v${i} = ${i};`])),
+      "user.ts": `import { f0 } from "./lib";
+${Array.from({ length: 8 }, (_, i) => `import { v${i} } from "./fill${i}";`).join("\n")}
+${busy}
+export const shown: never = f0();
+export const all = [${Array.from({ length: 8 }, (_, i) => `v${i}`).join(", ")}];`,
+    });
+    await it.check("--threads=4");
+    it.edit({ "user.ts": ["= f0();", "= f0(); // edited"] });
+    const [after, full] = [await it.check("--threads=4"), await it.check("--threads=4", "--force")];
+    expect(full.output.stdout).toContain("(y: { v: A; }) => number[]");
+    expect(after).toMatchObject({ output: full.output, checked: 1 });
+  });
+
   // Creating a link takes a privilege on Windows.
   test.skipIf(isWindows)("a link in its place isn't written through", async () => {
     using it = project({ ...files, "precious.txt": "kept" });

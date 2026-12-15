@@ -1615,6 +1615,10 @@ impl<'s> Checker<'_, 's> {
     /// Returns true if the task continues, that is, if it isn't discarded.
     fn commit(&mut self, point: CommitPoint) -> bool {
         let p = self.p;
+        // No frame is left, so a check that's still kept and is final goes with this commit.
+        if !self.context_checked_under.is_empty() {
+            self.publish_context_checks_of_popped_frames();
+        }
         if let Some(view) = self.task.view() {
             p.commits.note_entries_found(view);
         }

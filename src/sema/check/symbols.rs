@@ -3531,6 +3531,7 @@ impl<'p, 's> Checker<'p, 's> {
                                     stored,
                                 );
                             }
+                            self.forget_unstored_failure(file, e);
                             self.cache_call(file, e, signature, stored);
                         }
                     }
@@ -5497,6 +5498,12 @@ impl<'p, 's> Checker<'p, 's> {
             if let Some((known, _)) = self.p.fn_return_types.get(&self.task, &(file, func)) {
                 return known;
             }
+            // `signature.resolvedReturnType` of a check that isn't published yet.
+            if let Some(kept) = self.kept_context_check(file, func)
+                && let AfterPop::Published(Some(first_look)) = kept.after_pop
+            {
+                return first_look;
+            }
         }
         if let Some(raw) = self.provisional(Query::Return(file, func)) {
             return TypeId(raw as u32);
@@ -5601,16 +5608,29 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// Call when a resolution of the return type of `func` ends that depends on queries in progress. If another one encloses it,
-    /// the type that it has assigned is the one that stays.
+    /// or the first look of the function's contextual check, the type that it has assigned is the one that stays.
     #[cold]
     #[inline(never)]
     fn note_return_type_assigned_within(&mut self, file: FileId, func: FnId, ty: TypeId) {
+        // `if signature.resolvedReturnType == nil`, whatever that request read: no limit or barrier undoes it.
+        if ty != TypeId::UNRESOLVED
+            && let Some(checking) = self.context_checking.position(file, func)
+        {
+            (self.context_checking.checks[checking].returned_within).get_or_insert(ty);
+        }
+        let serial = self.left_frame.map(|frame| frame.serial);
+        let is_expression = matches!(self.bound(file).fns[func.idx()].owner, FnOwner::Expr(_));
         if ty != TypeId::UNRESOLVED
             && self.is_in_flight(Query::Return(file, func))
             && !self
                 .return_types_assigned_within
                 .contains_key(&(file, func))
-            && let Some(stored) = self.stored_in_cycle()
+            && let Some(stored) = match is_expression {
+                // The first look of a function expression is the one to assign a type from a loop's temporary types.
+                true => self.stored_in_cycle(),
+                // `if sig.resolvedReturnType == nil`: also a type that was derived from a loop's temporary types.
+                false => serial.and_then(|serial| self.stored_in_cycle_since(serial)),
+            }
         {
             (self.return_types_assigned_within).insert((file, func), ty);
             self.keep_types_of_literal_members(ty, stored);

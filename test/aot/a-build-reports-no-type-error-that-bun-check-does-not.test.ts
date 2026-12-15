@@ -222,6 +222,29 @@ main();
     },
     errors: ["TS2322"],
   },
+  // `Rep<60>` is refused for its depth, so the build checks the file twice. The second check reports the mistake.
+  "a mistake of the program in a callback of a loop, beside a type that is too deep": {
+    files: {
+      "main.ts": `type Rep<N extends number, A extends 0[] = []> = A["length"] extends N ? [] : [0, ...Rep<N, [...A, 0]>];
+declare const n: number;
+declare function cb3<T, U>(x: unknown, f: (x: T) => U): U;
+declare function cbr<T>(x: T, f: (x: T, q: Rep<60>) => T): T;
+export function f0() { let e = null; for (let i = 0; i < n; i++) { e = cbr(e, (y, q) => []); e = cb3(e, y => [null]); } return e; }
+`,
+    },
+    errors: ["TS2322"],
+  },
+  // The second check resolves both calls again. The first check of `(y, q) => undefined` ended at the refused type, so it is made again.
+  "two calls in a loop that their arguments don't fit, beside a type that is too deep": {
+    files: {
+      "main.ts": `type Rep<N extends number, A extends 0[] = []> = A["length"] extends N ? [] : [0, ...Rep<N, [...A, 0]>];
+declare function cb5<T, U>(f: (x: T) => U, x: T): U;
+declare function cbt<T, U>(f: (x: T, q: Rep<60>) => U, x: T): U;
+export function f0() { let e = undefined; for (const x of [1, 2]) { e; e = cbt((y, q) => undefined, e); e = cb5(y => [1], e); } return e; }
+`,
+    },
+    errors: ["TS5114", "TS2345", "TS2345"],
+  },
   "a mistake of the program behind a callback whose parameter has no written type": {
     files: { "main.ts": `export {};\nconst labels: string[] = [1, 2].map(n => n * 2);\nconsole.log(labels);\n` },
     errors: ["TS2322"],

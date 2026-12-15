@@ -959,6 +959,116 @@ differential.each(loopShapes)("matches tsc for a variable in a loop that's assig
   expect(onlyBunReports).toEqual([]);
 });
 
+// A loop resolves a call again from each type that a name without an annotation has on the way. A callback of the call
+// keeps what its first contextual check assigned, and the arguments of a call that no candidate accepted are checked
+// once the call is.
+const callbackLoopDeclarations = [
+  "interface A { k: 1; next(): B } interface B { k: 2; next(): C } interface C { k: 3; next(): A }",
+  "interface L { v: number; go(): L; pick(x: string): number; pick(x: number): string; pick(x: unknown): L }",
+  "declare const n: number; declare const c: boolean; declare const first: A; declare const second: B; declare const l: L; declare const anyf: any;",
+  "declare function gen<T>(x: T): T; declare function g3<T>(xs: T[]): T; declare function both<T, V>(a: T, b: V): T | V;",
+  "declare function cb<T>(f: (x: T) => T, x: T): T; declare function cbk<T>(x: T, f: (x: T) => T): T; declare function cb2<T, U>(x: T, f: (x: T) => U): U; declare function pipe<T, R>(v: T, f: (v: T) => R): R;",
+  "declare function pred<T, S extends T>(xs: T[], p: (v: T) => v is S): S[]; declare function pred2<T, S extends T>(xs: T[], p: (v: T) => v is S, q: (v: T) => void): S[];",
+  "declare function lit<T>(x: T, f: (v: T) => 'keep' | 'drop'): T; declare class Box<T> { constructor(v: T); v: T; map<U>(f: (v: T) => U): Box<U> }",
+  "declare function plain(x: unknown, f: (v: number) => 'keep' | 'drop'): null; declare function word(f: 'drop', x: unknown): null;",
+  "declare class Cell<V> { constructor(v: V); own<T extends () => any>(x: T): T; pair<T>(a: () => T, b: () => T): T; need(f: () => number): number; opt<T>(f: (a: T, b?: number) => void, x: T): T }",
+];
+// `d` is made from `t`, which is made from `d`. `W`: one of `calls`, alone or inside another call.
+const inLoopsAroundCycles = (calls: string[]) =>
+  [
+    ...product(
+      ["let b = 0; let d = null;", "let b = true; let d = [];", "let b = true; let d = null;"],
+      ["for (const x of [1, 2])", "while (c)", "for (const k in l)"],
+      [
+        "d; const t = gen(d); d = [t]; d = W;",
+        "d; const t = d; d = [t, t]; d = W;",
+        "if (c) { d; } d = W; let t = both(d, b); d = { v: t };",
+        "var t = [d]; d = t; d = W;",
+      ],
+      ["C", "gen(C)", "g3([C])", "both(C, d)", "both(d, C)", "[C]", "gen({ v: C })", "new Box(C)"],
+      calls,
+    ),
+  ].map(([start, head, step, wrapper, call], index) => {
+    const assigned = wrapper.replace("C", () => call);
+    return `export function f${index}() { ${start} ${head} { ${step.replace("W", () => assigned)} } return b; }`;
+  });
+const callbacksInLoops = inLoopsAroundCycles([
+  "cb(y => b, d)",
+  "cb(y => y, d)",
+  "cb(function (y) { return b; }, d)",
+  "cbk(d, y => b)",
+  "cb2(d, y => [y])",
+  "pipe(d, y => b)",
+  "pred([d], y => b)",
+  "pred([d], y => { return b; })",
+  "pred([d], function (y) { return b; })",
+  "lit(d, y => 'keep')",
+  "new Box(d).map(y => b)",
+  "plain(d, y => 'keep')",
+]);
+// A callback that gets no parameter type from its contextual signature, and one with a default that the signature has no
+// parameter for. The first keeps no check of its own, and the second keeps the type that its default gave the parameter.
+const callbacksWithOwnParameterTypes = inLoopsAroundCycles([
+  "new Cell(d).own((x = 1) => { const s: string = x; return 0; })",
+  "new Cell(d).own((x = 1) => x)",
+  "new Cell(d).pair(() => 1, () => 's')",
+  "new Cell(d).pair(() => 1, () => 2)",
+  "new Cell(d).need(() => 's')",
+  "new Cell(d).opt((a, k = 1) => { const s: string = k; }, d)",
+  "new Box(d).map((y: unknown) => b)",
+  "new Box(d).map(() => b)",
+  "new Box(d).map((y, z = 1) => { const s: string = z; return b; })",
+]);
+// `@`: a call that no candidate may accept, in a branch in a loop in a loop. `t1` closes a cycle.
+const failingCallsInLoops = [
+  ...product(
+    [
+      "let a: L | string | number | L[] = l; let b: A | B = second; let d: string | number = 1;",
+      "let a: A | B | C = first; let b: A | B = second; let d: string | number = 1;",
+      "let a: L | string | number | L[] = l; let b: A | B = second; let d = null;",
+      "let a: A | B | C = first; let b: A | B | C = first; let d = null;",
+    ],
+    [
+      "for (let i = 0; i < n; i++) { while (i) { I } [a] = [b.next()]; }",
+      "while (c) { I [a] = [b.next()]; }",
+      "for (const x of [1, 2]) { for (const k in l) { I } a = b.next(); }",
+    ],
+    ["switch (a.k) { case 1: { @ } }", "if (c) { @ }", "{ @ }", "switch (b.k) { case 2: { @ } }"],
+    [
+      "const t1 = b.next(); d = anyf(t1);",
+      "const t1 = gen(b); d = anyf(t1);",
+      "const t1 = b.next(); b = anyf(t1);",
+      "const t1 = both(b, d); d = t1;",
+    ],
+    [
+      "pred({ v: d }, p => true)",
+      "pred([d], p => true)",
+      "pred(d, p => p)",
+      "pred2({ v: d }, p => true, q => {})",
+      "cb(p => true, { v: d })",
+      "pipe({ v: d }, p => true)",
+      "gen(pred({ v: d }, p => true))",
+      "new Box({ v: d }).map(p => true)",
+      "plain(d, p => 1)",
+      "word(1, d)",
+    ],
+  ),
+].map(([start, loop, guard, use, call], index) => {
+  const inner = `d = d.toString(); ${guard.replace("@", () => `b = ${call};`)} ${use}`;
+  return `export function f${index}() { ${start} ${loop.replace("I", () => inner)} return d; }`;
+});
+
+differential("matches tsc for a callback of a call in a loop around a name that's made from itself", async () =>
+  expect(await casesThatDiffer({}, callbackLoopDeclarations, callbacksInLoops)).toEqual([]),
+);
+differential(
+  "matches tsc for a callback with parameter types of its own in a loop around a name that's made from itself",
+  async () => expect(await casesThatDiffer({}, callbackLoopDeclarations, callbacksWithOwnParameterTypes)).toEqual([]),
+);
+differential("matches tsc for a call with a callback that no candidate accepts in a branch of a loop", async () =>
+  expect(await casesThatDiffer({}, callbackLoopDeclarations, failingCallsInLoops)).toEqual([]),
+);
+
 // A walk that gets 2,000 levels deep fails with TS2563. A statement in a loop can be on the stack one more time for
 // each enclosing loop. A debug build can run out of stack before it hits the limit.
 test.concurrent.skipIf(!tsc || isDebug || isASAN)(

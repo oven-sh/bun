@@ -1207,15 +1207,18 @@ impl Checker<'_, '_> {
         }
     }
 
-    /// Logs the errors of `reportErrorsFromWidening` that the innermost query has reported. They're reported only while the call
-    /// around a function is being inferred, and a cycle may resolve that call for good.
+    /// Logs the errors of the innermost query that only the first look at the return type of a function reports.
     #[cold]
-    pub(super) fn log_widening_errors(&mut self) {
+    pub(super) fn log_errors_of_first_look_only(&mut self) {
         let Some(frame) = self.frames.last() else {
             return;
         };
         for diagnostic in self.reported.split_off(frame.reported_from as usize) {
-            if matches!(diagnostic.code, 7010 | 7011 | 7018 | 7025 | 7055) {
+            // `reportErrorsFromWidening` reports while the call around the function is inferred: a cycle may end that.
+            let is_of_widening = matches!(diagnostic.code, 7010 | 7011 | 7018 | 7025 | 7055);
+            // `checkAwaitedType` reports once: the next computation finds the awaited type of the union.
+            let is_of_awaited_type = matches!(diagnostic.code, 1058 | 1062 | 1320 | 1321 | 1322);
+            if is_of_widening || is_of_awaited_type {
                 self.log_diagnostic(None, diagnostic);
             } else {
                 self.reported.push(diagnostic);
@@ -1266,7 +1269,7 @@ impl Checker<'_, '_> {
 
     /// `owner` is the query whose entry the diagnostic belongs to, or `None` if it belongs to the
     /// task.
-    fn log_diagnostic(&mut self, owner: Option<Query>, diagnostic: Reported) {
+    pub(super) fn log_diagnostic(&mut self, owner: Option<Query>, diagnostic: Reported) {
         // A query that runs after a file's `checkSourceFile` reports nothing in that file, because its diagnostics have
         // already been collected. A baseline writer can still be the first to evaluate another file's entry, and then
         // this task owns what that evaluation reports.

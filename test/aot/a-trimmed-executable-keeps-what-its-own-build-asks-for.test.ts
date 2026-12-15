@@ -1,7 +1,7 @@
 import { expect } from "bun:test";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isWindows } from "harness";
 import { join } from "node:path";
-import { canTrim } from "../bundler/compile-trim-features";
+import { canTrim, tempDirForAotBuilds } from "../bundler/compile-trim-features";
 import { spawned, unsupported } from "./harness/commands";
 import { test } from "./harness/default-timeout";
 
@@ -21,7 +21,7 @@ const cases: Record<string, { options: string; writes?: true }> = {
 test.concurrent.skipIf(!canTrim || !!unsupported).each(Object.entries(cases))(
   "a trimmed executable keeps what its Bun.build asks for: %s",
   async (_, { options, writes }) => {
-    using dir = tempDir("aot-trimmed-executable-builds", { "main.ts": build(options), "hello.ts": hello });
+    using dir = tempDirForAotBuilds("aot-trimmed-executable-builds", { "main.ts": build(options), "hello.ts": hello });
     const folder = String(dir);
     const program = join(folder, isWindows ? "program.exe" : "program");
     const command = [bunExe(), "build", "--compile", "--aot", "--trim", "main.ts", "--outfile", program];

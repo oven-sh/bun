@@ -332,6 +332,28 @@ describe("types", () => {
     ["are not there without a use", `export let thread: Thread; Atomics.add({ n: 0 }, "n", 1);`, ["TS2304", "TS2769"]],
   ])("%s", async (_, main, expected) => expect(await typeErrorsOf({ "main.ts": main })).toEqual(expected));
 
+  const dom = `/// <reference lib="dom" />\n`;
+  const webLock = `export const lock: Lock = { name: "a", mode: "exclusive" };`;
+  const helpers = {
+    ...pool,
+    "node_modules/probe/index.js": `globalThis.found = typeof Thread;`,
+    "thread.js": `globalThis.Thread = class { title = "a" }; export const thread = new Thread();`,
+    "condition.js": `globalThis.Condition = class { title = "a" }; export const condition = new Condition();`,
+  };
+
+  test.concurrent.each([
+    `import { thread } from "./thread.js"; console.log(thread.title);`,
+    `import "./thread.js";\n// @ts-expect-error\nconst thread = new Thread();\nconsole.log(thread.title);`,
+    `import "probe"; import { condition } from "./condition.js"; console.log(condition.title);`,
+    `import "pool"; import { condition } from "./condition.js"; console.log(condition.title);`,
+    `${dom}import "probe"; ${webLock}`,
+    `${dom}import "pool"; ${webLock}`,
+    `${dom}console.log(typeof Thread); ${webLock}`,
+    `import "./thread.js"; console.log(new Thread(() => 1).join());`,
+  ])("stay out of a program that starts no thread: %j", async main => {
+    expect(await typeErrorsOf({ "main.ts": main, ...helpers })).toEqual([]);
+  });
+
   test.concurrent.each(["main.ts", "main.js"])("come with the flag in %s", async name => {
     const files = { [name]: `// @ts-check\nexport const local = new ThreadLocal();` };
     expect(await typeErrorsOf(files, ["--compile-exec-argv=--useJSThreads"])).toEqual([]);

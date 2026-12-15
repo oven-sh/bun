@@ -25,28 +25,35 @@ const GLOBALS: [BuiltinId; 6] = [
 #[derive(Copy, Clone, Default, PartialEq, Eq, Debug)]
 pub struct ThreadGlobals {
     used: bool,
-    stored: bool,
-    stores_other_class: bool,
+    /// A bit for each of `GLOBALS`. The lowest is for `Thread`.
+    stored: u8,
 }
 
 impl ThreadGlobals {
     /// A program that stores a global of that name means its own.
     pub fn need_threads(self) -> bool {
-        self.used && !self.stored
+        self.used && !self.is_stored()
     }
 
     pub fn is_stored(self) -> bool {
-        self.stored
+        self.stored & 1 != 0
     }
 
-    pub fn stores_other_class(self) -> bool {
-        self.stores_other_class
+    #[inline(never)]
+    #[optimize(size)]
+    pub fn stored_names(self) -> Vec<&'static [u8]> {
+        let mut names = Vec::new();
+        for (position, &class) in GLOBALS.iter().enumerate() {
+            if self.stored & (1 << position) != 0 {
+                names.push(table::text_of_name(table::entry(class).name));
+            }
+        }
+        names
     }
 
     pub fn add(&mut self, other: ThreadGlobals) {
         self.used |= other.used;
         self.stored |= other.stored;
-        self.stores_other_class |= other.stores_other_class;
     }
 }
 
@@ -81,20 +88,22 @@ impl Resolver<'_, '_> {
             }
             self.output.mentions_that_observe_threads.push(Some(expr));
             if GLOBALS[position] != BuiltinId::Thread {
-                self.output.thread_globals.stores_other_class |=
-                    GLOBALS[position] != BuiltinId::Atomics && self.may_be_created_by_store(expr);
+                if GLOBALS[position] != BuiltinId::Atomics && self.may_be_created_by_store(expr) {
+                    self.output.thread_globals.stored |= 1 << position;
+                }
                 continue;
             }
             if self.may_be_created_by_store(expr) {
                 let is_plain = bound.is_write_only_access(hir, self.outermost_assertion_of(expr));
                 self.output.thread_globals.stored |=
-                    is_plain || !self.is_assigned_global(expr, name);
+                    u8::from(is_plain || !self.is_assigned_global(expr, name));
             } else if !matches!(self.classify_use(expr), MentionUse::Inspected) {
                 self.note_use_of_thread(NodeData::Expr(expr));
             }
         }
         if let [Some(thread), ..] = atoms {
-            self.output.thread_globals.stored |= self.may_define_global_indirectly(thread);
+            self.output.thread_globals.stored |=
+                u8::from(self.may_define_global_indirectly(thread));
         }
     }
 

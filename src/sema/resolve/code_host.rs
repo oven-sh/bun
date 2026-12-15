@@ -18,6 +18,11 @@ use std::borrow::Cow;
 
 pub type HostPayload = Box<dyn Any + Send + Sync>;
 
+pub struct ThreadFacts {
+    /// Which of `Thread` and the classes that go with it the program may replace with its own.
+    pub stored_names: Vec<&'static [u8]>,
+}
+
 pub trait CodeHost: Host {
     fn parse_runtime_package_json(&self, arena: &Arena, text: &[u8]) -> Option<Json> {
         self.parse_package_json(arena, text)
@@ -148,8 +153,9 @@ pub trait CodeHost: Host {
         Vec::new()
     }
 
-    fn provides_thread_classes(&self, _files: &Files<'_>) -> bool {
-        false
+    /// `None` if the program has no threads.
+    fn thread_facts(&self, _files: &Files<'_>) -> Option<ThreadFacts> {
+        None
     }
 
     fn declarations_in_place_of_bun_types(&self) -> Option<Vec<u8>> {

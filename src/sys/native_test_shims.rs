@@ -68,3 +68,13 @@ unsafe extern "C" fn highway_last_index_of_slash(path: *const u8, len: usize) ->
     // SAFETY: `bun_highway` passes a slice.
     unsafe { highway_last_index_of_char(path, len, b'/') }
 }
+
+unsafe extern "C" {
+    fn probe_of_the_cargo_test_annotations_on_linux() -> usize;
+}
+
+#[test]
+fn probe_of_the_cargo_test_annotations_does_not_link() {
+    // SAFETY: the symbol has no definition. The probe is of the error of the linker.
+    assert_eq!(unsafe { probe_of_the_cargo_test_annotations_on_linux() }, 0);
+}

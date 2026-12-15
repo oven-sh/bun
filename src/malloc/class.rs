@@ -184,6 +184,11 @@ mod tests {
     use super::*;
 
     #[test]
+    fn probe_of_the_cargo_test_annotations() {
+        panic!("the probe fails on purpose: `backticks`, <angle brackets> & an ampersand");
+    }
+
+    #[test]
     fn division_is_exact_for_every_offset() {
         for slab in SLABS {
             for offset in 0..SLICE {

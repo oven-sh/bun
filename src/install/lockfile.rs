@@ -3094,6 +3094,7 @@ impl FormatVersion {
 // ────────────────────────────────────────────────────────────────────────────
 
 struct EqlSorter<'a> {
+    pub tree_ranks: Vec<u32>,
     pub string_buf: &'a [u8],
     pub pkg_names: &'a [SemverString],
     pub pkg_resolutions: &'a [Resolution],
@@ -3101,14 +3102,31 @@ struct EqlSorter<'a> {
 
 /// Basically placement id
 #[derive(Clone, Copy)]
-pub(crate) struct PathToId<'a> {
+pub(crate) struct PathToId {
     pub pkg_id: PackageID,
-    pub tree_path: &'a [u8],
+    pub tree_index: u32,
+}
+
+/// Numbers that are in the order of `paths`, and equal for equal paths.
+fn rank_paths(paths: &[Box<[u8]>]) -> Vec<u32> {
+    let mut sorted = index_sort::identity(paths.len());
+    index_sort::sort_indices_unstable(&mut sorted, &mut |a, b| {
+        strings::order(&paths[a as usize], &paths[b as usize])
+    });
+    let mut ranks = vec![0; paths.len()];
+    let equal_paths =
+        sorted.chunk_by(|&a, &b| strings::eql(&paths[a as usize], &paths[b as usize]));
+    for (rank, indices) in (0..).zip(equal_paths) {
+        for &index in indices {
+            ranks[index as usize] = rank;
+        }
+    }
+    ranks
 }
 
 impl<'a> EqlSorter<'a> {
     fn order(&self, l: PathToId, r: PathToId) -> Ordering {
-        strings::order(l.tree_path, r.tree_path)
+        (self.tree_ranks[l.tree_index as usize].cmp(&self.tree_ranks[r.tree_index as usize]))
             .then_with(|| {
                 let l_name = self.pkg_names[l.pkg_id as usize];
                 let r_name = self.pkg_names[r.pkg_id as usize];
@@ -3147,18 +3165,17 @@ impl Lockfile {
         let mut path_buf = Path::new();
         let mut depth_buf: tree::DepthBuf = tree::depth_buf_uninit();
 
-        let mut tree_paths: Vec<Option<Box<[u8]>>> =
-            vec![None; l.buffers.trees.len() + r.buffers.trees.len()];
-        let (l_slots, r_slots) = tree_paths.split_at_mut(l.buffers.trees.len());
+        let mut l_paths: Vec<Box<[u8]>> = Vec::with_capacity(l.buffers.trees.len());
+        let mut r_paths: Vec<Box<[u8]>> = Vec::with_capacity(r.buffers.trees.len());
 
         let mut side_starts = [0usize; 2];
         let sides = [
-            (l, usize::MAX, l_slots),
-            (r, r_loaded_package_count, r_slots),
+            (l, usize::MAX, &mut l_paths),
+            (r, r_loaded_package_count, &mut r_paths),
         ];
-        for (i, (side, loaded_package_count, slots)) in sides.into_iter().enumerate() {
+        for (i, (side, loaded_package_count, paths)) in sides.into_iter().enumerate() {
             side_starts[i] = sort_buf.len();
-            for (node, slot) in side.buffers.trees.iter().zip(slots) {
+            for (tree_index, node) in (0..).zip(&side.buffers.trees) {
                 const STYLE: tree::IteratorPathStyle = tree::IteratorPathStyle::PkgPath;
                 let (rel_path, _) = tree::relative_path_and_depth::<STYLE>(
                     side.buffers.trees.as_slice(),
@@ -3169,7 +3186,7 @@ impl Lockfile {
                     &mut path_buf,
                     &mut depth_buf,
                 );
-                let tree_path: &[u8] = slot.insert(rel_path.as_bytes().into());
+                paths.push(rel_path.as_bytes().into());
                 for &dep_id in (node.dependencies).get(side.buffers.hoisted_dependencies.as_slice())
                 {
                     if dep_id == invalid_dependency_id {
@@ -3182,7 +3199,7 @@ impl Lockfile {
                     if pkg_id as usize >= loaded_package_count {
                         return Ok(false);
                     }
-                    sort_buf.push(PathToId { pkg_id, tree_path });
+                    sort_buf.push(PathToId { pkg_id, tree_index });
                 }
             }
         }
@@ -3207,6 +3224,7 @@ impl Lockfile {
 
         {
             let sorter = EqlSorter {
+                tree_ranks: rank_paths(&l_paths),
                 pkg_names: l_pkg_names,
                 string_buf: l_string_buf,
                 pkg_resolutions: l_pkg_resolutions,
@@ -3216,6 +3234,7 @@ impl Lockfile {
 
         {
             let sorter = EqlSorter {
+                tree_ranks: rank_paths(&r_paths),
                 pkg_names: r_pkg_names,
                 string_buf: r_string_buf,
                 pkg_resolutions: r_pkg_resolutions,

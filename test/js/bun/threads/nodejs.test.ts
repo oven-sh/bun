@@ -300,4 +300,38 @@ describe("bun compile", () => {
   afterAll(() => dir[Symbol.dispose]());
 
   testCases(() => [executable]);
+
+  /** For the paths that a module only takes where the compiler knows the members of its classes. */
+  async function compileAndRun(source: string) {
+    using dir = tempDir("threads-nodejs", { "main.mjs": source });
+    const outfile = join(String(dir), isWindows ? "main.exe" : "main");
+    expect(await run([bunExe(), "compile", join(String(dir), "main.mjs"), "--outfile", outfile])).toMatchObject({
+      exitCode: 0,
+    });
+    return await run([outfile]);
+  }
+
+  test("a `for await` that has moved to another thread is refused by its Readable", async () => {
+    const source = `
+      import { createReadStream } from "node:fs";
+      import { Readable } from "node:stream";
+      const rows = new Readable({ objectMode: true, read() {} });
+      for (const row of [1, 2, null]) rows.push(row);
+      async function consume(stream) {
+        let count = 0;
+        try {
+          for await (const _ of stream) {
+            if (++count === 1) await new Promise(resolve => setImmediate(() => new Thread(resolve)));
+          }
+        } catch (error) {
+          return count + " " + error.name;
+        }
+      }
+      const streams = [rows, createReadStream(process.execPath, { highWaterMark: 1, end: 9 })];
+      Promise.all(streams.map(consume)).then(results => console.log(results.join()));`;
+    expect(await compileAndRun(source)).toEqual({
+      ...silent,
+      stdout: "1 ConcurrentAccessError,1 ConcurrentAccessError\n",
+    });
+  }, 240_000);
 });

@@ -15,7 +15,7 @@ pub type Version = VersionType<u64>;
 // from its integer parameter. Only u32 and u64 are instantiated.
 // ──────────────────────────────────────────────────────────────────────────
 
-pub trait VersionInt: Copy + Default + Eq + Ord + fmt::Display + 'static {
+pub trait VersionInt: Copy + Default + Eq + Ord + fmt::Display + TryFrom<u64> + 'static {
     const ZERO: Self;
     const MAX: Self;
     /// Explicit zeroed
@@ -718,7 +718,10 @@ impl<T: VersionInt> VersionType<T> {
         // Callers slice `input` from the first digit to the first non-digit,
         // so every byte is already `b'0'..=b'9'` and the slice is non-empty.
         debug_assert!(!input.is_empty() && input.iter().all(u8::is_ascii_digit));
-        T::parse_ascii(input)
+        let number = input.iter().try_fold(0u64, |number, digit| {
+            number.checked_mul(10)?.checked_add(u64::from(digit - b'0'))
+        })?;
+        T::try_from(number).ok()
     }
 }
 

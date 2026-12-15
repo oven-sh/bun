@@ -78,7 +78,6 @@
     "clean": "bun scripts/build/clean.ts",
     "jsc:import": "bun ./scripts/jsc.ts import",
     "jsc:export": "bun ./scripts/jsc.ts export",
-    "jsc:check": "bun ./scripts/jsc.ts check",
     "pin-webkit": "bun ./scripts/pin-webkit.ts",
     "sync-webkit-source": "bun ./scripts/sync-webkit-source.ts"
   }

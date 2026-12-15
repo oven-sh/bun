@@ -1654,6 +1654,28 @@ async function darwinBetaQueueIdle(): Promise<boolean> {
   }
 }
 
+function getEngineCheckSteps(platforms: Platform[], options: PipelineOptions): CommandStep[] {
+  const script = "node .buildkite/scripts/engine-check.ts";
+  const targets = platforms.map(getTargetKey);
+  return [
+    ...platforms.map(platform => ({
+      ...getBuildBunStep(platform, options),
+      key: `${getTargetKey(platform)}-engine-check`,
+      label: `${getTargetLabel(platform)} - engine-check`,
+      command: `${script} build ${getBuildArgs(platform, options)}`,
+    })),
+    {
+      key: "engine-check-report",
+      label: "engine-check report",
+      agents: getEc2Agent(buildHostPlatform, { instanceType: "c8g.large" }),
+      depends_on: targets.flatMap(target => [`${target}-build-bun`, `${target}-engine-check`]),
+      allow_dependency_failure: true,
+      timeout_in_minutes: 10,
+      command: `${script} report ${targets.join(" ")}`,
+    },
+  ];
+}
+
 const darwinBetaQueue = "test-darwin-beta";
 
 /**
@@ -1661,7 +1683,7 @@ const darwinBetaQueue = "test-darwin-beta";
  * version of WebKit, or has [hardened-malloc tests] in its commit's subject, also runs the ordinary tests, and both on arm64 too.
  */
 function getPlatformsOfBuild({ buildPlatforms = [], testPlatforms = [], changedFiles = [] }: PipelineOptions) {
-  const paths = ["src/malloc/", "src/bun_alloc/", "src/global_allocator/", "scripts/build/deps/webkit.sha256"];
+  const paths = ["src/malloc/", "src/bun_alloc/", "src/global_allocator/", "vendor/jsc/"];
   const runsEverything =
     !isBuildManual() &&
     (changedFiles.some(file => paths.some(path => file.startsWith(path))) ||
@@ -1873,6 +1895,15 @@ async function getPipeline(options: PipelineOptions = {}): Promise<Pipeline | un
         return steps;
       }),
     );
+
+    if (/\[engine check\]/i.test(getCommitMessage() ?? "")) {
+      const group = {
+        key: "engine-check",
+        group: "engine check",
+        steps: getEngineCheckSteps(relevantBuildPlatforms, options),
+      };
+      steps.push(getStepWithDependsOn(group, ...getImageDependsOn(buildHostPlatform, baking)));
+    }
   }
 
   // Tests run on main too so the canary release step below can gate on them.

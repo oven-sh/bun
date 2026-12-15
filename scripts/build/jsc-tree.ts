@@ -1,6 +1,6 @@
 /**
- * vendor/jsc: the part of oven-sh/WebKit that Bun is built from, at WebKit's own paths. A hash of its content decides
- * whether a build links the prebuilt or compiles it. scripts/jsc.ts moves changes between the two repositories.
+ * vendor/jsc: the part of oven-sh/WebKit that Bun is built from, at WebKit's own paths. A hash of its content is
+ * part of the engine's key (engine-cache.ts). scripts/jsc.ts moves changes between the two repositories.
  */
 
 import { spawnSync } from "node:child_process";
@@ -9,8 +9,6 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join, relative } from "node:path";
 
 export const jscTreePath = "vendor/jsc";
-/** `<WEBKIT_VERSION> <hash of the vendored part of that version>`. Written by `bun run jsc:import`. */
-export const jscPinPath = "scripts/build/deps/webkit.tree";
 
 const included = /^(Source\/(JavaScriptCore|WTF|bmalloc)\/|icu\/|build-icu\.ps1$)/;
 const excluded = [
@@ -61,17 +59,4 @@ export function hashOfJscTree(repo: string): string {
     }
   }
   return hashOfBlobs(blobs);
-}
-
-export function readJscPin(repo: string): { version: string; hash: string } {
-  const pin = /^(\S+) ([0-9a-f]{40})\s*$/.exec(readFileSync(join(repo, jscPinPath), "utf8"));
-  if (pin === null) throw new Error(`${jscPinPath} is not one line of "<version> <hash>"`);
-  return { version: pin[1]!, hash: pin[2]! };
-}
-
-/** The hash of vendor/jsc, unless it is what the prebuilt was compiled from or a sparse checkout leaves it out. */
-export function editedJscHash(repo: string): string | undefined {
-  if (!existsSync(join(repo, jscTreePath))) return undefined;
-  const current = hashOfJscTree(repo);
-  return current === readJscPin(repo).hash ? undefined : current;
 }

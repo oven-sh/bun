@@ -64,7 +64,11 @@ uint32_t computeJSCBytecodeCacheVersion()
         return byteCodeCacheVersion;
     }
 
+#ifdef BUN_WEBKIT_VERSION
+    static constexpr uint32_t precomputedCacheVersion = SuperFastHash::computeHash(BUN_WEBKIT_VERSION);
+#else
     static constexpr uint32_t precomputedCacheVersion = SuperFastHash::computeHash(__TIMESTAMP__);
+#endif
     byteCodeCacheVersion = precomputedCacheVersion;
     return precomputedCacheVersion;
 #else

@@ -31,7 +31,7 @@ export const profiles = {
   /** Default local dev: debug + prebuilt WebKit. ASAN defaults on for supported platforms. */
   debug: {
     buildType: "Debug",
-    webkit: "auto",
+    webkit: "vendored",
   },
 
   /** Debug with local WebKit (vendor/jsc, or $BUN_WEBKIT_PATH). */
@@ -43,7 +43,7 @@ export const profiles = {
   /** Debug without ASAN — faster builds, less safety. */
   "debug-no-asan": {
     buildType: "Debug",
-    webkit: "auto",
+    webkit: "vendored",
     asan: false,
   },
 
@@ -56,7 +56,7 @@ export const profiles = {
     os: "linux",
     arch: "aarch64",
     abi: "android",
-    webkit: "auto",
+    webkit: "vendored",
   },
 
   "android-release": {
@@ -64,7 +64,7 @@ export const profiles = {
     os: "linux",
     arch: "aarch64",
     abi: "android",
-    webkit: "auto",
+    webkit: "vendored",
   },
 
   /**
@@ -75,21 +75,21 @@ export const profiles = {
     buildType: "Debug",
     os: "freebsd",
     arch: "x64",
-    webkit: "auto",
+    webkit: "vendored",
   },
 
   "freebsd-arm64": {
     buildType: "Debug",
     os: "freebsd",
     arch: "aarch64",
-    webkit: "auto",
+    webkit: "vendored",
   },
 
   "freebsd-release": {
     buildType: "Release",
     os: "freebsd",
     arch: "x64",
-    webkit: "auto",
+    webkit: "vendored",
   },
 
   /**
@@ -102,28 +102,28 @@ export const profiles = {
     buildType: "Debug",
     os: "windows",
     arch: "x64",
-    webkit: "auto",
+    webkit: "vendored",
   },
 
   "windows-arm64": {
     buildType: "Debug",
     os: "windows",
     arch: "aarch64",
-    webkit: "auto",
+    webkit: "vendored",
   },
 
   "windows-x64-release": {
     buildType: "Release",
     os: "windows",
     arch: "x64",
-    webkit: "auto",
+    webkit: "vendored",
   },
 
   "windows-arm64-release": {
     buildType: "Release",
     os: "windows",
     arch: "aarch64",
-    webkit: "auto",
+    webkit: "vendored",
   },
 
   /**
@@ -133,7 +133,7 @@ export const profiles = {
    */
   release: {
     buildType: "Release",
-    webkit: "auto",
+    webkit: "vendored",
   },
 
   /** Release with local WebKit. */
@@ -150,7 +150,7 @@ export const profiles = {
    */
   "release-assertions": {
     buildType: "RelWithDebInfo",
-    webkit: "auto",
+    webkit: "vendored",
     assertions: true,
     logs: true,
   },
@@ -163,7 +163,7 @@ export const profiles = {
    */
   "release-asan": {
     buildType: "Release",
-    webkit: "auto",
+    webkit: "vendored",
     asan: true,
     assertions: true,
   },
@@ -173,7 +173,7 @@ export const profiles = {
     buildType: "Release",
     ci: true,
     buildkite: true,
-    webkit: "auto",
+    webkit: "vendored",
     trimmable: true,
   },
 } as const satisfies Record<string, PartialConfig>;

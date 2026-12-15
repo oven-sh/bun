@@ -711,7 +711,7 @@ function emitJsModules(ctx: Ctx): void {
       typesPath: cfg.typesDir,
       modulesPath,
       typesOnly: typesOnlySchemas(cfg, sources),
-      webkitVersion: webkitVersionName(cfg.webkitVersion),
+      webkitVersion: cfg.jscHash ?? webkitVersionName(cfg.webkitVersion),
       ...guarded.options,
     },
   });

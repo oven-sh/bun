@@ -348,7 +348,7 @@ function reportTimings(cfg: Config, graph: Graph, write: (text: string) => void)
   const chart = join(cfg.buildDir, timingsChartName());
   writeFileSync(chart, chartHtml(build));
   write(`\n${bold("chart")}  ${relative(process.cwd(), chart)}\n`);
-  if (isBuildkite) publishTimings(cfg, chart);
+  if (isBuildkite && cfg.buildkite) publishTimings(cfg, chart);
 }
 
 /**
@@ -481,6 +481,7 @@ const configFlags: { [K in keyof Required<PartialConfig>]: ConfigFlagKind<NonNul
   ci: "boolean",
   buildkite: "boolean",
   webkit: "string",
+  engineCache: "string",
   localDeps: "string",
   packageManager: "string",
   buildDir: "string",
@@ -681,7 +682,7 @@ Options:
                                   canary, valgrind, hardened, requireMdwe,
                                   lockEnvironment, guardedPages, hardenedMalloc,
                                   executeOnlyStart,
-                                  webkit (auto|prebuilt|local),
+                                  webkit (vendored|prebuilt|local),
                                   local-deps (name=path[,name=path] — build a
                                   vendored dep from a local checkout),
                                   package-manager (bun|npm, installs the

@@ -306,8 +306,11 @@ function emitGraph(
   // auto-trigger).
   const targets = [output.strippedExe !== undefined ? n.rel(output.strippedExe) : "bun"];
   if (output.dsym !== undefined) targets.push(n.rel(output.dsym));
-  if (cfg.ci) targets.push("engine-test-programs");
-  if (cfg.ci && cfg.editedJsc !== undefined) targets.push("testFFI");
+  // No lane runs the tests for Android or FreeBSD, and each program is another link of the whole engine.
+  if (cfg.ci && !cfg.freebsd && cfg.abi !== "android") {
+    targets.push("engine-test-programs", ...(cfg.vendoredJsc ? ["testFFI"] : []));
+  }
+  if (cfg.ci && cfg.vendoredJsc) targets.push("engine-manifest.json");
   n.default(targets);
 
   // Seed an empty symbol ordering file so the link flag always points at

@@ -4,11 +4,10 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { hashOfBlobs, hashOfJscTree, isVendored, jscPinPath, jscTreePath, readJscPin } from "./build/jsc-tree.ts";
+import { hashOfBlobs, isVendored, jscTreePath } from "./build/jsc-tree.ts";
 
 const usage = `usage: bun run jsc:import <clone> <version>   merge a commit or autobuild-* tag into ${jscTreePath}, and pin it
-       bun run jsc:export <clone> <branch>    make a branch in the clone: the pinned commit plus the edits here
-       bun run jsc:check [<clone>]            fail unless ${jscTreePath} is what the pinned prebuilt was compiled from`;
+       bun run jsc:export <clone> <branch>    make a branch in the clone: the pinned commit plus the edits here`;
 
 function fail(message: string): never {
   console.error(message);
@@ -33,6 +32,9 @@ function gitBytes(cwd: string, args: string[], { input = "", env, upTo = 0 }: Gi
 const git = (cwd: string, args: string[], options?: GitOptions) => gitBytes(cwd, args, options).toString().trim();
 
 const repo = git(process.cwd(), ["rev-parse", "--show-toplevel"]);
+/** The version that was last imported: what the next import merges from. */
+const basePath = "scripts/build/deps/webkit.base";
+const baseVersion = () => readFileSync(join(repo, basePath), "utf8").trim();
 const versionFile = join(repo, "scripts/build/deps/webkit.ts");
 const versionPattern = /(?<=^export const WEBKIT_VERSION = ")[^"]+/m;
 
@@ -74,7 +76,7 @@ function treeWith(cwd: string, commit: string, removed: Entry[], added: Entry[],
 }
 
 function committedEntries(): Entry[] {
-  const changes = git(repo, ["status", "--porcelain", "--", jscTreePath, jscPinPath]);
+  const changes = git(repo, ["status", "--porcelain", "--", jscTreePath, basePath]);
   if (changes !== "") fail(`Commit these first:\n${changes}`);
   return git(repo, ["ls-tree", "HEAD", jscTreePath]) === "" ? [] : entriesOf(repo, `HEAD:${jscTreePath}`);
 }
@@ -84,9 +86,7 @@ function importVersion(clone: string, name: string): void {
   const commit = commitOf(clone, name);
   const version = name.startsWith("autobuild-") ? name : commit;
   const theirs = vendoredPartOf(clone, commit);
-  const base = existsSync(join(repo, jscPinPath))
-    ? vendoredPartOf(clone, commitOf(clone, readJscPin(repo).version))
-    : [];
+  const base = existsSync(join(repo, basePath)) ? vendoredPartOf(clone, commitOf(clone, baseVersion())) : [];
   copyBlobs(clone, repo, [...base, ...theirs], ours);
 
   // The step from the pinned version to the new one as a commit of this repository, for git to merge.
@@ -96,7 +96,7 @@ function importVersion(clone: string, name: string): void {
   };
   git(repo, ["cherry-pick", "--no-commit", commitWith(theirs, commitWith(base, "HEAD"))], { upTo: 1 });
 
-  writeFileSync(join(repo, jscPinPath), `${version} ${hashOf(theirs)}\n`);
+  writeFileSync(join(repo, basePath), `${version}\n`);
   writeFileSync(versionFile, readFileSync(versionFile, "utf8").replace(versionPattern, version));
   console.log(`Imported ${version}. Once its release is published: bun run pin-webkit`);
   const conflicts = git(repo, ["diff", "--name-only", "--diff-filter=U"]);
@@ -107,7 +107,7 @@ function exportEdits(clone: string, branch: string): void {
   const ours = committedEntries();
   const strays = ours.filter(e => !isVendored(e.path)).map(e => e.path);
   if (strays.length > 0) fail(`Outside of what scripts/build/jsc-tree.ts vendors:\n${strays.join("\n")}`);
-  const pinned = commitOf(clone, readJscPin(repo).version);
+  const pinned = commitOf(clone, baseVersion());
   const base = vendoredPartOf(clone, pinned);
   if (hashOf(ours) === hashOf(base)) fail(`${jscTreePath} has no edits to export.`);
 
@@ -118,26 +118,7 @@ function exportEdits(clone: string, branch: string): void {
   console.log(`${branch} is at ${commit} in ${clone}. Nothing was pushed.`);
 }
 
-function check(clone: string | undefined): void {
-  const pin = readJscPin(repo);
-  const version = versionPattern.exec(readFileSync(versionFile, "utf8"))?.[0];
-  if (version !== pin.version) {
-    fail(`WEBKIT_VERSION is ${version}, but ${jscTreePath} is from ${pin.version}. Use: bun run jsc:import`);
-  }
-  if (clone !== undefined && hashOf(vendoredPartOf(clone, commitOf(clone, version))) !== pin.hash) {
-    fail(`${jscPinPath} does not have the hash of ${version}. Use: bun run jsc:import`);
-  }
-  if (hashOfJscTree(repo) !== pin.hash) {
-    fail(
-      `${jscTreePath} has edits that no prebuilt has: merged like this, every build would compile JavaScriptCore.\n` +
-        `Land them in oven-sh/WebKit (bun run jsc:export), then pin that commit (bun run jsc:import).`,
-    );
-  }
-  console.log(`${jscTreePath} is ${version}.`);
-}
-
 const [command, clone, name] = process.argv.slice(2);
 if (command === "import" && clone && name) importVersion(resolve(clone), name);
 else if (command === "export" && clone && name) exportEdits(resolve(clone), name);
-else if (command === "check") check(clone ? resolve(clone) : undefined);
 else fail(usage);

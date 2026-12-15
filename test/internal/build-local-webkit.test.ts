@@ -20,7 +20,6 @@ import {
   webkitAotFile,
   webkitEngineSources,
   webkitJSCPath,
-  webkitParts,
   webkitSha256Sums,
   webkitTestAotPath,
   type WebKitAotFile,
@@ -86,28 +85,14 @@ const linux = (partial: PartialConfig): Config =>
   );
 
 describe("which builds compile WebKit", () => {
-  test("the -local profiles always; CI and the defaults go by vendor/jsc", () => {
+  test("the -local profiles take any checkout; CI and the defaults take vendor/jsc", () => {
     const local = ["debug-local", "release-local"];
     for (const name of ["debug", "release", "release-asan", "ci-build", ...local]) {
-      expect([name, getProfile(name).webkit]).toEqual([name, local.includes(name) ? "local" : "auto"]);
+      expect([name, getProfile(name).webkit]).toEqual([name, local.includes(name) ? "local" : "vendored"]);
     }
     expect(linux({}).webkit).toBe("prebuilt");
     expect(webkit.source(linux({})).kind).toBe("prebuilt");
     expect(webkit.build(linux({}))).toEqual({ kind: "none" });
-  });
-
-  test.each([
-    ["linux", {}, ["lib/libicudata.a", "lib/libicui18n.a", "lib/libicuuc.a"]],
-    ["windows", { linux: false, windows: true }, ["lib/sicudtd.lib", "lib/sicuind.lib", "lib/sicuucd.lib"]],
-    ["darwin", { linux: false, darwin: true }, ["lib/libWTF.a"]],
-  ])("an edited vendor/jsc for %s takes files of the pinned prebuilt, and none of its engine", (_, target, files) => {
-    const base = linux({});
-    const prebuilt: Config = { ...base, ...target, host: { ...base.host, os: "linux" } };
-    const edited: Config = { ...prebuilt, webkit: "local", editedJsc: "hash" };
-    expect([prebuilt, edited].map(webkitParts.enabled!)).toEqual([false, true]);
-    expect(webkit.source(prebuilt)).toEqual({ ...webkitParts.source(edited), contentsDecideGraph: true } as any);
-    expect(webkitParts.provides(edited)).toEqual({ libs: [], includes: [], files });
-    expect(webkit.provides(edited).includes.filter(path => path.startsWith(edited.cacheDir))).toEqual([]);
   });
 
   test("with the prebuilt, jsc and testaot are the tarball's objects linked here, where the tarball has them", () => {

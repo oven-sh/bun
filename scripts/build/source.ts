@@ -199,6 +199,8 @@ export interface GenStep {
   env?: Record<string, string>;
   /** The generator prints its result: capture stdout into outputs[0] (written only when it changed). */
   stdout?: boolean;
+  /** For a script of bun's that reads back its own scratch files: what it reads is not tracked. */
+  inputsAreComplete?: boolean;
   desc: string;
 }
 
@@ -372,6 +374,7 @@ export type DepName =
   | "WebKit"
   | "boringssl"
   | "highway"
+  | "icu"
   | "lolhtml"
   | "lsqpack"
   | "lsquic"
@@ -379,7 +382,7 @@ export type DepName =
   | "rust-argon2"
   | "sqlite"
   | "tinycc"
-  | "webkit-parts";
+  | "zstd";
 
 /**
  * A vendored dependency definition. Lives in scripts/build/deps/<name>.ts.
@@ -1076,7 +1079,7 @@ function emitDirect(
   const steps = spec.steps ?? [];
   for (const step of steps) {
     if (step.kind === "exe") continue;
-    const byBun = step.cmd[0] === cfg.bun;
+    const byBun = step.cmd[0] === cfg.bun && step.inputsAreComplete !== true;
     n.build({
       outputs: step.outputs,
       ...(step.implicitOutputs !== undefined && { implicitOutputs: step.implicitOutputs }),

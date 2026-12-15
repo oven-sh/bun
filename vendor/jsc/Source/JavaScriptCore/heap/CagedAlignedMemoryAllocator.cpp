@@ -176,14 +176,6 @@ CagedAlignedMemoryAllocator::CagedAlignedMemoryAllocator() = default;
 
 CagedAlignedMemoryAllocator::~CagedAlignedMemoryAllocator() = default;
 
-#if BUSE(HARDENED_MALLOC)
-void CagedAlignedMemoryAllocator::releaseRetiredMemory(MarkedSpace& space)
-{
-    while (void* blockSpace = m_retiredBlocksOfIsoSubspaces.tryTake(space))
-        freeAlignedMemory(blockSpace);
-}
-#endif
-
 void* CagedAlignedMemoryAllocator::tryAllocateBlockToFill()
 {
     bool mayStartThread = true;

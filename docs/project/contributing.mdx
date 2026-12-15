@@ -270,21 +270,13 @@ CI runs the test suite with at least one target built with AddressSanitizer.
 
 ## Working on JavaScriptCore
 
-JavaScriptCore, WTF and bmalloc are in `vendor/jsc`. Edit them there and run `bun bd`. While that directory is unchanged, builds link a prebuilt library. Once it has edits, builds compile it, in CI too. A new file counts as an edit after `git add`. ICU comes from the prebuilt in both cases.
+JavaScriptCore, WTF and bmalloc are in `vendor/jsc`. Edit them there, run `bun bd`, and send the change in the same pull request as the rest.
 
-`main` always matches a prebuilt, and the "JavaScriptCore prebuilt" check fails on a pull request that does not. [oven-sh/WebKit](https://github.com/oven-sh/WebKit) builds the prebuilt and runs JSTests. When your change is ready:
+With `--engine-cache=<dir>`, a build unpacks the compiled engine from that directory if it has an archive for the same sources, flags and toolchain, and compiles it otherwise. `--target=engine-archive` writes that archive.
 
-```bash
-# Make a branch with your committed edits in a clone of oven-sh/WebKit. Push it and merge it.
-bun run jsc:export ../WebKit my-change
+`bun run jsc:import <clone> <commit>` merges a commit of [oven-sh/WebKit](https://github.com/oven-sh/WebKit) into `vendor/jsc`. `bun run jsc:export <clone> <branch>` makes a branch there with the edits made here.
 
-# Once the release of that commit is published, merge it back and pin it
-git -C ../WebKit fetch origin
-bun run jsc:import ../WebKit origin/main
-bun run pin-webkit
-```
-
-### Building without the prebuilt
+### Building with the system's ICU, or another checkout
 
 `bun run build:local` compiles JSC in the same build graph as Bun itself (no separate CMake build), so one command builds both, and on subsequent runs only what a changed WebKit source affects is rebuilt. JSC's code generators need `ruby`, `python3` and `perl` in your `PATH` (on Fedora, also the package `perl(Math::BigInt)`). To compile a full clone of WebKit (such as `vendor/WebKit`) in place of `vendor/jsc`, set `BUN_WEBKIT_PATH` to it. `bun run build:local --target=jsc` builds the `jsc` shell at `./build/debug-local/jsc`.
 

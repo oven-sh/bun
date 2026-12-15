@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { editedJscHash } from "../../scripts/build/jsc-tree.ts";
+import { hashOfJscTree } from "../../scripts/build/jsc-tree.ts";
 
 const script = join(import.meta.dirname, "../../scripts/jsc.ts");
 const vm = "Source/JavaScriptCore/VM.cpp";
@@ -50,47 +50,47 @@ const failed = (message: string) => ({ stderr: expect.stringContaining(message),
 const timeout = 60_000;
 
 test.concurrent(
-  "the content of vendor/jsc chooses the prebuilt, whatever git's state",
+  "the content of vendor/jsc decides its hash, whatever git's state",
   async () => {
     using r = await repositories();
     expect(existsSync(r.vendored("Source/WebCore"))).toBe(false);
+    const original = hashOfJscTree(r.bun);
     writeFileSync(r.vendored(vm + ".swp"), "");
-    expect(editedJscHash(r.bun)).toBeUndefined();
+    expect(hashOfJscTree(r.bun)).toBe(original);
     rmSync(r.vendored(vm + ".swp"));
 
     writeFileSync(r.vendored(vm), text("edited"));
-    const edited = editedJscHash(r.bun);
-    expect(edited).toBeString();
+    const edited = hashOfJscTree(r.bun);
+    expect(edited).not.toBe(original);
     await r.commit(r.bun);
-    expect(editedJscHash(r.bun)).toBe(edited);
+    expect(hashOfJscTree(r.bun)).toBe(edited);
     rmSync(r.vendored(vm));
-    expect(editedJscHash(r.bun)).not.toBeOneOf([edited, undefined]);
+    expect(hashOfJscTree(r.bun)).not.toBeOneOf([edited, original]);
     writeFileSync(r.vendored(vm), text());
-    expect(editedJscHash(r.bun)).toBeUndefined();
+    expect(hashOfJscTree(r.bun)).toBe(original);
 
     rmSync(join(r.bun, ".git"), { recursive: true });
-    expect(editedJscHash(r.bun)).toBeUndefined();
+    expect(hashOfJscTree(r.bun)).toBe(original);
     writeFileSync(r.vendored(vm), text("edited"));
-    expect(editedJscHash(r.bun)).toBe(edited);
+    expect(hashOfJscTree(r.bun)).toBe(edited);
   },
   timeout,
 );
 
 test.concurrent(
-  "edits fail the check until they are exported and imported",
+  "edits come back from an export as they were",
   async () => {
     using r = await repositories();
     writeFileSync(r.vendored(vm), text("edited"));
     writeFileSync(r.vendored("Source/WTF/New.h"), "new\n");
     rmSync(r.vendored("Source/WTF/Old.h"));
     await r.commit(r.bun);
-    expect(await r.jsc("check")).toMatchObject(failed("has edits that no prebuilt has"));
     expect(await r.jsc("export", r.webkit, "topic")).toMatchObject(succeeded);
     expect(await r.git(r.webkit, "diff", "--name-status", "HEAD", "topic")).toBe(
       `M\t${vm}\nA\tSource/WTF/New.h\nD\tSource/WTF/Old.h\n`,
     );
     expect(await r.jsc("import", r.webkit, "topic")).toMatchObject(succeeded);
-    expect(await r.jsc("check", r.webkit)).toMatchObject(succeeded);
+    expect(await r.git(r.bun, "status", "--porcelain", "vendor")).toBe("");
   },
   timeout,
 );

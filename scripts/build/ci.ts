@@ -306,7 +306,7 @@ export function packageAndUpload(cfg: Config, output: BunOutput): void {
 
   // ─── Upload ───
   console.log(`Uploading ${zipPaths.length} zips...`);
-  upload(zipPaths, buildDir);
+  upload([...zipPaths, ...(cfg.jscHash !== undefined ? ["engine-manifest.json"] : [])], buildDir);
 }
 
 /**

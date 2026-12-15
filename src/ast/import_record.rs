@@ -178,14 +178,11 @@ bitflags::bitflags! {
         /// A page's `<link as="worker">`. If the file is bundled in a function, the page doesn't call it.
         const IS_PRELOADED_WORKER = 1 << 24;
 
-        /// `require("x")()`
-        const IS_CALLED = 1 << 25;
-
         /// An import statement that an eager `import.meta.glob()` became.
-        const IS_FROM_GLOB = 1 << 26;
+        const IS_FROM_GLOB = 1 << 25;
 
         /// The source calls `require` by another name, so a path that is not found is left to run time.
-        const WAS_ALIASED_REQUIRE = 1 << 27;
+        const WAS_ALIASED_REQUIRE = 1 << 26;
     }
 }
 

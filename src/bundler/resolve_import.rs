@@ -1,6 +1,6 @@
 //! What the bundler adds to the resolver, which it shares with the runtime.
 
-use bun_ast::{ImportKind, ImportRecord, ImportRecordFlags, Loader, SideEffects};
+use bun_ast::{ImportKind, ImportRecord, Loader, SideEffects};
 use bun_core::strings;
 use bun_paths::{Path, fs};
 use bun_resolver::fs::PathResolverExt as _;
@@ -30,13 +30,15 @@ pub(crate) fn resolve_import<'a>(
             result => result?,
         };
 
-    // Force disabled modules to be empty. The printer has a stub function for the rest: Node.js builtins,
-    // and the `require("./streams")(iconv)` that iconv-lite runs when a browser bundle is loaded on a server.
+    // Force disabled modules to be empty. The rest is left to the printer: code calls the stub
+    // that `require()` returns, and falls back when `import()` fails.
     let path = result.path_pair.primary;
     if path.is_disabled
         && path.is_file()
-        && record.kind != ImportKind::Composes
-        && !record.flags.contains(ImportRecordFlags::IS_CALLED)
+        && !matches!(
+            record.kind,
+            ImportKind::Composes | ImportKind::Require | ImportKind::Dynamic
+        )
     {
         let name = match bun_paths::is_absolute(path.text) {
             true => arena.alloc_slice_copy(

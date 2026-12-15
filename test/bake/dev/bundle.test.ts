@@ -89,7 +89,7 @@ devTest('a module that "browser" disables is empty, and a query is ignored', {
     "index.ts": `
       import node, { name } from "./node";
       import a from "./a.ts?v=1";
-      console.log(JSON.stringify([node, name, require("ws"), a]));
+      console.log(JSON.stringify([node, name, require("ws")(), a]));
       import.meta.hot.accept();
     `,
   },

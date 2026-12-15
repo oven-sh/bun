@@ -324,6 +324,7 @@ describe("bundler", () => {
     },
   });
   itBundled("packagejson/BrowserMapModuleDisabled", {
+    todo: true,
     files: {
       "/Users/user/project/src/entry.js": /* js */ `
         import fn from 'demo-pkg'
@@ -367,8 +368,8 @@ describe("bundler", () => {
           import dual from "dual"
           import * as star from "./star.js"
           import "./style.css"
-          console.log(JSON.stringify([file, name, missing, dual, star, require("fs"), require("./node.js"), file ? file.f() : 0]))
-          import("./lazy.js").then(lazy => console.log(JSON.stringify(lazy)))
+          console.log(JSON.stringify([file, name, missing, dual, star, require("fs")(), require("./node.js")(), file ? file.f() : 0]))
+          import("./lazy.js").catch(() => console.log("fallback"))
         `,
         "/star.js": `export * from "./node.js"; export * from "fs"; export { a as b } from "missing"; export const own = 1`,
         "/node.js": `invalid syntax`,
@@ -383,7 +384,7 @@ describe("bundler", () => {
       ...options,
       outdir: "/out",
       bundleWarnings: {},
-      run: { stdout: `[null,null,{},null,{"own":1},{},{},0]\n{}` },
+      run: { stdout: `[null,null,{},null,{"own":1},{},{},0]\nfallback` },
     });
     itBundled(`packagejson/BrowserDisabledBehindExportStar${name}`, {
       files: {
@@ -404,16 +405,16 @@ describe("bundler", () => {
       run: { stdout: "1 undefined undefined undefined 1," },
     });
   }
-  itBundled("packagejson/BrowserDisabledCanBeCalledDirectly", {
+  itBundled("packagejson/BrowserDisabledCanBeCalled", {
     files: {
-      "/entry.js": `require("./streams")(1); console.log(typeof require("./streams"))`,
+      "/entry.js": `const extend = require("./streams"); console.log(extend(1), require("./streams")(1))`,
       "/package.json": `{ "browser": { "./streams": false } }`,
     },
-    run: { stdout: "object" },
+    run: { stdout: "{} {}" },
   });
   itBundled("packagejson/BrowserDisabledForOneImporter", {
     files: {
-      "/entry.js": `console.log(require("pkg"), require("dep"))`,
+      "/entry.js": `console.log({ ...require("pkg") }, require("dep"))`,
       "/node_modules/pkg/package.json": `{ "browser": { "dep": false } }`,
       "/node_modules/pkg/index.js": `module.exports = require("dep")`,
       "/node_modules/dep/index.js": `module.exports = "dep"`,

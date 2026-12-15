@@ -1567,12 +1567,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // copy the small inline payloads out first so the `match &e_.target.data`
         // borrow doesn't overlap the `e_.can_be_unwrapped_if_unused = …` write below.
         match e_.target.data {
-            Data::ERequireString(require) => {
-                let records = p.import_records.items_mut();
-                if let Some(record) = records.get_mut(require.import_record_index as usize) {
-                    record.flags.insert(bun_ast::ImportRecordFlags::IS_CALLED);
-                }
-            }
             Data::EIdentifier(ident) => {
                 if ident.call_can_be_unwrapped_if_unused()
                     && e_.can_be_unwrapped_if_unused == E::CallUnwrap::Never

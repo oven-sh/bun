@@ -638,6 +638,29 @@ describe.concurrent("a loop that calls a closure that has escaped", () => {
     },
     120_000,
   );
+
+  test.each(owners)(
+    "does not read a list that only %s uses if the closure is a property of a function",
+    async owner => {
+      const program = await compile(
+        `property-${owners.indexOf(owner)}.js`,
+        `${readsAndSkips("rows[0][i]")}
+      const queue = [[0, 1, 2, 3]], make = (by, rows) => i => by[i | 0].cost(rows, i | 0);
+      const keep = at => { function grid() {} grid.at = at; return grid; };
+      const withOwn = make(reads, own), withQueue = keep(make(skips, queue));
+      function total(turn) {
+        let sum = 0;
+        for (let i = 0; i < turns; i++) sum += turn(i);
+        return sum;
+      }
+      const before = total(withOwn) + total(withOwn);
+      new Thread(() => { globalThis.missing?.(); });
+      ${besideOwnerOfQueue(owner, "before + total(withQueue.at)")}`,
+      );
+      expect(await runOnce(program)).toEqual({ stdout: "16\n", stderr: "", exitCode: 0 });
+    },
+    120_000,
+  );
 });
 
 describe.concurrent("a loop over a list under a key that is not a constant", () => {
@@ -669,6 +692,36 @@ describe.concurrent("a loop over a list under a key that is not a constant", () 
         return i => by[i | 0].cost(lists[key], i | 0);
       }
       const withOwn = make(reads, own), withQueue = make(skips, queue);
+      function total(turn) {
+        let sum = 0;
+        for (let i = 0; i < turns; i++) sum += turn(i);
+        return sum;
+      }
+      const before = total(withOwn) + total(withOwn);
+      ${besideOwnerOfQueue(owner, "before + total(withQueue)")}`,
+      );
+      expect(await runOnce(program)).toEqual({ stdout: "16\n", stderr: "", exitCode: 0 });
+    },
+    120_000,
+  );
+
+  test.each(owners)(
+    "does not read one in this[symbol] that only %s uses",
+    async owner => {
+      const program = await compile(
+        `symbol-${owners.indexOf(owner)}.js`,
+        `${readsAndSkips("rows[0][i]")}
+      // It runs twice, so the symbol is not a constant.
+      const library = () => {
+        const key = Symbol();
+        class Grid {
+          constructor(rows) { this[key] = rows; }
+          turn(by) { return i => by[i | 0].cost(this[key], i | 0); }
+        }
+        return (by, rows) => new Grid(rows).turn(by);
+      };
+      library();
+      const queue = [[0, 1, 2, 3]], make = library(), withOwn = make(reads, own), withQueue = make(skips, queue);
       function total(turn) {
         let sum = 0;
         for (let i = 0; i < turns; i++) sum += turn(i);

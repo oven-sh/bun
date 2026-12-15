@@ -1,4 +1,5 @@
 #include "root.h"
+#include "RemovableFeatures.h"
 
 #include "headers-handwritten.h"
 #include "CodeGenerationFromStrings.h"
@@ -41,6 +42,7 @@
 #include "InternalModuleRegistryConstants.h"
 #include "IsolatedModuleCache.h"
 #include "ModuleGraph.h"
+#include "ErrorCode.h"
 #include "../modules/_NativeModule.h"
 
 #include "JSCommonJSExtensions.h"
@@ -60,7 +62,7 @@ JSC::JSObject* createAsyncModuleRequiredError(JSC::JSGlobalObject* globalObject,
     if (globalObject->vm().hasCompiledCode()) [[unlikely]]
         JSC::AOT::didRejectRequire(globalObject, specifier);
 #endif
-    return JSC::createTypeError(globalObject, makeString("require() async module \""_s, specifier, "\" is unsupported. use \"await import()\" instead."_s));
+    return Bun::createError(globalObject, ErrorCode::ERR_REQUIRE_ASYNC_MODULE, makeString("require() async module \""_s, specifier, "\" is unsupported. use \"await import()\" instead."_s));
 }
 
 static JSC::JSPromise* rejectedInternalPromise(JSC::JSGlobalObject* globalObject, JSC::JSValue value)
@@ -1044,7 +1046,7 @@ JSValue fetchCommonJSModuleNonBuiltin(
     // parser instead to support comments and trailing commas.
     if (res->result.value.tag == SyntheticModuleType::JSONForObjectLoader) {
         WTF::String jsonSource = res->result.value.source_code.toWTFString(BunString::NonNull);
-        JSC::JSValue value = JSC::JSONParseWithException(globalObject, jsonSource);
+        JSC::JSValue value = JSC::callRemovable<JSC::RemovableFeature::JSONParse, JSC::RemovedFeatureStub::Throw, JSC::JSONParseWithException>(globalObject, jsonSource);
         RETURN_IF_EXCEPTION(scope, {});
 
         target->putDirect(vm, WebCore::clientData(vm)->builtinNames().exportsPublicName(), value, 0);
@@ -1464,7 +1466,7 @@ static JSValue fetchESMSourceCode(
     // parser instead to support comments and trailing commas.
     if (res->result.value.tag == SyntheticModuleType::JSONForObjectLoader) {
         WTF::String jsonSource = res->result.value.source_code.toWTFString(BunString::NonNull);
-        JSC::JSValue value = JSC::JSONParseWithException(globalObject, jsonSource);
+        JSC::JSValue value = JSC::callRemovable<JSC::RemovableFeature::JSONParse, JSC::RemovedFeatureStub::Throw, JSC::JSONParseWithException>(globalObject, jsonSource);
         if (scope.exception()) [[unlikely]] {
             auto* exception = scope.exception();
             (void)scope.tryClearException();

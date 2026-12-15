@@ -162,7 +162,11 @@ fn lower_in_parts<'s>(
     visit: &PartsOfVisit<'_, 's>,
 ) -> Option<Result<LoweredFile, NotInParts>> {
     let parts = plan_parts(inputs, queries, file)?;
-    if !infer_types_for_all_parts(inputs, queries, &parts) {
+    let can_be_lowered_in_parts = infer_types_for_all_parts(inputs, queries, &parts);
+    if queries.is_discarded() {
+        return Some(Err(NotInParts::Discarded));
+    }
+    if !can_be_lowered_in_parts {
         return None;
     }
     let Some((scopes, indexes)) = prepare_parts(inputs, queries, &parts, visit) else {
@@ -243,7 +247,9 @@ impl FileLowering<'_, '_, '_, '_> {
             FunctionKey::CopiedGetter { helper, getter, .. } => {
                 self.lower_copied_getter(function, helper, getter);
             }
-            FunctionKey::PrototypeMaker(_) => self.lower_prototype_maker(function),
+            FunctionKey::PrototypeMaker(_) | FunctionKey::ExportSetter { .. } => {
+                self.lower_function_that_does_nothing(function);
+            }
         }
     }
 }

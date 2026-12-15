@@ -354,6 +354,8 @@ pub(super) fn plan_parts(
         && !bound.has_loop_types_that_depend_on_order
         && !options.counts_executions
         && !modules.has_instances(file)
+        && modules.load_failure(file).is_none()
+        && !modules.is_placeholder(file)
         && matches!(
             modules.kind(file),
             ModuleKind::SourceText | ModuleKind::CommonJs

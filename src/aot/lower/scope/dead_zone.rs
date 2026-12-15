@@ -73,7 +73,8 @@ pub(super) fn has_dead_zone(file: &FileLowering<'_, '_, '_, '_>, binding: Bindin
                 | ClassSlot::ClassToken
                 | ClassSlot::ComputedKey(_)
                 | ClassSlot::PrivateMethod(_)
-                | ClassSlot::DecoratorState,
+                | ClassSlot::DecoratorState
+                | ClassSlot::TokenOfMorePrivateNames(_),
             ),
         ) => false,
     }

@@ -219,29 +219,21 @@ const without = (...kept: string[]) => features.filter(feature => !kept.includes
     expect(stderr).toContain("aot: trim: locales: de, en, es, fr, ja, ru, sv, zh");
   });
 
-  for (const feature of without("IntlUnits")) {
-    test(`${feature}: with it forced out, the executable says so`, async () => {
-      const failed = await run([(await build(`uses-${feature}.ts`, [feature])).executable], folder);
-      expect({ stderr: failed.stderr, saysSo: saysFeatureWasRemoved(failed.stderr, featureNamed(feature)) }).toEqual({
-        stderr: failed.stderr,
-        saysSo: true,
-      });
-      expect(failed).toMatchObject({ stdout: "", signalCode: null });
-      expect([70, 1]).toContain(failed.exitCode);
-    });
+  for (const feature of features) {
+    // What goes with units is data alone, which macOS has in the system.
+    test.skipIf(feature === "IntlUnits" && !isLinux && !isWindows)(
+      `${feature}: with it forced out, the executable says so`,
+      async () => {
+        const failed = await run([(await build(`uses-${feature}.ts`, [feature])).executable], folder);
+        expect({ stderr: failed.stderr, saysSo: saysFeatureWasRemoved(failed.stderr, featureNamed(feature)) }).toEqual({
+          stderr: failed.stderr,
+          saysSo: true,
+        });
+        expect(failed).toMatchObject({ stdout: "", signalCode: null });
+        expect([70, 1]).toContain(failed.exitCode);
+      },
+    );
   }
-
-  test.skipIf(!isLinux && !isWindows)(
-    "units: with them forced out, formatting with a unit throws a TypeError",
-    async () => {
-      expect(await run([(await build("uses-IntlUnits.ts", ["IntlUnits"])).executable], folder)).toEqual({
-        stdout: `unit TypeError: Failed to initialize NumberFormat\nplain "3,5"\n`,
-        stderr: "",
-        exitCode: 0,
-        signalCode: null,
-      });
-    },
-  );
 });
 
 // A new version of ICU can change these. src/trim/locales.rs and src/trim/features/icu-data.def list them.

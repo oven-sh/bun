@@ -679,6 +679,45 @@ describe("Bun.otel", () => {
     });
   });
 
+  test.each(["freeze", "seal", "preventExtensions"] as const)("an array is read after Object.%s()", async name => {
+    const close = Object[name] as <T>(value: T) => T;
+    let getterRan = false;
+    const accessor = Object.defineProperty(["a", "b"], 1, { get: () => (getterRan = true) });
+    const attributes = {
+      strings: close(["a", "b"]),
+      ints: close([1, 2]),
+      doubles: close([1.5, 2.5]),
+      holes: close(["a", , "c"]),
+      accessor: close(accessor),
+    } as Bun.otel.Attributes;
+    const linked = tracer.startSpan("linked");
+    tracer
+      .startSpan("closed", {
+        attributes,
+        links: [{ context: linked.spanContext(), attributes }],
+        startTime: close<[number, number]>([10, 5e8]),
+      })
+      .setAttribute("set", close([true, false]))
+      .addEvent("e", attributes, close<[number, number]>([11, 0]))
+      .end(close<[number, number]>([12, 0]));
+    const expected = {
+      strings: ["a", "b"],
+      ints: [1, 2],
+      doubles: [1.5, 2.5],
+      holes: ["a", undefined, "c"],
+      accessor: ["a", undefined],
+    };
+    const [{ attributes: ofSpan, events, links, startTime, endTime }] = await collect();
+    expect({ ofSpan, events, ofLink: links[0].attributes, startTime, endTime, getterRan }).toEqual({
+      ofSpan: { ...expected, set: [true, false] },
+      events: [{ name: "e", time: 11000, attributes: expected }],
+      ofLink: expected,
+      startTime: 10500,
+      endTime: 12000,
+      getterRan: false,
+    });
+  });
+
   test("the stack is recorded, and left to be read for the first time", async () => {
     let first: string | undefined;
     try {

@@ -38,6 +38,12 @@ tracer
 const grown: Record<string, number> = { first: 0 };
 for (let i = 0; i < 9; i++) grown["key" + i] = i;
 tracer.startSpan("grown").set(grown).end();
+const closed = {
+  constant: Object.freeze(["x", "y"]),
+  computed: Object.freeze([grown.key1]),
+  sealed: Object.seal([1.5]),
+};
+tracer.startSpan("closed", { attributes: closed as Bun.otel.Attributes }).end();
 
 const linked = tracer.startSpan("linked");
 tracer

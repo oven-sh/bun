@@ -312,9 +312,17 @@ extern "C" uint32_t Bun__Telemetry__arrayLength(EncodedJSValue array)
 }
 
 // Empty for a hole and for what takes JavaScript to read.
-extern "C" EncodedJSValue Bun__Telemetry__arrayElement(EncodedJSValue array, uint32_t index)
+extern "C" EncodedJSValue Bun__Telemetry__arrayElement(EncodedJSValue encodedArray, uint32_t index)
 {
-    return JSValue::encode(uncheckedDowncast<JSArray>(JSValue::decode(array))->tryGetIndexQuickly(index));
+    auto* array = uncheckedDowncast<JSArray>(JSValue::decode(encodedArray));
+    if (JSValue value = array->tryGetIndexQuickly(index); value || !array->hasSparseMap())
+        return JSValue::encode(value);
+    // Where a frozen, sealed or non-extensible array has its elements.
+    auto* map = array->butterfly()->arrayStorage()->m_sparseMap.get();
+    auto entry = map->find(index);
+    if (entry == map->notFound() || entry->get().isGetterSetter())
+        return {};
+    return JSValue::encode(entry->get());
 }
 
 struct ErrorDescription {

@@ -603,6 +603,7 @@ pub(crate) mod on_unhandled_rejection {
         jsc_vm: &VirtualMachine,
         global_object: &JSGlobalObject,
         rejection: JSValue,
+        exception_list: Option<&mut bun_jsc::virtual_machine::ExceptionList>,
     ) {
         if let Some(buntest) = &bun_test::clone_active_strong() {
             if buntest.unclaimed.is_ended_error(rejection) {
@@ -641,12 +642,6 @@ pub(crate) mod on_unhandled_rejection {
             return;
         }
 
-        // SAFETY: `on_unhandled_rejection_exception_list` is either None or a
-        // live `NonNull<ExceptionList>` owned by the VM; reborrow as `&mut`
-        // for the duration of `run_error_handler` (single-threaded JS thread).
-        let exception_list = jsc_vm
-            .on_unhandled_rejection_exception_list.get()
-            .map(|p| unsafe { &mut *p.as_ptr() });
         bun_test::print_error(jsc_vm, global_object, rejection, exception_list);
     }
 }

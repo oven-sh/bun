@@ -264,10 +264,9 @@ fn run_io_thread(inbox: &Guarded<Inbox>) {
         mini.tick_once(core::ptr::null_mut());
     }
     inbox.lock().event_loop = None;
-    for child in &children {
+    for child in &mut children {
         // The loop no longer watches the process.
-        // SAFETY: nothing borrows the child now, and this writes to no other field of it.
-        unsafe { (*child.as_ptr()).process = None };
+        child.process = None;
     }
     // SAFETY: every process has exited, `on_process_exit` has closed its pipes, and no other thread has the loop.
     // Neither `mini` nor `event_loop` is used from here on.
@@ -276,7 +275,7 @@ fn run_io_thread(inbox: &Guarded<Inbox>) {
 }
 
 /// A running program. Only the I/O thread uses it. The pipes and the process call back into it while one of its
-/// functions runs, so it's only ever borrowed shared.
+/// functions runs, so it's only borrowed shared while the loop runs.
 pub(crate) struct Child {
     program: Arc<Program>,
     event_loop: EventLoopHandle,
@@ -367,7 +366,7 @@ impl Child {
         });
         let this = child.as_ptr();
         // SAFETY: `this` is the allocation that holds the writer and the reader. It stays where it is, and is only
-        // borrowed shared, until it's freed, which is after the process has exited and the loop is closed.
+        // borrowed shared while the loop runs. It's freed after the process has exited and the loop is closed.
         unsafe {
             let writer = Owner::new(PollTag::ContentMapperWriter, this.cast());
             child.stdin.set_owner(writer);

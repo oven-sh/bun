@@ -51,7 +51,10 @@ impl DevServer {
                     );
                 }
                 // A router whose pages also run in the browser: the same files, in the client graph.
-                for path in self.client_page_files(bundle.route_index).iter() {
+                let client_pages = self
+                    .graphs
+                    .client_page_files(&self.router, bundle.route_index);
+                for path in client_pages.iter() {
                     let stale = match self.graphs.client.get_file_index(path) {
                         Some(index) => self.graphs.client.stale_files.is_set(index.get() as usize),
                         None => true,
@@ -268,7 +271,7 @@ impl DevServer {
     pub(crate) fn on_plugins_rejected(&mut self) {
         self.plugin_state = PluginState::Err;
         // Completing the last request on a stopped server frees `self`, so count as a pending request until the end.
-        let _pending = self.server.map(PendingRequest::new);
+        let _pending = PendingRequest::new(self.server);
         while let Some(item) = self.next_bundle.requests.pop_first() {
             item.take_handler().fail();
         }
@@ -332,7 +335,7 @@ impl DevServer {
 
         self.graphs.incremental_result.reset();
 
-        let pending_request = self.server.map(PendingRequest::new);
+        let pending_request = Some(PendingRequest::new(self.server));
 
         // Boxed so its address is stable: `bv2.graph.heap: &'static Arena`
         // borrows it (self-ref via `CurrentBundle`, see Note on

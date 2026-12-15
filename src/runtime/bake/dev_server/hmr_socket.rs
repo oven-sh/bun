@@ -352,7 +352,7 @@ impl DevServer {
             // SAFETY: `this` is live (see above).
             let server = unsafe {
                 let _ = (*this).active_websocket_connections.insert(dw, ());
-                (*this).server.unwrap()
+                (*this).server
             };
             // `upgrade` ends the HTTP connection, and a stopped server frees `this` with its last one.
             let _pending = PendingRequest::new(server);
@@ -378,17 +378,13 @@ impl DevServer {
     }
 
     pub(crate) fn publish(&self, topic: HmrTopic, message: &[u8], opcode: Opcode) {
-        if let Some(s) = &self.server {
-            let _ = s.publish(&topic.uws_topic(), message, opcode, false);
-        }
+        let _ = self
+            .server
+            .publish(&topic.uws_topic(), message, opcode, false);
     }
 
     pub(crate) fn num_subscribers(&self, topic: HmrTopic) -> u32 {
-        if let Some(s) = &self.server {
-            s.num_subscribers(&topic.uws_topic())
-        } else {
-            0
-        }
+        self.server.num_subscribers(&topic.uws_topic())
     }
 
     /// Either of two conditions make this true:

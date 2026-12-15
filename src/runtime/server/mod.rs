@@ -1337,7 +1337,8 @@ impl<const SSL: bool> NewServer<SSL> {
         let bundler_options = &mut bake_options.bundler_options;
         let pending_plugins = (bundler_options.plugin_setup.try_swap())
             .and_then(|setup| Some((bundler_options.plugin.take()?, setup)));
-        let mut dev = crate::bake::DevServer::init(crate::bake::DevServer::Options {
+        let server = AnyServer::from(std::ptr::from_ref(self));
+        let options = crate::bake::DevServer::Options {
             arena: &bake_options.arena,
             root: bake_options.root.as_zstr(),
             // SAFETY: per-thread VM singleton; STATIC lifetime.
@@ -1346,10 +1347,10 @@ impl<const SSL: bool> NewServer<SSL> {
             bundler_options: core::mem::take(&mut bake_options.bundler_options),
             broadcast_console_log_from_browser_to_server: config
                 .broadcast_console_log_from_browser_to_server_for_bake,
-        })?;
+        };
+        let mut dev = crate::bake::DevServer::init(server, options)?;
         if let Some((plugin, setup)) = pending_plugins {
             dev.plugin_state = crate::bake::DevServer::PluginState::Pending;
-            let server = AnyServer::from(std::ptr::from_ref(self));
             let plugins = ServePlugins::init_pending(self.global_this(), plugin, setup, server);
             assert!(self.plugins.set(plugins).is_ok());
         }
@@ -1635,7 +1636,7 @@ impl<const SSL: bool> NewServer<SSL> {
             // dev.setRoutes might register its own "/*" HTTP handler
             // SAFETY: `dev` is the live `*mut DevServer` snapshotted from
             // `self.dev_server` above; no other `&mut` to it is live.
-            let has_dev_server_for_star_path = unsafe { &mut *dev }.set_routes(self, app);
+            let has_dev_server_for_star_path = unsafe { &mut *dev }.set_routes(app);
             if has_dev_server_for_star_path {
                 // Assume dev server "/*" covers all methods if it exists
                 has_any_method_route_for_star_path = true;

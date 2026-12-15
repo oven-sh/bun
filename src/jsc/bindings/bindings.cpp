@@ -3886,7 +3886,7 @@ CPP_DECL void JSC__JSValue__arrayBufferExtent(JSC::EncodedJSValue v, uint8_t** o
 //
 //   0  Detached/null — nothing to read.
 //   1  `FastTypedArray` — ≤ fastSizeLimit elements, GC-movable. Caller
-//      should dupe `out_ptr[0..out_len]`; no unpin.
+//      should dupe `out_ptr[0..out_len]`; no unpin. Also if `canBeFreedWhilePinned`.
 //   2  Pinned an existing ArrayBuffer; caller MUST `unpinArrayBuffer(v)`
 //      when done.
 //   3  Held: a bufferless OversizeTypedArray; nothing to unpin, caller roots
@@ -3898,7 +3898,7 @@ CPP_DECL int32_t JSC__JSValue__borrowBytesForOffThread(JSC::EncodedJSValue v, co
     auto value = JSC::JSValue::decode(v);
     if (auto* view = dynamicDowncast<JSC::JSArrayBufferView>(value)) {
         if (view->isDetached()) return 0;
-        if (view->mode() == JSC::FastTypedArray) {
+        if (view->mode() == JSC::FastTypedArray || JSC__JSValue__canBeFreedWhilePinned(v)) {
             *out_ptr = static_cast<const uint8_t*>(view->vector());
             *out_len = view->byteLength();
             return 1;
@@ -3912,10 +3912,11 @@ CPP_DECL int32_t JSC__JSValue__borrowBytesForOffThread(JSC::EncodedJSValue v, co
     if (auto* jb = dynamicDowncast<JSC::JSArrayBuffer>(value)) {
         auto* buf = jb->impl();
         if (!buf || buf->isDetached()) return 0;
-        if (!buf->isShared())
-            buf->pin();
         *out_ptr = static_cast<const uint8_t*>(buf->data());
         *out_len = buf->byteLength();
+        if (JSC__JSValue__canBeFreedWhilePinned(v)) return 1;
+        if (!buf->isShared())
+            buf->pin();
         return 2;
     }
     return 0;

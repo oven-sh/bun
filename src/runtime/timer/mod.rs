@@ -6,8 +6,9 @@ use bun_core::{Timespec, TimespecMockMode};
 use bun_io::heap::HeapNode as _;
 use bun_jsc::JsCell;
 use bun_jsc::virtual_machine::{CancelHotRunTimers, VirtualMachine};
+use bun_ptr::CellExt as _;
 use bun_threading::Guarded;
-use core::cell::{Cell, UnsafeCell};
+use core::cell::Cell;
 use std::rc::Rc;
 
 pub(crate) use bun_event_loop::EventLoopTimer::{
@@ -167,7 +168,7 @@ impl DateHeaderTimer {
 
 /// Samples the event loop for every enabled `monitorEventLoopDelay()` histogram of this thread, with one timer.
 pub(crate) struct EventLoopDelayMonitor {
-    enabled: UnsafeCell<Vec<EnabledInterval>>,
+    enabled: Cell<Vec<EnabledInterval>>,
     pub(crate) event_loop_timer: EventLoopTimer,
 }
 
@@ -180,7 +181,7 @@ struct EnabledInterval {
 impl Default for EventLoopDelayMonitor {
     fn default() -> Self {
         Self {
-            enabled: UnsafeCell::default(),
+            enabled: Cell::default(),
             event_loop_timer: EventLoopTimer::init_paused(EventLoopTimerTag::EventLoopDelayMonitor),
         }
     }
@@ -189,31 +190,31 @@ impl Default for EventLoopDelayMonitor {
 impl EventLoopDelayMonitor {
     pub(crate) fn enable(&self, interval: &Rc<Interval>) {
         let now = Timespec::now(TimespecMockMode::ForceRealTime);
-        // SAFETY: JS thread; the borrow ends at this statement, which runs no JS.
-        unsafe { &mut *self.enabled.get() }.push(EnabledInterval {
+        let enabled = EnabledInterval {
             interval: Rc::downgrade(interval),
             next: now.add_ms(i64::from(interval.resolution_ms)),
-        });
+        };
+        self.enabled.with_taken(|intervals| intervals.push(enabled));
         self.schedule();
     }
 
     pub(crate) fn disable(&self, interval: &Rc<Interval>) {
-        // SAFETY: as `enable`.
-        unsafe { &mut *self.enabled.get() }
-            .retain(|enabled| !core::ptr::eq(enabled.interval.as_ptr(), Rc::as_ptr(interval)));
+        self.enabled.with_taken(|intervals| {
+            intervals
+                .retain(|enabled| !core::ptr::eq(enabled.interval.as_ptr(), Rc::as_ptr(interval)));
+        });
         self.schedule();
     }
 
     pub(crate) fn disable_all(&self) {
-        // SAFETY: as `enable`.
-        unsafe { &mut *self.enabled.get() }.clear();
+        self.enabled.with_taken(Vec::clear);
         self.schedule();
     }
 
     pub(crate) fn on_fire(&self, now: &Timespec, vm: &VirtualMachine) {
         let mut allocated = 0;
-        // SAFETY: as `enable`.
-        unsafe { &mut *self.enabled.get() }.retain_mut(|enabled| {
+        let mut intervals = self.enabled.take();
+        intervals.retain_mut(|enabled| {
             let Some(interval) = enabled.interval.upgrade() else {
                 return false;
             };
@@ -227,6 +228,7 @@ impl EventLoopDelayMonitor {
             }
             true
         });
+        self.enabled.set(intervals);
         self.schedule();
         if allocated > 0 {
             // This can collect, so it comes last.
@@ -237,10 +239,11 @@ impl EventLoopDelayMonitor {
 
     /// Arms the timer for the interval that is due first.
     fn schedule(&self) {
-        // SAFETY: JS thread; `min_by` is the last use.
-        let enabled = unsafe { &*self.enabled.get() };
-        let next = enabled.iter().map(|enabled| enabled.next);
-        if let Some(next) = next.min_by(Timespec::order) {
+        let next = self.enabled.read(|intervals| {
+            let next = intervals.iter().map(|enabled| enabled.next);
+            next.min_by(Timespec::order)
+        });
+        if let Some(next) = next {
             timer_all().update(&raw const self.event_loop_timer, &next);
         } else {
             self.event_loop_timer.disarm();

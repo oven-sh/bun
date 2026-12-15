@@ -423,7 +423,7 @@ pub(crate) struct NewSocket<const SSL: bool> {
     pub(crate) connection: JsCell<Option<super::listener::UnixOrHost>>,
     /// `localAddress`/`localPort` from the connect options: the socket is
     /// bound to this address before connecting. Always a literal IP.
-    pub(crate) local_binding: JsCell<Option<(Box<[u8]>, u16)>>,
+    pub(crate) local_binding: Cell<Option<(Box<[u8]>, u16)>>,
     pub(crate) protos: JsCell<Option<Box<[u8]>>>,
     pub(crate) server_name: JsCell<Option<Box<[u8]>>>,
     pub(crate) buffered_data_for_node_net: JsCell<PendingWrites>,
@@ -738,7 +738,7 @@ impl<const SSL: bool> NewSocket<SSL> {
             ref_pollref_on_connect: Cell::new(true),
             timeout_seconds: Cell::new(0),
             connection: JsCell::new(None),
-            local_binding: JsCell::new(None),
+            local_binding: Cell::new(None),
             protos: JsCell::new(None),
             server_name: JsCell::new(None),
             buffered_data_for_node_net: Default::default(),
@@ -825,10 +825,10 @@ impl<const SSL: bool> NewSocket<SSL> {
         match connection {
             UnixOrHost::Host { host, port } => {
                 // Bind to the requested local address before connecting, if any.
-                let local = self.local_binding.get();
-                let local_z = local
-                    .as_ref()
-                    .map(|(h, p)| (bun_core::ZBox::from_bytes(h), *p));
+                let local_z = self.local_binding.read(|local| {
+                    let (local_host, local_port) = local.as_ref()?;
+                    Some((bun_core::ZBox::from_bytes(local_host), *local_port))
+                });
                 let local = local_z.as_ref().map(|(z, p)| (z.as_zstr(), *p));
                 connect(
                     uws::ConnectTarget::Host(host, c_int::from(*port), local),

@@ -317,9 +317,9 @@ impl ErrorReportRequest {
             r,
             crate::webcore::blob::Any::from_owned_slice(out),
             InitFromBytesOptions {
-                mime_type: Some(&bun_http_types::MimeType::OTHER),
+                mime_type: &bun_http_types::MimeType::OTHER,
                 server: dev.server,
-                ..Default::default()
+                status_code: 200,
             },
         );
         Ok(())

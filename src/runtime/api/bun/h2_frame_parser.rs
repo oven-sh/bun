@@ -32,6 +32,7 @@ use bun_http_types::h2::frame::{
 use bun_http_types::h2::header_block::HeaderFields;
 use bun_http_types::h2::settings::{self, SettingId, Settings};
 use bun_http_types::h2::stream::{Event as StreamEvent, State};
+use bun_jsc::HasJsRef as _;
 use bun_jsc::StringJsc as _;
 use bun_jsc::array_buffer::BinaryType;
 use bun_jsc::bindgen::{Callable, JsBytes, JsHeap, JsLocal, JsScope, JsStructure, JsWrapper};
@@ -40,7 +41,7 @@ use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{
     GlobalRef, JSGlobalObject, JSValue, JsCell, JsClass, JsRef, JsResult, Strong, StrongOptional,
 };
-use bun_ptr::{OptionCellExt as _, RefPtr, VecCellExt as _};
+use bun_ptr::{CellExt as _, OptionCellExt as _, RefPtr, VecCellExt as _};
 use bun_uws_sys::UsIoVec;
 
 use crate::generated_bindgen::h2_frame_parser::{
@@ -221,18 +222,7 @@ fn setting_value(
 // Handlers
 // ──────────────────────────────────────────────────────────────────────────
 
-struct Handlers {
-    vm: &'static VirtualMachine,
-    global_object: GlobalRef, // JSC_BORROW
-}
-
-impl Handlers {
-    /// Safe accessor for the JSC_BORROW global.
-    #[inline]
-    fn global(&self) -> GlobalRef {
-        self.global_object
-    }
-
+impl H2FrameParser {
     /// A zero/empty arg means a value failed to materialize (e.g. a header
     /// materializer bailed); skip the callback rather than passing it to JS.
     /// The pending-termination-exception guard lives in `run_callback`.
@@ -240,21 +230,21 @@ impl Handlers {
         data.contains(&JSValue::ZERO)
     }
 
-    pub(crate) fn call_event_handler(
+    fn call_event_handler(
         &self,
         event: GetCached,
         this_value: JSValue,
         context: JSValue,
         data: &[JSValue],
-    ) -> bool {
+    ) {
         let Some(callback) = event(this_value) else {
-            return false;
+            return;
         };
         // A zero/empty arg means a value failed to materialize (e.g. the VM is
         // terminating); skip the callback rather than passing it to JS, which
         // asserts/crashes in Bun__JSValue__call.
         if self.should_skip_dispatch(data) {
-            return false;
+            return;
         }
         self.vm.event_loop().run_callback(
             bun_event_loop::ContextId::NONE,
@@ -263,27 +253,9 @@ impl Handlers {
             context,
             data,
         );
-        true
     }
 
-    pub(crate) fn call_write_callback(&self, callback: JSValue, data: &[JSValue]) -> bool {
-        if !callback.is_callable() {
-            return false;
-        }
-        if self.should_skip_dispatch(data) {
-            return false;
-        }
-        self.vm.event_loop().run_callback(
-            bun_event_loop::ContextId::NONE,
-            callback,
-            &self.global(),
-            JSValue::UNDEFINED,
-            data,
-        );
-        true
-    }
-
-    pub(crate) fn call_event_handler_with_result(
+    fn call_event_handler_with_result(
         &self,
         event: GetCached,
         this_value: JSValue,
@@ -304,16 +276,12 @@ impl Handlers {
         )
     }
 
-    fn new(global_object: &JSGlobalObject) -> Handlers {
-        Handlers {
-            // SAFETY: bun_vm() never returns null; VM outlives every JS object (effectively 'static).
-            vm: global_object.bun_vm(),
-            global_object: GlobalRef::from(global_object),
-        }
-    }
-
     /// Keeps the callbacks on the wrapper.
-    fn install(global_object: &JSGlobalObject, handlers: &H2Handlers<'_>, this_value: JSValue) {
+    fn install_handlers(
+        global_object: &JSGlobalObject,
+        handlers: &H2Handlers<'_>,
+        this_value: JSValue,
+    ) {
         macro_rules! install {
             ($set_cached:ident, $callback:expr) => {{
                 if let Some(callback) = $callback {
@@ -559,7 +527,7 @@ pub(crate) struct H2FrameParser {
     pub(crate) strong_this: JsRef,
     global_this: GlobalRef, // JSC_BORROW — read-only after construction
     // allocator field dropped — global mimalloc
-    handlers: Handlers,
+    vm: &'static VirtualMachine,
     native_socket: NativeSocket,
     /// Bitmask (SETTING_BIT_*) of standard SETTINGS explicitly provided by JS. node only
     /// serializes explicitly submitted settings — defaults are never put on the wire, so the
@@ -572,10 +540,10 @@ pub(crate) struct H2FrameParser {
     /// Custom settings carried by the most recent settings() call only. Node's
     /// updateSettingsBuffer resets numCustomSettings per call, so the wire SETTINGS frame must
     /// carry only this submission's keys.
-    wire_custom_settings: JsCell<Vec<(u16, u32)>>,
+    wire_custom_settings: Cell<Vec<(u16, u32)>>,
     /// Setting ids from the remoteCustomSettings option: received SETTINGS entries with these
     /// (non-standard) ids are exposed on remoteSettings.customSettings.
-    remote_custom_settings_filter: JsCell<Vec<u16>>,
+    remote_custom_settings_filter: Cell<Vec<u16>>,
     /// Captured (id, value) pairs for the ids in remote_custom_settings_filter.
     remote_custom_settings: JsCell<Vec<(u16, u32)>>,
 
@@ -1020,9 +988,11 @@ impl H2FrameParser {
                 put(out, id as u16, value);
             }
         }
-        for (id, value) in self.wire_custom_settings.get().iter() {
-            put(out, *id, *value);
-        }
+        self.wire_custom_settings.read(|custom| {
+            for &(id, value) in custom {
+                put(out, id, value);
+            }
+        });
         off
     }
 
@@ -1138,9 +1108,7 @@ impl H2FrameParser {
         };
         let mut argv = [ctx_value; 5];
         argv[1..=args.len()].copy_from_slice(args);
-        let _ =
-            self.handlers
-                .call_event_handler(event, this_value, ctx_value, &argv[..=args.len()]);
+        self.call_event_handler(event, this_value, ctx_value, &argv[..=args.len()]);
     }
 
     /// Delivers an event, or queues it while `receive()` is on the stack.
@@ -1220,7 +1188,7 @@ impl H2FrameParser {
             return JSValue::ZERO;
         };
         bytes.ensure_still_alive();
-        self.handlers.call_event_handler_with_result(
+        self.call_event_handler_with_result(
             js::on_write_get_cached,
             this_value,
             &[
@@ -1232,15 +1200,22 @@ impl H2FrameParser {
     }
 
     pub(crate) fn dispatch_write_callback(&self, callback: JSValue) {
-        if self.receiving.get() {
-            if callback.is_callable() {
-                let callback = Strong::create(callback, &self.global());
-                self.deferred
-                    .with_mut(|q| q.push_back(Deferred::WriteCallback(callback)));
-            }
+        if !callback.is_callable() {
             return;
         }
-        let _ = self.handlers.call_write_callback(callback, &[]);
+        if self.receiving.get() {
+            let callback = Strong::create(callback, &self.global());
+            self.deferred
+                .with_mut(|q| q.push_back(Deferred::WriteCallback(callback)));
+            return;
+        }
+        self.vm.event_loop().run_callback(
+            bun_event_loop::ContextId::NONE,
+            callback,
+            &self.global(),
+            JSValue::UNDEFINED,
+            &[],
+        );
     }
 
     pub(crate) fn dispatch_with_extra(&self, event: GetCached, value: JSValue, extra: JSValue) {
@@ -1270,33 +1245,27 @@ impl H2FrameParser {
         self.register_auto_flush();
     }
 
-    fn set_corked(parser: Option<RefPtr<H2FrameParser>>) -> Option<RefPtr<H2FrameParser>> {
+    fn replace_corked(parser: Option<RefPtr<H2FrameParser>>) -> Option<RefPtr<H2FrameParser>> {
         CORKED_H2.with(|c| ManuallyDrop::into_inner(c.replace(ManuallyDrop::new(parser))))
     }
 
     /// The parser holding the cork slot, if any.
     fn corked() -> Option<*mut H2FrameParser> {
-        // SAFETY: JS-thread-local; peeks without moving the ref out.
-        CORKED_H2.with(|c| unsafe { (**c.as_ptr()).as_ref().map(RefPtr::as_ptr) })
+        CORKED_H2.with(|c| c.read(|slot| slot.as_ref().map(RefPtr::as_ptr)))
     }
 
     /// Runs JS if another session with a JS transport has the slot, so take it before anything whose order on the wire matters.
     fn cork(&self) {
         // That JS can cork again, for any session.
-        while let Some(corked) = Self::corked() {
-            if std::ptr::eq(corked, self.as_ctx_ptr()) {
-                // already corked
-                return;
-            }
-            // force uncork
-            // SAFETY: CORKED_H2 holds a ref until `uncork` releases it.
-            unsafe { (*corked.cast_const()).uncork() };
+        while Self::corked() != Some(self.as_ctx_ptr()) {
+            let Some(other) = Self::replace_corked(None) else {
+                Self::replace_corked(Some(self.ref_guard()));
+                self.register_auto_flush();
+                bun_output::scoped_log!(H2FrameParser, "cork {:p}", self);
+                return CORK_OFFSET.with(|c| c.set(0));
+            };
+            Self::flush_uncorked(other);
         }
-        // cork
-        Self::set_corked(Some(self.ref_guard()));
-        self.register_auto_flush();
-        bun_output::scoped_log!(H2FrameParser, "cork {:p}", self);
-        CORK_OFFSET.with(|c| c.set(0));
     }
 
     /// Takes the pending bytes out for the write: JS re-entering under it would send them again.
@@ -1667,14 +1636,13 @@ impl H2FrameParser {
     /// `resize()` the buffer: under this session's own transport writes, or when taking the
     /// cork slot first flushes another such session's corked bytes through its transport.
     fn stable_payload<'a>(&self, bytes: &'a [u8]) -> Cow<'a, [u8]> {
-        let foreign_cork_runs_js = || match Self::corked() {
-            Some(other) if !std::ptr::eq(other, self.as_ctx_ptr()) => {
-                CORK_OFFSET.with(|c| c.get()) > 0
-                    // SAFETY: CORKED_H2 holds a ref()'d parser until that parser's uncork().
-                    && unsafe { (*other).transport_write_runs_js() }
-            }
-            _ => false,
+        let runs_js = |other: &RefPtr<Self>| {
+            !std::ptr::eq(other.as_ptr(), self)
+                && CORK_OFFSET.with(|c| c.get()) > 0
+                && other.transport_write_runs_js()
         };
+        let foreign_cork_runs_js =
+            || CORKED_H2.with(|c| c.read(|slot| slot.as_ref().is_some_and(runs_js)));
         if !bytes.is_empty() && (self.transport_write_runs_js() || foreign_cork_runs_js()) {
             Cow::Owned(bytes.to_vec())
         } else {
@@ -1683,32 +1651,36 @@ impl H2FrameParser {
     }
 
     fn uncork(&self) -> usize {
-        let Some(corked_ptr) = Self::corked() else {
-            return 0;
-        };
-        if !std::ptr::eq(corked_ptr, self.as_ctx_ptr()) {
-            // Another parser owns the cork slot; its own auto_flush /
+        let is_self = |parser: &mut RefPtr<Self>| std::ptr::eq(parser.as_ptr(), self);
+        let Some(parser) = CORKED_H2.with(|c| c.with_taken(|slot| slot.take_if(is_self))) else {
+            // If another parser owns the cork slot, its own auto_flush /
             // on_native_writable will drain it. Draining it here writes to a
             // foreign fd from inside self's writable callback and tears down
             // the other parser's auto-flush registration. cork()'s
             // force-uncork already handles slot handover when a new owner
             // takes it.
             return 0;
-        }
-        self.unregister_auto_flush();
-        bun_output::scoped_log!(H2FrameParser, "uncork {:p}", corked_ptr);
-        let _keepalive = self.keepalive();
-        Self::set_corked(None);
+        };
+        Self::flush_uncorked(parser)
+    }
+
+    /// `parser` is the ref taken out of `CORKED_H2`.
+    fn flush_uncorked(parser: RefPtr<Self>) -> usize {
+        parser.unregister_auto_flush();
+        bun_output::scoped_log!(H2FrameParser, "uncork {:p}", parser.as_ptr());
+        let keepalive = parser.keepalive();
+        drop(parser);
+        let this = &keepalive.0;
 
         // _write can re-enter JS (JS-stream-backed sockets, h2-over-h2 tunnels),
         // so no thread-local borrow may be held across it: move the corked bytes
         // into a taken scratch Vec first.
         let mut data = BATCH_BUFFER.with_borrow_mut(core::mem::take);
         data.clear();
-        self.drain_cork_into(&mut data);
+        this.drain_cork_into(&mut data);
         let n = data.len();
         if n != 0 {
-            let _ = self._write(&data);
+            let _ = this._write(&data);
             data.clear();
         }
         BATCH_BUFFER.with_borrow_mut(|b| {
@@ -1882,7 +1854,7 @@ impl H2FrameParser {
         // CORK_BUFFER is thread-local across every session: only drain bytes we corked.
         // send_data()'s multi-frame path reaches here without having called cork(), and
         // prepending another session's corked frames to this one's batch sends them to
-        // the wrong peer. uncork() clears CORKED_H2 before calling this, so None passes.
+        // the wrong peer. flush_uncorked() calls this with CORKED_H2 empty, so None passes.
         if let Some(corked) = Self::corked()
             && !std::ptr::eq(corked, self.as_ctx_ptr())
         {
@@ -2396,7 +2368,10 @@ impl Sink for H2FrameParser {
 
     fn on_remote_custom_setting(&self, id: u16, value: u32) {
         // Only ids the user listed in remoteCustomSettings are surfaced (node semantics).
-        if !self.remote_custom_settings_filter.get().contains(&id) {
+        if !self
+            .remote_custom_settings_filter
+            .read(|ids| ids.contains(&id))
+        {
             return;
         }
         self.remote_custom_settings.with_mut(|v| {
@@ -2839,8 +2814,8 @@ impl H2FrameParser {
                 }
             }
         });
-        self.wire_custom_settings.with_mut(|cs| *cs = staged_custom);
-        self.remote_custom_settings_filter.with_mut(|f| {
+        self.wire_custom_settings.set(staged_custom);
+        self.remote_custom_settings_filter.with_taken(|f| {
             for id in staged_remote_filter {
                 if !f.contains(&id) && f.len() < MAX_CUSTOM_SETTINGS {
                     f.push(id);
@@ -3746,7 +3721,7 @@ impl H2FrameParser {
         let global_object = cx.global();
         let callback = callback.to_js();
         let call = |stream: JSValue, is_closed: bool| {
-            self.handlers.vm.event_loop().run_callback(
+            self.vm.event_loop().run_callback(
                 bun_event_loop::ContextId::NONE,
                 callback,
                 global_object,
@@ -3981,7 +3956,7 @@ impl H2FrameParser {
     }
 
     fn current_pass(&self) -> u32 {
-        self.handlers.vm.event_loop().deferred_tasks.passes()
+        self.vm.event_loop().deferred_tasks.passes()
     }
 
     /// A peer in this process answers inside the transport's write, before the caller can listen for the answer.
@@ -3994,7 +3969,7 @@ impl H2FrameParser {
         if self.holds_input.replace(true) {
             return;
         }
-        let event_loop = self.handlers.vm.event_loop();
+        let event_loop = self.vm.event_loop();
         let task = Task::new::<Self>(self.ref_guard());
         // Like in Node, ahead of the immediates, unless one answer leads to the next.
         if self.held_input_read_in_drain.get() == event_loop.task_drains() {
@@ -4016,7 +3991,7 @@ impl H2FrameParser {
             return Ok(());
         }
         self.held_input_read_in_drain
-            .set(self.handlers.vm.event_loop().task_drains());
+            .set(self.vm.event_loop().task_drains());
         self.receive_and_throw(b"")
     }
 
@@ -4145,14 +4120,14 @@ impl H2FrameParser {
             abort_handle: bun_jsc::AbortHandle::for_owner::<H2FrameParser>(),
             ref_count: bun_ptr::RefCount::init(),
             native_keepalives: Cell::new(0),
-            handlers: Handlers::new(global_object),
+            vm: global_object.bun_vm(),
             global_this: GlobalRef::from(global_object),
             strong_this: JsRef::empty(),
             native_socket: NativeSocket::default(),
             explicit_settings: Cell::new(0),
             custom_settings: JsCell::new(Vec::new()),
-            wire_custom_settings: JsCell::new(Vec::new()),
-            remote_custom_settings_filter: JsCell::new(Vec::new()),
+            wire_custom_settings: Cell::new(Vec::new()),
+            remote_custom_settings_filter: Cell::new(Vec::new()),
             remote_custom_settings: JsCell::new(Vec::new()),
             window_size: Cell::new(u64::from(DEFAULT_WINDOW_SIZE)),
             max_rejected_streams: Cell::new(100),
@@ -4210,11 +4185,10 @@ impl H2FrameParser {
         let this_value = structure.create(&cx.heap, unsafe { RefPtr::from_raw(this) });
         let js_value = this_value.to_js();
         let global_object = cx.global();
-        // SAFETY: `this_value` holds a ref.
-        let this_ref = unsafe { &*this };
+        let this_ref = Self::wrapped_by(this_value);
         // Detaches the socket attached below when a later `?` throws.
         let guard = scopeguard::guard(this_ref, |this: &Self| this.detach(false));
-        Handlers::install(global_object, &options.handlers, js_value);
+        Self::install_handlers(global_object, &options.handlers, js_value);
 
         let socket_js = options.native.to_js();
         if let Some(socket) = TLSSocket::from_js(&socket_js) {
@@ -4437,7 +4411,7 @@ impl H2FrameParser {
         // socket; the process is exiting, so drop them and just release the slot's ref.
         if Self::corked() == Some(self.as_ctx_ptr()) {
             CORK_OFFSET.with(|c| c.set(0));
-            Self::set_corked(None);
+            Self::replace_corked(None);
         }
         // Removes the deferred task (its ctx is `self`) and releases the ref it holds.
         self.transport_write_fatal.set(false);

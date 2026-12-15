@@ -10,7 +10,7 @@ use bun_http_types::h2::flow_control::{RecvWindow, SendWindow};
 use bun_http_types::h2::frame::ErrorCode;
 use bun_http_types::h2::stream::{Event, State, TransitionError, transition};
 use bun_jsc::{JSGlobalObject, JSValue, StrongOptional, Weak};
-use bun_ptr::JsCell;
+use bun_ptr::{CellExt as _, JsCell, VecCellExt as _};
 
 /// Request methods that change how the response body is framed (nghttp2's METH_HEAD and METH_CONNECT flags).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -264,9 +264,9 @@ pub(crate) struct StreamTable {
     read_depth: Cell<u32>,
     read_count: Cell<u32>,
     /// The entries for `end_read` to forget.
-    forgettable: JsCell<Vec<u32>>,
+    forgettable: Cell<Vec<u32>>,
     /// The `Http2Stream`s that closed with unread data. Weak, because their reader may never come.
-    unread: JsCell<Vec<Weak<()>>>,
+    unread: Cell<Vec<Weak<()>>>,
 }
 
 impl StreamTable {
@@ -360,7 +360,7 @@ impl StreamTable {
             return;
         };
         let weak = Weak::create_passive(context, global);
-        self.unread.with_mut(|unread| {
+        self.unread.with_taken(|unread| {
             if unread.len() == unread.capacity() {
                 unread.retain(|weak| weak.get().is_some());
                 unread.reserve(unread.len());
@@ -370,11 +370,11 @@ impl StreamTable {
     }
 
     pub(crate) fn unread_len(&self) -> usize {
-        self.unread.get().len()
+        self.unread.len()
     }
 
     pub(crate) fn unread_at(&self, index: usize) -> Option<JSValue> {
-        self.unread.get().get(index)?.get()
+        self.unread.read(|unread| unread.get(index)?.get())
     }
 
     fn forget_if_done(&self, stream: &Stream) {
@@ -382,7 +382,7 @@ impl StreamTable {
             return;
         }
         if self.is_reading() {
-            self.forgettable.with_mut(|ids| ids.push(stream.id));
+            self.forgettable.extend_from_slice(&[stream.id]);
         } else {
             self.map.with_mut(|map| map.remove(&stream.id));
         }
@@ -402,8 +402,8 @@ impl StreamTable {
 
     pub(crate) fn end_read(&self) {
         self.read_depth.set(self.read_depth.get() - 1);
-        if !self.is_reading() {
-            self.forgettable.with_mut(|ids| {
+        if !self.is_reading() && !self.forgettable.is_empty() {
+            self.forgettable.with_taken(|ids| {
                 for id in ids.drain(..) {
                     if self.get(id).is_some_and(|stream| stream.is_forgettable()) {
                         self.map.with_mut(|map| map.remove(&id));

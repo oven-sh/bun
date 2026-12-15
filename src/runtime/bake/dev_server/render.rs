@@ -183,21 +183,18 @@ impl DevServer {
             params_js_value,
         )?;
 
-        self.server
-            .as_ref()
-            .expect("infallible: server bound")
-            .on_saved_request(
-                req,
-                resp,
-                server_request_callback,
-                [
-                    args.router_type_main,
-                    args.route_modules,
-                    args.client_id,
-                    args.styles,
-                    args.params,
-                ],
-            );
+        self.server.on_saved_request(
+            req,
+            resp,
+            server_request_callback,
+            [
+                args.router_type_main,
+                args.route_modules,
+                args.client_id,
+                args.styles,
+                args.params,
+            ],
+        );
         Ok(())
     }
 
@@ -224,9 +221,9 @@ impl DevServer {
                 let response = StaticRoute::init_from_any_blob(
                     crate::webcore::AnyBlob::from_owned_slice(payload),
                     crate::server::static_route::InitFromBytesOptions {
-                        mime_type: Some(&MimeType::HTML),
+                        mime_type: &MimeType::HTML,
                         server: self.server,
-                        ..Default::default()
+                        status_code: 200,
                     },
                 );
                 route_bundle.data.html_mut().cached_response = Some(response.clone());
@@ -469,9 +466,9 @@ impl DevServer {
                 let bundle = StaticRoute::init_from_any_blob(
                     crate::webcore::AnyBlob::from_owned_slice(payload),
                     crate::server::static_route::InitFromBytesOptions {
-                        mime_type: Some(&MimeType::JAVASCRIPT),
+                        mime_type: &MimeType::JAVASCRIPT,
                         server: self.server,
-                        ..Default::default()
+                        status_code: 200,
                     },
                 );
                 self.route_bundles[bundle_index.get() as usize].client_bundle =
@@ -504,7 +501,8 @@ impl DevServer {
         let mut reset_on_exit = scopeguard::guard(self, |this| this.graphs.client.reset());
         let this = &mut **reset_on_exit;
         match root {
-            route_bundle::TraceRoot::Framework(route_index) => this.trace_all_route_imports(
+            route_bundle::TraceRoot::Framework(route_index) => this.graphs.trace_all_route_imports(
+                &this.router,
                 route_index,
                 &mut gts,
                 TraceImportGoal::FindClientModules,
@@ -540,7 +538,7 @@ impl DevServer {
 
         let route_page_files = match root {
             route_bundle::TraceRoot::Framework(route_index) => {
-                Some(this.client_page_files(route_index))
+                Some(this.graphs.client_page_files(&this.router, route_index))
             }
             route_bundle::TraceRoot::Html(_) => None,
         }
@@ -600,7 +598,12 @@ impl DevServer {
 
         // Run tracing
         self.graphs.client.reset();
-        self.trace_all_route_imports(route_index, &mut gts, TraceImportGoal::FindCss);
+        self.graphs.trace_all_route_imports(
+            &self.router,
+            route_index,
+            &mut gts,
+            TraceImportGoal::FindCss,
+        );
 
         let names: &[u64] = &self.graphs.client.current_css_files;
         let global = self.vm().global();

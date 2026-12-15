@@ -61,10 +61,9 @@ impl DevServer {
     /// Reports each page that a route of the server hides: a route with the same path as a page
     /// that has no parameter.
     pub(super) fn report_pages_hidden_by_server_routes(&self) {
-        let Some(server) = self.server else { return };
         let keys = self.graphs.server.bundled_files.keys();
         for (route_path, route_index) in self.router.static_routes.iter() {
-            if !server.has_route(route_path) {
+            if !self.server.has_route(route_path) {
                 continue;
             }
             let Some(page) = self.router.route_ptr(*route_index).file_page else {
@@ -78,13 +77,19 @@ impl DevServer {
             report_hidden_page(route_path, rel_path);
         }
     }
+}
 
-    pub(super) fn client_page_files(&self, route_index: router::RouteIndex) -> ClientPageFiles {
-        let mut route = self.router.route_ptr(route_index);
-        if !self.router.type_ptr_const(route.r#type).client_pages {
+impl Graphs {
+    pub(super) fn client_page_files(
+        &self,
+        router: &FrameworkRouter,
+        route_index: router::RouteIndex,
+    ) -> ClientPageFiles {
+        let mut route = router.route_ptr(route_index);
+        if !router.type_ptr_const(route.r#type).client_pages {
             return ClientPageFiles::default();
         }
-        let keys = self.graphs.server.bundled_files.keys();
+        let keys = self.server.bundled_files.keys();
         let path = |id: OpaqueFileId| -> Box<[u8]> {
             Box::from(&*keys[from_opaque_file_id::<{ bake::Side::Server }>(id).get() as usize])
         };
@@ -97,7 +102,7 @@ impl DevServer {
                 files.layouts.push(path(id));
             }
             let Some(parent) = route.parent else { break };
-            route = self.router.route_ptr(parent);
+            route = router.route_ptr(parent);
         }
         files
     }

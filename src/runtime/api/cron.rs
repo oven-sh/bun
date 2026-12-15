@@ -13,6 +13,7 @@ use bun_jsc::{
     self as jsc, AbortHandle, GlobalRef, JSFunction, JSGlobalObject, JSObject, JSValue, JsError,
     JsResult, ScriptExecutionStatus, Strong, StrongCell,
 };
+use bun_ptr::CellExt as _;
 use bun_removable_features::removable_body_behind_value;
 
 use crate::generated_bindgen::cron::{
@@ -156,7 +157,7 @@ impl CronJob {
             && let Some(state) = try_runtime_state()
         {
             let entry = Strong::create(js_value, global);
-            state.cron_jobs.with_mut(|jobs| jobs.push(entry));
+            state.cron_jobs.with_taken(|jobs| jobs.push(entry));
         }
         job.poll_ref.ref_(bun_io::js_vm_ctx());
         // SAFETY: `stop_now` leaves the context before `root` lets go of the wrapper.
@@ -178,7 +179,7 @@ impl CronJob {
             js_tick::job_set_cached(tick, &self.global, JSValue::ZERO);
         }
         if let Some(state) = try_runtime_state() {
-            drop(state.cron_jobs.with_mut(|jobs| {
+            drop(state.cron_jobs.with_taken(|jobs| {
                 let i = jobs.iter().position(|job| job.get() == js_this)?;
                 Some(jobs.swap_remove(i))
             }));

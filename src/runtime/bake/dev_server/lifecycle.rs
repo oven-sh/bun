@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 /// DevServer is stored on the heap, storing its allocator.
 #[inline(never)]
-pub(crate) fn init(options: Options) -> JsResult<Box<DevServer>> {
+pub(crate) fn init(server: AnyServer, options: Options) -> JsResult<Box<DevServer>> {
     bun_removable_features::removable_definition!(Bundler, init);
     // Note: `Features.dev_server +|= 1` (saturating add). AtomicUsize has
     // no `saturating_inc`; on a 64-bit counter overflow is unreachable, so a
@@ -79,7 +79,7 @@ pub(crate) fn init(options: Options) -> JsResult<Box<DevServer>> {
             inspector_server_id: DebuggerId::init(0), // TODO paper clover:
             configuration_hash_key: [0; 16],
             vm: bun_ptr::BackRef::new(options.vm),
-            server: None,
+            server,
             // Placeholder: the router is built once the framework is resolved.
             router: FrameworkRouter {
                 root: Box::from(root),
@@ -569,11 +569,9 @@ impl DevServer {
     #[must_use]
     pub(crate) fn set_routes<const SSL: bool>(
         &mut self,
-        server: &crate::server::NewServer<SSL>,
         router: Router<'_, uws::NewApp<SSL>>,
     ) -> bool {
         // TODO: all paths here must be prefixed with publicPath if set.
-        self.server = Some(AnyServer::from(server));
         // The server has its routes now; the scan of the pages ran before it had them.
         self.report_pages_hidden_by_server_routes();
         let dev = std::ptr::from_mut::<Self>(self);

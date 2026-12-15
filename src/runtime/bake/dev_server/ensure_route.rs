@@ -64,7 +64,6 @@ pub(super) fn ensure_route_is_bundled(
     ctx: &mut RequestEnsureRouteBundledCtx<'_>,
 ) -> JsResult<()> {
     debug_assert!(dev.magic == Magic::Valid);
-    debug_assert!(dev.server.is_some());
     let mut state = dev.route_bundle_ptr(route_bundle_index).server_state;
     let mut _pending = None;
     'sw: loop {
@@ -109,12 +108,9 @@ pub(super) fn ensure_route_is_bundled(
                                 dev.has_tailwind_plugin_hack = has_tailwind;
 
                                 // A plugin can stop the server, which frees `dev` with its last request.
-                                _pending = dev.server.map(PendingRequest::new);
-                                let load_result: crate::server::GetOrStartLoadResult = dev
-                                    .server
-                                    .as_ref()
-                                    .expect("infallible: server bound")
-                                    .get_or_load_plugins(
+                                _pending = Some(PendingRequest::new(dev.server));
+                                let load_result: crate::server::GetOrStartLoadResult =
+                                    dev.server.get_or_load_plugins(
                                         crate::server::ServePluginsCallback::DevServer,
                                     );
                                 match load_result {
@@ -266,12 +262,12 @@ impl DevServer {
             }
             deferred_request::HandlerKind::ServerHandler => {
                 let global = self.vm().global();
-                let Some(saved) = self
-                    .server
-                    .as_ref()
-                    .unwrap()
-                    .prepare_and_save_js_request_context(req, resp, global, Some(method))
-                else {
+                let Some(saved) = self.server.prepare_and_save_js_request_context(
+                    req,
+                    resp,
+                    global,
+                    Some(method),
+                ) else {
                     return Deferral::Answered;
                 };
                 let ctx = *saved.ctx;
@@ -290,31 +286,16 @@ enum CheckResult {
     Rebuild,
 }
 
-pub(super) fn trace_route_failures(
-    dev: &mut DevServer,
-    route_bundle_index: route_bundle::Index,
-) -> crate::Result<GraphTraceState> {
-    let mut gts = dev.graphs.init_graph_trace_state(0)?;
-    let _lock_guard = dev.graph_safety_lock.guard();
-    match &dev.route_bundles[route_bundle_index.get() as usize].data {
-        route_bundle::Data::Framework(fw) => {
-            dev.trace_all_route_imports(fw.route_index, &mut gts, TraceImportGoal::FindErrors)
-        }
-        route_bundle::Data::Html(html) => {
-            dev.graphs
-                .trace_imports(html.bundled_file, &mut gts, TraceImportGoal::FindErrors)
-        }
-    }
-    Ok(gts)
-}
-
 fn check_route_failures(
     dev: &mut DevServer,
     route_bundle_index: route_bundle::Index,
     resp: AnyResponse,
 ) -> crate::Result<CheckResult> {
-    let gts = trace_route_failures(dev, route_bundle_index)?;
     let _lock_guard = dev.graph_safety_lock.guard();
+    let route_bundle = &dev.route_bundles[route_bundle_index.get() as usize];
+    let gts = dev
+        .graphs
+        .trace_route_bundle_failures(&dev.router, route_bundle)?;
     if !gts.failures.is_empty() {
         // See comment on this field for information
         if !dev.assume_perfect_incremental_bundling {

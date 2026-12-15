@@ -59,7 +59,7 @@ impl Strong {
         }
     }
 
-    pub(crate) fn has(&mut self) -> bool {
+    pub(crate) fn has(&self) -> bool {
         self.value().is_some()
     }
 

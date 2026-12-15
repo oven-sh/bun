@@ -65,7 +65,8 @@ pub use bun_core::STRING_ALLOCATION_LIMIT;
 // Type aliases
 // ──────────────────────────────────────────────────────────────────────────
 
-pub(crate) type OnUnhandledRejection = fn(&VirtualMachine, &JSGlobalObject, JSValue);
+pub(crate) type OnUnhandledRejection =
+    fn(&VirtualMachine, &JSGlobalObject, JSValue, Option<&mut ExceptionList>);
 pub(crate) type MacroMap = bun_collections::ArrayHashMap<i32, crate::Strong>;
 pub type ExceptionList = Vec<crate::exception_list::JsException>;
 
@@ -342,7 +343,6 @@ pub struct VirtualMachine {
 
     pub on_unhandled_rejection: Cell<OnUnhandledRejection>,
     pub on_unhandled_rejection_ctx: Cell<Option<*mut c_void>>,
-    pub on_unhandled_rejection_exception_list: Cell<Option<NonNull<ExceptionList>>>,
     pub unhandled_error_counter: Cell<usize>,
     /// `bun test`: what is running is a test or a hook of Vitest's. There, an error that a `process` listener takes is
     /// not the runner's, and arrays of different lengths are never equal.
@@ -1577,6 +1577,7 @@ impl VirtualMachine {
         this: &VirtualMachine,
         _: &JSGlobalObject,
         _: JSValue,
+        _: Option<&mut ExceptionList>,
     ) {
         this.unhandled_error_counter.update(|n| n + 1);
     }
@@ -1600,13 +1601,9 @@ impl VirtualMachine {
         this: &VirtualMachine,
         _: &JSGlobalObject,
         value: JSValue,
+        exception_list: Option<&mut ExceptionList>,
     ) {
-        // SAFETY: BORROW_PARAM ptr set by caller; outlives this call.
-        let list = this
-            .on_unhandled_rejection_exception_list
-            .get()
-            .map(|mut p| unsafe { p.as_mut() });
-        this.run_error_handler(value, list);
+        this.run_error_handler(value, exception_list);
     }
 
     #[cold]
@@ -1794,7 +1791,7 @@ impl VirtualMachine {
                 }
             }
             self.unhandled_error_counter.update(|n| n + 1);
-            (self.on_unhandled_rejection.get())(self, global_object, err);
+            (self.on_unhandled_rejection.get())(self, global_object, err, None);
             return true;
         }
 
@@ -1807,7 +1804,7 @@ impl VirtualMachine {
                 // normal path; process_exit() RETURNS on a worker, so the
                 // main-thread process_exit(7)+panic below would crash.
                 self.exit_handler.exit_code.set(1);
-                (self.on_unhandled_rejection.get())(self, global_object, err);
+                (self.on_unhandled_rejection.get())(self, global_object, err, None);
                 return false;
             }
             self.run_error_handler(err, None);
@@ -1843,7 +1840,7 @@ impl VirtualMachine {
             // TODO maybe we want a separate code path for uncaught exceptions
             self.unhandled_error_counter.update(|n| n + 1);
             self.exit_handler.exit_code.set(1);
-            (self.on_unhandled_rejection.get())(self, global_object, err);
+            (self.on_unhandled_rejection.get())(self, global_object, err, None);
         }
         handled
     }
@@ -2865,7 +2862,6 @@ impl VirtualMachine {
             entry_point_result: Default::default(),
             on_unhandled_rejection: Cell::new(VirtualMachine::default_on_unhandled_rejection),
             on_unhandled_rejection_ctx: Cell::new(None),
-            on_unhandled_rejection_exception_list: Cell::new(None),
             unhandled_error_counter: Cell::new(0),
             is_running_vitest_entry: Cell::new(false),
             on_print_error_zig_exception: Cell::new(None),
@@ -3905,7 +3901,7 @@ impl VirtualMachine {
                 return;
             }
             self.unhandled_error_counter.update(|n| n + 1);
-            (self.on_unhandled_rejection.get())(self, global_object, reason);
+            (self.on_unhandled_rejection.get())(self, global_object, reason, None);
             return;
         }
 
@@ -3993,7 +3989,7 @@ impl VirtualMachine {
             }
         }
         self.unhandled_error_counter.update(|n| n + 1);
-        (self.on_unhandled_rejection.get())(self, global_object, reason);
+        (self.on_unhandled_rejection.get())(self, global_object, reason, None);
     }
 
     /// The promise of the latest load of the entry point. `--hot` looks at it on every tick,

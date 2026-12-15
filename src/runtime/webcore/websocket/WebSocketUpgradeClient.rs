@@ -35,7 +35,7 @@ use bun_http_types::ETag::Header;
 use bun_http1::{ChunkedDecoder, HeadOptions, Response, ResponseParser};
 use bun_io::KeepAlive;
 use bun_jsc::VirtualMachineRef;
-use bun_ptr::{JsCell, OptionCellExt as _, RefCount, RefPtr};
+use bun_ptr::{CellExt as _, JsCell, OptionCellExt as _, RefCount, RefPtr};
 
 use super::proxy_tunnel::IntoUpgradeClientRef;
 use bun_uws::{
@@ -193,7 +193,7 @@ pub(crate) struct HTTPClient<const SSL: bool> {
     proxy: JsCell<Option<WebSocketProxy>>,
 
     /// TLS options (full SSLConfig for complete TLS customization)
-    ssl_config: JsCell<Option<Box<SSLConfig>>>,
+    ssl_config: Cell<Option<Box<SSLConfig>>>,
 
     /// `SslCtx` built from `ssl_config` when it carries a custom CA.
     /// Heap-allocated because ownership transfers to the connected
@@ -349,7 +349,7 @@ where
             poll_ref,
             state: Cell::new(State::Reading),
             proxy: JsCell::new(proxy_state),
-            ssl_config: JsCell::new(request.ssl_config),
+            ssl_config: Cell::new(request.ssl_config),
             secure: Cell::new(secure),
             expected_accept: request_result.expected_accept,
             offered_deflate: request.extensions.is_some(),
@@ -900,7 +900,7 @@ where
         // The handshake completes whatever the chain is: `WebSocket::accepts_tls_peer` judges it.
         let vm = bun_jsc::virtual_machine::VirtualMachine::get();
         let mut err = uws::create_bun_socket_error_t::none;
-        let ctx = match self.ssl_config.get().as_deref() {
+        let ctx = self.ssl_config.read(|config| match config {
             Some(config) => vm.ssl_ctx_cache_get_or_create(
                 &config.as_usockets_for_client_verification(),
                 &mut err,
@@ -910,7 +910,7 @@ where
                     .as_usockets_for_client_verification(),
                 &mut err,
             ),
-        };
+        });
 
         // Start TLS handshake
         let Some(ctx) = ctx else {

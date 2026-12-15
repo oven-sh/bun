@@ -1302,13 +1302,9 @@ impl Run<'_> {
         this: &VirtualMachine,
         _global: &JSGlobalObject,
         value: JSValue,
+        exception_list: Option<&mut bun_jsc::virtual_machine::ExceptionList>,
     ) {
-        // SAFETY: BORROW_PARAM ptr set by caller, outlives this call.
-        let list = this
-            .on_unhandled_rejection_exception_list
-            .get()
-            .map(|p| unsafe { &mut *p.as_ptr() });
-        this.run_error_handler(value, list);
+        this.run_error_handler(value, exception_list);
         ANY_UNHANDLED.store(true, Ordering::Relaxed);
     }
 

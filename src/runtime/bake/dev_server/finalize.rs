@@ -214,22 +214,14 @@ pub(super) fn finalize_bundle(
     had_sent_hmr_event: &mut bool,
 ) -> JsResult<()> {
     debug_assert!(dev.magic == Magic::Valid);
-    // Note: holding `&mut CurrentBundle` for the rest of the fn locks `*dev`
-    // mutably. Erase to a raw pointer and reborrow at each use site via the
-    // `current_bundle!()` macro.
-    let current_bundle_ptr: *mut CurrentBundle = dev
+    let &CurrentBundle {
+        timer,
+        had_reload_event,
+        ..
+    } = dev
         .current_bundle
-        .as_mut()
+        .as_ref()
         .expect("infallible: bundle active");
-    macro_rules! current_bundle {
-        () => {
-            // SAFETY: `dev.current_bundle` is `Some` for the entire fn body —
-            // it is only set to `None` by `finalize_bundle_cleanup`, which the
-            // `finish_async_bundle` shim runs after this fn returns. `dev.current_bundle` is never
-            // reassigned (so the inner `CurrentBundle` is not moved) before then.
-            unsafe { &mut *current_bundle_ptr }
-        };
-    }
 
     let lock = dev.graph_safety_lock.guard();
 
@@ -631,7 +623,7 @@ pub(super) fn finalize_bundle(
             dev.generation,
             dev.graphs.server.current_chunk_parts.len(),
             dev.graphs.client.current_chunk_parts.len(),
-            current_bundle!().timer.elapsed().as_millis(),
+            timer.elapsed().as_millis(),
         );
     }
 
@@ -712,7 +704,7 @@ pub(super) fn finalize_bundle(
 
     // This list of routes affected excludes client code.
     if will_hear_hot_update
-        && current_bundle!().had_reload_event
+        && had_reload_event
         && (dev
             .graphs
             .incremental_result
@@ -886,17 +878,12 @@ pub(super) fn finalize_bundle(
             if had_adjusted_edges {
                 ctx.gts.clear();
                 dev.graphs.client.current_css_files.clear();
-                match &route_bundle.data {
-                    route_bundle::Data::Framework(fw) => {
-                        let route_index = fw.route_index;
-                        dev.trace_all_route_imports(route_index, ctx.gts, TraceImportGoal::FindCss)
-                    }
-                    route_bundle::Data::Html(html) => dev.graphs.trace_imports(
-                        html.bundled_file,
-                        ctx.gts,
-                        TraceImportGoal::FindCss,
-                    ),
-                }
+                dev.graphs.trace_route_bundle(
+                    &dev.router,
+                    route_bundle,
+                    ctx.gts,
+                    TraceImportGoal::FindCss,
+                );
                 let css_ids = &dev.graphs.client.current_css_files;
 
                 w_int!(i32, i32::try_from(css_ids.len()).expect("int cast"));
@@ -1011,7 +998,7 @@ pub(super) fn finalize_bundle(
         let vm = dev.vm;
         let mut inspector_agent = BunFrontendDevServerAgent::of(&vm);
 
-        while let Some(req) = current_bundle!().requests.pop_first() {
+        while let Some(req) = dev.pop_current_bundle_request() {
             let rb = dev.route_bundle_ptr(req.route_bundle_index);
             rb.server_state = route_bundle::State::PossibleBundlingFailures;
 
@@ -1039,7 +1026,7 @@ pub(super) fn finalize_bundle(
     }
 
     if dev.graphs.bundling_failures.is_empty() {
-        if current_bundle!().had_reload_event {
+        if had_reload_event {
             let clear_terminal = !bun_output::scope_is_visible!(DevServer)
                 && !dev
                     .vm()
@@ -1061,11 +1048,11 @@ pub(super) fn finalize_bundle(
             dev.print_memory_line();
         }
 
-        let ms_elapsed = u64::try_from(current_bundle!().timer.elapsed().as_millis()).unwrap();
+        let ms_elapsed = u64::try_from(timer.elapsed().as_millis()).unwrap();
 
         bun_core::pretty_error!(
             "<green>{} in {}ms<r>",
-            if current_bundle!().had_reload_event {
+            if had_reload_event {
                 "Reloaded"
             } else {
                 "Bundled page"
@@ -1079,7 +1066,7 @@ pub(super) fn finalize_bundle(
             let mut buf = paths::Path::new();
 
             // Compute a file name to display
-            let file_name: Option<&[u8]> = if current_bundle!().had_reload_event {
+            let file_name: Option<&[u8]> = if had_reload_event {
                 if let Some(first) = bv2.graph.entry_points.first() {
                     Some(dev.relative_path(&mut buf, {
                         use bun_bundler::Graph::InputFileColumns as _;
@@ -1092,7 +1079,10 @@ pub(super) fn finalize_bundle(
                 }
             } else {
                 'brk: {
-                    let Some(first) = current_bundle!().requests.first() else {
+                    let current_bundle = dev.current_bundle.as_ref();
+                    let Some(first) =
+                        current_bundle.and_then(|current_bundle| current_bundle.requests.first())
+                    else {
                         break 'brk None;
                     };
                     let route_bundle_index = first.route_bundle_index;
@@ -1135,27 +1125,38 @@ pub(super) fn finalize_bundle(
         }
     }
 
-    // Release the lock because the underlying handler may acquire one.
-    drop(lock);
-
     // Set the state of all the deferred routes up front
-    for req in current_bundle!().requests.iter() {
+    for req in dev
+        .current_bundle
+        .iter()
+        .flat_map(|current_bundle| current_bundle.requests.iter())
+    {
+        let rb = &mut dev.route_bundles[req.route_bundle_index.get() as usize];
         let reaches_failure = !dev.graphs.bundling_failures.is_empty()
-            && !trace_route_failures(dev, req.route_bundle_index)?
+            && !dev
+                .graphs
+                .trace_route_bundle_failures(&dev.router, rb)?
                 .failures
                 .is_empty();
-        dev.route_bundle_ptr(req.route_bundle_index).server_state = if reaches_failure {
+        rb.server_state = if reaches_failure {
             route_bundle::State::PossibleBundlingFailures
         } else {
             route_bundle::State::Loaded
         };
     }
 
-    while let Some(req) = current_bundle!().requests.pop_first() {
-        if dev.route_bundle_ptr(req.route_bundle_index).server_state
-            == route_bundle::State::PossibleBundlingFailures
-        {
-            let failures = trace_route_failures(dev, req.route_bundle_index)?.failures;
+    // Release the lock because the underlying handler may acquire one.
+    drop(lock);
+
+    while let Some(req) = dev.pop_current_bundle_request() {
+        let rb = &dev.route_bundles[req.route_bundle_index.get() as usize];
+        if rb.server_state == route_bundle::State::PossibleBundlingFailures {
+            let lock = dev.graph_safety_lock.guard();
+            let failures = dev
+                .graphs
+                .trace_route_bundle_failures(&dev.router, rb)?
+                .failures;
+            drop(lock);
             if !failures.is_empty() {
                 let handler = req.take_handler();
                 if let Some(resp) = handler.detach_response_for_error_page() {

@@ -219,7 +219,7 @@ impl DirectoryRoute {
             fd: file.into(),
             // SAFETY: `resp` is open, as this route runs no script. The stream is responsible for ending it.
             resp: unsafe { StoredResponse::new(resp) },
-            vm: bun_ptr::BackRef::new(server.vm()),
+            vm: server.vm(),
             file_type: FileType::File,
             offset: body_offset,
             length: Some(body_len),

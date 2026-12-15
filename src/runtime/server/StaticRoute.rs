@@ -35,19 +35,9 @@ pub(crate) struct StaticRoute {
 
 #[derive(Clone, Copy)]
 pub(crate) struct InitFromBytesOptions<'a> {
-    pub(crate) server: Option<AnyServer>,
-    pub(crate) mime_type: Option<&'a MimeType>,
+    pub(crate) server: AnyServer,
+    pub(crate) mime_type: &'a MimeType,
     pub(crate) status_code: u16,
-}
-
-impl<'a> Default for InitFromBytesOptions<'a> {
-    fn default() -> Self {
-        Self {
-            server: None,
-            mime_type: None,
-            status_code: 200,
-        }
-    }
 }
 
 impl StaticRoute {
@@ -73,11 +63,8 @@ impl StaticRoute {
         options: InitFromBytesOptions<'_>,
     ) -> RefPtr<StaticRoute> {
         let mut headers = Headers::default();
-        if let Some(content_type) = any_blob_content_type(&blob) {
-            headers.append(b"Content-Type", content_type);
-        } else if let Some(mime_type) = options.mime_type {
-            headers.append(b"Content-Type", &mime_type.value);
-        }
+        let content_type = any_blob_content_type(&blob).unwrap_or(&options.mime_type.value);
+        headers.append(b"Content-Type", content_type);
 
         // Generate ETag if not already present
         if headers.get(b"etag").is_none() {
@@ -89,7 +76,7 @@ impl StaticRoute {
         RefPtr::new(StaticRoute::new(
             blob,
             headers,
-            options.server,
+            Some(options.server),
             options.status_code,
         ))
     }

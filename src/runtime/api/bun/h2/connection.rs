@@ -13,7 +13,7 @@ use bun_http_types::h2::frame::{
 use bun_http_types::h2::header_block::{HeaderBlockAssembler, HeaderBlockError};
 use bun_http_types::h2::settings::{Entries, SettingId, Settings};
 use bun_http_types::h2::stream::{self, State};
-use bun_ptr::{JsCell, VecCellExt as _};
+use bun_ptr::{CellExt as _, JsCell, VecCellExt as _};
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -254,7 +254,7 @@ pub(crate) struct Connection {
     /// The SETTINGS_ENABLE_PUSH the peer has ACKed. A push can cross the frame that turns it off.
     pub enforced_enable_push: Cell<bool>,
     /// In send order (§6.5.3).
-    pending_local_settings_acks: JsCell<VecDeque<PendingSettings>>,
+    pending_local_settings_acks: Cell<VecDeque<PendingSettings>>,
     invalid_frame_count: Cell<u32>,
     /// node's maxSettings: the entries accepted in one SETTINGS frame.
     pub max_settings: Cell<u32>,
@@ -318,7 +318,7 @@ impl Default for Connection {
             acked_max_frame_size: Cell::new(Settings::default().max_frame_size),
             enforced_max_header_list_size: Cell::new(Settings::default().max_header_list_size),
             enforced_enable_push: Cell::new(Settings::default().enable_push),
-            pending_local_settings_acks: JsCell::new(VecDeque::new()),
+            pending_local_settings_acks: Cell::new(VecDeque::new()),
             invalid_frame_count: Cell::new(0),
             max_settings: Cell::new(32),
             send_window: Cell::new(SendWindow::new(DEFAULT_WINDOW_SIZE)),
@@ -385,7 +385,7 @@ impl Connection {
             self.decoder
                 .with_mut(|d| d.allow_table_size(settings.header_table_size));
         }
-        self.pending_local_settings_acks.with_mut(|pending| {
+        self.pending_local_settings_acks.with_taken(|pending| {
             pending.push_back(PendingSettings {
                 settings,
                 has_header_table_size,
@@ -744,7 +744,7 @@ impl Connection {
             has_header_table_size,
         }) = self
             .pending_local_settings_acks
-            .with_mut(VecDeque::pop_front)
+            .with_taken(VecDeque::pop_front)
         else {
             self.send_go_away(sink, ErrorCode::PROTOCOL_ERROR, b"SETTINGS: unexpected ACK");
             return true;
@@ -765,13 +765,13 @@ impl Connection {
         self.enforced_enable_push.set(acked.enable_push);
         if has_header_table_size {
             // The peer may be using a larger one already.
-            let largest = self
-                .pending_local_settings_acks
-                .get()
-                .iter()
-                .filter(|sent| sent.has_header_table_size)
-                .map(|sent| sent.settings.header_table_size)
-                .fold(acked.header_table_size, u32::max);
+            let largest = self.pending_local_settings_acks.read(|pending| {
+                pending
+                    .iter()
+                    .filter(|sent| sent.has_header_table_size)
+                    .map(|sent| sent.settings.header_table_size)
+                    .fold(acked.header_table_size, u32::max)
+            });
             self.decoder.with_mut(|d| d.set_max_table_size(largest));
         }
         sink.on_local_settings(&acked);

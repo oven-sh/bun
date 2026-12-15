@@ -1254,6 +1254,39 @@ describe("hostile option objects", () => {
     expect(a.byteLength).toBe(0);
   });
 
+  test.concurrent.each(["memory.buffer", "new Uint8Array(memory.buffer)"])(
+    "%s of a WebAssembly.Memory that grows while workers decode",
+    async input => {
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `
+            const newMemory = () => new WebAssembly.Memory({ initial: 4, maximum: 8 });
+            const png = Buffer.from(process.env.PNG, "base64");
+            const jpeg = await new Bun.Image(png).resize(400, 400).jpeg().bytes();
+            const expected = await new Bun.Image(jpeg).resize(8, 8).png().toBase64();
+
+            const memory = newMemory();
+            new Uint8Array(memory.buffer).set(jpeg);
+            const image = new Bun.Image(${input}).resize(8, 8).png();
+            const pending = Array.from({ length: 64 }, () => image.toBase64());
+            memory.grow(1);
+            const claimed = Array.from({ length: 4 }, () => new Uint8Array(newMemory().buffer).fill(0xee));
+            console.log((await Promise.all(pending)).every(result => result === expected), claimed.length);
+          `,
+        ],
+        // Without fast memory, `grow()` moves the block on every platform.
+        env: { ...bunEnv, BUN_JSC_useWasmFastMemory: "0", PNG: Buffer.from(tinyPng).toString("base64") },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout, stderr }).toEqual({ stdout: "true 4\n", stderr: "" });
+      expect(exitCode).toBe(0);
+    },
+  );
+
   test("SharedArrayBuffer input is refused (cross-thread mutation surface)", () => {
     const sab = new SharedArrayBuffer(tinyPng.byteLength);
     new Uint8Array(sab).set(tinyPng);

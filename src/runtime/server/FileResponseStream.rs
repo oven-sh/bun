@@ -117,10 +117,10 @@ impl Drop for StreamFd {
     }
 }
 
-pub(crate) struct StartOptions {
+pub(crate) struct StartOptions<'a> {
     pub fd: StreamFd,
     pub resp: StoredResponse,
-    pub vm: bun_ptr::BackRef<VirtualMachine>,
+    pub vm: &'a VirtualMachine,
     pub file_type: FileType,
     /// Byte offset into the file to begin reading from.
     pub offset: u64,

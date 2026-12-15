@@ -97,7 +97,7 @@ pub(crate) struct RuntimeState {
     #[cfg(windows)]
     pub(crate) pipe_connect_queues: bun_io::ConnectQueues,
     /// The wrappers of the running `Bun.cron()` jobs of the main thread under `--hot`, which a reload stops.
-    pub(crate) cron_jobs: JsCell<Vec<bun_jsc::Strong>>,
+    pub(crate) cron_jobs: Cell<Vec<bun_jsc::Strong>>,
     pub(crate) cron_os_jobs: crate::api::cron_os::OsJobs,
     pub(crate) stat_watcher_scheduler: Cell<Option<bun_ptr::RefPtr<StatWatcherScheduler>>>,
     /// Set in the VM that runs the files of `bun test`.
@@ -313,7 +313,7 @@ fn init_runtime_state(
         #[cfg(windows)]
         pipe_connect_queues: Default::default(),
         request_pools: Default::default(),
-        cron_jobs: JsCell::default(),
+        cron_jobs: Cell::default(),
         cron_os_jobs: Default::default(),
         stat_watcher_scheduler: Cell::new(None),
         test_runner: Cell::new(None),
@@ -486,7 +486,7 @@ unsafe fn deinit_runtime_state(state: OpaqueRuntimeState) {
     // from `init_runtime_state`; the TLS was just cleared so no other live
     // alias exists on this thread.
     let state = unsafe { bun_core::heap::take(state.cast::<RuntimeState>()) };
-    debug_assert!(state.cron_jobs.get().is_empty());
+    debug_assert!(bun_ptr::VecCellExt::is_empty(&state.cron_jobs));
     drop(state);
     // Free the thread-local AST stores created by `Transpiler::init`
     // (via `Store::create()`). They live in TLS without a Drop, so each worker
@@ -1816,8 +1816,7 @@ fn transpile_source_code<const DATA_ONLY: bool>(
 
 #[inline(never)]
 fn create_html_bundle(global_object: &JSGlobalObject, path: &[u8]) -> JSValue {
-    let html_bundle = crate::api::HTMLBundle::init(global_object, path);
-    html_bundle.to_js(global_object)
+    crate::api::HTMLBundle::init(path).to_js(global_object)
 }
 
 /// Whether what is transpiled is static code (`ResolvedSource::is_static`), so that what is made of it is.

@@ -84,10 +84,9 @@ impl DevServer {
             resp,
             crate::webcore::blob::Any::from_owned_slice(buf),
             crate::server::static_route::InitFromBytesOptions {
-                mime_type: Some(&MimeType::HTML),
+                mime_type: &MimeType::HTML,
                 server: self.server,
                 status_code: 500,
-                ..Default::default()
             },
         );
     }

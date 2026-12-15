@@ -15,8 +15,8 @@ use bun_collections::ByteVecExt;
 use bun_collections::smallvec::SmallVec;
 use bun_jsc::bindgen::{self, JsHeap, JsLocal, JsScope, JsWrapper};
 use bun_ptr::{
-    AsCtxPtr as _, Attached, BackRef, Detach, DetachablePtr, OptionCellExt as _, RefPtr,
-    VecCellExt as _,
+    AsCtxPtr as _, Attached, BackRef, CellExt as _, Detach, DetachablePtr, OptionCellExt as _,
+    RefPtr, VecCellExt as _,
 };
 use bun_sys::Error as SysError;
 
@@ -146,8 +146,8 @@ struct EndTagSlot(u32);
 /// Holds no JS values: the handlers name theirs by [`HandlerSlot`].
 #[derive(Default)]
 pub(crate) struct HTMLRewriter {
-    element_handlers: JsCell<Vec<(lol_html::Selector, ElementHandler)>>,
-    document_handlers: JsCell<Vec<DocumentHandler>>,
+    element_handlers: Cell<Vec<(lol_html::Selector, ElementHandler)>>,
+    document_handlers: Cell<Vec<DocumentHandler>>,
 }
 
 impl HTMLRewriter {
@@ -183,7 +183,7 @@ impl HTMLRewriter {
 
         let handler = ElementHandler::init(global, this_value.to_js(), handlers.to_js())?;
         self.element_handlers
-            .with_mut(|handlers| handlers.push((selector, handler)));
+            .with_taken(|handlers| handlers.push((selector, handler)));
         Ok(this_value)
     }
 
@@ -195,20 +195,24 @@ impl HTMLRewriter {
     ) -> JsResult<JsWrapper<'a, Self>> {
         let handler = DocumentHandler::init(cx.global(), this_value.to_js(), handlers.to_js())?;
         self.document_handlers
-            .with_mut(|handlers| handlers.push(handler));
+            .with_taken(|handlers| handlers.push(handler));
         Ok(this_value)
     }
 
     /// The parser of one `transform()`. `pipe` is to own it, so it outlives what points back at it.
     fn lol_rewriter(&self, pipe: BackRef<RewriterPipe>) -> Box<LolRewriter> {
-        let elements = self.element_handlers.get().iter();
-        let documents = self.document_handlers.get().iter();
-        Box::new(lol_html::HtmlRewriter::new(
+        let elements = self.element_handlers.take();
+        let documents = self.document_handlers.take();
+        let rewriter = Box::new(lol_html::HtmlRewriter::new(
             lol_html::Settings {
                 element_content_handlers: elements
+                    .iter()
                     .map(|(selector, handler)| (Cow::Borrowed(selector), handler.bind(pipe)))
                     .collect(),
-                document_content_handlers: documents.map(|handler| handler.bind(pipe)).collect(),
+                document_content_handlers: documents
+                    .iter()
+                    .map(|handler| handler.bind(pipe))
+                    .collect(),
                 encoding: lol_html::AsciiCompatibleEncoding::utf_8(),
                 memory_settings: lol_html::MemorySettings {
                     max_allowed_memory_usage: u32::MAX as usize,
@@ -219,7 +223,10 @@ impl HTMLRewriter {
                 adjust_charset_on_meta_tag: false,
             },
             OutputSink::Buffer(BackRef::new(&pipe.output_buffer)),
-        ))
+        ));
+        self.element_handlers.put_back(elements);
+        self.document_handlers.put_back(documents);
+        rewriter
     }
 
     pub(crate) fn transform(
@@ -397,7 +404,7 @@ pub struct RewriterPipe {
     /// Reaches the output body after the `Response` wrapper is swept along with the cell.
     response: RefPtr<Response>,
     /// Slots whose callback has run. Reused, so the array grows with the open elements only.
-    free_end_tag_slots: JsCell<Vec<EndTagSlot>>,
+    free_end_tag_slots: Cell<Vec<EndTagSlot>>,
     /// The `flush(true)` promise of a JS source.
     pending_flush: WritablePending,
 
@@ -568,7 +575,7 @@ impl RewriterPipe {
             output: Cell::new(Output::Unread),
             output_buffer: OutputBuffer::default(),
             response: result.clone(),
-            free_end_tag_slots: JsCell::new(Vec::new()),
+            free_end_tag_slots: Cell::new(Vec::new()),
             pending_flush: WritablePending::default(),
             ref_count: Cell::new(1),
             pump_ref: Cell::new(None),
@@ -1102,7 +1109,7 @@ impl RewriterPipe {
                 list
             }
         };
-        let slot = match replaced.or_else(|| self.free_end_tag_slots.with_mut(Vec::pop)) {
+        let slot = match replaced.or_else(|| self.free_end_tag_slots.with_taken(Vec::pop)) {
             Some(slot) => slot,
             None => EndTagSlot(list.get_length(global)? as u32),
         };
@@ -1124,7 +1131,7 @@ impl RewriterPipe {
         };
         let function = list.get_direct_index(&self.global, slot.0)?;
         list.put_index(&self.global, slot.0, JSValue::UNDEFINED)?;
-        self.free_end_tag_slots.with_mut(|free| free.push(slot));
+        self.free_end_tag_slots.with_taken(|free| free.push(slot));
         debug_assert!(function.is_cell(), "HTMLRewriter end-tag slot is empty");
         Ok(function.is_cell().then_some(Callback {
             function,
@@ -2013,7 +2020,7 @@ impl AttributeIterator {
 pub(crate) struct Element {
     ref_count: Cell<u32>,
     raw: DetachablePtr<RawElement>,
-    attribute_iterators: JsCell<Vec<Attached<AttributeIterator>>>,
+    attribute_iterators: Cell<Vec<Attached<AttributeIterator>>>,
     /// Lends `raw`.
     pipe: Cell<Option<BackRef<RewriterPipe>>>,
 }
@@ -2023,7 +2030,7 @@ impl Element {
         RefPtr::new(Element {
             ref_count: Cell::new(1),
             raw: DetachablePtr::new(core::ptr::from_mut(element).cast()),
-            attribute_iterators: JsCell::new(Vec::new()),
+            attribute_iterators: Cell::new(Vec::new()),
             pipe: Cell::new(Some(pipe)),
         })
     }
@@ -2187,7 +2194,7 @@ impl Element {
             index: Cell::new(0),
         });
         self.attribute_iterators
-            .with_mut(|v| v.push(attr_iter.clone().into()));
+            .with_taken(|v| v.push(attr_iter.clone().into()));
         Some(js_AttributeIterator::to_js(attr_iter, global_object))
     }
 }

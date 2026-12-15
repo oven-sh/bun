@@ -2,10 +2,10 @@
 
 use core::cell::Cell;
 
-#[cfg(not(windows))]
-use bun_jsc::JsCell;
 use bun_jsc::JsResult;
 use bun_jsc::virtual_machine::VirtualMachine;
+#[cfg(not(windows))]
+use bun_ptr::CellExt as _;
 use bun_ptr::{AliasableBox, RefPtr};
 use bun_sys::{self as sys, Fd, FdExt as _};
 use bun_uws::{SocketOwnerRef, SocketTCP, SocketWithOwner, Transport};
@@ -27,7 +27,7 @@ pub(crate) struct FdPipe {
     abort_handle: bun_jsc::AbortHandleOf<Self>,
     /// Forced: the kernel keeps a fired poll for as long as the file is open, and `close` leaves stdout open.
     #[cfg(not(windows))]
-    poll: JsCell<Option<bun_io::OwnedFilePoll<true>>>,
+    poll: Cell<Option<bun_io::OwnedFilePoll<true>>>,
 }
 
 bun_jsc::impl_abort_handle_owner!(FdPipe, abort_handle, |this, _cause| {
@@ -51,7 +51,7 @@ impl FdPipe {
             owner: Cell::new(None),
             abort_handle: bun_jsc::AbortHandle::for_owner::<Self>(),
             #[cfg(not(windows))]
-            poll: JsCell::new(None),
+            poll: Cell::new(None),
         });
         let this = owner.as_ptr();
         // SAFETY: just allocated, and freed only by the task that `close` queues.
@@ -74,7 +74,7 @@ impl FdPipe {
         if !cfg!(target_os = "linux") {
             return false;
         }
-        self.poll.with_mut(|poll| {
+        self.poll.with_taken(|poll| {
             poll.get_or_insert_with(|| {
                 let owner =
                     Owner::new(PollTag::FdPipe, core::ptr::from_ref(self).cast_mut().cast());

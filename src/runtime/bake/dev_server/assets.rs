@@ -69,8 +69,6 @@ impl DevServer {
             bstr::BStr::new(&*mime_type.value),
         );
 
-        debug_assert!(server.is_some());
-
         // `gop` holds key/value ptrs into `path_map` and cannot stay live
         // across calls that take `&mut Assets`. Capture `index` /
         // `found_existing` and re-derive the value slot at the end instead.
@@ -92,9 +90,9 @@ impl DevServer {
                     StaticRoute::init_from_any_blob(
                         contents,
                         InitFromBytesOptions {
-                            mime_type: Some(mime_type),
+                            mime_type,
                             server: *server,
-                            ..Default::default()
+                            status_code: 200,
                         },
                     );
                 // `ArrayHashMap<u64, _>` keys the entry on the hash itself.
@@ -117,9 +115,9 @@ impl DevServer {
                 vacant.insert(StaticRoute::init_from_any_blob(
                     contents,
                     InitFromBytesOptions {
-                        mime_type: Some(mime_type),
+                        mime_type,
                         server: *server,
-                        ..Default::default()
+                        status_code: 200,
                     },
                 ));
                 assets.refs.push(1);

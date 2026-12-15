@@ -23,15 +23,12 @@ pub(super) enum DevHandlerId {
 /// non-loopback / non-IP / non-configured hostnames prevents the attacker's
 /// page from reading bundled source via same-origin fetch.
 pub(crate) fn is_allowed_dev_host(dev: &DevServer, req: &Request) -> bool {
-    is_allowed_host_header(
-        req,
-        dev.server.as_ref().map(|server| &server.config().address),
-    )
+    is_allowed_host_header(req, &dev.server.config().address)
 }
 
 pub(crate) fn is_allowed_host_header(
     req: &Request,
-    address: Option<&crate::server::server_config::Address>,
+    address: &crate::server::server_config::Address,
 ) -> bool {
     let Some(host) = req.header(b"host") else {
         return false;
@@ -60,10 +57,10 @@ pub(crate) fn is_allowed_host_header(
     }
     use crate::server::server_config::Address;
     match address {
-        Some(Address::Tcp {
+        Address::Tcp {
             hostname: Some(h), ..
-        }) => strings::eql_case_insensitive_ascii(host, h.as_bytes(), true),
-        Some(Address::Tcp { hostname: None, .. }) | Some(Address::Unix(_)) | None => false,
+        } => strings::eql_case_insensitive_ascii(host, h.as_bytes(), true),
+        Address::Tcp { hostname: None, .. } | Address::Unix(_) => false,
     }
 }
 
@@ -229,8 +226,8 @@ fn on_js_request(dev: &mut DevServer, req: &Request, resp: AnyResponse) {
             crate::webcore::blob::Any::from_owned_slice(json_bytes),
             crate::server::static_route::InitFromBytesOptions {
                 server: dev.server,
-                mime_type: Some(&MimeType::JSON),
-                ..Default::default()
+                mime_type: &MimeType::JSON,
+                status_code: 200,
             },
         );
         response.on_request(bun_uws::AnyRequest::H1(req), resp);
@@ -308,18 +305,8 @@ fn on_request(dev: &mut DevServer, req: &Request, resp: AnyResponse) -> JsResult
         };
     }
 
-    if !dev
-        .server
-        .as_ref()
-        .expect("infallible: server bound")
-        .config()
-        .on_request
-        .is_empty()
-    {
-        dev.server
-            .as_mut()
-            .expect("infallible: server bound")
-            .on_request(req, resp);
+    if !dev.server.config().on_request.is_empty() {
+        dev.server.on_request(req, resp);
         return Ok(());
     }
 

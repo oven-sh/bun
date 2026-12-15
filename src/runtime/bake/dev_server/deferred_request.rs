@@ -49,6 +49,10 @@ impl List {
 }
 
 impl DevServer {
+    pub(super) fn pop_current_bundle_request(&mut self) -> Option<Handle> {
+        self.current_bundle.as_mut()?.requests.pop_first()
+    }
+
     pub(super) fn queue_request(
         &mut self,
         queue: BundleQueueType,

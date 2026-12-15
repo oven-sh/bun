@@ -252,7 +252,7 @@ impl FileRoute {
             fd,
             // SAFETY: `resp` is open, as this route runs no script. The stream is responsible for ending it.
             resp: unsafe { StoredResponse::new(resp) },
-            vm: bun_ptr::BackRef::new(server.vm()),
+            vm: server.vm(),
             file_type,
             offset,
             length,

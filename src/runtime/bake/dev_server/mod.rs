@@ -90,7 +90,6 @@ use deferred_request::{DeferredScriptRequest, Handler, ResponseAndMethod};
 pub(crate) use directory_watch_store::DirectoryWatchStore;
 use ensure_route::{
     BundleQueueType, HTMLRouter, RequestEnsureRouteBundledCtx, ensure_route_is_bundled,
-    trace_route_failures,
 };
 use failures::mark_all_route_children;
 pub(crate) use finalize::{CachedFileIndex, HotUpdateContext};
@@ -354,7 +353,7 @@ pub(crate) enum TestingBatchEvents {
 impl<P> Served for bun_ptr::BackRef<DevServer, P> {
     fn served_by(&self) -> Option<AnyServer> {
         // SAFETY: live (`BackRef`). Only this field: others can be borrowed up the stack.
-        unsafe { (*self.as_const_ptr()).server }
+        Some(unsafe { (*self.as_const_ptr()).server })
     }
 }
 
@@ -427,10 +426,7 @@ pub(crate) struct DevServer {
     /// is the JSC_BORROW guarantee: vm is valid for DevServer's entire
     /// lifetime.
     pub(crate) vm: bun_ptr::BackRef<VirtualMachine>,
-    /// May be `None` if not attached to an HTTP server yet. When no server is
-    /// available, functions taking in requests and responses are unavailable.
-    /// However, a lot of testing in this mode is missing, so it may hit assertions.
-    pub(crate) server: Option<AnyServer>,
+    pub(crate) server: AnyServer,
     /// Contains the tree of routes. This structure contains FileIndex
     pub(crate) router: FrameworkRouter,
     /// Every navigatable route has bundling state here.

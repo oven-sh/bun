@@ -13,6 +13,7 @@ use bun_jsc::{
     Completion, JSGlobalObject, JSPromiseStrong, JSString, JSValue, Job, JobContext, JsCell,
     JsResult, JsThread,
 };
+use bun_ptr::{CellExt as _, VecCellExt as _};
 use bun_sys::{Fd, File};
 use bun_threading::Guarded;
 use bun_zip::{
@@ -643,9 +644,9 @@ type SharedZstd = Arc<Guarded<ZstdStream>>;
 pub(crate) struct ZipEncoder {
     member: ZipMember,
     sum: Cell<Sum>,
-    part: JsCell<Vec<u8>>,
+    part: Cell<Vec<u8>>,
     /// With it, a part has to wait for the one before.
-    zstd: JsCell<Option<SharedZstd>>,
+    zstd: Cell<Option<SharedZstd>>,
 }
 
 impl ZipEncoder {
@@ -656,9 +657,9 @@ impl ZipEncoder {
         from: usize,
     ) -> bindgen::Result<'a, usize> {
         let taken = chunk.get(from..).unwrap_or_default();
-        let taken = &taken[..taken.len().min(PART_LEN - self.part.get().len())];
+        let taken = &taken[..taken.len().min(PART_LEN - self.part.len())];
         if self.member.contents.method != method::STORE {
-            self.part.with_mut(|part| {
+            self.part.with_taken(|part| {
                 part.try_reserve(taken.len())
                     .map(|()| part.extend_from_slice(taken))
                     .map_err(|_| bun_alloc::AllocError)
@@ -673,14 +674,14 @@ impl ZipEncoder {
     }
 
     pub(crate) fn get_is_full(&self) -> bool {
-        self.part.get().len() == PART_LEN
+        self.part.len() == PART_LEN
     }
 
     pub(crate) fn flush(&self, cx: &mut JsScope<'_>, is_last: bool) -> JSValue {
         let part = Part {
             input: self.part.replace(Vec::new()),
             is_last,
-            zstd: self.zstd.get().clone(),
+            zstd: self.zstd.read(Clone::clone),
         };
         schedule(cx, Work::Part(part))
     }
@@ -716,8 +717,8 @@ pub(crate) fn create_encoder<'a>(
     let encoder = ZipEncoder {
         member: member.clone(),
         sum: Cell::default(),
-        part: JsCell::new(Vec::new()),
-        zstd: JsCell::new(zstd),
+        part: Cell::new(Vec::new()),
+        zstd: Cell::new(zstd),
     };
     encoder.into_js(heap)
 }
@@ -752,7 +753,7 @@ pub(crate) struct ZipWriter {
     directory: JsCell<Directory>,
     pending: JsCell<Vec<u8>>,
     /// Ends with what is in front of the directory.
-    passed: JsCell<Vec<u8>>,
+    passed: Cell<Vec<u8>>,
     size: AtomicUsize,
 }
 
@@ -813,7 +814,7 @@ impl ZipWriter {
         const KEPT: usize = Directory::LOOKBEHIND;
         const { assert!(KEPT <= 70 * 1024, "kLookbehind of internal/zip.ts") };
         let last = &bytes[bytes.len().saturating_sub(KEPT)..];
-        let passed = self.passed.with_mut(|passed| {
+        let passed = self.passed.with_taken(|passed| {
             if passed.len() + last.len() > 2 * KEPT {
                 passed.drain(..passed.len() + last.len() - KEPT);
             }
@@ -822,7 +823,7 @@ impl ZipWriter {
         passed.map_err(|_| bun_alloc::AllocError)?;
 
         let size = self.directory.get().memory_cost()
-            + (self.pending.get().capacity() + self.passed.get().capacity());
+            + (self.pending.get().capacity() + self.passed.capacity());
         let before = self.size.swap(size, Ordering::Relaxed);
         if size > before {
             heap.report_extra_memory(this_value.as_value(), size - before);
@@ -863,7 +864,7 @@ pub(crate) fn create_writer<'a>(heap: &JsHeap<'a>) -> JsWrapper<'a, ZipWriter> {
     let writer = ZipWriter {
         directory: JsCell::new(Directory::default()),
         pending: JsCell::new(Vec::new()),
-        passed: JsCell::new(Vec::new()),
+        passed: Cell::new(Vec::new()),
         size: AtomicUsize::new(0),
     };
     writer.into_js(heap)

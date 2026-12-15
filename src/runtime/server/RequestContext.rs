@@ -123,7 +123,7 @@ pub(crate) struct RequestContext<const SSL_ENABLED: bool, const MUX: bool> {
     /// The request's `If-Range`, for `do_sendfile`. `None` when `range` is.
     pub(crate) if_range: Option<Box<[u8]>>,
 
-    pub(crate) request_body_readable_stream_ref: JsCell<readable_stream::Strong>,
+    pub(crate) request_body_readable_stream_ref: Cell<readable_stream::Strong>,
     /// Owning `+1` handle into the per-VM `Body::Value` hive pool. Shared with
     /// `Request.body` (each holds its own `+1`). Released at the last chunk, or in `deinit`.
     pub(crate) request_body: JsCell<Option<body::BodyHiveHandle>>,
@@ -137,7 +137,7 @@ pub(crate) struct RequestContext<const SSL_ENABLED: bool, const MUX: bool> {
     pub(crate) response_body_readable_stream_ref: Cell<readable_stream::Strong>,
 
     /// Used in errors
-    pub(crate) pathname: JsCell<bun_core::String>,
+    pub(crate) pathname: Cell<bun_core::String>,
 
     /// Used either for temporary blob data or fallback
     /// When the response body is a temporary value
@@ -290,11 +290,16 @@ impl<const SSL: bool, const MUX: bool> AnyRefCounted for RequestContext<SSL, MUX
 
 /// Reports an error that no `error()` handled. The server keeps running, so a
 /// Worker prints it like the main thread does. Its own handler ends the Worker.
-fn report_unhandled_error(vm: &jsc::VirtualMachine, global: &JSGlobalObject, value: JSValue) {
+fn report_unhandled_error(
+    vm: &jsc::VirtualMachine,
+    global: &JSGlobalObject,
+    value: JSValue,
+    exception_list: Option<&mut jsc::ExceptionList>,
+) {
     if vm.worker_ref().is_some() {
-        jsc::VirtualMachine::default_on_unhandled_rejection(vm, global, value);
+        jsc::VirtualMachine::default_on_unhandled_rejection(vm, global, value, exception_list);
     } else {
-        (vm.on_unhandled_rejection.get())(vm, global, value);
+        (vm.on_unhandled_rejection.get())(vm, global, value, exception_list);
     }
 }
 
@@ -867,7 +872,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             unhandled = err;
         }
         let vm = global.bun_vm();
-        report_unhandled_error(vm, global, unhandled);
+        report_unhandled_error(vm, global, unhandled, None);
     }
 
     pub(crate) fn on_reject(
@@ -1263,14 +1268,14 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             response_weakref: response::WeakRef::EMPTY,
             blob: JsCell::new(AnyBlob::Blob(Blob::default())),
             sendfile: Cell::new(SendfileContext::default()),
-            request_body_readable_stream_ref: JsCell::new(readable_stream::Strong::default()),
+            request_body_readable_stream_ref: Cell::new(readable_stream::Strong::default()),
             request_body: JsCell::new(None),
             request_body_buf: Cell::new(Vec::new()),
             request_body_content_len: Cell::new(0),
             sink: JsCell::new(None),
             byte_stream: Cell::new(None),
             response_body_readable_stream_ref: Cell::new(readable_stream::Strong::default()),
-            pathname: JsCell::new(BunString::EMPTY),
+            pathname: Cell::new(BunString::EMPTY),
             response_buf_owned: Cell::new(Vec::new()),
             deferred_request: Cell::new(None),
             deferred_error: Cell::new(None),
@@ -1774,7 +1779,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             // SAFETY: the file stream is responsible for ending `resp`. An HTTP/1 socket is open (checked above).
             // For HTTP/2 and HTTP/3, this relies on the rule documented on `AnyResponse`.
             resp: unsafe { uws::StoredResponse::new(resp) },
-            vm: bun_ptr::BackRef::new(server.vm()),
+            vm: server.vm(),
             file_type,
             offset: sendfile.offset as u64,
             length: regular_size.map(|_| sendfile.remain as u64),
@@ -3244,12 +3249,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         }
         if server.development.is_development() {
             let mut exception_list: jsc::ExceptionList = Vec::new();
-            let prev_exception_list = vm.on_unhandled_rejection_exception_list.get();
-            vm.on_unhandled_rejection_exception_list
-                .set(Some(NonNull::from(&mut exception_list)));
-            report_unhandled_error(vm, global_this, value);
-            vm.on_unhandled_rejection_exception_list
-                .set(prev_exception_list);
+            report_unhandled_error(vm, global_this, value, Some(&mut exception_list));
 
             let log = vm.log;
             bun_core::pretty_errorln!(
@@ -3262,7 +3262,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             log.reset();
             return;
         }
-        report_unhandled_error(vm, global_this, value);
+        report_unhandled_error(vm, global_this, value, None);
         self.render_production_error(status);
         vm.log.reset();
     }
@@ -3630,7 +3630,9 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         // After the user does request.body,
         // if they then do .text(), .arrayBuffer(), etc
         // we can no longer hold the strong reference from the body value ref.
-        let readable = this.request_body_readable_stream_ref.get().get();
+        let readable = this
+            .request_body_readable_stream_ref
+            .read(readable_stream::Strong::get);
         if let Some(readable) = readable {
             debug_assert!(this.request_body_buf.is_empty());
 
@@ -3760,7 +3762,10 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
 
     /// Detach the body ByteStream's producer back-pointer (the stream can outlive this ctx in JS).
     fn detach_request_body_producer(&self) {
-        let Some(readable) = self.request_body_readable_stream_ref.get().get() else {
+        let Some(readable) = self
+            .request_body_readable_stream_ref
+            .read(readable_stream::Strong::get)
+        else {
             return;
         };
         if let Some(bytes) = readable.source().bytes() {
@@ -3839,7 +3844,11 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         global_this: &JSGlobalObject,
         readable: WebCore::ReadableStream,
     ) {
-        debug_assert!(!self.request_body_readable_stream_ref.with_mut(|s| s.has()));
+        debug_assert!(
+            !self
+                .request_body_readable_stream_ref
+                .read(readable_stream::Strong::has)
+        );
         self.request_body_readable_stream_ref
             .set(readable_stream::Strong::init(readable, global_this));
     }
@@ -4045,9 +4054,10 @@ impl<'a, const SSL: bool, const MUX: bool> core::fmt::Display for PathnameFormat
     fn fmt(&self, writer: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let this = self.ctx;
 
-        let pathname = this.pathname.get();
-        if !pathname.is_empty() {
-            return write!(writer, "{}", pathname);
+        let write_pathname =
+            |pathname: &BunString| (!pathname.is_empty()).then(|| write!(writer, "{pathname}"));
+        if let Some(result) = this.pathname.read(write_pathname) {
+            return result;
         }
 
         if !this.flags.has_abort_handler() {

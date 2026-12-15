@@ -9,10 +9,8 @@ use bun_http::{self as http, Headers};
 use bun_http_jsc::headers_jsc::from_fetch_headers;
 use bun_jsc::bindgen::{JsLocal, JsScope, JsStructure, JsWrapper};
 use bun_jsc::virtual_machine::VirtualMachine;
-use bun_jsc::{
-    self as jsc, JSGlobalObject, JSValue, JsCell, JsError, JsRef, JsResult, URLJsc as _,
-};
-use bun_ptr::RefPtr;
+use bun_jsc::{self as jsc, JSGlobalObject, JSValue, JsError, JsRef, JsResult, URLJsc as _};
+use bun_ptr::{CellExt as _, RefPtr};
 use bun_uws::TlsRole;
 
 use super::request_init::HeadersInit;
@@ -166,7 +164,7 @@ pub(crate) struct FetchSession {
     keep_alive: bool,
     tls: Option<http::ssl_config::Builder>,
     /// `tls` resolved at a `tls_defaults_version()`.
-    ssl_config: JsCell<Option<(u64, http::ssl_config::SharedPtr)>>,
+    ssl_config: Cell<Option<(u64, http::ssl_config::SharedPtr)>>,
     reject_unauthorized: Option<bool>,
     proxy: Option<ProxyOption>,
     unix: Box<[u8]>,
@@ -220,10 +218,12 @@ impl SessionHold {
         let session = self.session();
         let given = session.tls.as_ref()?;
         let version = vm.tls_defaults_version();
-        if let Some((resolved_at, config)) = session.ssl_config.get()
-            && *resolved_at == version
-        {
-            return Some(config.clone());
+        let cached = session.ssl_config.read(|resolved| match resolved {
+            Some((resolved_at, config)) if *resolved_at == version => Some(config.clone()),
+            _ => None,
+        });
+        if cached.is_some() {
+            return cached;
         }
         let config = resolve_tls(vm, given.clone());
         session.ssl_config.set(Some((version, config.clone())));
@@ -271,7 +271,7 @@ impl FetchSession {
             },
             keep_alive: true,
             tls: None,
-            ssl_config: JsCell::new(None),
+            ssl_config: Cell::new(None),
             reject_unauthorized: None,
             proxy: None,
             unix: Box::default(),

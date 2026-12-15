@@ -140,18 +140,30 @@ impl Drop for Permit {
     }
 }
 
-struct Poller {
-    loop_: &'static ThreadLoop,
+/// What a loop has that is not its VM's first.
+struct ExtraLoop {
     /// Of clients and for IPC. The VM's first loop has those of `RareData`.
-    groups: Option<(SocketGroups, SocketGroup)>,
-    /// One can be registered again at any time.
-    #[cfg(not(windows))]
-    had_file_poll: Cell<bool>,
+    groups: (SocketGroups, SocketGroup),
     #[cfg(not(windows))]
     permit: Cell<Option<Permit>>,
 }
 
+struct Poller {
+    loop_: &'static ThreadLoop,
+    extra: Option<ExtraLoop>,
+    /// One can be registered again at any time.
+    #[cfg(not(windows))]
+    had_file_poll: Cell<bool>,
+}
+
 impl Poller {
+    #[cfg(not(windows))]
+    fn release_permit(&self) {
+        if let Some(extra) = &self.extra {
+            extra.permit.set(None);
+        }
+    }
+
     #[cfg(not(windows))]
     fn has_idle_polls(&self) -> bool {
         self.had_file_poll
@@ -204,7 +216,7 @@ impl Poller {
     #[cfg(not(windows))]
     fn close_if_empty(&self) {
         if self.is_empty() {
-            self.permit.set(None);
+            self.release_permit();
             self.loop_.close_descriptors();
         }
     }
@@ -262,7 +274,7 @@ impl Seats {
         if seat.poller.replace(Some(poller)).is_none() {
             seat.inbox.state.lock().polled_loop = Some(poller.loop_);
             #[cfg(not(windows))]
-            poller.permit.set(None);
+            poller.release_permit();
         }
     }
 
@@ -289,11 +301,13 @@ impl Seats {
         (loop_.internal_loop_data.jsc_vm).set(ptr::from_ref(vm.jsc_vm()).cast());
         let poller = Box::leak(Box::new(Poller {
             loop_,
-            groups: Some((SocketGroups::new(), SocketGroup::default())),
+            extra: Some(ExtraLoop {
+                groups: (SocketGroups::new(), SocketGroup::default()),
+                #[cfg(not(windows))]
+                permit: Cell::new(None),
+            }),
             #[cfg(not(windows))]
             had_file_poll: Cell::new(false),
-            #[cfg(not(windows))]
-            permit: Cell::new(None),
         }));
         self.pollers.borrow_mut().push(poller);
         poller
@@ -367,11 +381,9 @@ pub(super) fn create(vm: &VirtualMachine) {
     let seat = &*Box::leak(Box::<Seat>::default());
     let poller = &*Box::leak(Box::new(Poller {
         loop_: Loop::get(),
-        groups: None,
+        extra: None,
         #[cfg(not(windows))]
         had_file_poll: Cell::new(false),
-        #[cfg(not(windows))]
-        permit: Cell::new(None),
     }));
     vm.inbox.set(Some(&seat.inbox));
     (vm.event_loop().deferred_tasks.unregister_elsewhere).set(Some(unregister_deferred_task));
@@ -524,11 +536,12 @@ pub(super) fn release_poller_if_empty(vm: &VirtualMachine) {
     bun_core::js_threads::DID_MAKE_FILE_POLL.set(false);
     poller.had_file_poll.set(false);
     // The engine allows for the descriptors of a VM's first loop when it starts a native thread.
-    if poller.groups.is_none() || poller.loop_.fd() == -1 {
+    let Some(extra) = &poller.extra else { return };
+    if poller.loop_.fd() == -1 {
         return;
     }
-    if let Some(permit) = poller.permit.take().or_else(Permit::try_take) {
-        return poller.permit.set(Some(permit));
+    if let Some(permit) = extra.permit.take().or_else(Permit::try_take) {
+        return extra.permit.set(Some(permit));
     }
     poller.loop_.close_descriptors();
     let mut free = seats.free_pollers.borrow_mut();
@@ -721,7 +734,7 @@ pub fn current_index() -> u32 {
 }
 
 pub(crate) fn socket_groups() -> Option<&'static (SocketGroups, SocketGroup)> {
-    SEATS.get()?.poller.get().groups.as_ref()
+    Some(&SEATS.get()?.poller.get().extra.as_ref()?.groups)
 }
 
 /// Another Thread is in the middle of a list of ready polls, which may have any that has been closed.

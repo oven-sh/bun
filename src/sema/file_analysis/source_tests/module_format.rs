@@ -60,7 +60,11 @@ const FORMATS: &[(&str, &str, ModuleFormat)] = &[
     ("a.js", r#"import "m"; typeof module;"#, Esm),
     ("a.mjs", r#"import a from "m"; a; typeof exports;"#, Esm),
     ("a.ts", r#"import { a } from "m"; a(); typeof module;"#, Esm),
-    ("a.ts", r#"import { a } from "m"; typeof module;"#, CommonJs),
+    (
+        "a.ts",
+        r#"import { a } from "m"; console.log(typeof module);"#,
+        CommonJs,
+    ),
     (
         "a.js",
         r#"import "m"; typeof module === "object" && (module.exports = 1);"#,

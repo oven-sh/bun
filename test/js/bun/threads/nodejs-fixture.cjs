@@ -1595,6 +1595,36 @@ const cases = {
     assert.strictEqual(new Set(all.flat()).size, 6000);
   },
 
+  async "url.parse() warns once"() {
+    const { parse } = require("node:url");
+    const counts = { DEP0169: 0, ready: 0 };
+    process.emitWarning = (_, __, code) => Atomics.add(counts, code, 1);
+    await race(() => {
+      Atomics.add(counts, "ready", 1);
+      while (Atomics.load(counts, "ready") < 4);
+      parse("http://a/");
+    });
+    assert.strictEqual(counts.DEP0169, 1);
+  },
+
+  async "a warning is not repeated while another thread emits it"() {
+    const url = require("node:url");
+    const response = require("node:http2").Http2ServerResponse.prototype;
+    process.emitWarning = () => {};
+    url.parse("http://a/");
+    for (const warn of [
+      () => url.parse("http://a:b/"),
+      () => response.statusMessage,
+      () => require("node:net")._setSimultaneousAccepts(),
+      () => require("node:tty").WriteStream.prototype.getColorDepth({ FORCE_COLOR: "1", NO_COLOR: "1" }),
+    ]) {
+      let count = 0;
+      process.emitWarning = () => ++count === 1 && new Thread(warn).join();
+      warn();
+      assert.strictEqual(count, 1, String(warn));
+    }
+  },
+
   async "a deprecation code warns once"() {
     const { deprecate } = require("node:util");
     const warnings = [];

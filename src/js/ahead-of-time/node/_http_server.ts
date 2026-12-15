@@ -564,7 +564,6 @@ function secureConnectionListener(this: $Node.HttpServer, socket: $Node.HttpServ
   if (!staysWithNativeParser(socket)) connectionListenerInternal(this, socket);
 }
 
-let didWarnOfRefusal = false;
 // A timer of checkConnections() that is destroyed without this has ended with its thread.
 const kWasCleared = Symbol("kWasCleared");
 
@@ -593,8 +592,7 @@ function refusesConnection(server: $Node.HttpServer, socket: $Node.Duplex) {
     socket.on("error", noopOnError);
     socket.destroy();
     // The usual listener ignores a socket that is not writable.
-    if (!didWarnOfRefusal) process.emitWarning(error as Error);
-    didWarnOfRefusal = true;
+    if (!threads.hasWarned("refusal")) process.emitWarning(error as Error);
     server.emit("clientError", error, socket);
   }
   return true;

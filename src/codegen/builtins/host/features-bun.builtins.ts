@@ -533,6 +533,7 @@ export default b.declarations(
       "Bindgen",
       "socket_body.bind.ts",
       "checkServerIdentityInHandshake",
+      "discardInput",
       "firstFlightBeforeFin",
       "releaseHeldFlight",
       "usePsk",

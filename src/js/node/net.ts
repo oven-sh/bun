@@ -315,6 +315,7 @@ const upgradeDuplexToTLS = $bindgen("socket_body.bind.ts", "upgradeDuplexToTLS")
 // tls.connect({ socket }) upgrade: hostname policy stays with this JS layer.
 const upgradeTLSDeferred = $bindgen("socket_body.bind.ts", "upgradeTLSDeferred");
 const checkServerIdentityInHandshake = $bindgen("socket_body.bind.ts", "checkServerIdentityInHandshake");
+const discardInput = $bindgen("socket_body.bind.ts", "discardInput");
 // destroy() in the handshake callback: drops the handshake flight that the native layer holds.
 const releaseHeldFlight = $bindgen("socket_body.bind.ts", "releaseHeldFlight");
 const usePsk = $bindgen("socket_body.bind.ts", "usePsk");
@@ -4550,6 +4551,8 @@ function closeSocketHandle(self, handle, isException, isCleanupPending = false, 
   // Ahead of the setImmediate below: the transport's 'close' precedes this socket's.
   const transport = transportToDestroy(self);
   if (transport !== undefined) abortTransport(transport);
+  // Left unread, a ClientHello would put a reset behind the FIN, and macOS reports the reset first.
+  if (handle[kAdoptedTLSRaw] && self.writableFinished) discardInput(handle);
   // The owner of a wrapped socket destroyed it: the TLS socket goes first, so the close of their fd is nothing to report.
   handle[kAdoptedTLSRaw]?.destroy();
   handle.close(onSocketHandleClosed);

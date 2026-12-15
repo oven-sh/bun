@@ -168,21 +168,9 @@ pub(crate) fn append_to_file(path: &[u8], bytes: &[u8]) -> bool {
 }
 
 /// 0, or the errno of the step that failed.
-#[unsafe(no_mangle)]
-extern "C" fn Bun__Node__writeFile(
-    path: *const u8,
-    path_len: usize,
-    bytes: *const u8,
-    len: usize,
-) -> core::ffi::c_int {
+// HOST_EXPORT(Bun__Node__writeFile, c)
+pub(crate) fn write_file(path: &[u8], bytes: &[u8]) -> core::ffi::c_int {
     use bun_sys::{File, O};
-    // SAFETY: the caller passes two live spans, which nothing writes to during the call.
-    let (path, bytes) = unsafe {
-        (
-            core::slice::from_raw_parts(path, path_len),
-            core::slice::from_raw_parts(bytes, len),
-        )
-    };
     let flags = O::TRUNC | O::WRONLY | O::CREAT | O::NOFOLLOW;
     match File::openat(bun_sys::Fd::cwd(), path, flags, 0o600)
         .and_then(|file| file.write_all(bytes))
@@ -192,28 +180,14 @@ extern "C" fn Bun__Node__writeFile(
     }
 }
 
-/// `--disable-warning` entries as `[ptr, len]` pairs into caller-provided buffers; returns
-/// the count. `bufs`/`lens` may be null when `cap == 0` to query the count. Entries
-/// borrow the CLI-owned Vec (never mutated after argument parsing).
-#[unsafe(no_mangle)]
-pub(crate) extern "C" fn Bun__Node__getDisabledWarnings(
-    bufs: *mut *const u8,
-    lens: *mut usize,
-    cap: usize,
-) -> usize {
+// HOST_EXPORT(Bun__Node__getDisabledWarnings, c)
+pub(crate) fn disabled_warnings(global: &JSGlobalObject) -> JsResult<JSValue> {
     let Some(disabled) = crate::cli::Bun__Node__DisabledWarnings.get() else {
-        return 0;
+        return Ok(JSValue::UNDEFINED);
     };
-    let n = disabled.len().min(cap);
-    for (i, entry) in disabled.iter().take(n).enumerate() {
-        // SAFETY: caller provides `cap`-sized arrays; entries live for the
-        // process (write-once at CLI parse, never freed).
-        unsafe {
-            *bufs.add(i) = entry.as_ptr();
-            *lens.add(i) = entry.len();
-        }
-    }
-    disabled.len()
+    JSValue::create_array_from_iter(global, disabled.iter(), |entry| {
+        bun_jsc::bun_string_jsc::create_utf8_for_js(global, entry)
+    })
 }
 
 const VERSION_Z: &str = const_format::concatcp!("v", Global::package_json_version, "\0");

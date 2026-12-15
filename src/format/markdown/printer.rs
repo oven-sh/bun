@@ -1,7 +1,7 @@
 //! Builds a Markdown text's document: Prettier's `src/language-markdown/print/*.js`.
 
 use super::Parser;
-use super::ast::{Align, Kind, NONE, Node, NodeId, ReferenceType, Str, Tree};
+use super::ast::{Align, Checkbox, Kind, NONE, Node, NodeId, ReferenceType, Str, Tree};
 use super::parse::{Syntax, leaves_paragraph};
 use super::preprocess::{
     self, Token, TokenKind, is_indented_code, is_punctuation, is_punctuation_unit,
@@ -1093,7 +1093,7 @@ impl<'a> Printer<'a, '_> {
         let paragraph = self.find_ancestor(id, |it| it.kind == Kind::Paragraph);
         let item = paragraph.and_then(|it| self.node(self.node(it)?.parent));
         !self.options.flavor.is_oxfmt()
-            && item.is_some_and(|it| it.checked != 0 && Some(it.first_child) == paragraph)
+            && item.is_some_and(|it| it.checkbox.is_some() && Some(it.first_child) == paragraph)
     }
 
     /// Prettier's `printSentence`
@@ -2302,9 +2302,7 @@ impl<'a> Printer<'a, '_> {
                 false => (if uses_alternate_marker { b"* " } else { b"- " }).to_vec(),
             };
             index += 1;
-            if (list.is_aligned || (printer.parser == Parser::Mdx && list.checked != 0))
-                && list.ordered
-            {
+            if list.is_aligned && list.ordered {
                 // Prettier's `alignListPrefix`. Four or more would make it indented code.
                 let additional = (tab_width - prefix.len() % tab_width) % tab_width;
                 prefix.resize(
@@ -2351,10 +2349,10 @@ impl<'a> Printer<'a, '_> {
 
     /// Prettier's `printListItem`
     fn print_list_item(&mut self, id: NodeId, item: &Node, list_prefix_len: usize) -> Doc<'a> {
-        let prefix = match item.checked {
-            0 => "",
-            1 => "[ ] ",
-            _ => "[x] ",
+        let prefix = match item.checkbox {
+            None => "",
+            Some(Checkbox::Unchecked) => "[ ] ",
+            Some(Checkbox::Checked) => "[x] ",
         };
         let first = item.first_child;
         let tab_width = self.options.indent_width.value() as usize;

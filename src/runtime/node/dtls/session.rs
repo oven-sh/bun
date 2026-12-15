@@ -423,16 +423,12 @@ impl Session {
         let (matches, error) = match &self.expected {
             Expected::Anyone => return ffi::X509_V_OK,
             Expected::Host(host) => (
-                // SAFETY: it reads the `host.len()` bytes during the call.
-                unsafe {
-                    bun_boringssl::Bun__X509__checkHost(
-                        Some(leaf),
-                        host.as_ptr(),
-                        host.len(),
-                        bun_boringssl::host_check::NO_PARTIAL_WILDCARDS,
-                        None,
-                    ) == 1
-                },
+                bun_boringssl::Bun__X509__checkHost(
+                    Some(leaf),
+                    host[..].into(),
+                    bun_boringssl::host_check::NO_PARTIAL_WILDCARDS,
+                    None,
+                ) == 1,
                 ffi::X509_V_ERR_HOSTNAME_MISMATCH,
             ),
             Expected::Ip(IpAddr::V4(ip)) => {

@@ -250,6 +250,81 @@ describe.each(["the host", "a vm context"])("a v8.promiseHooks listener made in 
   });
 });
 
+test("the stack in the init hook of an await has the function that awaits", async () => {
+  const source = "[Promise.resolve(), async function waits(promise) {\nawait promise;\nawait promise;\n}]";
+  const [awaited, waits] = runInContext(source, createContext({}), "waits.js");
+  const callers: unknown[] = [];
+  const stop = promiseHooks.onInit((_, parent) => {
+    if (parent === awaited) callers.push(new Error().stack!.split("\n")[2]?.replace(/:\d+\)$/, ")"));
+  });
+  try {
+    await waits(awaited);
+  } finally {
+    stop();
+  }
+  expect(callers).toEqual(["    at waits (waits.js:2)", "    at waits (waits.js:3)"]);
+});
+
+test.each([1, 2])("Error.prepareStackTrace serves a context's error in an init listener, one of %d", listeners => {
+  const context = createContext({});
+  const [ContextError, read] = runInContext("Object.freeze(Error); [TypeError, error => error.stack]", context);
+  const readInHelper = (error: Error) => error.stack;
+  const { prepareStackTrace } = Error;
+  const prepared: unknown[] = [];
+  const others: unknown[] = [];
+  const stops = [
+    promiseHooks.onInit(() => {
+      const error = new ContextError("text");
+      prepared.push(error.stack, "seen" in error);
+      others.push(new ContextError("object").stack, new ContextError("throws").stack);
+      others.push(read(new ContextError()), readInHelper(new ContextError()));
+    }),
+  ];
+  for (let i = 0; i < listeners; i++)
+    stops.push(promiseHooks.onSettled(() => void others.push(new ContextError().stack)));
+  if (listeners === 2) {
+    stops.push(
+      promiseHooks.onInit(runInContext("list => () => void list.push(new TypeError().stack)", context)(others)),
+    );
+  }
+  try {
+    Error.prepareStackTrace = (error, sites) => {
+      if (Object.assign(error, { seen: true }).message === "object") return {};
+      if (error.message === "throws") throw error;
+      return `${error.constructor !== Error} ${prepareStackTrace!(error, sites).split("\n")[0]}`;
+    };
+    runInContext("Promise.resolve()", context);
+    others.push(new ContextError().stack);
+  } finally {
+    Error.prepareStackTrace = prepareStackTrace;
+    for (const stop of stops) stop();
+  }
+  expect(prepared).toEqual(["true TypeError: text", false]);
+  expect(others).toEqual(Array(listeners === 2 ? 8 : 6).fill(expect.stringMatching(/^TypeError\b/)));
+});
+
+test("Error.captureStackTrace() keeps the frame of a function that awaits through a collection", async () => {
+  const source = `
+    async function inner() {
+      await 1;
+      const target = { get name() { for (let i = 0; i < 3; i++) Bun.gc(true); return "Error"; } };
+      Error.captureStackTrace(target);
+      return target.stack;
+    }
+    async function outer() {
+      const stack = await inner();
+      return stack;
+    }
+    outer().then(stack => console.log(stack.includes("at async outer")));`;
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "-e", source],
+    env: { ...bunEnv, BUN_JSC_forceCodeBlockToJettisonDueToOldAge: "1", BUN_JSC_useZombieMode: "1" },
+    stderr: "inherit",
+  });
+  expect(await proc.stdout.text()).toBe("true\n");
+  expect(await proc.exited).toBe(0);
+});
+
 test("v8.promiseHooks does not see the promises of a ShadowRealm", () => {
   const realm = new ShadowRealm();
   const seen: unknown[] = [];

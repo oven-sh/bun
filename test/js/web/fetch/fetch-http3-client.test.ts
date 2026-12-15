@@ -4,6 +4,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, expiredTls, isDebug, isLinux, isWindows, tempDir, tls } from "harness";
 import { createPrivateKey } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { totalmem } from "node:os";
 import { join } from "node:path";
 import { listen, QuicError } from "node:quic";
 import zlib from "node:zlib";
@@ -2235,3 +2236,36 @@ test("protocol: http3 is refused once tls.DEFAULT_CIPHERS is assigned, as it is 
   expect(JSON.parse(stdout)).toEqual({ nothing: "ok", option: "HTTP3Unsupported", assigned: "HTTP3Unsupported" });
   expect(exitCode).toBe(0);
 });
+
+// The length has to overflow 32 bits, and the body is copied once: 4 GiB of RSS, twice that under ASAN.
+const fitsFourGiB = Math.min(totalmem(), process.constrainedMemory() || Infinity) >= 10 * 2 ** 30;
+test.skipIf(!fitsFourGiB).each(["request", "response"])(
+  "a %s body of 4 GiB starts to arrive",
+  async direction => {
+    const fixture = `
+      const body = new Uint8Array(2 ** 32);
+      body[0] = 7;
+      async function report({ headers, body }) {
+        const { value } = await body.getReader().read();
+        console.log(headers.get("content-length"), value[0]);
+        process.exit(0);
+      }
+      const isRequest = ${direction === "request"};
+      const server = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        tls: ${JSON.stringify(tls)},
+        http3: true,
+        http1: false,
+        maxRequestBodySize: Number.MAX_SAFE_INTEGER,
+        fetch: request => (isRequest ? report(request) : new Response(body)),
+      });
+      const init = isRequest ? { method: "POST", body } : {};
+      await report(await fetch(server.url, { ...init, protocol: "http3", tls: { rejectUnauthorized: false } }));
+    `;
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", fixture], env: bunEnv, stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "4294967296 7\n", stderr: "", exitCode: 0 });
+  },
+  60_000,
+);

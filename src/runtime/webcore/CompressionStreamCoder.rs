@@ -728,18 +728,13 @@ unsafe extern "C" {
     );
 }
 
-/// The output as a `Uint8Array`. Zero if it throws.
-///
-/// # Safety
-/// `out_owner` is that of the running `Bun__CompressionStream__deliverAsync`, which is done with `out`.
+/// Takes `out_owner` of the running `deliverAsync` as a `Uint8Array`, invalidating `out`. Zero if it throws.
 #[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn CompressionStreamCoder__takeOutput(
+pub(crate) extern "C" fn CompressionStreamCoder__takeOutput(
     global: &JSGlobalObject,
-    out_owner: *mut c_void,
+    out_owner: &mut Vec<u8>,
 ) -> JSValue {
-    // SAFETY: fn contract.
-    let out = core::mem::take(unsafe { &mut *out_owner.cast::<Vec<u8>>() });
-    output_to_js(global, OutputScratch(out))
+    output_to_js(global, OutputScratch(core::mem::take(out_owner)))
 }
 
 /// One step of a large `CompressionStream`/`DecompressionStream` chunk, run

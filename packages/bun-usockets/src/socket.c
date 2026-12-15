@@ -168,6 +168,23 @@ int us_socket_queued_input(struct us_socket_t *s) {
     return bsd_queued_input(us_poll_fd(&s->p));
 }
 
+void us_socket_discard_input(struct us_socket_t *s) {
+    if (s->flags.is_closed || !us_socket_is_established(s)) {
+        return;
+    }
+#ifdef _WIN32
+    const int recv_flags = 0;
+#else
+    const int recv_flags = MSG_DONTWAIT;
+#endif
+    char dropped[16 * 1024];
+    for (size_t i = 0; i < LIBUS_RECV_BUFFER_LENGTH / sizeof(dropped); i++) {
+        if (bsd_recv(us_poll_fd(&s->p), dropped, sizeof(dropped), recv_flags) <= 0) {
+            break;
+        }
+    }
+}
+
 /* Detach c from its group + drop the borrowed SSL_CTX ref, but leave c
  * allocated. After this, c->group is NULL and the embedding owner may safely
  * deinit; the only remaining link is into a loop-owned list. */

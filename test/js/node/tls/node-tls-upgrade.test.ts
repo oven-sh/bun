@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { spawn } from "child_process";
 import { EventEmitter, once } from "events";
-import { bunEnv, bunExe, tls as certs } from "harness";
+import { bunEnv, bunExe, tls as certs, isLinux } from "harness";
 import http from "http";
 import net from "net";
 import { Duplex } from "stream";
@@ -262,6 +262,37 @@ test.each<[string, (raw: net.Socket, tlsSocket: tls.TLSSocket) => void]>([
     }
   },
 );
+
+// Only Linux delivers over loopback within the call that sends.
+test.skipIf(!isLinux).each<[string, (fn: () => void) => void]>([
+  ["in the tick of", fn => fn()],
+  ["a tick after", process.nextTick],
+])("the wrapped socket's destroySoon() %s the wrap sends no reset", async (_, schedule) => {
+  const raws: net.Socket[] = [];
+  const clients: net.Socket[] = [];
+  const server = net.createServer({ pauseOnConnect: true }, raw => raws.push(raw));
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  const { port } = server.address() as net.AddressInfo;
+  const write = (client: net.Socket) =>
+    new Promise((resolve, reject) =>
+      client.write(Buffer.alloc(17_000), error => (error ? reject(error) : resolve("written"))),
+    );
+  try {
+    // More than the loop reads of handshaking sockets in one turn.
+    for (let i = 0; i < 8; i++) {
+      clients.push(net.connect({ port, host: "127.0.0.1", allowHalfOpen: true }).on("error", () => {}));
+      await Promise.all([once(server, "connection"), write(clients[i])]);
+    }
+    for (const raw of raws) {
+      new tls.TLSSocket(raw, { isServer: true, ...certs }).on("error", () => {});
+      schedule(() => raw.destroySoon());
+    }
+    await Promise.all(raws.map(raw => once(raw, "close")));
+    expect(await Promise.all(clients.map(write))).toEqual(Array(8).fill("written"));
+  } finally {
+    closeAll(server, [...raws, ...clients]);
+  }
+});
 
 // The takeover lands between end() and the shutdown that end() deferred.
 test.each(["connected", "connecting"])(

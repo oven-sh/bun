@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 870b9487c2e3dd6feb46e66b0fde4b3ee08d926c1fe3400e604de1cac91a0a6a.
+// Written against that file with the SHA-256 386dfca2c5ce22faeba81a68a9121383952ed7a959e063ef94d0a01fe42a78fc.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -687,6 +687,7 @@ const checkServerIdentityInHandshake: (socket: SocketHandle, inHandshake: boolea
   "socket_body.bind.ts",
   "checkServerIdentityInHandshake",
 );
+const discardInput: (socket: SocketHandle) => void = $bindgen("socket_body.bind.ts", "discardInput");
 // destroy() in the handshake callback: drops the handshake flight that the native layer holds.
 const releaseHeldFlight: (socket: SocketHandle) => void = $bindgen("socket_body.bind.ts", "releaseHeldFlight");
 const usePsk: (socket: SocketHandle, identityHint: string) => boolean = $bindgen("socket_body.bind.ts", "usePsk");
@@ -5046,6 +5047,8 @@ function closeSocketHandle(
   // Ahead of the setImmediate below: the transport's 'close' precedes this socket's.
   const transport = transportToDestroy(self);
   if (transport !== undefined) abortTransport(transport);
+  // Left unread, a ClientHello would put a reset behind the FIN, and macOS reports the reset first.
+  if (handle[kAdoptedTLSRaw] && self.writableFinished) discardInput(handle);
   // The owner of a wrapped socket destroyed it: the TLS socket goes first, so the close of their fd is nothing to report.
   (handle[kAdoptedTLSRaw] as $Node.Socket | undefined)?.destroy();
   handle.close(onSocketHandleClosed);

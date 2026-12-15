@@ -1,6 +1,7 @@
 #include "root.h"
 
 #include "ZigGlobalObject.h"
+#include <JavaScriptCore/ArrayConstructor.h>
 #include <JavaScriptCore/JSFunctionInlines.h>
 #include <JavaScriptCore/JSMapIterator.h>
 #include <JavaScriptCore/JSObjectInlines.h>
@@ -221,6 +222,11 @@ extern "C" uint32_t SnapshotFormat__lengthOf(JSGlobalObject* globalObject, Encod
     double count = std::ceil(length.asNumber());
     return count >= std::numeric_limits<uint32_t>::max() ? std::numeric_limits<uint32_t>::max() : count > 0 ? static_cast<uint32_t>(count)
                                                                                                             : 0;
+}
+
+extern "C" bool SnapshotFormat__isArray(JSGlobalObject* globalObject, EncodedJSValue encodedValue)
+{
+    return isArray(globalObject, JSValue::decode(encodedValue));
 }
 
 static void throwCannotRead(JSGlobalObject* globalObject, ThrowScope& scope, JSValue value, const String& name)

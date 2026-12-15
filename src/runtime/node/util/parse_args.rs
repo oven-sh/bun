@@ -7,8 +7,8 @@ use std::borrow::Cow;
 use bun_core::{EncodedSlice, String, StringView};
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::{
-    ErrorCode, JSArray, JSGlobalObject, JSPropertyIterator, JSPropertyIteratorOptions, JSValue,
-    JsError, JsResult, MarkedArgumentBuffer, StringBuilder, StringJsc,
+    ErrorCode, JSGlobalObject, JSPropertyIterator, JSPropertyIteratorOptions, JSType, JSValue,
+    JsError, JsResult, MarkedArgumentBuffer, ProxyField, StringBuilder, StringJsc,
 };
 
 const DASH: u16 = b'-' as u16;
@@ -427,15 +427,31 @@ fn invalid_type<T>(
     )
 }
 
+/// Node.js validates with `Array.isArray()`, which is also true for a Proxy around an array.
+fn is_array(global: &JSGlobalObject, mut value: JSValue) -> JsResult<bool> {
+    while value.js_type() == JSType::ProxyObject {
+        if value
+            .get_proxy_internal_field(ProxyField::Handler)
+            .is_null()
+        {
+            return Err(global.throw_type_error(format_args!(
+                "Cannot perform 'IsArray' on a proxy that has been revoked"
+            )));
+        }
+        value = value.get_proxy_internal_field(ProxyField::Target);
+    }
+    Ok(value.is_array())
+}
+
 fn validate_array(global: &JSGlobalObject, value: JSValue, subject: Subject) -> JsResult<()> {
-    if JSArray::is_array(global, value)? {
+    if is_array(global, value)? {
         return Ok(());
     }
     invalid_type(global, subject, "an instance of Array", value)
 }
 
 fn validate_object(global: &JSGlobalObject, value: JSValue, subject: Subject) -> JsResult<()> {
-    if value.is_object() && !value.is_callable() && !JSArray::is_array(global, value)? {
+    if !is_array(global, value)? && value.is_object() && !value.is_callable() {
         return Ok(());
     }
     invalid_type(global, subject, "of type object", value)

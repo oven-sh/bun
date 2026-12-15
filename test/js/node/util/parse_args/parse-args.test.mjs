@@ -1284,6 +1284,19 @@ describe("parseArgs does what Node.js does", () => {
     expect(result).toEqual(expected);
   });
 
+  test("a Proxy is an array if its target is, and throws once it is revoked", () => {
+    const wrap = target => new Proxy(new Proxy(target, {}), {});
+    expect(parseArgs({ args: wrap(["x"]), allowPositionals: true }).positionals).toEqual(["x"]);
+    expect(() => parseArgs({ args: wrap({}) })).toThrow('The "args" argument must be an instance of Array');
+    expect(() => parseArgs({ args: [], options: wrap([]) })).toThrow('The "options" argument must be of type object');
+
+    const { proxy, revoke } = Proxy.revocable([], {});
+    revoke();
+    for (const config of [{ args: proxy }, { args: wrap([]), options: proxy }, { args: [], options: { a: proxy } }]) {
+      expect(() => parseArgs(config)).toThrow("Cannot perform 'IsArray' on a proxy that has been revoked");
+    }
+  });
+
   test("null, undefined and a hole are not arguments", () => {
     for (const args of [[undefined], [null], ["--a", null], ["x", , "y"], ["--", , "y"], new Array(2 ** 32 - 1)]) {
       expect(() => parseArgs({ args, strict: false, options: { a: { type: "string" } } })).toThrow(TypeError);

@@ -2,7 +2,7 @@ use bun_core::RacyBytes;
 use bun_core::ffi::FfiSlice;
 
 use crate::bindgen::{Fresh, JsHeap, JsLocal, Maybe};
-use crate::{JSArrayIterator, JSGlobalObject, JSType, JSValue, JsResult};
+use crate::{JSArrayIterator, JSGlobalObject, JSValue, JsResult};
 
 bun_opaque::opaque_handle! {
     /// Opaque FFI handle for `JSC::JSArray`. Always used behind a reference/pointer.
@@ -11,23 +11,12 @@ bun_opaque::opaque_handle! {
 
 unsafe extern "C" {
     safe fn JSArray__constructEmptyArray(global: &JSGlobalObject, len: usize) -> JSValue;
-    safe fn JSC__JSArray__isArray(global: &JSGlobalObject, value: JSValue) -> bool;
 }
 
 impl JSArray {
     #[track_caller]
     pub fn create_empty(global: &JSGlobalObject, len: usize) -> JsResult<JSValue> {
         crate::from_js_host_call(global, || JSArray__constructEmptyArray(global, len))
-    }
-
-    /// `Array.isArray(value)`, which sees through a Proxy.
-    pub fn is_array(global: &JSGlobalObject, value: JSValue) -> JsResult<bool> {
-        match value.js_type() {
-            JSType::ProxyObject => {
-                crate::call_check_slow(global, || JSC__JSArray__isArray(global, value))
-            }
-            js_type => Ok(js_type.is_array()),
-        }
     }
 
     pub(crate) fn iterator<'a>(&self, global: &'a JSGlobalObject) -> JsResult<JSArrayIterator<'a>> {

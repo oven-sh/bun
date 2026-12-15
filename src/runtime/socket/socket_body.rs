@@ -2214,6 +2214,9 @@ impl<const SSL: bool> NewSocket<SSL> {
             return Ok(());
         }
 
+        if jsc::js_threads::enabled() {
+            self.update_flags(|f| f.set(Flags::HELD_LOOP_AT_CLOSE, self.poll_ref.is_active()));
+        }
         self.poll_ref.unref(bun_io::js_vm_ctx());
 
         if let Some(errno) = failed_write {
@@ -3493,6 +3496,8 @@ bitflags::bitflags! {
         const WRITE_ONLY_FD        = 1 << 18;
         /// C++ points at this socket for a node:http connection, or for the `ws` WebSocket made of it, until `Bun__NodeHTTPSocket__onClose`. The ext of the `us_socket_t` is uWS's.
         const HELD_BY_SERVER       = 1 << 19;
+        /// Only with threads. `poll_ref` was active until the last close event.
+        const HELD_LOOP_AT_CLOSE   = 1 << 20;
         /// TCP_NODELAY is known to be on, so asking for it again costs no syscall. node:net asks for each connection of an http.Server, and the accept has set it.
         const NO_DELAY = 1 << 30;
         /// The `ws` package's WebSocket on this connection has closed, and the kernel had taken everything it queued.
@@ -3725,6 +3730,16 @@ pub(crate) fn upgrade_tls_deferred<'a>(
         BunSocket::Tcp(this) => this.upgrade_tls_impl(cx.global(), options.to_js(), true),
         BunSocket::Tls(this) => this.upgrade_tls(cx, options),
     }
+}
+
+/// Only with threads, in an `end` or `close` handler.
+pub(crate) fn was_unrefed(socket: SocketHandle<'_>) -> bool {
+    let (is_active, flags) = match socket {
+        SocketHandle::Tcp(this) => (this.poll_ref.is_active(), this.flags.get()),
+        SocketHandle::Tls(this) => (this.poll_ref.is_active(), this.flags.get()),
+        SocketHandle::Ignored(_) => return false,
+    };
+    !is_active && !flags.contains(Flags::HELD_LOOP_AT_CLOSE)
 }
 
 /// node:net's `destroy()`: drops the handshake flight held for the handshake callback.

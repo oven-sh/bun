@@ -916,6 +916,26 @@ const cases = {
     assert.deepStrictEqual([hadError, warnings], [true, ["ECONNRESET"]]);
   },
 
+  async "a socket whose handle is unref'd closes quietly with its thread"() {
+    const net = require("node:net");
+    const tls = require("node:tls");
+    const greet = socket => socket.on("error", () => {}).write("a");
+    const plain = await listen(net.createServer(greet).unref());
+    const secure = await listen(tls.createServer(JSON.parse(process.env.TLS_OPTIONS), greet).unref());
+    let closed = 0;
+    for (const connect of [
+      () => net.connect(plain, "127.0.0.1"),
+      () => tls.connect(secure, "127.0.0.1", { rejectUnauthorized: false }),
+      () => tls.connect({ socket: net.connect(secure, "127.0.0.1"), rejectUnauthorized: false }),
+    ]) {
+      await new Thread(() => {
+        const socket = connect();
+        socket.on("data", () => socket._handle.unref()).on("close", () => closed++);
+      }).asyncJoin();
+    }
+    assert.strictEqual(closed, 3);
+  },
+
   async "a socket whose last bytes are read as its thread ends still fails"() {
     const net = require("node:net");
     const port = await listen(net.createServer(socket => socket.on("error", () => {}).write("a")).unref());

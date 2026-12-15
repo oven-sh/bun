@@ -1287,6 +1287,9 @@ function onReadEnd(self: $Node.Socket, err?: NativeSocketError) {
         transport[kAdoptedFd] ||
         (self as any)._controlReleased === false ||
         (isIdle && !(transport instanceof Socket));
+      // The program can call unref() of the handle. That of TLS over a stream never holds the loop.
+      if (isIdle && !onlyWarns && (transport === self || transport._handle?.[kAdoptedTLSRaw] === self))
+        isUnrefed ||= $bindgen("socket_body.bind.ts", "wasUnrefed")(self._handle);
       require("internal/threads").cutOff(self, !!isUnrefed, !!onlyWarns);
       if (self.destroyed) return;
       // read() fails once it has handed out what has arrived.

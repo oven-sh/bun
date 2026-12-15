@@ -351,7 +351,7 @@ fn tree_locations(lockfile: &Lockfile) -> Vec<Option<Box<[u8]>>> {
     let buf = lockfile.buffers.string_bytes.as_slice();
 
     let mut it = tree::Iterator::<{ tree::IteratorPathStyle::NodeModules }>::init(lockfile);
-    while let Some(folder) = it.next(None) {
+    while let Some(folder) = it.next() {
         for &dep_id in folder.dependencies {
             let pkg_id = resolutions[dep_id as usize];
             if (pkg_id as usize) >= len || out[pkg_id as usize].is_some() {

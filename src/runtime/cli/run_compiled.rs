@@ -1129,8 +1129,8 @@ fn to_shell_word(text: &[u8]) -> Vec<u8> {
     [b"'", &parts.join(&b"'\\''"[..])[..], b"'"].concat()
 }
 
-/// With this Bun: no other build runs the file.
-pub(crate) fn command_that_runs_program_file(path: &[u8]) -> Vec<u8> {
+/// With this Bun: no other build runs the file. With the whole path: `--cwd` and scripts leave the shell in another folder.
+pub(crate) fn command_that_runs_program_file(outfile: &[u8]) -> Vec<u8> {
     let this_bun = bun_core::self_exe_path().map_or(&b"bun"[..], |path| path.as_bytes());
     let on_path = bun_which::which(env_var::PATH::get().unwrap_or_default(), b"", b"bun");
     let mut buffer = bun_paths::path_buffer_pool::get();
@@ -1139,6 +1139,8 @@ pub(crate) fn command_that_runs_program_file(path: &[u8]) -> Vec<u8> {
         true => b"bun",
         false => this_bun,
     };
+    let outfile = ZBox::from_bytes(bun_paths::without_trailing_sep(outfile));
+    let path = bun_sys::realpath(&outfile, &mut buffer).unwrap_or(outfile.as_bytes());
     let command = [bun, PROGRAM_FILE_FLAG, path]
         .map(to_shell_word)
         .join(&b' ');
@@ -1240,6 +1242,12 @@ pub(crate) fn load_program_file() -> Option<&'static Graph> {
     if cfg!(bun_hardened) {
         bun_core::err_generic!(
             "--aot-program-file is not available in this build of Bun. It only runs compiled code that is part of an executable"
+        );
+        Global::exit(1);
+    }
+    if bun_removable_features::is_trimmed() {
+        bun_core::err_generic!(
+            "--aot-program-file needs the whole runtime, and --trim removed parts of this executable. Run bun instead"
         );
         Global::exit(1);
     }

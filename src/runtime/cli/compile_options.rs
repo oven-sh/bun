@@ -4,8 +4,9 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use bun_aot::engine::{self, RejectedOptionWord, StoredStringsForm};
 use bun_clap as clap;
 use bun_core::{CodeGenerationFromStrings, Global, strings};
-use bun_options_types::aot_options::{AotOptions, CompiledOutput, ExplainSet, HeapSize};
-use bun_options_types::bundle_enums::{Format, WindowsOptions};
+use bun_options_types::aot_options::CompiledOutput;
+use bun_options_types::aot_options::{AotOptions, ExplainSet, HeapSize};
+use bun_options_types::bundle_enums::Format;
 use bun_options_types::compile_target::CompileTarget;
 use bun_options_types::context::{Debugger, HotReload};
 use bun_options_types::schema::api;
@@ -1100,7 +1101,7 @@ fn read_build_flags<'c>(
             CompiledOutput::WithRuntime
         },
         has_executable_path: options.compile_executable_path.is_some(),
-        has_windows_options: options.windows != WindowsOptions::default(),
+        has_windows_options: options.windows != Default::default(),
         obfuscates: args.flag(b"--obfuscate"),
         has_external_source_map: args.option(b"--sourcemap") == Some(b"external"),
         admits_inspector: args.flag(b"--compile-inspector"),

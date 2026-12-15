@@ -19,6 +19,7 @@ import {
   writeSync,
 } from "node:fs";
 import { join } from "node:path";
+import "../bundler/compile-trim-features";
 import "./hardened";
 import { without } from "./harness/capabilities";
 import { built, slot, spawned, withoutCoreDump, withoutCrashReport } from "./harness/commands";
@@ -108,6 +109,11 @@ describe.skipIf(!without("hardened build")).concurrent("a program file", () => {
     "text.txt": "hello world\n",
     "host.js": `console.log("host");\n`,
     "guest.js": `console.log("guest");\n`,
+    "trim.js": `await Bun.build({
+  entrypoints: ["./host.js"],
+  compile: { aot: true, trim: { allow: ["run"] }, outfile: process.argv[2] },
+});
+`,
     "polluted.js": `Object.prototype.ownModule = ["--version"];
 const { BUN_BE_BUN, ...env } = process.env;
 require("node:child_process").fork("./guest.js", { env });
@@ -196,6 +202,16 @@ process.send("script:" + process.env.BUN_BE_BUN + ":" + nested.stdout.toString()
     const result = await slot(() => spawned(compile, folder, { ...env, BUN_BE_BUN: "1" }));
     built(result);
     expect(await spawned(["sh", "-c", printedCommand(result)], folder, env)).toEqual(ran("guest\n"));
+  });
+
+  test.skipIf(!!without("--trim support"))("does not start in a trimmed executable that acts as bun", async () => {
+    const host = join(folder, isWindows ? "trimmed.exe" : "trimmed");
+    built(await build(folder, "trim.js", host));
+    expect(await spawned([host, "--aot-program-file", "app.aot"], folder, { ...env, BUN_BE_BUN: "1" })).toEqual(
+      refused(
+        "error: --aot-program-file needs the whole runtime, and --trim removed parts of this executable. Run bun instead\n",
+      ),
+    );
   });
 
   test("forks a script on disk, which can start a program file", async () => {
@@ -432,8 +448,32 @@ describe.skipIf(!without("hardened build")).concurrent("--no-compile-runtime", (
     const result = await slot(() => spawned(["/bin/sh", "-c", script, bunExe()], folder, withPath));
     built(result);
     expect(statSync(join(folder, "it's mine.aot")).mode & 0o777).toBe(0o600);
-    expect(printedCommand(result)).toBe(`${printed} --aot-program-file 'it'\\''s mine.aot'`);
+    expect(printedCommand(result)).toBe(`${printed} --aot-program-file '${folder}/it'\\''s mine.aot'`);
     expect(await spawned(["/bin/sh", "-c", printedCommand(result)], folder, withPath)).toEqual(ran("small\n"));
+  });
+
+  test.each<[string, (folder: string) => string[], string]>([
+    ["a relative --cwd", () => ["compile", "--cwd", "inner"], "inner/app.aot"],
+    ["an absolute --cwd", folder => ["build", "--compile", "--aot", "--cwd", join(folder, "inner")], "inner/app.aot"],
+    ["a separator behind --outfile", () => ["compile", "--cwd", "inner", "--outfile", "../out/app/"], "out/app"],
+  ])("prints the whole path of the file with %s", async (_, args, expected) => {
+    using dir = tempDir("program-file-path", { "inner/app.ts": small });
+    const folder = String(dir);
+    const result = await build(folder, ...args(folder), "--no-compile-runtime", "app.ts");
+    built(result);
+    const path = join(folder, expected);
+    expect(printedCommand(result).replace(/['"]/g, "")).toEndWith(` --aot-program-file ${path}`);
+    expect(await spawned([bunExe(), "--aot-program-file", path], folder, env)).toEqual(ran("small\n"));
+  });
+
+  // Windows folds `..` before it follows a link.
+  test.skipIf(isWindows)("prints the path that a link in --outfile leads to", async () => {
+    using dir = tempDir("program-file-link", { "app.ts": small, "far/away/.keep": "" });
+    const folder = String(dir);
+    symlinkSync("far/away", join(folder, "link"));
+    const result = await build(folder, "compile", "--no-compile-runtime", "app.ts", "--outfile", "link/../app.aot");
+    built(result);
+    expect(printedCommand(result)).toEndWith(` --aot-program-file ${join(folder, "far", "app.aot")}`);
   });
 
   test("never falls back to the name of an executable, and takes the name bun", async () => {
@@ -477,7 +517,7 @@ console.log(fill(0xe8));
     expect(await spawned([bunExe(), "--aot-program-file", "serve"], folder, env)).toEqual(ran("small\n"));
   });
 
-  test("forks one of its modules with { cwd: __dirname } where that folder no longer has the file", async () => {
+  test("forks one of its modules with { cwd: __dirname }, whatever that folder has under its name", async () => {
     using dir = tempDir("program-file-dirname", {
       "src/app.cjs": `const child = require("node:child_process").fork("./kid.cjs", [], { cwd: __dirname });
 child.on("exit", code => console.log("exit", code));
@@ -486,10 +526,12 @@ child.on("exit", code => console.log("exit", code));
     });
     const [source, folder] = [join(String(dir), "src"), join(String(dir), "out")];
     built(await build(source, "compile", "--no-compile-runtime", "app.cjs", "kid.cjs", "--outfile", "../out/app.aot"));
-    rmSync(join(source, "kid.cjs"));
-    for (const more of [{}, { BUN_BE_BUN: "1" }]) {
-      const result = await spawned([bunExe(), "--aot-program-file", "app.aot"], folder, { ...env, ...more });
-      expect(result).toEqual(ran("kid\nexit 0\n"));
+    for (const change of [(path: string) => writeFileSync(path, "process.exit(3);\n"), rmSync]) {
+      change(join(source, "kid.cjs"));
+      for (const more of [{}, { BUN_BE_BUN: "1" }]) {
+        const result = await spawned([bunExe(), "--aot-program-file", "app.aot"], folder, { ...env, ...more });
+        expect(result).toEqual(ran("kid\nexit 0\n"));
+      }
     }
   });
 

@@ -5,9 +5,7 @@
 use bun_core::fmt::PushFmt as _;
 use bun_core::strings;
 use bun_paths::Path;
-use core::cell::UnsafeCell;
 use core::ptr::NonNull;
-use std::sync::OnceLock;
 
 use bstr::BStr;
 
@@ -68,16 +66,6 @@ fn side_name(s: bun_bundler::options::Side) -> &'static str {
     }
 }
 
-/// Process-lifetime backing storage for the dotenv singleton; `OnceLock` owns
-/// the allocation.
-struct DotenvSingleton {
-    loader: UnsafeCell<dotenv::Loader>,
-}
-// SAFETY: `build_command` runs single-threaded during CLI init; the singleton
-// is set exactly once before any reader exists.
-unsafe impl Sync for DotenvSingleton {}
-static DOTENV_SINGLETON: OnceLock<DotenvSingleton> = OnceLock::new();
-
 pub(crate) fn build_command(ctx: Context) -> crate::Result<()> {
     bake::print_warning();
 
@@ -116,14 +104,9 @@ pub(crate) fn build_command(ctx: Context) -> crate::Result<()> {
     };
     let vm = VirtualMachine::init_bake(ctx.log, vm_options)?;
 
-    vm.event_loop().ensure_waker();
     vm.preload.set(ctx.preloads.clone());
     vm.transpiler.with_mut(|b| {
-        // `BundleOptions.install` is `Option<NonNull<_>>`, so no
-        // lifetime-extension cast is needed.
-        let install_ptr = ctx.install.as_deref().map(NonNull::from);
-        b.options.install = install_ptr;
-        b.resolver.opts.install = install_ptr;
+        b.resolver.install = ctx.install.take();
         b.resolver.opts.global_cache = ctx.debug.global_cache;
         b.resolver.package_manager_log = Some(ctx.log);
         let offline = ctx
@@ -147,7 +130,6 @@ pub(crate) fn build_command(ctx: Context) -> crate::Result<()> {
         // not carry them (the resolver never reads them).
         b.options.env.behavior = bundler_options::EnvBehavior::LoadAllWithoutInlining;
     });
-    vm.event_loop().ensure_waker();
     match &ctx.debug.macros {
         MacroOptions::Disable => {
             vm.transpiler.with_mut(|t| t.options.no_macros = true);
@@ -240,11 +222,12 @@ fn build_with_vm(
 
     bun_core::pretty_errorln!("Loading configuration");
     Output::flush();
-    let mut unresolved_config_entry_point: Vec<u8> = if !ctx.args.entry_points.is_empty() {
-        ctx.args.entry_points[0].as_ref().to_vec()
-    } else {
-        b"./bun.app".to_vec()
-    };
+    let mut unresolved_config_entry_point: Vec<u8> =
+        if let Some(first) = ctx.args.entry_points.first() {
+            first.as_ref().to_vec()
+        } else {
+            b"./bun.app".to_vec()
+        };
     if resolver::is_package_path(&unresolved_config_entry_point) {
         let mut prefixed = Vec::with_capacity(2 + unresolved_config_entry_point.len());
         prefixed.extend_from_slice(b"./");
@@ -364,16 +347,9 @@ fn build_with_vm(
         .unwrap_or(false);
 
     // this is probably wrong
-    // Note: process-lifetime dotenv singleton owned via `OnceLock`
-    // (PORTING.md §Forbidden: no leaking).
-    let backing = DOTENV_SINGLETON.get_or_init(|| DotenvSingleton {
-        loader: UnsafeCell::new(dotenv::Loader::init()),
-    });
-    // SAFETY: single-threaded CLI init; `get_or_init` guarantees one-time
-    // setup and `backing` is never moved (static storage).
-    let loader = unsafe { &mut *backing.loader.get() };
+    let mut loader = Box::new(dotenv::Loader::init());
     loader.map.put(b"NODE_ENV", b"production")?;
-    dotenv::set_instance(std::ptr::from_mut::<dotenv::Loader>(loader));
+    dotenv::set_instance(bun_core::heap::into_raw(loader));
 
     let unresolved_view = framework.as_bundler_view();
     let init_transpiler = |renderer, bundler_options| {
@@ -465,7 +441,6 @@ fn build_with_vm(
     let mut entry_points = EntryPointMap {
         root: Box::from(cwd),
         files: EntryPointHashMap::default(),
-        owned_paths: Vec::new(),
     };
 
     for fsr in &framework.file_system_router_types {
@@ -526,9 +501,6 @@ fn build_with_vm(
     let bundler_framework = framework.as_bundler_view();
 
     let bundled_outputs_list: Vec<OutputFile> = {
-        // Construct the `AnyEventLoop` enum
-        // value (NOT a pointer-cast: the bundler matches on its discriminant).
-        // Lives in this block's stack frame, outliving the bundle call.
         let any_loop = bun_event_loop::AnyEventLoop::js(vm.event_loop_ptr());
 
         // Propagate via `?`. Do NOT
@@ -546,7 +518,7 @@ fn build_with_vm(
                     .map(|plugin| plugin.as_non_null()),
             },
             &options.arena,
-            Some(NonNull::from(&any_loop)),
+            &any_loop,
         )?
     };
     if bundled_outputs_list.is_empty() {
@@ -759,7 +731,7 @@ fn build_with_vm(
             bun_core::err_generic!("Framework does not support static site generation");
             bun_core::note!(
                 "The file {} is missing the \"prerender\" export, which defines how to generate static files.",
-                bun_core::fmt::quote(&Path::relative(cwd, pt.input_file(server_file).abs_path()))
+                bun_core::fmt::quote(&Path::relative(cwd, &pt.input_file(server_file).abs_path))
             );
             Global::crash();
         }
@@ -773,7 +745,7 @@ fn build_with_vm(
                     "The file {} is missing the \"getParams\" export, which defines how to generate static files.",
                     bun_core::fmt::quote(&Path::relative(
                         cwd,
-                        pt.input_file(server_file).abs_path()
+                        &pt.input_file(server_file).abs_path
                     ))
                 );
                 Global::crash();
@@ -975,7 +947,7 @@ fn build_with_vm(
 
         let src_path = BunString::clone_utf8(&Path::relative(
             cwd,
-            pt.input_file(main_file_route_index).abs_path(),
+            &pt.input_file(main_file_route_index).abs_path,
         ));
         route_source_files
             .put_index(global, nav_index, src_path.into_js(global).map_err(js_err)?)

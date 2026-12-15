@@ -15,11 +15,11 @@ bun_bundler::link_impl_DevServerHandle! {
                 Err(_) => bun_alloc::out_of_memory(),
             }
         },
-        finalize_bundle(bv2, result) => {
+        finalize_bundle(bv2, result, had_sent_hmr_event) => {
             // `bv2` borrows the `Transpiler`s stored inline in `DevServer`
             // (stable heap address); the `'static` is a stand-in for the
             // DevServer-self lifetime — see the comment on `CurrentBundle.bv2`.
-            super::finalize::finalize_bundle(&mut *this, &mut *bv2.cast(), result)
+            super::finalize::finalize_bundle(&mut *this, &mut *bv2.cast(), result, had_sent_hmr_event)
                 .map_err(|e| bun_bundler::Error::from(crate::Error::from(e)))
         },
         handle_parse_task_failure(err, graph, abs_path, log, bv2) => {
@@ -50,12 +50,14 @@ bun_bundler::link_impl_DevServerHandle! {
             })
         },
         asset_hash(abs_path) => (*this).graphs.assets.get_hash(abs_path),
-        current_bundle_start_data() => {
-            (*this)
-                .current_bundle
-                .as_mut()
-                .map(|c| &raw mut c.start_data)
-                .unwrap_or(core::ptr::null_mut())
+        finish_async_bundle(bv2) => {
+            let current_bundle = (*this).current_bundle.as_mut().expect("infallible: bundle active");
+            let start_data = core::mem::take(&mut current_bundle.start_data);
+            let handle = bun_bundler::dispatch::DevServerHandle::of(this);
+            let mut had_sent_hmr_event = false;
+            let finalized = (*bv2).finish_from_bake_dev_server(&handle, start_data, &mut had_sent_hmr_event)?;
+            super::finalize::finalize_bundle_cleanup(&mut *this, had_sent_hmr_event);
+            finalized
         },
         register_barrel_with_deferrals(path) => {
             let _ = (*this)
@@ -78,8 +80,7 @@ impl DevServer {
     /// Length of `configuration_hash_key`.
     pub(crate) const CONFIGURATION_HASH_KEY_LEN: usize = 16;
 
-    /// Construct the erased handle the bundler stores in
-    /// `Transpiler.options.dev_server` / `BundleV2.dev_server`.
+    /// Construct the erased handle the bundler stores in `BundleV2.dev_server`.
     #[inline]
     pub(crate) fn bundler_handle(&mut self) -> bun_bundler::dispatch::DevServerHandle {
         // SAFETY: `self` is the single per-process DevServer; outlives all dispatch.

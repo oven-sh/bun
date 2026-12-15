@@ -2,7 +2,7 @@ use crate::autolinks::is_list_item_mark;
 use crate::compat;
 use crate::helpers;
 use crate::parser::{self, Parser};
-use crate::types::{self, BlockType, Container, Line, OFF, VerbatimLine};
+use crate::types::{self, BlockType, Container, HtmlBlockType, Line, OFF, VerbatimLine};
 
 type BlockHeader = parser::BlockHeader;
 
@@ -163,7 +163,7 @@ impl Parser<'_> {
         loop {
             if self.is_directive_end {
                 line.r#type = LineType::Blank;
-                self.html_block_type = 0;
+                self.html_block_type = None;
                 break;
             }
 
@@ -197,19 +197,22 @@ impl Parser<'_> {
             }
 
             // Check for HTML block continuation (BEFORE blank line check, like md4c)
-            if effective_pivot_type == LineType::Html && self.html_block_type > 0 {
+            if effective_pivot_type == LineType::Html
+                && let Some(block_type) = self.html_block_type
+            {
                 if n_parents < self.n_containers {
                     // HTML block is implicitly ended when enclosing container closes
-                    self.html_block_type = 0;
+                    self.html_block_type = None;
                 } else {
-                    let ends = self.is_html_block_end_condition(off, self.html_block_type)
+                    let ends_at_blank_line = block_type.ends_at_blank_line();
+                    let ends = self.is_html_block_end_condition(off, block_type)
                         && !(line.indent > 0
-                            && self.html_block_type >= 6
+                            && ends_at_blank_line
                             && compat::only_a_line_without_blanks_ends_html(&self.flags));
                     // What ends types 6 and 7 is a blank line. It is not a line of the HTML: the check below takes it.
-                    if !(ends && self.html_block_type >= 6) {
+                    if !(ends && ends_at_blank_line) {
                         if ends {
-                            self.html_block_type = 0;
+                            self.html_block_type = None;
                             if let Some(block) = &mut self.current_block {
                                 block.flags |= types::BLOCK_CLOSED;
                             }
@@ -236,10 +239,7 @@ impl Parser<'_> {
                 } else {
                     line.r#type = LineType::Blank;
 
-                    // HTML block types 6 and 7 end on a blank line
-                    if self.html_block_type >= 6 {
-                        self.html_block_type = 0;
-                    }
+                    self.html_block_type.take_if(|it| it.ends_at_blank_line());
 
                     // md4c issue #6: Track empty list items that start with 2+ blank lines.
                     // A list item can begin with at most one blank line.
@@ -354,7 +354,7 @@ impl Parser<'_> {
                         self.containers[n_parents as usize].mark_end = container.mark_end;
 
                         // HTML block ends when a new sibling container starts
-                        self.html_block_type = 0;
+                        self.html_block_type = None;
 
                         n_brothers += 1;
                         continue;
@@ -542,20 +542,22 @@ impl Parser<'_> {
                 && self.text[off as usize] == b'<'
                 && !self.flags.no_html_blocks
             {
-                self.html_block_type = self.is_html_block_start_condition(off);
+                self.html_block_type = self.match_html_block_start(off);
 
-                // Type 7 can't interrupt paragraph
-                if self.html_block_type == 7 && effective_pivot_type == LineType::Text {
+                // A complete tag can't interrupt paragraph
+                if self.html_block_type == Some(HtmlBlockType::CompleteTag)
+                    && effective_pivot_type == LineType::Text
+                {
                     if n_parents < self.n_containers
                         && n_brothers + n_children == 0
                         && compat::complete_tag_ends_lazy_paragraph(&self.flags)
                     {
                         n_parents = self.n_containers;
                     } else {
-                        self.html_block_type = 0;
+                        self.html_block_type = None;
                     }
                 }
-                if self.html_block_type > 0
+                if self.html_block_type.is_some()
                     && effective_pivot_type == LineType::Text
                     && n_brothers + n_children == 0
                     && compat::tag_does_not_end_a_list(&self.flags)
@@ -564,14 +566,14 @@ impl Parser<'_> {
                     n_parents = self.n_containers;
                 }
 
-                if self.html_block_type > 0 {
-                    line.data = if self.html_block_type <= 5 {
-                        types::BLOCK_HTML_UNTIL_TEXT
-                    } else {
+                if let Some(block_type) = self.html_block_type {
+                    line.data = if block_type.ends_at_blank_line() {
                         0
+                    } else {
+                        types::BLOCK_HTML_UNTIL_TEXT
                     };
-                    if self.is_html_block_end_condition(off, self.html_block_type) {
-                        self.html_block_type = 0;
+                    if self.is_html_block_end_condition(off, block_type) {
+                        self.html_block_type = None;
                         line.data |= types::BLOCK_CLOSED;
                     }
                     line.enforce_new_block = true;
@@ -600,7 +602,7 @@ impl Parser<'_> {
                     starts_container: &|line_beg| self.starts_container_in_paragraph(line_beg),
                 });
                 if let Some(end) = end {
-                    self.html_block_type = 0;
+                    self.html_block_type = None;
                     line.data = types::BLOCK_EXTENSION | types::BLOCK_CLOSED;
                     line.enforce_new_block = true;
                     line.r#type = LineType::Html;
@@ -876,7 +878,7 @@ impl Parser<'_> {
 
         // Blank line ends current leaf block.
         // Note: blank lines inside fenced code blocks are typed .fencedcode by analyzeLine,
-        // and blank lines inside HTML blocks type 1-5 are typed .html by analyzeLine.
+        // and blank lines inside HTML blocks that they don't end are typed .html by analyzeLine.
         // Only closing fences and actual block-ending blank lines reach here as .blank.
         if line.r#type == LineType::Blank {
             self.end_current_block()?;

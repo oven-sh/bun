@@ -359,21 +359,13 @@ impl DevServer {
         let mut ast_memory_store = bun_ast::ASTMemoryAllocator::borrowing(&heap);
         let ast_scope = ast_memory_store.enter();
 
-        // The bundler stores
-        // `Option<NonNull<AnyEventLoop>>`. Park the value in `heap`
-        // — bumpalo chunks are heap-allocated, so the address is stable across
-        // the move of `heap` into `bv2.graph.heap` and lives exactly as long
-        // as `bv2`.
-        let event_loop: bun_bundler::linker_context_mod::EventLoop =
-            Some(::core::ptr::NonNull::from(heap.alloc(
-                bun_event_loop::AnyEventLoop::js(self.vm().event_loop_ptr()),
-            )));
-
         let heap_ptr: *const bun_alloc::Arena = &raw const *heap;
         // SAFETY: `heap` is `Box`-allocated above and moved into
         // `CurrentBundle` (which also owns `bv2`); the boxed arena's address
         // is stable for the lifetime of `bv2.graph.heap`'s borrow.
         let heap_ref: &'static bun_alloc::Arena = unsafe { &*heap_ptr };
+        let event_loop =
+            heap_ref.alloc(bun_event_loop::AnyEventLoop::js(self.vm().event_loop_ptr()));
         // SAFETY: `self` holds the transpilers at a fixed address and outlives every use of `bv2`.
         // Until `bv2` is dropped, nothing else uses the client and SSR ones. `self` still uses the
         // server one on this thread (`finalize_bundle`).
@@ -397,14 +389,10 @@ impl DevServer {
             }),
             heap_ref,
             event_loop,
-            Some(::core::ptr::NonNull::from(
-                bun_threading::work_pool::WorkPool::get(),
-            )),
+            Some(bun_threading::work_pool::WorkPool::get()),
             heap_ref,
         );
         bv2.bun_watcher = Some(Arc::clone(&self.bun_watcher));
-        bv2.asynchronous = true;
-        bv2.dev_server = Some(self.bundler_handle());
 
         {
             let _g = self.graph_safety_lock.guard();
@@ -416,7 +404,7 @@ impl DevServer {
         // mirror of this file's `EntryPointList` (moved down so `bun_bundler`
         // can name it without depending on `bun_runtime`). Convert by value —
         // both `Flags` are `#[repr(transparent)] u8` with identical bit layout.
-        let start_data = bv2.start_from_bake_dev_server(&{
+        let start_data = bv2.start_from_bake_dev_server(self.bundler_handle(), &{
             let mut bt = bundler::bake_types::EntryPointList::empty();
             for (k, v) in entry_points.set.iter() {
                 bun_core::handle_oom(
@@ -430,7 +418,7 @@ impl DevServer {
         // End the AST scope and move its state into the bundle so the small
         // `AstVec`s built during setup stay alive until the bundle completes.
         drop(ast_scope);
-        let ast_alloc_state = ast_memory_store.take_ast_state();
+        let ast_alloc_state = ast_memory_store.into_ast_state();
         self.current_bundle = Some(CurrentBundle {
             _bv2: bv2,
             _heap: heap,

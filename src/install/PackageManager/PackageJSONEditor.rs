@@ -20,10 +20,10 @@ use super::{CatalogUpdateInfo, PackageManager, PackageUpdateInfo, Subcommand, Up
 type ExprDisabler = bun_ast::expr::Disabler;
 
 const DEPENDENCY_GROUPS: [DependencyGroup; 4] = [
-    DependencyGroup::OPTIONAL,
-    DependencyGroup::DEV,
-    DependencyGroup::DEPENDENCIES,
-    DependencyGroup::PEER,
+    DependencyGroup::Optional,
+    DependencyGroup::Dev,
+    DependencyGroup::Dependencies,
+    DependencyGroup::Peer,
 ];
 
 #[derive(Default, Clone, Copy)]
@@ -376,7 +376,7 @@ pub(crate) fn edit_update_entries(
 
     for group in DEPENDENCY_GROUPS {
         let Some(mut entries) = current_package_json
-            .as_property(group.prop)
+            .as_property(group.prop())
             .and_then(|root| root.expr.data.e_object())
         else {
             continue;
@@ -466,7 +466,7 @@ pub(crate) fn edit_update_entries(
 
             // A peer range states which versions the package works with, so `--exact` never pins
             // it, and `--latest` leaves it alone when it already allows the resolved version.
-            let is_peer = group.prop == DependencyGroup::PEER.prop;
+            let is_peer = group == DependencyGroup::Peer;
             let resolved = resolution.npm().version;
             // A package in both devDependencies and peerDependencies has two lockfile entries, so
             // check the peer one.
@@ -642,7 +642,7 @@ pub(crate) fn steer_used_catalogs_to_latest(
             pool: &mut lockfile.string_pool,
         };
         for group in DependencyGroup::FOUR {
-            let Some(dependencies) = package_json.get(group.prop) else {
+            let Some(dependencies) = package_json.get(group.prop()) else {
                 continue;
             };
             dependencies.try_for_each_property(|name, _, value| {
@@ -906,10 +906,13 @@ pub(crate) fn remove_entry(package_json: &mut Expr, list: &[u8], name: &[u8]) ->
 
 fn string_entry(
     package_json: &Expr,
-    list: &[u8],
+    list: DependencyGroup,
     name: &[u8],
 ) -> Option<bun_ast::StoreRef<E::EString>> {
-    let entry = package_json.as_property(list)?.expr.as_property(name)?;
+    let entry = package_json
+        .as_property(list.prop())?
+        .expr
+        .as_property(name)?;
     entry.expr.data.e_string()
 }
 
@@ -925,21 +928,25 @@ pub(crate) enum Declared {
 
 /// Decides what happens to the entry that `list` already has for a package that `bun add` puts into
 /// `target`.
-pub(crate) fn fate_of_declared(list: &[u8], target: &[u8], move_to_target: bool) -> Declared {
-    let peer = DependencyGroup::PEER.prop;
+pub(crate) fn fate_of_declared(
+    list: DependencyGroup,
+    target: DependencyGroup,
+    move_to_target: bool,
+) -> Declared {
+    use DependencyGroup::{Dev, Peer};
     if list == target {
         Declared::TakesSpec
     } else if !move_to_target {
         // A peer entry and an entry in another list can have the same name. Neither replaces the
         // other.
-        if (list == peer) == (target == peer) {
+        if (list == Peer) == (target == Peer) {
             Declared::TakesSpec
         } else {
             Declared::Stays
         }
-    } else if list == peer {
+    } else if list == Peer {
         Declared::Stays
-    } else if target == peer && list == DependencyGroup::DEV.prop {
+    } else if target == Peer && list == Dev {
         // The entry that provides the peer during development follows the peer's range.
         Declared::TakesSpec
     } else {
@@ -953,7 +960,7 @@ pub(crate) fn edit(
     // Pointer-to-slice whose `.len` is shrunk in place.
     updates: &mut &mut [UpdateRequest],
     current_package_json: &mut Expr,
-    dependency_list: &[u8],
+    dependency_list: DependencyGroup,
     options: EditOptions,
 ) -> Result<bool, bun_alloc::AllocError> {
     // using data store is going to result in undefined memory issues as
@@ -966,17 +973,14 @@ pub(crate) fn edit(
     let update_to_latest = manager.subcommand == Subcommand::Update
         && manager.options.do_.contains(Do::UPDATE_TO_LATEST);
     if update_to_latest && options.before_install {
-        if let Some(request) = updates.iter().find(|request| {
-            !request
-                .version
-                .literal
-                .slice(request.version_buf())
-                .is_empty()
-        }) {
+        if let Some(request) = updates
+            .iter()
+            .find(|request| !request.literal(&manager.lockfile).is_empty())
+        {
             Output::err_generic(
                 "--latest cannot be combined with a version: {}\n",
                 (bun_core::fmt::for_terminal(bstr::BStr::new(
-                    request.version_buf(),
+                    request.version_buf(&manager.lockfile),
                 )),),
             );
             Global::crash();
@@ -987,6 +991,7 @@ pub(crate) fn edit(
 
     // `arena` is a disjoint-field borrow held across the `&mut manager.updating_packages` accesses below.
     let arena = &manager.ast_arena;
+    let lockfile = &*manager.lockfile;
 
     let mut remaining = updates.len();
     let mut replacing: usize = 0;
@@ -1019,12 +1024,16 @@ pub(crate) fn edit(
                 // `"<spec>": "<spec>"` has a name now, which the file may declare already.
                 let resolved_name = if fold_positionals
                     && !request.is_aliased()
-                    && string_entry(current_package_json, dependency_list, request.get_name())
-                        .is_some()
+                    && string_entry(
+                        current_package_json,
+                        dependency_list,
+                        request.get_name(lockfile),
+                    )
+                    .is_some()
                 {
                     request
-                        .get_name_in_lockfile(&manager.lockfile)
-                        .filter(|name| !name.is_empty() && *name != request.get_name())
+                        .get_name_in_lockfile(lockfile)
+                        .filter(|name| !name.is_empty() && *name != request.get_name(lockfile))
                         .map(|name| arena_dup(arena, name))
                 } else {
                     None
@@ -1039,8 +1048,8 @@ pub(crate) fn edit(
                             matches!(&optional.expr.data, bun_ast::ExprData::EBoolean(b) if b.value)
                         });
                     let mut slot = None;
-                    for list in DependencyGroup::FOUR.map(|g| g.prop) {
-                        if optional_peer && list == DependencyGroup::PEER.prop {
+                    for list in DependencyGroup::FOUR {
+                        if optional_peer && list == DependencyGroup::Peer {
                             continue;
                         }
                         let Some(declared) = string_entry(current_package_json, list, name) else {
@@ -1049,7 +1058,7 @@ pub(crate) fn edit(
                         match fate_of_declared(list, dependency_list, move_to_target) {
                             Declared::Stays => {}
                             Declared::Removed => {
-                                changed |= remove_entry(current_package_json, list, name);
+                                changed |= remove_entry(current_package_json, list.prop(), name);
                             }
                             // The dev entry beside a new peer entry follows it at the end.
                             Declared::TakesSpec if move_to_target && list != dependency_list => {}
@@ -1060,7 +1069,11 @@ pub(crate) fn edit(
                         }
                     }
                     if let Some(slot) = slot {
-                        remove_entry(current_package_json, dependency_list, request.get_name());
+                        remove_entry(
+                            current_package_json,
+                            dependency_list.prop(),
+                            request.get_name(lockfile),
+                        );
                         request.e_string = Some(slot);
                         remaining -= 1;
                         changed = true;
@@ -1069,10 +1082,10 @@ pub(crate) fn edit(
                     }
                 }
                 // Unless `move_to_target` is set, the scan stops at the first group with the name.
-                'dependency_group: for list in lists.map(|g| g.prop) {
-                    if let Some(query) = current_package_json.as_property(list) {
+                'dependency_group: for list in lists {
+                    if let Some(query) = current_package_json.as_property(list.prop()) {
                         if let Some(declared) = query.expr.data.e_object() {
-                            let name = request.get_name();
+                            let name = request.get_name(lockfile);
 
                             if let Some(value) = query.expr.as_property(name) {
                                 if let Some(e_string) = value.expr.data.e_string() {
@@ -1085,7 +1098,7 @@ pub(crate) fn edit(
                                                     == dependency::Tag::Catalog
                                             },
                                         );
-                                    let in_target_list = strings::eql_long(list, dependency_list);
+                                    let in_target_list = list == dependency_list;
 
                                     // `bun update <name>` edits the slot in place; the rebuild below re-sorts the keys.
                                     if request.package_id != INVALID_PACKAGE_ID
@@ -1098,8 +1111,11 @@ pub(crate) fn edit(
                                         if let Declared::Removed =
                                             fate_of_declared(list, dependency_list, true)
                                         {
-                                            changed |=
-                                                remove_entry(current_package_json, list, name);
+                                            changed |= remove_entry(
+                                                current_package_json,
+                                                list.prop(),
+                                                name,
+                                            );
                                         }
                                     } else {
                                         if manager.subcommand == Subcommand::Update
@@ -1182,10 +1198,7 @@ pub(crate) fn edit(
                                 {
                                     for item in declared.properties.slice() {
                                         if let Some(v) = &item.value {
-                                            let url = request
-                                                .version
-                                                .literal
-                                                .slice(request.version_buf());
+                                            let url = request.literal(lockfile);
                                             if let bun_ast::ExprData::EString(s) = &v.data {
                                                 if s.eql_bytes(url) {
                                                     request.e_string = Some(*s);
@@ -1220,7 +1233,7 @@ pub(crate) fn edit(
         changed = true;
         let mut new_dependencies: Vec<G::Property> = {
             let mut dependencies: Vec<G::Property> = Vec::new();
-            if let Some(query) = current_package_json.as_property(dependency_list) {
+            if let Some(query) = current_package_json.as_property(dependency_list.prop()) {
                 if let bun_ast::ExprData::EObject(obj) = &query.expr.data {
                     for p in obj.properties.slice() {
                         dependencies.push(copy_property(p));
@@ -1244,7 +1257,7 @@ pub(crate) fn edit(
             let mut k: usize = 0;
             while k < new_dependencies.len() {
                 if let Some(key) = &new_dependencies[k].key {
-                    let name = request.get_name();
+                    let name = request.get_name(lockfile);
                     if !key
                         .data
                         .e_string()
@@ -1266,10 +1279,7 @@ pub(crate) fn edit(
 
                 new_dependencies[k].key = Some(Expr::allocate(
                     arena,
-                    E::EString::init(arena_dup(
-                        arena,
-                        request.get_resolved_name(&manager.lockfile),
-                    )),
+                    E::EString::init(arena_dup(arena, request.get_resolved_name(lockfile))),
                     bun_ast::Loc::EMPTY,
                 ));
 
@@ -1300,7 +1310,7 @@ pub(crate) fn edit(
             // with a different literal (e.g. a new commit hash), that stale entry is
             // still present, so drop it or the file ends up with a duplicate key.
             if !request.is_aliased() && k < new_dependencies.len() {
-                let resolved_name = request.get_resolved_name(&manager.lockfile);
+                let resolved_name = request.get_resolved_name(lockfile);
                 let mut j = new_dependencies.len();
                 while j > 0 {
                     j -= 1;
@@ -1331,7 +1341,7 @@ pub(crate) fn edit(
         }
 
         let existing = current_package_json
-            .get(dependency_list)
+            .get(dependency_list.prop())
             .and_then(|list| list.data.e_object());
         let needs_new_dependency_list = existing.is_none();
         let mut obj =
@@ -1349,7 +1359,7 @@ pub(crate) fn edit(
             root_properties.push(G::Property {
                 key: Some(Expr::allocate(
                     arena,
-                    E::EString::init(arena_dup(arena, dependency_list)),
+                    E::EString::init(dependency_list.prop()),
                     bun_ast::Loc::EMPTY,
                 )),
                 value: Some(Expr {
@@ -1396,7 +1406,7 @@ pub(crate) fn edit(
                 let existing: Option<&[u8]> = (manager.subcommand == Subcommand::Update
                     && !e_string.is_blank())
                 .then(|| e_string.data.slice());
-                let requested: &[u8] = request.version.literal.slice(request.version_buf());
+                let requested: &[u8] = request.literal(lockfile);
                 // A bare `bun update <name>` parses as an empty dist-tag; `<name>@<tag>` is an explicit request.
                 let explicit_dist_tag =
                     request.version.tag() == dependency::Tag::DistTag && !requested.is_empty();
@@ -1423,7 +1433,7 @@ pub(crate) fn edit(
             }
             let new_literal: &[u8] = match resolutions[request.package_id as usize].tag {
                 resolution::Tag::Npm => 'npm: {
-                    let installed = request.version.literal.slice(request.version_buf());
+                    let installed = request.literal(lockfile);
                     let resolved = resolutions[request.package_id as usize].npm().version;
                     let string_buf = manager.lockfile.buffers.string_bytes.as_slice();
                     // `bun update <name>` keeps a dist-tag literal as written unless --latest, like the bare path.
@@ -1454,7 +1464,7 @@ pub(crate) fn edit(
                             let is_peer = request.e_string
                                 == string_entry(
                                     current_package_json,
-                                    DependencyGroup::PEER.prop,
+                                    DependencyGroup::Peer,
                                     request.name,
                                 );
                             match updated_version_literal(
@@ -1507,7 +1517,7 @@ pub(crate) fn edit(
                     _ if split_npm_alias(e_string.data.slice()).is_some() => e_string.data.slice(),
                     _ => b"workspace:*",
                 },
-                _ => arena_dup(arena, request.version.literal.slice(request.version_buf())),
+                _ => arena_dup(arena, request.literal(lockfile)),
             };
             if e_string.data.slice() != new_literal {
                 changed = true;
@@ -1515,13 +1525,13 @@ pub(crate) fn edit(
             }
         }
     }
-    if move_to_target && dependency_list == DependencyGroup::PEER.prop {
+    if move_to_target && dependency_list == DependencyGroup::Peer {
         for request in updates.iter() {
-            let name = request.get_resolved_name(&manager.lockfile);
+            let name = request.get_resolved_name(lockfile);
             also_declared.extend(
                 string_entry(current_package_json, dependency_list, name).zip(string_entry(
                     current_package_json,
-                    DependencyGroup::DEV.prop,
+                    DependencyGroup::Dev,
                     name,
                 )),
             );
@@ -1532,18 +1542,17 @@ pub(crate) fn edit(
     if !move_to_target && manager.subcommand == Subcommand::Add {
         let features = manager.options.local_package_features;
         for request in updates.iter() {
-            let name = request.get_resolved_name(&manager.lockfile);
+            let name = request.get_resolved_name(lockfile);
             let groups = [
-                (DependencyGroup::DEPENDENCIES, true),
-                (DependencyGroup::DEV, features.dev_dependencies),
-                (DependencyGroup::OPTIONAL, features.optional_dependencies),
+                (DependencyGroup::Dependencies, true),
+                (DependencyGroup::Dev, features.dev_dependencies),
+                (DependencyGroup::Optional, features.optional_dependencies),
             ];
-            let entry =
-                |group: &DependencyGroup| string_entry(current_package_json, group.prop, name);
-            if (groups.iter()).any(|(group, followed)| !*followed && entry(group).is_some()) {
+            let entry = |group| string_entry(current_package_json, group, name);
+            if (groups.iter()).any(|&(group, followed)| !followed && entry(group).is_some()) {
                 continue;
             }
-            let mut declared = groups.iter().filter_map(|(group, _)| entry(group));
+            let mut declared = groups.iter().filter_map(|&(group, _)| entry(group));
             if let Some(slot) = declared
                 .next()
                 .filter(|slot| request.e_string == Some(*slot))

@@ -335,14 +335,9 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
         }
 
         if !use_system_shell {
-            // SAFETY: `MiniEventLoop` stores `env` as a raw `*mut`; the loader
-            // outlives the call (process-lifetime in `configure_env_for_run`).
-            let mini = bun_event_loop::MiniEventLoop::init_global(Some(unsafe {
-                &mut *std::ptr::from_mut::<DotEnv::Loader>(env)
-            }));
             let code = match crate::shell::Interpreter::init_and_run_from_source(
                 ctx,
-                mini,
+                env,
                 name,
                 &copy_script,
                 Some(cwd),
@@ -767,13 +762,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
         use bun_options_types::context::MacroOptions;
         use bun_options_types::offline_mode::OfflineMode;
 
-        // `BundleOptions::install` is a raw `NonNull` backref into
-        // the CLI's `Box<BunInstall>` (process-lifetime).
-        // `as_deref` yields `&BunInstall`, which
-        // `NonNull::from` converts without the lifetime tie.
-        let install_ptr = ctx.install.as_deref().map(::core::ptr::NonNull::from);
-        b.options.install = install_ptr;
-        b.resolver.opts.install = install_ptr;
+        b.resolver.install = ctx.install.take();
         b.resolver.opts.global_cache = ctx.debug.global_cache;
         let offline = ctx
             .debug
@@ -882,16 +871,10 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
         let mut bundle = Transpiler::init(cli_arena(), ctx.log, args, None)?;
         bundle.run_env_loader(bundle.options.env.disable_default_env_files)?;
 
-        let mini = bun_event_loop::MiniEventLoop::init_global(
-            // SAFETY: `bundle.env` points to the process-lifetime DotEnv
-            // singleton (set by `Transpiler::init`).
-            Some(unsafe { &mut *bundle.env }),
-        );
-
         // `initAndRunFromFile`: read source then hand off to the interpreter.
         let src = sys::File::read_from(Fd::cwd(), entry_path)?;
 
-        crate::shell::Interpreter::init_and_run_from_file(ctx, mini, entry_path, &src)
+        crate::shell::Interpreter::init_and_run_from_file(ctx, bundle.env(), entry_path, &src)
     }
 
     /// `VirtualMachine::init`,
@@ -1180,7 +1163,6 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
         let options = bun_jsc::virtual_machine::Options {
             args: ctx.args.clone(),
             argv: std::mem::take(&mut ctx.passthrough).leak(),
-            graph: Some(graph),
             smol: ctx.runtime_options.smol,
             // `Options::dns_result_order` is `u8` until the
             // b2-cycle widens it to `bun_dns::Order`; the enum is
@@ -1190,7 +1172,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             ) as u8,
             ..Default::default()
         };
-        let vm = VirtualMachine::init_with_module_graph(ctx.log, options)?;
+        let vm = VirtualMachine::init_with_module_graph(ctx.log, graph, options)?;
         crate::cli::run_compiled::decode_requested_crash_report();
         if graph.runtime_options.jit_policy > 1.0 {
             vm.jsc_vm()
@@ -1582,7 +1564,6 @@ impl Run<'_> {
                     let result = vm
                         .entry_point_result
                         .value
-                        .get()
                         .get()
                         .unwrap_or(JSValue::UNDEFINED);
                     if let Some(promise) = result.as_any_promise() {
@@ -2252,8 +2233,8 @@ impl RunCommand {
         // `target_name` borrows `ctx.positionals`, but the boot path
         // mutates `ctx` (takes `preloads`/`passthrough`). Dupe up-front to
         // dodge the borrowck split; the string is short and `exec` is cold.
-        let target_name: Box<[u8]> = if !positionals.is_empty() {
-            positionals[0].clone()
+        let target_name: Box<[u8]> = if let Some(first) = positionals.first() {
+            first.clone()
         } else {
             Box::default()
         };
@@ -2263,7 +2244,7 @@ impl RunCommand {
 
         let mut try_fast_run = false;
         let mut skip_script_check = false;
-        if (!target_name.is_empty() && target_name[0] == b'.') || paths::is_absolute(target_name) {
+        if target_name.first() == Some(&b'.') || paths::is_absolute(target_name) {
             try_fast_run = true;
             skip_script_check = true;
         } else if cfg.invocation == Invocation::Bare {
@@ -2340,7 +2321,7 @@ impl RunCommand {
         }
 
         // ── stdin (`bun run -`) ─────────────────────────────────────────────
-        if target_name.len() == 1 && target_name[0] == b'-' {
+        if matches!(target_name, [b'-']) {
             return Self::exec_stdin(ctx);
         }
 
@@ -2729,9 +2710,9 @@ impl RunCommand {
     /// `Arguments::parse` does not populate `entry_points` yet, so we
     /// take the target slice explicitly.
     fn maybe_open_with_bun_js(ctx: &mut ContextData, target: &[u8]) -> bool {
-        if target.is_empty() {
+        let Some(&first) = target.first() else {
             return false;
-        }
+        };
 
         // We OPEN the file (rather than
         // just stat()ing the path), fstat() the fd, then derive the canonical
@@ -2748,7 +2729,7 @@ impl RunCommand {
                 path.resolve_in_place::<u8>(&[]);
             }
             path
-        } else if !target.starts_with(b"..") && target[0] != b'~' {
+        } else if !target.starts_with(b"..") && first != b'~' {
             Path::from(target)
         } else {
             let mut cwd_buf = bun_paths::path_buffer_pool::get();
@@ -3277,13 +3258,8 @@ impl RunCommand {
                     .ok()
                     .flatten()
                 {
-                    if let Some(entries) = bin_dir.get_entries_const() {
-                        // `.data` iteration must hold `entries_mutex`
-                        // (uncontended on this single-threaded CLI path).
-                        let _entries_lock = bun_resolver::fs::FileSystem::get()
-                            .fs
-                            .entries_mutex
-                            .lock_guard();
+                    let mut entries_map = bun_resolver::fs::FileSystem::get().fs.entries.lock();
+                    if let Some(entries) = bin_dir.get_cached_entries(&mut entries_map) {
                         for &value in entries.data.values() {
                             if value.kind(&bun_resolver::fs::FileSystem::get().fs, true)
                                 == bun_resolver::fs::EntryKind::File
@@ -3314,13 +3290,8 @@ impl RunCommand {
                 .ok()
                 .flatten()
             {
-                if let Some(entries) = dir_info.get_entries_const() {
-                    // `.data` iteration must hold `entries_mutex`
-                    // (uncontended on this single-threaded CLI path).
-                    let _entries_lock = bun_resolver::fs::FileSystem::get()
-                        .fs
-                        .entries_mutex
-                        .lock_guard();
+                let mut entries_map = bun_resolver::fs::FileSystem::get().fs.entries.lock();
+                if let Some(entries) = dir_info.get_cached_entries(&mut entries_map) {
                     for &value in entries.data.values() {
                         let name = value.base();
                         if name[0] != b'.'
@@ -3382,12 +3353,12 @@ impl RunCommand {
                         // automatically around `<X>`, so there's no reason to list it as a
                         // completion target. But `prettier`, `prebuild`-with-no-`build`,
                         // `postgres`, etc. are standalone scripts — keep them.
-                        if key.starts_with(b"pre") {
-                            if scripts.contains(&key[b"pre".len()..]) {
+                        if let Some(rest) = key.strip_prefix(b"pre") {
+                            if scripts.contains(rest) {
                                 continue 'loop_;
                             }
-                        } else if key.starts_with(b"post") {
-                            if scripts.contains(&key[b"post".len()..]) {
+                        } else if let Some(rest) = key.strip_prefix(b"post") {
+                            if scripts.contains(rest) {
                                 continue 'loop_;
                             }
                         }

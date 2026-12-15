@@ -1706,7 +1706,7 @@ pub(crate) fn react_compiler_filter(
         let matches = |entry: &ReactCompilerEntry| {
             // A folder matches everything inside it.
             path.strip_prefix(&*entry.absolute)
-                .is_some_and(|rest| rest.is_empty() || rest[0] == b'/')
+                .is_some_and(|rest| matches!(rest.first(), None | Some(b'/')))
                 || bun_glob::r#match(&entry.written, &relative).matches()
                 || bun_glob::r#match(&entry.absolute, &path).matches()
         };
@@ -2768,7 +2768,7 @@ impl TestCommand {
                 t.options.react_compiler = bun_ast::runtime::ReactCompilerMode::Client;
                 t.options.react_compiler_filter = Some(react_compiler_filter(
                     scope,
-                    FileSystem::instance().top_level_dir(),
+                    FileSystem::get().top_level_dir(),
                 ));
             }
             t.options.env.behavior = bun_bundler::options::EnvBehavior::LoadAllWithoutInlining;
@@ -3691,7 +3691,6 @@ impl TestCommand {
             }
         }
 
-        vm_.event_loop().ensure_waker();
         vm_.run_with_api_lock(|| {
             Context {
                 reporter: reporter_,
@@ -4002,7 +4001,7 @@ impl TestCommand {
                         )
                         .as_bytes(),
                     );
-                    let top_level_dir = FileSystem::instance().top_level_dir();
+                    let top_level_dir = FileSystem::get().top_level_dir();
                     let title = Path::relative(top_level_dir, file_path);
                     let _ = writeln!(failures, " {}", bstr::BStr::new(title.as_bytes()));
                     reporter.failures_to_repeat_buf.set(failures);

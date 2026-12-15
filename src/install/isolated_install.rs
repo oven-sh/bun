@@ -334,10 +334,10 @@ pub fn store_folders(
         };
         let holder_res = &pkg_resolutions[store.ids(holder).pkg_id as usize];
         let mut entry_dir: Vec<u8> = Vec::new();
-        match holder_res.tag {
-            ResolutionTag::Root => {}
-            ResolutionTag::Workspace => {
-                entry_dir.extend_from_slice(lockfile.str(holder_res.workspace()));
+        match holder_res.kind() {
+            ResolutionKind::Root => {}
+            ResolutionKind::Workspace(workspace) => {
+                entry_dir.extend_from_slice(lockfile.str(workspace));
             }
             _ => entry_dir.push_fmt(format_args!(
                 "node_modules/.bun/{}",
@@ -1623,10 +1623,10 @@ fn check_link_entries(manager: &mut PackageManager, lockfile: &Lockfile, store: 
     for &node_id in store.entries.items_node_id() {
         let pkg_id = node_pkg_ids[node_id.get() as usize];
         let pkg_res = &pkg_resolutions[pkg_id as usize];
-        if pkg_res.tag != ResolutionTag::Symlink {
+        let ResolutionKind::Symlink(symlink) = pkg_res.kind() else {
             continue;
-        }
-        let target = pkg_res.symlink().slice(string_buf);
+        };
+        let target = symlink.slice(string_buf);
         let name = BStr::new(pkg_names[pkg_id as usize].slice(string_buf));
         let base_len = if !crate::dependency::is_link_path(target) {
             crate::package_manager_real::directories::global_link_dir_path(manager).len() + 1
@@ -1900,10 +1900,9 @@ pub(crate) fn install_isolated_packages(
                             for &m in &members {
                                 on_stack[m as usize] = false;
                             }
-                            if members.len() == 1 {
+                            if let [m] = members[..] {
                                 // SCCs come in reverse topological order, so the hash of each
                                 // dependency is already final.
-                                let m = members[0];
                                 if entry_hashes[m as usize] != 0 {
                                     let mut sub = hash_entry(0x9E3779B97F4A7C15, m);
                                     let mut poisoned = false;
@@ -2208,8 +2207,8 @@ pub(crate) fn install_isolated_packages(
             let pkg_name = pkg_names[pkg_id as usize];
             let pkg_res: Resolution = pkg_resolutions[pkg_id as usize];
 
-            match pkg_res.tag {
-                ResolutionTag::Root => {
+            match pkg_res.kind() {
+                ResolutionKind::Root => {
                     if dep_id == invalid_dependency_id {
                         installer.set_step(entry_id, Step::SymlinkDependencies);
                         installer.start_task(entry_id);
@@ -2226,7 +2225,7 @@ pub(crate) fn install_isolated_packages(
                     installer.set_step(entry_id, Step::Done);
                     installer.on_task_complete(entry_id, CompleteState::Skipped);
                 }
-                ResolutionTag::Workspace => {
+                ResolutionKind::Workspace(_) => {
                     // if injected=true this might be false
                     if !seen_workspace_ids.get_or_put(pkg_id)?.found_existing {
                         installer.set_step(entry_id, Step::SymlinkDependencies);
@@ -2236,7 +2235,7 @@ pub(crate) fn install_isolated_packages(
                     installer.set_step(entry_id, Step::Done);
                     installer.on_task_complete(entry_id, CompleteState::Skipped);
                 }
-                ResolutionTag::Symlink => {
+                ResolutionKind::Symlink(_) => {
                     // Same target check as the hoisted linker's `install_from_link`.
                     match installer
                         .abs_store_path(entry_id)
@@ -2246,10 +2245,10 @@ pub(crate) fn install_isolated_packages(
                         Err(err) => installer.on_task_fail(entry_id, &TaskError::LinkPackage(err)),
                     }
                 }
-                ResolutionTag::Folder => {
+                ResolutionKind::Folder(folder) => {
                     // linked by the packages containing it (`Installer::symlink_dependencies`)
                     let nested = entry_nested_folder[entry_id.get() as usize];
-                    let folder = pkg_res.folder().slice(string_buf);
+                    let folder = folder.slice(string_buf);
                     // The resolver rejects most of these, so they come from an edited or old lockfile.
                     let refused = match nested || !lockfile_ro.is_trusted_folder_package(pkg_id) {
                         true => crate::bin::bin_target_escapes_package_dir(folder),
@@ -2295,11 +2294,11 @@ pub(crate) fn install_isolated_packages(
                     installer.start_task(entry_id);
                 }
 
-                ResolutionTag::Npm
-                | ResolutionTag::Git
-                | ResolutionTag::Github
-                | ResolutionTag::LocalTarball
-                | ResolutionTag::RemoteTarball => {
+                ResolutionKind::Npm(_)
+                | ResolutionKind::Git(_)
+                | ResolutionKind::Github(_)
+                | ResolutionKind::LocalTarball(_)
+                | ResolutionKind::RemoteTarball(_) => {
                     let patch_info = match installer.package_patch_info(pkg_id) {
                         Ok(patch_info) => patch_info,
                         Err(err) => {
@@ -2550,4 +2549,4 @@ pub(crate) fn install_isolated_packages(
 // ───────────────────────────────────────────────────────────────────────────
 
 use crate::dependency::VersionTag;
-use crate::resolution::Tag as ResolutionTag;
+use crate::resolution::{Kind as ResolutionKind, Tag as ResolutionTag};

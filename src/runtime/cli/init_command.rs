@@ -298,7 +298,7 @@ impl InitCommand {
         let mut ca_store_flags: Vec<&[u8]> = Vec::new();
         for arg_ in init_args {
             let arg = arg_.as_bytes();
-            if parse_flags && !arg.is_empty() && arg[0] == b'-' {
+            if parse_flags && arg.first() == Some(&b'-') {
                 if arg == b"--help" || arg == b"-h" {
                     CLI::command::tag_print_help(CLI::Command::Tag::InitCommand, true);
                     Global::exit(0);
@@ -379,7 +379,7 @@ impl InitCommand {
             }
         }
 
-        let _ = Fs::FileSystem::init(None)?;
+        Fs::FileSystem::init(None)?;
         let pathname =
             Fs::PathName::init(Fs::FileSystem::get().top_level_dir_without_trailing_slash());
         let destination_dir = Fd::cwd();

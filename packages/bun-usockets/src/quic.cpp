@@ -15,6 +15,7 @@
 #include <openssl/x509v3.h>
 
 #include <errno.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #ifndef _WIN32
@@ -1024,7 +1025,11 @@ us_quic_socket_context_t *us_create_quic_socket_context(
      * 9218 scheduler and the patched determine_bpt short-circuits the O(N)
      * stream-hash walk on every write. */
     settings.es_ext_http_prio = 0;
-    if (idle_timeout_s) settings.es_idle_timeout = idle_timeout_s > 600 ? 600 : idle_timeout_s;
+    /* 0 is no timeout, for lsquic too. */
+    settings.es_idle_timeout = idle_timeout_s > 600 ? 600 : idle_timeout_s;
+    /* lsquic's other idle timeout, which PINGs don't extend, is 60 seconds. */
+    if (!settings.es_idle_timeout || settings.es_idle_timeout > settings.es_noprogress_timeout)
+        settings.es_noprogress_timeout = settings.es_idle_timeout;
 
     return us_quic_context_create(loop, std::move(ssl), ext_size, LSENG_HTTP_SERVER, &settings);
 }
@@ -1276,10 +1281,10 @@ DEF_CB(on_stream_writable, void (*cb)(us_quic_stream_t *))
 DEF_CB(on_stream_close, void (*cb)(us_quic_stream_t *))
 #undef DEF_CB
 
-int us_quic_stream_write(us_quic_stream_t *s, const char *data, unsigned int len) {
+int us_quic_stream_write(us_quic_stream_t *s, const char *data, size_t len) {
     if (!s->stream) return -1;
-    ssize_t w = lsquic_stream_write(s->stream, data, len);
-    if (w >= 0 && (unsigned int) w < len) lsquic_stream_wantwrite(s->stream, 1);
+    ssize_t w = lsquic_stream_write(s->stream, data, len < INT_MAX ? len : INT_MAX);
+    if (w >= 0 && (size_t) w < len) lsquic_stream_wantwrite(s->stream, 1);
     /* lsquic_stream_write only buffers; without a flush the connection isn't
      * marked tickable and small writes sit until an unrelated alarm fires.
      * flush() schedules the buffered bytes for the next process_conns — it

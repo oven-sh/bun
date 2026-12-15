@@ -133,8 +133,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // Enforce argument rules for accessors
         match kind {
             PropertyKind::Get => {
-                if args.len() > 0 {
-                    let r = js_lexer::range_of_identifier(p.source, args[0].binding.loc);
+                if let Some(first) = args.first() {
+                    let r = js_lexer::range_of_identifier(p.source, first.binding.loc);
                     let key_name = p.key_name_for_error(key);
                     p.log().add_range_error_fmt(
                         Some(p.source),
@@ -150,14 +150,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 if args.len() != 1 {
                     let mut r = js_lexer::range_of_identifier(
                         p.source,
-                        if args.len() > 0 {
-                            args[0].binding.loc
+                        if let Some(first) = args.first() {
+                            first.binding.loc
                         } else {
                             loc
                         },
                     );
-                    if args.len() > 1 {
-                        r = js_lexer::range_of_identifier(p.source, args[1].binding.loc);
+                    if let Some(second) = args.get(1) {
+                        r = js_lexer::range_of_identifier(p.source, second.binding.loc);
                     }
                     let key_name = p.key_name_for_error(key);
                     p.log().add_range_error_fmt(

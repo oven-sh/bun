@@ -302,7 +302,7 @@ impl CreateCommand {
 
         fs::FileSystem::init(None)?;
         let filesystem = fs::FileSystem::get();
-        // Process-lifetime: every mini event loop (the tasks', a Windows spawn's) keeps a pointer to it.
+        // Leaked: `set_instance` stores the pointer for the lifetime of the process.
         let env_loader: &'static mut DotEnv::Loader = Box::leak(Box::new(DotEnv::Loader::init()));
         DotEnv::set_instance(std::ptr::from_mut::<DotEnv::Loader>(env_loader));
 
@@ -1324,41 +1324,20 @@ fn exit_copy_failed(err: bun_sys::Error, path: &[u8], progress: &Progress) -> ! 
     Global::crash();
 }
 
-struct Analyzer<'a> {
-    overwrite: bool,
-    entry_point: &'a [u8],
-    progress: &'a Progress,
-}
-
-impl bun_bundler::bundle_v2::OnDependenciesAnalyze for Analyzer<'_> {
-    fn on_analyze(
-        &mut self,
-        result: &mut bun_bundler::bundle_v2::DependenciesScannerResult<'_, '_>,
-    ) -> Result<(), bun_bundler::Error> {
-        self.progress.end();
-
-        SourceFileProjectGenerator::generate(self.overwrite, self.entry_point, result)
-            .map_err(Into::into)
-    }
-}
-
 fn run_on_entry_point(
     ctx: Command::Context<'_>,
     overwrite: bool,
     entry_point: &[u8],
     progress: &Progress,
 ) -> crate::Result<()> {
-    let mut analyzer = Analyzer {
-        overwrite,
-        entry_point,
-        progress,
-    };
-
-    let mut fetcher = bun_bundler::bundle_v2::DependenciesScanner {
-        analyzer: &mut analyzer,
+    let fetcher = crate::cli::build_command::DependenciesScanner {
+        analyze: &mut |_, result| {
+            progress.end();
+            SourceFileProjectGenerator::generate(overwrite, entry_point, result).map_err(Into::into)
+        },
         entry_points: vec![Box::<[u8]>::from(entry_point)].into_boxed_slice(),
     };
-    crate::cli::build_command::BuildCommand::exec(ctx, Some(&mut fetcher))
+    crate::cli::build_command::BuildCommand::exec(ctx, Some(fetcher))
 }
 
 pub(crate) struct Example {

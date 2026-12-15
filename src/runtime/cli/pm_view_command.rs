@@ -71,12 +71,9 @@ pub(crate) fn view(
             // Try our best to get the package.json name they meant
             'from_package_json: {
                 // `root_dir` is in the resolver's directory cache, so lookups must hold
-                // `entries_mutex`.
+                // the `entries` lock.
                 let has_package_json = {
-                    let _entries_lock = bun_resolver::fs::FileSystem::get()
-                        .fs
-                        .entries_mutex
-                        .lock_guard();
+                    let _entries_lock = bun_resolver::fs::FileSystem::get().fs.entries.lock();
                     manager.root_dir.has_comptime_query(b"package.json")
                 };
                 if !has_package_json {
@@ -333,7 +330,7 @@ pub(crate) fn view(
         Ok::<(), bun_alloc::AllocError>(())
     })?;
 
-    if !fields.is_empty() {
+    if let Some(&first) = fields.first() {
         let mut found: StringArrayHashMap<ast::Expr> = StringArrayHashMap::new();
         for &field in fields {
             match PmPkgCommand::query(manifest, field, &mut found) {
@@ -355,7 +352,7 @@ pub(crate) fn view(
             // A field that does not exist is skipped unless there is nothing else to print.
             ([], _) => {
                 if json_output {
-                    print_json_error("Property not found", spec_, Some(fields[0]));
+                    print_json_error("Property not found", spec_, Some(first));
                 } else {
                     for &field in fields {
                         Output::err_generic(

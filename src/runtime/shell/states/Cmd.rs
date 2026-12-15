@@ -456,7 +456,7 @@ impl<'a> Cmd<'a> {
             (core::mem::take(&mut me.args), js_redirect)
         });
         let arena = bun_alloc::Arena::new();
-        let mut spawn_args = SpawnArgs::default::<false>(&arena, interp.event_loop);
+        let mut spawn_args = SpawnArgs::default::<false>(&arena, interp);
         let mut shellio = ShellIO::default();
         let mut redirection_fd = None;
         if let Some(y) = interp.with_mut(|interp| {
@@ -479,7 +479,7 @@ impl<'a> Cmd<'a> {
         }
 
         let spawn_result = ShellSubprocess::spawn_async(interp, &shellio, spawn_args, this);
-        let (child, spawned) = match spawn_result {
+        let (child, spawned, readers) = match spawn_result {
             Ok(result) => result,
             Err(e) => {
                 drop((shellio, redirection_fd));
@@ -489,7 +489,6 @@ impl<'a> Cmd<'a> {
                 });
             }
         };
-        let readers = child.clone_readers();
         let is_stdin_closed = buffered_closed.stdin.is_some() && !child.has_stdin_writer();
         interp.with_mut(|interp| {
             interp.as_cmd_mut(this).exec = Exec::Subproc(SubprocExec {
@@ -612,10 +611,7 @@ impl<'a> Cmd<'a> {
         spawn_args: &mut SpawnArgs<'_>,
     ) -> crate::jsc::JsResult<()> {
         let stdio = &mut spawn_args.stdio;
-        let global = interp
-            .global_this_ref()
-            .expect("JS values not allowed in this context");
-        let jsval = interp.jsobj(global, val.idx)?;
+        let (global, jsval) = interp.global_and_jsobj(val.idx)?;
 
         if let Some(buf) = jsval.as_array_buffer(global) {
             if flags.stdin() {

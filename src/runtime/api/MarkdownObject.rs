@@ -150,7 +150,7 @@ fn pin(global: &JSGlobalObject, input: &StringOrBuffer) -> JsResult<Option<Pinne
     let StringOrBuffer::Buffer(buffer) = input else {
         return Ok(None);
     };
-    let value = buffer.buffer.value;
+    let value = buffer.value;
     // A view without an `ArrayBuffer` has nothing to pin.
     if value.materialize_array_buffer_view_buffer()
         && let Some(mut pinned) = PinnedArrayBuffer::pin(global, value)
@@ -569,10 +569,7 @@ impl<'a> ParseRenderer<'a> {
     }
 
     fn get_result(&self) -> JSValue {
-        if self.stack.is_empty() {
-            return JSValue::UNDEFINED;
-        }
-        self.stack[0].children
+        (self.stack.first()).map_or(JSValue::UNDEFINED, |first| first.children)
     }
 
     /// Creates an element node. In React mode, uses the C++ fast path with

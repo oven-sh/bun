@@ -193,11 +193,8 @@ export const pins = {
         aarch64: "ac68372cf4a976e6a206858fd9b28c68e49d37d650b9b8653270038a6e7bc174",
       },
     },
-    // Where an Alpine image gets each major: the images' own release stops at an older one. The oldest release that
-    // has the major, or edge until one does. A release keeps its sonames. Edge builds LLVM for a library's new one
-    // (libxml2's) the day the library moves, and apk cannot install that library beside the packages of the images'
-    // release.
-    alpineBranch: { "23": "v3.25" } as Record<string, string>,
+    // The oldest Alpine release that has each major. The images' own stops at an older one. Not edge: #50773.
+    alpineBranch: { "23": "v3.25" } as Record<string, `v${number}.${number}`>,
   },
   rust: {
     rustup: "1.28.2",

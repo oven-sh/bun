@@ -2373,9 +2373,7 @@ impl<'a> Transpiler<'a> {
                 // borrowck — `parse` consumes `&mut self`, so capture
                 // the option fields needed for `ParseOptions` first.
                 let mut jsx = jsx_pragma_from_resolver(&resolve_result.jsx);
-                if self.options.env.node_env != options::ForceNodeEnv::Unspecified {
-                    jsx.development = self.options.forced_jsx_development();
-                }
+                jsx.development = self.options.forced_jsx_development();
                 let dirname_fd = resolve_result.dirname_fd;
                 let emit_decorator_metadata = resolve_result.flags.emit_decorator_metadata();
                 let experimental_decorators = resolve_result.flags.experimental_decorators();

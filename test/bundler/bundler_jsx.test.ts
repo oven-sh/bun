@@ -1308,6 +1308,7 @@ describe("bundler", () => {
     // JSX that only appears under a compile-time-false branch is dropped by
     // define-DCE before tree-shaking runs. The synthesized import must follow.
     itBundled("jsx/AutoImportDroppedDefineDeadBranch", {
+      development: true,
       files: {
         "/index.tsx": /* tsx */ `
           if (process.env.DEBUG) {

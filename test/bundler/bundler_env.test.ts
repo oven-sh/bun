@@ -233,6 +233,7 @@ console.log(process.env.NODE_ENV, <a />, process.env.PUBLIC_FILE, condition);`,
 
 test.concurrent.each([
   [["build", "entry.tsx", "--react-fast-refresh"], "error: --react-fast-refresh requires --development"],
+  [["compile", "entry.tsx", "--react-fast-refresh"], "error: --react-fast-refresh requires --development"],
   [["api.ts"], "error: reactFastRefresh requires development: true"],
 ])("bun %j is refused", async (args, expected) => {
   using dir = tempDir("bun-build-fast-refresh", {
@@ -240,9 +241,8 @@ test.concurrent.each([
     "api.ts": `await Bun.build({ entrypoints: ["entry.tsx"], reactFastRefresh: true });`,
   });
   await using proc = Bun.spawn({ cmd: [bunExe(), ...args], env: bunEnv, cwd: String(dir), stderr: "pipe" });
-  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
-  expect(stderr).toContain(expected);
-  expect(exitCode).toBe(1);
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "", stderr: expect.stringContaining(expected), exitCode: 1 });
 });
 
 test.concurrent.each([

@@ -674,7 +674,9 @@ pub(crate) const BUILD_ONLY_PARAMS: &[ParamType] = concat_params!(
         parse_param!(
             "--production                     Set NODE_ENV=production and enable minification"
         ),
-        parse_param!("--development                    Set NODE_ENV=development"),
+        parse_param!(
+            "--development                    Set NODE_ENV=development. The default is production"
+        ),
         parse_param!(
             "--compile                        Generate a standalone Bun executable containing your bundled code"
         ),
@@ -847,7 +849,7 @@ pub(crate) const BUILD_ONLY_PARAMS: &[ParamType] = concat_params!(
             "--asset-naming <STR>             Customize asset filenames. Defaults to \"[name]-[hash].[ext]\""
         ),
         parse_param!(
-            "--react-fast-refresh             Enable React Fast Refresh transform (does not emit hot-module code, use this for testing)"
+            "--react-fast-refresh             Enable React Fast Refresh transform (does not emit hot-module code, requires --development)"
         ),
         parse_param!(
             "--react-compiler                 Enable the React Compiler optimizing transform"

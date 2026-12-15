@@ -167,7 +167,7 @@ pub struct Pragma {
 
     /// Configuration Priority:
     /// - `--define=process.env.NODE_ENV=...`
-    /// - `NODE_ENV=...`
+    /// - the mode of a build, or `NODE_ENV=...` at runtime
     /// - tsconfig.json's `compilerOptions.jsx` (`react-jsx` or `react-jsxdev`)
     pub development: bool,
     pub parse: bool,

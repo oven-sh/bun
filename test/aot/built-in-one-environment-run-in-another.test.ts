@@ -153,6 +153,7 @@ console.log({ a: { b: { c: 1 } } });
     [{}, { compile: { aot: true }, env: "inline" }, inlining(shipped, ".env.development")],
     [{ NODE_ENV: "production" }, { compile: { aot: true }, development: true }, development],
     [{}, { compile: { aot: true, autoloadDotenv: true, autoloadBunfig: true } }, readsBoth],
+    [{}, { compile: {}, development: false }, readsBoth],
     [{}, { compile: {} }, readsBoth],
   ])("%j Bun.build(%j)", (env, { compile, ...others }, stdout) =>
     slot(async () => {

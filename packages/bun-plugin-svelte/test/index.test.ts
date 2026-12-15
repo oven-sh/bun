@@ -120,6 +120,23 @@ describe("Bun.build", () => {
     expect(render(component.default)).toMatchSnapshot(`foo.svelte - server-side (${target})`);
   });
 
+  it("renders components compiled for development in a production build", async () => {
+    const res = await Bun.build({
+      entrypoints: [fixturePath("render.ts")],
+      outdir,
+      target: "bun",
+      define: { "process.env.NODE_ENV": '"production"' },
+      plugins: [SveltePlugin({ development: true })],
+    });
+    const { stdout, exitCode } = Bun.spawnSync({
+      cmd: [process.execPath, res.outputs[0].path],
+      env: { ...process.env, NODE_ENV: "production" },
+      stderr: "inherit",
+    });
+    expect(stdout.toString()).toContain("<h1");
+    expect(exitCode).toBe(0);
+  });
+
   it("Generates client-side code when targeting 'browser'", async () => {
     const res = await Bun.build({
       entrypoints: [fixturePath("foo.svelte")],

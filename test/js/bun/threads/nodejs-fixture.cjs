@@ -1790,6 +1790,25 @@ const cases = {
     assert.deepStrictEqual([found, slow.join()], Array(2).fill([require("node:path").normalize("a/b/c.txt")]));
   },
 
+  async "a Console does not hide that its stream refuses other threads"() {
+    const { Console } = require("node:console");
+    const { PassThrough, Writable } = require("node:stream");
+    const output = new PassThrough();
+    const logger = new Console(output);
+    refusesOtherThreads(
+      () => logger.log("refused"),
+      () => logger.error("refused"),
+    );
+    logger.log("own");
+    assert.deepStrictEqual([String(output.read()), output.listenerCount("error")], ["own\n", 0]);
+    for (const ignored of [new Error(), null]) {
+      const write = () => {
+        throw ignored;
+      };
+      new Thread(() => new Console(new Writable({ write })).log("")).join();
+    }
+  },
+
   async "node:domain"() {
     await race(() => {
       const domain = require("node:domain");

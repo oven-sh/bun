@@ -538,6 +538,7 @@ export function createConsoleConstructor(console: Console) {
           hasCalledWrite = true;
           stream.write(string, errorHandler);
         } catch (e) {
+          if (USES_THREADS && (e as Partial<Error> | undefined)?.name === "ConcurrentAccessError") throw e;
           if (e != null && typeof e === "object" && (e as Partial<Error>).name === "RangeError") {
             const message = (e as Partial<Error>).message;
             // Console is a debugging utility, so it swallowing errors is not

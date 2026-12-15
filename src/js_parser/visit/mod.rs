@@ -1305,7 +1305,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 // Without one the function stays as it is, and the engine hoists it.
                                 if (kind != StmtsKind::SwitchStmt
                                     || p.is_control_flow_dead
-                                    || hides_arguments)
+                                    || hides_arguments
+                                    || (p.keeps_functions_in_blocks() && !p.is_strict_mode()))
                                     && (p.will_use_renamer() || hoisted_ref.is_none())
                                 {
                                     hoisted_start = Some(visited.len());

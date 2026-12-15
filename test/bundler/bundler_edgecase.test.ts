@@ -2384,6 +2384,20 @@ describe("bundler", () => {
       outfile: "/out.cjs",
       run: [{ stdout }, { file: "/entry.cjs", stdout }],
     });
+    itBundled("edgecase/BlockLevelFunctions/UnbundledTypeScript", {
+      files: {
+        "/entry.ts": /* ts */ `
+          function f() { return 1 }
+          function inBlock() { if (Date) { function f() { return 2 } } return f() }
+          function inCase() { switch (+!Date) { case 0: function f() { return 2 } } return f() }
+          console.log(inBlock(), inCase());
+          export = f;
+        `,
+      },
+      bundling: false,
+      outfile: "/out.cjs",
+      run: [{ stdout: "1 1" }, { file: "/entry.ts", stdout: "1 1" }],
+    });
     itBundled("edgecase/BlockLevelFunctions/ModuleInSloppyOutput", {
       files: {
         "/entry.js": /* js */ `

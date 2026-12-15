@@ -2843,6 +2843,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         self.options.bundle || self.options.features.minify_identifiers
     }
 
+    /// tsc adds "use strict" to a file that looks sloppy here, if it has `export =` or its tsconfig is `strict`.
+    pub(crate) fn keeps_functions_in_blocks(&self) -> bool {
+        TYPESCRIPT && !self.will_use_renamer()
+    }
+
     /// A function in a block is also a `var`, unless that `var` would be an error or a parameter:
     /// https://tc39.es/ecma262/#sec-block-level-function-declarations-web-legacy-compatibility-semantics
     #[cold]
@@ -2949,6 +2954,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     if self.symbols[symbol_idx].kind == js_ast::symbol::Kind::HoistedFunction {
                         // Block-level function declarations behave like "let" in strict mode
                         if scope_strict_mode != js_ast::StrictModeKind::SloppyMode
+                            || self.keeps_functions_in_blocks()
                             || !self.can_hoist_block_level_fn(name, outer)
                         {
                             continue;

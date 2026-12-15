@@ -10,8 +10,9 @@ use std::borrow::Cow;
 use std::cell::Cell;
 
 pub use bun_boringssl_sys as boring;
+use bun_core::ffi::FfiSlice;
 use bun_core::ip_address::IpText;
-use bun_core::strings;
+use bun_core::{CStrRef, strings};
 
 /// BoringSSL's translated C API
 pub use boring as c;
@@ -467,19 +468,9 @@ pub fn check_x509_server_identity(x509: &boring::X509, hostname: &[u8]) -> bool 
 }
 
 /// [`check_x509_server_identity`] for the HTTP/3 client in quic.cpp.
-///
-/// # Safety
-/// `host_ptr[..host_len]` must be readable.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn Bun__X509__checkServerIdentity(
-    x509: &boring::X509,
-    host_ptr: *const u8,
-    host_len: usize,
-) -> bool {
-    // SAFETY: caller contract.
-    check_x509_server_identity(x509, unsafe {
-        core::slice::from_raw_parts(host_ptr, host_len)
-    })
+extern "C" fn Bun__X509__checkServerIdentity(x509: &boring::X509, host: CStrRef<'_>) -> bool {
+    check_x509_server_identity(x509, host.to_cstr().to_bytes())
 }
 
 /// OpenSSL `X509_CHECK_FLAG_*` values. BoringSSL defines four of these as `0`
@@ -522,26 +513,17 @@ fn set_peer(name: &[u8], out_peer: Option<&mut MaybeUninit<bun_core::String>>) {
 ///
 /// Returns `1` (match), `0` (no match) or `-2` (invalid `host`). On match,
 /// `*out_peer` receives the matched certificate name.
-///
-/// # Safety
-/// `x509` must be a live BoringSSL certificate, `host_ptr[..host_len]` must be
-/// readable, and `out_peer` must be null or point to an empty string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn Bun__X509__checkHost(
+pub extern "C" fn Bun__X509__checkHost(
     x509: Option<&boring::X509>,
-    host_ptr: *const u8,
-    host_len: usize,
+    host: FfiSlice<'_>,
     flags: u32,
     out_peer: Option<&mut MaybeUninit<bun_core::String>>,
 ) -> c_int {
     let Some(x509) = x509 else {
         return 0;
     };
-    if host_ptr.is_null() {
-        return -2;
-    }
-    // SAFETY: caller contract — `host_ptr[..host_len]` is readable.
-    let host = unsafe { core::slice::from_raw_parts(host_ptr, host_len) };
+    let host = host.as_slice();
     if host.is_empty() || strings::index_of_char(host, 0).is_some() {
         return -2;
     }

@@ -4,7 +4,7 @@
 
 use bun_core::strings;
 use bun_sort::{SharedSort, SortByNumber};
-use core::ffi::{c_char, c_int, c_uint};
+use core::ffi::{c_int, c_uint};
 #[cfg(not(windows))]
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -9454,17 +9454,13 @@ fn __bun_close_transferred_descriptor(descriptor: i64, is_socket: bool) {
     let _ = fd.close_allowing_standard_io(None);
 }
 
-/// # Safety
-/// `path` must point to a valid NUL-terminated C string.
 #[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn Bun__mkdirp(
+pub(crate) extern "C" fn Bun__mkdirp(
     global_this: &JSGlobalObject,
-    path: *const c_char,
+    path: bun_core::CStrRef<'_>,
 ) -> bool {
-    // SAFETY: caller passes a NUL-terminated C string
-    let path_bytes = unsafe { bun_core::ffi::cstr(path) }.to_bytes();
     let args = args::Mkdir {
-        path: PathLike::borrowed(path_bytes),
+        path: PathLike::borrowed(path.to_cstr().to_bytes()),
         recursive: true,
         ..Default::default()
     };

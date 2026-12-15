@@ -3,12 +3,13 @@ use bun_sema::bind::{BindingInitializer, BindingKind, SymbolId};
 use bun_sema::fold::Constant;
 use bun_sema::hir::{BinOp, CallId, Chain, ExprId, ExprKind, UnOp};
 use bun_sema::module_format::main_module_operand;
+use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
 
 use crate::builtins::id::BuiltinId;
 use crate::builtins::{Intrinsic, Resolved};
 use crate::ir::{TypeId, TypeTable};
-use crate::lower::expression::{find_constant, is_decided};
+use crate::lower::expression::{find_constant, is_decided, is_written_as_boolean};
 use crate::lower::operator::{EqualityKind, OperatorClass, classify_operator};
 use crate::lower::{FileLowering, FunctionLowering, scope};
 
@@ -34,6 +35,13 @@ pub(super) enum LeafTest {
         left: ExprId,
         right: ExprId,
     },
+}
+
+#[derive(Copy, Clone)]
+enum LocalTest {
+    Truthiness(SymbolId),
+    TypeofObject(SymbolId),
+    Other,
 }
 
 #[derive(Copy, Clone)]
@@ -171,6 +179,94 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             }
         }
         LeafTest::Comparison { op, left, right }
+    }
+
+    pub(in crate::lower) fn find_locals_tested_as_objects_later(
+        &self,
+        op: BinOp,
+        operands: &[ExprId],
+    ) -> SmallVec<[Option<SymbolId>; 8]> {
+        let mut found: SmallVec<[Option<SymbolId>; 8]> = SmallVec::from_elem(None, operands.len());
+        if self.file.counted_places.is_some() {
+            return found;
+        }
+        let mut objects: FxHashSet<SymbolId> = FxHashSet::default();
+        for (at, &operand) in operands.iter().enumerate().rev() {
+            match self.find_local_test(op, operand) {
+                Some(LocalTest::TypeofObject(local)) => {
+                    objects.insert(local);
+                }
+                Some(LocalTest::Truthiness(local)) => {
+                    found[at] = Some(local).filter(|local| objects.contains(local));
+                }
+                Some(LocalTest::Other) => {}
+                None => objects.clear(),
+            }
+        }
+        found
+    }
+
+    pub(in crate::lower) fn is_boolean_chain_with_object_test(&self, expression: ExprId) -> bool {
+        let file = &*self.file;
+        let ExprKind::Binary {
+            op: op @ (BinOp::And | BinOp::Or),
+            ..
+        } = file.hir[expression].kind
+        else {
+            return false;
+        };
+        if file.is_statically_resolved(expression) {
+            return false;
+        }
+        let operands = file.collect_logical_operands(expression, op);
+        (operands.iter()).all(|&operand| {
+            let operand = file.skip_type_syntax(operand);
+            is_written_as_boolean(file.hir[operand].kind)
+        }) && (self
+            .find_locals_tested_as_objects_later(op, &operands)
+            .iter())
+        .any(Option::is_some)
+    }
+
+    fn find_local_test(&self, op: BinOp, operand: ExprId) -> Option<LocalTest> {
+        let file = &*self.file;
+        let mut is_negated = op == BinOp::Or;
+        let mut tested = file.skip_type_syntax(operand);
+        loop {
+            if file.decisions().is_truthy_without_effects(tested)
+                || file.is_statically_resolved(tested)
+            {
+                return None;
+            }
+            let ExprKind::Unary {
+                op: UnOp::Not,
+                operand,
+            } = file.hir[tested].kind
+            else {
+                break;
+            };
+            is_negated = !is_negated;
+            tested = file.skip_type_syntax(operand);
+        }
+        let (subject, is_object_test, is_truth_test) = match self.classify_test(tested) {
+            LeafTest::Truthiness => (tested, false, !is_negated),
+            LeafTest::TypeofObject {
+                operand,
+                is_negated: is_type_negated,
+            } => (operand, is_negated == is_type_negated, false),
+            LeafTest::Type { operand, .. } => (operand, false, false),
+            LeafTest::IsArray { .. } | LeafTest::Comparison { .. } => return None,
+        };
+        let subject = file.skip_type_syntax(subject);
+        let ExprKind::Ident(_) = file.hir[subject].kind else {
+            return None;
+        };
+        let local = scope::find_tested_local(self, subject)?;
+        Some(match (is_object_test, is_truth_test) {
+            (true, _) => LocalTest::TypeofObject(local),
+            (_, true) => LocalTest::Truthiness(local),
+            _ => LocalTest::Other,
+        })
     }
 
     pub(in crate::lower) fn find_typeof_operand(&self, side: ExprId) -> Option<ExprId> {

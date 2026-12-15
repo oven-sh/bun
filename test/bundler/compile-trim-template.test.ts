@@ -15,6 +15,8 @@ const files = {
 console.log(await (await fetch(new URL("/path", server.url))).text());
 server.stop(true);`,
   "bundles.ts": `console.log(typeof Bun.build);
+if (process.argv.length > 5) await Bun.build({ entrypoints: [process.argv[5]] });`,
+  "checks.ts": `console.log(typeof Bun.build);
 if (process.argv.length > 5) await Bun.build({ entrypoints: [process.argv[5]], check: true });`,
 };
 const sizeOf = (executable: string) => statSync(isWindows ? executable + ".exe" : executable).size;
@@ -174,14 +176,18 @@ describe.skipIf(!canTrim || !!unsupported)("a template made with --trim-template
 
   test("refuses a program that needs what it no longer has, by name", async () => {
     expect(await buildTemplate()).toMatchObject({ exitCode: 0 });
-    const refused = await build("bundles.ts", "bundles", "--compile-executable-path", template);
+    const refused = await build("checks.ts", "checks", "--compile-executable-path", template);
     expect(refused.stderr).toContain(
       "error: the Bun executable that this build starts from doesn't have the JIT compilers, which this executable needs",
     );
     expect(refused.exitCode).toBe(1);
-    // Without --trim there is no such executable, so the build has no figure for what --trim removed.
+    const trimmed = await build("checks.ts", "checks", "--trim", "--compile-executable-path", template);
+    expect(trimmed.stderr).toContain(
+      "error: the Bun executable that this build starts from doesn't have bun check, and type checking in bun build and Bun.build, which this executable needs",
+    );
+    expect(trimmed.exitCode).toBe(1);
     expect(await build("bundles.ts", "bundles", "--trim", "--compile-executable-path", template)).toMatchObject({
-      stdout: expect.stringMatching(/ compile +bundles(?:\.exe)?  \d+\.\d MB\n/),
+      stdout: expect.stringMatching(/ compile +bundles(?:\.exe)?  \d+\.\d MB  \(\d+\.\d MB trimmed\)\n/),
       exitCode: 0,
     });
     expect(await spawned([join(folder, "bundles")], folder, bunEnv)).toMatchObject({

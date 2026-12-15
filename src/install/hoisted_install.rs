@@ -1,6 +1,6 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use bun_collections::{DynamicBitSet as Bitset, DynamicBitSetList, StringHashMap};
+use bun_collections::{DynamicBitSetList, IdSet, IdVec, StringHashMap};
 use bun_core::{Global, Output};
 use bun_sys::{self as sys, Dir, Fd};
 
@@ -24,7 +24,7 @@ use crate::{DependencyID, PackageID};
 /// bar.
 struct RestoreManager<'a> {
     manager: &'a mut PackageManager,
-    trees: Vec<tree::Tree>,
+    trees: tree::List,
     hoisted_dependencies: Vec<DependencyID>,
     log_level: package_manager::Options::LogLevel,
 }
@@ -93,7 +93,7 @@ fn link_deferred(
     installer: &mut PackageInstaller<'_>,
     log_level: package_manager::Options::LogLevel,
 ) -> crate::Result<()> {
-    while let Some((links, events)) = installer.take_deferred_links() {
+    while let Some((links, events)) = installer.take_deferred_links(manager) {
         // Tasks that were already started keep running while the pool links.
         let mut ran_tasks = Ok(());
         links.run(&mut |until| {
@@ -238,7 +238,7 @@ pub(crate) fn install_hoisted_packages(
         let mut installer: PackageInstaller = 'brk: {
             let (completed_trees, tree_ids_to_trees_the_id_depends_on) = 'trees: {
                 let trees = this.lockfile.buffers.trees.as_slice();
-                let completed_trees = Bitset::init_empty(trees.len())?;
+                let completed_trees = IdSet::init_empty(trees.len())?;
                 let mut tree_ids_to_trees_the_id_depends_on = DynamicBitSetList::init_empty(
                     trees.len(),
                     u32::try_from(trees.len()).expect("int cast"),
@@ -247,19 +247,18 @@ pub(crate) fn install_hoisted_packages(
                 {
                     // For each tree id, traverse through it's parents and mark all visited tree
                     // ids as dependents for the current tree parent
-                    let mut deps = Bitset::init_empty(trees.len())?;
-                    for _curr in trees {
-                        let mut curr = *_curr;
+                    let mut deps = IdSet::init_empty(trees.len())?;
+                    for mut curr in trees.ids() {
                         tree_ids_to_trees_the_id_depends_on
-                            .at_mut(curr.id)
-                            .set(curr.id as usize);
+                            .at_mut(curr.get())
+                            .set(curr.index());
 
-                        while curr.parent != tree::Tree::INVALID_ID {
-                            deps.set(curr.id as usize);
+                        while let Some(parent) = trees[curr].parent() {
+                            deps.set(curr);
                             tree_ids_to_trees_the_id_depends_on
-                                .at_mut(curr.parent)
-                                .set_union(&deps);
-                            curr = trees[curr.parent as usize];
+                                .at_mut(parent.get())
+                                .set_union(deps.raw());
+                            curr = parent;
                         }
 
                         deps.set_all(false);
@@ -281,18 +280,15 @@ pub(crate) fn install_hoisted_packages(
                 // up to 64 directories open.
                 deferred: (cfg!(not(windows)) && !FileSystem::get().fs.need_to_close_files())
                     .then(|| DeferredLinks::init(&this.lockfile)),
-                node_modules: NodeModulesFolder {
-                    tree_id: tree::INVALID_ID,
-                    path: Vec::new(),
-                },
+                node_modules: NodeModulesFolder::default(),
                 root_contents,
                 summary: &mut summary,
-                successfully_installed: Bitset::init_empty(pkg_len)?,
+                successfully_installed: IdSet::init_empty(pkg_len)?,
                 tree_ids_to_trees_the_id_depends_on,
                 completed_trees,
                 pending_install_count: 0,
                 trees: 'trees: {
-                    let mut trees: Vec<TreeContext> = Vec::with_capacity(trees_count);
+                    let mut trees = IdVec::with_capacity(trees_count);
                     for _i in 0..trees_count {
                         trees.push(TreeContext {
                             binaries: bin::PriorityQueue::init(),
@@ -304,7 +300,7 @@ pub(crate) fn install_hoisted_packages(
                             outlived_root: false,
                         });
                     }
-                    break 'trees trees.into_boxed_slice();
+                    break 'trees trees;
                 },
                 trusted_dependencies_from_update_requests: trusted_deps,
                 seen_bin_links: StringHashMap::<()>::default(),
@@ -315,11 +311,13 @@ pub(crate) fn install_hoisted_packages(
                 direct_packages: bin::LinkOrder::direct_packages(&this.lockfile)?,
                 copy_trees: {
                     let self_contained = this.lockfile.self_contained_workspace_ids();
-                    let mut set = Bitset::init_empty(trees_count)?;
+                    let mut set = IdSet::init_empty(trees_count)?;
                     if !self_contained.is_empty() {
-                        for tid in 0..trees_count {
-                            let owner = this.lockfile.owning_workspace_of_tree(tid as tree::Id);
-                            if owner != 0 && self_contained.contains(&owner) {
+                        for tid in tree::Id::range(0..trees_count) {
+                            if let Some(owner) = this.lockfile.owning_workspace_of_tree(tid)
+                                && owner != PackageID::ROOT
+                                && owner.is_in(&self_contained)
+                            {
                                 set.set(tid);
                             }
                         }
@@ -330,11 +328,11 @@ pub(crate) fn install_hoisted_packages(
         };
 
         let (mut path, mut depth_buf) = (bun_paths::Path::new(), tree::depth_buf_uninit());
-        for tree_id in 0..installer.trees.len() as tree::Id {
+        for tree_id in installer.trees.ids() {
             let buffers = &this.lockfile.buffers;
-            let dependencies = buffers.trees[tree_id as usize].dependencies;
+            let dependencies = buffers.trees[tree_id].dependencies;
             if dependencies.len == 0 {
-                installer.completed_trees.set(tree_id as usize);
+                installer.completed_trees.set(tree_id);
                 continue;
             }
             let mut remaining = dependencies.begin() as usize..dependencies.end() as usize;

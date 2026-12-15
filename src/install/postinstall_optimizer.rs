@@ -1,6 +1,6 @@
 use std::sync::LazyLock;
 
-use bun_collections::{ArrayHashMap, ArrayIdentityContextU64};
+use bun_collections::{ArrayHashMap, ArrayIdentityContextU64, IdSlice};
 // `Expr` here is the T2 `bun_ast::Expr` (re-exported via
 // `crate::bun_json`), not the T4 `bun_ast::Expr`. The sole caller
 // (`lockfile::Package::parse_with_json`) holds a JSON-parsed `bun_json::Expr`,
@@ -10,7 +10,7 @@ use bun_semver as semver;
 
 use crate::lockfile::package::Meta;
 use crate::npm;
-use crate::{PackageID, PackageNameHash};
+use crate::{OptionalPackageID, PackageID, PackageNameHash};
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum PostinstallOptimizer {
@@ -88,8 +88,8 @@ impl PostinstallOptimizer {
     }
 
     pub(crate) fn get_native_binlink_replacement_package_id(
-        resolutions: &[PackageID],
-        metas: &[Meta],
+        resolutions: &[OptionalPackageID],
+        metas: &IdSlice<PackageID, Meta>,
         target_cpu: npm::Architecture,
         target_os: npm::OperatingSystem,
         target_libc: npm::Libc,
@@ -98,10 +98,10 @@ impl PostinstallOptimizer {
         // Find a matching target-specific dependency.
         // Unlike `Libc::for_dependency`, libc is checked for every kind of dependency.
         for &resolution in resolutions {
-            if (resolution as usize) >= metas.len() {
+            let Some(resolution) = resolution.within(metas) else {
                 continue;
-            }
-            let meta: &Meta = &metas[resolution as usize];
+            };
+            let meta: &Meta = &metas[resolution];
             if meta.arch == npm::Architecture::ALL || meta.os == npm::OperatingSystem::ALL {
                 continue;
             }
@@ -176,8 +176,8 @@ impl List {
     pub(crate) fn should_ignore_lifecycle_scripts(
         &self,
         pkg_info: &PkgInfo<'_>,
-        resolutions: &[PackageID],
-        metas: &[Meta],
+        resolutions: &[OptionalPackageID],
+        metas: &IdSlice<PackageID, Meta>,
         target_cpu: npm::Architecture,
         target_os: npm::OperatingSystem,
         target_libc: npm::Libc,

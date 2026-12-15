@@ -959,6 +959,8 @@ function getTestBunStep(platform: Platform, options: PipelineOptions, testOption
       // The build, which test/aot/the-build-under-test-is-the-one-its-step-names.test.ts asks the Bun about. Whether the
       // build behind `buildId` is a canary is not known here.
       ...(profile ? { EXPECTED_PLATFORM_PROFILE: profile } : {}),
+      // test/aot/run-parallel.ts: a hardened Bun refuses a file that holds a program alone.
+      ...(profile === "hardened-malloc" ? { AOT_REAL_EXECUTABLES: "1" } : {}),
       ...(options.canary && !buildId ? { EXPECTED_PLATFORM_CANARY: "1" } : {}),
     },
     command:
@@ -1677,7 +1679,7 @@ function getPlatformsOfBuild({ buildPlatforms = [], testPlatforms = [], changedF
     distro: "ubuntu",
     release: "25.04",
     tier: "latest",
-    // None of test/aot runs here: this only picks the number of shards and the kind of machine.
+    // This only picks the number of shards and the kind of machine.
     shardsForPartOfAot: 12,
     excludeTests: [
       // Most of these run compiled code out of a file of its own, which a hardened Bun refuses.
@@ -1702,9 +1704,20 @@ function getPlatformsOfBuild({ buildPlatforms = [], testPlatforms = [], changedF
       "bundler/compile-trim-runtime-texts.test.ts",
     ],
   };
+  // Only arm64 guards the code of a compiled program, and only running it shows a branch target without its mark.
+  const withCompiledPrograms: Platform = {
+    ...everythingElse,
+    arch: "aarch64",
+    shardsForPartOfAot: 36,
+    excludeTests: everythingElse.excludeTests!.filter(test => test !== "aot/"),
+  };
+  const withTestsOfTheEngine = (platform: Platform): Platform =>
+    platform.profile === "hardened-malloc" && platform.arch === "aarch64"
+      ? { ...platform, tests: [...platform.tests!, "aot/engine/native-", "aot/engine/ir-"] }
+      : platform;
   return {
     buildPlatforms: buildPlatforms.flatMap(onBoth),
-    testPlatforms: [...testPlatforms, everythingElse].flatMap(onBoth),
+    testPlatforms: [...testPlatforms.flatMap(onBoth).map(withTestsOfTheEngine), everythingElse, withCompiledPrograms],
   };
 }
 
@@ -1930,6 +1943,29 @@ async function getPipeline(options: PipelineOptions = {}): Promise<Pipeline | un
           );
         }),
       );
+      const guarded = relevantTestPlatforms.find(
+        ({ profile, arch, distro }) => profile === "hardened-malloc" && arch === "aarch64" && distro === "ubuntu",
+      );
+      if (guarded) {
+        steps.push({
+          key: "cost-of-branch-targets",
+          label: "cost of branch targets",
+          depends_on: [`${getTargetKey(guarded)}-build-bun`, ...getImageDependsOn(guarded, baking)],
+          agents: getTestAgent(guarded),
+          soft_fail: true,
+          timeout_in_minutes: 60,
+          command: "node .buildkite/cost-of-branch-targets.mjs",
+        });
+        steps.push({
+          key: "jstests-in-guarded-code",
+          label: "JSTests in guarded code",
+          depends_on: getImageDependsOn(guarded, baking),
+          agents: getEc2Agent(guarded, { instanceType: "r8g.8xlarge" }),
+          soft_fail: true,
+          timeout_in_minutes: 60,
+          command: ".buildkite/jstests-in-guarded-code.sh",
+        });
+      }
       if (!testFiles?.length) {
         const step = getCargoTestStep(buildId);
         steps.push(

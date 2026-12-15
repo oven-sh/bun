@@ -16,6 +16,9 @@ fn sentence(kind: SharingRemarkKind) -> &'static str {
         SharingRemarkKind::IsTurnedOff => not_analyzed!("the analysis is turned off"),
         SharingRemarkKind::NamesNoThread => not_analyzed!("no compiled code names Thread"),
         SharingRemarkKind::LoadsAddon => not_analyzed!("the program may load a native addon"),
+        SharingRemarkKind::LoadsLibraryBesideUnseenCode => {
+            not_analyzed!("the program may both load a native library and evaluate text")
+        }
         SharingRemarkKind::LoadsCodeFromDisk => not_analyzed!("the program loads code from disk"),
         SharingRemarkKind::ListsNativeRoots => {
             not_analyzed!("the program may call getProtectedObjects()")

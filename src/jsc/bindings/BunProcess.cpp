@@ -505,6 +505,8 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Process_functionDlopen, __attribute__((
     if (!Bun__VM__allowAddons(globalObject->bunVM())) {
         return ERR::DLOPEN_DISABLED(scope, globalObject, "Cannot load native addon because loading addons is disabled."_s);
     }
+    if (JSValue error = Bun::errorIfAddonsAreRefused(globalObject)) [[unlikely]]
+        return JSC::throwVMError(globalObject, scope, error);
 
     auto argCount = callFrame->argumentCount();
     if (argCount < 2) {

@@ -2645,6 +2645,24 @@ JSValue errorIfProtectedObjectsAreRefused(JSGlobalObject* globalObject)
     return errorIfUnseenCodeIsRefused(globalObject, "getProtectedObjects from bun:jsc"_s);
 }
 
+static JSValue errorIfNativeCodeIsRefused(JSGlobalObject* globalObject, uint32_t flag, ASCIILiteral builtin)
+{
+    const AOT::Image* image = AOT::Image::current();
+    if (!image || !(image->programTables().flags & flag)) [[likely]]
+        return {};
+    return createCodeNotCompiledError(globalObject, makeString("Cannot use "_s, builtin, ": the build worked out what threads share without seeing this use. Use it by name in compiled code that can run."_s));
+}
+
+JSValue errorIfAddonsAreRefused(JSGlobalObject* globalObject)
+{
+    return errorIfNativeCodeIsRefused(globalObject, AOT::ProgramTables::refusesAddons, "process.dlopen()"_s);
+}
+
+JSValue errorIfNativeLibrariesAreRefused(JSGlobalObject* globalObject, ASCIILiteral builtin)
+{
+    return errorIfNativeCodeIsRefused(globalObject, AOT::ProgramTables::refusesNativeLibraries, builtin);
+}
+
 JSValue errorIfBuildSawNoPlugin(JSGlobalObject* globalObject)
 {
     bool isCompiledWithoutPlugins = hasCompiledModules() && !Bun__compiledProgramNamesPlugin() && (isBunTest || !(Bun__compiledProgramRunsInPlace() || Bun__AOT__allowsCodeFromDisk()));
@@ -2834,6 +2852,11 @@ extern "C" JSC::EncodedJSValue Bun__AOT__errorIfCompiledFileChangedOutOfSight(JS
 extern "C" JSC::EncodedJSValue Bun__AOT__errorIfHostObjectOutsideImageIsRefused(JSC::JSGlobalObject* globalObject, Bun::ErrorCode code, const BunString* path)
 {
     return JSC::JSValue::encode(Bun::errorIfHostObjectOutsideImageIsRefused(globalObject, code, path->toWTFString(BunString::ZeroCopy)));
+}
+
+extern "C" JSC::EncodedJSValue Bun__AOT__errorIfFFIIsRefused(JSC::JSGlobalObject* globalObject)
+{
+    return JSC::JSValue::encode(Bun::errorIfNativeLibrariesAreRefused(globalObject, "Bun.FFI"_s));
 }
 
 extern "C" bool Bun__AOT__letsTestRunLoadAddon(JSC::JSGlobalObject* globalObject, const BunString* path)

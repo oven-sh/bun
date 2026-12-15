@@ -102,6 +102,7 @@ unsafe extern "C" {
         code: crate::ErrCode,
         path: &bun_core::String,
     ) -> JSValue;
+    safe fn Bun__AOT__errorIfFFIIsRefused(global: &JSGlobalObject) -> JSValue;
     safe fn Bun__AOT__letsTestRunLoadAddon(
         global: &JSGlobalObject,
         path: &bun_core::String,
@@ -591,6 +592,14 @@ pub fn error_if_host_object_outside_image_is_refused(
     compiled_program()?;
     let error = Bun__AOT__errorIfHostObjectOutsideImageIsRefused(global, code, path);
     (!error.is_empty()).then_some(error)
+}
+
+pub fn throw_if_ffi_is_refused(global: &JSGlobalObject) -> crate::JsResult<()> {
+    let error = Bun__AOT__errorIfFFIIsRefused(global);
+    if error.is_empty() {
+        return Ok(());
+    }
+    Err(global.throw_value(error))
 }
 
 pub fn entry_point_is_commonjs(global: &JSGlobalObject) -> bool {

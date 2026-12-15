@@ -254,6 +254,7 @@ describe.concurrent("what is stored on a built-in", () => {
 describe.concurrent("code that the build does not see", () => {
   const skipped = "not analyzed, so everything counts as shared: ";
   const addon = `${skipped}the program may load a native addon`;
+  const library = `${skipped}the program may both load a native library and evaluate text`;
   const lists = `${skipped}the program may call getProtectedObjects()`;
   test.each([
     [`if (process.argv[9]) process.dlopen({}, "a.node");`, `${addon} at main.mjs:1:`, []],
@@ -273,6 +274,12 @@ describe.concurrent("code that the build does not see", () => {
     [`console.log(globalThis[process.argv[9]]);`, "none", []],
     [`require(process.argv[9]);`, "none", []],
     [`process.emit("any");`, "none", []],
+    [`import { dlopen } from "bun:ffi"; dlopen("a", (0, eval)(process.argv[9]));`, library, []],
+    [`new (class extends (0, eval)(process.argv[9]) { it = super.loadExtension("a"); })();`, library, []],
+    [`(0, eval)(process.argv[9]).setCustomSQLite("a");`, library, []],
+    [`Bun.FFI.linkSymbols({}); (0, eval)(process.argv[9]);`, library, []],
+    [`import { FFI } from "bun"; FFI.linkSymbols({}); (0, eval)(process.argv[9]);`, library, []],
+    [`(0, eval)(process.argv[9]).loadExtension("a");`, library, []],
     [`process.emit("Thread " + process.pid, "Thread 1 is done", "on a Thread.");`, "none", []],
     [`import about from "./about.json"; (0, eval)(about[process.argv[9]] + "ThreadPool");`, "none", []],
     [`import { dlopen } from "bun:ffi"; if (process.argv[9]) dlopen("a", { a: {} });`, "none", []],
@@ -297,6 +304,63 @@ describe.concurrent("code that the build does not see", () => {
   const hidden = (text: string) => `atob("${btoa(text)}")`;
   const evaluated = (text: string) => `(0, eval)(${hidden(text)})`;
   const protectedObjects = evaluated(`process.getBuiltinModule("bun:jsc").getProtectedObjects()`);
+
+  const dlopen = `process.dlopen({ exports: {} }, "./missing")`;
+  const start = `new Thread(() => {}).join();`;
+  const bunSqlite = `import { Database } from "bun:sqlite"; ${start}`;
+  const nodeSqlite = `new (process.getBuiltinModule("node:sqlite").DatabaseSync)(":memory:", { allowExtension: true })`;
+  const refused = (name: string) =>
+    `ERR_CODE_NOT_COMPILED Cannot use ${name}: the build worked out what threads share without seeing this use. Use it by name in compiled code that can run.`;
+  const failed = "ERR_DLOPEN_FAILED";
+  test.each([
+    ["by evaluated text", start, evaluated(dlopen), refused("process.dlopen()")],
+    [
+      "by a computed name",
+      start,
+      `process[${hidden("dlopen")}]({ exports: {} }, "./missing")`,
+      refused("process.dlopen()"),
+    ],
+    [
+      "by the receiver of a listener, beside bun:ffi",
+      `import "bun:ffi"; ${start} let found; process.on("newListener", function () { found = this; }); process.on("any", () => {});`,
+      `found[${hidden("dlopen")}]({ exports: {} }, "./missing")`,
+      refused("process.dlopen()"),
+    ],
+    ["by Bun.FFI.dlopen()", start, evaluated(`Bun.FFI.dlopen("./missing", { f: {} })`), refused("Bun.FFI")],
+    ["by Bun.FFI.linkSymbols()", start, evaluated(`Bun.FFI.linkSymbols({})`), refused("Bun.FFI")],
+    ["by Bun.FFI.cfunction()", start, evaluated(`Bun.FFI.cfunction({})`), refused("Bun.FFI")],
+    [
+      "by bun:sqlite",
+      bunSqlite,
+      `${evaluated(`db => db.loadExtension("./missing")`)}(new Database())`,
+      refused("loadExtension()"),
+    ],
+    // Only macOS loads SQLite as a library, and the one of the system has no extensions.
+    isMacOS
+      ? [
+          "by setCustomSQLite()",
+          bunSqlite,
+          `${evaluated(`it => it.setCustomSQLite("./missing")`)}(Database)`,
+          refused("setCustomSQLite()"),
+        ]
+      : ["by node:sqlite", start, evaluated(`${nodeSqlite}.loadExtension("./missing")`), refused("loadExtension()")],
+    ["beside a load that the build sees", `${start} if (process.argv[9]) ${dlopen};`, evaluated(dlopen), failed],
+    ["by name, of an untracked process", start, `${evaluated("this")}.${dlopen}`, failed],
+    ["by Reflect.get()", start, `Reflect.get(process, "dlopen")({ exports: {} }, "./missing")`, failed],
+    ["by require.extensions", start, `require.extensions[".node"]({ exports: {} }, "./missing")`, failed],
+    ["by bun:ffi in sight", `import { dlopen } from "bun:ffi"; ${start}`, `dlopen("./missing", { f: {} })`, failed],
+    ["without threads", "", evaluated(dlopen), failed],
+  ])("loads native code only if the build sees a load: %s", async (_, head, load, printed) => {
+    using dir = tempDir("unseen-addon", {
+      "main.mjs": `${head} try { ${load}; } catch (error) { console.log(error.code, error.message); }`,
+    });
+    const spawn = (...cmd: string[]) => slot(() => spawned(cmd, String(dir), bunEnv));
+    expect(await spawn(bunExe(), "compile", "main.mjs", "--outfile=main.exe")).toMatchObject({ exitCode: 0 });
+    expect(await spawn(join(String(dir), "main.exe"))).toMatchObject({
+      stdout: expect.stringContaining(printed),
+      exitCode: 0,
+    });
+  });
 
   test("cannot list the objects that the host keeps alive", async () => {
     const result = await analyze(`new Thread(() => {}).join();

@@ -48,6 +48,7 @@ static constexpr bool lazy_sqlite3_has_session = true;
 
 #include "ZigGlobalObject.h"
 #include "BunJSThreads.h"
+#include "BunCompiledModules.h"
 #include "ErrorCode.h"
 #include "BunString.h"
 #include "JSDOMBinding.h"
@@ -1137,6 +1138,8 @@ JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncLoadExtension, (JSGlobalObject * globalOb
     if (!self->allowLoadExtension() || !self->enableLoadExtensionIsOn()) {
         return throwNodeState(globalObject, scope, "extension loading is not allowed"_s);
     }
+    if (JSC::JSValue error = Bun::errorIfNativeLibrariesAreRefused(globalObject, "loadExtension()"_s)) [[unlikely]]
+        return JSC::throwVMError(globalObject, scope, error);
     JSValue pathVal = callFrame->argument(0);
     if (!pathVal.isString()) {
         return throwNodeArgType(globalObject, scope, "path"_s, "a string"_s);

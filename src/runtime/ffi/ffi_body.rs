@@ -1474,6 +1474,7 @@ impl FFI {
         symbols: JsLocal<'a>,
     ) -> JsResult<JSValue> {
         let global = cx.global();
+        bun_jsc::compiled_program::throw_if_ffi_is_refused(global)?;
         let Some(name_slice) = name else {
             return Err(global.throw_invalid_arguments(format_args!(
                 "dlopen() expects a library path or name as its first argument"
@@ -1636,6 +1637,7 @@ impl FFI {
         symbols: JsLocal<'a>,
     ) -> JsResult<JSValue> {
         let global = cx.global();
+        bun_jsc::compiled_program::throw_if_ffi_is_refused(global)?;
         let object_value = symbols.to_js();
         jsc::mark_binding();
 
@@ -1708,6 +1710,7 @@ impl FFI {
         name: Option<bun_core::String>,
     ) -> JsResult<JSValue> {
         let global = cx.global();
+        bun_jsc::compiled_program::throw_if_ffi_is_refused(global)?;
         let options = options.to_js();
         jsc::mark_binding();
 

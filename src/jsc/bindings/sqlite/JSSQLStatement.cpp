@@ -49,6 +49,7 @@
 #include "wtf/LazyRef.h"
 #include <JavaScriptCore/InternalFieldTuple.h>
 #include "BunString.h"
+#include "BunCompiledModules.h"
 #include "BunJSThreads.h"
 #include <JavaScriptCore/ThreadScheduler.h>
 #include "ErrorCode.h"
@@ -1313,6 +1314,9 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementSetCustomSQLite, (JSC::JSGlobalObject * l
     RETURN_IF_EXCEPTION(scope, {});
 
 #if LAZY_LOAD_SQLITE
+    if (JSC::JSValue error = Bun::errorIfNativeLibrariesAreRefused(lexicalGlobalObject, "setCustomSQLite()"_s)) [[unlikely]]
+        return JSC::throwVMError(lexicalGlobalObject, scope, error);
+
     static UTF8CString selectedSQLitePath;
     {
         WTF::Locker locker { sqlite3_handle_lock };
@@ -1450,6 +1454,9 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementLoadExtensionFunction, (JSC::JSGlobalObje
     VersionSqlite3* versionDB = databaseForHandle(lexicalGlobalObject, scope, callFrame->argument(0));
     if (!versionDB) [[unlikely]]
         return {};
+
+    if (JSC::JSValue error = Bun::errorIfNativeLibrariesAreRefused(lexicalGlobalObject, "loadExtension()"_s)) [[unlikely]]
+        return JSC::throwVMError(lexicalGlobalObject, scope, error);
 
     JSC::JSValue extension = callFrame->argument(1);
     if (!extension.isString()) [[unlikely]] {

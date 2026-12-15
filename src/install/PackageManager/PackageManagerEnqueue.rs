@@ -1217,10 +1217,10 @@ fn request_ahead(this: &mut PackageManager) {
         request_row_ahead(this, id, item);
     }
     for task_id in core::mem::take(&mut this.look_ahead.arrived) {
-        if let Some(wanted) = this.look_ahead.waiting.remove(&task_id) {
-            look_ahead(this, wanted);
-        }
+        let wanted = this.look_ahead.waiting.remove(&task_id);
+        this.look_ahead.wanted.extend(wanted);
     }
+    look_ahead(this);
 }
 
 /// Requests what the row `id` of `item` will need when its turn comes, and looks ahead from it.
@@ -1286,7 +1286,7 @@ fn request_row_ahead(this: &mut PackageManager, id: DependencyID, item: Lockfile
         install_peer,
         latest_for_target,
     );
-    if settled.is_some() || this.look_ahead.seen.insert(asked.name_hash, ()).is_some() {
+    if settled.is_some() {
         return;
     }
     let buf = this.lockfile.buffers.string_bytes.as_slice();
@@ -1297,7 +1297,7 @@ fn request_row_ahead(this: &mut PackageManager, id: DependencyID, item: Lockfile
         asked.name_hash,
         install_peer,
     );
-    look_ahead(this, wanted);
+    this.look_ahead.want(wanted);
 }
 
 /// Starts the download of a git, GitHub or tarball dependency before its turn. The package waits
@@ -1456,32 +1456,63 @@ impl Wanted {
             None,
         )
     }
+
+    fn exact_version(&self) -> Option<Semver::Version> {
+        self.version()?.try_npm()?.version.get_exact_version()
+    }
 }
 
-/// Requests the manifest of `first`. Once that is in memory, guesses which version `first` will
-/// resolve to, and does the same for everything that version depends on. See `LookAhead`.
-fn look_ahead(this: &mut PackageManager, first: Wanted) {
-    let mut stack = vec![first];
-    while let Some(wanted) = stack.pop() {
-        let exact = || wanted.version()?.try_npm()?.version.get_exact_version();
-        match prefetch_manifest(this, wanted.name(), wanted.name_hash, &exact) {
-            ManifestState::Ready => follow_likely_version(this, &wanted, &mut stack),
-            ManifestState::Requested(task_id) => {
-                let _ = this.look_ahead.waiting.insert(task_id, wanted);
+impl package_manager_real::LookAhead {
+    /// Queues `wanted` unless it was looked at before.
+    fn want(&mut self, wanted: Wanted) {
+        let seen = match wanted.exact_version() {
+            Some(_) => {
+                (self.seen_exact).insert(Semver::string::Builder::string_hash(&wanted.text), ())
             }
-            ManifestState::Unavailable => {}
+            None => self.seen.insert(wanted.name_hash, ()),
+        };
+        if seen.is_none() {
+            self.wanted.push_back(wanted);
         }
     }
 }
 
-/// Pushes what the version that `wanted` most likely resolves to depends on, except for the
-/// packages that were looked at before. The manifest of `wanted` is in memory.
-fn follow_likely_version(this: &mut PackageManager, wanted: &Wanted, stack: &mut Vec<Wanted>) {
+/// Requests the manifests of `LookAhead::wanted`, guesses which versions they will resolve to, and
+/// does the same for everything those versions depend on.
+fn look_ahead(this: &mut PackageManager) {
+    while let Some(wanted) = this.look_ahead.wanted.pop_front() {
+        let exact = || wanted.exact_version();
+        let state = prefetch_manifest(this, wanted.name(), wanted.name_hash, &exact);
+        follow_likely_version(this, &wanted);
+        if state != ManifestState::Unavailable {
+            this.look_ahead.seen.insert(wanted.name_hash, ());
+        }
+        if let ManifestState::Requested(task_id) = state {
+            this.look_ahead.waiting.entry(task_id).or_insert(wanted);
+        }
+        // With a cache on disk this loop can walk the whole graph, so the requests don't wait for it.
+        if this.network_task_fifo.writable_length() == 0 {
+            run_tasks::flush_network_queue(this);
+            let _ = run_tasks::schedule_tasks(this);
+        }
+    }
+}
+
+/// Queues what the version that `wanted` most likely resolves to depends on, except for the
+/// packages that were looked at before. An expired manifest is good enough for a guess.
+fn follow_likely_version(this: &mut PackageManager, wanted: &Wanted) {
     let name_hash = wanted.name_hash;
+    let has_patches = has_patched_versions(this);
+    let Some(manifest) = (this.manifests).of_any_age_in_memory(wanted.name(), name_hash) else {
+        return;
+    };
+    // It was cached before the option was set, so it does not say when a version was published.
+    if this.options.minimum_release_age_ms.is_some() && !manifest.pkg.has_extended_manifest() {
+        return;
+    }
     let Some(version) = wanted.version() else {
         return;
     };
-    let has_patches = has_patched_versions(this);
 
     // If the lockfile has a version that the range accepts, the dependency most likely shares it,
     // and what that version depends on is queued already.
@@ -1499,9 +1530,6 @@ fn follow_likely_version(this: &mut PackageManager, wanted: &Wanted, stack: &mut
         return;
     }
 
-    let Some(manifest) = (this.manifests).by_name_hash_in_memory(wanted.name(), name_hash) else {
-        return;
-    };
     let Some(found) = manifest
         .find_for_dependency(
             &version,
@@ -1556,7 +1584,9 @@ fn follow_likely_version(this: &mut PackageManager, wanted: &Wanted, stack: &mut
             }
             let range = range.slice(&manifest.string_buf);
             let name = alias.slice(&manifest.string_buf);
-            stack.extend(follow.dependency(name, alias.hash, range, is_peer));
+            if let Some(next) = follow.dependency(name, alias.hash, range, is_peer) {
+                follow.look_ahead.want(next);
+            }
         }
     }
 }
@@ -1571,8 +1601,7 @@ struct Follow<'a> {
 }
 
 impl Follow<'_> {
-    /// Returns the dependency `alias@range` if it is worth following, and then marks its package
-    /// as looked at.
+    /// Returns the dependency `alias@range` if it is worth following.
     fn dependency(
         &mut self,
         alias: &[u8],
@@ -1617,14 +1646,11 @@ impl Follow<'_> {
             return None;
         };
         // The name comes from somebody else's package, so it is checked as `unsafe_name` does.
-        let is_new = is_safe_name(next.name())
-            && (self.look_ahead.seen.insert(next.name_hash, ())).is_none();
-        is_new.then_some(next)
+        is_safe_name(next.name()).then_some(next)
     }
 }
 
-/// Looks ahead from what a package that waits for its turn depends on, except for the names in
-/// `locked`.
+/// Queues what a package that waits for its turn depends on, except for the names in `locked`.
 #[cold]
 pub(crate) fn look_ahead_from(
     this: &mut PackageManager,
@@ -1641,25 +1667,21 @@ pub(crate) fn look_ahead_from(
         look_ahead: &mut this.look_ahead,
         follows_peers,
     };
-    let wanted: Vec<Wanted> = rows
-        .iter()
-        .filter(|row| {
-            !row.behavior.is_bundled()
-                && !row.behavior.is_optional_peer()
-                && (follows_peers || !row.behavior.is_peer())
-                && !locked.contains(&row.name_hash)
-        })
-        .filter_map(|row| {
-            follow.dependency(
-                row.name.slice(buf),
-                row.name_hash,
-                row.version.literal.slice(buf),
-                row.behavior.is_peer(),
-            )
-        })
-        .collect();
-    for wanted in wanted {
-        look_ahead(this, wanted);
+    let followed = rows.iter().filter(|row| {
+        !row.behavior.is_bundled()
+            && !row.behavior.is_optional_peer()
+            && (follows_peers || !row.behavior.is_peer())
+            && !locked.contains(&row.name_hash)
+    });
+    for row in followed {
+        if let Some(next) = follow.dependency(
+            row.name.slice(buf),
+            row.name_hash,
+            row.version.literal.slice(buf),
+            row.behavior.is_peer(),
+        ) {
+            follow.look_ahead.want(next);
+        }
     }
 }
 

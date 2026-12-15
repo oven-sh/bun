@@ -118,6 +118,17 @@ impl PackageManifestMap {
         }
     }
 
+    pub(crate) fn of_any_age_in_memory(
+        &self,
+        name: &[u8],
+        name_hash: PackageNameHash,
+    ) -> Option<&npm::PackageManifest> {
+        match self.hash_map.get(&name_hash)? {
+            Value::Manifest(m) | Value::Expired(m) if m.name() == name => Some(m),
+            _ => None,
+        }
+    }
+
     pub fn by_name_allow_expired(
         &mut self,
         ctx: DiskCacheCtx,

@@ -2629,6 +2629,10 @@ impl<'a> Transpiler<'a> {
         output_file: &options::OutputFile,
         output: &[u8],
     ) -> Box<[u8]> {
+        if let Some(path) = self.options.outfile_path() {
+            return path;
+        }
+
         let rel_to_root = bun_paths::Path::relative(&self.options.root_dir, &output_file.src_path);
         let pathname = Fs::PathName::init(&rel_to_root);
         let is_asset = output_file.output_kind == options::OutputKind::Asset;

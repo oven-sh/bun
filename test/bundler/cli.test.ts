@@ -572,6 +572,7 @@ test("exits with the build error when a build fails while the IO pool is still r
 describe.concurrent("output files", () => {
   const files = {
     "src/a.js": `console.log( "a" )`,
+    "src/[hash].js": `f( 1 );`,
     "src/b.ts": `import "./b.css";`,
     "src/b.css": `a{color:red}`,
     "src/c.ts": `#!/usr/bin/env bun\nimport "../dist/c.css"; import logo from "./logo.png"; console.log(logo);`,
@@ -643,6 +644,8 @@ describe.concurrent("output files", () => {
     ["src/a.js --outdir=src", "src/a.js"],
     ["src/a.js --outdir=link", "src/a.js"],
     ["src/a.js --outdir=src --no-bundle", "src/a.js"],
+    ["src/[hash].js --outfile=src/[hash].js", "src/[hash].js"],
+    ["src/[hash].js --outfile=src/[hash].js --no-bundle", "src/[hash].js"],
     ["src/c.ts --outdir=dist", "dist/c.css"],
   ])("%s does not overwrite %s", async (args, file) => {
     using dir = tempDir("output-files", files);
@@ -690,6 +693,16 @@ describe.concurrent("output files", () => {
     const { stderr, exitCode } = await build(String(dir), args);
     expect(new Set(stderr.match(/(?<=from input )\S+/g))).toEqual(new Set(["a.ts", "a.js"]));
     expect(exitCode).toBe(1);
+  });
+
+  test.each([
+    ["src/a.js", ["src/[name].js"]],
+    ["src/b.css --sourcemap", ["src/[name].js", "src/[name].js.map"]],
+    ["src/a.js --no-bundle", ["src/[name].js"]],
+    ["src/a.js --no-bundle --sourcemap", ["src/[name].js", "src/[name].js.map"]],
+  ])("%s writes to an --outfile with brackets", async (args, changed) => {
+    using dir = tempDir("output-files", files);
+    expect(await build(String(dir), `${args} --outfile=src/[name].js`)).toEqual({ stderr: "", exitCode: 0, changed });
   });
 
   test("a second build does not bundle and replace a script that the first one wrote", async () => {

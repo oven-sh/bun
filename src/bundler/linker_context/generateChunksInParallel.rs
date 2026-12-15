@@ -321,6 +321,14 @@ pub(crate) fn generate_chunks_in_parallel<'a>(
             chunk.final_rel_path = rel_path.into_boxed_slice();
         }
 
+        // For a script with a `.map` file, `--outfile` is a template.
+        if let [chunk] = chunks
+            && !(chunk.content.is_javascript() && c.options.source_maps.has_external_files())
+            && let Some(path) = c.bundle.transpiler().options.outfile_path()
+        {
+            chunk.final_rel_path = path;
+        }
+
         if duplicates_map.count() > 0 {
             let mut msg: Vec<u8> = Vec::new();
             // errdefer msg.deinit() — handled by Drop

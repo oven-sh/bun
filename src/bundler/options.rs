@@ -1558,6 +1558,16 @@ impl<'a> BundleOptions<'a> {
         Some(bun_paths::dirname(file).unwrap_or(b"."))
     }
 
+    /// The output path that `--outfile` names, even if it reads like a template: "[name].js".
+    pub(crate) fn outfile_path(&self) -> Option<Box<[u8]>> {
+        match &self.destination {
+            Destination::File(outfile) => {
+                Some(strings::concat(&[b"./", bun_paths::basename(outfile)]))
+            }
+            Destination::OutputDir | Destination::Stdout => None,
+        }
+    }
+
     /// The directory to put before the output paths in the metafile, if they are to be absolute.
     pub(crate) fn metafile_output_dir(&self) -> Option<bun_paths::Path> {
         let cwd = bun_paths::fs::FileSystem::instance().top_level_dir();

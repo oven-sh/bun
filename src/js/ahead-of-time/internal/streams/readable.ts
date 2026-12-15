@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/readable.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 8957688bf24b01b08388a846cda437135dc8d5800dd1da5fe8bfd0efa0680efa.
+// Written against that file with the SHA-256 581a4123bfe83b551335ea98da313d084a2a0050a454cef999c66f6e03f2f564.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 "use strict";
@@ -1168,7 +1168,7 @@ Readable.prototype._read = function (this: $Node.Readable, _n: number) {
 
 Readable.prototype.pipe = function (this: $Node.Readable, destination: $Node.Stream, pipeOpts?: $Node.PipeOptions) {
   if (USES_THREADS) checkOwner(this, "A stream");
-  if (USES_THREADS) require("internal/threads").checkPipedStream(destination, true);
+  if (USES_THREADS) require("internal/threads").checkDestination(destination);
   const dest: $Node.AnyStream = destination;
   const src = this;
   const state: ReadableState =
@@ -1353,6 +1353,7 @@ Readable.prototype.pipe = function (this: $Node.Readable, destination: $Node.Str
 
   return dest;
 };
+if (USES_THREADS) require("internal/threads").markAsCheckingOwner(Readable.prototype.pipe);
 
 function pipeOnDrain(src: $Node.Readable, dest: $Node.AnyStream) {
   return function pipeOnDrainFunctionResult() {
@@ -1696,6 +1697,7 @@ Readable.prototype.wrap = function (this: $Node.Readable, stream: $Node.LegacyRe
 Readable.prototype[SymbolAsyncIterator] = function (this: $Node.Readable) {
   return streamToAsyncIterator(this);
 };
+if (USES_THREADS) require("internal/threads").markAsCheckingOwner(Readable.prototype[SymbolAsyncIterator]);
 
 Readable.prototype.iterator = function (this: $Node.Readable, options?: $Node.ReadableIteratorOptions) {
   if (options !== undefined) {

@@ -4047,6 +4047,7 @@ ServerResponse.prototype.write = function (chunk, encoding, callback) {
   const buffered = this[kBytesBuffered];
   return !buffered || buffered < this.writableHighWaterMark;
 };
+if (USES_THREADS) require("internal/threads").markAsCheckingOwner(ServerResponse.prototype.write);
 
 const kBytesBuffered = Symbol("kBytesBuffered");
 const kAccountingFlushScheduled = Symbol("kAccountingFlushScheduled");

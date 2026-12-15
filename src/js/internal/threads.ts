@@ -332,24 +332,35 @@ function exemptFromOwnerCheck(object: object): void {
   WeakMapPrototypeSet.$call(objectsOfEveryThread, object, true);
 }
 
-const writableByEveryThread = new SafeWeakMap<object, true>();
+const methodsThatCheckOwner = new SafeWeakMap<object, true>();
 
-/** Its `write()` takes data from any thread. Its other methods do not. */
-function allowPipesOfEveryThread(stream: object): void {
-  WeakMapPrototypeSet.$call(writableByEveryThread, stream, true);
+/** What a program puts in its place may work on any thread. */
+function markAsCheckingOwner(method: object): void {
+  WeakMapPrototypeSet.$call(methodsThatCheckOwner, method, true);
 }
 
-/** Before anything is connected. The refusal would otherwise come in an event, where nothing can catch it. */
-function checkPipedStream(stream: unknown, needsOnlyWrite: boolean): void {
-  if (!$isObject(stream) || !refusesThisThread(stream)) return;
-  if (!needsOnlyWrite || !WeakMapPrototypeHas.$call(writableByEveryThread, stream)) checkOwner(stream, "A stream");
+function checksOwner(method: object): boolean {
+  return WeakMapPrototypeHas.$call(methodsThatCheckOwner, method);
 }
 
-function checkPipeline(streams: unknown[], endsLast: boolean): void {
-  for (let i = 0; i < streams.length; i++) {
+/** Throws if the first chunk would be refused, which happens in an event, where nothing can catch it. */
+function checkDestination(stream: any): void {
+  if (!stream || !refusesThisThread(stream) || !checksOwner(stream.write)) return;
+  // The sink of a tty.WriteStream for one of these is shared.
+  if (stream.fd !== 1 && stream.fd !== 2) checkOwner(stream, "A stream");
+}
+
+function checkSource(stream: any): void {
+  if (stream && refusesThisThread(stream) && checksOwner(stream.pipe) && checksOwner(stream[Symbol.asyncIterator]))
+    checkOwner(stream, "A stream");
+}
+
+function checkPipeline(streams: unknown[]): void {
+  for (let i = 1; i < streams.length; i++) {
     const stream = streams[i];
-    if (i > 0 && ($inheritsWritableStream(stream) || $inheritsTransformStream(stream))) checkOwner(stream, "A stream");
-    else checkPipedStream(stream, i === streams.length - 1 && !endsLast);
+    checkSource(streams[i - 1]);
+    if ($inheritsWritableStream(stream) || $inheritsTransformStream(stream)) checkOwner(stream, "A stream");
+    else checkDestination(stream);
   }
 }
 
@@ -473,8 +484,8 @@ export default {
   failsForSecureContext,
   checkContextsOfServerNames,
   exemptFromOwnerCheck,
-  allowPipesOfEveryThread,
-  checkPipedStream,
+  markAsCheckingOwner,
+  checkDestination,
   checkPipeline,
   guardListen,
   isThreadEnding,

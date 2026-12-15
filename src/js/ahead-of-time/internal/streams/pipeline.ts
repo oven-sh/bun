@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/pipeline.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 9a0bce151d95d70b119d32c07783ce323c6e6cd1d71839e4045610c1ae9340b6.
+// Written against that file with the SHA-256 378374feff04c57a0a51b5c111042226f8a68b2015e3088c7cd0782b3b88da77.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Ported from https://github.com/mafintosh/pump with
@@ -262,7 +262,7 @@ function pipelineImpl(streams, callback: PipelineCallback, opts?: PipelineOption
   if (streams.length < 2) {
     throw $ERR_MISSING_ARGS("streams");
   }
-  if (USES_THREADS) require("internal/threads").checkPipeline(streams, opts?.end !== false);
+  if (USES_THREADS) require("internal/threads").checkPipeline(streams);
 
   let ac: AbortController | undefined;
   let signal: AbortSignal | undefined;

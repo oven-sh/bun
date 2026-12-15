@@ -1854,6 +1854,57 @@ const cases = {
     assert.strictEqual(await text(ofMain.end("b")), "b");
   },
 
+  async "pipes to stdout through streams of the main thread"() {
+    const { PassThrough, Readable, Writable, promises } = require("node:stream");
+    class Log extends Writable {
+      write(chunk) {
+        require("node:fs").writeSync(1, chunk);
+        return true;
+      }
+    }
+    const log = new Log();
+    const withOwnEnd = Object.assign(new Log({ autoDestroy: false }), { end: () => withOwnEnd.emit("finish") });
+    const withOwnIterator = Object.assign(new Readable(), {
+      [Symbol.asyncIterator]: () => Readable.from(["f"]).iterator(),
+      destroy() {},
+    });
+    const terminal = new (require("node:tty").WriteStream)(1);
+    for (const use of [
+      () => void Readable.from(["a", "b"]).pipe(log, { end: false }),
+      () => promises.pipeline(Readable.from(["c"]), log, { end: false }),
+      () => promises.pipeline(Readable.from(["d"]), withOwnEnd),
+      () => {
+        const endless = new PassThrough();
+        promises.pipeline(endless, log);
+        endless.write("e");
+      },
+      () => promises.pipeline(withOwnIterator, async chunks => log.write(await text(chunks))),
+      () => void Readable.from(["g"]).pipe(terminal, { end: false }),
+    ])
+      await new Thread(use).asyncJoin();
+  },
+
+  async "pipe() refuses each built-in write() of another thread"() {
+    const { once } = require("node:events");
+    const { Readable } = require("node:stream");
+    const [http, http2] = [require("node:http"), require("node:http2")];
+    const [server, server2] = [http.createServer(), http2.createServer()];
+    const request = http.get({ host: "127.0.0.1", port: await listen(server), agent: false });
+    const [, response] = await once(server, "request");
+    const session = http2.connect("http://127.0.0.1:" + (await listen(server2)));
+    const stream = session.request().resume();
+    const [, response2] = await once(server2, "request");
+    const child = require("node:child_process").spawn(process.execPath, ["--version"], {
+      env: { ...process.env, BUN_BE_BUN: "1" },
+    });
+    const destinations = [request, request.socket, response, stream, response2, child.stdin];
+    refusesOtherThreads(...destinations.map(destination => () => Readable.from(["a"]).pipe(destination)));
+    response.end();
+    response2.end();
+    await Promise.all([request, stream, child].map(emitter => once(emitter, "close")));
+    for (const open of [session, server, server2]) open.close();
+  },
+
   async "node:domain"() {
     await race(() => {
       const domain = require("node:domain");

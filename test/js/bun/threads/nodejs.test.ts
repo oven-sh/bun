@@ -44,6 +44,13 @@ function testCases(command: () => string[]) {
     });
   });
 
+  test.concurrent("a thread can pipe to a stream whose write() works on any thread", async () => {
+    expect(await run([...command(), "pipes to stdout through streams of the main thread"])).toEqual({
+      ...silent,
+      stdout: "abcdefg",
+    });
+  });
+
   // On Windows a write to a pipe is synchronous, also without threads.
   test.concurrent.skipIf(isWindows).each([
     ["socket", 'exec "$@"'],
@@ -132,20 +139,19 @@ describe("bun --useJSThreads", () => {
     });
   });
 
-  test.concurrent("a thread can pipe to the stdout of its Worker, but not end it", async () => {
+  test.concurrent("a thread can pipe to the stdout of its Worker", async () => {
     const files = {
       "main.js": `new (require("node:worker_threads").Worker)("./worker.js");`,
       "worker.js": `
         const { Readable, promises: { pipeline } } = require("node:stream");
         new Thread(async () => {
-          await pipeline(Readable.from(["refused"]), process.stdout).catch(error => console.log(error.name));
           await pipeline(Readable.from(["a"]), process.stdout, { end: false });
           Readable.from(["b"]).pipe(process.stdout);
         });`,
     };
     expect(await run([bunExe(), "--useJSThreads", "main.js"], files)).toEqual({
       ...silent,
-      stdout: "ConcurrentAccessError\nab",
+      stdout: "ab",
     });
   });
 

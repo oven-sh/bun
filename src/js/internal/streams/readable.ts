@@ -846,7 +846,7 @@ Readable.prototype._read = function (_n) {
 
 Readable.prototype.pipe = function (dest, pipeOpts) {
   if (USES_THREADS) require("internal/threads").checkOwner(this, "A stream");
-  if (USES_THREADS) require("internal/threads").checkPipedStream(dest, true);
+  if (USES_THREADS) require("internal/threads").checkDestination(dest);
   const src = this;
   const state = this._readableState;
 
@@ -1010,6 +1010,7 @@ Readable.prototype.pipe = function (dest, pipeOpts) {
 
   return dest;
 };
+if (USES_THREADS) require("internal/threads").markAsCheckingOwner(Readable.prototype.pipe);
 
 function pipeOnDrain(src, dest) {
   return function pipeOnDrainFunctionResult() {
@@ -1292,6 +1293,7 @@ Readable.prototype.wrap = function (stream) {
 Readable.prototype[SymbolAsyncIterator] = function () {
   return streamToAsyncIterator(this);
 };
+if (USES_THREADS) require("internal/threads").markAsCheckingOwner(Readable.prototype[SymbolAsyncIterator]);
 
 Readable.prototype.iterator = function (options) {
   if (options !== undefined) {

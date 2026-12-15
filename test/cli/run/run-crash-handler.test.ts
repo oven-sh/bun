@@ -139,36 +139,55 @@ console.log(descend(process.argv.length + 9));
   });
 });
 
-// The program calls a return. No mark stands on one, and it does nothing else.
 const hasBranchTargetIdentification = isLinux && isArm64 && /\bbti\b/.test(readFileSync("/proc/cpuinfo", "utf8"));
-test.if(hasBranchTargetIdentification && hasHardenedMalloc && !without("hardened build"))(
-  "a call through a register to what is not marked as a target ends the program",
-  async () => {
-    using dir = tempDir("marked-branch-targets", {
-      "app.ts": `import { CFunction, toArrayBuffer } from "bun:ffi";
+describe.if(hasBranchTargetIdentification && hasHardenedMalloc && !without("hardened build"))(
+  "an indirect call to an instruction that is not a BTI",
+  () => {
+    // Without BTI the call returns, and the program exits with 0.
+    const program = `import { CFunction, toArrayBuffer } from "bun:ffi";
 import { readFileSync } from "node:fs";
 
-const [where, under] = process.argv.slice(2);
-if (under) process.exit(Bun.spawnSync([process.execPath, where]).signalCode === "SIGILL" ? 132 : 0);
-const code = readFileSync("/proc/self/maps", "utf8")
+const RET = 0xd65f03c0;
+const [code, inChild] = process.argv.slice(2);
+if (inChild) {
+  const { signalCode } = Bun.spawnSync([process.execPath, code]);
+  console.log(signalCode);
+  process.exit(0);
+}
+const mappings = readFileSync("/proc/self/maps", "utf8")
   .split("\\n")
-  .filter(line => / ..x. /.test(line) && line.endsWith(process.execPath))
-  .map(line => line.split(/[- ]/).map(digits => parseInt(digits, 16)))
-  .sort((a, b) => a[4] - b[4]);
-const [start, end] = code.at(where === "runtime" ? 0 : -1)!;
+  .filter(line => / r-xp /.test(line) && line.endsWith(process.execPath))
+  .map(line => {
+    const [range, , offset] = line.split(" ");
+    const [start, end] = range.split("-").map(digits => parseInt(digits, 16));
+    return { start, end, offset: parseInt(offset, 16) };
+  })
+  .sort((a, b) => a.offset - b.offset);
+const { start, end } = mappings.at(code === "runtime" ? 0 : -1)!;
 const words = new Uint32Array(toArrayBuffer(start as never, 0, end - start));
-CFunction({ ptr: (start + 4 * words.indexOf(0xd65f03c0)) as never, returns: "void", args: [] })();
-`,
+CFunction({ ptr: (start + words.indexOf(RET) * words.BYTES_PER_ELEMENT) as never, returns: "void", args: [] })();
+`;
+    let dir: ReturnType<typeof tempDir>;
+
+    beforeAll(async () => {
+      dir = tempDir("branch-target-identification", { "app.ts": program });
+      const cmd = [bunExe(), "build", "--compile", "--aot", "app.ts", "--outfile", "app"];
+      const { stderr, exitCode } = await run(cmd, String(dir));
+      expect({ stderr, exitCode }).toEqual({ stderr: expect.not.stringMatching(/^error\b/m), exitCode: 0 });
+    }, 60_000);
+    afterAll(() => dir?.[Symbol.dispose]());
+
+    const runApp = (...args: string[]) =>
+      run(withoutCoreDump([path.join(String(dir), "app"), ...args]), String(dir), noReportEnv, 20_000);
+
+    test.each(["runtime", "compiled"])("raises SIGILL in %s code", async code => {
+      expect((await runApp(code)).exitCode).toBe(128 + osConstants.signals.SIGILL);
     });
-    const built = await run([bunExe(), "build", "--compile", "--aot", "app.ts", "--outfile", "app"], String(dir));
-    expect(built).toMatchObject({ stderr: expect.not.stringMatching(/^error\b/m), exitCode: 0 });
-    for (const args of [["runtime"], ["compiled"], ["runtime", "in a child"], ["compiled", "in a child"]]) {
-      const cmd = withoutCoreDump([path.join(String(dir), "app"), ...args]);
-      const { exitCode } = await run(cmd, String(dir), noReportEnv, 20_000);
-      expect({ args, exitCode }).toEqual({ args, exitCode: 128 + osConstants.signals.SIGILL });
-    }
+
+    test.each(["runtime", "compiled"])("raises SIGILL in %s code under an inherited seccomp filter", async code => {
+      expect(await runApp(code, "in-child")).toMatchObject({ stdout: "SIGILL\n", exitCode: 0 });
+    });
   },
-  60_000,
 );
 
 // `crash()` resets fatal-signal dispositions to SIG_DFL before re-raising so

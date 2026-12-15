@@ -42,7 +42,7 @@ import {
   computeHardeningFlags,
   fuzzilliCoverageFlags,
   linuxIcuRoot,
-  protectsBranches,
+  usesBranchProtection,
 } from "../flags.ts";
 import { quote } from "../shell.ts";
 import {
@@ -923,7 +923,7 @@ function icuBuild(wk: WebKitBuild): string[] {
         ...(cfg.sysroot !== undefined ? [`--sysroot=${cfg.sysroot}`] : []),
         ...computeCpuTargetFlags(cfg),
         ...computeHardeningFlags(cfg),
-        ...(protectsBranches(cfg) ? [branchProtectionFlag] : []),
+        ...(usesBranchProtection(cfg) ? [branchProtectionFlag] : []),
       ],
       desc: "ICU (hardened-icu.sh)",
     });

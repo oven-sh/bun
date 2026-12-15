@@ -134,7 +134,6 @@ export const hardeningFlags = [
 //   (computeDepFlags).
 // ═══════════════════════════════════════════════════════════════════════════
 
-/** Where `protectsBranches()`. */
 export const branchProtectionFlag = "-mbranch-protection=pac-ret+bti";
 
 export const globalFlags: Flag[] = [
@@ -473,8 +472,8 @@ export const globalFlags: Flag[] = [
   },
   {
     flag: [branchProtectionFlag, "-DENABLE_RETURN_ADDRESS_SIGNING=1", "-DENABLE_BRANCH_TARGET_IDENTIFICATION=1"],
-    when: protectsBranches,
-    desc: "Sign return addresses and mark branch targets, as the WebKit prebuilt does (BRANCH_PROTECTION in its lanes.mjs)",
+    when: usesBranchProtection,
+    desc: "Sign return addresses and emit BTI, as the WebKit prebuilt does (BRANCH_PROTECTION in its lanes.mjs)",
   },
   {
     flag: "-DBUN_HARDENED_MALLOC=1",
@@ -1531,16 +1530,16 @@ export const linkerFlags: Flag[] = [
     desc: "Hardened: the stack is not executable (lld's default, stated)",
   },
   {
-    flag: c => `-Wl,-T,${unmarkedCodeScriptPath(c)}`,
-    when: protectsBranches,
+    flag: c => `-Wl,-T,${btiScriptPath(c)}`,
+    when: usesBranchProtection,
     toolchain: true,
-    desc: "The code that comes with the toolchain has pages of its own, behind those that are guarded",
+    desc: "Code without BTI gets pages of its own, behind those that bin_entry/bti.rs maps with PROT_BTI",
   },
   {
     flag: ["-Wl,-z,force-bti", "-Wl,-z,bti-report=none"],
-    when: protectsBranches,
+    when: usesBranchProtection,
     toolchain: true,
-    desc: "A call that spans more than 128 MB goes through a register: lld adds the mark that its target may lack",
+    desc: "The thunk of a call that spans more than 128 MB is an indirect branch: lld adds the BTI that its target may lack",
   },
   {
     flag: "-Wl,--gdb-index",
@@ -1840,13 +1839,13 @@ export function libcFunctionsScriptPath(cfg: Pick<Config, "cwd">): string {
   return join(cfg.cwd, "src", "libc-functions.lds");
 }
 
-/** Whether return addresses are signed and the targets of indirect branches marked: in C, C++, Rust and WebKit, or in none. */
-export function protectsBranches(cfg: Pick<Config, "hardened" | "hardenedMalloc" | "arm64">): boolean {
+/** pac-ret and BTI: in C, C++, Rust and WebKit, or in none. */
+export function usesBranchProtection(cfg: Pick<Config, "hardened" | "hardenedMalloc" | "arm64">): boolean {
   return cfg.hardened && cfg.hardenedMalloc && cfg.arm64;
 }
 
-function unmarkedCodeScriptPath(cfg: Pick<Config, "cwd">): string {
-  return join(cfg.cwd, "src", "unmarked-code.ld");
+function btiScriptPath(cfg: Pick<Config, "cwd">): string {
+  return join(cfg.cwd, "src", "bti.lds");
 }
 
 /** The version scripts of an ELF link. */
@@ -1875,7 +1874,7 @@ export function linkDepends(cfg: Config): string[] {
       ? [join(cfg.cwd, "src/symbols.txt")]
       : [exportListPath(cfg), ...versionScriptPaths(cfg)];
   if (usesOrderFile(cfg)) depends.push(orderFilePath(cfg));
-  if (protectsBranches(cfg)) depends.push(unmarkedCodeScriptPath(cfg));
+  if (usesBranchProtection(cfg)) depends.push(btiScriptPath(cfg));
   return depends;
 }
 

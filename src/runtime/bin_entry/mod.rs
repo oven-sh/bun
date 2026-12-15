@@ -32,8 +32,8 @@
 
 use core::ffi::c_int;
 
-#[cfg(bun_marks_branch_targets)]
-mod branch_targets;
+#[cfg(bun_bti)]
+mod bti;
 mod c_abi_exports;
 
 // Force-link `bun_platform` so its `#[no_mangle]` C exports
@@ -208,8 +208,8 @@ pub(crate) unsafe extern "C" fn main(argc: c_int, argv: *const CStrRef<'static>)
     #[cfg(any(target_os = "linux", target_os = "android"))]
     pregrow_fd_table();
     // After stdio::init: it may open a file.
-    #[cfg(bun_marks_branch_targets)]
-    branch_targets::guard_own_code();
+    #[cfg(bun_bti)]
+    bti::enable();
 
     // 5. Per-thread stack-limit cache for the JS recursion guard.
     StackCheck::configure_thread();

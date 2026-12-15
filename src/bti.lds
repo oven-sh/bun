@@ -1,8 +1,9 @@
-/* What has no marks on its branch targets: the sysroot's objects, and the assembly of the Brotli decoder. */
+/* Code without BTI gets pages of its own: the sysroot's objects, and the assembly of the Brotli decoder. */
 SECTIONS {
-  HIDDEN(startOfMarkedCode = ADDR(.text));
-  .text.unmarked : ALIGN(CONSTANT(MAXPAGESIZE)) {
-    HIDDEN(startOfUnmarkedCode = .);
+  /* WebKit's jsc.cpp reads both symbols. */
+  HIDDEN(jsc_bti_text_begin = ADDR(.text));
+  .text.nobti : ALIGN(CONSTANT(MAXPAGESIZE)) {
+    HIDDEN(jsc_bti_text_end = .);
     */Scrt1.o (.text .text.*)
     */crti.o (.text .text.*)
     */crtn.o (.text .text.*)
@@ -19,6 +20,6 @@ SECTIONS {
   }
   .init : { KEEP(*(SORT_NONE(.init))) }
   .fini : { KEEP(*(SORT_NONE(.fini))) }
-  /* It would have the loader guard all of the above too. */
+  /* It would make the loader map all of the above with PROT_BTI too. */
   /DISCARD/ : { *(.note.gnu.property) }
 } INSERT AFTER .text;

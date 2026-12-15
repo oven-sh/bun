@@ -15,6 +15,7 @@ const GROUPS: &[(&str, &[&str])] = &[
             "stringly_state",
             "tuple_wants_struct",
             "some_still_unchecked",
+            "padded_option",
         ],
     ),
     (

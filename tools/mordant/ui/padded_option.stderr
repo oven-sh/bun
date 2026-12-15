@@ -1,0 +1,99 @@
+warning: `Row` takes 24 bytes with `std::option::Option<Id>` and 16 with `OptionalId`
+  --> $DIR/padded_option.rs:28:5
+   |
+LL |     pub parent: Option<Id>,
+   |     ^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: store a `OptionalId`, and convert it where it is read
+   = note: `#[warn(padded_option)]` on by default
+
+warning: `Pair` takes 32 bytes with `std::option::Option<Id>` and 24 with `OptionalId`
+  --> $DIR/padded_option.rs:40:5
+   |
+LL |     pub first: Option<Id>,
+   |     ^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: store a `OptionalId`, and convert it where it is read
+
+warning: `Pair` takes 32 bytes with `std::option::Option<Id>` and 24 with `OptionalId`
+  --> $DIR/padded_option.rs:41:5
+   |
+LL |     pub last: Cell<Option<Id>>,
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: store a `OptionalId`, and convert it where it is read
+
+warning: `Triple` takes 32 bytes with `std::option::Option<Id>` and 24 with `OptionalId`
+  --> $DIR/padded_option.rs:47:5
+   |
+LL |     pub parent: Option<Id>,
+   |     ^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: store a `OptionalId`, and convert it where it is read
+
+warning: `Triple` takes 32 bytes with `std::option::Option<Id>` and 24 with `OptionalId`
+  --> $DIR/padded_option.rs:48:5
+   |
+LL |     pub next: Option<Id>,
+   |     ^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: store a `OptionalId`, and convert it where it is read
+
+warning: `Event` takes 16 bytes with `std::option::Option<Id>` and 12 with `OptionalId`
+  --> $DIR/padded_option.rs:54:16
+   |
+LL |     Linked(Id, Option<Id>),
+   |                ^^^^^^^^^^
+   |
+   = help: store a `OptionalId`, and convert it where it is read
+
+warning: `Event` takes 16 bytes with `std::option::Option<Id>` and 12 with `OptionalId`
+  --> $DIR/padded_option.rs:56:15
+   |
+LL |     Moved(Id, Option<Id>),
+   |               ^^^^^^^^^^
+   |
+   = help: store a `OptionalId`, and convert it where it is read
+
+warning: each row takes 8 bytes with `std::option::Option<Id>` and 4 with `OptionalId`
+  --> $DIR/padded_option.rs:75:5
+   |
+LL |     pub parents: Vec<Option<Id>>,
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: store a `OptionalId`, and convert it where it is read
+
+warning: each row takes 12 bytes with `std::option::Option<Id>` and 8 with `OptionalId`
+  --> $DIR/padded_option.rs:77:5
+   |
+LL |     pub edges: Box<[(Id, Option<Id>)]>,
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: store a `OptionalId`, and convert it where it is read
+
+warning: each row takes 12 bytes with `std::option::Option<Id>` and 8 with `OptionalId`
+  --> $DIR/padded_option.rs:79:5
+   |
+LL |     pub by_number: HashMap<u32, Option<Id>>,
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: store a `OptionalId`, and convert it where it is read
+
+warning: each row takes 8 bytes with `std::option::Option<Id>` and 4 with `OptionalId`
+  --> $DIR/padded_option.rs:99:9
+   |
+LL |     let mut parents = vec![None; len];
+   |         ^^^^^^^^^^^
+   |
+   = help: store a `OptionalId`, and convert it where it is read
+
+warning: each row takes 8 bytes with `std::option::Option<Id>` and 4 with `OptionalId`
+  --> $DIR/padded_option.rs:106:9
+   |
+LL |     let found: Vec<_> = numbers.iter().map(|&n| (tables.lookup)(n)).collect();
+   |         ^^^^^
+   |
+   = help: store a `OptionalId`, and convert it where it is read
+
+warning: 12 warnings emitted
+

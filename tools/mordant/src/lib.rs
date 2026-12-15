@@ -50,6 +50,7 @@ mod lock_order;
 mod mir_flow;
 mod names;
 mod narrowed_two_ways;
+mod padded_option;
 mod parallel_params;
 mod parallel_vecs;
 mod param_wider_than_callers;
@@ -369,6 +370,7 @@ fn register(
         config,
     });
     r.add(true, TupleWantsStruct::default);
+    r.add(true, padded_option::PaddedOption::default);
     r.add(true, || InterchangeableAliases);
     r.add(true, move || {
         unsafe_send_covers_more_than_pointers::UnsafeSendCoversMoreThanPointers { config }

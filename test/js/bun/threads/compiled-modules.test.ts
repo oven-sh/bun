@@ -1628,6 +1628,47 @@ test.serial(
   120_000,
 );
 
+test.serial(
+  "a namespace keeps a private field that a thread adds during spyOn()",
+  async () => {
+    const files = many.slice(0, isDebug || isASAN ? 60 : 200);
+    using tests = tempDir("threads-spied-namespace", {
+      ...Object.fromEntries(files.map(file => [file, `exports.value = 1; exports.method = () => {};`])),
+      "spy.test.mjs": `
+        import { expect, spyOn, test } from "bun:test";
+        ${files.map((file, i) => `import * as namespace${i} from "./${file}";`).join("\n")}
+        globalThis.namespaces = [${files.map((_, i) => `namespace${i}`)}];
+        class Base { constructor(object) { return object; } }
+        class Stamp extends Base { #field; static has = object => #field in object; }
+        test("rounds", () => {
+          // A namespace that a cache has read gets another structure at every change of its exports.
+          for (const namespace of namespaces) for (let i = 0; i < 20; i++) expect(namespace.value).toBe(1);
+          const spied = [0], stamped = [0];
+          const thread = new Thread(() => {
+            try {
+              namespaces.forEach((namespace, i) => {
+                while (Atomics.load(spied, 0) === i) Atomics.wait(spied, 0, i);
+                new Stamp(namespace);
+                Atomics.store(stamped, 0, i + 1);
+              });
+            } finally {
+              Atomics.store(stamped, 0, -1);
+            }
+          });
+          namespaces.forEach((namespace, i) => {
+            Atomics.store(spied, 0, i + 1);
+            Atomics.notify(spied, 0);
+            while (Atomics.load(stamped, 0) === i) spyOn(namespace, "method").mockRestore();
+          });
+          thread.join();
+          expect(namespaces.filter(namespace => !Stamp.has(namespace)).length).toBe(0);
+        });`,
+    });
+    expect(await run(bunExe(), "test", `--cwd=${tests}`, "--aot")).toMatchObject(endOfCompiledTestRun(1));
+  },
+  120_000,
+);
+
 const behindAwait = {
   "helpers.cjs": helpers,
   "gate.mjs": `export const gate = Promise.withResolvers();

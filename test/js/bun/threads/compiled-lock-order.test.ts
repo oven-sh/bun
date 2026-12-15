@@ -102,6 +102,31 @@ test.concurrent.skipIf(isHardened).each([
   120_000,
 );
 
+test.concurrent(
+  "an object that inherits from a namespace gets a property in the order of the locks",
+  async () => {
+    using dir = tempDir("threads-compiled-lock-order", {
+      "main.mjs": `
+        import * as namespace from "./lib.mjs";
+        globalThis.shared = namespace;
+        globalThis.read = object => object.value;
+        const heir = Object.setPrototypeOf({ first: 1 }, globalThis.shared);
+        new Thread(() => {
+          for (let i = 0; i < 100; i++) globalThis.read(globalThis.shared);
+          Object.defineProperty(heir, process.argv[9] ?? "second", { value: 2, writable: true, enumerable: true, configurable: true });
+        }).join();
+        console.log(heir.first, heir.second, heir.value);`,
+      "lib.mjs": `export const value = 3;`,
+    });
+    const executable = join(String(dir), isWindows ? "program.exe" : "program");
+    const compile = [bunExe(), "compile", "main.mjs", "--outfile", executable];
+    expect(await run(compile, String(dir))).toMatchObject({ exitCode: 0 });
+    const env = { ...bunEnv, BUN_JSC_validateCellLocks: "1" };
+    expect(await run([executable], String(dir), env)).toEqual({ stdout: "1 2 3\n", stderr: "", exitCode: 0 });
+  },
+  120_000,
+);
+
 // Such a constructor is marked as a prototype from its birth.
 test.concurrent(
   "a lazy constructor takes a read-only copy of an inherited method until something inherits from it",

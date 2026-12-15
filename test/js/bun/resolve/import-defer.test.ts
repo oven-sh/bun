@@ -337,7 +337,7 @@ describe.concurrent("import defer", () => {
     `import source x from "x";`,
     `import source source from "x";`,
     `import source from from "x";`,
-    `import source x from "x" with { type: "webassembly" };`,
+    `import source x from "x" with { type: "json" };`,
     `import source from "x";\nsource();`,
     `import.source("x");`,
     `import.source(x, y);`,

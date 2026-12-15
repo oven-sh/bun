@@ -3583,8 +3583,8 @@ console.log(<div {...obj} key="after" />);`),
         expectPrinted_(`${statement} with {}`, statement);
         expectPrinted_(`${statement}\nwith\n{\ntype\n:\n'css'\n,\n}`, `${statement} with { type: "css" }`);
         expectPrinted_(
-          `${statement} with { if: 'a', 'b': '"', 'c d': '', '': 'é' }`,
-          `${statement} with { if: "a", b: '"', "c d": "", "": "é" }`,
+          `${statement} with { if: 'a', 'type': 'json', 'c d': '', '': 'é' }`,
+          `${statement} with { type: "json" }`,
         );
         expectParseError(`${statement} with { x: 'y', 'x': 'y' }`, `Duplicate import attribute "x"`);
         expectParseError(`${statement} assert { x: 'y', x: 'z' }`, `Duplicate import assertion "x"`);

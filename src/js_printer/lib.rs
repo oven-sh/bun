@@ -6672,44 +6672,21 @@ pub(crate) mod __gated_printer {
 
         /// Always `with`: `assert` is a syntax error since Node.js 22 and Chrome 126.
         fn print_import_attributes(&mut self, record: &ImportRecord) {
-            if record.attributes.entries.is_empty() {
-                return;
-            }
-
             // JSC keys a module by its `type`: with one that Bun ignores, it would load the file twice.
-            if self.dialect == Dialect::BunJs {
+            let Some(loader) = record.attributes.loader() else {
+                return;
+            };
+            let is_supported = match self.dialect {
                 // Bun runs a bundle without `add_re_export_import_record`.
-                if let Some(loader) = record.attributes.loader()
-                    && (record.loader.is_some() || !self.options.bundling)
-                {
-                    self.print_whitespacer(ws!(b" with { type: "));
-                    self.print_string_literal_utf8(loader.type_attribute().as_bytes(), false);
-                    self.print_whitespacer(ws!(b" }"));
-                }
-                return;
+                Dialect::BunJs => record.loader.is_some() || !self.options.bundling,
+                // Node.js and browsers reject every other attribute.
+                _ => matches!(loader, bun_ast::Loader::Json | bun_ast::Loader::Css),
+            };
+            if is_supported {
+                self.print_whitespacer(ws!(b" with { type: "));
+                self.print_string_literal_utf8(loader.type_attribute().as_bytes(), false);
+                self.print_whitespacer(ws!(b" }"));
             }
-
-            // Node.js, browsers and esbuild reject a `type` that only names a loader of Bun.
-            use bun_ast::Loader::{Binary, Css, Json, Text};
-            if !matches!(
-                record.attributes.loader(),
-                None | Some(Json | Css | Text | Binary)
-            ) {
-                return;
-            }
-
-            self.print_whitespacer(ws!(b" with { "));
-            for (i, entry) in record.attributes.entries.iter().enumerate() {
-                if i > 0 {
-                    self.print_whitespacer(ws!(b", "));
-                }
-                self.add_source_mapping(entry.key_loc);
-                self.print_clause_alias(entry.key);
-                self.print_whitespacer(ws!(b": "));
-                self.add_source_mapping(entry.value_loc);
-                self.print_string_literal_utf8(entry.value, false);
-            }
-            self.print_whitespacer(ws!(b" }"));
         }
 
         pub(crate) fn print_import_record_path(&mut self, import_record: &ImportRecord) {

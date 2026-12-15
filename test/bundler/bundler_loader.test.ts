@@ -841,6 +841,9 @@ describe("bundler", async () => {
     files: {
       "/entry.js": /* js */ `
         import a from "pkg/a.mjs" with { type: "js" };
+        import "pkg/a.mjs" with { type: "text" };
+        import "pkg/a.mjs" with { type: "javascript" };
+        import "pkg/a.mjs" with { runtime: "shared" };
         export { default } from "pkg/a.mjs" with { type: "file" };
         console.log(a);
       `,

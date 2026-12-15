@@ -80,6 +80,8 @@ pub(crate) struct FoundEntryPoint {
     pub starts: Vec<(FileId, u32)>,
     /// Nothing more than a Worker that may start from it names the file.
     pub is_guess: bool,
+    /// A name that is known in part, such as `./${name}`, and nothing more leads to the file.
+    pub only_matches_pattern: bool,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -239,6 +241,7 @@ struct FoundSoFar {
     entry_points: Vec<(Vec<u8>, FoundEntryPoint)>,
     merely_guessed: FxHashSet<Vec<u8>>,
     named_for_more_than_a_worker_that_may_start: FxHashSet<Vec<u8>>,
+    matched_by_pattern: FxHashSet<Vec<u8>>,
     named_by_more_than_workers: FxHashSet<Vec<u8>>,
     named_as_what_a_worker_may_start: FxHashSet<Vec<u8>>,
     names_written: Vec<EntryPointPaths>,
@@ -1645,6 +1648,7 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
             } = mention;
             let mut keys_of_answer = Vec::new();
             let mut starts_worker_by_whole_name = false;
+            let mut is_pattern = false;
             let (paths, path_of_copy, question) = match named {
                 Named::ByName(question) if found.asked.contains_key(&question) => continue,
                 Named::ByName(question) => {
@@ -1677,6 +1681,8 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
                         files.retain(|it| !self.is_published_by_own_package(&it.path, written_in));
                     }
                     let is_whole = question.names.iter().all(|name| name.1.is_none());
+                    is_pattern = because.is_sure_start()
+                        && question.names.iter().all(|name| name.1.is_some());
                     starts_worker_by_whole_name = because.is_sure_start()
                         && is_whole
                         && question.source != NameSource::Guessed;
@@ -1710,6 +1716,7 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
                             started_at,
                             starts: Vec::new(),
                             is_guess: false,
+                            only_matches_pattern: false,
                         };
                         loads.push((path.clone(), named_by));
                         found.named_otherwise.insert(self.key_of(&path));
@@ -1732,6 +1739,7 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
                             started_at,
                             starts: Vec::new(),
                             is_guess: false,
+                            only_matches_pattern: false,
                         };
                         loads.push((path.clone(), named_by));
                         found.named_otherwise.insert(self.key_of(&path));
@@ -1750,7 +1758,9 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
                     let named = &mut found.named_as_what_a_worker_may_start;
                     named.insert(self.key_of(&path));
                 }
-                if because != FoundBecause::MayStartWorker {
+                if is_pattern {
+                    found.matched_by_pattern.insert(self.key_of(&path));
+                } else if because != FoundBecause::MayStartWorker {
                     let named = &mut found.named_for_more_than_a_worker_that_may_start;
                     named.insert(self.key_of(&path));
                 }
@@ -1773,6 +1783,7 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
                     started_at: started_at.clone(),
                     starts: Vec::new(),
                     is_guess: false,
+                    only_matches_pattern: false,
                 };
                 let from_here = finders.from_working_directory();
                 let begun_at = match because {
@@ -1835,12 +1846,11 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
         further.shared_sort_unstable();
         further.dedup_by(|repeated, kept| repeated.0 == kept.0);
         let mut paths = Vec::with_capacity(further.len());
-        let mut may_start = further.iter().map(|it| it.2.because);
-        if may_start.any(|because| {
+        if further.iter().any(|(key, _, entry_point)| {
             matches!(
-                because,
+                entry_point.because,
                 FoundBecause::StartsProcess | FoundBecause::MayStartWorker
-            )
+            ) || found.matched_by_pattern.contains(key)
         }) {
             self.input.host.hold_failed_loads();
         }
@@ -1903,8 +1913,9 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
             .collect();
         self.list_starts(files, &found, &keys, &mut entry_points);
         for (key, entry_point) in keys.iter().zip(&mut entry_points) {
-            entry_point.is_guess = entry_point.because == FoundBecause::MayStartWorker
-                && !(found.named_for_more_than_a_worker_that_may_start).contains(key);
+            let is_sure = (found.named_for_more_than_a_worker_that_may_start).contains(key);
+            entry_point.is_guess = entry_point.because == FoundBecause::MayStartWorker && !is_sure;
+            entry_point.only_matches_pattern = !is_sure && found.matched_by_pattern.contains(key);
         }
         let followed_workers = self.list_followed_workers(files, &found);
         if crate::statistics::logs_stages() {

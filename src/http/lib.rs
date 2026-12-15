@@ -4186,7 +4186,7 @@ impl<'a> HTTPClient<'a> {
             } else {
                 self.state
                     .get_body_buffer()
-                    .append_slice_exact(incoming_data)?;
+                    .append_slice_exact(incoming_data);
             }
         }
 
@@ -4218,7 +4218,7 @@ impl<'a> HTTPClient<'a> {
             let _ = buffer.list.try_reserve_exact(incoming_data.len());
         }
         buffer.grow_if_needed(remainder.len())?;
-        let _ = buffer.write(remainder)?;
+        let _ = buffer.write(remainder);
 
         self.state.total_body_received += remainder.len();
         bun_core::scoped_log!(
@@ -4328,6 +4328,7 @@ impl<'a> HTTPClient<'a> {
         let mut has_content_coding = false;
         let mut has_keep_alive_token = false;
         let mut has_transfer_encoding = false;
+        let mut names_h3: Option<bool> = None;
         for header in response.headers.iter() {
             match KNOWN_HEADERS.get_ascii_case_insensitive(header.name()) {
                 Some(KnownHeader::ContentLength) => {
@@ -4419,15 +4420,22 @@ impl<'a> HTTPClient<'a> {
                         && !is_connect_reply
                         && h3_alt_svc_enabled()
                     {
-                        h3::alt_svc::record(
+                        let is_h3 = h3::alt_svc::record(
                             self.url.get().hostname,
                             self.url.get().get_port_auto(),
                             header.value(),
                         );
+                        // Without an alt-value, the field is malformed, so it replaces nothing.
+                        if is_h3 || strings::contains_char(header.value(), b'=') {
+                            names_h3 = Some(is_h3 || names_h3 == Some(true));
+                        }
                     }
                 }
                 _ => {}
             }
+        }
+        if names_h3 == Some(false) {
+            h3::alt_svc::forget(self.url.get().hostname, self.url.get().get_port_auto());
         }
 
         if self.verbose != HTTPVerboseLevel::None {

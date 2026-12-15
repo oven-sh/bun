@@ -2844,9 +2844,10 @@ mod posix_impl {
         check_p!(bun_core::ffi::access(path.into(), mode), Tag::access, path);
         Ok(())
     }
-    /// Never errors; any non-zero rc → `Ok(false)`.
-    pub fn faccessat(dir: impl AsFd, sub: &ZStr) -> Maybe<bool> {
-        Ok(exists_at(dir, sub))
+    /// Any non-zero rc → `false`.
+    #[must_use]
+    pub fn faccessat(dir: impl AsFd, sub: &ZStr) -> bool {
+        exists_at(dir, sub)
     }
     pub fn futimens(fd: Fd, atime: TimeLike, mtime: TimeLike) -> Maybe<()> {
         let ts = [atime.to_timespec(), mtime.to_timespec()];
@@ -3715,16 +3716,15 @@ mod windows_impl {
         }
         Ok(())
     }
-    pub fn faccessat(dir: impl AsFd, sub: &ZStr) -> Maybe<bool> {
+    #[must_use]
+    pub fn faccessat(dir: impl AsFd, sub: &ZStr) -> bool {
         let dir = dir.as_fd();
-        // `faccessat` NEVER errors: success → `Ok(true)`, else `Ok(false)`
-        // regardless of errno; collapse all errors to `Ok(false)`.
         match openat(dir, sub, O::RDONLY, 0) {
             Ok(fd) => {
                 let _ = close(fd);
-                Ok(true)
+                true
             }
-            Err(_) => Ok(false),
+            Err(_) => false,
         }
     }
     pub fn exists_z(path: &ZStr) -> bool {
@@ -5069,9 +5069,6 @@ pub struct DynLib {
 // SAFETY: `handle` is an opaque OS handle from `dlopen`/`LoadLibrary`. The
 // underlying loader is process-global and internally synchronized; `dlsym`/
 // `GetProcAddress` may be called from any thread. Matches `std::DynLib`.
-unsafe impl Send for DynLib {}
-// SAFETY: see `Send` above — the OS loader is process-global and internally
-// synchronized, so `&DynLib` may be shared across threads.
 unsafe impl Sync for DynLib {}
 impl DynLib {
     /// `RTLD_DEFAULT`: all that the process has loaded globally.

@@ -138,9 +138,30 @@ impl Strong {
         self.strong.clear();
         prom
     }
+}
 
-    pub fn take(&mut self) -> Self {
-        core::mem::replace(self, Self::empty())
+/// A [`Strong`] with interior mutability. `take` moves the root out through `&self`, so no method returns a reference.
+#[derive(Default)]
+pub struct StrongCell(JscStrong);
+
+impl StrongCell {
+    pub fn has_value(&self) -> bool {
+        self.0.has()
+    }
+
+    /// Creates the promise if there is none.
+    pub fn value_or_init(&self, global: &JSGlobalObject) -> JSValue {
+        self.0.get().unwrap_or_else(|| {
+            let promise = JSPromise::create(global).to_js();
+            self.0.set(global, promise);
+            promise
+        })
+    }
+
+    pub fn take(&self) -> Strong {
+        Strong {
+            strong: self.0.take(),
+        }
     }
 }
 

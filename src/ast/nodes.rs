@@ -628,11 +628,7 @@ impl NameMinifier {
         }
     }
 
-    pub fn number_to_minified_name(
-        &self,
-        name: &mut Vec<u8>,
-        i_: isize,
-    ) -> core::result::Result<(), bun_alloc::AllocError> {
+    pub fn number_to_minified_name(&self, name: &mut Vec<u8>, i_: isize) {
         name.clear();
         let mut i = i_;
         let mut j = usize::try_from(i.rem_euclid(54)).expect("int cast");
@@ -645,7 +641,6 @@ impl NameMinifier {
             name.extend_from_slice(&self.tail[j..j + 1]);
             i = i.div_euclid(CHAR_FREQ_COUNT as isize);
         }
-        Ok(())
     }
 }
 
@@ -1203,6 +1198,15 @@ pub mod math {
     #[inline]
     pub fn pow(x: f64, y: f64) -> f64 {
         Bun__JSC__operationMathPow(x, y)
+    }
+
+    /// `**` with the digits of libm, for what is compared with a program that has them. libm answers 1 where
+    /// JavaScript has NaN: `1 ** NaN`, `(-1) ** Infinity`.
+    pub fn libm_pow(base: f64, exponent: f64) -> f64 {
+        if base.abs() == 1.0 && !exponent.is_finite() {
+            return f64::NAN;
+        }
+        base.powf(exponent)
     }
 }
 // ─── from bun_bundler::v2::MangledProps ─────────────────────────────────────

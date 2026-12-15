@@ -406,6 +406,16 @@ function NotNull(props: Props) {
 }
 `;
 
+const setsStateIf = (statements: string, test: string) => `import { useState } from "react";
+
+export function Component() {
+  const [state, setState] = useState(0);
+  ${statements}
+  if (${test}) setState(1);
+  return <div>{state}</div>;
+}
+`;
+
 /** The small input directories, keyed by test name. */
 export const small: Record<string, Files> = {
   comments,
@@ -634,6 +644,17 @@ function Component(props) {
     ),
   },
   order: { ".oxlintrc.json": rc(), "order.jsx": order },
+  folds: {
+    ".oxlintrc.json": rc(),
+    "nan.jsx": setsStateIf("let n = 1;\n  n **= 1 / 0;", "n !== n"),
+    "wraps.jsx": setsStateIf("let n = 1e20;\n  n |= 0;", "n === 1661992960"),
+    // What libm computes, and what Bun's engine does.
+    "power.jsx": setsStateIf("let n = 1.05;\n  n **= 4;", "n === 1.2155062500000002"),
+    "power-in-bun.jsx": setsStateIf("let n = 1.05;\n  n **= 4;", "n === 1.21550625"),
+    "zeros.jsx": setsStateIf("const n = state ? -0 : 0;", "n === 0"),
+    "nans.jsx": setsStateIf("const n = state ? 0 / 0 : 0 / 0;", "n !== n"),
+    "infinity.jsx": setsStateIf("const n = 1 / 0;", 'n == "infinity"'),
+  },
   writes: { ".oxlintrc.json": rc(), "writes.jsx": writes },
   names: {
     ".oxlintrc.json": rc(),

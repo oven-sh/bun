@@ -637,7 +637,7 @@ pub mod parse_worker {
         *stylesheet = Some(Box::new(bun_css::BundlerStyleSheet::empty()));
         let root = Expr::init(E::Object::default(), Loc { start: 0 });
         Ok(JSAst::init(
-            js_parser::new_lazy_export_ast(bump, define, opts, log, root, source, b"")?
+            js_parser::new_lazy_export_ast(bump, define, opts, log, root, source, b"")
                 .ok_or(AnyError::ParserError)?,
         ))
     }
@@ -651,7 +651,7 @@ pub mod parse_worker {
     ) -> core::result::Result<JSAst<'static>, AnyError> {
         let root = Expr::init(RootType::default(), Loc::EMPTY);
         Ok(JSAst::init(
-            js_parser::new_lazy_export_ast(bump, define, opts, log, root, source, b"")?
+            js_parser::new_lazy_export_ast(bump, define, opts, log, root, source, b"")
                 .ok_or(AnyError::ParserError)?,
         ))
     }
@@ -790,8 +790,8 @@ pub mod parse_worker {
                 // field drift is a hard error) before the move.
                 let fallback_opts = opts.clone_for_lazy_export();
                 let module_type = opts.module_type;
-                return if let Some(res) = (crate::cache::JavaScript {})
-                    .parse(bump, opts, define, log, source, host, None)?
+                return if let Some(res) =
+                    (crate::cache::JavaScript {}).parse(bump, opts, define, log, source, host, None)
                 {
                     // `Cached`/`AlreadyBundled` are runtime-loader
                     // states that never reach the bundler's `getAST`, so unwrap.
@@ -816,10 +816,10 @@ pub mod parse_worker {
                     bun_resolver::tsconfig_json::JsonMode::Json
                 };
                 let root: Expr = (host.resolver.caches.json)
-                    .parse_json(log, source, mode)?
+                    .parse_json(log, source, mode)
                     .unwrap_or_else(|| Expr::init(E::Object::default(), Loc::EMPTY));
                 return Ok(JSAst::init(
-                    js_parser::new_lazy_export_ast(bump, define, opts, log, root, source, b"")?
+                    js_parser::new_lazy_export_ast(bump, define, opts, log, root, source, b"")
                         .ok_or(AnyError::ParserError)?,
                 ));
             }
@@ -833,7 +833,7 @@ pub mod parse_worker {
                     Ok(JSAst::init(
                         js_parser::new_lazy_export_ast(
                             bump, define, opts, &temp_log, root, source, b"",
-                        )?
+                        )
                         .ok_or(AnyError::ParserError)?,
                     ))
                 })();
@@ -853,7 +853,7 @@ pub mod parse_worker {
                     Ok(JSAst::init(
                         js_parser::new_lazy_export_ast(
                             bump, define, opts, &temp_log, root, source, b"",
-                        )?
+                        )
                         .ok_or(AnyError::ParserError)?,
                     ))
                 })();
@@ -869,7 +869,7 @@ pub mod parse_worker {
                     Ok(JSAst::init(
                         js_parser::new_lazy_export_ast(
                             bump, define, opts, &temp_log, root, source, b"",
-                        )?
+                        )
                         .ok_or(AnyError::ParserError)?,
                     ))
                 })();
@@ -894,7 +894,7 @@ pub mod parse_worker {
                     Ok(JSAst::init(
                         js_parser::new_lazy_export_ast(
                             bump, define, opts, &temp_log, root, source, b"",
-                        )?
+                        )
                         .ok_or(AnyError::ParserError)?,
                     ))
                 })();
@@ -923,7 +923,7 @@ pub mod parse_worker {
                     )
                 };
                 let mut ast = JSAst::init(
-                    js_parser::new_lazy_export_ast(bump, define, opts, log, root, source, b"")?
+                    js_parser::new_lazy_export_ast(bump, define, opts, log, root, source, b"")
                         .ok_or(AnyError::ParserError)?,
                 );
                 ast.add_url_for_css(
@@ -956,7 +956,7 @@ pub mod parse_worker {
                     Loc { start: 0 },
                 );
                 let mut ast = JSAst::init(
-                    js_parser::new_lazy_export_ast(bump, define, opts, log, root, source, b"")?
+                    js_parser::new_lazy_export_ast(bump, define, opts, log, root, source, b"")
                         .ok_or(AnyError::ParserError)?,
                 );
                 ast.add_url_for_css(
@@ -1058,7 +1058,7 @@ pub mod parse_worker {
                 );
 
                 return Ok(JSAst::init(
-                    js_parser::new_lazy_export_ast(bump, define, opts, log, root, source, b"")?
+                    js_parser::new_lazy_export_ast(bump, define, opts, log, root, source, b"")
                         .ok_or(AnyError::ParserError)?,
                 ));
             }
@@ -1085,7 +1085,7 @@ pub mod parse_worker {
                     unique_key_for_additional_file,
                 ));
                 return Ok(JSAst::init(
-                    js_parser::new_lazy_export_ast(bump, define, opts, log, root, source, b"")?
+                    js_parser::new_lazy_export_ast(bump, define, opts, log, root, source, b"")
                         .ok_or(AnyError::ParserError)?,
                 ));
             }
@@ -1095,7 +1095,6 @@ pub mod parse_worker {
                 // Reuse existing code for creating the AST
                 // because it handles the various Ref and other structs we
                 // need in order to print code later.
-                let import_records_len = import_records.len();
                 let output_format = opts.output_format;
                 let mut ast = js_parser::new_lazy_export_ast(
                     bump,
@@ -1105,9 +1104,8 @@ pub mod parse_worker {
                     Expr::init(E::Missing {}, Loc::EMPTY),
                     source,
                     b"",
-                )?
+                )
                 .ok_or(AnyError::ParserError)?;
-                ast.import_records = bun_alloc::vec_from_iter_in(import_records, bump);
 
                 // We're banning import default of html loader files for now.
                 //
@@ -1122,20 +1120,19 @@ pub mod parse_worker {
                 // Liveness for this synthetic part is seeded in
                 // `tree_shaking_and_code_splitting` (the per-part bitset
                 // does not exist at parse time).
-                ast.parts.as_mut_slice()[1] = Part {
-                    stmts: ast::StoreSlice::EMPTY,
-                    import_record_indices: {
-                        // Generate a single part that depends on all the import records.
-                        // This is to ensure that we generate a JavaScript bundle containing all the user's code.
-                        let mut import_record_indices = ast::PartImportRecordIndices::init_capacity(
-                            import_records_len as usize,
-                        );
-                        import_record_indices
-                            .extend(0..u32::try_from(import_records_len).expect("int cast"));
-                        import_record_indices
-                    },
-                    ..Default::default()
-                };
+                // The parts depend on all the import records, so that we generate a JavaScript bundle containing all the
+                // user's code. Each script starts a part, which calls its wrapper, if it has one, ahead of the next script.
+                ast.parts.as_mut_slice()[1] = Part::default();
+                for (index, record) in import_records.iter().enumerate() {
+                    if record.kind == ast::ImportKind::Stmt {
+                        ast.parts.push(Part::default());
+                    }
+                    let last = ast.parts.len() - 1;
+                    ast.parts.as_mut_slice()[last]
+                        .import_record_indices
+                        .push(index as u32);
+                }
+                ast.import_records = bun_alloc::vec_from_iter_in(import_records, bump);
 
                 // Try to avoid generating unnecessary ESM <> CJS wrapper code.
                 if output_format == js_parser::options::Format::Esm
@@ -1217,7 +1214,7 @@ pub mod parse_worker {
                     bump, define, opts, &temp_log, root, source, b"", symbols,
                 );
                 temp_log.append_to(log);
-                let mut ast = JSAst::init(lazy?.ok_or(AnyError::ParserError)?);
+                let mut ast = JSAst::init(lazy.ok_or(AnyError::ParserError)?);
                 *stylesheet = Some(Box::new(css_ast));
                 ast.import_records = bun_alloc::vec_from_iter_in(import_records, bump);
                 return Ok(ast);
@@ -1233,7 +1230,7 @@ pub mod parse_worker {
                 // of the bundle, the key is replaced with the actual URL.
                 let content_hash = ContentHasher::run(&source.contents);
 
-                let unique_key: &[u8] = if topts.has_dev_server() {
+                let unique_key: &[u8] = if topts.has_dev_server {
                     // With DevServer, the actual URL is added now, since it can be
                     // known this far ahead of time, and it means the unique key code
                     // does not have to perform an additional pass over files.
@@ -1276,7 +1273,7 @@ pub mod parse_worker {
                     content_hash,
                 };
                 let mut ast = JSAst::init(
-                    js_parser::new_lazy_export_ast(bump, define, opts, log, root, source, b"")?
+                    js_parser::new_lazy_export_ast(bump, define, opts, log, root, source, b"")
                         .ok_or(AnyError::ParserError)?,
                 );
                 ast.add_url_for_css(
@@ -1431,7 +1428,7 @@ pub mod parse_worker {
                 break 'brk false;
             }
             let ctx = task.ctx.expect("ParseTask.ctx unset");
-            let Some(plugin) = ctx.plugins_ref() else {
+            let Some(plugin) = ctx.plugins() else {
                 break 'brk false;
             };
             if !plugin.has_on_before_parse_plugins() {
@@ -1463,7 +1460,7 @@ pub mod parse_worker {
         };
 
         let bundle = ctx.task.ctx.expect("ParseTask.ctx unset");
-        let plugins = bundle.plugins_ref().expect("unreachable");
+        let plugins = bundle.plugins().expect("unreachable");
         ctx.run(plugins, from_plugin)
     }
 
@@ -1984,6 +1981,7 @@ pub mod parse_worker {
         log: &mut Log,
         bump: &'static Bump,
         contents: &'static [u8],
+        import_meta_glob: js_parser::ImportMetaGlobMode<'_>,
     ) -> core::result::Result<Success<'static>, AnyError> {
         let worker_ctx = this.ctx;
 
@@ -2008,18 +2006,12 @@ pub mod parse_worker {
 
         let transpiler_target = if (use_directive == UseDirective::Client
         && task.known_target != options::Target::ServerComponentsSsr
-        && worker_ctx.framework.is_some()
-        && worker_ctx
-            .framework
-            .as_ref()
-            .unwrap()
-            .server_components
-            .as_ref()
-            .unwrap()
-            .separate_ssr_graph)
+        && worker_ctx.framework.as_ref().is_some_and(|framework| {
+            framework.server_components.as_ref().unwrap().separate_ssr_graph
+        }))
         ||
         // set the target to the client when bundling client-side files
-        ((topts.server_components || topts.has_dev_server())
+        ((topts.server_components || topts.has_dev_server)
             && task.known_target == options::Target::Browser)
         {
             // separate_ssr_graph makes boundaries switch to client because the server file uses that generated file as input.
@@ -2085,7 +2077,7 @@ pub mod parse_worker {
         opts.allow_unresolved = &topts.allow_unresolved;
         opts.macro_remap = Some(macro_remap);
         opts.package_version = task.package_version.slice();
-        opts.expand_import_meta_glob = true;
+        opts.import_meta_glob = import_meta_glob;
 
         opts.features.allow_runtime = !task.source_index.is_runtime();
         opts.features.unwrap_commonjs_to_esm =
@@ -2188,7 +2180,7 @@ pub mod parse_worker {
             UseDirective::Client
                 if opts.features.server_components
                     == bun_ast::runtime::ServerComponentsMode::WrapExportsForClientReference
-                    && !topts.has_dev_server() =>
+                    && !topts.has_dev_server =>
             {
                 Some(
                     b"\"use client\" is not supported yet in a production build unless 'framework.serverComponents.separateSSRGraph' is true",
@@ -2235,6 +2227,7 @@ pub mod parse_worker {
 
         // The browser copy of a page of a `clientPages` router drops the exports that its router
         // says run on the server only.
+        let mut replace_exports = bun_ast::runtime::ReplaceableExportMap::default();
         if let Some(server_exports) = topts
             .framework
             .as_deref()
@@ -2243,12 +2236,9 @@ pub mod parse_worker {
             .filter(|names| !names.is_empty())
         {
             for name in server_exports {
-                bun_core::handle_oom(
-                    opts.features
-                        .replace_exports
-                        .put(name, bun_ast::runtime::ReplaceableExport::Delete),
-                );
+                replace_exports.put(name, bun_ast::runtime::ReplaceableExport::Delete);
             }
+            opts.replace_exports = Some(&replace_exports);
         }
 
         opts.ignore_dce_annotations =
@@ -2258,7 +2248,7 @@ pub mod parse_worker {
         // Entrypoints will have `import.meta.main` set as "unknown", unless we use `--compile`,
         // in which we inline `true`.
         if topts.inline_entrypoint_import_meta_main || !task.is_entry_point {
-            opts.import_meta_main_value = Some(task.is_entry_point && !topts.has_dev_server());
+            opts.import_meta_main_value = Some(task.is_entry_point && !topts.has_dev_server);
         } else if target == options::Target::Node {
             opts.lower_import_meta_main_for_node_js = true;
         }
@@ -2324,7 +2314,7 @@ pub mod parse_worker {
         ast.module_type = task.module_type;
         if ast.parts.len() <= 1
             && stylesheet.is_none()
-            && (task.loader.is_none() || task.loader.unwrap() != Loader::Html)
+            && task.loader.is_none_or(|loader| loader != Loader::Html)
         {
             task.side_effects = bun_ast::SideEffects::NoSideEffectsEmptyAst;
         }
@@ -2417,12 +2407,19 @@ pub mod parse_worker {
             file_to_watch = entry.file.filter(|_| ctx.bun_watcher.is_some());
 
             let (bump, contents) = (worker.arena(), entry.contents);
-            match run_with_source_code(&mut this, &mut worker, &mut step, &mut log, bump, contents)
-            {
+            match run_with_source_code(
+                &mut this,
+                &mut worker,
+                &mut step,
+                &mut log,
+                bump,
+                contents,
+                js_parser::ImportMetaGlobMode::Expand,
+            ) {
                 Ok(ast) => {
                     // When using HMR, always flag asts with errors as parse failures.
                     // Not done outside of the dev server out of fear of breaking existing code.
-                    if ctx.transpiler().options.has_dev_server() && ast.log.has_errors() {
+                    if ctx.transpiler().options.has_dev_server && ast.log.has_errors() {
                         break 'value ResultValue::Err(ResultError {
                             err: crate::Error::SyntaxError,
                             step: Step::Parse,

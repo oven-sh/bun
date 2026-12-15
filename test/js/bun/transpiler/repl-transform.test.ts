@@ -290,6 +290,18 @@ describe("Bun.Transpiler replMode", () => {
     });
   });
 
+  describe("import statements", () => {
+    const transpiler = new Bun.Transpiler({ loader: "tsx", replMode: true });
+
+    test("a source import is what import.source() resolves to, and a default import still reads .default", () => {
+      const source = transpiler.transformSync(`import source w from "./a.wasm"`);
+      // A module source is no namespace: there is no .default to read.
+      expect(source).toContain(`value: w = await import.source("./a.wasm")\n`);
+      expect(source).not.toContain(".default");
+      expect(transpiler.transformSync(`import x from "./m"`)).toContain(`value: x = (await import("./m")).default\n`);
+    });
+  });
+
   describe("replMode option", () => {
     test("replMode false by default", () => {
       const transpiler = new Bun.Transpiler({ loader: "tsx" });

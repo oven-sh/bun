@@ -454,10 +454,7 @@ impl Progress {
             }
         }
 
-        if file.write(&buf[0..end]).is_err() {
-            // stop trying to write to this file
-            self.terminal.set(None);
-        }
+        file.write(&buf[0..end]);
         if let Some(timer) = &self.timer {
             (timer.prev_refresh_timestamp)
                 .set(u64::try_from(timer.start.elapsed().as_nanos()).expect("int cast"));
@@ -466,14 +463,11 @@ impl Progress {
 
     pub fn log(&self, args: fmt::Arguments<'_>) {
         let Some(file) = self.terminal.get() else {
-            let _ = File::stderr().write_fmt(args);
+            File::stderr().write_fmt(args);
             return;
         };
         self.refresh();
-        if file.write_fmt(args).is_err() {
-            self.terminal.set(None);
-            return;
-        }
+        file.write_fmt(args);
         self.columns_written.set(0);
     }
 

@@ -83,7 +83,7 @@ pub(super) fn finalize_bundle_cleanup(dev: &mut DevServer, had_sent_hmr_event: b
     dev.current_bundle = None;
     dev.log.clear_and_free();
 
-    let _ = dev.graphs.assets.reindex_if_needed(); // not fatal
+    dev.graphs.assets.reindex_if_needed(); // not fatal
 
     // Answer these before `start_next_bundle_if_present` below, or they'd wait for that bundle too.
     for deferred in script_requests {
@@ -148,7 +148,7 @@ fn load_server_chunk(dev: &mut DevServer) -> crate::Result<jsc::JsResult<JSValue
     let graph = &mut dev.graphs.server;
     let source_map_json = if !graph.current_chunk_source_maps.is_empty() {
         let mut source_map_entry = source_map_store::Entry::default();
-        graph.take_source_map(&mut source_map_entry)?;
+        graph.take_source_map(&mut source_map_entry);
         Some(source_map_entry.render_json(ChunkKind::HmrChunk, bake::Side::Server)?)
     } else {
         None
@@ -156,7 +156,7 @@ fn load_server_chunk(dev: &mut DevServer) -> crate::Result<jsc::JsResult<JSValue
     let server_bundle =
         graph.take_js_bundle_server(&incremental_graph::TakeJSBundleOptionsServer {
             kind: ChunkKind::HmrChunk,
-        })?;
+        });
     Ok(match source_map_json {
         Some(json) => {
             // This memory will be owned by the `DevServerSourceProvider` in C++
@@ -356,12 +356,12 @@ pub(super) fn finalize_bundle(
             }),
         };
         match targets[part_range.source_index.get() as usize].bake_graph() {
-            bake::Graph::Client => dev.receive_client_chunk(&mut ctx, index, content)?,
+            bake::Graph::Client => dev.receive_client_chunk(&mut ctx, index, content),
             bake::Graph::Server => {
-                dev.receive_server_chunk(&mut ctx, index, content, ServerGraph::Rsc)?
+                dev.receive_server_chunk(&mut ctx, index, content, ServerGraph::Rsc)
             }
             bake::Graph::Ssr => {
-                dev.receive_server_chunk(&mut ctx, index, content, ServerGraph::Ssr)?
+                dev.receive_server_chunk(&mut ctx, index, content, ServerGraph::Ssr)
             }
         }
     }
@@ -418,7 +418,7 @@ pub(super) fn finalize_bundle(
             if metadata.imported_on_server {
                 dev.graphs
                     .server
-                    .insert_css_file_on_server(&mut ctx, index, entry_key)?;
+                    .insert_css_file_on_server(&mut ctx, index, entry_key);
             }
             output.intermediate_output = Default::default();
             continue;
@@ -460,9 +460,7 @@ pub(super) fn finalize_bundle(
 
         if let Some(map) = &mut dev.has_tailwind_plugin_hack {
             if looks_like_tailwind {
-                // Note: `get_or_put` consumes the key by value; on miss the key
-                // already lives in the map so the explicit `*key_ptr =` is redundant.
-                let _ = map.get_or_put(Box::from(key))?;
+                map.insert(Box::from(key), ());
             } else {
                 let _ = map.swap_remove(&Box::<[u8]>::from(key));
             }
@@ -472,14 +470,14 @@ pub(super) fn finalize_bundle(
             &mut ctx,
             index,
             incremental_graph::ReceiveChunkContent::Css(h),
-        )?;
+        );
 
         // If imported on server, there needs to be a server-side file entry
         // so that edges can be attached.
         if metadata.imported_on_server {
             dev.graphs
                 .server
-                .insert_css_file_on_server(&mut ctx, index, key)?;
+                .insert_css_file_on_server(&mut ctx, index, key);
         }
     }
 
@@ -510,7 +508,7 @@ pub(super) fn finalize_bundle(
                 code: generated_js,
                 source_map: None,
             },
-        )?;
+        );
         let client_index = ctx
             .get_cached_index(bake::Side::Client, index)
             .unwrap::<{ bake::Side::Client }>()
@@ -546,6 +544,8 @@ pub(super) fn finalize_bundle(
             .entry_point
             .set_entry_point_id(route_bundle_index.get());
     }
+
+    dev.leave_out_pages_that_changed_on_server_only();
 
     // Sized AFTER
     // Pass 1 so server/client bitsets cover files just inserted.
@@ -787,7 +787,7 @@ pub(super) fn finalize_bundle(
                 ctx.gts,
                 incremental_graph::TraceDependencyGoal::NoStop,
                 index,
-            )?;
+            );
         }
 
         for request in &dev.graphs.incremental_result.framework_routes_affected {
@@ -889,13 +889,13 @@ pub(super) fn finalize_bundle(
                 match &route_bundle.data {
                     route_bundle::Data::Framework(fw) => {
                         let route_index = fw.route_index;
-                        dev.trace_all_route_imports(route_index, ctx.gts, TraceImportGoal::FindCss)?
+                        dev.trace_all_route_imports(route_index, ctx.gts, TraceImportGoal::FindCss)
                     }
                     route_bundle::Data::Html(html) => dev.graphs.trace_imports(
                         html.bundled_file,
                         ctx.gts,
                         TraceImportGoal::FindCss,
-                    )?,
+                    ),
                 }
                 let css_ids = &dev.graphs.client.current_css_files;
 
@@ -925,7 +925,7 @@ pub(super) fn finalize_bundle(
     if will_hear_hot_update {
         if dev.graphs.client.current_chunk_len > 0 || printed_css_count > 0 {
             // Send CSS mutations
-            dev.graphs.assets.reindex_if_needed()?;
+            dev.graphs.assets.reindex_if_needed();
             w_int!(u32, u32::try_from(printed_css_count).expect("int cast"));
             use bun_bundler::Graph::InputFileColumns as _;
             let sources = bv2.graph.input_files.items_source();
@@ -967,23 +967,20 @@ pub(super) fn finalize_bundle(
                     // connection map; shared, statement-scoped.
                     if unsafe { &**socket_ptr }.is_subscribed(HmrTopic::HotUpdate) {
                         // SAFETY: as above; the exclusive borrow of the socket's
-                        // map ends when `entry` dies at the end of this block.
-                        let entry = unsafe { &mut (**socket_ptr).referenced_source_maps }
-                            .get_or_put(script_id)
-                            .expect("oom");
-                        if !entry.found_existing {
+                        // map ends at the end of this block.
+                        let referenced = unsafe { &mut (**socket_ptr).referenced_source_maps };
+                        if referenced.insert(script_id, ()).is_none() {
                             sockets += 1;
                         }
-                        *entry.value_ptr = ();
                     }
                 }
                 map_log!("inc {:x}, for {} sockets", script_id.get(), sockets);
                 let entry = match dev
                     .source_maps
-                    .put_or_increment_ref_count(script_id, sockets)?
+                    .put_or_increment_ref_count(script_id, sockets)
                 {
                     source_map_store::PutOrIncrementRefCount::Uninitialized(entry) => 'brk: {
-                        dev.graphs.client.take_source_map(entry)?;
+                        dev.graphs.client.take_source_map(entry);
                         break 'brk entry;
                     }
                     source_map_store::PutOrIncrementRefCount::Shared(entry) => entry,
@@ -1027,7 +1024,7 @@ pub(super) fn finalize_bundle(
                 resp,
                 dev.graphs.bundling_failures.values(),
                 inspector_agent.take(),
-            )?;
+            );
         }
         if let Some(agent) = inspector_agent {
             let mut buf: Vec<u8> = Vec::new();
@@ -1035,7 +1032,7 @@ pub(super) fn finalize_bundle(
                 dev.graphs.bundling_failures.values(),
                 &mut buf,
                 Some(agent),
-            )?;
+            );
         }
 
         return Ok(());
@@ -1083,11 +1080,10 @@ pub(super) fn finalize_bundle(
 
             // Compute a file name to display
             let file_name: Option<&[u8]> = if current_bundle!().had_reload_event {
-                if !bv2.graph.entry_points.is_empty() {
+                if let Some(first) = bv2.graph.entry_points.first() {
                     Some(dev.relative_path(&mut buf, {
                         use bun_bundler::Graph::InputFileColumns as _;
-                        bv2.graph.input_files.items_source()
-                            [bv2.graph.entry_points[0].get() as usize]
+                        bv2.graph.input_files.items_source()[first.get() as usize]
                             .path
                             .text
                     }))
@@ -1163,7 +1159,7 @@ pub(super) fn finalize_bundle(
             if !failures.is_empty() {
                 let handler = req.take_handler();
                 if let Some(resp) = handler.detach_response_for_error_page() {
-                    dev.send_serialized_failures(resp, &failures, None)?;
+                    dev.send_serialized_failures(resp, &failures, None);
                 }
                 continue;
             }

@@ -87,7 +87,7 @@ pub struct PostgresSQLConnection {
     vm: BackRef<VirtualMachine>,
     statements: JsCell<StatementCache>,
     /// The wrapper. Strong until the connection has failed and let go of its socket and its requests.
-    pub(crate) js_value: JsCell<crate::jsc::JsRef>,
+    pub(crate) js_value: crate::jsc::JsRef,
 
     backend_key_data: Cell<Option<protocol::BackendKeyData>>,
     /// Of a connection that only carries a CancelRequest, until it ends.
@@ -259,7 +259,7 @@ impl TimedConnection for PostgresSQLConnection {
     }
 
     fn notify_retiring(&self) {
-        let Some(js_value) = self.js_value.get().try_get() else {
+        let Some(js_value) = self.js_value.try_get() else {
             return;
         };
         if let Some(on_retire) = js::onretire_get_cached(js_value) {
@@ -338,7 +338,7 @@ impl PostgresSQLConnection {
         if !self.handshake.with_mut(Handshake::announce) {
             return;
         }
-        let js_value = self.js_value.get().get();
+        let js_value = self.js_value.get_or_undefined();
         if let Some(on_connect) = js::onconnect_take_cached(js_value, self.global()) {
             run_callback(self.global(), on_connect, &[JSValue::NULL, js_value]);
         }
@@ -402,7 +402,7 @@ impl PostgresSQLConnection {
 
     fn release_wrapper(&self) {
         if self.is_closed() && self.pipeline.get().is_empty() && self.socket.get().is_closed() {
-            self.js_value.with_mut(|r| r.downgrade());
+            self.js_value.downgrade();
         }
     }
 
@@ -417,7 +417,7 @@ impl PostgresSQLConnection {
         self.handshake.with_mut(Handshake::close);
 
         // Read first: without a socket nothing native keeps the wrapper of a failed connection.
-        let on_close_opt = js::onclose_take_cached(self.js_value.get().get(), self.global());
+        let on_close_opt = js::onclose_take_cached(self.js_value.get_or_undefined(), self.global());
         // The socket closes before `onclose`, which may dial again. Requests are rejected after it.
         self.close_socket();
         if let Some(on_close) = on_close_opt {
@@ -527,7 +527,6 @@ impl PostgresSQLConnection {
 
     fn check_server_identity_callback(&self) -> Option<JSValue> {
         self.js_value
-            .get()
             .try_get()
             .and_then(js::check_server_identity_get_cached)
     }
@@ -647,10 +646,10 @@ impl PostgresSQLConnection {
             let reader = protocol::NewReader::new(data, &cursor, &message_start);
             result = self.read_messages(&reader);
             if let Err(AnyPostgresError::ShortRead) = result {
-                bun_core::handle_oom(buffer.write(&data[message_start.get()..]));
+                buffer.write(&data[message_start.get()..]);
             }
         } else {
-            bun_core::handle_oom(buffer.write(data));
+            buffer.write(data);
             let reader = protocol::NewReader::new(buffer.remaining(), &cursor, &message_start);
             result = self.read_messages(&reader);
             buffer.consume(message_start.get());
@@ -831,7 +830,7 @@ fn open(
         global_object: BackRef::new(global_object),
         vm: BackRef::new(VirtualMachine::get()),
         statements: JsCell::new(StatementCache::default()),
-        js_value: JsCell::new(crate::jsc::JsRef::empty()),
+        js_value: crate::jsc::JsRef::empty(),
         backend_key_data: Cell::new(None),
         cancel_target: JsCell::new(params.cancel),
         secure: params.secure,
@@ -1242,7 +1241,7 @@ impl PostgresSQLConnection {
         // User code can end the request while its parameters are converted.
         let (request, statement) = (next.request.clone(), next.statement.clone());
         let turn = next.turn();
-        let (Some(step), Some(this_value)) = (step, request.this_value.get().try_get()) else {
+        let (Some(step), Some(this_value)) = (step, request.this_value.try_get()) else {
             debug_assert!(step.is_none(), "a live request has a wrapper");
             let failure = statement.failure().map(|it| it.to_js(self.global()));
             self.reject_unwritten(turn, failure);
@@ -1487,7 +1486,7 @@ impl PostgresSQLConnection {
         let global = self.global();
         let result_mode = request.result_mode.get();
         if result_mode == SQLQueryResultMode::Objects {
-            let owner = self.js_value.get().try_get().unwrap_or_default();
+            let owner = self.js_value.try_get().unwrap_or_default();
             statement
                 .columns
                 .with_mut(|columns| columns.build_structure(owner, global));
@@ -1525,7 +1524,7 @@ impl PostgresSQLConnection {
             return Ok(());
         }
 
-        let Some(this_value) = request.this_value.get().try_get() else {
+        let Some(this_value) = request.this_value.try_get() else {
             debug_assert!(false, "query value was freed earlier than expected");
             return Err(AnyPostgresError::ExpectedRequest);
         };
@@ -1590,7 +1589,6 @@ impl PostgresSQLConnection {
         let statement = head.statement.clone();
         if let Some(transform) = self
             .js_value
-            .get()
             .try_get()
             .and_then(js::column_transform_get_cached)
         {
@@ -1698,7 +1696,7 @@ impl PostgresSQLConnection {
         &self,
         notification: &protocol::NotificationResponse<'_>,
     ) -> Result<(), AnyPostgresError> {
-        let Some(this_value) = self.js_value.get().try_get() else {
+        let Some(this_value) = self.js_value.try_get() else {
             return Ok(());
         };
         let Some(callback) = js::onnotification_get_cached(this_value) else {

@@ -259,6 +259,7 @@ You can't:
 - Add anything to `Object.prototype`
 - Add some members that the language looks up by itself: `Array.prototype.then`, `Array.prototype.toJSON`, `Array.prototype[Symbol.toPrimitive]`
 - Change what a built-in inherits from: `Object.setPrototypeOf(Array.prototype, null)`
+- Use a method of `Object.prototype` as a property name after changing what it prints: `obj[Object.prototype.valueOf]` with another `Function.prototype.toString`. In some programs, this throws a `TypeError`
 - Replace these globals: `Object`, `Array`, `String`, `Number`, `Boolean`, `BigInt`, `Symbol`, `RegExp`, `Map`, `Set`, `WeakSet`, `Math`, `JSON`, `Reflect`, `Proxy`, `Atomics`, `ArrayBuffer`, the typed arrays, `globalThis`, `process`
 - Change `process.versions`, `process.release` or `process.isBun`
 
@@ -405,6 +406,7 @@ These differences are rare, and most of them come without a warning.
 | `ShadowRealm`                                                   | Use a `node:vm` context                                                                    |
 | `cc()` from `bun:ffi`, on Linux 6.7 and later                   | Compile the C file first, then `dlopen()` it                                               |
 | `?raw` and `?url` imports                                       | Use `with { type: "text" }` or `with { type: "file" }`                                     |
+| `import source`, `import.source()` and `import.defer()`         | Use `new WebAssembly.Module()` for the first two, `import defer * as ns from` for the last |
 | `console.*` diagnostics channels for the global `console`       | Replace the methods of `console`, or log through `new console.Console()`                   |
 | More than 32 GB of objects in one thread                        | Build with `--aot-huge-heap`                                                               |
 | A program past a compiler limit (`TS100057`, `TS100202`)        | Pass `--no-aot`                                                                            |

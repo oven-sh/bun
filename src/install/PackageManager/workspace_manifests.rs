@@ -2,7 +2,7 @@ use core::fmt;
 
 use bstr::BStr;
 use bun_collections::HashMap;
-use bun_core::{Global, Output, UnwrapOrOom as _};
+use bun_core::{Global, Output};
 use bun_semver as Semver;
 
 use crate::dependency::{
@@ -13,10 +13,7 @@ use crate::lockfile::package::{
 };
 use crate::lockfile::{self, DependencySlice, Lockfile, Package};
 use crate::npm::{FindResult, FindVersionResult, MinimumReleaseAgeExcludes, PackageManifest};
-use crate::{
-    Dependency, DependencyID, Features, PackageID, PackageNameHash, ResolutionTag,
-    invalid_package_id,
-};
+use crate::{Dependency, DependencyID, Features, PackageID, PackageNameHash, ResolutionTag};
 
 use super::PackageManager;
 use super::add_remove_with_filter::{
@@ -82,7 +79,7 @@ impl ScratchManifests {
             .zip(installed.workspace_paths.values())
         {
             let path = builder.append::<Semver::String>(path.slice(buf));
-            scratch.workspace_paths.put(*name_hash, path)?;
+            scratch.workspace_paths.put(*name_hash, path);
         }
 
         self.parse_root(
@@ -255,10 +252,9 @@ impl DeclaredDependencies {
                     },
                 }
             };
-            let installed =
-                manager.lockfile.packages.items_dependencies()[workspace_pkg_id as usize];
-            for dep_id in pkg.dependencies.begin()..pkg.dependencies.end() {
-                let dep = &scratch.lockfile.buffers.dependencies[dep_id as usize];
+            let installed = manager.lockfile.packages.items_dependencies()[workspace_pkg_id];
+            for dep_id in pkg.dependencies.ids() {
+                let dep = &scratch.lockfile.buffers.dependencies[dep_id];
                 let range = scratch
                     .lockfile
                     .catalogs
@@ -270,10 +266,12 @@ impl DeclaredDependencies {
                 else {
                     continue;
                 };
-                let package_id = manager.lockfile.buffers.resolutions[installed_dep_id as usize];
-                if package_id == invalid_package_id
-                    || manager.lockfile.packages.items_resolution()[package_id as usize].tag
-                        != ResolutionTag::Npm
+                let Some(package_id) = manager.lockfile.buffers.resolutions[installed_dep_id].get()
+                else {
+                    continue;
+                };
+                if manager.lockfile.packages.items_resolution()[package_id].tag
+                    != ResolutionTag::Npm
                 {
                     continue;
                 }
@@ -300,7 +298,7 @@ impl DeclaredDependencies {
     }
 
     pub fn dependency(&self, row: &DeclaredDependency) -> &Dependency {
-        &self.lockfile.buffers.dependencies[row.dep_id as usize]
+        &self.lockfile.buffers.dependencies[row.dep_id]
     }
 
     /// An npm range or a dist tag, `catalog:` references resolved through the root package.json.
@@ -347,8 +345,8 @@ fn installed_row(
     dep: &Dependency,
 ) -> Option<DependencyID> {
     let mut same_name = None;
-    for id in rows.begin()..rows.end() {
-        let row = &lockfile.buffers.dependencies[id as usize];
+    for id in rows.ids() {
+        let row = &lockfile.buffers.dependencies[id];
         if same_row(dep, row) {
             return Some(id);
         }
@@ -403,21 +401,19 @@ impl WorkspaceManifests {
         if root_name_hash != 0 && !lockfile.workspace_paths.contains(&root_name_hash) {
             lockfile
                 .workspace_paths
-                .put(root_name_hash, Semver::String::from(b"."))
-                .unwrap_or_oom();
+                .put(root_name_hash, Semver::String::from(b"."));
             let version = fetch_entry(manager, &WorkspaceTarget::root())
                 .root
                 .get(b"version");
             if let Some(version) = version.as_ref().and_then(|v| v.as_utf8_string_literal()) {
-                let version = lockfile.string_buf().append(version).unwrap_or_oom();
+                let version = lockfile.string_buf().append(version);
                 let parsed = Semver::Version::parse(
                     version.sliced(lockfile.buffers.string_bytes.as_slice()),
                 );
                 if parsed.is_valid() && parsed.wildcard == Semver::query::token::Wildcard::None {
                     lockfile
                         .workspace_versions
-                        .put(root_name_hash, parsed.version.min())
-                        .unwrap_or_oom();
+                        .put(root_name_hash, parsed.version.min());
                 }
             }
         }
@@ -564,13 +560,7 @@ pub fn selected_in_dependency_order(
     manager: &mut PackageManager,
     original_cwd: &[u8],
 ) -> Vec<Box<[u8]>> {
-    let targets = match super::add_remove_with_filter::select_targets(manager, original_cwd) {
-        Ok(targets) => targets,
-        Err(err) => {
-            Output::err_generic("failed to select workspaces: {}", (err.name(),));
-            Global::crash();
-        }
-    };
+    let targets = super::add_remove_with_filter::select_targets(manager, original_cwd);
     let pattern = manager.options.filter_patterns.first().copied();
     let graph = relation_graph(
         manager,

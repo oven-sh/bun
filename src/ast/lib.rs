@@ -662,8 +662,8 @@ impl Location {
                 namespace,
                 line: usize2loc(data.line_count).start,
                 column: usize2loc(data.column_count).start,
-                length: if r.len > -1 {
-                    u32::try_from(r.len).expect("int cast") as usize
+                length: if let Ok(len) = u32::try_from(r.len) {
+                    len as usize
                 } else {
                     1
                 },
@@ -2655,7 +2655,9 @@ pub use ast_result::{
     Ast, CommonJSNamedExport, CommonJSNamedExports, ConstValuesMap, NamedExports, NamedImports,
     TopLevelSymbolToParts, TsEnumsMap,
 };
-pub use import_record::{Flags as ImportRecordFlags, ImportRecord, Tag as ImportRecordTag};
+pub use import_record::{
+    Flags as ImportRecordFlags, ImportPhase, ImportRecord, Tag as ImportRecordTag,
+};
 pub use loader::{Loader, LoaderHashTable, SideEffects};
 pub use target::Target;
 

@@ -362,6 +362,7 @@ pub(crate) fn post_process_js_chunk<'r, 'a>(
                 range: bun_ast::Range::NONE,
                 // Remaining fields (`ImportRecord` has no `Default` impl):
                 tag: ImportRecordTag::None,
+                phase: Default::default(),
                 loader: None,
                 source_index: Index::INVALID,
                 original_path: b"",
@@ -587,11 +588,11 @@ pub(crate) fn post_process_js_chunk<'r, 'a>(
             let mut buf = MutableString::init_empty();
             // The printer escapes string literals ASCII-only for the bun target.
             bun_core::handle_oom(js_printer::quote_for_json(directive, &mut buf, is_bun));
-            bun_core::handle_oom(buf.append_slice(if c.options.minify_whitespace {
+            buf.append_slice(if c.options.minify_whitespace {
                 b";".as_slice()
             } else {
                 b";\n".as_slice()
-            }));
+            });
             let quoted = buf.take_slice();
             line_offset.advance(&quoted);
             j.push_owned(quoted.into_boxed_slice());
@@ -877,9 +878,7 @@ pub(crate) fn post_process_js_chunk<'r, 'a>(
         line_offset.advance(b"\n");
     }
 
-    output.intermediate_output = c
-        .break_output_into_pieces(j, chunks.len() as u32)
-        .unwrap_or_else(|_| panic!("Unhandled out of memory error in breakOutputIntoPieces()"));
+    output.intermediate_output = c.break_output_into_pieces(j, chunks.len() as u32);
 
     // TODO: meta contents
 
@@ -903,6 +902,22 @@ pub(crate) fn post_process_js_chunk<'r, 'a>(
     output.renamer = Default::default();
 
     Ok(())
+}
+
+/// `require_foo();` or `init_foo();`
+fn call_wrapper(wrapper_ref: Ref) -> Stmt {
+    let loc = bun_ast::Loc::EMPTY;
+    let call = E::Call {
+        target: Expr::init_identifier(wrapper_ref, loc),
+        ..Default::default()
+    };
+    Stmt::alloc(
+        S::SExpr {
+            value: Expr::init(call, loc),
+            ..Default::default()
+        },
+        loc,
+    )
 }
 
 pub(crate) fn generate_entry_point_tail_js(
@@ -973,22 +988,7 @@ pub(crate) fn generate_entry_point_tail_js(
                             ));
                         } else {
                             // "init_foo();"
-                            stmts.push(Stmt::alloc(
-                                S::SExpr {
-                                    value: Expr::init(
-                                        E::Call {
-                                            target: Expr::init_identifier(
-                                                ast.wrapper_ref,
-                                                bun_ast::Loc::EMPTY,
-                                            ),
-                                            ..Default::default()
-                                        },
-                                        bun_ast::Loc::EMPTY,
-                                    ),
-                                    ..Default::default()
-                                },
-                                bun_ast::Loc::EMPTY,
-                            ));
+                            stmts.push(call_wrapper(ast.wrapper_ref));
                         }
                     }
 
@@ -1277,8 +1277,13 @@ pub(crate) fn generate_entry_point_tail_js(
             }
         }
 
-        // TODO: iife
-        options::OutputFormat::Iife => {}
+        // An export goes nowhere, so this only runs the entry point.
+        options::OutputFormat::Iife => {
+            if flags.wrap != crate::WrapKind::None && ast.wrapper_ref.is_valid() {
+                // "require_foo();" or "init_foo();"
+                stmts.push(call_wrapper(ast.wrapper_ref));
+            }
+        }
 
         options::OutputFormat::InternalBakeDev => {
             // nothing needs to be done here, as the exports are already
@@ -1315,22 +1320,7 @@ pub(crate) fn generate_entry_point_tail_js(
                 // in the parser), so there is no `init_foo` to call.
                 crate::WrapKind::Esm if ast.wrapper_ref.is_valid() => {
                     // "init_foo();"
-                    stmts.push(Stmt::alloc(
-                        S::SExpr {
-                            value: Expr::init(
-                                E::Call {
-                                    target: Expr::init_identifier(
-                                        ast.wrapper_ref,
-                                        bun_ast::Loc::EMPTY,
-                                    ),
-                                    ..Default::default()
-                                },
-                                bun_ast::Loc::EMPTY,
-                            ),
-                            ..Default::default()
-                        },
-                        bun_ast::Loc::EMPTY,
-                    ));
+                    stmts.push(call_wrapper(ast.wrapper_ref));
                 }
                 _ => {}
             }

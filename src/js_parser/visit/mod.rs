@@ -9,9 +9,9 @@ pub(crate) mod visit_stmt;
 use crate::lexer as js_lexer;
 use crate::p::{LowerUsingDeclarationsContext, P};
 use crate::parser::{
-    FnOnlyDataVisit, FnOrArrowDataVisit, Form, ImportItemForNamespaceMap, PrependTempRefsOpts, Ref,
-    RelocateVarsMode, StmtsKind, StrictModeFeature, StringVoidMap, UsedAs, VisitArgsOpts,
-    VisitDeclOpts, is_eval_or_arguments,
+    FnOnlyDataVisit, FnOrArrowDataVisit, Form, HookCalls, ImportItemForNamespaceMap,
+    PrependTempRefsOpts, Ref, RelocateVarsMode, StmtsKind, StrictModeFeature, StringVoidMap,
+    UsedAs, VisitArgsOpts, VisitDeclOpts, is_eval_or_arguments,
 };
 use bun_alloc::{ArenaVec as BumpVec, ArenaVecExt as _};
 use bun_ast as js_ast;
@@ -32,7 +32,6 @@ use bun_collections::VecExt;
 use crate::scan::scan_side_effects::SideEffects;
 use bun_ast::StrictModeKind;
 use bun_collections::HashMap;
-use core::ptr::NonNull;
 
 // In the AST crate, ListManaged is arena-backed.
 type ListManaged<'bump, T> = BumpVec<'bump, T>;
@@ -42,7 +41,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         &mut self,
         stmts: &mut ListManaged<'a, Stmt>,
         opts: &mut PrependTempRefsOpts,
-    ) -> Result<(), crate::Error> {
+    ) {
         debug_assert!(
             !self.scan_only,
             "only_scan_imports_and_do_not_visit must not run this."
@@ -51,8 +50,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // p.temp_refs_to_declare.deinit(p.arena); + reset to empty
         self.temp_refs_to_declare = BumpVec::new_in(self.arena);
 
-        self.visit_stmts(stmts, opts.kind)?;
-        Ok(())
+        self.visit_stmts(stmts, opts.kind);
     }
 
     pub(crate) fn record_declared_symbol(&mut self, r#ref: Ref) {
@@ -103,8 +101,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         StrictModeFeature::EvalOrArguments,
                         js_lexer::range_of_identifier(self.source, name.loc),
                         symbol_name,
-                    )
-                    .expect("unreachable");
+                    );
                 }
             }
         }
@@ -122,8 +119,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             body_stmts,
         );
 
-        self.push_scope_for_visit_pass(ScopeKind::FunctionArgs, open_parens_loc)
-            .expect("unreachable");
+        self.push_scope_for_visit_pass(ScopeKind::FunctionArgs, open_parens_loc);
         let args: &mut [G::Arg] = func.args.slice_mut();
         self.visit_args(
             args,
@@ -134,8 +130,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             },
         );
 
-        self.push_scope_for_visit_pass(ScopeKind::FunctionBody, body_loc)
-            .expect("unreachable");
+        self.push_scope_for_visit_pass(ScopeKind::FunctionBody, body_loc);
         // Stmt is Copy — copy the slice into a bump-backed Vec.
         let mut stmts = BumpVec::with_capacity_in(body_stmts.len(), self.arena);
         stmts.extend_from_slice(body_stmts);
@@ -154,8 +149,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 is_top_level: taken.is_top_level,
             });
         }
-        self.visit_stmts_and_prepend_temp_refs(&mut stmts, &mut temp_opts)
-            .expect("unreachable");
+        self.visit_stmts_and_prepend_temp_refs(&mut stmts, &mut temp_opts);
         self.react_compiler_pending = None;
         if let Some(result) = self.react_compiler_result.take() {
             func.args = result.args;
@@ -165,22 +159,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
         }
 
-        if self.options.features.react_fast_refresh {
-            // react_refresh.hook_ctx_storage is `Option<NonNull<Option<HookContext>>>`
-            // pointing at a stack-local on the visitStmt caller frame.
-            // `ReactRefresh::hook_ctx_mut` centralises the raw-pointer deref and returns a
-            // borrow detached from `self` (the storage is on the caller's stack frame), so
-            // it can be held across the `&mut self` method call below.
-            // There is no storage for a method, which takes no signature.
-            if let Some(hook) = self
-                .react_refresh
-                .hook_ctx_mut()
-                .and_then(|hook_ctx| hook_ctx.as_ref())
-            {
-                // `handle_react_refresh_post_visit_function_body` does not re-enter
-                // `hook_ctx_storage` (it only touches `stmts` and unrelated `P` fields).
-                self.handle_react_refresh_post_visit_function_body(&mut stmts, hook);
-            }
+        if let HookCalls::Seen(hook) = &self.react_refresh.hook_calls {
+            self.handle_react_refresh_post_visit_function_body(&mut stmts, hook.signature_cb);
         }
 
         func.body = G::FnBody {
@@ -292,29 +272,17 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 let prev_macro_call_count = self.macro_call_count;
                 let orig_dead = self.is_control_flow_dead;
                 let orig_in_deleted = self.in_deleted_export;
-                // `replacement` is a `BackRef` so the
-                // borrow of `self.options` does not survive across `visit_expr_as(&mut self)`.
-                // `BackRef` invariant: `self.options.features.replace_exports` is never mutated
-                // during the visit pass, so the entry strictly outlives this loop body.
-                let mut replacement: Option<
-                    bun_ptr::BackRef<crate::parser::Runtime::ReplaceableExport>,
-                > = None;
+                let mut replacement = None;
                 if can_replace_exports {
                     if let BData::BIdentifier(id) = decl.binding.data {
                         let id_ref = id.r#ref;
                         let name = self.load_name_from_ref(id_ref);
-                        let found = self
-                            .options
-                            .features
-                            .replace_exports
-                            .get_ptr(name)
-                            .map(|r| (bun_ptr::BackRef::new(r), r.is_replace()));
-                        if let Some((ptr, is_replace)) = found {
-                            replacement = Some(ptr);
-                            if self.options.features.dead_code_elimination && !is_replace {
-                                self.is_control_flow_dead = true;
-                                self.in_deleted_export = true;
-                            }
+                        replacement = self.export_replacement(name);
+                        if self.options.features.dead_code_elimination
+                            && replacement.is_some_and(|it| !it.is_replace())
+                        {
+                            self.is_control_flow_dead = true;
+                            self.in_deleted_export = true;
                         }
                     }
                 }
@@ -359,25 +327,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 decl.value = Some(val);
                 self.decorator_class_name = prev_decorator_class_name;
 
-                if self.options.features.react_fast_refresh {
-                    // When hooks are immediately assigned to something, we need to hash the binding.
-                    if let Some(last_hook) = self.react_refresh.last_hook_seen {
-                        if let Some(call) = val.data.e_call() {
-                            if core::ptr::eq(last_hook, &raw const *call) {
-                                // disjoint field borrows — `react_refresh.hook_ctx_storage`
-                                // points at caller-frame stack storage (detached lifetime via
-                                // `hook_ctx_mut`), and `symbols` is an independent field of `P`.
-                                let hasher = &mut self
-                                    .react_refresh
-                                    .hook_ctx_mut()
-                                    .unwrap()
-                                    .as_mut()
-                                    .unwrap()
-                                    .hasher;
-                                decl.binding.data.write_to_hasher(hasher, &self.symbols);
-                            }
-                        }
-                    }
+                // When hooks are immediately assigned to something, we need to hash the binding.
+                if let HookCalls::Seen(hook) = &mut self.react_refresh.hook_calls
+                    && let Some(call) = val.data.e_call()
+                    && self.react_refresh.last_hook_seen == Some(call)
+                {
+                    decl.binding
+                        .data
+                        .write_to_hasher(&mut hook.hasher, &self.symbols);
                 }
 
                 if self.should_unwrap_common_js_to_esm() {
@@ -566,10 +523,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     self.is_control_flow_dead = orig_dead;
                     self.in_deleted_export = orig_in_deleted;
                     if let BData::BIdentifier(_) = decl.binding.data {
-                        if let Some(_ptr) = replacement {
-                            // `BackRef::get` — entry lives in `self.options.features.replace_exports`,
-                            // which is not mutated during the visit pass.
-                            let replacer = _ptr.get();
+                        if let Some(replacer) = replacement {
                             if !self.replace_decl_and_possibly_remove(decl, replacer) {
                                 continue 'outer;
                             }
@@ -594,16 +548,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 if let BData::BIdentifier(id) = decl.binding.data {
                     let id_ref = id.r#ref;
                     let name = self.load_name_from_ref(id_ref);
-                    if let Some(_ptr) = self
-                        .options
-                        .features
-                        .replace_exports
-                        .get_ptr(name)
-                        .map(bun_ptr::BackRef::new)
-                    {
-                        // `BackRef::get` — entry lives in `self.options.features.replace_exports`,
-                        // which is not mutated during the visit pass.
-                        let replacer = _ptr.get();
+                    if let Some(replacer) = self.export_replacement(name) {
                         if !self.replace_decl_and_possibly_remove(decl, replacer) {
                             continue 'outer;
                         }
@@ -655,9 +600,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                             if self.options.features.inlining {
                                                 if let BData::BIdentifier(id) = property.value.data
                                                 {
-                                                    self.const_values
-                                                        .put(id.r#ref, query.expr)
-                                                        .expect("oom");
+                                                    self.const_values.put(id.r#ref, query.expr);
                                                 }
                                             }
                                         }
@@ -697,7 +640,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
             BData::BIdentifier(id) => {
                 if self.options.features.inlining {
-                    self.const_values.put(id.r#ref, expr).expect("oom");
+                    self.const_values.put(id.r#ref, expr);
                 }
             }
             BData::BMissing(_) => {}
@@ -717,7 +660,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 if could_be_const_value || (Self::ALLOW_MACROS && could_be_macro) {
                     if let Some(val) = decl.value {
                         if val.can_be_const_value() {
-                            self.const_values.put(id_ref, val).expect("oom");
+                            self.const_values.put(id_ref, val);
                         }
                     }
                 } else {
@@ -800,8 +743,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         StrictModeFeature::EvalOrArguments,
                         js_lexer::range_of_identifier(self.source, binding.loc),
                         name,
-                    )
-                    .expect("unreachable");
+                    );
                 }
                 if let Some(dup) = duplicate_arg_check {
                     if dup.get_or_put_contains(name) {
@@ -902,15 +844,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
     pub(crate) fn visit_single_stmt_block(&mut self, stmt: Stmt, kind: StmtsKind) -> Stmt {
         let mut new_stmt = stmt;
-        self.push_scope_for_visit_pass(ScopeKind::Block, stmt.loc)
-            .expect("unreachable");
+        self.push_scope_for_visit_pass(ScopeKind::Block, stmt.loc);
         let block_stmts: &[Stmt] = match stmt.data {
             StmtData::SBlock(b) => b.stmts.slice(),
             _ => unreachable!(),
         };
         let mut stmts = BumpVec::with_capacity_in(block_stmts.len(), self.arena);
         stmts.extend_from_slice(block_stmts);
-        self.visit_stmts(&mut stmts, kind).expect("unreachable");
+        self.visit_stmts(&mut stmts, kind);
         self.pop_scope();
         let items: &'a mut [Stmt] = stmts.into_bump_slice_mut();
         if let StmtData::SBlock(mut b) = new_stmt.data {
@@ -937,8 +878,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         // Introduce a fake block scope for function declarations inside if statements
         if has_if_scope {
-            self.push_scope_for_visit_pass(ScopeKind::Block, stmt.loc)
-                .expect("unreachable");
+            self.push_scope_for_visit_pass(ScopeKind::Block, stmt.loc);
         }
 
         let old_is_inside_single_stmt_body = self.is_inside_single_stmt_body;
@@ -946,7 +886,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         let mut stmts = BumpVec::with_capacity_in(1, self.arena);
         stmts.push(stmt);
-        self.visit_stmts(&mut stmts, kind).expect("unreachable");
+        self.visit_stmts(&mut stmts, kind);
 
         self.is_inside_single_stmt_body = old_is_inside_single_stmt_body;
 
@@ -975,8 +915,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             self.record_declared_symbol_in(name.ref_, form == Form::Expression);
         }
 
-        self.push_scope_for_visit_pass(ScopeKind::ClassName, name_scope_loc)
-            .expect("unreachable");
+        self.push_scope_for_visit_pass(ScopeKind::ClassName, name_scope_loc);
         let old_enclosing_class_keyword = self.enclosing_class_keyword;
         self.enclosing_class_keyword = class.class_keyword;
         self.current_scope
@@ -1035,8 +974,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
 
         {
-            self.push_scope_for_visit_pass(ScopeKind::ClassBody, class.body_loc)
-                .expect("unreachable");
+            self.push_scope_for_visit_pass(ScopeKind::ClassBody, class.body_loc);
 
             let mut constructor_function: Option<bun_ast::StoreRef<E::Function>> = None;
             let properties: &mut [G::Property] = class.properties.slice_mut();
@@ -1051,8 +989,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     };
                     // PropertyKind::ClassStaticBlock guarantees `Some`; arena-owned for 'a.
                     let csb = property.class_static_block_mut().unwrap();
-                    self.push_scope_for_visit_pass(ScopeKind::ClassStaticInit, csb.loc)
-                        .expect("unreachable");
+                    self.push_scope_for_visit_pass(ScopeKind::ClassStaticInit, csb.loc);
 
                     // Make it an error to use "arguments" in a static class block
                     self.current_scope.forbid_arguments = true;
@@ -1061,8 +998,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     let csb_stmts = csb.stmts.slice();
                     let mut list = BumpVec::with_capacity_in(csb_stmts.len(), self.arena);
                     list.extend_from_slice(csb_stmts);
-                    self.visit_stmts(&mut list, StmtsKind::FnBody)
-                        .expect("unreachable");
+                    self.visit_stmts(&mut list, StmtsKind::FnBody);
                     csb.stmts = Vec::from_bump_vec(list);
                     self.pop_scope();
 
@@ -1120,7 +1056,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 {
                     if let Some(key) = property.key {
                         if let ExprData::EString(e_str) = key.data {
-                            name_to_keep = Some(e_str.string(self.arena).expect("oom"));
+                            name_to_keep = Some(e_str.string(self.arena));
                         }
                     }
                 } else if property.flags.contains(flags::Property::IsMethod) {
@@ -1290,9 +1226,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                         if use_define {
                             // New symbol so renaming can't desync the field from the arg.
-                            let field_symbol_ref = self
-                                .declare_symbol(SymbolKind::Other, bind_loc, name)
-                                .unwrap_or(id_ref);
+                            let field_symbol_ref =
+                                self.declare_symbol(SymbolKind::Other, bind_loc, name);
                             self.symbols[field_symbol_ref.inner_index() as usize]
                                 .set_must_not_be_renamed(true);
                             let field_ident =
@@ -1477,11 +1412,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     }
 
     // Try separating the list for appending, so that it's not a pointer.
-    pub(crate) fn visit_stmts(
-        &mut self,
-        stmts: &mut ListManaged<'a, Stmt>,
-        kind: StmtsKind,
-    ) -> Result<(), crate::Error> {
+    pub(crate) fn visit_stmts(&mut self, stmts: &mut ListManaged<'a, Stmt>, kind: StmtsKind) {
         debug_assert!(
             !self.scan_only,
             "only_scan_imports_and_do_not_visit must not run this."
@@ -1511,7 +1442,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             // path (`?`) skips restore; acceptable because callers `.expect()` or
             // propagate fatally (parse abort) — no resumption after error.
 
-            let mut before: ListManaged<'a, Stmt> = ListManaged::new_in(p.arena);
             let mut after: ListManaged<'a, Stmt> = ListManaged::new_in(p.arena);
 
             // Preprocess TypeScript enums to improve code generation. Otherwise
@@ -1528,7 +1458,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 for stmt in stmts.iter_mut() {
                     if matches!(stmt.data, StmtData::SEnum(_)) {
                         let mut temp = ListManaged::new_in(p.arena);
-                        p.visit_and_append_stmt(&mut temp, stmt)?;
+                        p.visit_and_append_stmt(&mut temp, stmt);
                         preprocessed_enums.push(temp.into_bump_slice());
                     }
                 }
@@ -1539,16 +1469,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             let mut visited: ListManaged<'a, Stmt> =
                 ListManaged::with_capacity_in(stmts.len(), p.arena);
 
-            let prev_nearest_stmt_list = p.nearest_stmt_list;
-            // BACKREF — `before` outlives this block; raw NonNull avoids
-            // the `&'a mut` borrow conflict. Derive via `addr_of_mut!` (no intermediate
-            // `&mut`) so the pointer shares the local's base tag and survives the
-            // direct `&mut before` reborrows in the loop below (Stacked Borrows).
-            p.nearest_stmt_list = NonNull::new(core::ptr::addr_of_mut!(before));
+            let prev_nearest_stmt_list = p.nearest_stmt_list.replace(ListManaged::new_in(p.arena));
 
             let mut preprocessed_enum_i: usize = 0;
 
             'stmt_loop: for stmt in stmts.iter_mut() {
+                let mut hoisted_start = None;
                 let list: &mut ListManaged<'a, Stmt> = 'list_getter: {
                     match stmt.data {
                         StmtData::SExportEquals(_) => {
@@ -1567,7 +1493,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                     .kind
                                     == SymbolKind::HoistedFunction
                             {
-                                break 'list_getter &mut before;
+                                hoisted_start = Some(visited.len());
                             }
                         }
                         StmtData::SEnum(_) => {
@@ -1582,7 +1508,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     }
                     break 'list_getter &mut visited;
                 };
-                p.visit_and_append_stmt(list, stmt)?;
+                p.visit_and_append_stmt(list, stmt);
+                if let Some(start) = hoisted_start
+                    && let Some(before) = &mut p.nearest_stmt_list
+                {
+                    before.extend_from_slice(&visited[start..]);
+                    visited.truncate(start);
+                }
                 // Outlined functions can use variables from this scope, so they can't go at the end of the module.
                 if p.react_compiler_outlined_from_nested.len() > outlined_around {
                     visited.extend(
@@ -1591,6 +1523,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     );
                 }
             }
+
+            let mut before = core::mem::replace(&mut p.nearest_stmt_list, prev_nearest_stmt_list)
+                .unwrap_or_else(|| ListManaged::new_in(p.arena));
 
             // Transform block-level function declarations into variable declarations
             if before.len() > 0 {
@@ -1748,14 +1683,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             stmts.extend_from_slice(&visited[..visited_count]);
             stmts.extend_from_slice(&after);
 
-            // manual restore for the block-level `defer`s
-            p.nearest_stmt_list = prev_nearest_stmt_list;
             p.is_control_flow_dead = old_is_control_flow_dead;
         }
 
         // Lower using declarations
         if kind != StmtsKind::SwitchStmt && p.should_lower_using_declarations(stmts.as_slice()) {
-            let mut ctx = LowerUsingDeclarationsContext::init(p)?;
+            let mut ctx = LowerUsingDeclarationsContext::init(p);
             ctx.scan_stmts(p, stmts.as_mut_slice());
             // `finalize` stores a sub-slice of the old buffer as the lowered
             // S.Try `body`, so the buffer must outlive the assignment. Leak
@@ -1808,7 +1741,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
 
         if !p.should_remove_dead_statements() || !p.options.features.dead_code_elimination {
-            return Ok(());
+            return;
         }
 
         if !p.options.features.minify_syntax {
@@ -1830,7 +1763,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 }
                 true
             });
-            return Ok(());
+            return;
         }
 
         if !p.is_in_module_scope() && !p.current_scope.contains_direct_eval {
@@ -2189,7 +2122,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         // stmts.deinit(); — Drop handles freeing the old buffer (BumpVec is arena-backed).
         *stmts = output;
-        Ok(())
     }
 
     pub(crate) fn index_of_enum_scope_at(&self, loc: bun_ast::Loc) -> u32 {

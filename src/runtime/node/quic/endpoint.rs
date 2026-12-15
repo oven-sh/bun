@@ -13,7 +13,7 @@ use bun_jsc::{
     self as jsc, ArrayBuffer, JSGlobalObject, JSType, JSValue, JsCell, JsRef, JsResult, StringJsc,
 };
 use bun_lsquic_sys::{self as lsquic, ErrorKind, PathAddr};
-use bun_ptr::{OptionCellExt as _, RefPtr};
+use bun_ptr::{CellExt as _, OptionCellExt as _, RefPtr};
 use bun_uws as uws;
 use bun_uws::TlsRole;
 use bun_uws::quic::PassPoint;
@@ -178,14 +178,14 @@ pub(crate) struct QuicEndpoint {
     driver: Cell<Option<uws::quic::OwnedDriver>>,
     /// Null unless bound. The `peer_ctx` of this endpoint's connections.
     udp: Cell<*mut uws::quic::Udp>,
-    bind_config: JsCell<BindConfig>,
+    bind_config: BindConfig,
     local_addr: Cell<PathAddr>,
     poll_ref: KeepAlive,
-    pub(crate) this_value: JsCell<JsRef>,
+    pub(crate) this_value: JsRef,
 
     /// At most one server engine, and one client engine for each distinct settings struct in use.
     engines: JsCell<Vec<Rc<Engine>>>,
-    server_tls: JsCell<Option<TlsContext>>,
+    server_tls: Cell<Option<TlsContext>>,
     sni_contexts: JsCell<Vec<(Vec<u8>, TlsContext)>>,
     server_alpn_wire: JsCell<Vec<u8>>,
     pub(super) server_verify_client: Cell<bool>,
@@ -518,9 +518,7 @@ impl QuicEndpoint {
             }
         }
         this.server_tls
-            .get()
-            .as_ref()
-            .map_or(null_mut(), TlsContext::raw)
+            .read(|tls| tls.as_ref().map_or(null_mut(), TlsContext::raw))
     }
 }
 
@@ -807,12 +805,12 @@ impl QuicEndpoint {
             closed: Cell::new(false),
             driver: Cell::new(None),
             udp: Cell::new(null_mut()),
-            bind_config: JsCell::new(bind_config),
+            bind_config,
             local_addr: Cell::new(PathAddr::default()),
             poll_ref: KeepAlive::init(),
-            this_value: JsCell::new(JsRef::empty()),
+            this_value: JsRef::empty(),
             engines: JsCell::new(Vec::new()),
-            server_tls: JsCell::new(None),
+            server_tls: Cell::new(None),
             sni_contexts: JsCell::new(Vec::new()),
             server_alpn_wire: JsCell::new(Vec::new()),
             server_verify_client: Cell::new(false),
@@ -968,17 +966,14 @@ impl QuicEndpoint {
         blocked
     }
 
-    /// Returns `Ok(false)` when the bind fails: Node does not throw here.
-    fn ensure_bound(
-        &self,
-        global: &JSGlobalObject,
-        this_value: JsWrapper<'_, Self>,
-    ) -> JsResult<bool> {
+    /// Returns `false` when the bind fails: Node does not throw here.
+    #[must_use]
+    fn ensure_bound(&self, global: &JSGlobalObject, this_value: JsWrapper<'_, Self>) -> bool {
         if !self.udp.get().is_null() {
-            return Ok(true);
+            return true;
         }
         let mut err: c_int = 0;
-        let cfg = self.bind_config.get();
+        let cfg = &self.bind_config;
         // SAFETY: `cfg.host` is NUL-terminated. `on_data` uses the `Udp` only on entry.
         let udp = unsafe {
             self.driver().create_udp(
@@ -1002,7 +997,7 @@ impl QuicEndpoint {
                 self.finish_close();
                 self.pending_endpoint_close.set(false);
                 self.deliver_endpoint_close(global, CLOSECONTEXT_BIND_FAILURE, errno);
-                return Ok(false);
+                return false;
             }
         };
         // SAFETY: `stats` is a `[u64; ENDPOINT_STATS_FIELDS.len()]` that the wrapper keeps alive for as long as `self`.
@@ -1026,7 +1021,7 @@ impl QuicEndpoint {
                 v.push(me);
             }
         });
-        Ok(true)
+        true
     }
 
     fn update_keepalive(&self) {
@@ -1076,7 +1071,7 @@ impl QuicEndpoint {
         // Every callback below runs user JS that can synchronously destroy
         // sessions and (via close()) drop the endpoint's wrapper Strong;
         // hold one for the duration so `self` survives GC.
-        let _keep_alive = bun_jsc::Strong::create(self.this_value.get().get(), global);
+        let _keep_alive = bun_jsc::Strong::create(self.this_value.get_or_undefined(), global);
 
         loop {
             // In the order the ClientHellos were parsed.
@@ -1096,7 +1091,7 @@ impl QuicEndpoint {
             callbacks::call(
                 global,
                 "onSessionNew",
-                self.this_value.get().get(),
+                self.this_value.get_or_undefined(),
                 &[handle],
             );
         }
@@ -1295,7 +1290,7 @@ impl QuicEndpoint {
             global,
             self.vtable_ptr,
             self,
-            self.this_value.get().get(),
+            self.this_value.get_or_undefined(),
             self.server_engine(),
         ) {
             Ok((session, _handle)) => {
@@ -1541,13 +1536,13 @@ impl QuicEndpoint {
         callbacks::call(
             global,
             "onEndpointClose",
-            self.this_value.get().get(),
+            self.this_value.get_or_undefined(),
             &[
                 JSValue::js_number(context as f64),
                 JSValue::js_number(status as f64),
             ],
         );
-        self.this_value.with_mut(|r| r.downgrade());
+        self.this_value.downgrade();
         self.vtable.set(None);
         self.driver.set(None);
     }
@@ -1572,7 +1567,7 @@ impl QuicEndpoint {
     ) -> JsResult<()> {
         let global = cx.global();
         self.check_open(global)?;
-        if !self.ensure_bound(global, this_value)? {
+        if !self.ensure_bound(global, this_value) {
             return Ok(());
         }
         if self.server_engine().is_none() {
@@ -1638,7 +1633,7 @@ impl QuicEndpoint {
     ) -> JsResult<JSValue> {
         let global = cx.global();
         self.check_open(global)?;
-        if !self.ensure_bound(global, this_value)? {
+        if !self.ensure_bound(global, this_value) {
             return Ok(JSValue::UNDEFINED);
         }
         let options = options.to_js();
@@ -1830,7 +1825,7 @@ impl QuicEndpoint {
             s.closing = 1;
             s.listening = 0;
         });
-        if self.this_value.get().is_empty() {
+        if self.this_value.is_empty() {
             this_value.set_js_ref_strong(cx.global());
         }
         for session in self.sessions.get().clone() {

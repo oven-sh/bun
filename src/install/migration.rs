@@ -11,7 +11,7 @@ use bun_sys::{self, Fd, File, O};
 use crate::bin::Bin;
 use crate::dependency::{self, Behavior, Dependency};
 use crate::external_slice::ExternalSlice;
-use crate::install::{self as Install, PackageManager, Subcommand};
+use crate::install::{self as Install, PackageID, PackageManager, Subcommand};
 use crate::lockfile::{
     Format as LockfileFormat, LoadResult, LoadResultErr, LoadResultOk, LoadStep, Lockfile,
     Migrated, Package,
@@ -78,39 +78,32 @@ pub(crate) fn record_workspace(
     name: &[u8],
     path: &[u8],
     version: Option<&[u8]>,
-) -> Result<(), AllocError> {
+) {
     let name_hash = string_hash(name);
-    let path = sbuf!(this).append(path)?;
-    this.workspace_paths.put(name_hash, path)?;
+    let path = sbuf!(this).append(path);
+    this.workspace_paths.put(name_hash, path);
     if let Some(version) = version {
-        let version = sbuf!(this).append(version)?;
+        let version = sbuf!(this).append(version);
         let parsed = Semver::Version::parse(version.sliced(string_bytes!(this)));
         if parsed.is_valid() && parsed.wildcard == Wildcard::None {
-            this.workspace_versions
-                .put(name_hash, parsed.version.min())?;
+            this.workspace_versions.put(name_hash, parsed.version.min());
         }
     }
-    Ok(())
 }
 
 /// The root's edge to a workspace.
-pub(crate) fn push_workspace_dependency(
-    this: &mut Lockfile,
-    name: &[u8],
-    path: &[u8],
-) -> Result<(), AllocError> {
+pub(crate) fn push_workspace_dependency(this: &mut Lockfile, name: &[u8], path: &[u8]) {
     let name_hash = string_hash(name);
     let dep = Dependency {
-        name: sbuf!(this).append_with_hash(name, name_hash)?,
+        name: sbuf!(this).append_with_hash(name, name_hash),
         name_hash,
         behavior: Behavior::WORKSPACE,
         version: dependency::Version {
-            value: dependency::Value::Workspace(sbuf!(this).append(path)?),
+            value: dependency::Value::Workspace(sbuf!(this).append(path)),
             ..Default::default()
         },
     };
     this.buffers.dependencies.push(dep);
-    Ok(())
 }
 
 /// Sorts the dependency rows appended since `off` and gives them to `pkg`.
@@ -133,7 +126,7 @@ pub(crate) fn parse_manifest_bin(
     if let Some(bin) = manifest.get(b"bin") {
         pkg.bin = Bin::parse_append(&bin, &mut sbuf!(this), &mut this.buffers.extern_strings)?;
     } else if let Some(bin) = manifest.get(b"directories").and_then(|d| d.get(b"bin")) {
-        pkg.bin = Bin::parse_append_from_directories(&bin, &mut sbuf!(this))?;
+        pkg.bin = Bin::parse_append_from_directories(&bin, &mut sbuf!(this));
     }
     Ok(())
 }
@@ -280,11 +273,11 @@ fn finish_migration(
             .workspace_package_json_cache
             .get_with_path(log, &path, Default::default())
     {
-        bun_core::handle_oom(crate::lockfile_real::package::append_patched_dependencies(
+        crate::lockfile_real::package::append_patched_dependencies(
             &mut manager.lockfile,
             root.root,
             &bun_alloc::Arena::new(),
-        ));
+        );
     }
     report_migrated(manager, log, timer, lockfile_name);
     Ok(ok)
@@ -309,7 +302,7 @@ pub(crate) fn parse_root_overrides(
     if json.as_property(b"overrides").is_none() && json.as_property(b"resolutions").is_none() {
         return Ok(());
     }
-    let root_dependencies = manager.lockfile.packages.items_dependencies()[0];
+    let root_dependencies = manager.lockfile.packages.items_dependencies()[PackageID::ROOT];
     let (mut builder, lf) = manager.lockfile.string_builder_split();
     lf.overrides.parse_append(
         &mut manager.workspace_package_json_cache,
@@ -529,7 +522,7 @@ fn migrate_npm_lockfile(
     if let Some(wksp) = &workspace_map {
         let this = &mut *manager.lockfile;
         for (path, workspace) in wksp.keys().iter().zip(wksp.values()) {
-            record_workspace(this, &workspace.name, path, workspace.version.as_deref())?;
+            record_workspace(this, &workspace.name, path, workspace.version.as_deref());
         }
     }
 
@@ -569,7 +562,7 @@ pub(crate) fn warn_unlocked_dependencies(
     let unlocked = {
         let unbound = (lockfile.buffers.dependencies.iter())
             .zip(lockfile.buffers.resolutions.iter())
-            .filter(|(_, resolution)| **resolution == crate::INVALID_PACKAGE_ID)
+            .filter(|(_, resolution)| resolution.is_none())
             .map(|(dep, _)| dep);
         // Peers and optional dependencies are not always locked, and a workspace is no entry.
         dropped.iter().chain(unbound).filter(|dep| {
@@ -594,7 +587,7 @@ pub(crate) fn warn_unlocked_dependencies(
 /// packages (`Package::from_npm`); folder, tarball, git, and workspace packages
 /// install unconditionally, so a migrated lockfile must not constrain them.
 pub(crate) fn clear_non_registry_platform_constraints(lockfile: &mut Lockfile) {
-    for i in 0..lockfile.packages.len() {
+    for i in PackageID::range(0..lockfile.packages.len()) {
         match lockfile.packages.items_resolution()[i].tag {
             resolution::Tag::Root | resolution::Tag::Npm => {}
             _ => {

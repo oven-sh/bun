@@ -3588,7 +3588,8 @@ declare module "bun" {
      *
      * Equivalent CLI flag: `--development`
      *
-     * @default false with `compile.aot`. Otherwise `NODE_ENV` chooses.
+     * @default false with `compile.aot`, unless `define` sets `process.env.NODE_ENV` to `"development"`.
+     * Otherwise `NODE_ENV` chooses.
      */
     development?: boolean;
 
@@ -4196,7 +4197,7 @@ declare module "bun" {
      * Requires a `target` that matches the platform and Bun version running the build. `format` has
      * no effect: each file keeps the module format it is written in.
      *
-     * The build is for production unless `development` is `true`.
+     * The build is for production by default. See `development`.
      *
      * With `aot`, `Bun.build` throws on a member of `compile` that it doesn't know.
      *

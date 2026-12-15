@@ -110,6 +110,18 @@ impl ForceNodeEnv {
     }
 }
 
+/// The mode that a build asks for.
+#[repr(u8)]
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
+pub enum RequestedNodeEnv {
+    #[default]
+    Unspecified,
+    Development,
+    Production,
+    /// Unless `process.env.NODE_ENV` is defined as `"development"`.
+    ProductionByDefault,
+}
+
 /// package.json `"type"` field.
 #[repr(u8)]
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]

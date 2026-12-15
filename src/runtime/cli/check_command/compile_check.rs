@@ -6,7 +6,7 @@ use bun_aot::report::build_rows::{format_line_count, format_rate, format_untyped
 use bun_aot::report::message::LineFormat;
 use bun_core::{Global, Output};
 use bun_options_types::aot_options::{AotOptions, DependencyTypeErrors, ExplainSet};
-use bun_options_types::bundle_enums::ForceNodeEnv;
+use bun_options_types::bundle_enums::RequestedNodeEnv;
 use bun_options_types::context::ContextData;
 use bun_options_types::schema::api;
 use bun_sema::util::SharedSort;
@@ -109,8 +109,8 @@ fn set_compile_context(ctx: &mut ContextData, options: &Options, cwd: &[u8]) {
     bundler_options.outfile = Box::from(&b"program"[..]);
     bundler_options.compile_autoload_bunfig = false;
     bundler_options.node_env = match options.mode {
-        Mode::Development => ForceNodeEnv::Development,
-        Mode::Production => ForceNodeEnv::Production,
+        Mode::Development => RequestedNodeEnv::Development,
+        Mode::Production => RequestedNodeEnv::ProductionByDefault,
     };
     let mut aot = AotOptions {
         explain,

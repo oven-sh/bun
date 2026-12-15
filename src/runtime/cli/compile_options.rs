@@ -5,7 +5,7 @@ use bun_aot::engine::{self, RejectedOptionWord, StoredStringsForm};
 use bun_clap as clap;
 use bun_core::{CodeGenerationFromStrings, Global, strings};
 use bun_options_types::aot_options::{AotOptions, ExplainSet, HeapSize};
-use bun_options_types::bundle_enums::{ForceNodeEnv, Format};
+use bun_options_types::bundle_enums::{Format, RequestedNodeEnv};
 use bun_options_types::compile_target::CompileTarget;
 use bun_options_types::context::{Debugger, HotReload};
 use bun_options_types::schema::api;
@@ -1089,11 +1089,13 @@ pub(crate) fn parse_build_flags(cmd: Tag, args: &clap::Args<clap::Help>, ctx: Co
         options.compile_autoload_dotenv = false;
     }
     options.node_env = if args.flag(b"--development") {
-        ForceNodeEnv::Development
-    } else if args.flag(b"--production") || cmd == Tag::CompileCommand || settings.aot.is_some() {
-        ForceNodeEnv::Production
+        RequestedNodeEnv::Development
+    } else if args.flag(b"--production") {
+        RequestedNodeEnv::Production
+    } else if cmd == Tag::CompileCommand || settings.aot.is_some() {
+        RequestedNodeEnv::ProductionByDefault
     } else {
-        ForceNodeEnv::Unspecified
+        RequestedNodeEnv::Unspecified
     };
     options.aot = settings.aot;
     options.trim = settings.trim;

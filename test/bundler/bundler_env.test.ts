@@ -127,7 +127,6 @@ for (let backend of ["api", "cli"] as const) {
   });
 }
 
-// Assigning to a proxy variable in process.env updates the native env map and frees the old value.
 for (const mode of ["production", "development"]) {
   itBundled(`env/--${mode} wins over NODE_ENV`, {
     backend: "cli",
@@ -138,6 +137,16 @@ for (const mode of ["production", "development"]) {
   });
 }
 
+itBundled("env/--production --no-bundle keeps jsx under a development define", {
+  backend: "cli",
+  production: true,
+  bundling: false,
+  define: { "process.env.NODE_ENV": '"development"' },
+  files: { "/a.jsx": `console.log(<a />);` },
+  onAfterBundle: api => api.expectFile("/out.js").toContain("react/jsx-runtime"),
+});
+
+// Assigning to a proxy variable in process.env updates the native env map and frees the old value.
 test("Bun.build inlines the env values from when it was called", async () => {
   const atCall = "http://proxy-when-the-build-was-scheduled.example:1111/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
   const duringBuild = "http://proxy-assigned-while-bundling.example:2222/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";

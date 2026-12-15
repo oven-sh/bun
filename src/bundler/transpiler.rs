@@ -10,9 +10,11 @@ use bun_collections::VecExt;
 use bun_dotenv as dot_env;
 use bun_js_parser as js_ast;
 use bun_js_parser::lower::defer_requires::is_in_known_package;
+use bun_options_types::bundle_enums::RequestedNodeEnv;
 use bun_resolver::fs as Fs;
 use bun_resolver::{self as resolver, Resolver};
 
+use crate::defines::{DefineData, DefineDataExt as _};
 use crate::options;
 
 /// Keyed by source path hash.
@@ -377,10 +379,32 @@ impl<'a> Transpiler<'a> {
         Err(crate::Error::ResolveMessage)
     }
 
+    pub fn set_node_env(&mut self, requested: RequestedNodeEnv) {
+        self.options.env.node_env = match requested {
+            RequestedNodeEnv::Unspecified => options::ForceNodeEnv::Unspecified,
+            RequestedNodeEnv::Development => options::ForceNodeEnv::Development,
+            RequestedNodeEnv::Production => options::ForceNodeEnv::Production,
+            RequestedNodeEnv::ProductionByDefault => match self.defined_node_env() {
+                Some(it) if it.eql_comptime(b"development") => options::ForceNodeEnv::Development,
+                _ => options::ForceNodeEnv::Production,
+            },
+        };
+    }
+
+    fn defined_node_env(&self) -> Option<bun_ast::StoreRef<bun_ast::E::String>> {
+        let key = options::default_user_defines::node_env::KEY;
+        let define = self.options.transform_options.define.as_ref()?;
+        let text = &define.values[define.keys.iter().rposition(|it| &**it == key)?];
+        // `configure_defines` reports what is wrong with the text.
+        let log = bun_ast::Log::init();
+        let data = DefineData::parse(key, text, false, false, &log, self.arena).ok()?;
+        data.value.e_string()
+    }
+
     /// For a process that has loaded no `.env` file yet: the mode also chooses those.
-    pub fn set_node_env_of_process(&mut self, node_env: options::ForceNodeEnv) {
-        self.options.env.node_env = node_env;
-        if let Some(value) = node_env.value() {
+    pub fn set_node_env_of_process(&mut self, requested: RequestedNodeEnv) {
+        self.set_node_env(requested);
+        if let Some(value) = self.options.env.node_env.value() {
             let env = self.env_mut();
             env.load_process();
             env.map.put(b"NODE_ENV", value);

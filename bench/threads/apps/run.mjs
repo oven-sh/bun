@@ -33,6 +33,8 @@ const maxMegabytes = 8192;
 const withoutRounds = ["lazy-imports.ts", "settings.mjs", "test-suite.ts"];
 const tolerance = 0.03;
 const settings = {
+  // Its memory takes minutes to level off.
+  "errors.ts": { timesAsLong: 10 },
   // It takes minutes to warm up. It has about 180 Threads at most, and a pool that has filled up no longer grows.
   "together.ts": { timesAsLong: 10, maxNativeThreads: 256 + 4 * os.availableParallelism() },
 };

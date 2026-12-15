@@ -1442,13 +1442,7 @@ impl Tree {
         {
             let sorter = DepSorter { lockfile };
             index_sort::sort_indices_unstable(&mut builder.sort_buf, &mut |a, b| {
-                if DepSorter::is_less_than(&sorter, a, b) {
-                    core::cmp::Ordering::Less
-                } else if DepSorter::is_less_than(&sorter, b, a) {
-                    core::cmp::Ordering::Greater
-                } else {
-                    core::cmp::Ordering::Equal
-                }
+                sorter.order(a, b)
             });
         }
 

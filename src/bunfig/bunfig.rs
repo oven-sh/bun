@@ -492,36 +492,24 @@ impl Parser<'_, '_> {
                     enabled: Some(true),
                     ..Default::default()
                 };
+                let owned = |s: &[u8]| bstr::ByteSlice::to_str_lossy(s).into_owned();
                 if let Some(e) = expr.get(b"enabled") {
-                    self.expect(&e, ExprTag::EBoolean)?;
-                    cfg.enabled = e.as_bool();
+                    cfg.enabled = Some(self.expect_bool(&e)?);
                 }
                 if let Some(e) = expr.get(b"endpoint") {
-                    self.expect(&e, ExprTag::EString)?;
-                    cfg.endpoint = e
-                        .as_string(self.bump)
-                        .map(|s| bstr::ByteSlice::to_str_lossy(s).into_owned());
+                    cfg.endpoint = Some(owned(self.expect_utf8(&e)?));
                 }
                 if let Some(e) = expr.get(b"serviceName") {
-                    self.expect(&e, ExprTag::EString)?;
-                    cfg.service_name = e
-                        .as_string(self.bump)
-                        .map(|s| bstr::ByteSlice::to_str_lossy(s).into_owned());
+                    cfg.service_name = Some(owned(self.expect_utf8(&e)?));
                 }
                 if let Some(h) = expr.get(b"headers") {
-                    self.expect(&h, ExprTag::EObject)?;
-                    let obj = h.data.e_object().expect("infallible: type checked");
-                    for prop in obj.properties.slice() {
+                    for prop in self.expect_object(&h)?.properties.slice() {
                         let (Some(k), Some(v)) = (prop.key.as_ref(), prop.value.as_ref()) else {
                             continue;
                         };
-                        self.expect_string(v)?;
-                        if let (Some(k), Some(v)) = (k.as_string(self.bump), v.as_string(self.bump))
-                        {
-                            cfg.headers.push((
-                                bstr::ByteSlice::to_str_lossy(k).into_owned(),
-                                bstr::ByteSlice::to_str_lossy(v).into_owned(),
-                            ));
+                        let value = self.expect_utf8(v)?;
+                        if let Some(name) = k.as_string(self.bump) {
+                            cfg.headers.push((owned(name), owned(value)));
                         }
                     }
                 }

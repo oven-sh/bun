@@ -13,7 +13,10 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  rmSync,
+  statfsSync,
   statSync,
+  writeFileSync,
 } from "fs";
 import { cp, exists, lstat, mkdir, readlink, rename, rm, symlink, writeFile } from "fs/promises";
 import {
@@ -14894,7 +14897,13 @@ describe("manifest conditional requests", () => {
   }
 
   /** `served` is read on every request, so a test can change what the registry serves between installs. */
-  function startRegistry(served: { etag?: string; lastModified?: string; versions?: string[]; cacheControl?: string }) {
+  function startRegistry(served: {
+    etag?: string;
+    lastModified?: string;
+    versions?: string[];
+    cacheControl?: string;
+    beforeNotModified?: () => void;
+  }) {
     const requests: ManifestRequest[] = [];
     const tarballRequests: string[] = [];
     const server = Bun.serve({
@@ -14928,6 +14937,7 @@ describe("manifest conditional requests", () => {
         const headers: Record<string, string> = {};
         if (served.cacheControl !== undefined) headers["Cache-Control"] = served.cacheControl;
         if (notModified) {
+          served.beforeNotModified?.();
           entry.status = 304;
           return new Response(null, { status: 304, headers });
         }
@@ -15117,6 +15127,40 @@ describe("manifest conditional requests", () => {
       await install("1.0.0");
       await install("1.0.0");
       expect(requests).toHaveLength(1);
+    },
+  );
+
+  test.each([
+    ["is as it was read", "kept", () => {}],
+    ["is gone", "replaced", path => rmSync(path)],
+    ["is too short", "replaced", path => writeFileSync(path, "x")],
+    ["has another format", "replaced", path => writeFileSync(path, Buffer.alloc(statSync(path).size, "x"))],
+  ] as [string, string, (path: string) => void][])(
+    "a 304 renews the cached manifest: a file that %s is %s",
+    async (_name, outcome, change) => {
+      const served = { etag, cacheControl: "no-cache", beforeNotModified: () => change(path) };
+      const { server, requests } = startRegistry(served);
+      using _ = server;
+      await setup(server.port);
+
+      await install("1.0.0");
+      const cacheDir = join(packageDir, ".bun-cache");
+      const path = join(
+        cacheDir,
+        readdirSync(cacheDir).find(name => name.endsWith(".npm"))!,
+      );
+      // The second name keeps the inode from being reused.
+      linkSync(path, join(packageDir, "first.npm"));
+      const inode = (path: string) => statSync(path, { bigint: true }).ino;
+      const isOnOverlayfs = isLinux && statfsSync(cacheDir).type === 0x794c7630;
+
+      served.cacheControl = "max-age=300";
+      await install("1.0.0");
+      await install("1.0.0");
+      expect({
+        statuses: requests.map(request => request.status),
+        outcome: inode(path) === inode(join(packageDir, "first.npm")) ? "kept" : "replaced",
+      }).toStrictEqual({ statuses: [200, 304], outcome: isOnOverlayfs ? "replaced" : outcome });
     },
   );
 

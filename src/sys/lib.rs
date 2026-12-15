@@ -4024,6 +4024,12 @@ pub fn statfs(path: &ZStr) -> Maybe<StatFS> {
     }
 }
 
+pub fn is_on_overlayfs(path: &ZStr) -> bool {
+    const OVERLAYFS_SUPER_MAGIC: u32 = 0x794c_7630;
+    cfg!(any(target_os = "linux", target_os = "android"))
+        && statfs(path).is_ok_and(|fs| fs.f_type as u32 == OVERLAYFS_SUPER_MAGIC)
+}
+
 /// `bun.timespec` — re-exported from `bun_core` so `PosixStat.rs` can spell
 /// `crate::Timespec` (matching the `bun.timespec` namespacing).
 pub use bun_core::Timespec;

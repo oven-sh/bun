@@ -112,6 +112,14 @@ pub struct CacheDirectory {
     pub path: ZBox,
 }
 
+impl CacheDirectory {
+    /// overlayfs copies a file out of an image's layer first, and waits for the disk.
+    pub(crate) fn copies_on_open_for_writing(&self) -> bool {
+        static IS_OVERLAY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *IS_OVERLAY.get_or_init(|| bun_sys::is_on_overlayfs(&self.path))
+    }
+}
+
 static CACHE_DIRECTORY: std::sync::OnceLock<CacheDirectory> = std::sync::OnceLock::new();
 
 #[inline]

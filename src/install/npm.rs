@@ -809,7 +809,12 @@ pub mod registry {
             format,
         ) {
             if let Some(temp_dir) = temp_dir {
-                package_manifest::Serializer::save_async(&package, registry, temp_dir);
+                package_manifest::Serializer::save_async(
+                    &package,
+                    registry,
+                    temp_dir,
+                    package_manifest::Changed::Everything,
+                );
             }
 
             return Ok(PackageVersionResponse::Fresh(package));
@@ -1115,6 +1120,13 @@ pub mod package_manifest {
 
     pub struct Serializer;
 
+    /// What differs from the file in the cache.
+    #[derive(Clone, Copy)]
+    pub(crate) enum Changed {
+        Everything,
+        Expiry,
+    }
+
     /// The `save_async` tasks that have not finished.
     static SAVES: bun_threading::WaitGroup = bun_threading::WaitGroup::init();
 
@@ -1184,11 +1196,12 @@ pub mod package_manifest {
                 .ok_or(crate::Error::BufferTooSmall)
         }
 
-        pub(crate) fn write<W: bun_io::Write>(
+        /// Everything up to the end of `pkg`. Returns its length.
+        fn write_head<W: bun_io::Write>(
             this: &PackageManifest,
             registry: registry::ManifestCacheKey,
             writer: &mut W,
-        ) -> Result<(), Error> {
+        ) -> Result<u64, Error> {
             let mut pos: u64 = 0;
             writer.write_all(Self::HEADER_BYTES.as_bytes())?;
             pos += Self::HEADER_BYTES.len() as u64;
@@ -1207,6 +1220,15 @@ pub mod package_manifest {
                 writer.write_all(bytes)?;
                 pos += bytes.len() as u64;
             }
+            Ok(pos)
+        }
+
+        pub(crate) fn write<W: bun_io::Write>(
+            this: &PackageManifest,
+            registry: registry::ManifestCacheKey,
+            writer: &mut W,
+        ) -> Result<(), Error> {
+            let mut pos = Self::write_head(this, registry, writer)?;
             Self::write_array(writer, &this.string_buf, &mut pos)?;
             Self::write_array(writer, &this.versions, &mut pos)?;
             Self::write_array(writer, &this.external_strings, &mut pos)?;
@@ -1373,6 +1395,7 @@ pub mod package_manifest {
             this: &PackageManifest,
             registry: registry::ManifestCacheKey,
             temp_dir: &'static TemporaryDirectory,
+            changed: Changed,
         ) {
             use bun_threading::thread_pool::{Batch as PoolBatch, Task as PoolTask};
             use bun_threading::wait_group::{Pending, WaitGroup};
@@ -1382,6 +1405,7 @@ pub mod package_manifest {
                 manifest: PackageManifest,
                 registry: registry::ManifestCacheKey,
                 temp_dir: &'static TemporaryDirectory,
+                changed: Changed,
 
                 task: PoolTask,
                 _pending: Pending<&'static WaitGroup>,
@@ -1393,7 +1417,8 @@ pub mod package_manifest {
                 fn run(self: Box<Self>) {
                     let _tracer = bun_core::perf::trace("PackageManifest.Serializer.save");
 
-                    if let Err(err) = Serializer::save(&self.manifest, self.registry, self.temp_dir)
+                    if let Err(err) =
+                        Serializer::save(&self.manifest, self.registry, self.temp_dir, self.changed)
                     {
                         if PackageManager::verbose_install() {
                             bun_core::warn!(
@@ -1411,6 +1436,7 @@ pub mod package_manifest {
                 manifest: this.clone(),
                 registry,
                 temp_dir,
+                changed,
                 task: PoolTask::default(),
                 _pending: Pending::new(&SAVES),
             }));
@@ -1427,15 +1453,48 @@ pub mod package_manifest {
             name
         }
 
+        /// Returns false if the file is gone, is read-only, or no longer starts like `this`.
+        fn write_expiry(
+            this: &PackageManifest,
+            registry: registry::ManifestCacheKey,
+            cache_dir: Fd,
+            path: &bun_core::ZStr,
+        ) -> bool {
+            let mut head = Vec::new();
+            let (Ok(_), Ok(file)) = (
+                Self::write_head(this, registry, &mut head),
+                File::openat(cache_dir, path, bun_sys::O::RDWR, 0),
+            ) else {
+                return false;
+            };
+            let start = head.len() - size_of::<NpmPackage>()
+                + core::mem::offset_of!(NpmPackage, public_max_age);
+            let end = start + size_of_val(&this.pkg.public_max_age);
+
+            let mut saved = vec![0; head.len()];
+            file.pread_all(&mut saved, 0)
+                .is_ok_and(|read| read == head.len())
+                && saved[..start] == head[..start]
+                && saved[end..] == head[end..]
+                && file.pwrite_all(&head[start..end], start as i64).is_ok()
+        }
+
         pub(crate) fn save(
             this: &PackageManifest,
             registry: registry::ManifestCacheKey,
             temp_dir: &TemporaryDirectory,
+            changed: Changed,
         ) -> Result<(), Error> {
             let file_id = Wyhash11::hash(0, this.name());
+            let out_path = Self::manifest_file_name(file_id, registry.url_hash);
+            if let Changed::Expiry = changed
+                && !temp_dir.cache.copies_on_open_for_writing()
+                && Self::write_expiry(this, registry, temp_dir.cache.handle.fd(), &out_path)
+            {
+                return Ok(());
+            }
             let mut tmp_path_buf = [0u8; 64];
             let tmp_path = FileSystem::tmpname(b"npm", &mut tmp_path_buf, bun_core::fast_random())?;
-            let out_path = Self::manifest_file_name(file_id, registry.url_hash);
             Self::write_file(this, registry, tmp_path, temp_dir, &out_path)
         }
 

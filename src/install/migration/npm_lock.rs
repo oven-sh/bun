@@ -256,7 +256,7 @@ pub(super) fn migrate_packages(
             false, // update_os_cpu
             true,  // fill_integrity
             Some(&unverified),
-        )?;
+        );
         if let Some(&refused) = unverified_packages(&manager.lockfile, &unverifiable, &ids).first()
         {
             let entry = unverifiable.iter().find(|&&j| ids[j as usize] == refused);
@@ -330,13 +330,13 @@ impl<'a> Migrator<'a> {
 
             if pkg.get(b"link").is_some() {
                 self.link_entries.set(j);
-                self.index.put(key, j as u32)?;
+                self.index.put(key, j as u32);
                 continue;
             }
             if pkg_flag_is_true(pkg, b"extraneous") {
                 continue;
             }
-            self.index.put(key, j as u32)?;
+            self.index.put(key, j as u32);
         }
 
         if self.link_entries.is_set(0) || self.index.get(&b""[..]).copied() != Some(0) {
@@ -380,7 +380,7 @@ impl<'a> Migrator<'a> {
             package_name_from_path(key)
         };
         let name_hash = string_hash(name);
-        let name_string = self.this.string_buf().append_with_hash(name, name_hash)?;
+        let name_string = self.this.string_buf().append_with_hash(name, name_hash);
 
         if !self.options.log_level.is_silent()
             && matches!(pkg.get(b"patched"), Some(p) if !matches!(p, E::JsonValue::Boolean(false)))
@@ -502,7 +502,7 @@ impl<'a> Migrator<'a> {
             bin: bin_value,
             scripts: Default::default(),
         })?;
-        self.this.get_or_put_id(id, name_hash)?;
+        self.this.get_or_put_id(id, name_hash);
         self.queue.push((j, id));
         // `build_or_get` must keep handing other dependents the entry-key build.
         match folder_in_dependent {
@@ -534,13 +534,13 @@ impl<'a> Migrator<'a> {
                     return Ok(Bin {
                         tag: bin::Tag::File,
                         _padding_tag: [0; 3],
-                        value: bin::Value::init_file(sb.append(script_value)?),
+                        value: bin::Value::init_file(sb.append(script_value)),
                     });
                 }
                 Ok(Bin {
                     tag: bin::Tag::NamedFile,
                     _padding_tag: [0; 3],
-                    value: bin::Value::init_named_file([sb.append(key)?, sb.append(script_value)?]),
+                    value: bin::Value::init_named_file([sb.append(key), sb.append(script_value)]),
                 })
             }
             _ => {
@@ -550,8 +550,8 @@ impl<'a> Migrator<'a> {
                 for bin_entry in bin_props {
                     let key = bin_entry.key.slice();
                     let script_value = bin_entry.value.as_str().ok_or(Error::InvalidNPMLockfile)?;
-                    let ek = sb.append_external(key)?;
-                    let ev = sb.append_external(script_value)?;
+                    let ek = sb.append_external(key);
+                    let ev = sb.append_external(script_value);
                     this.buffers.extern_strings.push(ek);
                     this.buffers.extern_strings.push(ev);
                 }
@@ -582,7 +582,7 @@ impl<'a> Migrator<'a> {
             return Ok(Resolution::init(ResTagged::Root));
         }
         if is_workspace {
-            let path = self.this.string_buf().append(key)?;
+            let path = self.this.string_buf().append(key);
             return Ok(Resolution::init(ResTagged::Workspace(path)));
         }
 
@@ -597,7 +597,7 @@ impl<'a> Migrator<'a> {
             }
 
             if let Some(local) = r.strip_prefix(b"file:") {
-                let path = self.this.string_buf().append(local)?;
+                let path = self.this.string_buf().append(local);
                 return Ok(Resolution::init(ResTagged::LocalTarball(path)));
             }
 
@@ -610,41 +610,34 @@ impl<'a> Migrator<'a> {
                 }
             };
             let Some(version) = version else {
-                let url = self.this.string_buf().append(r)?;
+                let url = self.this.string_buf().append(r);
                 return Ok(Resolution::init(ResTagged::RemoteTarball(url)));
             };
-            return Self::npm_resolution(self.this, r, version);
+            return Ok(Self::npm_resolution(self.this, r, version));
         }
 
         if !via_link && strings::index_of(key, b"node_modules/").is_some() && !name.is_empty() {
             if let Some(version) = pkg.get(b"version").and_then(|v| v.as_str()) {
                 self.synthesize_registry_url(name, version)?;
-                return Self::npm_resolution(self.this, &self.url, version);
+                return Ok(Self::npm_resolution(self.this, &self.url, version));
             }
         }
 
         let path = self
             .this
             .string_buf()
-            .append(path_in_dependent.unwrap_or(key))?;
+            .append(path_in_dependent.unwrap_or(key));
         Ok(Resolution::init(ResTagged::Folder(path)))
     }
 
-    fn npm_resolution(
-        this: &mut Lockfile,
-        url: &[u8],
-        version: &[u8],
-    ) -> Result<Resolution, Error> {
+    fn npm_resolution(this: &mut Lockfile, url: &[u8], version: &[u8]) -> Resolution {
         let mut sb = this.string_buf();
-        let version_string = sb.append(version)?;
-        let url = sb.append(url)?;
+        let version_string = sb.append(version);
+        let url = sb.append(url);
         let version = Semver::Version::parse(version_string.sliced(sb.bytes.as_slice()))
             .version
             .min();
-        Ok(Resolution::init(ResTagged::Npm(VersionedURLType {
-            url,
-            version,
-        })))
+        Resolution::init(ResTagged::Npm(VersionedURLType { url, version }))
     }
 
     fn synthesize_registry_url(&mut self, name: &[u8], version: &[u8]) -> Result<(), Error> {
@@ -699,7 +692,7 @@ impl<'a> Migrator<'a> {
         let github_repo: Option<Repository> = if use_github {
             let this = &mut *self.this;
             let mut sb = this.string_buf();
-            let appended = sb.append(r)?;
+            let appended = sb.append(r);
             let sliced = appended.sliced(sb.bytes.as_slice());
             dependency::parse_with_tag(
                 name_string,
@@ -787,8 +780,8 @@ impl<'a> Migrator<'a> {
                 let version = {
                     let this = &mut *self.this;
                     let mut sb = this.string_buf();
-                    let dep_name = sb.append_with_hash(name, name_hash)?;
-                    let dep_version = sb.append(spec)?;
+                    let dep_name = sb.append_with_hash(name, name_hash);
+                    let dep_version = sb.append(spec);
                     let sliced = dep_version.sliced(sb.bytes.as_slice());
                     Dependency::parse(dep_name, Some(name_hash), sliced.slice, &sliced, None, None)
                         .map(|version| (dep_name, version))
@@ -962,8 +955,8 @@ impl<'a> Migrator<'a> {
             let wid = self.build_or_get(t, false, DepTag::Workspace)?;
             let name_hash = string_hash(&ws.name);
             let mut sb = self.this.string_buf();
-            let wksp_name = sb.append(&ws.name)?;
-            let wksp_path = sb.append(path)?;
+            let wksp_name = sb.append(&ws.name);
+            let wksp_path = sb.append(path);
             self.this.buffers.dependencies.push(Dependency {
                 name: wksp_name,
                 name_hash,

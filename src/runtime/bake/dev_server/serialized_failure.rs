@@ -139,7 +139,7 @@ impl SerializedFailure {
         // for .client and .server, these are meant to be relative file paths
         owner_display_name: &[u8],
         messages: &[bun_ast::Msg],
-    ) -> Result<SerializedFailure, bun_alloc::AllocError> {
+    ) -> SerializedFailure {
         debug_assert!(!messages.is_empty());
 
         // Avoid small re-allocations without requesting so much from the heap
@@ -155,9 +155,9 @@ impl SerializedFailure {
         }
 
         // The buffer is always heap-backed, so just take ownership.
-        Ok(SerializedFailure {
+        SerializedFailure {
             data: payload.into_boxed_slice(),
-        })
+        }
     }
 }
 

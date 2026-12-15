@@ -313,7 +313,7 @@ impl TransitiveUpdate {
             edges
         };
         let (pins, moved) = plan_edges(manager, &edges, direct)?;
-        register_moved(manager, &moved)?;
+        register_moved(manager, &moved);
         Ok(TransitiveUpdate { pins })
     }
 
@@ -425,7 +425,7 @@ pub(crate) fn refresh_children_of(
         edges
     };
     let (pins, moved) = plan_edges(manager, &edges, &DirectDependencies::default())?;
-    register_moved(manager, &moved)?;
+    register_moved(manager, &moved);
     let update = TransitiveUpdate { pins };
     update.enqueue(manager)?;
     Ok(update
@@ -466,7 +466,8 @@ pub(crate) fn enqueue_peer_rows(
     let mut from: Vec<PackageID> = moved.iter().map(|&(_, from)| from).collect();
     index_sort::sort_indices_unstable(&mut from, &mut |a, b| a.cmp(&b));
     from.dedup();
-    register_moved(manager, &from)
+    register_moved(manager, &from);
+    Ok(())
 }
 
 /// Pending log lines go to stderr; `--silent` drops everything but errors. An error among them fails the install here, because the reset below hides it from `install_with_manager`.
@@ -545,12 +546,9 @@ struct Row {
 }
 
 /// Registers each npm package of `moved` (pre-clean ids) like a `bun update <name>` request so the install summary prints its update row; a name with several moving instances keeps its lowest original.
-pub(crate) fn register_moved(
-    manager: &mut PackageManager,
-    moved: &[PackageID],
-) -> crate::Result<()> {
+pub(crate) fn register_moved(manager: &mut PackageManager, moved: &[PackageID]) {
     if moved.is_empty() {
-        return Ok(());
+        return;
     }
     let lockfile: &Lockfile = &manager.lockfile;
     let updating = &mut manager.updating_packages;
@@ -578,7 +576,6 @@ pub(crate) fn register_moved(
             .insert(PackageUpdateInfo::default())
             .set_original_version(current, buf);
     }
-    Ok(())
 }
 
 fn text(value: impl core::fmt::Display) -> Box<[u8]> {
@@ -1322,7 +1319,7 @@ fn plan_edges(
         let pre = manager
             .lockfile
             .string_buf()
-            .append_external_with_hash(&pre, hash)?;
+            .append_external_with_hash(&pre, hash);
         for pin in &mut pins[range] {
             if let Some(to) = pin.to.as_mut() {
                 to.tag.pre = pre;

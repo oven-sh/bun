@@ -19,7 +19,7 @@ use bun_url::URL;
 use crate::cli::pm_pkg_command::PmPkgCommand;
 
 fn string_of<'b>(object: &ast::Expr, bump: &'b Bump, key: &[u8]) -> Option<&'b [u8]> {
-    object.get_string_cloned(bump, key).ok().flatten()
+    object.get_string_cloned(bump, key)
 }
 
 /// A `--json` failure is one flat object on stdout.
@@ -126,7 +126,7 @@ pub(crate) fn view(
     }
     let headers = http::HeaderBuilder::from_pairs(&pairs)?;
 
-    let mut response_buf = MutableString::init(2048)?;
+    let mut response_buf = MutableString::init(2048);
     let header_buf: &[u8] = headers.content.written_slice();
     let href = url.href;
     let req = manager.registry_request(http::Method::GET, url, headers.entries, header_buf, b"");
@@ -167,14 +167,10 @@ pub(crate) fn view(
         0,   // public_max_age (not needed for view)
         ManifestFormat::Extended,
     ) {
-        Ok(Some(m)) => m,
-        Ok(None) => {
+        Some(m) => m,
+        None => {
             Output::err_generic("failed to parse package manifest", ());
             Global::crash();
-        }
-        Err(err) => {
-            Output::err(err, "failed to parse package manifest", ());
-            Global::exit(1);
         }
     };
 
@@ -315,20 +311,19 @@ pub(crate) fn view(
             },
             bun_ast::Loc { start: -1 },
         );
-        manifest.set(&bump, b"versions", versions_array)?;
+        manifest.set(&bump, b"versions", versions_array);
     }
 
     // Like `npm view`, add the package-level fields (`dist-tags`, `time`). The readme is only added
     // on request.
-    json.try_for_each_property(|key, _, value| {
+    json.for_each_property(|key, _, value| {
         if key != b"versions"
             && (key != b"readme" || !fields.is_empty())
             && manifest.get(key).is_none()
         {
-            manifest.set(&bump, key, value)?;
+            manifest.set(&bump, key, value);
         }
-        Ok::<(), bun_alloc::AllocError>(())
-    })?;
+    });
 
     if let Some(&first) = fields.first() {
         let mut found: StringArrayHashMap<ast::Expr> = StringArrayHashMap::new();
@@ -393,7 +388,7 @@ pub(crate) fn view(
             (labels, values) if json_output => {
                 let mut object = ast::Expr::init(ast::E::Object::default(), bun_ast::Loc::EMPTY);
                 for (label, value) in labels.iter().zip(values) {
-                    object.set(&bump, label, *value)?;
+                    object.set(&bump, label, *value);
                 }
                 Output::print(format_args!(
                     "{}\n",
@@ -462,16 +457,16 @@ pub(crate) fn view(
     }
 
     if let Some(mut iter) = manifest.get_array(b"keywords") {
-        let mut keywords = MutableString::init(64)?;
+        let mut keywords = MutableString::init(64);
         let mut first = true;
         while let Some(kw_expr) = iter.next() {
             if let Some(kw) = kw_expr.as_string(&bump) {
                 if !first {
-                    keywords.append_slice(b", ")?;
+                    keywords.append_slice(b", ");
                 } else {
                     first = false;
                 }
-                keywords.append_slice(kw)?;
+                keywords.append_slice(kw);
             }
         }
         if !keywords.list.is_empty() {

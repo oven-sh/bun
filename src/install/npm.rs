@@ -99,7 +99,7 @@ pub fn whoami(manager: &mut PackageManager) -> Result<Vec<u8>, WhoamiError> {
     )
     .into_bytes();
 
-    let mut response_buf = MutableString::init(1024)?;
+    let mut response_buf = MutableString::init(1024);
     let url = URL::parse(&print_buf);
     let href = url.href;
     let header_buf: &[u8] = headers.content.written_slice();
@@ -807,7 +807,7 @@ pub mod registry {
             new_etag,
             manifest_expiry(response),
             format,
-        )? {
+        ) {
             if let Some(temp_dir) = temp_dir {
                 package_manifest::Serializer::save_async(&package, registry, temp_dir);
             }
@@ -864,7 +864,7 @@ pub use bun_install_types::resolver_hooks::{
 
 /// Lives here (not in `bun_install_types`) because `bun_ast::Expr` is not
 /// reachable from that crate.
-pub(crate) fn negatable_from_json<T: NegatableEnum>(expr: &JSON::Expr) -> Result<T, AllocError> {
+pub(crate) fn negatable_from_json<T: NegatableEnum>(expr: &JSON::Expr) -> T {
     let mut this = T::NONE.negatable();
     if let JSON::ExprData::EArray(a) = &expr.data {
         for item in a.items.slice() {
@@ -878,7 +878,7 @@ pub(crate) fn negatable_from_json<T: NegatableEnum>(expr: &JSON::Expr) -> Result
         this.apply(str);
     }
 
-    Ok(this.combine())
+    this.combine()
 }
 
 pub(crate) fn negatable_from_json_value<T: NegatableEnum>(value: &JSON::E::JsonValue) -> T {
@@ -1740,7 +1740,7 @@ impl PackageManifest {
                 } else {
                     spec
                 };
-                let query = Semver::query::parse(range, SlicedString::init(range, range))?;
+                let query = Semver::query::parse(range, SlicedString::init(range, range));
                 // The spec only has unknown words (e.g. `npm:x@1`), which the lenient parser turned
                 // into a group that matches everything.
                 if query.is_empty() {
@@ -2298,7 +2298,7 @@ impl PackageManifest {
         etag: &[u8],
         public_max_age: u32,
         format: ManifestFormat,
-    ) -> Result<Option<PackageManifest>, Error> {
+    ) -> Option<PackageManifest> {
         let source = bun_ast::Source::init_path_string(expected_name, json_buffer);
         initialize_store();
         // `initialize_mini_store` deliberately keeps the allocator pushed
@@ -2310,7 +2310,7 @@ impl PackageManifest {
             Err(_) => {
                 // It knows a source by its address, and `json_buffer` is about to be freed.
                 log.line_column_tracker.set(None);
-                return Ok(None);
+                return None;
             }
         };
         let json = parsed.root;
@@ -2322,7 +2322,7 @@ impl PackageManifest {
                     bun_ast::Loc::EMPTY,
                     format_args!("npm error: {}", bun_fmt::escape_control_chars(err)),
                 );
-                return Ok(None);
+                return None;
             }
         }
 
@@ -2344,9 +2344,7 @@ impl PackageManifest {
 
         if PackageManager::verbose_install() {
             if let Some(name_q) = json.as_property(b"name") {
-                let Some(received_name) = name_q.expr.as_utf8_string_literal() else {
-                    return Ok(None);
-                };
+                let received_name = name_q.expr.as_utf8_string_literal()?;
                 // If this manifest is coming from the default registry, make sure it's the expected one. If it's not
                 // from the default registry we don't check because the registry might have a different name in the manifest.
                 // https://github.com/oven-sh/bun/issues/4925
@@ -2365,9 +2363,7 @@ impl PackageManifest {
         string_builder.count(expected_name);
 
         if let Some(name_q) = json.as_property(b"modified") {
-            let Some(field) = name_q.expr.as_utf8_string_literal() else {
-                return Ok(None);
-            };
+            let field = name_q.expr.as_utf8_string_literal()?;
             string_builder.count(field);
         }
 
@@ -2604,7 +2600,7 @@ impl PackageManifest {
         string_builder.cap += (string_builder.cap % 64) + 64;
         string_builder.cap *= 2;
 
-        string_builder.allocate()?;
+        string_builder.allocate();
 
         // `Builder::allocate` produces a zeroed `Box<[u8]>` for determinism.
         //
@@ -2657,7 +2653,7 @@ impl PackageManifest {
                 .unwrap_or(&[]);
             let mut time_index: HashMap<u64, u32, IdentityContext<u64>> = HashMap::default();
             if !time_props.is_empty() {
-                time_index.ensure_total_capacity(time_props.len())?;
+                time_index.ensure_total_capacity(time_props.len());
                 for (i, p) in time_props.iter().enumerate() {
                     time_index
                         .entry(Wyhash11::hash(0, p.key.slice()))
@@ -3222,9 +3218,7 @@ impl PackageManifest {
         }
 
         if let Some(name_q) = json.as_property(b"modified") {
-            let Some(field) = name_q.expr.as_utf8_string_literal() else {
-                return Ok(None);
-            };
+            let field = name_q.expr.as_utf8_string_literal()?;
             result.pkg.modified = string_builder.append::<SemverString>(field);
         }
 
@@ -3372,6 +3366,6 @@ impl PackageManifest {
             result.string_buf = v.into_boxed_slice();
         }
 
-        Ok(Some(result))
+        Some(result)
     }
 }

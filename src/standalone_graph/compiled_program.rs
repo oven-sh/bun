@@ -1019,12 +1019,12 @@ impl FoundOnDisk {
             return self.paths.contains(folder);
         }
         if !bun_sys::exists(folder) {
-            let _ = missing.put(folder, ());
+            missing.put(folder, ());
             return false;
         }
         let mut around = Some(folder);
         while let Some(folder) = around.filter(|it| !self.paths.contains(it)) {
-            let _ = self.paths.put(folder, ());
+            self.paths.put(folder, ());
             around = bun_paths::dirname(folder);
         }
         true
@@ -2185,9 +2185,9 @@ impl StandaloneModuleGraph {
             if folder.is_some_and(|it| found.find_folder(it, &mut missing))
                 && let Some(version) = FileVersion::read(&path)
             {
-                let _ = found.paths.put(&path, ());
+                found.paths.put(&path, ());
                 let path = path.into_boxed_slice();
-                let _ = found.files.put(key, FileFoundOnDisk { path, version });
+                found.files.put(key, FileFoundOnDisk { path, version });
             }
         }
         for entry_point in &program.entry_points {
@@ -2480,13 +2480,13 @@ impl StandaloneModuleGraph {
         match Self::find_listed_source(program, folder_in_graph, folder, key_in_graph) {
             ListedSource::Found(path) => {
                 let below = Box::from(&path[folder.len()..]);
-                let _ = self.sources_on_disk.lock().put(folder, Some(below));
+                self.sources_on_disk.lock().put(folder, Some(below));
                 true
             }
             ListedSource::Absent => {
                 let mut sources = self.sources_on_disk.lock();
                 if !sources.contains(folder) {
-                    let _ = sources.put(folder, None);
+                    sources.put(folder, None);
                 }
                 false
             }
@@ -2699,7 +2699,7 @@ pub(crate) mod tests {
     ) -> crate::Result<Written> {
         let mut builder = StringBuilder::default();
         builder.cap = prefix_length + capacity(input);
-        builder.allocate().unwrap();
+        builder.allocate();
         let _ = builder.append_count(&vec![0xAA; prefix_length]);
         let image = append_image(&mut builder, input, ImagePlace::InGraph)?;
         let paths = append_entry_point_paths(&mut builder, input);

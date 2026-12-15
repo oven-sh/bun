@@ -1458,10 +1458,7 @@ impl Build<'_> {
         self.options.load.runs_tests()
     }
 
-    pub(crate) fn bind_modules(
-        &mut self,
-        loaded: &LoadedBuild<'_, '_>,
-    ) -> Result<BoundBuild, Stage> {
+    pub(crate) fn bind_modules(&mut self, loaded: &LoadedBuild<'_, '_>) -> BoundBuild {
         self.clock.start(Stage::BindModules);
         let platform = self.platform;
         let mut steps = StepClock::new(Stage::BindModules);
@@ -1501,7 +1498,7 @@ impl Build<'_> {
             self.diagnostics.add_load_messages(loaded.messages);
         }
         steps.end("pages, embedded files");
-        Ok(BoundBuild {
+        BoundBuild {
             projects: PerProject {
                 application: BoundProject {
                     page_manifests,
@@ -1509,7 +1506,7 @@ impl Build<'_> {
                 },
                 runtime: runtime.with_builtin_types(builtin_types.runtime),
             },
-        })
+        }
     }
 
     fn say_why_forms_under_written_types_are_refused(

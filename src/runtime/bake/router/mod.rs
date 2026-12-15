@@ -162,14 +162,10 @@ pub(crate) enum TypeMarker {}
 pub(crate) type TypeIndex = bun_core::GenericIndex<u8, TypeMarker>;
 
 impl FrameworkRouter {
-    pub(crate) fn init_empty(
-        root: &[u8],
-        mut types: Box<[Type]>,
-    ) -> Result<FrameworkRouter, AllocError> {
+    pub(crate) fn init_empty(root: &[u8], mut types: Box<[Type]>) -> FrameworkRouter {
         debug_assert!(paths::is_absolute(root));
 
         let mut routes: Vec<Route> = Vec::with_capacity(types.len());
-        // errdefer: Vec drops on error path automatically
 
         for (type_index, ty) in types.iter_mut().enumerate() {
             ty.abs_root = paths::without_trailing_sep(&ty.abs_root).into();
@@ -187,14 +183,14 @@ impl FrameworkRouter {
                 bundle: RouteBundleIndexOptional::None,
             });
         }
-        Ok(FrameworkRouter {
+        FrameworkRouter {
             root: paths::without_trailing_sep(root).into(),
             types,
             routes,
             dynamic_routes: DynamicRouteMap::default(),
             static_routes: StaticRouteMap::default(),
             part_payloads: Vec::new(),
-        })
+        }
     }
 }
 
@@ -293,7 +289,7 @@ impl FrameworkRouter {
                     file_page: None,
                     file_layout: None,
                     bundle: RouteBundleIndexOptional::None,
-                })?;
+                });
 
                 if let Some(attach) = next {
                     self.route_ptr_mut(attach).next_sibling = Some(new_route_index);
@@ -314,7 +310,7 @@ impl FrameworkRouter {
                         file_page: None,
                         file_layout: None,
                         bundle: RouteBundleIndexOptional::None,
-                    })?;
+                    });
                     self.route_ptr_mut(new_route_index).first_child = Some(newer_route_index);
                     new_route_index = newer_route_index;
                 }
@@ -456,10 +452,10 @@ impl FrameworkRouter {
         &self.types[i.get() as usize]
     }
 
-    fn new_route(&mut self, route_data: Route) -> Result<RouteIndex, AllocError> {
+    fn new_route(&mut self, route_data: Route) -> RouteIndex {
         let i = self.routes.len();
         self.routes.push(route_data);
-        Ok(RouteIndex::init(u32::try_from(i).expect("int cast")))
+        RouteIndex::init(u32::try_from(i).expect("int cast"))
     }
 }
 
@@ -553,7 +549,7 @@ impl FrameworkRouter {
                 let mut entries_map = fs.fs.entries.lock();
                 if let Some(entries) = dir_info.get_cached_entries(&mut entries_map) {
                     for (k, &v) in entries.data.iter() {
-                        let _ = zig_order.put(Box::from(&**k), v);
+                        zig_order.put(Box::from(&**k), v);
                     }
                 }
             }

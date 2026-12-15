@@ -18,7 +18,9 @@ describe.skipIf(!!without("C compiler") || !isLinux)("compile/aot/addons-without
   });
 
   function findFolderMountedNoexec() {
-    const mounts = readFileSync("/proc/mounts", "utf8").split("\n").map(line => line.split(" "));
+    const mounts = readFileSync("/proc/mounts", "utf8")
+      .split("\n")
+      .map(line => line.split(" "));
     for (const [, path, type, options] of mounts) {
       if (type !== "tmpfs" || !options.split(",").includes("noexec")) continue;
       try {
@@ -28,7 +30,9 @@ describe.skipIf(!!without("C compiler") || !isLinux)("compile/aot/addons-without
   }
 
   beforeAll(async () => {
-    writeFileSync(join(folder, "main.cjs"), `const load = () => require("./addon.node").add(40, 2);
+    writeFileSync(
+      join(folder, "main.cjs"),
+      `const load = () => require("./addon.node").add(40, 2);
 try {
   console.log(load(), load());
 } catch (error) {
@@ -36,7 +40,8 @@ try {
 }
 const { Worker, isMainThread } = require("node:worker_threads");
 if (isMainThread) new Worker(__filename);
-`);
+`,
+    );
     writeFileSync(join(folder, "file"), "");
     const include = "-I" + resolve(import.meta.dir, "../../src/runtime/napi");
     const source = join(import.meta.dir, "addons-named-by-the-platform", "addon.c");
@@ -59,7 +64,10 @@ if (isMainThread) new Worker(__filename);
       slot(async () => {
         const { stdout } = await run(noexec!);
         expect(stdout).toContain("ERR_DLOPEN_FAILED");
-        expect(stdout).toContain(`to ${noexec} before it loads them, and this folder is mounted noexec. Set BUN_TMPDIR or TMPDIR`);
-      }));
+        expect(stdout).toContain(
+          `to ${noexec} before it loads them, and this folder is mounted noexec. Set BUN_TMPDIR or TMPDIR`,
+        );
+      }),
+    );
   }
 });

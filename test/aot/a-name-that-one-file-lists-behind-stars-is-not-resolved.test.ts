@@ -9,7 +9,9 @@ import { test } from "./supported";
 
 const programs: Record<string, Record<string, string>> = {
   "files of their own names": {
-    ...Object.fromEntries(Array.from({ length: 30 }, (_, i) => [`f${i}.cjs`, `exports.a${i} = globalThis.x ?? ${i};\n`])),
+    ...Object.fromEntries(
+      Array.from({ length: 30 }, (_, i) => [`f${i}.cjs`, `exports.a${i} = globalThis.x ?? ${i};\n`]),
+    ),
     "barrel.mjs": Array.from({ length: 30 }, (_, i) => `export * from "./f${i}.cjs";\n`).join(""),
   },
   "a chain of barrels": {
@@ -59,22 +61,19 @@ test.concurrent.each([
   ["files of their own names", 30],
   ["a chain of barrels", 20],
   ["names that others list too", 4],
-] as const)(
-  "%s",
-  async (name, fewest) => {
-    using dir = tempDir("aot-names-of-one-file", { ...programs[name], "main.mjs": main });
-    const cwd = String(dir);
-    const executable = join(cwd, isWindows ? "x.exe" : "x");
-    const built = await run([bunExe(), "build", "--compile", "--aot", "main.mjs", "--outfile", executable], cwd, bunEnv);
-    expect(built.exitCode).toBe(0);
-    const counts = join(cwd, "counts");
-    const { stdout, exitCode } = await run([executable], cwd, { ...bunEnv, [runtimeEnvironment.countsPath]: counts });
-    const plain = await run([bunExe(), "main.mjs"], cwd, bunEnv);
-    expect(stdout).toBe(plain.stdout);
-    expect(exitCode).toBe(0);
-    const line = readFileSync(counts, "utf8")
-      .split("\n")
-      .find(line => line.endsWith("\tcounter:NamesOfOneFileBehindStars"))!;
-    expect(Number(line.split("\t")[0])).toBeGreaterThanOrEqual(fewest);
-  },
-);
+] as const)("%s", async (name, fewest) => {
+  using dir = tempDir("aot-names-of-one-file", { ...programs[name], "main.mjs": main });
+  const cwd = String(dir);
+  const executable = join(cwd, isWindows ? "x.exe" : "x");
+  const built = await run([bunExe(), "build", "--compile", "--aot", "main.mjs", "--outfile", executable], cwd, bunEnv);
+  expect(built.exitCode).toBe(0);
+  const counts = join(cwd, "counts");
+  const { stdout, exitCode } = await run([executable], cwd, { ...bunEnv, [runtimeEnvironment.countsPath]: counts });
+  const plain = await run([bunExe(), "main.mjs"], cwd, bunEnv);
+  expect(stdout).toBe(plain.stdout);
+  expect(exitCode).toBe(0);
+  const line = readFileSync(counts, "utf8")
+    .split("\n")
+    .find(line => line.endsWith("\tcounter:NamesOfOneFileBehindStars"))!;
+  expect(Number(line.split("\t")[0])).toBeGreaterThanOrEqual(fewest);
+});

@@ -46,21 +46,26 @@ for (const [name, rest] of kept) {
   });
 }
 
-test.concurrent("an error that is thrown where it was not made is printed with the frames of that throw too", async () => {
-  const main = `const kept = (function maker() { return new Error("made here"); })();
+test.concurrent(
+  "an error that is thrown where it was not made is printed with the frames of that throw too",
+  async () => {
+    const main = `const kept = (function maker() { return new Error("made here"); })();
 function thrower() {
   throw kept;
 }
 setTimeout(function later() {
   thrower();
 }, 1);`;
-  using dir = tempDir("uncaught-trace-of-throw", { "main.mjs": main });
-  await using proc = Bun.spawn({ cmd: [bunExe(), "main.mjs"], cwd: String(dir), env: bunEnv, stderr: "pipe" });
-  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
-  const printed = stderr.replaceAll("\\", "/").replace(/\(?\S*\/main\.mjs:(\d+):\d+\)?/g, "main.mjs:$1");
-  expect(printed).toMatch(/at maker main\.mjs:1\n(?: +at main\.mjs:1\n)? +thrown from:\n +at thrower main\.mjs:3\n +at later main\.mjs:6\n/);
-  expect(exitCode).toBe(1);
-});
+    using dir = tempDir("uncaught-trace-of-throw", { "main.mjs": main });
+    await using proc = Bun.spawn({ cmd: [bunExe(), "main.mjs"], cwd: String(dir), env: bunEnv, stderr: "pipe" });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    const printed = stderr.replaceAll("\\", "/").replace(/\(?\S*\/main\.mjs:(\d+):\d+\)?/g, "main.mjs:$1");
+    expect(printed).toMatch(
+      /at maker main\.mjs:1\n(?: +at main\.mjs:1\n)? +thrown from:\n +at thrower main\.mjs:3\n +at later main\.mjs:6\n/,
+    );
+    expect(exitCode).toBe(1);
+  },
+);
 
 for (const reads of [false, true]) {
   test.concurrent(`an error made by the code of a module${reads ? " whose stack was read" : ""}`, async () => {
@@ -144,7 +149,10 @@ const listeners: [string, string][] = [
   ["once data", `process.stdin.once("data", listener);`],
   ["readable", `process.stdin.on("readable", listener);`],
   ["end", `process.stdin.resume(); process.stdin.on("end", listener);`],
-  ["keypress", `import rl from "node:readline"; rl.emitKeypressEvents(process.stdin); process.stdin.on("keypress", listener);`],
+  [
+    "keypress",
+    `import rl from "node:readline"; rl.emitKeypressEvents(process.stdin); process.stdin.on("keypress", listener);`,
+  ],
   ["line", `import rl from "node:readline"; rl.createInterface({ input: process.stdin }).on("line", listener);`],
 ];
 for (const [name, rest] of listeners) {

@@ -16,15 +16,18 @@ test("page", () => expect(typeof page).toBe("object"));
 `,
 };
 
-test.concurrent.each(Object.entries(imports))("%s of a page under another name fails its test file alone", async (_, text) => {
-  using dir = tempDir("page-under-another-name", {
-    "page": "<p>hello</p>",
-    "page.test.ts": text,
-    "beside.test.ts": `import { expect, test } from "bun:test";\ntest("beside", () => expect(1).toBe(1));\n`,
-  });
-  const { stderr, exitCode } = await run([bunExe(), "test", "--aot"], String(dir));
-  expect(stderr).toContain("(pass) beside");
-  expect(stderr).toContain("imports an HTML page only from a file that is named as one");
-  expect(stderr).not.toContain("(pass) page");
-  expect(exitCode).toBe(1);
-});
+test.concurrent.each(Object.entries(imports))(
+  "%s of a page under another name fails its test file alone",
+  async (_, text) => {
+    using dir = tempDir("page-under-another-name", {
+      "page": "<p>hello</p>",
+      "page.test.ts": text,
+      "beside.test.ts": `import { expect, test } from "bun:test";\ntest("beside", () => expect(1).toBe(1));\n`,
+    });
+    const { stderr, exitCode } = await run([bunExe(), "test", "--aot"], String(dir));
+    expect(stderr).toContain("(pass) beside");
+    expect(stderr).toContain("imports an HTML page only from a file that is named as one");
+    expect(stderr).not.toContain("(pass) page");
+    expect(exitCode).toBe(1);
+  },
+);

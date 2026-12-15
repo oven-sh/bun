@@ -21,7 +21,12 @@ const cases: Record<string, { files: Record<string, string>; builds?: false }> =
   "a file that fits the path": { files: { "main.js": start(anyJob), ...jobs } },
   "a URL": { files: { "main.js": start("new URL(`./jobs/${name}.js`, import.meta.url)"), ...jobs } },
   "a file that one of them imports": {
-    files: { "main.js": start(anyJob), "jobs/job.js": job, "jobs/broken.js": `import "../lib.js";\n`, "lib.js": broken },
+    files: {
+      "main.js": start(anyJob),
+      "jobs/job.js": job,
+      "jobs/broken.js": `import "../lib.js";\n`,
+      "lib.js": broken,
+    },
   },
   "the file is also written in full": {
     files: { "main.js": start(anyJob, `if (!process.argv) new Worker("./jobs/broken.js");\n`), ...jobs },

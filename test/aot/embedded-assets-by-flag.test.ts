@@ -54,9 +54,11 @@ other 1500000000 true true one.txt
   }, 120_000);
 
   // As of a Dockerfile that builds in /app and copies the executable to /app.
-  test.skipIf(isWindows)("the executable may lie at the path of the folder that it was built in", async () => {
-    using dir = tempDir("aot-executable-in-place-of-its-folder", {
-      "app/main.cjs": `const fs = require("node:fs");
+  test.skipIf(isWindows)(
+    "the executable may lie at the path of the folder that it was built in",
+    async () => {
+      using dir = tempDir("aot-executable-in-place-of-its-folder", {
+        "app/main.cjs": `const fs = require("node:fs");
 const { join } = require("node:path");
 const { pipeline } = require("node:stream/promises");
 const copy = join(process.argv[2], "copy.txt");
@@ -98,29 +100,37 @@ const ways = {
   }
 })();
 `,
-      "app/note.txt": "a note",
-      "app/views/page.html": "<p>",
-    });
-    const folder = join(String(dir), "app");
-    const executable = join(String(dir), "executable");
-    const flags = ["--compile", "--aot", "--asset", "note.txt", "--asset", "views", "--outfile", executable];
-    const spawn = async (cmd: string[], cwd: string) => {
-      await using proc = Bun.spawn({ cmd, cwd, env: bunEnv, stdout: "pipe", stderr: "pipe" });
-      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-      return { stdout, stderr, exitCode };
-    };
-    const built = await spawn([bunExe(), "build", ...flags, "./main.cjs"], folder);
-    expect(built.exitCode, built.stderr).toBe(0);
-    renameSync(folder, join(String(dir), "away"));
-    const gone = await spawn([executable, String(dir)], String(dir));
-    copyFileSync(executable, folder);
-    const replaced = await spawn([folder, String(dir)], String(dir));
-    for (const line of ["note.txt openSync 6", "note.txt createReadStream a note", "views/page.html copyFile <p>", "none.txt readFileSync ENOENT", "note.txt readdirSync ENOTDIR"]) {
-      expect(gone.stdout).toContain(line + "\n");
-    }
-    expect(replaced).toEqual(gone);
-    expect(replaced.exitCode).toBe(0);
-  }, 120_000);
+        "app/note.txt": "a note",
+        "app/views/page.html": "<p>",
+      });
+      const folder = join(String(dir), "app");
+      const executable = join(String(dir), "executable");
+      const flags = ["--compile", "--aot", "--asset", "note.txt", "--asset", "views", "--outfile", executable];
+      const spawn = async (cmd: string[], cwd: string) => {
+        await using proc = Bun.spawn({ cmd, cwd, env: bunEnv, stdout: "pipe", stderr: "pipe" });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        return { stdout, stderr, exitCode };
+      };
+      const built = await spawn([bunExe(), "build", ...flags, "./main.cjs"], folder);
+      expect(built.exitCode, built.stderr).toBe(0);
+      renameSync(folder, join(String(dir), "away"));
+      const gone = await spawn([executable, String(dir)], String(dir));
+      copyFileSync(executable, folder);
+      const replaced = await spawn([folder, String(dir)], String(dir));
+      for (const line of [
+        "note.txt openSync 6",
+        "note.txt createReadStream a note",
+        "views/page.html copyFile <p>",
+        "none.txt readFileSync ENOENT",
+        "note.txt readdirSync ENOTDIR",
+      ]) {
+        expect(gone.stdout).toContain(line + "\n");
+      }
+      expect(replaced).toEqual(gone);
+      expect(replaced.exitCode).toBe(0);
+    },
+    120_000,
+  );
 
   test("an asset in a folder of a folder keeps its path", async () => {
     using dir = tempDir("aot-asset-in-a-folder-of-a-folder", {

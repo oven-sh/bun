@@ -85,7 +85,10 @@ test.concurrent("a require() looks at as many files in a larger program", async 
   expect(large).toBeLessThanOrEqual(1.5 * small);
 });
 
-test.concurrent("files that require modules, throw and take one another out of the cache while their program loads", async () => {
-  const { stdout, exitCode, plain } = await compiled(again);
-  expect({ stdout, exitCode }).toEqual({ stdout: plain, exitCode: 0 });
-});
+test.concurrent(
+  "files that require modules, throw and take one another out of the cache while their program loads",
+  async () => {
+    const { stdout, exitCode, plain } = await compiled(again);
+    expect({ stdout, exitCode }).toEqual({ stdout: plain, exitCode: 0 });
+  },
+);

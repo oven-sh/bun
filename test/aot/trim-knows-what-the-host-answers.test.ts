@@ -18,18 +18,50 @@ test.concurrent.each([
   ["structuredClone()", `console.log(typeof structuredClone(process.argv));`, [anyClass, printer]],
   ["node:os", `import { cpus, hostname } from "node:os";\nconsole.log(cpus().length, hostname());`, [anyClass]],
   ["util.inspect()", `import { inspect } from "node:util";\nconsole.log(inspect({ a: 1 }));`, [anyClass]],
-  ["util.parseArgs()", `import { parseArgs } from "node:util";\nconsole.log(typeof parseArgs({ args: [] }));`, [anyClass]],
+  [
+    "util.parseArgs()",
+    `import { parseArgs } from "node:util";\nconsole.log(typeof parseArgs({ args: [] }));`,
+    [anyClass],
+  ],
   ["node:fs", `import { readFileSync } from "node:fs";\nconsole.log(readFileSync("x", "utf8"));`, [anyClass, printer]],
   ["process.stdout", `process.stdout.write("x\\n");`, [anyClass, buffers]],
   ["process.stdin", `console.log(process.stdin.isTTY);`, [anyClass, buffers]],
   [`import("bun")`, `const { version } = await import("bun");\nconsole.log(typeof version);`, [anyClass, printer]],
-  [`import("node:fs")`, `const { readFileSync } = await import("node:fs");\nconsole.log(readFileSync("x", "utf8"));`, [anyClass, printer]],
-  [`import("node:fs") that is held`, `const load = async () => await import("node:fs");\nlet fs;\nconsole.log((fs ??= await load()).readFileSync("x", "utf8"));`, [anyClass, printer]],
-  [`a promise of import("node:fs") that is kept`, `let files;\nconst load = () => (files ??= import("node:fs"));\nconsole.log((await load()).readFileSync("x", "utf8"));`, [anyClass, printer]],
-  [`import("node:fs").then()`, `import("node:fs").then(fs => console.log(fs.readFileSync("x", "utf8")));`, [anyClass, printer]],
-  ["Promise.all()", `const [fs, path] = await Promise.all([import("node:fs"), import("node:path")]);\nconsole.log(fs.readFileSync(path.join("x", "y"), "utf8"));`, [anyClass, printer]],
-  ["the namespace of node:fs", `import * as fs from "node:fs";\nclass Reader { constructor(files) { this.files = files; } }\nconsole.log(new Reader(process.argv[2] ? null : fs).files.readFileSync("x", "utf8"));`, [anyClass, printer]],
-  [`import("bun") that is held`, `const bun = await import("bun");\nconsole.log(typeof bun.version);`, [anyClass, printer]],
+  [
+    `import("node:fs")`,
+    `const { readFileSync } = await import("node:fs");\nconsole.log(readFileSync("x", "utf8"));`,
+    [anyClass, printer],
+  ],
+  [
+    `import("node:fs") that is held`,
+    `const load = async () => await import("node:fs");\nlet fs;\nconsole.log((fs ??= await load()).readFileSync("x", "utf8"));`,
+    [anyClass, printer],
+  ],
+  [
+    `a promise of import("node:fs") that is kept`,
+    `let files;\nconst load = () => (files ??= import("node:fs"));\nconsole.log((await load()).readFileSync("x", "utf8"));`,
+    [anyClass, printer],
+  ],
+  [
+    `import("node:fs").then()`,
+    `import("node:fs").then(fs => console.log(fs.readFileSync("x", "utf8")));`,
+    [anyClass, printer],
+  ],
+  [
+    "Promise.all()",
+    `const [fs, path] = await Promise.all([import("node:fs"), import("node:path")]);\nconsole.log(fs.readFileSync(path.join("x", "y"), "utf8"));`,
+    [anyClass, printer],
+  ],
+  [
+    "the namespace of node:fs",
+    `import * as fs from "node:fs";\nclass Reader { constructor(files) { this.files = files; } }\nconsole.log(new Reader(process.argv[2] ? null : fs).files.readFileSync("x", "utf8"));`,
+    [anyClass, printer],
+  ],
+  [
+    `import("bun") that is held`,
+    `const bun = await import("bun");\nconsole.log(typeof bun.version);`,
+    [anyClass, printer],
+  ],
 ])("%s keeps nothing that it does not need", async (_, program, unused) => {
   using dir = tempDir("aot-what-the-host-answers", { "program.mjs": program });
   const { stderr } = await run(

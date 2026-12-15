@@ -11,13 +11,17 @@ test("arguments of a generator and an async function are the ones it was called 
 
 test("a var named arguments beside parameter expressions is a variable of its own", () => {
   expect(
-    sloppy(`function f(a = () => arguments) { var arguments = [9]; return [a().length, arguments[0]]; } return f(undefined, 1);`),
+    sloppy(
+      `function f(a = () => arguments) { var arguments = [9]; return [a().length, arguments[0]]; } return f(undefined, 1);`,
+    ),
   ).toEqual([2, 9]);
 });
 
 test("new.target in a class field or static block inside a top-level arrow function is undefined", () => {
   expect(vm.runInThisContext(`(() => new (class { field = new.target; })().field)()`)).toBeUndefined();
-  expect(vm.runInThisContext(`(() => { let v = 1; class C { static { v = new.target; } } return v; })()`)).toBeUndefined();
+  expect(
+    vm.runInThisContext(`(() => { let v = 1; class C { static { v = new.target; } } return v; })()`),
+  ).toBeUndefined();
 });
 
 test("an array pattern does not close an iterator whose result throws from its value", () => {
@@ -41,7 +45,9 @@ test("an array pattern does not close an iterator whose result throws from its v
 });
 
 test("an async function whose body is too deep to compile rejects", async () => {
-  const deep = vm.runInThisContext(`(async function (a) { let x = a${Buffer.alloc(400_000, "*a")}; await 0; return x; })`);
+  const deep = vm.runInThisContext(
+    `(async function (a) { let x = a${Buffer.alloc(400_000, "*a")}; await 0; return x; })`,
+  );
   let promise;
   expect(() => {
     promise = deep(1);

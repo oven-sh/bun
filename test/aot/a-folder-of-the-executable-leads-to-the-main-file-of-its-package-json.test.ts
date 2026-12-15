@@ -1,6 +1,6 @@
 import { expect } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
 import { renameSync } from "fs";
+import { bunEnv, bunExe, tempDir } from "harness";
 import { join } from "path";
 import { built, slot, spawned } from "./harness/commands";
 import { test } from "./harness/default-timeout";
@@ -44,12 +44,20 @@ for (const name of rest) {
       const folder = join(String(dir), "app");
       const plain = await spawned([bunExe(), "main.cjs"], folder, bunEnv);
       const entries = ["./main.cjs", "./files/both/index.js"];
-      built(await spawned([bunExe(), "build", "--compile", "--aot", ...entries, "--outfile", "../executable"], folder, bunEnv));
+      built(
+        await spawned(
+          [bunExe(), "build", "--compile", "--aot", ...entries, "--outfile", "../executable"],
+          folder,
+          bunEnv,
+        ),
+      );
       renameSync(folder, join(String(dir), "away"));
       const compiled = await spawned([join(String(dir), "executable")], String(dir), bunEnv);
       const files = { main: "main/e.cjs", nested: "nested/lib/index.js", both: "both/e.cjs", plain: "plain/index.js" };
       const ways = ["require", "_resolveFilename", "with a slash", "paths", "createRequire", "resolveSync"];
-      const lines = Object.entries(files).flatMap(([name, file]) => ways.map(way => `${name} ${way} ${join("files", file)}\n`));
+      const lines = Object.entries(files).flatMap(([name, file]) =>
+        ways.map(way => `${name} ${way} ${join("files", file)}\n`),
+      );
       expect(plain.stdout).toBe(lines.join(""));
       expect(compiled).toMatchObject({ stdout: plain.stdout, stderr: "", exitCode: 0 });
     }));

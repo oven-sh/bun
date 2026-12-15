@@ -116,7 +116,9 @@ export default b.declarations(
   // The mark on a class stands for all that lies below it.
   marked("ExposesOnlyDescribedObjects", [
     "structuredClone",
-    ...["cpus", "hostCpuCount", "hostname", "networkInterfaces", "userInfo"].map(name => `native:Bindgen:node_os.bind.ts:${name}`),
+    ...["cpus", "hostCpuCount", "hostname", "networkInterfaces", "userInfo"].map(
+      name => `native:Bindgen:node_os.bind.ts:${name}`,
+    ),
     "native:Bindgen:node_fs_binding.bind.ts:binding",
     "native:Bindgen:parse_args.bind.ts:parseArgs",
     "native:Bindgen:MIMEType.bind.ts:MIMEParams",

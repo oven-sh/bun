@@ -29,14 +29,19 @@ console.log(${callers.map(name => `${name}(["a", "bc"])`).join(", ")}, Object.ke
 
 for (const [where, maker] of Object.entries(makers)) {
   test(`a large literal ${where} is not copied into the callers of the function`, async () => {
-    using dir = tempDir("a-large-literal-is-made-in-one-place", { "ten.js": program(maker(10)), "thirty.js": program(maker(30)) });
+    using dir = tempDir("a-large-literal-is-made-in-one-place", {
+      "ten.js": program(maker(10)),
+      "thirty.js": program(maker(30)),
+    });
     const folder = String(dir);
     const build = async (name: string) => {
       const executable = join(folder, isWindows ? `${name}.exe` : name);
       const map = join(folder, `${name}.map`);
       const command = [bunExe(), "build", "--compile", "--aot", `${name}.js`, "--outfile", executable];
       built(await spawned(command, folder, { ...bunEnv, BUN_JSC_aotMapFilePath: map }));
-      const rows = readFileSync(map, "utf8").split("\n").map(line => line.split("\t"));
+      const rows = readFileSync(map, "utf8")
+        .split("\n")
+        .map(line => line.split("\t"));
       const sizeOf = (caller: string) => rows.find(row => row[0] === "F" && row[7] === caller && row[8] === "Body")![3];
       return { printed: (await spawned([executable], folder, bunEnv)).stdout, sizes: callers.map(sizeOf) };
     };

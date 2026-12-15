@@ -250,7 +250,7 @@ mod generic_registrations {
         // display
         display::Display,
         // effects
-        effects::FilterList,
+        effects::FilterList<'bump>,
         // flex
         flex::Flex,
         flex::FlexFlow,

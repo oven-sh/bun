@@ -15,7 +15,7 @@ use crate::generics::CssEql as _;
 use bun_alloc::Arena;
 
 /// A [filter](https://drafts.fxtf.org/filter-effects-1/#filter-functions) function.
-pub enum Filter {
+pub enum Filter<'bump> {
     /// A `blur()` filter.
     Blur(Length),
     /// A `brightness()` filter.
@@ -37,11 +37,11 @@ pub enum Filter {
     /// A `drop-shadow()` filter.
     DropShadow(DropShadow),
     /// A `url()` reference to an SVG filter.
-    Url(Url),
+    Url(Url<'bump>),
 }
 
-impl Filter {
-    pub(crate) fn parse(input: &mut css::Parser) -> css::Result<Filter> {
+impl<'bump> Filter<'bump> {
+    pub(crate) fn parse(input: &mut css::Parser<'_, 'bump>) -> css::Result<'bump, Self> {
         if let Ok(url) = input.try_parse(Url::parse) {
             return Ok(Filter::Url(url));
         }
@@ -50,7 +50,7 @@ impl Filter {
         let function = input.expect_function()?;
         // An omitted argument means the function's identity value.
         let one = || NumberOrPercentage::Number(1.0);
-        input.parse_nested_block(|i: &mut css::Parser| -> css::Result<Filter> {
+        input.parse_nested_block(|i| -> css::Result<Filter> {
             crate::match_ignore_ascii_case! { function, {
                 b"blur" => Ok(Filter::Blur(i.try_parse(Length::parse).ok().unwrap_or_else(Length::zero))),
                 b"brightness" => Ok(Filter::Brightness(i.try_parse(NumberOrPercentage::parse).ok().unwrap_or_else(one))),
@@ -162,7 +162,7 @@ pub struct DropShadow {
 }
 
 impl DropShadow {
-    pub(crate) fn parse(input: &mut css::Parser) -> css::Result<Self> {
+    pub(crate) fn parse<'bump>(input: &mut css::Parser<'_, 'bump>) -> css::Result<'bump, Self> {
         let mut color: Option<CssColor> = None;
         let mut lengths: Option<(Length, Length, Length)> = None;
 
@@ -260,15 +260,15 @@ impl DropShadow {
 
 /// A value for the [filter](https://drafts.fxtf.org/filter-effects-1/#FilterProperty) and
 /// [backdrop-filter](https://drafts.fxtf.org/filter-effects-2/#BackdropFilterProperty) properties.
-pub enum FilterList {
+pub enum FilterList<'bump> {
     /// The `none` keyword.
     None,
     /// A list of filter functions.
-    Filters(SmallList<Filter, 1>),
+    Filters(SmallList<Filter<'bump>, 1>),
 }
 
-impl FilterList {
-    pub(crate) fn parse(input: &mut css::Parser) -> css::Result<Self> {
+impl<'bump> FilterList<'bump> {
+    pub(crate) fn parse(input: &mut css::Parser<'_, 'bump>) -> css::Result<'bump, Self> {
         if input
             .try_parse(|p| p.expect_ident_matching(b"none"))
             .is_ok()
@@ -336,7 +336,7 @@ impl FilterList {
         &mut self,
         arena: &Arena,
         targets: &css::targets::Targets,
-    ) -> SmallList<FilterList, 2> {
+    ) -> SmallList<FilterList<'bump>, 2> {
         let mut res = SmallList::<FilterList, 2>::default();
         let FilterList::Filters(filters) = self else {
             return res;
@@ -349,7 +349,7 @@ impl FilterList {
             }
         }
 
-        let convert = |filters: &SmallList<Filter, 1>, kind: ColorFallbackKind| {
+        let convert = |filters: &SmallList<Filter<'bump>, 1>, kind: ColorFallbackKind| {
             let mut out = SmallList::<Filter, 1>::init_capacity(filters.len());
             for filter in filters.slice() {
                 out.append(filter.get_fallback(arena, kind));
@@ -395,19 +395,19 @@ impl FilterList {
     }
 }
 
-impl<'bump> css::generic::DeepClone<'bump> for FilterList {
+impl<'bump> css::generic::DeepClone<'bump> for FilterList<'bump> {
     #[inline]
     fn deep_clone(&self, bump: &'bump Arena) -> Self {
         FilterList::deep_clone(self, bump)
     }
 }
-impl css::generic::CssEql for FilterList {
+impl css::generic::CssEql for FilterList<'_> {
     #[inline]
     fn eql(&self, other: &Self) -> bool {
         FilterList::eql(self, other)
     }
 }
-impl css::generic::IsCompatible for FilterList {
+impl css::generic::IsCompatible for FilterList<'_> {
     #[inline]
     fn is_compatible(&self, browsers: &css::targets::Browsers) -> bool {
         FilterList::is_compatible(self, browsers)

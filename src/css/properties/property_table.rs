@@ -238,8 +238,8 @@ define_properties! {
     "background": Background(SmallList<background::Background<'bump>, 1>),
 
     "box-shadow": BoxShadow(SmallList<box_shadow::BoxShadow, 1>, VendorPrefix: WEBKIT | MOZ),
-    "filter": Filter(effects::FilterList, VendorPrefix: WEBKIT),
-    "backdrop-filter": BackdropFilter(effects::FilterList, VendorPrefix: WEBKIT),
+    "filter": Filter(effects::FilterList<'bump>, VendorPrefix: WEBKIT),
+    "backdrop-filter": BackdropFilter(effects::FilterList<'bump>, VendorPrefix: WEBKIT),
     "opacity": Opacity(AlphaValue),
     "color": Color(CssColor),
     "display": Display(display::Display),

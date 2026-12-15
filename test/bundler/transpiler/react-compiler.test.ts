@@ -5043,7 +5043,7 @@ test.concurrent("react-compiler folds numbers as JavaScript computes them", asyn
       }
       export function Text({ n }) {
         const inf = 1 / 0;
-        return <div v={[inf == "infinity", inf == "inf", inf == "Infinity", 18446744073709552000 == "0x10000000000000000", 8 == " 0o10 "]} n={n} />;
+        return <div v={[inf == "infinity", inf == "inf", inf == "Infinity", 18446744073709552000 == "0x10000000000000000", 8 == " 0o10 ", 1 == "\\u00a01\\ufeff", 0 == "\\u2028", 1 == "\\uff11"]} n={n} />;
       }
       export function Join({ n }) {
         let x, y;
@@ -5094,7 +5094,7 @@ test.concurrent("react-compiler folds numbers as JavaScript computes them", asyn
   expect(out.match(/ _c\(/g)).toHaveLength(4);
   expect(await run("main.js")).toEqual({
     stdout:
-      "0 0 1 0 1 0 -4096 4294963200 4294967295 2\nNaN NaN NaN NaN 1 1024 1.21550625\nfalse false true true true\n-Infinity 3 Infinity 3\n",
+      "0 0 1 0 1 0 -4096 4294963200 4294967295 2\nNaN NaN NaN NaN 1 1024 1.21550625\nfalse false true true true true true false\n-Infinity 3 Infinity 3\n",
     stderr: "",
     exitCode: 0,
   });

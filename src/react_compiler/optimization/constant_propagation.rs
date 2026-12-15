@@ -1062,11 +1062,13 @@ fn js_abstract_equal(lhs: &PrimitiveValue, rhs: &PrimitiveValue) -> bool {
         (PrimitiveValue::Number(n), PrimitiveValue::String(s))
         | (PrimitiveValue::String(s), PrimitiveValue::Number(n)) => {
             // String is coerced to number using JS ToNumber semantics.
-            // Non-ASCII content (UTF-16 storage) cannot be numeric → NaN.
-            let sv = s
-                .as_bytes()
-                .map(bun_core::fmt::js_string_to_number)
-                .unwrap_or(f64::NAN);
+            // UTF-16 storage can be a number too: U+00A0 and U+FEFF are whitespace.
+            let sv = match s.as_bytes() {
+                Some(bytes) => bun_core::fmt::js_string_to_number(bytes),
+                None => bun_core::fmt::js_string_to_number(&bun_core::strings::to_utf8_alloc(
+                    s.estring().slice16(),
+                )),
+            };
             let nv = n.value();
             if nv.is_nan() || sv.is_nan() {
                 false

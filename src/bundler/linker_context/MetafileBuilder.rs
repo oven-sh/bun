@@ -45,8 +45,7 @@ use bun_ast::ImportKind;
 use bun_ast::{ImportRecord, ImportRecordFlags};
 
 use crate::chunk::{
-    ChunkOutput, Content as ChunkContent, IntermediateOutput, QueryKind, ReferencePathStyle,
-    SourceMapShiftTracking,
+    ChunkOutput, Content as ChunkContent, ReferencePathStyle, SourceMapShiftTracking,
 };
 use crate::options::{Loader, OutputFile};
 use crate::{AdditionalFile, BundleV2, Chunk, CompileResult, Index, LinkerContext};
@@ -56,29 +55,9 @@ fn fmt_size(bytes: u64) -> bfmt::SizeFormatter {
     bfmt::size(bytes as usize, Default::default())
 }
 
-/// How an output refers to another file.
-#[derive(Clone, Copy)]
-pub(crate) enum OutputImportKind {
-    Import(ImportKind),
-    /// A script has the path of an asset.
-    AssetPath,
-    /// A stylesheet or a page has the URL of an asset.
-    AssetUrl,
-}
-
-impl OutputImportKind {
-    fn label(self) -> &'static [u8] {
-        match self {
-            Self::Import(kind) => kind_label(kind),
-            Self::AssetPath => b"file-loader",
-            Self::AssetUrl => ImportKind::Url.label(),
-        }
-    }
-}
-
 pub(crate) struct Import<'a> {
     pub(crate) path: &'a [u8],
-    pub(crate) kind: OutputImportKind,
+    pub(crate) kind: ImportKind,
     pub(crate) is_external: bool,
 }
 
@@ -94,7 +73,7 @@ impl<'a> Import<'a> {
             && record.kind != ImportKind::Internal;
         is_external.then_some(Import {
             path: record.path.text,
-            kind: OutputImportKind::Import(record.kind),
+            kind: record.kind,
             is_external,
         })
     }
@@ -152,7 +131,7 @@ impl Output<'_> {
             write!(json, "{}\n        {{\n          \"path\": ", comma(i))?;
             write_output_path(json, dir.filter(|_| !import.is_external), import.path)?;
             json.extend_from_slice(b",\n          \"kind\": ");
-            write_json_string(json, import.kind.label())?;
+            write_json_string(json, kind_label(import.kind))?;
             if import.is_external {
                 json.extend_from_slice(b",\n          \"external\": true");
             }
@@ -264,13 +243,12 @@ fn asset_of<'c>(c: &'c LinkerContext, source_index: u32) -> Option<&'c OutputFil
     }
 }
 
-/// The length of `code` once the final paths are in it. Adds the assets that it refers to to `assets`.
-fn accurate_final_byte_count<'c>(
-    c: &'c LinkerContext,
+/// The length of `code` once the final paths are in it.
+fn accurate_final_byte_count(
+    c: &LinkerContext,
     chunk: &Chunk,
     chunks: &[Chunk],
     code: &[u8],
-    assets: &mut Vec<&'c OutputFile>,
 ) -> crate::Result<usize> {
     if c.options.compile_mode.is_standalone_html() || !strings::contains(code, c.unique_key_prefix)
     {
@@ -282,14 +260,6 @@ fn accurate_final_byte_count<'c>(
         intermediate_output: c.break_output_into_pieces(j, chunks.len() as u32),
         ..Default::default()
     };
-    if let IntermediateOutput::Pieces(pieces) = &output.intermediate_output {
-        let queries = pieces.slice().iter().map(|piece| piece.query);
-        assets.extend(
-            queries
-                .filter(|query| query.kind() == QueryKind::Asset)
-                .filter_map(|query| asset_of(c, query.index())),
-        );
-    }
     let code = output.code(
         None,
         c.bundle,
@@ -311,13 +281,12 @@ fn output_for_chunk<'c>(
     compile_results: &[CompileResult],
     chunks: &'c [Chunk],
 ) -> crate::Result<Output<'c>> {
-    let mut assets = Vec::new();
     let mut bytes_in_output = ArrayHashMap::<u32, usize>::new();
     for &source_index in chunk.files_with_parts_in_chunk.keys() {
         bytes_in_output.put(source_index, 0);
     }
     for result in compile_results {
-        let bytes = accurate_final_byte_count(c, chunk, chunks, result.code(), &mut assets)?;
+        let bytes = accurate_final_byte_count(c, chunk, chunks, result.code())?;
         if !matches!(chunk.content, ChunkContent::Html) {
             let before = bytes_in_output.get(&result.source_index()).copied();
             bytes_in_output.put(result.source_index(), before.unwrap_or(0) + bytes);
@@ -327,22 +296,10 @@ fn output_for_chunk<'c>(
     let chunk_imports = chunk.cross_chunk_imports.iter().filter_map(|import| {
         Some(Import {
             path: &chunks.get(import.chunk_index as usize)?.final_rel_path,
-            kind: OutputImportKind::Import(import.import_kind),
+            kind: import.import_kind,
             is_external: false,
         })
     });
-    let asset_imports = assets
-        .into_iter()
-        .filter(|_| assets_are_outputs(c))
-        .map(|asset| Import {
-            path: &asset.dest_path,
-            kind: if chunk.content.is_javascript() {
-                OutputImportKind::AssetPath
-            } else {
-                OutputImportKind::AssetUrl
-            },
-            is_external: false,
-        });
 
     let mut output = Output {
         path: &chunk.final_rel_path,
@@ -350,7 +307,7 @@ fn output_for_chunk<'c>(
         inputs: (bytes_in_output.keys().iter().zip(bytes_in_output.values()))
             .filter_map(|(&source_index, &bytes)| Some((input_path(c, source_index)?, bytes)))
             .collect(),
-        imports: chunk_imports.chain(asset_imports).collect(),
+        imports: chunk_imports.collect(),
         ..Default::default()
     };
     if chunk.entry_point.is_entry_point() {
@@ -689,7 +646,7 @@ impl JsonValue {
     }
 }
 
-/// The path and kind of the imports of an output that are not external or of an asset.
+/// The path and kind of the imports of an output that are not external.
 fn chunk_imports(output: &JsonValue) -> impl Iterator<Item = (&[u8], &[u8])> {
     let imports = match output.get(b"imports") {
         Some(JsonValue::Array(imports)) => &imports[..],
@@ -701,10 +658,10 @@ fn chunk_imports(output: &JsonValue) -> impl Iterator<Item = (&[u8], &[u8])> {
         else {
             return None;
         };
-        let is_asset = [OutputImportKind::AssetPath, OutputImportKind::AssetUrl]
-            .iter()
-            .any(|asset| asset.label() == &**kind);
-        (!is_asset && import.get(b"external").is_none()).then_some((&**path, &**kind))
+        import
+            .get(b"external")
+            .is_none()
+            .then_some((&**path, &**kind))
     })
 }
 

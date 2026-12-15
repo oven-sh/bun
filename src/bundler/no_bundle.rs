@@ -8,9 +8,7 @@ use bun_paths::Path;
 use bun_sourcemap::{InputSourceMap, LineColumnOffsetOptional};
 
 use crate::legal_comments::{self, ExtractedLegalComments, LegalCommentList};
-use crate::linker_context::metafile_builder::{
-    Import, Output, OutputImportKind, UnbundledMetafile,
-};
+use crate::linker_context::metafile_builder::{Import, Output, UnbundledMetafile};
 use crate::options::{
     BundleOptions, Loader, OutputFile, OutputFileData, OutputFileInit, OutputFileValue, OutputKind,
     SourceMapOption,
@@ -26,7 +24,7 @@ pub(crate) struct FileInfo {
     pub(crate) input_bytes: usize,
     hashbang: Box<[u8]>,
     legal_comments: ExtractedLegalComments,
-    imports: Vec<(Box<[u8]>, OutputImportKind)>,
+    imports: Vec<(Box<[u8]>, ImportKind)>,
     exports: Vec<Box<[u8]>>,
     quoted_contents: Vec<u8>,
     pub(crate) input_source_map: Option<InputSourceMap>,
@@ -128,9 +126,7 @@ impl FileInfo {
 
         // Only the bundler makes import records for these.
         let import_rules = sheet.rules.v.iter().filter_map(|rule| match rule {
-            bun_css::css_parser::CssRule::Import(rule) => {
-                Some((rule.url.into(), OutputImportKind::Import(ImportKind::At)))
-            }
+            bun_css::css_parser::CssRule::Import(rule) => Some((rule.url.into(), ImportKind::At)),
             _ => None,
         });
         info.imports.splice(..0, import_rules);

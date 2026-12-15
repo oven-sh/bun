@@ -801,11 +801,8 @@ describe.concurrent("metafile outputs", () => {
       imports: [],
       exports: [],
     });
-    expect(outputs["./a.js"].imports).toEqual([
-      { path: "./x.png", kind: "file-loader" },
-      { path: "./y.copy", kind: "file-loader" },
-    ]);
-    expect(outputs["./a.css"].imports).toEqual([{ path: "./big.png", kind: "url-token" }]);
+    // Pages preload the imports of an output as modules.
+    expect([outputs["./a.js"].imports, outputs["./a.css"].imports]).toEqual([[], []]);
     expect(outputs["./a.js"].inputs["x.png"].bytesInOutput).toBe(`var x_default="/a/long/public/path/x.png";`.length);
     expect(outputs["./a.css"].inputs["a.css"].bytesInOutput).toBe(outputs["./a.css"].bytes - "\n".length);
     expect(markdown).not.toMatch(/Loads these chunks|Code-split chunks/);

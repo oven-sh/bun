@@ -564,6 +564,49 @@ test.concurrent.each(["Map", "Set"])(
   120_000,
 );
 
+test("readers look for BigInts in tables that are still striped", async () => {
+  const text = `
+    import { heapStats } from "bun:jsc";
+    const map = new Map(), set = new Set();
+    for (let key = 0n; key <= 40n; key++) map.set(key << 70n, 1), set.add(key << 70n);
+    map.delete(40n << 70n), set.delete(40n << 70n);
+    function read() {
+      let found = 0;
+      for (let key = 0n; key < 50n; key++) found += (map.get(key << 70n) ?? 0) + map.has(key << 70n) + set.has(key << 70n);
+      return found;
+    }
+    Bun.gc(true);
+    const areStriped = heapStats().objectTypeCounts.StripedTable >= 2;
+    console.log(areStriped, ...[new Thread(read), new Thread(read)].map(thread => thread.join()));
+  `;
+  const env = { BUN_JSC_contendedWritesToStripeMap: "1", BUN_JSC_pauseFactorAfterSettlingMap: "0" };
+  expect(await compileAndRun(text, [], [], env)).toEqual({ stdout: "true 120 120\n", stderr: "", exitCode: 0 });
+}, 120_000);
+
+test("Threads that share a VM wait in the getters of what they spread", async () => {
+  const text = `
+    const state = { turn: 0 };
+    function pass(awaited) {
+      Atomics.add(state, "turn", 1);
+      Atomics.notify(state, "turn");
+      for (let seen; (seen = Atomics.load(state, "turn")) < awaited; ) Atomics.wait(state, "turn", seen);
+    }
+    function copy(source) {
+      const made = { ...source, a: 1, b: 2, c: 3, d: 4, e: 5, done() { return this.a + this.b; } };
+      return made.done() + made.c + made.d + made.e;
+    }
+    function work(awaited) {
+      const source = { get waits() { pass(awaited); }, a: "x", done: 1, e: null };
+      const sum = copy(source);
+      pass(0);
+      return sum;
+    }
+    console.log(...[new Thread(work, 2), new Thread(work, 3)].map(thread => thread.join()));
+  `;
+  const env = { BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" };
+  expect(await compileAndRun(text, [], [], env)).toEqual({ stdout: "15 15\n", stderr: "", exitCode: 0 });
+}, 120_000);
+
 test("evaluated text looks for a private name while another thread adds properties", async () => {
   const text = `
     const hide = new WeakRef([value => value]).deref()[process.argv.length ? 0 : "x"];
@@ -1635,6 +1678,60 @@ test("no next() is lost beside a step of an untracked async generator from befor
     console.log(count - answers[0], count - answers[1]);
   `;
   expect(await compileAndRun(text)).toEqual({ stdout: "0 0\n", stderr: "", exitCode: 0 });
+}, 120_000);
+
+test("what one thread passes to return() of an async generator is no step of another's loop", async () => {
+  const text = `
+    async function* count() { for (let i = 0; i < 20; i++) yield i; }
+    async function* delegate() { yield* count(); }
+    const generators = Array.from({ length: ${isDebug || isASAN ? 200 : 2000} }, delegate);
+    const arrived = new Int32Array(generators.length);
+    function meet(i) {
+      Atomics.add(arrived, i, 1);
+      for (let spins = 0; spins < 20000 && Atomics.load(arrived, i) < 2; spins++);
+      return generators[i];
+    }
+    async function loop() {
+      let wrong = 0;
+      for (let i = 0; i < generators.length; i++) {
+        let next = 0;
+        for await (const step of meet(i)) wrong += step * 2 !== next++ * 2;
+      }
+      return wrong;
+    }
+    async function end() {
+      let wrong = 0;
+      for (let i = 0; i < generators.length; i++) wrong += (await meet(i).return("text")).value !== "text";
+      return wrong;
+    }
+    Promise.all([loop, end].map(it => new Thread(it).asyncJoin())).then(all => console.log(...all));
+  `;
+  expect(await compileAndRun(text)).toEqual({ stdout: "0 0\n", stderr: "", exitCode: 0 });
+}, 120_000);
+
+test("flat() and concat() of lists that change hold only what those have held", async () => {
+  const text = `
+    const row = [{ n: 1 }], rows = [row, { n: 1 }, row], state = { isDone: false };
+    const changer = new Thread(() => {
+      for (let i = 0; !state.isDone; i++) {
+        if (row.push({ n: 1 }) > 20) row.length = 0;
+        if (rows.push(row) > 5) rows.length = 3;
+        rows[1] = i & 2 ? row : { n: 1 };
+      }
+    });
+    function isWrong(list) {
+      let sum = 0;
+      for (const it of list) sum += it.n;
+      return sum !== list.length;
+    }
+    let wrong = 0;
+    for (const end = performance.now() + 300; performance.now() < end; )
+      wrong += isWrong(rows.flat()) + isWrong([{ n: 1 }].concat(row, { n: 1 }));
+    state.isDone = true;
+    changer.join();
+    console.log(wrong);
+  `;
+  expect(await compileAndRun(text)).toEqual({ stdout: "0\n", stderr: "", exitCode: 0 });
 }, 120_000);
 
 test("Threads of a node:vm context that share a VM each have their own RegExp.$1", async () => {

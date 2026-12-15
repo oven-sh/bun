@@ -76,6 +76,27 @@ const readOnlyDuringWalk = /* js */ `
   }
   ${times(32, i => `attempt(${i}, parent => { const made = Object.create(parent); made.x = 1; made.y${i} = 2; return made; });`)}`;
 
+// Each thread remembers the structures to which a stub may add elements.
+const indexedSetterAfterStores = /* js */ `
+  class Row { constructor() { this.name = "row"; } }
+  const kinds = [() => new Row(), () => [], () => ({})];
+  function fill(kind, count) {
+    const row = kinds[kind]();
+    for (let i = 0; i < count; i++) row[i] = "x";
+    return Object.keys(row).join();
+  }
+  const state = { step: 0 };
+  const thread = new Thread(() => {
+    for (let i = 0; i < 99; i++) fill(i % 3, 3);
+    for (Atomics.store(state, "step", 1); Atomics.load(state, "step") < 2; );
+    return fill(0, 3);
+  });
+  while (Atomics.load(state, "step") < 1);
+  Object.defineProperty(Row.prototype, 1, { set() {} });
+  Atomics.store(state, "step", 2);
+  const keys = thread.join();
+  if (keys !== "0,2,name") wrong.push(keys);`;
+
 async function run(cmd: string[], cwd: string) {
   await using proc = Bun.spawn({
     cmd,
@@ -92,6 +113,7 @@ test.each([
   ["a prototype gets an override while the first instance is laid below it", overrideDuringScan],
   ["a prototype is relinked while the first instance is laid below it", relinkDuringScan],
   ["a property becomes read-only while the first object is created below it", readOnlyDuringWalk],
+  ["a prototype gets an indexed setter after another thread has added elements below it", indexedSetterAfterStores],
 ])(
   "%s",
   async (_, program) => {

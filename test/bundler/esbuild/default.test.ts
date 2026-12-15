@@ -4896,7 +4896,6 @@ describe.concurrent("bundler", () => {
         "app.count": "count",
       },
       minifySyntax: minify,
-      minifyIdentifiers: minify,
       run: { stdout: "2 2 2 5 1 1 7,1,2,3,global" },
     });
   }

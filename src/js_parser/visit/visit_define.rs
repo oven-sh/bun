@@ -175,7 +175,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             &DefineExpr::Constant(data) => Expr { data, loc },
             DefineExpr::Parts(parts) => {
                 let parts = copy_parts(self.arena, parts.iter().map(|part| &**part));
-                self.instantiate_define_parts(loc, parts, used_as)
+                self.path_from_shadowed_global(loc, parts)
+                    .unwrap_or_else(|| self.instantiate_define_parts(loc, parts, used_as))
             }
             &DefineExpr::Injected(data) => (Expr { data, loc })
                 .deep_clone_no_detach(self.arena, self.stack_check)
@@ -188,6 +189,37 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     self.new_expr(E::Undefined {}, loc)
                 }),
         }
+    }
+
+    /// Unlike in esbuild, the value "process.env" reads the global once a variable named "process" is minified.
+    #[optimize(size)]
+    fn path_from_shadowed_global(&mut self, loc: Loc, parts: &[&'a [u8]]) -> Option<Expr> {
+        let (&name, members) = parts.split_first()?;
+        if members.is_empty() || !self.options.features.minify_identifiers {
+            return None;
+        }
+        let found = (self.find_symbol_with_record_usage::<false>(loc, name).r#ref).to_nullable()?;
+        if self.symbols[found.inner_index() as usize].kind == symbol::Kind::Unbound
+            || [self.module_ref, self.exports_ref].contains(&found)
+        {
+            return None;
+        }
+        let global = self.new_symbol(symbol::Kind::Unbound, name);
+        self.module_scope_mut().generated.push(global);
+        self.record_usage(global);
+        let id = E::Identifier::init(global).with_can_be_removed_if_unused(true);
+        let mut path = self.new_expr(id, loc);
+        for &member in members {
+            let dot = E::Dot {
+                target: path,
+                name: member.into(),
+                name_loc: loc,
+                can_be_removed_if_unused: self.options.features.dead_code_elimination,
+                ..Default::default()
+            };
+            path = self.new_expr(dot, loc);
+        }
+        Some(path)
     }
 
     fn can_name_module_of_output(&mut self, loc: Loc) -> bool {

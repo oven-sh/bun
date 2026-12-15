@@ -2944,6 +2944,23 @@ describe("bundler", () => {
     }
   }
 
+  for (const keepNames of [false, true]) {
+    itBundled(`minify/DefinedPathReadsShadowedGlobal${keepNames ? "KeepNames" : ""}`, {
+      files: {
+        "/entry.js": /* js */ `
+          function process() {}
+          function outer() { function Math() {} return [typeof Math, typeof PI]; }
+          console.log(typeof process, typeof import.meta.env, ...outer());
+        `,
+      },
+      define: { "import.meta.env": "process.env", PI: "Math.PI" },
+      target: "bun",
+      keepNames,
+      minifyIdentifiers: true,
+      run: { stdout: "function object function number" },
+    });
+  }
+
   itMinified("minify/NumberOfDefineWithNonASCIISpace", {
     files: { "/entry.js": `console.log(Number(PORT), +PORT)` },
     define: { PORT: '"80\u00a0"' },

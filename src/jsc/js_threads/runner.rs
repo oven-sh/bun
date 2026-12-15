@@ -779,7 +779,11 @@ pub fn run_until_thread_ends(vm: &VirtualMachine) {
         }
         close_what_is_left(vm);
         if vm.script_allowed() && seats::may_have_file_polls() {
+            // A loop without polls skips its tick, and a wakeup that is left in it would start one heir after another.
+            let loop_ = vm.uws_loop();
+            loop_.inc();
             vm.auto_tick_active();
+            loop_.dec();
             run_event_loop(vm);
             close_what_is_left(vm);
         }

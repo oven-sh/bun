@@ -170,12 +170,17 @@ impl Poller {
         Bun__JSThreads__wakeOwnerWhenReadable(vm.jsc_vm(), id, self.loop_.fd());
         #[cfg(windows)]
         {
-            let vm = vm.handle_ref().clone();
-            self.loop_.port().stop_watching();
-            self.loop_.port().try_watch(move || {
+            let (vm, port) = (vm.handle_ref().clone(), self.loop_.port());
+            let wake = move || {
                 let task = Bun__JSThreads__createEmptyTask();
                 super::Owner { vm, id }.post::<crate::cpp_task::CppTask>(task);
-            });
+            };
+            port.stop_watching();
+            if port.has_requests_with_callbacks() || !port.has_exit_handlers() {
+                port.try_watch(wake);
+            } else {
+                port.watch_for_changes(wake);
+            }
         }
     }
 
@@ -487,18 +492,23 @@ extern "C" fn Bun__JSThreads__becomeHeir() {
     super::runner::will_use_event_loop();
 }
 
+/// Also paused ones, which go on in this loop whichever Thread resumes them.
 pub(super) fn may_have_file_polls() -> bool {
     let poller = seats().poller.get();
+    let loop_ = poller.loop_;
     #[cfg(windows)]
-    return poller.loop_.port().has_requests_with_callbacks();
+    return loop_.port().has_requests_with_callbacks() || loop_.port().has_exit_handlers();
     #[cfg(not(windows))]
-    return poller.has_idle_polls() && poller.loop_.poll_count() > 0;
+    return poller.has_idle_polls()
+        && (loop_.poll_count() > 0 || loop_.num_file_polls.get() > 0)
+        && loop_.fd() != -1;
 }
 
 /// Those of a port are short, and watching it does not tell when they are over.
 #[cfg(windows)]
 pub(super) fn has_delayed_requests() -> bool {
-    may_have_file_polls() && seats().poller.get().loop_.port().next_due_ns().is_some()
+    let port = seats().poller.get().loop_.port();
+    port.has_requests_with_callbacks() && port.next_due_ns().is_some()
 }
 
 /// Its Thread has released the seat.
@@ -536,7 +546,6 @@ pub fn close_idle_loops(vm: &VirtualMachine) {
     for poller in seats.free_pollers.borrow().iter() {
         poller.close_if_empty();
     }
-    // Their last file polls may have been collected.
     for poller in (seats.free.borrow().iter()).filter_map(|seat| seat.poller.get()) {
         poller.close_if_empty();
     }

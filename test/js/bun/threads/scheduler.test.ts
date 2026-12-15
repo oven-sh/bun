@@ -53,6 +53,8 @@ const cases = [
   "a Lock has waiters below native code and others",
   "a Thread does not end before what it has started",
   "a getter takes a Lock",
+  "a paused read goes on when its Thread has ended and later Threads are blocked",
+  ...(isWindows ? [] : ["a paused pipe does not start one heir after another"]),
   "a rewrite goes on when its Thread has ended and later Threads are blocked",
   "a Thread has the rest of its turn to handle what another has rejected",
   "a rejection is reported while the other Threads are blocked",

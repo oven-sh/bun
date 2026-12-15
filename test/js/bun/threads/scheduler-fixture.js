@@ -685,6 +685,52 @@ const cases = {
     await fallsTo(atStart, () => Bun.sleep(10));
   },
 
+  async "a paused read goes on when its Thread has ended and later Threads are blocked"() {
+    const [size, count] = [4_000_000, 8];
+    // Only on Windows does a file belong to an event loop. The child exits at once, and leaves nothing but the pipe.
+    const open = () =>
+      isWindows
+        ? Bun.file(process.execPath).slice(0, size).stream()
+        : Bun.spawn(["sh", "-c", `head -c ${size} /dev/zero &`]).stdout;
+    const respond = async () => {
+      const reader = open().getReader();
+      let next = await reader.read();
+      const pull = async controller => {
+        const { done, value } = next ?? (await reader.read());
+        next = null;
+        done ? controller.close() : controller.enqueue(value);
+      };
+      return new Response(new ReadableStream({ pull }));
+    };
+    const responses = await together(...Array(count).fill(respond));
+
+    const [haveStarted, isDone] = [barrier(count + 1), latch()];
+    const threads = many(count, async () => (await Bun.sleep(1), haveStarted(), isDone.wait()));
+    haveStarted();
+    const stalled = Promise.withResolvers();
+    const timer = setTimeout(stalled.resolve, 30_000, "stalled");
+    const sizes = responses.map(response => Promise.race([response.bytes().then(it => it.length), stalled.promise]));
+    assert.deepStrictEqual(await Promise.all(sizes), Array(count).fill(size));
+    clearTimeout(timer);
+    isDone.open();
+    joinAll(threads);
+  },
+
+  async "a paused pipe does not start one heir after another"() {
+    const leavePaused = async () => {
+      const child = Bun.spawn(["sh", "-c", "head -c 4000000 /dev/zero 2>/dev/null &"], { stderr: "ignore" });
+      await Promise.all([child.stdout.getReader().read(), child.exited]);
+      // The pipe fills up, and then a wakeup comes while the event loop is not polled. No result depends on that.
+      await Bun.sleep(20);
+      await Promise.all([fs.promises.stat("."), Bun.sleepSync(5)]);
+    };
+    await together(leavePaused);
+    await Bun.sleep(100);
+    // Each heir takes an ID.
+    const { id } = new Thread(() => {});
+    assert.ok(id < 100, `${id} Threads have started`);
+  },
+
   async "a rewrite goes on when its Thread has ended and later Threads are blocked"() {
     const { promise, resolve } = Promise.withResolvers();
     const { text } = new Thread(() => {

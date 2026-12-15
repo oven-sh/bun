@@ -3654,7 +3654,8 @@ impl Lockfile {
                     peers.push((owner, name));
                 }
                 if (id as usize) < names.len() && !(is_npm(id) && name_of(id) == name) {
-                    listed[id as usize] |= !is_npm(id) && is_listed(name, id);
+                    let listed = &mut listed[id as usize];
+                    *listed = *listed || !is_npm(id) && is_listed(name, id);
                     others.push((owner, dep, row, name, id));
                 }
             }

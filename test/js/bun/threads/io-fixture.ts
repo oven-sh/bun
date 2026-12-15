@@ -44,6 +44,34 @@ const scenarios: Record<string, () => unknown> = {
     });
   },
 
+  async "dropped writers"() {
+    function write(prefix: string) {
+      const names = range(20).map(i => prefix + i);
+      for (const name of names) Bun.file(name).writer().write(name);
+      new Thread(() => Bun.gc(true)).join();
+      // These need the cells of the others, which finalizes them.
+      for (const i of range(100)) Bun.file("other").writer().end();
+      return names;
+    }
+    const names = [...write("main"), ...(await onThread(() => write("thread")))];
+    const lost = () => names.filter(name => fs.readFileSync(name, "utf8") !== name);
+
+    const inodes = names.map(name => fs.statSync(name).ino);
+    function isOpen(fd: number) {
+      try {
+        return inodes.includes(fs.fstatSync(fd).ino);
+      } catch {
+        return false;
+      }
+    }
+    for (const end = performance.now() + 20_000; performance.now() < end;) {
+      await Bun.sleep(1);
+      Bun.gc(true);
+      if (!lost().length && !range(256).some(isOpen)) break;
+    }
+    return { lost: lost(), open: range(256).filter(isOpen) };
+  },
+
   async "console state"() {
     console.count("c");
     console.time("t");

@@ -7,6 +7,8 @@ use bun_jsc::{JSGlobalObject, JSValue, JsResult, StringJsc};
 use bun_uws as uws;
 use bun_uws::TlsRole;
 
+use super::endpoint::{QUIC_VERSION_1, QUIC_VERSION_2};
+
 pub(super) struct TlsConfig {
     pub role: TlsRole,
     pub alpn: Vec<u8>,
@@ -453,15 +455,9 @@ impl TlsContext {
         self.ctx.as_ptr()
     }
 
-    /// Whether a client with the same options got `ticket`: lsquic's version tag, format version and length, then the session.
-    pub(super) fn can_resume(&self, ticket: &[u8]) -> bool {
-        let Some((head, rest)) = ticket.split_first_chunk::<12>() else {
-            return false;
-        };
-        let len = u32::from_be_bytes([head[8], head[9], head[10], head[11]]);
-        let session = rest
-            .get(..len as usize)
-            .and_then(ssl::OwnedSslSession::from_der);
+    /// Whether a client with the same options got `ticket`.
+    pub(super) fn can_resume(&self, ticket: &SessionTicket<'_>) -> bool {
+        let session = ssl::OwnedSslSession::from_der(ticket.session);
         ssl::ERR_clear_error();
         match &self.side {
             Side::Server { .. } => false,
@@ -470,6 +466,79 @@ impl TlsContext {
             }
         }
     }
+}
+
+/// What `iquic_ssl_sess_to_resume_info` in lsquic_enc_sess_ietf.c writes.
+pub(super) struct SessionTicket<'a> {
+    session: &'a [u8],
+    transport_params: &'a [u8],
+}
+
+impl<'a> SessionTicket<'a> {
+    /// lsquic's `SESS_RESUME_VERSION`.
+    const FORMAT_VERSION: u32 = 1;
+    /// RFC 9000 §18.2.
+    const INITIAL_MAX_STREAMS_UNI: u64 = 0x09;
+    /// The control stream and the two QPACK streams (RFC 9114 §6.2).
+    const HTTP3_STREAMS_UNI: u64 = 3;
+
+    pub(super) fn parse(blob: &'a [u8]) -> Option<Self> {
+        let (quic_version, rest) = split_u32(blob)?;
+        let (format_version, rest) = split_u32(rest)?;
+        if !matches!(quic_version, QUIC_VERSION_1 | QUIC_VERSION_2)
+            || format_version != Self::FORMAT_VERSION
+        {
+            return None;
+        }
+        let (len, rest) = split_u32(rest)?;
+        let (session, rest) = rest.split_at_checked(len as usize)?;
+        let (len, transport_params) = split_u32(rest)?;
+        (transport_params.len() == len as usize).then_some(Self {
+            session,
+            transport_params,
+        })
+    }
+
+    pub(super) fn allows_http3(&self) -> bool {
+        self.initial_max_streams_uni()
+            .is_some_and(|streams| streams >= Self::HTTP3_STREAMS_UNI)
+    }
+
+    /// `None` unless the parameters are well-formed and have it exactly once.
+    fn initial_max_streams_uni(&self) -> Option<u64> {
+        let mut found = None;
+        let mut params = self.transport_params;
+        while !params.is_empty() {
+            let (id, rest) = split_varint(params)?;
+            let (len, rest) = split_varint(rest)?;
+            let (value, rest) = rest.split_at_checked(usize::try_from(len).ok()?)?;
+            if id == Self::INITIAL_MAX_STREAMS_UNI {
+                let (streams, []) = split_varint(value)? else {
+                    return None;
+                };
+                if found.replace(streams).is_some() {
+                    return None;
+                }
+            }
+            params = rest;
+        }
+        found
+    }
+}
+
+fn split_u32(bytes: &[u8]) -> Option<(u32, &[u8])> {
+    let (head, rest) = bytes.split_first_chunk()?;
+    Some((u32::from_be_bytes(*head), rest))
+}
+
+/// RFC 9000 §16.
+fn split_varint(bytes: &[u8]) -> Option<(u64, &[u8])> {
+    let (&first, rest) = bytes.split_first()?;
+    let (tail, rest) = rest.split_at_checked((1 << (first >> 6)) - 1)?;
+    let value = tail.iter().fold(u64::from(first & 0x3f), |value, &byte| {
+        value << 8 | u64::from(byte)
+    });
+    Some((value, rest))
 }
 
 pub(super) fn negotiated_alpn(ssl: &ssl::SSL) -> Option<Vec<u8>> {

@@ -747,3 +747,44 @@ test.each([
     server.destroy();
   }
 });
+
+test("an HTTP/3 sessionTicket resumes", async () => {
+  await using server = await listen(
+    session => {
+      ignoreErrors(session);
+      session.closed.catch(() => {});
+    },
+    {
+      sni: { "*": ipSanIdentity },
+      onstream: (stream: any) => stream.closed.catch(() => {}),
+      onheaders(this: any, headers: Record<string, string>) {
+        this.sendHeaders({ ":status": "200", "x-path": headers[":path"] }, { terminal: true });
+      },
+    } as SessionOptions,
+  );
+  const rejectOnClose = (target: { closed: Promise<unknown> }, reject: (error: unknown) => void) =>
+    target.closed.then(() => reject(new Error("closed early")), reject);
+
+  const ticket = Promise.withResolvers<ArrayBufferView>();
+  await using issuer = await connect(server.address!, {
+    ...trusted,
+    onsessionticket: ticket.resolve,
+  } as SessionOptions);
+  rejectOnClose(issuer, ticket.reject);
+  const [sessionTicket] = await Promise.all([ticket.promise, issuer.opened]);
+
+  await using session = await connect(server.address!, { ...trusted, sessionTicket } as SessionOptions);
+  const response = Promise.withResolvers<Record<string, string>>();
+  const request = await session.createBidirectionalStream({
+    headers: { ":method": "GET", ":path": "/early", ":scheme": "https", ":authority": "localhost" },
+    onheaders: (headers: Record<string, string>) => response.resolve({ ...headers }),
+  } as any);
+  rejectOnClose(session, response.reject);
+  rejectOnClose(request, response.reject);
+  const [{ protocol, earlyDataAccepted }, headers]: any[] = await Promise.all([session.opened, response.promise]);
+  expect({ protocol, earlyDataAccepted, headers }).toEqual({
+    protocol: "h3",
+    earlyDataAccepted: true,
+    headers: { ":status": "200", "x-path": "/early" },
+  });
+});

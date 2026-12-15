@@ -26,7 +26,7 @@ use super::callbacks;
 use super::now_ns;
 use super::session::{self, QuicSession};
 use super::stream::{self, QuicStream};
-use super::tls::{TlsConfig, TlsContext};
+use super::tls::{SessionTicket, TlsConfig, TlsContext};
 
 bun_core::declare_scope!(quic, hidden);
 
@@ -70,9 +70,9 @@ const IDX_STATS_STATELESS_RESET_RATE_LIMITED: usize = 14;
 /// QUIC transport error code for CONNECTION_REFUSED (RFC 9000 §20.1).
 const QUIC_TRANSPORT_CONNECTION_REFUSED: core::ffi::c_uint = 0x2;
 /// QUIC v1 wire version (RFC 9000).
-const QUIC_VERSION_1: u32 = 0x0000_0001;
+pub(super) const QUIC_VERSION_1: u32 = 0x0000_0001;
 /// QUIC v2 wire version (RFC 9369 §3).
-const QUIC_VERSION_2: u32 = 0x6b33_43cf;
+pub(super) const QUIC_VERSION_2: u32 = 0x6b33_43cf;
 /// Longest connection ID QUIC v1/v2 allow (RFC 9000 §17.2).
 const MAX_CID_LEN: usize = 20;
 /// Byte offset of the DCID length in a long-header packet: form/type byte +
@@ -1674,8 +1674,13 @@ impl QuicEndpoint {
         let resume_blob: Vec<u8> = if config.enable_early_data {
             session_ticket
                 .as_array_buffer(global)
-                .filter(|buf| tls.can_resume(buf.byte_slice()))
-                .map_or(Vec::new(), |buf| buf.byte_slice().to_vec())
+                .map(|buf| buf.byte_slice().to_vec())
+                .filter(|blob| {
+                    SessionTicket::parse(blob).is_some_and(|ticket| {
+                        tls.can_resume(&ticket) && (!engine.is_http || ticket.allows_http3())
+                    })
+                })
+                .unwrap_or_default()
         } else {
             Vec::new()
         };

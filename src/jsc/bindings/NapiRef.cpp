@@ -36,6 +36,13 @@ void NapiRef::unref()
     }
 }
 
+void NapiRef::willDestroyVM()
+{
+    strongRef.clear();
+    weakValueRef.clear();
+    globalObject.clear();
+}
+
 void NapiRef::callFinalizerFromGC()
 {
     if (!finalizer.callback()) {

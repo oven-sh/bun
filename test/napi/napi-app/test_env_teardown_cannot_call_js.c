@@ -47,6 +47,16 @@ static void instance_data_finalizer(napi_env env, void *data, void *hint) {
   napi_ref fn_ref = (napi_ref)hint;
   printf("instance data finalizer: data=%s\n",
          data == &instance_data ? "ours" : "wrong");
+
+  napi_escapable_handle_scope scope = NULL;
+  napi_value object = NULL;
+  napi_value escaped = NULL;
+  napi_open_escapable_handle_scope(env, &scope);
+  napi_create_object(env, &object);
+  printf("instance data finalizer: escape_handle=%d\n",
+         (int)napi_escape_handle(env, scope, object, &escaped));
+  napi_close_escapable_handle_scope(env, scope);
+
   call_js(env, fn_ref, "instance data finalizer");
   napi_delete_reference(env, fn_ref);
 }

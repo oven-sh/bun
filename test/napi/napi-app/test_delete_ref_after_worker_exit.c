@@ -1,0 +1,53 @@
+#include <node_api.h>
+#include <stdbool.h>
+
+// What `static Napi::FunctionReference constructor` does when one Worker after
+// another loads the addon: the assignment deletes the previous Worker's ref.
+
+static napi_env previous_env;
+static napi_ref strong_ref;
+static napi_ref weak_ref;
+static napi_ref wrap_ref;
+
+static void finalize(napi_env env, void *data, void *hint) {
+  (void)env;
+  (void)data;
+  (void)hint;
+}
+
+static napi_value replace_refs(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value arg, strong, weak, wrapped, global, result;
+  bool use_previous_env = false;
+  napi_get_cb_info(env, info, &argc, &arg, NULL, NULL);
+  napi_get_value_bool(env, arg, &use_previous_env);
+
+  int deleted = 0;
+  if (previous_env) {
+    napi_env deleting_env = use_previous_env ? previous_env : env;
+    deleted += napi_delete_reference(deleting_env, strong_ref) == napi_ok;
+    deleted += napi_delete_reference(deleting_env, weak_ref) == napi_ok;
+    deleted += napi_delete_reference(deleting_env, wrap_ref) == napi_ok;
+  }
+
+  napi_create_object(env, &strong);
+  napi_create_object(env, &weak);
+  napi_create_reference(env, strong, 1, &strong_ref);
+  napi_create_reference(env, weak, 0, &weak_ref);
+  napi_create_object(env, &wrapped);
+  napi_get_global(env, &global);
+  napi_set_named_property(env, global, "wrapped", wrapped);
+  napi_wrap(env, wrapped, NULL, finalize, NULL, &wrap_ref);
+  previous_env = env;
+
+  napi_create_int32(env, deleted, &result);
+  return result;
+}
+
+NAPI_MODULE_INIT() {
+  napi_value function;
+  napi_create_function(env, "replaceRefs", NAPI_AUTO_LENGTH, replace_refs, NULL,
+                       &function);
+  napi_set_named_property(env, exports, "replaceRefs", function);
+  return exports;
+}

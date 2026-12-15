@@ -2084,4 +2084,11 @@ nativeTests.test_threadsafe_function_call_js_throws = async () => {
   console.log("done", seen);
 };
 
+nativeTests.test_napi_names_with_invalid_utf8 = () => {
+  const [fn, constructor, symbol, object, has, value, error] = nativeTests.create_values_with_invalid_utf8_names(42);
+  console.log(
+    JSON.stringify([fn.name, constructor.name, Symbol.keyFor(symbol), object, has, value, error.message, error.code]),
+  );
+};
+
 module.exports = nativeTests;

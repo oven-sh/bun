@@ -2039,6 +2039,16 @@ static napi_value test_napi_null_value_args(const Napi::CallbackInfo &info) {
          (int)napi_get_dataview_info(env, nullptr, &sz, nullptr, nullptr,
                                      nullptr));
 
+  napi_deferred deferred = nullptr;
+  napi_value promise = nullptr;
+  NODE_API_CALL(env, napi_create_promise(env, &deferred, &promise));
+  printf("napi_resolve_deferred(NULL) -> %d\n",
+         (int)napi_resolve_deferred(env, deferred, nullptr));
+  printf("napi_reject_deferred(NULL) -> %d\n",
+         (int)napi_reject_deferred(env, deferred, nullptr));
+  printf("napi_resolve_deferred(undefined) -> %d\n",
+         (int)napi_resolve_deferred(env, deferred, ok(env)));
+
   return ok(env);
 }
 
@@ -4689,6 +4699,88 @@ test_napi_external_string_args(const Napi::CallbackInfo &info) {
   return ok(env);
 }
 
+static napi_value return_undefined(napi_env, napi_callback_info) {
+  return nullptr;
+}
+
+static napi_value test_napi_names_too_long(const Napi::CallbackInfo &info) {
+  napi_env env = info.Env();
+  const size_t length = ((size_t)INT_MAX) + 1u;
+  napi_value out;
+  report_status(
+      env, "napi_create_function",
+      napi_create_function(env, "", length, return_undefined, nullptr, &out));
+  report_status(env, "napi_define_class",
+                napi_define_class(env, "", length, return_undefined, nullptr, 0,
+                                  nullptr, &out));
+  report_status(env, "node_api_symbol_for",
+                node_api_symbol_for(env, "", length, &out));
+  return ok(env);
+}
+
+static napi_value test_napi_names_with_length(const Napi::CallbackInfo &info) {
+  napi_env env = info.Env();
+  const std::string text(info[1].As<Napi::Number>().Uint32Value(), 'a');
+  const char *name = text.c_str();
+  napi_value object, out;
+  bool has;
+  NODE_API_CALL(env, napi_create_object(env, &object));
+  napi_property_descriptor property{name,    nullptr, nullptr,      nullptr,
+                                    nullptr, object,  napi_default, nullptr};
+  report_status(env, "napi_create_function",
+                napi_create_function(env, name, NAPI_AUTO_LENGTH,
+                                     return_undefined, nullptr, &out));
+  report_status(env, "napi_define_class",
+                napi_define_class(env, name, NAPI_AUTO_LENGTH, return_undefined,
+                                  nullptr, 0, nullptr, &out));
+  report_status(env, "node_api_symbol_for",
+                node_api_symbol_for(env, name, NAPI_AUTO_LENGTH, &out));
+  report_status(env, "napi_set_named_property",
+                napi_set_named_property(env, object, name, object));
+  report_status(env, "napi_has_named_property",
+                napi_has_named_property(env, object, name, &has));
+  report_status(env, "napi_get_named_property",
+                napi_get_named_property(env, object, name, &out));
+  report_status(env, "napi_define_properties",
+                napi_define_properties(env, object, 1, &property));
+  report_status(env, "napi_throw_error(message)",
+                napi_throw_error(env, nullptr, name));
+  report_status(env, "napi_throw_error(code)", napi_throw_error(env, name, ""));
+  return ok(env);
+}
+
+// Returns [function, class, symbol, object, has, value, error].
+static napi_value
+create_values_with_invalid_utf8_names(const Napi::CallbackInfo &info) {
+  napi_env env = info.Env();
+  const char *name = "a\xff"
+                     "b";
+  napi_value values[7];
+  bool has = false;
+  NODE_API_CALL(env,
+                napi_create_function(env, name, NAPI_AUTO_LENGTH,
+                                     return_undefined, nullptr, &values[0]));
+  NODE_API_CALL(env,
+                napi_define_class(env, name, NAPI_AUTO_LENGTH, return_undefined,
+                                  nullptr, 0, nullptr, &values[1]));
+  NODE_API_CALL(env,
+                node_api_symbol_for(env, name, NAPI_AUTO_LENGTH, &values[2]));
+  NODE_API_CALL(env, napi_create_object(env, &values[3]));
+  NODE_API_CALL(env, napi_set_named_property(env, values[3], name, info[0]));
+  NODE_API_CALL(env, napi_has_named_property(env, values[3], name, &has));
+  NODE_API_CALL(env, napi_get_boolean(env, has, &values[4]));
+  NODE_API_CALL(env, napi_get_named_property(env, values[3], name, &values[5]));
+  NODE_API_CALL(env, napi_throw_error(env, name, name));
+  NODE_API_CALL(env, napi_get_and_clear_last_exception(env, &values[6]));
+
+  napi_value result;
+  NODE_API_CALL(env, napi_create_array(env, &result));
+  for (uint32_t i = 0; i < std::size(values); i++) {
+    NODE_API_CALL(env, napi_set_element(env, result, i, values[i]));
+  }
+  return result;
+}
+
 static napi_value
 test_napi_create_string_utf16_unaligned(const Napi::CallbackInfo &info) {
   napi_env env = info.Env();
@@ -4948,6 +5040,9 @@ void register_standalone_tests(Napi::Env env, Napi::Object exports) {
   REGISTER_FUNCTION(env, exports, test_napi_toobject_coercion_node26);
   REGISTER_FUNCTION(env, exports, test_napi_symbol_key_result_ordering);
   REGISTER_FUNCTION(env, exports, test_napi_external_string_args);
+  REGISTER_FUNCTION(env, exports, test_napi_names_too_long);
+  REGISTER_FUNCTION(env, exports, test_napi_names_with_length);
+  REGISTER_FUNCTION(env, exports, create_values_with_invalid_utf8_names);
   REGISTER_FUNCTION(env, exports, test_napi_create_string_utf16_unaligned);
   REGISTER_FUNCTION(env, exports, test_napi_create_string_utf16_too_long);
   REGISTER_FUNCTION(env, exports, test_napi_create_string_latin1_too_long);

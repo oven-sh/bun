@@ -281,7 +281,10 @@ public:
     void runFinalizers()
     {
         runBoundFinalizers();
-        instanceDataFinalizer.call(this, instanceData, true);
+        if (instanceDataFinalizer.callback()) {
+            Bun::NapiHandleScope handle_scope(m_globalObject);
+            instanceDataFinalizer.call(this, instanceData, true);
+        }
         instanceDataFinalizer.clear();
         // napi_get_instance_data is ungated: never hand out the finalized pointer.
         instanceData = nullptr;
@@ -779,7 +782,7 @@ static inline napi_value toNapi(JSC::JSValue val, Zig::GlobalObject* globalObjec
     return reinterpret_cast<napi_value>(JSC::JSValue::encode(val));
 }
 
-class NapiRef {
+class NapiRef final : public WebCore::JSVMClientDataClient {
     WTF_MAKE_TZONE_ALLOCATED(NapiRef);
 
 public:
@@ -792,6 +795,9 @@ public:
         , finalizer(WTF::move(finalizer))
         , refCount(count)
     {
+        auto* clientData = WebCore::clientData(this->env->vm());
+        if (clientData->isWorkerVM())
+            clientData->addClient(*this);
     }
 
     JSC::JSValue value() const
@@ -844,6 +850,8 @@ public:
     ~NapiRef()
     {
         NAPI_LOG("destruct napi ref %p", this);
+        if (isOnList())
+            remove();
         env->dequeueRefFinalizer(this);
         if (boundCleanup) {
             boundCleanup->deactivate(env);
@@ -861,6 +869,9 @@ public:
     bool releaseOnWeaken = false;
 
 private:
+    // An addon can delete a ref after its Worker has exited, e.g. one that it keeps in a static.
+    void willDestroyVM() final;
+
     bool m_isEternal = false;
 };
 

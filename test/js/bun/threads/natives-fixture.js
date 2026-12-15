@@ -645,7 +645,12 @@ const cases = {
         AbortSignal.abort().onabort = null;
         late.signal.addEventListener("abort", () => heard.push(name + " late"));
       }
-      return countSignals();
+      // The main thread is told of its own signals too, and holds them until its event loop has run.
+      const deadline = Date.now() + 4000;
+      for (;;) {
+        const count = countSignals();
+        if (count < 100 || Date.now() > deadline) return count;
+      }
     });
     same(heard, ["own early", "own late", "theirs early", "theirs late"]);
     assert(count < 100, String(count));

@@ -201,8 +201,7 @@ impl ClientContext {
         let registry_ref = self.sessions.swap_remove(i);
         if i < self.sessions.len() {
             // The swapped-in element is a live registered session.
-            session_mut(self.sessions[i].as_ptr()).registry_index =
-                u32::try_from(i).expect("int cast");
+            session_mut(self.sessions[i].as_ptr()).registry_index = session.registry_index;
         }
         session.registry_index = u32::MAX;
         Some(registry_ref)

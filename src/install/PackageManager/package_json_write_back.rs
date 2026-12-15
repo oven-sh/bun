@@ -8,7 +8,7 @@ use crate::dependency::DependencyExt as _;
 use crate::lockfile::override_map::OverrideMap;
 use crate::lockfile::package::PackageColumns as _;
 use crate::lockfile::{Lockfile, Package};
-use crate::resolution::Tag as ResolutionTag;
+use crate::resolution::{Kind as ResolutionKind, Tag as ResolutionTag};
 use crate::{DependencyID, Features, PackageID, PackageNameHash, invalid_package_id};
 
 use super::add_catalog;
@@ -111,7 +111,7 @@ pub(crate) fn fold_resolved_positionals(manager: &mut PackageManager) {
     {
         return;
     }
-    let target_list = manager.options.update.prop;
+    let target_list = manager.options.update;
     let move_to_target = PackageJSONEditor::moves_to_target(manager);
     let targets: Vec<WorkspaceTarget> = manager
         .edited_package_jsons
@@ -122,7 +122,8 @@ pub(crate) fn fold_resolved_positionals(manager: &mut PackageManager) {
     let mut dropped: Vec<(PackageID, usize)> = Vec::new();
 
     for target in &targets {
-        let Some(written) = fetch_entry_root(manager, target).as_property(target_list) else {
+        let Some(written) = fetch_entry_root(manager, target).as_property(target_list.prop())
+        else {
             continue;
         };
         let requests = &manager.update_requests;
@@ -133,21 +134,26 @@ pub(crate) fn fold_resolved_positionals(manager: &mut PackageManager) {
 
         for (index, request) in requests.iter().enumerate() {
             // An entry that already had this literal took the request, so there is no second row.
-            if request.is_aliased() || written.expr.as_property(request.get_name()).is_none() {
+            if request.is_aliased()
+                || written
+                    .expr
+                    .as_property(request.get_name(lockfile))
+                    .is_none()
+            {
                 continue;
             }
             let buf = lockfile.buffers.string_bytes.as_slice();
             let rows = lockfile.buffers.dependencies.as_slice();
             let Some(positional) = range.clone().find(|&i| {
                 request.matches_exactly(&rows[i], buf)
-                    && DependencyGroup::prop_for_behavior(rows[i].behavior) == target_list
+                    && DependencyGroup::for_behavior(rows[i].behavior) == target_list
             }) else {
                 continue;
             };
             let name = rows[positional].name.slice(buf);
             // It isn't resolved, or its package.json has no name, which two unrelated packages can
             // have in common.
-            if name.is_empty() || name == request.get_name() {
+            if name.is_empty() || name == request.get_name(lockfile) {
                 continue;
             }
 
@@ -171,7 +177,8 @@ pub(crate) fn fold_resolved_positionals(manager: &mut PackageManager) {
                 {
                     Output::flush();
                     let shown = |request: &UpdateRequest| {
-                        bun_core::fmt::redacted(bstr::BStr::new(request.version_buf())).to_string()
+                        bun_core::fmt::redacted(bstr::BStr::new(request.version_buf(lockfile)))
+                            .to_string()
                     };
                     Output::err_generic(
                         "{} and {} both resolve to {}",
@@ -184,7 +191,7 @@ pub(crate) fn fold_resolved_positionals(manager: &mut PackageManager) {
                     bun_core::note!("add only one of them");
                     Global::crash();
                 }
-                let declared_list = DependencyGroup::prop_for_behavior(declared.behavior);
+                let declared_list = DependencyGroup::for_behavior(declared.behavior);
                 match PackageJSONEditor::fate_of_declared(
                     declared_list,
                     target_list,
@@ -255,9 +262,9 @@ fn edit_after_resolve_slow(manager: &mut PackageManager) -> crate::Result<Synced
     let cwd = edited.iter().position(|e| e.received_requests);
 
     let result = if let Some(mut pending) = manager.pending_filtered_write.take() {
-        let result = pending.edit_entries(manager, &mut updates);
+        pending.edit_entries(manager, &mut updates);
         manager.pending_filtered_write = Some(pending);
-        result
+        Ok(())
     } else if let Some(targets) = manager.update_target_workspaces.take() {
         let result = edit_update_targets(manager, &targets, &mut edited, exact);
         manager.update_target_workspaces = Some(targets);
@@ -297,9 +304,11 @@ fn edit_update_targets(
         let names = lockfile.packages.items_name();
         for pkg_id in 0..resolutions.len() {
             let res = resolutions[pkg_id];
-            let (name_hash, rel): (Option<PackageNameHash>, &[u8]) = match res.tag {
-                ResolutionTag::Root => (None, b""),
-                ResolutionTag::Workspace => (Some(name_hashes[pkg_id]), res.workspace().slice(buf)),
+            let (name_hash, rel): (Option<PackageNameHash>, &[u8]) = match res.kind() {
+                ResolutionKind::Root => (None, b""),
+                ResolutionKind::Workspace(workspace) => {
+                    (Some(name_hashes[pkg_id]), workspace.slice(buf))
+                }
                 _ => continue,
             };
             let name = names[pkg_id].slice(buf);
@@ -340,7 +349,7 @@ fn edit_update_targets(
                 &mut ast,
                 options,
                 &|_, _| true,
-            )?;
+            );
         }
         store_entry(manager, &target, ast);
         push(edited, target, false);
@@ -374,19 +383,19 @@ fn edit_cwd(
     let mut ast = fetch_entry_root(manager, &cwd_target);
     if updates.is_empty() {
         if manager.subcommand == Subcommand::Update {
-            PackageJSONEditor::edit_update_no_args(manager, &mut ast, options)?;
+            PackageJSONEditor::edit_update_no_args(manager, &mut ast, options);
         }
         if in_root && !manager.updating_catalogs.is_empty() {
             PackageJSONEditor::edit_catalogs_after_update(manager, &ast)?;
         }
     } else {
-        let dependency_list: &'static [u8] = manager.options.update.prop;
+        let dependency_list = manager.options.update;
         let mut slice: &mut [UpdateRequest] = &mut updates[..];
-        add_catalog::edit_target(manager, &mut slice, &mut ast, dependency_list, options)?;
+        add_catalog::edit_target(manager, &mut slice, &mut ast, dependency_list, options);
     }
     let catalog_mode = manager.options.add_catalog.is_some();
     if catalog_mode && in_root {
-        add_catalog::edit_root_after_install(manager, &ast)?;
+        add_catalog::edit_root_after_install(manager, &ast);
     }
     store_entry(manager, &cwd_target, ast);
     if in_root {
@@ -400,7 +409,7 @@ fn edit_cwd(
         changed |= PackageJSONEditor::edit_catalogs_after_update(manager, &root_ast)?;
     }
     if catalog_mode {
-        add_catalog::edit_root_after_install(manager, &root_ast)?;
+        add_catalog::edit_root_after_install(manager, &root_ast);
     }
     if changed {
         store_entry(manager, &root, root_ast);
@@ -600,11 +609,11 @@ fn unchanged_on_disk(manager: &mut PackageManager, target: &WorkspaceTarget) -> 
 }
 
 /// Phase 2 (after bun.lock is saved): add `trustedDependencies` learned during the install and write every edited entry whose bytes differ from disk.
-pub(crate) fn flush(manager: &mut PackageManager) -> Result<(), crate::Error> {
+pub(crate) fn flush(manager: &mut PackageManager) {
     if manager.edited_package_jsons.is_empty()
         || !manager.options.do_.contains(Do::WRITE_PACKAGE_JSON)
     {
-        return Ok(());
+        return;
     }
     let edited = core::mem::take(&mut manager.edited_package_jsons);
     let mut trusted: Vec<Box<[u8]>> = if manager
@@ -621,7 +630,7 @@ pub(crate) fn flush(manager: &mut PackageManager) -> Result<(), crate::Error> {
     for e in &edited {
         if e.received_requests && !trusted.is_empty() {
             let mut root = fetch_entry_root(manager, &e.target);
-            PackageJSONEditor::edit_trusted_dependencies(&mut root, &mut trusted)?;
+            PackageJSONEditor::edit_trusted_dependencies(&mut root, &mut trusted);
             // The new nodes live in the AST store and their strings in `trusted`.
             store_entry(manager, &e.target, root);
         }
@@ -637,5 +646,4 @@ pub(crate) fn flush(manager: &mut PackageManager) -> Result<(), crate::Error> {
     if any_failed {
         Global::exit(1);
     }
-    Ok(())
 }

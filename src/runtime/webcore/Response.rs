@@ -81,7 +81,7 @@ impl bun_jsc::JsClass for Response {
 /// Every JS-facing member takes `&Response` (not
 /// `&mut Response`) so re-entrant JS calls cannot stack two `&mut` to the same
 /// instance. Fields the members mutate are therefore wrapped in `Cell` (Copy
-/// scalars) or `JsCell` (non-Copy `init`/`url`/`js_ref`). Both are
+/// scalars) or `JsCell` (non-Copy `init`/`url`). Both are
 /// `#[repr(transparent)]`, so `#[repr(C)]` field layout is unchanged.
 #[repr(C)]
 #[derive(bun_ptr::CellRefCounted)]
@@ -99,7 +99,7 @@ pub(crate) struct Response {
     /// Response was GC'd (null) instead of dereferencing a freed pointer when
     /// backpressure lets GC run between `render()` and the async callback.
     weak_ptr_data: WeakPtrData,
-    pub(crate) js_ref: JsCell<JsRef>,
+    pub(crate) js_ref: JsRef,
 
     // We must report a consistent value for this
     reported_estimated_size: Cell<usize>,
@@ -117,7 +117,7 @@ impl Default for Response {
             redirected: Cell::new(false),
             ref_count: Cell::new(1),
             weak_ptr_data: WeakPtrData::EMPTY,
-            js_ref: JsCell::new(JsRef::empty()),
+            js_ref: JsRef::empty(),
             reported_estimated_size: Cell::new(0),
             abort_listener: OnceCell::new(),
         }
@@ -134,7 +134,7 @@ pub(crate) type WeakRef = bun_ptr::WeakPtr<Response>;
 impl crate::webcore::body::BodyOwnerJs for Response {
     #[inline]
     fn js_ref(&self) -> Option<JSValue> {
-        self.js_ref.get().try_get()
+        self.js_ref.try_get()
     }
     #[inline]
     fn body_get_cached(this: JSValue) -> Option<JSValue> {
@@ -444,7 +444,10 @@ impl Response {
         self.status_code()
     }
 
-    fn get_or_create_headers(&self, global_this: &JSGlobalObject) -> JsResult<&HeadersRef> {
+    pub(crate) fn get_or_create_headers(
+        &self,
+        global_this: &JSGlobalObject,
+    ) -> JsResult<&HeadersRef> {
         if self.get_init_headers().is_none() {
             let headers = HeadersRef::create_empty();
             let result = self
@@ -647,8 +650,7 @@ impl Response {
                 // no-op
             } else if arg_init.is_number() {
                 response.init.with_mut(|i| {
-                    i.status_code =
-                        u16::try_from(0.max(arg_init.to_int32()).min(i32::from(u16::MAX))).unwrap();
+                    i.status_code = u16::try_from(arg_init.to_int32().max(0)).unwrap_or(u16::MAX);
                 });
             } else {
                 if let Some(init) = Init::init(global_this, arg_init)? {
@@ -720,8 +722,8 @@ impl Response {
         global_this: &JSGlobalObject,
         status_code: i32,
     ) -> JsResult<u16> {
-        match status_code {
-            301 | 302 | 303 | 307 | 308 => Ok(u16::try_from(status_code).expect("int cast")),
+        match u16::try_from(status_code) {
+            Ok(status_code @ (301 | 302 | 303 | 307 | 308)) => Ok(status_code),
             _ => {
                 let err = global_this.create_range_error_instance(format_args!(
                     "Failed to execute 'redirect' on 'Response': Invalid status code"
@@ -1054,8 +1056,8 @@ impl Init {
 
     fn set_status(&mut self, global_this: &JSGlobalObject, status_value: JSValue) -> JsResult<()> {
         let number = status_value.coerce_to_int64(global_this)?;
-        if (200 <= number && number < 600) || number == 101 {
-            self.status_code = (u32::try_from(number).expect("int cast")) as u16;
+        if let Ok(status_code @ (101 | 200..600)) = u16::try_from(number) {
+            self.status_code = status_code;
         } else {
             let err = global_this.create_range_error_instance(format_args!(
                 "The status provided ({}) must be 101 or in the range of [200, 599]",

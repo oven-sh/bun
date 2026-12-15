@@ -5,11 +5,7 @@ use bun_ast as js_ast;
 use bun_ast::{Ref, Scope};
 
 impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
-    pub(crate) fn find_symbol(
-        &mut self,
-        loc: bun_ast::Loc,
-        name: &'a [u8],
-    ) -> Result<FindSymbolResult, crate::Error> {
+    pub(crate) fn find_symbol(&mut self, loc: bun_ast::Loc, name: &'a [u8]) -> FindSymbolResult {
         self.find_symbol_with_record_usage::<true>(loc, name)
     }
 
@@ -17,7 +13,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         &mut self,
         loc: bun_ast::Loc,
         name: &'a [u8],
-    ) -> Result<FindSymbolResult, crate::Error> {
+    ) -> FindSymbolResult {
         // Every `break 'brk` below assigns `declare_loc` first; the one
         // early-`return` builds its own `FindSymbolResult` without reading it.
         let declare_loc: bun_ast::Loc;
@@ -29,8 +25,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let hash = Scope::get_member_hash(name);
 
         let ref_: Ref = 'brk: {
-            let mut current = Some(&self.current_scope);
-            let mut outer_scopes = self.outer_scopes.iter().rev();
+            let mut current = Some(&mut self.current_scope);
+            let mut outer_scopes = self.outer_scopes.iter_mut().rev();
 
             let mut did_forbid_arguments = false;
 
@@ -43,7 +39,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 // Forbid referencing "arguments" inside class bodies
                 if scope.forbid_arguments && !did_forbid_arguments && name == b"arguments" {
                     let r = js_lexer::range_of_identifier(self.source, loc);
-                    self.log().add_range_error_fmt(
+                    self.lexer.log.add_range_error_fmt(
                         Some(self.source),
                         r,
                         format_args!("Cannot access \"{}\" here", bstr::BStr::new(name)),
@@ -67,8 +63,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 // guards, so the probe is dead for JS inputs — gate it so the
                 // load+branch fold away in the `TYPESCRIPT == false` monomorphization.
                 if Self::IS_TYPESCRIPT_ENABLED {
-                    if let Some(mut ts_namespace) = scope.ts_namespace {
-                        let ts = &*ts_namespace;
+                    if let Some(ts) = &mut scope.ts_namespace {
                         let exported: &js_ast::TSNamespaceMemberMap = &ts.exported_members;
                         if let Some(member) = exported.get(name) {
                             if member.data.is_enum() == ts.is_enum_scope {
@@ -76,19 +71,20 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 // If this is an identifier from a sibling TypeScript namespace, then we're
                                 // going to have to generate a property access instead of a simple reference.
                                 // Lazily-generate an identifier that represents this property access.
-                                // Split into get-then-insert so the &mut self borrow
-                                // (self.new_symbol) does not overlap the map borrow.
                                 if let Some(existing) = ts.property_accesses.get(name) {
                                     break 'brk *existing;
                                 }
-                                let arg_ref = ts.arg_ref;
-                                let new_ref = self.new_symbol(js_ast::symbol::Kind::Other, name);
-                                // Re-borrow ts_namespace mutably after &mut self.
-                                let ts_mut = &mut *ts_namespace;
-                                ts_mut.property_accesses.insert(name, new_ref);
+                                let new_ref = Self::push_symbol(
+                                    &mut self.symbols,
+                                    &mut self.ts_use_counts,
+                                    self.source,
+                                    js_ast::symbol::Kind::Other,
+                                    name,
+                                );
+                                ts.property_accesses.insert(name, new_ref);
                                 self.symbols[new_ref.inner_index() as usize].namespace_alias =
                                     Some(bun_alloc::ast_box(js_ast::NamespaceAlias {
-                                        namespace_ref: arg_ref,
+                                        namespace_ref: ts.arg_ref,
                                         alias: js_ast::StoreStr::new(name),
                                         ..Default::default()
                                     }));
@@ -104,11 +100,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             // Allocate an "unbound" symbol
             self.check_for_non_bmp_code_point(loc, name);
             if !RECORD_USAGE {
-                return Ok(FindSymbolResult {
+                return FindSymbolResult {
                     r#ref: Ref::NONE,
                     declare_loc: Some(loc),
                     is_inside_with_scope,
-                });
+                };
             }
 
             let new_ref = self.new_symbol(js_ast::symbol::Kind::Unbound, name);
@@ -139,10 +135,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             self.record_usage_impl(ref_, scope_use);
         }
 
-        Ok(FindSymbolResult {
+        FindSymbolResult {
             r#ref: ref_,
             declare_loc: Some(declare_loc),
             is_inside_with_scope,
-        })
+        }
     }
 }

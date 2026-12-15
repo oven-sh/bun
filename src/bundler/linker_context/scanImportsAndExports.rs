@@ -90,7 +90,7 @@ pub(crate) fn scan_imports_and_exports(
             }
 
             // Is it CSS?
-            if css_asts[id].is_some() {
+            if let Some(css_ast) = css_asts[id].as_deref() {
                 // Inline URLs for non-CSS files into the CSS file
                 let _ = LinkerContext::scan_css_imports(
                     id as u32,
@@ -107,6 +107,7 @@ pub(crate) fn scan_imports_and_exports(
                     &this.graph.symbols,
                     log,
                     id,
+                    css_ast,
                     css_asts,
                     ast.import_records,
                     input_files,
@@ -467,18 +468,16 @@ pub(crate) fn scan_imports_and_exports(
 
                 // Propagate exports for export star statements
                 if has_export_stars {
-                    if export_star_ctx.is_none() {
-                        export_star_ctx = Some(ExportStarContext {
+                    let ctx = match &mut export_star_ctx {
+                        Some(ctx) => ctx,
+                        None => export_star_ctx.insert(ExportStarContext {
                             stack: Vec::with_capacity(32),
                             on_stack: bun_collections::AutoBitSet::init_empty(
                                 this.graph.ast.items_named_exports().len(),
                             )?,
-                        });
-                    }
-                    export_star_ctx
-                        .as_mut()
-                        .unwrap()
-                        .add_exports(&mut this.graph, source_index);
+                        }),
+                    };
+                    ctx.add_exports(&mut this.graph, source_index);
                 }
 
                 // Also add a special export so import stars can bind to it. This must be
@@ -590,7 +589,7 @@ pub(crate) fn scan_imports_and_exports(
         // `do_step5` only touches distinct SoA rows per `source_index` (the
         // columns are pre-sized and never reallocate during this step).
         // The tasks share one `&LinkerContext`; the callee uses it
-        // for reads and writes per-row cells via raw `split_raw()` pointers.
+        // for reads and writes per-row cells via `items_raw()` pointers.
         {
             let ctx: &LinkerContext<'_, '_> = this;
             let worker_pool = this.worker_pool();
@@ -838,7 +837,7 @@ pub(crate) fn scan_imports_and_exports(
                     export_symbol_ref,
                     1,
                     Index::RUNTIME,
-                )?;
+                );
             }
 
             {
@@ -963,7 +962,7 @@ pub(crate) fn scan_imports_and_exports(
                         can_be_removed_if_unused: false,
                         ..Default::default()
                     },
-                )?;
+                );
 
                 // Pull in the "__toCommonJS" symbol if we need it due to being an entry point
                 if force_include_exports && output_format != Format::InternalBakeDev {
@@ -972,7 +971,7 @@ pub(crate) fn scan_imports_and_exports(
                         Index::part(entry_point_part_index),
                         b"__toCommonJS",
                         1,
-                    )?;
+                    );
                 }
 
                 this.entry_point_part_indices[id] = entry_point_part_index;
@@ -1160,7 +1159,7 @@ pub(crate) fn scan_imports_and_exports(
                                 wrapper_ref,
                                 1,
                                 Index::source(other_source_index),
-                            )?;
+                            );
                         }
 
                         // This is an ES6 import of a CommonJS module, so it needs the
@@ -1196,7 +1195,7 @@ pub(crate) fn scan_imports_and_exports(
                                 exports_refs[other_id],
                                 1,
                                 Index::source(other_source_index),
-                            )?;
+                            );
 
                             // If this is a "require()" call, then we should add the
                             // "__esModule" marker to behave as if the module was converted
@@ -1235,7 +1234,7 @@ pub(crate) fn scan_imports_and_exports(
                             exports_refs[other_id],
                             1,
                             Index::source(other_source_index),
-                        )?;
+                        );
                     }
                 }
 
@@ -1263,7 +1262,7 @@ pub(crate) fn scan_imports_and_exports(
                                     exports_refs[other_id],
                                     1,
                                     Index::source(rec_source_index.get()),
-                                )?;
+                                );
                             }
                         } else if output_format.keep_es6_import_export_syntax() {
                             ast.import_records[id].as_mut_slice()[import_record_index as usize]
@@ -1276,7 +1275,7 @@ pub(crate) fn scan_imports_and_exports(
                             module_refs[id],
                             1,
                             Index::source(source_index),
-                        )?;
+                        );
                         continue;
                     }
 
@@ -1302,7 +1301,7 @@ pub(crate) fn scan_imports_and_exports(
                                 exports_refs[other_id],
                                 1,
                                 Index::source(other_source_index),
-                            )?;
+                            );
                         }
                     }
 
@@ -1314,7 +1313,7 @@ pub(crate) fn scan_imports_and_exports(
                             exports_refs[id],
                             1,
                             Index::source(source_index),
-                        )?;
+                        );
                         uses.ast_flags[id].insert(AstFlags::USES_EXPORTS_REF);
                         let record_flags = &mut ast.import_records[id].as_mut_slice()
                             [import_record_index as usize]
@@ -1338,7 +1337,7 @@ pub(crate) fn scan_imports_and_exports(
                         Index::part(part_index as u32),
                         b"__toESM",
                         to_esm_uses,
-                    )?;
+                    );
 
                     // If there's a CommonJS require of an ES6 module, then we're going to need the
                     // "__toCommonJS" symbol from the runtime to wrap the exports object
@@ -1347,7 +1346,7 @@ pub(crate) fn scan_imports_and_exports(
                         Index::part(part_index as u32),
                         b"__toCommonJS",
                         to_common_js_uses,
-                    )?;
+                    );
 
                     // If there are unbundled calls to "require()" and we're not generating
                     // code for node, then substitute a "__require" wrapper for "require".
@@ -1356,28 +1355,28 @@ pub(crate) fn scan_imports_and_exports(
                         Index::part(part_index as u32),
                         b"__require",
                         runtime_require_uses,
-                    )?;
+                    );
 
                     uses.generate_runtime_symbol_import_and_use(
                         source_index,
                         Index::part(part_index as u32),
                         b"__reExport",
                         re_export_uses,
-                    )?;
+                    );
 
                     uses.generate_runtime_symbol_import_and_use(
                         source_index,
                         Index::part(part_index as u32),
                         b"__preload",
                         preload_uses,
-                    )?;
+                    );
 
                     uses.generate_runtime_symbol_import_and_use(
                         source_index,
                         Index::part(part_index as u32),
                         b"__promiseAll",
                         promise_all_uses,
-                    )?;
+                    );
                 }
             }
         }
@@ -1482,11 +1481,7 @@ impl DependencyWrapper<'_> {
         }
 
         // Avoid infinite loops due to cycles in the export star graph
-        let has_visited = self
-            .export_star_map
-            .get_or_put(source_index)
-            .expect("unreachable");
-        if has_visited.found_existing {
+        if self.export_star_map.insert(source_index, ()).is_some() {
             return ExportStarEntry::Visited;
         }
 
@@ -1614,7 +1609,7 @@ impl ExportStarContext {
                     }
                 }
 
-                let gop = resolved_exports.get_or_put(alias_slice).expect("oom");
+                let gop = resolved_exports.get_or_put(alias_slice);
                 if !gop.found_existing {
                     // Initialize the re-export
                     *gop.value_ptr = ExportData {
@@ -1628,19 +1623,17 @@ impl ExportStarContext {
 
                     // Make sure the symbol is marked as imported so that code splitting
                     // imports it correctly if it ends up being shared with another chunk
-                    meta.imports_to_bind[source_index as usize]
-                        .put(
-                            name.ref_,
-                            ImportData {
-                                data: ImportTracker {
-                                    import_ref: name.ref_,
-                                    source_index: Index::source(other_source_index),
-                                    ..Default::default()
-                                },
+                    meta.imports_to_bind[source_index as usize].put(
+                        name.ref_,
+                        ImportData {
+                            data: ImportTracker {
+                                import_ref: name.ref_,
+                                source_index: Index::source(other_source_index),
                                 ..Default::default()
                             },
-                        )
-                        .expect("oom");
+                            ..Default::default()
+                        },
+                    );
                 } else if gop.value_ptr.data.source_index.get() != other_source_index {
                     // Two different re-exports colliding makes it potentially ambiguous
                     gop.value_ptr
@@ -1683,21 +1676,18 @@ mod __css_validation {
     use crate::bun_css::css_properties::css_modules::Specifier;
     use crate::bun_css::{BundlerStyleSheet, PropertyIdTag};
     use bun_ast::Log;
-    use bun_collections::{ArrayHashMap, StringArrayHashMap};
+    use bun_collections::{ArrayHashMap, MapEntry, StringArrayHashMap};
     use strum::VariantArray as _;
 
     pub(super) fn validate_css_import_composes<'bump>(
         symbols: &symbol::Map,
         log: &Log,
         id: usize,
+        css_ast: &BundlerStyleSheet<'bump>,
         css_asts: &CssAsts<'bump>,
         import_records_list: &[ImportRecordList<'bump>],
         input_files: &[Source],
     ) {
-        // `css_asts[id]` checked Some by caller. We only *read* the AST here;
-        // `other_css_ast` below may alias the same allocation when a file
-        // composes from itself, so bind as shared.
-        let css_ast: &BundlerStyleSheet = css_asts[id].as_deref().unwrap();
         let import_records: &[ImportRecord] = import_records_list[id].as_slice();
 
         // Validate cross-file "composes: ... from" named imports
@@ -1815,18 +1805,18 @@ mod __css_validation {
                 source_index: IndexInt,
                 range: bun_ast::Range,
             ) {
-                let entry = self.properties.get_or_put(property_name).expect("oom");
+                let entry = match self.properties.entry_ref(property_name) {
+                    MapEntry::Occupied(entry) => entry.into_mut(),
+                    MapEntry::Vacant(entry) => {
+                        entry.insert(PropertyInFile {
+                            source_index,
+                            range,
+                        });
+                        return;
+                    }
+                };
 
-                if !entry.found_existing {
-                    *entry.value_ptr = PropertyInFile {
-                        source_index,
-                        range,
-                    };
-                    return;
-                }
-
-                if entry.value_ptr.source_index == source_index
-                    || entry.value_ptr.source_index == Index::INVALID.get()
+                if entry.source_index == source_index || entry.source_index == Index::INVALID.get()
                 {
                     return;
                 }
@@ -1849,9 +1839,9 @@ mod __css_validation {
                             bun_ast::range_data(
                                 Some(
                                     &self.all_sources
-                                        [entry.value_ptr.source_index as usize],
+                                        [entry.source_index as usize],
                                 ),
-                                entry.value_ptr.range,
+                                entry.range,
                                 bun_ast::alloc_print!(
                                     "The first definition of {} is in this style rule:",
                                     bstr::BStr::new(property_name)
@@ -1880,7 +1870,7 @@ mod __css_validation {
                     ..Default::default()
                 });
                 // Don't warn more than once
-                entry.value_ptr.source_index = Index::INVALID.get();
+                entry.source_index = Index::INVALID.get();
             }
 
             fn clear_retaining_capacity(&mut self) {
@@ -1915,7 +1905,7 @@ mod __css_validation {
                     if self.visited.contains(&r#ref) {
                         continue;
                     }
-                    self.visited.put(r#ref, ()).expect("unreachable");
+                    self.visited.put(r#ref, ());
 
                     let ast = self.css_ast(idx);
                     let mark = self.stack.len();

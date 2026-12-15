@@ -274,9 +274,8 @@ impl ContextParameter {
             }
             match &property.key.data {
                 Data::EString(name) => {
-                    if let Ok(name) = name.string(arena) {
-                        names.push(name.into());
-                    }
+                    let name = name.string(arena);
+                    names.push(name.into());
                 }
                 // `({ 0: first }) => {}`
                 Data::ENumber(index)

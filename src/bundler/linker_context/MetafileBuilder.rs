@@ -44,7 +44,9 @@ use bun_ast::ExportsKind;
 use bun_ast::ImportKind;
 use bun_ast::ImportRecordFlags;
 
-use crate::chunk::{Content as ChunkContent, ReferencePathStyle, SourceMapShiftTracking};
+use crate::chunk::{
+    ChunkOutput, Content as ChunkContent, ReferencePathStyle, SourceMapShiftTracking,
+};
 use crate::options::Loader;
 use crate::{Chunk, Index, LinkerContext};
 
@@ -239,7 +241,7 @@ pub(crate) fn generate(c: &LinkerContext, chunks: &[Chunk]) -> crate::Result<Box
     let mut entry_of_chunk: StringHashMap<u32> = StringHashMap::default();
     for chunk in chunks.iter() {
         if chunk.entry_point.is_entry_point() && !chunk.unique_key.is_empty() {
-            entry_of_chunk.put(chunk.unique_key, chunk.entry_point.source_index())?;
+            entry_of_chunk.put(chunk.unique_key, chunk.entry_point.source_index());
         }
     }
 
@@ -250,7 +252,7 @@ pub(crate) fn generate(c: &LinkerContext, chunks: &[Chunk]) -> crate::Result<Box
             && seen_sources.is_set(i)
             && !source.path.text.is_empty()
         {
-            let same_path = sources_of_path.get_or_put(source.path.pretty)?.value_ptr;
+            let same_path = sources_of_path.get_or_put(source.path.pretty).value_ptr;
             same_path.push(i as u32);
         }
     }
@@ -453,21 +455,20 @@ pub(crate) fn generate(c: &LinkerContext, chunks: &[Chunk]) -> crate::Result<Box
 
     // If no chunks, there are no chunk references to resolve, so just return the joined string
     if chunks.is_empty() {
-        return Ok(j.done()?);
+        return Ok(j.done());
     }
 
     // Break output into pieces and resolve chunk references to final paths
-    let alloc = c.arena();
-    let mut intermediate = c.break_output_into_pieces(
-        alloc,
-        &mut j,
-        u32::try_from(chunks.len()).expect("int cast"),
-    )?;
+    let mut output = ChunkOutput {
+        intermediate_output: c
+            .break_output_into_pieces(j, u32::try_from(chunks.len()).expect("int cast")),
+        ..Default::default()
+    };
 
     // Get final output with all chunk references resolved.
     // `code()` takes the dummy chunk and the full slice as `&`, so pass
     // `&chunks[0]` directly — overlapping shared borrows are fine.
-    let code_result = intermediate.code(
+    let code_result = output.code(
         None,
         c.bundle,
         &c.graph,
@@ -866,12 +867,7 @@ pub fn generate_markdown(metafile_json: &[u8]) -> crate::Result<Box<[u8]>> {
                         if let Some(bio) = mi_obj.get(b"bytesInOutput") {
                             if let JsonValue::Integer(bio_int) = bio {
                                 let bytes_val: u64 = u64::try_from(*bio_int).expect("int cast");
-                                let gop = bytes_in_output.get_or_put(module_path)?;
-                                if gop.found_existing {
-                                    *gop.value_ptr += bytes_val;
-                                } else {
-                                    *gop.value_ptr = bytes_val;
-                                }
+                                *bytes_in_output.entry_ref(module_path).or_default() += bytes_val;
                             }
                         }
                     }
@@ -972,11 +968,7 @@ pub fn generate_markdown(metafile_json: &[u8]) -> crate::Result<Box<[u8]>> {
                                 }
 
                                 if let Some(key) = matched_key {
-                                    let gop = imported_by.get_or_put(key)?;
-                                    if !gop.found_existing {
-                                        *gop.value_ptr = Vec::new();
-                                    }
-                                    gop.value_ptr.push(path);
+                                    imported_by.entry_ref(key).or_default().push(path);
                                 }
                             }
                         }

@@ -123,10 +123,10 @@ impl BuildConfigSubset {
             let Some(minify_options) = js_options.get_optional::<JSValue>(global, "minify")? else {
                 break 'brk;
             };
-            if minify_options.is_boolean() && minify_options.as_boolean() {
-                options.minify_syntax = Some(minify_options.as_boolean());
-                options.minify_identifiers = Some(minify_options.as_boolean());
-                options.minify_whitespace = Some(minify_options.as_boolean());
+            if minify_options.get_boolean() == Some(true) {
+                options.minify_syntax = Some(true);
+                options.minify_identifiers = Some(true);
+                options.minify_whitespace = Some(true);
                 break 'brk;
             }
 

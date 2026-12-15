@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![warn(unused_must_use)]
 // Allow `use bun_css as css;` from inside the crate — the ported submodules
 // were translated against the crate's public surface and refer to it by name.
@@ -206,20 +207,6 @@ impl VendorPrefix {
         VendorPrefix::O,
         VendorPrefix::NONE,
     ];
-
-    // NOTE: bitflags 2.x already generates `from_name(&str) -> Option<Self>`;
-    // the panicking variant is exposed as `from_name_str`.
-    #[inline]
-    pub(crate) fn from_name_str(name: &str) -> VendorPrefix {
-        match name {
-            "none" => VendorPrefix::NONE,
-            "webkit" => VendorPrefix::WEBKIT,
-            "moz" => VendorPrefix::MOZ,
-            "ms" => VendorPrefix::MS,
-            "o" => VendorPrefix::O,
-            _ => unreachable!(),
-        }
-    }
 
     /// Returns VendorPrefix::None if empty.
     #[inline]

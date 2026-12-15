@@ -9,7 +9,7 @@ use bun_core::{FileKind, Global, Output, strings};
 use bun_install::isolated_install::store::entry::fmt_store_key;
 use bun_install::lockfile::{Lockfile, package::PackageColumns as _, reachable, tree};
 use bun_install::package_manager::{LogLevel, workspace_selection};
-use bun_install::{PackageID, PackageManager, Resolution, ResolutionTag};
+use bun_install::{PackageID, PackageManager, Resolution, ResolutionKind, ResolutionTag};
 use bun_install_types::NodeLinker::NodeLinker;
 use bun_parsers::json as JSON;
 use bun_paths::Path;
@@ -66,12 +66,11 @@ impl PmLicensesCommand {
         positionals: &[&[u8]],
         original_cwd: &[u8],
         flags: LicensesFlags,
-    ) -> crate::Result<()> {
+    ) {
         let log_level = pm.options.log_level;
         let not_silent = log_level != LogLevel::Silent;
 
-        if positionals.len() > 1 {
-            let subcommand = positionals[1];
+        if let Some(&subcommand) = positionals.get(1) {
             if !strings::eql_comptime(subcommand, b"list")
                 && !strings::eql_comptime(subcommand, b"ls")
             {
@@ -268,7 +267,10 @@ impl PmLicensesCommand {
                 name: pkg_names[pkg_id].slice(buf).into(),
                 version: version.into_boxed_slice(),
                 path: info.path,
-                semver: is_npm.then(|| resolution.npm().version),
+                semver: match resolution.kind() {
+                    ResolutionKind::Npm(npm) => Some(npm.version),
+                    _ => None,
+                },
                 homepage: info.homepage,
                 author: info.author,
                 description: info.description,
@@ -322,7 +324,6 @@ impl PmLicensesCommand {
             bun_core::note!("run 'bun install' first");
             Output::flush();
         }
-        Ok(())
     }
 }
 
@@ -349,7 +350,7 @@ fn tree_locations(lockfile: &Lockfile) -> Vec<Option<Box<[u8]>>> {
     let buf = lockfile.buffers.string_bytes.as_slice();
 
     let mut it = tree::Iterator::<{ tree::IteratorPathStyle::NodeModules }>::init(lockfile);
-    while let Some(folder) = it.next(None) {
+    while let Some(folder) = it.next() {
         for &dep_id in folder.dependencies {
             let pkg_id = resolutions[dep_id as usize];
             if (pkg_id as usize) >= len || out[pkg_id as usize].is_some() {
@@ -602,7 +603,7 @@ impl DiskIndex {
             if let (Some(name), Some(version)) = (&info.name, &info.version) {
                 let key = disk_key(name, version);
                 if !out.contains_key(&key[..]) {
-                    let _ = out.put(&key, info);
+                    out.put(&key, info);
                 }
             }
         }
@@ -700,7 +701,7 @@ fn print_json(entries: &[Entry]) {
 
     if entries.is_empty() {
         out.extend_from_slice(b"{}\n");
-        let _ = Output::writer().write_all(&out);
+        Output::writer().write_all(&out);
         return;
     }
 
@@ -770,5 +771,5 @@ fn print_json(entries: &[Entry]) {
     }
     out.extend_from_slice(b"\n}\n");
 
-    let _ = Output::writer().write_all(&out);
+    Output::writer().write_all(&out);
 }

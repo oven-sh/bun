@@ -765,7 +765,7 @@ fn is_left_out_by_only(buntest: &BunTest, base: &BaseScope) -> bool {
 }
 
 fn file_name(buntest: &BunTest) -> Vec<u8> {
-    bun_paths::Path::relative(FileSystem::instance().top_level_dir(), buntest.file.path).into_portable().to_vec()
+    bun_paths::Path::relative(FileSystem::get().top_level_dir(), buntest.file.path).into_portable().to_vec()
 }
 
 #[optimize(size)]

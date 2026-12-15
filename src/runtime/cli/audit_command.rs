@@ -1,8 +1,8 @@
 use bstr::BStr;
-use std::io::Write as _;
 
 use bun_ast::{ExprData, e as E};
 use bun_collections::{DynamicBitSet, HashMap, StringHashMap, index_sort};
+use bun_core::fmt::PushFmt as _;
 use bun_core::fmt::escape_control_chars;
 use bun_core::{Global, Output, pretty, prettyln};
 use bun_core::{MutableString, strings};
@@ -12,7 +12,7 @@ use bun_install::lockfile::package::PackageColumns as _;
 use bun_install::lockfile::reachable;
 use bun_install::package_manager_real::command_line_arguments::AuditLevel;
 use bun_install::package_manager_real::install_with_manager;
-use bun_install::resolution::Tag as ResolutionTag;
+use bun_install::resolution::{Kind as ResolutionKind, Tag as ResolutionTag};
 use bun_install::{
     CommandLineArguments, Dependency, LogLevel, PackageManager, PackageNameHash, Subcommand,
 };
@@ -188,19 +188,19 @@ impl AuditCommand {
         audit_level: Option<AuditLevel>,
         ignore_list: &[&[u8]],
     ) -> Result<u32, bun_alloc::AllocError> {
-        let dependency_tree = build_dependency_tree(pm)?;
+        let dependency_tree = build_dependency_tree(pm);
 
-        let collected = collect_packages_for_audit(pm, true)?;
+        let collected = collect_packages_for_audit(pm, true);
         let responses = send_audit_requests(pm, &collected, true, json_output)?;
         let mut stats = responses.stats;
         let response_text = responses.response_text;
 
         if json_output {
             let vulnerabilities =
-                collect_vulnerabilities(&response_text, audit_level, ignore_list, &mut stats)?;
+                collect_vulnerabilities(&response_text, audit_level, ignore_list, &mut stats);
             if !matches!(vulnerabilities, Err(SkipReason::NotJson)) {
-                let _ = Output::writer().write_all(&response_text);
-                let _ = Output::writer().write_all(b"\n");
+                Output::writer().write_all(&response_text);
+                Output::writer().write_all(b"\n");
             }
             return Ok(match vulnerabilities {
                 Ok(vulnerabilities) => u32::from(!vulnerabilities.is_empty()),
@@ -211,7 +211,7 @@ impl AuditCommand {
             });
         }
 
-        print_enhanced_audit_report(
+        Ok(print_enhanced_audit_report(
             &response_text,
             pm,
             &collected,
@@ -219,7 +219,7 @@ impl AuditCommand {
             audit_level,
             ignore_list,
             stats,
-        )
+        ))
     }
 
     fn audit_fix(
@@ -276,9 +276,7 @@ impl AuditCommand {
     }
 }
 
-fn build_dependency_tree(
-    pm: &mut PackageManager,
-) -> Result<StringHashMap<Vec<Box<[u8]>>>, bun_alloc::AllocError> {
+fn build_dependency_tree(pm: &mut PackageManager) -> StringHashMap<Vec<Box<[u8]>>> {
     let mut dependency_tree: StringHashMap<Vec<Box<[u8]>>> = StringHashMap::default();
 
     let packages = &pm.lockfile.packages;
@@ -307,13 +305,14 @@ fn build_dependency_tree(
 
             let resolved_name = pkg_names[resolved_pkg_id as usize].slice(buf);
 
-            // `StringHashMap::get_or_put` always boxes the key on miss.
-            let result = dependency_tree.get_or_put(resolved_name)?;
-            result.value_ptr.push(Box::<[u8]>::from(package_name));
+            dependency_tree
+                .entry_ref(resolved_name)
+                .or_default()
+                .push(Box::<[u8]>::from(package_name));
         }
     }
 
-    Ok(dependency_tree)
+    dependency_tree
 }
 
 struct AuditRegistry {
@@ -408,10 +407,7 @@ fn unaudited(request: &AuditRequest, reason: &SkipReason) -> audit_fix::Unaudite
     }
 }
 
-fn collect_packages_for_audit(
-    pm: &mut PackageManager,
-    apply_omit: bool,
-) -> Result<CollectPackagesResult, bun_alloc::AllocError> {
+fn collect_packages_for_audit(pm: &mut PackageManager, apply_omit: bool) -> CollectPackagesResult {
     let root_id = pm.root_package_id.get(&pm.lockfile, pm.workspace_name_hash);
 
     let mut groups: Vec<(AuditRegistry, Vec<PackageVersions>)> = vec![(
@@ -452,10 +448,13 @@ fn collect_packages_for_audit(
     let mut ver_scratch: Vec<u8> = Vec::new();
 
     for (idx, (name, res)) in pkg_names.iter().zip(pkg_resolutions.iter()).enumerate() {
-        if idx as u32 == root_id
-            || res.tag != ResolutionTag::Npm
-            || (wanted_packages.as_ref()).is_some_and(|wanted| !wanted.is_set(idx))
-        {
+        if idx as u32 == root_id {
+            continue;
+        }
+        let ResolutionKind::Npm(npm) = res.kind() else {
+            continue;
+        };
+        if (wanted_packages.as_ref()).is_some_and(|wanted| !wanted.is_set(idx)) {
             continue;
         }
 
@@ -480,14 +479,14 @@ fn collect_packages_for_audit(
                     versions: Vec::new(),
                 });
                 let found = (group_idx, packages_list.len() - 1);
-                by_name.put(pkg_name_hashes[idx], found)?;
+                by_name.put(pkg_name_hashes[idx], found);
                 found
             }
         };
         let found_package = &mut groups[group_idx].1[list_idx];
 
         ver_scratch.clear();
-        write!(&mut ver_scratch, "{}", res.npm().version.fmt(buf)).expect("unreachable");
+        ver_scratch.push_fmt(format_args!("{}", npm.version.fmt(buf)));
 
         let versions = &mut found_package.versions;
         if !versions.iter().any(|existing| **existing == *ver_scratch) {
@@ -506,7 +505,7 @@ fn collect_packages_for_audit(
         })
         .collect();
 
-    Ok(CollectPackagesResult { requests })
+    CollectPackagesResult { requests }
 }
 
 fn build_body(packages_list: &[PackageVersions]) -> Box<[u8]> {
@@ -517,24 +516,20 @@ fn build_body(packages_list: &[PackageVersions]) -> Box<[u8]> {
         if pkg_idx > 0 {
             body.push(b',');
         }
-        write!(
-            &mut body,
+        body.push_fmt(format_args!(
             "{}",
             bun_core::fmt::format_json_string_utf8(&package.name, Default::default())
-        )
-        .expect("unreachable");
+        ));
         body.push(b':');
         body.push(b'[');
         for (ver_idx, version) in package.versions.iter().enumerate() {
             if ver_idx > 0 {
                 body.push(b',');
             }
-            write!(
-                &mut body,
+            body.push_fmt(format_args!(
                 "{}",
                 bun_core::fmt::format_json_string_utf8(version, Default::default())
-            )
-            .expect("unreachable");
+            ));
         }
         body.push(b']');
     }
@@ -583,7 +578,7 @@ fn audit_for_fix(
     ignore_list: &[&[u8]],
     warn: bool,
 ) -> Result<FixAudit, bun_alloc::AllocError> {
-    let collected = collect_packages_for_audit(pm, false)?;
+    let collected = collect_packages_for_audit(pm, false);
     let responses = send_audit_requests(pm, &collected, warn, false)?;
     let mut stats = responses.stats;
 
@@ -592,7 +587,7 @@ fn audit_for_fix(
         audit_level,
         ignore_list,
         &mut stats,
-    )? {
+    ) {
         Ok(vulnerabilities) => vulnerabilities,
         Err(reason) => {
             report_bad_response(default_registry_href(pm), &reason);
@@ -664,7 +659,7 @@ fn send_audit_request(
     )
     .into_bytes();
 
-    let mut response_buf = MutableString::init(1024)?;
+    let mut response_buf = MutableString::init(1024);
     let req = pm.registry_request(
         http::Method::POST,
         URL::parse(&url_str),
@@ -680,7 +675,7 @@ fn send_audit_request(
         Ok(_) => {
             let response = response_buf.list.as_slice();
             // Before the bodies are merged, so that the registry that sent this one is named.
-            match collect_vulnerabilities(response, None, &[], &mut AuditStats::default())? {
+            match collect_vulnerabilities(response, None, &[], &mut AuditStats::default()) {
                 Ok(_) => return Ok(Ok(Box::<[u8]>::from(response))),
                 Err(reason) => reason,
             }
@@ -697,8 +692,8 @@ fn send_audit_request(
     match reason {
         SkipReason::Empty | SkipReason::NotJson | SkipReason::NotAdvisories => {
             if echo_json && matches!(reason, SkipReason::NotAdvisories) {
-                let _ = Output::writer().write_all(response_buf.list.as_slice());
-                let _ = Output::writer().write_all(b"\n");
+                Output::writer().write_all(response_buf.list.as_slice());
+                Output::writer().write_all(b"\n");
                 Output::flush();
             }
             report_bad_response(&registry.href, &reason);
@@ -752,7 +747,7 @@ fn find_dependency_paths(
     target_package: &[u8],
     dependency_tree: &StringHashMap<Vec<Box<[u8]>>>,
     pm: &mut PackageManager,
-) -> Result<Vec<DependencyPath>, bun_alloc::AllocError> {
+) -> Vec<DependencyPath> {
     let mut paths: Vec<DependencyPath> = Vec::new();
 
     let root_id = pm.root_package_id.get(&pm.lockfile, pm.workspace_name_hash);
@@ -800,7 +795,7 @@ fn find_dependency_paths(
     if let Some(dependents) = dependency_tree.get(target_package) {
         for dependent in dependents {
             queue.push_back(dependent.clone());
-            parent_map.put(dependent, Box::<[u8]>::from(target_package))?;
+            parent_map.put(dependent, Box::<[u8]>::from(target_package));
         }
     }
 
@@ -808,7 +803,7 @@ fn find_dependency_paths(
         if visited.contains_key(&*current) {
             continue;
         }
-        visited.put(&current, ())?;
+        visited.put(&current, ());
 
         let workspace_name_for_dep: Option<&[u8]> = (workspaces.iter())
             .find(|(_, workspace_deps)| depends_on(workspace_deps, &current))
@@ -827,7 +822,7 @@ fn find_dependency_paths(
                 }
 
                 path.push(trace.clone());
-                seen_in_trace.put(&trace, ())?;
+                seen_in_trace.put(&trace, ());
 
                 if let Some(parent) = parent_map.get(&*trace) {
                     trace.clone_from(parent);
@@ -845,13 +840,13 @@ fn find_dependency_paths(
             for dependent in dependents {
                 if !visited.contains_key(&**dependent) {
                     queue.push_back(dependent.clone());
-                    parent_map.put(dependent, current.clone())?;
+                    parent_map.put(dependent, current.clone());
                 }
             }
         }
     }
 
-    Ok(paths)
+    paths
 }
 
 fn keep_vulnerability(
@@ -893,11 +888,11 @@ fn collect_vulnerabilities(
     audit_level: Option<AuditLevel>,
     ignore_list: &[&[u8]],
     stats: &mut AuditStats,
-) -> Result<Result<Vec<VulnerabilityInfo>, SkipReason>, bun_alloc::AllocError> {
+) -> Result<Vec<VulnerabilityInfo>, SkipReason> {
     // An empty body (also from a 204 or 304) does not mean "no advisories", even though the parser
     // would read it as `{}`.
     if response_text.trim_ascii().is_empty() {
-        return Ok(Err(SkipReason::Empty));
+        return Err(SkipReason::Empty);
     }
 
     let source = bun_ast::Source::init_path_string(b"audit-response.json", response_text);
@@ -905,13 +900,13 @@ fn collect_vulnerabilities(
 
     let parsed = match bun_json::ParsedJson::parse_json(&source, &log) {
         Ok(e) => e,
-        Err(_) => return Ok(Err(SkipReason::NotJson)),
+        Err(_) => return Err(SkipReason::NotJson),
     };
 
     // The bulk endpoint responds with `{ [package name]: Advisory[] }`. Any other response doesn't
     // count as a clean audit.
     let ExprData::EObjectJSON(obj) = &parsed.root.data else {
-        return Ok(Err(SkipReason::NotAdvisories));
+        return Err(SkipReason::NotAdvisories);
     };
 
     let mut vulnerabilities: Vec<VulnerabilityInfo> = Vec::new();
@@ -919,11 +914,11 @@ fn collect_vulnerabilities(
         let package_name: &[u8] = prop.key.slice();
 
         let Some(arr) = prop.value.as_array() else {
-            return Ok(Err(SkipReason::NotAdvisories));
+            return Err(SkipReason::NotAdvisories);
         };
         for vuln in arr.items() {
             let Some(vuln_obj) = vuln.as_object() else {
-                return Ok(Err(SkipReason::NotAdvisories));
+                return Err(SkipReason::NotAdvisories);
             };
             let vulnerability = parse_vulnerability(package_name, vuln_obj);
             if keep_vulnerability(&vulnerability, audit_level, ignore_list, stats) {
@@ -932,7 +927,7 @@ fn collect_vulnerabilities(
         }
     }
 
-    Ok(Ok(vulnerabilities))
+    Ok(vulnerabilities)
 }
 
 #[derive(Default)]
@@ -994,19 +989,19 @@ fn print_enhanced_audit_report(
     audit_level: Option<AuditLevel>,
     ignore_list: &[&[u8]],
     mut stats: AuditStats,
-) -> Result<u32, bun_alloc::AllocError> {
+) -> u32 {
     let mut vulnerabilities =
-        match collect_vulnerabilities(response_text, audit_level, ignore_list, &mut stats)? {
+        match collect_vulnerabilities(response_text, audit_level, ignore_list, &mut stats) {
             Ok(vulnerabilities) => vulnerabilities,
             Err(reason) => {
                 report_bad_response(default_registry_href(pm), &reason);
-                return Ok(1);
+                return 1;
             }
         };
 
     if vulnerabilities.is_empty() {
         print_no_vulnerabilities(&stats, audit_level);
-        return Ok(0);
+        return 0;
     }
 
     let mut vuln_counts = VulnCounts::default();
@@ -1035,7 +1030,7 @@ fn print_enhanced_audit_report(
 
         print_package_heading(package_name, collected.installed_versions(package_name));
 
-        for path in &find_dependency_paths(package_name, dependency_tree, pm)? {
+        for path in &find_dependency_paths(package_name, dependency_tree, pm) {
             print_dependency_path(path, separator);
         }
 
@@ -1091,5 +1086,5 @@ fn print_enhanced_audit_report(
     prettyln!("  <cyan>bun audit fix --latest<r>  <d>also cross major versions<r>");
     Output::flush();
 
-    Ok(1)
+    1
 }

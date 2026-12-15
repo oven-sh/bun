@@ -632,9 +632,7 @@ pub mod dir_iterator {
                 let buf = unsafe { self.buf.filled(BUF_SIZE) };
                 // Faulty VM and sandboxing tools misalign records, so the fields are read as bytes.
                 let (header, name) = buf[entry_offset..].split_at(offset_of!(Record, FileName));
-                let field = |offset: usize| {
-                    u32::from_ne_bytes(*header[offset..].first_chunk().expect("in the header"))
-                };
+                let field = |offset| u32::from_ne_bytes(bun_core::bytes_at(header, offset));
                 let next_off = field(offset_of!(Record, NextEntryOffset)) as usize;
                 let file_attrs = field(offset_of!(Record, FileAttributes));
                 let name_len_bytes = field(offset_of!(Record, FileNameLength)) as usize;
@@ -2846,9 +2844,10 @@ mod posix_impl {
         check_p!(bun_core::ffi::access(path.into(), mode), Tag::access, path);
         Ok(())
     }
-    /// Never errors; any non-zero rc → `Ok(false)`.
-    pub fn faccessat(dir: impl AsFd, sub: &ZStr) -> Maybe<bool> {
-        Ok(exists_at(dir, sub))
+    /// Any non-zero rc → `false`.
+    #[must_use]
+    pub fn faccessat(dir: impl AsFd, sub: &ZStr) -> bool {
+        exists_at(dir, sub)
     }
     pub fn futimens(fd: Fd, atime: TimeLike, mtime: TimeLike) -> Maybe<()> {
         let ts = [atime.to_timespec(), mtime.to_timespec()];
@@ -3717,16 +3716,15 @@ mod windows_impl {
         }
         Ok(())
     }
-    pub fn faccessat(dir: impl AsFd, sub: &ZStr) -> Maybe<bool> {
+    #[must_use]
+    pub fn faccessat(dir: impl AsFd, sub: &ZStr) -> bool {
         let dir = dir.as_fd();
-        // `faccessat` NEVER errors: success → `Ok(true)`, else `Ok(false)`
-        // regardless of errno; collapse all errors to `Ok(false)`.
         match openat(dir, sub, O::RDONLY, 0) {
             Ok(fd) => {
                 let _ = close(fd);
-                Ok(true)
+                true
             }
-            Err(_) => Ok(false),
+            Err(_) => false,
         }
     }
     pub fn exists_z(path: &ZStr) -> bool {
@@ -5071,9 +5069,6 @@ pub struct DynLib {
 // SAFETY: `handle` is an opaque OS handle from `dlopen`/`LoadLibrary`. The
 // underlying loader is process-global and internally synchronized; `dlsym`/
 // `GetProcAddress` may be called from any thread. Matches `std::DynLib`.
-unsafe impl Send for DynLib {}
-// SAFETY: see `Send` above — the OS loader is process-global and internally
-// synchronized, so `&DynLib` may be shared across threads.
 unsafe impl Sync for DynLib {}
 impl DynLib {
     /// `RTLD_DEFAULT`: all that the process has loaded globally.

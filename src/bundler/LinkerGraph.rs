@@ -6,11 +6,9 @@ use bun_ast::base::RefTag;
 use bun_ast::server_component_boundary;
 use bun_ast::symbol;
 use bun_ast::{DeclaredSymbol, DeclaredSymbolList, Dependency, Symbol};
-use bun_collections::{AutoBitSet, DynamicBitSet as BitSet, MultiArrayList, VecExt};
-use bun_core::RawSlice;
+use bun_collections::{ArrayHashMap, AutoBitSet, DynamicBitSet as BitSet, MultiArrayList, VecExt};
 use core::sync::atomic::AtomicU32;
 
-use crate::IndexStringMap::IndexStringMap;
 use crate::{ImportTracker, Index, JSAst, Part, Ref, UseDirective, import_record, index, part};
 // `items_<field>()` column accessors — bring the `*ListExt` traits into scope.
 // Note: `BundledAstColumns` is emitted by `bun_collections::multi_array_columns!`
@@ -20,25 +18,20 @@ bun_core::declare_scope!(LinkerGraph, visible);
 
 pub mod entry_point {
     use bun_collections::MultiArrayList;
-    use bun_core::RawSlice;
 
     #[derive(Default)]
-    pub struct EntryPoint {
-        pub output_path: RawSlice<u8>,
+    pub struct EntryPoint<'a> {
+        pub output_path: &'a [u8],
         pub source_index: crate::IndexInt,
     }
 
-    pub type List = MultiArrayList<EntryPoint>;
+    pub type List<'a> = MultiArrayList<EntryPoint<'a>>;
 
     bun_collections::multi_array_columns! {
-        pub trait EntryPointColumns for EntryPoint {
-            output_path: RawSlice<u8>,
+        pub trait EntryPointColumns ['a] for EntryPoint<'a> {
+            output_path: &'a [u8],
             source_index: crate::IndexInt,
         }
-    }
-
-    impl EntryPoint {
-        pub type Kind = Kind;
     }
 
     #[repr(u8)]
@@ -126,10 +119,10 @@ pub mod js_meta {
                 Self::None => {
                     let mut set =
                         ArrayHashMap::<&'static [u8], (), AutoContext, AstAlloc>::default();
-                    bun_core::handle_oom(set.put(alias, ()));
+                    set.put(alias, ());
                     *self = Self::Partial(set);
                 }
-                Self::Partial(set) => bun_core::handle_oom(set.put(alias, ())),
+                Self::Partial(set) => set.put(alias, ()),
             }
         }
         pub fn merge_partial(&mut self, aliases: &[bun_ast::StoreStr]) {
@@ -222,7 +215,7 @@ pub struct LinkerGraph<'a> {
     /// tree-shaking visited-check doesn't pull a full 272-byte `Part` into
     /// cache for a 1-bit answer.
     pub(crate) parts_live: Vec<AutoBitSet>,
-    pub(crate) entry_points: entry_point::List,
+    pub(crate) entry_points: entry_point::List<'a>,
     pub(crate) symbols: symbol::Map<'a>,
 
     /// The bundle's arena, `BundleV2.graph.heap`.
@@ -273,7 +266,7 @@ impl Drop for LinkerGraph<'_> {
 }
 
 // SAFETY: workers share `&LinkerGraph`. What is not `Sync` on its own:
-// - The `MultiArrayList`s. Workers write their columns through `split_raw()` and
+// - The `MultiArrayList`s. Workers write their columns through `items_raw()` and
 //   `ast.get()`, and each task writes only the rows of its own file or chunk. The gap:
 //   a file in two `internal_bake_dev` chunks has its import records written by both.
 //   Nothing writes the `module_scope` or `symbols` column of `ast` while workers run.
@@ -377,7 +370,7 @@ pub(crate) fn add_part_to_file(
     top_level_symbols_to_parts: &[bundled_ast::TopLevelSymbolToParts],
     id: u32,
     part: Part,
-) -> Result<u32, bun_alloc::AllocError> {
+) -> u32 {
     let part_id = parts[id as usize].len() as u32;
     parts[id as usize].push(part);
 
@@ -412,7 +405,7 @@ pub(crate) fn add_part_to_file(
         slot.push(part_id);
     });
 
-    Ok(part_id)
+    part_id
 }
 
 /// The columns that say which part declares and which part uses a symbol.
@@ -438,9 +431,9 @@ impl SymbolUseColumns<'_, '_> {
         entry_point_part_index: Index,
         name: &[u8],
         count: u32,
-    ) -> Result<(), bun_alloc::AllocError> {
+    ) {
         if count == 0 {
-            return Ok(());
+            return;
         }
         bun_core::scoped_log!(
             LinkerGraph,
@@ -466,9 +459,9 @@ impl SymbolUseColumns<'_, '_> {
         ref_: Ref,
         use_count: u32,
         source_index_to_import_from: Index,
-    ) -> Result<(), bun_alloc::AllocError> {
+    ) {
         if use_count == 0 {
-            return Ok(());
+            return;
         }
 
         let exports_ref_v = self.exports_ref[source_index as usize];
@@ -478,7 +471,7 @@ impl SymbolUseColumns<'_, '_> {
         {
             let part: &mut Part =
                 &mut self.parts[source_index as usize].as_mut_slice()[part_index as usize];
-            let uses_entry = part.symbol_uses.get_or_put(ref_)?;
+            let uses_entry = part.symbol_uses.get_or_put(ref_);
             if !uses_entry.found_existing {
                 *uses_entry.value_ptr = symbol::Use::unscoped(use_count);
             } else {
@@ -509,7 +502,7 @@ impl SymbolUseColumns<'_, '_> {
                     },
                     ..Default::default()
                 },
-            )?;
+            );
         }
 
         // Pull in all parts that declare this symbol
@@ -525,7 +518,6 @@ impl SymbolUseColumns<'_, '_> {
             source_index: source_index_to_import_from,
             part_index: part_id,
         }));
-        Ok(())
     }
 }
 
@@ -599,7 +591,7 @@ impl<'a> LinkerGraph<'a> {
         entry_point_part_index: Index,
         name: &[u8],
         count: u32,
-    ) -> Result<(), bun_alloc::AllocError> {
+    ) {
         self.symbol_use_columns()
             .generate_runtime_symbol_import_and_use(
                 source_index,
@@ -609,11 +601,7 @@ impl<'a> LinkerGraph<'a> {
             )
     }
 
-    pub(crate) fn add_part_to_file(
-        &mut self,
-        id: u32,
-        part: Part,
-    ) -> Result<u32, bun_alloc::AllocError> {
+    pub(crate) fn add_part_to_file(&mut self, id: u32, part: Part) -> u32 {
         let ast = self.ast.split_mut();
         add_part_to_file(
             ast.parts,
@@ -631,7 +619,7 @@ impl<'a> LinkerGraph<'a> {
         ref_: Ref,
         use_count: u32,
         source_index_to_import_from: Index,
-    ) -> Result<(), bun_alloc::AllocError> {
+    ) {
         self.symbol_use_columns().generate_symbol_import_and_use(
             source_index,
             part_index,
@@ -655,10 +643,10 @@ impl<'a> LinkerGraph<'a> {
     pub(crate) fn load(
         &mut self,
         entry_points: &[Index],
-        sources: &[bun_ast::Source],
+        sources: &[bun_ast::Source<'a>],
         scb: &server_component_boundary::List,
         dynamic_import_entry_points: &[index::Int],
-        entry_point_original_names: &IndexStringMap,
+        entry_point_original_names: &ArrayHashMap<index::Int, &'a [u8]>,
     ) -> Result<(), crate::Error> {
         self.files.set_capacity(sources.len())?;
         for _ in sources {
@@ -684,13 +672,10 @@ impl<'a> LinkerGraph<'a> {
                 entry_point_kinds[source.index.0 as usize] = entry_point::Kind::UserSpecified;
 
                 // Check if this entry point has an original name (from virtual entry resolution)
-                let output_path = match entry_point_original_names.get(i.get()) {
-                    Some(original_name) => RawSlice::new(original_name),
-                    None => RawSlice::new(source.path.text),
-                };
+                let original_name = entry_point_original_names.get(&i.get()).copied();
                 self.entry_points.append_assume_capacity(EntryPoint {
                     source_index: source.index.0,
-                    output_path,
+                    output_path: original_name.unwrap_or(source.path.text),
                 });
             }
 
@@ -707,7 +692,7 @@ impl<'a> LinkerGraph<'a> {
 
                 self.entry_points.append_assume_capacity(EntryPoint {
                     source_index: id,
-                    output_path: RawSlice::new(source.path.text),
+                    output_path: source.path.text,
                 });
             }
 
@@ -826,7 +811,7 @@ impl<'a> LinkerGraph<'a> {
                 count += ts_enums.count();
             }
             if count > 0 {
-                self.ts_enums.ensure_total_capacity(count)?;
+                self.ts_enums.ensure_total_capacity(count);
                 for ts_enums in self.ast.items_ts_enums().iter() {
                     debug_assert_eq!(ts_enums.keys().len(), ts_enums.values().len());
                     for (key, value) in ts_enums.keys().iter().zip(ts_enums.values().iter()) {
@@ -847,9 +832,7 @@ impl<'a> LinkerGraph<'a> {
             .enumerate()
         {
             let mut resolved = ResolvedExports::default();
-            resolved
-                .ensure_total_capacity(src.count())
-                .expect("unreachable");
+            resolved.ensure_total_capacity(src.count());
             debug_assert_eq!(src.keys().len(), src.values().len());
             for (key, value) in src.keys().iter().zip(src.values().iter()) {
                 resolved.put_assume_capacity(
@@ -1003,7 +986,7 @@ impl Default for File {
     fn default() -> Self {
         Self {
             entry_bits: AutoBitSet::init_empty(0).expect("static AutoBitSet"),
-            entry_point_kind: EntryPoint::Kind::None,
+            entry_point_kind: entry_point::Kind::None,
             entry_point_chunk_index: AtomicU32::new(0),
             line_offset_table: bun_sourcemap::line_offset_table::List::new_in(bun_alloc::AstAlloc),
             quoted_source_contents: None,
@@ -1016,7 +999,7 @@ pub(crate) type FileList = MultiArrayList<File>;
 bun_collections::multi_array_columns! {
     pub trait FileColumns for File {
         entry_bits: AutoBitSet,
-        entry_point_kind: EntryPoint::Kind,
+        entry_point_kind: entry_point::Kind,
         entry_point_chunk_index: AtomicU32,
         line_offset_table: bun_sourcemap::line_offset_table::List<bun_alloc::AstAlloc>,
         quoted_source_contents: Option<bun_alloc::AstVec<u8>>,

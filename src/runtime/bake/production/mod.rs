@@ -2,12 +2,10 @@
 
 //! Implements building a Bake application to production
 
+use bun_core::fmt::PushFmt as _;
 use bun_core::strings;
 use bun_paths::Path;
-use core::cell::UnsafeCell;
 use core::ptr::NonNull;
-use std::io::Write as _;
-use std::sync::OnceLock;
 
 use bstr::BStr;
 
@@ -68,16 +66,6 @@ fn side_name(s: bun_bundler::options::Side) -> &'static str {
     }
 }
 
-/// Process-lifetime backing storage for the dotenv singleton; `OnceLock` owns
-/// the allocation.
-struct DotenvSingleton {
-    loader: UnsafeCell<dotenv::Loader>,
-}
-// SAFETY: `build_command` runs single-threaded during CLI init; the singleton
-// is set exactly once before any reader exists.
-unsafe impl Sync for DotenvSingleton {}
-static DOTENV_SINGLETON: OnceLock<DotenvSingleton> = OnceLock::new();
-
 pub(crate) fn build_command(ctx: Context) -> crate::Result<()> {
     bake::print_warning();
 
@@ -116,14 +104,9 @@ pub(crate) fn build_command(ctx: Context) -> crate::Result<()> {
     };
     let vm = VirtualMachine::init_bake(ctx.log, vm_options)?;
 
-    vm.event_loop().ensure_waker();
     vm.preload.set(ctx.preloads.clone());
     vm.transpiler.with_mut(|b| {
-        // `BundleOptions.install` is `Option<NonNull<_>>`, so no
-        // lifetime-extension cast is needed.
-        let install_ptr = ctx.install.as_deref().map(NonNull::from);
-        b.options.install = install_ptr;
-        b.resolver.opts.install = install_ptr;
+        b.resolver.install = ctx.install.take();
         b.resolver.opts.global_cache = ctx.debug.global_cache;
         b.resolver.package_manager_log = Some(ctx.log);
         let offline = ctx
@@ -147,7 +130,6 @@ pub(crate) fn build_command(ctx: Context) -> crate::Result<()> {
         // not carry them (the resolver never reads them).
         b.options.env.behavior = bundler_options::EnvBehavior::LoadAllWithoutInlining;
     });
-    vm.event_loop().ensure_waker();
     match &ctx.debug.macros {
         MacroOptions::Disable => {
             vm.transpiler.with_mut(|t| t.options.no_macros = true);
@@ -213,7 +195,7 @@ fn write_sourcemap_to_disk(
     file: &OutputFile,
     bundled_outputs: &[OutputFile],
     source_maps: &mut StringArrayHashMap<OutputFileIndex>,
-) -> crate::Result<()> {
+) {
     // don't call this if the file does not have sourcemaps!
     debug_assert!(file.source_map_index != u32::MAX);
 
@@ -224,9 +206,8 @@ fn write_sourcemap_to_disk(
     let without_prefix = bun_paths::without_leading_dot_slash(&file.dest_path);
 
     let mut key = Vec::with_capacity(6 + without_prefix.len());
-    write!(&mut key, "bake:/{}", BStr::new(without_prefix)).expect("infallible: in-memory write");
-    source_maps.put(&key, OutputFileIndex::init(source_map_index))?;
-    Ok(())
+    key.push_fmt(format_args!("bake:/{}", BStr::new(without_prefix)));
+    source_maps.put(&key, OutputFileIndex::init(source_map_index));
 }
 
 fn build_with_vm(
@@ -240,11 +221,12 @@ fn build_with_vm(
 
     bun_core::pretty_errorln!("Loading configuration");
     Output::flush();
-    let mut unresolved_config_entry_point: Vec<u8> = if !ctx.args.entry_points.is_empty() {
-        ctx.args.entry_points[0].as_ref().to_vec()
-    } else {
-        b"./bun.app".to_vec()
-    };
+    let mut unresolved_config_entry_point: Vec<u8> =
+        if let Some(first) = ctx.args.entry_points.first() {
+            first.as_ref().to_vec()
+        } else {
+            b"./bun.app".to_vec()
+        };
     if resolver::is_package_path(&unresolved_config_entry_point) {
         let mut prefixed = Vec::with_capacity(2 + unresolved_config_entry_point.len());
         prefixed.extend_from_slice(b"./");
@@ -364,16 +346,9 @@ fn build_with_vm(
         .unwrap_or(false);
 
     // this is probably wrong
-    // Note: process-lifetime dotenv singleton owned via `OnceLock`
-    // (PORTING.md §Forbidden: no leaking).
-    let backing = DOTENV_SINGLETON.get_or_init(|| DotenvSingleton {
-        loader: UnsafeCell::new(dotenv::Loader::init()),
-    });
-    // SAFETY: single-threaded CLI init; `get_or_init` guarantees one-time
-    // setup and `backing` is never moved (static storage).
-    let loader = unsafe { &mut *backing.loader.get() };
-    loader.map.put(b"NODE_ENV", b"production")?;
-    dotenv::set_instance(std::ptr::from_mut::<dotenv::Loader>(loader));
+    let mut loader = Box::new(dotenv::Loader::init());
+    loader.map.put(b"NODE_ENV", b"production");
+    dotenv::set_instance(bun_core::heap::into_raw(loader));
 
     let unresolved_view = framework.as_bundler_view();
     let init_transpiler = |renderer, bundler_options| {
@@ -465,7 +440,6 @@ fn build_with_vm(
     let mut entry_points = EntryPointMap {
         root: Box::from(cwd),
         files: EntryPointHashMap::default(),
-        owned_paths: Vec::new(),
     };
 
     for fsr in &framework.file_system_router_types {
@@ -477,12 +451,11 @@ fn build_with_vm(
             continue;
         };
         let server_file =
-            entry_points.get_or_put_entry_point(&fsr.entry_server, bake::Side::Server)?;
-        let client_file = if let Some(client) = &fsr.entry_client {
-            Some(entry_points.get_or_put_entry_point(client, bake::Side::Client)?)
-        } else {
-            None
-        };
+            entry_points.get_or_put_entry_point(&fsr.entry_server, bake::Side::Server);
+        let client_file = fsr
+            .entry_client
+            .as_ref()
+            .map(|client| entry_points.get_or_put_entry_point(client, bake::Side::Client));
         router_types.push(router::Type {
             abs_root: Box::from(bun_paths::without_trailing_sep(entry.abs_path)),
             ignore_underscores: fsr.ignore_underscores,
@@ -505,7 +478,7 @@ fn build_with_vm(
         });
     }
 
-    let mut router = FrameworkRouter::init_empty(cwd, router_types.into_boxed_slice())?;
+    let mut router = FrameworkRouter::init_empty(cwd, router_types.into_boxed_slice());
     let mut route_scan = entry_points::RouteScan {
         entry_points: &mut entry_points,
         invalid_routes: 0,
@@ -526,9 +499,6 @@ fn build_with_vm(
     let bundler_framework = framework.as_bundler_view();
 
     let bundled_outputs_list: Vec<OutputFile> = {
-        // Construct the `AnyEventLoop` enum
-        // value (NOT a pointer-cast: the bundler matches on its discriminant).
-        // Lives in this block's stack frame, outliving the bundle call.
         let any_loop = bun_event_loop::AnyEventLoop::js(vm.event_loop_ptr());
 
         // Propagate via `?`. Do NOT
@@ -546,7 +516,7 @@ fn build_with_vm(
                     .map(|plugin| plugin.as_non_null()),
             },
             &options.arena,
-            Some(NonNull::from(&any_loop)),
+            &any_loop,
         )?
     };
     if bundled_outputs_list.is_empty() {
@@ -641,7 +611,7 @@ fn build_with_vm(
                     // `PerThread` so we can provide sourcemapped stacktraces for
                     // server components.
                     if file.source_map_index != u32::MAX {
-                        write_sourcemap_to_disk(file, &bundled_outputs_list, &mut source_maps)?;
+                        write_sourcemap_to_disk(file, &bundled_outputs_list, &mut source_maps);
                     }
 
                     match file.output_kind {
@@ -667,12 +637,11 @@ fn build_with_vm(
                             );
 
                             let mut key = Vec::with_capacity(6 + without_prefix.len());
-                            write!(&mut key, "bake:/{}", BStr::new(without_prefix))
-                                .expect("infallible: in-memory write");
+                            key.push_fmt(format_args!("bake:/{}", BStr::new(without_prefix)));
                             output_module_map.put(
                                 &key,
                                 OutputFileIndex::init(u32::try_from(i).expect("int cast")),
-                            )?;
+                            );
                         }
                         OutputKind::Asset | OutputKind::Declaration | OutputKind::AotSource => {}
                         OutputKind::Bytecode => {}
@@ -690,7 +659,7 @@ fn build_with_vm(
 
             // TODO: should we just write the sourcemaps to disk?
             if file.source_map_index != u32::MAX {
-                write_sourcemap_to_disk(file, &bundled_outputs_list, &mut source_maps)?;
+                write_sourcemap_to_disk(file, &bundled_outputs_list, &mut source_maps);
             }
         }
     }
@@ -733,6 +702,7 @@ fn build_with_vm(
         JSValue::create_empty_array(global, router.types.len()).map_err(js_err)?;
 
     for (i, router_type) in router.types.iter().enumerate() {
+        let i = u32::try_from(i).expect("int cast");
         if let Some(client_file) = router_type.client_file {
             let str = BunString::create_format(format_args!(
                 "{}{}",
@@ -742,11 +712,11 @@ fn build_with_vm(
             .into_js(global)
             .map_err(js_err)?;
             client_entry_urls
-                .put_index(global, u32::try_from(i).expect("int cast"), str)
+                .put_index(global, i, str)
                 .map_err(js_err)?;
         } else {
             client_entry_urls
-                .put_index(global, u32::try_from(i).expect("int cast"), JSValue::NULL)
+                .put_index(global, i, JSValue::NULL)
                 .map_err(js_err)?;
         }
 
@@ -759,7 +729,7 @@ fn build_with_vm(
             bun_core::err_generic!("Framework does not support static site generation");
             bun_core::note!(
                 "The file {} is missing the \"prerender\" export, which defines how to generate static files.",
-                bun_core::fmt::quote(&Path::relative(cwd, pt.input_file(server_file).abs_path()))
+                bun_core::fmt::quote(&Path::relative(cwd, &pt.input_file(server_file).abs_path))
             );
             Global::crash();
         }
@@ -773,7 +743,7 @@ fn build_with_vm(
                     "The file {} is missing the \"getParams\" export, which defines how to generate static files.",
                     bun_core::fmt::quote(&Path::relative(
                         cwd,
-                        pt.input_file(server_file).abs_path()
+                        &pt.input_file(server_file).abs_path
                     ))
                 );
                 Global::crash();
@@ -783,18 +753,10 @@ fn build_with_vm(
             JSValue::NULL
         };
         server_render_funcs
-            .put_index(
-                global,
-                u32::try_from(i).expect("int cast"),
-                server_render_func,
-            )
+            .put_index(global, i, server_render_func)
             .map_err(js_err)?;
         server_param_funcs
-            .put_index(
-                global,
-                u32::try_from(i).expect("int cast"),
-                server_param_func,
-            )
+            .put_index(global, i, server_param_func)
             .map_err(js_err)?;
     }
 
@@ -860,6 +822,7 @@ fn build_with_vm(
 
     let mut params_buf: Vec<&[u8]> = Vec::new();
     for (nav_index, &route_index) in navigatable_routes.iter().enumerate() {
+        let nav_index = u32::try_from(nav_index).expect("int cast");
         let mut params_guard = scopeguard::guard(&mut params_buf, |b| b.clear());
         let params_buf = &mut **params_guard;
 
@@ -975,34 +938,26 @@ fn build_with_vm(
         route_patterns
             .put_index(
                 global,
-                u32::try_from(nav_index).expect("int cast"),
+                nav_index,
                 pattern_string.into_js(global).map_err(js_err)?,
             )
             .map_err(js_err)?;
 
         let src_path = BunString::clone_utf8(&Path::relative(
             cwd,
-            pt.input_file(main_file_route_index).abs_path(),
+            &pt.input_file(main_file_route_index).abs_path,
         ));
         route_source_files
-            .put_index(
-                global,
-                u32::try_from(nav_index).expect("int cast"),
-                src_path.into_js(global).map_err(js_err)?,
-            )
+            .put_index(global, nav_index, src_path.into_js(global).map_err(js_err)?)
             .map_err(js_err)?;
 
         route_nested_files
-            .put_index(
-                global,
-                u32::try_from(nav_index).expect("int cast"),
-                file_list,
-            )
+            .put_index(global, nav_index, file_list)
             .map_err(js_err)?;
         route_type_and_flags
             .put_index(
                 global,
-                u32::try_from(nav_index).expect("int cast"),
+                nav_index,
                 JSValue::js_number_from_int32(
                     TypeAndFlags::new(
                         route.r#type.get(),
@@ -1025,23 +980,15 @@ fn build_with_vm(
                 })
                 .map_err(js_err)?;
             route_param_info
-                .put_index(
-                    global,
-                    u32::try_from(nav_index).expect("int cast"),
-                    param_info_array,
-                )
+                .put_index(global, nav_index, param_info_array)
                 .map_err(js_err)?;
         } else {
             route_param_info
-                .put_index(
-                    global,
-                    u32::try_from(nav_index).expect("int cast"),
-                    JSValue::NULL,
-                )
+                .put_index(global, nav_index, JSValue::NULL)
                 .map_err(js_err)?;
         }
         route_style_references
-            .put_index(global, u32::try_from(nav_index).expect("int cast"), styles)
+            .put_index(global, nav_index, styles)
             .map_err(js_err)?;
     }
 

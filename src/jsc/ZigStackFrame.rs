@@ -6,7 +6,6 @@ use bstr::BStr;
 use bun_core::Output;
 use bun_core::String as BunString;
 use bun_core::StringOrView;
-use bun_url::URL as ZigURL;
 
 use crate::exception_list;
 use crate::{ZigStackFrameCode, ZigStackFramePosition};
@@ -20,7 +19,6 @@ pub struct ZigStackFrame<'a> {
     pub code_type: ZigStackFrameCode,
     pub is_async: bool,
 
-    /// This informs formatters whether to display as a blob URL or not
     pub remapped: bool,
 
     /// -1 means not set.
@@ -35,17 +33,13 @@ impl ZigStackFrame<'_> {
             || url.starts_with_ascii(b"internal:")
     }
 
-    pub(crate) fn snapshot(
-        &self,
-        root_path: &[u8],
-        origin: Option<&ZigURL<'_>>,
-    ) -> exception_list::StackFrame {
+    pub(crate) fn snapshot(&self, root_path: &[u8]) -> exception_list::StackFrame {
         let mut file = Vec::<u8>::new();
         if !self.source_url.is_empty() {
             write!(
                 &mut file,
                 "{}",
-                self.source_url_formatter(root_path, origin, LineColumn::Exclude, false)
+                self.source_url_formatter(root_path, LineColumn::Exclude, false)
             )
             .expect("Vec<u8> write is infallible");
         }
@@ -93,14 +87,12 @@ impl ZigStackFrame<'_> {
     pub(crate) fn source_url_formatter<'a>(
         &'a self,
         root_path: &'a [u8],
-        origin: Option<&'a ZigURL<'a>>,
         line_column: LineColumn,
         enable_color: bool,
     ) -> SourceURLFormatter<'a> {
         SourceURLFormatter {
             source_url: &self.source_url,
             line_column,
-            origin,
             root_path,
             position: self.position,
             enable_color,
@@ -120,7 +112,6 @@ pub struct SourceURLFormatter<'a> {
     pub(crate) source_url: &'a BunString,
     pub(crate) position: ZigStackFramePosition,
     pub(crate) enable_color: bool,
-    pub(crate) origin: Option<&'a ZigURL<'a>>,
     pub(crate) line_column: LineColumn,
     pub(crate) remapped: bool,
     pub(crate) root_path: &'a [u8],
@@ -135,40 +126,23 @@ impl<'a> fmt::Display for SourceURLFormatter<'a> {
         }
 
         let source_slice_ = self.source_url.to_utf8();
-        let mut source_slice: &[u8] = source_slice_.slice();
+        let source_slice: &[u8] = source_slice_.slice();
 
-        if !self.remapped {
-            if let Some(origin) = self.origin {
-                write!(f, "{}", BStr::new(origin.display_protocol()))?;
-                f.write_str("://")?;
-                write!(f, "{}", BStr::new(origin.display_hostname()))?;
-                f.write_str(":")?;
-                write!(f, "{}", BStr::new(origin.port))?;
-                f.write_str("/blob:")?;
-
-                if source_slice.starts_with(self.root_path) {
-                    source_slice = &source_slice[self.root_path.len()..];
-                }
-            }
-            write!(f, "{}", BStr::new(source_slice))?;
+        if self.remapped
+            && self.enable_color
+            && self.root_path.len() > bun_paths::root(self.root_path).len()
+            && source_slice.starts_with(self.root_path)
+        {
+            let root_path = bun_paths::without_trailing_sep(self.root_path);
+            let relative_path =
+                bun_paths::without_leading_sep(&source_slice[self.root_path.len()..]);
+            f.write_str(Output::pretty_fmt!("<d>", true))?;
+            write!(f, "{}", BStr::new(root_path))?;
+            f.write_str(bun_paths::SEP_STR)?;
+            f.write_str(Output::pretty_fmt!("<r><cyan>", true))?;
+            write!(f, "{}", BStr::new(relative_path))?;
         } else {
-            if self.enable_color {
-                let not_root = self.root_path.len() > bun_paths::root(self.root_path).len();
-                if not_root && source_slice.starts_with(self.root_path) {
-                    let root_path = bun_paths::without_trailing_sep(self.root_path);
-                    let relative_path =
-                        bun_paths::without_leading_sep(&source_slice[self.root_path.len()..]);
-                    f.write_str(Output::pretty_fmt!("<d>", true))?;
-                    write!(f, "{}", BStr::new(root_path))?;
-                    f.write_str(bun_paths::SEP_STR)?;
-                    f.write_str(Output::pretty_fmt!("<r><cyan>", true))?;
-                    write!(f, "{}", BStr::new(relative_path))?;
-                } else {
-                    write!(f, "{}", BStr::new(source_slice))?;
-                }
-            } else {
-                write!(f, "{}", BStr::new(source_slice))?;
-            }
+            write!(f, "{}", BStr::new(source_slice))?;
         }
 
         if self.line_column == LineColumn::Include

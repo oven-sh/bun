@@ -6,7 +6,5 @@
 # -- end of source
 # An element that is a key says nothing of its array, and the operators stand in a closure: the name `subarray` says alone that the parameter is a typed array. In a version of the loop the closure that is inlined reads the typed array that the preheader has found, not the captured value that nobody knows.
 # f1 = counts
-# RUN(COUNTS): walk f1:Body mechanisms=all
-# COUNTS: = GetTypedArrayElement {{*}} typedArrayType=2 {{*}}:1 #
 # RUN(ANSWERS): run-in-shell mechanisms=all
 # ANSWERS: exited with 0

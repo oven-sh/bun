@@ -2334,6 +2334,8 @@ pub enum SpecifierKind {
     SideEffect,
     /// `import("m").T`
     ImportType,
+    /// `import("m").T` in a JSDoc tag that isn't reparsed. It adds a file to the program, and the checker never sees it.
+    IgnoredImportType,
     /// `import("m")`
     ImportCall,
     /// `require("m")`, in JavaScript
@@ -2362,7 +2364,8 @@ impl SpecifierKind {
     /// `ForEachDynamicImportOrRequireCall`: in `file.Imports()` these come after the statements' specifiers.
     #[inline]
     pub fn is_dynamic(self) -> bool {
-        self.is_call() || self == SpecifierKind::ImportType
+        use SpecifierKind::*;
+        self.is_call() || matches!(self, ImportType | IgnoredImportType)
     }
 }
 
@@ -2538,11 +2541,12 @@ pub struct TypeNode {
     pub end: u32,
 }
 
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+/// Ordered like the result of `getMappedTypeOptionality`.
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum MappedModifier {
+    Remove,
     None,
     Add,
-    Remove,
 }
 
 /// How `readonly` or `?` is written in a mapped type.

@@ -7,8 +7,8 @@ pub(crate) fn to_js(cert: &X509, global_object: &JSGlobalObject) -> JsResult<JSV
     })
 }
 
-pub(crate) fn to_js_object(cert: OwnedX509, global_object: &JSGlobalObject) -> JsResult<JSValue> {
-    Ok(Bun__X509__toJS(cert, global_object))
+pub(crate) fn to_js_object(cert: OwnedX509, global_object: &JSGlobalObject) -> JSValue {
+    Bun__X509__toJS(cert, global_object)
 }
 
 unsafe extern "C" {

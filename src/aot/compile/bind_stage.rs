@@ -1036,7 +1036,7 @@ fn collect_paths_created(files: &Files<'_>) -> Vec<Vec<u8>> {
 
 fn is_at_or_below(descendant: &[u8], ancestor: &[u8]) -> bool {
     (descendant.strip_prefix(ancestor))
-        .is_some_and(|below| below.is_empty() || below[0] == b'/' || ancestor.ends_with(b"/"))
+        .is_some_and(|below| matches!(below.first(), None | Some(b'/')) || ancestor.ends_with(b"/"))
 }
 
 /// The folders of the installed packages that list a folder whose path is not known: `fs.readdirSync(folder)`.
@@ -1441,10 +1441,7 @@ impl Build<'_> {
         self.options.load.runs_tests()
     }
 
-    pub(crate) fn bind_modules(
-        &mut self,
-        loaded: &LoadedBuild<'_, '_>,
-    ) -> Result<BoundBuild, Stage> {
+    pub(crate) fn bind_modules(&mut self, loaded: &LoadedBuild<'_, '_>) -> BoundBuild {
         self.clock.start(Stage::BindModules);
         let platform = self.platform;
         let mut steps = StepClock::new(Stage::BindModules);
@@ -1484,7 +1481,7 @@ impl Build<'_> {
             self.diagnostics.add_load_messages(loaded.messages);
         }
         steps.end("pages, embedded files");
-        Ok(BoundBuild {
+        BoundBuild {
             projects: PerProject {
                 application: BoundProject {
                     page_manifests,
@@ -1492,7 +1489,7 @@ impl Build<'_> {
                 },
                 runtime: runtime.with_builtin_types(builtin_types.runtime),
             },
-        })
+        }
     }
 
     fn say_why_forms_under_written_types_are_refused(

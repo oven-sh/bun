@@ -34,7 +34,7 @@
 #![cfg(windows)]
 #![allow(non_snake_case, non_upper_case_globals)]
 
-use bun_core::{CStrRef, WStrRef};
+use bun_core::{CStrRef, LosslessFrom, WStrRef, bytes_at};
 use bun_sys::windows::kernel32::Null;
 use core::cell::Cell;
 use core::ffi::{CStr, c_int, c_uint, c_void};
@@ -133,7 +133,7 @@ pub(crate) fn decode(bytes: &[u8], max_pixels: u64) -> Result<codecs::Decoded, B
     if out_len > u32::MAX as u64 {
         return Err(TooManyPixels);
     }
-    let mut out = vec![0u8; usize::try_from(out_len).expect("int cast")];
+    let mut out = vec![0u8; usize::lossless_from(out_len)];
     // SAFETY: `conv` has the `w` by `h` pixels of `frame`, 4 bytes each.
     if unsafe { conv.copy_pixels(u32::try_from(stride).expect("int cast"), &mut out) } < 0 {
         return Err(DecodeFailed);
@@ -272,7 +272,7 @@ pub(crate) fn encode(
     }
     // SAFETY: the stream's memory, which outlives the lock.
     let locked = unsafe { LockedGlobal::new(hg) }.ok_or(EncodeFailed)?;
-    let len = usize::try_from(pos).expect("int cast");
+    let len = usize::lossless_from(pos);
     // SAFETY: the stream wrote `pos` bytes.
     let slice = unsafe { bun_core::ffi::slice(locked.bytes, len) };
     Ok(slice.to_vec())
@@ -869,7 +869,7 @@ pub(crate) fn clipboard() -> Result<Option<Vec<u8>>, BackendError> {
         if id != 0 {
             let h = clipboard.data(id);
             if !h.is_null() {
-                if let Some(b) = dup_global::<0>(h)? {
+                if let Some(b) = dup_global::<0>(h) {
                     return Ok(Some(b));
                 }
             }
@@ -885,7 +885,7 @@ pub(crate) fn clipboard() -> Result<Option<Vec<u8>>, BackendError> {
         if h.is_null() {
             continue;
         }
-        let Some(mut buf) = dup_global::<14>(h)? else {
+        let Some(mut buf) = dup_global::<14>(h) else {
             continue;
         };
         if buf.len() < 14 + 40 || buf.len() as u64 > u32::MAX as u64 {
@@ -896,13 +896,8 @@ pub(crate) fn clipboard() -> Result<Option<Vec<u8>>, BackendError> {
         // u32 bfOffBits. bfOffBits = 14 + biSize + colour-table; for the
         // 24/32-bit DIBs clipboards emit there's no colour table, but a
         // 40-byte header with BI_BITFIELDS appends 12 bytes of masks.
-        let ih_size: u64 =
-            u32::from_le_bytes(buf[14..18].try_into().expect("infallible: size matches")) as u64;
-        let compression = u32::from_le_bytes(
-            buf[14 + 16..14 + 16 + 4]
-                .try_into()
-                .expect("infallible: size matches"),
-        );
+        let ih_size: u64 = u32::from_le_bytes(bytes_at(&buf, 14)) as u64;
+        let compression = u32::from_le_bytes(bytes_at(&buf, 14 + 16));
         let masks: u64 = if ih_size == 40 && compression == 3 {
             12
         } else {
@@ -925,20 +920,16 @@ pub(crate) fn clipboard() -> Result<Option<Vec<u8>>, BackendError> {
 
 /// Copy a clipboard HGLOBAL into the global allocator, optionally leaving
 /// `PREFIX` zero bytes at the front for the caller to fill (BITMAPFILEHEADER).
-fn dup_global<const PREFIX: usize>(
-    h: *mut c_void,
-) -> Result<Option<Vec<u8>>, bun_alloc::AllocError> {
+fn dup_global<const PREFIX: usize>(h: *mut c_void) -> Option<Vec<u8>> {
     // SAFETY: h is a non-null HGLOBAL from GetClipboardData.
     let size = unsafe { GlobalSize(h) };
     if size == 0 {
-        return Ok(None);
+        return None;
     }
     // SAFETY: h is a non-null HGLOBAL, and the clipboard is open.
-    let Some(locked) = (unsafe { LockedGlobal::new(h) }) else {
-        return Ok(None);
-    };
+    let locked = unsafe { LockedGlobal::new(h) }?;
     let mut out = vec![0u8; PREFIX + size];
     // SAFETY: `size` valid bytes inside the locked HGLOBAL.
     out[PREFIX..].copy_from_slice(unsafe { bun_core::ffi::slice(locked.bytes, size) });
-    Ok(Some(out))
+    Some(out)
 }

@@ -819,6 +819,8 @@ pub(crate) fn write_to_stderr(bytes: &[u8]) {
 pub(crate) struct File(c_int);
 
 impl File {
+    /// Not inlined: PRoot (Termux) leaves the argument registers of a system call with a path changed.
+    #[inline(never)]
     fn with_flags(path: &CStr, flags: c_int) -> Option<File> {
         let _errno = keep_errno();
         let (path, flags) = (path.as_ptr(), flags | libc::O_CLOEXEC);

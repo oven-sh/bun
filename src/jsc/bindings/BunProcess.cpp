@@ -1516,15 +1516,15 @@ static bool isHandlerSet(JSValue handler)
     return handler && !handler.isUndefinedOrNull();
 }
 
-static bool domainWouldClaim(Zig::GlobalObject* globalObject, Process* process, bool atEntryPoint)
+static bool domainWouldHandleError(Zig::GlobalObject* globalObject, Process* process, bool isEntryPointError)
 {
-    auto wouldClaim = process->getDomainWouldClaim();
-    if (!isHandlerSet(wouldClaim))
+    auto wouldHandleError = process->getDomainWouldHandleError();
+    if (!isHandlerSet(wouldHandleError))
         return false;
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(JSC::getVM(globalObject));
     MarkedArgumentBuffer args;
-    args.append(jsBoolean(atEntryPoint));
-    JSValue claims = call(globalObject, wouldClaim, args, "domainWouldClaim"_s);
+    args.append(jsBoolean(isEntryPointError));
+    JSValue claims = call(globalObject, wouldHandleError, args, "domainWouldHandleError"_s);
     if (scope.exception()) [[unlikely]] {
         (void)scope.tryClearException();
         return false;
@@ -1532,20 +1532,20 @@ static bool domainWouldClaim(Zig::GlobalObject* globalObject, Process* process, 
     return claims.isTrue();
 }
 
-void Process::noteAsyncContextOfThrow(JSC::Exception* exception, JSValue context)
+void Process::recordThrowAsyncContext(JSC::Exception* exception, JSValue context)
 {
-    if (!context.isCell() || m_lastThrowOfCallback.get() == exception)
+    if (!context.isCell() || m_lastCallbackException.get() == exception)
         return;
-    m_lastThrowOfCallback = JSC::Weak<JSC::Exception>(exception);
-    m_asyncContextOfLastThrow = JSC::Weak<JSC::JSCell>(context.asCell());
+    m_lastCallbackException = JSC::Weak<JSC::Exception>(exception);
+    m_lastThrowAsyncContext = JSC::Weak<JSC::JSCell>(context.asCell());
 }
 
-JSValue Process::takeAsyncContextOfThrow(JSValue thrown)
+JSValue Process::takeThrowAsyncContext(JSValue thrown)
 {
-    auto* exception = m_lastThrowOfCallback.get();
-    JSValue context = exception && exception->value() == thrown ? JSValue(m_asyncContextOfLastThrow.get()) : JSValue();
-    m_lastThrowOfCallback.clear();
-    m_asyncContextOfLastThrow.clear();
+    auto* exception = m_lastCallbackException.get();
+    JSValue context = exception && exception->value() == thrown ? JSValue(m_lastThrowAsyncContext.get()) : JSValue();
+    m_lastCallbackException.clear();
+    m_lastThrowAsyncContext.clear();
     return context;
 }
 
@@ -1562,7 +1562,7 @@ extern "C" bool Bun__hasAuxiliaryCaptureCallbacks(JSC::JSGlobalObject* lexicalGl
     return globalObject->hasProcessObject() && globalObject->processObject()->auxiliaryCaptureCallbacks();
 }
 
-extern "C" bool Bun__hasUncaughtExceptionHandler(JSC::JSGlobalObject* lexicalGlobalObject, bool atEntryPoint)
+extern "C" bool Bun__hasUncaughtExceptionHandler(JSC::JSGlobalObject* lexicalGlobalObject, bool isEntryPointError)
 {
     auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
     if (!globalObject->hasProcessObject())
@@ -1571,10 +1571,10 @@ extern "C" bool Bun__hasUncaughtExceptionHandler(JSC::JSGlobalObject* lexicalGlo
     return isHandlerSet(process->getUncaughtExceptionCaptureCallback())
         || process->auxiliaryCaptureCallbacks()
         || process->wrapped().listenerCount(Identifier::fromString(JSC::getVM(globalObject), "uncaughtException"_s)) > 0
-        || domainWouldClaim(globalObject, process, atEntryPoint);
+        || domainWouldHandleError(globalObject, process, isEntryPointError);
 }
 
-static void writeReportOfUncaughtException(Zig::GlobalObject*, JSValue);
+static void writeUncaughtExceptionReport(Zig::GlobalObject*, JSValue);
 
 // substituteError out-param: a domain handler / capture callback throw in a
 // Worker is routed to the parent 'error' + exit 1 instead of exit 7.
@@ -1589,21 +1589,21 @@ extern "C" __attribute__((minsize)) int Bun__handleUncaughtException(JSC::JSGlob
     auto& vm = JSC::getVM(globalObject);
     if (vm.hasPendingTerminationException()) [[unlikely]]
         return true;
-    AsyncContextScope inContextOfThrow(globalObject, process->takeAsyncContextOfThrow(exception));
+    AsyncContextScope throwContextScope(globalObject, process->takeThrowAsyncContext(exception));
     // The process's handlers are the realm's: they run as it, whichever Bun.ModuleGraph's error this is.
     Bun::ErrorHandlerContextScope inRealmsContext(globalObject, nullptr);
 
     const bool capturesAtThrow = process->auxiliaryCaptureCallbacks() || isHandlerSet(process->getUncaughtExceptionCaptureCallback());
     // An entry-point throw is still the module's own synchronous execution:
     // node:domain must not treat its async-context box as a restored pairing.
-    const bool atEntryPoint = origin == UncaughtExceptionOrigin::EntryPointRejection
+    const bool isEntryPointError = origin == UncaughtExceptionOrigin::EntryPointRejection
         || origin == UncaughtExceptionOrigin::EntryPointException;
 
     if (shouldAbortOnUncaughtException()) {
         if (origin == UncaughtExceptionOrigin::Rejection)
             abortOnUncaughtException(exception, origin);
-        bool domainClaims = isHandlerSet(process->getDomainErrorHandler()) && domainWouldClaim(globalObject, process, atEntryPoint);
-        if (!domainClaims && !capturesAtThrow)
+        bool domainHandlesError = isHandlerSet(process->getDomainErrorHandler()) && domainWouldHandleError(globalObject, process, isEntryPointError);
+        if (!domainHandlesError && !capturesAtThrow)
             abortOnUncaughtException(exception, origin);
     }
 
@@ -1661,7 +1661,7 @@ extern "C" __attribute__((minsize)) int Bun__handleUncaughtException(JSC::JSGlob
         auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
         MarkedArgumentBuffer domainArgs;
         domainArgs.append(exception);
-        domainArgs.append(jsBoolean(atEntryPoint));
+        domainArgs.append(jsBoolean(isEntryPointError));
         JSValue handled = call(globalObject, domainHandler, domainArgs, "domainErrorHandler"_s);
         if (auto* thrown = scope.exception())
             return didThrowInHandler(scope, thrown);
@@ -1692,7 +1692,7 @@ extern "C" __attribute__((minsize)) int Bun__handleUncaughtException(JSC::JSGlob
 
     if (!wrapped.listenerCount(uncaughtExceptionIdent)) {
         if (process->m_reportSettings.reportOnUncaughtException) [[unlikely]]
-            JSC::callRemovable<Bun::Feature::ProcessReport, JSC::RemovedFeatureStub::ReturnDefault, writeReportOfUncaughtException>(globalObject, exception);
+            JSC::callRemovable<Bun::Feature::ProcessReport, JSC::RemovedFeatureStub::ReturnDefault, writeUncaughtExceptionReport>(globalObject, exception);
         return false;
     }
     auto emitScope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
@@ -1758,7 +1758,7 @@ extern "C" void Bun__promises__emitUnhandledRejectionWarning(JSC::JSGlobalObject
                                                              "rejection, use the CLI flag `--unhandled-rejections=strict` (see "
                                                              "https://nodejs.org/api/cli.html#cli_unhandled_rejections_mode). "
                                                              "(rejection id: "_s,
-                                                      defaultGlobalObject(globalObject)->idOfRejectionBeingReported(), ')'));
+                                                      defaultGlobalObject(globalObject)->currentRejectionId(), ')'));
     warning->putDirect(vm, vm.propertyNames->name, jsString(vm, "UnhandledPromiseRejectionWarning"_str), JSC::PropertyAttribute::DontEnum | 0);
 
     JSValue reasonStack {};
@@ -1893,7 +1893,7 @@ extern "C" bool Bun__AOT__isRecordingOrder();
 // listener-removal path below must never restore SIG_DFL for it.
 #if !OS(WINDOWS)
 static int watchModeStickySignal = 0;
-static bool dropsInspectorSignal = false;
+static bool isSigusr1Disabled = false;
 
 __attribute__((noinline)) static void forwardSignal(int signalNumber, siginfo_t* info, void* context)
 {
@@ -1910,7 +1910,7 @@ extern "C" bool Bun__forwardSIGSYSToJS(bool enabled);
 
 static void installForwardSignalHandler(int signalNumber)
 {
-    if (signalNumber == SIGUSR1 && dropsInspectorSignal)
+    if (signalNumber == SIGUSR1 && isSigusr1Disabled)
         return;
 #if OS(LINUX)
     if (signalNumber == SIGSYS && Bun__forwardSIGSYSToJS(true))
@@ -1950,7 +1950,7 @@ extern "C" void Bun__dropInspectorSignal()
 {
     if (isInspectorSignalTakenByGC())
         return;
-    dropsInspectorSignal = true;
+    isSigusr1Disabled = true;
     struct sigaction action {};
     action.sa_handler = [](int) {};
     sigemptyset(&action.sa_mask);
@@ -2630,7 +2630,7 @@ static void publishExecve(JSGlobalObject* globalObject, JSObject* hook, JSValue 
     RELEASE_AND_RETURN(scope, readArrayOfStrings(globalObject, env, "env"_s, envStorage));
 }
 
-extern "C" const char* Bun__callerToAdd(const char* const* environment, size_t length);
+extern "C" const char* Bun__missingCallerEnvEntry(const char* const* environment, size_t length);
 #endif
 
 JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Process_functionExecve, __attribute__((minsize)), (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
@@ -2797,7 +2797,7 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Process_functionExecve, __attribute__((
     for (auto& s : envStorage)
         envp.append(const_cast<char*>(s.legacyCStringPointer()));
     envp.append(nullptr);
-    if (const char* caller = Bun__callerToAdd(envp.begin(), envp.size())) [[unlikely]] {
+    if (const char* caller = Bun__missingCallerEnvEntry(envp.begin(), envp.size())) [[unlikely]] {
         envp.last() = const_cast<char*>(caller);
         envp.append(nullptr);
     }
@@ -3197,7 +3197,7 @@ __attribute__((minsize)) JSValue constructReportJavaScriptStack(VM& vm, Zig::Glo
     JSValue error = request.error;
 
     String text;
-    if (request.isOfWorker) {
+    if (request.isWorkerReport) {
         // The stack belongs to another thread.
     } else if (!error) {
         WTF::Vector<JSC::StackFrame> stackFrames;
@@ -3306,7 +3306,7 @@ __attribute__((minsize)) JSValue constructReportWorkers(VM& vm, Zig::GlobalObjec
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSArray* workers = constructEmptyArray(globalObject, nullptr);
     RETURN_IF_EXCEPTION(scope, {});
-    if (request.isOfWorker)
+    if (request.isWorkerReport)
         return workers;
 
     for (auto& worker : runningWorkers(globalObject)) {
@@ -3315,7 +3315,7 @@ __attribute__((minsize)) JSValue constructReportWorkers(VM& vm, Zig::GlobalObjec
         ProcessReportRequest workerRequest {
             .event = makeString("Worker thread subreport ["_s, worker.name, ']'),
             .threadId = worker.context - 1,
-            .isOfWorker = true,
+            .isWorkerReport = true,
         };
         workerRequest.trigger = request.trigger;
         JSValue report = constructReportObjectComplete(vm, globalObject, workerRequest);
@@ -3606,7 +3606,7 @@ __attribute__((minsize)) static JSValue constructReportObjectComplete(VM& vm, Zi
         JSValue javascriptStack = constructReportJavaScriptStack(vm, globalObject, request);
         RETURN_IF_EXCEPTION(scope, {});
         putDirectNamed(vm, report, "javascriptStack"_s, javascriptStack);
-        if (!request.isOfWorker)
+        if (!request.isWorkerReport)
             putDirectNamed(vm, report, "javascriptHeap"_s, constructReportJavaScriptHeap(vm, globalObject));
         JSValue nativeStack = JSC::constructEmptyArray(globalObject, nullptr);
         RETURN_IF_EXCEPTION(scope, {});
@@ -3615,10 +3615,10 @@ __attribute__((minsize)) static JSValue constructReportObjectComplete(VM& vm, Zi
         RETURN_IF_EXCEPTION(scope, {});
         putDirectNamed(vm, report, "resourceUsage"_s, resourceUsage);
 #if defined(RUSAGE_THREAD)
-        if (!request.isOfWorker)
+        if (!request.isWorkerReport)
             putDirectNamed(vm, report, "uvthreadResourceUsage"_s, constructUVThreadResourceUsage());
 #endif
-        JSValue libuv = request.isOfWorker ? JSC::constructEmptyArray(globalObject, nullptr) : constructReportHandles(vm, globalObject, settings.excludeNetwork);
+        JSValue libuv = request.isWorkerReport ? JSC::constructEmptyArray(globalObject, nullptr) : constructReportHandles(vm, globalObject, settings.excludeNetwork);
         RETURN_IF_EXCEPTION(scope, {});
         putDirectNamed(vm, report, "libuv"_s, libuv);
         JSValue workers = constructReportWorkers(vm, globalObject, request);
@@ -3697,22 +3697,22 @@ __attribute__((minsize)) static String writeReport(VM& vm, Zig::GlobalObject* gl
     return fileName;
 }
 
-static NEVER_INLINE void writeReportOfProcessTimeoutImpl(Zig::GlobalObject* globalObject, const String& stack)
+static NEVER_INLINE void writeProcessTimeoutReportImpl(Zig::GlobalObject* globalObject, const String& stack)
 {
-    BUN_REMOVABLE_DEFINITION(ProcessReport, writeReportOfProcessTimeoutImpl);
+    BUN_REMOVABLE_DEFINITION(ProcessReport, writeProcessTimeoutReportImpl);
     auto& vm = JSC::getVM(globalObject);
     String event = "Process timed out (--process-timeout)"_s;
     JSValue error = jsString(vm, stack.isEmpty() ? String("No stack.\nUnavailable."_s) : makeString(event, stack));
     writeReport(vm, globalObject, { .event = event, .trigger = "ProcessTimeout"_s, .error = error });
 }
 
-void writeReportOfProcessTimeout(Zig::GlobalObject* globalObject, const String& stack)
+void writeProcessTimeoutReport(Zig::GlobalObject* globalObject, const String& stack)
 {
     if (!JSC::isFeatureRemoved(Bun::Feature::ProcessReport))
-        writeReportOfProcessTimeoutImpl(globalObject, stack);
+        writeProcessTimeoutReportImpl(globalObject, stack);
 }
 
-static void writeReportOfUncaughtException(Zig::GlobalObject* globalObject, JSValue error)
+static void writeUncaughtExceptionReport(Zig::GlobalObject* globalObject, JSValue error)
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
@@ -3722,9 +3722,9 @@ static void writeReportOfUncaughtException(Zig::GlobalObject* globalObject, JSVa
 
 static constexpr auto heapOutOfMemoryMessage = "Allocation failed - JavaScript heap out of memory"_s;
 
-static NEVER_INLINE void writeReportOfHeapSizeLimit(Zig::GlobalObject* globalObject)
+static NEVER_INLINE void writeHeapSizeLimitReport(Zig::GlobalObject* globalObject)
 {
-    BUN_REMOVABLE_DEFINITION(ProcessReport, writeReportOfHeapSizeLimit);
+    BUN_REMOVABLE_DEFINITION(ProcessReport, writeHeapSizeLimitReport);
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
     writeReport(vm, globalObject, { .event = heapOutOfMemoryMessage, .trigger = "OOMError"_s, .error = constructEmptyObject(vm, globalObject->nullPrototypeObjectStructure()) });
@@ -3736,7 +3736,7 @@ void abortForHeapSizeLimit(Zig::GlobalObject* globalObject)
     JSC::DeferGCForAWhile deferGC(globalObject->vm());
     writeToStandardError(byteCast<char>(makeUTF8CString(makeString("FATAL ERROR: Reached heap limit "_s, heapOutOfMemoryMessage, '\n')).span()));
     if (globalObject->hasProcessObject() && globalObject->processObject()->m_reportSettings.reportOnFatalError && !JSC::isFeatureRemoved(Bun::Feature::ProcessReport))
-        writeReportOfHeapSizeLimit(globalObject);
+        writeHeapSizeLimitReport(globalObject);
     abortWithoutCrashReport();
 }
 
@@ -5024,7 +5024,7 @@ JSValue Process::reifiedStdioProperty(JSC::VM& vm, unsigned slot)
     return getDirect(vm, m_stdioNames[slot]);
 }
 
-bool Process::isStdioStreamUnseen(JSC::VM& vm, int fd)
+bool Process::isStdioStreamUntouched(JSC::VM& vm, int fd)
 {
     return !m_consoleWithStreams && !staticPropertiesReified() && !reifiedStdioProperty(vm, static_cast<unsigned>(fd) - 1);
 }
@@ -5787,7 +5787,7 @@ extern "C" void Bun__Permission__publish(JSGlobalObject* globalObject, EncodedJS
     arguments.append(JSValue::decode(permission));
     arguments.append(JSValue::decode(resource));
     arguments.append(jsBoolean(isDrop));
-    callExportForCommandLine(globalObject, InternalModuleRegistry::InternalProcessPermission, "publish"_s, arguments);
+    callCommandLineModuleExport(globalObject, InternalModuleRegistry::InternalProcessPermission, "publish"_s, arguments);
 }
 
 JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Process_functionBinding, __attribute__((minsize)), (JSGlobalObject * jsGlobalObject, CallFrame* callFrame))
@@ -5913,7 +5913,7 @@ void Process::visitChildrenImpl(JSCell* cell, Visitor& visitor)
     visitor.append(thisObject->m_uncaughtExceptionCaptureCallback);
     visitor.append(thisObject->m_auxiliaryCaptureCallbacks);
     visitor.append(thisObject->m_domainErrorHandler);
-    visitor.append(thisObject->m_domainWouldClaim);
+    visitor.append(thisObject->m_domainWouldHandleError);
     visitor.append(thisObject->m_domainRejectionHandler);
     visitor.append(thisObject->m_nextTickFunction);
     visitor.append(thisObject->m_cachedCwd);
@@ -5927,7 +5927,7 @@ void Process::visitChildrenImpl(JSCell* cell, Visitor& visitor)
             visitor.append(held.value);
     }
     visitor.append(thisObject->m_consoleWithStreams);
-    visitor.append(thisObject->m_methodsOfNodeConsole);
+    visitor.append(thisObject->m_nodeConsoleMethods);
     for (unsigned i = 0; i < 2; ++i) {
         visitor.append(thisObject->m_stdioWriteStream[i]);
         visitor.append(thisObject->m_pristineStdioWrite[i]);
@@ -6575,7 +6575,7 @@ struct FailedWin32Call {
     DWORD error;
 };
 
-static std::optional<FailedWin32Call> runDebugHandlerOf(int pid)
+static std::optional<FailedWin32Call> runRemoteDebugHandler(int pid)
 {
     auto failed = [](ASCIILiteral name) { return FailedWin32Call { name, GetLastError() }; };
 
@@ -6638,7 +6638,7 @@ JSC_DEFINE_HOST_FUNCTION(Process_functionDebugProcess, (JSGlobalObject * globalO
         RETURN_IF_EXCEPTION(scope, {});
     }
 #if OS(WINDOWS)
-    if (auto failure = runDebugHandlerOf(pid)) {
+    if (auto failure = runRemoteDebugHandler(pid)) {
         scope.throwException(globalObject, createWin32Error(globalObject, *failure));
         return {};
     }
@@ -6685,7 +6685,7 @@ static EncodedJSValue listActiveResources(JSGlobalObject* lexicalGlobalObject, A
     // The library of a compiled program keeps no list of them.
     if (hasCompiledModules())
         return JSValue::encode(JSC::constructEmptyArray(lexicalGlobalObject, nullptr));
-    return JSValue::encode(callExportForCommandLine(lexicalGlobalObject, InternalModuleRegistry::InternalProcessActiveResources, name, ArgList()));
+    return JSValue::encode(callCommandLineModuleExport(lexicalGlobalObject, InternalModuleRegistry::InternalProcessActiveResources, name, ArgList()));
 }
 
 JSC_DEFINE_HOST_FUNCTION(Process_functionGetActiveHandles, (JSGlobalObject * globalObject, CallFrame*))
@@ -6704,7 +6704,7 @@ JSC_DEFINE_HOST_FUNCTION(Process_functionGetActiveResourcesInfo, (JSGlobalObject
 }
 
 // [key, value, key, value, ...]
-JSC_DEFINE_HOST_FUNCTION(jsFunctionEntriesOfWeakMap, (JSGlobalObject * globalObject, CallFrame* callFrame))
+JSC_DEFINE_HOST_FUNCTION(jsFunctionGetWeakMapEntries, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
     MarkedArgumentBuffer entries;
     if (auto* map = dynamicDowncast<JSWeakMap>(callFrame->argument(0)))
@@ -6714,7 +6714,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionEntriesOfWeakMap, (JSGlobalObject * globalObj
 
 // Lazy property builder: exceptions must not propagate into
 // reifyStaticProperty, which performs no exception check.
-static NEVER_INLINE JSValue undefinedAfterReport(TopExceptionScope& scope, JSGlobalObject* globalObject, JSC::Exception* exception)
+static NEVER_INLINE JSValue reportExceptionAndReturnUndefined(TopExceptionScope& scope, JSGlobalObject* globalObject, JSC::Exception* exception)
 {
     (void)scope.tryClearException();
     Zig::GlobalObject::reportUncaughtExceptionAtEventLoop(globalObject, exception);
@@ -6729,7 +6729,7 @@ static JSValue constructModuleLoadList(VM& vm, JSObject* processObject)
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
     JSC::JSArray* list = createModuleLoadList(defaultGlobalObject(processObject->globalObject()));
     if (auto* exception = scope.exception()) [[unlikely]]
-        return undefinedAfterReport(scope, processObject->globalObject(), exception);
+        return reportExceptionAndReturnUndefined(scope, processObject->globalObject(), exception);
     return list;
 }
 
@@ -6738,7 +6738,7 @@ static JSValue Process_stubEmptyArray(VM& vm, JSObject* processObject)
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
     JSC::JSArray* array = JSC::constructEmptyArray(processObject->globalObject(), nullptr);
     if (auto* exception = scope.exception()) [[unlikely]]
-        return undefinedAfterReport(scope, processObject->globalObject(), exception);
+        return reportExceptionAndReturnUndefined(scope, processObject->globalObject(), exception);
     return array;
 }
 
@@ -6773,16 +6773,16 @@ bool Process::isEnvReplaced(Zig::GlobalObject* globalObject)
     return env ? env != globalObject->m_processEnvObject.get() : staticPropertiesReified();
 }
 
-static bool hasCopyOfEnv(Zig::GlobalObject* globalObject)
+static bool hasEnvCopy(Zig::GlobalObject* globalObject)
 {
     auto* store = globalObject->m_sharedEnvStore.get();
     return store ? !store->isMainRooted() : WebCore::clientData(JSC::getVM(globalObject))->isWorkerVM();
 }
 
-extern "C" bool Bun__Process__isEnvOfProcess(JSC::JSGlobalObject* lexicalGlobalObject)
+extern "C" bool Bun__Process__usesOSEnv(JSC::JSGlobalObject* lexicalGlobalObject)
 {
     auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
-    return !globalObject->processObject()->isEnvReplaced(globalObject) && !hasCopyOfEnv(globalObject);
+    return !globalObject->processObject()->isEnvReplaced(globalObject) && !hasEnvCopy(globalObject);
 }
 
 extern "C" JSC::EncodedJSValue Bun__Process__getDriveCwdFromEnv(JSC::JSGlobalObject* globalObject, uint8_t letter)
@@ -6801,7 +6801,7 @@ extern "C" JSC::EncodedJSValue Bun__Process__getDriveCwdFromEnv(JSC::JSGlobalObj
     return JSValue::encode(cwd);
 }
 
-JSC_DEFINE_HOST_FUNCTION(jsFunctionGetEnvUnlessOfProcess, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
+JSC_DEFINE_HOST_FUNCTION(jsFunctionGetEnvOverride, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -6817,7 +6817,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionGetEnvUnlessOfProcess, (JSC::JSGlobalObject *
             RELEASE_AND_RETURN(scope, JSValue::encode(JSC::profiledCall(globalObject, ProfilingReason::API, getEnv, JSC::getCallData(getEnv), jsUndefined(), args)));
         }
     }
-    if (!hasCopyOfEnv(globalObject))
+    if (!hasEnvCopy(globalObject))
         return JSValue::encode(jsUndefined());
 
     auto* copy = globalObject->m_processEnvObject.get();
@@ -6975,18 +6975,18 @@ static JSValue constructMainModuleProperty(VM& vm, JSObject* processObject)
     if (Bun::hasCompiledModules()) {
         JSValue mainModule = Bun::mainModuleOfExecutable(globalObject);
         if (auto* exception = scope.exception()) [[unlikely]]
-            return undefinedAfterReport(scope, globalObject, exception);
+            return reportExceptionAndReturnUndefined(scope, globalObject, exception);
         return mainModule;
     }
     auto* bun = globalObject->bunObject();
     auto& builtinNames = Bun::builtinNames(vm);
     JSValue mainValue = bun->get(globalObject, builtinNames.mainPublicName());
     if (auto* exception = scope.exception()) [[unlikely]]
-        return undefinedAfterReport(scope, globalObject, exception);
+        return reportExceptionAndReturnUndefined(scope, globalObject, exception);
     auto* requireMap = globalObject->requireMap();
     JSValue mainModule = requireMap->get(globalObject, mainValue);
     if (auto* exception = scope.exception()) [[unlikely]]
-        return undefinedAfterReport(scope, globalObject, exception);
+        return reportExceptionAndReturnUndefined(scope, globalObject, exception);
     return mainModule;
 }
 

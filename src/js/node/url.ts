@@ -1224,7 +1224,7 @@ function pathToFileURL(filepath: string, options?: { windows?: boolean } | null)
 // Ports of node's getPathFromURLWin32/getPathFromURLPosix
 // (lib/internal/url.js), used when the `windows` option is explicit; the
 // host-platform path stays on the native fast path below.
-function invalidFileURLPath(message: string, url: URL) {
+function invalidFileURLPathError(message: string, url: URL) {
   const error: Error & { input?: URL } = $ERR_INVALID_FILE_URL_PATH(message);
   error.input = url;
   return error;
@@ -1237,7 +1237,7 @@ function getPathFromURLWin32(url: URL): string {
     if (pathname[n] === "%") {
       const third = (pathname.codePointAt(n + 2)! | 0x20) as number;
       if ((pathname[n + 1] === "2" && third === 102) || (pathname[n + 1] === "5" && third === 99)) {
-        throw invalidFileURLPath("File URL path must not include encoded \\ or / characters", url);
+        throw invalidFileURLPathError("File URL path must not include encoded \\ or / characters", url);
       }
     }
   }
@@ -1250,7 +1250,7 @@ function getPathFromURLWin32(url: URL): string {
   const letter = (pathname.codePointAt(1)! | 0x20) as number;
   const sep = pathname[2];
   if (letter < 0x61 /* a */ || letter > 0x7a /* z */ || sep !== ":") {
-    throw invalidFileURLPath("File URL path must be absolute", url);
+    throw invalidFileURLPathError("File URL path must be absolute", url);
   }
   return pathname.slice(1);
 }
@@ -1264,7 +1264,7 @@ function getPathFromURLPosix(url: URL): string {
     if (pathname[n] === "%") {
       const third = (pathname.codePointAt(n + 2)! | 0x20) as number;
       if (pathname[n + 1] === "2" && third === 102) {
-        throw invalidFileURLPath("File URL path must not include encoded / characters", url);
+        throw invalidFileURLPathError("File URL path must not include encoded / characters", url);
       }
     }
   }
@@ -1363,7 +1363,7 @@ function fileURLToPathBuffer(path: unknown, options?: { windows?: boolean }): Bu
     const letter = decoded[1] | 0x20;
     const sep = decoded[2];
     if (letter < 0x61 || letter > 0x7a || sep !== Char.COLON) {
-      throw invalidFileURLPath("File URL path must be absolute", url);
+      throw invalidFileURLPathError("File URL path must be absolute", url);
     }
     return decoded.subarray(1);
   }

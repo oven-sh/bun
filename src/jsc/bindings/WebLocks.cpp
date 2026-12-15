@@ -56,16 +56,16 @@ struct LockManager {
         return holders == held.end() || (request.shared && holders->value.first().shared);
     }
 
-    // Calls `visit(index, isGrantable)` for the requests that can make progress, until it answers true.
-    void forEachRequestThatCanProceed(NOESCAPE const auto& visit) WTF_REQUIRES_LOCK(lock)
+    // Calls `visit(index, isGrantable)` for the requests that can make progress, until it returns true.
+    void forEachRunnableRequest(NOESCAPE const auto& visit) WTF_REQUIRES_LOCK(lock)
     {
-        HashMap<String, bool> allAreShared;
+        HashMap<String, bool> allSharedByName;
         for (size_t i = 0; i < pending.size(); i++) {
             auto& request = pending[i];
-            auto soFar = allAreShared.add(request.name, true);
-            soFar.iterator->value &= request.shared;
-            bool waitsForEarlier = !soFar.isNewEntry && !soFar.iterator->value;
-            bool grantable = !waitsForEarlier && isGrantable(request);
+            auto allShared = allSharedByName.add(request.name, true);
+            allShared.iterator->value &= request.shared;
+            bool isBlockedByEarlierRequest = !allShared.isNewEntry && !allShared.iterator->value;
+            bool grantable = !isBlockedByEarlierRequest && isGrantable(request);
             if ((grantable || request.ifAvailable) && visit(i, grantable))
                 return;
         }
@@ -99,7 +99,7 @@ static void wake(const Wakeups& wakeups)
     }
 }
 
-static ScriptExecutionContext& contextOf(JSGlobalObject* globalObject)
+static ScriptExecutionContext& webLocksContext(JSGlobalObject* globalObject)
 {
     return *defaultGlobalObject(globalObject)->scriptExecutionContext();
 }
@@ -112,7 +112,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionWebLocksEnqueue, (JSGlobalObject * globalObje
     RETURN_IF_EXCEPTION(scope, {});
     String clientId = callFrame->argument(1).toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
-    auto& context = contextOf(globalObject);
+    auto& context = webLocksContext(globalObject);
 
     s_wasUsed.store(true);
     auto& manager = lockManager();
@@ -134,7 +134,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionWebLocksEnqueue, (JSGlobalObject * globalObje
 // () => id * 4 + Decision for the next request of this thread that is decided, or 0
 JSC_DEFINE_HOST_FUNCTION(jsFunctionWebLocksTakeDecision, (JSGlobalObject * globalObject, CallFrame*))
 {
-    ContextID context = contextOf(globalObject).identifier();
+    ContextID context = webLocksContext(globalObject).identifier();
     auto& manager = lockManager();
     Wakeups wakeups;
     uint64_t answer = 0;
@@ -149,7 +149,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionWebLocksTakeDecision, (JSGlobalObject * globa
 
         size_t chosen = notFound;
         bool isGranted = false;
-        manager.forEachRequestThatCanProceed([&](size_t index, bool grantable) WTF_IGNORES_THREAD_SAFETY_ANALYSIS {
+        manager.forEachRunnableRequest([&](size_t index, bool grantable) WTF_IGNORES_THREAD_SAFETY_ANALYSIS {
             auto& request = manager.pending[index];
             if (request.context != context) {
                 wakeups.add(request.context);
@@ -203,7 +203,7 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsFunctionWebLocksQuery, __attribute__(
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    ContextID context = contextOf(globalObject).identifier();
+    ContextID context = webLocksContext(globalObject).identifier();
 
     struct Info {
         String name;
@@ -250,7 +250,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionWebLocksThreadId, (JSGlobalObject * globalObj
     return JSValue::encode(jsNumber(Bindgen::Generated::JSGlobalScope::threadId(globalObject)));
 }
 
-static void releaseWebLocksOfContext(ContextID context)
+static void releaseContextWebLocks(ContextID context)
 {
     if (!s_wasUsed.load())
         return;
@@ -258,14 +258,14 @@ static void releaseWebLocksOfContext(ContextID context)
     Wakeups wakeups;
     {
         Locker locker { manager.lock };
-        auto isOfContext = [&](auto& request) { return request.context == context; };
-        manager.pending.removeAllMatching(isOfContext);
-        manager.stolen.removeAllMatching(isOfContext);
+        auto belongsToContext = [&](auto& request) { return request.context == context; };
+        manager.pending.removeAllMatching(belongsToContext);
+        manager.stolen.removeAllMatching(belongsToContext);
         manager.held.removeIf([&](auto& entry) {
-            entry.value.removeAllMatching(isOfContext);
+            entry.value.removeAllMatching(belongsToContext);
             return entry.value.isEmpty();
         });
-        manager.forEachRequestThatCanProceed([&](size_t index, bool) WTF_IGNORES_THREAD_SAFETY_ANALYSIS {
+        manager.forEachRunnableRequest([&](size_t index, bool) WTF_IGNORES_THREAD_SAFETY_ANALYSIS {
             wakeups.add(manager.pending[index].context);
             return false;
         });
@@ -277,5 +277,5 @@ static void releaseWebLocksOfContext(ContextID context)
 
 void WebCore::ScriptExecutionContext::releaseWebLocks(uint32_t identifier)
 {
-    Bun::releaseWebLocksOfContext(identifier);
+    Bun::releaseContextWebLocks(identifier);
 }

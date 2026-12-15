@@ -311,15 +311,15 @@ class MockAgent {
 function mockErrors() {}
 
 class Dispatcher extends EventEmitter {}
-// `new WebSocket(url, { dispatcher })` takes its TLS options from there.
-function keepConnectOptions(agent: object, options?: { connect?: unknown }) {
+// `new WebSocket(url, { dispatcher })` reads its TLS options from this property.
+function storeConnectOptions(agent: object, options?: { connect?: unknown }) {
   const value = options?.connect;
   if (typeof value === "object")
     Object.defineProperty(agent, Symbol.for("::bunundiciconnect::"), { __proto__: null, value });
 }
 
 // fetch() follows a dispatcher in an executable that was started as `node`: src/runtime/webcore/fetch/node_mode.rs
-const routesFetch = !IS_COMPILED_AHEAD_OF_TIME && require("internal/options").startedAsNode();
+const fetchUsesDispatcher = !IS_COMPILED_AHEAD_OF_TIME && require("internal/options").startedAsNode();
 function setFetchRoute(agent: object, connect: any, proxy?: object, proxies?: object) {
   const isObject = typeof connect === "object" && connect !== null;
   const session = new Bun.FetchSession({
@@ -333,8 +333,8 @@ function setFetchRoute(agent: object, connect: any, proxy?: object, proxies?: ob
 class Agent extends Dispatcher {
   constructor(options?) {
     super();
-    keepConnectOptions(this, options);
-    if (routesFetch) setFetchRoute(this, options?.connect);
+    storeConnectOptions(this, options);
+    if (fetchUsesDispatcher) setFetchRoute(this, options?.connect);
   }
 }
 class Pool extends Dispatcher {
@@ -350,7 +350,7 @@ class DispatcherBase extends EventEmitter {}
 class ProxyAgent extends DispatcherBase {
   constructor(options?) {
     super();
-    if (!routesFetch) return;
+    if (!fetchUsesDispatcher) return;
     if (typeof options === "string" || options instanceof URL) options = { uri: options };
     if (!options?.uri) throw new InvalidArgumentError("Proxy uri is mandatory");
     const { uri, auth, token } = options;
@@ -371,8 +371,8 @@ class ProxyAgent extends DispatcherBase {
 class EnvHttpProxyAgent extends DispatcherBase {
   constructor(options?) {
     super();
-    keepConnectOptions(this, options);
-    if (!routesFetch) return;
+    storeConnectOptions(this, options);
+    if (!fetchUsesDispatcher) return;
     const { env } = process;
     const all = env.all_proxy ?? env.ALL_PROXY;
     setFetchRoute(this, options?.connect, undefined, {
@@ -619,7 +619,7 @@ let globalDispatcher: Dispatcher | undefined;
 // Add missing dispatcher functions
 function setGlobalDispatcher(dispatcher: Dispatcher) {
   globalDispatcher = dispatcher;
-  if (routesFetch) {
+  if (fetchUsesDispatcher) {
     const route = $isObject(dispatcher) ? $getByIdDirectPrivate(dispatcher, "fetchRoute") : undefined;
     $putByIdDirectPrivate(globalThis as any, "fetchRoute", route);
   }

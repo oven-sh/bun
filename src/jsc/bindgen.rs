@@ -1110,7 +1110,11 @@ impl<'a> JsCharacters<'_, 'a> {
         range: Range<usize>,
     ) -> Result<'a, JsLocal<'a, JSString>> {
         // SAFETY: the owner is no rope.
-        if unsafe { self.text.owner.may_hold_long_text_for(range.len() as u32) } {
+        if unsafe {
+            self.text
+                .owner
+                .substring_may_retain_large_base(range.len() as u32)
+        } {
             core::hint::cold_path();
             return heap.try_create_string_from_units(self.text.units.slice(range));
         }

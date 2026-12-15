@@ -873,15 +873,15 @@ pub fn set_ca_store_from_flags(has_flag: impl Fn(&'static [u8]) -> bool) {
     PASSED_CA_STORE_FLAG.store(index.unwrap_or(passed.len()) as u8, Ordering::Relaxed);
 }
 
-static REFUSES_SYSTEM_CA: AtomicBool = AtomicBool::new(false);
+static IS_SYSTEM_CA_DISABLED: AtomicBool = AtomicBool::new(false);
 
 /// `--no-use-system-ca`
-pub fn refuse_system_ca() {
-    REFUSES_SYSTEM_CA.store(true, Ordering::Relaxed);
+pub fn disable_system_ca() {
+    IS_SYSTEM_CA_DISABLED.store(true, Ordering::Relaxed);
 }
 
-pub fn refuses_system_ca() -> bool {
-    REFUSES_SYSTEM_CA.load(Ordering::Relaxed)
+pub fn is_system_ca_disabled() -> bool {
+    IS_SYSTEM_CA_DISABLED.load(Ordering::Relaxed)
 }
 
 /// The roots in the default certificate store, besides `NODE_EXTRA_CA_CERTS`.
@@ -894,7 +894,7 @@ struct DefaultCASources {
 
 #[unsafe(no_mangle)]
 extern "C" fn Bun__defaultCASources() -> DefaultCASources {
-    let refuses_system = refuses_system_ca();
+    let is_system_disabled = is_system_ca_disabled();
     let (bundled, system) = match ca_store_flag().map(ZStr::as_bytes) {
         Some(b"--use-system-ca") => (true, true),
         // Node exits if `NODE_USE_SYSTEM_CA=1` comes with this flag. Here a `.env` file can set the variable for the processes that this one spawns, which get the flag too.
@@ -902,13 +902,13 @@ extern "C" fn Bun__defaultCASources() -> DefaultCASources {
         // Read when asked, not at startup: a compiled executable parses no flags.
         _ => (
             true,
-            !refuses_system && crate::env_var::NODE_USE_SYSTEM_CA.get().unwrap_or(false),
+            !is_system_disabled && crate::env_var::NODE_USE_SYSTEM_CA.get().unwrap_or(false),
         ),
     };
     DefaultCASources {
         bundled,
         system,
-        openssl_paths: !bundled || !refuses_system,
+        openssl_paths: !bundled || !is_system_disabled,
     }
 }
 

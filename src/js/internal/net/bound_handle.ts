@@ -162,7 +162,7 @@ function open(fd: number): BoundHandle {
   return Object.assign(name === undefined ? new Pipe() : new TCP(), name, { fd });
 }
 
-function toListenOn(handle: any): BoundHandle | undefined {
+function toListenHandle(handle: any): BoundHandle | undefined {
   if (handle instanceof BoundHandle) return handle;
   const owner = handle[owner_symbol];
   if (!(owner instanceof require("node:net").Server) || owner._handle !== handle) return undefined;
@@ -171,4 +171,4 @@ function toListenOn(handle: any): BoundHandle | undefined {
   return fd < 0 ? undefined : Object.assign(new TCP(), { fd, listener: handle });
 }
 
-export default { BoundHandle, TCP, Pipe, isUnconnected, open, releasePipeName, toListenOn };
+export default { BoundHandle, TCP, Pipe, isUnconnected, open, releasePipeName, toListenHandle };

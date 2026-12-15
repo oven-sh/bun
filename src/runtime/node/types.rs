@@ -914,7 +914,7 @@ impl PathLikeExt for PathLike<'_> {
                 if let Some(path) = find_path_meant(bytes, relative_paths) {
                     path
                 } else if let Some(err) = Valid::path_too_long(bytes) {
-                    return Valid::refuse_path(err, ctx, arguments).map(Some);
+                    return Valid::throw_or_defer_path_error(err, ctx, arguments).map(Some);
                 } else {
                     PathLike::owned(copy)
                 }
@@ -1118,13 +1118,13 @@ impl Valid {
         arguments: &mut ArgumentsSlice,
     ) -> JsResult<PathLike<'static>> {
         match Self::path_too_long(path.slice()) {
-            Some(err) => Self::refuse_path(err, ctx, arguments),
+            Some(err) => Self::throw_or_defer_path_error(err, ctx, arguments),
             None => Ok(path),
         }
     }
 
     /// Sync bindings throw; async ones get it as their `deferred_error` and a placeholder path.
-    fn refuse_path(
+    fn throw_or_defer_path_error(
         err: bun_sys::SystemError,
         ctx: &JSGlobalObject,
         arguments: &mut ArgumentsSlice,

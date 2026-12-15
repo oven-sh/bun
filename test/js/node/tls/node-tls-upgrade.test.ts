@@ -327,18 +327,18 @@ async function heldConnection(options: Partial<net.TcpNetConnectOpts> = {}) {
     [Symbol.dispose]: () => closeAll(server, [raw, peer]),
   };
 }
-const serverOver = (socket, options = {}) =>
+const wrapAsServer = (socket, options = {}) =>
   new tls.TLSSocket(socket, { isServer: true, ...certs, ...options }).on("error", () => {});
-const clientOver = (socket, options = {}) =>
+const wrapAsClient = (socket, options = {}) =>
   tls.connect({ socket, servername: "localhost", rejectUnauthorized: false, ...options }).on("error", () => {});
 
 test("a ClientHello behind the wrapped socket's destroy() reaches no callback", async () => {
   using connection = await heldConnection();
   const names: string[] = [];
-  serverOver(connection.raw, { SNICallback: name => names.push(name) });
+  wrapAsServer(connection.raw, { SNICallback: name => names.push(name) });
   connection.hold();
   const wrote = once(connection.wire, "wrote");
-  clientOver(connection.wire);
+  wrapAsClient(connection.wire);
   await wrote;
   await connection.destroyThenFlushAndReset();
   expect(names).toEqual([]);
@@ -347,9 +347,9 @@ test("a ClientHello behind the wrapped socket's destroy() reaches no callback", 
 test("a handshake does not finish behind the wrapped socket's destroy()", async () => {
   using connection = await heldConnection();
   const events: string[] = [];
-  serverOver(connection.raw).on("secure", () => events.push("secure"));
+  wrapAsServer(connection.raw).on("secure", () => events.push("secure"));
   connection.wire.once("wrote", connection.hold);
-  const client = clientOver(connection.wire);
+  const client = wrapAsClient(connection.wire);
   await once(client, "secureConnect");
   await new Promise(resolve => client.write("request", resolve));
   await connection.destroyThenFlushAndReset();
@@ -357,9 +357,9 @@ test("a handshake does not finish behind the wrapped socket's destroy()", async 
 });
 
 test.each([
-  ["server", serverOver, clientOver, {}],
-  ["client", clientOver, serverOver, {}],
-  ["client over onread", clientOver, serverOver, { onread: { buffer: Buffer.alloc(64), callback: () => true } }],
+  ["server", wrapAsServer, wrapAsClient, {}],
+  ["client", wrapAsClient, wrapAsServer, {}],
+  ["client over onread", wrapAsClient, wrapAsServer, { onread: { buffer: Buffer.alloc(64), callback: () => true } }],
 ])("a %s gets no data behind the wrapped socket's destroy()", async (_, wrapOver, peerOver, options) => {
   using connection = await heldConnection(options);
   const chunks: string[] = [];
@@ -376,8 +376,8 @@ test.each([
 test("the wrapped socket's destroy() in a 'data' listener leaves neither data nor 'end'", async () => {
   using connection = await heldConnection();
   const events: string[] = [];
-  const wrap = serverOver(connection.raw);
-  const client = clientOver(connection.wire);
+  const wrap = wrapAsServer(connection.raw);
+  const client = wrapAsClient(connection.wire);
   await once(wrap, "secure");
   wrap.on("data", chunk => events.push(`${chunk}`)).on("end", () => events.push("end"));
   wrap.once("data", () => {
@@ -394,7 +394,7 @@ test("an HTTP/2 request behind the wrapped socket's destroy() is not served", as
   const paths: string[] = [];
   const server = http2.createSecureServer(certs, request => paths.push(request.url));
   server.emit("connection", connection.raw);
-  const client = clientOver(connection.wire, { ALPNProtocols: ["h2"] });
+  const client = wrapAsClient(connection.wire, { ALPNProtocols: ["h2"] });
   const session = http2.connect("https://localhost", { createConnection: () => client }).on("error", () => {});
   try {
     session.request({ ":path": "/first" }).on("error", () => {});

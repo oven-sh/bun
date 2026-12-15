@@ -52,13 +52,13 @@ pub struct Overrides {
     pub is_global_scope: bool,
     pub default_max_listeners: DefaultMaxListeners,
     /// Node's `util.inspect(target, { depth: -1 })`, which a warning quotes, prints `[Name]`.
-    pub has_name_in_brackets: bool,
+    pub has_bracketed_name: bool,
 }
 
 #[derive(Clone, Copy)]
 pub enum DefaultMaxListeners {
     /// `events.defaultMaxListeners`
-    OfEvents,
+    FromEventsModule,
     Unlimited,
 }
 
@@ -73,8 +73,8 @@ impl Overrides {
         did_change_listeners: None,
         dispatch: None,
         is_global_scope: false,
-        default_max_listeners: DefaultMaxListeners::OfEvents,
-        has_name_in_brackets: false,
+        default_max_listeners: DefaultMaxListeners::FromEventsModule,
+        has_bracketed_name: false,
     };
 }
 
@@ -139,7 +139,7 @@ struct Listeners {
     next_id: Cell<u64>,
     /// The default is taken when it is first needed.
     max: Cell<Option<f64>>,
-    has_warned_of_max: Cell<bool>,
+    has_warned_max_listeners: Cell<bool>,
     has_had_capture: Cell<bool>,
     has_had_weak: Cell<bool>,
     first_is_taken: Cell<bool>,
@@ -262,7 +262,7 @@ impl EventTarget {
     fn max_listeners(&self, heap: &JsHeap<'_>) -> f64 {
         let max = &self.listeners().max;
         let value = (max.get()).unwrap_or_else(|| match self.overrides.default_max_listeners {
-            DefaultMaxListeners::OfEvents => GlobalScope::default_max_listeners(heap),
+            DefaultMaxListeners::FromEventsModule => GlobalScope::default_max_listeners(heap),
             DefaultMaxListeners::Unlimited => 0.0,
         });
         max.set(Some(value));
@@ -676,11 +676,11 @@ impl EventTarget {
         if (listeners.max.get()).is_some_and(|max| at_most <= max || max == 0.0) {
             return Ok(());
         }
-        self.count_against_max_listeners(this, cx, kind)
+        self.check_max_listeners_slow(this, cx, kind)
     }
 
     #[inline(never)]
-    fn count_against_max_listeners<'a>(
+    fn check_max_listeners_slow<'a>(
         &self,
         this: Target<'a>,
         cx: &mut JsScope<'a>,
@@ -688,15 +688,15 @@ impl EventTarget {
     ) -> Result<'a, ()> {
         let listeners = self.listeners();
         let max = self.max_listeners(&cx.heap);
-        if max == 0.0 || listeners.has_warned_of_max.get() {
+        if max == 0.0 || listeners.has_warned_max_listeners.get() {
             return Ok(());
         }
         let count = self.count(kind);
         if count as f64 <= max {
             return Ok(());
         }
-        listeners.has_warned_of_max.set(true);
-        warn_of_too_many_listeners(cx, this, kind, count, max)
+        listeners.has_warned_max_listeners.set(true);
+        emit_max_listeners_warning(cx, this, kind, count, max)
     }
 
     pub(super) fn add_with_options<'a>(
@@ -849,13 +849,13 @@ fn call_listener<'a>(
         Some(function) => (function, Event::current_target(event, &cx.heap)),
         None if flags.contains(Flags::ATTRIBUTE) => return Ok(()),
         None => match listener.get(cx, BuiltinName::handleEvent) {
-            Err(error) => return report_throw(cx, error.into()),
+            Err(error) => return report_listener_exception(cx, error.into()),
             Ok(method) => {
                 let Some(method) = method.as_callable() else {
                     let error = cx.heap.type_error(format_args!(
                         "'handleEvent' property of event listener should be callable"
                     ));
-                    return report_throw(cx, error);
+                    return report_listener_exception(cx, error);
                 };
                 (method, listener.as_value())
             }
@@ -869,10 +869,11 @@ fn call_listener<'a>(
         };
         let result = match function.call_directly(cx, this, &[argument]) {
             Ok(result) => result,
-            Err(error) => return report_throw(cx, error.into()),
+            Err(error) => return report_listener_exception(cx, error.into()),
         };
         if let Some(object) = result.downcast::<JSObject>() {
-            return report_if_it_rejects(cx, object).or_else(|error| report_throw(cx, error));
+            return report_if_it_rejects(cx, object)
+                .or_else(|error| report_listener_exception(cx, error));
         }
         if flags.contains(Flags::ATTRIBUTE) && result.is_false() {
             event.payload_guard().prevent_default();
@@ -883,7 +884,10 @@ fn call_listener<'a>(
 
 /// `emitUncaughtException` of Node's lib/internal/event_target.js: the dispatch and its caller finish first.
 #[cold]
-fn report_throw<'a>(cx: &mut JsScope<'a>, error: Error<'a>) -> core::result::Result<(), Stopped> {
+fn report_listener_exception<'a>(
+    cx: &mut JsScope<'a>,
+    error: Error<'a>,
+) -> core::result::Result<(), Stopped> {
     // The test runner wants to know which test, or which `expect(fn).toThrow()`, it came from.
     if isBunTest.load(Ordering::Relaxed) {
         return cx.report(error);
@@ -953,14 +957,14 @@ fn warn_of_missing_listener<'a>(
 }
 
 #[cold]
-fn warn_of_too_many_listeners<'a>(
+fn emit_max_listeners_warning<'a>(
     cx: &mut JsScope<'a>,
     target: Target<'a>,
     kind: EventType<'a>,
     count: usize,
     max: f64,
 ) -> Result<'a, ()> {
-    let has_brackets = target.payload_guard().overrides.has_name_in_brackets;
+    let has_brackets = target.payload_guard().overrides.has_bracketed_name;
     let (open, close) = if has_brackets { ("[", "]") } else { ("", "") };
     let name = target.class_name(&cx.heap)?;
     let global = cx.global();
@@ -1050,11 +1054,11 @@ pub(crate) fn count_event_listeners<'a>(
     target: JsLocal<'a>,
     kind: JsLocal<'a>,
 ) -> JsResult<Option<u32>> {
-    let of_global = || {
+    let global_scope_target = || {
         let object = target.downcast::<JSObject>()?;
         EventTarget::global_scope_for(&cx.heap, object.as_value())
     };
-    let Some(this) = target.as_wrapper().or_else(of_global) else {
+    let Some(this) = target.as_wrapper().or_else(global_scope_target) else {
         return Ok(None);
     };
     let kind = kind.to_atom_string(cx)?;
@@ -1072,7 +1076,7 @@ pub(crate) fn set_max_listeners<'a>(heap: &JsHeap<'a>, target: JsLocal<'a>, coun
     if let Some(this) = target.as_wrapper::<EventTarget>() {
         let target = this.payload_guard();
         target.listeners().max.set(Some(count));
-        target.listeners().has_warned_of_max.set(false);
+        target.listeners().has_warned_max_listeners.set(false);
     } else if target.is_undefined() {
         GlobalScope::set_default_max_listeners(heap, count);
     }

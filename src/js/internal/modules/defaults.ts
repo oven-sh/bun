@@ -4,7 +4,7 @@ const { fileURLToPath, pathToFileURL } = require("node:url");
 const { dirname, extname, isAbsolute, join, sep, toNamespacedPath } = require("node:path");
 const { existsSync, readFileSync, realpathSync } = require("node:fs");
 const { validateString } = require("internal/validators");
-const { directoryOfImports, startedAsNode } = require("internal/options");
+const { importBaseDirectory, startedAsNode } = require("internal/options");
 
 const resolveImportWithoutHooks: (
   specifier: string,
@@ -12,20 +12,20 @@ const resolveImportWithoutHooks: (
   conditions: string[] | undefined,
   isImportCall: boolean,
 ) => string = $newCppFunction("ModuleHooks.cpp", "Bun::jsFunctionResolveImportWithoutHooks", 4);
-const defaultLoaderOfPath: (path: string, isRequire: boolean) => number = $newCppFunction(
+const defaultLoaderForPath: (path: string, isRequire: boolean) => number = $newCppFunction(
   "ModuleHooks.cpp",
-  "Bun::jsFunctionDefaultLoaderOfPath",
+  "Bun::jsFunctionDefaultLoaderForPath",
   2,
 );
 const resolveImportWithOnResolve: (specifier: string, referrer: string, isImportCall: boolean) => string | undefined =
   $newCppFunction("ModuleHooks.cpp", "Bun::jsFunctionResolveImportWithOnResolve", 3);
-const keyOfBuiltinModule: (specifier: string) => string | undefined = $bindgen(
+const builtinModuleKey: (specifier: string) => string | undefined = $bindgen(
   "resolver_jsc.bind.ts",
-  "keyOfBuiltinModule",
+  "builtinModuleKey",
 );
-const claimOfPlugins: (key: string, referrer: string) => ClaimOfPlugins = $newCppFunction(
+const getPluginClaim: (key: string, referrer: string) => PluginClaim = $newCppFunction(
   "ModuleHooks.cpp",
-  "Bun::jsFunctionClaimOfPlugins",
+  "Bun::jsFunctionGetPluginClaim",
   2,
 );
 const hasImportSuffix: (key: string) => boolean = $newCppFunction(
@@ -51,7 +51,7 @@ const enum Loader {
   None = 254,
 }
 
-const enum ClaimOfPlugins {
+const enum PluginClaim {
   None,
   /** The filter of an `onLoad` callback, which may decline. */
   MatchesPath,
@@ -63,7 +63,7 @@ const enum ClaimOfPlugins {
 const loaderNames: (string | undefined)[] = [undefined, ...$LoaderIdToLabel];
 loaderNames[loaderNames.indexOf("napi")] = "addon";
 loaderNames[loaderNames.indexOf("bunsh")] = "sh";
-const formatsOfText = new Set(["css", "jsonc", "toml", "text", "yaml", "json5", "md", "xml"]);
+const textFormats = new Set(["css", "jsonc", "toml", "text", "yaml", "json5", "md", "xml"]);
 // "bun": a builtin module that Node.js does not have, or a module of Bun.plugin().
 const formatsWithoutSource = new Set(["addon", "bun", "file", "sqlite", "sqlite_embedded", "html"]);
 
@@ -93,31 +93,31 @@ function conditionsForResolver(conditions: unknown, defaults: readonly string[])
 }
 
 // The loader keys a file by its path and query, and anything else by its URL.
-const keysThatAreURLs = new Set<string>();
-const prefixOfPluginModules = "bun:plugin/";
+const urlKeys = new Set<string>();
+const pluginModulePrefix = "bun:plugin/";
 
 // On Windows, file:///a.js names no file, but hooks can load it. Its key is the one that POSIX has.
-const pathsWithoutDrive = new Set<string>();
-const startsWithDriveOrShare = new RegExp("^/([a-z]:|[/\\\\])", "i");
-function pathWithoutDrive(url: string | URL) {
+const drivelessPaths = new Set<string>();
+const driveOrSharePattern = new RegExp("^/([a-z]:|[/\\\\])", "i");
+function getDrivelessPath(url: string | URL) {
   if (process.platform !== "win32") return undefined;
   if (typeof url === "string") url = new URL(url);
   if (url.protocol !== "file:" || url.host !== "") return undefined;
   const path = fileURLToPath(url, { windows: false });
-  if (startsWithDriveOrShare.test(path)) return undefined;
-  pathsWithoutDrive.add(path);
+  if (driveOrSharePattern.test(path)) return undefined;
+  drivelessPaths.add(path);
   return path;
 }
-function throwIfWithoutDrive(url: string) {
+function throwIfDriveless(url: string) {
   if (process.platform !== "win32") return;
-  if (url.startsWith("file:") && pathWithoutDrive(url) !== undefined) fileURLToPath(url);
+  if (url.startsWith("file:") && getDrivelessPath(url) !== undefined) fileURLToPath(url);
 }
 function pathToURL(path: string) {
-  return (pathsWithoutDrive.has(path) ? pathToFileURL(path, { windows: false }) : pathToFileURL(path)).href;
+  return (drivelessPaths.has(path) ? pathToFileURL(path, { windows: false }) : pathToFileURL(path)).href;
 }
 
-function isBuiltinOfBun(specifier: string) {
-  const key = keyOfBuiltinModule(specifier);
+function isBunBuiltin(specifier: string) {
+  const key = builtinModuleKey(specifier);
   return key !== undefined && !key.startsWith("node:") && !(key.startsWith("internal/") && isBuiltin(key));
 }
 
@@ -126,7 +126,7 @@ function keyToURL(key: string): string {
   if (isAbsolute(key)) {
     // What import() names as its referrer has been through a file: URL.
     const rest = key.slice(1);
-    if (rest.startsWith("data:") || rest.startsWith("blob:") || keysThatAreURLs.has(rest)) return rest;
+    if (rest.startsWith("data:") || rest.startsWith("blob:") || urlKeys.has(rest)) return rest;
     if (key.endsWith(sep + "[eval]") || key.endsWith(sep + "[eval1]") || key.endsWith(sep + "[stdin]")) {
       return pathToFileURL(dirname(key) + sep).href + key.slice(key.lastIndexOf("["));
     }
@@ -135,40 +135,41 @@ function keyToURL(key: string): string {
     return new URL(pathToURL(key.slice(0, query)) + key.slice(key[query + 1] === "#" ? query + 1 : query)).href;
   }
   if (URL.canParse(key)) return key;
-  if (isBuiltinOfBun(key)) return `bun:${key}`;
+  if (isBunBuiltin(key)) return `bun:${key}`;
   if (isBuiltin(key)) return `node:${key}`;
-  return mayBeLoadedByPlugin(key) ? prefixOfPluginModules + key : key;
+  return mayBeLoadedByPlugin(key) ? pluginModulePrefix + key : key;
 }
 
 function urlToKey(url: string): string {
   if (url.startsWith("file:")) {
     const { search, hash } = new URL(url);
-    return (pathWithoutDrive(url) ?? fileURLToPath(url)) + (search || (hash && "?")) + hash;
+    return (getDrivelessPath(url) ?? fileURLToPath(url)) + (search || (hash && "?")) + hash;
   }
-  if (url.startsWith("node:")) return keyOfBuiltinModule(url) ?? url;
+  if (url.startsWith("node:")) return builtinModuleKey(url) ?? url;
   if (url.startsWith("bun:")) {
-    if (isBuiltinOfBun(url)) return url;
-    if (isBuiltinOfBun(url.slice(4))) return keyOfBuiltinModule(url.slice(4))!;
-    const key = url.slice(prefixOfPluginModules.length);
-    if (url.startsWith(prefixOfPluginModules) && mayBeLoadedByPlugin(key)) return key;
+    if (isBunBuiltin(url)) return url;
+    const name = url.slice("bun:".length);
+    if (isBunBuiltin(name)) return builtinModuleKey(name)!;
+    const key = url.slice(pluginModulePrefix.length);
+    if (url.startsWith(pluginModulePrefix) && mayBeLoadedByPlugin(key)) return key;
   }
-  keysThatAreURLs.add(url);
+  urlKeys.add(url);
   return url;
 }
 
-// `sys` has the key of `util`.
-function urlOfResolved(specifier: string, key: string) {
+// Aliases share a key (`sys` has the key of `util`), so the URL of a builtin comes from the specifier.
+function resolvedKeyToURL(specifier: string, key: string) {
   const url = `node:${specifier}`;
-  return key.startsWith("node:") && keyOfBuiltinModule(url) === key ? url : keyToURL(key);
+  return key.startsWith("node:") && builtinModuleKey(url) === key ? url : keyToURL(key);
 }
 
 function isBuiltinURL(url: string) {
-  return url.startsWith("node:") || (url.startsWith("bun:") && isBuiltinOfBun(urlToKey(url)));
+  return url.startsWith("node:") || (url.startsWith("bun:") && isBunBuiltin(urlToKey(url)));
 }
 
 function isExistingBuiltinURL(url: string) {
   if (!url.startsWith("node:")) return isBuiltinURL(url);
-  return keyOfBuiltinModule(url) !== undefined || (url.startsWith("node:internal/") && isBuiltin(url));
+  return builtinModuleKey(url) !== undefined || (url.startsWith("node:internal/") && isBuiltin(url));
 }
 
 function withoutQuery(key: string) {
@@ -176,35 +177,35 @@ function withoutQuery(key: string) {
   return query === -1 ? key : key.slice(0, query);
 }
 
-function isOfPlugin(url: string) {
+function isPluginModule(url: string) {
   if (url.startsWith("node:")) return false;
   const key = urlToKey(url);
-  const claim = claimOfPlugins(key, "");
-  return claim === ClaimOfPlugins.Owns || (claim === ClaimOfPlugins.MatchesPath && !isAbsolute(key));
+  const claim = getPluginClaim(key, "");
+  return claim === PluginClaim.Owns || (claim === PluginClaim.MatchesPath && !isAbsolute(key));
 }
 
-function hasFormatOfBun(url: string) {
-  if (isOfPlugin(url)) return true;
+function hasBunFormat(url: string) {
+  if (isPluginModule(url)) return true;
   if (!url.startsWith("bun:")) return false;
   url = withoutQuery(url);
-  return isBuiltinURL(url) || isOfPlugin(url);
+  return isBuiltinURL(url) || isPluginModule(url);
 }
 
 function mayBeLoadedByPlugin(key: string) {
-  return claimOfPlugins(key, "") !== ClaimOfPlugins.None;
+  return getPluginClaim(key, "") !== PluginClaim.None;
 }
 
 // A file that only a plugin can make sense of.
-function isLeftToPlugins(url: string) {
+function requiresPluginLoader(url: string) {
   if (!url.startsWith("file:") || !URL.canParse(url) || !mayBeLoadedByPlugin(urlToKey(url))) return false;
-  if (pathWithoutDrive(url) !== undefined) return true;
+  if (getDrivelessPath(url) !== undefined) return true;
   const path = fileURLToPath(url);
-  return defaultLoaderOfPath(path, false) === Loader.None || !existsSync(path);
+  return defaultLoaderForPath(path, false) === Loader.None || !existsSync(path);
 }
 
-// Unless a hook asks for the file in a format of its choice.
-function isLeftToBun(url: string, type: unknown) {
-  return isLeftToPlugins(url) || (type === undefined && url.startsWith("file:") && hasImportSuffix(urlToKey(url)));
+// Whether Bun's own loader handles the file when no hook asks for a specific format.
+function defaultsToBunLoader(url: string, type: unknown) {
+  return requiresPluginLoader(url) || (type === undefined && url.startsWith("file:") && hasImportSuffix(urlToKey(url)));
 }
 
 function getCWDURL() {
@@ -219,7 +220,7 @@ function setVirtualFiles(value: typeof virtualFiles) {
 function packageScope(file: string) {
   return (virtualFiles?.ownsPath(file) ? virtualFiles.packageScope : packageScopeOnDisk)(file);
 }
-function packageTypeOf(file: string) {
+function getPackageType(file: string) {
   return packageScope(file)?.[1];
 }
 
@@ -264,7 +265,7 @@ function hasImportStatement(transpiler: Bun.Transpiler, text: string) {
 }
 
 function isJavaScriptLike(path: string) {
-  const loader = defaultLoaderOfPath(path, true);
+  const loader = defaultLoaderForPath(path, true);
   return (loader >= Loader.JSX && loader <= Loader.TSX) || loader === Loader.None;
 }
 
@@ -277,7 +278,7 @@ function isAsset(path: string) {
 }
 
 function getFileFormat(url: URL, source, type, ignoreErrors: boolean) {
-  const path = pathWithoutDrive(url) ?? fileURLToPath(url);
+  const path = getDrivelessPath(url) ?? fileURLToPath(url);
   const extension = extname(path);
   switch (extension) {
     case ".mjs":
@@ -291,13 +292,13 @@ function getFileFormat(url: URL, source, type, ignoreErrors: boolean) {
     case ".wasm":
       return "wasm";
     case "":
-      if (source == null) return packageTypeOf(path) === "commonjs" ? "commonjs" : null;
+      if (source == null) return getPackageType(path) === "commonjs" ? "commonjs" : null;
       if (isWasm(source)) return "wasm";
-      return packageTypeOf(path) ?? detectModuleFormat(source, Loader.JS);
+      return getPackageType(path) ?? detectModuleFormat(source, Loader.JS);
   }
-  const loader = defaultLoaderOfPath(path, false);
+  const loader = defaultLoaderForPath(path, false);
   if (loader >= Loader.JSX && loader <= Loader.TSX) {
-    const packageType = (extension === ".js" || extension === ".ts") && packageTypeOf(path);
+    const packageType = (extension === ".js" || extension === ".ts") && getPackageType(path);
     const format = packageType || (source == null ? null : detectModuleFormat(source, loader));
     return format && loader >= Loader.TS ? `${format}-typescript` : format;
   }
@@ -307,20 +308,20 @@ function getFileFormat(url: URL, source, type, ignoreErrors: boolean) {
   throw $ERR_UNKNOWN_FILE_EXTENSION(`Unknown file extension "${extension}" for ${path}`);
 }
 
-const mimeOfDataURL = new RegExp("^([^/]+/[^;,]+)(?:;[^,]*)?,");
-const mimeOfJavaScript = new RegExp("^\\s*(text|application)/javascript\\s*(;\\s*charset=utf-?8\\s*)?$", "i");
+const dataURLMimePattern = new RegExp("^([^/]+/[^;,]+)(?:;[^,]*)?,");
+const javaScriptMimePattern = new RegExp("^\\s*(text|application)/javascript\\s*(;\\s*charset=utf-?8\\s*)?$", "i");
 
 function getFormat(url: URL, context, ignoreErrors: boolean) {
   const type = context.importAttributes?.type;
-  if (type === "json" ? url.protocol === "file:" : formatsOfText.has(type)) return type;
+  if (type === "json" ? url.protocol === "file:" : textFormats.has(type)) return type;
   if (formatsWithoutSource.has(type)) return type;
   switch (url.protocol) {
     case "file:":
       return getFileFormat(url, context.source, type, ignoreErrors);
     case "data:": {
-      const mime = mimeOfDataURL.exec(url.pathname)?.[1];
+      const mime = dataURLMimePattern.exec(url.pathname)?.[1];
       if (mime === undefined) return null;
-      if (mimeOfJavaScript.test(mime)) return "module";
+      if (javaScriptMimePattern.test(mime)) return "module";
       if (mime === "application/json") return "json";
       if (mime === "application/wasm") return "wasm";
       if (mime === "text/plain") return "text";
@@ -332,8 +333,8 @@ function getFormat(url: URL, context, ignoreErrors: boolean) {
   return null;
 }
 
-function defaultFormatOf(url: string, context) {
-  return hasFormatOfBun(url) || isLeftToBun(url, context.importAttributes?.type)
+function getDefaultFormat(url: string, context) {
+  return hasBunFormat(url) || defaultsToBunLoader(url, context.importAttributes?.type)
     ? "bun"
     : getFormat(new URL(url), context, true);
 }
@@ -372,14 +373,14 @@ function defaultResolve(specifier: string, context: any = {}, isImportCall = fal
   const parentURL = context.parentURL === undefined ? undefined : `${context.parentURL}`;
   const conditions = conditionsForResolver(context.conditions, getImportConditions());
 
-  let referrer = specifier.startsWith("file:") ? "bun:main" : join(directoryOfImports(), "[import]");
+  let referrer = specifier.startsWith("file:") ? "bun:main" : join(importBaseDirectory(), "[import]");
   if (
     parentURL !== undefined &&
     (parentURL.startsWith("file:")
-      ? pathWithoutDrive(parentURL) === undefined
-      : parentURL.startsWith("data:") || isOfPlugin(parentURL))
+      ? getDrivelessPath(parentURL) === undefined
+      : parentURL.startsWith("data:") || isPluginModule(parentURL))
   ) {
-    referrer = referrerOf(parentURL);
+    referrer = parentURLToReferrer(parentURL);
   } else if (parentURL !== undefined) {
     const isRelative = isRelativeOrAbsolutePath(specifier);
     const resolved = isRelative ? URL.parse(specifier, parentURL) : undefined;
@@ -390,7 +391,7 @@ function defaultResolve(specifier: string, context: any = {}, isImportCall = fal
         `Failed to resolve module specifier "${specifier}" from "${parentURL}": Invalid relative URL or base scheme is not hierarchical.`,
       );
     }
-    referrer = join(directoryOfImports(), "[import]");
+    referrer = join(importBaseDirectory(), "[import]");
   }
 
   const parsed = isAbsolute(specifier) ? null : URL.parse(specifier);
@@ -399,48 +400,51 @@ function defaultResolve(specifier: string, context: any = {}, isImportCall = fal
     return resolveWithPlugins(specifier, context, isImportCall) ?? { __proto__: null, url: specifier };
   }
 
-  if (parsed) throwIfWithoutDrive(parsed.href);
+  if (parsed) throwIfDriveless(parsed.href);
 
   let url: string;
   try {
-    url = urlOfResolved(specifier, resolveImportWithoutHooks(specifier, referrer, conditions, isImportCall === true));
+    url = resolvedKeyToURL(
+      specifier,
+      resolveImportWithoutHooks(specifier, referrer, conditions, isImportCall === true),
+    );
   } catch (error) {
     // A plugin can know the scheme. Whether anything can load it is up to the load hooks.
-    if (parsed === null || ["file:", "bun:", "data:"].includes(parsed.protocol) || isOfPlugin(specifier)) {
+    if (parsed === null || ["file:", "bun:", "data:"].includes(parsed.protocol) || isPluginModule(specifier)) {
       throw asError(error);
     }
     url = parsed.href;
   }
-  return { __proto__: null, url, format: defaultFormatOf(url, context) };
+  return { __proto__: null, url, format: getDefaultFormat(url, context) };
 }
 
-function referrerOf(parentURL: string) {
+function parentURLToReferrer(parentURL: string) {
   return parentURL.startsWith("file:") && parentURL.endsWith("/")
-    ? join(pathWithoutDrive(parentURL) ?? fileURLToPath(parentURL), "[import]")
+    ? join(getDrivelessPath(parentURL) ?? fileURLToPath(parentURL), "[import]")
     : urlToKey(parentURL);
 }
 
 // The thread of module.register() hooks does not have the plugins of the thread that it serves.
 function resolveWithPlugins(specifier: string, context, isImportCall: boolean): Resolved | undefined {
   const { parentURL } = context;
-  const referrer = parentURL === undefined ? "bun:main" : referrerOf(`${parentURL}`);
+  const referrer = parentURL === undefined ? "bun:main" : parentURLToReferrer(`${parentURL}`);
   if (
     !specifier.startsWith("node:") &&
-    ((parentURL !== undefined && !isAbsolute(referrer) && isOfPlugin(`${parentURL}`)) ||
-      specifier.startsWith(prefixOfPluginModules) ||
-      claimOfPlugins(specifier, referrer) === ClaimOfPlugins.Owns)
+    ((parentURL !== undefined && !isAbsolute(referrer) && isPluginModule(`${parentURL}`)) ||
+      specifier.startsWith(pluginModulePrefix) ||
+      getPluginClaim(specifier, referrer) === PluginClaim.Owns)
   ) {
     return defaultResolve(specifier, context, isImportCall);
   }
   const key = resolveImportWithOnResolve(specifier, referrer, isImportCall === true);
   if (key === undefined) {
     const url = isRelativeOrAbsolutePath(specifier) ? URL.parse(specifier, parentURL)?.href : specifier;
-    if (url === undefined || !isLeftToPlugins(url) || pathWithoutDrive(url) !== undefined) return undefined;
+    if (url === undefined || !requiresPluginLoader(url) || getDrivelessPath(url) !== undefined) return undefined;
     if (!existsSync(fileURLToPath(url))) return undefined;
     return defaultResolve(specifier, context, isImportCall);
   }
   const url = keyToURL(key);
-  return { __proto__: null, url, format: defaultFormatOf(url, context) };
+  return { __proto__: null, url, format: getDefaultFormat(url, context) };
 }
 
 function findPackageJSON(specifier, base: string | URL = "data:") {
@@ -472,24 +476,24 @@ function unsupportedScheme(url: URL, schemes: string) {
   return $ERR_UNSUPPORTED_ESM_URL_SCHEME(`${message}. Received protocol '${url.protocol}'`);
 }
 
-const bodyOfDataURL = $bindgen("node_util_binding.bind.ts", "bodyOfDataURL");
+const bodyFromDataURL = $bindgen("node_util_binding.bind.ts", "bodyFromDataURL");
 
 function getSource(url: URL) {
-  throwIfWithoutDrive(url.href);
+  throwIfDriveless(url.href);
   if (url.protocol === "file:") return readFileSync(url);
   if (url.protocol !== "data:") throw unsupportedScheme(url, "file and data");
-  const body = bodyOfDataURL(url.href);
+  const body = bodyFromDataURL(url.href);
   if (body === undefined) throw $ERR_INVALID_URL(url.href);
   return body;
 }
 
-function isTypeOfData(type) {
+function isDataImportType(type) {
   return (
-    type === "json" || formatsOfText.has(type) || (formatsWithoutSource.has(type) && type !== "addon" && type !== "bun")
+    type === "json" || textFormats.has(type) || (formatsWithoutSource.has(type) && type !== "addon" && type !== "bun")
   );
 }
 
-const formatsOfCode = new Set([
+const codeFormats = new Set([
   "module",
   "module-typescript",
   "commonjs",
@@ -499,29 +503,29 @@ const formatsOfCode = new Set([
   "addon",
 ]);
 
-// `leavesCommonJS`: module.register() hooks get no source for CommonJS, which require()'s loader then reads.
-function defaultLoad(url: string, context: any, leavesCommonJS: boolean) {
+// `omitCommonJSSource`: module.register() hooks get no source for CommonJS, which require()'s loader then reads.
+function defaultLoad(url: string, context: any, omitCommonJSSource: boolean) {
   let { format, source } = context;
   const parsed = new URL(url);
   const { protocol } = parsed;
   const type = context.importAttributes?.type;
   // What is imported as data is loaded as data. A format that only the hooks know is theirs to load.
-  if (isTypeOfData(type) && (formatsOfCode.has(format) || isTypeOfData(format))) format = type;
+  if (isDataImportType(type) && (codeFormats.has(format) || isDataImportType(format))) format = type;
 
   if (url.startsWith("node:")) {
     source = null;
     format ??= "builtin";
-  } else if (hasFormatOfBun(url) || (format == null && source == null && isLeftToBun(url, type))) {
+  } else if (hasBunFormat(url) || (format == null && source == null && defaultsToBunLoader(url, type))) {
     return { __proto__: null, format: "bun", responseURL: url, source: null };
   } else if (protocol !== "file:" && protocol !== "data:" && protocol !== "http:" && protocol !== "https:") {
     throw unsupportedScheme(parsed, "file, data, and node");
   } else if (formatsWithoutSource.has(format)) {
     source = null;
-  } else if (!leavesCommonJS || format !== "commonjs") {
+  } else if (!omitCommonJSSource || format !== "commonjs") {
     source ??= getSource(parsed);
     if (format == null) {
       format = getFormat(parsed, { importAttributes: context.importAttributes, source }, false);
-      if ((leavesCommonJS && format === "commonjs") || formatsWithoutSource.has(format)) source = null;
+      if ((omitCommonJSSource && format === "commonjs") || formatsWithoutSource.has(format)) source = null;
     }
   }
 
@@ -529,12 +533,12 @@ function defaultLoad(url: string, context: any, leavesCommonJS: boolean) {
 }
 
 // Whether no hook has put a source or a format of its own in the context.
-function loadsAsByDefault(url: string, context) {
-  return context.source == null && (context.format == null || context.format === defaultFormatOf(url, context));
+function isDefaultLoadContext(url: string, context) {
+  return context.source == null && (context.format == null || context.format === getDefaultFormat(url, context));
 }
 
 function throwUnknownModuleFormat(url: string, format): never {
-  const mime = url.startsWith("data:") ? mimeOfDataURL.exec(url.slice(5))?.[1] : undefined;
+  const mime = url.startsWith("data:") ? dataURLMimePattern.exec(url.slice("data:".length))?.[1] : undefined;
   throw $ERR_UNKNOWN_MODULE_FORMAT(`Unknown module format: ${mime ?? format} for URL ${url}`);
 }
 
@@ -542,41 +546,41 @@ export default {
   compilesAsCommonJS,
   conditionsForResolver,
   defaultLoad,
-  defaultLoaderOfPath,
+  defaultLoaderForPath,
   defaultResolve,
   detectModuleFormat,
   findPackageJSON,
-  formatsOfText,
+  textFormats,
   formatsWithoutSource,
   getCWDURL,
   getFormat,
   getImportConditions,
   getRequireConditions,
   getSource,
-  hasFormatOfBun,
+  hasBunFormat,
   isBuiltin,
-  isBuiltinOfBun,
+  isBunBuiltin,
   isBuiltinURL,
   isExistingBuiltinURL,
   isJavaScriptLike,
-  isLeftToBun,
-  isLeftToPlugins,
-  isOfPlugin,
+  defaultsToBunLoader,
+  requiresPluginLoader,
+  isPluginModule,
   isWasm,
   keyToURL,
   loaderNames,
-  loadsAsByDefault,
+  isDefaultLoadContext,
   mayBeLoadedByPlugin,
   packageScope,
-  packageTypeOf,
+  getPackageType,
   resolveInPackageJSON,
   resolveWithPlugins,
   setVirtualFiles,
   stringify,
   throwIfInvalidParentURL,
-  throwIfWithoutDrive,
+  throwIfDriveless,
   throwUnknownModuleFormat,
-  urlOfResolved,
+  resolvedKeyToURL,
   urlToKey,
   withoutQuery,
 };

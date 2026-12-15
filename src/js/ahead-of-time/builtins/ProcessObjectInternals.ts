@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/builtins/ProcessObjectInternals.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 b2c14a6b407b6337ab0ed934e2f9fba03cf1984fed22920fbed0ceff01b79f91.
+// Written against that file with the SHA-256 460b9c817d30b545b4bc30e1ef07164837345eef27458c750b7d4f6194545712.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 /*
@@ -191,7 +191,7 @@ export function getStdinStream(process: NodeJS.Process, fd: number, isTTY: boole
     // After EOF there is nothing left to read: no acquisition path ('readable'
     // listeners, resume(), ref(), an explicit read()) may take the reader back.
     if (stream_reachedEof) return;
-    if (isHandleClosed) return failToRead();
+    if (isHandleClosed) return destroyWithReadError();
     $debug("ref();", reader ? "already has reader" : "getting reader");
     // Attaching a reader also undoes the pause that disown() left on the source.
     reader ??= native.getReader();
@@ -220,17 +220,17 @@ export function getStdinStream(process: NodeJS.Process, fd: number, isTTY: boole
     }
   }
 
-  function failToRead() {
+  function destroyWithReadError() {
     const { ErrnoException } = require("internal/shared");
     stream.destroy(new ErrnoException(process.platform === "win32" ? -4071 : -22 /* UV_EINVAL */, "read"));
   }
 
-  const socketLike = isTTY || fdType !== BunProcessStdinFdType.file;
+  const isSocketLike = isTTY || fdType !== BunProcessStdinFdType.file;
   const ReadStream = isTTY ? require("node:tty").ReadStream : require("node:fs").ReadStream;
   const stream: StdinStream = new ReadStream(null, {
     fd,
     autoClose: false,
-    highWaterMark: socketLike ? null : undefined,
+    highWaterMark: isSocketLike ? null : undefined,
   });
 
   const originalOn = stream.on;
@@ -263,7 +263,7 @@ export function getStdinStream(process: NodeJS.Process, fd: number, isTTY: boole
 
   // tty.ReadStream is supposed to extend from net.Socket.
   // but we haven't made that work yet. Until then, we need to manually add some of net.Socket's methods
-  if (socketLike) {
+  if (isSocketLike) {
     stream.ref = function (this: StdinStream) {
       forceUnref = false;
       own();
@@ -277,7 +277,7 @@ export function getStdinStream(process: NodeJS.Process, fd: number, isTTY: boole
     };
   }
 
-  if (socketLike && !isTTY) {
+  if (isSocketLike && !isTTY) {
     const setStdioBlocking = $bindgen("node_process.bind.ts", "setStdioBlocking");
     stream._handle = {
       fd,
@@ -378,7 +378,7 @@ export function getStdinStream(process: NodeJS.Process, fd: number, isTTY: boole
     if (reader) {
       internalRead(this);
     } else if (isHandleClosed) {
-      failToRead();
+      destroyWithReadError();
     } else {
       // The stream has not been ref()ed yet. If it is ever ref()ed,
       // run internalRead()
@@ -900,7 +900,7 @@ export function createProcessFinalization(process: NodeJS.Process) {
   // https://github.com/nodejs/node/blob/v26.12.1/lib/internal/process/finalization.js
   let registry: FinalizationRegistry<Entry> | null = null;
   const entries = { exit: new Set<Entry>(), beforeExit: new Set<Entry>() };
-  const listeners = { exit: () => callEntries("exit"), beforeExit: () => callEntries("beforeExit") };
+  const listeners = { exit: () => runFinalizers("exit"), beforeExit: () => runFinalizers("beforeExit") };
   const events: FinalizationEvent[] = ["exit", "beforeExit"];
 
   function uninstall(event: FinalizationEvent) {
@@ -909,7 +909,7 @@ export function createProcessFinalization(process: NodeJS.Process) {
     if (entries.exit.size === 0 && entries.beforeExit.size === 0) registry = null;
   }
 
-  function callEntries(event: FinalizationEvent) {
+  function runFinalizers(event: FinalizationEvent) {
     for (const { ref, fn } of entries[event]) {
       const obj = ref.deref();
       if (obj !== undefined) fn(obj, event);
@@ -923,7 +923,7 @@ export function createProcessFinalization(process: NodeJS.Process) {
     }
   }
 
-  function registerFor(event: FinalizationEvent, obj: unknown, fn: FinalizationCallback) {
+  function registerFinalizer(event: FinalizationEvent, obj: unknown, fn: FinalizationCallback) {
     if (obj === null || $isArray(obj) || (typeof obj !== "object" && typeof obj !== "function")) {
       throw $ERR_INVALID_ARG_TYPE("obj", "object", obj);
     }
@@ -936,10 +936,10 @@ export function createProcessFinalization(process: NodeJS.Process) {
 
   return {
     register(obj: unknown, fn: FinalizationCallback) {
-      registerFor("exit", obj, fn);
+      registerFinalizer("exit", obj, fn);
     },
     registerBeforeExit(obj: unknown, fn: FinalizationCallback) {
-      registerFor("beforeExit", obj, fn);
+      registerFinalizer("beforeExit", obj, fn);
     },
     unregister(obj: object) {
       if (!registry) return;

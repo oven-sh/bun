@@ -644,7 +644,7 @@ pub(crate) fn on_reject_preload(
 }
 
 /// The query is spelled as in the key of a module. `None` for `file://./a.js`, which is no URL of a local file.
-fn path_and_query_of_file_url(text: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+fn split_file_url(text: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     if !text.starts_with(b"file://") {
         return None;
     }
@@ -688,7 +688,7 @@ fn import_preload<'a>(
     let stripped: &[u8] = preload_slice
         .strip_prefix(b"file://".as_slice())
         .unwrap_or(preload_slice);
-    let url = path_and_query_of_file_url(preload_slice);
+    let url = split_file_url(preload_slice);
     let key;
 
     if vm.standalone_module_graph.is_some()
@@ -821,7 +821,7 @@ fn ensure_debugger(vm: &VirtualMachine, block_until_connected: bool) {
     // Node binds synchronously, so the banner precedes script output and
     // process.debugPort is resolved before the first user statement.
     bun_jsc::debugger::Debugger::wait_for_thread_startup();
-    bun_jsc::debugger::Debugger::give_up_if_not_listening();
+    bun_jsc::debugger::Debugger::abandon_wait_if_not_listening();
     if block_until_connected {
         Debugger::wait_for_debugger_if_necessary(vm);
     }
@@ -1047,7 +1047,7 @@ fn print_exception(
     }
     if (crate::permission::is_enabled() || Bun__hasAuxiliaryCaptureCallbacks(global))
         && exception_list.is_none()
-        && let Some(text) = inspect_like_node(global, value)
+        && let Some(text) = inspect_uncaught_error(global, value)
     {
         writer.write_all(text.to_utf8().slice());
         writer.write_all(b"\n");
@@ -1078,7 +1078,7 @@ fn print_exception(
 
 /// `util.inspect(error)`, which is how Node prints an uncaught error.
 #[cold]
-fn inspect_like_node(global: &JSGlobalObject, value: JSValue) -> Option<bun_core::String> {
+fn inspect_uncaught_error(global: &JSGlobalObject, value: JSValue) -> Option<bun_core::String> {
     unsafe extern "C" {
         safe fn Bun__inspectUncaughtError(
             global: &JSGlobalObject,
@@ -1427,11 +1427,11 @@ static __BUN_RUNTIME_HOOKS: RuntimeHooks = RuntimeHooks {
     console_print_runtime_object,
     parse_worker_exec_argv_flags,
     check_node_worker_options: crate::node::node_options_binding::check_worker_options,
-    check_permission_to_start_worker: |global| {
+    check_worker_permission: |global| {
         crate::permission::check(global, bun_sys::permission::Scope::WorkerThreads, b"")
     },
-    gate_builtins_of_worker: crate::node::node_options_binding::gate_builtins_of_worker,
-    limits_of_worker: crate::node::node_options_binding::limits_of_worker,
+    apply_worker_builtin_gates: crate::node::node_options_binding::apply_worker_builtin_gates,
+    worker_limits: crate::node::node_options_binding::worker_limits,
     stop_watches_for_vm_teardown,
     cron_clear_all_reload: crate::api::cron::CronJob::stop_all_for_reload,
     retroactively_report_discovered_tests,
@@ -3531,7 +3531,7 @@ fn access_denied_error(
     if vm.main() == Some(module.specifier) && vm.is_main_thread.get() && !vm.has_loaded.get() {
         crate::permission::grant_entry_point(path);
     }
-    crate::permission::Denial::of_path(crate::permission::Scope::FileSystemRead, path)?
+    crate::permission::Denial::for_namespaced_path(crate::permission::Scope::FileSystemRead, path)?
         .report(global)
         .unwrap_or_else(|err| Some(global.take_exception(err)))
 }
@@ -3810,7 +3810,7 @@ pub(crate) fn module_type_of(
 
 /// The `BunLoaderType` that the name of a file selects, or 255 for a function in `require.extensions`.
 #[unsafe(no_mangle)]
-pub(crate) extern "C" fn Bun__defaultLoaderOfPath(
+pub(crate) extern "C" fn Bun__defaultLoaderForPath(
     global: &JSGlobalObject,
     path: &bun_core::String,
     is_require: bool,
@@ -4898,8 +4898,8 @@ fn write_embedded_library(file_contents: &[u8], extname: &[u8]) -> Option<bun_pa
     // `.bun-{uid}-{wyhash(contents)}.{ext}`: the hash dedupes; the uid keeps
     // users on a shared `/tmp` from colliding.
     let content_hash = bun_wyhash::hash(file_contents);
-    if !bun_core::env_var::can_keep_code_in_files() {
-        return write_to_memory(content_hash, file_contents);
+    if !bun_core::env_var::can_store_code_on_disk() {
+        return write_to_memfd(content_hash, file_contents);
     }
     let uid = extract_owner_uid();
     let mut canonical_name_buf = [0u8; 64];
@@ -4957,7 +4957,7 @@ fn write_embedded_library(file_contents: &[u8], extname: &[u8]) -> Option<bun_pa
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[cold]
-fn write_to_memory(content_hash: u64, contents: &[u8]) -> Option<bun_paths::Path> {
+fn write_to_memfd(content_hash: u64, contents: &[u8]) -> Option<bun_paths::Path> {
     static WRITTEN: bun_threading::Guarded<Vec<(u64, bun_sys::File)>> =
         bun_threading::Guarded::new(Vec::new());
     let mut written = WRITTEN.lock();
@@ -4976,7 +4976,7 @@ fn write_to_memory(content_hash: u64, contents: &[u8]) -> Option<bun_paths::Path
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
-fn write_to_memory(_content_hash: u64, _contents: &[u8]) -> Option<bun_paths::Path> {
+fn write_to_memfd(_content_hash: u64, _contents: &[u8]) -> Option<bun_paths::Path> {
     bun_core::warn!(
         "An executable can't load an embedded library under setgid, or with BUN_UNTRUSTED_CALLER set, because the caller could change the file. Load it from an absolute path."
     );
@@ -5019,7 +5019,7 @@ fn write_next_to_libraries(addon_path: &[u8]) -> Option<Vec<u8>> {
     let graph = bun_standalone_graph::Graph::get_ref()?;
     let addon = graph.find_library(addon_path)?;
     let mut files: Vec<(&[u8], &[u8])> = graph.preserved_shared_libraries().collect();
-    if files.is_empty() || !bun_core::env_var::can_keep_code_in_files() {
+    if files.is_empty() || !bun_core::env_var::can_store_code_on_disk() {
         return None;
     }
     let mut hash = bun_wyhash::hash(addon.contents());

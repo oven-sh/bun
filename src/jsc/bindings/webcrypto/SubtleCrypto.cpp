@@ -854,7 +854,7 @@ static void rejectWithException(Ref<DeferredPromise>&& passedPromise, ExceptionC
         return;
     case OperationError: {
         constexpr auto message = "The operation failed for an operation-specific reason"_s;
-        if (!rejectWithOpenSSLError(passedPromise, ec, message, CryptoAlgorithm::takeErrorOfJob()))
+        if (!rejectWithOpenSSLError(passedPromise, ec, message, CryptoAlgorithm::takeWorkPoolJobError()))
             passedPromise->reject(ec, message);
         return;
     }

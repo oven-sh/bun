@@ -1781,7 +1781,7 @@ pub mod formatter {
     }
 
     /// As in `util.inspect()`, the method that a class has for its instances is not called on the prototype.
-    fn is_prototype_of_its_constructor(value: JSValue, global: &JSGlobalObject) -> JsResult<bool> {
+    fn is_constructor_prototype(value: JSValue, global: &JSGlobalObject) -> JsResult<bool> {
         match value.get_own_truthy(global, "constructor")? {
             Some(constructor) if constructor.is_object() => {
                 Ok(constructor.get(global, "prototype")? == Some(value))
@@ -2017,7 +2017,7 @@ pub mod formatter {
                 && let Some(callback_value) =
                     value.fast_get(global_this, jsc::BuiltinName::InspectCustom)?
                 && callback_value.is_callable()
-                && !is_prototype_of_its_constructor(value, global_this)?
+                && !is_constructor_prototype(value, global_this)?
             {
                 return Ok(TagResult {
                     tag: TagPayload::CustomFormattedObject(CustomFormattedObject {

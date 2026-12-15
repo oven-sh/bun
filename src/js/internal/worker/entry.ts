@@ -1,12 +1,16 @@
 // The end of https://github.com/nodejs/node/blob/v26.12.1/lib/internal/main/worker_thread.js
 // and what it calls of lib/internal/process/execution.js.
 const { evaluateModule, evaluateScript, getScript } = require("internal/worker/bootstrap");
-const { directoryOfImports, getOptionValue } = require("internal/options");
-const { compileAroundGlobalsOfBun, messageInModuleScope, rewordSyntaxError } = require("internal/util/syntax_error");
+const { importBaseDirectory, getOptionValue } = require("internal/options");
+const {
+  compileShadowingBunGlobals,
+  getModuleScopeErrorMessage,
+  rewordSyntaxError,
+} = require("internal/util/syntax_error");
 const path = require("node:path");
 
-const mimeTypeOfDataURL = $bindgen("node_util_binding.bind.ts", "mimeTypeOfDataURL");
-const bodyOfDataURL = $bindgen("node_util_binding.bind.ts", "bodyOfDataURL");
+const mimeTypeFromDataURL = $bindgen("node_util_binding.bind.ts", "mimeTypeFromDataURL");
+const bodyFromDataURL = $bindgen("node_util_binding.bind.ts", "bodyFromDataURL");
 
 function stripTypes(source: string): string {
   return require("internal/modules/typescript").stripTypeScriptModuleTypes(source, "[eval]");
@@ -15,7 +19,11 @@ function stripTypes(source: string): string {
 function compileScript(filename: string, source: string, importModuleDynamically) {
   const { Script } = require("node:vm");
   try {
-    return compileAroundGlobalsOfBun(source, filename, text => new Script(text, { filename, importModuleDynamically }));
+    return compileShadowingBunGlobals(
+      source,
+      filename,
+      text => new Script(text, { filename, importModuleDynamically }),
+    );
   } catch (error: any) {
     rewordSyntaxError(error);
     throw error;
@@ -25,7 +33,7 @@ function compileScript(filename: string, source: string, importModuleDynamically
 function runModule(key: string, source: string, url?: string) {
   return evaluateModule(key, source, url).$then(undefined, (error: any) => {
     if (error instanceof SyntaxError) rewordSyntaxError(error);
-    const message = messageInModuleScope(error);
+    const message = getModuleScopeErrorMessage(error);
     if (message !== undefined) error.message = message;
     throw error;
   });
@@ -33,7 +41,7 @@ function runModule(key: string, source: string, url?: string) {
 
 function runEval(source: string, blobURL: string) {
   const name = "[worker eval]";
-  const cwd = directoryOfImports();
+  const cwd = importBaseDirectory();
   const inputType = getOptionValue("--input-type");
   const stripsTypes = getOptionValue("--strip-types");
   if (inputType === "module") return runModule(path.join(cwd, "[eval1]"), source);
@@ -93,9 +101,9 @@ globalThis.require = require;`,
 
 function runDataURL(url: string) {
   const { href } = new URL(url);
-  const essence = mimeTypeOfDataURL(href)?.split(";", 1)[0];
+  const essence = mimeTypeFromDataURL(href)?.split(";", 1)[0];
   if (essence === "text/javascript" || essence === "application/javascript") {
-    return runModule(url, new TextDecoder().decode(bodyOfDataURL(href)));
+    return runModule(url, new TextDecoder().decode(bodyFromDataURL(href)));
   }
   if (essence === undefined || essence === "text/plain") {
     require("internal/modules/defaults").throwUnknownModuleFormat(url, null);

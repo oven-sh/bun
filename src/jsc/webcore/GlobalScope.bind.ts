@@ -30,7 +30,7 @@ export const GlobalScope = b.class({
     /** That of `node:worker_threads`. */
     threadId: { returns: b.u32, ...ofRealm },
     /** `--experimental-web-worker` has started this thread. */
-    isOfExperimentalWebWorker: { returns: b.bool, ...ofRealm },
+    isExperimentalWebWorker: { returns: b.bool, ...ofRealm },
   },
 });
 

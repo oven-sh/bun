@@ -44,17 +44,17 @@ const errors = "Error AggregateError EvalError RangeError ReferenceError SyntaxE
 const constructors = `Array ArrayBuffer DataView Date Map RegExp Set WeakMap WeakSet ${errors} ${typedArrays}`;
 const pureGlobals =
   "BigInt Boolean Number Object String Symbol decodeURI decodeURIComponent encodeURI encodeURIComponent escape isFinite isNaN parseFloat parseInt unescape";
-const arrayReads =
+const arrayReadMethods =
   "at every find findIndex findLast findLastIndex forEach includes indexOf join lastIndexOf reduce reduceRight some toLocaleString toString";
-const arrayCopies = "entries filter keys map slice toReversed toSorted values with";
+const arrayCopyMethods = "entries filter keys map slice toReversed toSorted values with";
 
 // holder -> [pure, allocating, mutating the receiver]. `*` stands for every function of the holder.
 const natives = {
   __proto__: null,
   "Array": ["isArray", "from of"],
   "Array.prototype": [
-    arrayReads,
-    `${arrayCopies} concat flat flatMap toSpliced`,
+    arrayReadMethods,
+    `${arrayCopyMethods} concat flat flatMap toSpliced`,
     "copyWithin fill pop push reverse shift sort splice unshift",
   ],
   "ArrayBuffer": ["isView"],
@@ -101,7 +101,7 @@ const natives = {
   "WeakMap.prototype": ["get has", "", "delete set"],
   "WeakSet.prototype": ["has", "", "add delete"],
   "%TypedArray%": ["", "from of"],
-  "%TypedArray%.prototype": [arrayReads, `${arrayCopies}`, "copyWithin fill reverse set sort"],
+  "%TypedArray%.prototype": [arrayReadMethods, `${arrayCopyMethods}`, "copyWithin fill reverse set sort"],
   "%Iterator%": [
     "@@iterator @@dispose",
     "",
@@ -168,7 +168,7 @@ function isUserFunction(fn) {
 }
 
 /** The engine calls `prepareStackTrace` for the errors that it creates. */
-function formatsStacks(constructor) {
+function hasStackFormatter(constructor) {
   const { get, value } = getOwnPropertyDescriptor(constructor, "prepareStackTrace") ?? { __proto__: null };
   if (!isObject(value)) return get !== undefined;
   return isProxy(value) || isUserFunction(value) || ownValue(value, "name") !== "ErrorPrepareStackTrace";
@@ -198,21 +198,21 @@ function registerAccessors(holder, realm) {
 }
 
 /** Has to see a realm before the code typed into the REPL can swap one native function for another. */
-function realmOf(global) {
+function getRealm(global) {
   let realm = realms.get(global);
   if (realm !== undefined) return realm;
 
   realm = { __proto__: null, global, intrinsics: [], accessors: [] };
   const names = `${constructors} ${pureGlobals} Function JSON Math Reflect`.split(" ");
   for (let i = 0; i < names.length; i++) realm[names[i]] = ownValue(global, names[i]);
-  const iteratorPrototypeOf = (holder, method, ...args) =>
+  const getIteratorPrototype = (holder, method, ...args) =>
     getPrototypeOf(apply(realm[holder].prototype[method], args[0], [args[1]]));
   realm["%TypedArray%"] = getPrototypeOf(realm.Int8Array);
-  realm["%ArrayIterator%"] = iteratorPrototypeOf("Array", "values", []);
-  realm["%MapIterator%"] = iteratorPrototypeOf("Map", "values", new Map());
-  realm["%SetIterator%"] = iteratorPrototypeOf("Set", "values", new Set());
-  realm["%StringIterator%"] = iteratorPrototypeOf("String", Symbol.iterator, "");
-  realm["%RegExpStringIterator%"] = iteratorPrototypeOf("String", "matchAll", "", new realm.RegExp("", "g"));
+  realm["%ArrayIterator%"] = getIteratorPrototype("Array", "values", []);
+  realm["%MapIterator%"] = getIteratorPrototype("Map", "values", new Map());
+  realm["%SetIterator%"] = getIteratorPrototype("Set", "values", new Set());
+  realm["%StringIterator%"] = getIteratorPrototype("String", Symbol.iterator, "");
+  realm["%RegExpStringIterator%"] = getIteratorPrototype("String", "matchAll", "", new realm.RegExp("", "g"));
   realm["%Iterator%"] = getPrototypeOf(realm["%ArrayIterator%"]);
 
   registerAll(global, pureGlobals, kPure);
@@ -327,7 +327,7 @@ class Evaluation {
   #value;
 
   constructor(global, timeout) {
-    this.#realm = realmOf(global);
+    this.#realm = getRealm(global);
     this.#deadline = DateNow() + timeout;
   }
 
@@ -378,7 +378,7 @@ class Evaluation {
   #requireInert(value, seen = new Set()) {
     if (!this.#checkedIntrinsics) {
       this.#checkedIntrinsics = true;
-      const realms = [this.#realm, realmOf(globalThis)];
+      const realms = [this.#realm, getRealm(globalThis)];
       for (let i = 0; i < realms.length; i++) {
         const { intrinsics } = realms[i];
         for (let j = 0; j < intrinsics.length; j++) this.#requireInertProperties(intrinsics[j], seen, true);
@@ -436,7 +436,7 @@ class Evaluation {
       const constructor = ownValue(holder, "constructor");
       if (!isObject(constructor)) continue;
       this.#requireInspectableConstructor(constructor);
-      if (isError && formatsStacks(constructor)) giveUp();
+      if (isError && hasStackFormatter(constructor)) giveUp();
     }
     this.#requireInspectableConstructor(Error);
     this.#inspected(value, "constructor");
@@ -540,14 +540,14 @@ class Evaluation {
     return hasNativeNext;
   }
 
-  #coercible(value) {
+  #requireCoercible(value) {
     if (isObject(value)) this.#requireInert(value);
     return value;
   }
 
   #propertyKey(value) {
     if (typeof value === "string" || typeof value === "symbol") return value;
-    return ownKeys({ [this.#coercible(value)]: 0 })[0];
+    return ownKeys({ [this.#requireCoercible(value)]: 0 })[0];
   }
 
   #iterate(value, node) {
@@ -592,7 +592,7 @@ class Evaluation {
     if (!this.#allocated.$has(object)) giveUp();
     const descriptor = this.#describe(object, key);
     if (descriptor?.get || descriptor?.set) giveUp();
-    if (key === "length" || isTypedArray(object) || this.#nativeDepth > 0) this.#coercible(value);
+    if (key === "length" || isTypedArray(object) || this.#nativeDepth > 0) this.#requireCoercible(value);
     if (!reflectSet(object, key, value)) giveUp();
   }
 
@@ -927,7 +927,7 @@ class Evaluation {
         if (!isObject(right)) {
           this.#throw(
             "TypeError",
-            `Cannot use 'in' operator to search for '${String(this.#coercible(left))}' in ${String(right)}`,
+            `Cannot use 'in' operator to search for '${String(this.#requireCoercible(left))}' in ${String(right)}`,
           );
         }
         return this.#describe(right, this.#propertyKey(left)) !== undefined;
@@ -943,8 +943,8 @@ class Evaluation {
         return false;
       }
     }
-    this.#coercible(left);
-    this.#coercible(right);
+    this.#requireCoercible(left);
+    this.#requireCoercible(right);
     switch (operator) {
       case "==":
         return left == right;
@@ -1005,11 +1005,11 @@ class Evaluation {
       case "!":
         return !value;
       case "-":
-        return -this.#coercible(value);
+        return -this.#requireCoercible(value);
       case "+":
-        return +this.#coercible(value);
+        return +this.#requireCoercible(value);
       default:
-        return ~this.#coercible(value);
+        return ~this.#requireCoercible(value);
     }
   }
 
@@ -1084,7 +1084,7 @@ class Evaluation {
       case "TemplateLiteral": {
         let text = node.quasis[0].value.cooked;
         for (let i = 0; i < node.expressions.length; i++) {
-          text += `${this.#coercible(this.#evaluate(node.expressions[i], scope))}${node.quasis[i + 1].value.cooked}`;
+          text += `${this.#requireCoercible(this.#evaluate(node.expressions[i], scope))}${node.quasis[i + 1].value.cooked}`;
         }
         return text;
       }
@@ -1120,7 +1120,7 @@ class Evaluation {
       case "UpdateExpression": {
         let result;
         this.#modify(node.argument, scope, value => {
-          this.#coercible(value);
+          this.#requireCoercible(value);
           if (node.operator === "++") result = node.prefix ? ++value : value++;
           else result = node.prefix ? --value : value--;
           return value;
@@ -1315,7 +1315,7 @@ class Evaluation {
 function evaluateWithoutSideEffects(code, context, timeout) {
   let program, evaluation;
   try {
-    if (formatsStacks(Error) || formatsStacks(realmOf(context).Error)) return;
+    if (hasStackFormatter(Error) || hasStackFormatter(getRealm(context).Error)) return;
     program = acorn.parse(code, { __proto__: null, ecmaVersion: "latest" });
     evaluation = new Evaluation(context, timeout);
   } catch {

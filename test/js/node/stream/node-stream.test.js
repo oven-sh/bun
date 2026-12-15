@@ -2261,7 +2261,7 @@ it("Readable.fromWeb's native source accepts pull(view) without the flags array"
 describe("pipe() goes on for the other consumers once a destination that failed a write is gone (nodejs/node#64310)", () => {
   // These streams do all of their work in process.nextTick() callbacks and promise jobs, and all of those run
   // ahead of a setImmediate() callback: this waits for the pipe to come to rest, not for time to pass.
-  const atRest = () => new Promise(resolve => setImmediate(resolve));
+  const waitForIdle = () => new Promise(resolve => setImmediate(resolve));
 
   function source(events) {
     const chunks = ["a", "b", "c"];
@@ -2291,7 +2291,7 @@ describe("pipe() goes on for the other consumers once a destination that failed 
     return writable;
   }
 
-  const theRest = ["good got b", "good got c", "end", "good finish"];
+  const remainingEvents = ["good got b", "good got c", "end", "good finish"];
 
   // Each row is what Node v26.12.1 prints. Node v26.3.0 stops where the failing sink leaves, in all but the two controls.
   it.each([
@@ -2301,7 +2301,7 @@ describe("pipe() goes on for the other consumers once a destination that failed 
         readable.pipe(failing(events));
         readable.pipe(sink(events));
       },
-      ["good got a", "bad error: fail", ...theRest],
+      ["good got a", "bad error: fail", ...remainingEvents],
     ],
     [
       "the failing sink is piped last",
@@ -2309,7 +2309,7 @@ describe("pipe() goes on for the other consumers once a destination that failed 
         readable.pipe(sink(events));
         readable.pipe(failing(events));
       },
-      ["good got a", "bad error: fail", ...theRest],
+      ["good got a", "bad error: fail", ...remainingEvents],
     ],
     [
       "the sink destroys itself inside write()",
@@ -2322,7 +2322,7 @@ describe("pipe() goes on for the other consumers once a destination that failed 
         );
         readable.pipe(sink(events));
       },
-      ["good got a", "bad error: fail", ...theRest],
+      ["good got a", "bad error: fail", ...remainingEvents],
     ],
     [
       "the sink destroys itself inside write() with no error",
@@ -2337,7 +2337,7 @@ describe("pipe() goes on for the other consumers once a destination that failed 
         readable.pipe(bad);
         readable.pipe(sink(events));
       },
-      ["good got a", "bad close", ...theRest],
+      ["good got a", "bad close", ...remainingEvents],
     ],
     [
       "write() throws",
@@ -2373,7 +2373,7 @@ describe("pipe() goes on for the other consumers once a destination that failed 
         readable.pipe(bad);
         readable.pipe(sink(events));
       },
-      ["good got a", "bad error: fail", ...theRest],
+      ["good got a", "bad error: fail", ...remainingEvents],
     ],
     [
       "three sinks, the one in the middle fails",
@@ -2417,7 +2417,7 @@ describe("pipe() goes on for the other consumers once a destination that failed 
         readable.pipe(failing(events));
         pipeline(readable, sink(events), err => events.push(`pipeline called back: ${err?.message ?? "no error"}`));
       },
-      ["good got a", "bad error: fail", ...theRest, "pipeline called back: no error"],
+      ["good got a", "bad error: fail", ...remainingEvents, "pipeline called back: no error"],
     ],
     [
       "an 'unpipe' listener that reads a chunk, so that nobody is on record as waited for",
@@ -2437,7 +2437,7 @@ describe("pipe() goes on for the other consumers once a destination that failed 
         readable.pipe(bad);
         readable.pipe(sink(events));
       },
-      ["good got a", "bad error: fail", ...theRest],
+      ["good got a", "bad error: fail", ...remainingEvents],
     ],
     [
       "unpipe() with no argument in the tick of the failed write, beside a 'data' listener",
@@ -2456,7 +2456,7 @@ describe("pipe() goes on for the other consumers once a destination that failed 
         readable.pipe(bad);
         readable.pipe(sink(events));
       },
-      ["good got a", "bad error: fail", ...theRest],
+      ["good got a", "bad error: fail", ...remainingEvents],
     ],
     [
       "control: the failure comes one tick later",
@@ -2469,7 +2469,7 @@ describe("pipe() goes on for the other consumers once a destination that failed 
   ])("%s", async (name, pipes, expected) => {
     const events = [];
     pipes(source(events), events);
-    await atRest();
+    await waitForIdle();
     expect(events).toEqual(expected);
   });
 
@@ -2488,16 +2488,16 @@ describe("pipe() goes on for the other consumers once a destination that failed 
     readable.pipe(failing(events));
     readable.pipe(slow);
 
-    await atRest();
+    await waitForIdle();
     expect(events.splice(0)).toEqual(["slow got a", "bad error: fail"]);
     drain();
-    await atRest();
+    await waitForIdle();
     expect(events.splice(0)).toEqual(["slow got b"]);
     drain();
-    await atRest();
+    await waitForIdle();
     expect(events.splice(0)).toEqual(["slow got c", "end"]);
     drain();
-    await atRest();
+    await waitForIdle();
     expect(events.splice(0)).toEqual(["slow finish"]);
   });
 
@@ -2554,13 +2554,13 @@ describe("pipe() goes on for the other consumers once a destination that failed 
     const waitedOnce = readable.pipe(drainedOnce());
     if (pipes === "one of two pipes") readable.pipe(sink(events));
     readable.push("a");
-    await atRest();
+    await waitForIdle();
     if (pipes === "the pipe that is left of two") readable.unpipe(readable.pipe(sink(events)));
     readable.pause();
     readable.unpipe(waitedOnce);
     const paused = readable.isPaused();
     readable.push("b");
-    await atRest();
+    await waitForIdle();
     expect({ paused, events, buffered: readable.readableLength }).toEqual(expected);
   });
 
@@ -2575,10 +2575,10 @@ describe("pipe() goes on for the other consumers once a destination that failed 
     if (two) readable.pipe(sink(events));
     first.on("unpipe", source => source.resume());
     readable.push("a");
-    await atRest();
+    await waitForIdle();
     readable.unpipe();
     readable.push("b");
-    await atRest();
+    await waitForIdle();
     expect({ flowing: readable.readableFlowing, events, buffered: readable.readableLength }).toEqual({
       flowing: true,
       events: ["good got a"],
@@ -2600,10 +2600,10 @@ describe("pipe() goes on for the other consumers once a destination that failed 
       readable.unpipe(bad);
     });
     readable.push("a");
-    await atRest();
+    await waitForIdle();
     readable.unpipe();
     readable.push("c");
-    await atRest();
+    await waitForIdle();
     expect({ flowing: readable.readableFlowing, events, buffered: readable.readableLength }).toEqual({
       flowing: true,
       events: ["first got a", "second got a", "second got b", "good got b", "good got c", "bad error: fail"],
@@ -2645,7 +2645,7 @@ describe("pipe() goes on for the other consumers once a destination that failed 
       readable.push("a");
       readable.push("b");
       if (ended) readable.push(null);
-      await atRest();
+      await waitForIdle();
       expect({ events, flowing: readable.readableFlowing, buffered: readable.readableLength }).toEqual({
         events: ["good got a", "bad error: fail"],
         flowing: false,
@@ -2663,12 +2663,12 @@ describe("pipe() goes on for the other consumers once a destination that failed 
       const readable = teeInto(events, stuck);
       readable.on("end", () => events.push("end"));
       readable.push("a");
-      await atRest();
+      await waitForIdle();
       readable.push("b");
       readable.destroyed = true;
       readable.push(null);
       readable.unpipe(stuck);
-      await atRest();
+      await waitForIdle();
       expect(events).toEqual(["good got a", "good got b", "end", "good finish"]);
     });
 
@@ -2705,10 +2705,10 @@ describe("pipe() goes on for the other consumers once a destination that failed 
     const readable = source(events);
     const dead = new Writable({ write() {} });
     dead.destroy();
-    await atRest();
+    await waitForIdle();
     readable.pipe(dead);
     readable.pipe(sink(events));
-    await atRest();
+    await waitForIdle();
     expect(events).toEqual(["good got a"]);
   });
 

@@ -163,7 +163,7 @@ pub(crate) unsafe extern "C" fn main(argc: c_int, argv: *const CStrRef<'static>)
 
     #[cfg(unix)]
     if !bun_core::env_var::is_trusted() {
-        distrust_whoever_started_the_process();
+        harden_against_untrusted_caller();
     }
 
     // Everything below calls into simdutf, including the crash handler.
@@ -227,18 +227,18 @@ pub(crate) unsafe extern "C" fn main(argc: c_int, argv: *const CStrRef<'static>)
 #[cfg(unix)]
 #[cold]
 #[inline(never)]
-fn distrust_whoever_started_the_process() {
-    // To run the program instead of `bun` or a helper would not end for a program that starts itself this way, as `fork()`
-    // of a file does.
+fn harden_against_untrusted_caller() {
+    // Exit rather than ignore these variables: a program that starts itself with one, as `fork()` of a file does, would
+    // respawn forever.
     if bun_core::env_var::feature_flag::BUN_BE_BUN::get() == Some(true) {
-        exit_before_output(b"error: BUN_BE_BUN can't be used under setuid, setgid and file capabilities, or with BUN_UNTRUSTED_CALLER set\n");
+        exit_with_raw_error(b"error: BUN_BE_BUN can't be used under setuid, setgid and file capabilities, or with BUN_UNTRUSTED_CALLER set\n");
     }
-    if bun_core::env_var::has_borrowed_privileges() {
+    if bun_core::env_var::has_elevated_privileges() {
         #[cfg(target_os = "macos")]
         if bun_core::env_var::BUN_INTERNAL_WEBVIEW_HOST::get().is_some() {
-            exit_before_output(b"error: Bun.WebView doesn't run with setuid or setgid\n");
+            exit_with_raw_error(b"error: Bun.WebView doesn't run with setuid or setgid\n");
         }
-        refuse_channel_of_caller();
+        reject_untrusted_ipc_channel();
         // SAFETY: the only other thread can be the allocator's scavenger, which reads no variable.
         unsafe { bun_core::env_var::remove_unsafe_variables() };
     }
@@ -247,27 +247,27 @@ fn distrust_whoever_started_the_process() {
         .store(true, core::sync::atomic::Ordering::Relaxed);
 }
 
-/// Anybody can pass a socket and say that it is the channel of `fork()` or `node:cluster`. To run the program without it would
-/// not end for a program that forks itself where it has no channel.
+/// Anybody can pass a socket and claim that it is the channel of `fork()` or `node:cluster`. Exits rather than ignores it: a
+/// program that forks itself when it has no channel would respawn forever.
 #[cfg(unix)]
-fn refuse_channel_of_caller() {
+fn reject_untrusted_ipc_channel() {
     let Some(fd) = bun_core::env_var::NODE_CHANNEL_FD::get() else {
         return;
     };
     let creator = (bun_core::fmt::parse_int::<i32>(fd, 10).ok())
         .filter(|fd| *fd >= 0)
-        .and_then(|fd| bun_sys::net::creator_of_stream_pair(bun_sys::Fd::from_native(fd)));
+        .and_then(|fd| bun_sys::net::socketpair_creator_ids(bun_sys::Fd::from_native(fd)));
     // SAFETY: no precondition.
     let (own, caller) = unsafe { ((libc::geteuid(), libc::getegid()), libc::getuid()) };
     // That root made the pair says nothing about who has its other end now, so root has to be the caller too.
     if !creator.is_some_and(|it| it == own || (it.0 == 0 && caller == 0)) {
-        exit_before_output(b"error: a program with setuid, setgid or file capabilities accepts an IPC channel only from a parent with the same effective user and group, unless root starts it as root\n");
+        exit_with_raw_error(b"error: a program with setuid, setgid or file capabilities accepts an IPC channel only from a parent with the same effective user and group, unless root starts it as root\n");
     }
 }
 
 /// `Output` may not be set up yet.
 #[cfg(unix)]
-fn exit_before_output(message: &[u8]) -> ! {
+fn exit_with_raw_error(message: &[u8]) -> ! {
     let _ = bun_sys::write(bun_sys::Fd::stderr(), message);
     // SAFETY: no precondition.
     unsafe { libc::_exit(1) }

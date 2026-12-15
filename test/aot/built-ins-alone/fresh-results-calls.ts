@@ -93,7 +93,7 @@ const ofJSC = (name: string, operands = "") => [`import { ${name} } from "bun:js
 const histograms =
   'import { createHistogram } from "node:perf_hooks";\nconst histogram = createHistogram(), other = createHistogram();\nfor (const value of [1, 2, 3, 40]) histogram.record(value), other.record(value + 1);';
 // node:perf_hooks puts another function in its place.
-Object.assign(globalThis, { nativeToJSONOfPerformance: Performance.prototype.toJSON });
+Object.assign(globalThis, { nativePerformanceToJSON: Performance.prototype.toJSON });
 
 export const calls: Record<string, string[]> = {
   // The rows under the names of the classes are the constructors'. What native code makes is judged under the methods of the binding, as node:fs hands it on.
@@ -153,7 +153,7 @@ export const calls: Record<string, string[]> = {
       welchTest: "other",
     }).map(([name, operands]) => [`%Histogram%.prototype.${name}`, [`${histograms}\nhistogram.${name}(${operands})`]]),
   ),
-  "Performance.prototype.toJSON": ["nativeToJSONOfPerformance.call(performance)"],
+  "Performance.prototype.toJSON": ["nativePerformanceToJSON.call(performance)"],
   "native:NewCppFunction:node/NodeTimers.cpp:functionSetImmediate": ["setImmediate(() => {})"],
   "native:NewCppFunction:node/NodeTimers.cpp:functionSetTimeout": ["setTimeout(() => {}, 1)"],
   "%AttributeIterator%.prototype.next": [

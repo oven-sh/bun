@@ -927,7 +927,7 @@ static ALWAYS_INLINE bool hasExtraOwnProperties(JSC::Structure* structure)
 }
 
 // assert.deepEqual() leaves symbols out.
-static constexpr PropertyNameMode comparedNames(bool isStrict, bool checkPrototypes)
+static constexpr PropertyNameMode comparedPropertyNameMode(bool isStrict, bool checkPrototypes)
 {
     return checkPrototypes && !isStrict ? PropertyNameMode::Strings : PropertyNameMode::StringsAndSymbols;
 }
@@ -940,8 +940,8 @@ static bool nonIndexOwnPropertiesEqual(JSC::JSGlobalObject* globalObject, Marked
     VM& vm = globalObject->vm();
     if (o1->type() != DerivedArrayType && o2->type() != DerivedArrayType && o1->structure()->maxOffset() == invalidOffset && o2->structure()->maxOffset() == invalidOffset)
         return true;
-    JSC::PropertyNameArrayBuilder a1(vm, comparedNames(isStrict, checkPrototypes), PrivateSymbolMode::Exclude);
-    JSC::PropertyNameArrayBuilder a2(vm, comparedNames(isStrict, checkPrototypes), PrivateSymbolMode::Exclude);
+    JSC::PropertyNameArrayBuilder a1(vm, comparedPropertyNameMode(isStrict, checkPrototypes), PrivateSymbolMode::Exclude);
+    JSC::PropertyNameArrayBuilder a2(vm, comparedPropertyNameMode(isStrict, checkPrototypes), PrivateSymbolMode::Exclude);
     o1->getOwnNonIndexPropertyNames(globalObject, a1, DontEnumPropertiesMode::Exclude);
     RETURN_IF_EXCEPTION(scope, false);
     o2->getOwnNonIndexPropertyNames(globalObject, a2, DontEnumPropertiesMode::Exclude);
@@ -1166,7 +1166,7 @@ static NEVER_INLINE bool nodeArrayPropertiesEqual(const DeepEqualsMode& mode, JS
 {
     VM& vm = globalObject->vm();
     auto listNames = [&](JSObject* object, PropertyNameArrayBuilder& names) {
-        JSC::PropertyNameArrayBuilder all(vm, comparedNames(mode.isStrict, true), PrivateSymbolMode::Exclude);
+        JSC::PropertyNameArrayBuilder all(vm, comparedPropertyNameMode(mode.isStrict, true), PrivateSymbolMode::Exclude);
         object->methodTable()->getOwnPropertyNames(object, globalObject, all, DontEnumPropertiesMode::Exclude);
         RETURN_IF_EXCEPTION(scope, void());
         for (auto& name : all) {
@@ -1280,22 +1280,22 @@ static NEVER_INLINE bool nodeSetsEqual(const DeepEqualsMode& mode, JSC::JSGlobal
         return true;
     };
 
-    MarkedArgumentBuffer only1;
-    bool mayBeEqual = collectMissing(rest1, set2, only1);
+    MarkedArgumentBuffer onlyInFirst;
+    bool mayBeEqual = collectMissing(rest1, set2, onlyInFirst);
     RETURN_IF_EXCEPTION(scope, false);
-    if (!mayBeEqual || only1.isEmpty())
+    if (!mayBeEqual || onlyInFirst.isEmpty())
         return mayBeEqual;
-    MarkedArgumentBuffer only2;
-    mayBeEqual = collectMissing(rest2, set1, only2);
+    MarkedArgumentBuffer onlyInSecond;
+    mayBeEqual = collectMissing(rest2, set1, onlyInSecond);
     RETURN_IF_EXCEPTION(scope, false);
-    return mayBeEqual && nodeUnorderedEntriesEqual(mode, globalObject, gcBuffer, stack, scope, only1, only2, 1);
+    return mayBeEqual && nodeUnorderedEntriesEqual(mode, globalObject, gcBuffer, stack, scope, onlyInFirst, onlyInSecond, 1);
 }
 
 static NEVER_INLINE bool nodeMapsEqual(const DeepEqualsMode& mode, JSC::JSGlobalObject* globalObject, MarkedArgumentBuffer& gcBuffer, Vector<std::pair<JSC::JSValue, JSC::JSValue>, 16>& stack, ThrowScope& scope, JSMap* map1, JSMap* map2)
 {
     VM& vm = globalObject->vm();
-    MarkedArgumentBuffer only1;
-    MarkedArgumentBuffer only2;
+    MarkedArgumentBuffer onlyInFirst;
+    MarkedArgumentBuffer onlyInSecond;
     if (!map1->storage())
         return true;
     // This follows changes to the map as an iterator object does.
@@ -1312,14 +1312,14 @@ static NEVER_INLINE bool nodeMapsEqual(const DeepEqualsMode& mode, JSC::JSGlobal
             continue;
         if (mode.isStrict && !isTypeofObject(key))
             return false;
-        only1.appendWithCrashOnOverflow(key);
-        only1.appendWithCrashOnOverflow(value);
+        onlyInFirst.appendWithCrashOnOverflow(key);
+        onlyInFirst.appendWithCrashOnOverflow(value);
         if (has) {
-            only2.appendWithCrashOnOverflow(key);
-            only2.appendWithCrashOnOverflow(other);
+            onlyInSecond.appendWithCrashOnOverflow(key);
+            onlyInSecond.appendWithCrashOnOverflow(other);
         }
     }
-    if (only1.isEmpty())
+    if (onlyInFirst.isEmpty())
         return true;
 
     JSValue key, value;
@@ -1329,10 +1329,10 @@ static NEVER_INLINE bool nodeMapsEqual(const DeepEqualsMode& mode, JSC::JSGlobal
         RETURN_IF_EXCEPTION(scope, false);
         if (has)
             continue;
-        only2.appendWithCrashOnOverflow(key);
-        only2.appendWithCrashOnOverflow(value);
+        onlyInSecond.appendWithCrashOnOverflow(key);
+        onlyInSecond.appendWithCrashOnOverflow(value);
     }
-    return nodeUnorderedEntriesEqual(mode, globalObject, gcBuffer, stack, scope, only1, only2, 2);
+    return nodeUnorderedEntriesEqual(mode, globalObject, gcBuffer, stack, scope, onlyInFirst, onlyInSecond, 2);
 }
 
 // What an Error does not enumerate. The stack is left out.
@@ -1344,9 +1344,9 @@ static bool nodeErrorsEqual(const DeepEqualsMode& mode, JSC::JSGlobalObject* glo
         bool isOwn = o2->methodTable()->getOwnPropertySlot(o2, globalObject, *name, slot);
         RETURN_IF_EXCEPTION(scope, false);
         if (name == &names.cause) {
-            bool isOwnOfFirst = o1->hasOwnProperty(globalObject, *name);
+            bool isOwnInFirst = o1->hasOwnProperty(globalObject, *name);
             RETURN_IF_EXCEPTION(scope, false);
-            if (isOwn != isOwnOfFirst)
+            if (isOwn != isOwnInFirst)
                 return false;
         }
         if (isOwn && !(slot.attributes() & PropertyAttribute::DontEnum))
@@ -1360,7 +1360,7 @@ static bool nodeErrorsEqual(const DeepEqualsMode& mode, JSC::JSGlobalObject* glo
 }
 
 // What serializes errors makes objects that only inherit from Error.prototype.
-static NEVER_INLINE bool isErrorForNode(JSC::JSGlobalObject* globalObject, JSObject* object)
+static NEVER_INLINE bool isErrorOrInheritsFromError(JSC::JSGlobalObject* globalObject, JSObject* object)
 {
     return object->type() == ErrorInstanceType || JSObject::defaultHasInstance(globalObject, object, globalObject->errorPrototype());
 }
@@ -1661,9 +1661,9 @@ bool Bun__deepEquals(JSC::JSGlobalObject* globalObject, JSValue v1, JSValue v2, 
                 }
             }
             if ((c1->type() == FinalObjectType || c2->type() == FinalObjectType) && tag1 != vm.smallStrings.objectObjectString()) [[unlikely]] {
-                areOrdinaryErrors = isErrorForNode(globalObject, protoCheck1);
+                areOrdinaryErrors = isErrorOrInheritsFromError(globalObject, protoCheck1);
                 RETURN_IF_EXCEPTION(scope, false);
-                bool isError2 = isErrorForNode(globalObject, protoCheck2);
+                bool isError2 = isErrorOrInheritsFromError(globalObject, protoCheck2);
                 RETURN_IF_EXCEPTION(scope, false);
                 if (areOrdinaryErrors != isError2 || (isError2 && !nodeErrorsEqual(deepEqualsMode<isStrict, enableAsymmetricMatchers, checkPrototypes, skipPrototypeIdentity>, globalObject, gcBuffer, stack, scope, protoCheck1, protoCheck2))) {
                     return false;
@@ -1948,8 +1948,8 @@ bool Bun__deepEquals(JSC::JSGlobalObject* globalObject, JSValue v1, JSValue v2, 
     }
 #endif
 
-    JSC::PropertyNameArrayBuilder a1(vm, comparedNames(isStrict, checkPrototypes), PrivateSymbolMode::Exclude);
-    JSC::PropertyNameArrayBuilder a2(vm, comparedNames(isStrict, checkPrototypes), PrivateSymbolMode::Exclude);
+    JSC::PropertyNameArrayBuilder a1(vm, comparedPropertyNameMode(isStrict, checkPrototypes), PrivateSymbolMode::Exclude);
+    JSC::PropertyNameArrayBuilder a2(vm, comparedPropertyNameMode(isStrict, checkPrototypes), PrivateSymbolMode::Exclude);
     if constexpr (checkPrototypes) {
         // node compares own enumerable properties only; getPropertyNames also
         // collects enumerable properties from the prototype chain.
@@ -3855,7 +3855,7 @@ extern "C" JSC::EncodedJSValue Bun__JSValue__call(JSC::JSGlobalObject* globalObj
 
     if (asyncContextData) {
         if (vm.exceptionForInspection()) [[unlikely]]
-            AsyncContextFrame::noteContextOfThrow(globalObject);
+            AsyncContextFrame::recordThrowContext(globalObject);
         asyncContextData->putInternalField(vm, 0, restoreAsyncContext);
     }
 
@@ -3924,7 +3924,7 @@ static ALWAYS_INLINE bool nextCellIsOnFreeList(JSC::GCClient::IsoSubspace& space
 static constexpr unsigned maxShortStringLength = 4096;
 
 // `string` is no rope.
-static ALWAYS_INLINE bool mayHoldLongText(JSC::JSString* string)
+static ALWAYS_INLINE bool mayRetainLargeBase(JSC::JSString* string)
 {
     auto* text = string->tryGetValueImpl();
     return text->length() > maxShortStringLength || text->isSubString();
@@ -3933,7 +3933,7 @@ static ALWAYS_INLINE bool mayHoldLongText(JSC::JSString* string)
 // A few characters (V8's SlicedString::kMinLength) do not keep a long string alive.
 static ALWAYS_INLINE bool isSubstringCopied(JSC::JSString* string, uint32_t length)
 {
-    return length < 13 && mayHoldLongText(string);
+    return length < 13 && mayRetainLargeBase(string);
 }
 
 static NEVER_INLINE JSC::JSString* substringOfResolvedSlow(JSC::VM& vm, JSC::JSString* string, uint32_t offset, uint32_t length)
@@ -3980,9 +3980,9 @@ extern "C" void JSC__JSString__substringsOfResolved(JSC::JSString* string, JSC::
 }
 
 // `owner` is no rope.
-extern "C" __attribute__((__always_inline__)) bool JSC__JSString__mayHoldLongTextFor(JSC::JSString* owner, uint32_t length)
+extern "C" __attribute__((__always_inline__)) bool JSC__JSString__substringMayRetainLargeBase(JSC::JSString* owner, uint32_t length)
 {
-    return mayHoldLongText(owner) && length <= maxShortStringLength;
+    return mayRetainLargeBase(owner) && length <= maxShortStringLength;
 }
 
 // At most `capacity` of them. A rope is not resolved: nothing is allocated in the heap and nothing is thrown.

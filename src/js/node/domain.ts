@@ -12,8 +12,8 @@ const ArrayPrototypeSlice = Array.prototype.slice;
 const ArrayPrototypeSplice: (this: unknown[], start: number, deleteCount?: number) => unknown[] =
   Array.prototype.splice;
 const ArrayPrototypePush = Array.prototype.push;
-const AlsGetStore = AsyncLocalStorage.prototype.getStore;
-const AlsEnterWith = AsyncLocalStorage.prototype.enterWith;
+const AsyncLocalStoragePrototypeGetStore = AsyncLocalStorage.prototype.getStore;
+const AsyncLocalStoragePrototypeEnterWith = AsyncLocalStorage.prototype.enterWith;
 const ProcessNextTick = process.nextTick;
 
 const setDomainErrorHandler = $newCppFunction("BunProcess.cpp", "jsFunctionSetDomainErrorHandler", 3);
@@ -57,24 +57,24 @@ let currentTick = 0;
 
 // Tick-boundary stand-in for the after() hook:
 // https://github.com/nodejs/node/blob/v26.3.0/lib/domain.js#L106
-let tokenRetireQueued = false;
+let isTokenInvalidationQueued = false;
 
-function retireToken() {
-  tokenRetireQueued = false;
+function invalidateToken() {
+  isTokenInvalidationQueued = false;
   ++currentToken;
   ++currentTick;
 }
 
-function retireTokenAfterTick() {
-  if (tokenRetireQueued) return;
-  tokenRetireQueued = true;
-  ProcessNextTick.$call(process, retireToken);
+function invalidateTokenAfterTick() {
+  if (isTokenInvalidationQueued) return;
+  isTokenInvalidationQueued = true;
+  ProcessNextTick.$call(process, invalidateToken);
 }
 
 function setActive(d: any) {
   globalActive = d;
-  AlsEnterWith.$call(als, { d, token: ++currentToken, tick: currentTick, depth: stack.length });
-  retireTokenAfterTick();
+  AsyncLocalStoragePrototypeEnterWith.$call(als, { d, token: ++currentToken, tick: currentTick, depth: stack.length });
+  invalidateTokenAfterTick();
 }
 
 function isCurrentExecution(box: any): boolean {
@@ -85,38 +85,38 @@ function isCurrentExecution(box: any): boolean {
   return box.tick === currentTick && depth > 0 && depth === stack.length && stack[depth - 1] === box.d;
 }
 
-function isRestoredPairing(box: any): boolean {
+function hasRestoredDomain(box: any): boolean {
   return box !== undefined && !isCurrentExecution(box) && box.d != null && typeof box.d._errorHandler === "function";
 }
 
-// Lazy equivalent of node's after() hook exiting the adopted pairing.
-let adoptedDomain: any = null;
-let adoptedIndex = -1;
+// Lazy equivalent of node's after() hook: exits the domain restored from the async context.
+let restoredDomain: any = null;
+let restoredDomainIndex = -1;
 
-function unadopt() {
-  if (adoptedDomain === null) return;
-  if (adoptedIndex < stack.length && stack[adoptedIndex] === adoptedDomain) {
-    stack.length = adoptedIndex;
+function exitRestoredDomain() {
+  if (restoredDomain === null) return;
+  if (restoredDomainIndex < stack.length && stack[restoredDomainIndex] === restoredDomain) {
+    stack.length = restoredDomainIndex;
     globalActive = stack.length === 0 ? undefined : stack[stack.length - 1];
     ++currentToken;
   }
-  adoptedDomain = null;
-  adoptedIndex = -1;
+  restoredDomain = null;
+  restoredDomainIndex = -1;
 }
 
-function currentActive(): any {
-  const box = AlsGetStore.$call(als);
+function getActiveDomain(): any {
+  const box = AsyncLocalStoragePrototypeGetStore.$call(als);
   if (isCurrentExecution(box)) return globalActive;
-  unadopt();
-  if (isRestoredPairing(box)) return box.d;
+  exitRestoredDomain();
+  if (hasRestoredDomain(box)) return box.d;
   return globalActive;
 }
 
-function currentStack(): any[] {
-  const box = AlsGetStore.$call(als);
+function getDomainStack(): any[] {
+  const box = AsyncLocalStoragePrototypeGetStore.$call(als);
   if (isCurrentExecution(box)) return stack;
-  unadopt();
-  if (isRestoredPairing(box)) {
+  exitRestoredDomain();
+  if (hasRestoredDomain(box)) {
     const s = ArrayPrototypeSlice.$call(stack);
     ArrayPrototypePush.$call(s, box.d);
     return s;
@@ -124,14 +124,14 @@ function currentStack(): any[] {
   return stack;
 }
 
-// node before() hook equivalent: enter the paired domain on the global stack.
-function adopt() {
-  const box = AlsGetStore.$call(als);
+// Equivalent of node's before() hook: pushes the domain restored from the async context onto the global stack.
+function enterRestoredDomain() {
+  const box = AsyncLocalStoragePrototypeGetStore.$call(als);
   if (isCurrentExecution(box)) return;
-  unadopt();
-  if (isRestoredPairing(box)) {
-    adoptedDomain = box.d;
-    adoptedIndex = stack.length;
+  exitRestoredDomain();
+  if (hasRestoredDomain(box)) {
+    restoredDomain = box.d;
+    restoredDomainIndex = stack.length;
     ArrayPrototypePush.$call(stack, box.d);
     setActive(box.d);
   }
@@ -147,10 +147,10 @@ const activeDescriptor = {
   configurable: true,
   enumerable: true,
   get: function () {
-    return currentActive();
+    return getActiveDomain();
   },
   set: function (arg: any) {
-    adopt();
+    enterRestoredDomain();
     setActive(arg);
   },
 } as PropertyDescriptor;
@@ -161,7 +161,7 @@ ObjectDefineProperty(exports, "_stack", {
   configurable: true,
   enumerable: true,
   get: function () {
-    return currentStack();
+    return getDomainStack();
   },
   set: function (arg: any) {
     stack = arg;
@@ -173,7 +173,7 @@ ObjectDefineProperty(exports, "active", activeDescriptor);
 
 // node installs its capture callback only while a domain on the stack has an
 // 'error' listener: https://github.com/nodejs/node/blob/v26.3.0/lib/domain.js#L158
-function stackClaims(s: any[]): boolean {
+function stackHasErrorListener(s: any[]): boolean {
   for (let i = 0; i < s.length; i++) {
     const d = s[i];
     if (
@@ -188,24 +188,24 @@ function stackClaims(s: any[]): boolean {
   return false;
 }
 
-// atEntryPoint: the entry module's own throw. Its box is no restored pairing, and what a callback adopted since is not the entry module's.
-function domainWouldClaim(atEntryPoint: boolean): boolean {
-  if (!atEntryPoint) return stackClaims(currentStack());
-  unadopt();
-  return stackClaims(stack);
+// isEntryPointError: the entry module itself threw, so a domain restored for an async callback does not apply.
+function domainWouldHandleError(isEntryPointError: boolean): boolean {
+  if (!isEntryPointError) return stackHasErrorListener(getDomainStack());
+  exitRestoredDomain();
+  return stackHasErrorListener(stack);
 }
 
 function domainUncaughtExceptionClear() {
-  adoptedDomain = null;
-  adoptedIndex = -1;
+  restoredDomain = null;
+  restoredDomainIndex = -1;
   stack.length = 0;
   setActive(null);
 }
 
-function fatalErrorDispatch(er: any, atEntryPoint: boolean) {
-  if (atEntryPoint) unadopt();
-  else adopt();
-  if (stackClaims(stack)) {
+function dispatchFatalError(er: any, isEntryPointError: boolean) {
+  if (isEntryPointError) exitRestoredDomain();
+  else enterRestoredDomain();
+  if (stackHasErrorListener(stack)) {
     // node's callback is process.domain._errorHandler(er); fall back to the
     // stack top where node would throw on a nulled process.domain.
     let active = globalActive;
@@ -224,7 +224,7 @@ function fatalErrorDispatch(er: any, atEntryPoint: boolean) {
 
 // Called in the async context that the promise was rejected in.
 function emitUnhandledRejection(reason: unknown): boolean | undefined {
-  const domain = (AlsGetStore.$call(als) as any)?.d;
+  const domain = (AsyncLocalStoragePrototypeGetStore.$call(als) as any)?.d;
   return domain ? !!domain.emit("error", reason) : undefined;
 }
 
@@ -244,7 +244,7 @@ class Domain extends EventEmitter {
       defineDomain(er, this);
       er.domainThrown = true;
     }
-    while (currentActive() === this && ArrayPrototypeLastIndexOf.$call(stack, this) !== -1) {
+    while (getActiveDomain() === this && ArrayPrototypeLastIndexOf.$call(stack, this) !== -1) {
       this.exit();
     }
 
@@ -259,7 +259,7 @@ class Domain extends EventEmitter {
         const remaining = stack.length;
         if (remaining) {
           setActive(stack[remaining - 1]);
-          caught = currentActive()._errorHandler(er2);
+          caught = getActiveDomain()._errorHandler(er2);
         } else {
           throw er2;
         }
@@ -272,13 +272,13 @@ class Domain extends EventEmitter {
   }
 
   enter() {
-    adopt();
+    enterRestoredDomain();
     ArrayPrototypePush.$call(stack, this);
     setActive(this);
   }
 
   exit() {
-    adopt();
+    enterRestoredDomain();
     const index = ArrayPrototypeLastIndexOf.$call(stack, this);
     if (index === -1) return;
     ArrayPrototypeSplice.$call(stack, index);
@@ -392,7 +392,7 @@ function emitInDomain(emit: Function, emitter: any, args: ArrayLike<any>) {
   if (type === "error") {
     const er = args.length > 1 && args[1] ? args[1] : $ERR_UNHANDLED_ERROR();
 
-    adopt();
+    enterRestoredDomain();
 
     if (typeof er === "object") {
       er.domainEmitter = emitter;
@@ -401,7 +401,7 @@ function emitInDomain(emit: Function, emitter: any, args: ArrayLike<any>) {
     }
 
     const origDomainsStack = ArrayPrototypeSlice.$call(stack);
-    const origActiveDomain = currentActive();
+    const origActiveDomain = getActiveDomain();
     let idx = stack.length - 1;
     while (idx > -1 && origActiveDomain === stack[idx]) {
       --idx;
@@ -433,18 +433,18 @@ function emitInDomain(emit: Function, emitter: any, args: ArrayLike<any>) {
 // What node's replaced EventEmitter.init does first: https://github.com/nodejs/node/blob/v26.3.0/lib/domain.js#L446
 domainHooks.bindEmitter = function bindEmitter(emitter: any) {
   defineDomain(emitter, null);
-  const active = currentActive();
+  const active = getActiveDomain();
   if (active && typeof active._errorHandler === "function" && !(emitter instanceof Domain)) {
     emitter.domain = active;
   }
 };
 domainHooks.emit = emitInDomain;
-domainHooks.active = currentActive;
+domainHooks.active = getActiveDomain;
 
 let didWarnOfMakeCallback = false;
 domainHooks.makeCallback = function topLevelDomainCallback(target: any, method, ...args) {
   const domain = target.domain;
-  if (domain && currentActive() && !didWarnOfMakeCallback) {
+  if (domain && getActiveDomain() && !didWarnOfMakeCallback) {
     didWarnOfMakeCallback = true;
     process.emitWarning(
       "Using a domain property in MakeCallback is deprecated. Use the " +
@@ -461,6 +461,6 @@ domainHooks.makeCallback = function topLevelDomainCallback(target: any, method, 
   if (domain) domain.exit();
   return ret;
 };
-setDomainErrorHandler(fatalErrorDispatch, domainWouldClaim, emitUnhandledRejection);
+setDomainErrorHandler(dispatchFatalError, domainWouldHandleError, emitUnhandledRejection);
 
 export default exports;

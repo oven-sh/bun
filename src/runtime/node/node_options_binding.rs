@@ -7,14 +7,14 @@ use bun_resolve_builtins::Gate;
 use crate::cli::node_options::{self, Kind, Options, Source};
 use crate::generated_bindgen::node_options_binding::{OptionAlias, OptionInfo};
 
-fn slices(words: &[Vec<u8>]) -> Vec<&[u8]> {
-    words.iter().map(Vec::as_slice).collect()
+fn slices(args: &[Vec<u8>]) -> Vec<&[u8]> {
+    args.iter().map(Vec::as_slice).collect()
 }
 
 #[optimize(size)]
 fn parse_worker_environment(text: &[u8]) -> node_options::Parsed {
     match node_options::split_environment_variable(text) {
-        Ok(words) => node_options::parse(&slices(&words), Source::WorkerEnvironment),
+        Ok(args) => node_options::parse(&slices(&args), Source::WorkerEnvironment),
         Err(error) => node_options::Parsed {
             error: Some(error.into()),
             ..Default::default()
@@ -47,8 +47,8 @@ pub(crate) fn check_worker_options(
         let prefix = b"Initiated Worker with invalid NODE_OPTIONS env variable: ";
         return Some([&prefix[..], &error].concat());
     }
-    let words = super::process::worker_option_words(exec_argv);
-    let parsed = refuse_permission(node_options::parse(&slices(&words), Source::WorkerExecArgv));
+    let args = super::process::worker_option_args(exec_argv);
+    let parsed = refuse_permission(node_options::parse(&slices(&args), Source::WorkerExecArgv));
     let invalid = match parsed.error {
         Some(error) => error,
         None if parsed.unhandled.is_empty() => return None,
@@ -84,8 +84,8 @@ fn with_options_of_worker<T>(
     }
     let own_environment = environment.map(|text| parse_worker_environment(text).settings);
     let own_exec_argv = exec_argv.map(|exec_argv| {
-        let words = super::process::worker_option_words(exec_argv);
-        node_options::parse(&slices(&words), Source::WorkerExecArgv).settings
+        let args = super::process::worker_option_args(exec_argv);
+        node_options::parse(&slices(&args), Source::WorkerExecArgv).settings
     });
     read(Options(&node_options::worker_settings(
         own_environment,
@@ -95,8 +95,8 @@ fn with_options_of_worker<T>(
 
 #[inline(never)]
 #[optimize(size)]
-pub(crate) fn gate_builtins_of_worker(vm: &VirtualMachine) {
-    bun_removable_features::removable_definition!(Tools, gate_builtins_of_worker);
+pub(crate) fn apply_worker_builtin_gates(vm: &VirtualMachine) {
+    bun_removable_features::removable_definition!(Tools, apply_worker_builtin_gates);
     with_thread_options(vm, |options| {
         Gate::set_for_worker(|gate| match gate {
             Gate::Quic if !node_options::is_node() => true,
@@ -107,14 +107,14 @@ pub(crate) fn gate_builtins_of_worker(vm: &VirtualMachine) {
 
 #[inline(never)]
 #[optimize(size)]
-pub(crate) fn limits_of_worker(
+pub(crate) fn worker_limits(
     environment: Option<&[u8]>,
     exec_argv: Option<&[bun_core::SharedString]>,
 ) -> WorkerLimits {
-    bun_removable_features::removable_definition!(Worker, limits_of_worker);
+    bun_removable_features::removable_definition!(Worker, worker_limits);
     with_options_of_worker(environment, exec_argv, |options| WorkerLimits {
         uses_system_ca: (options.has("--use-system-ca")).then(|| options.flag("--use-system-ca")),
-        refuses_addons: !options.flag("--addons"),
+        disallows_addons: !options.flag("--addons"),
         freezes_intrinsics: options.flag("--frozen-intrinsics"),
         tls_versions: Some(node_options::tls_versions(
             &|flag| options.flag(flag),
@@ -124,18 +124,18 @@ pub(crate) fn limits_of_worker(
 }
 
 /// Not from `process.execArgv`: programs change it before they start a child process.
-fn tls_versions_of_thread(heap: &JsHeap<'_>) -> [u16; 2] {
+fn thread_tls_versions(heap: &JsHeap<'_>) -> [u16; 2] {
     use bun_core::Global::{Bun__Node__TLSMaxVersion, Bun__Node__TLSMinVersion};
     // SAFETY: only the VM is taken from it.
     let vm = unsafe { heap.global() }.bun_vm();
-    vm.tls_versions_of_worker().unwrap_or_else(|| {
+    vm.worker_tls_versions().unwrap_or_else(|| {
         [&Bun__Node__TLSMinVersion, &Bun__Node__TLSMaxVersion]
             .map(|version| version.load(core::sync::atomic::Ordering::Relaxed))
     })
 }
 
 pub(crate) fn default_tls_min_version<'a>(heap: &JsHeap<'a>) -> &'a [u8] {
-    match tls_versions_of_thread(heap)[0] {
+    match thread_tls_versions(heap)[0] {
         bun_boringssl_sys::TLS1_VERSION => b"TLSv1",
         bun_boringssl_sys::TLS1_1_VERSION => b"TLSv1.1",
         bun_boringssl_sys::TLS1_3_VERSION => b"TLSv1.3",
@@ -144,7 +144,7 @@ pub(crate) fn default_tls_min_version<'a>(heap: &JsHeap<'a>) -> &'a [u8] {
 }
 
 pub(crate) fn default_tls_max_version<'a>(heap: &JsHeap<'a>) -> &'a [u8] {
-    match tls_versions_of_thread(heap)[1] {
+    match thread_tls_versions(heap)[1] {
         bun_boringssl_sys::TLS1_2_VERSION => b"TLSv1.2",
         _ => b"TLSv1.3",
     }
@@ -255,30 +255,30 @@ pub(crate) fn started_as_node() -> bool {
 }
 
 #[optimize(size)]
-pub(crate) fn preset_words() -> Vec<BunString> {
+pub(crate) fn preset_args() -> Vec<BunString> {
     let worker = VirtualMachine::get().worker_ref();
     if let Some(text) = worker.and_then(|worker| worker.node_options()) {
-        return node_options::as_words(&parse_worker_environment(text).settings)
+        return node_options::to_args(&parse_worker_environment(text).settings)
             .iter()
-            .map(|word| BunString::clone_utf8(word))
+            .map(|arg| BunString::clone_utf8(arg))
             .collect();
     }
-    (node_options::preset_words().iter())
-        .map(|word| BunString::clone_utf8(word))
+    (node_options::preset_args().iter())
+        .map(|arg| BunString::clone_utf8(arg))
         .collect()
 }
 
 pub(crate) fn is_configured_by_environment() -> bool {
     VirtualMachine::get().standalone_module_graph.is_none()
-        && bun_core::env_var::is_trusted_by_node()
+        && bun_core::env_var::node_trusts_environment()
 }
 
 pub(crate) fn trusts_working_directory() -> bool {
     bun_core::env_var::is_trusted()
 }
 
-pub(crate) fn can_keep_code_in_files() -> bool {
-    bun_core::env_var::can_keep_code_in_files()
+pub(crate) fn can_store_code_on_disk() -> bool {
+    bun_core::env_var::can_store_code_on_disk()
 }
 
 #[optimize(size)]
@@ -305,19 +305,16 @@ pub(crate) fn alias_table() -> impl Iterator<Item = OptionAlias> {
 #[optimize(size)]
 pub(crate) fn allowed_environment_flags() -> Vec<BunString> {
     #[optimize(size)]
-    fn is_accepted(word: &str) -> bool {
-        if !word.starts_with('-') || word == "--" {
+    fn is_accepted(arg: &str) -> bool {
+        if !arg.starts_with('-') || arg == "--" {
             return true;
         }
         match node_options::aliases()
             .iter()
-            .find(|(from, _)| *from == word)
+            .find(|(from, _)| *from == arg)
         {
-            Some((_, to)) => to
-                .iter()
-                .filter(|to| **to != word)
-                .all(|to| is_accepted(to)),
-            None => (node_options::find(word.as_bytes()))
+            Some((_, to)) => to.iter().filter(|to| **to != arg).all(|to| is_accepted(to)),
+            None => (node_options::find(arg.as_bytes()))
                 .is_some_and(|option| option.is_allowed_in_environment()),
         }
     }

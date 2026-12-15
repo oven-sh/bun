@@ -14,8 +14,8 @@ type WebWorker = InstanceType<typeof globalThis.Worker> & {
 };
 
 const EventEmitter = require("node:events");
-const { NodeEventTarget, kCreateEvent, defineMethodsOfStandIn } = require("internal/event_target");
-const { builtinChannel, asyncWrap, optionOf } = require("internal/shared");
+const { NodeEventTarget, kCreateEvent, defineNodeEventTargetMethods } = require("internal/event_target");
+const { builtinChannel, asyncWrap, readOption } = require("internal/shared");
 const { validateString, validateObject, validateInteger, validateNumber } = require("internal/validators");
 
 // node's name handling (lib/internal/worker.js): truthy → validateString + trim,
@@ -168,10 +168,10 @@ let resourceLimits = {};
 // A heap size that is not set is not limited, but by the memory of the machine.
 function parseResourceLimits(limits) {
   const isObject = typeof limits === "object" && limits !== null;
-  const old = isObject ? optionOf(limits, "maxOldGenerationSizeMb") : undefined;
-  const young = isObject ? optionOf(limits, "maxYoungGenerationSizeMb") : undefined;
-  const code = isObject ? optionOf(limits, "codeRangeSizeMb") : undefined;
-  const stack = isObject ? optionOf(limits, "stackSizeMb") : undefined;
+  const old = isObject ? readOption(limits, "maxOldGenerationSizeMb") : undefined;
+  const young = isObject ? readOption(limits, "maxYoungGenerationSizeMb") : undefined;
+  const code = isObject ? readOption(limits, "codeRangeSizeMb") : undefined;
+  const stack = isObject ? readOption(limits, "stackSizeMb") : undefined;
   return {
     maxYoungGenerationSizeMb: typeof young === "number" && young > 0 ? young : -1,
     maxOldGenerationSizeMb: typeof old === "number" ? Math.max(old, 2) : -1,
@@ -180,7 +180,7 @@ function parseResourceLimits(limits) {
   };
 }
 
-function reportResourceLimits(limits) {
+function toEffectiveResourceLimits(limits) {
   const { maxYoungGenerationSizeMb, maxOldGenerationSizeMb, codeRangeSizeMb, stackSizeMb } = limits;
   return {
     maxYoungGenerationSizeMb: Math.max(maxYoungGenerationSizeMb, 0),
@@ -249,7 +249,7 @@ if (
   const controlPort = workerData[BUN_WORKER_MESSAGING_KEY];
   const transferredParentPort: MessagePort | undefined = workerData[BUN_WORKER_PARENT_PORT_KEY];
   const bootstrap = workerData[BUN_WORKER_BOOTSTRAP_KEY];
-  resourceLimits = reportResourceLimits(workerData.resourceLimits);
+  resourceLimits = toEffectiveResourceLimits(workerData.resourceLimits);
   workerData = workerData.data;
   if (bootstrap) require("internal/worker/bootstrap").bootstrap(bootstrap);
   if (stdioPorts) setupWorkerStdio(stdioPorts);
@@ -348,7 +348,7 @@ function fakeParentPort() {
     value: self.removeEventListener.bind(self),
   });
 
-  defineMethodsOfStandIn(fake, self);
+  defineNodeEventTargetMethods(fake, self);
 
   return fake;
 }
@@ -460,7 +460,7 @@ function deserializeError(serialized: Uint8Array) {
   return Object.defineProperties(error, Object.getOwnPropertyDescriptors(value));
 }
 
-type WebWorkerStart = { script: object; newTarget: Function; worker?: WebWorker };
+type WebWorkerStartOptions = { script: object; newTarget: Function; worker?: WebWorker };
 
 class WorkerHandle {
   isRefed: boolean | undefined = true;
@@ -529,7 +529,7 @@ class Worker extends EventEmitter {
     // What internal/worker/entry runs as `node`. A file is left to the loader.
     let script;
     const webWorkerURL = $getByIdDirectPrivate(options, "webWorkerURL");
-    const web = webWorkerURL === undefined ? undefined : (options as unknown as WebWorkerStart);
+    const web = webWorkerURL === undefined ? undefined : (options as unknown as WebWorkerStartOptions);
     const builtinsGeneratorHatesEval = "ev" + "a" + "l"[0];
     if (web !== undefined) {
       this.#isWebWorker = true;
@@ -610,10 +610,10 @@ class Worker extends EventEmitter {
         [BUN_WORKER_BOOTSTRAP_KEY]: {
           envPort: envChannel.port2,
           script,
-          tracksUnmanagedFds: !!(optionOf(options, "trackUnmanagedFds") ?? true),
+          tracksUnmanagedFds: !!(readOption(options, "trackUnmanagedFds") ?? true),
         },
         data: options.workerData,
-        resourceLimits: (this.#resourceLimits = parseResourceLimits(optionOf(options, "resourceLimits"))),
+        resourceLimits: (this.#resourceLimits = parseResourceLimits(readOption(options, "resourceLimits"))),
       };
       // stdout/stderr always create channels (stdin only when requested), so the
       // worker always receives a stdio control object.
@@ -721,7 +721,7 @@ class Worker extends EventEmitter {
   }
 
   get resourceLimits() {
-    return this.#exited ? {} : reportResourceLimits(this.#resourceLimits);
+    return this.#exited ? {} : toEffectiveResourceLimits(this.#resourceLimits);
   }
 
   ref() {

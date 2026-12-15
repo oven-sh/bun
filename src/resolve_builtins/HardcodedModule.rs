@@ -871,11 +871,11 @@ pub fn set_expose_internals_enabled(enabled: bool) {
     EXPOSE_INTERNALS.store(enabled, std::sync::atomic::Ordering::Relaxed);
 }
 
-static IS_BARE_FFI_A_PACKAGE: AtomicBool = AtomicBool::new(false);
+static RESOLVES_BARE_FFI_AS_PACKAGE: AtomicBool = AtomicBool::new(false);
 
 /// As `node`, "ffi" does not mean `bun:ffi`.
 pub fn resolve_bare_ffi_as_package() {
-    IS_BARE_FFI_A_PACKAGE.store(true, Ordering::Relaxed);
+    RESOLVES_BARE_FFI_AS_PACKAGE.store(true, Ordering::Relaxed);
 }
 
 /// An option of Node.js that a builtin module needs.
@@ -911,7 +911,7 @@ static OPEN_GATES: AtomicU8 =
     AtomicU8::new(Gate::Ffi.bit() | Gate::Quic.bit() | Gate::Sqlite.bit());
 
 thread_local! {
-    static OPEN_GATES_OF_WORKER: Cell<Option<u8>> = const { Cell::new(None) };
+    static WORKER_OPEN_GATES: Cell<Option<u8>> = const { Cell::new(None) };
 }
 
 impl Gate {
@@ -935,7 +935,7 @@ impl Gate {
         if !bun_core::Environment::ENABLE_FFI && matches!(self, Self::Ffi) {
             return false;
         }
-        let open = OPEN_GATES_OF_WORKER.get();
+        let open = WORKER_OPEN_GATES.get();
         open.unwrap_or_else(|| OPEN_GATES.load(Ordering::Relaxed)) & self.bit() != 0
     }
 
@@ -953,7 +953,7 @@ impl Gate {
     pub fn set_for_worker(is_open: impl Fn(Self) -> bool) {
         let gates = POLICIES.iter().filter_map(|policy| policy.2);
         let open = gates.filter(|gate| is_open(*gate));
-        OPEN_GATES_OF_WORKER.set(Some(open.fold(0, |bits, gate| bits | gate.bit())));
+        WORKER_OPEN_GATES.set(Some(open.fold(0, |bits, gate| bits | gate.bit())));
     }
 
     /// Of the name of a builtin module.
@@ -1035,7 +1035,7 @@ impl Alias {
             .filter(|_| {
                 !cfg.is_for_runtime
                     || name != b"ffi"
-                    || !IS_BARE_FFI_A_PACKAGE.load(Ordering::Relaxed)
+                    || !RESOLVES_BARE_FFI_AS_PACKAGE.load(Ordering::Relaxed)
             })
     }
 

@@ -16,7 +16,7 @@ use bun_trim::OptionRequirement;
 use crate::cli::arguments::{
     AUTO_REQUIREMENTS, AUTO_TABLE, BUNDLED_CA_PARAM, CODE_GENERATION_PARAM, HOT_RELOAD_PARAMS,
     INSTALL_PARAM, LOADER_PARAM, NODE_SHORT_ALIASES, ParamType, UNHANDLED_REJECTIONS_PARAM,
-    is_loader_of_extension,
+    is_extension_loader_mapping,
 };
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -336,7 +336,9 @@ fn requirement_of(option: &WrittenOption<'_>) -> RuntimeRequirement {
     if option.index == INSTALL_PARAM && !installs_packages(option.value.unwrap_or_default()) {
         return RuntimeRequirement::Nothing;
     }
-    if option.index == LOADER_PARAM && !is_loader_of_extension(option.value.unwrap_or_default()) {
+    if option.index == LOADER_PARAM
+        && !is_extension_loader_mapping(option.value.unwrap_or_default())
+    {
         return RuntimeRequirement::RuntimeCode;
     }
     AUTO_REQUIREMENTS[option.index]
@@ -476,7 +478,7 @@ pub(crate) fn split_option_words(options: &[u8]) -> Vec<Vec<u8>> {
 }
 
 /// The words of `process.execArgv`: those of `BUN_OPTIONS`, then the built-in ones.
-pub(crate) fn exec_argv_of_executable(built_in: &[u8]) -> Vec<Vec<u8>> {
+pub(crate) fn standalone_exec_argv(built_in: &[u8]) -> Vec<Vec<u8>> {
     let options =
         bun_core::env_var::BUN_OPTIONS::get().filter(|_| bun_core::bun_options_argc() > 0);
     let mut words = split_option_words(options.unwrap_or_default());

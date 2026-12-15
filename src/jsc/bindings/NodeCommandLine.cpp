@@ -81,7 +81,7 @@ extern "C" SYSV_ABI void Bun__ConsoleObject__printOneText(uint32_t level, JSC::J
 
 static bool canBypassStream(VM& vm, Process* process, int fd)
 {
-    return process->isStdioStreamUnseen(vm, fd) || process->isStdioStreamPristineAndIdle(vm, fd);
+    return process->isStdioStreamUntouched(vm, fd) || process->isStdioStreamPristineAndIdle(vm, fd);
 }
 
 static void printLine(JSGlobalObject* globalObject, int fd, JSString* text)
@@ -90,11 +90,11 @@ static void printLine(JSGlobalObject* globalObject, int fd, JSString* text)
 }
 
 // (fd): undefined if script has the stream, else whether it is a terminal.
-JSC_DEFINE_HOST_FUNCTION(jsFunctionIsUnseenStreamTTY, (JSGlobalObject * globalObject, CallFrame* callFrame))
+JSC_DEFINE_HOST_FUNCTION(jsFunctionIsUntouchedStreamTTY, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
     int fd = callFrame->uncheckedArgument(0).asInt32();
-    bool isUnseen = defaultGlobalObject(globalObject)->processObject()->isStdioStreamUnseen(globalObject->vm(), fd);
-    return JSValue::encode(isUnseen ? jsBoolean(bun_stdio_tty[fd]) : jsUndefined());
+    bool isUntouched = defaultGlobalObject(globalObject)->processObject()->isStdioStreamUntouched(globalObject->vm(), fd);
+    return JSValue::encode(isUntouched ? jsBoolean(bun_stdio_tty[fd]) : jsUndefined());
 }
 
 // (fd, text): false if it is for the stream to write.
@@ -115,22 +115,22 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionSetHasOpenGroup, (JSGlobalObject * globalObje
     return JSValue::encode(jsUndefined());
 }
 
-static JSObject* methodsOfConsole(Zig::GlobalObject* globalObject, JSObject* console)
+static JSObject* getNodeConsoleMethods(Zig::GlobalObject* globalObject, JSObject* console)
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* process = globalObject->processObject();
-    if (JSObject* methods = process->m_methodsOfNodeConsole.get())
+    if (JSObject* methods = process->m_nodeConsoleMethods.get())
         return methods;
     JSValue bind = DeclaredModuleLoad::requireForCommandLine(globalObject, InternalModuleRegistry::InternalConsoleGlobal);
     RETURN_IF_EXCEPTION(scope, {});
     MarkedArgumentBuffer arguments;
     arguments.append(console);
-    for (auto function : { jsFunctionIsUnseenStreamTTY, jsFunctionTryPrintLine, jsFunctionSetHasOpenGroup })
+    for (auto function : { jsFunctionIsUntouchedStreamTTY, jsFunctionTryPrintLine, jsFunctionSetHasOpenGroup })
         arguments.append(JSFunction::create(vm, globalObject, 0, String(), function, ImplementationVisibility::Private));
     JSValue methods = JSC::call(globalObject, bind, getCallData(bind), jsUndefined(), arguments);
     RETURN_IF_EXCEPTION(scope, {});
-    process->m_methodsOfNodeConsole.set(vm, process, asObject(methods));
+    process->m_nodeConsoleMethods.set(vm, process, asObject(methods));
     return asObject(methods);
 }
 
@@ -154,8 +154,8 @@ public:
     {
     }
 
-    // A look at the first `budget` values, so that inspect() does not make text only to drop it at a Date or a Map.
-    static bool isWorthTrying(JSValue value, unsigned& budget, unsigned level = 0)
+    // Checks the first `budget` values, so that inspect() does not build text and then discard it at a Date or a Map.
+    static bool looksLikePlainData(JSValue value, unsigned& budget, unsigned level = 0)
     {
         if (!value || !value.isCell() || value.isString())
             return true;
@@ -171,7 +171,7 @@ public:
             return false;
         for (unsigned i = 0; i < count && budget; i++) {
             budget--;
-            if (!isWorthTrying(isArray ? object->tryGetIndexQuickly(i) : object->getDirect(offsetForPropertyNumber(i, structure->inlineCapacity())), budget, level + 1))
+            if (!looksLikePlainData(isArray ? object->tryGetIndexQuickly(i) : object->getDirect(offsetForPropertyNumber(i, structure->inlineCapacity())), budget, level + 1))
                 return false;
         }
         return true;
@@ -220,7 +220,7 @@ public:
             return {};
 
         String base;
-        if (type == ErrorInstanceType && (base = stackOf(uncheckedDowncast<ErrorInstance>(object))).isNull())
+        if (type == ErrorInstanceType && (base = plainErrorStack(uncheckedDowncast<ErrorInstance>(object))).isNull())
             return {};
         Vector<String, 8> entries;
         if (!(isArray ? collectElements(asArray(object), level, entries) : collectProperties(object, level, entries)))
@@ -278,10 +278,10 @@ private:
             PropertyName name(entry.key());
             if (name.isPrivateName())
                 return true;
-            bool isOfError = object->type() == ErrorInstanceType;
+            bool isErrorObject = object->type() == ErrorInstanceType;
             if (entry.attributes() & PropertyAttribute::DontEnum)
-                return isKnown &= isOfError && name != m_vm.propertyNames->constructor;
-            if (name.isSymbol() || entry.attributes() & PropertyAttribute::AccessorOrCustomAccessorOrValue || name == m_vm.propertyNames->underscoreProto || (isOfError && (name == m_vm.propertyNames->stack || name == m_vm.propertyNames->message)))
+                return isKnown &= isErrorObject && name != m_vm.propertyNames->constructor;
+            if (name.isSymbol() || entry.attributes() & PropertyAttribute::AccessorOrCustomAccessorOrValue || name == m_vm.propertyNames->underscoreProto || (isErrorObject && (name == m_vm.propertyNames->stack || name == m_vm.propertyNames->message)))
                 return isKnown = false;
             String key(entry.key());
             if (key.isEmpty() || isASCIIDigit(key[0]) || key.contains([](char16_t c) { return !isASCIIAlphanumeric(c) && c != '_'; }))
@@ -304,27 +304,27 @@ private:
         return false;
     }
 
-    // Of an error of a built-in class, where formatError() would change nothing in it.
-    String stackOf(ErrorInstance* error)
+    // The stack of an error of a built-in class, if formatError() would leave it unchanged. Null otherwise.
+    String plainErrorStack(ErrorInstance* error)
     {
         auto& names = *m_vm.propertyNames;
         JSObject* prototype = m_globalObject->errorStructure(error->errorType())->storedPrototypeObject();
         if (error->getPrototypeDirect() != prototype)
             return {};
-        auto textOf = [](JSValue value) { return value && value.isString() ? String(asString(value)->tryGetValue()) : String(); };
-        String name = textOf(prototype->getDirect(m_vm, names.name));
+        auto stringOrEmpty = [](JSValue value) { return value && value.isString() ? String(asString(value)->tryGetValue()) : String(); };
+        String name = stringOrEmpty(prototype->getDirect(m_vm, names.name));
         JSValue constructor = prototype->getDirect(m_vm, names.constructor);
-        if (name != errorTypeName(error->errorType()) || !constructor || !constructor.inherits<InternalFunction>() || textOf(asObject(constructor)->getDirect(m_vm, names.name)) != name || error->getDirect(m_vm, names.name))
+        if (name != errorTypeName(error->errorType()) || !constructor || !constructor.inherits<InternalFunction>() || stringOrEmpty(asObject(constructor)->getDirect(m_vm, names.name)) != name || error->getDirect(m_vm, names.name))
             return {};
         for (auto* other : { &names.cause, &names.errors, &names.error, &names.suppressed }) {
             if (mayHaveProperty(m_globalObject, error, *other))
                 return {};
         }
-        String message = textOf(error->getDirect(m_vm, names.message));
+        String message = stringOrEmpty(error->getDirect(m_vm, names.message));
         // Making the stack runs the Error.prepareStackTrace() of the realm in which the error was made.
         if (message.isEmpty() || error->globalObject() != m_globalObject || customPrepareStackTrace(m_vm, m_globalObject) || !makeStack(error))
             return {};
-        String stack = textOf(error->getDirect(m_vm, names.stack));
+        String stack = stringOrEmpty(error->getDirect(m_vm, names.stack));
         if (!stack.startsWith(name))
             return {};
         size_t start = stack.find(message);
@@ -349,7 +349,7 @@ static bool mayHaveColors(Zig::GlobalObject* globalObject, int fd)
     auto* process = globalObject->processObject();
     if (bun_stdio_tty[fd] || !canBypassStream(vm, process, fd))
         return true;
-    if (!process->isStdioStreamUnseen(vm, fd) && mayHaveProperty(globalObject, process->stdioWriteStream(vm, fd), Identifier::fromString(vm, "isTTY"_s)))
+    if (!process->isStdioStreamUntouched(vm, fd) && mayHaveProperty(globalObject, process->stdioWriteStream(vm, fd), Identifier::fromString(vm, "isTTY"_s)))
         return true;
     JSObject* env = globalObject->processEnvObject();
     RETURN_IF_EXCEPTION(scope, true);
@@ -365,7 +365,7 @@ static NEVER_INLINE JSString* tryFormatPlainData(Zig::GlobalObject* globalObject
     auto scope = DECLARE_THROW_SCOPE(vm);
     size_t count = callFrame->argumentCount();
     for (unsigned i = 0, budget = 64; i < count; i++) {
-        if (!PlainDataInspector::isWorthTrying(callFrame->uncheckedArgument(i), budget))
+        if (!PlainDataInspector::looksLikePlainData(callFrame->uncheckedArgument(i), budget))
             return nullptr;
     }
     PlainDataInspector inspector(globalObject);
@@ -396,9 +396,9 @@ static NEVER_INLINE JSString* tryFormatPlainData(Zig::GlobalObject* globalObject
         }
         text.append(StringView(format).substring(start));
     }
-    for (bool knowsOfColors = false; next < count; next++) {
+    for (bool didCheckColors = false; next < count; next++) {
         JSValue value = callFrame->uncheckedArgument(next);
-        if (!value.isString() && !std::exchange(knowsOfColors, true)) {
+        if (!value.isString() && !std::exchange(didCheckColors, true)) {
             bool hasColors = mayHaveColors(globalObject, fd);
             RETURN_IF_EXCEPTION(scope, nullptr);
             if (hasColors)
@@ -414,15 +414,15 @@ static NEVER_INLINE JSString* tryFormatPlainData(Zig::GlobalObject* globalObject
 }
 
 template<size_t index, DiagnosticsHook hook, int fd>
-static EncodedJSValue JSC_HOST_CALL_ATTRIBUTES printLikeNode(JSGlobalObject* lexicalGlobalObject, CallFrame* callFrame)
+static EncodedJSValue JSC_HOST_CALL_ATTRIBUTES nodeConsolePrint(JSGlobalObject* lexicalGlobalObject, CallFrame* callFrame)
 {
     auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* process = globalObject->processObject();
     if (!globalObject->inspectable() && !globalObject->diagnosticsHook(hook) && !process->m_nodeConsoleHasOpenGroup) {
-        bool isOneText = callFrame->argumentCount() == 1 && callFrame->uncheckedArgument(0).isString();
-        JSString* text = isOneText ? asString(callFrame->uncheckedArgument(0)) : tryFormatPlainData(globalObject, callFrame, fd);
+        bool isSingleString = callFrame->argumentCount() == 1 && callFrame->uncheckedArgument(0).isString();
+        JSString* text = isSingleString ? asString(callFrame->uncheckedArgument(0)) : tryFormatPlainData(globalObject, callFrame, fd);
         RETURN_IF_EXCEPTION(scope, {});
         if (text && canBypassStream(vm, process, fd)) {
             printLine(globalObject, fd, text);
@@ -430,9 +430,9 @@ static EncodedJSValue JSC_HOST_CALL_ATTRIBUTES printLikeNode(JSGlobalObject* lex
             return JSValue::encode(jsUndefined());
         }
     }
-    JSObject* methods = process->m_methodsOfNodeConsole.get();
+    JSObject* methods = process->m_nodeConsoleMethods.get();
     if (!methods) [[unlikely]] {
-        methods = methodsOfConsole(globalObject, asObject(callFrame->jsCallee()->getDirect(vm, WebCore::builtinNames(vm).selfPrivateName())));
+        methods = getNodeConsoleMethods(globalObject, asObject(callFrame->jsCallee()->getDirect(vm, WebCore::builtinNames(vm).selfPrivateName())));
         RETURN_IF_EXCEPTION(scope, {});
     }
     JSValue method = methods->getIndex(globalObject, index);
@@ -442,14 +442,14 @@ static EncodedJSValue JSC_HOST_CALL_ATTRIBUTES printLikeNode(JSGlobalObject* lex
 
 // In the order of consoleMethodNames.
 static constexpr std::array nativeConsoleMethods {
-    printLikeNode<0, DiagnosticsHook::ConsoleLog, 1>,
-    printLikeNode<1, DiagnosticsHook::ConsoleInfo, 1>,
-    printLikeNode<2, DiagnosticsHook::ConsoleDebug, 1>,
-    printLikeNode<3, DiagnosticsHook::ConsoleWarn, 2>,
-    printLikeNode<4, DiagnosticsHook::ConsoleError, 2>,
+    nodeConsolePrint<0, DiagnosticsHook::ConsoleLog, 1>,
+    nodeConsolePrint<1, DiagnosticsHook::ConsoleInfo, 1>,
+    nodeConsolePrint<2, DiagnosticsHook::ConsoleDebug, 1>,
+    nodeConsolePrint<3, DiagnosticsHook::ConsoleWarn, 2>,
+    nodeConsolePrint<4, DiagnosticsHook::ConsoleError, 2>,
 };
 
-JSC_DEFINE_CUSTOM_GETTER(getConsoleMethodOfNode, (JSGlobalObject * globalObject, EncodedJSValue thisValue, PropertyName property))
+JSC_DEFINE_CUSTOM_GETTER(nodeConsoleMethodGetter, (JSGlobalObject * globalObject, EncodedJSValue thisValue, PropertyName property))
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -462,7 +462,7 @@ JSC_DEFINE_CUSTOM_GETTER(getConsoleMethodOfNode, (JSGlobalObject * globalObject,
         asObject(method)->putDirect(vm, WebCore::builtinNames(vm).selfPrivateName(), console);
     }
     if (!method) {
-        JSObject* methods = methodsOfConsole(defaultGlobalObject(console->globalObject()), console);
+        JSObject* methods = getNodeConsoleMethods(defaultGlobalObject(console->globalObject()), console);
         RETURN_IF_EXCEPTION(scope, {});
         method = methods->get(globalObject, property);
         RETURN_IF_EXCEPTION(scope, {});
@@ -473,18 +473,18 @@ JSC_DEFINE_CUSTOM_GETTER(getConsoleMethodOfNode, (JSGlobalObject * globalObject,
     return JSValue::encode(method);
 }
 
-JSC_DEFINE_CUSTOM_SETTER(setConsoleMethodOfNode, (JSGlobalObject * globalObject, EncodedJSValue thisValue, EncodedJSValue value, PropertyName property))
+JSC_DEFINE_CUSTOM_SETTER(nodeConsoleMethodSetter, (JSGlobalObject * globalObject, EncodedJSValue thisValue, EncodedJSValue value, PropertyName property))
 {
     JSObject* console = JSValue::decode(thisValue).getObject();
     return console && console->putDirect(JSC::getVM(globalObject), property, JSValue::decode(value), 0);
 }
 
-__attribute__((minsize)) NEVER_INLINE void makeConsoleLikeNode(JSGlobalObject* globalObject, JSObject* console)
+__attribute__((minsize)) NEVER_INLINE void installNodeConsoleMethods(JSGlobalObject* globalObject, JSObject* console)
 {
-    BUN_REMOVABLE_DEFINITION(Tools, makeConsoleLikeNode);
+    BUN_REMOVABLE_DEFINITION(Tools, installNodeConsoleMethods);
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    auto* accessor = CustomGetterSetter::create(vm, getConsoleMethodOfNode, setConsoleMethodOfNode);
+    auto* accessor = CustomGetterSetter::create(vm, nodeConsoleMethodGetter, nodeConsoleMethodSetter);
     for (auto name : consoleMethodNames) {
         auto identifier = Identifier::fromString(vm, name);
         console->deleteProperty(globalObject, identifier);
@@ -493,30 +493,30 @@ __attribute__((minsize)) NEVER_INLINE void makeConsoleLikeNode(JSGlobalObject* g
     }
 }
 
-NEVER_INLINE String urlOfModuleLikeNode(const String& url)
+NEVER_INLINE String nodeStyleModuleURL(const String& url)
 {
-    BUN_REMOVABLE_DEFINITION(Tools, urlOfModuleLikeNode);
+    BUN_REMOVABLE_DEFINITION(Tools, nodeStyleModuleURL);
     constexpr auto escaped = "/%5Beval1%5D"_s;
     return url.endsWith(escaped) ? makeString(StringView(url).left(url.length() - escaped.length()), "/[eval1]"_s) : url;
 }
 
-NEVER_INLINE String sourceURLLikeNode(const StackFrame& frame, const String& url)
+NEVER_INLINE String nodeStyleSourceURL(const StackFrame& frame, const String& url)
 {
-    BUN_REMOVABLE_DEFINITION(Tools, sourceURLLikeNode);
+    BUN_REMOVABLE_DEFINITION(Tools, nodeStyleSourceURL);
     if (url.startsWith("internal:"_s))
         return makeString("node:internal/"_s, StringView(url).substring(9));
     auto* provider = frame.codeBlock() ? frame.codeBlock()->source().provider() : nullptr;
-    if (!provider || provider->sourceType() != SourceProviderSourceType::Module || !isAbsolutePath(url) || isOfNodeVM(frame.codeBlock()))
+    if (!provider || provider->sourceType() != SourceProviderSourceType::Module || !isAbsolutePath(url) || isNodeVMCode(frame.codeBlock()))
         return url;
     // Of a path that needs no escapes, the origin of the module is the URL already.
     const URL& origin = provider->sourceOrigin().url();
     const String& text = origin.string();
-    bool isOrigin = text.length() == "file://"_s.length() + url.length() && origin.pathEnd() == text.length() && text.startsWith("file:///"_s) && text.endsWith(url);
-    return isOrigin ? text : urlOfModuleLikeNode(URL::fileURLWithFileSystemPath(url).string());
+    bool matchesOrigin = text.length() == "file://"_s.length() + url.length() && origin.pathEnd() == text.length() && text.startsWith("file:///"_s) && text.endsWith(url);
+    return matchesOrigin ? text : nodeStyleModuleURL(URL::fileURLWithFileSystemPath(url).string());
 }
 
 // Only the errors of lib/internal/errors.js have their code in the stack. These come from src/node_errors.h.
-static bool isThrownByNativeCodeOfNode(VM& vm, ErrorInstance* error, StringView code)
+static bool isNodeNativeError(VM& vm, ErrorInstance* error, StringView code)
 {
     static constexpr std::array codes {
         "ERR_CLOSED_MESSAGE_PORT"_s,
@@ -542,15 +542,15 @@ static bool isThrownByNativeCodeOfNode(VM& vm, ErrorInstance* error, StringView 
         "ERR_ZLIB_INITIALIZATION_FAILED"_s,
     };
     if (code != "ERR_ACCESS_DENIED"_s)
-        return isThrownOnlyByNativeCryptoOfNode(code) || std::ranges::any_of(codes, [&](auto it) { return code == it; });
+        return isNodeNativeCryptoErrorCode(code) || std::ranges::any_of(codes, [&](auto it) { return code == it; });
     JSValue message = error->getDirect(vm, vm.propertyNames->message);
     auto text = message && message.isString() ? asString(message)->tryGetValueImpl() : nullptr;
     return text && text->startsWith("Access to this API has been restricted. "_s);
 }
 
-NEVER_INLINE String nameWithCodeOfNodeError(VM& vm, ErrorInstance* error, const String& name)
+NEVER_INLINE String nodeErrorNameWithCode(VM& vm, ErrorInstance* error, const String& name)
 {
-    BUN_REMOVABLE_DEFINITION(Tools, nameWithCodeOfNodeError);
+    BUN_REMOVABLE_DEFINITION(Tools, nodeErrorNameWithCode);
     auto* prototype = error->getPrototypeDirect().getObject();
     JSValue code = prototype ? prototype->getDirect(vm, WebCore::builtinNames(vm).codePublicName()) : JSValue();
     if (!code || !code.isString())
@@ -558,7 +558,7 @@ NEVER_INLINE String nameWithCodeOfNodeError(VM& vm, ErrorInstance* error, const 
     JSValue toString = prototype->getDirect(vm, vm.propertyNames->toString);
     auto* function = toString ? dynamicDowncast<JSFunction>(toString) : nullptr;
     auto text = asString(code)->tryGetValueImpl();
-    if (!function || !function->isHostFunction() || !text || !text->startsWith("ERR_"_s) || name.endsWith(']') || isThrownByNativeCodeOfNode(vm, error, *text))
+    if (!function || !function->isHostFunction() || !text || !text->startsWith("ERR_"_s) || name.endsWith(']') || isNodeNativeError(vm, error, *text))
         return name;
     return makeString(name, " ["_s, StringView(*text), ']');
 }
@@ -631,36 +631,36 @@ static void appendFrames(Zig::GlobalObject* globalObject, JSC::Exception* thrown
         auto* provider = codeBlock->source().provider();
         if (url.isEmpty() || !provider)
             continue;
-        auto position = getPositionOfThrowForBytecode(codeBlock, frame.bytecodeIndex());
+        auto position = getThrowPositionForBytecode(codeBlock, frame.bytecodeIndex());
         ZigStackFrame remapped;
         remapped.position = position;
         remapped.source_url = Bun::toStringRef(url);
-        bool isAsWritten = isOfNodeVM(codeBlock) || url != provider->sourceURL();
-        if (!isAsWritten)
+        bool isOriginalSource = isNodeVMCode(codeBlock) || url != provider->sourceURL();
+        if (!isOriginalSource)
             Bun__remapStackFramePositions(globalObject->bunVM(), &remapped, 1, BunPositionSpace::Original);
-        bool wasMoved = remapped.position.line_zero_based != position.line_zero_based || remapped.position.column_zero_based != position.column_zero_based;
-        bool isInFile = !isAsWritten && (wasMoved || provider->provenance() == SourceProvenance::Static);
+        bool didPositionChange = remapped.position.line_zero_based != position.line_zero_based || remapped.position.column_zero_based != position.column_zero_based;
+        bool isInFile = !isOriginalSource && (didPositionChange || provider->provenance() == SourceProvenance::Static);
         unsigned flags = 0;
         String shownURL = remapped.source_url.toWTFString();
-        auto* object = createFrame(globalObject, Zig::functionName(vm, frame, &flags), remapped.by_own_source_map ? shownURL : sourceURLLikeNode(frame, shownURL), remapped.position.line().oneBasedInt(), remapped.position.column().oneBasedInt(), isInFile);
+        auto* object = createFrame(globalObject, Zig::functionName(vm, frame, &flags), remapped.uses_own_source_map ? shownURL : nodeStyleSourceURL(frame, shownURL), remapped.position.line().oneBasedInt(), remapped.position.column().oneBasedInt(), isInFile);
         if (frames.isEmpty() && !isInFile) {
-            auto [text, column] = lineOfSourceAt(codeBlock, position);
-            object->putDirect(vm, Identifier::fromString(vm, "isAsWritten"_s), jsBoolean(isAsWritten));
+            auto [text, column] = sourceLineAt(codeBlock, position);
+            object->putDirect(vm, Identifier::fromString(vm, "isOriginalSource"_s), jsBoolean(isOriginalSource));
             object->putDirect(vm, Identifier::fromString(vm, "lineText"_s), jsString(vm, text.toString()));
             object->putDirect(vm, Identifier::fromString(vm, "columnInLineText"_s), jsNumber(column));
         }
-        if (frames.isEmpty() && remapped.by_own_source_map) {
+        if (frames.isEmpty() && remapped.uses_own_source_map) {
             ZigStackFrame loaded;
-            loaded.position = getPositionOfThrowForBytecode(codeBlock, frame.bytecodeIndex());
+            loaded.position = getThrowPositionForBytecode(codeBlock, frame.bytecodeIndex());
             loaded.source_url = Bun::toStringRef(url);
             Bun__remapStackFramePositions(globalObject->bunVM(), &loaded, 1, BunPositionSpace::Loaded);
-            object->putDirect(vm, Identifier::fromString(vm, "loaded"_s), createFrame(globalObject, emptyString(), sourceURLLikeNode(frame, url), loaded.position.line().oneBasedInt(), loaded.position.column().oneBasedInt(), isInFile));
+            object->putDirect(vm, Identifier::fromString(vm, "loaded"_s), createFrame(globalObject, emptyString(), nodeStyleSourceURL(frame, url), loaded.position.line().oneBasedInt(), loaded.position.column().oneBasedInt(), isInFile));
         }
         frames.append(object);
     }
 }
 
-extern "C" EncodedJSValue Bun__exceptionThatThrew(JSGlobalObject* globalObject, EncodedJSValue value)
+extern "C" EncodedJSValue Bun__exceptionForThrownValue(JSGlobalObject* globalObject, EncodedJSValue value)
 {
     auto* last = getVM(globalObject).lastException();
     return last && last->value() == JSValue::decode(value) ? JSValue::encode(last) : value;
@@ -677,7 +677,7 @@ extern "C" EncodedJSValue Bun__locateFatalException(JSGlobalObject* lexicalGloba
     if (scope.exception())
         return JSValue::encode(jsUndefined());
 
-    JSValue value = JSValue::decode(Bun__exceptionThatThrew(globalObject, encodedValue));
+    JSValue value = JSValue::decode(Bun__exceptionForThrownValue(globalObject, encodedValue));
     auto* thrown = dynamicDowncast<JSC::Exception>(value);
     if (thrown)
         value = thrown->value();
@@ -699,9 +699,9 @@ static JSFunction* createCheckSyntax(JSGlobalObject* globalObject)
     return JSFunction::create(getVM(globalObject), globalObject, 3, "checkSyntax"_s, jsFunctionCheckSyntax, ImplementationVisibility::Private);
 }
 
-NEVER_INLINE String textOfUnsettledAwait(Zig::GlobalObject* globalObject, const String& key, int line, int column)
+NEVER_INLINE String formatUnsettledAwait(Zig::GlobalObject* globalObject, const String& key, int line, int column)
 {
-    BUN_REMOVABLE_DEFINITION(Tools, textOfUnsettledAwait);
+    BUN_REMOVABLE_DEFINITION(Tools, formatUnsettledAwait);
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     bool isFile = isAbsolutePath(key) && !key.endsWith(']');
@@ -709,12 +709,12 @@ NEVER_INLINE String textOfUnsettledAwait(Zig::GlobalObject* globalObject, const 
     arguments.append(jsString(vm, isFile ? URL::fileURLWithFileSystemPath(key).string() : key));
     arguments.append(jsNumber(line));
     arguments.append(jsNumber(column));
-    JSValue text = callExportForCommandLine(globalObject, InternalModuleRegistry::InternalProcessFatalException, "textOfUnsettledAwait"_s, arguments);
+    JSValue text = callCommandLineModuleExport(globalObject, InternalModuleRegistry::InternalProcessFatalException, "formatUnsettledAwait"_s, arguments);
     RETURN_IF_EXCEPTION(scope, {});
     RELEASE_AND_RETURN(scope, text.toWTFString(globalObject));
 }
 
-extern "C" EncodedJSValue Bun__buildErrorAsSyntaxError(JSGlobalObject* lexicalGlobalObject, EncodedJSValue error)
+extern "C" EncodedJSValue Bun__syntaxErrorFromBuildError(JSGlobalObject* lexicalGlobalObject, EncodedJSValue error)
 {
     auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(getVM(globalObject));
@@ -723,7 +723,7 @@ extern "C" EncodedJSValue Bun__buildErrorAsSyntaxError(JSGlobalObject* lexicalGl
     MarkedArgumentBuffer arguments;
     arguments.append(JSValue::decode(error));
     arguments.append(createCheckSyntax(globalObject));
-    JSValue result = callExportForCommandLine(globalObject, InternalModuleRegistry::InternalProcessFatalException, "asSyntaxError"_s, arguments);
+    JSValue result = callCommandLineModuleExport(globalObject, InternalModuleRegistry::InternalProcessFatalException, "asSyntaxError"_s, arguments);
     if (scope.exception()) [[unlikely]] {
         (void)scope.tryClearException();
         return error;
@@ -757,7 +757,7 @@ extern "C" bool Bun__printFatalException(JSGlobalObject* lexicalGlobalObject, En
         if (!inspected.isNull())
             arguments.append(jsString(vm, inspected));
     }
-    JSValue result = callExportForCommandLine(globalObject, InternalModuleRegistry::InternalProcessFatalException, "textOfFatalException"_s, arguments);
+    JSValue result = callCommandLineModuleExport(globalObject, InternalModuleRegistry::InternalProcessFatalException, "formatFatalException"_s, arguments);
     String text = scope.exception() ? String() : result.toWTFString(globalObject);
     if (scope.exception()) [[unlikely]] {
         (void)scope.tryClearException();

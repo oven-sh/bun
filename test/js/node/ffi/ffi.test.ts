@@ -30,7 +30,7 @@ const helpers = `
   };`;
 
 // musl unloads nothing.
-const seesUnloading = isLinux && !isMusl;
+const canObserveUnload = isLinux && !isMusl;
 
 async function run(source: string, flags: string[] = [], env: Record<string, string> = {}, argv0?: string) {
   await using proc = Bun.spawn({
@@ -277,7 +277,9 @@ describe.concurrent("callbacks", () => {
     expect(await run(source)).toEqual(prints("0 1025"));
   });
 
-  test.skipIf(!seesUnloading).each(["close()", "functions.call_repeatedly(lib.registerCallback(signature, close), 1)"])(
+  test
+    .skipIf(!canObserveUnload)
+    .each(["close()", "functions.call_repeatedly(lib.registerCallback(signature, close), 1)"])(
     "do nothing for the finalizer of a library after %s",
     async statement => {
       const source = `${repeat}
@@ -490,7 +492,7 @@ describe.concurrent("DynamicLibrary", () => {
     expect(await run(`(async () => {${source}})()`)).toEqual(prints("3"));
   });
 
-  test.skipIf(!seesUnloading)("stays loaded when it is collected", async () => {
+  test.skipIf(!canObserveUnload)("stays loaded when it is collected", async () => {
     const source = `
       let isCollected = false;
       const registry = new FinalizationRegistry(() => (isCollected = true));
@@ -508,7 +510,7 @@ describe.concurrent("DynamicLibrary", () => {
     expect(await run(`(async () => {${source}})()`)).toEqual(prints("true"));
   });
 
-  test.skipIf(!seesUnloading).each([
+  test.skipIf(!canObserveUnload).each([
     ["node:ffi", `lib.registerCallback(signature, callback)`],
     ["bun:ffi", `BigInt(new (require("bun:ffi").JSCallback)(callback, { args: ["i32"], returns: "i32" }).ptr)`],
   ])("is unloaded once it is off the stack, closed in a callback of %s", async (_, register) => {
@@ -626,7 +628,7 @@ describe.concurrent("DynamicLibrary", () => {
       `process.on("exit", () => inCallback(() => lib.close(), first))`,
     ];
 
-    test.skipIf(!seesUnloading).each(endings)(
+    test.skipIf(!canObserveUnload).each(endings)(
       "leaves the library loaded if the process ends first: %s",
       async ending => {
         const source = `${opens}
@@ -640,7 +642,7 @@ describe.concurrent("DynamicLibrary", () => {
     );
 
     test
-      .skipIf(!seesUnloading)
+      .skipIf(!canObserveUnload)
       .each([
         ...endings,
         `inCallback(() => { lib.close(); require("node:worker_threads").parentPort.postMessage(0); for (;;); }, first)`,
@@ -661,11 +663,11 @@ describe.concurrent("DynamicLibrary", () => {
     });
 
     test
-      .skipIf(!seesUnloading)
+      .skipIf(!canObserveUnload)
       .each([
         "lib.close()",
         "inCallback(() => lib.close(), first)",
-        "const user = new ffi.DynamicLibrary(process.env.USER_OF_LIBRARY); lib.close(); user.close()",
+        "const user = new ffi.DynamicLibrary(process.env.DEPENDENT_LIBRARY); lib.close(); user.close()",
       ])("of what the finalizer opens again: %s", async ending => {
       const user = compileFixture(join(import.meta.dir, "ffi.fixture.c"), { flags: ["-Wl,--no-as-needed", library] });
       const source = `${opens}
@@ -677,7 +679,7 @@ describe.concurrent("DynamicLibrary", () => {
         }));
         ${ending};
         setImmediate(() => console.log(isLoaded()));`;
-      expect(await run(source, [], { USER_OF_LIBRARY: user })).toEqual(prints("1", "false"));
+      expect(await run(source, [], { DEPENDENT_LIBRARY: user })).toEqual(prints("1", "false"));
     });
 
     test("disables every callback while the script is being ended", async () => {
@@ -699,7 +701,7 @@ describe.concurrent("DynamicLibrary", () => {
     });
   });
 
-  test.skipIf(!seesUnloading)("refuses a library for glibc where the process runs on musl", async () => {
+  test.skipIf(!canObserveUnload)("refuses a library for glibc where the process runs on musl", async () => {
     const source = `
       try {
         new ffi.DynamicLibrary(library);

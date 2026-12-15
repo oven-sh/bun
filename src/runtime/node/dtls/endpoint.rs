@@ -18,7 +18,7 @@ use bun_uws as uws;
 use bun_uws::AddressFamily;
 use bun_uws_sys::udp::SocketBuffer;
 
-use super::context::{Context, wrong_role};
+use super::context::{Context, throw_wrong_role};
 use super::cookie::{ClientHello, CookieSecret, PeerKey, could_be_client_hello};
 use super::session::{Role, Session};
 use super::{Event, add, now_ns, uv_message};
@@ -44,7 +44,7 @@ enum Stat {
 }
 
 /// A record of the largest size, RFC 6347, section 4.1.
-const LARGEST_RECORD: i32 = 13 + 16384 + 2048;
+const MAX_RECORD_LEN: i32 = 13 + 16384 + 2048;
 
 #[derive(bun_ptr::CellRefCounted)]
 pub(crate) struct Endpoint {
@@ -74,13 +74,13 @@ bun_jsc::impl_abort_handle_owner!(Endpoint, abort_handle, |this, _cause| {
     unsafe { RefPtr::init_ref(this) }.close()
 });
 
-fn endpoint_of(socket: &uws::udp::WithUser<Endpoint>) -> RefPtr<Endpoint> {
+fn endpoint_from_socket(socket: &uws::udp::WithUser<Endpoint>) -> RefPtr<Endpoint> {
     // SAFETY: `bind` set it, and `close` closes the socket before the wrapper lets go of the endpoint.
     unsafe { RefPtr::init_ref(core::ptr::from_ref(socket.user()).cast_mut()) }
 }
 
 fn on_data(socket: &uws::udp::WithUser<Endpoint>, packets: uws::udp::Packets<'_>) {
-    let endpoint = endpoint_of(socket);
+    let endpoint = endpoint_from_socket(socket);
     for packet in packets {
         if endpoint.destroyed.get() || endpoint.global().has_exception() {
             break;
@@ -94,7 +94,7 @@ fn on_data(socket: &uws::udp::WithUser<Endpoint>, packets: uws::udp::Packets<'_>
 }
 
 extern "C" fn on_drain(socket: &uws::udp::WithUser<Endpoint>) {
-    let endpoint = endpoint_of(socket);
+    let endpoint = endpoint_from_socket(socket);
     while let Some((peer, datagram)) = endpoint.unsent.with_mut(VecDeque::pop_front) {
         if let Ok(false) = endpoint.try_send(peer, &datagram) {
             endpoint
@@ -106,7 +106,7 @@ extern "C" fn on_drain(socket: &uws::udp::WithUser<Endpoint>) {
 }
 
 extern "C" fn on_close(socket: &uws::udp::WithUser<Endpoint>) {
-    let endpoint = endpoint_of(socket);
+    let endpoint = endpoint_from_socket(socket);
     // `None`: `close` took it. Otherwise the loop gave up on the socket.
     if let Some(lost) = endpoint.socket.take() {
         let _ = lost.into_raw();
@@ -120,7 +120,7 @@ extern "C" fn on_recv_error(
     errno: c_int,
     _is_errqueue: c_int,
 ) {
-    let endpoint = endpoint_of(socket);
+    let endpoint = endpoint_from_socket(socket);
     let global = endpoint.global();
     if global.has_exception() {
         return;
@@ -187,10 +187,10 @@ pub(super) fn address_to_js(global: &JSGlobalObject, address: SocketAddr) -> JsR
         text.push(b'%');
         push_zone(&mut text, address.scope_id());
     }
-    SocketAddress::create_dto(global, &text, address.port(), family_of(address))
+    SocketAddress::create_dto(global, &text, address.port(), address_family(address))
 }
 
-fn family_of(address: SocketAddr) -> AddressFamily {
+fn address_family(address: SocketAddr) -> AddressFamily {
     match address {
         SocketAddr::V4(_) => AddressFamily::Ipv4,
         SocketAddr::V6(_) => AddressFamily::Ipv6,
@@ -269,12 +269,12 @@ impl Endpoint {
         event.emit(self.global(), self.script_context, target, argument);
     }
 
-    fn keep(&self) {
+    fn retain(&self) {
         self.keep_alive.ref_(bun_io::js_vm_ctx());
         self.this_value.upgrade(self.global());
     }
 
-    fn let_go_if_idle(&self) {
+    fn release_if_idle(&self) {
         if self.server_context.get().is_none() && self.sessions.get().is_empty() {
             self.keep_alive.unref(bun_io::js_vm_ctx());
             self.this_value.downgrade();
@@ -350,7 +350,7 @@ impl Endpoint {
         (total == 0 || sessions.len() < total)
             && (per_host == 0
                 || sessions
-                    .range(peer.every_port())
+                    .range(peer.port_range())
                     .nth(per_host - 1)
                     .is_none())
     }
@@ -370,7 +370,7 @@ impl Endpoint {
             return;
         };
         let now = now_ns();
-        if !self.cookie_secret.verifies(peer, now, &hello) {
+        if !self.cookie_secret.verify(peer, now, &hello) {
             if let Some(reply) = self.cookie_secret.hello_verify_request(peer, now, &hello)
                 && let Ok(true) = self.try_send(peer, &reply)
             {
@@ -402,7 +402,7 @@ impl Endpoint {
         self.sessions
             .with_mut(|sessions| sessions.insert(peer.into(), session.clone()));
         self.count(stat, 1);
-        self.keep();
+        self.retain();
     }
 
     pub(super) fn remove(&self, peer: SocketAddr) {
@@ -410,7 +410,7 @@ impl Endpoint {
             .sessions
             .with_mut(|sessions| sessions.remove(&peer.into()));
         drop(removed);
-        self.let_go_if_idle();
+        self.release_if_idle();
     }
 
     fn check_usable(&self, global: &JSGlobalObject) -> JsResult<()> {
@@ -479,8 +479,8 @@ impl Endpoint {
         // macOS and FreeBSD refuse a datagram that is larger than the send buffer, which starts at 9216 bytes.
         let mut send_buffer_size = 0;
         check(socket.buffer_size(SocketBuffer::Send, 0, &mut send_buffer_size))?;
-        if send_buffer_size < LARGEST_RECORD {
-            check(socket.buffer_size(SocketBuffer::Send, LARGEST_RECORD, &mut 0))?;
+        if send_buffer_size < MAX_RECORD_LEN {
+            check(socket.buffer_size(SocketBuffer::Send, MAX_RECORD_LEN, &mut 0))?;
         }
         for (buffer, size) in [
             (SocketBuffer::Receive, options.udp_receive_buffer_size),
@@ -494,7 +494,7 @@ impl Endpoint {
         if let Some(ttl) = options.udp_ttl {
             check(socket.set_unicast_ttl(ttl as i32))?;
         }
-        self.family.set(family_of(address));
+        self.family.set(address_family(address));
         self.socket.set(Some(socket));
         Ok(())
     }
@@ -509,11 +509,11 @@ impl Endpoint {
         permission::check(global, Scope::Net, b"")?;
         self.check_usable(global)?;
         if !context.get_is_server() {
-            return Err(wrong_role(global));
+            return Err(throw_wrong_role(global));
         }
         js::context_set_cached(this_value.to_js(), global, context_value.to_js());
         self.server_context.set(Some(context.clone()));
-        self.keep();
+        self.retain();
         Ok(())
     }
 
@@ -537,7 +537,7 @@ impl Endpoint {
         check_permission(global, peer)?;
         self.check_usable(global)?;
         if context.get_is_server() {
-            return Err(wrong_role(global));
+            return Err(throw_wrong_role(global));
         }
         if self.sessions.get().contains_key(&peer.into()) {
             return Err(ErrorCode::INVALID_STATE.throw(
@@ -583,7 +583,7 @@ impl Endpoint {
         }
         drop(self.socket.take());
         self.unsent.set(VecDeque::new());
-        self.let_go_if_idle();
+        self.release_if_idle();
     }
 
     pub(crate) fn stat(&self, index: u8) -> u64 {

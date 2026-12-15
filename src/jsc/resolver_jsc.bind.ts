@@ -8,7 +8,7 @@ const text = b.string.loose.utf8;
 const js = { returns: b.any, capability: "js", throws: true } as const;
 
 /** What the loader resolves the name of a builtin module to. */
-export const keyOfBuiltinModule = b.fn({ ...js, args: { specifier: text } });
+export const builtinModuleKey = b.fn({ ...js, args: { specifier: text } });
 
 /** `[path, type]` of the nearest package.json above `file`. */
 export const packageScope = b.fn({ ...js, args: { file: text } });

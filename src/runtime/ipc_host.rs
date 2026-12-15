@@ -126,7 +126,7 @@ pub(crate) fn do_send(
 
     let original_message = message;
     let mut bound_fd = JSValue::UNDEFINED;
-    let mut gives_bound_fd_away = false;
+    let mut transfers_bound_fd = false;
     if !handle.is_undefined_or_null() {
         let serialized_array: JSValue =
             IPC::ipc_serialize(global_object, message, handle, options_)?;
@@ -136,7 +136,7 @@ pub(crate) fn do_send(
             let serialized_handle = serialized_array.get_index(global_object, 0)?;
             let serialized_message = serialized_array.get_index(global_object, 1)?;
             bound_fd = serialized_array.get_index(global_object, 2)?;
-            gives_bound_fd_away = serialized_array.get_index(global_object, 3)? == JSValue::TRUE;
+            transfers_bound_fd = serialized_array.get_index(global_object, 3)? == JSValue::TRUE;
             handle = serialized_handle;
             message = serialized_message;
         }
@@ -191,18 +191,18 @@ pub(crate) fn do_send(
         } else if bound_fd.is_number() {
             if bound_fd.as_number() >= 0.0 {
                 let fd = bun_sys::Fd::from_native(bound_fd.as_number() as _);
-                if gives_bound_fd_away {
+                if transfers_bound_fd {
                     pause_target = handle;
                 }
                 #[cfg(not(windows))]
-                match Handle::init_dup(fd, handle, gives_bound_fd_away) {
+                match Handle::init_dup(fd, handle, transfers_bound_fd) {
                     Ok(h) => zig_handle = Some(h),
                     Err(e) => dup_err = Some(e),
                 }
                 #[cfg(windows)]
                 {
                     bun_uws::socket_transfer::bsd_socket_listen_before_export(fd.native() as _);
-                    zig_handle = Handle::init_export(fd, peer_pid, handle, gives_bound_fd_away);
+                    zig_handle = Handle::init_export(fd, peer_pid, handle, transfers_bound_fd);
                 }
             }
         } else if let Some(udp) = handle.as_class_ref::<crate::socket::UDPSocket>() {

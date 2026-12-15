@@ -410,7 +410,7 @@ impl RunCommand {
     }
 
     /// Whether `path` is the link that [`Self::create_fake_temporary_node_executable`] makes.
-    pub fn is_own_link_named_node(path: &[u8]) -> bool {
+    pub fn is_fake_node_executable(path: &[u8]) -> bool {
         #[cfg(windows)]
         {
             let _ = path;

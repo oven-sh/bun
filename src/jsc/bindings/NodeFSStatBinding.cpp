@@ -333,8 +333,8 @@ static JSC::JSValue getInstantField(JSC::JSGlobalObject* globalObject, JSC::Enco
         }
         double seconds = std::floor(milliseconds / 1000);
         JSValue partial = thisObject->getDirect(vm, nanosecondsIdentifier(vm, field, false));
-        double belowSecond = partial && partial.isNumber() ? partial.asNumber() : std::round((milliseconds - seconds * 1000) * 1e6);
-        nanoseconds = JSC::JSBigInt::createFrom(globalObject, static_cast<WTF::Int128>(static_cast<int64_t>(seconds)) * kNsPerSec + static_cast<int64_t>(belowSecond));
+        double subsecondNanoseconds = partial && partial.isNumber() ? partial.asNumber() : std::round((milliseconds - seconds * 1000) * 1e6);
+        nanoseconds = JSC::JSBigInt::createFrom(globalObject, static_cast<WTF::Int128>(static_cast<int64_t>(seconds)) * kNsPerSec + static_cast<int64_t>(subsecondNanoseconds));
         RETURN_IF_EXCEPTION(scope, {});
     }
 

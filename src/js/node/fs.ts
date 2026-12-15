@@ -27,7 +27,7 @@ function lazyGlob() {
   return (_lazyGlob ??= require("internal/fs/glob"));
 }
 
-const { asyncWrap, fsModule, guardCallback, kCustomPromisifyArgsSymbol, optionOf } = require("internal/shared");
+const { asyncWrap, fsModule, guardCallback, kCustomPromisifyArgsSymbol, readOption } = require("internal/shared");
 
 // Captured at load: a process.nextTick that user code replaces later (fake timers) must not hold back fs callbacks.
 const nextTick = process.nextTick;
@@ -84,10 +84,10 @@ function bindSignalToCallback(signal: AbortSignal, callback: (...args: any[]) =>
 
 // With `flush`, Node syncs through the functions that this module exports.
 function writeFileAndFlush(path, data, options, flag: string, callback: (err: Error | null) => unknown) {
-  const signal = optionOf(options, "signal");
-  const withoutFlush = { encoding: optionOf(options, "encoding"), signal, flag, flush: false };
+  const signal = readOption(options, "signal");
+  const optionsWithoutFlush = { encoding: readOption(options, "encoding"), signal, flag, flush: false };
   if (typeof path === "number") {
-    fs.writeFileCb(err => (err ? callback(err) : exports.fsync(path, callback)), path, data, withoutFlush);
+    fs.writeFileCb(err => (err ? callback(err) : exports.fsync(path, callback)), path, data, optionsWithoutFlush);
     return;
   }
   if (typeof data !== "string" && !types.isArrayBufferView(data) && !types.isAnyArrayBuffer(data)) {
@@ -98,7 +98,7 @@ function writeFileAndFlush(path, data, options, flag: string, callback: (err: Er
     nextTick(callback, $makeAbortError(undefined, { cause: signal.reason }));
     return;
   }
-  exports.open(path, flag, optionOf(options, "mode"), (openErr: Error | null, fd: number) => {
+  exports.open(path, flag, readOption(options, "mode"), (openErr: Error | null, fd: number) => {
     if (openErr) return callback(openErr);
     function finish(err: Error | null) {
       exports.close(fd, (closeErr: Error | null) =>
@@ -106,7 +106,7 @@ function writeFileAndFlush(path, data, options, flag: string, callback: (err: Er
       );
     }
     try {
-      fs.writeFileCb(err => (err ? finish(err) : exports.fsync(fd, finish)), fd, data, withoutFlush);
+      fs.writeFileCb(err => (err ? finish(err) : exports.fsync(fd, finish)), fd, data, optionsWithoutFlush);
     } catch (err) {
       finish(err as Error);
     }
@@ -117,10 +117,10 @@ function writeFileAndFlushSync(path, data, options, flag: string) {
   if (typeof data !== "string" && !types.isArrayBufferView(data) && !types.isAnyArrayBuffer(data)) {
     throw $ERR_INVALID_ARG_TYPE("data", ["string", "Buffer", "TypedArray", "DataView"], data);
   }
-  const encoding = optionOf(options, "encoding");
+  const encoding = readOption(options, "encoding");
   validateEncodingOption(encoding);
   const isUserFd = typeof path === "number";
-  const fd = isUserFd ? path : exports.openSync(path, flag, optionOf(options, "mode"));
+  const fd = isUserFd ? path : exports.openSync(path, flag, readOption(options, "mode"));
   try {
     fs.writeFileSync(fd, data, { encoding, flag, flush: false });
     exports.fsyncSync(fd);
@@ -137,7 +137,7 @@ function validateEncodingOption(encoding) {
 
 function validateBlobOptions(options) {
   validateObject(options, "options");
-  let type = optionOf(options, "type");
+  let type = readOption(options, "type");
   if (type === undefined) type = "";
   validateString(type, "options.type");
   return type;
@@ -158,6 +158,7 @@ let showExistsDeprecation = true;
 
 // Repeats isURL() of internal/url: to name that module or `URL` would keep node:url and util.inspect in compiled programs.
 function hasInvalidPathType(path: any) {
+  if ($inheritsURL(path)) return false;
   try {
     const isURL = path?.href && path.protocol && path.auth === undefined && path.path === undefined;
     return !isURL && !types.isUint8Array(path);
@@ -189,9 +190,9 @@ var access = function access(path, mode, callback?) {
 
     callback = ensureCallback(callback);
 
-    if (optionOf(options, "flush") === true) {
-      validateEncodingOption(optionOf(options, "encoding"));
-      writeFileAndFlush(path, data, options, optionOf(options, "flag") || "a", callback);
+    if (readOption(options, "flush") === true) {
+      validateEncodingOption(readOption(options, "encoding"));
+      writeFileAndFlush(path, data, options, readOption(options, "flag") || "a", callback);
     } else fs.appendFileCb(callback, path, data, options);
   },
   close = function close(fd, callback?) {
@@ -281,7 +282,7 @@ var access = function access(path, mode, callback?) {
 
     callback = ensureCallback(callback);
 
-    const signal = optionOf(options, "signal");
+    const signal = readOption(options, "signal");
     if (signal !== undefined && !(callback = bindSignalToCallback(signal, callback))) return;
 
     fs.fstatCb(callback, fd, options);
@@ -481,9 +482,9 @@ var access = function access(path, mode, callback?) {
     callback ||= options;
     callback = ensureCallback(callback);
 
-    if (optionOf(options, "flush") === true) {
-      validateEncodingOption(optionOf(options, "encoding"));
-      writeFileAndFlush(path, data, options, optionOf(options, "flag") || "w", callback);
+    if (readOption(options, "flush") === true) {
+      validateEncodingOption(readOption(options, "encoding"));
+      writeFileAndFlush(path, data, options, readOption(options, "flag") || "w", callback);
     } else fs.writeFileCb(callback, path, data, options);
   },
   readlink = function readlink(path, options, callback?) {
@@ -509,7 +510,7 @@ var access = function access(path, mode, callback?) {
 
     callback = ensureCallback(callback);
 
-    const signal = optionOf(options, "signal");
+    const signal = readOption(options, "signal");
     if (signal !== undefined) {
       getValidatedFsPath(path);
       if (!(callback = bindSignalToCallback(signal, callback))) return;
@@ -525,7 +526,7 @@ var access = function access(path, mode, callback?) {
 
     callback = ensureCallback(callback);
 
-    const signal = optionOf(options, "signal");
+    const signal = readOption(options, "signal");
     if (signal !== undefined) {
       getValidatedFsPath(path);
       if (!(callback = bindSignalToCallback(signal, callback))) return;
@@ -591,8 +592,8 @@ var access = function access(path, mode, callback?) {
   },
   accessSync = fs.accessSync.bind(fs),
   appendFileSync = function appendFileSync(path, data, options?) {
-    if (optionOf(options, "flush") === true)
-      writeFileAndFlushSync(path, data, options, optionOf(options, "flag") || "a");
+    if (readOption(options, "flush") === true)
+      writeFileAndFlushSync(path, data, options, readOption(options, "flag") || "a");
     else fs.appendFileSync(path, data, options);
   },
   closeSync = fs.closeSync.bind(fs),
@@ -691,8 +692,8 @@ var access = function access(path, mode, callback?) {
   readFileSync = fs.readFileSync.bind(fs),
   fdatasyncSync = fs.fdatasyncSync.bind(fs),
   writeFileSync = function writeFileSync(path, data, options?) {
-    if (optionOf(options, "flush") === true)
-      writeFileAndFlushSync(path, data, options, optionOf(options, "flag") || "w");
+    if (readOption(options, "flush") === true)
+      writeFileAndFlushSync(path, data, options, readOption(options, "flag") || "w");
     else fs.writeFileSync(path, data, options);
   },
   readlinkSync = fs.readlinkSync.bind(fs),
@@ -882,10 +883,10 @@ const realpathSync: typeof import("node:fs").realpathSync =
           p = getValidatedPath(p);
         }
         throwIfNullBytesInFileName(p);
-        let lstatPart = lstatSync;
+        let lstatComponent = lstatSync;
         if (!IS_COMPILED_AHEAD_OF_TIME && require("internal/process/permission").isEnabled()) {
           require("internal/process/permission").check("fs.read", p);
-          lstatPart = $bindgen("node_fs_binding.bind.ts", "lstatSyncUnchecked");
+          lstatComponent = $bindgen("node_fs_binding.bind.ts", "lstatSyncUnchecked");
         }
         const knownHard = new Set();
 
@@ -903,7 +904,7 @@ const realpathSync: typeof import("node:fs").realpathSync =
         pos = current.length;
 
         // On windows, check that the root exists. On unix there is no need.
-        let lastStat: StatsType = lstatPart(getRealpathRootLstatPath(base), { throwIfNoEntry: true });
+        let lastStat: StatsType = lstatComponent(getRealpathRootLstatPath(base), { throwIfNoEntry: true });
         if (lastStat === undefined) return;
         knownHard.$add(base);
 
@@ -936,7 +937,7 @@ const realpathSync: typeof import("node:fs").realpathSync =
           }
 
           let resolvedLink;
-          lastStat = lstatPart(base, { throwIfNoEntry: true });
+          lastStat = lstatComponent(base, { throwIfNoEntry: true });
           if (lastStat === undefined) return;
 
           if (!lastStat.isSymbolicLink()) {
@@ -957,7 +958,7 @@ const realpathSync: typeof import("node:fs").realpathSync =
 
           // On windows, check that the root exists. On unix there is no need.
           if (!knownHard.$has(base)) {
-            lastStat = lstatPart(getRealpathRootLstatPath(base), { throwIfNoEntry: true });
+            lastStat = lstatComponent(getRealpathRootLstatPath(base), { throwIfNoEntry: true });
             if (lastStat === undefined) return;
             knownHard.$add(base);
           }

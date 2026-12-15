@@ -179,7 +179,7 @@ mod drain_result {
 // the microtask queue through it is interior mutation invisible to Rust.
 unsafe extern "C" {
     safe fn JSC__JSGlobalObject__drainMicrotasks(global: &JSGlobalObject) -> u8;
-    safe fn Bun__leaveAsyncContextOfCallback(global: &JSGlobalObject);
+    safe fn Bun__leaveCallbackAsyncContext(global: &JSGlobalObject);
     safe fn Bun__noteEntryEvaluation(global: &JSGlobalObject);
 }
 
@@ -497,7 +497,7 @@ impl EventLoop {
             return Ok(());
         }
         if self.defers_checkpoint.get() {
-            Bun__leaveAsyncContextOfCallback(global_object);
+            Bun__leaveCallbackAsyncContext(global_object);
             return Ok(());
         }
 
@@ -1133,7 +1133,7 @@ impl EventLoop {
     pub fn tick_immediate_tasks(&self) {
         let virtual_machine = self.vm_ref();
         // Before the batch is taken: the hand-off queues the immediate that calls the observers.
-        if virtual_machine.gc_performance_entries_wait.get() {
+        if virtual_machine.has_pending_gc_performance_entries.get() {
             Self::hand_off_gc_performance_entries(virtual_machine);
         }
         self.run_native_immediates(virtual_machine);
@@ -1178,7 +1178,7 @@ impl EventLoop {
         };
         let event_loop = vm.event_loop();
         event_loop.enter();
-        let _ = crate::cpp::Bun__GCPerformanceEntries__handOff(global);
+        let _ = crate::cpp::Bun__GCPerformanceEntries__callListeners(global);
         event_loop.exit();
     }
 

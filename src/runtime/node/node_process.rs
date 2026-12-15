@@ -51,7 +51,7 @@ pub(crate) fn worker_option_string(imp: &bun_core::SharedString) -> bun_core::St
     }
 }
 
-pub(crate) fn worker_option_words(options: &[bun_core::SharedString]) -> Vec<Vec<u8>> {
+pub(crate) fn worker_option_args(options: &[bun_core::SharedString]) -> Vec<Vec<u8>> {
     (options.iter())
         .map(|word| worker_option_string(word).to_owned_slice())
         .collect()
@@ -289,11 +289,11 @@ mod _impl {
         if let Some(worker) = vm.worker_ref() {
             // was explicitly overridden for the worker?
             if let Some(exec_argv) = worker.exec_argv() {
-                let words = super::worker_option_words(exec_argv);
+                let words = super::worker_option_args(exec_argv);
                 let mut end = 0;
                 while let Some(word) = words.get(end).filter(|word| &word[..] != b"--") {
                     let next = words.get(end + 1).map(Vec::as_slice);
-                    end += 1 + usize::from(crate::cli::node_options::takes_next_word(word, next));
+                    end += 1 + usize::from(crate::cli::node_options::takes_next_arg(word, next));
                 }
                 let exec_argv = &exec_argv[..end.min(exec_argv.len())];
                 let array =
@@ -325,8 +325,7 @@ mod _impl {
             .standalone_module_graph
             .filter(|_| !crate::cli::run_compiled::runs_compiled_code())
         {
-            let words =
-                crate::cli::startup_options::exec_argv_of_executable(graph.compile_exec_argv);
+            let words = crate::cli::startup_options::standalone_exec_argv(graph.compile_exec_argv);
             let args: Vec<_> = words
                 .iter()
                 .map(|word| BunString::clone_utf8(word))
@@ -337,7 +336,7 @@ mod _impl {
         // we re-parse the process argv to extract execArgv, since this is a very uncommon operation
         // it isn't worth doing this as a part of the CLI
         let argv: Vec<&[u8]> = bun_core::argv().iter().collect();
-        let args: Vec<BunString> = crate::cli::node_options::exec_argv_words(&argv)
+        let args: Vec<BunString> = crate::cli::node_options::collect_exec_argv(&argv)
             .into_iter()
             // `child_process.fork` passes these on as arguments. There this flag counts, so it has to have counted here.
             .filter(|arg| {

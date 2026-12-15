@@ -4808,7 +4808,7 @@ impl<'a> Resolver<'a> {
             if !matches!(status, MatchStatus::NotFound)
                 || !strings::contains_char(&esm_resolution.path, b':')
             {
-                this.findings.import_names_a_package = true;
+                this.findings.import_targets_package = true;
                 return status;
             }
             esm_resolution.status = crate::package_json::Status::InvalidPackageTarget;

@@ -1,6 +1,6 @@
 // The parts of https://github.com/nodejs/node/blob/v26.12.1/lib/internal/main/worker_thread.js that come before the script.
 const { messageTypes } = require("internal/worker/io");
-const { getOptionValue, withoutPreloadsOfMainThread } = require("internal/options");
+const { getOptionValue, withoutMainThreadPreloads } = require("internal/options");
 const { validateInt32 } = require("internal/validators");
 
 const { evaluateModule, evaluateScript } = $cpp("ModuleHooks.cpp", "Bun::createEvaluateSourceBinding") as {
@@ -52,17 +52,17 @@ function postError(error: unknown) {
 function getPreloads(): string[] {
   const preloads = [...getOptionValue("--require"), ...getOptionValue("--import")];
   if (preloads.length === 0 || isBunTest()) return [];
-  return withoutPreloadsOfMainThread(preloads);
+  return withoutMainThreadPreloads(preloads);
 }
 
 function trackUnmanagedFds() {
   if (getOptionValue("--experimental-vfs")) require("internal/vfs/fs_hooks").install();
   const { fsModule } = require("internal/shared");
-  if (fsModule.isLoaded) trackUnmanagedFdsOf(require("node:fs"));
-  else fsModule.onLoad = trackUnmanagedFdsOf;
+  if (fsModule.isLoaded) installUnmanagedFdTracking(require("node:fs"));
+  else fsModule.onLoad = installUnmanagedFdTracking;
 }
 
-function trackUnmanagedFdsOf(fs: $BunModules["node:fs"]) {
+function installUnmanagedFdTracking(fs: $BunModules["node:fs"]) {
   const { open, openSync, close, closeSync } = fs;
   const { VFS_FD_MASK } = require("internal/shared");
   function add(fd: number) {

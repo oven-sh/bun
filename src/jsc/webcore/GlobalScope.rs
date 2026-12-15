@@ -151,8 +151,8 @@ impl GlobalScope {
         (VirtualMachine::get().worker_ref()).map_or(0, |it| it.thread_id())
     }
 
-    pub(crate) fn is_of_experimental_web_worker(_: &JsHeap<'_>) -> bool {
-        (VirtualMachine::get().worker_ref()).is_some_and(|it| it.options.fetches_its_script)
+    pub(crate) fn is_experimental_web_worker(_: &JsHeap<'_>) -> bool {
+        (VirtualMachine::get().worker_ref()).is_some_and(|it| it.options.is_experimental_web_worker)
     }
 
     pub(super) fn set_error_reporter<'a>(heap: &JsHeap<'a>, reporter: JsLocal<'a, Callable>) {

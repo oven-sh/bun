@@ -1402,9 +1402,9 @@ describe.each(["deepStrictEqual", "deepEqual", "partialDeepStrictEqual"] as cons
   }
 
   test("a cycle that closes at another place", () => {
-    function tree(parentOf: (root: object, kid: object) => object) {
+    function tree(pickParent: (root: object, kid: object) => object) {
       const root: any = { name: "root", kids: [{ name: "kid" }] };
-      root.kids[0].parent = parentOf(root, root.kids[0]);
+      root.kids[0].parent = pickParent(root, root.kids[0]);
       return root;
     }
     const toRoot = (root: object) => root;
@@ -1436,11 +1436,11 @@ test("partialDeepStrictEqual pairs the entries that are in the same order", () =
 });
 
 test("partialDeepStrictEqual accepts a cycle when both sides come back", () => {
-  function pair(backOf: (first: object, second: object) => object) {
+  function pair(pickBackReference: (first: object, second: object) => object) {
     const first: any = { name: "a" };
     const second: any = { name: "a", next: first };
     first.next = second;
-    second.back = backOf(first, second);
+    second.back = pickBackReference(first, second);
     first.back = first;
     return first;
   }

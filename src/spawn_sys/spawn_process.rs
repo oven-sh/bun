@@ -921,7 +921,8 @@ pub fn spawn_process_posix(
         }
     }
 
-    let caller = envp.and_then(|envp| bun_core::env_var::caller_to_add(envp.unterminated()));
+    let caller =
+        envp.and_then(|envp| bun_core::env_var::missing_caller_env_entry(envp.unterminated()));
     let mut envp_with_caller;
     let envp = match envp {
         Some(envp) if caller.is_some() => {

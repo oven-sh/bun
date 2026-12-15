@@ -28,7 +28,7 @@ extern "C" void Bun__VM__setHasModuleHooks(void* bunVM, bool);
 extern "C" void* Bun__VM__replaceResolverConditions(void* bunVM, const BunString* conditions, size_t length);
 extern "C" void Bun__VM__restoreResolverConditions(void* bunVM, void* previous);
 extern "C" JSC::EncodedJSValue Bun__VM__resolverConditions(JSC::JSGlobalObject*);
-extern "C" uint8_t Bun__defaultLoaderOfPath(JSC::JSGlobalObject*, const BunString* path, bool isRequire);
+extern "C" uint8_t Bun__defaultLoaderForPath(JSC::JSGlobalObject*, const BunString* path, bool isRequire);
 extern "C" bool Bun__hasImportSuffix(JSC::JSGlobalObject*, const BunString* key);
 extern "C" int32_t Bun__onLoadNamespaceLength(const BunString* key);
 extern "C" bool Bun__hasOnLoad(Zig::GlobalObject*, const BunString* namespaceString, const BunString* path);
@@ -57,7 +57,7 @@ static JSValue callHook(Zig::GlobalObject* globalObject, ASCIILiteral name, cons
     return result.isUndefined() ? JSValue() : result;
 }
 
-JSValue callExportOfInternalModule(JSGlobalObject* lexicalGlobalObject, InternalModuleRegistry::Field module, ASCIILiteral name, const ArgList& args)
+JSValue callInternalModuleExport(JSGlobalObject* lexicalGlobalObject, InternalModuleRegistry::Field module, ASCIILiteral name, const ArgList& args)
 {
     auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
@@ -66,7 +66,7 @@ JSValue callExportOfInternalModule(JSGlobalObject* lexicalGlobalObject, Internal
     RELEASE_AND_RETURN(scope, callMember(globalObject, exports, name, args));
 }
 
-JSValue callExportForCommandLine(JSGlobalObject* lexicalGlobalObject, InternalModuleRegistry::Field module, ASCIILiteral name, const ArgList& args)
+JSValue callCommandLineModuleExport(JSGlobalObject* lexicalGlobalObject, InternalModuleRegistry::Field module, ASCIILiteral name, const ArgList& args)
 {
     auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
@@ -88,7 +88,7 @@ JSValue setUpModuleHooksThread(Zig::GlobalObject* globalObject)
     exports->putDirect(vm, Identifier::fromString(vm, "parentPort"_s), jsNull());
     exports->putDirect(vm, Identifier::fromString(vm, "isInternalThread"_s), jsBoolean(true));
     globalObject->isModuleHooksThread = true;
-    RELEASE_AND_RETURN(scope, callExportOfInternalModule(globalObject, InternalModuleRegistry::InternalModulesHooksThread, "setUpThread"_s, args));
+    RELEASE_AND_RETURN(scope, callInternalModuleExport(globalObject, InternalModuleRegistry::InternalModulesHooksThread, "setUpThread"_s, args));
 }
 
 // (key, source, url): `source` is run as it is written.
@@ -144,7 +144,7 @@ JSValue createEvaluateSourceBinding(Zig::GlobalObject* globalObject)
     return binding;
 }
 
-JSObject* moduleSourceOfWrappedWasm(Zig::GlobalObject* globalObject, const String& key, AbstractModuleRecord* record)
+JSObject* wrappedWasmModuleSource(Zig::GlobalObject* globalObject, const String& key, AbstractModuleRecord* record)
 {
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -155,7 +155,7 @@ JSObject* moduleSourceOfWrappedWasm(Zig::GlobalObject* globalObject, const Strin
         RETURN_IF_EXCEPTION(scope, nullptr);
         args.append(moduleNamespace);
     }
-    JSValue source = callExportOfInternalModule(globalObject, InternalModuleRegistry::InternalModulesEsmSourcePhase, "loadModuleSourceObject"_s, args);
+    JSValue source = callInternalModuleExport(globalObject, InternalModuleRegistry::InternalModulesEsmSourcePhase, "loadModuleSourceObject"_s, args);
     RETURN_IF_EXCEPTION(scope, nullptr);
     return source.getObject();
 }
@@ -184,12 +184,12 @@ __attribute__((minsize)) NEVER_INLINE JSValue wrapWasmModule(Zig::GlobalObject* 
     MarkedArgumentBuffer args;
     args.append(key);
     args.append(source);
-    JSValue result = callExportOfInternalModule(globalObject, InternalModuleRegistry::InternalModulesEsmSourcePhase, "wrapWasmModule"_s, args);
+    JSValue result = callInternalModuleExport(globalObject, InternalModuleRegistry::InternalModulesEsmSourcePhase, "wrapWasmModule"_s, args);
     RETURN_IF_EXCEPTION(scope, {});
     return result.isUndefined() ? JSValue() : result;
 }
 
-void initializeImportMetaOfWasmWrapper(Zig::GlobalObject* globalObject, JSValue key, JSObject* importMeta, JSModuleRecord* record)
+void initializeWasmWrapperImportMeta(Zig::GlobalObject* globalObject, JSValue key, JSObject* importMeta, JSModuleRecord* record)
 {
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
     JSValue sourcePhase = globalObject->internalModuleRegistry()->internalField(InternalModuleRegistry::InternalModulesEsmSourcePhase).get();
@@ -335,16 +335,16 @@ NEVER_INLINE JSValue loadRequireWithHooks(Zig::GlobalObject* globalObject, JSVal
     return callHook(globalObject, "loadRequire"_s, args);
 }
 
-NEVER_INLINE JSValue specialRequireOfHooks(Zig::GlobalObject* globalObject, JSValue require, JSValue filename)
+NEVER_INLINE JSValue callSpecialRequireHook(Zig::GlobalObject* globalObject, JSValue require, JSValue filename)
 {
-    BUN_REMOVABLE_DEFINITION(NodeModuleHooks, specialRequireOfHooks);
+    BUN_REMOVABLE_DEFINITION(NodeModuleHooks, callSpecialRequireHook);
     MarkedArgumentBuffer args;
     args.append(require);
     args.append(filename);
     return callHook(globalObject, "specialRequire"_s, args);
 }
 
-CodeString codeOfLoadResult(Zig::GlobalObject* globalObject, JSValue result)
+CodeString getLoadResultCode(Zig::GlobalObject* globalObject, JSValue result)
 {
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -415,7 +415,7 @@ extern "C" [[ZIG_EXPORT(nothrow)]] NEVER_INLINE void Bun__warnAboutUnsettledTopL
             frame.position.column_zero_based = position.column - 1;
             frame.source_url = Bun::toStringRef(key);
             Bun__remapStackFramePositions(globalObject->bunVM(), &frame, 1, BunPositionSpace::Loaded);
-            text = Bun__pretendsToBeNode ? textOfUnsettledAwait(globalObject, key, frame.position.line().oneBasedInt(), frame.position.column().oneBasedInt()) : String();
+            text = Bun__pretendsToBeNode ? formatUnsettledAwait(globalObject, key, frame.position.line().oneBasedInt(), frame.position.column().oneBasedInt()) : String();
             CLEAR_IF_EXCEPTION(scope);
             if (text.isNull())
                 text = makeString(url, ':', frame.position.line().oneBasedInt(), '\n');
@@ -533,13 +533,13 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionFetchModuleAfterLoadHooks, (JSGlobalObject * 
 }
 
 // (path, isRequire)
-JSC_DEFINE_HOST_FUNCTION(jsFunctionDefaultLoaderOfPath, (JSGlobalObject * globalObject, CallFrame* callFrame))
+JSC_DEFINE_HOST_FUNCTION(jsFunctionDefaultLoaderForPath, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
     auto scope = DECLARE_THROW_SCOPE(getVM(globalObject));
     String path = callFrame->argument(0).toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
     BunString pathString = Bun::toString(path);
-    return JSValue::encode(jsNumber(Bun__defaultLoaderOfPath(defaultGlobalObject(globalObject), &pathString, callFrame->argument(1).isTrue())));
+    return JSValue::encode(jsNumber(Bun__defaultLoaderForPath(defaultGlobalObject(globalObject), &pathString, callFrame->argument(1).isTrue())));
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionHasImportSuffix, (JSGlobalObject * globalObject, CallFrame* callFrame))
@@ -551,8 +551,8 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionHasImportSuffix, (JSGlobalObject * globalObje
     return JSValue::encode(jsBoolean(Bun__hasImportSuffix(defaultGlobalObject(globalObject), &keyString)));
 }
 
-// (key, referrer). `ClaimOfPlugins` of internal/modules/defaults.
-JSC_DEFINE_HOST_FUNCTION(jsFunctionClaimOfPlugins, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
+// (key, referrer). `PluginClaim` of internal/modules/defaults.
+JSC_DEFINE_HOST_FUNCTION(jsFunctionGetPluginClaim, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
 {
     enum Claim : int32_t { None,
         MatchesPath,
@@ -573,9 +573,9 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionClaimOfPlugins, (JSGlobalObject * lexicalGlob
     int32_t namespaceLength = Bun__onLoadNamespaceLength(&keyString);
     if (namespaceLength < 0)
         return JSValue::encode(jsNumber(None));
-    String namespaceOfKey = key.left(namespaceLength);
+    String keyNamespace = key.left(namespaceLength);
     String path = namespaceLength ? key.substring(namespaceLength + 1) : key;
-    BunString namespaceString = Bun::toString(namespaceOfKey);
+    BunString namespaceString = Bun::toString(keyNamespace);
     BunString pathString = Bun::toString(path);
     bool hasOnLoad = Bun__hasOnLoad(globalObject, namespaceLength ? &namespaceString : nullptr, &pathString);
     RETURN_IF_EXCEPTION(scope, {});

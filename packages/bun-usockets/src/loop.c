@@ -671,10 +671,10 @@ extern void Bun__JSC_acquireHeapAccessAfterWait(void * _Nonnull jsc_vm);
 static void us_internal_loop_wait_measured(struct us_loop_t *loop, const struct timespec *timeout, uint64_t now_ns, int will_idle) {
     struct us_loop_metrics_t *metrics = loop->data.metrics;
     if (will_idle) {
-        const int64_t idle_less_start = metrics->idle / 2 - (int64_t) us_internal_monotonic_ns();
-        __atomic_store_n(&metrics->idle, idle_less_start * 2 + 1, __ATOMIC_RELAXED);
+        const int64_t idle_minus_start = metrics->idle / 2 - (int64_t) us_internal_monotonic_ns();
+        __atomic_store_n(&metrics->idle, idle_minus_start * 2 + 1, __ATOMIC_RELAXED);
         us_internal_loop_wait(loop, timeout, now_ns, will_idle);
-        __atomic_store_n(&metrics->idle, (idle_less_start + (int64_t) us_internal_monotonic_ns()) * 2, __ATOMIC_RELAXED);
+        __atomic_store_n(&metrics->idle, (idle_minus_start + (int64_t) us_internal_monotonic_ns()) * 2, __ATOMIC_RELAXED);
     } else {
         us_internal_loop_wait(loop, timeout, now_ns, will_idle);
     }

@@ -54,9 +54,9 @@ enum class AsyncHooksEvent : uint8_t {
     RejectionBefore,
     RejectionAfter,
     ManyResourcesCollected,
-    // The first answers what to give the second.
+    // The result of ScriptStart is the argument of ScriptTerminated.
     ScriptStart,
-    ScriptCutShort,
+    ScriptTerminated,
 };
 
 // Leaves no exception but a termination, for which it answers an empty value.

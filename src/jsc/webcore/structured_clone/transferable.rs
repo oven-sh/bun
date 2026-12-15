@@ -44,8 +44,8 @@ fn call_hook<'a>(
     Ok(result.map_err(|error| error.into_js_error(cx.global()))?)
 }
 
-/// What has to be transferred with it.
-pub(super) fn nested_in<'a>(
+/// The objects that must be transferred along with `object`.
+pub(super) fn nested_transferables<'a>(
     cx: &mut JsScope<'a>,
     object: JsLocal<'a, JSObject>,
 ) -> Result<Option<JsLocal<'a, JSArray>>> {
@@ -72,7 +72,7 @@ impl Drop for Transferable {
 /// The objects of the receiver, by the index of their [`Transferable`].
 pub(super) struct Received<'l, 'a> {
     objects: MarkedList<'l, JsLocal<'a>>,
-    are_referred_to: Box<[Cell<bool>]>,
+    is_referenced: Box<[Cell<bool>]>,
     /// For the reader to fill.
     pub(super) data: MarkedList<'l, JsLocal<'a>>,
 }
@@ -82,8 +82,8 @@ impl<'a> Received<'_, 'a> {
         self.objects.len()
     }
 
-    pub(super) fn refer_to(&self, index: usize) -> Option<JsLocal<'a>> {
-        self.are_referred_to.get(index)?.set(true);
+    pub(super) fn mark_referenced(&self, index: usize) -> Option<JsLocal<'a>> {
+        self.is_referenced.get(index)?.set(true);
         self.objects.get(index)
     }
 }
@@ -126,14 +126,14 @@ impl Transferable {
                 }
                 let received = Received {
                     objects,
-                    are_referred_to: all.iter().map(|_| Cell::new(false)).collect(),
+                    is_referenced: all.iter().map(|_| Cell::new(false)).collect(),
                     data,
                 };
                 let value = read(&cx.heap, &received)?;
                 for (index, it) in all.iter().enumerate() {
                     // Nobody could close it: it ends with the message.
                     if it.descriptor.load(Ordering::Relaxed) >= 0
-                        && !received.are_referred_to[index].get()
+                        && !received.is_referenced[index].get()
                     {
                         continue;
                     }

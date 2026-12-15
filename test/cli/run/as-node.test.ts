@@ -1160,13 +1160,13 @@ throw error;`,
         function make(which) {
           ${[...letters].map(it => `if (which === "${it}") return class { field = assert.ok(!"${it}"); };`).join("\n")}
         }
-        function quotedBy(which) {
+        function getQuotedErrorText(which) {
           try { new (make(which))(); } catch (error) { return error.message.split('"')[1]; }
         }
         (async () => {
           let quoted = "";
           for (const which of "${letters}") {
-            quoted += quotedBy(which);
+            quoted += getQuotedErrorText(which);
             Bun.gc(true);
             Bun.shrink();
             await new Promise(setImmediate);

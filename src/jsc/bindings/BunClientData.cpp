@@ -284,7 +284,7 @@ DOMClientIsoSubspaces::~DOMClientIsoSubspaces()
 void JSVMClientData::reconcileWeakReferencesAtGCEnd(JSC::VM& vm, JSC::CollectionScope collectionScope)
 {
     Bun::JSCTaskScheduler::cancelWorkOfDeadRealms(this, vm);
-    Bun::reconcileStacksOfDOMExceptionsAtGCEnd(vm, collectionScope);
+    Bun::reconcileDOMExceptionStacksAtGCEnd(vm, collectionScope);
     m_cloneStructures.fill({});
 
     auto clearIfDead = [&](JSC::Structure*& structure) {

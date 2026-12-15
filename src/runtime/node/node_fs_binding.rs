@@ -41,7 +41,9 @@ fn run_sync_with<R: FsReturn, A: FsArgument + 'static>(
     move_waiting_descriptors();
     let mut result = if permission::is_enabled() {
         removable_body_behind_value!(Tools, {
-            run_if_granted(global, &Denials::of(function, &args), || dispatch(&args))
+            run_if_granted(global, &Denials::for_call(function, &args), || {
+                dispatch(&args)
+            })
         })?
     } else {
         dispatch(&args)
@@ -54,7 +56,7 @@ fn run_sync_with<R: FsReturn, A: FsArgument + 'static>(
     match result {
         Err(_) if Bun__AOT__tryThrowWithoutError(global) => Err(JsError::Thrown),
         Err(err) => Err(global.throw_value(err.to_js(global))),
-        Ok(res) => res.fs_to_js_for(global, &args),
+        Ok(res) => res.fs_to_js_with_args(global, &args),
     }
 }
 
@@ -65,7 +67,7 @@ fn run_if_granted<T>(
     denials: &Denials,
     run: impl FnOnce() -> T,
 ) -> JsResult<T> {
-    let result = (!denials.stop_the_call()).then(run);
+    let result = (!denials.blocks_call()).then(run);
     denials.throw(global)?;
     Ok(result.expect("a denial that stops the call throws"))
 }
@@ -180,7 +182,7 @@ fn run_async<A: FsArgument + 'static>(
         ParsedAsyncArgs::Rejected(error) => return reject_before_schedule(global, callback, error),
     };
     if permission::is_enabled()
-        && let Some(error) = Denials::of::<A>(function, &args).report(global)?
+        && let Some(error) = Denials::for_call::<A>(function, &args).report(global)?
     {
         if callback.is_some() && is_checked_before_scheduling(function) {
             return Err(global.throw_value(error));
@@ -304,7 +306,7 @@ impl Binding {
             ParsedAsyncArgs::Rejected(error) => return reject_before_schedule(global, None, error),
         };
         if permission::is_enabled()
-            && let Some(error) = Denials::of_cp(&cp_args).report(global)?
+            && let Some(error) = Denials::for_cp(&cp_args).report(global)?
         {
             return reject_before_schedule(global, None, error);
         }
@@ -324,7 +326,7 @@ impl Binding {
         // R-2: blocking syscall — `&mut NodeFS` scoped to the call, no JS re-entry.
         let cp = || self.node_fs.with_mut(|nfs| nfs.cp(&cp_args, Flavor::Sync));
         let result = if permission::is_enabled() {
-            run_if_granted(global, &Denials::of_cp(&cp_args), cp)?
+            run_if_granted(global, &Denials::for_cp(&cp_args), cp)?
         } else {
             cp()
         };
@@ -363,7 +365,7 @@ impl Binding {
                 return reject_before_schedule(global, callback, error);
             }
         };
-        if let Some(error) = Denials::to_read(&rd_args.path).report(global)? {
+        if let Some(error) = Denials::for_read(&rd_args.path).report(global)? {
             return reject_before_schedule(global, callback, error);
         }
         let vm: &VirtualMachine = global.bun_vm();
@@ -386,7 +388,7 @@ impl Binding {
         let mut slice = ArgumentsSlice::init(cx.vm(), JsLocal::to_js_slice(args));
 
         let watch_args = fs::Watcher::Arguments::from_js(&cx, &mut slice)?;
-        Denials::to_read(&watch_args.path).throw(global)?;
+        Denials::for_read(&watch_args.path).throw(global)?;
 
         // R-2: `NodeFS::watch` only reads `self.vm` (no scratch-buffer write);
         // scoped via `with_mut` so the borrow cannot outlive the call.
@@ -409,7 +411,7 @@ impl Binding {
         let mut slice = ArgumentsSlice::init(cx.vm(), JsLocal::to_js_slice(args));
 
         let wf_args = fs::StatWatcher::Arguments::from_js(&cx, &mut slice)?;
-        Denials::to_read(&wf_args.path).throw(cx.global())?;
+        Denials::for_read(&wf_args.path).throw(cx.global())?;
 
         Ok(wf_args.create_stat_watcher())
     }

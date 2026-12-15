@@ -100,7 +100,7 @@ impl Histogram {
     }
 
     /// The counts of both for every index that either of them uses, from the lowest.
-    fn counts_with<'a>(&'a self, other: &'a Self) -> impl Iterator<Item = (u64, u64)> + 'a {
+    fn zip_counts<'a>(&'a self, other: &'a Self) -> impl Iterator<Item = (u64, u64)> + 'a {
         let mut these = self.counts().peekable();
         let mut others = other.counts().peekable();
         core::iter::from_fn(move || {
@@ -121,7 +121,7 @@ impl Histogram {
             return 0.0;
         }
         let (mut seen, mut other_seen, mut max) = (0, 0, 0.0_f64);
-        for (n, other_n) in self.counts_with(other) {
+        for (n, other_n) in self.zip_counts(other) {
             seen += n;
             other_seen += other_n;
             let distance = seen as f64 / self.count as f64 - other_seen as f64 / other.count as f64;
@@ -179,9 +179,9 @@ impl Histogram {
         }
     }
 
-    fn pairs_with(&self, other: &Self) -> Pairs {
+    fn compare_pairs(&self, other: &Self) -> Pairs {
         let (mut other_seen, mut concordant, mut tied) = (0, 0.0, 0.0);
-        for (n, other_n) in self.counts_with(other) {
+        for (n, other_n) in self.zip_counts(other) {
             concordant += n as f64 * other_seen as f64;
             tied += n as f64 * other_n as f64;
             other_seen += other_n;
@@ -193,11 +193,11 @@ impl Histogram {
         if self.count == 0 || other.count == 0 {
             return MannWhitneyTest::NO_DIFFERENCE;
         }
-        let Pairs { concordant, tied } = self.pairs_with(other);
+        let Pairs { concordant, tied } = self.compare_pairs(other);
         let u_statistic = concordant + 0.5 * tied;
         let (n1, n2) = (self.count as f64, other.count as f64);
         let total = n1 + n2;
-        let tie_correction = self.counts_with(other).fold(0.0, |sum, (n, other_n)| {
+        let tie_correction = self.zip_counts(other).fold(0.0, |sum, (n, other_n)| {
             let tied = n as f64 + other_n as f64;
             sum + (tied * tied * tied - tied)
         });
@@ -233,7 +233,7 @@ impl Histogram {
         if self.count == 0 || other.count == 0 {
             return 0.0;
         }
-        let Pairs { concordant, tied } = self.pairs_with(other);
+        let Pairs { concordant, tied } = self.compare_pairs(other);
         let pairs = self.count as f64 * other.count as f64;
         let discordant = pairs - concordant - tied;
         (concordant - discordant) / pairs
@@ -307,21 +307,21 @@ impl Histogram {
 /// Lentz's method, from Numerical Recipes in C, 2nd edition, section 6.4.
 fn beta_continued_fraction(a: f64, b: f64, x: f64) -> f64 {
     const TINY: f64 = 1e-30;
-    let not_tiny = |value: f64| if value.abs() < TINY { TINY } else { value };
+    let avoid_zero = |value: f64| if value.abs() < TINY { TINY } else { value };
     let (qab, qap, qam) = (a + b, a + 1.0, a - 1.0);
     let mut c = 1.0;
-    let mut d = 1.0 / not_tiny(1.0 - qab * x / qap);
+    let mut d = 1.0 / avoid_zero(1.0 - qab * x / qap);
     let mut h = d;
     for m in 1..=200 {
         let m = f64::from(m);
         let m2 = 2.0 * m;
         let even = m * (b - m) * x / ((qam + m2) * (a + m2));
-        d = 1.0 / not_tiny(1.0 + even * d);
-        c = not_tiny(1.0 + even / c);
+        d = 1.0 / avoid_zero(1.0 + even * d);
+        c = avoid_zero(1.0 + even / c);
         h *= d * c;
         let odd = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2));
-        d = 1.0 / not_tiny(1.0 + odd * d);
-        c = not_tiny(1.0 + odd / c);
+        d = 1.0 / avoid_zero(1.0 + odd * d);
+        c = avoid_zero(1.0 + odd / c);
         let delta = d * c;
         h *= delta;
         if (delta - 1.0).abs() <= 3e-12 {

@@ -3350,15 +3350,15 @@ impl H2FrameParser {
         {
             return 0;
         }
-        let is_of_stream = CORK_BUFFER.with_borrow_mut(|buffer| {
+        let belongs_to_stream = CORK_BUFFER.with_borrow_mut(|buffer| {
             let header = &mut buffer[start as usize..][..FRAME_HEADER_SIZE];
-            let is_of_stream = header[5..] == stream_id.to_be_bytes();
-            if is_of_stream {
+            let belongs_to_stream = header[5..] == stream_id.to_be_bytes();
+            if belongs_to_stream {
                 header[4] |= flags::END_STREAM;
             }
-            is_of_stream
+            belongs_to_stream
         });
-        if !is_of_stream {
+        if !belongs_to_stream {
             return 0;
         }
         let _keepalive = self.keepalive();

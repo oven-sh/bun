@@ -25,7 +25,7 @@ NEVER_INLINE void RejectedPromiseQueue::makeRoom()
 
 void RejectedPromiseQueue::markReported(JSC::JSGlobalObject* owner, JSC::JSPromise* promise, uint32_t id)
 {
-    m_idBeingReported = id;
+    m_currentId = id;
     JSC::VM& vm = owner->vm();
     JSC::JSWeakSet* reported = m_reported.get();
     if (!reported) {

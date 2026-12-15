@@ -2814,7 +2814,7 @@ WTF::String Cipher::getName() const
     if (!cipher_) return {};
     // OBJ_nid2sn(EVP_CIPHER_nid(cipher)) is used here instead of
     // EVP_CIPHER_name(cipher) for compatibility with BoringSSL.
-    if (getNid() == NID_undef) return WTF::String::fromUTF8(Bun::CipherModes::nameOf(cipher_));
+    if (getNid() == NID_undef) return WTF::String::fromUTF8(Bun::CipherModes::customCipherName(cipher_));
     return WTF::String::fromUTF8(OBJ_nid2sn(getNid()));
 }
 

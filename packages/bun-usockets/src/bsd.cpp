@@ -1776,10 +1776,10 @@ static us_fd_t internal_bsd_create_listen_socket_unix(struct sockaddr_un* server
     return listenFd;
 }
 
-extern "C" bool Bun__Permission__refusesToWrite(const char *path, size_t len);
+extern "C" bool Bun__Permission__refusesWrite(const char *path, size_t len);
 
 static us_fd_t bsd_bind_socket_unix(const char *path, size_t len, int backlog, int* error) {
-    if (len && path[0] && UNLIKELY(Bun__Permission__refusesToWrite(path, len))) {
+    if (len && path[0] && UNLIKELY(Bun__Permission__refusesWrite(path, len))) {
 #if defined(_WIN32)
         *error = WSAEACCES;
 #else

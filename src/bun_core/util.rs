@@ -3494,7 +3494,7 @@ pub(crate) fn set_bun_options_argc(n: usize) {
     BUN_OPTIONS_ARGC.store(n, core::sync::atomic::Ordering::Relaxed);
 }
 
-/// Takes the words of `BUN_OPTIONS` out of `argv` again (single-threaded startup).
+/// Removes the arguments of `BUN_OPTIONS` from `argv` (single-threaded startup).
 #[cold]
 pub fn ignore_bun_options() {
     static VIEW: Once<&'static [&'static ZStr]> = Once::new();

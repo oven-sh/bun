@@ -22,10 +22,10 @@ const SSL_CTX_COST: usize = 32 * 1024;
 
 pub(super) type Id = [u8; 32];
 
-pub(super) fn chain_id(id: &Id, what: u8, data: &[u8]) -> Id {
+pub(super) fn chain_id(id: &Id, tag: u8, data: &[u8]) -> Id {
     let mut hasher = SHA256::init();
     hasher.update(id);
-    hasher.update(&[what]);
+    hasher.update(&[tag]);
     hasher.update(data);
     let mut out = [0; 32];
     hasher.r#final(&mut out);
@@ -65,7 +65,7 @@ pub(crate) struct Context {
     ticket_keys: JsCell<Option<Box<TicketKeys>>>,
 }
 
-fn failed<'a>(heap: &JsHeap<'a>, message: &str) -> bindgen::Error<'a> {
+fn operation_failed<'a>(heap: &JsHeap<'a>, message: &str) -> bindgen::Error<'a> {
     ssl::ERR_clear_error();
     heap.error_with_code(
         ErrorCode::CRYPTO_OPERATION_FAILED,
@@ -80,7 +80,7 @@ fn throw_queued_error(global: &JSGlobalObject) -> JsError {
     ))
 }
 
-pub(super) fn wrong_role(global: &JSGlobalObject) -> JsError {
+pub(super) fn throw_wrong_role(global: &JSGlobalObject) -> JsError {
     global.throw_invalid_arguments(format_args!("The context was made for the other role"))
 }
 
@@ -116,7 +116,7 @@ impl Context {
     ) -> bindgen::Result<'a, RefPtr<Self>> {
         bun_boringssl::load();
         let ssl_ctx = ffi::SSL_CTX_new(ffi::DTLS_method())
-            .ok_or_else(|| failed(heap, "Failed to create DTLS SSL_CTX"))?;
+            .ok_or_else(|| operation_failed(heap, "Failed to create DTLS SSL_CTX"))?;
         let raw = ssl_ctx.as_ptr();
         // SAFETY: `raw` is live, and the callbacks have the signatures BoringSSL calls them with.
         let configured = unsafe {
@@ -131,7 +131,7 @@ impl Context {
                 ) == 1
         };
         if !configured {
-            return Err(failed(heap, "Failed to create DTLS SSL_CTX"));
+            return Err(operation_failed(heap, "Failed to create DTLS SSL_CTX"));
         }
         ffi::SSL_CTX_set_options(&ssl_ctx, ffi::SSL_OP_NO_QUERY_MTU);
         ffi::SSL_CTX_clear_mode(&ssl_ctx, ffi::SSL_MODE_NO_AUTO_CHAIN);
@@ -183,9 +183,9 @@ impl Context {
         id
     }
 
-    fn add_to_id(&self, what: u8, data: &[u8]) {
+    fn add_to_id(&self, tag: u8, data: &[u8]) {
         let id = &self.identity.id;
-        id.set(chain_id(&id.get(), what, data));
+        id.set(chain_id(&id.get(), tag, data));
     }
 
     #[optimize(size)]
@@ -251,7 +251,7 @@ impl Context {
 
     /// Returns how many certificates `pem` has.
     #[optimize(size)]
-    fn trust(&self, pem: &[u8], announce: bool) -> usize {
+    fn add_trusted_certs(&self, pem: &[u8], advertise_as_client_ca: bool) -> usize {
         let store = ssl::SSL_CTX_get_cert_store(self.ssl_ctx());
         let Some(store) = store.filter(|_| !self.shares_store.get()) else {
             return 0;
@@ -260,7 +260,8 @@ impl Context {
         let mut count = 0;
         while let Some(cert) = next_certificate(&bio) {
             if ffi::X509_STORE_add_cert(store, &cert) != 1
-                || (announce && ffi::SSL_CTX_add_client_CA(self.ssl_ctx(), &cert) != 1)
+                || (advertise_as_client_ca
+                    && ffi::SSL_CTX_add_client_CA(self.ssl_ctx(), &cert) != 1)
             {
                 bun_core::out_of_memory();
             }
@@ -273,8 +274,11 @@ impl Context {
 
     #[optimize(size)]
     pub(crate) fn add_ca_cert<'a>(&self, heap: &JsHeap<'a>, pem: &[u8]) -> bindgen::Result<'a, ()> {
-        if self.trust(pem, true) == 0 {
-            return Err(failed(heap, "No CA certificates found in PEM data"));
+        if self.add_trusted_certs(pem, true) == 0 {
+            return Err(operation_failed(
+                heap,
+                "No CA certificates found in PEM data",
+            ));
         }
         Ok(())
     }
@@ -284,7 +288,7 @@ impl Context {
         let defaults = (cx.global().bun_vm()).tls_config(Default::default(), self.role);
         if let Some(certificates) = defaults.ca_bytes() {
             for pem in certificates {
-                self.trust(pem, false);
+                self.add_trusted_certs(pem, false);
             }
         } else if let Some(store) = bun_uws_sys::ssl::us_get_shared_default_ca_store() {
             ffi::SSL_CTX_set_cert_store(self.ssl_ctx(), store);
@@ -306,7 +310,7 @@ impl Context {
         if !without_nul(ciphers)
             .is_some_and(|list| ffi::SSL_CTX_set_cipher_list(self.ssl_ctx(), (&list).into()) == 1)
         {
-            return Err(failed(heap, "SSL_CTX_set_cipher_list failed"));
+            return Err(operation_failed(heap, "SSL_CTX_set_cipher_list failed"));
         }
         Ok(())
     }
@@ -326,7 +330,7 @@ impl Context {
                 ) == 1
             }
         }) {
-            return Err(failed(heap, "Failed to set ECDH curve"));
+            return Err(operation_failed(heap, "Failed to set ECDH curve"));
         }
         Ok(())
     }
@@ -340,7 +344,7 @@ impl Context {
         if !without_nul(profiles)
             .is_some_and(|list| ffi::SSL_CTX_set_srtp_profiles(self.ssl_ctx(), (&list).into()) == 1)
         {
-            return Err(failed(heap, "SSL_CTX_set_tlsext_use_srtp failed"));
+            return Err(operation_failed(heap, "SSL_CTX_set_tlsext_use_srtp failed"));
         }
         Ok(())
     }
@@ -364,7 +368,7 @@ impl Context {
             )
         };
         if status != 0 {
-            return Err(failed(heap, "SSL_CTX_set_alpn_protos failed"));
+            return Err(operation_failed(heap, "SSL_CTX_set_alpn_protos failed"));
         }
         Ok(())
     }
@@ -436,7 +440,7 @@ impl Context {
                 ffi::SSL_CTX_use_psk_identity_hint(self.ssl_ctx(), (&hint).into()) == 1
             })
         {
-            return Err(failed(heap, "Failed to set PSK identity hint"));
+            return Err(operation_failed(heap, "Failed to set PSK identity hint"));
         }
         Ok(())
     }
@@ -458,11 +462,11 @@ impl Context {
             let Some(context) =
                 js::from_js(&context).filter(|context| context.role == TlsRole::Server)
             else {
-                return Err(wrong_role(global));
+                return Err(throw_wrong_role(global));
             };
             sni.push((name, Rc::clone(&context.identity)));
         }
-        let selects = !sni.is_empty() || callback.is_some();
+        let needs_sni_callback = !sni.is_empty() || callback.is_some();
         self.sni.set(sni);
         js::sni_set_cached(
             this_value.to_js(),
@@ -473,12 +477,12 @@ impl Context {
         );
         ffi::SSL_CTX_set_tlsext_servername_callback(
             self.ssl_ctx(),
-            selects.then_some(on_servername as ffi::ServernameCallback),
+            needs_sni_callback.then_some(on_servername as ffi::ServernameCallback),
         );
         Ok(())
     }
 
-    fn listed_identity(&self, servername: Option<&[u8]>) -> Option<Rc<Identity>> {
+    fn find_identity(&self, servername: Option<&[u8]>) -> Option<Rc<Identity>> {
         let find = |wanted: &[u8]| self.sni.get().iter().find(|(name, _)| **name == *wanted);
         let (_, identity) = servername.and_then(find).or_else(|| find(b"*"))?;
         Some(Rc::clone(identity))
@@ -490,12 +494,13 @@ extern "C" fn on_servername(ssl: &mut SSL, _alert: &mut c_int, _: *mut c_void) -
     let session = Session::from_ssl(ssl);
     let Some(identity) = session
         .context()
-        .listed_identity(servername.as_deref())
+        .find_identity(servername.as_deref())
         .or_else(|| {
             if !servername.as_deref().is_none_or(strings::is_valid_utf8) {
                 return None;
             }
-            let answer = session.ask(js::sni_get_cached, servername.as_deref())?;
+            let answer =
+                session.call_context_callback(js::sni_get_cached, servername.as_deref())?;
             let context = js::from_js(&answer).filter(|context| context.role == TlsRole::Server)?;
             Some(Rc::clone(&context.identity))
         })
@@ -568,20 +573,20 @@ extern "C" fn on_verify(store: &X509_STORE_CTX, _: *mut c_void) -> c_int {
         return 0;
     };
     let mut verdict = verify_chain(store, purpose);
-    let dated = matches!(
+    let is_time_error = matches!(
         verdict,
         ffi::X509_V_ERR_CERT_HAS_EXPIRED | ffi::X509_V_ERR_CERT_NOT_YET_VALID
     );
-    if dated || verdict == ffi::X509_V_OK {
-        let mut otherwise = ffi::X509_V_OK;
-        if dated {
-            otherwise = verify_chain_at_any_time(store, leaf, purpose);
+    if is_time_error || verdict == ffi::X509_V_OK {
+        let mut other_verdict = ffi::X509_V_OK;
+        if is_time_error {
+            other_verdict = verify_chain_ignoring_time(store, leaf, purpose);
         }
-        if otherwise == ffi::X509_V_OK {
-            otherwise = session.check_identity(leaf);
+        if other_verdict == ffi::X509_V_OK {
+            other_verdict = session.check_identity(leaf);
         }
-        if otherwise != ffi::X509_V_OK {
-            verdict = otherwise;
+        if other_verdict != ffi::X509_V_OK {
+            verdict = other_verdict;
         }
     }
     ffi::X509_STORE_CTX_set_error(store, verdict);
@@ -596,21 +601,21 @@ fn verify_chain(store: &X509_STORE_CTX, purpose: c_int) -> c_int {
     }
 }
 
-fn verify_chain_at_any_time(like: &X509_STORE_CTX, leaf: &X509, purpose: c_int) -> c_int {
+fn verify_chain_ignoring_time(original: &X509_STORE_CTX, leaf: &X509, purpose: c_int) -> c_int {
     let Some(store) = ssl::X509_STORE_CTX_new() else {
         return ffi::X509_V_ERR_UNSPECIFIED;
     };
-    // SAFETY: what `store` points to is held by `like`, which outlives it. The parameters are those of live contexts.
+    // SAFETY: what `store` points to is held by `original`, which outlives it. The parameters are those of live contexts.
     let ready = unsafe {
         ssl::X509_STORE_CTX_init(
             &store,
-            ffi::X509_STORE_CTX_get0_store(like),
+            ffi::X509_STORE_CTX_get0_store(original),
             Some(leaf),
-            ffi::X509_STORE_CTX_get0_untrusted(like),
+            ffi::X509_STORE_CTX_get0_untrusted(original),
         ) == 1
             && ffi::X509_VERIFY_PARAM_set1(
                 ffi::X509_STORE_CTX_get0_param(&store),
-                ffi::X509_STORE_CTX_get0_param(like),
+                ffi::X509_STORE_CTX_get0_param(original),
             ) == 1
             && ffi::X509_VERIFY_PARAM_set_flags(
                 ffi::X509_STORE_CTX_get0_param(&store),
@@ -679,7 +684,7 @@ unsafe extern "C" fn on_server_psk(
     let Some(key) = identity
         .map(|identity| identity.to_cstr().to_bytes())
         .filter(|identity| strings::is_valid_utf8(identity))
-        .and_then(|identity| session.ask(js::psk_get_cached, Some(identity)))
+        .and_then(|identity| session.call_context_callback(js::psk_get_cached, Some(identity)))
         .and_then(|answer| answer.as_array_buffer(session.global()))
     else {
         return 0;
@@ -699,7 +704,7 @@ unsafe extern "C" fn on_client_psk(
 ) -> c_uint {
     let session = Session::from_ssl(ssl);
     let Some(answer) = session
-        .ask(
+        .call_context_callback(
             js::psk_get_cached,
             hint.map(|hint| hint.to_cstr().to_bytes()),
         )

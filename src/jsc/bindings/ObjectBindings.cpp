@@ -379,7 +379,7 @@ extern "C" EncodedJSValue JSC__JSObject__getOption(JSObject* object, JSGlobalObj
     return value == JSValue::ValueDeleted ? EncodedJSValue {} : value;
 }
 
-extern "C" EncodedJSValue JSC__JSObject__getOptionBySymbolFor(JSObject* object, JSGlobalObject* globalObject, const EncodedSlice& name)
+extern "C" EncodedJSValue JSC__JSObject__getOptionByRegisteredSymbol(JSObject* object, JSGlobalObject* globalObject, const EncodedSlice& name)
 {
     VM& vm = globalObject->vm();
     auto key = Identifier::fromUid(vm.symbolRegistry().symbolForKey(Zig::toStringCopy(name)));

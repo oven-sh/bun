@@ -18,8 +18,8 @@ pub struct Stamp {
 }
 
 /// In nanoseconds. FAT has the coarsest. Linux before 6.13 counts timer ticks on every file system.
-const LONGEST_CLOCK_STEP: i128 = 2_000_000_000;
-const LARGEST_HASHED_FILE: u64 = 1024 * 1024;
+const MAX_TIMESTAMP_GRANULARITY_NS: i128 = 2_000_000_000;
+const MAX_HASHED_FILE_SIZE: u64 = 1024 * 1024;
 
 impl Stamp {
     pub fn of(path: &[u8]) -> Stamp {
@@ -44,8 +44,8 @@ impl Stamp {
         differs
     }
 
-    /// Whether [`Stamp::of`] can tell more by now.
-    pub fn lacks_content(self) -> bool {
+    /// Whether the stamp has no hash although the file changed too recently for its time to be reliable.
+    pub fn needs_content_hash(self) -> bool {
         self.content == 0 && self.is_recent_at(bun_core::time::nano_timestamp())
     }
 
@@ -64,11 +64,11 @@ impl Stamp {
     }
 
     fn is_recent_at(self, time: i128) -> bool {
-        time - i128::from(self.changed) <= LONGEST_CLOCK_STEP
+        time - i128::from(self.changed) <= MAX_TIMESTAMP_GRANULARITY_NS
     }
 
     fn hash(self, path: &[u8]) -> u64 {
-        if self.size > LARGEST_HASHED_FILE {
+        if self.size > MAX_HASHED_FILE_SIZE {
             return 0;
         }
         File::openat(Fd::cwd(), path, O::RDONLY | O::NONBLOCK, 0)

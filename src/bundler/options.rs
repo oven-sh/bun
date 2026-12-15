@@ -1801,7 +1801,7 @@ impl<'a> BundleOptions<'a> {
             opts.env.files = transform.env_files.clone().into_boxed_slice();
         }
 
-        opts.env.files_add_to_defaults = transform.env_files_add_to_defaults;
+        opts.env.files_extend_defaults = transform.env_files_extend_defaults;
         opts.env.disable_default_env_files = transform.disable_default_env_files;
 
         if let Some(origin) = &transform.origin {
@@ -2001,7 +2001,7 @@ pub struct Env {
     pub prefix: Box<[u8]>,
     /// List of explicit env files to load (e..g specified by --env-file args)
     pub(crate) files: Box<[Box<[u8]>]>,
-    pub(crate) files_add_to_defaults: bool,
+    pub(crate) files_extend_defaults: bool,
 
     /// If true, disable loading of default .env files (from --no-env-file flag or bunfig)
     pub disable_default_env_files: bool,
@@ -2013,7 +2013,7 @@ impl Default for Env {
             behavior: api::DotEnvBehavior::disable,
             prefix: Box::default(),
             files: Box::default(),
-            files_add_to_defaults: false,
+            files_extend_defaults: false,
             disable_default_env_files: false,
         }
     }

@@ -281,7 +281,7 @@ impl JSValue {
         self.is_cell() && self.js_type().is_array()
     }
     /// `Array.isArray`, but `false` where that throws for a revoked proxy.
-    pub fn is_array_or_proxy_of_one(mut self) -> bool {
+    pub fn is_array_or_array_proxy(mut self) -> bool {
         while self.is_cell() && self.js_type() == JSType::ProxyObject {
             self = self.get_proxy_internal_field(ProxyField::Target);
         }

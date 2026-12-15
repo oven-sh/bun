@@ -46,10 +46,10 @@ export const WelchTest = b.dictionary(
 );
 
 /** The body refuses an array, in the words of Node.js. */
-const asOptions = { reportedAs: "options", allowArray: true } as const;
+const optionsDictionary = { reportedAs: "options", allowArray: true } as const;
 export const ConfidenceOptions = b.dictionary(
   { confidence: { type: b.f64.default(0.95), expected: ["number"] } },
-  asOptions,
+  optionsDictionary,
 );
 export const QrdeOptions = b.dictionary(
   {
@@ -58,13 +58,13 @@ export const QrdeOptions = b.dictionary(
     dequantize: b.any,
     cache: { type: b.bool.default(false), expected: ["boolean"] },
   },
-  asOptions,
+  optionsDictionary,
 );
 
-const ofValue = { args: { value: b.f64 }, expected: { value: ["number"] } } as const;
-const ofOther = { args: { other: b.self }, expected: { other: ["Histogram"] } } as const;
+const takesValue = { args: { value: b.f64 }, expected: { value: ["number"] } } as const;
+const takesHistogram = { args: { other: b.self }, expected: { other: ["Histogram"] } } as const;
 const readsOptions = { capability: "js", throws: true } as const;
-const mapOfNumbers = b.any.returning(table.instance("Map").holding({ key: table.f64, value: table.f64 }).fresh.spec);
+const numberMap = b.any.returning(table.instance("Map").holding({ key: table.f64, value: table.f64 }).fresh.spec);
 
 /** https://github.com/nodejs/node/blob/v26.12.1/lib/internal/histogram.js */
 export const Histogram = b.class({
@@ -75,9 +75,9 @@ export const Histogram = b.class({
   proto: {
     count: { getter: b.u64 },
     countBigInt: { ...bigInt, rustName: "count" },
-    ccdf: { ...ofValue, returns: b.f64 },
-    cdf: { ...ofValue, returns: b.f64 },
-    countAt: { ...ofValue, returns: b.u64 },
+    ccdf: { ...takesValue, returns: b.f64 },
+    cdf: { ...takesValue, returns: b.f64 },
+    countAt: { ...takesValue, returns: b.u64 },
     min: { getter: b.u64 },
     minBigInt: { ...bigInt, rustName: "min" },
     max: { getter: b.u64 },
@@ -102,16 +102,16 @@ export const Histogram = b.class({
       capability: "heap",
       throws: true,
     },
-    ksTest: { ...ofOther, returns: b.f64 },
+    ksTest: { ...takesHistogram, returns: b.f64 },
     welchTest: {
       ...readsOptions,
       args: { other: b.self, options: ConfidenceOptions.default({}).withValue },
       expected: { other: ["Histogram"], options: ["object"] },
       returns: WelchTest,
     },
-    mannWhitneyTest: { ...ofOther, returns: MannWhitneyTest },
-    cohensD: { ...ofOther, returns: b.f64 },
-    cliffsD: { ...ofOther, returns: b.f64 },
+    mannWhitneyTest: { ...takesHistogram, returns: MannWhitneyTest },
+    cohensD: { ...takesHistogram, returns: b.f64 },
+    cliffsD: { ...takesHistogram, returns: b.f64 },
     kurtosis: { getter: b.f64 },
     /** A `Map`. */
     linearBuckets: {
@@ -123,7 +123,7 @@ export const Histogram = b.class({
     logBuckets: {
       args: { firstBucket: b.u64.validateInteger(1, Number.MAX_SAFE_INTEGER), base: b.f64 },
       expected: { base: ["number"] },
-      returns: mapOfNumbers,
+      returns: numberMap,
       capability: "js",
       throws: true,
     },
@@ -143,7 +143,7 @@ export const Histogram = b.class({
     percentilesAt: {
       args: { percentiles: b.any },
       length: 1,
-      returns: mapOfNumbers,
+      returns: numberMap,
       capability: "js",
       throws: true,
       uses: { percentiles: [table.everything] },
@@ -162,7 +162,7 @@ export const Histogram = b.class({
     reset: {},
     resetCount: { getter: b.u64 },
     snapshot: { returns: b.self, capability: "heap" },
-    diff: { ...ofOther, returns: b.self, capability: "heap", throws: true },
+    diff: { ...takesHistogram, returns: b.self, capability: "heap", throws: true },
     toJSON: { returns: HistogramJSON, capability: "heap", throws: true },
     "@@inspectCustom": { builtin: true, length: 2 },
   },

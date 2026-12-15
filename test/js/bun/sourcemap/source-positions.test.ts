@@ -613,7 +613,7 @@ describe.concurrent("a loaded file with its own source map", () => {
     },
   };
   // The same two places in `original`.
-  const inOriginal = { boom: "4:13", call: "8:11" };
+  const originalPositions = { boom: "4:13", call: "8:11" };
 
   type Format = keyof typeof transpiled;
   const mapOf = (format: Format, source: string, more: object = {}) =>
@@ -746,7 +746,7 @@ describe.concurrent("a loaded file with its own source map", () => {
     };
     using dir = tempDir("own-source-map-switch", files);
     const loaded = (name: string) => `at boom (<dir>/${name}.js:${transpiled.cjs.boom})`;
-    const mapped = (name: string) => `at boom (<dir>/${name}.ts:${inOriginal.boom})`;
+    const mapped = (name: string) => `at boom (<dir>/${name}.ts:${originalPositions.boom})`;
     const want = {
       stdout: {
         "enable, load": mapped("a"),
@@ -806,7 +806,7 @@ describe.concurrent("a loaded file with its own source map", () => {
     const frames = {
       stdout: {
         "import(), enable, await": `at boom (<dir>/a.mjs:${transpiled.esm.boom})`,
-        "enable, import(), disable, await, enable": `at boom (<dir>/b.ts:${inOriginal.boom})`,
+        "enable, import(), disable, await, enable": `at boom (<dir>/b.ts:${originalPositions.boom})`,
       },
       stderr: "",
       exitCode: 0,
@@ -844,7 +844,7 @@ describe.concurrent("a loaded file with its own source map", () => {
     expect(printed(await run(String(dir), ["main.mjs"]))).toEqual({
       stdout: {
         // node v26.13.0: at boom (file://<dir>/dep.mjs:2:11)
-        "import(), enable, await": `at boom (<dir>/dep.ts:${inOriginal.boom})`,
+        "import(), enable, await": `at boom (<dir>/dep.ts:${originalPositions.boom})`,
         // node v26.13.0: at boom (<dir>/dep2.ts:4:9)
         "enable, import(), disable, await, enable": `at boom (<dir>/dep2.mjs:${transpiled.esm.boom})`,
       },
@@ -857,7 +857,7 @@ describe.concurrent("a loaded file with its own source map", () => {
   // is too late for the next. node v26.13.0 has no `--preload`. For the other three it prints the same files with
   // the position that V8 reports: `<dir>/required.ts:4:9`, `<dir>/imported.ts:4:9`, `file://<dir>/imported.mjs:2:11`.
   test("a preload sets the switch in time for what the entry point loads, and a static import does not", async () => {
-    const printsTheFrame = `
+    const printFrameSource = `
       ${firstFrame}
       console.log(JSON.stringify(firstFrame(boom)));
     `;
@@ -866,9 +866,9 @@ describe.concurrent("a loaded file with its own source map", () => {
       ...withMap("imported.mjs", "esm"),
       "enable.cjs": `process.setSourceMapsEnabled(true);\n`,
       "enable.mjs": `process.setSourceMapsEnabled(true);\n`,
-      "main.cjs": `const { boom } = require("./required.cjs");\n${printsTheFrame}`,
-      "main.mjs": `import { boom } from "./imported.mjs";\n${printsTheFrame}`,
-      "imports-enable.mjs": `import "./enable.mjs";\nimport { boom } from "./imported.mjs";\n${printsTheFrame}`,
+      "main.cjs": `const { boom } = require("./required.cjs");\n${printFrameSource}`,
+      "main.mjs": `import { boom } from "./imported.mjs";\n${printFrameSource}`,
+      "imports-enable.mjs": `import "./enable.mjs";\nimport { boom } from "./imported.mjs";\n${printFrameSource}`,
     };
     using dir = tempDir("own-source-map-switch-preload", files);
     const ways = [
@@ -880,9 +880,9 @@ describe.concurrent("a loaded file with its own source map", () => {
     const results = await Promise.all(ways.map(args => run(String(dir), args)));
     const prints = (frame: string) => ({ stdout: frame, stderr: "", exitCode: 0 });
     const want: Record<string, ReturnType<typeof prints>> = {
-      "--preload ./enable.cjs main.cjs": prints(`at boom (<dir>/required.ts:${inOriginal.boom})`),
-      "-r ./enable.cjs main.cjs": prints(`at boom (<dir>/required.ts:${inOriginal.boom})`),
-      "--import ./enable.mjs main.mjs": prints(`at boom (<dir>/imported.ts:${inOriginal.boom})`),
+      "--preload ./enable.cjs main.cjs": prints(`at boom (<dir>/required.ts:${originalPositions.boom})`),
+      "-r ./enable.cjs main.cjs": prints(`at boom (<dir>/required.ts:${originalPositions.boom})`),
+      "--import ./enable.mjs main.mjs": prints(`at boom (<dir>/imported.ts:${originalPositions.boom})`),
       "imports-enable.mjs": prints(`at boom (<dir>/imported.mjs:${transpiled.esm.boom})`),
     };
     expect(Object.fromEntries(ways.map((args, i) => [args.join(" "), printed(results[i])]))).toEqual(want);
@@ -915,22 +915,22 @@ describe.concurrent("a loaded file with its own source map", () => {
       // The preview, the message and the frame of `boom`.
       return { stdout, stderr: stderr.split("\n").slice(0, stderr.split("\n").indexOf("error: kaboom") + 2), exitCode };
     };
-    const atLoaded = [
+    const loadedPositionLines = [
       ...preview(code, transpiled[format].boom).split("\n"),
       "error: kaboom",
       `      at boom (<dir>/${entry}:${transpiled[format].boom})`,
     ];
-    const atOriginal = [
-      ...preview(original, inOriginal.boom).split("\n"),
+    const originalPositionLines = [
+      ...preview(original, originalPositions.boom).split("\n"),
       "error: kaboom",
-      `      at boom (<dir>/entry.ts:${inOriginal.boom})`,
+      `      at boom (<dir>/entry.ts:${originalPositions.boom})`,
     ];
 
     test("is in the original file with --enable-source-maps, and in the loaded file without it", async () => {
       const files = { ...external, "entry.ts": original };
       expect(await Promise.all([printedError(files, ["--enable-source-maps"]), printedError(files, [])])).toEqual([
-        { stdout: "", stderr: atOriginal, exitCode: 1 },
-        { stdout: "", stderr: atLoaded, exitCode: 1 },
+        { stdout: "", stderr: originalPositionLines, exitCode: 1 },
+        { stdout: "", stderr: loadedPositionLines, exitCode: 1 },
       ]);
     });
 
@@ -938,14 +938,14 @@ describe.concurrent("a loaded file with its own source map", () => {
       const inline = dataUrl(mapOf(format, "entry.ts", { sourcesContent: [original] }));
       expect(
         await printedError({ [entry]: `${code}//# sourceMappingURL=${inline}\n` }, ["--enable-source-maps"]),
-      ).toEqual({ stdout: "", stderr: atOriginal, exitCode: 1 });
+      ).toEqual({ stdout: "", stderr: originalPositionLines, exitCode: 1 });
     });
 
     // Node.js prints the line of the loaded file then, under the name of the loaded file.
     test("has no source lines when nothing has the original text", async () => {
       expect(await printedError(external, ["--enable-source-maps"])).toEqual({
         stdout: "",
-        stderr: atOriginal.slice(-2),
+        stderr: originalPositionLines.slice(-2),
         exitCode: 1,
       });
     });
@@ -996,12 +996,12 @@ describe.concurrent("a loaded file with its own source map", () => {
       stderr: "",
       exitCode: 0,
     });
-    const [withTheFlag, without] = await Promise.all([
+    const [withFlag, without] = await Promise.all([
       run(String(dir), ["--enable-source-maps", "main.mjs"]),
       run(String(dir), ["main.mjs"]),
     ]);
-    expect([printed(withTheFlag), printed(without)]).toEqual([
-      frames(file => `at boom (<dir>/${file.replace(/\.\w+$/, ".ts")}:${inOriginal.boom})`),
+    expect([printed(withFlag), printed(without)]).toEqual([
+      frames(file => `at boom (<dir>/${file.replace(/\.\w+$/, ".ts")}:${originalPositions.boom})`),
       frames((file, format) => `at boom (<dir>/${file}:${transpiled[format].boom})`),
     ]);
   });
@@ -1017,12 +1017,12 @@ describe.concurrent("a loaded file with its own source map", () => {
         console.log(firstFrame(require("./lib.js").boom));
       `,
     });
-    const [withTheFlag, without] = await Promise.all([
+    const [withFlag, without] = await Promise.all([
       run(String(dir), ["--inspect=127.0.0.1:0", "--enable-source-maps", "main.cjs"]),
       run(String(dir), ["--inspect=127.0.0.1:0", "main.cjs"]),
     ]);
-    expect([withTheFlag, without].map(({ stdout, exitCode }) => ({ stdout, exitCode }))).toEqual([
-      { stdout: `at boom (<dir>/lib.ts:${inOriginal.boom})\n`, exitCode: 0 },
+    expect([withFlag, without].map(({ stdout, exitCode }) => ({ stdout, exitCode }))).toEqual([
+      { stdout: `at boom (<dir>/lib.ts:${originalPositions.boom})\n`, exitCode: 0 },
       { stdout: `at boom (<dir>/lib.js:${transpiled.cjs.boom})\n`, exitCode: 0 },
     ]);
   });
@@ -1039,7 +1039,7 @@ describe.concurrent("a loaded file with its own source map", () => {
       stdout: {
         // `Error` of `new Error("bundled")`.
         bundled: ["executable/main.cjs:2:13", "executable/main.cjs:2:13"],
-        loaded: [`at boom (<dir>/off.js:${transpiled.cjs.boom})`, `at boom (<dir>/on.ts:${inOriginal.boom})`],
+        loaded: [`at boom (<dir>/off.js:${transpiled.cjs.boom})`, `at boom (<dir>/on.ts:${originalPositions.boom})`],
       },
       stderr: "",
       exitCode: 0,
@@ -1096,23 +1096,23 @@ describe.concurrent("a loaded file with its own source map", () => {
     });
     const inSource = prints("at boom (<dir>/entry.ts:4:13)", "<dir>/entry.ts:4");
     const inOutput = (name: string) => prints(`at boom (<dir>/${name}/entry.js:3:13)`, `<dir>/${name}/entry.js:3`);
-    const [forBun, forNode, forNodeWithoutAComment] = await Promise.all(
+    const [forBun, forNode, forNodeWithoutComment] = await Promise.all(
       (Object.keys(made) as (keyof typeof made)[]).map(cells),
     );
     // Each is [without the switch, with --enable-source-maps].
     const want = {
       forBun: [inSource, inSource],
       forNode: [inOutput("for-node"), prints("at boom (<dir>/entry.ts:4:13)", "<dir>/for-node/entry.js:3")],
-      forNodeWithoutAComment: [inOutput("for-node-without-a-comment"), inOutput("for-node-without-a-comment")],
+      forNodeWithoutComment: [inOutput("for-node-without-a-comment"), inOutput("for-node-without-a-comment")],
     };
-    expect({ forBun, forNode, forNodeWithoutAComment }).toEqual(want);
+    expect({ forBun, forNode, forNodeWithoutComment }).toEqual(want);
     // Node.js runs what is built for it, in a copy of the folder.
-    for (const [name, [without, withTheFlag]] of Object.entries({
+    for (const [name, [without, withFlag]] of Object.entries({
       "for-node": want.forNode,
-      "for-node-without-a-comment": want.forNodeWithoutAComment,
+      "for-node-without-a-comment": want.forNodeWithoutComment,
     })) {
       await expectNodeToPrint(String(dir), [`${name}/entry.js`], without);
-      await expectNodeToPrint(String(dir), ["--enable-source-maps", `${name}/entry.js`], withTheFlag);
+      await expectNodeToPrint(String(dir), ["--enable-source-maps", `${name}/entry.js`], withFlag);
     }
   });
 
@@ -1149,7 +1149,7 @@ describe.concurrent("a loaded file with its own source map", () => {
     };
     using dir = tempDir("own-source-map-node-modules", files);
     const loaded = (file: string) => `at boom (<dir>/${file}.js:${transpiled.cjs.boom})`;
-    const mapped = (file: string) => `at boom (<dir>/${file}.ts:${inOriginal.boom})`;
+    const mapped = (file: string) => `at boom (<dir>/${file}.ts:${originalPositions.boom})`;
     const want = {
       stdout: {
         "setSourceMapsSupport(true)": loaded("node_modules/dep/a"),
@@ -1199,7 +1199,7 @@ describe.concurrent("a loaded file with its own source map", () => {
     const [line, column] = transpiled.cjs.call.split(":").map(Number);
     const want = {
       stdout: {
-        "Error.stack": `at call (<dir>/lib.ts:${inOriginal.call})`,
+        "Error.stack": `at call (<dir>/lib.ts:${originalPositions.call})`,
         "CallSite": {
           getFileName: "<dir>/lib.js",
           getScriptNameOrSourceURL: "<dir>/lib.js",
@@ -1373,7 +1373,7 @@ describe.concurrent("a loaded file with its own source map", () => {
       stderr: ["    at <dir>/bad.js:1:10", "    at <dir>/bad.js:2:32"],
       exitCode: 1,
     });
-    const inTheLoadedFile = {
+    const unmappedResult = {
       stdout: {
         name: "SyntaxError",
         line: 2,
@@ -1383,7 +1383,7 @@ describe.concurrent("a loaded file with its own source map", () => {
       stderr: "",
       exitCode: 0,
     };
-    expect([printed(caught), printed(caughtWithout)]).toEqual([inTheLoadedFile, inTheLoadedFile]);
+    expect([printed(caught), printed(caughtWithout)]).toEqual([unmappedResult, unmappedResult]);
   });
 
   // Node.js says nothing either. It reads an index map that has `sources` beside its `sections`. Bun reads no
@@ -1428,7 +1428,7 @@ describe.concurrent("a loaded file with its own source map", () => {
     const loaded = (file: string) => `at boom (<dir>/${file}:${transpiled.cjs.boom})`;
     expect(printed(await run(String(dir), ["--enable-source-maps", "main.cjs"]))).toEqual({
       stdout: {
-        "a source map": `at boom (<dir>/usable.ts:${inOriginal.boom})`,
+        "a source map": `at boom (<dir>/usable.ts:${originalPositions.boom})`,
         ...Object.fromEntries(Object.keys(unusable).map(label => [label, loaded(name(label))])),
         "a data: URL that is not base64": loaded("bad-base64.js"),
         "an empty URL": loaded("empty-url.js"),
@@ -1450,12 +1450,12 @@ describe.concurrent("a loaded file with its own source map", () => {
     });
     mkfifo(join(String(dir), "fifo.js.map"));
     const loaded = (file: string) => `at boom (<dir>/${file}:${transpiled.cjs.boom})`;
-    const [withTheFlag, without] = await Promise.all([
+    const [withFlag, without] = await Promise.all([
       run(String(dir), ["--enable-source-maps", "main.cjs"]),
       run(String(dir), ["main.cjs"]),
     ]);
-    expect([printed(withTheFlag), printed(without)]).toEqual([
-      { stdout: [`at boom (<dir>/usable.ts:${inOriginal.boom})`, loaded("fifo.js")], stderr: "", exitCode: 0 },
+    expect([printed(withFlag), printed(without)]).toEqual([
+      { stdout: [`at boom (<dir>/usable.ts:${originalPositions.boom})`, loaded("fifo.js")], stderr: "", exitCode: 0 },
       { stdout: [loaded("usable.js"), loaded("fifo.js")], stderr: "", exitCode: 0 },
     ]);
   });
@@ -1489,8 +1489,8 @@ describe.concurrent("a loaded file with its own source map", () => {
       stderr: stderr.split("\n").filter(line => line && !line.startsWith("DEBUG: ")),
       exitCode,
     }).toEqual({
-      first: `at boom (<dir>/first.ts:${inOriginal.boom})`,
-      last: `at boom (<dir>/second.ts:${inOriginal.boom})`,
+      first: `at boom (<dir>/first.ts:${originalPositions.boom})`,
+      last: `at boom (<dir>/second.ts:${originalPositions.boom})`,
       stderr: [],
       exitCode: 0,
     });
@@ -1648,7 +1648,7 @@ describe.concurrent("a loaded file with its own source map", () => {
     for (const [label, module] of modules) {
       const source = forms[label][2];
       want[label] = source
-        ? `at boom (<dir>/${join("forms", source).replaceAll("\\", "/")}:${inOriginal.boom})`
+        ? `at boom (<dir>/${join("forms", source).replaceAll("\\", "/")}:${originalPositions.boom})`
         : `at boom (<dir>/${module}:${transpiled.cjs.boom})`;
     }
     expect(printed(await run(String(dir), ["--enable-source-maps", "main.cjs"]))).toEqual({
@@ -1717,9 +1717,11 @@ describe.concurrent("a loaded file with its own source map", () => {
     const want = {
       stdout: [
         ...named.map(([, , name], i) =>
-          name === null ? `at boom (<dir>/s${i}.js:${transpiled.cjs.boom})` : `at boom (${name}:${inOriginal.boom})`,
+          name === null
+            ? `at boom (<dir>/s${i}.js:${transpiled.cjs.boom})`
+            : `at boom (${name}:${originalPositions.boom})`,
         ),
-        `at boom (<dir>/src/original.ts:${inOriginal.boom})`,
+        `at boom (<dir>/src/original.ts:${originalPositions.boom})`,
       ],
       stderr: "",
       exitCode: 0,
@@ -1731,7 +1733,7 @@ describe.concurrent("a loaded file with its own source map", () => {
 
   // A module that returns errors nothing has read. The functions of their stacks are garbage once `make` returns, so
   // a collection formats the stacks. The finally blocks keep every return out of tail position.
-  const madeUnread = {
+  const unreadStackFiles = {
     "make.js": [
       `exports.make = function () {`,
       `  function thrower() { try { return new Error("made"); } finally {} }`,
@@ -1757,7 +1759,7 @@ describe.concurrent("a loaded file with its own source map", () => {
     ["the collection behind the load of the entry point", "makeErrors();", ""],
   ])("a stack that %s formats is in the original file", async (_, atLoad, later) => {
     using dir = tempDir("own-source-map-collection", {
-      ...madeUnread,
+      ...unreadStackFiles,
       "main.cjs": `
         const { make } = require("./make.js");
         const makeErrors = () => (globalThis.errors = Array.from({ length: 8 }, () => make()));
@@ -1780,7 +1782,7 @@ describe.concurrent("a loaded file with its own source map", () => {
   // text that a collection makes for a stack nothing read stands in for that read.
   test("with an Error.prepareStackTrace, a stack that a collection formats is in the loaded file", async () => {
     using dir = tempDir("own-source-map-collection-formatter", {
-      ...madeUnread,
+      ...unreadStackFiles,
       "main.cjs": `
         Error.prepareStackTrace = (error, sites) => "prepared: " + sites[0].getFileName() + ":" + sites[0].getLineNumber();
         const { make } = require("./make.js");
@@ -1805,7 +1807,7 @@ describe.concurrent("a loaded file with its own source map", () => {
   test("a collection that reads a source map during the load of a .jsonc file leaves that file whole", async () => {
     const strings = Array.from({ length: 600 }, (_, i) => String(i).padEnd(4096, "x"));
     using dir = tempDir("own-source-map-collection-in-a-load", {
-      ...madeUnread,
+      ...unreadStackFiles,
       "data.jsonc": `// a comment\n${JSON.stringify(strings)}`,
       "main.cjs": `
         const { make } = require("./make.js");
@@ -1881,7 +1883,7 @@ describe.concurrent("a loaded file with its own source map", () => {
         .map(error => error.split("\n").slice(0, error.split("\n").indexOf("error: made")));
       return { "at once": lines[0], "after a read of .stack": lines[1], "after a collection": lines[2], exitCode };
     };
-    const everyOrder = (lines: string[]) => ({
+    const linesByOrder = (lines: string[]) => ({
       "at once": lines,
       "after a read of .stack": lines,
       "after a collection": lines,
@@ -1894,10 +1896,10 @@ describe.concurrent("a loaded file with its own source map", () => {
       "both": await shown("both"),
       "nowhere": await shown("nowhere"),
     }).toEqual({
-      "in-map": everyOrder(previewOf("in the map")),
-      "on-disk": everyOrder(previewOf("on the disk")),
-      "both": everyOrder(previewOf("in the map")),
-      "nowhere": everyOrder([]),
+      "in-map": linesByOrder(previewOf("in the map")),
+      "on-disk": linesByOrder(previewOf("on the disk")),
+      "both": linesByOrder(previewOf("in the map")),
+      "nowhere": linesByOrder([]),
     });
   });
 
@@ -1928,11 +1930,11 @@ describe.concurrent("a loaded file with its own source map", () => {
         console.log(JSON.stringify(out));
       `,
     });
-    const [withTheFlag, without] = await Promise.all([
+    const [withFlag, without] = await Promise.all([
       run(String(dir), ["--enable-source-maps", "main.cjs"]),
       run(String(dir), ["main.cjs"]),
     ]);
-    expect([printed(withTheFlag), printed(without)]).toMatchInlineSnapshot(`
+    expect([printed(withFlag), printed(without)]).toMatchInlineSnapshot(`
       [
         {
           "exitCode": 0,
@@ -2001,16 +2003,16 @@ describe.concurrent("a loaded file with its own source map", () => {
         console.log(JSON.stringify(out));
       `,
     });
-    const [withTheFlag, without] = await Promise.all([
+    const [withFlag, without] = await Promise.all([
       run(String(dir), ["--enable-source-maps", "--preload", "./preload.ts", "main.mjs"]),
       run(String(dir), ["--preload", "./preload.ts", "main.mjs"]),
     ]);
-    expect([printed(withTheFlag), printed(without)]).toEqual([
+    expect([printed(withFlag), printed(without)]).toEqual([
       {
         stdout: {
           "a file path, text with an inline map": "at boom (<dir>/app.original:2:1)",
           "another namespace, the same text": "at boom (virt:thing:7:13)",
-          "a file path, the text of the file": `at boom (<dir>/plain.ts:${inOriginal.boom})`,
+          "a file path, the text of the file": `at boom (<dir>/plain.ts:${originalPositions.boom})`,
         },
         stderr: "",
         exitCode: 0,
@@ -2050,7 +2052,7 @@ describe.concurrent("a loaded file with its own source map", () => {
     // The frame is in the source, whose name has the NUL. Nothing is read for its text.
     expect({ ...printedError, stderr: printedError.stderr.split("\n").slice(0, 2) }).toEqual({
       stdout: "",
-      stderr: ["error: kaboom", `      at boom (<dir>/a\0b.ts:${inOriginal.boom})`],
+      stderr: ["error: kaboom", `      at boom (<dir>/a\0b.ts:${originalPositions.boom})`],
       exitCode: 1,
     });
   });

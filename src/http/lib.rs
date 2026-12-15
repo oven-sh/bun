@@ -230,7 +230,7 @@ pub struct Flags {
     /// While all connections are taken, this request lets the ones without the flag go first.
     pub yields_to_other_requests: bool,
     /// The connection fields that a proxy gets are those of Node.js's `fetch`.
-    pub proxies_like_node: bool,
+    pub uses_node_proxy_headers: bool,
 }
 
 impl Default for Flags {
@@ -240,7 +240,7 @@ impl Default for Flags {
             disable_keepalive: false,
             pool_bypass: PoolBypass::Off,
             disable_decompression: false,
-            proxies_like_node: false,
+            uses_node_proxy_headers: false,
             unfinished_stream: UnfinishedStream::Reject,
             did_have_handshaking_error: false,
             reused_socket_verification: PeerVerification::None,
@@ -1194,7 +1194,7 @@ fn write_proxy_connect(writer: &mut Vec<u8>, client: &HTTPClient) {
         port,
         client.proxy_authorization.as_deref(),
         client.proxy_headers.as_ref(),
-        client.flags.proxies_like_node,
+        client.flags.uses_node_proxy_headers,
     );
 }
 
@@ -1254,7 +1254,7 @@ fn write_proxy_request(writer: &mut Vec<u8>, request: &Request<'_>, client: &HTT
     }
     writer.extend_from_slice(request.path);
     writer.extend_from_slice(b" HTTP/1.1\r\n");
-    if !client.flags.proxies_like_node {
+    if !client.flags.uses_node_proxy_headers {
         writer.extend_from_slice(b"Proxy-Connection: Keep-Alive\r\n");
     }
 

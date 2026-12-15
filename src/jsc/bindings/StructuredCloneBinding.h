@@ -5,7 +5,7 @@
 namespace Bun {
 
 JSC_DECLARE_HOST_FUNCTION(jsFunctionMarkTransferMode);
-JSC_DECLARE_HOST_FUNCTION(jsFunctionSetSidesOfTransferredTransformStream);
+JSC_DECLARE_HOST_FUNCTION(jsFunctionSetTransformStreamSides);
 
 }
 

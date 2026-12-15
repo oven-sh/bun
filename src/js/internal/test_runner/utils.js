@@ -152,11 +152,11 @@ function parsePreviousRuns(rerunFailuresFilePath) {
   return JSONParse(data);
 }
 
-const kNamesDescriptor = new RegExp("^/dev/(?:stdout|stderr|fd/\\d+)$");
+const kDescriptorPathPattern = new RegExp("^/dev/(?:stdout|stderr|fd/\\d+)$");
 
 function createDestination(path) {
   const { constants, createWriteStream } = require("node:fs");
-  const noFollow = kNamesDescriptor.test(path) ? 0 : (constants.O_NOFOLLOW ?? 0);
+  const noFollow = kDescriptorPathPattern.test(path) ? 0 : (constants.O_NOFOLLOW ?? 0);
   const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | noFollow;
   return createWriteStream(path, { __proto__: null, flags, flush: true });
 }

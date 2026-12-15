@@ -200,7 +200,7 @@ impl<'l, 'a> Transferred<'l, 'a> {
             } else if !purpose.has_transferables() || !is_js_transferable(heap, object) {
                 return Err(Failure::InvalidTransferable);
             } else if this.transferables.find_or_push(object.address()).is_some() {
-                return Err(listed_twice(cx, object));
+                return Err(duplicate_transferable_error(cx, object));
             }
         }
         if let Some(list) = list.filter(|_| this.transferables.len() != 0) {
@@ -219,7 +219,7 @@ impl<'l, 'a> Transferred<'l, 'a> {
             if self.transferables.find(object.address()).is_none() {
                 continue;
             }
-            let Some(nested) = transferable::nested_in(cx, object)? else {
+            let Some(nested) = transferable::nested_transferables(cx, object)? else {
                 continue;
             };
             let element = |index| nested.upcast::<OrdinaryElements>().direct_element(index);
@@ -232,7 +232,7 @@ impl<'l, 'a> Transferred<'l, 'a> {
                     None => continue,
                 };
                 if known.is_some() {
-                    return Err(Failure::NestedListedTwice);
+                    return Err(Failure::DuplicateNestedTransferable);
                 }
                 list.push(object);
             }
@@ -242,7 +242,10 @@ impl<'l, 'a> Transferred<'l, 'a> {
 }
 
 #[cold]
-fn listed_twice<'a>(cx: &mut JsScope<'a>, object: JsLocal<'a, JSObject>) -> Failure {
+fn duplicate_transferable_error<'a>(
+    cx: &mut JsScope<'a>,
+    object: JsLocal<'a, JSObject>,
+) -> Failure {
     let name = match object.to_js().get_class_name(cx.global()) {
         Ok(name) => name,
         Err(error) => return error.into(),
@@ -459,7 +462,7 @@ impl Message {
         ports: Ports<'_, 'a>,
     ) -> Result<JsLocal<'a>> {
         if let Some(Attachment::Transferables(_)) = self.attachments.last() {
-            return Err(Failure::NotForVmContext);
+            return Err(Failure::VmContextUnavailable);
         }
         let attached = Attached::Owned(&mut self.attachments);
         read(heap, &self.bytes, attached, ports, Receiver::VmContext)

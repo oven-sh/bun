@@ -51,13 +51,13 @@ private:
     bool m_isConverted { false };
 };
 
-// `EXTERN_APEX` of Node.js. A longer one is external, and the limit of the heap does not count it.
-static constexpr size_t maxLengthOfStringFromBytesInHeap = 0xFBEE9;
+// Node.js's `EXTERN_APEX`. A longer string is external and does not count toward the heap limit.
+static constexpr size_t externalStringThreshold = 0xFBEE9;
 RefPtr<WTF::StringImpl> tryCreateUninitializedExternalString(size_t length, std::span<Latin1Character>&);
 RefPtr<WTF::StringImpl> tryCreateUninitializedExternalString(size_t length, std::span<char16_t>&);
 ALWAYS_INLINE RefPtr<WTF::StringImpl> tryCreateUninitializedStringForBytes(size_t length, auto& characters)
 {
-    if (length > maxLengthOfStringFromBytesInHeap) [[unlikely]]
+    if (length > externalStringThreshold) [[unlikely]]
         return tryCreateUninitializedExternalString(length, characters);
     return WTF::StringImpl::tryCreateUninitialized(length, characters);
 }

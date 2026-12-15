@@ -3,18 +3,14 @@
 const { kDeserialize, kTransfer, kTransferList } = require("internal/worker/js_transferable");
 const { SafeWeakMap } = require("internal/primordials");
 
-const setSidesOfTransformStream = $newCppFunction(
-  "StructuredCloneBinding.cpp",
-  "jsFunctionSetSidesOfTransferredTransformStream",
-  3,
-);
+const setTransformStreamSides = $newCppFunction("StructuredCloneBinding.cpp", "jsFunctionSetTransformStreamSides", 3);
 
 const { pipeTo } = ReadableStream.prototype;
 const getter = (prototype: object, name: string) => Object.getOwnPropertyDescriptor(prototype, name)!.get!;
 const isReadableLocked = getter(ReadableStream.prototype, "locked");
 const isWritableLocked = getter(WritableStream.prototype, "locked");
-const readableOf = getter(TransformStream.prototype, "readable");
-const writableOf = getter(TransformStream.prototype, "writable");
+const getReadable = getter(TransformStream.prototype, "readable");
+const getWritable = getter(TransformStream.prototype, "writable");
 
 function transferError() {
   return new DOMException("Internal transferred ReadableStream error", "DataCloneError");
@@ -215,8 +211,8 @@ define(WritableStream.prototype, {
 define(TransformStream.prototype, {
   [kTransfer](this: TransformStream) {
     if (!$inheritsTransformStream(this)) throw $ERR_INVALID_THIS("TransformStream");
-    const readable = readableOf.$call(this);
-    const writable = writableOf.$call(this);
+    const readable = getReadable.$call(this);
+    const writable = getWritable.$call(this);
     if (isReadableLocked.$call(readable)) {
       throw new DOMException("Cannot transfer a locked ReadableStream", "DataCloneError");
     }
@@ -229,10 +225,10 @@ define(TransformStream.prototype, {
     };
   },
   [kTransferList](this: TransformStream) {
-    return [readableOf.$call(this), writableOf.$call(this)];
+    return [getReadable.$call(this), getWritable.$call(this)];
   },
   [kDeserialize](this: TransformStream, { readable, writable }) {
-    setSidesOfTransformStream(this, readable, writable);
+    setTransformStreamSides(this, readable, writable);
   },
 });
 

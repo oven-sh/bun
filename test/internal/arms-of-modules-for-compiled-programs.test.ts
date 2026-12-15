@@ -267,7 +267,7 @@ const witnessed: Record<string, [line: string, witness: string][]> = {
     ],
     ["? IS_COMPILED_AHEAD_OF_TIME", arm("what-stands-below-the-prototype-of-functions-is-printed.cjs")],
     [
-      "if (!IS_COMPILED_AHEAD_OF_TIME && startedAsNode && ctx.customInspect && kShownLikeNode.has(tag)) {",
+      "if (!IS_COMPILED_AHEAD_OF_TIME && startedAsNode && ctx.customInspect && kInspectLikeNodeTags.has(tag)) {",
       arm("what-util-inspect-shows-of-the-classes-of-fetch.cjs"),
     ],
   ],
@@ -407,15 +407,15 @@ const witnessed: Record<string, [line: string, witness: string][]> = {
       permitsNetwork,
     ],
     [
-      "if (!IS_COMPILED_AHEAD_OF_TIME && hasPermissionModel && failsForLackOfPermission(req, hostname)) return req;",
+      "if (!IS_COMPILED_AHEAD_OF_TIME && hasPermissionModel && failIfNetAccessDenied(req, hostname)) return req;",
       permitsNetwork,
     ],
     [
-      "if (!IS_COMPILED_AHEAD_OF_TIME && hasPermissionModel && failsForLackOfPermission(req, address)) return req;",
+      "if (!IS_COMPILED_AHEAD_OF_TIME && hasPermissionModel && failIfNetAccessDenied(req, address)) return req;",
       permitsNetwork,
     ],
     [
-      "if (!IS_COMPILED_AHEAD_OF_TIME && hasPermissionModel && failsForLackOfPermission(req, hostname)) return req;",
+      "if (!IS_COMPILED_AHEAD_OF_TIME && hasPermissionModel && failIfNetAccessDenied(req, hostname)) return req;",
       permitsNetwork,
     ],
   ],
@@ -517,7 +517,7 @@ const witnessed: Record<string, [line: string, witness: string][]> = {
   ],
   "thirdparty/undici.ts": [
     [
-      'const routesFetch = !IS_COMPILED_AHEAD_OF_TIME && require("internal/options").startedAsNode();',
+      'const fetchUsesDispatcher = !IS_COMPILED_AHEAD_OF_TIME && require("internal/options").startedAsNode();',
       arm("fetch-follows-no-dispatcher-of-undici.mjs"),
     ],
   ],

@@ -14,7 +14,7 @@ const {
   validateObject,
   validateString,
 } = require("internal/validators");
-const { emitExperimentalWarning, kEmptyObject, optionOf } = require("internal/shared");
+const { emitExperimentalWarning, kEmptyObject, readOption } = require("internal/shared");
 
 const nodeFsConstants: typeof $processBindingConstants.fs & { O_RSYNC?: number } = $processBindingConstants.fs;
 const fillRandom = $bindgen("CryptoInternals.bind.ts", "fillRandom");
@@ -720,9 +720,9 @@ class WASI {
       stdout = 1,
       stderr = 2,
     } = {
-      stdin: optionOf(wasiConfig, "stdin"),
-      stdout: optionOf(wasiConfig, "stdout"),
-      stderr: optionOf(wasiConfig, "stderr"),
+      stdin: readOption(wasiConfig, "stdin"),
+      stdout: readOption(wasiConfig, "stdout"),
+      stderr: readOption(wasiConfig, "stderr"),
     };
     validateInt32(stdin, "options.stdin", 0);
     validateInt32(stdout, "options.stdout", 0);
@@ -883,10 +883,10 @@ class WASI {
     const realFs: RealPathFs = isNative ? realPathBinding : fs;
     // A real path need not be UTF-8. As a string it has one character for each byte.
     const encoding = isNative ? "latin1" : "utf8";
-    const toBytes = (text: string | Buffer) => (isNative ? Buffer.from(text) : text).toString(encoding);
-    const toHost = (bytes: string) => (isNative ? Buffer.from(bytes, encoding) : bytes);
+    const toByteString = (text: string | Buffer) => (isNative ? Buffer.from(text) : text).toString(encoding);
+    const toHostPath = (bytes: string) => (isNative ? Buffer.from(bytes, encoding) : bytes);
     // How many directories a link climbs. After a name, which can be a link, ".." leads anywhere. The host follows it.
-    const climbs = (target: string) => {
+    const countParentSteps = (target: string) => {
       const names = target.split(/[\\/]/).filter(name => name !== "" && name !== ".");
       const count = names.lastIndexOf("..") + 1;
       return names.slice(0, count).every(name => name === "..") ? count : Infinity;
@@ -898,46 +898,49 @@ class WASI {
       const pending: [string, number][] = [[from, -1]];
       while (pending.length) {
         const [at, depth] = pending.pop()!;
-        const entry = realFs.lstatSync(toHost(at));
-        if (entry.isSymbolicLink() && climbs(realFs.readlinkSync(toHost(at))) > Math.max(depth, 0)) {
+        const entry = realFs.lstatSync(toHostPath(at));
+        if (entry.isSymbolicLink() && countParentSteps(realFs.readlinkSync(toHostPath(at))) > Math.max(depth, 0)) {
           throw new WASIError(WASI_ENOTCAPABLE);
         }
         if (!entry.isDirectory()) continue;
-        for (const child of realFs.readdirSync(toHost(at), { withFileTypes: true, encoding })) {
+        for (const child of realFs.readdirSync(toHostPath(at), { withFileTypes: true, encoding })) {
           if (!child.isFile()) pending.push([path.join(at, child.name), depth + 1]);
         }
       }
     };
-    // `known` is a path that was found to have no link in it, and so neither has a directory above it.
-    const REAL_PATH = (base: string, resolved: string, known?: string): string => {
-      if (known !== undefined && isContained(resolved, known)) return toBytes(resolved);
+    // `verifiedPath` is a path that was found to have no link in it, and so neither has a directory above it.
+    const REAL_PATH = (base: string, resolved: string, verifiedPath?: string): string => {
+      if (verifiedPath !== undefined && isContained(resolved, verifiedPath)) return toByteString(resolved);
       let real: string;
       try {
         // A wrapper of the host can drop the encoding and return a string.
-        real = toBytes(fs.realpathSync(resolved, isNative ? "buffer" : "utf8"));
+        real = toByteString(fs.realpathSync(resolved, isNative ? "buffer" : "utf8"));
       } catch (error) {
         // Some systems open the file to resolve it. What is no link is where its parent is.
         if (resolved === base || fs.lstatSync(resolved).isSymbolicLink()) throw error;
         return REAL_ENTRY(base, resolved);
       }
-      if (!isContained(toBytes(base), real)) {
+      if (!isContained(toByteString(base), real)) {
         throw new WASIError(WASI_ENOTCAPABLE);
       }
       return real;
     };
     // Only the last name can be a link, or be missing.
-    const REAL_ENTRY = (base: string, resolved: string, known?: string) =>
-      resolved === base ? toBytes(base) : REAL_CHILD(base, resolved, known);
+    const REAL_ENTRY = (base: string, resolved: string, verifiedPath?: string) =>
+      resolved === base ? toByteString(base) : REAL_CHILD(base, resolved, verifiedPath);
     // The name of `base` itself is in the directory above, which the guest may not change.
-    const REAL_CHILD = (base: string, resolved: string, known?: string) => {
+    const REAL_CHILD = (base: string, resolved: string, verifiedPath?: string) => {
       if (resolved === base) throw new WASIError(WASI_EINVAL);
-      return path.join(REAL_PATH(base, path.dirname(resolved), known), toBytes(path.basename(resolved)));
+      return path.join(REAL_PATH(base, path.dirname(resolved), verifiedPath), toByteString(path.basename(resolved)));
     };
     // Resolve a guest-supplied path against the directory backing `stats` and
     // verify the result cannot escape that directory, either lexically
     // ("..", absolute paths) or through a symlink that already exists on the
     // host filesystem.
-    const RESOLVE_PATH = (stats: WASIFileDescriptor, guestPath: string): { resolved: string; known?: string } => {
+    const RESOLVE_PATH = (
+      stats: WASIFileDescriptor,
+      guestPath: string,
+    ): { resolved: string; verifiedPath?: string } => {
       if (!stats.path) {
         throw new WASIError(WASI_EINVAL);
       }
@@ -958,7 +961,7 @@ class WASI {
       // and re-check containment.
       for (let probe = resolved; ; probe = path.dirname(probe)) {
         try {
-          return { resolved, known: REAL_PATH(base, probe) === toBytes(probe) ? probe : undefined };
+          return { resolved, verifiedPath: REAL_PATH(base, probe) === toByteString(probe) ? probe : undefined };
         } catch (error) {
           // Where the system cannot follow the path either.
           const code = (error as WASICaughtError | null | undefined)?.code;
@@ -967,9 +970,9 @@ class WASI {
       }
     };
     const RESOLVE_ENTRY = (stats: WASIFileDescriptor, guestPath: string, toReal = REAL_ENTRY) => {
-      const { resolved, known } = RESOLVE_PATH(stats, guestPath);
-      const real = toReal(stats.path, resolved, known);
-      return isNative ? toHost(real) : resolved;
+      const { resolved, verifiedPath } = RESOLVE_PATH(stats, guestPath);
+      const real = toReal(stats.path, resolved, verifiedPath);
+      return isNative ? toHostPath(real) : resolved;
     };
     const CPUTIME_START = Bun.nanoseconds();
     const timeOrigin = Math.trunc(performance.timeOrigin * 1e6);
@@ -1612,10 +1615,10 @@ class WASI {
             if (p.startsWith("proc/")) {
               throw new WASIError(WASI_EBADF);
             }
-            const { resolved: fullUnresolved, known } = RESOLVE_PATH(stats, p);
+            const { resolved: fullUnresolved, verifiedPath } = RESOLVE_PATH(stats, p);
             let full;
             try {
-              full = known === fullUnresolved ? known : fs.realpathSync(fullUnresolved);
+              full = verifiedPath === fullUnresolved ? verifiedPath : fs.realpathSync(fullUnresolved);
             } catch (e) {
               if ((e as WASICaughtError | null | undefined)?.code === "ENOENT") {
                 // The final component may legitimately not exist yet (e.g.
@@ -1753,7 +1756,7 @@ class WASI {
         if (path.parse(op).root) {
           return WASI_EPERM;
         }
-        if (climbs(op)) {
+        if (countParentSteps(op)) {
           return WASI_ENOTCAPABLE;
         }
         const link = RESOLVE_ENTRY(stats, np);
@@ -1932,7 +1935,7 @@ class WASI {
       };
     }
 
-    let returnOnExit = optionOf(wasiConfig, "returnOnExit");
+    let returnOnExit = readOption(wasiConfig, "returnOnExit");
     if (returnOnExit === undefined) returnOnExit = true;
     validateBoolean(returnOnExit, "options.returnOnExit");
     if (returnOnExit) wasiImport.proc_exit = wasiReturnOnProcExit.bind(this);

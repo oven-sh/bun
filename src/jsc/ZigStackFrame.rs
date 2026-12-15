@@ -22,7 +22,7 @@ pub struct ZigStackFrame<'a> {
     pub remapped: bool,
 
     /// `remap_stack_frame_positions` went through the module's own source map. `function_name` is the name that the map has there.
-    pub by_own_source_map: bool,
+    pub uses_own_source_map: bool,
     /// A frame of the stack that the error was thrown with, below those of the stack that it was made with.
     pub is_of_throw: bool,
 
@@ -75,7 +75,7 @@ impl ZigStackFrame<'_> {
         position: ZigStackFramePosition::INVALID,
         is_async: false,
         remapped: false,
-        by_own_source_map: false,
+        uses_own_source_map: false,
         is_of_throw: false,
         jsc_stack_frame_index: -1,
     };

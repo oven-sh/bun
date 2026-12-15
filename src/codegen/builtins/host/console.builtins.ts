@@ -74,7 +74,7 @@ const withoutOperands = {
 const createdOnFirstRead = b.property(b.any, { createdOnFirstRead: { capability: "js", throws: true } });
 
 // The console writes to what the program stores there (BunProcess.cpp Process::stdioWriteStream).
-const streamOfConsole = b.property(b.any, {
+const consoleStreamProperty = b.property(b.any, {
   createdOnFirstRead: { capability: "js", throws: true },
   setter: { value: b.any, capability: "js", throws: true, uses: { value: [b.everything] }, implementation: b.generic },
 });
@@ -115,8 +115,8 @@ export default b.declarations(
       implementation: b.hostCall,
     },
     Console: createdOnFirstRead,
-    _stdout: streamOfConsole,
-    _stderr: streamOfConsole,
+    _stdout: consoleStreamProperty,
+    _stderr: consoleStreamProperty,
     write: {
       this: b.any,
       args: { chunks: b.any.rest },

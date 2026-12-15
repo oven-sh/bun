@@ -353,12 +353,12 @@ test("the parts of a path that is then looked up among keys in 16-bit storage", 
 describe.each(["latin1", "utf16le"] as const)("a path that is cut from a long %s string", encoding => {
   const [count, size] = [16, 1 << 20];
   const directories = "/some-directory/another-directory";
-  function cut(text: string, resolvesIt: boolean) {
+  function cut(text: string, shouldResolveRope: boolean) {
     const whole = Buffer.alloc(size);
     whole.write(text, encoding);
     const part = whole.toString(encoding).slice(0, text.length);
-    if (resolvesIt) new Map().set(part, true);
-    expect(jscDescribe(part).includes("rope")).toBe(!resolvesIt);
+    if (shouldResolveRope) new Map().set(part, true);
+    expect(jscDescribe(part).includes("rope")).toBe(!shouldResolveRope);
     return part;
   }
 
@@ -371,12 +371,12 @@ describe.each(["latin1", "utf16le"] as const)("a path that is cut from a long %s
     ["win32.toNamespacedPath", "C:", (it: string) => path.win32.toNamespacedPath(it)],
     ["posix.extname", "", (it: string) => path.posix.extname(it)],
   ])("is not kept alive by the result of %s", (_, drive, call) => {
-    for (const resolvesIt of [false, true]) {
+    for (const shouldResolveRope of [false, true]) {
       const text = (index: number) => drive + `${directories}/${index}.ext`.replaceAll("/", drive ? "\\" : "/");
       const results: string[] = [];
       Bun.gc(true);
       const before = heapStats().extraMemorySize;
-      for (let index = 0; index < count; index++) results.push(call(cut(text(index), resolvesIt)));
+      for (let index = 0; index < count; index++) results.push(call(cut(text(index), shouldResolveRope)));
       Bun.gc(true);
       expect(heapStats().extraMemorySize - before).toBeLessThan((count * size) / 2);
       expect(results).toEqual(results.map((_, index) => call(text(index))));

@@ -52,7 +52,7 @@ private:
 };
 
 // These throw what Node.js throws.
-void willRequireWithoutRequireModule(Zig::GlobalObject*, const String& key, const String& referrer);
+void willRequireWithESMDisabled(Zig::GlobalObject*, const String& key, const String& referrer);
 void willRequireESModule(Zig::GlobalObject*, JSC::JSModuleLoader*, const JSC::Identifier& key, JSCommonJSModule* requirer, ParsedModules&);
 void didFindESModuleInRequireCache(Zig::GlobalObject*, JSCommonJSModule*);
 
@@ -62,13 +62,13 @@ JSC::JSValue shareImportedJSONWithRequire(Zig::GlobalObject*, JSModuleGraph*, co
 JSC::JSValue loadWithRelativeResolveCache(Zig::GlobalObject*, JSC::JSValue require, JSC::JSValue request, JSC::JSValue parent);
 
 // Returns the referrer, which is in the working directory if there is none.
-WTF::URL willImportWithDefaultLoaderOfVM(Zig::GlobalObject*, const WTF::URL& referrer);
+WTF::URL prepareVMDefaultLoaderImport(Zig::GlobalObject*, const WTF::URL& referrer);
 
 // Until the module has loaded, a read of what it does not export yet warns.
 void didRequireInCycle(Zig::GlobalObject*, JSCommonJSModule*);
-void didLoadModuleOfCycle(Zig::GlobalObject*, JSCommonJSModule*);
+void didLoadModuleInCycle(Zig::GlobalObject*, JSCommonJSModule*);
 
 // --pending-deprecation
-void warnThatModuleParentIsDeprecated(Zig::GlobalObject*);
+void emitModuleParentDeprecationWarning(Zig::GlobalObject*);
 
 } // namespace Bun

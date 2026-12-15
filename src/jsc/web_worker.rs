@@ -91,7 +91,7 @@ pub(crate) struct Options {
     /// The hooks of `module.register()` run on it.
     pub(crate) is_module_hooks_thread: bool,
     /// `--experimental-web-worker`: `internal/worker/web` runs its script, in place of the loader.
-    pub(crate) fetches_its_script: bool,
+    pub(crate) is_experimental_web_worker: bool,
 }
 
 /// `Bun::WorkerResourceLimits`, in megabytes. What is not above zero is not set.
@@ -360,7 +360,7 @@ impl WebWorker {
     /// In milliseconds. `None` unless its event loop is running.
     pub(crate) fn idle_and_active_time(&self) -> Option<(f64, f64)> {
         let timing = self.node_timing.as_ref()?;
-        timing.utilization.idle_and_active(timing.origin_timer)
+        timing.utilization.idle_and_active_ms(timing.origin_timer)
     }
 
     pub(crate) fn has_parent_requested_stop(&self) -> bool {
@@ -481,15 +481,16 @@ impl WebWorker {
             .then(|| plan.env.given(b"NODE_OPTIONS"))
             .flatten()
             .filter(|_| {
-                parent.standalone_module_graph.is_none() && bun_core::env_var::is_trusted_by_node()
+                parent.standalone_module_graph.is_none()
+                    && bun_core::env_var::node_trusts_environment()
             })
             .filter(|text| {
-                let of_process = || {
+                let process_options = || {
                     bun_core::getenv_z(bun_core::env_var::NODE_OPTIONS.key()).unwrap_or_default()
                 };
-                text != parent_node_options.unwrap_or_else(of_process)
+                text != parent_node_options.unwrap_or_else(process_options)
             })
-            .and_then(without_options_of_default_file)
+            .and_then(strip_dotenv_node_options)
             .map(Vec::into_boxed_slice);
         if is_node_worker
             && (own_node_options.is_some() || own_exec_argv.is_some())
@@ -542,20 +543,20 @@ impl WebWorker {
         let mut limits = parent_worker.map_or_else(WorkerLimits::default, |it| it.limits);
         if has_own_options {
             let exec_argv = own_exec_argv.or(inherited_exec_argv.as_deref());
-            limits = (hooks.limits_of_worker)(node_options.as_deref(), exec_argv);
-            let is_on_in_env = match plan.env.given(b"NODE_USE_SYSTEM_CA") {
+            limits = (hooks.worker_limits)(node_options.as_deref(), exec_argv);
+            let is_enabled_in_env = match plan.env.given(b"NODE_USE_SYSTEM_CA") {
                 Some(value) => bun_core::env_var::string_is_truthy(&value),
                 None => bun_core::env_var::NODE_USE_SYSTEM_CA.get() == Some(true),
             };
-            if is_on_in_env || !bun_core::Global::default_ca_store_differs(true) {
-                limits.uses_system_ca.get_or_insert(is_on_in_env);
+            if is_enabled_in_env || !bun_core::Global::default_ca_store_differs(true) {
+                limits.uses_system_ca.get_or_insert(is_enabled_in_env);
             }
             if limits.freezes_intrinsics
                 && !crate::compiled_program::can_load_unused_library_modules()
             {
                 return Err(StartError::invalid_exec_argv(b"--frozen-intrinsics"));
             }
-            if limits.refuses_addons {
+            if limits.disallows_addons {
                 transform_options.allow_addons = Some(false);
             }
         }
@@ -652,7 +653,7 @@ impl WebWorker {
         Ok(thread)
     }
 
-    fn tell_watcher(&self, notice: Notice) {
+    fn notify_watcher(&self, notice: Notice) {
         let settles = matches!(notice, Notice::Settled);
         let was_settled = self.is_settled.swap(settles, Ordering::Relaxed);
         if !settles {
@@ -675,7 +676,7 @@ impl WorkerThread {
         let Some(table_pages) = ReservedPages::try_new(can_wait) else {
             return StartOutcome::NoRoom;
         };
-        self.tell_watcher(Notice::Starting);
+        self.notify_watcher(Notice::Starting);
         let needs_room = !table_pages.is_empty();
         let worker = Arc::clone(&self.worker);
         let stack_size = (bun_threading::thread_pool::DEFAULT_THREAD_STACK_SIZE as usize)
@@ -763,7 +764,7 @@ impl WorkerThread {
         drop((parent.child_workers).with_mut(|children| children.fetch_swap_remove(&id)));
         self.join_thread();
         // Until the thread has returned, it can still send `Notice::Ending`.
-        self.tell_watcher(Notice::Settled);
+        self.notify_watcher(Notice::Settled);
         bun_removable_features::removable_body!(WorkerConstructor, ReturnDefault, {
             start_waiting_children(parent)
         });
@@ -1027,7 +1028,7 @@ impl WebWorker {
             && crate::virtual_machine::standalone_module_graph().is_none()
         {
             let hooks = runtime_hooks();
-            (hooks.gate_builtins_of_worker)(vm);
+            (hooks.apply_worker_builtin_gates)(vm);
         }
         vm.load_extra_env();
     }
@@ -1050,7 +1051,7 @@ impl WebWorker {
             .with_mut(|preload| preload.clone_from(&self.preloads));
 
         // The parent only stored the raw specifier.
-        let resolved = match self.options.fetches_its_script {
+        let resolved = match self.options.is_experimental_web_worker {
             true => Ok(&*self.unresolved_specifier),
             false => resolve_entry_point_specifier(vm, &self.unresolved_specifier, dot_slash),
         };
@@ -1151,7 +1152,7 @@ impl WebWorker {
             }
             entry_rejection_seen = true;
             let handled =
-                vm.uncaught_exception_of_entry_point(vm.global(), promise.result(vm.jsc_vm()));
+                vm.entry_point_uncaught_exception(vm.global(), promise.result(vm.jsc_vm()));
             if handled && !self.has_requested_terminate() {
                 EntryOutcome::Continue
             } else {
@@ -1187,7 +1188,7 @@ impl WebWorker {
         let mut stopped_by_entry = matches!(observe_entry(vm), EntryOutcome::Stop);
 
         if !stopped_by_entry && vm.is_event_loop_alive() {
-            self.tell_watcher(Notice::Settled);
+            self.notify_watcher(Notice::Settled);
         }
         while !stopped_by_entry && vm.is_event_loop_alive() {
             vm.tick();
@@ -1241,7 +1242,7 @@ impl WebWorker {
     fn shutdown(&self) {
         jsc::mark_binding();
         self.is_shutting_down.store(true, Ordering::Release);
-        self.tell_watcher(Notice::Ending);
+        self.notify_watcher(Notice::Ending);
         bun_analytics::features::workers_terminated.fetch_add(1, Ordering::Relaxed);
         log!("[{}] shutdown", self.execution_context_id);
         drop(self.vm_handle.lock().take());
@@ -1368,7 +1369,7 @@ fn on_unhandled_rejection(
     // The realm that raised the error may be a node:vm context.
     let global_object = vm.global();
 
-    let mut error_instance = (vm.unreported_throw_of_entry_point(error_instance_or_exception))
+    let mut error_instance = (vm.unreported_entry_point_error(error_instance_or_exception))
         .or_else(|| error_instance_or_exception.to_error())
         .unwrap_or(error_instance_or_exception);
 
@@ -1425,20 +1426,20 @@ enum Unresolved {
     Logged,
 }
 
-/// The `NODE_OPTIONS` of a `.env` file are for other programs. Words that the program put before or after them are its own.
-fn without_options_of_default_file(text: Vec<u8>) -> Option<Vec<u8>> {
-    let of_file = bun_dotenv::env_loader::NODE_OPTIONS_OF_DEFAULT_FILE.get();
-    let Some(of_file) = of_file.filter(|it| !it.is_empty()) else {
+/// The `NODE_OPTIONS` of a `.env` file apply to child processes only. Arguments that the program prepended or appended are kept.
+fn strip_dotenv_node_options(text: Vec<u8>) -> Option<Vec<u8>> {
+    let dotenv_options = bun_dotenv::env_loader::DOTENV_NODE_OPTIONS.get();
+    let Some(dotenv_options) = dotenv_options.filter(|it| !it.is_empty()) else {
         return Some(text);
     };
     // As `process.env` decodes it.
-    let of_file = BunString::clone_utf8(of_file).to_owned_slice();
-    if !bun_core::strings::contains(&text, &of_file) {
+    let dotenv_options = BunString::clone_utf8(dotenv_options).to_owned_slice();
+    if !bun_core::strings::contains(&text, &dotenv_options) {
         return Some(text);
     }
-    let after = (text.strip_prefix(&of_file[..])).and_then(|it| it.strip_prefix(b" "));
-    let own = after.or_else(|| text.strip_suffix(&of_file[..])?.strip_suffix(b" "))?;
-    if own.trim_ascii().is_empty() || bun_core::strings::contains(own, &of_file) {
+    let after = (text.strip_prefix(&dotenv_options[..])).and_then(|it| it.strip_prefix(b" "));
+    let own = after.or_else(|| text.strip_suffix(&dotenv_options[..])?.strip_suffix(b" "))?;
+    if own.trim_ascii().is_empty() || bun_core::strings::contains(own, &dotenv_options) {
         return None;
     }
     // What no Worker takes was added for other programs too.

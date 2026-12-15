@@ -465,8 +465,7 @@ impl Driver<'_> {
     }
 
     fn call(&self, callback: JSValue, arguments: &[JSValue]) -> Result<JSValue, Interrupt> {
-        let callback =
-            (self.global.bun_vm()).callback_in_async_hooks_wrap(self.this_value, callback);
+        let callback = (self.global.bun_vm()).async_hooks_wrap_callback(self.this_value, callback);
         let result = callback.call_for_running_script(self.global, self.this_value, arguments)?;
         self.check_generation()?;
         Ok(result)

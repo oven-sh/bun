@@ -235,9 +235,9 @@ JSC_DEFINE_HOST_FUNCTION(constructCipher, (JSC::JSGlobalObject * globalObject, J
     }
 
     // xtsStandard is for SM4-XTS, which BoringSSL does not have.
-    bool refusesCtsMode = ctsMode && !CipherModes::isCts(cipher);
-    if (refusesCtsMode || xtsStandard) {
-        return throwError(globalObject, scope, ErrorCode::ERR_CRYPTO_UNSUPPORTED_OPERATION, makeString(cipherString, " does not support the "_s, refusesCtsMode ? "ctsMode"_s : "xtsStandard"_s, " option"_s));
+    bool isCtsModeInvalid = ctsMode && !CipherModes::isCts(cipher);
+    if (isCtsModeInvalid || xtsStandard) {
+        return throwError(globalObject, scope, ErrorCode::ERR_CRYPTO_UNSUPPORTED_OPERATION, makeString(cipherString, " does not support the "_s, isCtsModeInvalid ? "ctsMode"_s : "xtsStandard"_s, " option"_s));
     }
     if (ctsMode) {
         auto mode = ctsMode.toWTFString(globalObject);

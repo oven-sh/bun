@@ -7,7 +7,7 @@ use bun_jsc::{JSArrayBufferView, JSString, JsResult};
 use bun_simdutf_sys::simdutf::{self, WithUtf8Len};
 
 use crate::generated_bindgen::text_encoder::{
-    TextEncoderEncodeIntoResult, TextEncoderEncoding, TextEncoderInspected,
+    TextEncoderEncodeIntoResult, TextEncoderEncoding, TextEncoderInspectResult,
 };
 
 type Bytes<'a> = JsLocal<'a, BufferSource>;
@@ -79,7 +79,7 @@ impl TextEncoder {
             )));
         }
         let encoding = TextEncoderEncoding::Utf8;
-        TextEncoderInspected { encoding }.into_js(heap)
+        TextEncoderInspectResult { encoding }.into_js(heap)
     }
 
     pub(crate) fn encode<'a>(

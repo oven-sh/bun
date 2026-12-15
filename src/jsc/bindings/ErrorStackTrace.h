@@ -260,7 +260,7 @@ String functionName(JSC::VM& vm, JSC::JSObject* callee);
 String functionName(JSC::VM& vm, const JSC::StackFrame& frame, unsigned int* flags);
 
 // Names come from JS. Past `String::MaxLength`, `makeString` calls `CRASH()` and `tryMakeString` returns null.
-template<typename... Parts> String joinedOr(const String& fallback, const Parts&... parts)
+template<typename... Parts> String makeStringWithFallback(const String& fallback, const Parts&... parts)
 {
     String joined = tryMakeString(parts...);
     return joined.isNull() ? fallback : joined;
@@ -279,6 +279,6 @@ struct FrameNames {
 };
 FrameNames frameNames(JSC::VM&, const JSC::StackFrame&);
 // Frames that the same call does not have in Node.js.
-bool isLeftOutByV8(JSC::VM&, const WTF::Vector<JSC::StackFrame>&, size_t index);
+bool isFrameOmittedByV8(JSC::VM&, const WTF::Vector<JSC::StackFrame>&, size_t index);
 
 }

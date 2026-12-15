@@ -14,7 +14,7 @@ function escapeFn(char: string) {
 }
 
 function getErrMessage(fn: Function) {
-  const source = require("internal/errors/error_source").getSourceExpressionOfCallTo(fn);
+  const source = require("internal/errors/error_source").getCallerExpressionSource(fn);
   if (source) {
     return `The expression evaluated to a falsy value:\n\n  ${source.replace(escapeSequencesRegExp, escapeFn)}\n`;
   }
@@ -57,7 +57,7 @@ export function innerFail(obj): never {
   obj.message = resolveMessage(obj.message, obj.actual, obj.expected);
 
   const error = new (require("internal/assert/assertion_error"))(obj);
-  const generatedMessage = require("internal/shared").optionOf(obj, "generatedMessage");
+  const generatedMessage = require("internal/shared").readOption(obj, "generatedMessage");
   if (generatedMessage !== undefined) error.generatedMessage = generatedMessage;
   throw error;
 }

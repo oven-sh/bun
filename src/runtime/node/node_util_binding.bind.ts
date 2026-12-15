@@ -36,15 +36,15 @@ export const diffNumbers = b.fn({
 /** For each run of lines that repeats the lines above it: where it starts, how many lines repeat, and how often. */
 export const getDuplicateErrorFrameRanges = b.fn({ args: { stack: b.string.utf8 }, returns: b.array(b.u32) });
 
-export const sizeOfBlobToShow = b.fn({
+export const getBlobDisplaySize = b.fn({
   args: { blob: b.any },
   returns: b.f64,
-  rustPath: "crate::webcore::blob::size_to_show",
+  rustPath: "crate::webcore::blob::display_size",
 });
 
 /** Both take a serialized `data:` URL. */
-export const mimeTypeOfDataURL = b.fn({ args: { url: b.string.utf8 }, returns: b.string.utf8.optional });
-export const bodyOfDataURL = b.fn({
+export const mimeTypeFromDataURL = b.fn({ args: { url: b.string.utf8 }, returns: b.string.utf8.optional });
+export const bodyFromDataURL = b.fn({
   args: { url: b.string.utf8 },
   returns: b.bufferSource.optional,
   capability: "heap",
@@ -60,7 +60,7 @@ export const resolveWorkerURL = b.fn({
 });
 
 /** The text of a `data:` or `blob:` URL that holds JavaScript. */
-export const scriptOfURL = b.fn({
+export const scriptFromURL = b.fn({
   args: { url: b.string.utf8, allowsBlobWithoutType: b.bool },
   returns: b.string.optional,
 });

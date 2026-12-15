@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/worker_threads.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 426ae61ab5133152b6771037829d04d24d12b38808af6b492d946d479016f772.
+// Written against that file with the SHA-256 bf2205fb4ab3e82f9a7ce7922d51460959dd27159955f9fff387b4d3eef317c4.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 declare const self: EventTarget & {
@@ -9,8 +9,8 @@ declare const self: EventTarget & {
 type WebWorker = globalThis.Worker;
 
 const EventEmitter = require("node:events");
-const { NodeEventTarget, kCreateEvent, defineMethodsOfStandIn } = require("internal/event_target");
-const { throwNotImplemented, builtinChannel, asyncWrap, optionOf } = require("internal/shared");
+const { NodeEventTarget, kCreateEvent, defineNodeEventTargetMethods } = require("internal/event_target");
+const { throwNotImplemented, builtinChannel, asyncWrap, readOption } = require("internal/shared");
 const { validateString, validateObject, validateInteger, validateNumber } = require("internal/validators");
 
 // node's name handling (lib/internal/worker.js): truthy → validateString + trim,
@@ -180,10 +180,10 @@ let resourceLimits = {};
 // A heap size that is not set is not limited, but by the memory of the machine.
 function parseResourceLimits(limits) {
   const isObject = typeof limits === "object" && limits !== null;
-  const old = isObject ? optionOf(limits, "maxOldGenerationSizeMb") : undefined;
-  const young = isObject ? optionOf(limits, "maxYoungGenerationSizeMb") : undefined;
-  const code = isObject ? optionOf(limits, "codeRangeSizeMb") : undefined;
-  const stack = isObject ? optionOf(limits, "stackSizeMb") : undefined;
+  const old = isObject ? readOption(limits, "maxOldGenerationSizeMb") : undefined;
+  const young = isObject ? readOption(limits, "maxYoungGenerationSizeMb") : undefined;
+  const code = isObject ? readOption(limits, "codeRangeSizeMb") : undefined;
+  const stack = isObject ? readOption(limits, "stackSizeMb") : undefined;
   return {
     maxYoungGenerationSizeMb: typeof young === "number" && young > 0 ? young : -1,
     maxOldGenerationSizeMb: typeof old === "number" ? Math.max(old, 2) : -1,
@@ -192,7 +192,7 @@ function parseResourceLimits(limits) {
   };
 }
 
-function reportResourceLimits(limits) {
+function toEffectiveResourceLimits(limits) {
   const { maxYoungGenerationSizeMb, maxOldGenerationSizeMb, codeRangeSizeMb, stackSizeMb } = limits;
   return {
     maxYoungGenerationSizeMb: Math.max(maxYoungGenerationSizeMb, 0),
@@ -490,7 +490,7 @@ if (
   const stdioPorts = workerData[BUN_WORKER_STDIO_KEY];
   const controlPort = workerData[BUN_WORKER_MESSAGING_KEY];
   const transferredParentPort: MessagePort | undefined = workerData[BUN_WORKER_PARENT_PORT_KEY];
-  resourceLimits = reportResourceLimits(workerData.resourceLimits);
+  resourceLimits = toEffectiveResourceLimits(workerData.resourceLimits);
   workerData = workerData.data;
   if (stdioPorts) setupWorkerStdio(stdioPorts);
   if (controlPort) messaging.setupMainThreadPort(controlPort, _setEntryEvaluatedHook);
@@ -588,7 +588,7 @@ function fakeParentPort() {
     value: self.removeEventListener.bind(self),
   });
 
-  defineMethodsOfStandIn(fake, self);
+  defineNodeEventTargetMethods(fake, self);
 
   return fake;
 }
@@ -835,7 +835,7 @@ class Worker extends EventEmitter {
         [BUN_WORKER_MESSAGING_KEY]: portToWorker,
         [BUN_WORKER_PARENT_PORT_KEY]: parentPortForWorker,
         data: options.workerData,
-        resourceLimits: (this.#resourceLimits = parseResourceLimits(optionOf(options, "resourceLimits"))),
+        resourceLimits: (this.#resourceLimits = parseResourceLimits(readOption(options, "resourceLimits"))),
       };
       // stdout/stderr always create channels (stdin only when requested), so the
       // worker always receives a stdio control object.
@@ -946,7 +946,7 @@ class Worker extends EventEmitter {
   }
 
   get resourceLimits() {
-    return this.#exited ? {} : reportResourceLimits(this.#resourceLimits);
+    return this.#exited ? {} : toEffectiveResourceLimits(this.#resourceLimits);
   }
 
   ref() {

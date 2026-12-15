@@ -2422,7 +2422,7 @@ impl NodeHTTPResponse {
                         None
                     }
                     Some(ab) => {
-                        let hold = bun_jsc::HeldVector::unless_pinned(&ab);
+                        let hold = bun_jsc::HeldVector::new_if_unpinned(&ab);
                         self.pending_pinned_write_hold.set(hold);
                         Some(ab.pinned)
                     }
@@ -2623,7 +2623,7 @@ impl NodeHTTPResponse {
     }
 
     /// The whole response went through the socket's own `write()`.
-    pub(crate) fn end_written_elsewhere(&self, cx: &mut JsScope<'_>) {
+    pub(crate) fn end_after_raw_write(&self, cx: &mut JsScope<'_>) {
         if self.is_requested_completed_or_ended() || self.is_socket_closed_or_closing() {
             return;
         }

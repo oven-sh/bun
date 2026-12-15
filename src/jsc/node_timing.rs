@@ -39,7 +39,7 @@ impl Default for LoopUtilization {
 
 impl LoopUtilization {
     /// The idle and the active time in milliseconds.
-    pub fn idle_and_active(&self, origin: Instant) -> Option<(f64, f64)> {
+    pub fn idle_and_active_ms(&self, origin: Instant) -> Option<(f64, f64)> {
         let since_ns = self.measured_since_ns.load(Ordering::Relaxed);
         if since_ns == NOT_REACHED {
             return None;
@@ -130,9 +130,9 @@ impl VirtualMachine {
         }
     }
 
-    /// A tick that waits for the modules of the entry point to load precedes the event loop, one under its top-level await does not.
+    /// Ticks that wait for the entry point's modules to load are not counted; ticks during its top-level await are.
     #[inline]
-    pub(crate) fn count_loop_iteration_of_wait(&self) {
+    pub(crate) fn count_loop_iteration_while_waiting(&self) {
         let timing = &self.node_timing;
         if timing.loop_count.get() != 0
             || (timing.wants_metrics.get()
@@ -148,17 +148,17 @@ impl VirtualMachine {
     pub(crate) fn start_loop_timing(&self) {
         self.reach_milestone(Milestone::LoopStart);
         if self.node_timing.wants_metrics.get() {
-            self.measure_event_loop();
+            self.enable_loop_metrics();
         }
     }
 
     pub fn did_load_perf_hooks(&self) {
         self.node_timing.is_observed.set(true);
-        self.measure_event_loop();
+        self.enable_loop_metrics();
     }
 
     /// From now on, or from the start of the loop if that is later.
-    fn measure_event_loop(&self) {
+    fn enable_loop_metrics(&self) {
         let timing = &self.node_timing;
         let was_wanted_before_start = timing.wants_metrics.replace(true);
         let since = &timing.utilization.measured_since_ns;

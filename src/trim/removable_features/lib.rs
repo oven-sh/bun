@@ -150,12 +150,12 @@ impl Feature {
         let mut features = Feature::all_outside_compiled_programs();
         features.union_with(&Feature::all_entered_from(EnteredFrom::CompiledCode));
         features.insert(Feature::Test);
-        features.union_with(&Feature::all_that_leave_with_their_module());
+        features.union_with(&Feature::all_owned_by_builtin_modules());
         features
     }
 
-    /// Each is entered only through built-in modules of its own.
-    pub fn all_that_leave_with_their_module() -> FeatureSet {
+    /// Features that are reachable only through their own built-in modules, so they can be removed when none of those is linked.
+    pub fn all_owned_by_builtin_modules() -> FeatureSet {
         FeatureSet::from_features(&[Feature::NodeDtls, Feature::NodeQuic, Feature::Sqlite])
     }
 

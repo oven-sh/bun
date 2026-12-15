@@ -1,4 +1,12 @@
-const { getFormat, getSource, isWasm, keyToURL, packageTypeOf } = require("internal/modules/defaults");
+const { getFormat, getSource, isWasm, keyToURL, getPackageType } = require("internal/modules/defaults");
+
+// As in internal/modules/hooks.
+const enum Loader {
+  JS = 2,
+}
+const enum ModuleType {
+  ESM = 2,
+}
 
 function getWasmSource(url: URL) {
   if (getFormat(url, {}, true) === "wasm") return getSource(url);
@@ -38,12 +46,12 @@ function compile(url: URL, source: Uint8Array) {
 }
 
 function loadModuleSourceObject(key: string, namespace?: object) {
-  return (namespace && modulesOfInstances.get(namespace)) ?? compiledModules.$get(key);
+  return (namespace && modulesByNamespace.get(namespace)) ?? compiledModules.$get(key);
 }
 
 const compiledModules = new Map<string, WebAssembly.Module>();
-const modulesOfInstances = new (require("internal/primordials").SafeWeakMap)() as WeakMap<object, WebAssembly.Module>;
-const exportsOfInstances = new (require("internal/primordials").SafeWeakMap)() as WeakMap<
+const modulesByNamespace = new (require("internal/primordials").SafeWeakMap)() as WeakMap<object, WebAssembly.Module>;
+const exportsByNamespace = new (require("internal/primordials").SafeWeakMap)() as WeakMap<
   object,
   Record<string, unknown>
 >;
@@ -52,7 +60,7 @@ const exportsOfInstances = new (require("internal/primordials").SafeWeakMap)() a
 function wrapWasmModule(key: string, source?: Uint8Array) {
   const url = new URL(keyToURL(key));
   if (source === undefined) {
-    if (key === Bun.main && require("node:path").extname(key) === "" && packageTypeOf(key) !== "module") return;
+    if (key === Bun.main && require("node:path").extname(key) === "" && getPackageType(key) !== "module") return;
     source = getWasmSource(url);
     if (source === undefined) return;
   }
@@ -64,8 +72,8 @@ function wrapWasmModule(key: string, source?: Uint8Array) {
     source: `${imports.map((specifier, i) => `import * as i${i} from ${specifier};`).join("")}
 ${exports.map((name, i) => `let e${i}; export { e${i} as ${name} };`).join("")}
 [${exports.map((_, i) => `e${i}`)}] = import.meta.instantiate({ __proto__: null, ${imports.map((specifier, i) => `[${specifier}]: i${i}`)} });`,
-    loader: 2,
-    moduleType: 2,
+    loader: Loader.JS,
+    moduleType: ModuleType.ESM,
   };
 }
 
@@ -74,18 +82,18 @@ function initializeImportMeta(key: string, meta: any, namespace: object) {
   const compiled = compiledModules.$get(key);
   if (compiled === undefined) return;
   compiledModules.$delete(key);
-  modulesOfInstances.set(namespace, compiled);
+  modulesByNamespace.set(namespace, compiled);
   meta.instantiate = (imports: Record<string, any>) => {
     require("internal/shared").emitExperimentalWarning("Importing WebAssembly module instances");
     for (const { module, name, kind } of WebAssembly.Module.imports(compiled)) {
       if (kind !== "global") continue;
-      const exports = exportsOfInstances.get(imports[module]);
+      const exports = exportsByNamespace.get(imports[module]);
       if (exports === undefined) continue;
       imports[module] = { __proto__: null, ...imports[module], [name]: exports[name] };
-      exportsOfInstances.set(imports[module], exports);
+      exportsByNamespace.set(imports[module], exports);
     }
     const { exports } = new WebAssembly.Instance(compiled, imports);
-    exportsOfInstances.set(namespace, exports);
+    exportsByNamespace.set(namespace, exports);
     return WebAssembly.Module.exports(compiled).map(({ name, kind }) => {
       if (kind !== "global") return exports[name];
       try {

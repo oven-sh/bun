@@ -5006,7 +5006,7 @@ describe.concurrent("AsyncLocalStorage in what an import() loads", () => {
       const where = () => (Bun.ModuleGraph.current ? "a graph's context" : "the host's context");
       note("body of-the-host-awaits.mjs in " + where());
       const { promise, resolve } = Promise.withResolvers();
-      globalThis.letHostModuleGoOn = resolve;
+      globalThis.releaseHostModule = resolve;
       hostModuleWaits();
       await promise;
       note("body of-the-host-awaits.mjs behind its await in " + where());
@@ -5117,22 +5117,22 @@ describe.concurrent("AsyncLocalStorage in what an import() loads", () => {
       const seen = [];
       const note = what => void seen.push(what + ": " + storage.getStore());
       const report = () => console.log(seen.sort().join("\\n"));
-      const importOfPreloadBegan = Promise.withResolvers();
-      const gateOfPreload = Promise.withResolvers();
-      Object.assign(globalThis, { note, report, storage, importOfPreloadBegan, gateOfPreload });
+      const preloadImportStarted = Promise.withResolvers();
+      const preloadGate = Promise.withResolvers();
+      Object.assign(globalThis, { note, report, storage, preloadImportStarted, preloadGate });
       storage.enterWith("entered by a preload");
       import("./awaits-gate-of-preload.mjs");
-      await importOfPreloadBegan.promise;
+      await preloadImportStarted.promise;
     `,
     "awaits-gate-of-preload.mjs": `
       note("awaits-gate-of-preload.mjs before its await");
-      importOfPreloadBegan.resolve();
-      await gateOfPreload.promise;
+      preloadImportStarted.resolve();
+      await preloadGate.promise;
       note("awaits-gate-of-preload.mjs behind its await");
     `,
     "opens-gate-of-preload.mjs": `
       note("body opens-gate-of-preload.mjs");
-      gateOfPreload.resolve();
+      preloadGate.resolve();
     `,
     "waits-behind-preload.mjs": `
       import "./opens-gate-of-preload.mjs";
@@ -5505,7 +5505,7 @@ describe.concurrent("AsyncLocalStorage in what an import() loads", () => {
           graph.run(() => storage.run("in graph.run()", () => import("./of-the-host-awaits.mjs")));
           await atAwait.promise;
           graph.dispose();
-          letHostModuleGoOn();
+          releaseHostModule();
           await import("./of-the-host-awaits.mjs");
           report();
         `,
@@ -5800,7 +5800,7 @@ describe.concurrent("AsyncLocalStorage in what an import() loads", () => {
           import { note, report, storage } from "./storage.mjs";
           const require = createRequire(import.meta.url);
           const context = vm.createContext({ note, setImmediate });
-          const rootNamed = name => {
+          const makeRootModule = name => {
             const dependency = new vm.SourceTextModule("await new Promise(resolve => setImmediate(resolve));", { context });
             const root = new vm.SourceTextModule('import "dependency"; note(' + JSON.stringify(name) + ");", { context });
             dependency.linkRequests([]);
@@ -5811,9 +5811,9 @@ describe.concurrent("AsyncLocalStorage in what an import() loads", () => {
           const evaluations = [];
           globalThis.evaluateIn = place =>
             evaluations.push(
-              storage.run("evaluate", () => rootNamed(place + ", evaluate() under run()").evaluate()),
-              storage.exit(() => rootNamed(place + ", evaluate() under exit()").evaluate()),
-              rootNamed(place + ", evaluate() in the store of the module").evaluate(),
+              storage.run("evaluate", () => makeRootModule(place + ", evaluate() under run()").evaluate()),
+              storage.exit(() => makeRootModule(place + ", evaluate() under exit()").evaluate()),
+              makeRootModule(place + ", evaluate() in the store of the module").evaluate(),
             );
           await storage.run("import", () => import("./evaluates-in-import.mjs"));
           storage.run("require", () => require("./requires-then-imports.mjs"));
@@ -5976,7 +5976,7 @@ describe.concurrent("AsyncLocalStorage in what an import() loads", () => {
         });
         const counted = /Promise|Module|Reaction|Tuple/;
         const counts = () => Object.entries(heapStats().objectTypeCounts).filter(([name]) => counted.test(name));
-        const cellsOf = async load => {
+        const countNewCells = async load => {
           const before = new Map(counts());
           await load();
           return Object.fromEntries(
@@ -5987,8 +5987,8 @@ describe.concurrent("AsyncLocalStorage in what an import() loads", () => {
         };
         const load = name => () => import("counted:" + name + "-root");
         await load("warm")();
-        const withoutStore = await cellsOf(load("plain"));
-        const withStore = await storage.run({ store: 1 }, () => cellsOf(load("stored")));
+        const withoutStore = await countNewCells(load("plain"));
+        const withStore = await storage.run({ store: 1 }, () => countNewCells(load("stored")));
         console.log(JSON.stringify({ same: Bun.deepEquals(withStore, withoutStore), records: withStore.ModuleRecord, withStore, withoutStore }));
       `,
       { BUN_JSC_useGC: "0" },

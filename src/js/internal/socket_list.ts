@@ -105,7 +105,7 @@ const keys = new WeakMap<object, string>();
 function willSend(child: object, socket) {
   const { server } = socket;
   // The servers of node:http count their connections themselves, and a TLS socket cannot be sent.
-  if (!socket._handle || require("internal/shared").optionOf(socket, "encrypted") || server?._workers === undefined)
+  if (!socket._handle || require("internal/shared").readOption(socket, "encrypted") || server?._workers === undefined)
     return;
   const key = server._connectionKey;
   keys.set(socket, key);

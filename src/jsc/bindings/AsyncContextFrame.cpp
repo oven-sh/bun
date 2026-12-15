@@ -162,7 +162,7 @@ extern "C" JSC::EncodedJSValue AsyncContextFrame__callbackOf(JSC::EncodedJSValue
     return stored;
 }
 
-static NEVER_INLINE JSC::EncodedJSValue withoutStoresIfFrame(JSGlobalObject* globalObject, JSC::EncodedJSValue stored)
+static NEVER_INLINE JSC::EncodedJSValue stripStoresIfFrame(JSGlobalObject* globalObject, JSC::EncodedJSValue stored)
 {
     auto* wrapper = dynamicDowncast<AsyncContextFrame>(JSValue::decode(stored));
     if (!wrapper)
@@ -179,7 +179,7 @@ extern "C" JSC::EncodedJSValue AsyncContextFrame__withoutStores(JSGlobalObject* 
     JSValue value = JSValue::decode(stored);
     if (!value.isCell() || value.asCell()->type() == JSFunctionType || value.asCell()->type() == JSPromiseType) [[likely]]
         return stored;
-    return withoutStoresIfFrame(globalObject, stored);
+    return stripStoresIfFrame(globalObject, stored);
 }
 
 extern "C" JSC::EncodedJSValue AsyncContextFrame__withCurrentStores(JSGlobalObject* globalObject, JSC::EncodedJSValue stored)
@@ -205,12 +205,12 @@ extern "C" bool AsyncContextFrame__isOfStoppedGraph(JSGlobalObject* globalObject
     return wrapper && Bun::shouldDropCallbackOfStoppedModuleGraph(defaultGlobalObject(globalObject), wrapper->context.get());
 }
 
-void AsyncContextFrame::noteContextOfThrow(JSGlobalObject* globalObject)
+void AsyncContextFrame::recordThrowContext(JSGlobalObject* globalObject)
 {
     auto* zigGlobalObject = defaultGlobalObject(globalObject);
     auto* exception = globalObject->vm().exceptionForInspection();
     if (exception && zigGlobalObject->hasProcessObject())
-        zigGlobalObject->processObject()->noteAsyncContextOfThrow(exception, globalObject->m_asyncContextData.get()->getInternalField(0));
+        zigGlobalObject->processObject()->recordThrowAsyncContext(exception, globalObject->m_asyncContextData.get()->getInternalField(0));
 }
 
 #define ASYNCCONTEXTFRAME_CALL_IMPL(...)                                                                                   \
@@ -234,7 +234,7 @@ void AsyncContextFrame::noteContextOfThrow(JSGlobalObject* globalObject)
     auto result = JSC::profiledCall(__VA_ARGS__);                                                                          \
     if (asyncContextData) {                                                                                                \
         if (vm.exceptionForInspection()) [[unlikely]]                                                                      \
-            noteContextOfThrow(global);                                                                                    \
+            recordThrowContext(global);                                                                                    \
         asyncContextData->putInternalField(vm, 0, restoreAsyncContext);                                                    \
     }                                                                                                                      \
     return result;

@@ -83,7 +83,7 @@ const MIN_MESSAGES_BEFORE_CLOSE: usize = 1000;
 static OVERRIDES: Overrides = Overrides {
     did_change_listeners: Some(did_change_listeners),
     dispatch: Some(dispatch_unless_detached),
-    has_name_in_brackets: true,
+    has_bracketed_name: true,
     ..Overrides::NONE
 };
 
@@ -93,12 +93,12 @@ fn did_change_listeners<'a>(target: Target<'a>, heap: &JsHeap<'a>, change: Chang
     };
     let (port, target) = (object.payload_guard(), target.payload_guard());
     let has = |name| target.has_listeners(heap, name);
-    let is_listened_to = has(EventName::Message);
+    let listens_for_messages = has(EventName::Message);
     // As in Node, the first listener undoes `unref()`.
-    if is_listened_to && !port.has(Flags::HAS_MESSAGE_LISTENER) && port.can_ref() {
+    if listens_for_messages && !port.has(Flags::HAS_MESSAGE_LISTENER) && port.can_ref() {
         port.set(Flags::UNREFED, false);
     }
-    port.set(Flags::HAS_MESSAGE_LISTENER, is_listened_to);
+    port.set(Flags::HAS_MESSAGE_LISTENER, listens_for_messages);
     port.set(Flags::HAS_CLOSE_LISTENER, has(EventName::Close));
     if let Change::Added(kind) = change
         && !port.has(Flags::DETACHED)
@@ -241,7 +241,7 @@ impl MessagePort {
 
     /// Empty if nothing ran.
     #[inline]
-    pub(super) fn tell_async_hooks(
+    pub(super) fn notify_async_hooks(
         &self,
         heap: &JsHeap<'_>,
         event: AsyncHooksEvent,
@@ -267,14 +267,15 @@ impl MessagePort {
         for index in 0..ports.map_or(0, |it| it.length()) {
             let port = ports.map(|it| it.to_js().get_direct_index(cx.global(), index));
             if let Some(Ok(port)) = port {
-                self.tell_async_hooks(&cx.heap, AsyncHooksEvent::MessagePortInit, port);
+                self.notify_async_hooks(&cx.heap, AsyncHooksEvent::MessagePortInit, port);
             }
         }
-        let id = self.tell_async_hooks(&cx.heap, AsyncHooksEvent::MessagePortBefore, this.to_js());
+        let id =
+            self.notify_async_hooks(&cx.heap, AsyncHooksEvent::MessagePortBefore, this.to_js());
         cx.take_termination()?;
         EventTarget::fire(this.base(), cx, event)?;
         if !id.is_empty() && id.is_number() {
-            self.tell_async_hooks(&cx.heap, AsyncHooksEvent::SignalAfter, id);
+            self.notify_async_hooks(&cx.heap, AsyncHooksEvent::SignalAfter, id);
         }
         cx.take_termination()
     }
@@ -539,7 +540,7 @@ impl MessagePort {
             EventTarget::remove_all_listeners(this.base(), heap);
             port.do_unref();
             let transferred = port.end.detach(port.taken.take());
-            port.tell_async_hooks(heap, AsyncHooksEvent::MessagePortDestroy, this.to_js());
+            port.notify_async_hooks(heap, AsyncHooksEvent::MessagePortDestroy, this.to_js());
             port.context.leave();
             this.base().payload_guard().leave_context();
             transferred
@@ -613,7 +614,7 @@ impl MessagePort {
             let event = Event::create(&cx.heap, EventName::Close);
             EventTarget::fire(object.base(), cx, event)?;
         }
-        self.tell_async_hooks(
+        self.notify_async_hooks(
             &cx.heap,
             AsyncHooksEvent::MessagePortDestroy,
             object.to_js(),

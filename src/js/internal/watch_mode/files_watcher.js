@@ -20,7 +20,7 @@ const isParentPath = (parentCandidate, childCandidate) => {
   return StringPrototypeStartsWith(child, normalizedParent);
 };
 
-const hashOf = file => `${Bun.hash(readFileSync(file)) | 1n}`;
+const hashFile = file => `${Bun.hash(readFileSync(file)) | 1n}`;
 
 class FilesWatcher extends EventEmitter {
   #watchers = new SafeMap();
@@ -149,7 +149,7 @@ class FilesWatcher extends EventEmitter {
         try {
           this.filterFile(file, key);
           const now = file && statSync(file, { bigint: true, throwIfNoEntry: false });
-          if (now && (`${now.ctimeNs}` !== changed || (content !== "0" && hashOf(file) !== content))) {
+          if (now && (`${now.ctimeNs}` !== changed || (content !== "0" && hashFile(file) !== content))) {
             this.#onChange(file, "change");
           }
         } catch {

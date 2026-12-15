@@ -232,7 +232,7 @@ export default b.declarations(
       },
     ),
   ),
-  b.static(cpp("UtilInspect.cpp", "jsFunctionSourceOfCallTo"), {
+  b.static(cpp("UtilInspect.cpp", "jsFunctionGetCallerSource"), {
     ...operandCodeOnly,
     args: { fn: b.any.optional },
     uses: { fn: b.inspected },
@@ -398,7 +398,7 @@ export default b.declarations(
     writes: externalState,
     implementation: b.hostCall,
   }),
-  b.static(cpp("BunProcess.cpp", "jsFunctionGetEnvUnlessOfProcess"), {
+  b.static(cpp("BunProcess.cpp", "jsFunctionGetEnvOverride"), {
     args: { name: b.string },
     returns: b.union(b.string, b.null, b.undefined),
     capability: "js",
@@ -423,7 +423,7 @@ export default b.declarations(
   }),
   // It keeps three functions of node:domain. What reports an uncaught exception asks the second whether a domain takes it, and hands it to the first. The third gets unhandled rejections.
   b.static(cpp("BunProcess.cpp", "jsFunctionSetDomainErrorHandler"), {
-    args: { handler: b.any.optional, wouldClaim: b.any.optional, rejectionHandler: b.any.optional },
+    args: { handler: b.any.optional, wouldHandleError: b.any.optional, rejectionHandler: b.any.optional },
     returns: b.undefined,
     capability: "none",
     uses: {
@@ -437,7 +437,7 @@ export default b.declarations(
           result: "Tested",
         }),
       ],
-      wouldClaim: [
+      wouldHandleError: [
         b.retained,
         b.called({
           afterwards: "TouchesOnlyWhatRowNames",

@@ -414,7 +414,7 @@ fn read_regular_file_part(fd: Fd, offset: SizeType, size: SizeType) -> bun_sys::
 }
 
 /// `size`, which is not remembered: a file is read up to the size that was last asked for.
-pub(crate) fn size_to_show(blob: JsLocal<'_>) -> f64 {
+pub(crate) fn display_size(blob: JsLocal<'_>) -> f64 {
     let blob = blob.to_js();
     let Some(blob) = blob.as_class_ref::<Blob>() else {
         return f64::NAN;
@@ -2849,7 +2849,7 @@ pub(crate) fn on_structured_clone_deserialize(
                         if let Some(pinned) = bun_sys::permission::pin(path.slice()) {
                             *path = PathLike::owned(pinned);
                         }
-                        check_permission_to_name_file(global_this, path)?;
+                        check_file_path_permission(global_this, path)?;
                     }
                     break 'file try_find_or_create_file_from_path(&mut dest, global_this)?;
                 }
@@ -3835,7 +3835,7 @@ fn validate_writable_blob<'a>(
     Ok(store)
 }
 
-fn check_permission_to_name_file(global: &JSGlobalObject, path: &PathLike<'_>) -> JsResult<()> {
+fn check_file_path_permission(global: &JSGlobalObject, path: &PathLike<'_>) -> JsResult<()> {
     if permission::is_granted(Scope::FileSystemWrite, path.slice()) {
         return Ok(());
     }
@@ -4254,7 +4254,7 @@ pub(crate) fn file(
     }
 
     if let PathOrFileDescriptor::Path(path) = &path {
-        check_permission_to_name_file(global_object, path)?;
+        check_file_path_permission(global_object, path)?;
     }
 
     let blob = Blob::find_or_create_file_from_path(&mut path, global_object, false);

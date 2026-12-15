@@ -241,16 +241,16 @@ pub fn enable() {
 }
 
 #[cfg(target_os = "macos")]
-static ENDS_WITH_PARENT: AtomicBool = AtomicBool::new(false);
+static EXITS_WITH_PARENT: AtomicBool = AtomicBool::new(false);
 
 /// For the program that `--watch` runs, where its parent cannot ask for that at the spawn. Descendants are left alone.
 #[cfg(any(target_os = "macos", target_os = "freebsd"))]
 #[cold]
-pub fn end_with_parent() {
+pub fn exit_with_parent() {
     #[cfg(target_os = "macos")]
     {
         ORIGINAL_PPID.store(getppid(), Ordering::Relaxed);
-        ENDS_WITH_PARENT.store(true, Ordering::Relaxed);
+        EXITS_WITH_PARENT.store(true, Ordering::Relaxed);
     }
     #[cfg(target_os = "freebsd")]
     {
@@ -282,7 +282,7 @@ pub fn install_on_event_loop(handle: EventLoopCtx) {
     #[cfg(target_os = "macos")]
     {
         let (enabled, original_ppid) = (
-            ENABLED.load(Ordering::Relaxed) || ENDS_WITH_PARENT.load(Ordering::Relaxed),
+            ENABLED.load(Ordering::Relaxed) || EXITS_WITH_PARENT.load(Ordering::Relaxed),
             ORIGINAL_PPID.load(Ordering::Relaxed),
         );
         if !enabled || original_ppid <= 1 {

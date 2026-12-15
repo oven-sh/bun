@@ -8,11 +8,11 @@
 namespace Bun::HeldVectors {
 
 // JSC has no accessor for it. An explicit instantiation may name private members, and does not compile if they change.
-JSC::ArrayBufferDestructorFunction& destructorOf(JSC::ArrayBuffer&);
-template<auto contents, auto destructor> struct DestructorOf {
-    friend JSC::ArrayBufferDestructorFunction& destructorOf(JSC::ArrayBuffer& buffer) { return (buffer.*contents).*destructor; }
+JSC::ArrayBufferDestructorFunction& contentsDestructor(JSC::ArrayBuffer&);
+template<auto contents, auto destructor> struct DestructorAccessor {
+    friend JSC::ArrayBufferDestructorFunction& contentsDestructor(JSC::ArrayBuffer& buffer) { return (buffer.*contents).*destructor; }
 };
-template struct DestructorOf<&JSC::ArrayBuffer::m_contents, &JSC::ArrayBufferContents::m_destructor>;
+template struct DestructorAccessor<&JSC::ArrayBuffer::m_contents, &JSC::ArrayBufferContents::m_destructor>;
 
 // The contents of an ArrayBuffer have one reference, and can go to any thread. The hold has the other.
 class FreeWithLastReference final : public SharedTask<void(void*)> {
@@ -63,7 +63,7 @@ void willBeDetachable(JSC::ArrayBuffer& buffer)
     if (hold == s_holds->end())
         return;
     // Another destructor is this one already, or that of a buffer that does not own the address (bun:ffi makes those).
-    auto& destructor = destructorOf(buffer);
+    auto& destructor = contentsDestructor(buffer);
     if (destructor != JSC::ArrayBuffer::primitiveGigacageDestructor().ptr())
         return;
     hold->value.destructor = adoptRef(*new FreeWithLastReference(buffer.data()));

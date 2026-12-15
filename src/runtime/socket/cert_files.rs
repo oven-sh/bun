@@ -160,13 +160,13 @@ fn log_loading(source: &str) {
 
 /// Node's `StartLoadingCertificatesOffThread`. The bundled roots alone are in memory and not worth a thread.
 pub(crate) fn start_loading_certificates_off_thread(use_system_ca: bool) {
-    static TRIED: AtomicBool = AtomicBool::new(false);
+    static TRIED_BUNDLED: AtomicBool = AtomicBool::new(false);
     static TRIED_SYSTEM: AtomicBool = AtomicBool::new(false);
     let extra = env_var::NODE_EXTRA_CA_CERTS::get().filter(|path| !path.is_empty());
     if extra.is_none() && !use_system_ca {
         return;
     }
-    let loads_bundled = !TRIED.swap(true, Ordering::Relaxed);
+    let loads_bundled = !TRIED_BUNDLED.swap(true, Ordering::Relaxed);
     let loads_system = use_system_ca && !TRIED_SYSTEM.swap(true, Ordering::Relaxed);
     if !loads_bundled && !loads_system {
         return;

@@ -27,7 +27,7 @@ public:
     void release(JSC::JSCell* owner, size_t mark);
     // Right before a drained promise is reported as unhandled.
     void markReported(JSC::JSGlobalObject* owner, JSC::JSPromise*, uint32_t id);
-    uint32_t idBeingReported() const { return m_idBeingReported; }
+    uint32_t currentId() const { return m_currentId; }
     template<typename Visitor> void visit(JSC::JSCell* owner, Visitor&);
     bool isEmpty() const { return m_entries.isEmpty(); }
 
@@ -48,7 +48,7 @@ private:
     // Promises reported as unhandled. Weak: a reported promise that dies leaves it.
     JSC::WriteBarrier<JSC::JSWeakSet> m_reported;
     uint32_t m_lastId { 0 };
-    uint32_t m_idBeingReported { 0 };
+    uint32_t m_currentId { 0 };
 };
 
 // Inlined into promiseRejectionTracker, their one caller.

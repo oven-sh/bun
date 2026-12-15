@@ -702,8 +702,8 @@ fn check_plan(
             entered_by_programs.subtract(&Feature::all_entered_from(EnteredFrom::CompiledCode));
             if !can_enter_test_runner {
                 entered_by_programs.subtract(&FeatureSet::from_features(&[Feature::Test]));
-                entered_by_programs.subtract(&Feature::all_that_leave_with_their_module());
-                entered_by_programs.union_with(&used.of_modules_in_image);
+                entered_by_programs.subtract(&Feature::all_owned_by_builtin_modules());
+                entered_by_programs.union_with(&used.linked_module_features);
             }
         }
         seed.union_with(&entered_by_programs);

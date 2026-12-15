@@ -24,7 +24,7 @@ class StatWatcher extends EventEmitter {
     this._handle = fs.watchFile(path, options, this.#onChange.bind(this));
     asyncWrap.hooks?.initHandle(this._handle!, "STATWATCHER");
     activeResources?.track(this, "StatWatcher");
-    if (require("internal/shared").optionOf(options, "persistent") === false) activeResources?.setHasRef(this, false);
+    if (require("internal/shared").readOption(options, "persistent") === false) activeResources?.setHasRef(this, false);
   }
 
   #onChange(curr: AnyStats, prev: AnyStats) {

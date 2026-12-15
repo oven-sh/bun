@@ -539,9 +539,9 @@ pub struct RuntimeOptions {
     pub check: bool,
     pub debugger: Debugger,
     /// `SIGUSR1` starts the inspector, as in Node.js.
-    pub inspects_on_signal: bool,
+    pub starts_inspector_on_signal: bool,
     /// `--disable-sigusr1`
-    pub drops_inspector_signal: bool,
+    pub is_sigusr1_disabled: bool,
     pub if_present: bool,
     /// `--experimental-loader`, or `--loader` in the sense of Node.js.
     pub has_node_loader: bool,
@@ -561,9 +561,9 @@ pub struct RuntimeOptions {
     /// `node --interactive`. (`-i` is taken by `--install=fallback`.)
     pub interactive: bool,
     /// `--test` or `--bench`: Node.js's runner is the program, and the positionals are its patterns.
-    pub node_runner: bool,
+    pub uses_node_runner: bool,
     /// `--watch`, where it is left to the child process to find the entry point.
-    pub watches_like_node: bool,
+    pub uses_node_watch_mode: bool,
     /// `--vfs-load`: what it names holds the program, and the positionals are its arguments.
     pub vfs_load: Option<&'static [u8]>,
     pub preserve_symlinks_main: bool,
@@ -638,10 +638,10 @@ impl Default for RuntimeOptions {
             expose_gc: false,
             process_timeout: None,
             interactive: false,
-            node_runner: false,
-            watches_like_node: false,
-            inspects_on_signal: false,
-            drops_inspector_signal: false,
+            uses_node_runner: false,
+            uses_node_watch_mode: false,
+            starts_inspector_on_signal: false,
+            is_sigusr1_disabled: false,
             vfs_load: None,
             preserve_symlinks_main: false,
             cron_title: Box::default(),

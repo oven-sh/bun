@@ -2466,7 +2466,7 @@ declare namespace $Node {
     pause(): boolean;
     resume(): boolean;
     joinNextChunk(): undefined;
-    endWrittenElsewhere(): undefined;
+    endAfterRawWrite(): undefined;
     notifyWhenReadParsed(): boolean;
     setTrailers(trailers: string): void;
     /** The turn of a pipelined response: it takes the connection and sends what it held. False if it can't be sent. */

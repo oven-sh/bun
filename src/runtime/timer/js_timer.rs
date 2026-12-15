@@ -15,8 +15,8 @@ unsafe extern "C" {
         arguments: JSValue,
         thrown: Option<&mut JSValue>,
     ) -> bool;
-    #[link_name = "Bun__JSTimeout__isCallbackOfProgram"]
-    pub(super) safe fn is_callback_of_program(callback: JSValue) -> bool;
+    #[link_name = "Bun__JSTimeout__isUserCallback"]
+    pub(super) safe fn is_user_callback(callback: JSValue) -> bool;
     /// `callback` without its `AsyncLocalStorage` stores. It stays in its `Bun.ModuleGraph`.
     #[link_name = "AsyncContextFrame__withoutStores"]
     pub(super) safe fn without_stores(global: &JSGlobalObject, callback: JSValue) -> JSValue;
@@ -130,11 +130,11 @@ pub(super) fn call(
         Debugger::will_dispatch_async_call(global, DOMTimer, id);
     }
     let was_tracking = vm.emits_async_hooks_events.get();
-    let owes_after = vm.emit_async_hooks_event(before, this);
-    let reports = thrown.is_none();
+    let should_emit_after = vm.emit_async_hooks_event(before, this);
+    let reports_exception = thrown.is_none();
     let threw = Bun__JSTimeout__call(global, this, callback, arguments, thrown);
     // What reports an uncaught exception has emitted it.
-    if owes_after && !(threw && reports) {
+    if should_emit_after && !(threw && reports_exception) {
         vm.emit_async_hooks_event(AsyncHooksEvent::TimerAfter, this);
     } else if !was_tracking && !threw {
         vm.emit_async_hooks_event_with(AsyncHooksEvent::TimerAfter, this, JSValue::TRUE);

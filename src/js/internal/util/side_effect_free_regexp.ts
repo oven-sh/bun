@@ -1,16 +1,16 @@
 // https://github.com/nodejs/node/blob/v26.12.1/lib/internal/util.js#L723-L764
 const { SafeWeakMap } = require("internal/primordials");
 
-const getterOf = (name: string) => Object.getOwnPropertyDescriptor(RegExp.prototype, name)!.get!;
-const getSource = getterOf("source");
+const getGetter = (name: string) => Object.getOwnPropertyDescriptor(RegExp.prototype, name)!.get!;
+const getSource = getGetter("source");
 const flagGetters = [
-  ["d", getterOf("hasIndices")],
-  ["g", getterOf("global")],
-  ["i", getterOf("ignoreCase")],
-  ["m", getterOf("multiline")],
-  ["s", getterOf("dotAll")],
-  ["u", getterOf("unicode")],
-  ["y", getterOf("sticky")],
+  ["d", getGetter("hasIndices")],
+  ["g", getGetter("global")],
+  ["i", getGetter("ignoreCase")],
+  ["m", getGetter("multiline")],
+  ["s", getGetter("dotAll")],
+  ["u", getGetter("unicode")],
+  ["y", getGetter("sticky")],
 ] as const;
 
 let RegExpFromAnotherRealm: RegExpConstructor | undefined;

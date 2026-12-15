@@ -18,7 +18,7 @@ const {
   validateStringArray,
 } = require("internal/validators");
 const { join, resolve, relative, basename, dirname, isAbsolute, parse, sep } = require("node:path");
-const { kEmptyObject, optionOf } = require("internal/shared");
+const { kEmptyObject, readOption } = require("internal/shared");
 
 const isWindows = process.platform === "win32";
 const isMacOS = process.platform === "darwin";
@@ -45,7 +45,7 @@ function compareDirentName(a: Dirent, b: Dirent) {
 function identity<T>(v: T) {
   return v;
 }
-function identityOfStats({ dev, ino }: Stats) {
+function getFileIdentity({ dev, ino }: Stats) {
   return `${dev}:${ino}`;
 }
 function nullOnReject() {
@@ -272,7 +272,7 @@ class Cache {
     if (cached) {
       return cached;
     }
-    const promise = require("node:fs/promises").lstat(path).then(identityOfStats, nullOnReject);
+    const promise = require("node:fs/promises").lstat(path).then(getFileIdentity, nullOnReject);
     this.#identityCache.set(path, promise);
     return promise;
   }
@@ -283,7 +283,7 @@ class Cache {
     }
     let val: string | null;
     try {
-      val = identityOfStats(require("node:fs").lstatSync(path));
+      val = getFileIdentity(require("node:fs").lstatSync(path));
     } catch {
       val = null;
     }
@@ -685,7 +685,7 @@ class Glob {
       validateBoolean(followSymlinks, "options.followSymlinks");
       this.#followSymlinks = followSymlinks;
     }
-    this.#depthLimiter = createDepthLimiter(this.#root, optionOf(options, "maxDepth"), this.#cache);
+    this.#depthLimiter = createDepthLimiter(this.#root, readOption(options, "maxDepth"), this.#cache);
     this.#withFileTypes = !!withFileTypes;
     if (exclude != null) {
       validateStringArrayOrFunction(exclude, "options.exclude");

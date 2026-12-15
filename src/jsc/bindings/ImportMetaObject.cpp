@@ -118,7 +118,7 @@ ImportMetaObject* ImportMetaObject::createFromSpecifier(JSC::JSGlobalObject* glo
 {
     if (specifier.startsWith("data:"_s) || isURLFromModuleHooks(defaultGlobalObject(globalObject), specifier)) [[unlikely]]
         return create(globalObject, specifier);
-    if (specifier.startsWith("blob:"_s) && Bun::Bindgen::Generated::JSGlobalScope::isOfExperimentalWebWorker(globalObject)) [[unlikely]]
+    if (specifier.startsWith("blob:"_s) && Bun::Bindgen::Generated::JSGlobalScope::isExperimentalWebWorker(globalObject)) [[unlikely]]
         return create(globalObject, specifier);
 
     auto index = specifier.find('?');
@@ -134,7 +134,7 @@ ImportMetaObject* ImportMetaObject::createFromSpecifier(JSC::JSGlobalObject* glo
     } else {
         url = URL::fileURLWithFileSystemPath(specifier);
     }
-    return create(globalObject, Bun__pretendsToBeNode ? Bun::urlOfModuleLikeNode(url.string()) : url.string());
+    return create(globalObject, Bun__pretendsToBeNode ? Bun::nodeStyleModuleURL(url.string()) : url.string());
 }
 
 extern "C" JSC::EncodedJSValue functionImportMeta__resolveSync(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame)
@@ -295,7 +295,7 @@ static void completeRequireStack(JSValue error, JSValue requirer)
     if (!module)
         return;
     JSC::SuspendExceptionScope suspended(module->vm());
-    auto filenames = module->filenamesOfParents();
+    auto filenames = module->parentFilenames();
     auto paths = filenames.map([](auto& filename) { return Bun::toString(filename); });
     ResolveMessage__setRequirers(JSValue::encode(error), paths.begin(), paths.size());
 }

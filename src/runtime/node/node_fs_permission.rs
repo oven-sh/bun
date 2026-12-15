@@ -3,7 +3,7 @@
 use core::any::Any;
 
 use bun_jsc::{JSGlobalObject, JSValue, JsResult};
-use bun_sys::permission::scopes_to_open;
+use bun_sys::permission::required_open_scopes;
 
 use crate::node::PathLike;
 use crate::node::fs::{FsArgument, NodeFSFunctionEnum as Function, args};
@@ -19,19 +19,21 @@ pub(crate) struct Denials(Vec<Denial>);
 impl Denials {
     #[cold]
     #[inline(never)]
-    pub(crate) fn of<A: FsArgument + 'static>(function: Function, args: &A) -> Denials {
-        bun_removable_features::removable_definition!(Tools, Self::of::<A>);
-        Self::of_any(function, args.paths(), open_flags(args))
+    pub(crate) fn for_call<A: FsArgument + 'static>(function: Function, args: &A) -> Denials {
+        bun_removable_features::removable_definition!(Tools, Self::for_call::<A>);
+        Self::for_function(function, args.paths(), open_flags(args))
     }
 
     #[cold]
     #[inline(never)]
-    fn of_any(
+    fn for_function(
         function: Function,
         [first, second]: [Option<&PathLike<'_>>; 2],
         open_flags: Option<i32>,
     ) -> Denials {
-        let needs = |of_first, of_second| Self::of_paths([(first, of_first), (second, of_second)]);
+        let needs = |first_scopes, second_scopes| {
+            Self::for_paths([(first, first_scopes), (second, second_scopes)])
+        };
         let disabled = |message| Denials(vec![Denial::disabled(message)]);
         const FCHMOD: &str = "fchmod API is disabled when Permission Model is enabled.";
         match function {
@@ -68,15 +70,19 @@ impl Denials {
             | Function::Statfs => needs(READ, &[]),
             Function::RealpathNonNative => {
                 let resolved = first.map(|path| crate::permission::resolve(path.slice()));
-                Denials(Vec::from_iter(
-                    resolved.and_then(|path| Denial::of(Scope::FileSystemRead, &path)),
-                ))
+                Denials(Vec::from_iter(resolved.and_then(|path| {
+                    Denial::for_resource(Scope::FileSystemRead, &path)
+                })))
             }
             Function::Lstat => {
                 let denial = first.and_then(|path| {
-                    Denial::of_named(Scope::FileSystemRead, path.slice(), path.as_written())
+                    Denial::for_named_resource(
+                        Scope::FileSystemRead,
+                        path.slice(),
+                        path.as_written(),
+                    )
                 });
-                Denials(Vec::from_iter(denial.map(Denial::worded_by_library)))
+                Denials(Vec::from_iter(denial.map(Denial::with_library_wording)))
             }
             Function::Chmod
             | Function::Chown
@@ -92,34 +98,35 @@ impl Denials {
                 let template = |prefix: &[u8]| [prefix, b"XXXXXX"].concat();
                 Denials(Vec::from_iter(first.and_then(|prefix| {
                     let (used, written) = (template(prefix.slice()), template(prefix.as_written()));
-                    Denial::of_named(Scope::FileSystemWrite, &used, &written)
+                    Denial::for_named_resource(Scope::FileSystemWrite, &used, &written)
                 })))
             }
             Function::Link | Function::Rename => needs(READ_WRITE, WRITE),
             Function::CopyFile => needs(READ, WRITE),
             Function::Symlink => {
                 let message = "fs.symlink API requires full fs.read and fs.write permissions.";
-                let denial = Denial::of(Scope::FileSystem, b"");
+                let denial = Denial::for_resource(Scope::FileSystem, b"");
                 Denials(Vec::from_iter(denial.map(|it| it.with_message(message))))
             }
             Function::AppendFile | Function::Open | Function::ReadFile | Function::WriteFile => {
-                needs(open_flags.map_or(READ_WRITE, scopes_to_open), &[])
+                needs(open_flags.map_or(READ_WRITE, required_open_scopes), &[])
             }
         }
     }
 
     #[cold]
-    pub(crate) fn of_cp(args: &args::Cp<'static>) -> Denials {
-        Self::of_paths([(Some(&args.src), READ), (Some(&args.dest), WRITE)])
+    pub(crate) fn for_cp(args: &args::Cp<'static>) -> Denials {
+        Self::for_paths([(Some(&args.src), READ), (Some(&args.dest), WRITE)])
     }
 
-    fn of_paths<const N: usize>(paths: [(Option<&PathLike<'_>>, &[Scope]); N]) -> Denials {
+    fn for_paths<const N: usize>(paths: [(Option<&PathLike<'_>>, &[Scope]); N]) -> Denials {
         let mut denials = Vec::new();
         for (path, scopes) in paths {
             let Some(path) = path else { continue };
             let name = bun_sys::permission::namespaced(path.as_written());
             denials.extend(
-                (scopes.iter()).filter_map(|&scope| Denial::of_named(scope, path.slice(), &name)),
+                (scopes.iter())
+                    .filter_map(|&scope| Denial::for_named_resource(scope, path.slice(), &name)),
             );
         }
         Denials(denials)
@@ -127,15 +134,15 @@ impl Denials {
 
     /// For `readdir`, `watch` and `watchFile`.
     #[inline]
-    pub(crate) fn to_read(path: &PathLike<'_>) -> Denials {
+    pub(crate) fn for_read(path: &PathLike<'_>) -> Denials {
         if !crate::permission::is_enabled() {
             return Denials(Vec::new());
         }
-        Self::of_paths([(Some(path), READ)])
+        Self::for_paths([(Some(path), READ)])
     }
 
-    pub(crate) fn stop_the_call(&self) -> bool {
-        self.0.iter().any(Denial::stops_the_call)
+    pub(crate) fn blocks_call(&self) -> bool {
+        self.0.iter().any(Denial::blocks_call)
     }
 
     /// Runs JavaScript. Returns the error of the call, if it does not go ahead.

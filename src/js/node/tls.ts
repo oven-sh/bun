@@ -6,7 +6,7 @@ const EventEmitter = require("node:events");
 const addServerName = $bindgen("Listener.bind.ts", "addServerName");
 const setListenerSecureContext = $bindgen("Listener.bind.ts", "setSecureContext");
 const firstFlightBeforeFin = $bindgen("socket_body.bind.ts", "firstFlightBeforeFin");
-const { throwNotImplemented, kEmptyObject, kInternalAssertionSuffix, optionOf } = require("internal/shared");
+const { throwNotImplemented, kEmptyObject, kInternalAssertionSuffix, readOption } = require("internal/shared");
 const { idnaToASCII } = require("internal/url");
 const {
   throwOnInvalidTLSArray,
@@ -620,7 +620,7 @@ function TLSSocket(socket?, options?) {
     }
   }
 
-  const enableTrace = optionOf(options, "enableTrace");
+  const enableTrace = readOption(options, "enableTrace");
   if (enableTrace != null) validateBoolean(enableTrace, "options.enableTrace");
   else if (traceTls && !tlsTracingWarned) {
     tlsTracingWarned = true;
@@ -1045,7 +1045,7 @@ function Server(options, secureConnectionListener): void {
   }
   if (options != null) {
     takeServerCallbacks(this, options);
-    const enableTrace = optionOf(options, "enableTrace");
+    const enableTrace = readOption(options, "enableTrace");
     if (enableTrace != null) this[kEnableTrace] = enableTrace;
   }
   const psk = options != null ? readPskOptions(options, true) : undefined;

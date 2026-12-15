@@ -13,7 +13,7 @@ interface Snapshot {
 const snapshots = new WeakMap<Blob, Snapshot>();
 const { arrayBuffer, bytes, slice, stream, text } = Blob.prototype;
 
-function snapshotOf(blob: Blob) {
+function getSnapshot(blob: Blob) {
   const snapshot = snapshots.get(blob);
   if (snapshot === undefined) throw $ERR_INVALID_THIS("Blob");
   return snapshot;
@@ -30,7 +30,7 @@ function throwIfChanged({ path, mtimeNs, fileSize }: Snapshot) {
 }
 
 async function readAll<T>(blob: Blob, read: (this: Blob) => Promise<T>) {
-  const snapshot = snapshotOf(blob);
+  const snapshot = getSnapshot(blob);
   throwIfChanged(snapshot);
   const result = await read.$call(blob);
   throwIfChanged(snapshot);
@@ -55,10 +55,10 @@ const prototype = {
     throw $ERR_INVALID_STATE_TypeError("File-backed Blobs are not cloneable");
   },
   get size() {
-    return snapshotOf(this as unknown as Blob).size;
+    return getSnapshot(this as unknown as Blob).size;
   },
   get type() {
-    return snapshotOf(this as unknown as Blob).type;
+    return getSnapshot(this as unknown as Blob).type;
   },
   arrayBuffer(this: Blob) {
     return readAll(this, arrayBuffer);
@@ -70,7 +70,7 @@ const prototype = {
     return readAll(this, text);
   },
   slice(this: Blob, start = 0, end?: number, contentType = "") {
-    const snapshot = snapshotOf(this);
+    const snapshot = getSnapshot(this);
     const from = clampIndex(Math.trunc(+start) || 0, snapshot.size);
     const to = end === undefined ? snapshot.size : clampIndex(Math.trunc(+end) || 0, snapshot.size);
     const size = Math.max(to - from, 0);
@@ -85,7 +85,7 @@ const prototype = {
     return prototype.stream.$call(this).pipeThrough(new TextDecoderStream() as any);
   },
   stream(this: Blob) {
-    const snapshot = snapshotOf(this);
+    const snapshot = getSnapshot(this);
     const blob = this;
     let reader: ReadableStreamDefaultReader<Uint8Array<ArrayBuffer>> | undefined;
     return new ReadableStream({

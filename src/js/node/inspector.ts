@@ -65,7 +65,7 @@ function listeningInspectorUrl(): string | undefined {
   return getNodeInspectorUrl() ?? undefined;
 }
 
-function refuseWithProcessTimeout(message: string) {
+function throwIfProcessTimeoutIsSet(message: string) {
   if (require("internal/options").getOptionValue("--process-timeout")) {
     throw $ERR_INSPECTOR_NOT_AVAILABLE(`${message} when --process-timeout is used`);
   }
@@ -76,7 +76,7 @@ function open(port?: number, host?: string, wait?: boolean) {
     throw $ERR_INSPECTOR_ALREADY_ACTIVATED();
   }
   if (!IS_COMPILED_AHEAD_OF_TIME) require("internal/process/permission").check("inspector", "StartIoThread");
-  refuseWithProcessTimeout("The inspector cannot be activated");
+  throwIfProcessTimeoutIsSet("The inspector cannot be activated");
 
   if (port !== undefined && port !== null) {
     if (typeof port !== "number" || !Number.isInteger(port) || port < 0 || port > 65535) {
@@ -826,19 +826,19 @@ function getDOMStorageItems(session: Session, isLocalStorage: boolean) {
   if (registered === undefined) return $ERR_INSPECTOR_COMMAND("-32000: DOMStorage domain is not enabled");
   const items = isLocalStorage ? registered.local : registered.session;
   if (items.size > 0) return { entries: [...items] };
-  const couldNotRead = (reason: string) =>
+  const makeReadError = (reason: string) =>
     $ERR_INSPECTOR_COMMAND(`-32000: Could not read DOM storage items: ${reason}`);
   let stored;
   try {
-    stored = require("internal/webstorage").itemsOf(globalThis[isLocalStorage ? "localStorage" : "sessionStorage"]);
+    stored = require("internal/webstorage").getItems(globalThis[isLocalStorage ? "localStorage" : "sessionStorage"]);
   } catch {
-    return couldNotRead("storage is unavailable");
+    return makeReadError("storage is unavailable");
   }
   try {
     const entries = stored.entries();
-    return entries === undefined ? couldNotRead("the backing file is malformed") : { entries };
+    return entries === undefined ? makeReadError("the backing file is malformed") : { entries };
   } catch (error: any) {
-    return couldNotRead(`Uncaught ${error.name}: ${error.message}`);
+    return makeReadError(`Uncaught ${error.name}: ${error.message}`);
   }
 }
 
@@ -1212,7 +1212,7 @@ class Session extends EventEmitter {
       throw $ERR_INSPECTOR_NOT_WORKER();
     }
     if (!IS_COMPILED_AHEAD_OF_TIME) require("internal/process/permission").check("inspector", "ConnectToMainThread");
-    refuseWithProcessTimeout("Sessions cannot be connected to the main thread");
+    throwIfProcessTimeoutIsSet("Sessions cannot be connected to the main thread");
     this.connect();
     if (IS_COMPILED_AHEAD_OF_TIME) return;
     this.#mainThread = require("internal/inspector/cdp").connectToThread(1, message =>
@@ -1229,7 +1229,7 @@ class Session extends EventEmitter {
   #stopCPUProfiler(): string | undefined {
     const wasStarted = this.#profilerStarted;
     this.#profilerStarted = false;
-    if (wasStarted && !cpuProfiler.isOfV8 && isCPUProfilerRunning()) return stopCPUProfiler();
+    if (wasStarted && !cpuProfiler.isUsedByNodeV8 && isCPUProfilerRunning()) return stopCPUProfiler();
   }
 
   disconnect() {
@@ -1429,7 +1429,7 @@ class Session extends EventEmitter {
 
       case "Profiler.start":
         if (!this.#profilerEnabled) return $ERR_INSPECTOR_COMMAND("-32000: Profiler is not enabled");
-        if (cpuProfiler.isOfV8) return $ERR_INSPECTOR_COMMAND("-32000: There are too many CPU profiles");
+        if (cpuProfiler.isUsedByNodeV8) return $ERR_INSPECTOR_COMMAND("-32000: There are too many CPU profiles");
         if (!isCPUProfilerRunning()) startCPUProfiler();
         this.#profilerStarted = true;
         return {};

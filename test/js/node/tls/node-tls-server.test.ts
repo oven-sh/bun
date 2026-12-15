@@ -1058,7 +1058,7 @@ describe("a write to the socket of 'connection' that the kernel does not take wh
   });
 
   /** A TLS 1.3 client over `client` that sends its ClientHello and keeps what it writes after that. */
-  function helloFrom(client: net.Socket) {
+  function createHelloOnlyClient(client: net.Socket) {
     const kept: Buffer[] = [];
     let hasSentHello = false;
     const wire = new Duplex({
@@ -1092,9 +1092,9 @@ describe("a write to the socket of 'connection' that the kernel does not take wh
     ["end(page), and resets,", socket => socket.end(page), "resetAndDestroy"],
     ["write(page, destroy), and resets,", socket => socket.write(page, () => socket.destroy()), "resetAndDestroy"],
   ])("a client that sends its last flight behind %s is not let in", async (_, turnAway, next) => {
-    let wasLetIn = false;
-    using peer = await accept(createServer(COMMON_CERT, socket => ((wasLetIn = true), socket.destroy())));
-    const { wire, secure, kept } = helloFrom(peer.client);
+    let wasAccepted = false;
+    using peer = await accept(createServer(COMMON_CERT, socket => ((wasAccepted = true), socket.destroy())));
+    const { wire, secure, kept } = createHelloOnlyClient(peer.client);
     peer.client.on("data", chunk => wire.push(chunk));
     await once(secure, "secureConnect");
     await new Promise(resolve => secure.write("request", resolve));
@@ -1107,7 +1107,7 @@ describe("a write to the socket of 'connection' that the kernel does not take wh
     expect(peer.socket.writableLength).toBeGreaterThan(0);
     peer.client.write(Buffer.concat(kept), () => peer.client[next]());
     await closed;
-    expect(wasLetIn).toBe(false);
+    expect(wasAccepted).toBe(false);
   });
 
   // Winsock takes the page in one send.

@@ -9,7 +9,7 @@ const {
   defaultResolve,
   getCWDURL,
   getImportConditions,
-  loadsAsByDefault,
+  isDefaultLoadContext,
   throwIfInvalidParentURL,
   throwUnknownModuleFormat,
 } = require("internal/modules/defaults");
@@ -93,14 +93,14 @@ async function runChain(chain: KeyedHook, hookName: string, arg0: string, contex
 
 let hasWarnedAboutGlobalPreload = false;
 
-// The resolver of the thread that asks knows more: `--tsconfig-override`, and how to install a package.
-const requestsNotFound = new WeakMap<object, [specifier: string, parentURL: unknown]>();
-function isLeftToAskingThread({ method, args }, error) {
-  const notFound = method === "resolve" ? requestsNotFound.get(error) : undefined;
+// The resolver of the calling thread knows more: `--tsconfig-override`, and how to install a package.
+const notFoundRequests = new WeakMap<object, [specifier: string, parentURL: unknown]>();
+function shouldRetryOnCallerThread({ method, args }, error) {
+  const notFound = method === "resolve" ? notFoundRequests.get(error) : undefined;
   return notFound !== undefined && notFound[0] === args[0] && notFound[1] === args[1];
 }
 
-function createHooksOfThisThread() {
+function createInThreadHooks() {
   const defaultResults = new WeakMap<object, { url: string; format: unknown; source: unknown }>();
   let resolveChain: KeyedHook = {
     fn(specifier, context) {
@@ -108,7 +108,7 @@ function createHooksOfThisThread() {
         return defaultResolve(specifier, context);
       } catch (error: any) {
         if (error?.code === "ERR_MODULE_NOT_FOUND" && context.conditions === getImportConditions()) {
-          requestsNotFound.set(error, [specifier, context.parentURL]);
+          notFoundRequests.set(error, [specifier, context.parentURL]);
         }
         throw error;
       }
@@ -117,7 +117,7 @@ function createHooksOfThisThread() {
   };
   let loadChain: KeyedHook = {
     fn(url, context) {
-      const isUntouched = loadsAsByDefault(url, context);
+      const isUntouched = isDefaultLoadContext(url, context);
       const result = defaultLoad(url, context, true);
       if (isUntouched) defaultResults.set(context, { url, format: result.format, source: result.source });
       return result;
@@ -315,6 +315,8 @@ function wrapMessage(status: string, body?) {
   }
 }
 
+const kUnsettledTopLevelAwaitExitCode = 13;
+
 interface ThreadData {
   lock: Int32Array;
   port: MessagePort;
@@ -323,7 +325,7 @@ interface ThreadData {
 
 // Runs on the new thread ahead of its preloads. What it returns runs after them.
 function setUpThread({ lock, port, loaders }: ThreadData) {
-  const hooks = createHooksOfThisThread();
+  const hooks = createInThreadHooks();
 
   function wakeUp() {
     AtomicsAdd(lock, 0, 1);
@@ -351,7 +353,7 @@ function setUpThread({ lock, port, loaders }: ThreadData) {
     if (process.listenerCount("uncaughtException") > 0 || process.hasUncaughtExceptionCaptureCallback()) return;
     require("node:fs").writeSync(2, require("internal/util/inspect").inspect(error) + "\n");
   });
-  process.prependListener("exit", code => respond("exit", isReady ? code : code || 13));
+  process.prependListener("exit", code => respond("exit", isReady ? code : code || kUnsettledTopLevelAwaitExitCode));
 
   async function handleMessage(request) {
     // Without a listener nothing keeps the thread alive but the hooks, so `beforeExit` tells that they never settle.
@@ -364,7 +366,7 @@ function setUpThread({ lock, port, loaders }: ThreadData) {
       if (request.method === "endCoverage") require("internal/v8/coverage").endCoverage();
       else response = await hooks[request.method].$apply(hooks, request.args);
     } catch (exception) {
-      if (!isLeftToAskingThread(request, exception)) {
+      if (!shouldRetryOnCallerThread(request, exception)) {
         status = "error";
         response = exception;
       }
@@ -401,8 +403,8 @@ function setUpThread({ lock, port, loaders }: ThreadData) {
 }
 
 function start(loaders: string[]) {
-  const { getOptionValue, startedAsNode, withoutPreloadsOfMainThread } = require("internal/options");
-  let preloads = withoutPreloadsOfMainThread(getOptionValue("--require"));
+  const { getOptionValue, startedAsNode, withoutMainThreadPreloads } = require("internal/options");
+  let preloads = withoutMainThreadPreloads(getOptionValue("--require"));
   if (loaders.length > 0) {
     const requireFromCWD = require("node:module").createRequire(getCWDURL());
     for (let i = 0; i < preloads.length; i++) {
@@ -475,7 +477,7 @@ function start(loaders: string[]) {
   waitForResponse("initialize", []);
   // No script runs in the thread when the process ends.
   if (process.env.NODE_V8_COVERAGE) {
-    require("internal/v8/coverage").beforeCoverageEnds(() => hasExited || request("endCoverage", []));
+    require("internal/v8/coverage").onBeforeCoverageEnd(() => hasExited || request("endCoverage", []));
   }
   return {
     register: (specifier, parentURL, data, transferList) =>

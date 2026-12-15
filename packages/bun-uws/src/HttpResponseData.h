@@ -400,7 +400,7 @@ struct HttpResponseData<SSL, true> : HttpResponseData<SSL, false> {
     static constexpr uint16_t REFUSED_REQUESTS_BEFORE_PAUSE = 1024;
     uint16_t refusedRequestCount = 0;
     /* It refuses requests, and none of its unsent bytes belong to a response. */
-    bool wasTurnedAway() const {
+    bool isRefusingWithoutResponse() const {
         return refusesRequests && !(this->state & (HttpResponseData<SSL>::HTTP_STATUS_CALLED | HttpResponseData<SSL>::HTTP_RESPONSE_PENDING));
     }
     /* The parse error that set HTTP_NODE_PARSING_STOPPED, if one did. */

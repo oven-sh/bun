@@ -986,8 +986,8 @@ static X509_STORE *us_ssl_ctx_get_own_cert_store(SSL_CTX *ctx) {
  * the store keeps the DER lazily. Returns the number appended, or -1 for content that is not PEM or whose first
  * certificate block does not decode or parse. As with a PEM_read_bio_X509 loop, a PEM document with no certificates
  * (Node's tests pass a private key) counts as zero, and blocks after one that fails are ignored. A TRUSTED CERTIFICATE
- * goes to `with_trust`: the lazy set has no place for trust settings. */
-static int us_collect_ca_pem(SSL_CTX *ctx, const char *content, STACK_OF(CRYPTO_BUFFER) *certs, STACK_OF(X509) *with_trust) {
+ * goes to `certs_with_trust`: the lazy set has no place for trust settings. */
+static int us_collect_ca_pem(SSL_CTX *ctx, const char *content, STACK_OF(CRYPTO_BUFFER) *certs, STACK_OF(X509) *certs_with_trust) {
   if (content == NULL) return 0;
   ERR_clear_error();
   us_bio_ptr in{BIO_new_mem_buf(content, strlen(content))};
@@ -1006,7 +1006,7 @@ static int us_collect_ca_pem(SSL_CTX *ctx, const char *content, STACK_OF(CRYPTO_
     if (strcmp(name.get(), PEM_STRING_X509_TRUSTED) == 0) {
       const uint8_t *cursor = der.get();
       us_x509_ptr cert{d2i_X509_AUX(NULL, &cursor, der_len)};
-      if (cert == NULL || !sk_X509_push(with_trust, cert.get())) {
+      if (cert == NULL || !sk_X509_push(certs_with_trust, cert.get())) {
         if (count == 0) count = -1;
         break;
       }
@@ -1182,7 +1182,7 @@ static X509 *us_ssl_credential_leaf(const SSL_CREDENTIAL *credential) {
   return (X509 *)SSL_CREDENTIAL_get_ex_data(credential, us_credential_leaf_ex_idx);
 }
 
-static us_x509_ptr us_ssl_ctx_issuer_in_chain(SSL_CTX *ctx, X509 *cert) {
+static us_x509_ptr us_ssl_ctx_find_issuer_in_chain(SSL_CTX *ctx, X509 *cert) {
   STACK_OF(X509) *chain = NULL;
   SSL_CTX_get0_chain_certs(ctx, &chain);
   for (size_t i = 0; i < sk_X509_num(chain); i++) {
@@ -1237,7 +1237,7 @@ static int us_ssl_ctx_use_identities(SSL_CTX *ctx, const char *const *cert, size
       identity.credential = us_ssl_credential_new(SSL_CTX_get0_chain(ctx), SSL_CTX_get0_certificate(ctx), pkey);
       if (identity.credential == NULL || !SSL_CTX_add1_credential(ctx, identity.credential.get())) return 0;
       identities->count++;
-      identity.issuer = us_ssl_ctx_issuer_in_chain(ctx, SSL_CTX_get0_certificate(ctx));
+      identity.issuer = us_ssl_ctx_find_issuer_in_chain(ctx, SSL_CTX_get0_certificate(ctx));
       if (sk_CRYPTO_BUFFER_num(SSL_CTX_get0_chain(ctx)) == 1) {
         EVP_PKEY_up_ref(pkey);
         identity.key_of_lone_leaf.reset(pkey);
@@ -1434,7 +1434,7 @@ static int us_x509_verify_chain(X509_STORE_CTX *ctx) {
 }
 
 /* Under X509_V_FLAG_IGNORE_EXPIRED_TRUST_ANCHORS, only what is within its validity period counts as held. */
-static int us_x509_store_holds(X509_STORE_CTX *ctx, X509 *cert) {
+static int us_x509_store_contains(X509_STORE_CTX *ctx, X509 *cert) {
   us_x509_stack_ptr same_subject{X509_STORE_CTX_get1_certs(ctx, X509_get_subject_name(cert))};
   for (size_t i = 0; i < sk_X509_num(same_subject.get()); i++) {
     if (X509_cmp(sk_X509_value(same_subject.get(), i), cert) == 0) return 1;
@@ -1447,7 +1447,7 @@ static int us_x509_walk_chain(X509_STORE_CTX *ctx, int purpose) {
   X509 *leaf = X509_STORE_CTX_get0_cert(ctx);
   uint32_t flags = X509_get_extension_flags(leaf);
   if ((flags & EXFLAG_SI) && !(flags & EXFLAG_SS) && X509_check_purpose(leaf, purpose, 0) == 1 &&
-      us_x509_store_holds(ctx, leaf)) {
+      us_x509_store_contains(ctx, leaf)) {
     X509_VERIFY_PARAM_set_flags(X509_STORE_CTX_get0_param(ctx), X509_V_FLAG_PARTIAL_CHAIN);
   }
   return us_x509_verify_chain(ctx);
@@ -1463,7 +1463,7 @@ static int us_stop_at_bad_signature(int preverify_ok, X509_STORE_CTX *ctx) {
 
 /* BoringSSL reports the time error of a trusted certificate that it passed over for any chain that names it, without
  * checking the chain against it, and a time error further down replaces a bad signature. */
-static int us_x509_error_behind_time_error(X509_STORE_CTX *ctx, int purpose, int time_error) {
+static int us_x509_error_masked_by_time_error(X509_STORE_CTX *ctx, int purpose, int time_error) {
   us_unique_ptr<X509_STORE_CTX, X509_STORE_CTX_free> again{X509_STORE_CTX_new()};
   if (again == NULL ||
       !X509_STORE_CTX_init(again.get(), X509_STORE_CTX_get0_store(ctx), X509_STORE_CTX_get0_cert(ctx),
@@ -1472,7 +1472,7 @@ static int us_x509_error_behind_time_error(X509_STORE_CTX *ctx, int purpose, int
     return X509_V_ERR_OUT_OF_MEM;
   }
   STACK_OF(X509) *chain = X509_STORE_CTX_get0_chain(ctx);
-  if (!us_x509_store_holds(ctx, sk_X509_value(chain, sk_X509_num(chain) - 1))) {
+  if (!us_x509_store_contains(ctx, sk_X509_value(chain, sk_X509_num(chain) - 1))) {
     X509_VERIFY_PARAM_clear_flags(X509_STORE_CTX_get0_param(again.get()), X509_V_FLAG_IGNORE_EXPIRED_TRUST_ANCHORS);
   }
   X509_STORE_CTX_set_verify_cb(again.get(), us_stop_at_bad_signature);
@@ -1486,7 +1486,7 @@ static int us_x509_error_behind_time_error(X509_STORE_CTX *ctx, int purpose, int
 int us_x509_verify_cert(X509_STORE_CTX *ctx, int purpose) {
   int ok = us_x509_walk_chain(ctx, purpose);
   int error = X509_STORE_CTX_get_error(ctx);
-  if (us_x509_is_time_error(error)) X509_STORE_CTX_set_error(ctx, us_x509_error_behind_time_error(ctx, purpose, error));
+  if (us_x509_is_time_error(error)) X509_STORE_CTX_set_error(ctx, us_x509_error_masked_by_time_error(ctx, purpose, error));
   return ok;
 }
 
@@ -1693,17 +1693,17 @@ SSL_CTX *us_ssl_ctx_build_raw(struct us_bun_socket_context_options_t options,
      * any client certificate that chains to a public root. */
     X509_STORE *cert_store = SSL_CTX_get_cert_store(ssl_context.get());
     us_crypto_buffer_stack_ptr ca_certs{sk_CRYPTO_BUFFER_new_null()};
-    us_x509_stack_ptr with_trust{sk_X509_new_null()};
-    if (with_trust == NULL) Bun__outOfMemory();
+    us_x509_stack_ptr certs_with_trust{sk_X509_new_null()};
+    if (certs_with_trust == NULL) Bun__outOfMemory();
     for (size_t i = 0; ca_certs != NULL && i < options.ca_count; i++) {
-      if (us_collect_ca_pem(ssl_context.get(), options.ca[i], ca_certs.get(), with_trust.get()) < 0) ca_certs = NULL;
+      if (us_collect_ca_pem(ssl_context.get(), options.ca[i], ca_certs.get(), certs_with_trust.get()) < 0) ca_certs = NULL;
     }
     if (ca_certs == NULL || !us_install_ca_buffers(ssl_context.get(), cert_store, ca_certs.get(), !options.ca_is_default)) {
       *err = CREATE_BUN_SOCKET_ERROR_INVALID_CA;
       return NULL;
     }
-    for (size_t i = 0; i < sk_X509_num(with_trust.get()); i++) {
-      X509 *cert = sk_X509_value(with_trust.get(), i);
+    for (size_t i = 0; i < sk_X509_num(certs_with_trust.get()); i++) {
+      X509 *cert = sk_X509_value(certs_with_trust.get(), i);
       if (!X509_STORE_add_cert(cert_store, cert) || !SSL_CTX_add_client_CA(ssl_context.get(), cert)) {
         *err = CREATE_BUN_SOCKET_ERROR_INVALID_CA;
         return NULL;
@@ -2908,8 +2908,8 @@ static int ssl_hold_input(struct us_socket_t *s, struct loop_ssl_data *loop_ssl_
   return 1;
 }
 
-/* Anything else that follows, the next SSL_read reports again. */
-static int ssl_data_follows(struct us_socket_t *s, struct loop_ssl_data *loop_ssl_data) {
+/* Only application data counts. The next SSL_read reports anything else again. */
+static int ssl_has_more_data(struct us_socket_t *s, struct loop_ssl_data *loop_ssl_data) {
   if (!loop_ssl_data->ssl_read_input_length || s->ssl_handshake_state != HANDSHAKE_COMPLETED) return 0;
   char byte;
   if (SSL_peek(s_ssl(s), &byte, 1) > 0) return 1;
@@ -3120,11 +3120,11 @@ restart:
     }
 
     read += just_read;
-    /* Ahead of ssl_data_follows, which can take input and leave its report to the next SSL_read. */
+    /* Ahead of ssl_has_more_data, which can take input and leave its report to the next SSL_read. */
     if (ssl_is_drained(s, loop_ssl_data)) break;
 
     if (read == LIBUS_RECV_BUFFER_LENGTH ||
-        (just_read < US_SSL_SHORT_RECORD && s->ssl_records_to_split && ssl_data_follows(s, loop_ssl_data))) {
+        (just_read < US_SSL_SHORT_RECORD && s->ssl_records_to_split && ssl_has_more_data(s, loop_ssl_data))) {
       if (read != LIBUS_RECV_BUFFER_LENGTH) s->ssl_records_to_split--;
       char *saved_input = loop_ssl_data->ssl_read_input;
       unsigned int saved_length = loop_ssl_data->ssl_read_input_length;
@@ -3832,7 +3832,7 @@ static std::string us_x509_to_der(X509 *cert) {
 }
 
 /* Node's SSL_CTX_use_certificate_chain: from the chain that came with the certificate, or else from the store. */
-static us_x509_ptr us_ssl_ctx_issuer_of(SSL_CTX *ctx, X509 *cert) {
+static us_x509_ptr us_ssl_ctx_find_issuer(SSL_CTX *ctx, X509 *cert) {
   if (auto *identities = (const struct us_ctx_identities_t *)SSL_CTX_get_ex_data(ctx, us_ctx_identities_ex_idx)) {
     for (const auto &identity : identities->of) {
       if (identity.issuer != NULL && !X509_cmp(us_ssl_credential_leaf(identity.credential.get()), cert)) {
@@ -3841,7 +3841,7 @@ static us_x509_ptr us_ssl_ctx_issuer_of(SSL_CTX *ctx, X509 *cert) {
       }
     }
   }
-  if (us_x509_ptr issuer = us_ssl_ctx_issuer_in_chain(ctx, cert)) return issuer;
+  if (us_x509_ptr issuer = us_ssl_ctx_find_issuer_in_chain(ctx, cert)) return issuer;
   X509 *issuer = NULL;
   us_unique_ptr<X509_STORE_CTX, X509_STORE_CTX_free> store_ctx{X509_STORE_CTX_new()};
   if (store_ctx && X509_STORE_CTX_init(store_ctx.get(), SSL_CTX_get_cert_store(ctx), NULL, NULL) == 1) {
@@ -3900,7 +3900,7 @@ static enum ssl_select_cert_result_t us_select_cert_cb(const SSL_CLIENT_HELLO *h
       SSL_CTX *ctx = SSL_get_SSL_CTX(ssl);
       X509 *cert = SSL_CTX_get0_certificate(ctx);
       std::string cert_der = us_x509_to_der(cert);
-      std::string issuer_der = cert ? us_x509_to_der(us_ssl_ctx_issuer_of(ctx, cert).get()) : std::string{};
+      std::string issuer_der = cert ? us_x509_to_der(us_ssl_ctx_find_issuer(ctx, cert).get()) : std::string{};
       if (ssl_dispatch_tls_callback(ssl, rare, US_TLS_CALLBACK_OCSP_REQUEST, cert_der.empty() ? NULL : cert_der.data(), cert_der.size(),
                                     issuer_der.empty() ? NULL : issuer_der.data(), issuer_der.size())) {
         return ssl_wait_for_tls_callback(rare);

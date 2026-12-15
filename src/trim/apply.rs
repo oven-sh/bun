@@ -432,11 +432,11 @@ fn write_removal_state(
     }
     let is_taken =
         |feature| plan.removed().contains(feature) && !plan.decision.unretained.contains(feature);
-    let of_modules = Feature::all_that_leave_with_their_module();
+    let module_owned_features = Feature::all_owned_by_builtin_modules();
     // A trimmed process looks up the native code of each built-in in the removed ranges.
     let is_trimmed = u32::from(
         is_taken(Feature::Test)
-            || of_modules.iter().any(is_taken)
+            || module_owned_features.iter().any(is_taken)
             || !plan
                 .removed()
                 .is_subset_of(&Feature::all_that_leave_unasked()),

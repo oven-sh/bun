@@ -1620,8 +1620,8 @@ pub(crate) mod __gated_printer {
         pub(crate) renamer: rename::Renamer<'a>,
         pub(crate) prev_stmt_tag: StmtTag,
         pub(crate) source_map_builder: SourceMap::chunk::Builder<'a>,
-        /// The text of the file, if it is printed to run as `node`.
-        pub(crate) source_of_node: &'a [u8],
+        /// The source text when running as `node`, otherwise empty.
+        pub(crate) node_mode_source: &'a [u8],
 
         pub(crate) temporary_bindings: Vec<B::Property>,
 
@@ -2384,7 +2384,7 @@ pub(crate) mod __gated_printer {
             else {
                 return;
             };
-            let Some(text) = self.source_of_node.get(start..end) else {
+            let Some(text) = self.node_mode_source.get(start..end) else {
                 return;
             };
             let Some(last) = text
@@ -3540,7 +3540,7 @@ pub(crate) mod __gated_printer {
                         self.print(b"?.");
                     }
                     let args = e.args.slice();
-                    if self.generate_source_map && !self.source_of_node.is_empty() {
+                    if self.generate_source_map && !self.node_mode_source.is_empty() {
                         let after = args.first().map_or(e.close_paren_loc, |arg| arg.loc);
                         self.add_source_mapping_for_open_paren(expr.loc, after);
                     }
@@ -6971,7 +6971,7 @@ pub(crate) mod __gated_printer {
                 renamer,
                 prev_stmt_tag: StmtTag::SEmpty,
                 source_map_builder,
-                source_of_node: b"",
+                node_mode_source: b"",
                 temporary_bindings: Vec::new(),
                 binary_expression_stack: Vec::new(),
                 stack_check: bun_core::StackCheck::init(),
@@ -7726,7 +7726,7 @@ pub fn print_ast<'a>(
         },
         generate_source_map,
         was_lazy_export: tree.has_lazy_export,
-        source_of_node: if is_bun_platform && bun_core::node_module_flags::pretends_to_be_node() {
+        node_mode_source: if is_bun_platform && bun_core::node_module_flags::pretends_to_be_node() {
             source.contents()
         } else {
             b""

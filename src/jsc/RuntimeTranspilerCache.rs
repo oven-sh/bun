@@ -900,9 +900,9 @@ impl bun_js_parser::TranspilerCache for RuntimeTranspilerCache {
         }
 
         // The React Compiler costs several times more than the rest of transpiling, even for a small file.
-        let is_worth_a_file =
+        let is_worth_caching =
             source.contents.len() >= MINIMUM_CACHE_SIZE || parser_options.runs_react_compiler();
-        if (!is_worth_a_file || IS_DISABLED.load(Ordering::Relaxed))
+        if (!is_worth_caching || IS_DISABLED.load(Ordering::Relaxed))
             && self.node_compile_cache_path.is_none()
         {
             return CacheLookup::Skipped;

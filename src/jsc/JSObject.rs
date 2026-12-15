@@ -402,7 +402,7 @@ unsafe extern "C" {
         global: &JSGlobalObject,
         name: &EncodedSlice<'_>,
     ) -> Maybe<'a>;
-    safe fn JSC__JSObject__getOptionBySymbolFor<'a>(
+    safe fn JSC__JSObject__getOptionByRegisteredSymbol<'a>(
         object: JsLocal<'a, JSObject>,
         global: &JSGlobalObject,
         name: &EncodedSlice<'_>,
@@ -568,7 +568,7 @@ impl<'a> JsLocal<'a, JSObject> {
     ) -> JsResult<Option<JsLocal<'a>>> {
         let (global, name) = (cx.global(), EncodedSlice::latin1(name.as_bytes()));
         crate::call_check_slow(global, || {
-            JSC__JSObject__getOptionBySymbolFor(self, global, &name).get()
+            JSC__JSObject__getOptionByRegisteredSymbol(self, global, &name).get()
         })
     }
 

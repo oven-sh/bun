@@ -842,8 +842,8 @@ function listenersController() {
 
 const getEventListenersForEventTarget = $bindgen("EventTarget.bind.ts", "getEventListeners");
 
-const getMaxListenersOfEventTarget = $bindgen("EventTarget.bind.ts", "getMaxListeners");
-const setMaxListenersOfEventTarget = $bindgen("EventTarget.bind.ts", "setMaxListeners");
+const getEventTargetMaxListeners = $bindgen("EventTarget.bind.ts", "getMaxListeners");
+const setEventTargetMaxListeners = $bindgen("EventTarget.bind.ts", "setMaxListeners");
 
 function getEventListeners(emitter, type) {
   if ($isCallable(emitter?.listeners)) {
@@ -858,12 +858,12 @@ function setMaxListeners(n = defaultMaxListeners, ...eventTargets) {
   validateNumber(n, "setMaxListeners", 0);
   if (eventTargets.length === 0) {
     defaultMaxListeners = n;
-    setMaxListenersOfEventTarget(undefined, n);
+    setEventTargetMaxListeners(undefined, n);
   } else {
     for (let i = 0; i < eventTargets.length; i++) {
       const target = eventTargets[i];
       if (types.isEventTarget(target)) {
-        setMaxListenersOfEventTarget(target, n);
+        setEventTargetMaxListeners(target, n);
       } else if (typeof target.setMaxListeners === "function") {
         target.setMaxListeners(n);
       } else {
@@ -931,7 +931,7 @@ function getMaxListeners(emitterOrTarget) {
   if (typeof emitterOrTarget?.getMaxListeners === "function") {
     return _getMaxListeners(emitterOrTarget);
   } else if (types.isEventTarget(emitterOrTarget)) {
-    return getMaxListenersOfEventTarget(emitterOrTarget);
+    return getEventTargetMaxListeners(emitterOrTarget);
   }
   throw $ERR_INVALID_ARG_TYPE("emitter", ["EventEmitter", "EventTarget"], emitterOrTarget);
 }
@@ -956,7 +956,7 @@ function lazyLoadAsyncResource() {
   }
 }
 
-function noAsyncResource() {
+function missingAsyncResourceError() {
   return new TypeError("Cannot read private member #asyncResource from an object whose class did not declare it");
 }
 
@@ -987,22 +987,22 @@ class EventEmitterAsyncResource extends EventEmitter {
   }
 
   get asyncId() {
-    if (!(#asyncResource in this)) throw noAsyncResource();
+    if (!(#asyncResource in this)) throw missingAsyncResourceError();
     return this.#asyncResource.asyncId();
   }
 
   get triggerAsyncId() {
-    if (!(#asyncResource in this)) throw noAsyncResource();
+    if (!(#asyncResource in this)) throw missingAsyncResourceError();
     return this.#asyncResource.triggerAsyncId();
   }
 
   get asyncResource() {
-    if (!(#asyncResource in this)) throw noAsyncResource();
+    if (!(#asyncResource in this)) throw missingAsyncResourceError();
     return this.#asyncResource;
   }
 
   emit(event, ...args) {
-    if (!(#asyncResource in this)) throw noAsyncResource();
+    if (!(#asyncResource in this)) throw missingAsyncResourceError();
     const asyncResource = this.#asyncResource;
     // The base EventEmitter picks its emit variant by stamping an own property;
     // that own property is deleted in the constructor above, so pick per-call
@@ -1015,7 +1015,7 @@ class EventEmitterAsyncResource extends EventEmitter {
   }
 
   emitDestroy() {
-    if (!(#asyncResource in this)) throw noAsyncResource();
+    if (!(#asyncResource in this)) throw missingAsyncResourceError();
     this.#asyncResource.emitDestroy();
   }
 }
@@ -1042,7 +1042,7 @@ Object.defineProperties(EventEmitter, {
     set: arg => {
       validateNumber(arg, "defaultMaxListeners", 0);
       defaultMaxListeners = arg;
-      setMaxListenersOfEventTarget(undefined, arg);
+      setEventTargetMaxListeners(undefined, arg);
     },
   },
   kMaxEventTargetListeners: {

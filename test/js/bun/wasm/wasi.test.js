@@ -247,9 +247,9 @@ it("the first instance does not keep a function of node:path that was replaced a
 it.each([
   ["this realm", String],
   ["another realm", runInNewContext("String")],
-])("a preopen can be a String object of %s", (_, StringOfRealm) => {
+])("a preopen can be a String object of %s", (_, RealmString) => {
   using dir = tempDir("wasi-string-object-preopen", { "file.txt": "" });
-  const wasi = new WASI({ version: "preview1", preopens: { "/": new StringOfRealm(dir) } });
+  const wasi = new WASI({ version: "preview1", preopens: { "/": new RealmString(dir) } });
   wasi.setMemory(new WebAssembly.Memory({ initial: 1 }));
   const memory = Buffer.from(wasi.memory.buffer);
   expect(wasi.wasiImport.path_filestat_get(3, 0, 1024, memory.write("file.txt", 1024), 8192)).toBe(0);
@@ -273,7 +273,7 @@ describe.skipIf(isWindows)("a symbolic link that the guest puts in place of a di
   const ALL_RIGHTS = (1n << 29n) - 1n;
   const READ_AND_PATH_RIGHTS = ALL_RIGHTS & ~(1n | (1n << 6n) | (1n << 8n) | (1n << 22n));
 
-  function guestOf(sandbox, bindings) {
+  function createGuest(sandbox, bindings) {
     const wasi = new WASI({ version: "preview1", preopens: { "/": sandbox }, bindings });
     wasi.setMemory(new WebAssembly.Memory({ initial: 1 }));
     const memory = Buffer.from(wasi.memory.buffer);
@@ -303,7 +303,7 @@ describe.skipIf(isWindows)("a symbolic link that the guest puts in place of a di
     using dir = tempDir("wasi-swap", { "out/secret.txt": "outside", "sandbox/a/p/.keep": "", "sandbox/p/d": {} });
     // Where the host has made it, the link stays inside.
     fs.symlinkSync("../../out", path.join(String(dir), "sandbox/a/p/d"));
-    const guest = guestOf(path.join(String(dir), "sandbox"));
+    const guest = createGuest(path.join(String(dir), "sandbox"));
     expect(guest.open(3, "p/d")).toBe(0);
     const fd = guest.opened();
     expect([guest.rename("p", "q"), guest.rename("a/p", "p")]).toEqual([0, WASI_ENOTCAPABLE]);
@@ -319,7 +319,7 @@ describe.skipIf(isWindows)("a symbolic link that the guest puts in place of a di
   it("cannot be a link of the host that points up", () => {
     using dir = tempDir("wasi-swap", { "sandbox/a/.keep": "" });
     fs.symlinkSync("../out", path.join(String(dir), "sandbox/a/l"));
-    const guest = guestOf(path.join(String(dir), "sandbox"));
+    const guest = createGuest(path.join(String(dir), "sandbox"));
     expect([guest.rename("a/l", "l"), guest.link("a/l", "l"), guest.rename("a/l", "a/m")]).toEqual([
       WASI_ENOTCAPABLE,
       WASI_ENOTCAPABLE,
@@ -330,14 +330,14 @@ describe.skipIf(isWindows)("a symbolic link that the guest puts in place of a di
   it("is not a link that stays in the directory that moves", () => {
     using dir = tempDir("wasi-swap", { "sandbox/a/modules/.bin": {}, "sandbox/a/modules/tool.js": "" });
     fs.symlinkSync("../tool.js", path.join(String(dir), "sandbox/a/modules/.bin/tool"));
-    const guest = guestOf(path.join(String(dir), "sandbox"));
+    const guest = createGuest(path.join(String(dir), "sandbox"));
     expect([guest.rename("a/modules", "modules"), guest.rename("modules/.bin", "bin")]).toEqual([0, WASI_ENOTCAPABLE]);
   });
 
   it("cannot lead through a link of the host that points out", () => {
     using dir = tempDir("wasi-swap", { "out/secret.txt": "outside", "sandbox/a": {} });
     fs.symlinkSync("../../out", path.join(String(dir), "sandbox/a/l"));
-    const guest = guestOf(path.join(String(dir), "sandbox"));
+    const guest = createGuest(path.join(String(dir), "sandbox"));
     expect([guest.symlink("a/l/secret.txt", "x"), guest.symlink("l", "a/x")]).toEqual(Array(2).fill(WASI_ENOTCAPABLE));
   });
 
@@ -347,7 +347,7 @@ describe.skipIf(isWindows)("a symbolic link that the guest puts in place of a di
   ])("is not followed to %s when it appears after the check", (action, name) => {
     using dir = tempDir("wasi-swap", { "out/file": "outside", "sandbox/d/file": "inside" });
     const at = name => path.join(String(dir), name);
-    const guest = guestOf(at("sandbox"));
+    const guest = createGuest(at("sandbox"));
     const original = fs.statSync;
     // The last call before the open.
     const statSync = spyOn(fs, "statSync").mockImplementation((...args) => {
@@ -381,19 +381,19 @@ describe.skipIf(isWindows)("a symbolic link that the guest puts in place of a di
     "lstat": guest => guest.stat("d/file", 0),
     "readdir": guest => guest.readdir(guest.opened()),
   };
-  function guestBesideCopy() {
+  function createGuestWithOutsideCopy() {
     const tree = { "file": "text", "empty": {} };
     const dir = tempDir("wasi-swap", { "out": tree, "sandbox": { "d": tree, "own": "" } });
     const at = name => path.join(String(dir), name);
     for (const name of ["out/link", "sandbox/d/link"]) fs.symlinkSync("file", at(name));
-    const guest = guestOf(at("sandbox"));
+    const guest = createGuest(at("sandbox"));
     expect(guest.open(3, "d")).toBe(0);
     return { guest, at, [Symbol.dispose]: () => dir[Symbol.dispose]() };
   }
 
   it.each(Object.keys(calls))("is not followed by %s when it appears after the last realpath()", name => {
     function run(swapAfter) {
-      using files = guestBesideCopy();
+      using files = createGuestWithOutsideCopy();
       const { guest, at } = files;
       const outside = () => {
         const { mtimeMs, nlink } = fs.statSync(at("out/file"));
@@ -420,7 +420,7 @@ describe.skipIf(isWindows)("a symbolic link that the guest puts in place of a di
   });
 
   it.each(Object.keys(calls))("is followed by %s while it stays inside", name => {
-    using files = guestBesideCopy();
+    using files = createGuestWithOutsideCopy();
     const { guest } = files;
     expect([guest.rename("d", "real"), guest.symlink("real", "d"), guest.open(3, "d")]).toEqual([0, 0, 0]);
     expect(calls[name](guest)).toBe(0);
@@ -429,7 +429,7 @@ describe.skipIf(isWindows)("a symbolic link that the guest puts in place of a di
   it.skipIf(!isLinux).each(Object.keys(calls).filter(name => name !== "readdir"))(
     "is followed by %s to a name that is not UTF-8",
     name => {
-      using files = guestBesideCopy();
+      using files = createGuestWithOutsideCopy();
       const { guest, at } = files;
       const target = Buffer.from("caf\xe9", "latin1");
       fs.renameSync(at("sandbox/d"), Buffer.concat([Buffer.from(at("sandbox/")), target]));
@@ -441,7 +441,7 @@ describe.skipIf(isWindows)("a symbolic link that the guest puts in place of a di
 
   it("is found below names that are not ASCII in a directory that moves", () => {
     using dir = tempDir("wasi-swap", { "中/a/文/字/.keep": "" });
-    const guest = guestOf(path.join(String(dir), "中"));
+    const guest = createGuest(path.join(String(dir), "中"));
     expect(guest.rename("a/文", "文")).toBe(0);
     fs.symlinkSync("../../a", path.join(String(dir), "中/文/字/l"));
     expect(guest.rename("文", "a/文")).toBe(WASI_ENOTCAPABLE);
@@ -453,14 +453,14 @@ describe.skipIf(isWindows)("a symbolic link that the guest puts in place of a di
     const at = name => path.join(String(dir), name);
     const { native } = fs.realpathSync;
     using _ = spyOn(fs, "realpathSync").mockImplementation(name => native(name));
-    const guest = guestOf(at("sandbox"));
+    const guest = createGuest(at("sandbox"));
     expect([guest.setTimesToZero("ĮĮ"), guest.unlink(3, "中/file")]).toEqual([0, 0]);
     expect([".", "sandbox/ĮĮ"].map(name => fs.statSync(at(name)).mtimeMs === 0)).toEqual([false, true]);
     expect([fs.readdirSync(at("sandbox/中")), fs.readdirSync(at("sandbox/-"))]).toEqual([[], ["file"]]);
   });
 
   it("is followed as the last name only by the calls that ask for it", () => {
-    using files = guestBesideCopy();
+    using files = createGuestWithOutsideCopy();
     const { guest, at } = files;
     fs.writeFileSync(at("sandbox/d/file"), "longer than the link");
     expect([guest.stat("d/link", 0), guest.size(), guest.stat("d/link", 1), guest.size()]).toEqual([0, 4, 0, 20]);
@@ -469,7 +469,7 @@ describe.skipIf(isWindows)("a symbolic link that the guest puts in place of a di
   });
 
   it("does not reach a link outside that leads back in", () => {
-    using files = guestBesideCopy();
+    using files = createGuestWithOutsideCopy();
     const { guest, at } = files;
     fs.symlinkSync("../out", at("sandbox/exit"));
     fs.symlinkSync("../sandbox/own", at("out/back"));
@@ -480,7 +480,7 @@ describe.skipIf(isWindows)("a symbolic link that the guest puts in place of a di
   it("is not what hides a missing directory behind a link that stays inside", () => {
     using dir = tempDir("wasi-swap", { "d/file": "" });
     fs.symlinkSync("d", path.join(String(dir), "link"));
-    const guest = guestOf(String(dir));
+    const guest = createGuest(String(dir));
     expect([guest.open(3, "link/none/file"), guest.create("link/none/file"), guest.open(3, "link/file")]).toEqual([
       WASI_ENOENT,
       WASI_ENOENT,
@@ -498,7 +498,9 @@ describe.skipIf(isWindows)("a symbolic link that the guest puts in place of a di
         return fs.openSync(...args);
       },
     };
-    expect(guestOf(String(dir), { ...new WASI({ version: "preview1" }).bindings, fs: own }).open(3, "file")).toBe(0);
+    expect(createGuest(String(dir), { ...new WASI({ version: "preview1" }).bindings, fs: own }).open(3, "file")).toBe(
+      0,
+    );
     expect(receivers.map(receiver => receiver === own)).toEqual([true, true]);
   });
 
@@ -513,7 +515,7 @@ describe.skipIf(isWindows)("a symbolic link that the guest puts in place of a di
           throw Object.assign(new Error(), { code: "EROFS" });
         },
       };
-      expect(guestOf(String(dir), bindings).unlink(3, "file")).toBe(WASI_EROFS);
+      expect(createGuest(String(dir), bindings).unlink(3, "file")).toBe(WASI_EROFS);
     } finally {
       bindings.fs = original;
     }
@@ -521,7 +523,7 @@ describe.skipIf(isWindows)("a symbolic link that the guest puts in place of a di
   });
 
   it("is not looked for in the file system of another instance", () => {
-    using files = guestBesideCopy();
+    using files = createGuestWithOutsideCopy();
     new WASI({ version: "preview1", bindings: { ...new WASI({ version: "preview1" }).bindings, fs: {} } });
     expect([files.guest.open(3, "d/link"), files.guest.unlink(3, "d/link")]).toEqual([0, 0]);
   });
@@ -535,7 +537,7 @@ describe.skipIf(isWindows)("a symbolic link that the guest puts in place of a di
       return native(name);
     });
     try {
-      const guest = guestOf(path.join(String(dir), "sandbox"));
+      const guest = createGuest(path.join(String(dir), "sandbox"));
       expect([guest.unlink(3, "file"), guest.unlink(3, "link")]).toEqual([0, WASI_EACCES]);
     } finally {
       realpathSync.mockRestore();
@@ -545,14 +547,14 @@ describe.skipIf(isWindows)("a symbolic link that the guest puts in place of a di
   it("is not confused with a preopen that the host names through a link", () => {
     using dir = tempDir("wasi-swap", { "sandbox/a/inside.txt": "inside" });
     fs.symlinkSync("sandbox", path.join(String(dir), "link"));
-    const guest = guestOf(path.join(String(dir), "link"));
+    const guest = createGuest(path.join(String(dir), "link"));
     expect(guest.open(3, "a")).toBe(0);
     expect(guest.open(guest.opened(), "inside.txt")).toBe(0);
   });
 
   it("does not move the preopen", () => {
     using dir = tempDir("wasi-swap", { "out/secret.txt": "outside", "sandbox": {} });
-    const guest = guestOf(path.join(String(dir), "sandbox"));
+    const guest = createGuest(path.join(String(dir), "sandbox"));
     expect([guest.rmdir(3, "."), guest.rmdir(3, "x/.."), guest.rename(".", "x"), guest.rename("x", ".")]).toEqual(
       Array(4).fill(WASI_EINVAL),
     );
@@ -563,15 +565,15 @@ describe.skipIf(isWindows)("a symbolic link that the guest puts in place of a di
 
   it("cannot take the place of a descriptor that is a file", () => {
     using dir = tempDir("wasi-swap", { "file": "" });
-    expect(() => guestOf(path.join(String(dir), "file"))).toThrow("UVWASI_ENOTDIR");
-    const guest = guestOf(String(dir));
+    expect(() => createGuest(path.join(String(dir), "file"))).toThrow("UVWASI_ENOTDIR");
+    const guest = createGuest(String(dir));
     expect([guest.open(3, "file"), guest.unlink(guest.opened(), ".")]).toEqual([0, WASI_EINVAL]);
     expect(fs.readdirSync(String(dir))).toEqual(["file"]);
   });
 
   it("cannot point out of the preopen to begin with", () => {
     using dir = tempDir("wasi-swap", { "sandbox/a/.keep": "" });
-    const guest = guestOf(path.join(String(dir), "sandbox"));
+    const guest = createGuest(path.join(String(dir), "sandbox"));
     expect([guest.symlink(".", "d"), guest.symlink("a/..b", "e"), guest.symlink(String(dir), "l")]).toEqual([
       0,
       0,

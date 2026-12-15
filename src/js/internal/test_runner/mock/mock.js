@@ -736,14 +736,14 @@ function cjsMockModuleLoad(request, parent) {
 
   let resolved;
 
-  const { hasFormatOfBun, isBuiltinOfBun, keyToURL, urlToKey } = require("internal/modules/defaults");
-  const urlOfBun = keyToURL(request);
-  if (isBuiltinOfBun(request)) {
-    resolved = keyToURL(urlToKey(urlOfBun));
+  const { hasBunFormat, isBunBuiltin, keyToURL, urlToKey } = require("internal/modules/defaults");
+  const requestURL = keyToURL(request);
+  if (isBunBuiltin(request)) {
+    resolved = keyToURL(urlToKey(requestURL));
   } else if (isBuiltin(request)) {
     resolved = ensureNodeScheme(request);
-  } else if (!StringPrototypeStartsWith(urlOfBun, "file:") && URLParse(urlOfBun) && hasFormatOfBun(urlOfBun)) {
-    resolved = urlOfBun;
+  } else if (!StringPrototypeStartsWith(requestURL, "file:") && URLParse(requestURL) && hasBunFormat(requestURL)) {
+    resolved = requestURL;
   } else {
     try {
       resolved = _resolveFilename(request, parent, false);

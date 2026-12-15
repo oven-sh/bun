@@ -5,7 +5,7 @@ const js = { capability: "js", throws: true, checksTermination: false } as const
 
 export const TextEncoderEncoding = b.enumeration(["utf-8"], { toJS: true });
 export const TextEncoderEncodeIntoResult = b.dictionary({ read: b.usize, written: b.usize }, { toJS: true });
-export const TextEncoderInspected = b.dictionary({ encoding: TextEncoderEncoding }, { toJS: true });
+export const TextEncoderInspectResult = b.dictionary({ encoding: TextEncoderEncoding }, { toJS: true });
 
 export const TextEncoder = b.class({
   rustPath: "crate::webcore::TextEncoder",

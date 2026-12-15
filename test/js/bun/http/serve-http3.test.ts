@@ -2466,7 +2466,7 @@ describe("Bun.serve HTTP/3 request validation", () => {
   const [method, scheme, path, authority] = request;
 
   /** What the handler read of the bytes on stream 0. A request on another stream tells that it never ran. */
-  async function readBy(parts: Frame[]) {
+  async function bodyReadByHandler(parts: Frame[]) {
     const read = Promise.withResolvers<string>();
     let hasRun = false;
     await using server = Bun.serve({
@@ -2510,7 +2510,7 @@ describe("Bun.serve HTTP/3 request validation", () => {
     ["data before and after the trailers", "AbortError", [request, "data", [["x", "y"]], "data"]],
     ["two trailer sections", "AbortError", [request, "data", [["x", "y"]], [["x", "z"]]]],
   ] as [string, string, Frame[]][])("the body of a request with %s: %s", async (_, expected, parts) => {
-    expect(await readBy(parts)).toBe(expected);
+    expect(await bodyReadByHandler(parts)).toBe(expected);
   });
 
   test.each([
@@ -2527,7 +2527,7 @@ describe("Bun.serve HTTP/3 request validation", () => {
     ["too many trailers", "AbortError", [request, "data", [...padding(250), ["connection", "close"]]]],
     ["a pseudo-header in the trailers", "AbortError", [request, "data", [path]]],
   ] as [string, string, Frame[]][])("the handler of a request with %s: %s", async (_, expected, parts) => {
-    expect(await readBy(parts)).toBe(expected);
+    expect(await bodyReadByHandler(parts)).toBe(expected);
   });
 
   // A QPACK decoder failure closes the connection, so the held response only completes if the block decoded.

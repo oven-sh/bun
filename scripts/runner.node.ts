@@ -871,7 +871,7 @@ function pathInNodeSuite(path: string): string {
 }
 
 /** These skip without what test/js/node/tools/build-helpers.ts builds. */
-const needsHelpersOfNode =
+const needsNodeHelpers =
   /test-(?:child-process-stdio-overlapped|permission-drop-addons|process-dlopen-error-message-crash|process-execve-no-args|vfs-addon)\.js$/;
 
 /** These skip without a terminal. */
@@ -1757,15 +1757,15 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
     }
   };
 
-  let helpersOfNodeError: string | undefined;
-  if (!isWindows && tests.some(t => needsHelpersOfNode.test(t))) {
+  let nodeHelpersError: string | undefined;
+  if (!isWindows && tests.some(t => needsNodeHelpers.test(t))) {
     beforeFirstTest.push(
       spawnBun(execPath, {
         args: [join(testsPath, "js/node/tools/build-helpers.ts")],
         cwd,
         timeout: integrationTimeout,
       }).then(({ ok, error }) => {
-        if (!ok) helpersOfNodeError = `build-helpers.ts failed: ${error}`;
+        if (!ok) nodeHelpersError = `build-helpers.ts failed: ${error}`;
       }),
     );
   }
@@ -1795,8 +1795,8 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
         const flagsMatch = /^\/\/ Flags:[^\S\r\n]+(--[^\r\n]*)$/m.exec(testContent);
         const allFlags = flagsMatch?.[1]!.split(/\s+/) ?? [];
         // What these name decides how the imports of the file resolve. The name is relative to Node's checkout.
-        const startsWithLoader = allFlags.includes("--import") || allFlags.includes("--experimental-loader");
-        const testFlags = startsWithLoader
+        const hasLoaderFlag = allFlags.includes("--import") || allFlags.includes("--experimental-loader");
+        const testFlags = hasLoaderFlag
           ? allFlags
           : allFlags.filter(flag => resolutionGatingFlags.has(flag.split("=")[0]!));
         let runWithBunTest = title.includes("needs-test") || testContent.includes("node:test");
@@ -1856,14 +1856,14 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
           env.TERM = "xterm-256color";
         }
         // These compare the colors and the paths that reporters print, as they are in Node's own checkout.
-        const testsNodeRunner = /\/test-runner[-/]/.test(title);
-        if (testsNodeRunner) {
+        const isTestRunnerTest = /\/test-runner[-/]/.test(title);
+        if (isTestRunnerTest) {
           env.FORCE_COLOR = undefined;
           // Empty counts as unset, and test/preload.ts leaves it so.
           env.NO_COLOR = "";
         }
-        const faultsOnPurpose = /\/(?:ffi\/test-ffi-readonly-write|abort\/test-signal-handler)\.js$/.test(title);
-        if (faultsOnPurpose) env.BUN_CRASH_REPORT_URL = "";
+        const crashesIntentionally = /\/(?:ffi\/test-ffi-readonly-write|abort\/test-signal-handler)\.js$/.test(title);
+        if (crashesIntentionally) env.BUN_CRASH_REPORT_URL = "";
         if (!isWindows && pathInNodeSuite(title).includes("/sequential/")) {
           // Sequential node tests share common.PORT (12346); a cluster worker
           // or child_process subprocess that outlives its test can keep that
@@ -1888,16 +1888,16 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
         return runTest(
           title,
           async index => {
-            const needsLongMaps = isCI && isMusl && title.endsWith("/parallel/test-fs-readfile-one-roundtrip.js");
-            const command = asNode ? linkAsNode(execPath) : needsLongMaps ? linkAtLongPath(execPath) : execPath;
+            const needsLongExecPath = isCI && isMusl && title.endsWith("/parallel/test-fs-readfile-one-roundtrip.js");
+            const command = asNode ? linkAsNode(execPath) : needsLongExecPath ? linkAtLongPath(execPath) : execPath;
             const inTerminal = !isWindows && needsTerminal.test(title);
-            const startsInCheckout = testsNodeRunner || startsWithLoader || testContent.includes("'test/addons/");
+            const needsNodeCheckoutCwd = isTestRunnerTest || hasLoaderFlag || testContent.includes("'test/addons/");
             const file = testContent.includes("requireNoPackageJSONAbove()")
               ? copyOutOfRepository(absoluteTestPath)
               : absoluteTestPath;
-            const spawnWith = (subcommand: string) =>
+            const spawnSubcommand = (subcommand: string) =>
               spawnBun(inTerminal ? execPath : command, {
-                cwd: startsInCheckout && subcommand === "run" ? join(testsPath, "js", "node") : cwd,
+                cwd: needsNodeCheckoutCwd && subcommand === "run" ? join(testsPath, "js", "node") : cwd,
                 args: [
                   ...(inTerminal ? [join(testsPath, "js/node/tools/run-in-terminal.ts"), command] : []),
                   ...(asNode ? [] : [subcommand]),
@@ -1914,7 +1914,7 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
                 // These abort a child on purpose.
                 disableCoreFiles:
                   !isWindows &&
-                  (faultsOnPurpose || /js\/node\/test\/(?:abort\/|report\/test-report-fatalerror-)/.test(title)),
+                  (crashesIntentionally || /js\/node\/test\/(?:abort\/|report\/test-report-fatalerror-)/.test(title)),
                 env: {
                   ...env,
                   // test/common/tmpdir.js derives `.tmp.${TEST_SERIAL_ID}` from this;
@@ -1925,10 +1925,10 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
                 stdout: concurrent ? () => {} : pipeTestStdout(process.stdout),
                 stderr: concurrent ? () => {} : pipeTestStdout(process.stderr),
               });
-            let result = await spawnWith(subcommands[0]!);
-            if (result.ok && subcommands[1]) result = await spawnWith(subcommands[1]);
-            if (helpersOfNodeError && needsHelpersOfNode.test(title)) {
-              result = { ...result, ok: false, error: helpersOfNodeError };
+            let result = await spawnSubcommand(subcommands[0]!);
+            if (result.ok && subcommands[1]) result = await spawnSubcommand(subcommands[1]);
+            if (nodeHelpersError && needsNodeHelpers.test(title)) {
+              result = { ...result, ok: false, error: nodeHelpersError };
             }
             const { ok, error, stdout, crashes, exitCode, signalCode, duration } = result;
             const mb = 1024 ** 3;

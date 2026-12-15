@@ -833,7 +833,7 @@ describe("destroy()", () => {
 
   // destroy() is final, in the turn that first touches stdin and in every later one: nothing takes the reader back.
   // [title, stdin kinds, code, steps, events]
-  const finality: [string, readonly Kind[], string, Step[], string[]][] = [
+  const destroyCases: [string, readonly Kind[], string, Step[], string[]][] = [
     [
       "a prompt that destroys stdin after its answer, then a second prompt in a later turn",
       ["pipe"],
@@ -899,17 +899,19 @@ describe("destroy()", () => {
       [],
     ],
   ];
-  const finalRows = finality.flatMap(([title, rowKinds, body, steps, events]) =>
+  const destroyRows = destroyCases.flatMap(([title, rowKinds, body, steps, events]) =>
     rowKinds.map(kind => [kind, title, body, steps, events] as const),
   );
 
-  test.concurrent.each(finalRows)("%s stdin: %s reads nothing more", async (kind, _title, body, steps, events) => {
+  test.concurrent.each(destroyRows)("%s stdin: %s reads nothing more", async (kind, _title, body, steps, events) => {
     expect(await run(kind, body, steps)).toEqual(released(events));
   });
 
-  const typedOn = isPosix ? held : (["pipe"] as const);
-  test.concurrent.each(typedOn)("%s stdin: as bun, two prompts that each destroy it get both answers", async kind => {
-    const body = `
+  const typedInputKinds = isPosix ? held : (["pipe"] as const);
+  test.concurrent.each(typedInputKinds)(
+    "%s stdin: as bun, two prompts that each destroy it get both answers",
+    async kind => {
+      const body = `
       (async () => {
         for (const tag of [1, 2]) {
           const rl = require("node:readline").createInterface({ input: stdin });
@@ -922,12 +924,13 @@ describe("destroy()", () => {
         done();
       })();
     `;
-    const steps: Step[] = [
-      ["READY1", io => io.feed("one\n")],
-      ["READY2", io => io.feed("two\n")],
-    ];
-    expect(await run(kind, body, steps, bunExe(), "bun")).toEqual(released(["one", "two"]));
-  });
+      const steps: Step[] = [
+        ["READY1", io => io.feed("one\n")],
+        ["READY2", io => io.feed("two\n")],
+      ];
+      expect(await run(kind, body, steps, bunExe(), "bun")).toEqual(released(["one", "two"]));
+    },
+  );
 
   test.concurrent.each([
     [
@@ -961,7 +964,7 @@ describe("destroy()", () => {
     // Newer versions of Node close fd 0 when a file stream is destroyed.
     const cases = [
       ...rows.map(([kind, , body, , events]) => [kind, body, [], events] as const),
-      ...finalRows.map(([kind, , body, steps, events]) => [kind, body, steps, events] as const),
+      ...destroyRows.map(([kind, , body, steps, events]) => [kind, body, steps, events] as const),
     ];
     const reports = await Promise.all(cases.map(([kind, body, steps]) => run(kind, body, steps, node!)));
     expect(reports.map(({ fd0: _fd0, ...rest }) => rest)).toEqual(

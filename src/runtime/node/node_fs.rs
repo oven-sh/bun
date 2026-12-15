@@ -1332,13 +1332,13 @@ mod _async_tasks {
         }
         #[inline]
         fn write_back(&mut self, _bytes_read: u64) {
-            if let args::ReadFileExtent::WholeInto(destination) = &mut self.extent {
+            if let args::ReadFileExtent::WholeIntoBuffer(destination) = &mut self.extent {
                 destination.write_back();
             }
         }
         fn destination_view(&self) -> Option<JSValue> {
             match &self.extent {
-                args::ReadFileExtent::WholeInto(destination) => {
+                args::ReadFileExtent::WholeIntoBuffer(destination) => {
                     destination.view.as_ref().map(|view| view.value)
                 }
                 _ => None,
@@ -1351,7 +1351,7 @@ mod _async_tasks {
             flavor: Flavor,
         ) -> JsResult<()> {
             let signal = self.signal.as_deref();
-            let args::ReadFileExtent::WholeInto(destination) = &mut self.extent else {
+            let args::ReadFileExtent::WholeIntoBuffer(destination) = &mut self.extent else {
                 return Ok(());
             };
             destination.continue_on_js_thread(global, signal, flavor)
@@ -1407,7 +1407,11 @@ mod _async_tasks {
         fn fs_to_js(self, global: &JSGlobalObject) -> JsResult<JSValue>;
         /// For a result that is made of a JS value in `args`: a result holds none, as it comes from another thread.
         #[inline]
-        fn fs_to_js_for(self, global: &JSGlobalObject, _args: &impl FsArgument) -> JsResult<JSValue>
+        fn fs_to_js_with_args(
+            self,
+            global: &JSGlobalObject,
+            _args: &impl FsArgument,
+        ) -> JsResult<JSValue>
         where
             Self: Sized,
         {
@@ -1481,13 +1485,13 @@ mod _async_tasks {
             }
         }
         #[inline]
-        fn fs_to_js_for(
+        fn fs_to_js_with_args(
             self,
             global: &JSGlobalObject,
             args: &impl FsArgument,
         ) -> JsResult<JSValue> {
             match self {
-                Self::Owned(result) => result.fs_to_js_for(global, args),
+                Self::Owned(result) => result.fs_to_js_with_args(global, args),
                 buffer => buffer.fs_to_js(global),
             }
         }
@@ -1519,7 +1523,7 @@ mod _async_tasks {
             }
         }
         #[inline]
-        fn fs_to_js_for(
+        fn fs_to_js_with_args(
             self,
             global: &JSGlobalObject,
             args: &impl FsArgument,
@@ -1562,7 +1566,7 @@ mod _async_tasks {
             self.to_js(global, None)
         }
         #[inline]
-        fn fs_to_js_for(
+        fn fs_to_js_with_args(
             self,
             global: &JSGlobalObject,
             args: &impl FsArgument,
@@ -1799,7 +1803,7 @@ mod _async_tasks {
             let completion = &js.completion;
             let converted = match result {
                 Err(err) => completion.error_to_js(global_object, &err),
-                Ok(res) => res.fs_to_js_for(global_object, &*args),
+                Ok(res) => res.fs_to_js_with_args(global_object, &*args),
             };
             completion.ensure_still_alive();
 
@@ -4253,14 +4257,14 @@ pub(crate) mod args {
             max_size: BlobSizeType,
         },
         /// All of it, into the `buffer` option. Boxed: few calls pass it.
-        WholeInto(Box<ReadFileDestination>),
+        WholeIntoBuffer(Box<ReadFileDestination>),
     }
     impl ReadFile<'_> {
         /// The offset, and the most that is read.
         pub(crate) fn part(&self) -> (BlobSizeType, Option<BlobSizeType>) {
             match self.extent {
                 ReadFileExtent::Part { offset, max_size } => (offset, Some(max_size)),
-                ReadFileExtent::Whole | ReadFileExtent::WholeInto(_) => (0, None),
+                ReadFileExtent::Whole | ReadFileExtent::WholeIntoBuffer(_) => (0, None),
             }
         }
     }
@@ -4284,21 +4288,21 @@ pub(crate) mod args {
         /// `options` and its `buffer`, where that is a function. Only the JS thread reads them.
         function: Option<(bun_jsc::ProtectedJSValue, bun_jsc::ProtectedJSValue)>,
         /// The file that one dispatch has opened, for the next one to read and close.
-        pub(crate) opened: core::cell::Cell<Option<ReadFileOpened>>,
+        pub(crate) opened: core::cell::Cell<Option<ReadFileOpenState>>,
         /// For a view whose bytes a pin does not keep mapped while a job fills them.
-        pub(crate) aside: Option<ReadFileAside>,
+        pub(crate) staging: Option<ReadFileStagingBuffer>,
         /// Whether `continue_on_js_thread` has run: the view is then as long as it was after `fstat`.
         pub(crate) has_continued: bool,
     }
 
     /// What `readFile` has open, and the size that `fstat` reports for a regular file (0 for any other).
-    pub(crate) struct ReadFileOpened {
+    pub(crate) struct ReadFileOpenState {
         pub(crate) source: ReadFileSource,
         pub(crate) size: u64,
     }
 
     /// What a job has read for a view that `ArrayBuffer::can_be_freed_while_pinned`, and where `write_back` copies it.
-    pub(crate) struct ReadFileAside {
+    pub(crate) struct ReadFileStagingBuffer {
         /// The view, or the `WebAssembly.Memory` that it is a view of: `grow()` detaches the view and keeps the offset valid.
         target: bun_jsc::ProtectedJSValue,
         offset: usize,
@@ -4340,13 +4344,13 @@ pub(crate) mod args {
                 view: None,
                 function,
                 opened: core::cell::Cell::new(None),
-                aside: None,
+                staging: None,
                 has_continued: false,
             }))
         }
 
         /// Pins and roots `view`.
-        fn keep_view(
+        fn pin_view(
             &mut self,
             ctx: &JSGlobalObject,
             view: JSValue,
@@ -4361,7 +4365,7 @@ pub(crate) mod args {
             if flavor == Flavor::Async && pinned.byte_len != 0 && pinned.can_be_freed_while_pinned()
             {
                 let (target, offset) = pinned.find_wasm_memory().unwrap_or((view, 0));
-                self.aside = Some(ReadFileAside {
+                self.staging = Some(ReadFileStagingBuffer {
                     target: target.protected(),
                     offset,
                     bytes: core::cell::Cell::new(Vec::new()),
@@ -4371,18 +4375,18 @@ pub(crate) mod args {
             Ok(())
         }
 
-        /// JS thread, after a job: copies what it read aside into the view.
+        /// JS thread, after a job: copies the staging buffer into the view.
         #[inline]
         pub(super) fn write_back(&mut self) {
-            if let Some(aside) = &mut self.aside {
-                let bytes = aside.bytes.take();
-                ArrayBuffer::write_to_live(aside.target.value(), aside.offset, &bytes);
+            if let Some(staging) = &mut self.staging {
+                let bytes = staging.bytes.take();
+                ArrayBuffer::write_to_live(staging.target.value(), staging.offset, &bytes);
             }
         }
 
         /// Closes a file that the first dispatch opened: for `Flavor::Async`, off this thread.
         fn close_opened(&mut self, flavor: Flavor) {
-            if let Some(ReadFileOpened {
+            if let Some(ReadFileOpenState {
                 source: ReadFileSource::Disk(sys::MaybeOwnedFile::Owned(file)),
                 ..
             }) = self.opened.take()
@@ -4418,8 +4422,8 @@ pub(crate) mod args {
                 (Some(abort_error), ..) => Err(global.throw_value(abort_error)),
                 // The old pin keeps the view until the new one has it.
                 (None, _, Some(pinned)) => {
-                    self.aside = None;
-                    self.keep_view(global, pinned.value, flavor)
+                    self.staging = None;
+                    self.pin_view(global, pinned.value, flavor)
                 }
                 (None, Some((options, function)), None) => function
                     .value()
@@ -4433,7 +4437,7 @@ pub(crate) mod args {
                                 view,
                             ));
                         }
-                        self.keep_view(global, view, flavor)
+                        self.pin_view(global, view, flavor)
                     }),
                 (None, None, None) => Ok(()),
             };
@@ -4503,7 +4507,7 @@ pub(crate) mod args {
                         } else {
                             Flavor::Sync
                         };
-                        destination.keep_view(ctx, view, flavor)?;
+                        destination.pin_view(ctx, view, flavor)?;
                     }
                 }
             }
@@ -4513,7 +4517,7 @@ pub(crate) mod args {
                 flag,
                 limit_size_for_javascript: true,
                 signal: abort_signal,
-                extent: destination.map_or(ReadFileExtent::Whole, ReadFileExtent::WholeInto),
+                extent: destination.map_or(ReadFileExtent::Whole, ReadFileExtent::WholeIntoBuffer),
             })
         }
     }
@@ -4999,7 +5003,7 @@ pub(crate) mod ret {
         /// What was read into the `buffer` option.
         IntoBuffer {
             from_function: bool,
-            filled: ReadFileFilled,
+            filled: ReadFileFillResult,
         },
         /// The file is open and `options.buffer(size)` is to be called.
         NeedsDestination,
@@ -5010,7 +5014,7 @@ pub(crate) mod ret {
     /// Node's `kIoMaxLength`.
     pub(crate) const IO_MAX_LENGTH: u64 = i32::MAX as u64;
 
-    pub(crate) enum ReadFileFilled {
+    pub(crate) enum ReadFileFillResult {
         /// The first `bytes_read` bytes of the view are the file. `file_size` is 0 for a file without a size.
         Read {
             bytes_read: usize,
@@ -5032,7 +5036,7 @@ pub(crate) mod ret {
             view: JSValue,
         ) -> JsResult<JSValue> {
             unsafe extern "C" {
-                safe fn JSBuffer__prefixOfView(
+                safe fn JSBuffer__fromViewPrefix(
                     global: &JSGlobalObject,
                     view: JSValue,
                     length: usize,
@@ -5046,9 +5050,9 @@ pub(crate) mod ret {
                 unreachable!("the binding calls `options.buffer` and dispatches again")
             };
             // Throws for a view that is detached, as Node's `Buffer.from(view.buffer, ..)` and `subarray` do.
-            let prefix_of_view = |length: usize| {
+            let view_prefix = |length: usize| {
                 bun_jsc::host_fn::from_js_host_call(global, || {
-                    JSBuffer__prefixOfView(global, view, length)
+                    JSBuffer__fromViewPrefix(global, view, length)
                 })
             };
             // https://github.com/nodejs/node/blob/v26.4.0/lib/internal/fs/utils.js#L1074-L1091
@@ -5076,17 +5080,17 @@ pub(crate) mod ret {
             // The view as it is now: JS that ran while a job read can have detached or shrunk it.
             let mut live = view.as_array_buffer(global).unwrap_or_default();
             match filled {
-                ReadFileFilled::TooSmall {
+                ReadFileFillResult::TooSmall {
                     byte_len,
                     file_size,
                 } => {
                     // Node makes a Buffer of another kind of view before it compares the sizes.
                     if live.is_detached() && !view.is_buffer(global) {
-                        prefix_of_view(0)?;
+                        view_prefix(0)?;
                     }
                     Err(too_small(byte_len, file_size))
                 }
-                ReadFileFilled::Read {
+                ReadFileFillResult::Read {
                     bytes_read,
                     file_size,
                     encoding,
@@ -5097,7 +5101,7 @@ pub(crate) mod ret {
                             (file_size != 0).then_some(file_size),
                         ));
                     }
-                    let buffer = prefix_of_view(bytes_read)?;
+                    let buffer = view_prefix(bytes_read)?;
                     if encoding == Encoding::Buffer {
                         return Ok(buffer);
                     }
@@ -6675,7 +6679,7 @@ impl NodeFS {
             result = sys::openat(root, path, flags, 0);
         }
         match result.map(sys::File::from_fd) {
-            Ok(dir) if is_link && Self::readdir_is_inside_of(&dir, root, path) => Ok(None),
+            Ok(dir) if is_link && Self::readdir_is_ancestor(&dir, root, path) => Ok(None),
             Ok(dir) => Ok(Some(dir)),
             Err(err) if Self::readdir_skips_subdir(err.get_errno()) => Ok(None),
             Err(err) if cfg!(windows) && err.get_errno() == E::ELOOP => Ok(None),
@@ -6684,7 +6688,7 @@ impl NodeFS {
     }
 
     /// Whether the walk from `root` to `path` went through `dir`.
-    fn readdir_is_inside_of(dir: &sys::File, root: FD, path: &ZStr) -> bool {
+    fn readdir_is_ancestor(dir: &sys::File, root: FD, path: &ZStr) -> bool {
         let Ok(dir) = sys::fstat(dir.fd()) else {
             return false;
         };
@@ -7070,7 +7074,7 @@ impl NodeFS {
         args: &args::ReadFile,
         flavor: Flavor,
     ) -> Maybe<ret::ReadFile> {
-        if let args::ReadFileExtent::WholeInto(destination) = &args.extent {
+        if let args::ReadFileExtent::WholeIntoBuffer(destination) = &args.extent {
             return self.read_file_into(args, destination, flavor);
         }
         self.read_file_with_options(args, Flavor::Async, ReadFileStringType::Default)?
@@ -7088,7 +7092,7 @@ impl NodeFS {
         let opened = match destination.opened.take() {
             Some(opened) => opened,
             None => {
-                let source = self.open_for_read_file_into(args)?;
+                let source = self.open_read_file_source(args)?;
                 if args.aborted() {
                     return Err(abort_err());
                 }
@@ -7106,7 +7110,7 @@ impl NodeFS {
                 if size > ret::IO_MAX_LENGTH {
                     return Ok(ret::ReadFile::TooLarge(size));
                 }
-                args::ReadFileOpened { source, size }
+                args::ReadFileOpenState { source, size }
             }
         };
         let Some(view) = &destination.view else {
@@ -7123,14 +7127,14 @@ impl NodeFS {
             destination.opened.set(Some(opened));
             return Ok(ret::ReadFile::NeedsDestination);
         }
-        let args::ReadFileOpened { source, size } = opened;
+        let args::ReadFileOpenState { source, size } = opened;
         let into_buffer = |filled| ret::ReadFile::IntoBuffer {
             from_function: destination.is_from_function(),
             filled,
         };
 
         if size > byte_len as u64 {
-            return Ok(into_buffer(ret::ReadFileFilled::TooSmall {
+            return Ok(into_buffer(ret::ReadFileFillResult::TooSmall {
                 byte_len,
                 file_size: Some(size),
             }));
@@ -7140,9 +7144,9 @@ impl NodeFS {
 
         // The descriptor is `Copy`; the pin keeps the bytes for as long as `args` lives.
         let mut bytes = **view;
-        let mut sink = match &destination.aside {
+        let mut sink = match &destination.staging {
             None => ReadFileSink::View(BorrowedBuf::from(&mut bytes.byte_slice_mut()[..end])),
-            Some(_) => ReadFileSink::Aside {
+            Some(_) => ReadFileSink::Staging {
                 bytes: Vec::new(),
                 limit: end,
                 // A file with a size gets its bytes at once. One without gets them as it is read.
@@ -7181,12 +7185,12 @@ impl NodeFS {
         // Closes a file that this opened, on the thread that read it.
         drop(source);
         let bytes_read = sink.len();
-        if let (ReadFileSink::Aside { bytes, .. }, Some(aside)) = (sink, &destination.aside) {
-            aside.bytes.set(bytes);
+        if let (ReadFileSink::Staging { bytes, .. }, Some(staging)) = (sink, &destination.staging) {
+            staging.bytes.set(bytes);
         }
         // As in Node, the view then holds the part of the file that it has room for.
         if did_not_fit {
-            return Ok(into_buffer(ret::ReadFileFilled::TooSmall {
+            return Ok(into_buffer(ret::ReadFileFillResult::TooSmall {
                 byte_len,
                 file_size: None,
             }));
@@ -7202,7 +7206,7 @@ impl NodeFS {
         {
             return Err(with_path_like(err, &args.path));
         }
-        Ok(into_buffer(ret::ReadFileFilled::Read {
+        Ok(into_buffer(ret::ReadFileFillResult::Read {
             bytes_read,
             file_size: size,
             encoding: args.encoding,
@@ -7210,7 +7214,7 @@ impl NodeFS {
     }
 
     /// Opens what `read_file_into` reads, as `read_file_with_options` does.
-    fn open_for_read_file_into(&mut self, args: &args::ReadFile) -> Maybe<ReadFileSource> {
+    fn open_read_file_source(&mut self, args: &args::ReadFile) -> Maybe<ReadFileSource> {
         match &args.path {
             PathOrFileDescriptor::Path(p) => {
                 let path = p.slice_z(&mut self.sync_error_buf);
@@ -7258,7 +7262,7 @@ impl NodeFS {
     }
 
     fn read_file_sync(&mut self, args: &args::ReadFile, _: Flavor) -> Maybe<ret::ReadFileSync> {
-        if let args::ReadFileExtent::WholeInto(destination) = &args.extent {
+        if let args::ReadFileExtent::WholeIntoBuffer(destination) = &args.extent {
             return (self.read_file_into(args, destination, Flavor::Sync))
                 .map(ret::ReadFileSync::Owned);
         }
@@ -7941,11 +7945,11 @@ impl NodeFS {
                 return Ok(());
             };
             let errno = error.get_errno();
-            let can_pass = matches!(
+            let is_transient = matches!(
                 errno,
                 E::EBUSY | E::EMFILE | E::ENFILE | E::ENOTEMPTY | E::EPERM
             ) || (cfg!(windows) && errno == E::EACCES);
-            if can_pass && retries < args.max_retries {
+            if is_transient && retries < args.max_retries {
                 retries += 1;
                 let delay = u64::from(retries) * u64::from(args.retry_delay);
                 std::thread::sleep(core::time::Duration::from_millis(delay));
@@ -9095,8 +9099,8 @@ pub(crate) enum RealpathVariant {
 /// Where `read_file_into` reads to.
 enum ReadFileSink<'a> {
     View(BorrowedBuf<'a, u8>),
-    /// Bytes of its own, of which `ReadFileAside` says why: up to `limit`, and `step` more each time that they are full.
-    Aside {
+    /// Bytes of its own, of which `ReadFileStagingBuffer` says why: up to `limit`, and `step` more each time that they are full.
+    Staging {
         bytes: Vec<u8>,
         limit: usize,
         step: usize,
@@ -9107,7 +9111,7 @@ impl ReadFileSink<'_> {
     fn len(&self) -> usize {
         match self {
             Self::View(filled) => filled.len(),
-            Self::Aside { bytes, .. } => bytes.len(),
+            Self::Staging { bytes, .. } => bytes.len(),
         }
     }
 
@@ -9118,7 +9122,7 @@ impl ReadFileSink<'_> {
     ) -> Maybe<usize> {
         match self {
             Self::View(filled) => read(filled.unfilled()),
-            Self::Aside { bytes, limit, step } => {
+            Self::Staging { bytes, limit, step } => {
                 let room = *limit - bytes.len();
                 if bytes.capacity() == bytes.len()
                     && bytes.try_reserve_exact(room.min(*step)).is_err()
@@ -9167,7 +9171,7 @@ struct ScannedName {
 }
 
 impl ScannedName {
-    fn of<'a>(&self, names: &'a [u8]) -> &'a [u8] {
+    fn bytes<'a>(&self, names: &'a [u8]) -> &'a [u8] {
         &names[self.start..][..self.len as usize]
     }
 
@@ -9221,7 +9225,7 @@ impl Scandir {
     /// Sorts names that agree before `offset`. Integers sort much faster than slices, so each index gets the next bytes of its name in front.
     fn sort(order: &mut [u64], entries: &[ScannedName], names: &[u8], mut offset: u32) {
         if let [a, b] = order {
-            let rest = |index: u64| &entries[index as usize].of(names)[offset as usize..];
+            let rest = |index: u64| &entries[index as usize].bytes(names)[offset as usize..];
             if rest(*a) > rest(*b) {
                 core::mem::swap(a, b);
             }
@@ -9263,7 +9267,7 @@ impl Scandir {
         };
         let entry = &self.entries[index as usize];
         Ok(Some(ScandirEntry {
-            name: ZStr::from_slice_with_nul(entry.of(&self.names)),
+            name: ZStr::from_slice_with_nul(entry.bytes(&self.names)),
             kind: entry.kind,
         }))
     }

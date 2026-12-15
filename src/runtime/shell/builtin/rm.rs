@@ -332,8 +332,8 @@ impl ShellRmTask {
 
     /// The walk normalizes paths, but after a symlink `..` is the parent of its target. Windows resolves `..` in the text.
     fn normalizes_to_another_dir(&self, operand: &[u8]) -> bool {
-        let is_up = |path: &&[u8]| bun_paths::basename(path) == b"..";
-        let Some(up) = bun_paths::ancestors(operand).find(is_up) else {
+        let is_dot_dot = |path: &&[u8]| bun_paths::basename(path) == b"..";
+        let Some(up) = bun_paths::ancestors(operand).find(is_dot_dot) else {
             return false;
         };
         let is_link = |path: &[u8]| {
@@ -341,7 +341,7 @@ impl ShellRmTask {
                 .is_ok_and(|stat| bun_sys::S::ISLNK(stat.st_mode as _))
         };
         let mut steps_up = 0usize;
-        let cancels_link = bun_paths::ancestors(up).any(|path| {
+        let has_dot_dot_after_link = bun_paths::ancestors(up).any(|path| {
             match bun_paths::basename(path) {
                 b".." => steps_up += 1,
                 b"." | b"" => {}
@@ -358,7 +358,7 @@ impl ShellRmTask {
             let stat = bun_sys::fstatat(self.cwd, &path).ok()?;
             (stat.st_ino != 0).then_some((stat.st_dev, stat.st_ino))
         };
-        let has_one_id =
+        let has_same_id =
             |path| id(Path::from(path)).is_some_and(|it| id(Path::join(&[path])) == Some(it));
         // Two bind mounts of a directory have one id, but can have different mounts below them.
         let real_path = |path: Path| {
@@ -367,12 +367,12 @@ impl ShellRmTask {
             let mut buf = bun_paths::path_buffer_pool::get();
             Some(bun_sys::get_fd_path(dir.fd(), &mut buf).ok()?.to_vec())
         };
-        let is_one_dir = |path| {
-            has_one_id(path)
+        let is_same_dir = |path| {
+            has_same_id(path)
                 && real_path(Path::from(path))
                     .is_some_and(|it| real_path(Path::join(&[path])) == Some(it))
         };
-        cancels_link && !is_one_dir(up) && !is_one_dir(operand)
+        has_dot_dot_after_link && !is_same_dir(up) && !is_same_dir(operand)
     }
 
     /// What can't be compared is passed over: a sandbox can deny a stat, and a filesystem can lack inode numbers.

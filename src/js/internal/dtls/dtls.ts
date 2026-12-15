@@ -90,10 +90,10 @@ let startSession: (session: DTLSSession) => void;
 let endSession: (session: DTLSSession, graceful: boolean, error: unknown) => void;
 let bindEndpoint: (endpoint: DTLSEndpoint, host: string, port: number) => void;
 let endEndpoint: (endpoint: DTLSEndpoint) => void;
-let handleOf: (value: unknown) => ContextHandle | undefined;
+let getContextHandle: (value: unknown) => ContextHandle | undefined;
 let forgetSession: (endpoint: DTLSEndpoint, session: DTLSSession) => void;
-let listenOn: (endpoint: DTLSEndpoint, onsession: Callback, context: ContextHandle) => void;
-let connectFrom: (
+let listenOnEndpoint: (endpoint: DTLSEndpoint, onsession: Callback, context: ContextHandle) => void;
+let connectFromEndpoint: (
   endpoint: DTLSEndpoint,
   context: ContextHandle,
   host: string,
@@ -170,11 +170,11 @@ function validateView(value: unknown, name: string): asserts value is ArrayBuffe
 }
 
 /** In two bytes. */
-function lengthOf({ length }: Buffer) {
+function encodeLength({ length }: Buffer) {
   return BufferFrom([length >> 8, length]);
 }
 
-function bytesOf(view: ArrayBufferView) {
+function viewToBuffer(view: ArrayBufferView) {
   return BufferFrom(view.buffer, view.byteOffset, view.byteLength);
 }
 
@@ -391,7 +391,7 @@ class DTLSSession {
     const session = this.#handle.session as Buffer | undefined;
     if (session === undefined) return undefined;
     const host = BufferFrom(this.#verifyHost);
-    return concat([kSessionPrefix, lengthOf(host), host, session]);
+    return concat([kSessionPrefix, encodeLength(host), host, session]);
   }
 
   async [Symbol.asyncDispose]() {
@@ -444,12 +444,12 @@ class DTLSEndpoint {
 
     forgetSession = (endpoint, session) => void endpoint.#sessions.$delete(session);
 
-    listenOn = (endpoint, onsession, context) => {
+    listenOnEndpoint = (endpoint, onsession, context) => {
       endpoint.#onsession = onsession;
       endpoint.#handle.listen(context);
     };
 
-    connectFrom = (endpoint, context, host, port, { servername, session: resume }) => {
+    connectFromEndpoint = (endpoint, context, host, port, { servername, session: resume }) => {
       if (servername !== undefined) validateString(servername, "options.servername");
       const verifyHost: string = servername || host;
       const sni = servername === "" || isIP(verifyHost) !== 0 ? undefined : verifyHost;
@@ -550,7 +550,7 @@ class DTLSSecureContext {
   }
 
   static {
-    handleOf = value => ($isObject(value) && #handle in value ? value.#handle : undefined);
+    getContextHandle = value => ($isObject(value) && #handle in value ? value.#handle : undefined);
 
     if (require("internal/options").getOptionValue("--expose-internals")) {
       defineProperty(this.prototype, symbols.kHandle, {
@@ -628,7 +628,7 @@ function toALPN(alpn: string[] | Buffer) {
 function copyPSK(key: unknown, name: string) {
   validateView(key, name);
   if (key.byteLength === 0) throw $ERR_INVALID_ARG_VALUE(name, kRedacted, "must not be empty");
-  return BufferFrom(bytesOf(key));
+  return BufferFrom(viewToBuffer(key));
 }
 
 function encodeClientPSK(answer: any) {
@@ -644,7 +644,7 @@ function encodeClientPSK(answer: any) {
   if (name.length > kMaxPSKIdentityLength + 1) throw new TypeError("The psk identity is too long for this handshake");
   if (key.byteLength > kMaxPSKLength) throw new TypeError("The psk key is too long for this handshake");
   if (indexOf.$call(name, 0) !== name.length - 1) throw new TypeError("The psk identity must not contain null bytes");
-  return concat([name, bytesOf(key)]);
+  return concat([name, viewToBuffer(key)]);
 }
 
 function applyPSK(context: ContextHandle, psk: any, isServer: boolean, hint: string | undefined) {
@@ -672,7 +672,7 @@ function applyPSK(context: ContextHandle, psk: any, isServer: boolean, hint: str
     const key = copyPSK(psk[identities[i]], `options.psk['${identities[i]}']`);
     const name = BufferFrom(identities[i]);
     keys.$set(identities[i], key);
-    $arrayPush(parts, concat([lengthOf(name), name, lengthOf(key)]));
+    $arrayPush(parts, concat([encodeLength(name), name, encodeLength(key)]));
     $arrayPush(parts, key);
   }
   if (identities.length === 0) throw $ERR_INVALID_ARG_VALUE("options.psk", kRedacted, "must have at least one entry");
@@ -682,7 +682,7 @@ function applyPSK(context: ContextHandle, psk: any, isServer: boolean, hint: str
 }
 
 function toSNIContext(value: unknown, name: string): ContextHandle {
-  const handle = handleOf(value);
+  const handle = getContextHandle(value);
   if (handle === undefined) return createContext(readOptions(value as object, name), true);
   if (!handle.isServer) {
     throw $ERR_INVALID_ARG_VALUE(name, value, "was created for a client; SNI contexts need isServer: true");
@@ -781,7 +781,7 @@ function createContext(options: Options, isServer: boolean): ContextHandle {
 function resolveContext(options: Options, isServer: boolean) {
   const { secureContext } = options;
   if (secureContext === undefined) return createContext(options, isServer);
-  const handle = handleOf(secureContext);
+  const handle = getContextHandle(secureContext);
   if (handle === undefined) {
     throw $ERR_INVALID_ARG_TYPE("options.secureContext", "DTLSSecureContext", secureContext);
   }
@@ -830,7 +830,7 @@ function listen(onsession: (session: DTLSSession) => void, options: Options = kE
   const context = resolveContext(options, true);
   const endpoint = new DTLSEndpoint(options);
   bindEndpoint(endpoint, host, port);
-  listenOn(endpoint, onsession, context);
+  listenOnEndpoint(endpoint, onsession, context);
   return endpoint;
 }
 
@@ -848,7 +848,7 @@ function connect(host: string, port: number, options: Options = kEmptyObject) {
   const endpoint = new DTLSEndpoint(options);
   bindEndpoint(endpoint, bindHost || (isIP(host) === 6 ? "::" : "0.0.0.0"), bindPort);
   try {
-    return connectFrom(endpoint, context, host, port, options);
+    return connectFromEndpoint(endpoint, context, host, port, options);
   } catch (error) {
     endEndpoint(endpoint);
     throw error;

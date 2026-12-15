@@ -1,11 +1,11 @@
 // What --process-timeout says keeps the event loop alive.
-const { getActiveHandles, getActiveResourcesInfo, nameOf } = require("internal/process/active_resources");
+const { getActiveHandles, getActiveResourcesInfo, getHandleName } = require("internal/process/active_resources");
 
 function endpoint(address: string, port: number) {
   return address.includes(":") ? `[${address}]:${port}` : `${address}:${port}`;
 }
 
-function detailsOf(name: string, owner: any) {
+function describeHandle(name: string, owner: any) {
   switch (name) {
     case "TCPServerWrap":
     case "UDPWrap": {
@@ -23,10 +23,10 @@ function detailsOf(name: string, owner: any) {
 function describeResources(workers: string[], hasReferencedHandles: boolean) {
   const details = new Map<string, (string | undefined)[]>();
   for (const owner of getActiveHandles()) {
-    const name = nameOf(owner)!;
+    const name = getHandleName(owner)!;
     let text: string | undefined;
     try {
-      text = detailsOf(name, owner);
+      text = describeHandle(name, owner);
     } catch {}
     details.getOrInsert(name, []).push(text);
   }

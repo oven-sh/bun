@@ -590,12 +590,12 @@ fn fetch_impl(
         )?,
     };
     let mut dispatcher_proxies = None;
-    let mut follows_dispatcher = false;
+    let mut uses_dispatcher = false;
     let session_hold = match session_hold {
         None if node_mode::is_on() => match node_mode::route(global_this, &sources)? {
             Some(route) => {
                 dispatcher_proxies = route.proxies;
-                follows_dispatcher = true;
+                uses_dispatcher = true;
                 Some(fetch_session::SessionHold::from_js(
                     global_this,
                     route.session,
@@ -799,7 +799,7 @@ fn fetch_impl(
     }
 
     // A dispatcher's TLS options are for the origin.
-    let proxy_tls = (follows_dispatcher && !request_has_tls).then(|| http::ProxyTls {
+    let proxy_tls = (uses_dispatcher && !request_has_tls).then(|| http::ProxyTls {
         props: crate::socket::http_client_defaults(vm),
         reject_unauthorized: vm.get_tls_reject_unauthorized(),
     });
@@ -922,7 +922,7 @@ fn fetch_impl(
         && given_headers.is_object()
         && let Some(headers) = &mut headers
     {
-        node_mode::spell_names_as_given(global_this, headers, given_headers)?;
+        node_mode::restore_header_name_case(global_this, headers, given_headers)?;
     }
 
     if proxy.is_some() && !unix_socket_path.is_empty() {

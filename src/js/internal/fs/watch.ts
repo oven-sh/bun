@@ -186,7 +186,7 @@ class FSWatcher extends EventEmitter {
     }
     this._handle = handle;
     activeResources?.track(this, "FSEventWrap", FSWatcher.#isOpen);
-    if (require("internal/shared").optionOf(options, "persistent") === false) activeResources?.setHasRef(this, false);
+    if (require("internal/shared").readOption(options, "persistent") === false) activeResources?.setHasRef(this, false);
   }
 
   static #isOpen(watcher: FSWatcher) {

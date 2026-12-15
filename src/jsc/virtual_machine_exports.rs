@@ -29,9 +29,9 @@ pub fn defers_checkpoint(global: &JSGlobalObject) -> bool {
     global.bun_vm().event_loop().defers_checkpoint()
 }
 
-// HOST_EXPORT(Bun__VM__setGCPerformanceEntriesWait, c)
-pub fn set_gc_performance_entries_wait(this: &VirtualMachine, wait: bool) {
-    this.gc_performance_entries_wait.set(wait);
+// HOST_EXPORT(Bun__VM__setHasPendingGCPerformanceEntries, c)
+pub fn set_has_pending_gc_performance_entries(this: &VirtualMachine, is_pending: bool) {
+    this.has_pending_gc_performance_entries.set(is_pending);
 }
 
 // HOST_EXPORT(Bun__getVM, c)
@@ -104,8 +104,8 @@ pub fn report_unhandled_error(global: &JSGlobalObject, value: JSValue) {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn Bun__exitAfterCallerOnUncaughtError(global: &JSGlobalObject, value: JSValue) {
-    let _ = (global.bun_vm()).uncaught_exception_exit_after_caller(global, value);
+extern "C" fn Bun__reportErrorWithDeferredExit(global: &JSGlobalObject, value: JSValue) {
+    let _ = (global.bun_vm()).uncaught_exception_deferred_exit(global, value);
 }
 
 // HOST_EXPORT(Bun__handleRejectedPromise, c)

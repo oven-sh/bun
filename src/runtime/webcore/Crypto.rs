@@ -35,7 +35,7 @@ impl Crypto {
                 )
         });
         let Some(mut array_buffer) = array_buffer else {
-            return Err(throw_refused(global, array.to_js()).into());
+            return Err(throw_invalid_view(global, array.to_js()).into());
         };
 
         if array_buffer.byte_len > 65536 {
@@ -77,7 +77,7 @@ impl Crypto {
 
 /// The order and the two buffer texts are Node's: https://github.com/nodejs/node/blob/v26.12.1/lib/internal/webidl.js#L910-L986
 #[cold]
-fn throw_refused(global: &JSGlobalObject, value: JSValue) -> JsError {
+fn throw_invalid_view(global: &JSGlobalObject, value: JSValue) -> JsError {
     let view = value
         .as_array_buffer(global)
         .filter(|buffer| buffer.typed_array_type != JSType::ArrayBuffer);

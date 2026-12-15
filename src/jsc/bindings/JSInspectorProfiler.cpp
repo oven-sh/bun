@@ -89,7 +89,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_stopPreciseCoverage, (JSGlobalObject*, CallF
     return JSValue::encode(jsUndefined());
 }
 
-__attribute__((minsize)) static Vector<Ref<JSC::SourceProvider>> providersOfLiveScripts(VM& vm)
+__attribute__((minsize)) static Vector<Ref<JSC::SourceProvider>> liveScriptProviders(VM& vm)
 {
     Vector<Ref<JSC::SourceProvider>> providers;
     HashSet<SourceID> seenSourceIDs;
@@ -124,7 +124,7 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsFunction_startV8Coverage, __attribute
     return JSValue::encode(jsUndefined());
 }
 
-extern "C" BunString CodeCoverage__takeV8Functions(JSC::VM*, int sourceID, const BunString* sourceURL, const BunString* compiled, const BunString* written, bool isTranspiled, uint32_t lengthOfPrefix);
+extern "C" BunString CodeCoverage__takeV8Functions(JSC::VM*, int sourceID, const BunString* sourceURL, const BunString* compiled, const BunString* written, bool isTranspiled, uint32_t wrapperPrefixLength);
 
 // `describe(url, isTranspiled, text)` answers the URL to report and the text that the offsets are for, or undefined.
 // Returns the JSON of a ScriptCoverage[].
@@ -136,7 +136,7 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsFunction_collectV8Coverage, __attribu
     JSValue describe = callFrame->argument(0);
     auto providers = WebCore::clientData(vm)->modulesKeptForCoverage;
     size_t moduleCount = providers.size();
-    providers.appendVector(providersOfLiveScripts(vm));
+    providers.appendVector(liveScriptProviders(vm));
 
     StringBuilder result { WTF::OverflowPolicy::RecordOverflow };
     result.append('[');
@@ -148,13 +148,13 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsFunction_collectV8Coverage, __attribu
         bool isTranspiled = i < moduleCount && !static_cast<Zig::SourceProvider&>(provider).m_alreadyBundled;
         String compiled = provider.source().toStringWithoutCopying();
         // Module.prototype._compile()
-        unsigned lengthOfPrefix = !isTranspiled && compiled.startsWith(Bun::commonJSDefaultWrapperStart) ? Bun::commonJSDefaultWrapperStart.length() : 0;
-        unsigned lengthOfSuffix = lengthOfPrefix && compiled.endsWith(Bun::commonJSDefaultWrapperEnd) ? Bun::commonJSDefaultWrapperEnd.length() + 1 : 0;
+        unsigned wrapperPrefixLength = !isTranspiled && compiled.startsWith(Bun::commonJSDefaultWrapperStart) ? Bun::commonJSDefaultWrapperStart.length() : 0;
+        unsigned wrapperSuffixLength = wrapperPrefixLength && compiled.endsWith(Bun::commonJSDefaultWrapperEnd) ? Bun::commonJSDefaultWrapperEnd.length() + 1 : 0;
 
         MarkedArgumentBuffer arguments;
         arguments.append(jsString(vm, provider.sourceURL()));
         arguments.append(jsBoolean(isTranspiled));
-        arguments.append(jsString(vm, StringView(compiled).substring(lengthOfPrefix, compiled.length() - lengthOfPrefix - lengthOfSuffix).toString()));
+        arguments.append(jsString(vm, StringView(compiled).substring(wrapperPrefixLength, compiled.length() - wrapperPrefixLength - wrapperSuffixLength).toString()));
         JSValue description = JSC::call(globalObject, describe, jsUndefined(), arguments, "describe is not a function"_s);
         RETURN_IF_EXCEPTION(scope, {});
         if (description.isUndefined())
@@ -169,8 +169,8 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsFunction_collectV8Coverage, __attribu
 
         BunString sourceURL = Bun::toString(provider.sourceURL());
         BunString compiledText = Bun::toString(compiled);
-        BunString writtenText = Bun::toString(urlAndText[1]);
-        String functions = CodeCoverage__takeV8Functions(&vm, provider.asID(), &sourceURL, &compiledText, &writtenText, isTranspiled, lengthOfPrefix).transferToWTFString();
+        BunString originalText = Bun::toString(urlAndText[1]);
+        String functions = CodeCoverage__takeV8Functions(&vm, provider.asID(), &sourceURL, &compiledText, &originalText, isTranspiled, wrapperPrefixLength).transferToWTFString();
         if (functions.isEmpty())
             continue;
         result.append(result.length() > 1 ? ","_s : ""_s, "{\"scriptId\":\""_s, provider.asID(), "\",\"url\":"_s);
@@ -219,7 +219,7 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsFunction_collectPreciseCoverage, __at
     // reported, and offsets index the transpiled source for Bun-loaded modules;
     // Bun appends an inline //# sourceMappingURL, so consumers that read the
     // script source (v8-to-istanbul) can remap.
-    auto providers = providersOfLiveScripts(vm);
+    auto providers = liveScriptProviders(vm);
 
     auto scripts = JSON::Array::create();
     for (auto& provider : providers) {

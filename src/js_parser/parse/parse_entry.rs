@@ -531,7 +531,7 @@ impl<'a, 'log> Parser<'a, 'log> {
             ..Default::default()
         };
         p.parse_stmts_up_to(js_lexer::T::TEndOfFile, &mut opts)?;
-        let tokens = crate::ts_strip::tokens_of(p.source, &p.lexer.rescans, p.arena);
+        let tokens = crate::ts_strip::tokenize(p.source, &p.lexer.rescans, p.arena);
         let entries = p.ts_strip.take().map_or(Vec::new(), |it| it.entries);
         Ok(crate::ts_strip::apply(
             p.source.contents(),

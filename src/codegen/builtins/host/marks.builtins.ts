@@ -160,8 +160,8 @@ export default b.declarations(
     "%ExpectStringContaining%",
     "%ExpectStringMatching%",
     // A string or nothing.
-    "native:NewCppFunction:BunProcess.cpp:jsFunctionGetEnvUnlessOfProcess",
-    "%NativeFunctions%.BunProcessCppJsFunctionGetEnvUnlessOfProcess",
+    "native:NewCppFunction:BunProcess.cpp:jsFunctionGetEnvOverride",
+    "%NativeFunctions%.BunProcessCppJsFunctionGetEnvOverride",
   ]),
   marked("InstancesHaveMethodCalledWithStartupLoads", classesWithInspectMethod),
   // console_print_runtime_object_inner() in src/runtime/jsc_hooks.rs prints them and walks no prototype.

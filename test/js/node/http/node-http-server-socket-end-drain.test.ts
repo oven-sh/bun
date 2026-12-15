@@ -984,15 +984,15 @@ describe("a raw write that is pending when a request arrives", () => {
       ["handed over", "secureConnection"],
     ])("%s: a write from '%s' is pending", (transport, event) => {
       const written = (socket: net.Socket, data: Buffer) => new Promise(resolve => socket.write(data, resolve));
-      const destroyBehindPage = (socket: net.Socket) => socket.write(PAGE, () => socket.destroy());
+      const destroyAfterPage = (socket: net.Socket) => socket.write(PAGE, () => socket.destroy());
 
       test.each<[string, (socket: net.Socket) => unknown, number]>([
-        ["write(page, destroy)", destroyBehindPage, PAGE.length],
+        ["write(page, destroy)", destroyAfterPage, PAGE.length],
         ["write(page, end)", socket => socket.write(PAGE, () => socket.end()), PAGE.length],
         ["destroy() at 'drain'", socket => socket.once("drain", () => socket.destroy()).write(PAGE), PAGE.length],
         [
           "write(page), write(page, destroy)",
-          socket => (socket.write(PAGE), destroyBehindPage(socket)),
+          socket => (socket.write(PAGE), destroyAfterPage(socket)),
           2 * PAGE.length,
         ],
         [
@@ -1013,7 +1013,7 @@ describe("a raw write that is pending when a request arrives", () => {
         ["an Upgrade behind a request", REQUEST + UPGRADE],
         ["a CONNECT behind a request", REQUEST + CONNECT],
       ])("write(page, destroy) refuses %s", async (_name, request) => {
-        using peer = await start(transport, event, destroyBehindPage);
+        using peer = await start(transport, event, destroyAfterPage);
         await send(peer.client, request);
         await peer.readAll();
         expect(peer.served).toEqual([]);

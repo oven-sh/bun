@@ -3828,7 +3828,7 @@ mod windows_impl {
         Ok(())
     }
     /// As libuv's `uv_chdir`: `SetCurrentDirectoryW` does not update the variable `=C:`, where `C:a` starts.
-    pub fn save_working_directory_of_drive() {
+    pub fn save_drive_working_directory() {
         const COLON: u16 = b':' as u16;
         let mut cwd = bun_paths::w_path_buffer_pool::get();
         if let Ok(len) = w::GetCurrentDirectoryW(&mut cwd[..])
@@ -7431,7 +7431,7 @@ pub mod net {
         }
 
         /// The effective user and group with which a process made `fd` and its peer with `socketpair()`.
-        pub fn creator_of_stream_pair(fd: Fd) -> Option<(libc::uid_t, libc::gid_t)> {
+        pub fn socketpair_creator_ids(fd: Fd) -> Option<(libc::uid_t, libc::gid_t)> {
             use std::os::fd::FromRawFd;
             // A datagram socket can connect again and still has the credentials of its first peer.
             if socket_type(fd)? != libc::SOCK_STREAM {

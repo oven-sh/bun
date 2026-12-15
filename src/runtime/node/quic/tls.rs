@@ -155,7 +155,7 @@ impl TlsConfig {
         if let Some(v) = tls.get(global, "crl")? {
             config.crl_pem = collect_pem(global, v)?
                 .iter()
-                .map(|pem| crate::socket::ssl_config::whole_crl(pem))
+                .map(|pem| crate::socket::ssl_config::crl_to_c_string(pem))
                 .collect();
         }
         if let Some(v) = tls.get(global, "verifyPeerStrict")? {

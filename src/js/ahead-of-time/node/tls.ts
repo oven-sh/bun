@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/tls.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 9287c9135c7875c2ebe16dc74d13c05f995111dd55c69df3d9893616410b6a9e.
+// Written against that file with the SHA-256 65f7fcf544cf9c74a03b32a921262ca5d09def4a0dfcc1f0d041636cd449f90e.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:tls"
@@ -21,7 +21,7 @@ const firstFlightBeforeFin: (socket: $Node.SocketHandle | null) => void = $bindg
   "socket_body.bind.ts",
   "firstFlightBeforeFin",
 );
-const { throwNotImplemented, kEmptyObject, kInternalAssertionSuffix, optionOf } = require("internal/shared");
+const { throwNotImplemented, kEmptyObject, kInternalAssertionSuffix, readOption } = require("internal/shared");
 const { idnaToASCII } = require("internal/url");
 const {
   throwOnInvalidTLSArray,
@@ -52,7 +52,7 @@ const {
 
 const { Server: NetServer, Socket: NetSocket } = net;
 const netSymbols = require("internal/net/symbols");
-netSymbols.partsOfTLS = {
+netSymbols.tlsHelpers = {
   askPskCallback,
   getSessionForReuse,
   hasStreamMethods,
@@ -780,7 +780,7 @@ function TLSSocket(this: $Node.TLSSocket, socket?, options?) {
     }
   }
 
-  const enableTrace = optionOf(options, "enableTrace");
+  const enableTrace = readOption(options, "enableTrace");
   if (enableTrace != null) validateBoolean(enableTrace, "options.enableTrace");
   else if (traceTls && !tlsTracingWarned) {
     tlsTracingWarned = true;
@@ -1214,7 +1214,7 @@ function Server(this: $Node.TLSServer, options?, secureConnectionListener?): voi
   }
   if (options != null) {
     takeServerCallbacks(this, options);
-    const enableTrace = optionOf(options, "enableTrace");
+    const enableTrace = readOption(options, "enableTrace");
     if (enableTrace != null) this[kEnableTrace] = enableTrace;
   }
   const psk = options != null ? readPskOptions(options, true) : undefined;

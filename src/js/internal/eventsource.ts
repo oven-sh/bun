@@ -2,7 +2,7 @@
 const kConnecting = 0;
 const kOpen = 1;
 const kClosed = 2;
-const kLongestTimer = 2 ** 31 - 1;
+const kMaxTimerDelay = 2 ** 31 - 1;
 
 type Handler = ((this: EventSource, event: Event) => unknown) | null;
 
@@ -103,7 +103,7 @@ class EventSource extends EventTarget {
     this.#readyState = kConnecting;
     this.dispatchEvent(new Event("error"));
     if (this.#readyState !== kConnecting) return;
-    this.#timer = setTimeout(() => this.#connect(), Math.min(this.#reconnectionTime, kLongestTimer));
+    this.#timer = setTimeout(() => this.#connect(), Math.min(this.#reconnectionTime, kMaxTimerDelay));
   }
 
   async #read(body: ReadableStream<Uint8Array>, origin: string) {

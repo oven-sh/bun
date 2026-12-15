@@ -3,7 +3,7 @@
 const { converters, createDictionaryConverter, createEnumConverter } = require("internal/webidl");
 
 const resolveWorkerURL = $bindgen("node_util_binding.bind.ts", "resolveWorkerURL");
-const scriptOfURL = $bindgen("node_util_binding.bind.ts", "scriptOfURL");
+const scriptFromURL = $bindgen("node_util_binding.bind.ts", "scriptFromURL");
 const workerWithoutScript = $bindgen("Worker.bind.ts", "workerWithoutScript");
 const { addEventListener, removeEventListener, dispatchEvent } = EventTarget.prototype;
 
@@ -17,8 +17,8 @@ interface Script {
   name: string;
 }
 
-/** That of its script, if this is such a worker. */
-let urlOfThread: string | undefined;
+/** The URL of the script of this thread, if it is a web worker. */
+let workerScriptURL: string | undefined;
 
 /** https://html.spec.whatwg.org/multipage/workers.html#dom-worker */
 function construct(newTarget: Function, scriptURL: unknown, init: any) {
@@ -32,10 +32,10 @@ function construct(newTarget: Function, scriptURL: unknown, init: any) {
   option("credentials", createEnumConverter("RequestCredentials", ["same-origin", "omit", "include"]));
   const name = option("name", converters.DOMString) ?? "";
   const type = option("type", createEnumConverter("WorkerType", ["classic", "module"])) ?? "classic";
-  const url = resolveWorkerURL(text, urlOfThread);
+  const url = resolveWorkerURL(text, workerScriptURL);
   const isFile = url[0] === "f";
   if (isFile) return start(newTarget, url, undefined, type, name);
-  const source = scriptOfURL(url, true);
+  const source = scriptFromURL(url, true);
   if (source !== undefined) return start(newTarget, url, source, type, name);
   const { prototype } = newTarget;
   const worker = workerWithoutScript(url);
@@ -61,10 +61,10 @@ function start(newTarget: Function, url: string, source: string | undefined, typ
 
 function installGlobalScope({ url, type, name, source }: Script) {
   const { evaluateScript } = require("internal/worker/bootstrap");
-  urlOfThread = url;
+  workerScriptURL = url;
   const scope: any = globalThis;
   const { postMessage } = scope;
-  const navigatorOfThread: any = require("internal/options").startedAsNode()
+  const threadNavigator: any = require("internal/options").startedAsNode()
     ? require("internal/navigator").createNavigator(navigator as any)
     : navigator;
   const locationURL = new URL(url);
@@ -171,11 +171,11 @@ function installGlobalScope({ url, type, name, source }: Script) {
 
   const WorkerNavigator = defineInterface("WorkerNavigator");
   const workerNavigator = Object.create(WorkerNavigator.prototype);
-  for (const key in navigatorOfThread) {
-    defineAttribute(WorkerNavigator, workerNavigator, key, () => navigatorOfThread[key]);
+  for (const key in threadNavigator) {
+    defineAttribute(WorkerNavigator, workerNavigator, key, () => threadNavigator[key]);
   }
-  const fixedBySpecification = { appCodeName: "Mozilla", appName: "Netscape", product: "Gecko", onLine: true };
-  for (const [key, value] of Object.entries({ appVersion: process.version.slice(1), ...fixedBySpecification })) {
+  const specConstants = { appCodeName: "Mozilla", appName: "Netscape", product: "Gecko", onLine: true };
+  for (const [key, value] of Object.entries({ appVersion: process.version.slice(1), ...specConstants })) {
     defineAttribute(WorkerNavigator, workerNavigator, key, () => value);
   }
 
@@ -202,7 +202,7 @@ function installGlobalScope({ url, type, name, source }: Script) {
       const records = strings.map(string => {
         const href = URL.parse(string, url)?.href;
         if (href === undefined) throw new DOMException(`Failed to parse URL: ${string}`, "SyntaxError");
-        return { href, text: href.startsWith("file:") ? undefined : scriptOfURL(href, false) };
+        return { href, text: href.startsWith("file:") ? undefined : scriptFromURL(href, false) };
       });
       for (const { href, text = href.startsWith("file:") ? readFile(href) : undefined } of records) {
         if (text === undefined) throw new DOMException(`Failed to load script: ${href}`, "NetworkError");

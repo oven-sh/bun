@@ -17,14 +17,14 @@ export const startedAsNode = b.fn({ returns: b.bool });
 /** `$PREFIX/lib/node`, or empty. */
 
 /** The flags that `NODE_OPTIONS` and the config file hold, each in one string. */
-export const presetWords = b.fn({ returns: b.array(b.string) });
+export const presetArgs = b.fn({ returns: b.array(b.string) });
 
 export const isConfiguredByEnvironment = b.fn({ returns: b.bool });
 
 export const trustsWorkingDirectory = b.fn({ returns: b.bool });
 
 /** False if a new file belongs to somebody with fewer privileges than the process. */
-export const canKeepCodeInFiles = b.fn({ returns: b.bool });
+export const canStoreCodeOnDisk = b.fn({ returns: b.bool });
 
 export const OptionInfo = b.dictionary({
   name: b.string,
@@ -35,7 +35,7 @@ export const OptionInfo = b.dictionary({
 export const optionTable = b.fn({ returns: b.array(OptionInfo) });
 
 export const OptionAlias = b.dictionary({ from: b.string, to: b.string });
-/** `to` has a line for each word. */
+/** `to` has a line for each argument. */
 export const aliasTable = b.fn({ returns: b.array(OptionAlias) });
 
 export const builtinIds = b.fn({ returns: b.array(b.string) });

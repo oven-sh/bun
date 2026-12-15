@@ -966,7 +966,7 @@ bool requireCompiledModule(Zig::GlobalObject* globalObject, JSCommonJSModule* ta
         BunString pathOfForm = Bun::toString(path);
         JSValue refused = hasImportAttributes ? JSValue() : JSValue::decode(Bun__compiledProgramErrorOfRefusedData(globalObject, &pathOfForm));
         if (refused) {
-            nameRequiredJSONFileInError(vm, refused, path);
+            addJSONFilePathToError(vm, refused, path);
             throwException(globalObject, scope, refused);
         }
         return false;

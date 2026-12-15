@@ -43,12 +43,12 @@ test.each(["test", "test --isolate", "test --aot"])("bun %s", passes);
 
 // The cases below run a project under bun test and under bun test --aot, and each project expects what bun test prints.
 // A row that is `todo` is a known wrong answer of the compiled run: its reason stands beside it.
-const ofCompiledRun = (command: string) => (command.includes("--aot") ? { IS_COMPILED_TEST_RUN: "1" } : {});
-async function passesIn(files: Record<string, string>, command: string, testFile: string, passed: number) {
+const compiledRunEnv = (command: string) => (command.includes("--aot") ? { IS_COMPILED_TEST_RUN: "1" } : {});
+async function expectTestsPass(files: Record<string, string>, command: string, testFile: string, passed: number) {
   using dir = tempDir("aot-import-call-made-again-in-a-test-run", files);
   const tested = await run([bunExe(), ...command.split(" "), testFile], String(dir), {
     ...bunEnv,
-    ...ofCompiledRun(command),
+    ...compiledRunEnv(command),
     // A compiled run reads the text of what an import() names on another thread, as users run it: whoever runs this
     // file may have switched that thread off.
     BUN_FEATURE_FLAG_DISABLE_ASYNC_TRANSPILER: "0",
@@ -58,7 +58,7 @@ async function passesIn(files: Record<string, string>, command: string, testFile
   return tested;
 }
 
-const storeAndLines = `const { AsyncLocalStorage } = require("node:async_hooks");
+const storePrelude = `const { AsyncLocalStorage } = require("node:async_hooks");
 globalThis.store = new AsyncLocalStorage();
 const read = [];
 globalThis.see = label => read.push(label + " " + store.getStore());
@@ -67,7 +67,7 @@ globalThis.see = label => read.push(label + " " + store.getStore());
 // A CommonJS file of an import() without a store
 // evaluates a module of node:vm under a store, in a context with a queue of its own, and runs that queue. A module of
 // node:vm calls import() there, inside a job that entered the store, and the load of the file goes on inside that call.
-const filesOfLoadThatGoesOnInsideJobOfVM = {
+const loadInsideVMJobFiles = {
   "root.mjs": `import { name as file } from "./file.cjs";
 import outside from "./outside.cjs?left-to-run-time";
 import { name as second } from "./second.cjs";
@@ -131,8 +131,8 @@ test("the load of a file goes on where a module of node:vm under a store calls i
   expect(isBefore("file behind evaluate() undefined", "the module of node:vm calls import() V")).toBe(true);
   expect(isBefore("behind that call of import() V", "file behind the queue of the context undefined")).toBe(true);
   if (process.env.IS_COMPILED_TEST_RUN) {
-    const inTheCall = read.slice(read.indexOf("the module of node:vm calls import() V") + 1, read.indexOf("behind that call of import() V"));
-    expect(inTheCall.map(line => line.replace(/ \\S+$/, ""))).toEqual(["onLoad of outside"]);
+    const linesDuringImport = read.slice(read.indexOf("the module of node:vm calls import() V") + 1, read.indexOf("behind that call of import() V"));
+    expect(linesDuringImport.map(line => line.replace(/ \\S+$/, ""))).toEqual(["onLoad of outside"]);
   }
   expect(read.sort()).toEqual([
     "behind that call of import() V",
@@ -158,13 +158,13 @@ test("the load of a file goes on where a module of node:vm under a store calls i
 
 test.each(["test", "test --aot"])(
   "bun %s, where the load of a file goes on inside a job of node:vm under a store",
-  command => passesIn(filesOfLoadThatGoesOnInsideJobOfVM, command, "./vm.test.mjs", 1),
+  command => expectTestsPass(loadInsideVMJobFiles, command, "./vm.test.mjs", 1),
 );
 
 // An import() that is called in the context of a Bun.ModuleGraph keeps no async context: neither the graph nor a store. Where
 // the call waits for the text of its module, the factory of a mock below it runs where the call is made again, and reads
 // none of the two, as under bun test.
-const filesOfCallInContextOfModuleGraph = {
+const moduleGraphImportFiles = {
   ...Object.fromEntries(
     ["a", "b"].flatMap(letter => [
       [`${letter}-dep.mjs`, `see("${letter}: the original of dep");\nexport const name = "dep";\n`],
@@ -207,13 +207,13 @@ test("the factory of a mock below an import() that the context of a module graph
 };
 
 test.each(["test", "test --aot"])("bun %s, where the context of a module graph calls import()", command =>
-  passesIn(filesOfCallInContextOfModuleGraph, command, "./graph.test.mjs", 1),
+  expectTestsPass(moduleGraphImportFiles, command, "./graph.test.mjs", 1),
 );
 
 // The same call where it reads no text: its mock takes the original, and the original is loaded. It is made again some jobs
 // later, from a reaction of a promise, and here inside a CommonJS file of a required graph that drains the jobs. The steps of
 // the required graph in front of that file run the factory of another mock: it reads neither the graph nor the store.
-const filesOfCallInContextOfModuleGraphMadeAgainInsideRequire = {
+const moduleGraphRetriedImportFiles = {
   "package.json": `{ "name": "made-up-held", "type": "module" }
 `,
   "mocked.js": `see("mocked.js itself");
@@ -277,19 +277,19 @@ test("a call in the context of a module graph is made again inside a file of a r
 
 test.each(["test", "test --aot"])(
   "bun %s, where a call in the context of a module graph is made again inside a file of a required graph",
-  command => passesIn(filesOfCallInContextOfModuleGraphMadeAgainInsideRequire, command, "./graph.test.cjs", 1),
+  command => expectTestsPass(moduleGraphRetriedImportFiles, command, "./graph.test.cjs", 1),
 );
 
 // What follows passes under bun test and does not yet in a compiled run. Each row says why.
-function knownWrongAnswerOfCompiledRun(where: string, files: Record<string, string>, testFile: string) {
-  test(`bun test, ${where}`, () => passesIn(files, "test", testFile, 1));
-  test.todo(`bun test --aot, ${where}`, () => passesIn(files, "test --aot", testFile, 1));
+function knownCompiledRunFailure(where: string, files: Record<string, string>, testFile: string) {
+  test(`bun test, ${where}`, () => expectTestsPass(files, "test", testFile, 1));
+  test.todo(`bun test --aot, ${where}`, () => expectTestsPass(files, "test --aot", testFile, 1));
 }
 
 // A module of a load without a store imports a module that has run,
 // enters a store, and lays the mock of a module below it anew. The call is made again in the same turn, in a job of the
 // loader, and the new factory runs inside it. The compiled run prints "the second factory undefined".
-const filesOfMockLaidAnewBehindEnterWith = {
+const remockAfterEnterWithFiles = {
   "mocked.mjs": `export const value = "real";
 `,
   "uses-mock.mjs": `import { value } from "./mocked.mjs";
@@ -323,9 +323,9 @@ test("a module lays a mock anew behind enterWith()", async () => {
 });
 `,
 };
-knownWrongAnswerOfCompiledRun(
+knownCompiledRunFailure(
   "where the factory of a mock runs in a call without a store that is made again in the turn in which a module entered a store",
-  filesOfMockLaidAnewBehindEnterWith,
+  remockAfterEnterWithFiles,
   "./enters.test.mjs",
 );
 
@@ -333,7 +333,7 @@ knownWrongAnswerOfCompiledRun(
 // job of the loader. Where that reaction runs inside a file of a required graph (the file drains the jobs), the step of
 // the required graph that is in front of the file reads the store of the call. The compiled run prints
 // "outside held" and "uses-mock with mocked undefined".
-const filesOfCallThatWaitsBehindFactory = {
+const importBlockedOnFactoryFiles = {
   "root.mjs": `import { name as first } from "./first.cjs";
 import outside from "./outside.cjs?left-to-run-time";
 import { name as drains } from "./drains.cjs";
@@ -347,7 +347,7 @@ exports.name = "first";
 module.exports = { label: "outside" };
 `,
   "drains.cjs": `see("drains begins");
-globalThis.letFactoryEnd();
+globalThis.releaseFactory();
 require("bun:jsc").drainMicrotasks();
 see("drains ends");
 exports.name = "drains";
@@ -359,10 +359,10 @@ see("uses-mock with " + mocked);
 export {};
 `,
   "reaction.test.cjs": `const { test, expect, mock } = require("bun:test");
-${storeAndLines}test("a call that is made again waits behind a factory and goes on inside a required graph", async () => {
+${storePrelude}test("a call that is made again waits behind a factory and goes on inside a required graph", async () => {
   const ends = Promise.withResolvers();
   const began = Promise.withResolvers();
-  globalThis.letFactoryEnd = () => ends.resolve();
+  globalThis.releaseFactory = () => ends.resolve();
   const uses = store.run("held", () => import("./uses-mock.mjs"));
   mock.module("./mocked.mjs", async () => {
     began.resolve();
@@ -385,9 +385,9 @@ ${storeAndLines}test("a call that is made again waits behind a factory and goes 
 });
 `,
 };
-knownWrongAnswerOfCompiledRun(
+knownCompiledRunFailure(
   "where a call that is made again waits behind the factory of a mock and goes on inside a file of a required graph",
-  filesOfCallThatWaitsBehindFactory,
+  importBlockedOnFactoryFiles,
   "./reaction.test.cjs",
 );
 
@@ -395,7 +395,7 @@ knownWrongAnswerOfCompiledRun(
 // the call, so the factory of the mock runs inside the call of import() itself, in the context of the caller. Under bun test a
 // job of the load runs the factory, and the load keeps nothing. The compiled run prints
 // "the factory, store S, in the graph", as that of Bun's main does.
-const filesOfCallInContextOfModuleGraphWhoseMocksRunAtOnce = {
+const moduleGraphEagerMockFiles = {
   "mocked.mjs": `export const name = "real";
 `,
   "uses-mock.mjs": `import { name } from "./mocked.mjs";
@@ -425,9 +425,9 @@ test("the factory of a mock below an import() that a required module calls in th
 });
 `,
 };
-knownWrongAnswerOfCompiledRun(
+knownCompiledRunFailure(
   "where the factory of a mock runs inside a call of import() in the context of a module graph",
-  filesOfCallInContextOfModuleGraphWhoseMocksRunAtOnce,
+  moduleGraphEagerMockFiles,
   "./graph.test.cjs",
 );
 

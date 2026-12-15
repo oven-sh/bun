@@ -1251,11 +1251,11 @@ describe.each([[[]], [["--bun", "node"]]])("the entry point throws: bun %j", pre
   ])("and %s ends the run", (_, pending) => {
     const code = `${pending} throw new Error("first");`;
     // `node` stops at the throw of a script.
-    const ofScript = isNode ? ["first"] : ["first", "later"];
+    const scriptTicks = isNode ? ["first"] : ["first", "later"];
     it.concurrent.each([
-      [".js", { "a.js": code }, ["a.js"], ofScript],
-      [".cjs", { "a.cjs": code }, ["a.cjs"], ofScript],
-      ["-e", {}, ["-e", code], ofScript],
+      [".js", { "a.js": code }, ["a.js"], scriptTicks],
+      [".cjs", { "a.cjs": code }, ["a.cjs"], scriptTicks],
+      ["-e", {}, ["-e", code], scriptTicks],
       [".mjs", { "a.mjs": code }, ["a.mjs"], ["first", "later"]],
       ["behind an await", { "a.mjs": `await 0; ${code}` }, ["a.mjs"], ["first", "later"]],
     ])("%s", async (_, files, args, errors) => {

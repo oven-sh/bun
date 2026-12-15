@@ -101,7 +101,7 @@ JSValue constructReportObjectWindows(VM& vm, Zig::GlobalObject* globalObject, Pr
     RETURN_IF_EXCEPTION(scope, {});
     Bun::putDirectNamed(vm, report, "javascriptStack"_s, javascriptStack);
 
-    if (!request.isOfWorker)
+    if (!request.isWorkerReport)
         Bun::putDirectNamed(vm, report, "javascriptHeap"_s, constructReportJavaScriptHeap(vm, globalObject));
 
     // Resource usage

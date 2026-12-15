@@ -127,11 +127,11 @@ std::optional<Vector<uint8_t>> CryptoAlgorithm::extractDerivedBits(std::optional
     return WTF::move(secret);
 }
 
-static thread_local uint32_t errorOfJob;
+static thread_local uint32_t workPoolJobError;
 
-uint32_t CryptoAlgorithm::takeErrorOfJob()
+uint32_t CryptoAlgorithm::takeWorkPoolJobError()
 {
-    return std::exchange(errorOfJob, 0);
+    return std::exchange(workPoolJobError, 0);
 }
 
 template<typename ResultCallbackType, typename OperationType>
@@ -148,9 +148,9 @@ static void dispatchAlgorithmOperation(WorkQueue& workQueue, ScriptExecutionCont
                 result = Exception { result.exception().code() };
             ScriptExecutionContext::postTaskTo(contextIdentifier, [result = WTF::move(result), error, callback = WTF::move(callback), exceptionCallback = WTF::move(exceptionCallback)](auto& context) mutable {
                 if (result.hasException()) {
-                    errorOfJob = error;
+                    workPoolJobError = error;
                     exceptionCallback(result.releaseException().code(), ""_s);
-                    errorOfJob = 0;
+                    workPoolJobError = 0;
                     return;
                 }
                 callback(result.releaseReturnValue());

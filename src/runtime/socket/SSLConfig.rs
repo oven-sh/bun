@@ -54,7 +54,7 @@ fn zero_transcoded(utf8: &mut bun_core::Utf8Bytes<'_>) {
 }
 
 /// The C string would end at a NUL, and what the lists behind it revoke would be accepted.
-pub(crate) fn whole_crl(bytes: &[u8]) -> SensitiveCString {
+pub(crate) fn crl_to_c_string(bytes: &[u8]) -> SensitiveCString {
     let parts: Vec<&[u8]> = bun_core::strings::split(bytes, b"\0").collect();
     SensitiveCString::new(&parts.join(&b'\n'))
 }
@@ -96,7 +96,7 @@ fn read_from_blob(
         node_fs::ret::ReadFileWithOptions::NullTerminated(contents) => contents,
         node_fs::ret::ReadFileWithOptions::Bytes(crl) => {
             let crl = node_fs::StringOrBytes::Bytes(crl);
-            (!crl.slice().is_empty()).then(|| whole_crl(crl.slice()))
+            (!crl.slice().is_empty()).then(|| crl_to_c_string(crl.slice()))
         }
         _ => unreachable!("ReadFileStringType::NullTerminated yields no other string"),
     };
@@ -490,9 +490,9 @@ fn handle_single_file(
     is_crl: bool,
 ) -> Result<SensitiveCString, ReadFromBlobError> {
     match file {
-        SingleFile::String(string) if is_crl => Ok(whole_crl(string.to_utf8().slice())),
+        SingleFile::String(string) if is_crl => Ok(crl_to_c_string(string.to_utf8().slice())),
         SingleFile::Buffer(buffer) if is_crl => {
-            Ok(whole_crl(buffer.as_array_buffer().byte_slice()))
+            Ok(crl_to_c_string(buffer.as_array_buffer().byte_slice()))
         }
         SingleFile::String(string) => Ok(from_string(string)),
         SingleFile::Buffer(jsc_buffer) => {

@@ -93,7 +93,7 @@ struct Sparse {
     /// The epoch that they are from.
     listed_in: Option<u32>,
     /// Set while they are from before the first element, and the array has not been seen with other sizes.
-    first_sizes: Option<Sizes>,
+    initial_sizes: Option<Sizes>,
     /// What it has taken to do without them.
     steps: u64,
 }
@@ -648,7 +648,7 @@ pub(super) fn serialize<'a>(
             && (serializer.listed_transferable_count() != 0
                 || serializer.cloned_by_script.is_some())
         {
-            result = serializer.data_of_transferables();
+            result = serializer.transferables_data();
         }
         let result = result.map(|()| finish(&mut serializer.out.writer));
         serializer.out.writer.finish(&mut scratch.allocation);
@@ -1702,17 +1702,17 @@ impl<'a> Serializer<'_, 'a> {
             None => {
                 writer.tagged_u32(with_indices, length);
                 if length > 16 * 16 {
-                    self.list_if_far_apart(array, length)?;
+                    self.list_indices_if_sparse(array, length)?;
                 }
                 self.descend(Members::Elements(0..length))
             }
         }
     }
 
-    /// Of the array that was recorded last, before JavaScript can run: a later list could lack an element that is deleted and
-    /// put back. This one outlasts the epoch, which data alone can advance at each element. An error does.
+    /// Lists the indices of the last recorded array before JavaScript can run: a later list could miss an element that is
+    /// deleted and put back. The list outlives the epoch, which plain data (an error, for one) can advance at each element.
     #[inline(never)]
-    fn list_if_far_apart(&mut self, array: JsLocal<'a, JSArray>, length: u32) -> Result<()> {
+    fn list_indices_if_sparse(&mut self, array: JsLocal<'a, JSArray>, length: u32) -> Result<()> {
         let sizes = Sizes::of(array);
         if sizes.table <= 16 || length.saturating_sub(sizes.vector) / 16 <= sizes.table {
             return Ok(());
@@ -1722,7 +1722,7 @@ impl<'a> Serializer<'_, 'a> {
             array: self.world.objects.len() as u32 - 1,
             start: names.indices.len() as u32,
             listed_in: Some(self.world.epoch),
-            first_sizes: Some(sizes),
+            initial_sizes: Some(sizes),
             steps: 0,
         });
         names.add_sparse_indices_of(array.upcast(), SparseIndices::All)
@@ -1816,14 +1816,14 @@ impl<'a> Serializer<'_, 'a> {
                 array: number,
                 start: names.indices.len() as u32,
                 listed_in: None,
-                first_sizes: None,
+                initial_sizes: None,
                 steps: 0,
             }),
         };
         if sparse.listed_in != Some(epoch) {
-            sparse.first_sizes.take_if(|it| *it != Sizes::of(array));
+            sparse.initial_sizes.take_if(|it| *it != Sizes::of(array));
         }
-        if sparse.listed_in != Some(epoch) && sparse.first_sizes.is_none() {
+        if sparse.listed_in != Some(epoch) && sparse.initial_sizes.is_none() {
             let next = array.skip_holes(left.start, left.end);
             let count = array.upcast::<OrdinaryElements>().sparse_element_count();
             sparse.steps += u64::from(count.min(next - left.start));
@@ -2277,9 +2277,9 @@ impl<'a> Serializer<'_, 'a> {
         self.transferred.map_or(0, |it| it.transferables.len())
     }
 
-    /// It can hold more that script clones.
+    /// Writes the data of each transferable, which can contain more objects that script clones.
     #[cold]
-    fn data_of_transferables(&mut self) -> Result<()> {
+    fn transferables_data(&mut self) -> Result<()> {
         let (transferred, mut all) = (self.transferred, Vec::new());
         let list = transferred.and_then(|it| it.list);
         // As in Node, a nested port that is gone is noticed after `[kTransfer]()`.
@@ -2287,7 +2287,7 @@ impl<'a> Serializer<'_, 'a> {
         check_again(self.world.heap(), list, given_count)?;
         for object in each_in(list) {
             if transferred.is_some_and(|it| it.transferables.find(object.address()).is_some()) {
-                self.data_of(object.as_value(), true, &mut all)?;
+                self.write_transferable(object.as_value(), true, &mut all)?;
             }
         }
         let first = all.len();
@@ -2295,13 +2295,13 @@ impl<'a> Serializer<'_, 'a> {
             && let Some(object) = cloned.objects.get(all.len() - first)
         {
             let object = JsLocal::new(self.world.heap(), object.get());
-            self.data_of(object, false, &mut all)?;
+            self.write_transferable(object, false, &mut all)?;
         }
         (self.out.attachments).push(Attachment::Transferables(all.into()));
         Ok(())
     }
 
-    fn data_of(
+    fn write_transferable(
         &mut self,
         object: JsLocal<'a>,
         is_listed: bool,

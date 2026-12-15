@@ -117,7 +117,7 @@ Object.defineProperties(NodeEventTarget.prototype, {
 });
 
 /** The methods of NodeEventTarget for an object that stands in for `target`. They see the listeners they added, not those of `target`. */
-function defineMethodsOfStandIn(standIn: EventTarget, target: EventTarget) {
+function defineNodeEventTargetMethods(standIn: EventTarget, target: EventTarget) {
   const { SafeMap } = require("internal/primordials");
   const added: Map<string, Map<Listener, (event: any) => void>> = new SafeMap();
   const dispatchEvent = target.dispatchEvent.bind(target);
@@ -197,7 +197,7 @@ export default {
   CustomEvent,
   EventTarget,
   NodeEventTarget,
-  defineMethodsOfStandIn,
+  defineNodeEventTargetMethods,
   eventNames,
   kCreateEvent,
   kWeakHandler,

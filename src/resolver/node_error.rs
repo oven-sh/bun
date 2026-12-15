@@ -35,7 +35,7 @@ pub struct Importer<'a> {
 pub struct Findings {
     pub(crate) refusal: Option<Box<Refusal>>,
     pub(crate) folder_without_entry_point: Option<DirInfoRef>,
-    pub(crate) import_names_a_package: bool,
+    pub(crate) import_targets_package: bool,
     pub folder_with_unreadable_package_json: Option<&'static [u8]>,
     /// `require()` got the index file of this package.
     pub package_with_invalid_main: Option<&'static PackageJSON>,
@@ -169,7 +169,7 @@ impl Refusal {
         }
     }
 
-    fn is_at_limit_of_resolver(&self) -> bool {
+    fn is_resolver_limit_error(&self) -> bool {
         use Status::{InvalidModuleSpecifier, InvalidPackageConfiguration};
         matches!(
             self.status,
@@ -273,7 +273,7 @@ impl crate::Resolver<'_> {
             return Some(NodeError::new("ERR_INVALID_PACKAGE_CONFIG", message));
         }
         if let Some(refusal) = &self.findings.refusal {
-            return (!refusal.is_at_limit_of_resolver()).then(|| refusal.to_error(importer));
+            return (!refusal.is_resolver_limit_error()).then(|| refusal.to_error(importer));
         }
         let is_package = crate::is_package_path(specifier);
         if let Some(folder) = self.findings.folder_without_entry_point {
@@ -309,7 +309,7 @@ impl crate::Resolver<'_> {
             folder.copy_trailing_sep_from(specifier);
             return Some(NodeError::directory_import(&folder, importer.path));
         }
-        if self.findings.import_names_a_package {
+        if self.findings.import_targets_package {
             return None;
         }
         if specifier.starts_with(b"#") {

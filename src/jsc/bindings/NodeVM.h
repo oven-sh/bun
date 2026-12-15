@@ -40,7 +40,7 @@ void decorateParseErrorStack(JSGlobalObject* globalObject, VM& vm, JSObject* err
 inline NodeVMOptionNames& optionNames(JSC::VM& vm) { return WebCore::clientData(vm)->nodeVMOptionNames(); }
 // The file: URL that code compiled under `filename` has as its origin.
 const WTF::URL& sourceOriginURL(JSC::VM&, const String& filename);
-void setReferrerOfDefaultLoader(JSC::JSGlobalObject*, NodeVMScriptFetcher&, const String& filename);
+void setDefaultLoaderReferrer(JSC::JSGlobalObject*, NodeVMScriptFetcher&, const String& filename);
 // Lowers offset if needed so that offset + 1 + sourceLength fits in an int, JSC's position type.
 OrdinalNumber clampOffsetForSource(OrdinalNumber offset, unsigned sourceLength);
 // JSC adds a provider's start position to derived lines and columns as unsigned numbers, so this clamps at zero.

@@ -923,13 +923,9 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
     /// `bun --watch` is one process, which starts itself again. Only Node's ways to ask for a watch get a second one,
     /// and not where the files to watch are found before there is a program to run.
     #[cold]
-    fn is_watched_from_another_process(
-        ctx: &ContextData,
-        path: &[u8],
-        loader: Option<Loader>,
-    ) -> bool {
+    fn needs_watch_supervisor(ctx: &ContextData, path: &[u8], loader: Option<Loader>) -> bool {
         ctx.debug.hot_reload == cli::command::HotReload::Watch
-            && cli::node_options::needs_watch_mode_of_node()
+            && cli::node_options::needs_node_watch_mode()
             && ctx.runtime_options.eval.script.is_empty()
             && !ctx.runtime_options.check
             && !crate::cli::run_compiled::is_requested(ctx)
@@ -970,7 +966,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
 
         if ctx.debug.watch_flag
             && let BootMain::File { path, loader } = &main
-            && Self::is_watched_from_another_process(ctx, path, *loader)
+            && Self::needs_watch_supervisor(ctx, path, *loader)
         {
             cli::watch_mode::run(ctx, Some(path));
         }
@@ -1134,7 +1130,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
                         b.options.loaders.put(extension, Loader::Js);
                     }
                 }
-                cli::node_options::apply_env_files_of_node(b.env_mut());
+                cli::node_options::apply_node_env_files(b.env_mut());
             });
         }
 
@@ -1354,7 +1350,7 @@ fn start_process_timeout(vm: &VirtualMachine, duration: &[u8]) {
             writes_report: bool,
         );
     }
-    let Some(milliseconds) = cli::node_options::duration_in_milliseconds(duration) else {
+    let Some(milliseconds) = cli::node_options::parse_duration_ms(duration) else {
         return;
     };
     let left = milliseconds.saturating_sub(vm.origin_timer.elapsed().as_millis() as u64);
@@ -1523,7 +1519,7 @@ impl Run<'_> {
             crate::dispatch::fold(preconnect());
         }
 
-        if ctx.runtime_options.drops_inspector_signal {
+        if ctx.runtime_options.is_sigusr1_disabled {
             #[cfg(unix)]
             {
                 unsafe extern "C" {
@@ -1531,10 +1527,10 @@ impl Run<'_> {
                 }
                 Bun__dropInspectorSignal();
             }
-        } else if ctx.runtime_options.inspects_on_signal
+        } else if ctx.runtime_options.starts_inspector_on_signal
             && !crate::cli::run_compiled::runs_compiled_code()
             && bun_core::env_var::is_trusted()
-            && bun_core::env_var::is_trusted_by_node()
+            && bun_core::env_var::node_trusts_environment()
         {
             unsafe extern "C" {
                 safe fn Bun__installInspectorSignalHandler();
@@ -1602,7 +1598,7 @@ impl Run<'_> {
             Some(Ok(promise)) => {
                 if promise.status() == PromiseStatus::Rejected {
                     let result = promise.result(vm.jsc_vm());
-                    let handled = vm.uncaught_exception_of_entry_point(global, result);
+                    let handled = vm.entry_point_uncaught_exception(global, result);
                     promise.set_handled();
                     vm.pending_internal_promise_reported_at
                         .set(vm.hot_reload_counter.get());
@@ -3037,7 +3033,7 @@ impl RunCommand {
             Ordering::Relaxed,
         );
         if let Some(name) = options.text("--run") {
-            return Self::run_task_of_node(ctx, name);
+            return Self::run_node_task(ctx, name);
         }
         if options.flag("--version") {
             Output::println(format_args!(
@@ -3052,7 +3048,7 @@ impl RunCommand {
         }
 
         let first = ctx.positionals.first().map_or(&b""[..], |it| it);
-        let names_file = !first.is_empty() && first != b"-";
+        let has_file_arg = !first.is_empty() && first != b"-";
         if first == b"inspect" {
             Self::exec_inspect(ctx);
             return Ok(());
@@ -3061,7 +3057,7 @@ impl RunCommand {
             cli::node_options::print_help();
             Global::exit(0);
         }
-        if ctx.runtime_options.watches_like_node {
+        if ctx.runtime_options.uses_node_watch_mode {
             cli::watch_mode::run(ctx, None);
         }
         let interactive = options.flag("--interactive");
@@ -3072,19 +3068,19 @@ impl RunCommand {
             }
         }
         if options.flag("--check") {
-            let main = match names_file {
+            let main = match has_file_arg {
                 true => NodeMain::Check,
                 false => NodeMain::CheckStdin,
             };
             Self::exec_node_main(ctx, main);
         }
-        if ctx.runtime_options.node_runner {
+        if ctx.runtime_options.uses_node_runner {
             return Self::exec_node_runner(ctx);
         }
         if let Some(source) = ctx.runtime_options.vfs_load {
             return Self::exec_vfs_load(ctx, source);
         }
-        if !names_file {
+        if !has_file_arg {
             if interactive || Output::is_stdin_tty() {
                 ctx.passthrough.splice(..0, ctx.positionals.drain(..));
                 return Self::exec_node_repl(ctx);
@@ -3125,9 +3121,9 @@ impl RunCommand {
     /// `node --run`: https://github.com/nodejs/node/blob/v26.12.1/src/node_task_runner.cc
     #[cold]
     #[optimize(size)]
-    fn run_task_of_node(ctx: &mut ContextData, name: &[u8]) -> crate::Result<()> {
+    fn run_node_task(ctx: &mut ContextData, name: &[u8]) -> crate::Result<()> {
         use bstr::BStr;
-        use cli::script_or_command::NoScripts;
+        use cli::script_or_command::ScriptsError;
         fn fail(exit_code: u32, message: ::core::fmt::Arguments<'_>) -> ! {
             Output::print_error(message);
             Global::exit(exit_code)
@@ -3141,14 +3137,14 @@ impl RunCommand {
             );
         };
         let shown_path = BStr::new(&path);
-        let scripts = match cli::script_or_command::scripts_of(&path, &contents) {
+        let scripts = match cli::script_or_command::parse_scripts(&path, &contents) {
             Ok(scripts) => scripts,
-            Err(NoScripts::Unparsable) => fail(1, format_args!("Can't parse {shown_path}\n")),
-            Err(NoScripts::RootIsNoObject) => fail(
+            Err(ScriptsError::Unparsable) => fail(1, format_args!("Can't parse {shown_path}\n")),
+            Err(ScriptsError::RootNotObject) => fail(
                 1,
                 format_args!("Root value unexpected not an object for {shown_path}\n\n"),
             ),
-            Err(NoScripts::NoField) => fail(
+            Err(ScriptsError::MissingField) => fail(
                 1,
                 format_args!("Can't find \"scripts\" field in {shown_path}\n"),
             ),
@@ -3171,16 +3167,17 @@ impl RunCommand {
         bun_resolver::fs::FileSystem::init(None)?;
         let env: &'static mut DotEnv::Loader = Box::leak(Box::new(DotEnv::Loader::init()));
         env.load_process();
-        cli::node_options::apply_env_files_of_node(env);
+        cli::node_options::apply_node_env_files(env);
         env.map.put(b"NODE_RUN_SCRIPT_NAME", name);
         env.map.put(b"NODE_RUN_PACKAGE_JSON_PATH", &path);
         let mut shell_path = Vec::new();
-        let with_missing = Self::path_for_run(env, b"", Some(&mut shell_path), &cwd, false)?;
+        let path_with_missing_dirs =
+            Self::path_for_run(env, b"", Some(&mut shell_path), &cwd, false)?;
         let bins: Vec<_> = paths::ancestors(&cwd)
             .map(|dir| paths::Path::from_parts(&[dir, b"node_modules/.bin"]))
             .collect();
         let bins_len: usize = bins.iter().map(|bin| bin.len() + 1).sum();
-        let mut search_path = with_missing;
+        let mut search_path = path_with_missing_dirs;
         search_path.truncate(search_path.len() - shell_path.len() - bins_len);
         for bin in &bins {
             if bun_sys::directory_exists_at(Fd::cwd(), bin).unwrap_or(false) {

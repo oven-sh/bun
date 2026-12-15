@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 bfe7fafbaf4dd778e21695010cde1f8999d477d5698d0fd34f990bcbb59d1112.
+// Written against that file with the SHA-256 4d4427510958c8ac2f161ffc6eea7d913064ba51d8abdc3ace63de6ec47020d5.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -46,7 +46,7 @@ const {
   isStoppedModuleGraphRunning,
   kEmptyObject,
   builtinChannel,
-  optionOf,
+  readOption,
 } = require("internal/shared");
 const timers = require("internal/timers");
 const kTimeout: typeof timers.kTimeout = timers.kTimeout;
@@ -620,7 +620,7 @@ function appendTlsKeylog(path: string, line: Uint8Array) {
     const value = Number.parseInt(flag, 10);
     if (value >= 1 && value <= 2 ** 31 - 1) setDefaultAutoSelectFamilyAttemptTimeout(value);
   };
-  const execArgv: string[] = require("internal/options").getOptionWords();
+  const execArgv: string[] = require("internal/options").getOptionArgs();
   for (let i = 0; i < execArgv.length; i++) {
     const arg = execArgv[i];
     const name: string = require("internal/options").optionName(arg);
@@ -899,7 +899,7 @@ function onUpgradedReadError(self: $Node.Socket, err: NativeSocketError) {
 }
 // Node wraps any stream in a JSStreamSocket, so a Duplex from another implementation (readable-stream) works too.
 function isWrappableStream(stream) {
-  return stream instanceof Duplex || netSymbols.partsOfTLS!.hasStreamMethods(stream);
+  return stream instanceof Duplex || netSymbols.tlsHelpers!.hasStreamMethods(stream);
 }
 // Like Node's `connecting || !_handle`, except that an http 'connect' or 'upgrade' socket is connected without a handle.
 function isNotConnected(socket) {
@@ -1083,7 +1083,7 @@ function writeAfterFIN(
 function startPsk(self: $Node.Socket, socket: SocketHandle) {
   const identityHint = self[kPsk]?.identityHint;
   if (identityHint === undefined) return true;
-  if (netSymbols.partsOfTLS!.isValidPskIdentityHint(identityHint) && usePsk(socket, identityHint)) return true;
+  if (netSymbols.tlsHelpers!.isValidPskIdentityHint(identityHint) && usePsk(socket, identityHint)) return true;
   const tlsHandle = socket as $Node.SocketHandle<$Node.TLSSocket>;
   SocketHandlers.error.$call(tlsHandle, tlsHandle, $ERR_TLS_PSK_SET_IDENTITY_HINT_FAILED());
   // destroy() closes `_handle` once the error is emitted. An fd upgrade assigns that after `open`.
@@ -1103,8 +1103,8 @@ function startTLSCallbacks(self: $Node.Socket, handle: SocketHandle) {
       ocsp = server.listenerCount("OCSPRequest") > 0;
     }
   }
-  if (self[kEnableTrace]) netSymbols.partsOfTLS!.callbacks().enableTrace(handle);
-  if (sessions || ocsp) netSymbols.partsOfTLS!.callbacks().enable(handle, sessions, ocsp);
+  if (self[kEnableTrace]) netSymbols.tlsHelpers!.callbacks().enableTrace(handle);
+  if (sessions || ocsp) netSymbols.tlsHelpers!.callbacks().enable(handle, sessions, ocsp);
 }
 // An end() from inside the handshake waits for the handshake, like one behind a write.
 function leaveHandshakeCallback(self: $Node.Socket, hadWrite: boolean | undefined) {
@@ -1129,7 +1129,7 @@ function onClientHandshake(
       // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L480-L488
       self._hadError = true;
       self._closeAfterHandlingError = true;
-      self.destroy(netSymbols.partsOfTLS!.tlsHandshakeError(verifyError));
+      self.destroy(netSymbols.tlsHelpers!.tlsHandshakeError(verifyError));
       return;
     }
     // Only a chain that this client refuses goes on: it gets its X509 error below.
@@ -1254,7 +1254,7 @@ function onConnectEnd(this: $Node.Socket) {
 // The native layer hands a fatal TLS error on an established session to `error`, then closes. A failed write has a syscall.
 function establishedTLSError(self: $Node.Socket, error: SystemError | undefined) {
   if (self._secureEstablished && error?.code === "EPROTO" && error.syscall === undefined) {
-    return netSymbols.partsOfTLS!.tlsHandshakeError(error);
+    return netSymbols.tlsHelpers!.tlsHandshakeError(error);
   }
 }
 
@@ -1480,7 +1480,7 @@ const SocketHandlers = {
   session(socket: $Node.SocketHandle<$Node.TLSSocket>, session) {
     const self = socket.data;
     if (isOfEarlierConnection(self, socket) || self.isServer) return;
-    session = netSymbols.partsOfTLS!.wrapSessionState(session, self._tlsOptions);
+    session = netSymbols.tlsHelpers!.wrapSessionState(session, self._tlsOptions);
     if (self._secureEstablished) {
       self.emit("session", session);
     } else {
@@ -1501,7 +1501,7 @@ const SocketHandlers = {
     const hadWrite = self[kPreHandshakeWrite];
     self[kPreHandshakeWrite] = true;
     try {
-      return netSymbols.partsOfTLS!.callbacks().dispatch(self, socket, kind, a, b);
+      return netSymbols.tlsHelpers!.callbacks().dispatch(self, socket, kind, a, b);
     } finally {
       leaveHandshakeCallback(self, hadWrite);
     }
@@ -1552,7 +1552,7 @@ const SocketHandlers = {
     const hadWrite = self[kPreHandshakeWrite];
     self[kPreHandshakeWrite] = true;
     try {
-      const answer = netSymbols.partsOfTLS!.askPskCallback(self, psk.callback, peerName);
+      const answer = netSymbols.tlsHelpers!.askPskCallback(self, psk.callback, peerName);
       // The close of a transport comes later. A client's can be that of an earlier connection.
       return self.destroyed || (self.isServer && self[kupgraded]?.destroyed) ? undefined : answer;
     } finally {
@@ -1614,7 +1614,7 @@ const SocketHandlers = {
     // (and node:cluster RoundRobinHandle) can intercept accepted sockets the
     // same way Node.js exposes TCP/Pipe wrap onconnection.
     const listener = (self as any as $Node.NetServer)._handle || socket.listener;
-    if (listener && typeof optionOf(listener, "onconnection") === "function") {
+    if (listener && typeof readOption(listener, "onconnection") === "function") {
       const { hooks } = asyncWrap;
       if (hooks === undefined) listener.onconnection!(0, socket);
       else
@@ -1629,7 +1629,7 @@ const SocketHandlers = {
     socket[owner_symbol] = self;
     // Ahead of `oncomplete`: a 'connect' listener that writes sends the ClientHello, which has to offer the session.
     let session = self[bunTLSConnectOptions]?.session;
-    if (session) session = netSymbols.partsOfTLS!.getSessionForReuse(session, self._tlsOptions);
+    if (session) session = netSymbols.tlsHelpers!.getSessionForReuse(session, self._tlsOptions);
     // On the native socket: an fd upgrade assigns `_handle` after `open`.
     if (session) socket.setSession(session);
     if (!startPsk(self, socket)) return;
@@ -1685,7 +1685,7 @@ const SocketHandlers = {
       self[khandshakeTimer] = undefined;
     }
     if (success && self._newSessionPending) {
-      netSymbols.partsOfTLS!.callbacks().emitNewSession(self);
+      netSymbols.tlsHelpers!.callbacks().emitNewSession(self);
       if (self.destroyed || self[kupgraded]?.destroyed) return void self.destroy();
     }
     // On the server side the second argument is the raw handshake result
@@ -1721,7 +1721,7 @@ const SocketHandlers = {
         err = self[kALPNError];
         self[kALPNError] = undefined;
       } else {
-        err = netSymbols.partsOfTLS!.tlsHandshakeError(verifyError);
+        err = netSymbols.tlsHelpers!.tlsHandshakeError(verifyError);
       }
       self.servername = socket.getServername();
       self._hadError = true;
@@ -2001,11 +2001,11 @@ function onconnection(this: ListenerHandle, err: number, clientHandle: $Node.Soc
       self.listenerCount("connection", self[kOwnListener]) === 0 ||
       self.emit !== emit ||
       serverSocketChannel.hasSubscribers)
-      ? transportOf(self, _socket as $Node.TLSSocket)
+      ? createTransportSocket(self, _socket as $Node.TLSSocket)
       : _socket;
 
   // Node reports a throwing 'connection' listener as uncaughtException and keeps the socket.
-  const isSeen = connection !== _socket && (self.listenerCount("connection") > 0 || self.emit !== emit);
+  const isObservedByUser = connection !== _socket && (self.listenerCount("connection") > 0 || self.emit !== emit);
   try {
     options[kOnAccepted]?.(self, _socket);
     self.emit("connection", connection);
@@ -2013,7 +2013,7 @@ function onconnection(this: ListenerHandle, err: number, clientHandle: $Node.Soc
     reportUncaughtException(e);
   }
   // If no code of the program's has seen the socket, none has turned it away.
-  if (isSeen && connection[kAcceptedTLS] === self) withholdHandshake(self, connection, _socket);
+  if (isObservedByUser && connection[kAcceptedTLS] === self) withholdHandshake(self, connection, _socket);
   if (serverSocketChannel.hasSubscribers) serverSocketChannel.publish({ socket: connection });
   startPsk(_socket, clientHandle);
 }
@@ -2023,11 +2023,11 @@ function withholdHandshake(server: $Node.NetServer, transport: $Node.Socket, tls
   const tlsHandle = tlsSocket._handle;
   if (!tlsHandle) return;
   const accepted: any = transport._handle;
-  if (accepted?.hasWaitingWrite) {
+  if (accepted?.hasPendingWrite) {
     // That write goes out through the TLS handle, which takes a byte from the peer for a handshake and closes.
     tlsHandle.pause();
     transport[kResumeHandshake] = noop;
-    accepted.withholdLater = () => {
+    accepted.afterPendingWrite = () => {
       tlsSocket._handle?.resume();
       withholdHandshake(server, transport, tlsSocket);
     };
@@ -2038,7 +2038,7 @@ function withholdHandshake(server: $Node.NetServer, transport: $Node.Socket, tls
   if (!handle) {
     // A Windows named pipe, listen({ tls }), or behind end(), where the handshake can only fail and so closes the socket.
     tlsHandle.pause();
-    const resume = () => void ((transport._handle as any)?.hasWaitingWrite || tlsSocket._handle?.resume());
+    const resume = () => void ((transport._handle as any)?.hasPendingWrite || tlsSocket._handle?.resume());
     transport.once("finish", (transport[kResumeHandshake] = resume));
     return;
   }
@@ -2050,7 +2050,7 @@ function withholdHandshake(server: $Node.NetServer, transport: $Node.Socket, tls
   tlsSocket[kerrorEmitted] = true;
   tlsSocket.destroy();
 
-  require("internal/net/stream_base_socket").leaveStreamBase(transport);
+  require("internal/net/stream_base_socket").removeStreamBaseMethods(transport);
   handle[kServerSocket] = tlsHandle[kServerSocket];
   transport[kAttach](handle);
   transport[kAcceptedTLS] = null;
@@ -2060,8 +2060,8 @@ function withholdHandshake(server: $Node.NetServer, transport: $Node.Socket, tls
 }
 
 // The net.Socket under a TLSSocket that native code accepted as one.
-function transportOf(server: $Node.NetServer, tlsSocket: $Node.TLSSocket) {
-  const handle: any = new (netSymbols.partsOfTLS!.acceptedTransport().TCP)(tlsSocket);
+function createTransportSocket(server: $Node.NetServer, tlsSocket: $Node.TLSSocket) {
+  const handle: any = new (netSymbols.tlsHelpers!.acceptedTransport().TCP)(tlsSocket);
   handle[kAdoptedTLSRaw] = tlsSocket;
   const transport: any = new Socket({
     handle,
@@ -2203,7 +2203,7 @@ function kConnectDispatch(self: $Node.Socket, req: ConnectReq, opts: NativeConne
   handle[kConnectReq] = req;
   opts.data = self;
   opts.socket = self[khandlers];
-  asyncWrap.hooks?.connectSocket(handle, req, opts);
+  asyncWrap.hooks?.trackSocketConnect(handle, req, opts);
   const bound = self[kBound];
   const boundFd = bound === undefined ? -1 : bound.fd;
   if (boundFd !== -1) $putByIdDirectPrivate(opts as any, "boundFd", boundFd);
@@ -2295,18 +2295,18 @@ class BoundSocket {
     this.#handle = handle;
   }
 
-  #unadopted() {
+  #getUnadoptedHandle() {
     if (this.#handle === null) throw $ERR_SOCKET_HANDLE_ADOPTED();
     return this.#handle;
   }
 
   address() {
-    this.#unadopted();
+    this.#getUnadoptedHandle();
     return this.#path ?? this.#address;
   }
 
   fd() {
-    const { fd } = this.#unadopted();
+    const { fd } = this.#getUnadoptedHandle();
     return process.platform === "win32" ? -1 : fd;
   }
 
@@ -2319,7 +2319,7 @@ class BoundSocket {
   }
 
   [kBoundSocketConsume]() {
-    const handle = this.#unadopted();
+    const handle = this.#getUnadoptedHandle();
     this.#handle = null;
     return handle;
   }
@@ -2356,7 +2356,7 @@ function isStreamBase(handle: any) {
   return typeof handle?.readStart === "function";
 }
 
-function closeBound(owner: $Node.Socket | $Node.NetServer): void {
+function closeBoundHandle(owner: $Node.Socket | $Node.NetServer): void {
   const bound = owner[kBound];
   if (bound === undefined) return;
   owner[kBound] = undefined;
@@ -2641,9 +2641,9 @@ function Socket(this: $Node.Socket, options?: $Node.SocketOptions | number): voi
     }
     if (!stats?.isSocket()) return;
     const { BoundHandle, isUnconnected } = require("internal/net/bound_handle");
-    const mayDial =
+    const canConnect =
       IS_COMPILED_AHEAD_OF_TIME || !hasPermissionModel || require("internal/process/permission").has("net");
-    if (mayDial && isUnconnected(fd)) (this[kBound] = new BoundHandle()).fd = fd;
+    if (canConnect && isUnconnected(fd)) (this[kBound] = new BoundHandle()).fd = fd;
     else Socket.prototype.connect.$call(this, { fd });
   }
 }
@@ -2935,7 +2935,7 @@ Socket.prototype._destroy = function _destroy(
 
   // What closes with this socket clears its own.
   clearTimeout(this[kTimeout]!);
-  closeBound(this);
+  closeBoundHandle(this);
   const released = unadoptedTransport(this);
   if (released !== undefined && !this.resetAndClosing && this[kSessionAccepted] === true) releaseTransport(released);
 
@@ -3010,7 +3010,7 @@ Socket.prototype._final = function _final(this: $Node.Socket, callback: WriteCal
   if (!socket && !this[kupgraded]) return callback();
 
   // emit FIN allowHalfOpen only allow the readable side to close first
-  process.nextTick(endNT, this, socket, asyncWrap.hooks?.shutdownSocket(this, callback) ?? callback);
+  process.nextTick(endNT, this, socket, asyncWrap.hooks?.wrapSocketShutdown(this, callback) ?? callback);
 };
 
 Object.defineProperty(Socket.prototype, "localAddress", {
@@ -3514,7 +3514,7 @@ Socket.prototype._write = function _write(
   if (this.secureConnecting) this[kPreHandshakeWrite] = true;
   const status = socket.$write(chunk, encoding);
   if (status === false) {
-    callback = asyncWrap.hooks?.writeSocket(this, callback) ?? callback;
+    callback = asyncWrap.hooks?.wrapSocketWrite(this, callback) ?? callback;
     this[kWriteReq] = { writeHandle: socket, writeCallback: callback, writeFrame: AsyncContextFrame.current() };
     // Like in Node, a write that waits for the handshake puts the timeout off once.
     if (this.secureConnecting) this[kLastBytesSent] = -1;
@@ -3530,7 +3530,7 @@ Socket.prototype._write = function _write(
     else callback(err);
   } else if (this.encrypted && !this[kSharesWrites]) {
     // What is written until the callback leaves as one record. https://github.com/nodejs/node/blob/v26.12.1/src/crypto/crypto_tls.cc#L776-L785
-    setNativeImmediate(asyncWrap.hooks?.writeSocket(this, callback) ?? callback);
+    setNativeImmediate(asyncWrap.hooks?.wrapSocketWrite(this, callback) ?? callback);
   } else {
     // Done in the same call, so a tight write() loop stops at the kernel's backpressure, not at highWaterMark (test-net-throttle.js).
     callback();
@@ -3634,7 +3634,7 @@ function lookupAndConnect(self: $Node.Socket, options: ConnectOptions) {
   $debug("connect: find host", host, addressType);
   $debug("connect: dns options", dnsopts);
   let lookup = optionsLookup || (require("node:dns").lookup as LookupFunction);
-  lookup = asyncWrap.hooks?.triggeredBy(self, lookup) ?? lookup;
+  lookup = asyncWrap.hooks?.bindTriggerResource(self, lookup) ?? lookup;
 
   if (dnsopts.family !== 4 && dnsopts.family !== 6 && !localAddress && autoSelectFamily) {
     $debug("connect: autodetecting", host, port);
@@ -4296,7 +4296,7 @@ Server.prototype.close = function close(this: $Node.NetServer, callback?: (err?:
     }
     asyncWrap.hooks?.destroyResource(this._handle);
     this._handle = null;
-    closeBound(this);
+    closeBoundHandle(this);
   }
 
   const workers = this._workers;
@@ -4433,9 +4433,9 @@ function listenWithOptions(server: $Node.NetServer, options, backlog, onListen) 
   addServerAbortSignalOption(server, options);
 
   let bound;
-  const handle = optionOf(options, "_handle") || optionOf(options, "handle") || options;
+  const handle = readOption(options, "_handle") || readOption(options, "handle") || options;
   if (handle instanceof BoundSocket) bound = handle[kBoundSocketConsume]();
-  else if (handle.fd >= 0) bound = require("internal/net/bound_handle").toListenOn(handle);
+  else if (handle.fd >= 0) bound = require("internal/net/bound_handle").toListenHandle(handle);
   if (bound !== undefined) options = { __proto__: null, fd: bound.fd, exclusive: true };
   if (process.platform === "win32" && (bound ?? handle).fd === -1) {
     const pipeName = require("internal/net/bound_handle").releasePipeName(bound ?? handle);
@@ -4607,7 +4607,7 @@ function announceListening(server: $Node.NetServer) {
   // A tick, not a timer, so a close() from 'listening' runs before the loop accepts anything (as in Node).
   const { hooks } = asyncWrap;
   if (hooks === undefined) process.nextTick(emitListeningNextTick, server);
-  else hooks.triggeredBy(server, process.nextTick)(emitListeningNextTick, server);
+  else hooks.bindTriggerResource(server, process.nextTick)(emitListeningNextTick, server);
 }
 
 Server.prototype[kRealListen] = function (

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/events.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 aef3fae06e44cbeabd2c7610b570b9fafd8648901d11a45ce38e882f882c8b1c.
+// Written against that file with the SHA-256 ff6a6f8defb335e85339484044ca966d177efba4fa7add2cbd4a0ecad07b09ee.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Reimplementation of https://nodejs.org/api/events.html
@@ -1194,8 +1194,8 @@ const getEventListenersForEventTarget: (target: unknown, type: unknown) => $Node
   "getEventListeners",
 );
 
-const getMaxListenersOfEventTarget = $bindgen("EventTarget.bind.ts", "getMaxListeners");
-const setMaxListenersOfEventTarget = $bindgen("EventTarget.bind.ts", "setMaxListeners");
+const getEventTargetMaxListeners = $bindgen("EventTarget.bind.ts", "getMaxListeners");
+const setEventTargetMaxListeners = $bindgen("EventTarget.bind.ts", "setMaxListeners");
 
 function getEventListeners(emitter: EmitterOrTarget, type: $Node.EventName) {
   if ($isCallable(emitter?.listeners)) {
@@ -1210,12 +1210,12 @@ function setMaxListeners(n = defaultMaxListeners, ...eventTargets: EmitterOrTarg
   validateNumber(n, "setMaxListeners", 0);
   if (eventTargets.length === 0) {
     defaultMaxListeners = n;
-    setMaxListenersOfEventTarget(undefined, n);
+    setEventTargetMaxListeners(undefined, n);
   } else {
     for (let i = 0; i < eventTargets.length; i++) {
       const target = eventTargets[i];
       if (types.isEventTarget(target)) {
-        setMaxListenersOfEventTarget(target, n);
+        setEventTargetMaxListeners(target, n);
       } else if (typeof target.setMaxListeners === "function") {
         target.setMaxListeners(n);
       } else {
@@ -1297,7 +1297,7 @@ function getMaxListeners(emitterOrTarget: EmitterOrTarget) {
   if (typeof emitterOrTarget?.getMaxListeners === "function") {
     return _getMaxListeners(emitterOrTarget);
   } else if (types.isEventTarget(emitterOrTarget)) {
-    return getMaxListenersOfEventTarget(emitterOrTarget);
+    return getEventTargetMaxListeners(emitterOrTarget);
   }
   throw $ERR_INVALID_ARG_TYPE("emitter", ["EventEmitter", "EventTarget"], emitterOrTarget);
 }
@@ -1339,7 +1339,7 @@ function lazyLoadAsyncResource() {
   }
 }
 
-function noAsyncResource() {
+function missingAsyncResourceError() {
   return new TypeError("Cannot read private member #asyncResource from an object whose class did not declare it");
 }
 
@@ -1370,22 +1370,22 @@ class EventEmitterAsyncResource extends (EventEmitter as $Node.EventEmitterConst
   }
 
   get asyncId() {
-    if (!(#asyncResource in this)) throw noAsyncResource();
+    if (!(#asyncResource in this)) throw missingAsyncResourceError();
     return this.#asyncResource.asyncId();
   }
 
   get triggerAsyncId() {
-    if (!(#asyncResource in this)) throw noAsyncResource();
+    if (!(#asyncResource in this)) throw missingAsyncResourceError();
     return this.#asyncResource.triggerAsyncId();
   }
 
   get asyncResource() {
-    if (!(#asyncResource in this)) throw noAsyncResource();
+    if (!(#asyncResource in this)) throw missingAsyncResourceError();
     return this.#asyncResource;
   }
 
   emit(event: $Node.EventName, ...args: unknown[]): boolean {
-    if (!(#asyncResource in this)) throw noAsyncResource();
+    if (!(#asyncResource in this)) throw missingAsyncResourceError();
     const asyncResource = this.#asyncResource;
     // The base EventEmitter picks its emit variant by stamping an own property;
     // that own property is deleted in the constructor above, so pick per-call
@@ -1405,7 +1405,7 @@ class EventEmitterAsyncResource extends (EventEmitter as $Node.EventEmitterConst
   }
 
   emitDestroy() {
-    if (!(#asyncResource in this)) throw noAsyncResource();
+    if (!(#asyncResource in this)) throw missingAsyncResourceError();
     this.#asyncResource.emitDestroy();
   }
 }
@@ -1432,7 +1432,7 @@ Object.defineProperties(EventEmitter, {
     set: (arg: number) => {
       validateNumber(arg, "defaultMaxListeners", 0);
       defaultMaxListeners = arg;
-      setMaxListenersOfEventTarget(undefined, arg);
+      setEventTargetMaxListeners(undefined, arg);
     },
   },
   kMaxEventTargetListeners: {

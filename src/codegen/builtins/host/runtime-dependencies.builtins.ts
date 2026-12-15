@@ -400,7 +400,7 @@ const calledFunctionsByPath: Readonly<Record<b.BuiltinPath, readonly b.CalledFun
   "node:module._initPaths": [heldAs(b.functionIn("builtins/NodeModuleObject", "_initPaths"), "node:module._initPaths")],
   "node:module._cache": requireCacheFunctions,
   "node:module._extensions": functionsOfDefaultLoaders,
-  "native:NewCppFunction:BunProcess.cpp:jsFunctionGetEnvUnlessOfProcess": [
+  "native:NewCppFunction:BunProcess.cpp:jsFunctionGetEnvOverride": [
     {
       ...b.functionUsed(
         processInternal("getEnvAsString"),
@@ -688,7 +688,7 @@ const nativeCalls = [
       },
       {
         file: inBindings("NodeRequireModule.cpp"),
-        caller: "willImportWithDefaultLoaderOfVM",
+        caller: "prepareVMDefaultLoaderImport",
         onBehalfOf: ["native:Cpp:NodeVM.cpp:Bun::createNodeVMBinding"],
       },
       { file: inBindings("ProcessBindingUV.cpp"), caller: "jsErrname", onBehalfOf: ["process.binding"] },
@@ -709,7 +709,7 @@ const nativeCalls = [
       },
       {
         file: "src/jsc/webcore/EventTarget.rs",
-        caller: "warn_of_too_many_listeners",
+        caller: "emit_max_listeners_warning",
         onBehalfOf: [
           "EventTarget.prototype.addEventListener",
           "native:Bindgen:EventTarget.bind.ts:addNodeStyleListener",

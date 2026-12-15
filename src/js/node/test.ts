@@ -289,8 +289,8 @@ class TestNode {
   // validated for Node-compat error codes but subtests always run serially.
   subtestChain: Promise<unknown> = Promise.resolve();
   failedSubtests = 0;
-  // A subtest failed that is neither todo nor skipped. What this test says of itself does not excuse that.
-  hasUnexcusedFailure = false;
+  // A subtest that is neither todo nor skipped failed. This counts even if this test is itself todo or skipped.
+  hasNonTodoFailure = false;
   firstSubtestError: unknown = undefined;
   // First failure from a before hook created while this test was running.
   hookFailure: unknown = undefined;
@@ -710,7 +710,7 @@ function parseExpectFailure(expectFailure: unknown): ExpectFailure {
 // outcome, and passing is itself a failure (test.js:1120-1184).
 function applyExpectFailure(node: TestNode, failure: unknown): unknown {
   const expectation = node.expectFailure;
-  if (!expectation || node.hasUnexcusedFailure) return failure;
+  if (!expectation || node.hasNonTodoFailure) return failure;
 
   if (failure !== undefined) {
     const validation = expectation.match;
@@ -1005,7 +1005,7 @@ function invokeTestFn(fn: Function, arg: unknown) {
 function createStopController(node: TestNode) {
   let { timeout } = node;
   let remaining = timeout ?? Infinity;
-  let limitingSuite: TestNode | undefined;
+  let timeoutSuite: TestNode | undefined;
   const signals: AbortSignal[] = [];
   const now = realNow();
   for (let owner: TestNode | undefined = node; owner !== undefined; owner = owner.parent) {
@@ -1016,7 +1016,7 @@ function createStopController(node: TestNode) {
     if (left <= remaining) {
       remaining = left;
       timeout = owner.timeout;
-      limitingSuite = owner;
+      timeoutSuite = owner;
     }
   }
   if (remaining === Infinity && signals.length === 0) {
@@ -1028,7 +1028,7 @@ function createStopController(node: TestNode) {
   const timedOut = () => makeTestFailure(`test timed out after ${timeout}ms`);
   const onTimeout = () => {
     // Whatever the clock says, which the timer can be ahead of.
-    if (limitingSuite !== undefined) limitingSuite.startedAt = -Infinity;
+    if (timeoutSuite !== undefined) timeoutSuite.startedAt = -Infinity;
     reject(timedOut());
   };
   // Not unref'd: dispose() always clears it, and on Windows an unref'd timer
@@ -1314,10 +1314,10 @@ function scheduleSubtest(parent: TestNode, child: TestNode, fn: TestFn, ownTodo:
     // Check the child's own todo (options.todo, test.todo(...) or t.todo()),
     // not the inherited todoFlag: a subtest that threw must still fail a
     // {todo:true} parent so bun:test under --todo reports Todo (failure rolls up).
-    const isExcused = child.skipped || ownTodo || (child.todoFlag && !todoBefore);
-    const { hasUnexcusedFailure } = child;
-    if (failure !== undefined && (!isExcused || hasUnexcusedFailure)) {
-      parent.hasUnexcusedFailure ||= hasUnexcusedFailure || !child.todoFlag;
+    const isSkippedOrTodo = child.skipped || ownTodo || (child.todoFlag && !todoBefore);
+    const { hasNonTodoFailure } = child;
+    if (failure !== undefined && (!isSkippedOrTodo || hasNonTodoFailure)) {
+      parent.hasNonTodoFailure ||= hasNonTodoFailure || !child.todoFlag;
       parent.failedSubtests++;
       parent.firstSubtestError ??= failure;
     }
@@ -1381,7 +1381,7 @@ function scheduleSuiteSubtest(parent: TestNode, suite: TestNode, build: unknown,
     suite.passed = suite.failedSubtests === 0;
     // A todo suite's failures do not fail the owning test (Node).
     if (suite.failedSubtests > 0 && !ownTodo) {
-      parent.hasUnexcusedFailure ||= !suite.todoFlag;
+      parent.hasNonTodoFailure ||= !suite.todoFlag;
       parent.failedSubtests++;
       parent.firstSubtestError ??= suite.firstSubtestError;
     }
@@ -1440,7 +1440,7 @@ function createTopLevelTestRunner(declared: TestNode, fn: TestFn, declaredTodo =
         // A runtime t.skip()/t.todo() overrides bun:test's pass/fail accounting
         // (Node counts these as skip/todo even when the body threw); a declared
         // todo body's failure must reach bun:test's own todo accounting instead.
-        if (node.hasUnexcusedFailure) {
+        if (node.hasNonTodoFailure) {
           done(failure);
           return;
         } else if (node.skipped) {
@@ -1460,7 +1460,7 @@ function createTopLevelTestRunner(declared: TestNode, fn: TestFn, declaredTodo =
 
 // t.test() escaped its parent. Node fails the late subtest and resolves the promise. Here it has no result of its own
 // in the report, so it runs outside of the tree and a failure is an uncaught error.
-async function addLate(add: typeof addTest, arg0: unknown, arg1: unknown, arg2: unknown, mode?: Mode) {
+async function addLateSubtest(add: typeof addTest, arg0: unknown, arg1: unknown, arg2: unknown, mode?: Mode) {
   const owner = new TestNode(kRootName, undefined, kDefaultOptions, false, true);
   const failure = await executeTestNode(owner, () => add(arg0, arg1, arg2, owner, mode));
   if (failure !== undefined) reportUncaughtException(owner.firstSubtestError ?? failure);
@@ -1481,7 +1481,7 @@ function addTest(
   const runningNode = executionParent ?? currentNode();
   if (runningNode !== undefined) {
     if (runningNode.finished) {
-      return addLate(addTest, arg0, arg1, arg2, mode);
+      return addLateSubtest(addTest, arg0, arg1, arg2, mode);
     }
     if (runningNode.isRunning()) {
       // Subtest of a running test (or of an inline suite created inside one).
@@ -1556,7 +1556,7 @@ function addSuite(
 
   const runningNode = executionParent ?? currentNode();
   if (runningNode !== undefined && runningNode.finished) {
-    return addLate(addSuite, arg0, arg1, arg2, mode);
+    return addLateSubtest(addSuite, arg0, arg1, arg2, mode);
   }
   if (runningNode !== undefined && runningNode.isRunning()) {
     const suite = new TestNode(name, runningNode, options, true, true);
@@ -1738,7 +1738,7 @@ function afterEach(arg0: unknown, arg1: unknown) {
 
 const isBunTest: () => boolean = $bindgen("jest.bind.ts", "isBunTest");
 
-function lazy(target: object, name: string, load: () => unknown) {
+function defineLazyProperty(target: object, name: string, load: () => unknown) {
   let value: unknown;
   Object.defineProperty(target, name, {
     __proto__: null,
@@ -1772,12 +1772,12 @@ Object.assign(exported, {
   test: exported,
 });
 
-lazy(exported, "mock", inBunTest ? createFileMockTracker : createMockTracker);
-lazy(exported, "snapshot", () => {
+defineLazyProperty(exported, "mock", inBunTest ? createFileMockTracker : createMockTracker);
+defineLazyProperty(exported, "snapshot", () => {
   const { setDefaultSnapshotSerializers, setResolveSnapshotPath } = require("internal/test_runner/snapshot");
   return { __proto__: null, setDefaultSnapshotSerializers, setResolveSnapshotPath };
 });
-lazy(exported, "assert", () => ({
+defineLazyProperty(exported, "assert", () => ({
   __proto__: null,
   register: inBunTest ? registerCustomAssertion : require("internal/test_runner/assert").register,
 }));

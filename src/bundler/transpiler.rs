@@ -622,7 +622,7 @@ impl<'a> Transpiler<'a> {
                     dot_env::DotEnvFileSuffix::Development
                 };
                 let replaces_default_env =
-                    !env_files.is_empty() && !self.options.env.files_add_to_defaults;
+                    !env_files.is_empty() && !self.options.env.files_extend_defaults;
                 env.load(
                     &dir,
                     &env_files,

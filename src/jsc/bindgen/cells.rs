@@ -326,7 +326,7 @@ impl<'a> JsHeap<'a> {
         &self,
         ephemeron: JsLocal<'a, JSObject>,
     ) -> Option<JsLocal<'a, JSObject>> {
-        JSC__JSWeakMap__valueOfEphemeron(ephemeron).get()
+        JSC__JSWeakMap__ephemeronValue(ephemeron).get()
     }
 }
 
@@ -400,7 +400,7 @@ unsafe extern "C" {
         owner: JsLocal<'a, JSObject>,
         value: JsLocal<'a, JSObject>,
     ) -> JsLocal<'a, JSObject>;
-    safe fn JSC__JSWeakMap__valueOfEphemeron<'a>(
+    safe fn JSC__JSWeakMap__ephemeronValue<'a>(
         ephemeron: JsLocal<'a, JSObject>,
     ) -> OrEmpty<JsLocal<'a, JSObject>>;
     safe fn JSC__JSCellButterfly__tryCreate(heap: &JsHeap<'_>, count: u32) -> JSValue;

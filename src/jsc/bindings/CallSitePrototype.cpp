@@ -120,12 +120,12 @@ JSC_DEFINE_HOST_FUNCTION(callSiteProtoFuncGetFunctionName, (JSGlobalObject * glo
 {
     ENTER_PROTO_FUNC();
     JSValue name = callSite->functionName();
-    if (callSite->isNamedLikeV8() && name.isString() && !asString(name)->length()) [[unlikely]]
+    if (callSite->hasDisplayName() && name.isString() && !asString(name)->length()) [[unlikely]]
         return JSC::JSValue::encode(JSC::jsNull());
     return JSC::JSValue::encode(name);
 }
 
-static JSValue fileNameOf(CallSite* callSite)
+static JSValue callSiteFileName(CallSite* callSite)
 {
     if (callSite->isEngineBuiltin()) [[unlikely]]
         return JSC::jsNull();
@@ -143,7 +143,7 @@ JSC_DEFINE_HOST_FUNCTION(callSiteProtoFuncGetMethodName, (JSGlobalObject * globa
 JSC_DEFINE_HOST_FUNCTION(callSiteProtoFuncGetFileName, (JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
     ENTER_PROTO_FUNC();
-    return JSC::JSValue::encode(fileNameOf(callSite));
+    return JSC::JSValue::encode(callSiteFileName(callSite));
 }
 
 JSC_DEFINE_HOST_FUNCTION(callSiteProtoFuncGetLineNumber, (JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
@@ -179,7 +179,7 @@ JSC_DEFINE_HOST_FUNCTION(callSiteProtoFuncGetEvalOrigin, (JSGlobalObject * globa
 JSC_DEFINE_HOST_FUNCTION(callSiteProtoFuncGetScriptNameOrSourceURL, (JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
     ENTER_PROTO_FUNC();
-    return JSC::JSValue::encode(fileNameOf(callSite));
+    return JSC::JSValue::encode(callSiteFileName(callSite));
 }
 
 JSC_DEFINE_HOST_FUNCTION(callSiteProtoFuncIsToplevel, (JSGlobalObject * globalObject, JSC::CallFrame* callFrame))

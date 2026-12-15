@@ -17,7 +17,7 @@ const expected: string[] = [
   "node/http.ts getGlobalDispatcher",
   "node/http.ts setGlobalDispatcher",
   // an-executable-has-no-permission-model-and-lists-no-active-resources.test.ts
-  "node/net.ts nameOf",
+  "node/net.ts getHandleName",
   // internal/worker/bootstrap is left out: native code clones the error of a worker.
   "node/worker_threads.ts deserializeError",
   // --experimental-web-worker evaluates text.

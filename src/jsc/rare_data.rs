@@ -909,9 +909,9 @@ pub(crate) fn get_tls_default_ciphers<'a>(heap: &JsHeap<'a>) -> Option<&'a [u8]>
 
 #[cold]
 #[inline(never)]
-pub(crate) fn default_ca_of_worker(uses_system: bool) -> CertificateList {
-    bun_removable_features::removable_definition!(Tls, default_ca_of_worker);
-    bun_removable_features::removable_definition!(HttpClient, default_ca_of_worker);
+pub(crate) fn worker_default_ca(uses_system: bool) -> CertificateList {
+    bun_removable_features::removable_definition!(Tls, worker_default_ca);
+    bun_removable_features::removable_definition!(HttpClient, worker_default_ca);
     unsafe extern "C" {
         fn Bun__forEachDefaultCA(
             uses_system: bool,

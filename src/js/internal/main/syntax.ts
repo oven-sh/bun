@@ -9,11 +9,11 @@ const enum Goal {
 
 let checkSyntaxNatively: (source: string, name: string, goal: Goal) => void;
 
-const onlyInModules = new RegExp(
+const moduleOnlySyntaxPattern = new RegExp(
   "import call expects|(keyword|token) 'export'|import\\.meta is only valid| outside a module$",
 );
 
-function reworded(error: any) {
+function withV8Message(error: any) {
   require("internal/util/syntax_error").rewordSyntaxError(error);
   return error;
 }
@@ -22,7 +22,7 @@ function compile(source: string, name: string, goal: Goal) {
   try {
     checkSyntaxNatively(withoutHashbang(source), name, goal);
   } catch (error) {
-    throw reworded(error);
+    throw withV8Message(error);
   }
 }
 
@@ -31,7 +31,7 @@ function containsModuleSyntax(source: string, name: string, goal = Goal.Function
     checkSyntaxNatively(withoutHashbang(source), name, goal);
     return false;
   } catch (error: any) {
-    if (onlyInModules.test(error?.message)) return true;
+    if (moduleOnlySyntaxPattern.test(error?.message)) return true;
   }
   try {
     checkSyntaxNatively(source, name, Goal.Module);
@@ -72,6 +72,6 @@ export default {
   checkSyntax,
   checkModuleSyntax: (source: string, name: string) => compile(source, name, Goal.Module),
   containsModuleSyntax,
-  reworded,
+  withV8Message,
   stripTypes,
 };

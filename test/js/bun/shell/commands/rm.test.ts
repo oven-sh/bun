@@ -618,15 +618,15 @@ test.skipIf(!unshare)("link/../in is refused if it is another mount of the direc
 test.concurrent.skipIf(!unshare).each([
   ["", []],
   [", and no real path can be read", ["-t", "tmpfs", "tmpfs", "/proc"]],
-])("link/../in is refused if link/.. is another mount of the directory above in%s", async (_, hidesProc) => {
+])("link/../in is refused if link/.. is another mount of the directory above in%s", async (_, hideProcMountArgs) => {
   using dir = tempDir("rm-other-parent", { work: { in: { volume: {} }, sub: {} }, target: {}, data: { precious: "" } });
   symlinkSync("../target/sub", path.join(String(dir), "work", "link"));
   const script = `
     const mount = (from, to) => require("node:child_process").execFileSync("mount", ["--bind", from, to]);
     mount("work", "target");
     mount("data", "work/in/volume");
-    const hidesProc = ${JSON.stringify(hidesProc)};
-    if (hidesProc.length) require("node:child_process").execFileSync("mount", hidesProc);
+    const hideProcMountArgs = ${JSON.stringify(hideProcMountArgs)};
+    if (hideProcMountArgs.length) require("node:child_process").execFileSync("mount", hideProcMountArgs);
     process.exitCode = (await Bun.$\`rm -r \${process.cwd() + "/work/link/../in"}\`.nothrow()).exitCode;
   `;
   // LeakSanitizer needs /proc.

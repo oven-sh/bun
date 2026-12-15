@@ -268,12 +268,12 @@ pub(crate) fn create_interval<'a>(
 
 fn validate_range<'a>(
     heap: &JsHeap<'a>,
-    is_inside: bool,
+    is_in_range: bool,
     value: f64,
     name: &[u8],
     range: &[u8],
 ) -> bindgen::Result<'a, ()> {
-    if is_inside {
+    if is_in_range {
         return Ok(());
     }
     let options = OutOfRangeOptions {
@@ -292,18 +292,18 @@ fn validate_probability<'a>(heap: &JsHeap<'a>, value: f64, name: &[u8]) -> bindg
 }
 
 fn validate_percentile<'a>(heap: &JsHeap<'a>, value: f64, name: &[u8]) -> bindgen::Result<'a, ()> {
-    let is_inside = value > 0.0 && value <= 100.0;
-    validate_range(heap, is_inside, value, name, b"> 0 && <= 100")
+    let is_in_range = value > 0.0 && value <= 100.0;
+    validate_range(heap, is_in_range, value, name, b"> 0 && <= 100")
 }
 
 fn validate_options(global: &JSGlobalObject, options: JSValue) -> JsResult<()> {
-    if !options.is_array_or_proxy_of_one() && !options.is_callable() {
+    if !options.is_array_or_array_proxy() && !options.is_callable() {
         return Ok(());
     }
     Err(global.throw_invalid_argument_type_value("options", "object", options))
 }
 
-fn confidence_of<'a>(
+fn confidence_from_options<'a>(
     cx: &mut JsScope<'a>,
     (options, value): (ConfidenceOptions, JsLocal<'a>),
 ) -> bindgen::Result<'a, f64> {
@@ -326,9 +326,9 @@ fn number_at(global: &JSGlobalObject, array: JSValue, name: &str, index: u32) ->
     ))
 }
 
-fn boundaries_of<'a>(cx: &mut JsScope<'a>, list: JSValue) -> bindgen::Result<'a, Vec<f64>> {
+fn boundaries_from_js<'a>(cx: &mut JsScope<'a>, list: JSValue) -> bindgen::Result<'a, Vec<f64>> {
     const NAME: &str = "options.probabilities";
-    let length = validators::length_of_array(cx.global(), list, NAME)?;
+    let length = validators::validated_array_length(cx.global(), list, NAME)?;
     let refuse = |cx: &mut JsScope<'a>, reason| {
         validators::invalid_arg_value(cx.global(), NAME, list, reason).into()
     };
@@ -357,7 +357,7 @@ fn boundaries_of<'a>(cx: &mut JsScope<'a>, list: JSValue) -> bindgen::Result<'a,
     Ok(boundaries)
 }
 
-fn dequantization_of(global: &JSGlobalObject, value: JSValue) -> JsResult<Dequantization> {
+fn dequantization_from_js(global: &JSGlobalObject, value: JSValue) -> JsResult<Dequantization> {
     if value.is_undefined() {
         return Ok(Dequantization::Hdr);
     }
@@ -573,7 +573,7 @@ impl Histogram {
         other: &Histogram,
         options: (ConfidenceOptions, JsLocal<'a>),
     ) -> bindgen::Result<'a, WelchTest> {
-        let confidence = confidence_of(cx, options)?;
+        let confidence = confidence_from_options(cx, options)?;
         let test = self
             .read_with(other, |this, other| this.welch_test(other, confidence))
             .unwrap_or(bun_histogram::WelchTest::NO_DIFFERENCE);
@@ -593,7 +593,7 @@ impl Histogram {
         cx: &mut JsScope<'a>,
         options: (ConfidenceOptions, JsLocal<'a>),
     ) -> bindgen::Result<'a, MeanInterval> {
-        let confidence = confidence_of(cx, options)?;
+        let confidence = confidence_from_options(cx, options)?;
         let interval = self.read(|histogram| histogram.mean_interval(confidence));
         Ok(MeanInterval {
             mean: interval.value,
@@ -609,7 +609,7 @@ impl Histogram {
         options: (ConfidenceOptions, JsLocal<'a>),
     ) -> bindgen::Result<'a, PercentileInterval> {
         validate_percentile(&cx.heap, percentile, b"percentile")?;
-        let confidence = confidence_of(cx, options)?;
+        let confidence = confidence_from_options(cx, options)?;
         let interval = self.read(|histogram| histogram.percentile_interval(percentile, confidence));
         Ok(PercentileInterval {
             value: interval.value,
@@ -634,7 +634,7 @@ impl Histogram {
     ) -> bindgen::Result<'a, JSValue> {
         let list = percentiles.to_js();
         let mut sorted = Vec::new();
-        for index in 0..validators::length_of_array(cx.global(), list, "percentiles")? {
+        for index in 0..validators::validated_array_length(cx.global(), list, "percentiles")? {
             let percentile = number_at(cx.global(), list, "percentiles", index)?;
             if !(percentile > 0.0 && percentile <= 100.0) {
                 let name = format!("percentiles[{index}]");
@@ -670,13 +670,13 @@ impl Histogram {
             let bins = options.bins.unwrap_or(100);
             (0..=bins).map(|i| f64::from(i) / f64::from(bins)).collect()
         } else if options.bins.is_none() {
-            boundaries_of(cx, list)?
+            boundaries_from_js(cx, list)?
         } else {
             let reason = "\"bins\" and \"probabilities\" are mutually exclusive";
             let (global, value) = (cx.global(), value.to_js());
             return Err(validators::invalid_arg_value(global, "options", value, reason).into());
         };
-        let dequantize = dequantization_of(cx.global(), options.dequantize.to_js())?;
+        let dequantize = dequantization_from_js(cx.global(), options.dequantize.to_js())?;
         let cache = options.cache;
         let (buckets, _) = self.with(|state| state.buckets(cache));
         let promise = bun_jsc::JSPromiseStrong::init(cx.global());

@@ -59,7 +59,7 @@ function formatExt(ext: any) {
 const ObjectPrototype = $getPrototypeOf({})!;
 
 /** `object[name]`, unless it is inherited from `Object.prototype`. A proxy answers for itself. */
-function memberOf(object: any, name: string) {
+function getUnpollutedProperty(object: any, name: string) {
   let holder = object;
   while (holder !== null && !$isProxyObject(holder) && !$Object.$getOwnPropertyDescriptor(holder, name)) {
     holder = $getPrototypeOf(holder);
@@ -81,11 +81,11 @@ function _format(sep: string, pathObject: any) {
     "ext" in ObjectPrototype
   ) {
     pathObject = {
-      dir: memberOf(pathObject, "dir"),
-      root: memberOf(pathObject, "root"),
-      base: memberOf(pathObject, "base"),
-      name: memberOf(pathObject, "name"),
-      ext: memberOf(pathObject, "ext"),
+      dir: getUnpollutedProperty(pathObject, "dir"),
+      root: getUnpollutedProperty(pathObject, "root"),
+      base: getUnpollutedProperty(pathObject, "base"),
+      name: getUnpollutedProperty(pathObject, "name"),
+      ext: getUnpollutedProperty(pathObject, "ext"),
     };
   }
   const dir = pathObject.dir || pathObject.root;

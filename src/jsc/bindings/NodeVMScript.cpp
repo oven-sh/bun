@@ -142,7 +142,7 @@ constructScript(JSGlobalObject* globalObject, CallFrame* callFrame, JSValue newT
 
     RefPtr fetcher(NodeVMScriptFetcher::create(vm, importer, jsUndefined()));
 
-    setReferrerOfDefaultLoader(globalObject, *fetcher, options.filename);
+    setDefaultLoaderReferrer(globalObject, *fetcher, options.filename);
     SourceCode source = makeSource(sourceString, JSC::SourceOrigin(sourceOriginURL(vm, options.filename), *fetcher), JSC::SourceTaintedOrigin::Untainted, options.filename, providerStartPosition(options.lineOffset, options.columnOffset));
 
     NodeVMScript* script = NodeVMScript::create(vm, globalObject, structure, WTF::move(source), WTF::move(options));
@@ -343,7 +343,7 @@ static JSC::EncodedJSValue runInContext(NodeVMGlobalObject* globalObject, NodeVM
     if (exception) [[unlikely]] {
         // Node only decorates the error stack with the source line when
         // displayErrors is not false (lib/vm.js decorateErrorStack).
-        SetForScope withoutScript(defaultGlobalObject(vm)->readsStackHeaderWithoutScript, timeoutOf(options) || options.breakOnSigint);
+        SetForScope stackHeaderScope(defaultGlobalObject(vm)->readsStackHeaderWithoutScript, timeoutOf(options) || options.breakOnSigint);
         if (options.displayErrors && handleException(globalObject, vm, exception, scope)) {
             return {};
         }
@@ -395,7 +395,7 @@ JSC_DEFINE_HOST_FUNCTION(scriptRunInThisContext, (JSGlobalObject * globalObject,
     if (exception) [[unlikely]] {
         // Node only decorates the error stack with the source line when
         // displayErrors is not false (lib/vm.js decorateErrorStack).
-        SetForScope withoutScript(defaultGlobalObject(vm)->readsStackHeaderWithoutScript, timeoutOf(options) || options.breakOnSigint);
+        SetForScope stackHeaderScope(defaultGlobalObject(vm)->readsStackHeaderWithoutScript, timeoutOf(options) || options.breakOnSigint);
         if (options.displayErrors && handleException(globalObject, vm, exception, scope)) {
             return {};
         }

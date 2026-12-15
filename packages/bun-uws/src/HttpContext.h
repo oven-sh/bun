@@ -477,7 +477,7 @@ private:
                     || (nodeHttpResponseData->refusesRequests && (httpResponseData->isConnectRequest || !httpRequest->getHeader("upgrade").empty()))) [[unlikely]] {
                     httpResponseData->state |= HttpResponseData<SSL>::HTTP_NODE_PARSING_STOPPED;
                     /* Node destroys the socket of a CONNECT that no listener takes. Here headersTimeout does. */
-                    if (!(httpResponseData->isConnectRequest && nodeHttpResponseData->wasTurnedAway())) {
+                    if (!(httpResponseData->isConnectRequest && nodeHttpResponseData->isRefusingWithoutResponse())) {
                         nodeHttpResponseData->lastMessageStartMs = 0;
                     }
                     httpResponseData->isIdle = !(httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) && httpResponseData->nodeHttpQueuedPipelinedCount == 0;

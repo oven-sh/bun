@@ -12,17 +12,17 @@ use bun_trim::{
 };
 
 use super::{CompileFailure, CompileProduct, CompileRequest};
-use crate::cli::node_options::is_flag_of_node_alone;
+use crate::cli::node_options::is_node_only_flag;
 use crate::cli::startup_options::{INSPECTOR_REQUIREMENT, read_exec_argv, split_option_words};
 
 pub(crate) fn collect_exec_argv_requirements(exec_argv: &[u8]) -> Vec<OptionRequirement> {
     let mut requirements = read_exec_argv(exec_argv).requirements;
     let words = split_option_words(exec_argv);
-    let of_node = words.iter().find(|word| is_flag_of_node_alone(word));
-    let of_report = words.iter().find(|word| word.starts_with(b"--report-"));
+    let node_flag = words.iter().find(|word| is_node_only_flag(word));
+    let report_flag = words.iter().find(|word| word.starts_with(b"--report-"));
     for (flag, feature) in [
-        (of_node, Feature::NodeOptions),
-        (of_report, Feature::ProcessReport),
+        (node_flag, Feature::NodeOptions),
+        (report_flag, Feature::ProcessReport),
     ] {
         requirements.extend(flag.map(|flag| OptionRequirement {
             requirement: RuntimeRequirement::Feature(feature),

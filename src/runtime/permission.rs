@@ -52,7 +52,7 @@ static SCOPES: [ScopeNames; 11] = [
     names(Scope::OpenSslStore, "openssl.store", "OpenSSLStore", "--allow-openssl-store", "openssl-store"),
 ];
 
-fn scope_of(label: &[u8]) -> Option<Scope> {
+fn scope_from_label(label: &[u8]) -> Option<Scope> {
     (SCOPES.iter())
         .find(|names| names.label.as_bytes() == label)
         .map(|names| names.scope)
@@ -68,7 +68,7 @@ pub(crate) fn enable(args: &bun_clap::Args<bun_clap::Help>) {
         args.flag(flag.as_bytes()) && (options.flag(flag) || !options.has(flag))
     };
     let is_audit = is_on("--permission-audit") && !is_on("--permission");
-    let mut for_children = match is_audit {
+    let mut child_flags = match is_audit {
         true => b"--permission-audit".to_vec(),
         false => b"--permission".to_vec(),
     };
@@ -83,29 +83,29 @@ pub(crate) fn enable(args: &bun_clap::Args<bun_clap::Help>) {
                         b"*" | b"" => path.to_vec(),
                         _ => grants::resolve(path),
                     };
-                    for_children.extend([b" ", flag, b"=\""].concat());
+                    child_flags.extend([b" ", flag, b"=\""].concat());
                     for byte in path {
                         if matches!(byte, b'"' | b'\\') {
-                            for_children.push(b'\\');
+                            child_flags.push(b'\\');
                         }
-                        for_children.push(byte);
+                        child_flags.push(byte);
                     }
-                    for_children.push(b'"');
+                    child_flags.push(b'"');
                 }
             }
             scope if is_on(names.flag) => {
                 grants::grant(scope);
-                for_children.extend([b" ", flag].concat());
+                child_flags.extend([b" ", flag].concat());
             }
             _ => {}
         }
     }
     if args.flag(b"--allow-fs-vfs") {
-        for_children.extend(b" --allow-fs-vfs");
+        child_flags.extend(b" --allow-fs-vfs");
     }
-    grants::set_flags_for_children(for_children);
+    grants::set_flags_for_children(child_flags);
     let preloads = [&b"--preload"[..], b"--require", b"--import"];
-    let _ = PRELOADS_OF_COMMAND_LINE.set(
+    let _ = COMMAND_LINE_PRELOADS.set(
         (preloads.into_iter())
             .flat_map(|flag| args.options(flag).iter().copied())
             .collect(),
@@ -113,12 +113,12 @@ pub(crate) fn enable(args: &bun_clap::Args<bun_clap::Help>) {
     grants::enable(is_audit);
 }
 
-static PRELOADS_OF_COMMAND_LINE: OnceLock<Vec<&'static [u8]>> = OnceLock::new();
+static COMMAND_LINE_PRELOADS: OnceLock<Vec<&'static [u8]>> = OnceLock::new();
 
 /// Not one of `bunfig.toml`: a script that may write it would choose what the next run may read.
 #[optimize(size)]
 pub(crate) fn grant_preload(specifier: &[u8], path: &[u8]) {
-    if (PRELOADS_OF_COMMAND_LINE.get()).is_some_and(|preloads| preloads.contains(&specifier)) {
+    if (COMMAND_LINE_PRELOADS.get()).is_some_and(|preloads| preloads.contains(&specifier)) {
         grant_entry_point(path);
     }
 }
@@ -169,7 +169,7 @@ fn publish(global: &JSGlobalObject, scope: Scope, resource: &[u8], is_drop: bool
 }
 
 #[optimize(size)]
-fn error_with(
+fn create_denied_error(
     global: &JSGlobalObject,
     message: core::fmt::Arguments<'_>,
     permission: &'static str,
@@ -204,12 +204,12 @@ enum Wording {
 impl Denial {
     /// `None` if the access is granted.
     #[inline]
-    pub(crate) fn of(scope: Scope, resource: &[u8]) -> Option<Denial> {
-        Self::of_named(scope, resource, resource)
+    pub(crate) fn for_resource(scope: Scope, resource: &[u8]) -> Option<Denial> {
+        Self::for_named_resource(scope, resource, resource)
     }
 
     /// `name` is how the error spells the resource.
-    pub(crate) fn of_named(scope: Scope, resource: &[u8], name: &[u8]) -> Option<Denial> {
+    pub(crate) fn for_named_resource(scope: Scope, resource: &[u8], name: &[u8]) -> Option<Denial> {
         (!grants::is_granted(scope, resource)).then(|| Denial {
             scope,
             resource: name.to_vec(),
@@ -218,8 +218,8 @@ impl Denial {
     }
 
     /// For where Node asks after `ToNamespacedPath`.
-    pub(crate) fn of_path(scope: Scope, path: &[u8]) -> Option<Denial> {
-        Self::of(scope, path).map(|denial| Denial {
+    pub(crate) fn for_namespaced_path(scope: Scope, path: &[u8]) -> Option<Denial> {
+        Self::for_resource(scope, path).map(|denial| Denial {
             resource: grants::namespaced(path),
             ..denial
         })
@@ -233,7 +233,7 @@ impl Denial {
         }
     }
 
-    pub(crate) fn worded_by_library(self) -> Denial {
+    pub(crate) fn with_library_wording(self) -> Denial {
         Denial {
             wording: Wording::Library,
             ..self
@@ -247,7 +247,7 @@ impl Denial {
         }
     }
 
-    pub(crate) fn stops_the_call(&self) -> bool {
+    pub(crate) fn blocks_call(&self) -> bool {
         !is_audit() || matches!(self.wording, Wording::Disabled(_))
     }
 
@@ -258,26 +258,26 @@ impl Denial {
         if !matches!(self.wording, Wording::Disabled(_)) {
             publish(global, self.scope, &self.resource, false)?;
         }
-        if !self.stops_the_call() {
+        if !self.blocks_call() {
             return Ok(None);
         }
         let ScopeNames { name, flag, .. } = SCOPES[self.scope as usize];
         let restricted = "Access to this API has been restricted";
         Ok(Some(match self.wording {
             Wording::Native if flag.is_empty() => {
-                error_with(global, format_args!("{restricted}. "), name, &self.resource)?
+                create_denied_error(global, format_args!("{restricted}. "), name, &self.resource)?
             }
             Wording::Library => {
-                error_with(global, format_args!("{restricted}"), name, &self.resource)?
+                create_denied_error(global, format_args!("{restricted}"), name, &self.resource)?
             }
-            Wording::Native => error_with(
+            Wording::Native => create_denied_error(
                 global,
                 format_args!("{restricted}. Use {flag} to manage permissions."),
                 name,
                 &self.resource,
             )?,
             Wording::Message(message) | Wording::Disabled(message) => {
-                error_with(global, format_args!("{message}"), "", b"")?
+                create_denied_error(global, format_args!("{message}"), "", b"")?
             }
         }))
     }
@@ -295,7 +295,7 @@ impl Denial {
 pub(crate) fn check(global: &JSGlobalObject, scope: Scope, resource: &[u8]) -> JsResult<()> {
     #[cold]
     fn slow(global: &JSGlobalObject, scope: Scope, resource: &[u8]) -> JsResult<()> {
-        Denial::of(scope, resource).map_or(Ok(()), |denial| denial.throw(global))
+        Denial::for_resource(scope, resource).map_or(Ok(()), |denial| denial.throw(global))
     }
     if is_enabled() {
         return slow(global, scope, resource);
@@ -322,7 +322,7 @@ pub(crate) fn denied_error(
     if !is_enabled() {
         return Ok(None);
     }
-    Denial::of(scope, resource).map_or(Ok(None), |denial| denial.report(global))
+    Denial::for_resource(scope, resource).map_or(Ok(None), |denial| denial.report(global))
 }
 
 /// For an API that walks directories or follows paths it finds on its way.
@@ -340,7 +340,7 @@ pub(crate) fn check_path(
     if !is_enabled() {
         return Ok(());
     }
-    Denial::of_named(scope, path.slice(), path.as_written())
+    Denial::for_named_resource(scope, path.slice(), path.as_written())
         .map_or(Ok(()), |denial| denial.throw(global))
 }
 
@@ -349,7 +349,7 @@ pub(crate) fn check_path(
 pub(crate) fn check_tree(global: &JSGlobalObject, directory: &[u8]) -> JsResult<Vec<u8>> {
     let resolved = resolve(directory);
     if !grants::is_tree_readable(&resolved)
-        && let Some(denial) = Denial::of_named(Scope::FileSystemRead, b"", directory)
+        && let Some(denial) = Denial::for_named_resource(Scope::FileSystemRead, b"", directory)
     {
         denial.throw(global)?;
     }
@@ -408,10 +408,10 @@ extern "C" fn Bun__Permission__check(global: &JSGlobalObject, scope: u8, resourc
     reason = "the generated binding passes it"
 )]
 pub(crate) fn has(cx: &mut JsScope<'_>, scope: &[u8], reference: Vec<u8>) -> JsResult<bool> {
-    let Some(scope) = scope_of(scope) else {
+    let Some(scope) = scope_from_label(scope) else {
         return Ok(false);
     };
-    let Some(denial) = Denial::of(scope, &reference) else {
+    let Some(denial) = Denial::for_resource(scope, &reference) else {
         return Ok(true);
     };
     publish(cx.global(), scope, &denial.resource, false)?;
@@ -423,7 +423,7 @@ pub(crate) fn has(cx: &mut JsScope<'_>, scope: &[u8], reference: Vec<u8>) -> JsR
     reason = "the generated binding passes it"
 )]
 pub(crate) fn drop(cx: &mut JsScope<'_>, scope: &[u8], reference: Vec<u8>) -> JsResult<()> {
-    let Some(scope) = scope_of(scope) else {
+    let Some(scope) = scope_from_label(scope) else {
         return Ok(());
     };
     grants::revoke(scope, &reference);
@@ -435,6 +435,6 @@ pub(crate) fn access_error(
     scope: &[u8],
     resource: &[u8],
 ) -> JsResult<JSValue> {
-    let scope = scope_of(scope).unwrap_or(Scope::FileSystem);
+    let scope = scope_from_label(scope).unwrap_or(Scope::FileSystem);
     Ok(denied_error(cx.global(), scope, resource)?.unwrap_or(JSValue::UNDEFINED))
 }

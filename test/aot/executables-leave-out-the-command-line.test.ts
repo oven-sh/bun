@@ -154,7 +154,7 @@ const commandLineAndJit = model.features
   .map(each => each.name)
   .sort();
 const commandLineJitAndTestRunner = [...commandLineAndJit, "Test"].sort();
-const ofModules = ["NodeDtls", "NodeQuic", "Sqlite"];
+const moduleFeatures = ["NodeDtls", "NodeQuic", "Sqlite"];
 const compilers = ["AotCompiler", "Check", "ImageCompiler", "JIT"];
 const lacks = (option: string, part: string, name: string) =>
   `${option}: this executable doesn't include ${part}. To keep ${part}, build it with trim: { allow: ["bundler", "${name}"] }`;
@@ -182,7 +182,7 @@ function removedFeaturesOf(executable: Build): string[] {
 
   test("leaves out the command line and the JIT, and nothing a program can use", async () => {
     const hello = await built("hello");
-    expect(removedFeaturesOf(hello)).toEqual([...commandLineJitAndTestRunner, ...ofModules].sort());
+    expect(removedFeaturesOf(hello)).toEqual([...commandLineJitAndTestRunner, ...moduleFeatures].sort());
     expect(await run([hello.executable], folder)).toEqual({ stdout: "hello world\n", stderr: "", exitCode: 0 });
     expect(sizeOf(await shared.build("hello.ts")) - sizeOf(hello)).toBeGreaterThan(30_000_000);
   }, 600_000);

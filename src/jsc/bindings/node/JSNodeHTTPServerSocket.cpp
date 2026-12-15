@@ -243,7 +243,7 @@ static bool socketReadsPaused(us_socket_t* socket)
 
 // No response arms the keep-alive timeout. headersTimeout closes on a peer that stays, as it does for a request that comes behind the FIN.
 template<bool SSL>
-static void restartTimeoutBehindRefusal(us_socket_t* socket)
+static void restartTimeoutAfterRefusal(us_socket_t* socket)
 {
     auto* httpResponseData = reinterpret_cast<uWS::NodeHttpResponseData<SSL>*>(us_socket_ext(socket));
     if (httpResponseData->hasRefusedRequest && httpResponseData->lastMessageStartMs == 0) {
@@ -256,7 +256,7 @@ void JSNodeHTTPServerSocket::halfClose()
     if (isClosed()) {
         return;
     }
-    is_ssl ? restartTimeoutBehindRefusal<true>(socket) : restartTimeoutBehindRefusal<false>(socket);
+    is_ssl ? restartTimeoutAfterRefusal<true>(socket) : restartTimeoutAfterRefusal<false>(socket);
 #ifdef LIBUS_USE_KQUEUE
     // A pause and a resume around the shutdown cycle EVFILT_READ, without which macOS 26 does not deliver the peer's close. For a socket that paused its reads, the resume that ends that pause does it.
     const bool cycleReads = !(is_ssl ? socketReadsPaused<true>(socket) : socketReadsPaused<false>(socket));

@@ -140,7 +140,7 @@ impl ImmediateObject {
         let Phase::Live(armed) = self.phase.get() else {
             return Ok(());
         };
-        if js::callback_get_cached(armed.this()).is_some_and(js_timer::is_callback_of_program) {
+        if js::callback_get_cached(armed.this()).is_some_and(js_timer::is_user_callback) {
             return Ok(());
         }
         vm.event_loop().will_run_callback();

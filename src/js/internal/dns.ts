@@ -133,7 +133,7 @@ class DNSException extends Error {
 
 const hasPermissionModel: boolean = !IS_COMPILED_AHEAD_OF_TIME && $bindgen("permission.bind.ts", "isEnabled")();
 
-function failsForLackOfPermission(req, name: string) {
+function failIfNetAccessDenied(req, name: string) {
   const error = require("internal/process/permission").accessError("net", name);
   if (error === undefined) return false;
   process.nextTick(() => req.oncomplete(error));
@@ -406,7 +406,7 @@ function startLookup(hostname: string, options: LookupOptions, callback: Callbac
         ? DNS_ORDER_IPV6_FIRST
         : DNS_ORDER_VERBATIM;
 
-  if (!IS_COMPILED_AHEAD_OF_TIME && hasPermissionModel && failsForLackOfPermission(req, hostname)) return req;
+  if (!IS_COMPILED_AHEAD_OF_TIME && hasPermissionModel && failIfNetAccessDenied(req, hostname)) return req;
   const err = cares.getaddrinfo(req, hostname, family, hints, order);
   if (err) throw new DNSException(err, "getaddrinfo", hostname);
   if (hasObserver("dns")) {
@@ -425,7 +425,7 @@ function startLookupService(address: string, port: number, callback: Callback, p
   trackRequest(req, "GETNAMEINFOREQWRAP");
   if (promise) setPromise(req, promise);
 
-  if (!IS_COMPILED_AHEAD_OF_TIME && hasPermissionModel && failsForLackOfPermission(req, address)) return req;
+  if (!IS_COMPILED_AHEAD_OF_TIME && hasPermissionModel && failIfNetAccessDenied(req, address)) return req;
   const err = cares.getnameinfo(req, address, port);
   if (err) throw new DNSException(err, "getnameinfo", address);
   if (hasObserver("dns")) {
@@ -451,7 +451,7 @@ function startQuery(
   trackRequest(req, "QUERYWRAP");
   if (promise) setPromise(req, promise);
 
-  if (!IS_COMPILED_AHEAD_OF_TIME && hasPermissionModel && failsForLackOfPermission(req, hostname)) return req;
+  if (!IS_COMPILED_AHEAD_OF_TIME && hasPermissionModel && failIfNetAccessDenied(req, hostname)) return req;
   const err = resolver._handle[bindingName](req, hostname);
   if (err) throw new DNSException(err, bindingName, hostname);
   if (hasObserver("dns")) {

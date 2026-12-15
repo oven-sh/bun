@@ -9831,20 +9831,20 @@ it.skipIf(!isLinux)(
         expect(libc.symbols.getsockopt(fd, /* IPPROTO_TCP */ 6, name, value, new Uint32Array([4]))).toBe(0);
         return value[0];
       });
-    const ofBun = await Bun.connect({ hostname: "127.0.0.1", port: server.port, socket: { data() {} } });
-    const ofNode = net.connect(server.port, "127.0.0.1");
+    const bunClient = await Bun.connect({ hostname: "127.0.0.1", port: server.port, socket: { data() {} } });
+    const nodeClient = net.connect(server.port, "127.0.0.1");
     try {
-      await once(ofNode, "connect");
-      const handle = (ofNode as any)._handle;
-      ofBun.setKeepAlive(true, 7000);
-      expect(probes((ofBun as any).fd)).toEqual([7, 1, 10]);
-      ofNode.setKeepAlive({ enable: true, initialDelay: 8000, interval: 3000, count: 4 } as any);
+      await once(nodeClient, "connect");
+      const handle = (nodeClient as any)._handle;
+      bunClient.setKeepAlive(true, 7000);
+      expect(probes((bunClient as any).fd)).toEqual([7, 1, 10]);
+      nodeClient.setKeepAlive({ enable: true, initialDelay: 8000, interval: 3000, count: 4 } as any);
       expect(probes(handle.fd)).toEqual([8, 3, 4]);
       handle.setKeepAlive(true, 9);
       expect(probes(handle.fd)).toEqual([9, 1, 10]);
     } finally {
-      ofBun.terminate();
-      ofNode.destroy();
+      bunClient.terminate();
+      nodeClient.destroy();
       libc.close();
     }
   },

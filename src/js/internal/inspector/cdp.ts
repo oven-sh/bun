@@ -25,7 +25,7 @@ const PSEUDO_SCRIPT_NAMES = new Set(["[eval]", "[stdin]"]);
 
 type AnyObject = Record<string, any>;
 
-function timeoutOf({ timeout }: AnyObject): number | undefined {
+function getTimeout({ timeout }: AnyObject): number | undefined {
   return typeof timeout === "number" ? Math.min(Math.max(Math.ceil(timeout), 0), 0xffffffff) : undefined;
 }
 
@@ -309,7 +309,7 @@ function originalToGenerated(
     const last = entries[previous];
     while (previous > 0 && entries[previous - 1].lineNumber === last.lineNumber) previous--;
     const first = entries[previous];
-    return source.startsWith("return", offsetOf(source, first))
+    return source.startsWith("return", positionToOffset(source, first))
       ? { lineNumber: first.genLine, columnNumber: first.genColumn }
       : { lineNumber: last.genLine + 1, columnNumber: 0 };
   }
@@ -317,7 +317,7 @@ function originalToGenerated(
   return { lineNumber: entries[found].genLine, columnNumber: entries[found].genColumn };
 }
 
-function offsetOf(source: string, position: AnyObject): number {
+function positionToOffset(source: string, position: AnyObject): number {
   let at = 0;
   for (let line = position.lineNumber; line > 0; line--) {
     at = source.indexOf("\n", at) + 1;
@@ -327,13 +327,13 @@ function offsetOf(source: string, position: AnyObject): number {
 }
 
 function isClosingBraceAt(source: string, position: AnyObject): boolean {
-  let at = offsetOf(source, position);
+  let at = positionToOffset(source, position);
   while (source[at] === " " || source[at] === "\t") at++;
   return source[at] === "}";
 }
 
 function isDebuggerStatementAt(source: string, position: AnyObject): boolean {
-  const at = offsetOf(source, position);
+  const at = positionToOffset(source, position);
   return at >= 0 && source.startsWith("debugger", at);
 }
 
@@ -361,7 +361,7 @@ const EVALUATE_LIKE_METHODS = new Set(["Runtime.evaluate", "Runtime.callFunction
 
 // V8 evaluates on a call frame in sloppy mode, where an assignment creates a global. JSC takes the
 // mode of the frame, so a module's bindings are lent to sloppy code through a `with` object.
-const ASSIGNS_TO_IDENTIFIER = /^(?!.*(?:#|\bsuper\b|\bnew\.target\b)).*?(?<![\w$.])[A-Za-z_$][\w$]*\s*=(?![=>])/s;
+const IDENTIFIER_ASSIGNMENT = /^(?!.*(?:#|\bsuper\b|\bnew\.target\b)).*?(?<![\w$.])[A-Za-z_$][\w$]*\s*=(?![=>])/s;
 function toSloppyEvaluation(expression: string): string {
   return `(0, eval)("(function ($$scope, $$code) { with ($$scope) return eval($$code); })").call(this, new Proxy({}, {
     has: ($$target, $$name) => { try { return eval($$name) !== globalThis[$$name] || !($$name in globalThis); } catch { return false; } },
@@ -371,9 +371,9 @@ function toSloppyEvaluation(expression: string): string {
 }
 
 // DevTools sends what is being typed with `throwOnSideEffect`, which JSC does not have. Only a read of a path is run.
-const READS_A_PATH = /^\s*(?!debugger\b)[A-Za-z_$][\w$]*(?:\??\.#?[A-Za-z_$][\w$]*|\[\d+\])*\s*$/;
-function expressionOf({ expression, throwOnSideEffect }: AnyObject) {
-  return throwOnSideEffect === true && !READS_A_PATH.test(expression)
+const PROPERTY_PATH_EXPRESSION = /^\s*(?!debugger\b)[A-Za-z_$][\w$]*(?:\??\.#?[A-Za-z_$][\w$]*|\[\d+\])*\s*$/;
+function getExpression({ expression, throwOnSideEffect }: AnyObject) {
+  return throwOnSideEffect === true && !PROPERTY_PATH_EXPRESSION.test(expression)
     ? 'throw new EvalError("Possible side-effect in debug-evaluate")'
     : expression;
 }
@@ -393,10 +393,10 @@ const JSC_ERROR_LOCATION_PROPS = new Set(["line", "column", "sourceURL", "origin
 
 function toV8ErrorPreviewProperties(properties: AnyObject[]): AnyObject[] {
   const filtered = properties.filter(property => !JSC_ERROR_LOCATION_PROPS.$has(property?.name));
-  const stackAt = filtered.findIndex(property => property?.name === "stack");
-  if (stackAt > 0) {
-    const stack = filtered[stackAt];
-    filtered.splice(stackAt, 1);
+  const stackIndex = filtered.findIndex(property => property?.name === "stack");
+  if (stackIndex > 0) {
+    const stack = filtered[stackIndex];
+    filtered.splice(stackIndex, 1);
     filtered.unshift(stack);
   }
   return filtered;
@@ -553,11 +553,11 @@ interface DisconnectNotifyState {
   injectedBreakPending?: boolean;
   // "Break on start" was in a dependency of the entry point, so the injected statement is still ahead.
   injectedBreakIsStale?: boolean;
-  pausesAroundStart?: Map<number, PauseAroundStart>;
-  lastPauseLeftUnseen?: number;
+  startupPauses?: Map<number, StartupPause>;
+  lastUnseenPauseNumber?: number;
 }
 
-interface PauseAroundStart {
+interface StartupPause {
   verdict: { breakOnStart: boolean; unseen: boolean } | undefined;
   waiting: (() => void)[];
 }
@@ -579,7 +579,7 @@ interface WorkerTarget {
   targetInfo: AnyObject;
 }
 
-const disconnectNotifyOfThread: Map<number, DisconnectNotifyState> = new SafeMap();
+const disconnectNotifyByThread: Map<number, DisconnectNotifyState> = new SafeMap();
 
 /** A session with another thread of this process. Undefined if the thread has ended. */
 function connectToThread(
@@ -593,16 +593,16 @@ function connectToThread(
         adapter.handleBackendMessage(message);
         continue;
       }
-      disconnectNotifyOfThread.delete(thread);
+      disconnectNotifyByThread.delete(thread);
       close();
       onThreadEnded?.();
     }
   });
   if (connection === undefined) return undefined;
-  let disconnectNotify = disconnectNotifyOfThread.get(thread);
+  let disconnectNotify = disconnectNotifyByThread.get(thread);
   if (disconnectNotify === undefined) {
     disconnectNotify = { handshakeStarted: false, retaining: 0, adapters: undefined };
-    disconnectNotifyOfThread.set(thread, disconnectNotify);
+    disconnectNotifyByThread.set(thread, disconnectNotify);
   }
   const adapter = new InspectorCDPAdapter(
     message => threads.send.$call(connection, message),
@@ -613,7 +613,7 @@ function connectToThread(
     () => threads.willBreakOnStart(thread),
     thread,
     // The main thread does not wait for its workers.
-    thread === MAIN_THREAD ? undefined : enabled => threads.setIsWaitedFor.$call(connection, enabled),
+    thread === MAIN_THREAD ? undefined : enabled => threads.setWaitsForFrontend.$call(connection, enabled),
   );
   function close() {
     adapter.handleClientDisconnect();
@@ -622,7 +622,7 @@ function connectToThread(
   return { adapter, close };
 }
 
-function nameOfThread(thread: number): string {
+function getThreadName(thread: number): string {
   return thread === MAIN_THREAD ? `${process.argv0}[${process.pid}]` : `Worker[${thread - 1}]`;
 }
 
@@ -636,12 +636,12 @@ function hasModuleSyntax(source: string): boolean {
 }
 
 /** For prepareEvaluation() of BunDebugger.cpp. */
-function evaluationIn(contextId: number | undefined) {
+function toBunEvaluation(contextId: number | undefined) {
   if (contextId !== undefined && contextId !== EXECUTION_CONTEXT_ID) return { contextId };
 }
 
 // An id of JSC is JSON, and JSC passes over what it doesn't know in it.
-function noteContextInObjectIds(result: unknown, contextId: number) {
+function addContextIdToObjectIds(result: unknown, contextId: number) {
   if (typeof result !== "object" || result === null) return;
   const object = result as AnyObject;
   const isRemoteObject = typeof object.type === "string";
@@ -649,11 +649,11 @@ function noteContextInObjectIds(result: unknown, contextId: number) {
     object.objectId = `{"contextId":${contextId},${object.objectId.slice(1)}`;
   }
   for (const key in object) {
-    if (!isRemoteObject || key !== "value") noteContextInObjectIds(object[key], contextId);
+    if (!isRemoteObject || key !== "value") addContextIdToObjectIds(object[key], contextId);
   }
 }
 
-function contextOfObject(objectId: unknown): number | undefined {
+function getObjectContextId(objectId: unknown): number | undefined {
   const match = typeof objectId === "string" ? /^\{"contextId":(\d+),/.exec(objectId) : null;
   return match ? Number(match[1]) : undefined;
 }
@@ -723,7 +723,7 @@ class InspectorCDPAdapter {
   #willBreakOnStart: () => boolean;
   #allocateBackendId: () => number;
   #thread: number;
-  #setIsWaitedFor: ((enabled: boolean) => void) | undefined;
+  #setWaitsForFrontend: ((enabled: boolean) => void) | undefined;
   #contextsEnabled = false;
   #vmContexts = new Set<number>();
   #reportedScriptIds = new Set<string>();
@@ -748,10 +748,10 @@ class InspectorCDPAdapter {
     disconnectNotify: DisconnectNotifyState = { handshakeStarted: false, retaining: 0, adapters: undefined },
     willBreakOnStart: () => boolean = () => false,
     thread: number = MAIN_THREAD,
-    setIsWaitedFor?: (enabled: boolean) => void,
+    setWaitsForFrontend?: (enabled: boolean) => void,
   ) {
     this.#thread = thread;
-    this.#setIsWaitedFor = setIsWaitedFor;
+    this.#setWaitsForFrontend = setWaitsForFrontend;
     this.#writeToBackend = writeToBackend;
     this.#writeToClient = writeToClient;
     this.#isWaitingForDebugger = isWaitingForDebugger;
@@ -805,7 +805,7 @@ class InspectorCDPAdapter {
   }
 
   /** Returns undefined if it has answered. */
-  #contextIdOf(id: number | string, contextId: unknown, uniqueContextId: unknown): number | undefined {
+  #resolveContextId(id: number | string, contextId: unknown, uniqueContextId: unknown): number | undefined {
     if (
       (contextId !== undefined && contextId !== ((contextId as number) | 0)) ||
       (uniqueContextId !== undefined && typeof uniqueContextId !== "string")
@@ -839,7 +839,7 @@ class InspectorCDPAdapter {
       if (this.#autoAttach) this.#attachToTarget(target);
     });
     const waits = getOptionValue("--inspect-brk") || getOptionValue("--inspect-wait");
-    threads.setIsWaitedFor.$call(this.#targetWatcher, !!waits);
+    threads.setWaitsForFrontend.$call(this.#targetWatcher, !!waits);
   }
 
   #attachToTarget({ worker, targetInfo }: WorkerTarget): void {
@@ -860,7 +860,7 @@ class InspectorCDPAdapter {
     this.#contextsEnabled = enabled;
     this.#vmContexts.$clear();
     if (!enabled) return;
-    this.#emitContextCreated(EXECUTION_CONTEXT_ID, nameOfThread(this.#thread), "");
+    this.#emitContextCreated(EXECUTION_CONTEXT_ID, getThreadName(this.#thread), "");
     this.#writeToBackend("Bun.reportContexts");
   }
 
@@ -1242,7 +1242,7 @@ class InspectorCDPAdapter {
       {
         objectId: targetObjectId,
         functionDeclaration: params.functionDeclaration,
-        bunEvaluation: evaluationIn(contextOfObject(targetObjectId)),
+        bunEvaluation: toBunEvaluation(getObjectContextId(targetObjectId)),
         arguments: params.arguments,
         doNotPauseOnExceptionsAndMuteConsole: params.silent,
         returnByValue: params.returnByValue,
@@ -1381,11 +1381,11 @@ class InspectorCDPAdapter {
     const keyword = line.columns.indexOf(location!.columnNumber);
     const initializer = keyword + 2;
     if (keyword < 0 || initializer >= line.columns.length) return original;
-    const positionOf = (at: number) => ({ lineNumber: line.lineNumbers[at], columnNumber: line.columnNumbers[at] });
-    const start = offsetOf(source, positionOf(keyword));
-    const end = offsetOf(source, positionOf(initializer));
+    const getPosition = (at: number) => ({ lineNumber: line.lineNumbers[at], columnNumber: line.columnNumbers[at] });
+    const start = positionToOffset(source, getPosition(keyword));
+    const end = positionToOffset(source, getPosition(initializer));
     if (start < 0 || !DECLARATION_UP_TO_INITIALIZER.test(source.slice(start, end))) return original;
-    return { scriptId: location!.scriptId, ...positionOf(initializer) };
+    return { scriptId: location!.scriptId, ...getPosition(initializer) };
   }
 
   #toGeneratedLocation(location: AnyObject | undefined): AnyObject | undefined {
@@ -1545,7 +1545,7 @@ class InspectorCDPAdapter {
       if (!pending) return;
       this.#pending.$delete(id);
       const { clientId, onResult, method: clientMethod, contextId } = pending;
-      if (contextId !== undefined) noteContextInObjectIds(parsed.result, contextId);
+      if (contextId !== undefined) addContextIdToObjectIds(parsed.result, contextId);
       if (onResult) {
         onResult(parsed.result || {}, error);
         return;
@@ -1593,7 +1593,8 @@ class InspectorCDPAdapter {
     // The first command sets up the context for the inspector, which is not to be cut short.
     if (timeout !== undefined) this.#sendToBackend("Runtime.evaluate", { expression: "" });
     const id = this.#allocateBackendId();
-    const contextId = params?.bunEvaluation?.contextId ?? contextOfObject(params?.objectId ?? params?.promiseObjectId);
+    const contextId =
+      params?.bunEvaluation?.contextId ?? getObjectContextId(params?.objectId ?? params?.promiseObjectId);
     this.#pending.$set(id, { clientId, method: clientMethod, onResult, contextId });
     // BunDebugger.cpp looks for `timeout` at the start of the message.
     this.#writeToBackend(JSON.stringify({ timeout, id, method, params }));
@@ -1636,11 +1637,11 @@ class InspectorCDPAdapter {
         return;
 
       case "Runtime.evaluate": {
-        const contextId = this.#contextIdOf(id, params.contextId, params.uniqueContextId);
+        const contextId = this.#resolveContextId(id, params.contextId, params.uniqueContextId);
         if (contextId === undefined) return;
         const jscParams = {
-          expression: expressionOf(params),
-          bunEvaluation: evaluationIn(contextId),
+          expression: getExpression(params),
+          bunEvaluation: toBunEvaluation(contextId),
           objectGroup: params.objectGroup,
           includeCommandLineAPI: params.includeCommandLineAPI,
           doNotPauseOnExceptionsAndMuteConsole: params.silent,
@@ -1660,11 +1661,11 @@ class InspectorCDPAdapter {
             null,
             method,
             this.#onEvaluateForAwaitPromise.bind(this, id, method, params),
-            timeoutOf(params),
+            getTimeout(params),
           );
           return;
         }
-        this.#sendToBackend("Runtime.evaluate", jscParams, id, method, undefined, timeoutOf(params));
+        this.#sendToBackend("Runtime.evaluate", jscParams, id, method, undefined, getTimeout(params));
         return;
       }
 
@@ -1694,7 +1695,7 @@ class InspectorCDPAdapter {
           this.#replyErrorToClient(id, -32602, message);
           return;
         }
-        const contextId = this.#contextIdOf(id, executionContextId, uniqueContextId);
+        const contextId = this.#resolveContextId(id, executionContextId, uniqueContextId);
         if (contextId === undefined) return;
         // CDP allows executionContextId-only (this === globalThis); JSC requires an objectId, so
         // fetch the global's first. Pass objectGroup so releaseObjectGroup reclaims this handle.
@@ -1702,7 +1703,7 @@ class InspectorCDPAdapter {
           "Runtime.evaluate",
           {
             expression: "globalThis",
-            bunEvaluation: evaluationIn(contextId),
+            bunEvaluation: toBunEvaluation(contextId),
             objectGroup: params.objectGroup,
           },
           null,
@@ -1908,13 +1909,13 @@ class InspectorCDPAdapter {
       }
 
       case "Debugger.evaluateOnCallFrame": {
-        const expression = expressionOf(params);
+        const expression = getExpression(params);
         this.#sendToBackend(
           "Debugger.evaluateOnCallFrame",
           {
             callFrameId: params.callFrameId,
             expression:
-              this.#moduleCallFrameIds.$has(params.callFrameId) && ASSIGNS_TO_IDENTIFIER.test(expression)
+              this.#moduleCallFrameIds.$has(params.callFrameId) && IDENTIFIER_ASSIGNMENT.test(expression)
                 ? toSloppyEvaluation(expression)
                 : expression,
             objectGroup: params.objectGroup,
@@ -1926,7 +1927,7 @@ class InspectorCDPAdapter {
           id,
           method,
           undefined,
-          timeoutOf(params),
+          getTimeout(params),
         );
         return;
       }
@@ -1934,7 +1935,7 @@ class InspectorCDPAdapter {
       case "NodeWorker.enable":
         if (this.#thread !== MAIN_THREAD) break;
         this.#workerWatcher ??= this.#watchWorkers(worker => this.#attachToWorker(worker));
-        threads.setIsWaitedFor.$call(this.#workerWatcher, !!params.waitForDebuggerOnStart);
+        threads.setWaitsForFrontend.$call(this.#workerWatcher, !!params.waitForDebuggerOnStart);
         this.#replyToClient(id, {});
         return;
 
@@ -2142,7 +2143,7 @@ class InspectorCDPAdapter {
 
       case "NodeRuntime.notifyWhenWaitingForDisconnect":
         this.#notifyWhenWaitingForDisconnect = !!params.enabled;
-        this.#setIsWaitedFor?.(this.#notifyWhenWaitingForDisconnect);
+        this.#setWaitsForFrontend?.(this.#notifyWhenWaitingForDisconnect);
         this.#replyToClient(id, {});
         return;
 
@@ -2267,7 +2268,7 @@ class InspectorCDPAdapter {
       case "Debugger.paused": {
         const location = params.callFrames?.[0]?.location;
         const target = this.#disconnectNotify;
-        let pause = target.pausesAroundStart?.get(params.pauseNumber);
+        let pause = target.startupPauses?.get(params.pauseNumber);
         if (
           !(pause || target.injectedBreakPending || target.injectedBreakIsStale) ||
           !this.#debuggerEnabled ||
@@ -2278,26 +2279,26 @@ class InspectorCDPAdapter {
         }
         if (pause === undefined) {
           pause = { verdict: undefined, waiting: [] };
-          (target.pausesAroundStart ??= new SafeMap())!.set(params.pauseNumber, pause);
+          (target.startupPauses ??= new SafeMap())!.set(params.pauseNumber, pause);
         }
-        const follow = () => {
+        const applyVerdict = () => {
           const { breakOnStart, unseen } = pause.verdict!;
           this.#breakOnStartPending ||= breakOnStart;
           if (unseen) this.#suppressNextResumed = true;
           else this.#onPaused(params);
         };
         if (pause.verdict !== undefined) {
-          follow();
+          applyVerdict();
           return;
         }
-        pause.waiting.push(follow);
+        pause.waiting.push(applyVerdict);
         const method = "Debugger.getScriptSource";
         this.#sendToBackend(method, { scriptId: location.scriptId }, null, method, result => {
           // The session that is answered first decides for all.
           if (pause.verdict !== undefined) return;
-          const { verdict, command } = this.#judgePauseAroundStart(params.reason, location, result.scriptSource ?? "");
+          const { verdict, command } = this.#classifyStartupPause(params.reason, location, result.scriptSource ?? "");
           pause.verdict = verdict;
-          for (const follow of pause.waiting) follow();
+          for (const applyVerdict of pause.waiting) applyVerdict();
           pause.waiting.length = 0;
           if (command) this.#sendToBackend(command);
         });
@@ -2420,12 +2421,12 @@ class InspectorCDPAdapter {
     }
   }
 
-  #judgePauseAroundStart(reason: string, location: AnyObject, generatedSource: string) {
+  #classifyStartupPause(reason: string, location: AnyObject, generatedSource: string) {
     const target = this.#disconnectNotify;
     if (!this.#isInjectedBreak(location, generatedSource)) {
       const breakOnStart = !!target.injectedBreakPending && reason === "other";
       if (breakOnStart) {
-        USE_STRICT.lastIndex = offsetOf(generatedSource, location);
+        USE_STRICT.lastIndex = positionToOffset(generatedSource, location);
         if (USE_STRICT.test(generatedSource)) {
           return { verdict: { breakOnStart: false, unseen: true }, command: "Debugger.stepOver" };
         }
@@ -2440,9 +2441,9 @@ class InspectorCDPAdapter {
       !!target.injectedBreakPending &&
       !(script && PSEUDO_SCRIPT_NAMES.$has(script.cdpUrl) && hasModuleSyntax(script.source ?? ""));
     target.injectedBreakPending = target.injectedBreakIsStale = false;
-    let steps = breakOnStart;
-    for (const adapter of target.adapters!) steps ||= adapter.#steppingToNextPause || adapter.#pauseRequested;
-    return { verdict: { breakOnStart, unseen: true }, command: steps ? "Debugger.stepOver" : "Debugger.resume" };
+    let shouldStep = breakOnStart;
+    for (const adapter of target.adapters!) shouldStep ||= adapter.#steppingToNextPause || adapter.#pauseRequested;
+    return { verdict: { breakOnStart, unseen: true }, command: shouldStep ? "Debugger.stepOver" : "Debugger.resume" };
   }
 
   #isInjectedBreak(location: AnyObject, generatedSource: string): boolean {
@@ -2456,7 +2457,7 @@ class InspectorCDPAdapter {
   #isImportDeclarationAt(location: AnyObject | undefined): boolean {
     const script = this.#scripts.$get(location?.scriptId);
     if (!script?.isModule || script.source === undefined) return false;
-    IMPORT_DECLARATION.lastIndex = offsetOf(script.source, this.#toOriginalLocation(location)!);
+    IMPORT_DECLARATION.lastIndex = positionToOffset(script.source, this.#toOriginalLocation(location)!);
     return IMPORT_DECLARATION.test(script.source);
   }
 
@@ -2491,8 +2492,8 @@ class InspectorCDPAdapter {
       // V8 has no code for it to stop at.
       this.#pauseRequested = pauseRequested;
       this.#suppressNextResumed = true;
-      if (this.#disconnectNotify.lastPauseLeftUnseen === params.pauseNumber) return;
-      this.#disconnectNotify.lastPauseLeftUnseen = params.pauseNumber;
+      if (this.#disconnectNotify.lastUnseenPauseNumber === params.pauseNumber) return;
+      this.#disconnectNotify.lastUnseenPauseNumber = params.pauseNumber;
       this.#sendToBackend("Debugger.stepOver");
       return;
     }

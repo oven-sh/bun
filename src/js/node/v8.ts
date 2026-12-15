@@ -28,7 +28,7 @@ const {
   startGCProfiler,
   stopGCProfiler,
   discardGCProfiler,
-  queryObjects: objectsInheritingFrom,
+  queryObjects: findObjectsWithPrototype,
   heapSnapshotFilename,
 }: {
   isStringOneByteRepresentation(content: string): boolean;
@@ -197,7 +197,7 @@ function cachedDataVersionTag() {
 }
 var HeapSnapshotReadable_: (new (snapshot: string) => $Node.Readable) | undefined;
 function getHeapSnapshot(options?) {
-  const generate = heapSnapshotGenerator(options);
+  const generate = getHeapSnapshotGenerator(options);
   if (!HeapSnapshotReadable_) {
     const Readable = require("node:stream").Readable;
     class HeapSnapshotReadable extends Readable {
@@ -386,8 +386,8 @@ function stopCoverage() {
   require("internal/shared").v8Coverage.stop?.();
 }
 
-// The options choose among details that only V8 writes.
-function heapSnapshotGenerator(options = kEmptyObject): () => string {
+// The options select details that only V8 includes in a snapshot.
+function getHeapSnapshotGenerator(options = kEmptyObject): () => string {
   validateObject(options, "options");
   const { exposeInternals = false, exposeNumericValues = false } = options;
   validateBoolean(exposeInternals, "options.exposeInternals");
@@ -398,7 +398,7 @@ function heapSnapshotGenerator(options = kEmptyObject): () => string {
 function writeHeapSnapshot(path?, options?) {
   if (path !== undefined) path = getValidatedFsPath(path, "path");
   else if (!IS_COMPILED_AHEAD_OF_TIME) require("internal/process/permission").check("fs.write", process.cwd());
-  const generate = heapSnapshotGenerator(options);
+  const generate = getHeapSnapshotGenerator(options);
   path ??= heapSnapshotFilename();
 
   require("node:fs").writeFileSync(path, generate(), "utf-8");
@@ -454,9 +454,9 @@ function startCpuProfile(options = kEmptyObject) {
   if (isCPUProfilerRunning()) throw $ERR_CPU_PROFILE_TOO_MANY("There are too many CPU profiles");
   setCPUSamplingInterval(sampleInterval ? Math.max(Math.floor(sampleInterval * 1000), 1) : 1000);
   startCPUProfiler();
-  cpuProfiler.isOfV8 = true;
+  cpuProfiler.isUsedByNodeV8 = true;
   return new SyncCPUProfileHandle(() => {
-    cpuProfiler.isOfV8 = false;
+    cpuProfiler.isUsedByNodeV8 = false;
     return stopCPUProfiler();
   });
 }
@@ -478,7 +478,7 @@ function queryObjects(ctor, options = kEmptyObject) {
     throw $ERR_INVALID_ARG_VALUE("options.format", format);
   }
   require("internal/shared").emitExperimentalWarning("v8.queryObjects()");
-  const objects = objectsInheritingFrom(ctor.prototype);
+  const objects = findObjectsWithPrototype(ctor.prototype);
   if (format === "count") return objects.length;
   const { inspect } = require("node:util");
   return objects.map(object => inspect(object, { depth: 0 }));

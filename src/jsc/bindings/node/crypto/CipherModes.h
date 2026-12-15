@@ -14,7 +14,7 @@ struct Name {
 std::span<const Name> names();
 const EVP_CIPHER* fromNid(int nid);
 // For a cipher without a NID.
-const char* nameOf(const EVP_CIPHER*);
+const char* customCipherName(const EVP_CIPHER*);
 
 enum class CtsMode : uint8_t { CS1,
     CS2,

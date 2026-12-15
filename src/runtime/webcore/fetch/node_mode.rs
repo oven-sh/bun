@@ -32,20 +32,20 @@ pub(crate) fn route(global: &JSGlobalObject, sources: &InitSources<'_>) -> JsRes
         return Ok(None);
     };
     let text = |name: &'static str| route.get_optional_slice(global, name);
-    let (http, https, none) = (text("httpProxy")?, text("httpsProxy")?, text("noProxy")?);
+    let (http, https, no_proxy) = (text("httpProxy")?, text("httpsProxy")?, text("noProxy")?);
     Ok(route.get(global, "session")?.map(|session| Route {
         session,
         proxies: ProxySettings::like_node(
             http.as_ref().map_or(b"", |text| text.slice()),
             https.as_ref().map_or(b"", |text| text.slice()),
-            none.as_ref().map_or(b"", |text| text.slice()),
+            no_proxy.as_ref().map_or(b"", |text| text.slice()),
         ),
     }))
 }
 
 /// `Headers` forgets how the names were written. Asks only what answers without running code.
 #[cold]
-pub(crate) fn spell_names_as_given(
+pub(crate) fn restore_header_name_case(
     global: &JSGlobalObject,
     headers: &mut Headers,
     given: JSValue,

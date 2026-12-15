@@ -2104,7 +2104,7 @@ impl FetchTasklet {
             .set(Some(http.client.async_http_id));
         // enable streaming the write side
         http.client.flags.is_streaming_request_body = is_stream;
-        http.client.flags.proxies_like_node = super::node_mode::is_on();
+        http.client.flags.uses_node_proxy_headers = super::node_mode::is_on();
         http.client.flags.forced_protocol = fetch_options.forced_protocol;
         http.client.flags.unfinished_stream = http::UnfinishedStream::Accept;
         if fetch_options.upgraded_connection {

@@ -160,8 +160,8 @@ void CryptoAlgorithmXOF::digest(CryptoAlgorithmParameters&& parameters, Vector<u
             Vector<uint8_t> output;
             if (!output.tryGrow(xof.outputLength / 8))
                 return Exception { OperationError };
-            bool is128 = identifier == CryptoAlgorithmIdentifier::TurboSHAKE128 || identifier == CryptoAlgorithmIdentifier::KT128;
-            size_t rate = is128 ? rate128 : rate256;
+            bool is128Bit = identifier == CryptoAlgorithmIdentifier::TurboSHAKE128 || identifier == CryptoAlgorithmIdentifier::KT128;
+            size_t rate = is128Bit ? rate128 : rate256;
             if (identifier == CryptoAlgorithmIdentifier::KT128 || identifier == CryptoAlgorithmIdentifier::KT256) {
                 kangarooTwelve(rate, message.span(), xof.customization.span(), output.mutableSpan());
                 return output;

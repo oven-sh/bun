@@ -30,7 +30,7 @@ use crate::socket::socket_body::describe_cipher;
 const INITIAL_RETRANSMIT_MS: u32 = 1000;
 
 /// BoringSSL fills a record up to the MTU, and reads a datagram into room for one record.
-const MAX_DATAGRAM: u32 = (ffi::DTLS1_RT_HEADER_LENGTH + ffi::SSL3_RT_MAX_PLAIN_LENGTH) as u32;
+const MAX_DATAGRAM_LEN: u32 = (ffi::DTLS1_RT_HEADER_LENGTH + ffi::SSL3_RT_MAX_PLAIN_LENGTH) as u32;
 /// RFC 5705, section 6, and RFC 7627, section 7.
 const RESERVED_LABELS: [&[u8]; 5] = [
     b"client finished",
@@ -64,9 +64,9 @@ enum Stat {
     RetransmitCount,
 }
 
-enum Expected {
+enum ExpectedPeer {
     /// A client's certificate names nothing to compare.
-    Anyone,
+    Any,
     Host(Box<[u8]>),
     Ip(IpAddr),
 }
@@ -91,12 +91,12 @@ pub(crate) struct Session {
     script_context: ContextId,
     /// It and its BIO point at `self`. `None` once destroyed and out of BoringSSL.
     ssl: JsCell<Option<OwnedSsl>>,
-    in_ssl: Cell<bool>,
+    in_ssl_call: Cell<bool>,
     context: RefPtr<Context>,
     pub(super) selected: JsCell<Option<Rc<Identity>>>,
     endpoint: JsCell<Option<RefPtr<Endpoint>>>,
     peer: SocketAddr,
-    expected: Expected,
+    expected: ExpectedPeer,
     offered: Option<OwnedSslSession>,
     state: Cell<State>,
     /// Lent by `receive` until it returns.
@@ -110,7 +110,7 @@ pub(crate) struct Session {
     stats: [Cell<u64>; 9],
 }
 
-fn session_of(bio: &BIO) -> &Session {
+fn session_from_bio(bio: &BIO) -> &Session {
     // SAFETY: `create` set it, and the session outlives its `SSL`, which owns `bio`.
     unsafe { &*ssl::BIO_get_data(bio).cast::<Session>() }
 }
@@ -120,13 +120,13 @@ extern "C" fn bio_write(bio: &BIO, data: *const c_char, len: c_int) -> c_int {
         return -1;
     };
     // SAFETY: BoringSSL passes `len` readable bytes.
-    session_of(bio).transmit(unsafe { bun_core::ffi::slice(data.cast::<u8>(), count) });
+    session_from_bio(bio).transmit(unsafe { bun_core::ffi::slice(data.cast::<u8>(), count) });
     len
 }
 
 extern "C" fn bio_read(bio: &BIO, out: *mut c_char, len: c_int) -> c_int {
     ssl::BIO_clear_retry_flags(bio);
-    let Some(datagram) = session_of(bio).incoming.take() else {
+    let Some(datagram) = session_from_bio(bio).incoming.take() else {
         ssl::BIO_set_retry_read(bio);
         return -1;
     };
@@ -187,7 +187,7 @@ fn configure(
     ssl: &SSL,
     context: &Context,
     role: &Role<'_>,
-) -> Result<(Expected, Option<OwnedSslSession>), &'static str> {
+) -> Result<(ExpectedPeer, Option<OwnedSslSession>), &'static str> {
     let mut offered = None;
     let (id, expected) = match *role {
         Role::Server(hello) => {
@@ -196,7 +196,7 @@ fn configure(
             if ffi::DTLS_set_initial_sequence_numbers(ssl, message, record) != 1 {
                 return Err("SSL_new failed");
             }
-            (context.id(), Expected::Anyone)
+            (context.id(), ExpectedPeer::Any)
         }
         Role::Client {
             servername,
@@ -223,8 +223,8 @@ fn configure(
                 return Err("Failed to set peer hostname for verification");
             }
             let expected = match bun_core::ip_address::parse_uv_inet_pton(verify_host) {
-                Some(ip) => Expected::Ip(ip),
-                None => Expected::Host(verify_host.into()),
+                Some(ip) => ExpectedPeer::Ip(ip),
+                None => ExpectedPeer::Host(verify_host.into()),
             };
             (id, expected)
         }
@@ -245,7 +245,7 @@ impl Session {
     ) -> Result<(RefPtr<Self>, JSValue), &'static str> {
         let ssl = ffi::SSL_new(context.ssl_ctx()).ok_or("SSL_new failed")?;
         let (expected, offered) = configure(&ssl, context, role)?;
-        ffi::SSL_set_mtu(&ssl, endpoint.options().mtu.min(MAX_DATAGRAM));
+        ffi::SSL_set_mtu(&ssl, endpoint.options().mtu.min(MAX_DATAGRAM_LEN));
         ffi::DTLSv1_set_initial_timeout_duration(&ssl, INITIAL_RETRANSMIT_MS);
         let bio = ssl::BIO_new(bio_method()).ok_or("BIO_new failed")?;
         let (raw_ssl, now) = (ffi::raw(&ssl), now_ns());
@@ -256,7 +256,7 @@ impl Session {
             global: BackRef::new(endpoint.global()),
             script_context: endpoint.script_context(),
             ssl: JsCell::new(Some(ssl)),
-            in_ssl: Cell::new(false),
+            in_ssl_call: Cell::new(false),
             context: context.clone(),
             selected: JsCell::new(None),
             endpoint: JsCell::new(Some(endpoint.clone())),
@@ -337,14 +337,14 @@ impl Session {
         let Some(ssl) = self.ssl() else {
             return Err(ssl::SSL_ERROR_SSL);
         };
-        debug_assert!(!self.in_ssl.get());
+        debug_assert!(!self.in_ssl_call.get());
         ssl::ERR_clear_error();
-        self.in_ssl.set(true);
-        self.did_drive(ssl, call(ssl))
+        self.in_ssl_call.set(true);
+        self.finish_ssl_call(ssl, call(ssl))
     }
 
-    fn did_drive(&self, ssl: &SSL, status: c_int) -> Result<c_int, c_int> {
-        self.in_ssl.set(false);
+    fn finish_ssl_call(&self, ssl: &SSL, status: c_int) -> Result<c_int, c_int> {
+        self.in_ssl_call.set(false);
         let result = if status > 0 {
             Ok(status)
         } else {
@@ -362,7 +362,7 @@ impl Session {
         event.emit(self.global(), self.script_context, target, argument);
     }
 
-    fn emit_made(&self, event: Event, make: impl FnOnce(&JSGlobalObject) -> JsResult<JSValue>) {
+    fn emit_with(&self, event: Event, make: impl FnOnce(&JSGlobalObject) -> JsResult<JSValue>) {
         if self.global().has_exception() {
             return;
         }
@@ -375,24 +375,24 @@ impl Session {
         }
     }
 
-    /// From inside the handshake: what a callback that the context holds answers. What it throws waits for `fail`.
-    pub(super) fn ask(
+    /// Calls a callback of the context during the handshake and returns its result. An exception is kept for `fail`.
+    pub(super) fn call_context_callback(
         &self,
-        callback_of: fn(JSValue) -> Option<JSValue>,
-        question: Option<&[u8]>,
+        get_callback: fn(JSValue) -> Option<JSValue>,
+        input: Option<&[u8]>,
     ) -> Option<JSValue> {
         let global = self.global();
         let this_value = self.this_value.try_get()?;
-        let callback = callback_of(js::context_get_cached(this_value)?)?;
+        let callback = get_callback(js::context_get_cached(this_value)?)?;
         if global.has_exception() {
             return None;
         }
         let _context = global.bun_vm().enter_context(self.script_context);
-        let answer = question
+        let answer = input
             .map_or(Ok(JSValue::UNDEFINED), |text| {
                 bun_string_jsc::create_utf8_for_js(global, text)
             })
-            .and_then(|question| callback.call(global, JSValue::UNDEFINED, &[question]));
+            .and_then(|input| callback.call(global, JSValue::UNDEFINED, &[input]));
         // What JavaScript did to the queue is not BoringSSL's to find.
         ssl::ERR_clear_error();
         match answer {
@@ -421,8 +421,8 @@ impl Session {
             unsafe { ffi::X509_check_ip(leaf, octets.as_ptr(), octets.len(), 0) == 1 }
         };
         let (matches, error) = match &self.expected {
-            Expected::Anyone => return ffi::X509_V_OK,
-            Expected::Host(host) => (
+            ExpectedPeer::Any => return ffi::X509_V_OK,
+            ExpectedPeer::Host(host) => (
                 bun_boringssl::Bun__X509__checkHost(
                     Some(leaf),
                     host[..].into(),
@@ -431,10 +431,10 @@ impl Session {
                 ) == 1,
                 ffi::X509_V_ERR_HOSTNAME_MISMATCH,
             ),
-            Expected::Ip(IpAddr::V4(ip)) => {
+            ExpectedPeer::Ip(IpAddr::V4(ip)) => {
                 (check_ip(&ip.octets()), ffi::X509_V_ERR_IP_ADDRESS_MISMATCH)
             }
-            Expected::Ip(IpAddr::V6(ip)) => {
+            ExpectedPeer::Ip(IpAddr::V6(ip)) => {
                 (check_ip(&ip.octets()), ffi::X509_V_ERR_IP_ADDRESS_MISMATCH)
             }
         };
@@ -462,7 +462,7 @@ impl Session {
         match result {
             Ok(_) | Err(ssl::SSL_ERROR_WANT_READ) => {}
             Err(ssl::SSL_ERROR_ZERO_RETURN) => {
-                self.closed_by_peer();
+                self.on_peer_close();
                 return Ok(());
             }
             Err(_) => return Err(take_ssl_error()),
@@ -483,7 +483,7 @@ impl Session {
         }
         let protocol = ssl::SSL_get_version(ssl).to_cstr().to_bytes();
         for line in &keylog_lines {
-            self.emit_made(Event::Keylog, |global| {
+            self.emit_with(Event::Keylog, |global| {
                 bun_string_jsc::create_utf8_for_js(global, line.as_bytes())
             });
             if self.state.get() != State::Handshaking {
@@ -493,7 +493,7 @@ impl Session {
         if result.is_ok() {
             self.state.set(State::Open);
             self.stamp(Stat::HandshakeCompletedAt);
-            self.emit_made(Event::Handshake, |global| {
+            self.emit_with(Event::Handshake, |global| {
                 bun_string_jsc::create_utf8_for_js(global, protocol)
             });
         }
@@ -514,22 +514,22 @@ impl Session {
                     if self.has_message_listener.get() {
                         // SAFETY: `SSL_read` wrote `read` bytes.
                         let message = unsafe { buffer[..read as usize].assume_init_ref() };
-                        self.emit_made(Event::Message, |global| {
+                        self.emit_with(Event::Message, |global| {
                             ArrayBuffer::create_buffer(global, message)
                         });
                     }
                 }
                 Err(ssl::SSL_ERROR_WANT_READ) => break,
-                Err(ssl::SSL_ERROR_ZERO_RETURN) => self.closed_by_peer(),
+                Err(ssl::SSL_ERROR_ZERO_RETURN) => self.on_peer_close(),
                 Err(_) => return Err(take_ssl_error()),
             }
         }
         Ok(())
     }
 
-    fn closed_by_peer(&self) {
+    fn on_peer_close(&self) {
         self.shutdown();
-        self.leave_endpoint();
+        self.detach_from_endpoint();
         self.emit(Event::Close, JSValue::UNDEFINED);
         self.destroy();
     }
@@ -555,7 +555,7 @@ impl Session {
         let this_value = self.this_value.try_get();
         match this_value.and_then(|this_value| js::thrown_take_cached(this_value, self.global())) {
             Some(thrown) => self.emit(Event::Thrown, thrown),
-            None => self.emit_made(Event::Error, |global| {
+            None => self.emit_with(Event::Error, |global| {
                 bun_string_jsc::create_utf8_for_js(global, failure)
             }),
         }
@@ -573,7 +573,7 @@ impl Session {
 
     /// The caller holds a ref.
     pub(super) fn receive(&self, datagram: &[u8]) {
-        if !self.is_live() || self.in_ssl.get() {
+        if !self.is_live() || self.in_ssl_call.get() {
             return;
         }
         self.incoming.set(Some(NonNull::from(datagram)));
@@ -618,7 +618,7 @@ impl Session {
         const TIMED_OUT: &[u8] = b"DTLS handshake timeout";
         self.timer.state.set(TimerState::FIRED);
         // What is inside BoringSSL arms the timer again when it returns.
-        if !self.is_live() || self.in_ssl.get() {
+        if !self.is_live() || self.in_ssl_call.get() {
             return;
         }
         if self.state.get() == State::Handshaking
@@ -645,14 +645,14 @@ impl Session {
 
     fn shutdown(&self) {
         self.state.set(State::Ending);
-        if !self.in_ssl.get() {
+        if !self.in_ssl_call.get() {
             // SAFETY: `drive` is not re-entered. It sends nothing while the handshake is in progress.
             let _ = self.drive(|ssl| unsafe { ssl::SSL_shutdown(ffi::raw(ssl)) });
             ssl::ERR_clear_error();
         }
     }
 
-    fn leave_endpoint(&self) {
+    fn detach_from_endpoint(&self) {
         if let Some(endpoint) = self.endpoint.take() {
             endpoint.remove(self.peer);
         }
@@ -660,7 +660,7 @@ impl Session {
 
     /// The first flight of a client. Returns why it failed, and the caller then destroys the session.
     pub(crate) fn start(&self) -> Option<Failure> {
-        if !self.is_live() || self.in_ssl.get() {
+        if !self.is_live() || self.in_ssl_call.get() {
             return None;
         }
         let failure = self.advance().err()?;
@@ -683,8 +683,8 @@ impl Session {
         }
         self.stamp(Stat::DestroyedAt);
         self.timer.disarm();
-        self.leave_endpoint();
-        if !self.in_ssl.get() {
+        self.detach_from_endpoint();
+        if !self.in_ssl_call.get() {
             self.ssl.set(None);
         }
         self.this_value.downgrade();
@@ -735,21 +735,24 @@ impl Session {
     ) -> bindgen::Result<'a, JsLocal<'a, BufferSource>> {
         let mut out = vec![0u8; length as usize].into_boxed_slice();
         let is_reserved = RESERVED_LABELS.iter().any(|own| label.starts_with(own));
-        let exported = self.open_ssl().filter(|_| !is_reserved).is_some_and(|ssl| {
-            // SAFETY: each pointer has the length that is passed with it.
-            unsafe {
-                ssl::SSL_export_keying_material(
-                    ffi::raw(ssl),
-                    out.as_mut_ptr(),
-                    out.len(),
-                    label.as_ptr().cast(),
-                    label.len(),
-                    context.unwrap_or_default().as_ptr(),
-                    context.unwrap_or_default().len(),
-                    c_int::from(context.is_some()),
-                ) == 1
-            }
-        });
+        let exported = self
+            .ssl_if_open()
+            .filter(|_| !is_reserved)
+            .is_some_and(|ssl| {
+                // SAFETY: each pointer has the length that is passed with it.
+                unsafe {
+                    ssl::SSL_export_keying_material(
+                        ffi::raw(ssl),
+                        out.as_mut_ptr(),
+                        out.len(),
+                        label.as_ptr().cast(),
+                        label.len(),
+                        context.unwrap_or_default().as_ptr(),
+                        context.unwrap_or_default().len(),
+                        c_int::from(context.is_some()),
+                    ) == 1
+                }
+            });
         if !exported {
             ssl::ERR_clear_error();
             return Err(heap.error_with_code(
@@ -760,12 +763,12 @@ impl Session {
         heap.create_buffer_from_box(out)
     }
 
-    fn open_ssl(&self) -> Option<&SSL> {
+    fn ssl_if_open(&self) -> Option<&SSL> {
         self.ssl().filter(|_| self.state.get() == State::Open)
     }
 
     /// Until the server has answered, BoringSSL describes the session that was offered to it.
-    fn answered_ssl(&self) -> Option<&SSL> {
+    fn negotiated_ssl(&self) -> Option<&SSL> {
         self.ssl().filter(|ssl| {
             ssl::SSL_session_reused(ssl) == 1
                 || (self.offered.as_deref())
@@ -819,7 +822,7 @@ impl Session {
 
     pub(crate) fn get_cipher(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
         let global = cx.global();
-        let Some(cipher) = self.answered_ssl().and_then(ssl::SSL_get_current_cipher) else {
+        let Some(cipher) = self.negotiated_ssl().and_then(ssl::SSL_get_current_cipher) else {
             return Ok(JSValue::UNDEFINED);
         };
         let result = JSValue::create_empty_object(global, 3);
@@ -831,7 +834,7 @@ impl Session {
     pub(crate) fn peer_certificates(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
         let global = cx.global();
         let chain = self
-            .answered_ssl()
+            .negotiated_ssl()
             .and_then(ffi::SSL_get_peer_full_cert_chain);
         let mut certificates = Vec::new();
         while let Some(next) = chain.and_then(|chain| ssl::sk_X509_value(chain, certificates.len()))
@@ -872,7 +875,7 @@ impl Session {
         &self,
         heap: &JsHeap<'a>,
     ) -> bindgen::Result<'a, Option<JsLocal<'a, BufferSource>>> {
-        self.open_ssl()
+        self.ssl_if_open()
             // SAFETY: null, or the session that `ssl` holds.
             .and_then(|ssl| unsafe { ssl::SSL_get_session(ssl).as_ref() })
             .and_then(SSL_SESSION::to_der)

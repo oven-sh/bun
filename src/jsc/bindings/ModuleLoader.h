@@ -119,7 +119,7 @@ JSC::JSObject* appendInternalModuleExports(Zig::GlobalObject*, JSC::JSObject* ob
 JSC::JSObject* appendNativeModuleExports(Zig::GlobalObject*, uint32_t registryID, WTF::Vector<JSC::Identifier, 4>& exportNames, JSC::MarkedArgumentBuffer& exportValues);
 
 JSC::JSObject* createAsyncModuleRequiredError(JSC::JSGlobalObject*, const WTF::String& specifier);
-void nameRequiredJSONFileInError(JSC::VM&, JSC::JSValue thrown, const WTF::String& path);
+void addJSONFilePathToError(JSC::VM&, JSC::JSValue thrown, const WTF::String& path);
 
 JSValue fetchCommonJSModule(
     Zig::GlobalObject* globalObject,

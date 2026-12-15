@@ -2059,8 +2059,8 @@ impl<const SSL: bool> NewSocket<SSL> {
         let global = handlers.global_object;
         let this_value = self.get_this_value(&global);
         let _cell = handlers.keep_cell_alive();
-        let completes_writes = first_report && !handlers.on_write_complete().is_empty();
-        if completes_writes {
+        let defers_write_complete = first_report && !handlers.on_write_complete().is_empty();
+        if defers_write_complete {
             self.update_flags(|f| f.insert(Flags::IN_ON_HANDSHAKE));
         }
 
@@ -2117,9 +2117,9 @@ impl<const SSL: bool> NewSocket<SSL> {
             None => Ok(()),
         };
         drop(scope);
-        if completes_writes {
-            while self.flags.get().contains(Flags::OWES_WRITE_COMPLETE) {
-                self.update_flags(|f| f.remove(Flags::OWES_WRITE_COMPLETE));
+        if defers_write_complete {
+            while self.flags.get().contains(Flags::WRITE_COMPLETE_PENDING) {
+                self.update_flags(|f| f.remove(Flags::WRITE_COMPLETE_PENDING));
                 handlers.call_write_complete(this_value, 0);
             }
             self.update_flags(|f| f.remove(Flags::IN_ON_HANDSHAKE));
@@ -2770,7 +2770,7 @@ impl<const SSL: bool> NewSocket<SSL> {
             if self.flags.get().contains(Flags::IN_ON_HANDSHAKE)
                 && !matches!(self.socket.get().socket, uws::InternalSocket::UwsHttp(_))
             {
-                self.update_flags(|f| f.insert(Flags::OWES_WRITE_COMPLETE));
+                self.update_flags(|f| f.insert(Flags::WRITE_COMPLETE_PENDING));
                 return Ok(JSValue::FALSE);
             }
             return Ok(JSValue::TRUE);
@@ -3337,12 +3337,12 @@ impl<const SSL: bool> NewSocket<SSL> {
     pub(crate) fn get_write_queue_size(&self, cx: &mut JsScope<'_>) -> JsResult<f64> {
         let size = self.write_queue_size() as f64;
         let wrapper = self.this_value.try_get().filter(|_| SSL);
-        add_queue_of_duplex(cx, wrapper, size)
+        add_duplex_queue_size(cx, wrapper, size)
     }
 }
 
 /// `size` and what the stream under `tls_socket` holds, if it was made over one.
-fn add_queue_of_duplex(
+fn add_duplex_queue_size(
     cx: &mut JsScope<'_>,
     tls_socket: Option<JSValue>,
     size: f64,
@@ -3656,7 +3656,7 @@ bitflags::bitflags! {
         /// `on_handshake` is calling node:net.
         const IN_ON_HANDSHAKE      = 1 << 20;
         /// `on_handshake` calls `writeComplete` before it returns.
-        const OWES_WRITE_COMPLETE  = 1 << 21;
+        const WRITE_COMPLETE_PENDING  = 1 << 21;
         /// TCP_NODELAY is known to be on, so asking for it again costs no syscall. node:net asks for each connection of an http.Server, and the accept has set it.
         const NO_DELAY = 1 << 30;
         /// The `ws` package's WebSocket on this connection has closed, and the kernel had taken everything it queued.

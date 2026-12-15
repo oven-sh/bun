@@ -32,7 +32,7 @@ extern "C" void JSC__VM__notifyNeedInterrupt(JSC::VM* vm)
 namespace Bun {
 using namespace JSC;
 
-static constexpr int exitCodeOfTimeout = 124;
+static constexpr int timeoutExitCode = 124;
 static constexpr Seconds responseGrace = 2_s;
 static constexpr Seconds exitGrace = 5_s;
 
@@ -47,8 +47,8 @@ enum class Phase : uint8_t {
 static Lock timeoutLock;
 static Condition timeoutCondition;
 static std::atomic<Phase> timeoutPhase { Phase::Off };
-static VM* vmOfMainThread;
-static const char* durationAsWritten;
+static VM* mainThreadVM;
+static const char* timeoutDurationText;
 static bool writesReportOnTimeout;
 
 bool hasProcessTimeout()
@@ -58,7 +58,7 @@ bool hasProcessTimeout()
 
 static void printTimeoutHeader()
 {
-    fprintf(stderr, "(node:%d) Process timed out after %s (--process-timeout). Exiting with code %d.\n", static_cast<int>(getCurrentProcessID()), durationAsWritten, exitCodeOfTimeout);
+    fprintf(stderr, "(node:%d) Process timed out after %s (--process-timeout). Exiting with code %d.\n", static_cast<int>(getCurrentProcessID()), timeoutDurationText, timeoutExitCode);
 }
 
 static void printToStderr(const String& text)
@@ -73,7 +73,7 @@ static void printToStderr(const String& text)
 #if !OS(WINDOWS)
     bun_restore_stdio();
 #endif
-    std::_Exit(exitCodeOfTimeout);
+    std::_Exit(timeoutExitCode);
 }
 
 static void waitWhile(Phase current, MonotonicTime until) WTF_REQUIRES_LOCK(timeoutLock)
@@ -91,7 +91,7 @@ static bool changePhase(std::initializer_list<Phase> from, Phase to)
     return true;
 }
 
-static HashSet<WebCore::ScriptExecutionContextIdentifier>& workersThatResponded() WTF_REQUIRES_LOCK(timeoutLock)
+static HashSet<WebCore::ScriptExecutionContextIdentifier>& responsiveWorkers() WTF_REQUIRES_LOCK(timeoutLock)
 {
     static NeverDestroyed<HashSet<WebCore::ScriptExecutionContextIdentifier>> workers;
     return workers;
@@ -100,7 +100,7 @@ static HashSet<WebCore::ScriptExecutionContextIdentifier>& workersThatResponded(
 bool didWorkerRespondToProcessTimeout(WebCore::ScriptExecutionContextIdentifier context)
 {
     Locker locker { timeoutLock };
-    return workersThatResponded().contains(context);
+    return responsiveWorkers().contains(context);
 }
 
 // Only `--process-timeout` and reports run this.
@@ -127,7 +127,7 @@ static void waitForWorkersToRespond(Zig::GlobalObject* globalObject)
     Locker locker { timeoutLock };
     timeoutCondition.waitFor(timeoutLock, responseGrace, [&] {
         assertIsHeld(timeoutLock);
-        return workersThatResponded().size() >= workers.size();
+        return responsiveWorkers().size() >= workers.size();
     });
 }
 
@@ -147,13 +147,13 @@ static JSValue describeWorkers(Zig::GlobalObject* globalObject)
 
 void handleProcessTimeoutIfExpired(VM& vm)
 {
-    if (timeoutPhase.load() == Phase::Handling && &vm != vmOfMainThread) {
+    if (timeoutPhase.load() == Phase::Handling && &vm != mainThreadVM) {
         Locker locker { timeoutLock };
-        workersThatResponded().add(defaultGlobalObject(vm)->scriptExecutionContext()->identifier());
+        responsiveWorkers().add(defaultGlobalObject(vm)->scriptExecutionContext()->identifier());
         timeoutCondition.notifyAll();
         return;
     }
-    if (timeoutPhase.load() != Phase::Fired || &vm != vmOfMainThread || !changePhase({ Phase::Fired }, Phase::Handling))
+    if (timeoutPhase.load() != Phase::Fired || &vm != mainThreadVM || !changePhase({ Phase::Fired }, Phase::Handling))
         return;
 
     auto* globalObject = defaultGlobalObject(vm);
@@ -190,20 +190,20 @@ void handleProcessTimeoutIfExpired(VM& vm)
 
     if (writesReportOnTimeout) {
         waitForWorkersToRespond(globalObject);
-        writeReportOfProcessTimeout(globalObject, stack);
+        writeProcessTimeoutReport(globalObject, stack);
         scope.clearException();
     }
 
     // Not 'exit': what keeps the process running may be its listeners.
-    globalObject->processObject()->reallyExit(globalObject, exitCodeOfTimeout);
+    globalObject->processObject()->reallyExit(globalObject, timeoutExitCode);
 }
 
 #pragma clang attribute pop
 
 extern "C" void Bun__ProcessTimeout__start(Zig::GlobalObject* globalObject, uint64_t milliseconds, const char* duration, bool writesReport)
 {
-    vmOfMainThread = &globalObject->vm();
-    durationAsWritten = duration;
+    mainThreadVM = &globalObject->vm();
+    timeoutDurationText = duration;
     writesReportOnTimeout = writesReport;
     timeoutPhase.store(Phase::Armed);
     auto deadline = MonotonicTime::now() + Seconds::fromMilliseconds(milliseconds);
@@ -215,7 +215,7 @@ extern "C" void Bun__ProcessTimeout__start(Zig::GlobalObject* globalObject, uint
 
         if (timeoutPhase.load() == Phase::Armed) {
             timeoutPhase.store(Phase::Fired);
-            vmOfMainThread->notifyNeedShellTimeoutCheck();
+            mainThreadVM->notifyNeedShellTimeoutCheck();
             WebCore::ScriptExecutionContext::postTaskTo(context, [](WebCore::ScriptExecutionContext& context) {
                 handleProcessTimeoutIfExpired(context.globalObject()->vm());
             });

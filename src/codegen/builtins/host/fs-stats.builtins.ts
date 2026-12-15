@@ -1,18 +1,18 @@
 import * as b from "bun-builtins-table";
 import { datesOfStatsCell } from "./native-cells.ts";
 
-// NodeFSStatBinding.cpp getDateField() and getInstantField(): it reads `source` off the object that it is entered with, makes a `made` of it and puts that on the object under its own name, whatever the object is.
-const lazyTime = (name: string, source: string, made: "Date" | "Temporal.Instant") =>
+// NodeFSStatBinding.cpp getDateField() and getInstantField(): reads `source` from the receiver, converts it to a `className` and caches that on the receiver under `name`, whatever the receiver is.
+const lazyTime = (name: string, source: string, className: "Date" | "Temporal.Instant") =>
   ({
     this: b.any,
-    getter: b.union(b.instance(made), b.undefined),
+    getter: b.union(b.instance(className), b.undefined),
     capability: "js",
     throws: true,
     runsOnlyOperandCode: true,
     uses: {
       this: [
         b.runsTransitively(b.named(source), "ToPrimitive"),
-        b.createdIn(b.instance(made).fresh, b.nativeCell(datesOfStatsCell)),
+        b.createdIn(b.instance(className).fresh, b.nativeCell(datesOfStatsCell)),
         b.definesName([name], b.nativeCell(datesOfStatsCell)),
         b.returnedFrom(datesOfStatsCell),
       ],

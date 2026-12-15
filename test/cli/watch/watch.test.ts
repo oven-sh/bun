@@ -1428,16 +1428,23 @@ describe.concurrent("the watch mode of Node.js runs the file in a child process"
     await bun.waitFor("read 2\n");
   });
 
-  const limitsWatches = "echo 1 > /proc/sys/user/max_inotify_watches";
+  const limitWatchesCommand = "echo 1 > /proc/sys/user/max_inotify_watches";
   const canLimitWatches =
     isLinux &&
     Bun.which("unshare") !== null &&
-    Bun.spawnSync({ cmd: ["unshare", "-Ur", "/bin/sh", "-c", limitsWatches], stderr: "ignore" }).exitCode === 0;
+    Bun.spawnSync({ cmd: ["unshare", "-Ur", "/bin/sh", "-c", limitWatchesCommand], stderr: "ignore" }).exitCode === 0;
 
   it.skipIf(!canLimitWatches)("--watch-path says that the system has no watches left", async () => {
     using dir = tempDir("watch-path-limit", { "main.js": `console.log("ran");`, "data/a/1": "", "data/b/1": "" });
     await using proc = Bun.spawn({
-      cmd: ["unshare", "-Ur", "/bin/sh", "-c", `${limitsWatches} && exec "$0" run --watch-path=data main.js`, bunExe()],
+      cmd: [
+        "unshare",
+        "-Ur",
+        "/bin/sh",
+        "-c",
+        `${limitWatchesCommand} && exec "$0" run --watch-path=data main.js`,
+        bunExe(),
+      ],
       cwd: String(dir),
       env: bunEnv,
       stderr: "pipe",

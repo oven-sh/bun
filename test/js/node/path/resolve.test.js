@@ -357,8 +357,8 @@ describe("path.resolve", () => {
         }
       }`;
     const imports = `import fs from "node:fs"; import path from "node:path";`;
-    const resolvedIn = name => [`${name}/a`, `${name}/a`, "../b", "..\\b", name, "a", name, `${name}/a`];
-    const resolved = resolvedIn("removed");
+    const expectedForCwd = name => [`${name}/a`, `${name}/a`, "../b", "..\\b", name, "a", name, `${name}/a`];
+    const resolved = expectedForCwd("removed");
     const refused = resolved.map(() => "ENOENT uv_cwd");
 
     test.each([
@@ -377,7 +377,7 @@ describe("path.resolve", () => {
         "removed",
         [],
         `fs.rmdirSync("../removed"); process.cwd = () => "/made";`,
-        resolvedIn("made"),
+        expectedForCwd("made"),
       ],
     ])("%s", async (_, cwd, flags, remove, lines) => {
       using dir = tempDir("resolve-removed-cwd", { "removed": {}, "main.mjs": imports + remove + print });

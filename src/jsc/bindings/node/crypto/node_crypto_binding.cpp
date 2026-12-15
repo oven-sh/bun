@@ -90,7 +90,7 @@ JSC_DEFINE_HOST_FUNCTION(jsGetCurves, (JSC::JSGlobalObject * lexicalGlobalObject
     return JSValue::encode(result);
 }
 
-static EncodedJSValue sortedArrayOf(JSC::JSGlobalObject* globalObject, Vector<String>& names)
+static EncodedJSValue toSortedArray(JSC::JSGlobalObject* globalObject, Vector<String>& names)
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -113,7 +113,7 @@ JSC_DEFINE_HOST_FUNCTION(jsGetHashes, (JSC::JSGlobalObject * lexicalGlobalObject
     Vector<String> names;
     for (auto& digest : ncrypto::getDigestNames())
         names.append(digest.name);
-    RELEASE_AND_RETURN(scope, sortedArrayOf(lexicalGlobalObject, names));
+    RELEASE_AND_RETURN(scope, toSortedArray(lexicalGlobalObject, names));
 }
 
 // For pbkdf2(), which is in Rust.
@@ -135,7 +135,7 @@ JSC_DEFINE_HOST_FUNCTION(jsGetCiphers, (JSC::JSGlobalObject * lexicalGlobalObjec
         &names);
     for (auto& item : CipherModes::names())
         names.append(String::fromLatin1(item.name));
-    RELEASE_AND_RETURN(scope, sortedArrayOf(lexicalGlobalObject, names));
+    RELEASE_AND_RETURN(scope, toSortedArray(lexicalGlobalObject, names));
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsCertVerifySpkac, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))

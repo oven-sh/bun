@@ -60,7 +60,7 @@ const source = `(function (host) {
       return port;
     },
     emit(native, didFail, data, ...ports) {
-      const port = host.portOf(native);
+      const port = host.getWrapperPort(native);
       const type = didFail ? "messageerror" : "message";
       const handler = port["on" + type];
       if (typeof handler === "function") port["on" + type](new MessageEvent(data, port, type, ports));
@@ -90,7 +90,7 @@ const receivers = new SafeWeakMap() as WeakMap<object, { wrap(native: MessagePor
 const natives = new SafeWeakMap() as WeakMap<object, MessagePort>;
 const ports = new SafeWeakMap() as WeakMap<MessagePort, object>;
 
-function receiverOf(context: object) {
+function getOrCreateReceiver(context: object) {
   let receiver = receivers.get(context);
   if (receiver === undefined) {
     const { Script } = require("node:vm");
@@ -120,7 +120,7 @@ function receiverOf(context: object) {
         moveToVMContext(native, receiver!.wrap, receiver!.emit);
         ref.$call(native);
       },
-      portOf(native: MessagePort) {
+      getWrapperPort(native: MessagePort) {
         return ports.get(native);
       },
     });
@@ -141,7 +141,7 @@ function moveMessagePortToContext(port: object, context: object, isClosed: boole
   }
   if (isClosed) throw $ERR_CLOSED_MESSAGE_PORT("Cannot send data on closed MessagePort");
   if (!$isObject(context) || !require("node:vm").isContext(context)) throw invalidArgument("Invalid context argument");
-  const receiver = receiverOf(context);
+  const receiver = getOrCreateReceiver(context);
   const native = transferMessagePort(port);
   if (native === undefined) throw $ERR_CLOSED_MESSAGE_PORT("Cannot send data on closed MessagePort");
   return receiver.wrap(native);

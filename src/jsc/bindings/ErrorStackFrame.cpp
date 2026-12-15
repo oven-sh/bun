@@ -58,16 +58,16 @@ void adjustPositionBackwards(ZigStackFramePosition& pos, int amount, CodeBlock* 
     pos.byte_position -= amount;
 }
 
-bool isOfNodeVM(JSC::CodeBlock* code)
+bool isNodeVMCode(JSC::CodeBlock* code)
 {
     auto* provider = code ? code->source().provider() : nullptr;
     auto* fetcher = provider ? provider->sourceOrigin().fetcher() : nullptr;
     return fetcher && fetcher->fetcherType() == ScriptFetcher::Type::NodeVM;
 }
 
-bool isOfNodeVMModule(JSC::CodeBlock* code)
+bool isNodeVMModuleCode(JSC::CodeBlock* code)
 {
-    return isOfNodeVM(code) && code->source().provider()->sourceType() == SourceProviderSourceType::Module;
+    return isNodeVMCode(code) && code->source().provider()->sourceType() == SourceProviderSourceType::Module;
 }
 
 static bool isIdentifierPart(char16_t character)
@@ -76,16 +76,16 @@ static bool isIdentifierPart(char16_t character)
 }
 
 // How far the source is read back from the position of a frame.
-static unsigned lowestIndexToRead(unsigned index)
+static unsigned lookbehindLimit(unsigned index)
 {
     return index - std::min(index, 1024u);
 }
 
-// To V8, the load that a statement begins with is where the statement is.
-static unsigned startOfStatementThatBeginsWithLoad(StringView source, unsigned identifierStart)
+// V8 reports an identifier load that begins a statement at the start of that statement.
+static unsigned findStatementStart(StringView source, unsigned identifierStart)
 {
     unsigned tokenStart = identifierStart;
-    unsigned lowest = lowestIndexToRead(identifierStart);
+    unsigned lowest = lookbehindLimit(identifierStart);
     for (unsigned index = identifierStart; index > lowest;) {
         char16_t character = source[index - 1];
         if (isASCIIWhitespace(character)) {
@@ -116,7 +116,7 @@ static ZigStackFramePosition computeAdjustedPosition(JSC::CodeBlock* code, JSC::
 {
     auto expr = code->expressionInfoForBytecodeIndex(bc);
     // Equal texts share the cache of lineColumnForBytecodeIndex(), and the provider of vm.compileFunction() shifts its lines.
-    auto lineColumn = isOfNodeVM(code) ? code->source().provider()->documentLineColumnForOffset(expr.divot) : code->lineColumnForBytecodeIndex(bc);
+    auto lineColumn = isNodeVMCode(code) ? code->source().provider()->documentLineColumnForOffset(expr.divot) : code->lineColumnForBytecodeIndex(bc);
 
     ZigStackFramePosition pos {
         .line_zero_based = OrdinalNumber::fromOneBasedInt(lineColumn.line).zeroBasedInt(),
@@ -144,17 +144,17 @@ static ZigStackFramePosition computeAdjustedPosition(JSC::CodeBlock* code, JSC::
         break;
 
     default:
-        if (Bun__pretendsToBeNode || isOfNodeVM(code)) [[unlikely]] {
+        if (Bun__pretendsToBeNode || isNodeVMCode(code)) [[unlikely]] {
             auto source = code->source().provider()->source();
             unsigned index = pos.byte_position;
             if ((inst->opcodeID() == op_resolve_scope || inst->opcodeID() == op_get_from_scope) && expr.startOffset <= index && index <= source.length())
-                adjustPositionBackwards(pos, index - startOfStatementThatBeginsWithLoad(source, index - expr.startOffset), code);
+                adjustPositionBackwards(pos, index - findStatementStart(source, index - expr.startOffset), code);
             else if (index + 1 < source.length() && source[index] == '.' && source[index + 1] != '.') {
                 pos.byte_position++;
                 pos.column_zero_based++;
             } else if (index < source.length() && source[index] == '(') {
                 unsigned start = index;
-                while (start > lowestIndexToRead(index) && isIdentifierPart(source[start - 1]))
+                while (start > lookbehindLimit(index) && isIdentifierPart(source[start - 1]))
                     start--;
                 adjustPositionBackwards(pos, index - start, code);
             }
@@ -169,7 +169,7 @@ ZigStackFramePosition getAdjustedPositionForBytecode(JSC::CodeBlock* code, JSC::
 {
     auto* unlinked = code->unlinkedCodeBlock();
     // The initializers of fields all have the source of the function that their classes are in, so the key does not tell them apart.
-    if (!Bun__pretendsToBeNode || isOfNodeVM(code) || unlinked->parseMode() == SourceParseMode::ClassFieldInitializerMode)
+    if (!Bun__pretendsToBeNode || isNodeVMCode(code) || unlinked->parseMode() == SourceParseMode::ClassFieldInitializerMode)
         return computeAdjustedPosition(code, bc);
 
     // As node, each frame of each stack comes here. The address of collected code is used again, and the ID of a provider is not.
@@ -195,7 +195,7 @@ ZigStackFramePosition getAdjustedPositionForBytecode(JSC::CodeBlock* code, JSC::
     return entry.position;
 }
 
-ZigStackFramePosition getPositionOfThrowForBytecode(JSC::CodeBlock* code, JSC::BytecodeIndex bc)
+ZigStackFramePosition getThrowPositionForBytecode(JSC::CodeBlock* code, JSC::BytecodeIndex bc)
 {
     auto pos = getAdjustedPositionForBytecode(code, bc);
     if (code->instructionAt(bc)->opcodeID() == op_throw)
@@ -203,7 +203,7 @@ ZigStackFramePosition getPositionOfThrowForBytecode(JSC::CodeBlock* code, JSC::B
     return pos;
 }
 
-LineOfSource lineOfSourceAt(JSC::CodeBlock* code, const ZigStackFramePosition& position)
+SourceLineInfo sourceLineAt(JSC::CodeBlock* code, const ZigStackFramePosition& position)
 {
     auto isLineTerminator = [](char16_t character) {
         return character == '\n' || character == '\r' || character == 0x2028 || character == 0x2029;

@@ -21,6 +21,6 @@ Vector<RunningWorker> runningWorkers(Zig::GlobalObject*);
 bool hasProcessTimeout();
 void handleProcessTimeoutIfExpired(JSC::VM&);
 bool didWorkerRespondToProcessTimeout(WebCore::ScriptExecutionContextIdentifier);
-void writeReportOfProcessTimeout(Zig::GlobalObject*, const WTF::String& stack);
+void writeProcessTimeoutReport(Zig::GlobalObject*, const WTF::String& stack);
 
 }

@@ -7247,7 +7247,7 @@ impl<'p, 's> Checker<'p, 's> {
             && !self.answers_lowering
             && !self.lacks_stack_of_rings
             && self.restart_with.is_some()
-            && self.is_left_frame_unwound()
+            && self.was_last_frame_unwound()
         {
             cold_path();
             frame.circular = false;

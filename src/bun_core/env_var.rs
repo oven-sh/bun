@@ -61,17 +61,17 @@ fn untrusted_caller() -> Option<&'static Caller> {
     static CALLER: crate::Once<Option<Caller>> = crate::Once::new();
     let caller = CALLER.get_or_init(|| {
         // SAFETY: no precondition.
-        let own = || unsafe { (libc::getuid(), libc::getgid()) };
+        let real_ids = || unsafe { (libc::getuid(), libc::getgid()) };
         // SAFETY: no precondition.
-        let effective = || unsafe { (libc::geteuid(), libc::getegid()) };
-        let of_parent = caller_of_parent();
+        let effective_ids = || unsafe { (libc::geteuid(), libc::getegid()) };
+        let inherited = inherited_caller();
         // macOS does not mark a child that has only inherited the effective ids of its parent.
-        let keeps_ids_of_parent = of_parent.is_some() && effective() != own();
+        let has_inherited_effective_ids = inherited.is_some() && effective_ids() != real_ids();
         // With the ids of the caller, there is nothing to keep from them.
-        let earlier = of_parent.filter(|caller| *caller != Some(own()));
-        let ids = match has_borrowed_privileges() || keeps_ids_of_parent {
+        let earlier = inherited.filter(|caller| *caller != Some(real_ids()));
+        let ids = match has_elevated_privileges() || has_inherited_effective_ids {
             // To name only the nearer of two callers would be to trust the folder and the files of the other.
-            true => earlier.is_none().then(own),
+            true => earlier.is_none().then(real_ids),
             false => earlier?,
         };
         let uid = ids.map(|(uid, _)| uid);
@@ -84,10 +84,10 @@ fn untrusted_caller() -> Option<&'static Caller> {
     caller.as_ref()
 }
 
-/// Anybody can set the variable for a process without borrowed privileges, which then only trusts less.
+/// Anybody can set the variable for a process without elevated privileges, which then only trusts less.
 /// `None` if it is missing or empty, `Some(None)` if it is not `uid:gid`.
 #[cfg(unix)]
-fn caller_of_parent() -> Option<Option<(libc::uid_t, libc::gid_t)>> {
+fn inherited_caller() -> Option<Option<(libc::uid_t, libc::gid_t)>> {
     // SAFETY: `main` is the first to ask, before there is a thread that changes the environment.
     let value = unsafe {
         let value = libc::getenv(c"BUN_UNTRUSTED_CALLER".as_ptr());
@@ -103,10 +103,10 @@ fn caller_of_parent() -> Option<Option<(libc::uid_t, libc::gid_t)>> {
     (!value.is_empty()).then(parse)
 }
 
-/// What is missing in the environment that a program writes for a child. An empty value says that the child can trust its
-/// working directory.
+/// The `BUN_UNTRUSTED_CALLER=` entry to add to the explicit environment of a child, unless it has one. An empty value tells
+/// the child that it can trust its working directory.
 #[cfg(unix)]
-pub fn caller_to_add(
+pub fn missing_caller_env_entry(
     environment: &[Option<crate::CStrRef<'_>>],
 ) -> Option<crate::CStrRef<'static>> {
     let caller = untrusted_caller()?;
@@ -120,23 +120,23 @@ pub fn caller_to_add(
 /// `environment` points to `len` C strings or null pointers.
 #[cfg(unix)]
 #[unsafe(no_mangle)]
-unsafe extern "C" fn Bun__callerToAdd(
+unsafe extern "C" fn Bun__missingCallerEnvEntry(
     environment: *const Option<crate::CStrRef<'_>>,
     len: usize,
 ) -> Option<crate::CStrRef<'static>> {
     // SAFETY: per the contract.
-    caller_to_add(unsafe { core::slice::from_raw_parts(environment, len) })
+    missing_caller_env_entry(unsafe { core::slice::from_raw_parts(environment, len) })
 }
 
-/// The condition of `SafeGetenv` in Node.js. Unlike `has_borrowed_privileges()`, a mark of SELinux or AppArmor counts.
+/// The condition of `SafeGetenv` in Node.js. Unlike `has_elevated_privileges()`, a mark of SELinux or AppArmor counts.
 #[cold]
-pub fn is_trusted_by_node() -> bool {
+pub fn node_trusts_environment() -> bool {
     static IS_TRUSTED: crate::Once<bool> = crate::Once::new();
     *IS_TRUSTED.get_or_init(|| {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
-            auxiliary(libc::AT_SECURE) == 0
-                || (!started_with_borrowed_ids()
+            auxv_entry(libc::AT_SECURE) == 0
+                || (!started_setuid_or_setgid()
                     && permitted_capabilities() == Some(1 << NET_BIND_SERVICE))
         }
         #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
@@ -153,14 +153,14 @@ pub fn is_trusted_by_node() -> bool {
 const NET_BIND_SERVICE: u64 = 10;
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn auxiliary(name: libc::c_ulong) -> libc::c_ulong {
+fn auxv_entry(name: libc::c_ulong) -> libc::c_ulong {
     // SAFETY: it only reads the vector that the kernel gave the process.
     unsafe { libc::getauxval(name) }
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn started_with_borrowed_ids() -> bool {
-    [libc::AT_UID, libc::AT_GID].map(auxiliary) != [libc::AT_EUID, libc::AT_EGID].map(auxiliary)
+fn started_setuid_or_setgid() -> bool {
+    [libc::AT_UID, libc::AT_GID].map(auxv_entry) != [libc::AT_EUID, libc::AT_EGID].map(auxv_entry)
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -176,14 +176,14 @@ fn permitted_capabilities() -> Option<u64> {
 
 /// By setuid, setgid or file capabilities. A service that SELinux or AppArmor has marked keeps its variables.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-pub fn has_borrowed_privileges() -> bool {
-    if auxiliary(libc::AT_SECURE) == 0 {
+pub fn has_elevated_privileges() -> bool {
+    if auxv_entry(libc::AT_SECURE) == 0 {
         return false;
     }
-    if started_with_borrowed_ids() {
+    if started_setuid_or_setgid() {
         return true;
     }
-    if auxiliary(libc::AT_UID) == 0 {
+    if auxv_entry(libc::AT_UID) == 0 {
         return false;
     }
     let Some(permitted) = permitted_capabilities() else {
@@ -200,13 +200,13 @@ pub fn has_borrowed_privileges() -> bool {
 }
 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
-pub fn has_borrowed_privileges() -> bool {
+pub fn has_elevated_privileges() -> bool {
     // SAFETY: no precondition.
     unsafe { libc::issetugid() != 0 }
 }
 
 /// With a borrowed group or capability, new files still belong to whoever started the process, who can rewrite them.
-pub fn can_keep_code_in_files() -> bool {
+pub fn can_store_code_on_disk() -> bool {
     #[cfg(unix)]
     // SAFETY: no precondition.
     return untrusted_caller()
@@ -231,7 +231,7 @@ unsafe extern "C" fn Bun__canLoadLibrary(name: *const core::ffi::c_char) -> bool
 /// What Bun, a library in it, or the libc, shell or interpreter of a child reads to load code, write a file, trust a peer
 /// or pick a route. `HOME` and `PATH` stay, as under any other setuid program.
 #[cfg(unix)]
-fn is_unsafe_name(name: &[u8]) -> bool {
+fn is_unsafe_variable_name(name: &[u8]) -> bool {
     const PREFIXES: &str = "\
         ANSIBLE_ ASDF_ AWS_ BASH BAT_ BAZELISK_ BUNDLE_ BUN_ BZR_ CARGO CCACHE_ CGO_ CLOUDSDK_ \
         CMAKE_ COMPLUS_ COMPOSER CONDA_ CONTAINERS_ CORECLR_ COREPACK_ CUDA_INJECTION CURL_ \
@@ -307,7 +307,7 @@ pub unsafe fn remove_unsafe_variables() {
         while !(*read).is_null() {
             let entry = core::ffi::CStr::from_ptr(*read).to_bytes();
             let name_len = crate::strings::index_of_char_usize(entry, b'=').unwrap_or(entry.len());
-            if !is_unsafe_name(&entry[..name_len]) {
+            if !is_unsafe_variable_name(&entry[..name_len]) {
                 *kept = *read;
                 kept = kept.add(1);
             }
@@ -329,7 +329,7 @@ fn read(key: &ZStr) -> Option<&'static [u8]> {
                 | b"NODE_USE_ENV_PROXY"
                 | b"NODE_V8_COVERAGE"
         );
-        !is_guarded || is_trusted_by_node()
+        !is_guarded || node_trusts_environment()
     })
 }
 

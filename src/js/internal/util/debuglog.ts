@@ -61,13 +61,13 @@ function isSetEnabled(set: string) {
   return debugEnvRegex !== undefined && RegExpPrototypeExec.$call(debugEnvRegex, set) !== null;
 }
 
-const hasWarnedOf: Record<string, boolean> = { __proto__: null, HTTP: false, HTTP2: false } as {};
+const hasWarnedForSet: Record<string, boolean> = { __proto__: null, HTTP: false, HTTP2: false } as {};
 
 // Emits a warning when the user enables NODE_DEBUG=http or NODE_DEBUG=http2,
 // like Node.js's internal/util/debuglog.
 function emitWarningIfNeeded(set: string) {
-  if (hasWarnedOf[set] === false) {
-    hasWarnedOf[set] = true;
+  if (hasWarnedForSet[set] === false) {
+    hasWarnedForSet[set] = true;
     process.emitWarning(
       "Setting the NODE_DEBUG environment variable " +
         "to '" +

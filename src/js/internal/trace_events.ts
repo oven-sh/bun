@@ -86,15 +86,15 @@ function enableCategoriesImpl(categories: string[]) {
     // trace_events.createTracing(...).enable() at runtime) install their
     // instrumentation too. Each installer is one-shot.
     installInstrumentation();
-    linkModuleTimer();
+    updateModuleTimer();
   }
 }
 
-let timesModules = false;
-function linkModuleTimer() {
-  if (timesModules === isCategoryGroupEnabled(kModuleTimerCat)) return;
-  timesModules = !timesModules;
-  require("internal/modules/require_trace").setTrace(timesModules ? trace : undefined);
+let isModuleTimerEnabled = false;
+function updateModuleTimer() {
+  if (isModuleTimerEnabled === isCategoryGroupEnabled(kModuleTimerCat)) return;
+  isModuleTimerEnabled = !isModuleTimerEnabled;
+  require("internal/modules/require_trace").setTrace(isModuleTimerEnabled ? trace : undefined);
 }
 
 function disableCategories(categories: string[]) {
@@ -109,7 +109,7 @@ function disableCategories(categories: string[]) {
       categoryRefs.$set(category, refs - 1);
     }
   }
-  linkModuleTimer();
+  updateModuleTimer();
 }
 
 function getEnabledCategories(): string | undefined {

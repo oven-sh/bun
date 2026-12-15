@@ -30,7 +30,7 @@ pub(crate) fn init() {
 }
 
 /// In a watched directory, each line would be followed by a line about itself.
-pub(crate) fn is_own_name(name: &[u8]) -> bool {
+pub(crate) fn is_trace_file_name(name: &[u8]) -> bool {
     (env_var::BUN_WATCHER_TRACE.get()).is_some_and(|path| bun_paths::basename(path) == name)
 }
 
@@ -44,11 +44,11 @@ pub(crate) fn write_events(watchlist: &WatchList, events: &[WatchEvent], changed
         return;
     };
 
-    let is_about_trace = |event: &WatchEvent| {
+    let is_trace_file_event = |event: &WatchEvent| {
         let names = event.names(changed_files);
-        !names.is_empty() && names.iter().all(|name| is_own_name(name))
+        !names.is_empty() && names.iter().all(|name| is_trace_file_name(name))
     };
-    if events.iter().all(is_about_trace) {
+    if events.iter().all(is_trace_file_event) {
         return;
     }
 

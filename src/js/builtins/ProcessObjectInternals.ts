@@ -158,15 +158,15 @@ export function getStdinStream(
   // if true, while the stream is own()ed it will not
   let forceUnref = false;
   let isHandleClosed = false;
-  // It is in Node.js. A program for Bun may destroy stdin after one prompt and read it at the next.
-  const isDestroyFinal: boolean = $bindgen("node_options_binding.bind.ts", "startedAsNode")();
+  // In Node.js a destroyed stdin stays destroyed. Bun programs may destroy it after one prompt and read it again at the next.
+  const isDestroyPermanent: boolean = $bindgen("node_options_binding.bind.ts", "startedAsNode")();
 
   function own() {
-    if (isDestroyFinal && stream.destroyed) return;
+    if (isDestroyPermanent && stream.destroyed) return;
     // After EOF there is nothing left to read: no acquisition path ('readable'
     // listeners, resume(), ref(), an explicit read()) may take the reader back.
     if (stream_reachedEof) return;
-    if (isHandleClosed) return failToRead();
+    if (isHandleClosed) return destroyWithReadError();
     $debug("ref();", reader ? "already has reader" : "getting reader");
     // Attaching a reader also undoes the pause that disown() left on the source.
     reader ??= native.getReader();
@@ -195,16 +195,20 @@ export function getStdinStream(
     }
   }
 
-  function failToRead() {
+  function destroyWithReadError() {
     const { ErrnoException } = require("internal/shared");
     stream.destroy(new ErrnoException(process.platform === "win32" ? -4071 : -22 /* UV_EINVAL */, "read"));
   }
 
-  const socketLike = isTTY || fdType !== BunProcessStdinFdType.file;
-  const closesAsSocket = isDestroyFinal && socketLike;
+  const isSocketLike = isTTY || fdType !== BunProcessStdinFdType.file;
+  const closesLikeSocket = isDestroyPermanent && isSocketLike;
   const ReadStream = isTTY ? require("node:tty").ReadStream : require("node:fs").ReadStream;
-  const stream = new ReadStream(null, { fd, autoClose: closesAsSocket, highWaterMark: socketLike ? null : undefined });
-  if (closesAsSocket) {
+  const stream = new ReadStream(null, {
+    fd,
+    autoClose: closesLikeSocket,
+    highWaterMark: isSocketLike ? null : undefined,
+  });
+  if (closesLikeSocket) {
     // Node builds these kinds as a net.Socket, which is constructed from the start. The first read and a first-tick destroy() then wait on no listener that removeAllListeners() can drop.
     stream._readableState.constructed = true;
     // https://github.com/nodejs/node/blob/v26.3.0/lib/net.js#L415: with emitClose off, finished() settles on 'end'. _destroy emits 'close'.
@@ -259,16 +263,16 @@ export function getStdinStream(
 
   // fd 0 belongs to the process and children inherit it, so it stays open. A final destroy() releases the reader here and not from a listener, which removeAllListeners() drops.
   stream._destroy = function (this: StdinStream, err: Error | null, cb: $Node.ErrorCallback) {
-    if (isDestroyFinal) disown();
+    if (isDestroyPermanent) disown();
     // Queued ahead of the stream layer's own tick, which then finds the error emitted.
-    if (closesAsSocket && err) process.nextTick(emitErrorAndClose, err);
+    if (closesLikeSocket && err) process.nextTick(emitErrorAndClose, err);
     cb(err);
-    if (closesAsSocket && !err) process.nextTick(emitClose);
+    if (closesLikeSocket && !err) process.nextTick(emitClose);
   };
 
   // tty.ReadStream is supposed to extend from net.Socket.
   // but we haven't made that work yet. Until then, we need to manually add some of net.Socket's methods
-  if (socketLike) {
+  if (isSocketLike) {
     stream.ref = function () {
       forceUnref = false;
       own();
@@ -282,7 +286,7 @@ export function getStdinStream(
     };
   }
 
-  if (socketLike && !isTTY) {
+  if (isSocketLike && !isTTY) {
     const setStdioBlocking = $bindgen("node_process.bind.ts", "setStdioBlocking");
     stream._handle = {
       fd,
@@ -310,9 +314,9 @@ export function getStdinStream(
   const originalResume = stream.resume;
   stream.resume = function () {
     // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/streams/readable.js#L1245. Readable.prototype.resume here is narrower.
-    if (isDestroyFinal && this.destroyed) return this;
+    if (isDestroyPermanent && this.destroyed) return this;
     own();
-    if (isDestroyFinal) return originalResume.$call(this);
+    if (isDestroyPermanent) return originalResume.$call(this);
     // Readable.prototype.resume ignores a closed stream, and the 'resume' listener below reopens this one.
     const state = this._readableState;
     const { closed } = state;
@@ -386,7 +390,7 @@ export function getStdinStream(
     if (reader) {
       internalRead(this);
     } else if (isHandleClosed) {
-      failToRead();
+      destroyWithReadError();
     } else {
       // The stream has not been ref()ed yet. If it is ever ref()ed,
       // run internalRead()
@@ -408,8 +412,8 @@ export function getStdinStream(
     });
   });
 
-  if (isDestroyFinal) {
-    if (!socketLike) {
+  if (isDestroyPermanent) {
+    if (!isSocketLike) {
       // Node does not destroy file stdin after 'end'. Bun does, and 'close' follows. An emit('end') by the user has readableEnded false.
       stream.on("end", () => {
         if (stream.readableEnded) process.nextTick(destroyAfterEnd);
@@ -915,7 +919,7 @@ export function createProcessFinalization(process) {
   // https://github.com/nodejs/node/blob/v26.12.1/lib/internal/process/finalization.js
   let registry: FinalizationRegistry<Entry> | null = null;
   const entries = { exit: new Set<Entry>(), beforeExit: new Set<Entry>() };
-  const listeners = { exit: () => callEntries("exit"), beforeExit: () => callEntries("beforeExit") };
+  const listeners = { exit: () => runFinalizers("exit"), beforeExit: () => runFinalizers("beforeExit") };
   const events: FinalizationEvent[] = ["exit", "beforeExit"];
 
   function uninstall(event: FinalizationEvent) {
@@ -924,7 +928,7 @@ export function createProcessFinalization(process) {
     if (entries.exit.size === 0 && entries.beforeExit.size === 0) registry = null;
   }
 
-  function callEntries(event: FinalizationEvent) {
+  function runFinalizers(event: FinalizationEvent) {
     for (const { ref, fn } of entries[event]) {
       const obj = ref.deref();
       if (obj !== undefined) fn(obj, event);
@@ -938,7 +942,7 @@ export function createProcessFinalization(process) {
     }
   }
 
-  function registerFor(event: FinalizationEvent, obj: unknown, fn: FinalizationCallback) {
+  function registerFinalizer(event: FinalizationEvent, obj: unknown, fn: FinalizationCallback) {
     if (obj === null || $isArray(obj) || (typeof obj !== "object" && typeof obj !== "function")) {
       throw $ERR_INVALID_ARG_TYPE("obj", "object", obj);
     }
@@ -951,10 +955,10 @@ export function createProcessFinalization(process) {
 
   return {
     register(obj: unknown, fn: FinalizationCallback) {
-      registerFor("exit", obj, fn);
+      registerFinalizer("exit", obj, fn);
     },
     registerBeforeExit(obj: unknown, fn: FinalizationCallback) {
-      registerFor("beforeExit", obj, fn);
+      registerFinalizer("beforeExit", obj, fn);
     },
     unregister(obj: object) {
       if (!registry) return;

@@ -310,7 +310,7 @@ typedef struct ZigStackFrame {
     ZigStackFrameCode code_type;
     bool is_async;
     bool remapped;
-    bool by_own_source_map;
+    bool uses_own_source_map;
     bool is_of_throw;
     int32_t jsc_stack_frame_index;
 
@@ -319,7 +319,7 @@ typedef struct ZigStackFrame {
         , code_type {}
         , is_async(false)
         , remapped(false)
-        , by_own_source_map(false)
+        , uses_own_source_map(false)
         , is_of_throw(false)
         , jsc_stack_frame_index(-1)
     {

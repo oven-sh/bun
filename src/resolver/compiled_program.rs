@@ -234,8 +234,8 @@ pub const LEADS_OUTSIDE: &[u8] = b"//.";
 /// The same for the name written as that of a folder, `./tool/`.
 pub const LEADS_OUTSIDE_AS_FOLDER: &[u8] = b"///.";
 
-/// Behind the public path of a hidden name: why the package.json turned it away, unless it is that `exports` do not list it.
-pub const REASONS_OF_REFUSAL: [(&[u8], Status); 3] = [
+/// Suffixes on the public path of a hidden name that record why package.json rejected it. "Not exported" has none.
+pub const REFUSAL_SUFFIXES: [(&[u8], Status); 3] = [
     (b"//!config", Status::InvalidPackageConfiguration),
     (b"//!specifier", Status::InvalidModuleSpecifier),
     (b"//!target", Status::InvalidPackageTarget),
@@ -1413,7 +1413,7 @@ impl CompiledProgram {
                 let mut node_modules = spell_public_path(public_root, levels, &segments);
                 node_modules.push(b'/');
                 if self.is_hidden_name(&[&node_modules[..], specifier].concat(), load_kind) {
-                    let reason = REASONS_OF_REFUSAL.iter().find(|(mark, _)| {
+                    let reason = REFUSAL_SUFFIXES.iter().find(|(mark, _)| {
                         self.is_hidden_name(
                             &[&node_modules[..], specifier, mark].concat(),
                             load_kind,

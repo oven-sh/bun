@@ -441,7 +441,7 @@ impl HeldVector {
 
     /// `None` if [`JSValue::as_pinned_arraybuffer`], which made `buffer`, pinned it, or if it is detached.
     #[inline]
-    pub fn unless_pinned(buffer: &ArrayBuffer) -> Option<Self> {
+    pub fn new_if_unpinned(buffer: &ArrayBuffer) -> Option<Self> {
         match buffer.pinned {
             true => None,
             false => Self::new(buffer.ptr),
@@ -502,7 +502,7 @@ impl PinnedArrayBuffer {
                 .filter(ArrayBuffer::is_detached)?,
         };
         Some(Self {
-            _held: HeldVector::unless_pinned(&buffer),
+            _held: HeldVector::new_if_unpinned(&buffer),
             buffer,
             rooted: false,
             copy: None,

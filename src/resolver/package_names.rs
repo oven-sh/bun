@@ -10,7 +10,7 @@ use bun_paths::{Path, is_sep, to_portable};
 
 use crate::compiled_program::{
     AliasKind, ENDS_SEARCH, LEADS_OUTSIDE, LEADS_OUTSIDE_AS_FOLDER, LoadKind, PathKind,
-    REASONS_OF_REFUSAL, compare_source_paths, public_path_from_root,
+    REFUSAL_SUFFIXES, compare_source_paths, public_path_from_root,
 };
 use crate::package_json::Package;
 use crate::resolver::{Resolver, TSConfigRef, rewritten_file_extensions};
@@ -886,7 +886,7 @@ impl Resolver<'_> {
                 continue;
             };
             let place = public_path_from_root(root.public_path, levels_above_root, &relative);
-            let reason = REASONS_OF_REFUSAL.iter().find(|it| it.1 == name.reason);
+            let reason = REFUSAL_SUFFIXES.iter().find(|it| it.1 == name.reason);
             for mark in core::iter::once(&b""[..]).chain(reason.map(|it| it.0)) {
                 names.push(PackageName {
                     public_path: to_portable(

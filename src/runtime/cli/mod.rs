@@ -716,9 +716,9 @@ pub(crate) mod command {
         if is_node(argv0) {
             PRETEND_TO_BE_NODE.store(true, core::sync::atomic::Ordering::Relaxed);
             // exec(`${process.execPath} install`) under `bun --bun`
-            let is_command_of_bun = bun_install::RunCommand::is_own_link_named_node(argv0)
-                && names_command(&argv.iter().skip(1).collect::<Vec<_>>(), b".");
-            if !is_command_of_bun {
+            let runs_bun_command = bun_install::RunCommand::is_fake_node_executable(argv0)
+                && is_bun_command(&argv.iter().skip(1).collect::<Vec<_>>(), b".");
+            if !runs_bun_command {
                 // Node-mode must not warn on flags Bun doesn't know.
                 bun_clap::streaming::WARN_ON_UNRECOGNIZED_FLAG
                     .store(false, core::sync::atomic::Ordering::Relaxed);
@@ -726,7 +726,7 @@ pub(crate) mod command {
                 bun_removable_features::call_removable!(
                     NodeOptions,
                     Abort,
-                    super::node_options::find_link_named_node
+                    super::node_options::find_node_symlink
                 );
                 return Tag::RunAsNodeCommand;
             }
@@ -761,7 +761,7 @@ pub(crate) mod command {
             first_arg_name = it;
         }
 
-        tag_of_command(first_arg_name, starts_with_flag)
+        tag_for_command(first_arg_name, starts_with_flag)
     }
 
     fn is_permission_flag(word: &[u8]) -> bool {
@@ -774,11 +774,11 @@ pub(crate) mod command {
                 .any(|word| is_permission_flag(word))
     }
 
-    /// Running the program instead would not end for a program that starts itself this way.
+    /// Running the program instead would loop forever if it starts itself with `BUN_BE_BUN`.
     #[cold]
     #[inline(never)]
-    fn refuse_to_be_bun_under_permission() {
-        if bun_standalone_graph::Graph::exec_argv_of_executable().is_some_and(has_permission_flag) {
+    fn refuse_be_bun_with_permission() {
+        if bun_standalone_graph::Graph::executable_exec_argv().is_some_and(has_permission_flag) {
             Output::err_generic(
                 "BUN_BE_BUN is set, but this executable was compiled with --permission. Run bun instead.",
                 (),
@@ -793,8 +793,8 @@ pub(crate) mod command {
     fn refuse_permission_flag(tag: Tag) {
         bun_removable_features::removable_definition!(Tools, refuse_permission_flag);
         let mut positionals = 0;
-        let (argv, of_environment) = (bun::argv(), bun::bun_options_argc());
-        let command_line = argv.iter().skip(1 + of_environment).take_while(|word| {
+        let (argv, env_argc) = (bun::argv(), bun::bun_options_argc());
+        let command_line = argv.iter().skip(1 + env_argc).take_while(|word| {
             positionals += usize::from(!word.starts_with(b"-"));
             positionals < 2 && *word != b"--"
         });
@@ -803,7 +803,7 @@ pub(crate) mod command {
             .filter(|_| tag != Tag::BunxCommand)
             .and_then(|text| super::node_options::split_environment_variable(text).ok())
             .unwrap_or_default();
-        let is_given = (argv.iter().skip(1).take(of_environment))
+        let is_given = (argv.iter().skip(1).take(env_argc))
             .chain(command_line)
             .any(is_permission_flag)
             || node_options.iter().any(|word| is_permission_flag(word));
@@ -817,9 +817,9 @@ pub(crate) mod command {
     /// in Bun: `spawn(process.execPath, ["install"])`.
     #[cold]
     #[inline(never)]
-    pub(crate) fn names_command(words: &[&[u8]], cwd: &[u8]) -> bool {
-        bun_removable_features::removable_definition!(Tools, names_command);
-        let Some(name) = super::node_options::script_among(words) else {
+    pub(crate) fn is_bun_command(words: &[&[u8]], cwd: &[u8]) -> bool {
+        bun_removable_features::removable_definition!(Tools, is_bun_command);
+        let Some(name) = super::node_options::find_script_arg(words) else {
             return false;
         };
         let is_file = |parts: &[&[u8]]| {
@@ -830,10 +830,10 @@ pub(crate) mod command {
             b".js", b".json", b".node", b".mjs", b".cjs", b".jsx", b".ts", b".mts", b".cts",
             b".tsx",
         ];
-        // For these, `tag_of_command` looks into the project of this process.
+        // For these, `tag_for_command` looks into the project of this process.
         (matches!(name, b"compile" | b"check" | b"lint" | b"fmt")
             || !matches!(
-                tag_of_command(name, false),
+                tag_for_command(name, false),
                 Tag::AutoCommand | Tag::ReservedCommand
             ))
             && name != b"inspect"
@@ -843,7 +843,7 @@ pub(crate) mod command {
                 .any(|it| is_file(&[name, it]) || is_file(&[name, b"/index", it]))
     }
 
-    fn tag_of_command(first_arg_name: &[u8], starts_with_flag: bool) -> Tag {
+    fn tag_for_command(first_arg_name: &[u8], starts_with_flag: bool) -> Tag {
         let argv = bun::argv();
         type RootCommandMatcher = strings::ExactSizeMatcher<12>;
         let x = RootCommandMatcher::r#match(first_arg_name);
@@ -1085,7 +1085,7 @@ pub(crate) mod command {
 
         // Decided at startup.
         #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
-        bun_core::env_var::is_trusted_by_node();
+        bun_core::env_var::node_trusts_environment();
 
         // bun build --compile entry point
         if !bun_core::env_var::feature_flag::BUN_BE_BUN::get().unwrap_or(false) {
@@ -1099,7 +1099,7 @@ pub(crate) mod command {
                 bun_standalone_graph::Graph::exit_without_program();
             }
         } else {
-            refuse_to_be_bun_under_permission();
+            refuse_be_bun_with_permission();
         }
 
         #[cfg(not(bun_locked_environment))]
@@ -1114,7 +1114,7 @@ pub(crate) mod command {
 
         #[cfg(unix)]
         if !bun_core::env_var::is_trusted() {
-            if bun_core::env_var::has_borrowed_privileges() {
+            if bun_core::env_var::has_elevated_privileges() {
                 bun_core::warn!(
                     "Bun ignores bunfig.toml, .env files and variables such as BUN_* and NODE_* under setuid, setgid and file capabilities"
                 );
@@ -1323,14 +1323,14 @@ pub(crate) mod command {
         let is_held = graph.find(&module).is_some()
             || bun_resolver::StandaloneModuleGraph::compiled_entry_point(graph, &module).is_some();
         is_held.then(|| {
-            refuse_entry_point_of_caller(graph, &module);
+            reject_untrusted_entry_point(graph, &module);
             arguments.remove(0);
             module
         })
     }
 
     /// A channel does not show that `fork()` named the module: a program can pass on the arguments of its caller.
-    fn refuse_entry_point_of_caller(graph: &bun_standalone_graph::Graph, module: &[u8]) {
+    fn reject_untrusted_entry_point(graph: &bun_standalone_graph::Graph, module: &[u8]) {
         let compiled = bun_resolver::StandaloneModuleGraph::compiled_entry_point(graph, module);
         if !bun_core::env_var::is_trusted()
             && compiled.map_or(module, |it| it.module_path) != graph.main_module_path()
@@ -1402,7 +1402,7 @@ pub(crate) mod command {
                     [&full_argv[..options_len], full_argv]
                 });
                 bun::set_argv(options_argv);
-                super::node_options::read_only(options_argv);
+                super::node_options::set_standalone_argv(options_argv);
 
                 // Handle actual options to parse.
                 let result = init(Tag::AutoCommand, uninit)?;
@@ -1415,7 +1415,9 @@ pub(crate) mod command {
 
             // If no compile_exec_argv, skip executable name if present
             offset_for_passthrough = 1.min(bun::argv().len());
-            super::node_options::read_only(&bun::argv().as_slice()[..offset_for_passthrough]);
+            super::node_options::set_standalone_argv(
+                &bun::argv().as_slice()[..offset_for_passthrough],
+            );
 
             break 'brk write_context_no_parse(uninit);
         };
@@ -1473,10 +1475,10 @@ pub(crate) mod command {
             Global::exit(1);
         }
 
-        if ctx.runtime_options.watches_like_node {
+        if ctx.runtime_options.uses_node_watch_mode {
             super::watch_mode::run(ctx, None);
         }
-        if ctx.runtime_options.node_runner {
+        if ctx.runtime_options.uses_node_runner {
             return run_command::RunCommand::exec_node_runner(ctx);
         }
         if let Some(source) = ctx.runtime_options.vfs_load {

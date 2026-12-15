@@ -45,7 +45,7 @@ const {
 const { validateAbortSignal, validateString, validateUint32 } = require("internal/validators");
 // node-shims eagerly loads node:{util,module,path,vm}; readline only needs
 // kEmptyObject/addAbortListener, so import them from their tiny sources.
-const { kEmptyObject, optionOf } = require("internal/shared");
+const { kEmptyObject, readOption } = require("internal/shared");
 // Don't destructure `inspect` — reading it loads internal/util/inspect (99 KB).
 // Readline only touches it on the tab-completion error path.
 const nodeInspect = require("internal/repl/node-inspect");
@@ -73,10 +73,10 @@ const kMincrlfDelay = 100;
  *  - \u2029 (Unicode 'PARAGRAPH SEPARATOR')
  */
 const lineEnding = /\r?\n|\r(?!\n)|\u2028|\u2029/g;
-function refreshIfOwed(self: Interface) {
-  if (self[kOwesRefresh] && !self.closed) self[kRefreshLine]();
+function refreshIfPending(self: Interface) {
+  if (self[kRefreshPending] && !self.closed) self[kRefreshLine]();
 }
-const insertedText = /^[^\0-\x1f\x7f\u2028\u2029]+$/;
+const printableTextPattern = /^[^\0-\x1f\x7f\u2028\u2029]+$/;
 
 const kLineObjectStream = Symbol("line object stream");
 const kQuestionCancel = Symbol("kQuestionCancel");
@@ -145,7 +145,7 @@ const kPreviousLine = Symbol("_previousLine");
 const kPreviousCursor = Symbol("_previousCursor");
 const kPreviousCursorCols = Symbol("_previousCursorCols");
 const kColorize = Symbol("_colorize");
-const kOwesRefresh = Symbol("_owesRefresh");
+const kRefreshPending = Symbol("_owesRefresh");
 const kMultilineMove = Symbol("_multilineMove");
 const kPreviousPrevRows = Symbol("_previousPrevRows");
 const kAddNewLineOnTTY = Symbol("_addNewLineOnTTY");
@@ -234,7 +234,7 @@ function InterfaceConstructor(
   this.escapeCodeTimeout = ESCAPE_CODE_TIMEOUT;
   this.tabSize = 8;
   this[kColorize] = undefined;
-  this[kOwesRefresh] = false;
+  this[kRefreshPending] = false;
 
   FunctionPrototypeCall(EventEmitter, this);
 
@@ -249,7 +249,7 @@ function InterfaceConstructor(
     completer = input.completer;
     terminal = input.terminal;
     signal = input.signal;
-    this[kColorize] = optionOf(input, "colorize");
+    this[kColorize] = readOption(input, "colorize");
 
     // It is possible to configure the history through the input object
     const historySize = input.historySize;
@@ -499,7 +499,7 @@ class Interface extends (InterfaceConstructor as unknown as new (
   declare [kRedoStack]: Edit[];
   declare [kPreviousCursorCols]: number;
   declare [kColorize]: ((code: string) => string) | undefined;
-  declare [kOwesRefresh]: boolean;
+  declare [kRefreshPending]: boolean;
   declare [kKillRing]: string[];
   declare [kKillRingCursor]: number;
   declare [kYanking]: boolean | undefined;
@@ -628,7 +628,7 @@ class Interface extends (InterfaceConstructor as unknown as new (
   }
 
   [kRefreshLine]() {
-    if (this[kOwesRefresh]) this[kOwesRefresh] = false;
+    if (this[kRefreshPending]) this[kRefreshPending] = false;
     // line length
     const line = this[kPrompt] + this.line;
     const dispPos = this[kGetDisplayPos](line);
@@ -811,8 +811,8 @@ class Interface extends (InterfaceConstructor as unknown as new (
         this[kWriteToOutput](c);
       } else {
         // More of the chunk follows.
-        if (!this[kOwesRefresh]) process.nextTick(refreshIfOwed, this);
-        this[kOwesRefresh] = true;
+        if (!this[kRefreshPending]) process.nextTick(refreshIfPending, this);
+        this[kRefreshPending] = true;
       }
       return;
     }
@@ -1047,7 +1047,7 @@ class Interface extends (InterfaceConstructor as unknown as new (
   }
 
   clearLine() {
-    if (this[kOwesRefresh]) this[kRefreshLine]();
+    if (this[kRefreshPending]) this[kRefreshLine]();
     this[kMoveCursor](+Infinity);
     this[kWriteToOutput]("\r\n");
     this[kSetLine]("");
@@ -1361,7 +1361,7 @@ class Interface extends (InterfaceConstructor as unknown as new (
     this[kPreviousKey] = key;
     let shouldResetPreviousCursorCols = true;
 
-    if (this[kOwesRefresh] && (key.ctrl || key.meta || !s || RegExpPrototypeExec(insertedText, s) === null)) {
+    if (this[kRefreshPending] && (key.ctrl || key.meta || !s || RegExpPrototypeExec(printableTextPattern, s) === null)) {
       this[kRefreshLine]();
     }
 

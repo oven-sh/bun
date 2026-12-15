@@ -95,7 +95,7 @@ for (let i = 0; i < testLoopCount; ++i) {
 }
 
 // Registers and the stack.
-const ladders = [
+const manyArgumentCases = [
     ["ffi_sum_i32_16", Array(16).fill("i32"), "i64", i => i - 8],
     ["ffi_sum_u8_12", Array(12).fill("u8"), "i64", i => 255 - i],
     ["ffi_sum_i16_12", Array(12).fill("i16"), "i64", i => -32768 + i],
@@ -104,7 +104,7 @@ const ladders = [
     ["ffi_mix_5", ["u8", "i8", "u16", "i16", "u32", "i32", "u64", "i64"], "f64", i => i & 1 ? -i : i],
     ["ffi_mix_8", Array(6).fill(["f32", "f64"]).flat(), "f64", i => i + 0.25],
 ];
-for (const [name, args, returns, valueAt] of ladders) {
+for (const [name, args, returns, valueAt] of manyArgumentCases) {
     const values = args.map((_, i) => valueAt(i));
     const strict = $vm.ffiStrictFunction({ args, returns }, $vm.ffiFixture(name));
     const call = new Function("strict", `return values => strict(${args.map((_, i) => `values[${i}]`)})`)(strict);

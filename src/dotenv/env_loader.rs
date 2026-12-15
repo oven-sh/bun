@@ -165,8 +165,8 @@ static NODE_PATH_TO_USE_SET_ONCE: bun_core::RwLock<Option<Box<[u8]>>> = bun_core
 // PORTING.md §Concurrency: OnceLock — set once from CLI flag, read many.
 pub static HAS_NO_CLEAR_SCREEN_CLI_FLAG: OnceLock<bool> = OnceLock::new();
 
-/// It is for the programs that this one starts.
-pub static NODE_OPTIONS_OF_DEFAULT_FILE: OnceLock<Box<[u8]>> = OnceLock::new();
+/// The `NODE_OPTIONS` that a default `.env` file set. It applies to child processes only.
+pub static DOTENV_NODE_OPTIONS: OnceLock<Box<[u8]>> = OnceLock::new();
 
 /// Compares like [`HashTable`] keys, which are ASCII case-insensitive on Windows.
 fn is_ipc_channel_key(key: &[u8]) -> bool {
@@ -867,7 +867,7 @@ impl Loader {
                 let had_coverage = self.map.get(b"NODE_V8_COVERAGE").is_some();
                 Parser::parse_bytes::<OVERRIDE, false, true>(&buf, &mut self.map, value_buffer);
                 if !had_options && let Some(value) = self.map.get(b"NODE_OPTIONS") {
-                    let _ = NODE_OPTIONS_OF_DEFAULT_FILE.set(value.into());
+                    let _ = DOTENV_NODE_OPTIONS.set(value.into());
                 }
                 if !had_coverage && let Some(value) = self.map.get(b"NODE_V8_COVERAGE") {
                     // Tells this process and its children that the value is for other programs.

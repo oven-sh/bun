@@ -117,7 +117,7 @@ const boxed = box => box.result;
 const operations = {
   __proto__: null,
   access: { result: nothing },
-  appendFile: { args: appendFileArgs, result: nothing, signalAt: 2, syncOnFd: true },
+  appendFile: { args: appendFileArgs, result: nothing, signalArgIndex: 2, syncOnFd: true },
   chmod: { args: (path, mode) => [getValidatedFsPath(path), parseFileMode(mode, "mode")], result: nothing },
   chown: { args: owner, result: nothing },
   close: { fd: true, result: nothing },
@@ -144,14 +144,14 @@ const operations = {
   lchmod: { result: nothing },
   lchown: { args: owner, result: nothing },
   link: { result: nothing },
-  lstat: { result: same, signalAt: 1 },
+  lstat: { result: same, signalArgIndex: 1 },
   lutimes: { args: times, result: nothing },
   mkdir: { result: boxed },
   mkdtemp: { result: same },
   open: { result: same },
   read: { fd: true, args: readArgs, result: same },
   readdir: { args: readdirArgs, result: same },
-  readFile: { result: same, signalAt: 1 },
+  readFile: { result: same, signalArgIndex: 1 },
   readlink: { result: same },
   readv: { fd: true, args: vectorArgs, result: same, syncOnFd: true },
   realpath: { result: same },
@@ -159,7 +159,7 @@ const operations = {
   rename: { result: nothing },
   rm: { result: nothing },
   rmdir: { result: nothing },
-  stat: { result: same, signalAt: 1 },
+  stat: { result: same, signalArgIndex: 1 },
   statfs: { result: same },
   symlink: { result: nothing },
   truncate: {
@@ -170,11 +170,11 @@ const operations = {
   unlink: { result: nothing },
   utimes: { args: times, result: nothing },
   write: { fd: true, args: writeArgs, result: same },
-  writeFile: { args: writeFileArgs, result: nothing, signalAt: 2, syncOnFd: true },
+  writeFile: { args: writeFileArgs, result: nothing, signalArgIndex: 2, syncOnFd: true },
   writev: { fd: true, args: vectorArgs, result: same, syncOnFd: true },
 };
 
-function hookOperation(binding, name, { handler = name, fd, args, syncArgs = args, result, signalAt, syncOnFd }) {
+function hookOperation(binding, name, { handler = name, fd, args, syncArgs = args, result, signalArgIndex, syncOnFd }) {
   const handlerSync = handler + "Sync";
   const isStat = name === "stat" || name === "lstat";
 
@@ -183,8 +183,8 @@ function hookOperation(binding, name, { handler = name, fd, args, syncArgs = arg
     const first = operands[0];
     if (fd && getVirtualFd(first) === undefined) return;
     if (args !== undefined) operands = args.$apply(undefined, operands);
-    if (signalAt !== undefined) {
-      const rejected = rejectIfAborted(operands[signalAt]?.signal);
+    if (signalArgIndex !== undefined) {
+      const rejected = rejectIfAborted(operands[signalArgIndex]?.signal);
       if (rejected !== undefined) return rejected;
     }
     if (syncOnFd && typeof first === "number") {
@@ -250,12 +250,12 @@ function hookOperation(binding, name, { handler = name, fd, args, syncArgs = arg
     return originalSync.$apply(binding, operands);
   };
 
-  keepShape(binding[name], original);
-  keepShape(binding[name + "Cb"], originalCb);
-  keepShape(binding[name + "Sync"], originalSync);
+  copyFunctionProperties(binding[name], original);
+  copyFunctionProperties(binding[name + "Cb"], originalCb);
+  copyFunctionProperties(binding[name + "Sync"], originalSync);
 }
 
-function keepShape(hook, original) {
+function copyFunctionProperties(hook, original) {
   Object.defineProperty(hook, "name", { __proto__: null, value: original.name });
   Object.defineProperty(hook, "length", { __proto__: null, value: original.length });
 }
@@ -433,7 +433,7 @@ function install() {
     if (vfsState.handlers === null) return watch.$apply(this, arguments);
     return watchLazily(filename, options);
   };
-  keepShape(promises.watch, watch);
+  copyFunctionProperties(promises.watch, watch);
   async function* watchLazily(filename, options = {}) {
     yield* vfsState.handlers?.promisesWatch(filename, options) ?? watch(filename, options);
   }

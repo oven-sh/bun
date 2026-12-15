@@ -157,7 +157,7 @@ __attribute__((minsize)) static std::expected<void*, String> findSymbol(void* ha
 
 #endif
 
-__attribute__((minsize)) static void removeWithItsFolder(const String& path)
+__attribute__((minsize)) static void removeFileAndParentDirectory(const String& path)
 {
 #if OS(WINDOWS)
     if (FileSystem::deleteFile(path))
@@ -200,8 +200,8 @@ static void* takeClosedLibrary()
 
 static constinit thread_local void* libraryBeingUnloaded { nullptr };
 
-// The handle of what a finalizer opens again does not outlast the unloading.
-static bool hasToBeUnloadedByFinalizer([[maybe_unused]] void* handle)
+// A handle that a finalizer reopens is invalid once the unload in progress ends.
+static bool mustUnloadInFinalizer([[maybe_unused]] void* handle)
 {
 #if defined(__GLIBC__)
     // Dependencies go too, and glibc unmaps nothing before the finalizers have returned.
@@ -289,7 +289,7 @@ static ASCIILiteral describe(Type type)
 __attribute__((minsize)) static void throwCallError(JSGlobalObject* globalObject, FFI::StrictError error, const FFI::Signature& signature, unsigned detail)
 {
     auto scope = DECLARE_THROW_SCOPE(getVM(globalObject));
-    auto throwForArgument = [&](auto... text) {
+    auto throwArgumentError = [&](auto... text) {
         throwError(globalObject, scope, ErrorCode::ERR_INVALID_ARG_VALUE, makeString("Argument "_s, detail, text...));
     };
     switch (error) {
@@ -300,15 +300,15 @@ __attribute__((minsize)) static void throwCallError(JSGlobalObject* globalObject
         throwError(globalObject, scope, ErrorCode::ERR_INVALID_ARG_VALUE, makeString("Invalid argument count: expected "_s, signature.argumentCount(), ", got "_s, detail));
         return;
     case FFI::StrictError::InvalidValue:
-        return throwForArgument(" must be "_s, describe(signature.argumentType(detail)));
+        return throwArgumentError(" must be "_s, describe(signature.argumentType(detail)));
     case FFI::StrictError::PointerOutOfRange:
-        return throwForArgument(" must be a non-negative pointer bigint"_s);
+        return throwArgumentError(" must be a non-negative pointer bigint"_s);
     case FFI::StrictError::DetachedView:
-        return throwForArgument(" is an ArrayBufferView backed by a detached ArrayBuffer"_s);
+        return throwArgumentError(" is an ArrayBufferView backed by a detached ArrayBuffer"_s);
     case FFI::StrictError::DetachedBuffer:
-        return throwForArgument(" is a detached ArrayBuffer"_s);
+        return throwArgumentError(" is a detached ArrayBuffer"_s);
     case FFI::StrictError::NullInString:
-        return throwForArgument(" must not contain null bytes"_s);
+        return throwArgumentError(" must not contain null bytes"_s);
     }
     RELEASE_ASSERT_NOT_REACHED();
 }
@@ -546,7 +546,7 @@ public:
 
     void* resolveSymbol(JSGlobalObject*, const String& name);
     void cacheSymbol(const String& name, void* address) { m_symbols.add(name, address); }
-    bool throwIfRequestedWithDifferentSignature(JSGlobalObject*, ThrowScope&, const String& name, const ParsedSignature&) const;
+    bool throwIfSignatureMismatch(JSGlobalObject*, ThrowScope&, const String& name, const ParsedSignature&) const;
     Function prepareFunction(JSGlobalObject*, const String& name, JSObject* signature);
     void cacheFunction(const String& name, Function&&);
     JSC::JSFFIFunction* ensureFunctionObject(JSGlobalObject*, const String& name);
@@ -612,7 +612,7 @@ void* JSDynamicLibrary::resolveSymbol(JSGlobalObject* globalObject, const String
     return *address;
 }
 
-bool JSDynamicLibrary::throwIfRequestedWithDifferentSignature(JSGlobalObject* globalObject, ThrowScope& scope, const String& name, const ParsedSignature& signature) const
+bool JSDynamicLibrary::throwIfSignatureMismatch(JSGlobalObject* globalObject, ThrowScope& scope, const String& name, const ParsedSignature& signature) const
 {
     auto existing = m_functions.find(name);
     if (existing == m_functions.end() || existing->value.signature.hasSameTypes(signature)) [[likely]]
@@ -627,7 +627,7 @@ auto JSDynamicLibrary::prepareFunction(JSGlobalObject* globalObject, const Strin
     auto parsed = parseSignature(globalObject, name, signature);
     RETURN_IF_EXCEPTION(scope, {});
 
-    if (throwIfRequestedWithDifferentSignature(globalObject, scope, name, parsed))
+    if (throwIfSignatureMismatch(globalObject, scope, name, parsed))
         return {};
 
     void* address = resolveSymbol(globalObject, name);
@@ -770,9 +770,9 @@ Callback* Callback::tryCreate(FFI::Signature& signature)
 {
     {
         // A native caller that is still running finds the address disabled rather than taken by the next callback.
-        constexpr size_t numberOfCallbacksThatWait = 1024;
+        constexpr size_t callbackQuarantineSize = 1024;
         Locker locker { recycledCallbacksLock };
-        if (auto& recycled = recycledCallbacks(signature); recycled.size() > numberOfCallbacksThatWait)
+        if (auto& recycled = recycledCallbacks(signature); recycled.size() > callbackQuarantineSize)
             return recycled.takeFirst();
     }
     std::unique_ptr<Callback> callback(new Callback { signature });
@@ -882,7 +882,7 @@ void JSDynamicLibrary::close(JSGlobalObject* globalObject)
     static_cast<void>(scope.exception());
     scope.release();
 
-    if (hasToBeUnloadedByFinalizer(handle))
+    if (mustUnloadInFinalizer(handle))
         return unloadLibrary(handle);
     {
         Locker locker { closedLibrariesLock };
@@ -910,7 +910,7 @@ JSC_DEFINE_HOST_FUNCTION(callDynamicLibrary, (JSGlobalObject * globalObject, Cal
     return throwError(globalObject, scope, ErrorCode::ERR_CONSTRUCT_CALL_REQUIRED, "Class constructor DynamicLibrary cannot be invoked without 'new'"_s);
 }
 
-// (path, pathOfCopy): the second stands in for a library in a virtual file system.
+// (path, copyPath): the second stands in for a library in a virtual file system.
 JSC_DEFINE_HOST_FUNCTION(constructDynamicLibrary, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
     auto& vm = getVM(globalObject);
@@ -936,15 +936,15 @@ JSC_DEFINE_HOST_FUNCTION(constructDynamicLibrary, (JSGlobalObject * globalObject
     // The script that made the copy does not get to remove it if it is being ended.
     auto removeCopy = makeScopeExit([&] {
         if (callFrame->argument(1).isString())
-            removeWithItsFolder(pathToLoad);
+            removeFileAndParentDirectory(pathToLoad);
     });
     if (pathValue.isString()) {
         path = pathValue.toWTFString(globalObject);
         RETURN_IF_EXCEPTION(scope, {});
         if (throwIfContainsNullBytes(globalObject, scope, path, "Library path"_s))
             return {};
-        if (JSValue pathOfCopy = callFrame->argument(1); pathOfCopy.isString()) {
-            pathToLoad = pathOfCopy.toWTFString(globalObject);
+        if (JSValue copyPath = callFrame->argument(1); copyPath.isString()) {
+            pathToLoad = copyPath.toWTFString(globalObject);
             RETURN_IF_EXCEPTION(scope, {});
         } else {
             pathToLoad = path;
@@ -983,7 +983,7 @@ JSC_DEFINE_CUSTOM_GETTER(dynamicLibraryPath, (JSGlobalObject * globalObject, Enc
     return JSValue::encode(jsString(vm, library->path()));
 }
 
-static JSObject* objectThatIsNoArray(JSValue value)
+static JSObject* asNonArrayObject(JSValue value)
 {
     return value.inherits<JSArray>() ? nullptr : value.getObject();
 }
@@ -993,7 +993,7 @@ JSC_DEFINE_HOST_FUNCTION(dynamicLibraryGetFunction, (JSGlobalObject * globalObje
     DYNAMIC_LIBRARY_OR_THROW(library, callFrame->thisValue())
     if (!callFrame->argument(0).isString())
         return throwError(globalObject, scope, ErrorCode::ERR_INVALID_ARG_TYPE, "Function name must be a string"_s);
-    JSObject* signature = objectThatIsNoArray(callFrame->argument(1));
+    JSObject* signature = asNonArrayObject(callFrame->argument(1));
     if (!signature)
         return throwError(globalObject, scope, ErrorCode::ERR_INVALID_ARG_TYPE, "Function signature must be an object"_s);
 
@@ -1038,7 +1038,7 @@ JSC_DEFINE_HOST_FUNCTION(dynamicLibraryGetFunctions, (JSGlobalObject * globalObj
     DYNAMIC_LIBRARY_OR_THROW(library, callFrame->thisValue())
     if (library->isClosed())
         return throwLibraryClosed(globalObject, scope);
-    JSObject* signatures = objectThatIsNoArray(callFrame->uncheckedArgument(0));
+    JSObject* signatures = asNonArrayObject(callFrame->uncheckedArgument(0));
     if (!signatures)
         return throwError(globalObject, scope, ErrorCode::ERR_INVALID_ARG_TYPE, "Functions signatures must be an object"_s);
 
@@ -1054,7 +1054,7 @@ JSC_DEFINE_HOST_FUNCTION(dynamicLibraryGetFunctions, (JSGlobalObject * globalObj
             return {};
         JSValue value = signatures->get(globalObject, key);
         RETURN_IF_EXCEPTION(scope, {});
-        JSObject* signature = objectThatIsNoArray(value);
+        JSObject* signature = asNonArrayObject(value);
         if (!signature)
             return throwError(globalObject, scope, ErrorCode::ERR_INVALID_ARG_TYPE, makeString("Signature of function "_s, name, " must be an object"_s));
 
@@ -1066,7 +1066,7 @@ JSC_DEFINE_HOST_FUNCTION(dynamicLibraryGetFunctions, (JSGlobalObject * globalObj
 
     // By a getter of a later signature.
     for (size_t i = 0; i < names.size(); ++i) {
-        if (library->throwIfRequestedWithDifferentSignature(globalObject, scope, names[i], functions[i].signature))
+        if (library->throwIfSignatureMismatch(globalObject, scope, names[i], functions[i].signature))
             return {};
     }
     for (size_t i = 0; i < names.size(); ++i)
@@ -1117,7 +1117,7 @@ JSC_DEFINE_HOST_FUNCTION(dynamicLibraryRegisterCallback, (JSGlobalObject * globa
     JSValue function = callFrame->argument(0);
     ParsedSignature signature;
     if (!function.isCallable()) {
-        JSObject* signatureObject = objectThatIsNoArray(function);
+        JSObject* signatureObject = asNonArrayObject(function);
         if (!signatureObject)
             return throwError(globalObject, scope, ErrorCode::ERR_INVALID_ARG_TYPE, "First argument must be a function or a signature object"_s);
         function = callFrame->argument(1);
@@ -1144,7 +1144,7 @@ enum class CallbackOperation : uint8_t {
 };
 
 template<CallbackOperation operation>
-static EncodedJSValue JSC_HOST_CALL_ATTRIBUTES dynamicLibraryChangeCallback(JSGlobalObject* globalObject, CallFrame* callFrame)
+static EncodedJSValue JSC_HOST_CALL_ATTRIBUTES dynamicLibraryCallbackOperation(JSGlobalObject* globalObject, CallFrame* callFrame)
 {
     DYNAMIC_LIBRARY_OR_THROW(library, callFrame->thisValue())
     if (library->isClosed())
@@ -1182,9 +1182,9 @@ static const HashTableValue JSDynamicLibraryPrototypeTableValues[] = {
     { "getSymbol"_s, static_cast<unsigned>(PropertyAttribute::Function), NoIntrinsic, { HashTableValue::NativeFunctionType, dynamicLibraryGetSymbol, 0 } },
     { "getSymbols"_s, static_cast<unsigned>(PropertyAttribute::Function), NoIntrinsic, { HashTableValue::NativeFunctionType, dynamicLibraryGetSymbols, 0 } },
     { "registerCallback"_s, static_cast<unsigned>(PropertyAttribute::Function), NoIntrinsic, { HashTableValue::NativeFunctionType, dynamicLibraryRegisterCallback, 0 } },
-    { "unregisterCallback"_s, static_cast<unsigned>(PropertyAttribute::Function), NoIntrinsic, { HashTableValue::NativeFunctionType, dynamicLibraryChangeCallback<CallbackOperation::Unregister>, 0 } },
-    { "refCallback"_s, static_cast<unsigned>(PropertyAttribute::Function), NoIntrinsic, { HashTableValue::NativeFunctionType, dynamicLibraryChangeCallback<CallbackOperation::Ref>, 0 } },
-    { "unrefCallback"_s, static_cast<unsigned>(PropertyAttribute::Function), NoIntrinsic, { HashTableValue::NativeFunctionType, dynamicLibraryChangeCallback<CallbackOperation::Unref>, 0 } },
+    { "unregisterCallback"_s, static_cast<unsigned>(PropertyAttribute::Function), NoIntrinsic, { HashTableValue::NativeFunctionType, dynamicLibraryCallbackOperation<CallbackOperation::Unregister>, 0 } },
+    { "refCallback"_s, static_cast<unsigned>(PropertyAttribute::Function), NoIntrinsic, { HashTableValue::NativeFunctionType, dynamicLibraryCallbackOperation<CallbackOperation::Ref>, 0 } },
+    { "unrefCallback"_s, static_cast<unsigned>(PropertyAttribute::Function), NoIntrinsic, { HashTableValue::NativeFunctionType, dynamicLibraryCallbackOperation<CallbackOperation::Unref>, 0 } },
 };
 
 class JSDynamicLibraryPrototype final : public JSNonFinalObject {
@@ -1355,7 +1355,7 @@ JSC_DEFINE_HOST_FUNCTION(ffiToString, (JSGlobalObject * globalObject, CallFrame*
 }
 
 // (pointer, length, copy = true)
-static RefPtr<ArrayBuffer> arrayBufferFromArguments(JSGlobalObject* globalObject, ThrowScope& scope, CallFrame* callFrame, ASCIILiteral messageForNull)
+static RefPtr<ArrayBuffer> arrayBufferFromArguments(JSGlobalObject* globalObject, ThrowScope& scope, CallFrame* callFrame, ASCIILiteral nullPointerMessage)
 {
     auto fail = [&](ErrorCode code, ASCIILiteral message) {
         throwError(globalObject, scope, code, message);
@@ -1369,7 +1369,7 @@ static RefPtr<ArrayBuffer> arrayBufferFromArguments(JSGlobalObject* globalObject
     if (!length)
         return nullptr;
     if (!*pointer && *length)
-        return fail(ErrorCode::ERR_FFI_INVALID_POINTER, messageForNull);
+        return fail(ErrorCode::ERR_FFI_INVALID_POINTER, nullPointerMessage);
     if (!fitsAddressRange(*pointer, 0, *length))
         return fail(ErrorCode::ERR_INVALID_ARG_VALUE, "The pointer and length exceed the platform address range"_s);
     if (*length > Buffer::kMaxLength)

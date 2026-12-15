@@ -91,7 +91,7 @@ void NodeVMRunTermination::finish(ThrowScope& scope)
     }
     if (auto* wrap = asyncWrap(m_realm))
         wrap->putDirect(vm, Identifier::fromString(vm, "untrackedResource"_s), m_untrackedResource ? m_untrackedResource : jsUndefined());
-    emitAsyncHooksEvent(defaultGlobalObject(m_realm), AsyncHooksEvent::ScriptCutShort, m_asyncIdStackLength ? m_asyncIdStackLength : jsUndefined());
+    emitAsyncHooksEvent(defaultGlobalObject(m_realm), AsyncHooksEvent::ScriptTerminated, m_asyncIdStackLength ? m_asyncIdStackLength : jsUndefined());
 
     if (timedOut())
         throwError(m_realm, scope, ErrorCode::ERR_SCRIPT_EXECUTION_TIMEOUT, makeString("Script execution timed out after "_s, m_timeout->milliseconds(), "ms"_s));

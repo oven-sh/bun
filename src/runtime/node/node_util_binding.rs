@@ -169,14 +169,14 @@ pub(crate) fn diff_numbers(actual: &[u8], expected: &[u8]) -> Vec<i32> {
 
 /// <https://github.com/nodejs/node/blob/v26.12.1/lib/internal/util/inspect.js> `getDuplicateErrorFrameRanges`
 pub(crate) fn get_duplicate_error_frame_ranges(stack: &[u8]) -> Vec<u32> {
-    const MINIMUM: usize = 3;
+    const MIN_DUPLICATE_LINES: usize = 3;
     let frames: Vec<&[u8]> = strings::split(stack, b"\n").collect();
-    let mut positions_of = BTreeMap::<&[u8], Vec<usize>>::new();
+    let mut positions_by_frame = BTreeMap::<&[u8], Vec<usize>>::new();
     for (at, frame) in frames.iter().enumerate() {
-        positions_of.entry(frame).or_default().push(at);
+        positions_by_frame.entry(frame).or_default().push(at);
     }
     let mut result = Vec::new();
-    if frames.len() - positions_of.len() <= MINIMUM {
+    if frames.len() - positions_by_frame.len() <= MIN_DUPLICATE_LINES {
         return result;
     }
 
@@ -187,13 +187,13 @@ pub(crate) fn get_duplicate_error_frame_ranges(stack: &[u8]) -> Vec<u32> {
         budget != 0
     };
     let mut next = 0;
-    while next < frames.len() - MINIMUM {
+    while next < frames.len() - MIN_DUPLICATE_LINES {
         let at = next;
         next += 1;
-        let positions = &positions_of[frames[at]];
+        let positions = &positions_by_frame[frames[at]];
         let later = &positions[positions.partition_point(|&it| it <= at)..];
         let mut range = later.last().map_or(0, |last| last - at);
-        if range < MINIMUM {
+        if range < MIN_DUPLICATE_LINES {
             continue;
         }
         // The greatest common divisor of the distances goes first, then what came up on the way to it.
@@ -244,7 +244,7 @@ pub(crate) fn get_duplicate_error_frame_ranges(stack: &[u8]) -> Vec<u32> {
         if best_repeats != 0 && best_range * best_repeats >= range * repeats {
             (range, repeats) = (best_range, best_repeats);
         }
-        if repeats * range >= MINIMUM {
+        if repeats * range >= MIN_DUPLICATE_LINES {
             result.extend([at + range, range, repeats].map(|it| it as u32));
             next = at + range * (repeats + 1);
         }
@@ -305,11 +305,11 @@ fn process_data_url(url: &[u8]) -> Option<bun_resolver::data_url::FetchDataURL> 
     bun_resolver::DataURL::process_for_fetch(&url[..end])
 }
 
-pub(crate) fn mime_type_of_data_url(url: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn mime_type_from_data_url(url: &[u8]) -> Option<Vec<u8>> {
     process_data_url(url).map(|data| data.mime_type)
 }
 
-pub(crate) fn body_of_data_url<'a>(
+pub(crate) fn body_from_data_url<'a>(
     heap: &JsHeap<'a>,
     url: &[u8],
 ) -> bindgen::Result<'a, Option<JsLocal<'a, bindgen::BufferSource>>> {
@@ -342,7 +342,7 @@ fn is_javascript_mime_type(serialized: &[u8]) -> bool {
     )
 }
 
-fn url_of_working_directory<'a>(cx: &mut bindgen::JsScope<'a>) -> bindgen::Result<'a, BunString> {
+fn working_directory_url<'a>(cx: &mut bindgen::JsScope<'a>) -> bindgen::Result<'a, BunString> {
     let cwd = super::path_ffi::call_original_cwd(cx)?;
     let mut path = cwd.to_js().to_bun_string(cx.global())?.to_owned_slice();
     if path.last() != Some(&bun_paths::SEP) {
@@ -359,7 +359,7 @@ pub(crate) fn resolve_worker_url<'a>(
     let url = match base {
         Some(base) => bun_url::join(&base, text),
         None => match bun_url::href_from_string(text) {
-            url if url.is_dead() => bun_url::join(&url_of_working_directory(cx)?, text),
+            url if url.is_dead() => bun_url::join(&working_directory_url(cx)?, text),
             url => url,
         },
     };
@@ -379,7 +379,7 @@ pub(crate) fn resolve_worker_url<'a>(
     Ok(url)
 }
 
-pub(crate) fn script_of_url(url: &[u8], allows_blob_without_type: bool) -> Option<BunString> {
+pub(crate) fn script_from_url(url: &[u8], allows_blob_without_type: bool) -> Option<BunString> {
     use crate::webcore::BlobExt as _;
     let decode = |bytes: &[u8]| BunString::clone_utf8(strings::without_utf8_bom(bytes));
     let Some(blob_id) = url.strip_prefix(b"blob:") else {

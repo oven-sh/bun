@@ -20,7 +20,7 @@ function DynamicLibrary(path) {
   if (loader === null || typeof path !== "string") {
     return ReflectConstruct(NativeDynamicLibrary, [path], newTarget);
   }
-  return loader(path, pathOfCopy => ReflectConstruct(NativeDynamicLibrary, [path, pathOfCopy], newTarget));
+  return loader(path, copyPath => ReflectConstruct(NativeDynamicLibrary, [path, copyPath], newTarget));
 }
 Object.defineProperty(DynamicLibrary, "prototype", {
   __proto__: null,

@@ -549,7 +549,7 @@ pub fn tree_path(lockfile: &Lockfile, tree_id: lockfile::tree::Id, from_root: &[
 }
 
 /// A package that is linked, not installed.
-fn is_link_tag(tag: resolution::Tag) -> bool {
+pub(crate) fn is_link_tag(tag: resolution::Tag) -> bool {
     matches!(tag, resolution::Tag::Symlink | resolution::Tag::Workspace)
 }
 

@@ -442,9 +442,12 @@ fn read_copy_marker(folder: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let marker = path::Path::from_parts(&[folder, COPY_MARKER]);
-    sys::File::openat(Fd::cwd(), &marker, sys::O::RDONLY, 0)
-        .and_then(|marker| marker.read_to_end())
-        .ok()
+    let mut buf = path::path_buffer_pool::get();
+    let len = sys::File::openat(Fd::cwd(), &marker, sys::O::RDONLY, 0)
+        .and_then(|marker| marker.read_all(&mut buf[..]))
+        .ok()?;
+    // One that fills the buffer is too long to be a path.
+    (len < buf.len()).then(|| buf[..len].to_vec())
 }
 
 pub(crate) fn is_copy_of(folder: &[u8], src: &[u8]) -> bool {

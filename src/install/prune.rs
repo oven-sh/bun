@@ -2070,7 +2070,15 @@ fn open_tree_folder(
             dir = open_workspace_folder(&folder, linked_folders)?;
             continue;
         }
-        let package = descend(&dir, owner.folder_name(deps, buf))?;
+        let alias = owner.folder_name(deps, buf);
+        let package = descend(&dir, alias)?;
+        // Like a link, its copy is not entered. The marker alone is not enough: a package can ship one.
+        let is_link = tree_owner(lockfile, id).is_some_and(|pkg_id| {
+            crate::package_installer::is_link_tag(lockfile.packages.items_resolution()[pkg_id].tag)
+        });
+        if is_link && crate::package_install::is_copy_at(&dir, alias) {
+            return None;
+        }
         dir = open_real_subdir(&package, b"node_modules")?;
     }
     Some(dir)

@@ -452,7 +452,35 @@ describe.skipIf(!isElevatedWindows)("bun install on a non-NTFS Windows volume", 
           writeFileSync(join(project, "a", "node_modules", "bar", "kept.txt"), "");
           await run(project, ["install"]);
           expect(existsSync(join(project, "node_modules", "a", "node_modules", "bar", "kept.txt"))).toBe(true);
+
+          // As with a link, its own packages are not the project's to prune.
+          await Bun.write(join(project, "a", "node_modules", "own", "package.json"), JSON.stringify({ name: "own" }));
+          await run(project, ["install"]);
+          expect(readFileSync(join(project, "bun.lock"), "utf8")).toContain('"a/bar"');
+          await Bun.write(join(project, "node_modules", "extra", "package.json"), JSON.stringify({ name: "extra" }));
+          await run(project, ["prune"]);
+          expect({
+            own: existsSync(join(project, "node_modules", "a", "node_modules", "own")),
+            extra: existsSync(join(project, "node_modules", "extra")),
+          }).toEqual({ own: true, extra: false });
         })(),
+        // Equal markers make the nested package a duplicate, unless they are longer than any path.
+        ...[false, true].map(async tooLong => {
+          const longestPath = 32767 * 3; // MAX_PATH_BYTES - 1
+          const marker = Buffer.alloc(longestPath + Number(tooLong), "a").toString();
+          const project = create(`long-marker-${tooLong}`, {
+            "package.json": { name: "root", dependencies: { a: "link:./a" } },
+            "a/package.json": { name: "a" },
+            "a/node_modules/x/.bun-copy": marker,
+            "a/node_modules/x/node_modules/x/.bun-copy": marker,
+          });
+          await run(project, ["install"]);
+          const outer = join(project, "node_modules", "a", "node_modules", "x");
+          expect({
+            outer: existsSync(outer),
+            nested: existsSync(join(outer, "node_modules", "x")),
+          }).toEqual({ outer: true, nested: tooLong });
+        }),
         (async () => {
           const project = create("optional", {
             "package.json": { name: "root", optionalDependencies: { a: "link:./a" }, trustedDependencies: ["a"] },

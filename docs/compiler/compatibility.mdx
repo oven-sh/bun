@@ -408,6 +408,7 @@ These differences are rare, and most of them come without a warning.
 | `ShadowRealm`                                                   | Use a `node:vm` context                                                                    |
 | `cc()` from `bun:ffi`, on Linux 6.7 and later                   | Compile the C file first, then `dlopen()` it                                               |
 | `?raw` and `?url` imports                                       | Use `with { type: "text" }` or `with { type: "file" }`                                     |
+| `import source`, `import.source()` and `import.defer()`         | Use `new WebAssembly.Module()` for the first two, `import defer * as ns from` for the last |
 | `console.*` diagnostics channels for the global `console`       | Replace the methods of `console`, or log through `new console.Console()`                   |
 | More than 32 GB of objects in one thread                        | Build with `--aot-huge-heap`                                                               |
 | A program past a compiler limit (`TS100057`, `TS100202`)        | Pass `--no-aot`                                                                            |

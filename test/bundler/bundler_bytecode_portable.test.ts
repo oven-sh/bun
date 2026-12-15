@@ -441,10 +441,9 @@ describe("bytecode cache portability", () => {
     expectOutputs(outputs);
   });
 
-  // Last moved on every platform at once by a new instruction of JavaScriptCore (op_call_varargs_with_spread): a call
-  // with a spread argument among other arguments, `f(a, ...b)`, is that one instruction, and every opcode behind it in
-  // the list has another number. Every hash of bytecode, and the sizes of the sources with such a call (records.js,
-  // typescript.js, and seven bundles): 8 to 248 bytes less.
+  // Last moved on every platform at once by the phase of an import (source phase imports): the bytecode of `import()`
+  // hands the loader the number of its phase, where it handed `false` for "not deferred". The hashes of the two sources
+  // whose bytecode calls import() move (module.js, and libraries.js, 8 bytes more), and no other.
   function expectOutputs(outputs: Record<string, unknown>) {
     expect(
       outputs,
@@ -525,8 +524,8 @@ describe("bytecode cache portability", () => {
         "bun build --bytecode libraries.js": {
           "js": "3275b8587a6b8c7afc544e61ad571f4a20be26e92eef04c0b2c8b6d6ca38a2db",
           "jsc": {
-            "bytes": 20931664,
-            "sha256": "9900bd8f0555f292108854a965864f189c01aa93f123968e5e4c39c163be6eb2",
+            "bytes": 20932128,
+            "sha256": "47bb872b630cb3b563cbab6cf03e7bde57f3b0c167fd5858c5d6ddbf21f58090",
           },
         },
         "bun build --bytecode lodash/lodash.js": {
@@ -605,7 +604,7 @@ describe("bytecode cache portability", () => {
         },
         "vm.SourceTextModule module.js": {
           "bytes": 8360,
-          "sha256": "955833d28d2819668b0a7eb812fda4732ea1c488b96a1a2fffedb58b0203fbef",
+          "sha256": "d955fbfdeb1b8758fd0a247fece2b62969bfe1bbf32f503b4951a13c7a5c65d4",
         },
       }
     `);

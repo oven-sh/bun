@@ -1173,11 +1173,7 @@ function emitDirect(
     });
     const exe = link(n, cfg, step.output, exeObjects, {
       libs: [],
-      // It is read, not run, and this host has no sanitizer runtime for macOS.
-      flags:
-        cfg.asan && cfg.darwin && cfg.host.os !== "darwin"
-          ? [...computeTargetLinkFlags({ ...cfg, asan: false }), "-Wl,-undefined,dynamic_lookup"]
-          : computeTargetLinkFlags(cfg),
+      flags: exeStepLinkFlags(cfg),
       implicitInputs: machoPostlinkImplicitInputs(cfg),
     });
     n.phony(basename(step.output), [exe]);
@@ -1232,4 +1228,17 @@ function defineFlag(name: string, value: string | number | true): string {
   if (value === true) return `-D${name}`;
   if (typeof value === "number") return `-D${name}=${value}`;
   return `-D${name}=\\"${value}\\"`;
+}
+
+/** An `exe` step's output is read, not run, so it does without the runtimes that a cross toolchain lacks. */
+function exeStepLinkFlags(cfg: Config): string[] {
+  const cross = cfg.os !== cfg.host.os;
+  if (cross && cfg.darwin && cfg.asan) {
+    return [...computeTargetLinkFlags({ ...cfg, asan: false }), "-Wl,-undefined,dynamic_lookup"];
+  }
+  // xwin does not fetch the static debug CRT for ARM64.
+  if (cross && cfg.windows && cfg.arm64 && cfg.debug) {
+    return [...computeTargetLinkFlags(cfg), "/NODEFAULTLIB", "/ENTRY:main", "/SUBSYSTEM:CONSOLE", "/FORCE:UNRESOLVED"];
+  }
+  return computeTargetLinkFlags(cfg);
 }

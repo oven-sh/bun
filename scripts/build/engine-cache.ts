@@ -70,13 +70,17 @@ function portableKey(n: Graph, cfg: Config, edges: Edge[], files: string[]): str
   const common = new Set(wordsOf(Object.values(computeDepFlags(cfg)).flat().join(" ")));
   const own = [...new Set(edges.map(edge => edge.vars.cxxflags ?? edge.vars.cflags ?? ""))].flatMap(wordsOf);
   const scripts = ["deps/webkit.ts", "deps/icu.ts", "icu-cli.ts", "engine-cli.ts"];
-  return JSON.stringify([
-    [cfg.jscHash, cfg.os, cfg.arch, pins.llvm.version, sdkPins(cfg)],
-    computeDepFlags({ ...cfg, ...ofHost }),
-    [...new Set(own)].filter(word => !common.has(word) && !word.startsWith("-I")).sort(),
-    files.filter(path => /^(cmakeconfig\.h|mach_excServer\.c)$/.test(basename(path))).map(path => n.files.get(path)),
-    scripts.map(name => readFileSync(join(import.meta.dirname, name), "utf8")),
-  ]);
+  return JSON.stringify(
+    [
+      [cfg.jscHash, cfg.os, cfg.arch, pins.llvm.version, sdkPins(cfg)],
+      computeDepFlags({ ...cfg, ...ofHost }),
+      [...new Set(own)].filter(word => !common.has(word) && !word.startsWith("-I")).sort(),
+      files.filter(path => /^(cmakeconfig\.h|mach_excServer\.c)$/.test(basename(path))).map(path => n.files.get(path)),
+      scripts.map(name => `${name} ${hash("sha256", readFileSync(join(import.meta.dirname, name)))}`),
+    ],
+    null,
+    1,
+  );
 }
 
 export interface EngineOutput {
@@ -114,7 +118,9 @@ export function emitEngineCache(n: Graph, cfg: Config, part: EnginePart): Engine
     compiledWith: inBuildDir(generated),
   };
   const keyOf = !cfg.ci && (cfg.darwin || cfg.windows || cfg.abi === "gnu") ? portableKey : exactKey;
-  const key = hash("sha256", keyOf(n, cfg, edges, [...part.files, script]) + JSON.stringify(contents)).slice(0, 40);
+  const hashed = `${keyOf(n, cfg, edges, [...part.files, script])}\n${JSON.stringify(contents, null, 1)}\n`;
+  const key = hash("sha256", hashed).slice(0, 40);
+  n.file("engine-key.txt", hashed);
   const list = n.file("engine-list.json", JSON.stringify({ key, ...contents } satisfies EngineList));
   const manifest = n.abs("engine-manifest.json");
   const step = (command: string, outputs: string[], inputs: string[], ...args: string[]) =>

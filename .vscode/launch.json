@@ -5,7 +5,7 @@
   // - FORCE_COLOR=1 forces colors in the terminal
   // - "${workspaceFolder}/test" is the cwd for `bun test` so it matches CI, we should fix this later
   // - "cppvsdbg" is used instead of "lldb" on Windows, because "lldb" is too slow
-  // - "sourceMap" is for `--webkit=prebuilt`, whose debug info names the directories it was built in
+  // - "sourceMap" is for a downloaded engine, whose debug info names the directories it was built in
   "version": "0.2.0",
   "configurations": [
     // bun test [file]
@@ -29,6 +29,7 @@
       },
       "console": "internalConsole",
       "sourceMap": {
+        "/var/lib/buildkite-agent/build": "${workspaceFolder}",
         // macOS
         "/Users/runner/work/_temp/webkit-release/vendor/WebKit": "${workspaceFolder}/vendor/jsc",
         "/Users/runner/work/_temp/webkit-release/WTF/Headers": "${workspaceFolder}/vendor/jsc/Source/WTF",
@@ -43,6 +44,7 @@
       "request": "attach",
       "pid": "${command:pickMyProcess}",
       "sourceMap": {
+        "/var/lib/buildkite-agent/build": "${workspaceFolder}",
         // macOS
         "/Users/runner/work/_temp/webkit-release/vendor/WebKit": "${workspaceFolder}/vendor/jsc",
         "/Users/runner/work/_temp/webkit-release/WTF/Headers": "${workspaceFolder}/vendor/jsc/Source/WTF",
@@ -72,6 +74,7 @@
       },
       "console": "internalConsole",
       "sourceMap": {
+        "/var/lib/buildkite-agent/build": "${workspaceFolder}",
         // macOS
         "/Users/runner/work/_temp/webkit-release/vendor/WebKit": "${workspaceFolder}/vendor/jsc",
         "/Users/runner/work/_temp/webkit-release/WTF/Headers": "${workspaceFolder}/vendor/jsc/Source/WTF",
@@ -95,6 +98,7 @@
       },
       "console": "internalConsole",
       "sourceMap": {
+        "/var/lib/buildkite-agent/build": "${workspaceFolder}",
         // macOS
         "/Users/runner/work/_temp/webkit-release/vendor/WebKit": "${workspaceFolder}/vendor/jsc",
         "/Users/runner/work/_temp/webkit-release/WTF/Headers": "${workspaceFolder}/vendor/jsc/Source/WTF",
@@ -117,6 +121,7 @@
       },
       "console": "internalConsole",
       "sourceMap": {
+        "/var/lib/buildkite-agent/build": "${workspaceFolder}",
         // macOS
         "/Users/runner/work/_temp/webkit-release/vendor/WebKit": "${workspaceFolder}/vendor/jsc",
         "/Users/runner/work/_temp/webkit-release/WTF/Headers": "${workspaceFolder}/vendor/jsc/Source/WTF",
@@ -139,6 +144,7 @@
       },
       "console": "internalConsole",
       "sourceMap": {
+        "/var/lib/buildkite-agent/build": "${workspaceFolder}",
         // macOS
         "/Users/runner/work/_temp/webkit-release/vendor/WebKit": "${workspaceFolder}/vendor/jsc",
         "/Users/runner/work/_temp/webkit-release/WTF/Headers": "${workspaceFolder}/vendor/jsc/Source/WTF",
@@ -160,6 +166,7 @@
       },
       "console": "internalConsole",
       "sourceMap": {
+        "/var/lib/buildkite-agent/build": "${workspaceFolder}",
         // macOS
         "/Users/runner/work/_temp/webkit-release/vendor/WebKit": "${workspaceFolder}/vendor/jsc",
         "/Users/runner/work/_temp/webkit-release/WTF/Headers": "${workspaceFolder}/vendor/jsc/Source/WTF",
@@ -172,6 +179,7 @@
     {
       "type": "cppvsdbg",
       "sourceFileMap": {
+        "/var/lib/buildkite-agent/build": "${workspaceFolder}",
         "D:\\a\\WebKit\\WebKit\\Source": "${workspaceFolder}\\src\\bun.js\\WebKit\\Source",
       },
       "request": "launch",
@@ -198,6 +206,7 @@
     {
       "type": "cppvsdbg",
       "sourceFileMap": {
+        "/var/lib/buildkite-agent/build": "${workspaceFolder}",
         "D:\\a\\WebKit\\WebKit\\Source": "${workspaceFolder}\\src\\bun.js\\WebKit\\Source",
       },
       "request": "launch",
@@ -223,6 +232,7 @@
     {
       "type": "cppvsdbg",
       "sourceFileMap": {
+        "/var/lib/buildkite-agent/build": "${workspaceFolder}",
         "D:\\a\\WebKit\\WebKit\\Source": "${workspaceFolder}\\src\\bun.js\\WebKit\\Source",
       },
       "request": "launch",
@@ -245,6 +255,7 @@
     {
       "type": "cppvsdbg",
       "sourceFileMap": {
+        "/var/lib/buildkite-agent/build": "${workspaceFolder}",
         "D:\\a\\WebKit\\WebKit\\Source": "${workspaceFolder}\\src\\bun.js\\WebKit\\Source",
       },
       "request": "launch",
@@ -271,6 +282,7 @@
     {
       "type": "cppvsdbg",
       "sourceFileMap": {
+        "/var/lib/buildkite-agent/build": "${workspaceFolder}",
         "D:\\a\\WebKit\\WebKit\\Source": "${workspaceFolder}\\src\\bun.js\\WebKit\\Source",
       },
       "request": "launch",
@@ -293,6 +305,7 @@
     {
       "type": "cppvsdbg",
       "sourceFileMap": {
+        "/var/lib/buildkite-agent/build": "${workspaceFolder}",
         "D:\\a\\WebKit\\WebKit\\Source": "${workspaceFolder}\\src\\bun.js\\WebKit\\Source",
       },
       "request": "launch",

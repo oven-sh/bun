@@ -107,7 +107,8 @@ async function publish(args: string[]): Promise<void> {
   if (!(await has(store, archive.key))) throw new Error(`${store.url} does not serve what was uploaded`);
 }
 
-const trialStore = "build/trial-store";
+// Not under build/: the checkout has that name, and `artifact download` takes the two for one directory.
+const trialStore = "tmp/trial-store";
 
 async function publishForTrial(args: string[]): Promise<string> {
   const pair = generateKeyPairSync("ed25519");
@@ -115,11 +116,12 @@ async function publishForTrial(args: string[]): Promise<string> {
   const privateKey = pair.privateKey.export({ format: "der", type: "pkcs8" }).toString("base64");
   const archive = await compile(args);
   await Bun.write(join(trialStore, "store.json"), JSON.stringify(store));
+  await Bun.write(join(trialStore, "engine-key.txt"), Bun.file(join(dirname(archive.path), "engine-key.txt")));
   await upload(archive, store, privateKey, (name, content) => Bun.write(join(trialStore, name), content));
   return archive.path;
 }
 
-async function buildFromTrial(cmd: string[]): Promise<void> {
+async function buildFromTrial(cmd: string[], buildDir: string): Promise<void> {
   let missed: string | undefined;
   const server = Bun.serve({
     hostname: "127.0.0.1",
@@ -135,7 +137,14 @@ async function buildFromTrial(cmd: string[]): Promise<void> {
     const file = join(trialStore, "store.json");
     writeFileSync(file, JSON.stringify({ ...read<EngineStore>(file), url: server.url.href }));
     await run(...cmd, `--engine-store=${file}`, "--configure-only");
-    if (missed !== undefined) throw new Error(`This build has another key: it asked for ${missed}`);
+    await run(
+      "git",
+      "--no-pager",
+      "diff",
+      "--no-index",
+      ...[trialStore, buildDir].map(dir => join(dir, "engine-key.txt")),
+    );
+    if (missed !== undefined) throw new Error(`The build asked for ${missed}`);
     await run(...cmd, `--engine-store=${file}`);
   } finally {
     await server.stop(true);
@@ -158,7 +167,7 @@ async function check(args: string[]): Promise<void> {
   };
   rmSync(dirname(archive), { recursive: true });
   const start = seconds();
-  await buildFromTrial(build(...args));
+  await buildFromTrial(build(...args), dirname(archive));
   writeFileSync("engine-check.json", JSON.stringify({ ...first, fromArchive: seconds() - start } satisfies Measured));
   await run("buildkite-agent", "artifact", "upload", "engine-check.json");
 }
@@ -167,7 +176,10 @@ async function take(step: string, profile: string): Promise<void> {
   await run("buildkite-agent", "artifact", "download", `${trialStore}/*`, ".", "--step", step);
   for (const name of ["CI", "BUILDKITE"]) delete process.env[name];
   // With bun, as a developer does. The cache is in the checkout because a Mac outlives its job.
-  await buildFromTrial([process.execPath, "scripts/build.ts", `--profile=${profile}`, "--cache-dir=build/cache"]);
+  await buildFromTrial(
+    [process.execPath, "scripts/build.ts", `--profile=${profile}`, "--cache-dir=build/cache"],
+    join("build", profile),
+  );
   const exe = join(process.cwd(), "build", profile, profile === "debug" ? "bun-debug" : "bun");
   await run(exe, "-e", "assert.equal((1234.5).toLocaleString('de'), '1.234,5'); console.log(process.versions.webkit)");
 }

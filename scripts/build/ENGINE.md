@@ -12,9 +12,13 @@ archive of what that compile writes. Every other command of the build is the sam
 
 All but the last need `python3`.
 
+An archive's debug info names CI's checkout. `.vscode/launch.json` maps it; in a bare lldb, run
+`settings set target.source-map /var/lib/buildkite-agent/build <your checkout>`.
+
 ## Keys
 
-`engine-cache.ts` computes the key at configure. It is never committed.
+`engine-cache.ts` computes the key at configure. It is never committed. `engine-key.txt` in the build directory is what
+was hashed: compare two to see why a build missed.
 
 - CI's builds hash the sources, every command, the compiler and the image.
 - Developers' builds hash the sources, the flags and the scripts that write the commands, and not where the tools are.

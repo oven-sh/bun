@@ -5,10 +5,11 @@ use crate::jsx::{MemberList, Pragma, Runtime, RuntimeDevelopmentPair, defaults};
 /// Where in an "extends" chain an option is stated.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub enum ConfigOrigin {
-    /// The first file, and each one that is the only base of the one before, which is outside of node_modules and has its exact path.
+    /// The project's tsconfig.json, and what it reaches by exact paths alone: `"extends": "./base.json"`.
     #[default]
     Project,
-    /// Any other base. Bun 1.4 ignores these, so working projects contradict their options.
+    /// A base named by a package, in an array, without ".json" or from inside node_modules, and its own bases.
+    /// Bun 1.4 ignores these, so working projects contradict their options.
     SharedBase,
 }
 

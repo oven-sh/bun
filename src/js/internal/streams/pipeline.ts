@@ -105,6 +105,8 @@ async function pumpToNode(iterable, writable, finish, { end }) {
     });
 
   writable.on("drain", resume);
+  const source = { destroyed: false };
+  const mark = USES_THREADS ? require("internal/threads").markPipe(source, writable) : undefined;
   const cleanup = eos(writable, { readable: false }, resume);
 
   try {
@@ -127,12 +129,16 @@ async function pumpToNode(iterable, writable, finish, { end }) {
       await wait();
     }
 
+    // finish() can let the thread of `writable` end while this is on another one.
+    source.destroyed = true;
     finish();
   } catch (err) {
+    source.destroyed = true;
     finish(error !== err ? aggregateTwoErrors(error, err as Error) : err);
   } finally {
     cleanup();
     writable.off("drain", resume);
+    if (USES_THREADS) writable.off("unpipe", mark!);
   }
 }
 

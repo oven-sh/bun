@@ -85,6 +85,7 @@ Stream.prototype.pipe = function (this: $Node.LegacyReadable, dest: $Node.AnyStr
   if (USES_THREADS) require("internal/threads").markAsOfThisThread(ondrain);
 
   dest.on("drain", ondrain);
+  const mark = USES_THREADS ? require("internal/threads").markPipe({}, dest) : undefined;
 
   // If the 'end' option is not supplied, dest.end() will be called when
   // source gets the 'end' or 'close' events.  Only dest.end() once.
@@ -123,6 +124,7 @@ Stream.prototype.pipe = function (this: $Node.LegacyReadable, dest: $Node.AnyStr
   function cleanup() {
     source.removeListener("data", ondata);
     dest.removeListener("drain", ondrain);
+    if (USES_THREADS) dest.removeListener("unpipe", mark!);
 
     source.removeListener("end", onend);
     source.removeListener("close", onclose);

@@ -72,7 +72,7 @@ class ThreadState {
   values: WeakMap<object, object> | undefined;
   ofHttpOutgoing: object | undefined;
   ofHttpServer: object | undefined;
-  restingSockets: Map<any, (socket: any) => void> | undefined;
+  restingSockets: Map<any, (socket: any) => (() => void) | undefined> | undefined;
 
   constructor(tickQueue: any) {
     this.tickQueue = tickQueue;
@@ -353,8 +353,8 @@ function guardListen(prototype: { listen: (...args: any[]) => any }): void {
 
 const socketsCutOff = new SafeWeakMap<object, boolean>();
 
-/** For a socket that has stopped reading, and so does not keep its Thread alive. */
-function watchRestingSocket(socket: object, willClose: (socket: any) => void): void {
+/** For a socket that has stopped reading, and so does not keep its Thread alive. `willClose` may answer what to do once all have been asked. */
+function watchRestingSocket(socket: object, willClose: (socket: any) => (() => void) | undefined): void {
   const thread = currentThread();
   if (thread === mainThread) return;
   if (thread.restingSockets === undefined) {
@@ -370,8 +370,46 @@ function forgetRestingSocket(socket: object): void {
 
 function willCloseRestingSockets(): void {
   const thread = currentThread();
-  thread.restingSockets?.$forEach((willClose, socket) => willClose(socket));
+  const closes = new $Map<any, () => void>();
+  thread.restingSockets?.$forEach((willClose, socket) => {
+    const close = willClose(socket);
+    if (close) closes.$set(socket, close);
+  });
+  closes.$forEach(close => close());
   thread.restingSockets = undefined;
+}
+
+/** For what works as pipe() does. Remove the listener, or set `source.destroyed`, when that is over. See `isPipedInto`. */
+function markPipe(source: { destroyed?: boolean }, destination: any): () => void {
+  const listener: any = () => {};
+  listener.source = source;
+  destination.on("unpipe", listener);
+  return listener;
+}
+
+/** What is piped into `wrapper` goes on into `stream`. */
+function wrapsStream(wrapper: object, stream: any): void {
+  const listener: any = () => {};
+  listener.wrapper = wrapper;
+  stream.on("unpipe", listener);
+}
+
+/** Not if the source has failed: then it is the program that has left the stream open. In the `readable-stream` of npm, only the name tells. */
+function isPipedInto(stream: any): boolean {
+  const listeners = stream.listeners("unpipe");
+  for (let i = 0; i < listeners.length; i++) {
+    const listener = listeners[i];
+    const { source, wrapper } = listener;
+    if (
+      wrapper
+        ? wrapper.writableLength !== 0 || isPipedInto(wrapper)
+        : source
+          ? !source.destroyed && !source.errored
+          : listener.name === "onunpipe"
+    )
+      return true;
+  }
+  return false;
 }
 
 function warnOfCutOff(): void {
@@ -473,6 +511,9 @@ export default {
   isThreadEnding,
   watchRestingSocket,
   forgetRestingSocket,
+  markPipe,
+  wrapsStream,
+  isPipedInto,
   cutOff,
   reportCutOffResponse,
   failCutOff,

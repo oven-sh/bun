@@ -332,7 +332,10 @@ function _duplexify(pair: { readable?: $Node.Readable | false; writable?: $Node.
         cb();
       }
     };
-    if (USES_THREADS) require("internal/threads").markAsOfThisThread(drained);
+    if (USES_THREADS) {
+      require("internal/threads").markAsOfThisThread(drained);
+      require("internal/threads").wrapsStream(d, w!);
+    }
     w!.on("drain", drained);
 
     w!.on("finish", function () {

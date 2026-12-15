@@ -916,27 +916,91 @@ const cases = {
     assert.deepStrictEqual([hadError, warnings], [true, ["ECONNRESET"]]);
   },
 
-  async "a socket that its thread cuts off while it writes is reset"() {
+  async "a socket that its thread cuts off is reset if something is piped into it"() {
     const net = require("node:net");
     const tls = require("node:tls");
     const { once } = require("node:events");
-    const { Readable } = require("node:stream");
+    const { compose, Duplex, PassThrough, Readable, Stream } = require("node:stream");
     const { finished, pipeline } = require("node:stream/promises");
     const outcomeOf = promise =>
       promise.then(
         () => "whole",
         () => "failed",
       );
+    const oldStyle = (socket, options) => {
+      const source = new Stream().on("error", () => {});
+      source.pipe(socket, options);
+      source.emit("data", "a");
+      return source;
+    };
     const writers = {
       pipeline: (socket, source) => pipeline(source("b"), socket),
       "only the end is missing": (socket, source) => pipeline(source(), socket),
       pipe: (socket, source) => finished(Readable.from(source("b")).pipe(socket), { readable: false }),
+      "pipe of an old-style stream": async socket => void oldStyle(socket),
+      "pipeline into Duplex.from()": async (socket, source) =>
+        void pipeline(source("b"), Duplex.from({ writable: socket })).catch(() => {}),
+      "pipe into compose()": async (socket, source) =>
+        void Readable.from(source("b"))
+          .pipe(compose(socket, new PassThrough()))
+          .on("error", () => {}),
+      "an unfinished pipe with end: false": (socket, source) =>
+        finished(Readable.from(source("b")).pipe(socket, { end: false }), { readable: false }),
+      async corked(socket) {
+        socket.write("a");
+        socket.cork();
+        socket.write("b");
+      },
+      async "corked in Duplex.from()"(socket) {
+        const wrapper = Duplex.from({ writable: socket });
+        wrapper.write("a");
+        wrapper.cork();
+        wrapper.write("b");
+      },
+      "a finished pipe with end: false": async socket => void Readable.from(["a"]).pipe(socket, { end: false }),
+      "a finished pipeline with end: false": socket => pipeline(["a"], socket, { end: false }),
+      "a finished pipe of an old-style stream with end: false": async socket =>
+        void oldStyle(socket, { end: false }).emit("end"),
+      "a finished pipeline into Duplex.from()": socket =>
+        pipeline(["a"], Duplex.from({ writable: socket }), { end: false }),
+      "a finished pipe into compose()": async socket =>
+        void Readable.from(["a"]).pipe(
+          compose(socket, new PassThrough()).on("error", () => {}),
+          { end: false },
+        ),
+      "a pipeline that another thread has finished"(socket) {
+        async function* source() {
+          yield "a";
+          await fromThread();
+        }
+        const timer = setInterval(() => {}, 1000);
+        return pipeline(source(), socket, { end: false }).finally(() => clearInterval(timer));
+      },
+      async "one of two pipes of a stream"(socket, source) {
+        const readable = Readable.from(source("b"));
+        readable.pipe(socket.on("error", () => {}));
+        readable.pipe(socket);
+        readable.unpipe(socket);
+      },
+      "pipe of another implementation": async socket => void socket.on("unpipe", function onunpipe() {}).write("a"),
+      "a failed pipe of an old-style stream": async socket => void oldStyle(socket).emit("error", new Error()),
+      async "a failed pipe"(socket) {
+        const source = new PassThrough().on("error", () => socket.write("c"));
+        source.pipe(socket);
+        source.write("a");
+        setTimeout(() => source.destroy(new Error()));
+      },
       write(socket, source) {
         Readable.from(source("b"))
           .on("data", chunk => socket.write(chunk))
           .on("end", () => socket.end());
         return finished(socket.resume());
       },
+      "listeners of its own": async socket =>
+        void socket
+          .on("unpipe", () => {})
+          .on("drain", () => {})
+          .write("a"),
       "has ended": socket => finished(socket.end("a"), { readable: false }),
       "has nothing more": async socket => void socket.write("a"),
     };
@@ -961,7 +1025,24 @@ const cases = {
         pipeline: ["failed", "failed"],
         "only the end is missing": ["failed", "failed"],
         pipe: ["failed", "failed"],
-        write: ["failed", "failed"],
+        "pipe of an old-style stream": ["failed", "whole"],
+        "pipeline into Duplex.from()": ["failed", "whole"],
+        "pipe into compose()": ["failed", "whole"],
+        "an unfinished pipe with end: false": ["failed", "failed"],
+        corked: ["failed", "whole"],
+        "corked in Duplex.from()": ["failed", "whole"],
+        "a finished pipe with end: false": ["whole", "whole"],
+        "a finished pipeline with end: false": ["whole", "whole"],
+        "a finished pipe of an old-style stream with end: false": ["whole", "whole"],
+        "a finished pipeline into Duplex.from()": ["whole", "whole"],
+        "a finished pipe into compose()": ["whole", "whole"],
+        "a pipeline that another thread has finished": ["whole", "whole"],
+        "one of two pipes of a stream": ["failed", "whole"],
+        "pipe of another implementation": ["failed", "whole"],
+        "a failed pipe of an old-style stream": ["whole", "whole"],
+        "a failed pipe": ["whole", "whole"],
+        write: ["whole", "failed"],
+        "listeners of its own": ["whole", "whole"],
         "has ended": ["whole", "whole"],
         "has nothing more": ["whole", "whole"],
       });
@@ -986,6 +1067,57 @@ const cases = {
       }).asyncJoin();
     }
     assert.strictEqual(closed, 3);
+  },
+
+  async "a socket is reset if a response on it is cut off"() {
+    const net = require("node:net");
+    const http = require("node:http");
+    const { once } = require("node:events");
+    const { Readable } = require("node:stream");
+    const shared = { port: 0 };
+    const ended = new Thread(async () => {
+      const server = http.createServer((request, response) => {
+        response.useChunkedEncodingByDefault = false;
+        async function* source() {
+          yield "a";
+          await new Promise(() => {});
+        }
+        Readable.from(source()).pipe(response);
+        listener.close();
+      });
+      server.httpAllowHalfOpen = true;
+      const listener = net.createServer({ allowHalfOpen: true }, socket => server.emit("connection", socket));
+      shared.port = await listen(listener);
+    }).asyncJoin();
+    while (shared.port === 0) await new Promise(resolve => setTimeout(resolve, 1));
+    const socket = net.connect({ port: shared.port, host: "127.0.0.1", allowHalfOpen: true });
+    socket.end("GET / HTTP/1.0\r\n\r\n");
+    const [error] = await once(socket.resume(), "error").catch(error => [error]);
+    assert.strictEqual(error.code, "ECONNRESET");
+    await ended;
+  },
+
+  async "a slow reader gets all that a thread has written to a half-open socket"() {
+    const net = require("node:net");
+    const { once } = require("node:events");
+    const size = 300_000; // More than a paused socket reads ahead.
+    const server = net.createServer({ allowHalfOpen: true, pauseOnConnect: true });
+    const options = { port: await listen(server), host: "127.0.0.1", allowHalfOpen: true };
+    const connected = once(server, "connection");
+    const ended = new Thread(() => {
+      const socket = net.connect(options);
+      socket.resume().on("end", () => socket.write(Buffer.alloc(size, "a")));
+    }).asyncJoin();
+    const [socket] = await connected;
+    socket.end("bye");
+    // Where the kernel does not take all of it, the thread waits for this to read.
+    await Promise.race([ended, new Promise(resolve => setTimeout(resolve, 2000).unref())]);
+    let received = 0;
+    socket.on("data", chunk => (received += chunk.length)).resume();
+    await once(socket, "end");
+    assert.strictEqual(received, size);
+    socket.destroy();
+    server.close();
   },
 
   async "a socket whose last bytes are read as its thread ends still fails"() {

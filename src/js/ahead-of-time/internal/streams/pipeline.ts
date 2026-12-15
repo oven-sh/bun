@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/pipeline.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 4091e45d4f0c1378048d9fea34a383fba2c62addb5953b37091da2d1b97211f4.
+// Written against that file with the SHA-256 b16c7403474badba690572fbccc5a635f46c26a362523e6ac82a2f0f78b616a4.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Ported from https://github.com/mafintosh/pump with
@@ -184,6 +184,8 @@ async function pumpToNode(
     });
 
   writable.on("drain", resume);
+  const source = { destroyed: false };
+  const mark = USES_THREADS ? require("internal/threads").markPipe(source, writable) : undefined;
   const cleanup = eos(writable, { readable: false }, resume);
 
   try {
@@ -204,12 +206,16 @@ async function pumpToNode(
       await wait();
     }
 
+    // finish() can let the thread of `writable` end while this is on another one.
+    source.destroyed = true;
     finish();
   } catch (err) {
+    source.destroyed = true;
     finish(error !== err ? aggregateTwoErrors(error, err as Error) : (err as Error));
   } finally {
     cleanup();
     writable.off("drain", resume);
+    if (USES_THREADS) writable.off("unpipe", mark!);
   }
 }
 

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/readable.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 9a794c10c79b737522a61c90de2f74bf359921acb86d2f14ad1d42ad38327e21.
+// Written against that file with the SHA-256 a9e0ec65cff1c933a92db8d50672d8ffa6f497c5b8568a83aa3de2a63f9c6b59.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 "use strict";
@@ -1195,6 +1195,7 @@ Readable.prototype.pipe = function (this: $Node.Readable, destination: $Node.Str
   if ((state[kState] & Flag.EndEmitted) !== 0) process.nextTick(endFn);
   else src.once("end", endFn);
 
+  if (USES_THREADS) (onunpipe as any).source = src;
   dest.on("unpipe", onunpipe);
   function onunpipe(readable, unpipeInfo) {
     $debug("onunpipe");

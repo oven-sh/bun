@@ -871,6 +871,7 @@ Readable.prototype.pipe = function (dest, pipeOpts) {
   if ((state[kState] & kEndEmitted) !== 0) process.nextTick(endFn);
   else src.once("end", endFn);
 
+  if (USES_THREADS) (onunpipe as any).source = src;
   dest.on("unpipe", onunpipe);
   function onunpipe(readable, unpipeInfo) {
     $debug("onunpipe");

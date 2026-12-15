@@ -880,13 +880,19 @@ function willRest(self) {
 function resetIfStillWriting(self) {
   if (USES_THREADS) {
     if (self[kUserUnrefed] || self.writableEnded) return;
-    // After 'end' a half-open socket owes its answer. Otherwise there is only more if something is piped into it.
-    if (!self.readableEnded && self.listenerCount("unpipe") + self.listenerCount("drain") === 0) return;
+    // A reset also drops what the peer has not read yet, so this must know that there is more.
+    const { isPipedInto, cutOff } = require("internal/threads");
+    if (self.writableLength === 0 && !isPipedInto(self) && !(self._httpMessage && isPipedInto(self._httpMessage)))
+      return;
     let transport = self;
     while (unadoptedTransport(transport) instanceof Socket) transport = transport[kupgraded];
     if (!transport._handle?.remotePort || !self._handle) return;
-    require("internal/threads").cutOff(self._handle, false, false);
-    transport._handle.terminate();
+    return () => {
+      // The reset of another socket may have destroyed this one.
+      if (!transport._handle || !self._handle) return;
+      cutOff(self._handle, false, false);
+      transport._handle.terminate();
+    };
   }
 }
 

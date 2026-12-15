@@ -111,7 +111,10 @@ export default function compose(...streams) {
           cb();
         }
       };
-      if (USES_THREADS) require("internal/threads").markAsOfThisThread(drained);
+      if (USES_THREADS) {
+        require("internal/threads").markAsOfThisThread(drained);
+        require("internal/threads").wrapsStream(d, head);
+      }
       head.on("drain", drained);
     } else if (isWebStream(head)) {
       const writable = (isTransformStream(head) ? head.writable : head) as WritableStream;

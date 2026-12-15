@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 d4a0c13ac0900560c923ea494a1d2eb8b98486be4a39deeb5de65e820fae63ea.
+// Written against that file with the SHA-256 1e0760eec8179c84247add6f16d37244f515dd02ecd6b32acc344aa0ffd42649.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -1266,13 +1266,19 @@ function willRest(self: $Node.Socket) {
 function resetIfStillWriting(self: any) {
   if (USES_THREADS) {
     if (self[kUserUnrefed] || self.writableEnded) return;
-    // After 'end' a half-open socket owes its answer. Otherwise there is only more if something is piped into it.
-    if (!self.readableEnded && self.listenerCount("unpipe") + self.listenerCount("drain") === 0) return;
+    // A reset also drops what the peer has not read yet, so this must know that there is more.
+    const { isPipedInto, cutOff } = require("internal/threads");
+    if (self.writableLength === 0 && !isPipedInto(self) && !(self._httpMessage && isPipedInto(self._httpMessage)))
+      return;
     let transport = self;
     while (unadoptedTransport(transport) instanceof Socket) transport = transport[kupgraded];
     if (!transport._handle?.remotePort || !self._handle) return;
-    require("internal/threads").cutOff(self._handle, false, false);
-    transport._handle.terminate();
+    return () => {
+      // The reset of another socket may have destroyed this one.
+      if (!transport._handle || !self._handle) return;
+      cutOff(self._handle, false, false);
+      transport._handle.terminate();
+    };
   }
 }
 

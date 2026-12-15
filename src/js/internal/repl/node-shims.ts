@@ -145,8 +145,9 @@ const phasedImports: Record<string, (specifier: string) => Promise<unknown>> = {
 function importAtPhase(phase: string, specifier: string) {
   const vm = require("node:vm");
   phasedImports[phase] ??= new vm.Script(`specifier => import.${phase}(specifier)`, {
-    importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER,
-  }).runInThisContext();
+    // The option takes this constant too. Its type in node:vm names the callback alone.
+    importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER as any,
+  }).runInThisContext() as (specifier: string) => Promise<unknown>;
   return phasedImports[phase](specifier);
 }
 

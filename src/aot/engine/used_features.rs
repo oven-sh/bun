@@ -43,7 +43,8 @@ fn from_records(
             builtin_functions.push(record.builtin);
             continue;
         }
-        if record.kind == FeatureUseKind::NamedAtRunTime || is_entered_by_bun_build(record) {
+        let may_enter_by_bun_build = is_entered_by_bun_build(record) && !names_bun_build(record);
+        if record.kind == FeatureUseKind::NamedAtRunTime || may_enter_by_bun_build {
             continue;
         }
         let is_named = matches!(

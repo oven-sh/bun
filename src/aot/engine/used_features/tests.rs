@@ -372,7 +372,8 @@ fn bun_build_is_named_where_it_is_seen_asked_for_more_than_a_bundle() {
     let asked = features_of(&[bundling(), checking()]);
     assert!(asked.names_bun_build);
     assert!(asked.uses(Feature::Bundler));
-    assert!(!asked.uses(Feature::Check));
+    assert!(asked.names(Feature::Check));
+    assert!(!features_of(&[bundling()]).uses(Feature::Check));
     let inspected = features_of(&[use_of(Feature::Bundler), use_of(Feature::Check)]);
     assert!(!inspected.names_bun_build);
     assert!(inspected.names(Feature::Bundler));

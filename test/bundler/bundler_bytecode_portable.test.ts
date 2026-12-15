@@ -509,21 +509,21 @@ describe("bytecode cache portability", () => {
           "js": "62afdf7895d0bf1ada5b0a9d3d5db79b9e68be7c593740b7beed57cf9beaf382",
           "jsc": {
             "bytes": 2207760,
-            "sha256": "1d6abbee81467abf991f80059d77d57358e7d8dcff642a4dcd786ca1aed15bfa",
+            "sha256": "11e1c8dcc845f81b69ec4888b3134180ba07427f2659d99e30eac5a6c880422c",
           },
         },
         "bun build --bytecode immutable/dist/immutable.es.js": {
           "js": "d011b6c5105dad96f17aaf541c848b8d2be1b2e65a1de050112380352979bb6b",
           "jsc": {
             "bytes": 239072,
-            "sha256": "ea72de3a36d20652bde2826919573cf99c9c3b5da0bf45d8fd275ff55c861705",
+            "sha256": "c6d927065a0a23e69c7ef693b9bae916b600c3cde533f624a712d24694a4c6d1",
           },
         },
         "bun build --bytecode libraries.js": {
           "js": "0dfadfbf64ade596820ae6768247f9d068a6cceb198b725f8fa9ebc0afba6efc",
           "jsc": {
             "bytes": 20932648,
-            "sha256": "e01a3e6dacd468844499db988f6390480203dee02bb7a3cca2416b7f97a8c967",
+            "sha256": "e87143b26bf73e66450126f8f3131a8ab0e83608bda55d6472960ff400c83175",
           },
         },
         "bun build --bytecode lodash/lodash.js": {
@@ -558,14 +558,14 @@ describe("bytecode cache portability", () => {
           "js": "13a72d109260dd6a6a473644f13bd7fe148dffdc92af6d394cb99b3946f61b1c",
           "jsc": {
             "bytes": 1817992,
-            "sha256": "27a549caa5c04e2c66aafa4c610890fff85383cb188137850952c281d1fef230",
+            "sha256": "b909cd81aa728873894c312b02ae580977be65cb64db7690c261c70747213c13",
           },
         },
         "bun build --bytecode undici/index.js": {
           "js": "3f3ae90a994abc857ad1296cc2167697e57bb9e5980cce919a4297c435bff7b9",
           "jsc": {
             "bytes": 846016,
-            "sha256": "a828f6337a947f505176a693c664fc17d1f1a831344e29c188487e338192ca04",
+            "sha256": "c70783ea005b338b99b3b689e456b538bf78203ae4bbc1ef3870156f1f0f2401",
           },
         },
         "vm.Script big.js": {

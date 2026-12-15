@@ -6,7 +6,6 @@ use crate::capi::ffi::{
 use crate::capi::uenum::{self, UEnumeration};
 use crate::common::locid::Locale;
 use crate::common::memory::try_to_vec;
-use crate::common::udata::unless_removed;
 use crate::common::uloc::ulocimp_set_keyword_value;
 use crate::common::utypes::*;
 use crate::i18n::calendar::{Calendar, CalendarType, Field, SharedCalendar};
@@ -337,7 +336,7 @@ fn ucal_getIanaTimeZoneID(
     })
 }
 
-/// Accepts `UCAL_STANDARD` and `UCAL_DST`. `locale` is the language of the host, which `--trim` may have removed.
+/// Accepts `UCAL_STANDARD` and `UCAL_DST`.
 #[capi]
 fn ucal_getTimeZoneDisplayName(
     cal: Option<&UCalendar>,
@@ -352,9 +351,8 @@ fn ucal_getTimeZoneDisplayName(
             UCAL_DST => TimeType::Daylight,
             _ => return Err(U_UNSUPPORTED_ERROR),
         };
-        let (zone, locale) = (cal.non_null()?.time_zone()?, locale_id(locale)?);
-        let name_in = |locale| tzfmt::display_name(zone, time_type, &Locale::from_name(locale));
-        let name = unless_removed(|| name_in(locale)).unwrap_or_else(|| name_in(b"en_US"));
+        let locale = Locale::from_name(locale_id(locale)?);
+        let name = tzfmt::display_name(cal.non_null()?.time_zone()?, time_type, &locale);
         Ok(result.extract_to(&name, status))
     })
 }

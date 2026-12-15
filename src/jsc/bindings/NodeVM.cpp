@@ -1045,7 +1045,7 @@ const JSC::GlobalObjectMethodTable& NodeVMGlobalObject::globalObjectMethodTable(
         &currentScriptExecutionOwner,
         &scriptExecutionStatus,
         &unsafeEvalNoop, // reportViolationForUnsafeEval
-        defaultLanguage,
+        nullptr, // defaultLanguage
         nullptr, // compileStreaming
         nullptr, // instantiateStreaming
 #if defined(BUN_DISABLE_SHADOW_REALM)

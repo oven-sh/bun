@@ -26,11 +26,9 @@ export const loadCases = (): Promise<Cases> => load(fixture);
 export type DataFiles = Record<string, Record<string, string>>;
 export const dataFiles = join(import.meta.dir, "data-files.json.gz");
 
-export async function filesOf(directory: string) {
+async function filesOf(directory: string) {
   const all: DataFiles = await load(dataFiles);
-  return Object.fromEntries(
-    Object.entries(all[directory]).map(([path, bytes]) => [path, Buffer.from(bytes, "base64")]),
-  );
+  return Object.fromEntries(Object.entries(all[directory]).map(([path, bytes]) => [path, Buffer.from(bytes, "base64")]));
 }
 
 /** glibc sets a locale of any name if `LOCPATH` has its files, and `locale.alias` does not list the name. */

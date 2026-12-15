@@ -349,8 +349,7 @@ mod tests {
     static RESETS: AtomicUsize = AtomicUsize::new(0);
 
     /// `DROPS`/`RESETS` are process-wide but libtest runs `#[test]`s on parallel
-    /// threads, so every test asserting on them holds this for its duration. It also empties its
-    /// pool: what is left there is dropped when the thread exits, after the lock is released.
+    /// threads, so every test asserting on them holds this for its duration.
     static SERIAL: Mutex<()> = Mutex::new(());
 
     fn serial() -> MutexGuard<'static, ()> {
@@ -448,7 +447,6 @@ mod tests {
 
             // Nothing was destroyed: the free list still owns the node.
             assert_eq!(drops(), before);
-            drop(Pool::get_if_exists());
         }
     }
 
@@ -477,7 +475,6 @@ mod tests {
 
             drop(b); // pool full → destroyed
             assert_eq!(drops(), before + 1);
-            drop(Pool::get_if_exists());
         }
     }
 
@@ -507,7 +504,6 @@ mod tests {
             // Hand it back.
             Pool::release(node);
             assert_eq!(drops(), before);
-            drop(Pool::get_if_exists());
         }
     }
 }

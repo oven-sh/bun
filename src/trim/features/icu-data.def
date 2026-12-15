@@ -24,6 +24,6 @@ icu-data windows-zones except-windows : Tools
 icu-language-group nb nn no
 icu-language-group en hi
 icu-language-group yue zh
-icu-language-group adp dz
-icu-language-group ji yi
-icu-language-group jv jw
+icu-language-group he iw
+icu-language-group id in
+icu-language-group mo ro

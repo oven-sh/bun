@@ -3995,6 +3995,117 @@ describe("Bun.ModuleGraph — imports racing edits, workers, deep re-export chai
     const outcome = (p: Promise<any>) => p.then(m => "ok:" + m.three, described);
     expect(await outcome(ModuleGraph().import(join(dir, "w.mjs")))).toBe(await outcome(import(join(dir, "w.mjs"))));
   });
+  // (module (func (export "add") (param i32 i32) (result i32) local.get 0 local.get 1 i32.add))
+  const addWasm = Buffer.from("AGFzbQEAAAABBwFgAn9/AX8DAgEABwcBA2FkZAAACgkBBwAgACABags=", "base64");
+  const add = (mod: WebAssembly.Module) => (new WebAssembly.Instance(mod).exports.add as Function)(2, 3);
+  test("a source import in a graph binds a WebAssembly.Module of that graph, and an evaluation import is still the path", async () => {
+    const dir = fixture({
+      "m.mjs": `
+        import source mod from "./add.wasm";
+        import file from "./add.wasm";
+        export { mod, file };
+        export const own = await import.source("./add.wasm");
+        export const load = () => import.source("./add.wasm");
+      `,
+    });
+    writeFileSync(join(dir, "add.wasm"), addWasm);
+    const a = ModuleGraph();
+    const b = ModuleGraph();
+    const inA = await a.import(join(dir, "m.mjs"));
+    const inB = await b.import(join(dir, "m.mjs"));
+    const inHost = await import(join(dir, "m.mjs"));
+    for (const m of [inA, inB, inHost]) {
+      expect(m.mod).toBeInstanceOf(WebAssembly.Module);
+      expect(add(m.mod)).toBe(5);
+      expect(m.file).toBe(join(dir, "add.wasm"));
+    }
+    // import.source() in the graph's code: as the module runs, called by the host, and called through run().
+    expect([inA.own === inA.mod, (await inA.load()) === inA.mod, (await a.run(() => inA.load())) === inA.mod]).toEqual([
+      true,
+      true,
+      true,
+    ]);
+    // The host and each graph have a module of their own.
+    expect([inA.mod === inB.mod, inA.mod === inHost.mod, inB.mod === inHost.mod]).toEqual([false, false, false]);
+  });
+  test("import.source() of a JavaScript module in a graph rejects and does not evaluate it; a later import() evaluates it once, in the graph", async () => {
+    const dir = fixture({
+      "m.mjs": `
+        export const source = () => import.source("./dep.mjs");
+        export const evaluate = () => import("./dep.mjs");
+      `,
+      "dep.mjs": `globalThis.__sourceDepRuns = (globalThis.__sourceDepRuns ?? 0) + 1; export const where = marker`,
+    });
+    (globalThis as any).__sourceDepRuns = 0;
+    const g = ModuleGraph({ globals: { marker: "graph" } });
+    const m = await g.import(join(dir, "m.mjs"));
+    const error = await m.source().then(
+      () => undefined,
+      (e: any) => e,
+    );
+    expect({ name: error?.name, code: error?.code }).toEqual({
+      name: "SyntaxError",
+      code: "ERR_SOURCE_PHASE_NOT_DEFINED",
+    });
+    expect((globalThis as any).__sourceDepRuns).toBe(0);
+    const first = await m.evaluate();
+    const second = await m.evaluate();
+    expect([first.where, second === first, (globalThis as any).__sourceDepRuns]).toEqual(["graph", true, 1]);
+  });
+  test("after dispose(), import.source() and import.defer() in a function the host holds reject, and a source binding still works", async () => {
+    const dir = fixture({
+      "side.mjs": `globalThis.__sourceSide = (globalThis.__sourceSide ?? 0) + 1; export const x = 1`,
+      "m.mjs": `
+        import source mod from "./add.wasm";
+        export const bound = () => mod;
+        export const source = () => import.source("./add.wasm");
+        export const defer = () => import.defer("./side.mjs");
+      `,
+    });
+    writeFileSync(join(dir, "add.wasm"), addWasm);
+    (globalThis as any).__sourceSide = 0;
+    const g = ModuleGraph();
+    const m = await g.import(join(dir, "m.mjs"));
+    const deferred = await m.defer();
+    g.dispose();
+    expect([await rejection(m.source()), await rejection(m.defer())]).toEqual([
+      "Error [ERR_INVALID_STATE]: ModuleGraph has been disposed",
+      "Error [ERR_INVALID_STATE]: ModuleGraph has been disposed",
+    ]);
+    expect(add(m.bound())).toBe(5);
+    // The namespace that import.defer() gave before throws and evaluates nothing.
+    expect(thrown(() => deferred.x)).toBe("Error [ERR_INVALID_STATE]: ModuleGraph has been disposed");
+    expect((globalThis as any).__sourceSide).toBe(0);
+  });
+  test("a .wasm file edited between two graphs: the first graph keeps its module source, the later one compiles the file as it is now", async () => {
+    const dir = fixture({
+      "m.mjs": `
+        import source mod from "./m.wasm";
+        import source query from "./m.wasm?x";
+        export { mod, query };
+      `,
+    });
+    writeFileSync(join(dir, "m.wasm"), addWasm);
+    const first = await ModuleGraph().import(join(dir, "m.mjs"));
+    // A query string makes another module of the same file.
+    expect([add(first.mod), add(first.query), first.query === first.mod]).toEqual([5, 5, false]);
+    // i32.sub for i32.add.
+    writeFileSync(join(dir, "m.wasm"), Buffer.from(addWasm.map(byte => (byte === 0x6a ? 0x6b : byte))));
+    const later = await ModuleGraph().import(join(dir, "m.mjs"));
+    expect([add(first.mod), add(later.mod), add(later.query)]).toEqual([5, -1, -1]);
+  });
+  test("a source binding read by hot code: hot in A, then B reads B", async () => {
+    const dir = fixture({
+      "m.mjs": `import source mod from "./add.wasm"; export { mod }; export function read() { return mod }`,
+    });
+    writeFileSync(join(dir, "add.wasm"), addWasm);
+    const a = await ModuleGraph().import(join(dir, "m.mjs"));
+    const b = await ModuleGraph().import(join(dir, "m.mjs"));
+    for (let i = 0; i < 30_000; i++) a.read();
+    expect([a.read() === a.mod, b.read() === b.mod, a.mod === b.mod]).toEqual([true, true, false]);
+    for (let i = 0; i < 30_000; i++) b.read();
+    expect([a.read() === a.mod, b.read() === b.mod]).toEqual([true, true]);
+  });
 });
 
 describe("Bun.ModuleGraph — what a program that makes no graph sees of node:http is node's", () => {

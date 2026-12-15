@@ -23,6 +23,23 @@ describe("bun --useJSThreads", () => {
     expect(await run([bunExe(), "--useJSThreads", fixture, name])).toEqual(passed);
   });
 
+  test.concurrent("the timeout of an ended thread does not fire in the next isolated file", async () => {
+    const file = `
+      import { test } from "bun:test";
+      import { readFileSync, writeFileSync } from "node:fs";
+      test("a", async () => {
+        writeFileSync("current", import.meta.file);
+        // That of the previous file would be ahead of this one.
+        await new Thread(() => new Promise(resolve => (AbortSignal.timeout(300).onabort = resolve))).asyncJoin();
+        const check = () => readFileSync("current", "utf8") === import.meta.file || console.error("stale timeout");
+        new Thread(() => void (AbortSignal.timeout(250).onabort = check)).join();
+      }, 20_000);`;
+    const files = { "a.test.js": file, "b.test.js": file };
+    const { stderr, exitCode } = await run([bunExe(), "test", "--useJSThreads", "--isolate"], files);
+    expect(stderr.match(/stale timeout|\d+ (pass|fail)/g)).toEqual(["2 pass", "0 fail"]);
+    expect(exitCode).toBe(0);
+  });
+
   test.concurrent("expect() and done() on a thread", async () => {
     const { stderr, exitCode } = await run([bunExe(), "test", "--useJSThreads"], {
       "a.test.js": `

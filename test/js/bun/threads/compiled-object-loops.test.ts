@@ -605,3 +605,46 @@ describe.concurrent("a loop that calls a closure that has escaped", () => {
     120_000,
   );
 });
+
+describe.concurrent("a loop over a list under a key that is not a constant", () => {
+  test("reads the list once", async () => {
+    const text = `
+      const n = 998 + process.argv.length;
+      const make = n => ({ key: "k" + n, lists: { ["k" + n]: new Array(n).fill(1) }, at(i) { return this.lists[this.key][i]; } });
+      function scan(grid) { let sum = 0; for (let i = 0; i < n; i++) sum = (sum + grid.at(i)) | 0; return sum; }
+      function repeat(grid) { let all = 0; for (let round = 0; round < 1000; round++) all += scan(grid); return all; }
+      const thread = new Thread(() => 1);
+      console.log(repeat(make(n)) + thread.join());`;
+    const [hoisted, program] = await Promise.all([
+      count("UnrolledLoopLengthChecksHoisted", text),
+      compile("keyed.js", text),
+    ]);
+    expect(hoisted).toBeGreaterThan(0);
+    expect(await run({}, program)).toEqual({ stdout: "1000001\n", stderr: "", exitCode: 0 });
+  }, 120_000);
+
+  test.each(owners)(
+    "does not read one that only %s uses",
+    async owner => {
+      const program = await compile(
+        `keyed-${owners.indexOf(owner)}.js`,
+        `${readsAndSkips("rows[0][i]")}
+      const queue = [[0, 1, 2, 3]], key = "k" + turns;
+      function make(by, rows) {
+        const lists = { [key]: rows };
+        return i => by[i | 0].cost(lists[key], i | 0);
+      }
+      const withOwn = make(reads, own), withQueue = make(skips, queue);
+      function total(turn) {
+        let sum = 0;
+        for (let i = 0; i < turns; i++) sum += turn(i);
+        return sum;
+      }
+      const before = total(withOwn) + total(withOwn);
+      ${besideOwnerOfQueue(owner, "before + total(withQueue)")}`,
+      );
+      expect(await run({}, program)).toEqual({ stdout: "16\n", stderr: "", exitCode: 0 });
+    },
+    120_000,
+  );
+});

@@ -10,7 +10,10 @@ use bun_lint::types::utils::{
     get_declaration, is_nullable_type, is_type_flag_set,
 };
 use bun_lint::types::{IdSet, Signature, SyntaxKind, TsNode, Type, TypeFlags};
-use bun_lint::utils::ast_utils::is_member_expression;
+use bun_lint::utils::ast_utils::{
+    UNARY_PRECEDENCE, get_precedence, is_member_expression, is_start_of_expression_statement,
+    needs_preceding_semicolon,
+};
 use bun_lint::utils::ts_utils::{
     is_start_of_arrow_function_body_needing_parentheses,
     is_start_of_expression_statement_needing_parentheses,
@@ -1010,6 +1013,35 @@ fn asserted_type_reaches_call_in_arguments(expression: Expr) -> bool {
     calls.is_found
 }
 
+/// `a + b as T * c` is `(a + b) * c` without the assertion `node`, and `-a as T ** b` is `(-a) ** b`.
+fn operand_needs_parentheses(node: Expr, operand: Expr) -> bool {
+    if node.is_parenthesized() {
+        return false;
+    }
+    let Node::Expr(parent) = node.parent() else {
+        return false;
+    };
+    let ExprKind::Binary { op, left, .. } = parent.kind() else {
+        return false;
+    };
+    let precedence = match operand.is_angle_bracket_assertion() {
+        true => UNARY_PRECEDENCE,
+        false => get_precedence(operand),
+    };
+    // The left side of `**` is an update expression.
+    let is_lower = precedence < get_precedence(parent) || op == BinOp::Pow && precedence <= UNARY_PRECEDENCE;
+    // Negative for `a as T`, which reaches as far to the left as `node`.
+    left == node && precedence >= 0 && is_lower
+}
+
+/// What to write before the operand of `node` to put it in parentheses.
+fn opening_parenthesis(node: Expr) -> &'static str {
+    match is_start_of_expression_statement(node) && needs_preceding_semicolon(node) {
+        true => ";(",
+        false => "(",
+    }
+}
+
 fn fix_assertion<'a>(fixer: Fixer<'a>, assertion: Assertion<'a>) -> Option<Vec<Fix>> {
     let file = fixer.file();
     let Assertion {
@@ -1037,7 +1069,15 @@ fn fix_assertion<'a>(fixer: Fixer<'a>, assertion: Assertion<'a>) -> Option<Vec<F
     }
     let as_token = file.tokens_after(expression).find(|it| it.kind() == TokenKind::Identifier && it.is("as"))?;
     let token_before_as = file.tokens_before(as_token).with_comments().next()?;
-    Some(vec![fixer.remove(Span::new(token_before_as.end(), node.span().end))])
+    let remove = fixer.remove(Span::new(token_before_as.end(), node.span().end));
+    Some(match !expression.is_parenthesized() && operand_needs_parentheses(node, expression) {
+        true => vec![
+            fixer.insert_before(expression, opening_parenthesis(node)),
+            fixer.insert_after(expression, ")"),
+            remove,
+        ],
+        false => vec![remove],
+    })
 }
 
 /// `node` is the range of a `TSNonNullExpression`, which ends with its `!`.
@@ -1139,8 +1179,14 @@ impl NoUnnecessaryTypeAssertion {
                     node.parent(),
                     Node::Func(func) if matches!(func.body(), FnBody::Expr(body) if body == node)
                 );
-                match original_expr.tag() == ExprTag::Object && is_body_of_arrow_function {
-                    true => fixer.replace(node, [&b"("[..], text, b")"].concat()),
+                if original_expr.tag() == ExprTag::Object && is_body_of_arrow_function {
+                    return fixer.replace(node, [&b"("[..], text, b")"].concat());
+                }
+                if original_expr.is_parenthesized() && get_precedence(original_expr) <= UNARY_PRECEDENCE {
+                    return fixer.replace(node, [&b"("[..], text, b")"].concat());
+                }
+                match operand_needs_parentheses(node, original_expr) {
+                    true => fixer.replace(node, [opening_parenthesis(node).as_bytes(), text, b")"].concat()),
                     false => fixer.replace(node, text),
                 }
             });

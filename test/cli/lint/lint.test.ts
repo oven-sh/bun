@@ -4679,20 +4679,86 @@ maybe(() => { return f; });
         ]);
       });
 
-      // TypeScript 7 rejects it. typescript-eslint's parser reads `(a + b as T) * c`.
-      test.each([
-        ["--no-type-aware", ["no-var 2:8"]],
-        ["--type-aware", ["no-var 2:8", "@typescript-eslint/no-unnecessary-type-assertion 2:16"]],
-      ])("`a + b as T * c` is linted with %s", async (flag, expected) => {
+      const assertionConfigs: [string, Record<string, string>][] = [
+        [
+          "a bunfig.toml",
+          { "bunfig.toml": `[lint.rules]\n"no-var" = "error"\n"typescript/no-unnecessary-type-assertion" = "error"\n` },
+        ],
+        [
+          "an .oxlintrc.json",
+          {
+            ".oxlintrc.json": JSON.stringify({
+              plugins: ["typescript"],
+              categories: { correctness: "off" },
+              rules: { "no-var": "error", "typescript/no-unnecessary-type-assertion": "error" },
+            }),
+          },
+        ],
+      ];
+
+      // TypeScript 7 rejects it, as oxlint does. typescript-eslint's parser reads `(a + b as T) * c`.
+      test.each(assertionConfigs)("`a + b as T * c` is linted with %s", async (_, config) => {
         const texts = {
           "tsconfig.json": JSON.stringify({ compilerOptions: { strict: true } }),
-          "bunfig.toml": `[lint.rules]\n"no-var" = "error"\n`,
+          ...config,
           "a.ts": "declare let a: number, b: number;\nexport var x = a + b as number * 2;\n",
         };
-        const { raw } = await lint(texts, [flag, "-f", "json", "a.ts"]);
-        const messages = JSON.parse(raw)[0].messages as any[];
-        expect(messages.map(it => `${it.ruleId} ${it.line}:${it.column}`)).toEqual(expected);
+        for (const [flag, expected] of [
+          ["--no-type-aware", ["2:8 no-var"]],
+          ["--type-aware", ["2:8 no-var", "2:16 no-unnecessary-type-assertion"]],
+        ] as const) {
+          const { stdout, exitCode } = await lint(texts, [flag, "-f", "unix", "a.ts"]);
+          const reports = stdout.matchAll(/a\.ts:(\d+:\d+): .*\b(no-var|no-unnecessary-type-assertion)\b/g);
+          expect(Array.from(reports, it => `${it[1]} ${it[2]}`)).toEqual([...expected]);
+          expect(exitCode).toBe(1);
+        }
       });
+
+      // typescript-eslint's fix leaves out the parentheses.
+      test.each(assertionConfigs)(
+        "a fix that removes an assertion keeps what it grouped, with %s",
+        async (_, config) => {
+          const rows = [
+            ["a + b as number * 2", "(a + b) * 2"],
+            ["c || a + b as number * 2", "c || (a + b) * 2"],
+            ["a ** b as number ** 2", "(a ** b) ** 2"],
+            ["-a as number ** 2", "(-a) ** 2"],
+            ["a++ as number ** 2", "a++ ** 2"],
+            ["a - b as number - c", "a - b - c"],
+            ["a * b as number + c", "a * b + c"],
+            ["c + (a as number) * b", "c + (a) * b"],
+            ["(a + b) as number * c", "(a + b) * c"],
+            ["(a + b as number) * c", "(a + b) * c"],
+            ["<number>any as number ** 2", "(<number>any) ** 2"],
+            // With an .oxlintrc.json, the fixes are applied once, and one of the two is left.
+            ["a + b as number as number * c", ".oxlintrc.json" in config ? "a + b as number * c" : "(a + b) * c"],
+            ["a + b as unknown as number * c", "(a + b) * c"],
+            ["(a + b) as unknown as number * c", "(a + b) * c"],
+            ["-a as unknown as number ** 2", "(-a) ** 2"],
+            ["(a) as unknown as number * c", "a * c"],
+          ];
+          const file = (expressions: string[]) =>
+            [
+              "let a = 1, b = 2, c = 3, any: any = 4;",
+              ...expressions.map((it, at) => `export const x${at} = ${it};`),
+              "",
+            ].join("\n");
+          const statements = (first: string, second: string) =>
+            `const a = 1, b = 2, c = 3\nconst d = c\n${first}\n${second}\n`;
+          const texts = {
+            "tsconfig.json": JSON.stringify({ compilerOptions: { strict: true } }),
+            ...config,
+            "a.ts": file(rows.map(it => it[0])),
+            // Without a `;`, the new parentheses would call `c`.
+            "b.ts": statements("a + b as number * d", "a + b as unknown as number * d"),
+          };
+          const names = ["a.ts", "b.ts"];
+          const result = await lint(texts, ["--type-aware", "--fix", ...names], { reads: names });
+          expect(result.files["a.ts"]).toBe(file(rows.map(it => it[1])));
+          expect(result.files["b.ts"]).toBe(statements(";(a + b) * d", ";(a + b) * d"));
+          expect(result.exitCode).toBe(".oxlintrc.json" in config ? 1 : 0);
+        },
+      );
 
       // Recorded from oxlint 1.87.0 with tsgolint.
       test("a type-aware rule reports with the severity of the ESLint rule of the same name, if that one is on", async () => {

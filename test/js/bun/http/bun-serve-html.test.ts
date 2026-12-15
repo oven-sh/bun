@@ -2338,9 +2338,11 @@ describe("production headers and import.meta.env", () => {
   ])("development: %s under NODE_ENV=%s bundles for %s with %j", async (development, ambient, expected, option) => {
     using dir = tempDir("html-node-env", {
       "bunfig.toml": `[serve.static]\n${option}\n`,
-      "index.html": `<!DOCTYPE html><script type="module" src="./app.ts"></script>`,
-      "app.ts": `import "conditional";
-        console.log("NODE_ENV", process.env.NODE_ENV, "BUN_ENV", process.env.BUN_ENV);`,
+      "index.html": `<!DOCTYPE html><script type="module" src="./app.tsx"></script>`,
+      "app.tsx": `import "conditional";
+        console.log("NODE_ENV", process.env.NODE_ENV, "BUN_ENV", process.env.BUN_ENV, <a />);`,
+      "node_modules/react/jsx-runtime.js": `export const jsx = () => "runtime:jsx";`,
+      "node_modules/react/jsx-dev-runtime.js": `export const jsxDEV = () => "runtime:jsxDEV";`,
       "node_modules/conditional/package.json": `{ "exports": { "development": "./development.js", "default": "./default.js" } }`,
       "node_modules/conditional/development.js": `console.log("condition:development");`,
       "node_modules/conditional/default.js": `console.log("condition:default");`,
@@ -2350,7 +2352,7 @@ describe("production headers and import.meta.env", () => {
         const html = await (await fetch(server.url)).text();
         const js = await (await fetch(new URL(html.match(/src="([^"]+\\.js)"/)[1], server.url))).text();
         console.log(js.match(/"NODE_ENV",\\s*"(\\w+)",\\s*"BUN_ENV",\\s*"(\\w+)"/).slice(1).join());
-        console.log(js.match(/"condition:(\\w+)"/)[1]);
+        console.log(js.match(/"condition:(\\w+)"/)[1], js.match(/"runtime:(\\w+)"/)[1]);
       `,
     });
     await using proc = Bun.spawn({
@@ -2362,7 +2364,7 @@ describe("production headers and import.meta.env", () => {
     const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
     expect(stdout.trim().split(/\r?\n/)).toEqual([
       `${expected},${expected}`,
-      development === "undefined" ? "default" : "development",
+      development === "undefined" ? "default jsx" : "development jsxDEV",
     ]);
     expect(exitCode).toBe(0);
   });
@@ -2371,7 +2373,9 @@ describe("production headers and import.meta.env", () => {
     ["undefined", "{ hmr: false }", "true"].flatMap(development => [
       [development, "development", [], "inlined:development"],
       [development, "production", [], "inlined:production"],
+      [development, undefined, [], "inlined:development"],
       [development, "production", ["--no-env-file"], ""],
+      [development, "production", ["--env-file=.env.development"], "inlined:development"],
     ]),
   )(
     "development: %s under NODE_ENV=%s %j has the .env files of the server",

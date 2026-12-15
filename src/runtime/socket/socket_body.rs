@@ -3911,6 +3911,15 @@ pub(crate) fn remove_tls<'a>(cx: &mut JsScope<'a>, socket: BunSocket<'a>) -> JSV
     tcp_js_value
 }
 
+/// node:net, right before it closes the raw half of an `upgradeTLS` pair.
+pub(crate) fn discard_input(socket: SocketHandle<'_>) {
+    match socket {
+        SocketHandle::Tcp(this) => this.socket.get().discard_input(),
+        SocketHandle::Tls(this) => this.socket.get().discard_input(),
+        SocketHandle::Ignored(_) => {}
+    }
+}
+
 /// node:net's `destroy()`: drops the handshake flight held for the handshake callback.
 pub(crate) fn release_held_flight(socket: SocketHandle<'_>) {
     match socket {

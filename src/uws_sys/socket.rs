@@ -627,6 +627,13 @@ impl<'a, const IS_SSL: bool> NewSocketHandler<'a, IS_SSL> {
         }
     }
 
+    /// Drop unread input, which would turn a close into a reset.
+    pub fn discard_input(&self) {
+        if let InternalSocket::Connected(s) = self.socket {
+            s.discard_input();
+        }
+    }
+
     /// See `us_socket_set_owner_holds_tail`.
     pub fn set_owner_holds_tail(&self) {
         if let InternalSocket::Connected(s) = self.socket {

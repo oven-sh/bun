@@ -340,6 +340,10 @@ impl us_socket_t {
         c::us_socket_release_held_flight(self);
     }
 
+    pub(crate) fn discard_input(&self) {
+        c::us_socket_discard_input(self);
+    }
+
     pub fn set_owner_holds_tail(&self) {
         c::us_socket_set_owner_holds_tail(self);
     }
@@ -650,6 +654,7 @@ pub(crate) mod c {
         pub(super) safe fn us_internal_socket_reject_send(s: &us_socket_t, error: c_int);
         pub(super) safe fn us_socket_rejected_send_error(s: &us_socket_t) -> c_int;
         pub(super) safe fn us_socket_queued_input(s: &us_socket_t) -> c_int;
+        pub(super) safe fn us_socket_discard_input(s: &us_socket_t);
         pub(super) safe fn us_socket_ssl_spill_pending(s: &us_socket_t) -> c_uint;
 
         pub(crate) fn us_socket_adopt(

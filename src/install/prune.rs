@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use bstr::BStr;
-use bun_collections::{DynamicBitSet, index_sort};
+use bun_collections::{DynamicBitSet, StringHashMap, index_sort};
 use bun_core::fmt::PushFmt as _;
 use bun_core::time::nano_timestamp;
 use bun_core::{Global, Output, ZBox, ZStr, handle_oom, strings};
@@ -1429,6 +1429,24 @@ pub(crate) fn prune_copy(original: &Dir, copy: &Dir, folder: &[u8]) -> sys::Mayb
     Ok(())
 }
 
+/// The first tree that each lockfile has for the `node_modules` of one workspace.
+#[derive(Clone, Copy, Default)]
+struct MemberTrees {
+    old: Option<usize>,
+    new: Option<usize>,
+}
+
+/// The trees that are the `node_modules` of a workspace, with that folder.
+fn member_trees(hoisted: &HoistedTree<'_>) -> impl Iterator<Item = (Box<[u8]>, usize)> {
+    let lockfile = hoisted.lockfile;
+    (0..hoisted.folders.len())
+        .filter(move |&id| hoisted.trees[id].parent == 0 && is_member_tree(lockfile, id))
+        .filter_map(move |id| {
+            let folder = workspace_node_modules(lockfile, tree_owner(lockfile, id))?;
+            Some((folder, id))
+        })
+}
+
 fn plan_and_remove_collapsed_copies(manager: &PackageManager, before: &Lockfile) {
     let after: &Lockfile = &manager.lockfile;
     let workspace_names = collect_workspace_names(manager);
@@ -1448,23 +1466,24 @@ fn plan_and_remove_collapsed_copies(manager: &PackageManager, before: &Lockfile)
     let old_deps = before.buffers.dependencies.as_slice();
     let old_buf = before.buffers.string_bytes.as_slice();
     // Match workspaces by folder, because a workspace can be renamed.
-    let old_member_folders: Vec<(Box<[u8]>, usize)> = (0..old.folders.len())
-        .filter(|&old_idx| old.trees[old_idx].parent == 0 && is_member_tree(before, old_idx))
-        .filter_map(|old_idx| {
-            let folder = workspace_node_modules(before, tree_owner(before, old_idx))?;
-            Some((folder, old_idx))
-        })
-        .collect();
-    let member_folders: Vec<Box<[u8]>> = (0..after.packages.len())
-        .filter_map(|id| workspace_node_modules(after, id as PackageID))
-        .collect();
-    let new_member_folders: Vec<(Box<[u8]>, usize)> = (0..new.folders.len())
-        .filter(|&new_idx| new.trees[new_idx].parent == 0 && is_member_tree(after, new_idx))
-        .filter_map(|new_idx| {
-            let folder = workspace_node_modules(after, tree_owner(after, new_idx))?;
-            Some((folder, new_idx))
-        })
-        .collect();
+    let mut members: StringHashMap<MemberTrees> = StringHashMap::default();
+    for id in 0..after.packages.len() {
+        if let Some(folder) = workspace_node_modules(after, id as PackageID) {
+            members.entry_ref(&folder).insert(MemberTrees::default());
+        }
+    }
+    for (folder, new_idx) in member_trees(&new) {
+        if let Some(member) = members.get_mut(&*folder) {
+            member.new.get_or_insert(new_idx);
+        }
+    }
+    let mut member_of_old_tree: Vec<Option<MemberTrees>> = vec![None; old.folders.len()];
+    for (folder, old_idx) in member_trees(&old) {
+        if let Some(member) = members.get_mut(&*folder) {
+            member.old.get_or_insert(old_idx);
+            member_of_old_tree[old_idx] = Some(*member);
+        }
+    }
     let mut plan = Plan::default();
     for old_idx in 0..old.folders.len() {
         let old_path = old.path(old_idx);
@@ -1475,8 +1494,7 @@ fn plan_and_remove_collapsed_copies(manager: &PackageManager, before: &Lockfile)
         // The loop below handles each workspace's own `node_modules`.
         if old_tree.parent == 0
             && (contains(&workspace_names, old_tree.folder_name(old_deps, old_buf))
-                || (old_member_folders.iter())
-                    .any(|(folder, tree)| *tree == old_idx && member_folders.contains(folder)))
+                || member_of_old_tree[old_idx].is_some())
         {
             continue;
         }
@@ -1498,18 +1516,11 @@ fn plan_and_remove_collapsed_copies(manager: &PackageManager, before: &Lockfile)
         }
         // A tree path under a workspace starts with the workspace's name, e.g.
         // `node_modules/two/node_modules/y/node_modules`. If it was renamed, swap in the new name.
-        let renamed_top: Option<&[u8]> = match old_member_folders.iter().find(|it| it.1 == top) {
-            Some((folder, _)) if member_folders.contains(folder) => {
-                match new_member_folders.iter().find(|it| it.0 == *folder) {
-                    Some(&(_, new_top)) => {
-                        Some(new.path(new_top)).filter(|now| *now != old.path(top))
-                    }
-                    // The workspace has no nested packages anymore. The loop below removes the
-                    // old ones.
-                    None => continue,
-                }
-            }
-            _ => None,
+        let renamed_top: Option<&[u8]> = match member_of_old_tree[top].map(|member| member.new) {
+            Some(Some(new_top)) => Some(new.path(new_top)).filter(|now| *now != old.path(top)),
+            // The workspace has no nested packages anymore. The loop below removes the old ones.
+            Some(None) => continue,
+            None => None,
         };
         let current_path = |old_idx: usize| match renamed_top {
             Some(renamed_top) => {
@@ -1653,9 +1664,8 @@ fn plan_and_remove_collapsed_copies(manager: &PackageManager, before: &Lockfile)
                     .filter(|&id| is_member_tree(hoisted.lockfile, id as usize))
             })
         };
-        let old_tree = (old_member_folders.iter())
-            .find(|(folder, _)| *folder == folder_path)
-            .map(|&(_, old_idx)| old_idx)
+        let old_tree = (members.get(&*folder_path))
+            .and_then(|member| member.old)
             .or_else(|| tree_of_member(&old, &old_paths).map(|id| id as usize));
         let old_rows: &[(&[u8], PackageID)] = match old_tree {
             Some(old_idx) => old.expected(old_idx),

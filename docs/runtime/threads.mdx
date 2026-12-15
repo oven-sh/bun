@@ -141,9 +141,20 @@ The exception waits for the main thread's event loop. While the main thread is b
 If the program stalls meanwhile, Bun prints the error as a warning, and you can still join the thread and catch it. That takes about a second when every thread waits with no timeout, and about five when the main thread is in a timed wait or in its event loop. There's no warning while any `Thread` is running or has a timer, a timed wait or I/O pending.
 
 ```ts
-// In time: the event loop doesn't turn before every thread is joined.
-for (const thread of threads) thread.join();
+// In time: every thread is joined before the event loop turns.
 await Promise.all(threads.map(thread => thread.asyncJoin()));
+
+// Also in time.
+for (const thread of threads) {
+  try {
+    thread.join();
+  } catch (error) {
+    errors.push(error);
+  }
+}
+
+// The first error ends this loop, so the error of a later thread is uncaught.
+for (const thread of threads) thread.join();
 
 // Too late if the second thread fails while you await the first.
 for (const thread of threads) await thread.asyncJoin();

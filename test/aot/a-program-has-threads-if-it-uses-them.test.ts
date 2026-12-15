@@ -313,6 +313,13 @@ describe("types", () => {
     ["are not there without Thread", `export const local = new ThreadLocal();`, ["TS2304"]],
     ["come with globalThis.Thread", `const c = new Condition(); new globalThis.Thread(() => c.notify()).join();`, []],
     ["come with a pattern", `const { Thread: T } = globalThis; new T(() => new ThreadLocal<number>());`, []],
+    ["come with a pattern alone", `const { Thread } = globalThis; export const n = new Thread(() => 1).join();`, []],
+    [
+      "do not come with Atomics and a read of globalThis.Thread",
+      `export const found = [(globalThis as any).Thread, Atomics.load];
+      export const operands: Parameters<typeof Atomics.load> = [new BigInt64Array(1), 0];`,
+      [],
+    ],
     [
       "do not come with a Thread of its own",
       `const g: any = globalThis; g.Thread = g.Thread ?? Map; new g.Thread(); new ThreadLocal();`,
@@ -357,6 +364,15 @@ describe("types", () => {
   test.concurrent.each(["main.ts", "main.js"])("come with the flag in %s", async name => {
     const files = { [name]: `// @ts-check\nexport const local = new ThreadLocal();` };
     expect(await typeErrorsOf(files, ["--compile-exec-argv=--useJSThreads"])).toEqual([]);
+  });
+
+  test.concurrent.each([
+    [`${dom}export const n: number = new Lock().hold(() => 1);`, []],
+    [`${dom}export const n: string = new Lock().hold(() => 1);`, ["TS2322"]],
+    [`Atomics.add({ n: 0 }, "n", 1);`, []],
+    [`${dom}Atomics.add({ n: 0 }, "n", 1); ${webLock}`, []],
+  ])("are added to those of a library with the flag: %j", async (main, expected) => {
+    expect(await typeErrorsOf({ "main.ts": main }, ["--compile-exec-argv=--useJSThreads"])).toEqual(expected);
   });
 });
 

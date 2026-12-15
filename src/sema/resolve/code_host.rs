@@ -10,7 +10,7 @@ use crate::hir::{CallId, ExprId, File};
 use crate::hir_from_data::HostValue;
 use crate::json::Json;
 use crate::module_format::{DeclaredModuleType, ModuleFormat};
-use crate::program::{Files, HostLoader, HostModuleId};
+use crate::program::{FileId, Files, HostLoader, HostModuleId};
 use crate::resolve::{JsDocComments, join_unrooted, normalize_slashes, parent_directory};
 use crate::session::Arena;
 use std::any::Any;
@@ -21,6 +21,9 @@ pub type HostPayload = Box<dyn Any + Send + Sync>;
 pub struct ThreadFacts {
     /// Which of `Thread` and the classes that go with it the program may replace with its own.
     pub stored_names: Vec<&'static [u8]>,
+    /// The files with a pattern such as `const { Thread } = globalThis`.
+    pub files_with_pattern: Vec<FileId>,
+    pub has_flag: bool,
 }
 
 pub trait CodeHost: Host {

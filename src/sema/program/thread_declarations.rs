@@ -59,9 +59,10 @@ impl Files<'_> {
             return needs_thread.then(Vec::new);
         };
         let needs_classes = self.has_free_name(&is_undeclared, &is_checked)
+            || facts.files_with_pattern.iter().any(|&it| is_checked(it))
             || (self.has_free_name(&is_undeclared, &is_any)
                 && self.has_free_name(&is_thread, &is_any));
-        if !needs_classes {
+        if !(needs_classes || (facts.has_flag && self.has_free_name(&is_of_threads, &is_checked))) {
             return None;
         }
         // The use of `Thread` can still turn out to be in code that is left out.

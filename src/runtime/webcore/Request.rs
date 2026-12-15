@@ -791,7 +791,7 @@ fn is_canonical_ipv4_address(name: &[u8]) -> bool {
                 [b'2', b'0'..=b'4', b'0'..=b'9'] | [b'2', b'5', b'0'..=b'5']
             )
     };
-    name.split(|&byte| byte == b'.').all(is_canonical_part) && count == 4
+    strings::split(name, b".").all(is_canonical_part) && count == 4
 }
 
 /// Whether the URL parser is known to leave `target`, which begins with a `/`, as it is.

@@ -74,9 +74,9 @@ describe.concurrent.each([
       expect(await spawn(...cmd, name)).toEqual(prints(...lines));
     });
 
-    const warning =
+    const ofBlockedReporter =
       /^warn: Thread \d+ has failed, and the thread that would report it is blocked:\r?\nRangeError: nothing to produce\s+at produce .*\r?\n( +at .*\r?\n)*$/;
-    async function runUntilWarning(name: string, then: "kill" | "end input") {
+    async function runUntilWarning(name: string, then: "kill" | "end input", warning = ofBlockedReporter) {
       await using proc = Bun.spawn({
         cmd: [...cmd, name],
         env: bunEnv,
@@ -108,6 +108,21 @@ describe.concurrent.each([
     test("can still be caught after it has been printed", async () => {
       expect(await runUntilWarning("a starter waits for the main thread's input", "end input")).toEqual({
         stdout: "join RangeError: nothing to produce",
+        exitCode: 0,
+      });
+    }, 30_000);
+
+    const ofWaitingJoin =
+      /^warn: Thread \d+ has failed, but a join waits for its timers, servers and other work:\r?\nRangeError: nothing to produce\s+at produce .*\r?\n( +at .*\r?\n)*$/;
+    test.each(["it has a server", "it has an interval, and is joined after it has failed"])(
+      "is printed if the thread does not end: %s",
+      async name => expect(await runUntilWarning(name, "kill", ofWaitingJoin)).toMatchObject({ stdout: "" }),
+      30_000,
+    );
+
+    test("still goes to the joiner if the thread ends after it has been printed", async () => {
+      expect(await runUntilWarning("it waits for the main thread's input", "end input", ofWaitingJoin)).toEqual({
+        stdout: "join the error\nRangeError: nothing to produce",
         exitCode: 0,
       });
     }, 30_000);

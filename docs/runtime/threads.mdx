@@ -140,6 +140,8 @@ The exception waits for the main thread's event loop. While the main thread is b
 
 If the program stalls meanwhile, Bun prints the error as a warning, and you can still join the thread and catch it. That takes about a second when every thread waits with no timeout, and about five when the main thread is in a timed wait or in its event loop. There's no warning while any `Thread` is running or has a timer, a timed wait or I/O pending.
 
+A thread that has failed still waits for its timers, servers and other work, and so does whoever joins it. If it hasn't ended five seconds later and the error hasn't been reported, Bun prints the error as a warning. That waits while the main thread is computing. To let such a thread end, close what it has opened when `fn` fails.
+
 ```ts
 // In time: the event loop doesn't turn before every thread is joined.
 for (const thread of threads) thread.join();

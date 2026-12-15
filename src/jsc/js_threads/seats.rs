@@ -39,6 +39,10 @@ unsafe extern "C" {
     safe fn Bun__JSThreads__wakeOwnerWhenReadable(vm: &VM, owner: u64, descriptor: i32);
     safe fn uws_create_unopened_loop() -> &'static ThreadLoop;
     safe fn uws_set_loop(loop_: &ThreadLoop);
+    #[cfg(not(windows))]
+    fn uws_loop_free_buffers(loop_: &ThreadLoop);
+    #[cfg(not(windows))]
+    fn uws_loop_allocate_buffers(loop_: &ThreadLoop);
 }
 
 /// How other threads reach a seat. It lives as long as its VM.
@@ -140,12 +144,23 @@ impl Drop for Permit {
     }
 }
 
+/// The loop itself stays: another thread may be about to wake it, and a stopped server points to it.
+#[cfg(not(windows))]
+#[derive(Clone, Copy, PartialEq)]
+enum Buffers {
+    UsedLately,
+    Unused,
+    Freed,
+}
+
 /// What a loop has that is not its VM's first.
 struct ExtraLoop {
     /// Of clients and for IPC. The VM's first loop has those of `RareData`.
     groups: (SocketGroups, SocketGroup),
     #[cfg(not(windows))]
     permit: Cell<Option<Permit>>,
+    #[cfg(not(windows))]
+    buffers: Cell<Buffers>,
 }
 
 struct Poller {
@@ -220,6 +235,21 @@ impl Poller {
             self.loop_.close_descriptors();
         }
     }
+
+    /// Frees them the second time, unless the loop has been the current one in between.
+    #[cfg(not(windows))]
+    fn age_buffers(&self) {
+        let Some(extra) = &self.extra else { return };
+        match extra.buffers.get() {
+            Buffers::UsedLately => extra.buffers.set(Buffers::Unused),
+            Buffers::Unused if self.is_empty() && !self.loop_.has_quic() => {
+                extra.buffers.set(Buffers::Freed);
+                // SAFETY: it has no sockets, and gets none and does not run before `install_poller`.
+                unsafe { uws_loop_free_buffers(self.loop_) };
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Changes when something is tied to the loop that does not count among its polls yet.
@@ -259,6 +289,8 @@ struct Seats {
     poller: Cell<&'static Poller>,
     #[cfg(not(windows))]
     suspended_dispatches: Cell<u32>,
+    #[cfg(not(windows))]
+    releases_since_aging: Cell<usize>,
 }
 
 #[thread_local]
@@ -305,6 +337,8 @@ impl Seats {
                 groups: (SocketGroups::new(), SocketGroup::default()),
                 #[cfg(not(windows))]
                 permit: Cell::new(None),
+                #[cfg(not(windows))]
+                buffers: Cell::new(Buffers::UsedLately),
             }),
             #[cfg(not(windows))]
             had_file_poll: Cell::new(false),
@@ -318,7 +352,26 @@ impl Seats {
         free.unwrap_or_else(|| self.create_poller(vm))
     }
 
+    /// Those that no Thread has, without the current one.
+    #[cfg(not(windows))]
+    fn for_each_spare_poller(&self, f: fn(&Poller)) {
+        let (pollers, seats) = (self.free_pollers.borrow(), self.free.borrow());
+        let of_seats = seats.iter().filter_map(|seat| seat.poller.get());
+        for poller in pollers.iter().copied().chain(of_seats) {
+            if !ptr::eq(poller, self.poller.get()) {
+                f(poller);
+            }
+        }
+    }
+
     fn install_poller(&self, vm: &VirtualMachine, poller: &'static Poller) {
+        #[cfg(not(windows))]
+        if let Some(extra) = &poller.extra
+            && extra.buffers.replace(Buffers::UsedLately) == Buffers::Freed
+        {
+            // SAFETY: it has none.
+            unsafe { uws_loop_allocate_buffers(poller.loop_) };
+        }
         self.poller.set(poller);
         uws_set_loop(poller.loop_);
         vm.set_uws_loop(poller.loop_);
@@ -397,6 +450,8 @@ pub(super) fn create(vm: &VirtualMachine) {
         poller: Cell::new(poller),
         #[cfg(not(windows))]
         suspended_dispatches: Cell::new(0),
+        #[cfg(not(windows))]
+        releases_since_aging: Cell::new(0),
     }))));
 }
 
@@ -552,16 +607,27 @@ pub(super) fn release_poller_if_empty(vm: &VirtualMachine) {
     }
 }
 
+/// For a VM that is never idle. A Thread has released its seat.
+#[cfg(not(windows))]
+pub(super) fn age_buffers_now_and_then() {
+    let seats = seats();
+    seats.releases_since_aging.update(|n| n + 1);
+    // Often enough that a burst frees most of its own as it ends, at 32 steps or so for each Thread.
+    if seats.releases_since_aging.get() >= 8 + seats.all.borrow().len() / 32 {
+        seats.releases_since_aging.set(0);
+        seats.for_each_spare_poller(Poller::age_buffers);
+    }
+}
+
 /// The VM has had little to do for a while.
 #[cfg(not(windows))]
 pub fn close_idle_loops(vm: &VirtualMachine) {
     let seats = seats();
-    for poller in seats.free_pollers.borrow().iter() {
+    seats.for_each_spare_poller(|poller| {
         poller.close_if_empty();
-    }
-    for poller in (seats.free.borrow().iter()).filter_map(|seat| seat.poller.get()) {
-        poller.close_if_empty();
-    }
+        poller.age_buffers();
+        poller.age_buffers();
+    });
     let seat = seats.current.get();
     if !seat.is_claimed.get() || seat.poller.get().is_none() {
         seats.poller.get().close_if_empty();

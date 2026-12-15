@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug, isLinux, libcPathForDlopen, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isLinux, libcPathForDlopen, tempDir, tls } from "harness";
 import { join } from "node:path";
 
 const fixture = join(import.meta.dir, "footprint-fixture.ts");
@@ -8,7 +8,9 @@ const fixture = join(import.meta.dir, "footprint-fixture.ts");
 const large = Buffer.alloc(30_000, "x").toString();
 const env = { ...bunEnv, ...Object.fromEntries(Array.from({ length: 15 }, (_, i) => [`LARGE_${i}`, large])) };
 
-async function run(...cmd: string[]) {
+const run = (...cmd: string[]) => runWith(env, cmd);
+
+async function runWith(env: NodeJS.Dict<string>, cmd: string[]) {
   await using proc = Bun.spawn({ cmd, env, stderr: "pipe" });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   return { stdout, stderr, exitCode };
@@ -237,4 +239,20 @@ test.concurrent("threads have the whole environment after one of them has change
     ...ok,
     stdout: "30000 first\n30000 second\n30000 second\n",
   });
+});
+
+describe.concurrent.each(["TCP", "TLS"])("spare event loops that have received by %s", protocol => {
+  const onOneNativeThread = { BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" };
+  const command = [bunExe(), "--useJSThreads", join(import.meta.dir, "footprint-loops-fixture.js"), protocol];
+  const runLoops = (...args: string[]) =>
+    runWith({ ...bunEnv, ...onOneNativeThread, TEST_TLS: JSON.stringify(tls) }, [...command, ...args]);
+
+  test("can be used again", async () => expect(await runLoops("busy")).toEqual(ok), 60_000);
+
+  // With their buffers they keep over 100 KB each, or 160 with TLS. Otherwise up to 30, or 50.
+  test.skipIf(!isLinux || process.arch !== "x64" || isASAN || isDebug).each(["idle", "busy"])(
+    "give back their buffers if their native thread stays %s",
+    async afterwards => expect(await runLoops(afterwards, protocol === "TLS" ? "100" : "60")).toEqual(ok),
+    60_000,
+  );
 });

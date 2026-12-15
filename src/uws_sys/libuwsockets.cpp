@@ -572,6 +572,21 @@ extern "C"
   {
     return (struct us_loop_t *)uWS::Loop::tryGet();
   }
+
+  void Bun__JSThreads__releasePages(void *start, size_t length);
+
+  void uws_loop_free_buffers(struct us_loop_t *loop)
+  {
+    us_loop_free_buffers(loop);
+    uWS::Loop::data(loop)->freeCorkBuffers();
+    Bun__JSThreads__releasePages(loop->ready_polls, sizeof(loop->ready_polls));
+  }
+
+  void uws_loop_allocate_buffers(struct us_loop_t *loop)
+  {
+    us_loop_allocate_buffers(loop);
+    uWS::Loop::data(loop)->allocateCorkBuffers();
+  }
 #endif
 
   /* The buffers of this thread's loop, which must not be running, whose contents are not needed. */

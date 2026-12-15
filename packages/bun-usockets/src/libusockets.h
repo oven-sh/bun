@@ -611,6 +611,9 @@ int us_loop_try_open(us_loop_r loop);
 /* Undoes that for a loop without polls. Other threads may be waking it. One from us_create_loop stays open. */
 void us_loop_close_descriptors(us_loop_r loop);
 #endif
+/* For a loop without sockets. Until they are allocated again it can be woken or freed, but not run. */
+void us_loop_free_buffers(us_loop_r loop);
+void us_loop_allocate_buffers(us_loop_r loop);
 
 /* Frees the loop immediately */
 void us_loop_free(us_loop_r loop) nonnull_fn_decl;

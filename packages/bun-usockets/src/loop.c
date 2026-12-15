@@ -261,6 +261,22 @@ void us_internal_loop_arm_connect_deadline(struct us_loop_t *loop, long long ns)
     if (cur < 0 || ns < cur) loop->data.connect_next_tick_ns = ns;
 }
 
+void us_loop_allocate_buffers(struct us_loop_t *loop) {
+    loop->data.recv_buf = us_malloc_bytes(LIBUS_RECV_BUFFER_LENGTH + LIBUS_RECV_BUFFER_PADDING * 2);
+    loop->data.send_buf = us_malloc(LIBUS_SEND_BUFFER_LENGTH);
+    /* Every read on this loop writes into recv_buf; a NULL here makes each one
+     * fail with EFAULT for the life of the process. */
+    if (!loop->data.recv_buf || !loop->data.send_buf) Bun__outOfMemory();
+}
+
+void us_loop_free_buffers(struct us_loop_t *loop) {
+    if (loop->data.ssl_data) us_internal_free_loop_ssl_data(loop);
+
+    us_free(loop->data.recv_buf);
+    us_free(loop->data.send_buf);
+    loop->data.recv_buf = loop->data.send_buf = NULL;
+}
+
 /* -1 if the wakeup async cannot be created; nothing is left allocated in loop->data. */
 int us_internal_loop_data_init(struct us_loop_t *loop,
     void (*pre_cb)(struct us_loop_t *loop), void (*post_cb)(struct us_loop_t *loop)) {
@@ -268,18 +284,13 @@ int us_internal_loop_data_init(struct us_loop_t *loop,
     loop->data.sweep_next_tick_ns = -1;
     loop->data.connect_next_tick_ns = -1;
     loop->data.sweep_timer_count = 0;
-    loop->data.recv_buf = us_malloc_bytes(LIBUS_RECV_BUFFER_LENGTH + LIBUS_RECV_BUFFER_PADDING * 2);
-    loop->data.send_buf = us_malloc(LIBUS_SEND_BUFFER_LENGTH);
-    /* Every read on this loop writes into recv_buf; a NULL here makes each one
-     * fail with EFAULT for the life of the process. */
-    if (!loop->data.recv_buf || !loop->data.send_buf) Bun__outOfMemory();
+    us_loop_allocate_buffers(loop);
     loop->data.pre_cb = pre_cb;
     loop->data.post_cb = post_cb;
     loop->data.wakeup_async = us_internal_create_async(loop);
     if (!loop->data.wakeup_async) {
         int err = errno;
-        us_free(loop->data.recv_buf);
-        us_free(loop->data.send_buf);
+        us_loop_free_buffers(loop);
         errno = err;
         return -1;
     }
@@ -292,10 +303,7 @@ int us_internal_loop_data_init(struct us_loop_t *loop,
 }
 
 void us_internal_loop_data_free(struct us_loop_t *loop) {
-    if (loop->data.ssl_data) us_internal_free_loop_ssl_data(loop);
-
-    us_free(loop->data.recv_buf);
-    us_free(loop->data.send_buf);
+    us_loop_free_buffers(loop);
     us_free(loop->data.unresumable_sockets);
 
     us_internal_async_close(loop->data.wakeup_async);

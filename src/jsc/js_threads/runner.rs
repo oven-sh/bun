@@ -835,6 +835,8 @@ pub fn run_until_thread_ends(vm: &VirtualMachine) {
             #[cfg(not(windows))]
             seats::release_poller_if_empty(vm);
             seats::leave_file_polls_to_heir(vm, owner);
+            #[cfg(not(windows))]
+            seats::age_buffers_now_and_then();
             break;
         }
     }

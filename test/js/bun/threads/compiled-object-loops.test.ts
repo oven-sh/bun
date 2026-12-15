@@ -545,7 +545,7 @@ describe.concurrent("a loop that calls a closure that has escaped", () => {
         compile(`${Bun.hash(name)}.js`, text),
       ]);
       expect(hoisted).toBeGreaterThan(0);
-      expect(await run({}, program)).toEqual({ stdout: "10003000\n", stderr: "", exitCode: 0 });
+      expect(await runOnce(program)).toEqual({ stdout: "10003000\n", stderr: "", exitCode: 0 });
     },
     120_000,
   );
@@ -583,7 +583,7 @@ describe.concurrent("a loop that calls a closure that has escaped", () => {
       expect(
         await run({}, bunExe(), "compile", "--aot-testing=FollowCoarsely", source, "--outfile", program),
       ).toMatchObject({ exitCode: 0 });
-      expect(await run({}, program)).toEqual({ stdout: "16\n", stderr: "", exitCode: 0 });
+      expect(await runOnce(program)).toEqual({ stdout: "16\n", stderr: "", exitCode: 0 });
     },
     120_000,
   );
@@ -606,7 +606,7 @@ describe.concurrent("a loop that calls a closure that has escaped", () => {
       new Thread(() => { globalThis.missing?.(); });
       ${besideOwnerOfQueue(owner, "before + total(withQueue)")}`,
       );
-      expect(await run({}, program)).toEqual({ stdout: "16\n", stderr: "", exitCode: 0 });
+      expect(await runOnce(program)).toEqual({ stdout: "16\n", stderr: "", exitCode: 0 });
     },
     120_000,
   );
@@ -626,7 +626,7 @@ describe.concurrent("a loop over a list under a key that is not a constant", () 
       compile("keyed.js", text),
     ]);
     expect(hoisted).toBeGreaterThan(0);
-    expect(await run({}, program)).toEqual({ stdout: "1000001\n", stderr: "", exitCode: 0 });
+    expect(await runOnce(program)).toEqual({ stdout: "1000001\n", stderr: "", exitCode: 0 });
   }, 120_000);
 
   test.each(owners)(
@@ -649,7 +649,7 @@ describe.concurrent("a loop over a list under a key that is not a constant", () 
       const before = total(withOwn) + total(withOwn);
       ${besideOwnerOfQueue(owner, "before + total(withQueue)")}`,
       );
-      expect(await run({}, program)).toEqual({ stdout: "16\n", stderr: "", exitCode: 0 });
+      expect(await runOnce(program)).toEqual({ stdout: "16\n", stderr: "", exitCode: 0 });
     },
     120_000,
   );

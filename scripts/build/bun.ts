@@ -18,12 +18,12 @@ import { binaryExpectations, exportList, shimExpectations, strippedExpectations 
 import { emitCodegen, type CodegenOutputs } from "./codegen.ts";
 import { cc, cxx, link, pch, type PrecompiledHeader } from "./compile.ts";
 import { bunExeName, shouldStrip, type Config } from "./config.ts";
-import { generateDepVersionsHeader } from "./depVersionsHeader.ts";
-import { asPartOf, emitEngineCache, type EnginePart } from "./engine-cache.ts";
 import { allDeps, engineDeps } from "./deps/index.ts";
 import { lolhtml } from "./deps/lolhtml.ts";
 import { rustArgon2 } from "./deps/rust-argon2.ts";
 import { jscPrograms, webkitEngineSources } from "./deps/webkit.ts";
+import { generateDepVersionsHeader } from "./depVersionsHeader.ts";
+import { asPartOf, emitEngineCache, type EnginePart } from "./engine-cache.ts";
 import { assert } from "./error.ts";
 import {
   bunIncludes,

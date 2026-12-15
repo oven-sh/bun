@@ -210,10 +210,6 @@ pub struct Import {
     pub star_name_loc: crate::Loc,     // = Loc::EMPTY
     pub import_record_index: u32,
     pub is_single_line: bool, // = false
-    /// "import defer * as ns from 'path'" — the TC39 Deferred Module Evaluation
-    /// proposal. Only valid with a namespace import (`star_name_loc` is set,
-    /// `default_name`/`items` are empty).
-    pub phase_defer: bool, // = false
 }
 
 impl Default for Import {
@@ -225,7 +221,6 @@ impl Default for Import {
             star_name_loc: crate::Loc::EMPTY,
             import_record_index: u32::MAX,
             is_single_line: false,
-            phase_defer: false,
         }
     }
 }

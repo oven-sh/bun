@@ -248,8 +248,8 @@ fn read_package_json_from_disk(
     {
         package.meta.id = existing_id;
         crate::lockfile_real::package::Diff::keep_resolutions(manager, existing_id, &package);
-        manager.lockfile.packages.set(existing_id as usize, package);
-        return Ok(*manager.lockfile.packages.get(existing_id as usize));
+        manager.lockfile.packages.set(existing_id.index(), package);
+        return Ok(*manager.lockfile.packages.get(existing_id.index()));
     }
 
     Ok(manager.lockfile.append_package(&package)?)

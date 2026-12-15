@@ -135,6 +135,8 @@ An SQL query only starts when its own thread awaits it. To return one, make `fn`
 
 When a thread ends, its unref'd timeouts and intervals are dropped and never fire. A timer belongs to the thread that set it, also when a package sets it inside a call. So one call on a short thread can break an object for every thread. A thread that blocks or keeps computing doesn't run its timers either.
 
+Bun prints a warning for the first timeout that it drops, unless the callback is a built-in function. Clear the timeout before the thread ends, or pass `--no-warnings`.
+
 Keeping the thread alive isn't a fix for a shared object. A package's timer runs without your `Lock`, on the main thread too, so it races with the calls of other threads. Turn the timer off and hold the lock for each call, or create and use the object on one thread.
 
 | Timer of             | If it never fires                          | If it fires during another thread's call                         | What to do                                                                                   |

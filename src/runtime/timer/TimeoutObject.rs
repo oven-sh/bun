@@ -178,6 +178,20 @@ impl TimeoutObject {
         self.set_phase(Phase::Cleared);
     }
 
+    /// Its Thread is ending.
+    pub(super) fn warn_if_unreferenced(&self) {
+        unsafe extern "C" {
+            safe fn Bun__JSThreads__warnOfDroppedTimeout(callback: JSValue, milliseconds: u32);
+        }
+        if let Phase::Live(armed) = self.phase.get()
+            && !(self.repeats() || self.shared.refd() || self.shared.is_destroyed())
+            && let Some(callback) = js::callback_get_cached(armed.this())
+        {
+            let callback = callback.without_async_context();
+            Bun__JSThreads__warnOfDroppedTimeout(callback, self.interval.get());
+        }
+    }
+
     /// `clearTimeout(value)`, on any thread.
     pub(super) fn clear(value: JSValue) {
         // SAFETY: it is what `close()` does.

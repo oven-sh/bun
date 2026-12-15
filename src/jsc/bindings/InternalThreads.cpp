@@ -9,7 +9,10 @@
 #include "RemovableFeatures.h"
 #include "SharedNative.h"
 #include "streams/JSReadableStream.h"
+#include <JavaScriptCore/AOTCompiledCallee.h>
+#include <JavaScriptCore/AOTFunctionDescription.h>
 #include <JavaScriptCore/InternalFieldTuple.h>
+#include <JavaScriptCore/JSBoundFunction.h>
 #include <JavaScriptCore/JSPromise.h>
 #include <JavaScriptCore/JSThread.h>
 #include <JavaScriptCore/JSWeakMapInlines.h>
@@ -31,6 +34,37 @@ extern "C" bool Bun__JSThreads__isEnding(void* bunVM);
 JSC_DEFINE_HOST_FUNCTION(jsIsThreadEnding, (JSGlobalObject * globalObject, CallFrame*))
 {
     return JSValue::encode(jsBoolean(Bun__JSThreads__isEnding(WebCore::clientData(globalObject->vm())->bunVM)));
+}
+
+extern "C" bool Bun__Node__ProcessNoWarnings;
+extern "C" bool Bun__NODE_NO_WARNINGS();
+
+// Not process.emitWarning(), because compiled code counts on a timer to run no built-in module on a Thread.
+extern "C" NEVER_INLINE void Bun__JSThreads__warnOfDroppedTimeout(EncodedJSValue callback, uint32_t milliseconds)
+{
+    static constinit std::atomic<bool> hasWarned { false };
+    if (hasWarned.load() || Bun__Node__ProcessNoWarnings || Bun__NODE_NO_WARNINGS())
+        return;
+    JSValue value = JSValue::decode(callback);
+    while (auto* bound = dynamicDowncast<JSBoundFunction>(value))
+        value = bound->targetFunction();
+    if (!value.isCallable())
+        return;
+    String file;
+    if (auto* function = dynamicDowncast<JSFunction>(value); function && !function->isHostFunction()) {
+        if (function->isBuiltinFunction())
+            return;
+        file = function->jsExecutable()->sourceURL();
+    }
+#if ENABLE(AOT)
+    if (auto compiled = AOT::CompiledCallee::isCompiledCallee(value.asCell()) ? AOT::functionOf(value.asCell()) : std::nullopt) {
+        if (!AOT::FunctionDescription(*compiled).isOfProgram())
+            return;
+        file = AOT::declaringFilePath(value.asCell());
+    }
+#endif
+    if (!hasWarned.exchange(true))
+        dataLogLn("warn: A Thread has ended, so its unref'd timeout of ", milliseconds, " ms will never fire", file.isEmpty() ? emptyString() : makeString("\n    at "_s, file));
 }
 
 extern "C" NEVER_INLINE void Bun__JSThreads__excuseError(JSGlobalObject* globalObject, EncodedJSValue encodedError)

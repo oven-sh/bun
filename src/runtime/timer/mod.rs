@@ -732,6 +732,18 @@ impl All {
         }
     }
 
+    #[inline(never)]
+    pub(crate) fn warn_of_dropped_timeouts(&self) {
+        for node in self.timers.nodes() {
+            // SAFETY: it is linked, and the tag names the owner.
+            unsafe {
+                if (*node).tag == EventLoopTimerTag::TimeoutObject {
+                    (*TimeoutObject::from_timer_ptr(node)).warn_if_unreferenced();
+                }
+            }
+        }
+    }
+
     /// See `RuntimeHooks::end_hot_run_timers`.
     pub(crate) fn end_hot_run(&self, vm: &VirtualMachine, cancel: CancelHotRunTimers) {
         let first_id = self.first_id_of_hot_run.replace(self.last_id.get());

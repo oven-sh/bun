@@ -142,6 +142,32 @@ describe("the event loop of a thread", () => {
     ["closed 0"],
   );
 
+  const dropTimeouts = `
+    for (let i = 0; i < 3; i++) new Thread(() => void setTimeout(() => console.log("fired"), 1e6).unref()).join();
+    console.log("joined");`;
+  check("warns once of an unref'd timeout that it drops", dropTimeouts, {
+    stdout: ["joined"],
+    stderr: expect.stringMatching(
+      /^warn: A Thread has ended, so its unref'd timeout of 1000000 ms will never fire\r?\n    at .+\.js\r?\n$/,
+    ),
+    exitCode: 0,
+  });
+  prints("does not warn of it with --no-warnings", dropTimeouts, ["joined"], {
+    args: ["--no-warnings", "--useJSThreads", "main.js"],
+  });
+
+  prints(
+    "does not warn of a cleared timeout, or that of a built-in module",
+    `using server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+     const { hostname, port } = server;
+     await new Thread(() => {
+       clearTimeout(setTimeout(() => {}, 1e6).unref());
+       const socket = require("node:net").connect(port, hostname, () => socket.setTimeout(1e6).unref());
+     }).asyncJoin();
+     console.log("joined");`,
+    ["joined"],
+  );
+
   prints(
     "a client that connects again does not keep it alive",
     `using server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data(socket) { socket.write("+OK\\r\\n"); } } });

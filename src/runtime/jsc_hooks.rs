@@ -1386,6 +1386,9 @@ fn cancel_timers(vm: &VirtualMachine, only: Option<&bun_jsc::ScriptExecutionCont
         sql_rare(vm).forget_callbacks();
         if vm.is_js_thread() {
             all.event_loop_delay.disable_all();
+            if bun_jsc::js_threads::runner::is_ending(vm) && vm.script_allowed() {
+                all.warn_of_dropped_timeouts();
+            }
         }
     }
     if let Some(context) = only {

@@ -1223,6 +1223,9 @@ pub fn normalize_posix_t<'a, T: PathCharCwd>(path: &[T], buf: &'a mut [T]) -> &'
 /// Whether Windows could take `tail`, what is left of the relative `path`, for a path on a drive: `a/../C:/b` leaves
 /// `C:\b`. Based on Node v24 path.win32.normalize.
 fn relative_tail_may_name_a_drive_t<T: PathCharCwd>(path: &[T], tail: &[T]) -> bool {
+    if tail.starts_with(&[T::from_u8(CHAR_DOT); 2]) {
+        return false;
+    }
     let colon = T::from_u8(CHAR_COLON);
     let Some(mut index) = strings::index_of_scalar(path, colon) else {
         return false;

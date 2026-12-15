@@ -1323,7 +1323,7 @@ impl Lockfile {
             .ensure_total_capacity(old.string_pool.capacity())?;
         new.package_index
             .ensure_total_capacity(old.package_index.capacity())?;
-        new.packages.ensure_total_capacity(old.packages.len())?;
+        new.packages.set_capacity(old.packages.len())?;
         new.buffers.preallocate(&old.buffers)?;
         new.patched_dependencies
             .ensure_total_capacity(old.patched_dependencies.count())?;

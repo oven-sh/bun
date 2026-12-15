@@ -768,11 +768,17 @@ describe("members of a decorated class", () => {
     class Base {
       static inherited = 1;
     }
-    class A extends Base {
-      static #hidden = 2;
-      @dec static values = [this.name, super.inherited, A.#hidden];
+    class A {
+      @dec static value = this.name;
     }
-    expect(A.values).toEqual(["A", 1, 2]);
+    class B extends Base {
+      @dec static value = super.inherited;
+    }
+    class C {
+      static #hidden = 2;
+      @dec static value = C.#hidden;
+    }
+    expect([A.value, B.value, C.value]).toEqual(["A", 1, 2]);
   });
 
   test("a decorated static field can call a function that names the class", () => {
@@ -859,8 +865,19 @@ describe("members of a decorated class", () => {
     class B {
       @dec static field = 1;
     }
-    const [a, b] = new Function(`return [${A}, ${B}]`)();
-    expect([a.self(), b.name]).toEqual([a, "B"]);
+    @dec
+    class C {
+      @dec static list = [];
+      @dec static self = () => C;
+      @dec static method = function () {
+        return this;
+      };
+    }
+    class D extends Map {
+      @dec static field = 1;
+    }
+    const [a, ...others] = new Function(`return [${[A, B, C, D]}]`)();
+    expect([a.self(), ...others.map(Class => Class.name)]).toEqual([a, "B", "C", "D"]);
   });
 
   test("in a decorated static field, the class name is the class that the decorators return", () => {

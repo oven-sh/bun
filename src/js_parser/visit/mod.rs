@@ -1000,7 +1000,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             form,
             name_from_context,
         );
-        let inner_class_name_ref = lowering.as_ref().and_then(|it| it.name_in_class_body());
+        let inner_class_name_ref = lowering.as_ref().and_then(|it| it.inner_class_name_ref);
 
         if let Some(name) = class.class_name {
             self.record_declared_symbol_in(name.ref_, form == Form::Expression);
@@ -1116,7 +1116,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 self.current_scope.forbid_arguments = true;
 
                 // The value of "this" is shadowed inside property values
-                let old_is_this_captured = self.fn_only_data_visit.is_this_nested;
+                let old_fn_only_data = core::mem::take(&mut self.fn_only_data_visit);
                 self.fn_only_data_visit.is_this_nested = true;
 
                 let is_constructor = lowering.is_some() && lower_class::is_constructor(property);
@@ -1143,7 +1143,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                 // manual restore for the two `defer`s above
                 self.current_scope.forbid_arguments = false;
-                self.fn_only_data_visit.is_this_nested = old_is_this_captured;
+                self.fn_only_data_visit = old_fn_only_data;
             }
 
             if self.should_mangle() {

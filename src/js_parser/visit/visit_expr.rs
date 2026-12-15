@@ -85,6 +85,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             Tag::EString => Self::e_string(self, e),
             Tag::ENumber => Self::e_number(self, e),
             Tag::EThis => Self::e_this(self, e, used_as),
+            Tag::ESuper => self.fn_only_data_visit.uses_this = true,
             Tag::EImportMeta => Self::e_import_meta(self, e, used_as),
             Tag::ESpread => Self::e_spread(self, e),
             Tag::EIdentifier => _ = Self::e_identifier(self, e, used_as),
@@ -114,6 +115,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     // feature params.
 
     fn e_new_target(p: &mut Self, _e: &mut Expr) {
+        p.fn_only_data_visit.uses_this = true;
         // The "Cannot use \"new.target\" here" range error is intentionally
         // not emitted: it is not necessary and it was causing breakages.
         if !p.fn_only_data_visit.is_this_nested {
@@ -145,6 +147,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     #[inline]
     pub(super) fn resolve_this(p: &mut Self, e: &mut Expr) {
         p.this_expr_count = p.this_expr_count.wrapping_add(1);
+        p.fn_only_data_visit.uses_this = true;
         if let Some(exp) = p.value_for_this(e.loc) {
             *e = exp;
             return;

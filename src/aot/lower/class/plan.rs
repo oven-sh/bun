@@ -292,28 +292,25 @@ fn plan_field(
     }
 }
 
-/// Follows `may_read_later_static_member` of the transpiler.
-fn may_read_later_static_member(hir: &hir::File<'_>, class: ClassId) -> bool {
-    let is_static_field = |member: MemberId, is_decorated: bool| {
-        hir[member].kind == MemberKind::Property
-            && hir[member].flags.contains(Flags::STATIC)
-            && has_decorators(hir, hir[member].modifiers) == is_decorated
+/// Follows `static_field_may_use_class` of the transpiler.
+fn static_field_may_use_class(hir: &hir::File<'_>, class: ClassId) -> bool {
+    let may_use = |value: ExprId| {
+        is_derived_class(hir, class)
+            || !matches!(
+                hir[hir.skip_type_assertions(value)].kind,
+                ExprKind::Null
+                    | ExprKind::True
+                    | ExprKind::False
+                    | ExprKind::Number(_)
+                    | ExprKind::String(_)
+                    | ExprKind::BigInt(_)
+            )
     };
-    let may_read = |value: ExprId| {
-        !matches!(
-            hir[hir.skip_type_assertions(value)].kind,
-            ExprKind::Null
-                | ExprKind::True
-                | ExprKind::False
-                | ExprKind::Number(_)
-                | ExprKind::String(_)
-                | ExprKind::BigInt(_)
-                | ExprKind::Fn(_)
-        )
-    };
-    let mut rest = runtime_members(hir, class);
-    rest.any(|it| is_static_field(it, true) && hir[it].init.some().is_some_and(may_read))
-        && rest.any(|it| hir[it].kind == MemberKind::StaticBlock || is_static_field(it, false))
+    runtime_members(hir, class).any(|member| {
+        hir[member].flags.contains(Flags::STATIC)
+            && has_decorators(hir, hir[member].modifiers)
+            && hir[member].init.some().is_some_and(may_use)
+    })
 }
 
 fn plan_elements(
@@ -337,7 +334,7 @@ fn plan_elements(
     }
     let has_setters = hir::may_have_static_setters(hir, class);
     let defers_static_fields =
-        plan.transform == ClassTransform::Legacy && may_read_later_static_member(hir, class);
+        plan.transform == ClassTransform::Legacy && static_field_may_use_class(hir, class);
     let mut deferred = Vec::new();
     for member in runtime_members(hir, class) {
         match hir[member].kind {

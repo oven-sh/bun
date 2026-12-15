@@ -4199,8 +4199,60 @@ pub(crate) fn resolve_embedded_file(input_path: &[u8], extname: &[u8]) -> Option
         return Some(bun_paths::Path::from(&path));
     }
     let file = bun_standalone_graph::Graph::get_ref()?.find_library(input_path)?;
-    let file_contents: &[u8] = file.contents();
+    let contents = file.contents();
+    let written = write_embedded_library(contents, extname);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let written = written.or_else(|| copy_embedded_library_to_memory(contents));
+    written
+}
 
+/// Where the folder for temporary files is missing or can't be written. A folder that is mounted noexec says that no file
+/// of the program's may be run, so nothing goes around that.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cold]
+fn copy_embedded_library_to_memory(contents: &[u8]) -> Option<bun_paths::Path> {
+    // One file for a library, which the loader then loads only once.
+    static COPIES: std::sync::Mutex<Vec<(u64, bun_sys::Fd)>> = std::sync::Mutex::new(Vec::new());
+
+    if is_tmpdir_mounted_noexec() || !bun_sys::exists(b"/proc/self/fd") {
+        return None;
+    }
+    let hash = bun_wyhash::hash(contents);
+    let mut copies = COPIES.lock().ok()?;
+    let known = copies.iter().find(|copy| copy.0 == hash);
+    let descriptor = match known.map(|copy| copy.1) {
+        Some(descriptor) => descriptor,
+        None => {
+            let flags = bun_sys::MemfdFlags::Executable;
+            let descriptor = bun_sys::memfd_create(c"bun-embedded-library".into(), flags).ok()?;
+            let file = bun_sys::File::from_fd(descriptor);
+            file.write_all(contents).ok()?;
+            let descriptor = file.into_raw();
+            copies.push((hash, descriptor));
+            descriptor
+        }
+    };
+    let path = format!("/proc/self/fd/{}", descriptor.native());
+    Some(bun_paths::Path::from(path.as_bytes()))
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn is_tmpdir_mounted_noexec() -> bool {
+    let path = bun_core::ZBox::from_bytes(Fs::RealFS::tmpdir_path());
+    let mut stat = core::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: the path ends with NUL, and a call that succeeds has written `stat`.
+    unsafe {
+        libc::statvfs(path.as_ptr().cast(), stat.as_mut_ptr()) == 0
+            && stat.assume_init().f_flag & libc::ST_NOEXEC != 0
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn is_tmpdir_mounted_noexec() -> bool {
+    false
+}
+
+fn write_embedded_library(file_contents: &[u8], extname: &[u8]) -> Option<bun_paths::Path> {
     // `.bun-{uid}-{wyhash(contents)}.{ext}`: the hash dedupes; the uid keeps
     // users on a shared `/tmp` from colliding.
     let content_hash = bun_wyhash::hash(file_contents);
@@ -4373,6 +4425,38 @@ pub(crate) extern "C" fn Bun__resolveEmbeddedNodeFile(path: &bun_core::String) -
         Some(path) => bun_core::String::clone_utf8(&path),
         None => bun_core::String::DEAD,
     }
+}
+
+/// What to add to the error of an addon that can't be loaded, if it's a file of the executable and the folder for temporary
+/// files is at fault. `is_written`: `Bun__resolveEmbeddedNodeFile` has given a path.
+#[cfg(unix)]
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn Bun__describeUnusableTmpdir(
+    path: &bun_core::String,
+    is_written: bool,
+) -> bun_core::String {
+    let Some(graph) = bun_standalone_graph::Graph::get_ref() else {
+        return bun_core::String::DEAD;
+    };
+    if graph.find_library(path.to_utf8().slice()).is_none() {
+        return bun_core::String::DEAD;
+    }
+    let tmpdir = Fs::RealFS::tmpdir_path();
+    let is_whole = is_written && graph.preserved_shared_libraries().next().is_none();
+    let reason = if is_tmpdir_mounted_noexec() {
+        "is mounted noexec"
+    } else if !is_whole
+        && bun_sys::access(&bun_core::ZBox::from_bytes(tmpdir), bun_sys::posix::W_OK).is_err()
+    {
+        "can't be written"
+    } else {
+        return bun_core::String::DEAD;
+    };
+    let text = format!(
+        ". Bun writes the addons of an executable to {} before it loads them, and this folder {reason}. Set BUN_TMPDIR or TMPDIR to another one",
+        bun_core::fmt::s(tmpdir)
+    );
+    bun_core::String::clone_utf8(text.as_bytes())
 }
 
 /// C++ entry point: if `specifier` names a builtin module, writes its resolved

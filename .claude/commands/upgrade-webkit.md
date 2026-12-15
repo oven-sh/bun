@@ -12,6 +12,7 @@ Two modes — pick from ARGUMENTS:
 To do that:
 
 - cd vendor/WebKit (must be a real clone with an `upstream` remote pointing at WebKit/WebKit)
+- Run every build below with `BUN_WEBKIT_PATH=vendor/WebKit`. Without it they compile `vendor/jsc`, which does not have the merge yet
 - git fetch upstream
 - OLD_BASE=$(git merge-base origin/main upstream/main) — save this for the changelog
 - Preview mode: create a working branch (e.g. `bun/upgrade-to-<upstream-short-sha>`) instead of staying on main
@@ -26,7 +27,7 @@ To do that:
   - Direct: cd vendor/WebKit, commit, `git push origin main`. The push triggers a release tagged `autobuild-<full-sha>`.
   - Preview: push the branch and open a PR on oven-sh/WebKit. CI publishes a prerelease tagged `autobuild-preview-pr-<PR#>-<first-8-chars-of-head-sha>`. (Auto-triggers only for authors with write access; otherwise `gh workflow run build-preview.yml --repo oven-sh/WebKit -f pr_number=<N>`.)
 - Wait until the release exists: `gh release view <tag> --repo oven-sh/WebKit`. It is created only after ALL platform builds succeed (takes a while). Bun's CI downloads prebuilts from it, so don't open the bun PR before it's up.
-- cd back to bun and update WEBKIT_VERSION in scripts/build/deps/webkit.ts:
+- cd back to bun and run `bun run jsc:import vendor/WebKit <version>` (fetch a tag first), which updates `vendor/jsc` and WEBKIT_VERSION:
   - Direct: the new vendor/WebKit commit sha
   - Preview: the full preview tag (`autobuild-preview-pr-...`)
 - bun run pin-webkit — writes the sha256 of the release's tarballs to scripts/build/deps/webkit.sha256. Commit it with WEBKIT_VERSION, every time that changes

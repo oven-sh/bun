@@ -13,6 +13,7 @@ import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { locations, pins } from "./ci-images/spec.ts";
 import { NODEJS_ABI_VERSION, NODEJS_V8_VERSION, NODEJS_VERSION } from "./deps/nodejs-headers.ts";
 import { WEBKIT_VERSION } from "./deps/webkit.ts";
+import { editedJscHash, jscTreePath } from "./jsc-tree.ts";
 import { assert, BuildError } from "./error.ts";
 import { MACOS_SDK_VERSION, macosSdkVersion, resolveMacosSdkPath, resolveNativeMacosSdkPath } from "./macos-sdk.ts";
 import { clangTargetArch, toolchainOverride } from "./tools.ts";
@@ -283,9 +284,14 @@ export interface Config {
   // ─── Dependency modes ───
   webkit: WebKitMode;
   /**
+   * The hash of vendor/jsc, where `webkit: "auto"` found edits in it. `webkit` is then "local", and what vendor/jsc
+   * has no sources of still comes from the pinned prebuilt (`webkitParts` in deps/webkit.ts).
+   */
+  editedJsc: string | undefined;
+  /**
    * Deps built from a local checkout instead of the pinned tarball, keyed by
    * dep name → absolute source dir. Set via `--local-deps=name=path[,...]`;
-   * `webkit: "local"` is the WebKit entry ($BUN_WEBKIT_PATH or vendor/WebKit).
+   * `webkit: "local"` is the WebKit entry ($BUN_WEBKIT_PATH or vendor/jsc).
    * The checkout is used as-is: no fetch, no `.ref` stamp, and the dep's
    * `patches` are NOT applied (they target the pinned tarball; a fork
    * checkout is expected to carry whatever you're iterating on).
@@ -499,7 +505,8 @@ export interface PartialConfig {
   linkerMap?: boolean;
   ci?: boolean;
   buildkite?: boolean;
-  webkit?: WebKitMode;
+  /** "auto": the prebuilt, unless vendor/jsc differs from what it was compiled from. */
+  webkit?: WebKitMode | "auto";
   /**
    * `name=path[,name=path...]` — build these deps from a local checkout
    * (e.g. `tinycc=~/code/tinycc`). `~` expands to $HOME; relative paths
@@ -1200,9 +1207,14 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
   const vendorDir = resolve(cwd, "vendor");
 
   const localDeps = parseLocalDeps(partial.localDeps, cwd);
-  const webkit = partial.webkit ?? (localDeps.WebKit !== undefined ? "local" : "prebuilt");
+  const withoutPrebuilt = partial.webkit === "local" || (partial.webkit !== "prebuilt" && "WebKit" in localDeps);
+  const editedJsc =
+    partial.webkit === "auto" && !withoutPrebuilt && partial.webkitVersion === undefined
+      ? editedJscHash(cwd)
+      : undefined;
+  const webkit = withoutPrebuilt || editedJsc !== undefined ? "local" : "prebuilt";
   if (webkit === "local") {
-    localDeps.WebKit ??= expandLocalPath(process.env.BUN_WEBKIT_PATH || resolve(vendorDir, "WebKit"), cwd);
+    localDeps.WebKit ??= expandLocalPath((withoutPrebuilt && process.env.BUN_WEBKIT_PATH) || jscTreePath, cwd);
   }
 
   // ─── Validation ───
@@ -1218,7 +1230,7 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
     hint: "The allocator's windows of addresses are chosen for Linux",
   });
   assert(
-    !hardenedMalloc || webkit === "local" || (hardened && lto),
+    !hardenedMalloc || withoutPrebuilt || (hardened && lto),
     "hardenedMalloc=true requires hardened=true and lto=true, or webkit=local",
     { hint: "Those are the -hardened-malloc WebKit prebuilts there are (oven-sh/WebKit's .github/scripts/lanes.mjs)" },
   );
@@ -1226,7 +1238,7 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
   assert(!lockEnvironment || hardened, "lockEnvironment=true requires hardened=true");
   assert(!guardedPages || linux, "guardedPages=true requires os=linux");
   assert(
-    guardedPages === hardened || webkit === "local",
+    guardedPages === hardened || withoutPrebuilt,
     "guardedPages=" + guardedPages + " with hardened=" + hardened + " requires webkit=local",
     { hint: "The -hardened WebKit prebuilts are compiled with it, the others without" },
   );
@@ -1235,26 +1247,23 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
     "executeOnlyStart=false requires os=linux and abi=gnu or musl",
   );
   assert(
-    executeOnlyStart !== hardened || webkit === "local",
+    executeOnlyStart !== hardened || withoutPrebuilt,
     "executeOnlyStart=" + executeOnlyStart + " with hardened=" + hardened + " requires webkit=local",
     { hint: "The -hardened WebKit prebuilts are compiled without it, the others with it" },
   );
   const jit = partial.jit ?? true;
-  assert(
-    jit || webkit === "local",
-    "jit=false requires webkit=local: there is no prebuilt WebKit without the JIT tiers",
-  );
+  assert(jit || withoutPrebuilt, "jit=false requires webkit=local: there is no prebuilt WebKit without the JIT tiers");
   assert(jit || (linux && x64), "jit=false requires os=linux and arch=x64");
   assert(jit || !(partial.trimmable ?? false), "jit=false can't be combined with trimmable=true");
   assert(
     !hardened ||
-      webkit === "local" ||
+      withoutPrebuilt ||
       ((x64 || hardenedMalloc) && abi === "gnu" && release && !asan && !assertions && !fuzzilli),
     "hardened=true requires a Linux glibc release build without asan, assertions or fuzzilli (on arm64 with hardenedMalloc=true), or webkit=local",
     { hint: "Those are the -hardened WebKit prebuilts there are (oven-sh/WebKit's .github/scripts/lanes.mjs)" },
   );
   assert(
-    (partial.webAssembly ?? true) || webkit === "local" || (hardened && lto),
+    (partial.webAssembly ?? true) || withoutPrebuilt || (hardened && lto),
     "webAssembly=false requires hardened=true and lto=true, or webkit=local",
     { hint: "That is the one WebKit prebuilt without WebAssembly (oven-sh/WebKit's .github/scripts/lanes.mjs)" },
   );
@@ -1404,7 +1413,7 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
         });
       }
     }
-    if (webkit === "local") {
+    if (withoutPrebuilt) {
       throw new BuildError("Cross-compiling for Windows requires the prebuilt WebKit (webkit=local needs msbuild)", {
         hint: "Drop --webkit=local or build on a Windows host.",
       });
@@ -1456,7 +1465,7 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
   // newer; only `-mmacosx-version-min` decides what the binary runs on).
   let ld64StripSwap: { ld: string; strip: string } | undefined;
   if (darwinCross) {
-    if (webkit === "local") {
+    if (withoutPrebuilt) {
       throw new BuildError("Cross-compiling for macOS requires the prebuilt WebKit", {
         hint: "Drop --webkit=local or build on a macOS host.",
       });
@@ -1561,6 +1570,7 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
     ci,
     buildkite,
     webkit,
+    editedJsc,
     localDeps,
     packageManager,
     cwd,
@@ -1945,7 +1955,8 @@ export function formatConfig(cfg: Config, exe: string): string {
   if (!cfg.ffi) features.push("ffi:off");
   if (!cfg.canary) features.push("canary:off");
   // Non-default modes — show so you notice when a build is unusual.
-  if (cfg.webkit !== "prebuilt") features.push(`webkit:${cfg.webkit}`);
+  if (cfg.editedJsc !== undefined) features.push("webkit:edited");
+  else if (cfg.webkit !== "prebuilt") features.push(`webkit:${cfg.webkit} (${cfg.localDeps.WebKit})`);
   for (const name of Object.keys(cfg.localDeps)) if (name !== "WebKit") features.push(`local:${name}`);
   if (cfg.packageManager !== "bun") features.push(`package-manager:${cfg.packageManager}`);
   // Version pin overrides — show an identifying value so you catch "forgot

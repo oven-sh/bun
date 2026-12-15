@@ -378,7 +378,8 @@ export type DepName =
   | "nodejs"
   | "rust-argon2"
   | "sqlite"
-  | "tinycc";
+  | "tinycc"
+  | "webkit-parts";
 
 /**
  * A vendored dependency definition. Lives in scripts/build/deps/<name>.ts.

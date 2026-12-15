@@ -345,7 +345,7 @@ export async function writeAotSourceLists(javaScriptCore: string, bunRoot: strin
 
 async function main(args: string[]): Promise<number> {
   const bunRoot = resolve(import.meta.dirname, "..", "..");
-  let webkit = process.env.BUN_WEBKIT_PATH || join(bunRoot, "vendor", "WebKit");
+  let webkit = process.env.BUN_WEBKIT_PATH || join(bunRoot, "vendor", "jsc");
   let check = false;
   for (const arg of args) {
     if (arg === "--check") check = true;

@@ -266,23 +266,25 @@ $ bun run build:asan
 
 In CI, we run our test suite with at least one target that is built with Address Sanitizer.
 
-## Building WebKit locally + Debug mode of JSC
+## Working on JavaScriptCore
 
-WebKit is not cloned by default (to save time and disk space). To clone and build WebKit locally, run:
+JavaScriptCore, WTF and bmalloc are in `vendor/jsc`. Edit them there and run `bun bd`. While that directory is unchanged, builds link a prebuilt library. Once it has edits, builds compile it, in CI too. A new file counts as an edit after `git add`. ICU comes from the prebuilt in both cases.
+
+`main` always matches a prebuilt, and the "JavaScriptCore prebuilt" check fails on a pull request that does not. [oven-sh/WebKit](https://github.com/oven-sh/WebKit) builds the prebuilt and runs JSTests. When your change is ready:
 
 ```bash
-# Clone WebKit into ./vendor/WebKit
-$ git clone https://github.com/oven-sh/WebKit vendor/WebKit
+# Make a branch with your committed edits in a clone of oven-sh/WebKit. Push it and merge it.
+$ bun run jsc:export ../WebKit my-change
 
-# Check out the version pinned in WEBKIT_VERSION in scripts/build/deps/webkit.ts
-# (a commit sha or an autobuild-* release tag; this handles both)
-$ bun sync-webkit-source
-
-# Build bun with JSC compiled from that checkout
-$ bun run build:local
+# Once the release of that commit is published, merge it back and pin it
+$ git -C ../WebKit fetch origin
+$ bun run jsc:import ../WebKit origin/main
+$ bun run pin-webkit
 ```
 
-`bun run build:local` compiles JSC in the same build graph as Bun itself (no separate CMake build), so one command builds both, and on subsequent runs only what a changed WebKit source affects is rebuilt. JSC's code generators need `ruby`, `python3` and `perl` in your `PATH` (on Fedora, also the package `perl(Math::BigInt)`). To keep the clone somewhere else, or share one between worktrees, set `BUN_WEBKIT_PATH` to it. `bun run build:local --target=jsc` builds the `jsc` shell at `./build/debug-local/jsc`.
+### Building without the prebuilt
+
+`bun run build:local` compiles JSC in the same build graph as Bun itself (no separate CMake build), so one command builds both, and on subsequent runs only what a changed WebKit source affects is rebuilt. JSC's code generators need `ruby`, `python3` and `perl` in your `PATH` (on Fedora, also the package `perl(Math::BigInt)`). To compile a full clone of WebKit (such as `vendor/WebKit`) in place of `vendor/jsc`, set `BUN_WEBKIT_PATH` to it. `bun run build:local --target=jsc` builds the `jsc` shell at `./build/debug-local/jsc`.
 
 The build output goes to `./build/debug-local` (instead of `./build/debug`), so you'll need to update a couple of places:
 
@@ -290,11 +292,7 @@ The build output goes to `./build/debug-local` (instead of `./build/debug`), so 
 - The `CompilationDatabase` line in [`.clangd` config](/.clangd) should be `CompilationDatabase: build/debug-local`
 - In [`.vscode/launch.json`](/.vscode/launch.json), many configurations use `./build/debug/`, change them as you see fit
 
-Note that the WebKit folder, including build artifacts, is 8GB+ in size.
-
 If you are using a JSC debug build and using VScode, make sure to run the `C/C++: Select a Configuration` command to configure intellisense to find the debug headers.
-
-Note that if you make changes to our [WebKit fork](https://github.com/oven-sh/WebKit), you will also have to change `WEBKIT_VERSION` in [`scripts/build/deps/webkit.ts`](/scripts/build/deps/webkit.ts) to point to your commit hash or release tag. Once its release is published, run `bun run pin-webkit` to pin the sha256 of the prebuilt tarballs in `scripts/build/deps/webkit.sha256`; the build refuses a tarball that does not match.
 
 ## Troubleshooting
 

@@ -81,7 +81,7 @@ change.
 
 WebKit is prebuilt unless redirected: `--webkit=local` (the `-local`
 profiles, `bun run build:local`) is `--local-deps=WebKit=$BUN_WEBKIT_PATH`,
-or `vendor/WebKit` when that is unset, and `--local-deps=WebKit=<path>` on any
+or `vendor/jsc` when that is unset, and `--local-deps=WebKit=<path>` on any
 profile means the same for one build.
 
 ## Common fields

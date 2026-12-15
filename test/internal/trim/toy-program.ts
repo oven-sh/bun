@@ -43,7 +43,7 @@ export interface GuardHeader {
 }
 
 function findGuardHeader(): GuardHeader | undefined {
-  const checkouts = [process.env.BUN_WEBKIT_PATH, join(repositoryRoot, "vendor", "WebKit")];
+  const checkouts = [process.env.BUN_WEBKIT_PATH, join(repositoryRoot, "vendor", "jsc")];
   for (const checkout of checkouts) {
     if (checkout === undefined) continue;
     const engine = join(checkout, "Source", "JavaScriptCore", "aot");
@@ -83,7 +83,7 @@ function findGuardHeader(): GuardHeader | undefined {
 export const guardHeader: GuardHeader | undefined = findGuardHeader();
 export const guardHeaderSkipReason: string | undefined =
   guardHeader === undefined
-    ? "there is no AOTRemovableFeature.h: not under $BUN_WEBKIT_PATH, vendor/WebKit or a build's cache of the prebuilt WebKit"
+    ? "there is no AOTRemovableFeature.h: not under $BUN_WEBKIT_PATH, vendor/jsc or a build's cache of the prebuilt WebKit"
     : undefined;
 
 function findBuiltinUses(): string | undefined {

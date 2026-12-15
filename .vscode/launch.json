@@ -5,7 +5,6 @@
   // - FORCE_COLOR=1 forces colors in the terminal
   // - "${workspaceFolder}/test" is the cwd for `bun test` so it matches CI, we should fix this later
   // - "cppvsdbg" is used instead of "lldb" on Windows, because "lldb" is too slow
-  // - Seeing WebKit files requires `vendor/WebKit` to exist and have code from the right commit.
   //   Run `bun sync-webkit-source` to ensure that folder is at the right commit. If you haven't
   //   cloned it at all, that script will suggest how.
   "version": "0.2.0",
@@ -32,11 +31,11 @@
       "console": "internalConsole",
       "sourceMap": {
         // macOS
-        "/Users/runner/work/_temp/webkit-release/vendor/WebKit": "${workspaceFolder}/vendor/WebKit",
-        "/Users/runner/work/_temp/webkit-release/WTF/Headers": "${workspaceFolder}/vendor/WebKit/Source/WTF",
+        "/Users/runner/work/_temp/webkit-release/vendor/WebKit": "${workspaceFolder}/vendor/jsc",
+        "/Users/runner/work/_temp/webkit-release/WTF/Headers": "${workspaceFolder}/vendor/jsc/Source/WTF",
         // linux
-        "/webkitbuild/vendor/WebKit": "${workspaceFolder}/vendor/WebKit",
-        "/webkitbuild/.WTF/Headers": "${workspaceFolder}/vendor/WebKit/Source/WTF",
+        "/webkitbuild/vendor/WebKit": "${workspaceFolder}/vendor/jsc",
+        "/webkitbuild/.WTF/Headers": "${workspaceFolder}/vendor/jsc/Source/WTF",
       },
     },
     {
@@ -46,11 +45,11 @@
       "pid": "${command:pickMyProcess}",
       "sourceMap": {
         // macOS
-        "/Users/runner/work/_temp/webkit-release/vendor/WebKit": "${workspaceFolder}/vendor/WebKit",
-        "/Users/runner/work/_temp/webkit-release/WTF/Headers": "${workspaceFolder}/vendor/WebKit/Source/WTF",
+        "/Users/runner/work/_temp/webkit-release/vendor/WebKit": "${workspaceFolder}/vendor/jsc",
+        "/Users/runner/work/_temp/webkit-release/WTF/Headers": "${workspaceFolder}/vendor/jsc/Source/WTF",
         // linux
-        "/webkitbuild/vendor/WebKit": "${workspaceFolder}/vendor/WebKit",
-        "/webkitbuild/.WTF/Headers": "${workspaceFolder}/vendor/WebKit/Source/WTF",
+        "/webkitbuild/vendor/WebKit": "${workspaceFolder}/vendor/jsc",
+        "/webkitbuild/.WTF/Headers": "${workspaceFolder}/vendor/jsc/Source/WTF",
       },
     },
     // bun run [file]
@@ -75,11 +74,11 @@
       "console": "internalConsole",
       "sourceMap": {
         // macOS
-        "/Users/runner/work/_temp/webkit-release/vendor/WebKit": "${workspaceFolder}/vendor/WebKit",
-        "/Users/runner/work/_temp/webkit-release/WTF/Headers": "${workspaceFolder}/vendor/WebKit/Source/WTF",
+        "/Users/runner/work/_temp/webkit-release/vendor/WebKit": "${workspaceFolder}/vendor/jsc",
+        "/Users/runner/work/_temp/webkit-release/WTF/Headers": "${workspaceFolder}/vendor/jsc/Source/WTF",
         // linux
-        "/webkitbuild/vendor/WebKit": "${workspaceFolder}/vendor/WebKit",
-        "/webkitbuild/.WTF/Headers": "${workspaceFolder}/vendor/WebKit/Source/WTF",
+        "/webkitbuild/vendor/WebKit": "${workspaceFolder}/vendor/jsc",
+        "/webkitbuild/.WTF/Headers": "${workspaceFolder}/vendor/jsc/Source/WTF",
       },
     },
     // bun test [...]
@@ -98,11 +97,11 @@
       "console": "internalConsole",
       "sourceMap": {
         // macOS
-        "/Users/runner/work/_temp/webkit-release/vendor/WebKit": "${workspaceFolder}/vendor/WebKit",
-        "/Users/runner/work/_temp/webkit-release/WTF/Headers": "${workspaceFolder}/vendor/WebKit/Source/WTF",
+        "/Users/runner/work/_temp/webkit-release/vendor/WebKit": "${workspaceFolder}/vendor/jsc",
+        "/Users/runner/work/_temp/webkit-release/WTF/Headers": "${workspaceFolder}/vendor/jsc/Source/WTF",
         // linux
-        "/webkitbuild/vendor/WebKit": "${workspaceFolder}/vendor/WebKit",
-        "/webkitbuild/.WTF/Headers": "${workspaceFolder}/vendor/WebKit/Source/WTF",
+        "/webkitbuild/vendor/WebKit": "${workspaceFolder}/vendor/jsc",
+        "/webkitbuild/.WTF/Headers": "${workspaceFolder}/vendor/jsc/Source/WTF",
       },
     },
     // bun exec [...]
@@ -120,11 +119,11 @@
       "console": "internalConsole",
       "sourceMap": {
         // macOS
-        "/Users/runner/work/_temp/webkit-release/vendor/WebKit": "${workspaceFolder}/vendor/WebKit",
-        "/Users/runner/work/_temp/webkit-release/WTF/Headers": "${workspaceFolder}/vendor/WebKit/Source/WTF",
+        "/Users/runner/work/_temp/webkit-release/vendor/WebKit": "${workspaceFolder}/vendor/jsc",
+        "/Users/runner/work/_temp/webkit-release/WTF/Headers": "${workspaceFolder}/vendor/jsc/Source/WTF",
         // linux
-        "/webkitbuild/vendor/WebKit": "${workspaceFolder}/vendor/WebKit",
-        "/webkitbuild/.WTF/Headers": "${workspaceFolder}/vendor/WebKit/Source/WTF",
+        "/webkitbuild/vendor/WebKit": "${workspaceFolder}/vendor/jsc",
+        "/webkitbuild/.WTF/Headers": "${workspaceFolder}/vendor/jsc/Source/WTF",
       },
     },
     // bun test [*]
@@ -142,11 +141,11 @@
       "console": "internalConsole",
       "sourceMap": {
         // macOS
-        "/Users/runner/work/_temp/webkit-release/vendor/WebKit": "${workspaceFolder}/vendor/WebKit",
-        "/Users/runner/work/_temp/webkit-release/WTF/Headers": "${workspaceFolder}/vendor/WebKit/Source/WTF",
+        "/Users/runner/work/_temp/webkit-release/vendor/WebKit": "${workspaceFolder}/vendor/jsc",
+        "/Users/runner/work/_temp/webkit-release/WTF/Headers": "${workspaceFolder}/vendor/jsc/Source/WTF",
         // linux
-        "/webkitbuild/vendor/WebKit": "${workspaceFolder}/vendor/WebKit",
-        "/webkitbuild/.WTF/Headers": "${workspaceFolder}/vendor/WebKit/Source/WTF",
+        "/webkitbuild/vendor/WebKit": "${workspaceFolder}/vendor/jsc",
+        "/webkitbuild/.WTF/Headers": "${workspaceFolder}/vendor/jsc/Source/WTF",
       },
     },
     {
@@ -163,11 +162,11 @@
       "console": "internalConsole",
       "sourceMap": {
         // macOS
-        "/Users/runner/work/_temp/webkit-release/vendor/WebKit": "${workspaceFolder}/vendor/WebKit",
-        "/Users/runner/work/_temp/webkit-release/WTF/Headers": "${workspaceFolder}/vendor/WebKit/Source/WTF",
+        "/Users/runner/work/_temp/webkit-release/vendor/WebKit": "${workspaceFolder}/vendor/jsc",
+        "/Users/runner/work/_temp/webkit-release/WTF/Headers": "${workspaceFolder}/vendor/jsc/Source/WTF",
         // linux
-        "/webkitbuild/vendor/WebKit": "${workspaceFolder}/vendor/WebKit",
-        "/webkitbuild/.WTF/Headers": "${workspaceFolder}/vendor/WebKit/Source/WTF",
+        "/webkitbuild/vendor/WebKit": "${workspaceFolder}/vendor/jsc",
+        "/webkitbuild/.WTF/Headers": "${workspaceFolder}/vendor/jsc/Source/WTF",
       },
     },
     // Windows: bun test [file]
@@ -342,8 +341,8 @@
       "trace": "Off",
       "setupCommands": [
         "handle SIGPWR nostop noprint pass",
-        "set substitute-path /webkitbuild/vendor/WebKit ${workspaceFolder}/vendor/WebKit",
-        "set substitute-path /webkitbuild/.WTF/Headers ${workspaceFolder}/vendor/WebKit/Source/WTF",
+        "set substitute-path /webkitbuild/vendor/WebKit ${workspaceFolder}/vendor/jsc",
+        "set substitute-path /webkitbuild/.WTF/Headers ${workspaceFolder}/vendor/jsc/Source/WTF",
         // uncomment if you like
         // "set disassembly-flavor intel",
         "set print asm-demangle",

@@ -1703,7 +1703,9 @@ export function linuxIcuRoot(c: Config): string | undefined {
 
 /** The system's ICU can have any version, so bun links its code too, in place of src/icu. */
 export function usesIcuOfLinuxSystem(c: Config): boolean {
-  return c.linux && c.abi !== "android" && c.webkit === "local" && linuxIcuRoot(c) === undefined;
+  return (
+    c.linux && c.abi !== "android" && c.webkit === "local" && c.editedJsc === undefined && linuxIcuRoot(c) === undefined
+  );
 }
 
 /** The link optimises bitcode: the C/C++'s (`lto`), the Rust crates', or both. */

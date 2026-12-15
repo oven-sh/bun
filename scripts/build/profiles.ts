@@ -12,7 +12,7 @@
  * `<buildtype>[-<webkit-mode>][-<feature>]`
  *
  *   debug              → Debug build, prebuilt WebKit (the default)
- *   debug-local        → Debug build, local WebKit (you cloned vendor/WebKit/)
+ *   debug-local        → Debug build, local WebKit (vendor/jsc, or $BUN_WEBKIT_PATH)
  *   release            → Release build, prebuilt WebKit (LTO, as CI ships)
  *   release-local      → Release build, local WebKit
  *   release-assertions → Release + runtime assertions enabled
@@ -31,10 +31,10 @@ export const profiles = {
   /** Default local dev: debug + prebuilt WebKit. ASAN defaults on for supported platforms. */
   debug: {
     buildType: "Debug",
-    webkit: "prebuilt",
+    webkit: "auto",
   },
 
-  /** Debug with local WebKit (user clones vendor/WebKit/). */
+  /** Debug with local WebKit (vendor/jsc, or $BUN_WEBKIT_PATH). */
   "debug-local": {
     buildType: "Debug",
     webkit: "local",
@@ -43,7 +43,7 @@ export const profiles = {
   /** Debug without ASAN — faster builds, less safety. */
   "debug-no-asan": {
     buildType: "Debug",
-    webkit: "prebuilt",
+    webkit: "auto",
     asan: false,
   },
 
@@ -56,7 +56,7 @@ export const profiles = {
     os: "linux",
     arch: "aarch64",
     abi: "android",
-    webkit: "prebuilt",
+    webkit: "auto",
   },
 
   "android-release": {
@@ -64,7 +64,7 @@ export const profiles = {
     os: "linux",
     arch: "aarch64",
     abi: "android",
-    webkit: "prebuilt",
+    webkit: "auto",
   },
 
   /**
@@ -75,21 +75,21 @@ export const profiles = {
     buildType: "Debug",
     os: "freebsd",
     arch: "x64",
-    webkit: "prebuilt",
+    webkit: "auto",
   },
 
   "freebsd-arm64": {
     buildType: "Debug",
     os: "freebsd",
     arch: "aarch64",
-    webkit: "prebuilt",
+    webkit: "auto",
   },
 
   "freebsd-release": {
     buildType: "Release",
     os: "freebsd",
     arch: "x64",
-    webkit: "prebuilt",
+    webkit: "auto",
   },
 
   /**
@@ -102,28 +102,28 @@ export const profiles = {
     buildType: "Debug",
     os: "windows",
     arch: "x64",
-    webkit: "prebuilt",
+    webkit: "auto",
   },
 
   "windows-arm64": {
     buildType: "Debug",
     os: "windows",
     arch: "aarch64",
-    webkit: "prebuilt",
+    webkit: "auto",
   },
 
   "windows-x64-release": {
     buildType: "Release",
     os: "windows",
     arch: "x64",
-    webkit: "prebuilt",
+    webkit: "auto",
   },
 
   "windows-arm64-release": {
     buildType: "Release",
     os: "windows",
     arch: "aarch64",
-    webkit: "prebuilt",
+    webkit: "auto",
   },
 
   /**
@@ -133,7 +133,7 @@ export const profiles = {
    */
   release: {
     buildType: "Release",
-    webkit: "prebuilt",
+    webkit: "auto",
   },
 
   /** Release with local WebKit. */
@@ -150,7 +150,7 @@ export const profiles = {
    */
   "release-assertions": {
     buildType: "RelWithDebInfo",
-    webkit: "prebuilt",
+    webkit: "auto",
     assertions: true,
     logs: true,
   },
@@ -163,7 +163,7 @@ export const profiles = {
    */
   "release-asan": {
     buildType: "Release",
-    webkit: "prebuilt",
+    webkit: "auto",
     asan: true,
     assertions: true,
   },
@@ -173,7 +173,7 @@ export const profiles = {
     buildType: "Release",
     ci: true,
     buildkite: true,
-    webkit: "prebuilt",
+    webkit: "auto",
     trimmable: true,
   },
 } as const satisfies Record<string, PartialConfig>;

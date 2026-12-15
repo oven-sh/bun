@@ -307,6 +307,7 @@ function emitGraph(
   const targets = [output.strippedExe !== undefined ? n.rel(output.strippedExe) : "bun"];
   if (output.dsym !== undefined) targets.push(n.rel(output.dsym));
   if (cfg.ci) targets.push("engine-test-programs");
+  if (cfg.ci && cfg.editedJsc !== undefined) targets.push("testFFI");
   n.default(targets);
 
   // Seed an empty symbol ordering file so the link flag always points at

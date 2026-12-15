@@ -499,7 +499,7 @@ export function binaryExpectations(cfg: Config): BinaryExpectations {
   // prebuilt bundles its own statically. A developer-only flavour, never
   // shipped, so the sonames (libicuuc.so.78 …) are allowed rather than pinned.
   const localWebKitLibs =
-    cfg.webkit === "local" && cfg.linux && cfg.abi !== "android"
+    cfg.webkit === "local" && cfg.editedJsc === undefined && cfg.linux && cfg.abi !== "android"
       ? ["libicudata.so.*", "libicui18n.so.*", "libicuuc.so.*"]
       : [];
   // --fuzzilli=on: clang's coverage runtime needs it.

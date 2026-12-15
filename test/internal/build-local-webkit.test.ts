@@ -20,6 +20,7 @@ import {
   webkitAotFile,
   webkitEngineSources,
   webkitJSCPath,
+  webkitParts,
   webkitSha256Sums,
   webkitTestAotPath,
   type WebKitAotFile,
@@ -85,14 +86,28 @@ const linux = (partial: PartialConfig): Config =>
   );
 
 describe("which builds compile WebKit", () => {
-  test("only the -local profiles; CI and the defaults link the prebuilt", () => {
+  test("the -local profiles always; CI and the defaults go by vendor/jsc", () => {
     const local = ["debug-local", "release-local"];
     for (const name of ["debug", "release", "release-asan", "ci-build", ...local]) {
-      expect([name, getProfile(name).webkit]).toEqual([name, local.includes(name) ? "local" : "prebuilt"]);
+      expect([name, getProfile(name).webkit]).toEqual([name, local.includes(name) ? "local" : "auto"]);
     }
     expect(linux({}).webkit).toBe("prebuilt");
     expect(webkit.source(linux({})).kind).toBe("prebuilt");
     expect(webkit.build(linux({}))).toEqual({ kind: "none" });
+  });
+
+  test.each([
+    ["linux", {}, ["lib/libicudata.a", "lib/libicui18n.a", "lib/libicuuc.a"]],
+    ["windows", { linux: false, windows: true }, ["lib/sicudtd.lib", "lib/sicuind.lib", "lib/sicuucd.lib"]],
+    ["darwin", { linux: false, darwin: true }, ["lib/libWTF.a"]],
+  ])("an edited vendor/jsc for %s takes files of the pinned prebuilt, and none of its engine", (_, target, files) => {
+    const base = linux({});
+    const prebuilt: Config = { ...base, ...target, host: { ...base.host, os: "linux" } };
+    const edited: Config = { ...prebuilt, webkit: "local", editedJsc: "hash" };
+    expect([prebuilt, edited].map(webkitParts.enabled!)).toEqual([false, true]);
+    expect(webkit.source(prebuilt)).toEqual({ ...webkitParts.source(edited), contentsDecideGraph: true } as any);
+    expect(webkitParts.provides(edited)).toEqual({ libs: [], includes: [], files });
+    expect(webkit.provides(edited).includes.filter(path => path.startsWith(edited.cacheDir))).toEqual([]);
   });
 
   test("with the prebuilt, jsc and testaot are the tarball's objects linked here, where the tarball has them", () => {
@@ -140,15 +155,15 @@ describe("which builds compile WebKit", () => {
     expect([webkitJSCPath(cfg), webkitTestAotPath(cfg)]).toEqual([join(buildDir, "jsc"), join(buildDir, "testaot")]);
   });
 
-  test("--webkit=local is a --local-deps entry: $BUN_WEBKIT_PATH, else vendor/WebKit", () => {
+  test("--webkit=local is a --local-deps entry: $BUN_WEBKIT_PATH, else vendor/jsc", () => {
     const saved = process.env.BUN_WEBKIT_PATH;
     try {
       process.env.BUN_WEBKIT_PATH = join("/somewhere", "WebKit");
       expect(linux({ webkit: "local" }).localDeps.WebKit).toBe(resolve("/somewhere", "WebKit"));
       delete process.env.BUN_WEBKIT_PATH;
       const cfg = linux({ webkit: "local" });
-      expect(cfg.localDeps.WebKit).toBe(join(cfg.vendorDir, "WebKit"));
-      expect(depSource(cfg, webkit)).toMatchObject({ kind: "local", path: join(cfg.vendorDir, "WebKit") });
+      expect(cfg.localDeps.WebKit).toBe(join(cfg.vendorDir, "jsc"));
+      expect(depSource(cfg, webkit)).toMatchObject({ kind: "local", path: join(cfg.vendorDir, "jsc") });
     } finally {
       if (saved === undefined) delete process.env.BUN_WEBKIT_PATH;
       else process.env.BUN_WEBKIT_PATH = saved;
@@ -684,7 +699,7 @@ describe.skipIf(Bun.which(python) === null)("the graph of a checkout", () => {
   test("a checkout without the AoT compiler says so", () => {
     expect(configureError(checkoutWith({ "aot/AOT.cmake": undefined }))).toEqual({
       message: "this WebKit checkout has no aot/AOT.cmake",
-      hint: "Bun needs a checkout whose JavaScriptCore has the AoT compiler: update $BUN_WEBKIT_PATH or vendor/WebKit",
+      hint: "Bun needs a checkout whose JavaScriptCore has the AoT compiler: update $BUN_WEBKIT_PATH or vendor/jsc",
     });
   });
 

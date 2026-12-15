@@ -232,7 +232,7 @@ function freshDir(d: string) {
 // source headers missing from it.
 function webkitCompileDb(bindingsEntry: Entry): string {
   const wkDir = join(outDir, "webkit");
-  const jsc = join(repo, "vendor/WebKit/Source/JavaScriptCore");
+  const jsc = join(repo, "vendor/jsc/Source/JavaScriptCore");
   const baseArgs = bindingsEntry.arguments!;
   const prebuilt = baseArgs
     .find(a => a.startsWith("-I") && /webkit-[0-9a-f]+/.test(a) && a.endsWith("/include"))

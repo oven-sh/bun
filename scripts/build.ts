@@ -681,7 +681,7 @@ Options:
                                   canary, valgrind, hardened, requireMdwe,
                                   lockEnvironment, guardedPages, hardenedMalloc,
                                   executeOnlyStart,
-                                  webkit (prebuilt|local),
+                                  webkit (auto|prebuilt|local),
                                   local-deps (name=path[,name=path] — build a
                                   vendored dep from a local checkout),
                                   package-manager (bun|npm, installs the

@@ -27,8 +27,8 @@ use bun_sys::Fd;
 
 pub(crate) const DEFAULT_LIBRARY_OUTDIR: &[u8] = b"dist";
 
-pub(super) struct Configuration {
-    pub(super) transpiler: &'static mut Transpiler<'static>,
+pub(super) struct Configuration<'a> {
+    pub(super) transpiler: &'a mut Transpiler<'a>,
     pub(super) arena: &'static bun_alloc::Arena,
     pub(super) outfile: Box<[u8]>,
     pub(super) was_renamed_from_index: bool,
@@ -141,7 +141,7 @@ fn note_installed_executable(working_directory: &[u8], name: &[u8], path: &[u8])
     let mut row = Vec::new();
     let has_colors = Output::enable_ansi_colors_stderr();
     write_note_row("note", &[line], has_colors, &mut row);
-    let _ = Output::error_writer().write_all(&row);
+    Output::error_writer().write_all(&row);
     Output::flush();
 }
 
@@ -196,7 +196,7 @@ fn add_target_defines(ctx: &mut ContextData) {
     }
 }
 
-pub(super) fn configure(ctx: Context<'_>) -> Result<Configuration, crate::Error> {
+pub(super) fn configure<'a>(ctx: Context<'_>) -> Result<Configuration<'a>, crate::Error> {
     if let Some(aot) = ctx.bundler_options.aot.as_mut() {
         let user_defines = ctx.args.define.as_ref();
         aot.user_defined_names = user_defines.map_or(Vec::new(), |define| define.keys.clone());
@@ -221,8 +221,7 @@ pub(super) fn configure(ctx: Context<'_>) -> Result<Configuration, crate::Error>
         .is_some_and(|aot| aot.missing_tsconfig_override.is_some());
 
     let arena: &'static bun_alloc::Arena = crate::cli::cli_arena();
-    let this_transpiler: &'static mut Transpiler<'static> =
-        arena.alloc(Transpiler::init(arena, ctx.log, ctx.args.clone(), None)?);
+    let this_transpiler = arena.alloc(Transpiler::init(arena, ctx.log, ctx.args.clone(), None)?);
     if reads_no_configuration {
         this_transpiler.options.load_tsconfig_json = false;
         this_transpiler.resolver.opts.load_tsconfig_json = false;
@@ -256,7 +255,7 @@ pub(super) fn configure(ctx: Context<'_>) -> Result<Configuration, crate::Error>
 }
 
 /// A preload is named like an import, where `\` is `/`. In an entry point it is not.
-fn find_preloads_with_backslash(ctx: &ContextData, this_transpiler: &mut Transpiler<'static>) {
+fn find_preloads_with_backslash(ctx: &ContextData, this_transpiler: &mut Transpiler<'_>) {
     for entry in this_transpiler.options.entry_points.iter_mut() {
         if cfg!(windows) || !strings::contains_char(entry, b'\\') || !ctx.preloads.contains(entry) {
             continue;
@@ -271,7 +270,7 @@ fn find_preloads_with_backslash(ctx: &ContextData, this_transpiler: &mut Transpi
     }
 }
 
-fn expand_entry_patterns(this_transpiler: &mut Transpiler<'static>) {
+fn expand_entry_patterns(this_transpiler: &mut Transpiler<'_>) {
     // After a failure the patterns stay as written: the build expands them again and reports it.
     let unreported = bun_ast::Log::init();
     let expanded = expand_entry_points(
@@ -287,7 +286,7 @@ fn expand_entry_patterns(this_transpiler: &mut Transpiler<'static>) {
 }
 
 /// A native addon among the assets is a further entry point.
-fn add_addons_among_assets(ctx: &ContextData, this_transpiler: &mut Transpiler<'static>) {
+fn add_addons_among_assets(ctx: &ContextData, this_transpiler: &mut Transpiler<'_>) {
     let working_directory = FileSystem::get().top_level_dir();
     let unreported = bun_ast::Log::init();
     let mut addons: Vec<Vec<u8>> = Vec::new();
@@ -317,7 +316,7 @@ fn add_addons_among_assets(ctx: &ContextData, this_transpiler: &mut Transpiler<'
     }
 }
 
-fn apply_bundler_options(ctx: &ContextData, this_transpiler: &mut Transpiler<'static>) {
+fn apply_bundler_options(ctx: &ContextData, this_transpiler: &mut Transpiler<'_>) {
     this_transpiler.options.source_map = options::SourceMapOption::from_api(ctx.args.source_map);
 
     this_transpiler.options.compile_mode = options::CompileMode::Executable;
@@ -415,7 +414,7 @@ fn apply_bundler_options(ctx: &ContextData, this_transpiler: &mut Transpiler<'st
 
 fn name_executable(
     ctx: &ContextData,
-    this_transpiler: &mut Transpiler<'static>,
+    this_transpiler: &mut Transpiler<'_>,
     first_entry_point: &[u8],
 ) -> ExecutableName {
     let compile_target = &ctx.bundler_options.compile_target;
@@ -475,7 +474,7 @@ fn name_executable(
     }
 }
 
-fn resolve_root_directory(ctx: &ContextData, this_transpiler: &mut Transpiler<'static>) {
+fn resolve_root_directory(ctx: &ContextData, this_transpiler: &mut Transpiler<'_>) {
     let path: &[u8] = &ctx.bundler_options.root_dir;
     if path.is_empty() {
         // The build derives it from the entry points, once their patterns are expanded.
@@ -511,10 +510,7 @@ fn resolve_root_directory(ctx: &ContextData, this_transpiler: &mut Transpiler<'s
     this_transpiler.options.root_dir = src_root_dir.into();
 }
 
-fn finish(
-    ctx: &ContextData,
-    this_transpiler: &mut Transpiler<'static>,
-) -> Result<(), crate::Error> {
+fn finish(ctx: &ContextData, this_transpiler: &mut Transpiler<'_>) -> Result<(), crate::Error> {
     this_transpiler.options.code_splitting = ctx.bundler_options.code_splitting;
 
     this_transpiler.options.env.behavior = ctx.bundler_options.env_behavior;
@@ -534,7 +530,7 @@ fn finish(
         this_transpiler
             .options
             .conditions
-            .append_slice(&[b"development" as &[u8]])?;
+            .append_slice(&[b"development" as &[u8]]);
     }
 
     this_transpiler.sync_resolver_opts();
@@ -577,14 +573,14 @@ fn finish(
     Ok(())
 }
 
-pub(super) fn request_from_context<'r>(
+pub(super) fn request_from_context<'r, 'a>(
     ctx: &'r mut ContextData,
-    configuration: Configuration,
-    event_loop: &'r AnyEventLoop,
+    configuration: Configuration<'a>,
+    event_loop: &'a AnyEventLoop,
     product: CompileProduct<'r>,
     root_dir: Fd,
     origin: RequestOrigin,
-) -> CompileRequest<'r, 'static> {
+) -> CompileRequest<'r, 'a> {
     let Configuration {
         transpiler, arena, ..
     } = configuration;
@@ -607,7 +603,7 @@ pub(super) fn request_from_context<'r>(
         bundler: Some(BundlerInputs {
             transpiler,
             arena,
-            event_loop: Some(NonNull::from(event_loop)),
+            event_loop,
             worker_pool: None,
             plugins: None,
             file_map: run_compiled::files_in_memory(),

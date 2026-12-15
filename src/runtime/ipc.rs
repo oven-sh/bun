@@ -10,7 +10,7 @@ use bun_uws_sys::thunk::ExtSlot;
 
 use crate::json_line_buffer::JSONLineBuffer;
 use bun_collections::VecExt;
-use bun_core::{Output, handle_oom};
+use bun_core::Output;
 use bun_core::{String as BunString, StringView, strings};
 use bun_io::KeepAlive;
 use bun_io::StreamBuffer;
@@ -360,11 +360,7 @@ mod advanced {
 
         let payload_length: usize = size_of::<IPCMessageType>() + size_of::<u32>() + size as usize;
 
-        // Propagate OOM so serializeAndSend
-        // returns `.failure` instead of silently discarding the Result.
-        writer
-            .ensure_unused_capacity(payload_length)
-            .map_err(|_| IPCSerializationError::OutOfMemory)?;
+        writer.ensure_unused_capacity(payload_length);
 
         writer.write_type_as_bytes_assume_capacity(message_type);
         writer.write_type_as_bytes_assume_capacity(size);
@@ -504,11 +500,7 @@ mod json {
             result_len += 1;
         }
 
-        // Propagate OOM so serializeAndSend
-        // returns `.failure` instead of silently discarding the Result.
-        writer
-            .ensure_unused_capacity(result_len)
-            .map_err(|_| IPCSerializationError::OutOfMemory)?;
+        writer.ensure_unused_capacity(result_len);
 
         if is_internal == IsInternal::Internal {
             writer.write_assume_capacity(&[2]);
@@ -985,7 +977,6 @@ impl SendQueueOwner {
             // SAFETY: an attached owner is live (it holds a ref on the SendQueue).
             SendQueueOwner::Subprocess(p) => unsafe { p.as_ref() }
                 .this_value
-                .get()
                 .try_get()
                 .unwrap_or_default(),
             SendQueueOwner::Instance => JSValue::ZERO,
@@ -1330,7 +1321,7 @@ impl SendQueue {
                 if callback.is_callable() {
                     last.callbacks.push(callback, global)?;
                 }
-                handle_oom(last.data.write(&payload.list));
+                last.data.write(&payload.list);
             } else {
                 queue.push_back(SendHandle {
                     data: payload,
@@ -1646,7 +1637,7 @@ impl SendQueue {
                     callbacks: CallbackList::None,
                 });
                 let last = queue.len() - 1;
-                handle_oom(queue[last].data.write(bytes));
+                queue[last].data.write(bytes);
             });
             log!("IPC call continueSend() from version packet");
             self.continue_send(global, ContinueSendReason::OnlyMessageAppended);
@@ -2045,8 +2036,8 @@ fn handle_ipc_message(
     'handle_message: {
         if let DecodedIPCMessage::Data(msg_data) = &message {
             let msg_data = *msg_data;
-            if msg_data.is_object() {
-                let Some(cmd) = msg_data.fast_get(global_this, jsc::BuiltinName::cmd)? else {
+            if let Some(object) = msg_data.get_object() {
+                let Some(cmd) = object.fast_get(global_this, jsc::BuiltinName::cmd)? else {
                     break 'handle_message;
                 };
                 if cmd.is_string() {
@@ -2081,7 +2072,7 @@ fn handle_ipc_message(
                     handle: None,
                     callbacks: CallbackList::AckNack,
                 };
-                handle_oom(handle.data.write(packet));
+                handle.data.write(packet);
 
                 // Insert at appropriate position in send queue
                 send_queue.insert_message(handle);
@@ -2152,7 +2143,7 @@ fn handle_ipc_message(
                         handle: None,
                         callbacks: CallbackList::AckNack,
                     };
-                    handle_oom(reply.data.write(packet));
+                    reply.data.write(packet);
                     send_queue.insert_message(reply);
                     log!("IPC call continueSend() from internal $hasHandle ack");
                     send_queue.continue_send(global_this, ContinueSendReason::NewMessageAppended);
@@ -2280,7 +2271,7 @@ fn on_data2(send_queue: &SendQueue, all_data: &[u8]) {
     send_queue.incoming.with_mut(|inc| match inc {
         // Scans only the new data for a newline.
         IncomingBuffer::Json(json_buf) => json_buf.append(data),
-        IncomingBuffer::Advanced(adv_buf) => handle_oom(adv_buf.write(data)),
+        IncomingBuffer::Advanced(adv_buf) => adv_buf.write(data),
     });
     loop {
         let step = send_queue.incoming.with_mut(|inc| match inc {

@@ -15,10 +15,7 @@ use crate::bindgen::{
 use crate::generated_bindgen::performance::{
     PerformanceEntryType as EntryType, PerformanceObserverInit, js_PerformanceObserver as js,
 };
-use crate::js_ref::JsCellRefExt as _;
-use crate::{
-    BuiltinName, DOMExceptionCode, JSArray, JSObject, JsCell, JsRef, Stopped, WeakDomContext,
-};
+use crate::{BuiltinName, DOMExceptionCode, JSArray, JSObject, JsRef, Stopped, WeakDomContext};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct EntryTypes(u8);
@@ -44,7 +41,7 @@ enum ObserverType {
 
 pub struct PerformanceObserver {
     context: OwnerContext,
-    pub(crate) this_value: JsCell<JsRef>,
+    pub(crate) this_value: JsRef,
     queued: RefCell<Vec<Rc<PerformanceEntry>>>,
     observed: Cell<EntryTypes>,
     /// What [`Performance::register`] returned.
@@ -165,7 +162,7 @@ impl PerformanceObserver {
     ) -> Object<'a> {
         let observer = WeakDomContext::current(heap).create_active_object(|_, context| Self {
             context,
-            this_value: JsCell::new(JsRef::empty()),
+            this_value: JsRef::empty(),
             queued: RefCell::default(),
             observed: Cell::default(),
             registration: Cell::new(None),

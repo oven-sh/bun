@@ -10,6 +10,7 @@ use bun_core::{CStrRef, EncodedSlice};
 use bun_io::JsKeepAlive;
 use bun_jsc::EncodedSliceJsc as _;
 use bun_jsc::bindgen::{JsHeap, JsLocal, JsPayload as _, JsScope, JsWrapper};
+use bun_jsc::rare_data::HotKey;
 use bun_jsc::strong::Optional as Strong;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{self as jsc, JSGlobalObject, JSValue, JsCell, JsRef, JsResult};
@@ -71,13 +72,13 @@ pub(crate) struct Listener {
     pub(crate) strong_data: Strong,
     /// Reference to this listener's JS wrapper. Strong while it is listening or
     /// has connections, downgraded to weak once idle so GC can reclaim it.
-    pub this_value: JsCell<JsRef>,
+    pub this_value: JsRef,
     /// Armed while listening: the listener stops with the context that opened it.
     pub(crate) abort_handle: bun_jsc::AbortHandleOf<Self>,
     /// That context: where an accepted socket that leaves the listener's group (a TLS upgrade) goes.
     pub(crate) context: bun_jsc::ContextId,
     /// This listener's key in `VirtualMachine::hot_map()` while it's registered there.
-    pub(crate) hot_key: Cell<Option<Box<[u8]>>>,
+    pub(crate) hot_key: Cell<Option<HotKey>>,
     /// The `hot_reload_counter` of the last run that listened on this address.
     pub(crate) hot_run: Cell<u32>,
 }
@@ -202,7 +203,7 @@ impl Listener {
             allow_half_open: config.allow_half_open,
             socket_flags: config.socket_flags(),
             strong_data: Strong::empty(),
-            this_value: JsCell::new(JsRef::empty()),
+            this_value: JsRef::empty(),
             abort_handle: bun_jsc::AbortHandle::for_owner::<Listener>(),
             context,
             hot_key: Cell::new(None),
@@ -274,7 +275,7 @@ impl Listener {
         let hot_key = hot_reload_key(&socket_config);
         let hot_run = VirtualMachine::get().hot_reload_counter.get();
         let stale = hot_key
-            .as_deref()
+            .as_ref()
             .and_then(|key| VirtualMachine::get().hot_map()?.get_entry(key))
             .filter(|entry| entry.tag == HOT_MAP_TAG_LISTENER)
             // SAFETY: `do_stop` and `Drop` remove the entry, so a registered listener is live.
@@ -288,7 +289,7 @@ impl Listener {
                 && previous.socket_flags == socket_flags
                 && previous.allow_half_open == allow_half_open
                 && previous.context == cx.context().id();
-            if let Some(this_value) = previous.this_value.get().try_get().filter(|_| unchanged) {
+            if let Some(this_value) = previous.this_value.try_get().filter(|_| unchanged) {
                 previous
                     .handlers
                     .copy_callbacks_from(cx.global(), &socket_config.handlers);
@@ -514,7 +515,7 @@ impl Listener {
     }
 
     /// Lets the next `--hot` run that listens on this address find this listener.
-    fn register_for_hot_reload(&self, key: Option<Box<[u8]>>) {
+    fn register_for_hot_reload(&self, key: Option<HotKey>) {
         let Some(key) = key else { return };
         let Some(hot) = VirtualMachine::get().hot_map() else {
             return;
@@ -523,7 +524,7 @@ impl Listener {
             return;
         }
         hot.insert_raw(
-            &key,
+            key.clone(),
             bun_jsc::rare_data::HotMapEntry {
                 tag: HOT_MAP_TAG_LISTENER,
                 ptr: std::ptr::from_ref(self).cast_mut().cast::<()>(),
@@ -627,7 +628,7 @@ impl Listener {
         // exit like Node does.
         self.poll_ref.unref(bun_io::js_vm_ctx());
         if connections == 0 {
-            self.this_value.with_mut(|r| r.downgrade());
+            self.this_value.downgrade();
             self.strong_data.clear_without_deallocation();
         }
         drop(listener);
@@ -644,7 +645,7 @@ impl Listener {
             return;
         };
         // Abstract sockets (Linux) start with a NUL byte and have no filesystem entry.
-        if path.is_empty() || path[0] == 0 {
+        if matches!(path.first(), None | Some(0)) {
             return;
         }
         let _ = bun_sys::unlink(&bun_paths::Path::from(path));
@@ -888,7 +889,7 @@ fn connect_finish<const IS_SSL: bool>(
     // Either the caller's JS-owned socket (reconnect) or a fresh one.
     let socket_ref = if let Some(prev) = maybe_previous {
         let prev = prev.clone();
-        debug_assert!(prev.this_value.get().is_not_empty());
+        debug_assert!(prev.this_value.is_not_empty());
         // `node:net` allows `socket.connect()` on an already-connected /
         // still-connecting socket. Close the previous native socket before
         // reusing this wrapper so `do_connect` does not alias two native
@@ -998,18 +999,17 @@ pub(crate) fn set_secure_context(listener: TLSListener<'_>, context: &SecureCont
 }
 
 /// The address's key in `VirtualMachine::hot_map()`. `None` without `--hot`, for a `net.Server`, or if two listeners can hold the address at once.
-fn hot_reload_key(config: &SocketConfig) -> Option<Box<[u8]>> {
+fn hot_reload_key(config: &SocketConfig) -> Option<HotKey> {
     VirtualMachine::get().hot_map()?;
     let is_net_server = !config.default_timeout;
     if is_net_server || config.reuse_port || config.fd.is_some() || config.port == Some(0) {
         return None;
     }
-    let mut key = b"[listen]-".to_vec();
-    key.extend_from_slice(config.hostname_or_unix.slice());
-    if let Some(port) = config.port {
-        key.extend_from_slice(format!(":{port}").as_bytes());
-    }
-    Some(key.into_boxed_slice())
+    let address = config.hostname_or_unix.slice().into();
+    Some(match config.port {
+        Some(port) => HotKey::Host(address, port),
+        None => HotKey::Unix(address),
+    })
 }
 
 #[cfg(windows)]
@@ -1112,7 +1112,7 @@ pub(crate) enum ServerNameAnswer {
 
 impl ServerNameAnswer {
     pub(crate) fn from_js(result: JSValue) -> Self {
-        if result.is_boolean() && result.to_boolean() {
+        if result.get_boolean() == Some(true) {
             return Self::Pending;
         }
         if result.to_error().is_some() {

@@ -647,9 +647,6 @@ impl Drop for PinnedArrayBuffer {
     }
 }
 
-// SAFETY: a pin and GC protection on a heap cell; constructed and dropped on the JS thread.
-unsafe impl crate::job::JsAffine for PinnedArrayBuffer {}
-
 // ──────────────────────────────────────────────────────────────────────────
 // BinaryType
 // ──────────────────────────────────────────────────────────────────────────

@@ -57,10 +57,10 @@ enum DependencyType {
 }
 
 fn get_specifier_specificity(spec: &[u8]) -> u8 {
-    if spec.is_empty() {
+    let Some(&first) = spec.first() else {
         return 9;
-    }
-    if spec[0] == b'*' {
+    };
+    if first == b'*' {
         return 1;
     }
     if strings::index_of(spec, b".x").is_some() {
@@ -69,16 +69,16 @@ fn get_specifier_specificity(spec: &[u8]) -> u8 {
     if strings::index_of_any(spec, b"<>=").is_some() {
         return 6;
     }
-    if spec[0] == b'~' {
+    if first == b'~' {
         return 7;
     }
-    if spec[0] == b'^' {
+    if first == b'^' {
         return 8;
     }
     if strings::index_of(spec, b"workspace:").is_some() {
         return 9;
     }
-    if spec[0].is_ascii_digit() {
+    if first.is_ascii_digit() {
         return 10;
     }
     3
@@ -135,9 +135,8 @@ impl<'a> GlobPattern<'a> {
 
             let sliced = semver::SlicedString::init(version_pattern, version_pattern);
             // An empty group (`workspace:packages/a`, `beta`) satisfies every version.
-            result.version_query = semver::query::parse(version_pattern, sliced)
-                .ok()
-                .filter(|group| !group.is_empty());
+            let group = semver::query::parse(version_pattern, sliced);
+            result.version_query = (!group.is_empty()).then_some(group);
         }
 
         result

@@ -8,6 +8,8 @@
 //! (`$crate`) injected by the `macro_rules!` wrappers in `bun_clap`. Use
 //! `bun_clap::parse_param!` / `bun_clap::param!` / `bun_clap::parse_params!` instead.
 
+#![forbid(unsafe_code)]
+
 use proc_macro::TokenStream;
 use proc_macro2::{Span, TokenStream as TokenStream2};
 use quote::quote;
@@ -188,9 +190,9 @@ fn parse_long_names(param_str: &[u8]) -> Names {
     let alias_count = param_str.iter().filter(|&&c| c == b'/').count();
 
     if alias_count == 0 {
-        if param_str.starts_with(b"--") {
+        if let Some(rest) = param_str.strip_prefix(b"--") {
             return Names {
-                long: Some(to_string(&param_str[2..])),
+                long: Some(to_string(rest)),
                 ..Default::default()
             };
         }

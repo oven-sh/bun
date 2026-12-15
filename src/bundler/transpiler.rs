@@ -406,7 +406,7 @@ impl<'a> Transpiler<'a> {
             (ForceNodeEnv::Development, _) => Some(DotEnvFileSuffix::Development),
         };
         if let Some(build_mode) = build_mode {
-            self.env_mut().load_process()?;
+            self.env_mut().load_process();
             self.env_mut().set_node_env(build_mode)?;
         }
 
@@ -585,7 +585,7 @@ impl<'a> Transpiler<'a> {
                 // that inherited environment variables are always available
                 // even when a parent directory is not readable.
                 let was_production = self.options.production;
-                env.load_process()?;
+                env.load_process();
                 let has_production_env = env.is_production();
                 if !was_production && has_production_env {
                     self.options.set_production(true);
@@ -649,7 +649,7 @@ impl<'a> Transpiler<'a> {
                 env.load(&dir, &env_files, suffix, skip_default_env)?;
             }
             DotEnvBehavior::disable => {
-                env.load_process()?;
+                env.load_process();
                 if env.is_production() {
                     self.options.set_production(true);
                     // See note in the `.prefix` arm.
@@ -768,7 +768,7 @@ pub struct ParseOptions<'a, 'b> {
     pub virtual_source: Option<&'b bun_ast::Source<'a>>,
     /// Owns the decoded body if `path` is a `data:` URL. Not needed with a `virtual_source`.
     pub data_url_body: Option<&'a mut Vec<u8>>,
-    pub replace_exports: bun_collections::StringArrayHashMap<bun_ast::runtime::ReplaceableExport>,
+    pub replace_exports: Option<&'b bun_ast::runtime::ReplaceableExportMap>,
     pub test_role: bun_ast::runtime::TestRunRole,
     pub set_breakpoint_on_first_line: bool,
     pub emit_decorator_metadata: bool,
@@ -901,7 +901,7 @@ pub(crate) fn resolver_bundle_options_subset(
                     B::Import(p) => R::Import(p.as_ref().into()),
                     B::Code(c) => R::Code(c.as_ref().into()),
                 };
-                m.put(k, rv).expect("oom");
+                m.put(k, rv);
             }
             ropts::Framework {
                 built_in_modules: m,
@@ -1001,7 +1001,7 @@ impl<'a> Transpiler<'a> {
         //     .arena = arena,
         // });
 
-        let bundle_options = options::BundleOptions::from_api(log, opts)?;
+        let bundle_options = options::BundleOptions::from_api(log, opts);
 
         // `Resolver.opts` is the resolver-crate subset
         // (`bun_resolver::options::BundleOptions`), nominally distinct from this
@@ -1209,6 +1209,7 @@ impl<'a> Transpiler<'a> {
                     use_define_for_class_fields: this_parse.use_define_for_class_fields,
                     suppress_warnings_about_weird_code: true,
                     features: js_ast::RuntimeFeatures::default(),
+                    replace_exports: this_parse.replace_exports.filter(|it| !it.is_empty()),
                     tree_shaking: self.options.tree_shaking,
                     bundle: false,
                     code_splitting: false,
@@ -1221,7 +1222,11 @@ impl<'a> Transpiler<'a> {
                     output_format: p_opts::Format::Esm,
                     transform_only: self.options.transform_only,
                     // Only the runtime's module loader sets `allow_commonjs`. Other callers just transform text.
-                    expand_import_meta_glob: this_parse.allow_commonjs,
+                    import_meta_glob: if this_parse.allow_commonjs {
+                        js_ast::ImportMetaGlobMode::Expand
+                    } else {
+                        js_ast::ImportMetaGlobMode::LeaveAsWritten
+                    },
                     import_meta_main_value: None,
                     lower_import_meta_main_for_node_js: false,
                     framework: None,
@@ -1298,12 +1303,6 @@ impl<'a> Transpiler<'a> {
                 opts.features.top_level_await = true;
 
                 opts.features.is_macro_runtime = target == crate::options_impl::Target::BunMacro;
-                // `bun_ast::runtime::ReplaceableExport` IS
-                // `js_ast::Runtime::ReplaceableExport`, so the inner
-                // `StringArrayHashMap` moves directly into the newtype.
-                opts.features.replace_exports = bun_ast::runtime::ReplaceableExportMap {
-                    entries: this_parse.replace_exports,
-                };
 
                 let mut host = ParserHost::new(self, None, log, this_parse.macro_last_argument);
                 // `crate::defines::Define` IS
@@ -1325,7 +1324,7 @@ impl<'a> Transpiler<'a> {
                 // the real `parse` lives on `crate::cache::JavaScript`. Both
                 // are stateless unit structs, so calling the bundler-crate one
                 // directly is equivalent.
-                let parsed = match crate::cache::JavaScript::init().parse(
+                let parsed = crate::cache::JavaScript::init().parse(
                     arena,
                     opts,
                     define,
@@ -1333,10 +1332,7 @@ impl<'a> Transpiler<'a> {
                     source,
                     &mut host,
                     this_parse.runtime_transpiler_cache,
-                ) {
-                    Ok(Some(r)) => r,
-                    Ok(None) | Err(_) => return None,
-                };
+                )?;
                 Some(match parsed {
                     js_ast::Result::Ast(value) => ParseResult {
                         ast: *value,
@@ -1589,10 +1585,7 @@ fn parse_other_loader<'a>(
                         continue;
                     }
 
-                    let visited = match duplicate_key_checker.get_or_put(name) {
-                        Ok(v) => v,
-                        Err(_) => continue,
-                    };
+                    let visited = duplicate_key_checker.get_or_put(name);
                     if visited.found_existing {
                         decls[*visited.value_ptr as usize].value =
                             Some(prop.value.expect("infallible: prop has value"));
@@ -1605,10 +1598,9 @@ fn parse_other_loader<'a>(
                     *visited.value_ptr = count as u32;
 
                     symbols[count] = bun_ast::Symbol {
-                        original_name: match bun_core::MutableString::ensure_valid_identifier(name)
-                        {
-                            Ok(boxed) => arena.alloc_slice_copy(&boxed),
-                            Err(_) => return None,
+                        original_name: {
+                            let boxed = bun_core::MutableString::ensure_valid_identifier(name);
+                            arena.alloc_slice_copy(&boxed)
                         },
                         ..Default::default()
                     };
@@ -2206,9 +2198,7 @@ impl<'a> Transpiler<'a> {
                 &mut self.resolve_results,
                 &mut self.resolve_queue,
                 result,
-            )
-            .expect("unreachable")
-            {
+            ) {
                 entry_point_i += 1;
             }
         }
@@ -2223,11 +2213,11 @@ impl<'a> Transpiler<'a> {
         let _ = self.enqueue_entry_points();
 
         if self.log().level.get().at_least(bun_ast::Level::Debug) {
-            self.resolver.debug_logs = Some(resolver::DebugLogs::init()?);
+            self.resolver.debug_logs = Some(resolver::DebugLogs::init());
         }
         self.options.transform_only = true;
 
-        self.process_resolve_queue(self.options.import_path_format)?;
+        self.process_resolve_queue(self.options.import_path_format);
 
         if bun_core::FeatureFlags::TRACING && self.log().level.get().at_least(bun_ast::Level::Info)
         {
@@ -2243,16 +2233,13 @@ impl<'a> Transpiler<'a> {
         let outbase: Box<[u8]> = self.result.outbase.clone();
         let output_files: Box<[options::OutputFile]> =
             std::mem::take(&mut self.output_files).into_boxed_slice();
-        let final_result = options::TransformResult::init(outbase, output_files, self.log())?;
+        let final_result = options::TransformResult::init(outbase, output_files, self.log());
         Ok(final_result)
     }
 
     /// `wrap_entry_point` is fixed to `false`, the only value passed by the
     /// in-tree caller.
-    fn process_resolve_queue(
-        &mut self,
-        import_path_format: options::ImportPathFormat,
-    ) -> crate::Result<()> {
+    fn process_resolve_queue(&mut self, import_path_format: options::ImportPathFormat) {
         while let Some(item) = self.resolve_queue.pop_front() {
             bun_ast::Expr::data_store_reset();
             bun_ast::Stmt::data_store_reset();
@@ -2285,7 +2272,6 @@ impl<'a> Transpiler<'a> {
             };
             self.output_files.push(output_file);
         }
-        Ok(())
     }
 
     /// Mirrors the duplicate-path error in `generateChunksInParallel`.
@@ -2298,7 +2284,7 @@ impl<'a> Transpiler<'a> {
             if file.dest_path.is_empty() {
                 continue;
             }
-            let entry = by_dest_path.get_or_put(&file.dest_path)?;
+            let entry = by_dest_path.get_or_put(&file.dest_path);
             has_duplicates |= entry.found_existing;
             entry.value_ptr.push(index);
         }
@@ -2353,10 +2339,9 @@ impl<'a> Transpiler<'a> {
             return Ok(None);
         };
         let file_path_text: &'static [u8] = crate::linker::dupe(file_path_ref.text);
-        let file_path_ext: &'static [u8] = crate::linker::dupe(file_path_ref.name().ext);
 
         // Step 1. Parse & scan
-        let loader = self.options.loader(file_path_ext);
+        let loader = self.options.loader(file_path_ref.name().ext);
 
         let mut file_path = Fs::Path::init(file_path_text);
 
@@ -2425,7 +2410,7 @@ impl<'a> Transpiler<'a> {
                     use_define_for_class_fields,
                     virtual_source: None,
                     data_url_body: Some(&mut data_url_body),
-                    replace_exports: Default::default(),
+                    replace_exports: None,
                     test_role: bun_ast::runtime::TestRunRole::None,
                     set_breakpoint_on_first_line: false,
                     remove_cjs_module_wrapper: false,
@@ -2522,15 +2507,31 @@ impl<'a> Transpiler<'a> {
             | options::Loader::Wasm
             | options::Loader::File
             | options::Loader::Napi => {
-                output_file.value = self.build_copied_file_output(file_path_text, file_path_ext)?;
+                if let Err(err) = self.build_copied_file_output(&mut output_file) {
+                    self.log_read_error(file_path.pretty, err.name());
+                    return Ok(None);
+                }
             }
         }
 
         if let crate::output_file::Value::Buffer { bytes } = &output_file.value {
-            output_file.dest_path = self.transform_only_dest_path(file_path_text, loader, bytes);
+            output_file.dest_path = self.transform_only_dest_path(&output_file, bytes);
         }
 
         Ok(Some(output_file))
+    }
+
+    #[cold]
+    fn log_read_error(&self, file_path_pretty: &[u8], error_name: &[u8]) {
+        self.log().add_error_fmt(
+            None,
+            bun_ast::Loc::EMPTY,
+            format_args!(
+                "Could not read \"{}\": {}",
+                bstr::BStr::new(file_path_pretty),
+                bun_core::coreutils_error_map::Described(error_name),
+            ),
+        );
     }
 
     fn entry_naming_template(&self) -> options::PathTemplate {
@@ -2544,20 +2545,25 @@ impl<'a> Transpiler<'a> {
     /// Mirrors the entry-point naming in `computeChunks`.
     fn transform_only_dest_path(
         &self,
-        file_path_text: &[u8],
-        loader: options::Loader,
+        output_file: &options::OutputFile,
         output: &[u8],
     ) -> Box<[u8]> {
-        let rel_to_root = bun_paths::Path::relative(&self.options.root_dir, file_path_text);
+        let rel_to_root = bun_paths::Path::relative(&self.options.root_dir, &output_file.src_path);
         let pathname = Fs::PathName::init(&rel_to_root);
+        let is_asset = output_file.output_kind == options::OutputKind::Asset;
 
-        let ext: &[u8] = if loader == options::Loader::Css {
+        let ext: &[u8] = if is_asset {
+            pathname.ext_without_leading_dot()
+        } else if output_file.loader == options::Loader::Css {
             b"css"
         } else {
             b"js"
         };
 
         let mut template = self.entry_naming_template();
+        if is_asset && pathname.ext.is_empty() {
+            template.data = strings::replace_owned(&template.data, b".[ext]", b"").into();
+        }
         template.placeholder.dir = pathname.dir.into();
         if bun_paths::is_absolute(&rel_to_root) {
             template.resolve_dir(&self.options.root_dir);
@@ -2599,15 +2605,7 @@ impl<'a> Transpiler<'a> {
         let contents = match resolver::cache::Fs::read_file_and_close(file_path_text, dirname_fd) {
             Ok(e) => e,
             Err(err) => {
-                let _ = self.log().add_error_fmt(
-                    None,
-                    bun_ast::Loc::EMPTY,
-                    format_args!(
-                        "Could not read \"{}\": {}",
-                        bstr::BStr::new(file_path_pretty),
-                        bun_core::coreutils_error_map::Described(err.name()),
-                    ),
-                );
+                self.log_read_error(file_path_pretty, err.name().as_bytes());
                 return None;
             }
         };
@@ -2696,19 +2694,22 @@ impl<'a> Transpiler<'a> {
     #[cold]
     #[inline(never)]
     fn build_copied_file_output(
-        &mut self,
-        file_path_text: &'static [u8],
-        file_path_ext: &[u8],
-    ) -> crate::Result<crate::output_file::Value> {
-        let hashed_name =
-            crate::Linker::get_hashed_filename(&bun_paths::fs::Path::init(file_path_text), None)?;
-        let mut pathname = Vec::with_capacity(hashed_name.len() + file_path_ext.len());
-        pathname.extend_from_slice(hashed_name);
-        pathname.extend_from_slice(file_path_ext);
-        Ok(crate::output_file::Value::Copy(
-            crate::output_file::FileOperation {
-                pathname: pathname.into_boxed_slice(),
-            },
-        ))
+        &self,
+        output_file: &mut options::OutputFile,
+    ) -> bun_sys::Result<()> {
+        let file = bun_sys::File::openat(FD::cwd(), &output_file.src_path, bun_sys::O::RDONLY, 0)?;
+        let stat = file.stat()?;
+        let template = self.entry_naming_template();
+        let bytes_to_hash = if template.needs(options::PlaceholderField::Hash) {
+            file.read_to_end()?
+        } else {
+            Vec::new()
+        };
+        output_file.output_kind = options::OutputKind::Asset;
+        output_file.size = stat.st_size as usize;
+        output_file.is_executable = stat.st_mode as bun_sys::Mode & bun_sys::S::IXUSR != 0;
+        output_file.value = crate::output_file::Value::Copy;
+        output_file.dest_path = self.transform_only_dest_path(output_file, &bytes_to_hash);
+        Ok(())
     }
 }

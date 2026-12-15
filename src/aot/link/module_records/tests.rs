@@ -206,7 +206,6 @@ fn link_test_run(files: &[(&str, &str)]) -> Program {
     with_loaded_test_run(files, &default_settings(), |build, loaded| {
         let bound = build.bind_modules(loaded);
         assert!(!build.diagnostics.has_errors(), "module binding failed");
-        let bound = bound.expect("module binding reports every failure");
         let units = build.check_and_lower(loaded, &bound);
         let unreached = build.take_unreached_runtime_files();
         let projects = loaded.projects.as_ref().map(|id, project| LinkProject {

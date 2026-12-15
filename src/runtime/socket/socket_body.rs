@@ -222,7 +222,7 @@ pub(crate) extern "C" fn us_dispatch_alpn_offer(
                 fold(handlers.call_error_handler(this_value, &[this_value, err_value]));
                 return refuse();
             }
-            if !result.is_boolean() || result.to_boolean() {
+            if result.get_boolean() != Some(false) {
                 // The server has an ALPNCallback and it answered: a string
                 // selects that protocol for this connection; anything else
                 // refuses it.
@@ -415,7 +415,7 @@ pub(crate) struct NewSocket<const SSL: bool> {
     /// Reference to the JS wrapper. Held strong while the socket is active so the
     /// wrapper cannot be garbage-collected out from under in-flight callbacks, and
     /// downgraded to weak once the socket is closed/inactive so GC can reclaim it.
-    pub this_value: JsCell<JsRef>,
+    pub this_value: JsRef,
     pub poll_ref: JsKeepAlive,
     pub(crate) ref_pollref_on_connect: Cell<bool>,
     /// What `timeout(seconds)` last asked for, or the 120 s of an accepted socket. uSockets keeps only when it's due.
@@ -733,7 +733,7 @@ impl<const SSL: bool> NewSocket<SSL> {
             flags: Cell::new(Flags::empty()),
             ref_count: bun_ptr::RefCount::init(),
             handlers: JsCell::new(handlers),
-            this_value: JsCell::new(JsRef::empty()),
+            this_value: JsRef::empty(),
             poll_ref: JsKeepAlive::default(),
             ref_pollref_on_connect: Cell::new(true),
             timeout_seconds: Cell::new(0),
@@ -955,7 +955,7 @@ impl<const SSL: bool> NewSocket<SSL> {
         let global = cx.global();
         let arg = tos.to_js();
         // node:net rejects NaN with ERR_INVALID_ARG_TYPE, but `validate_integer_range` maps it to the default.
-        if arg.is_number() && arg.as_number().is_nan() {
+        if arg.get_number().is_some_and(f64::is_nan) {
             return Err(global.throw_invalid_property_type_value(b"tos", b"integer", arg));
         }
         let tos: i32 = global.validate_integer_range(
@@ -999,7 +999,7 @@ impl<const SSL: bool> NewSocket<SSL> {
     }
 
     fn closes_silently(&self) -> bool {
-        self.this_value.get().is_finalized() || self.flags.get().contains(Flags::CLOSED_SILENTLY)
+        self.this_value.is_finalized() || self.flags.get().contains(Flags::CLOSED_SILENTLY)
     }
 
     /// Completes a write from the event loop, like libuv, not inside the call that closed the handle or stopped its reads.
@@ -1129,7 +1129,7 @@ impl<const SSL: bool> NewSocket<SSL> {
         };
         log_event("onTimeout", &handlers);
         let callback = handlers.on_timeout();
-        if self.this_value.get().is_finalized() {
+        if self.this_value.is_finalized() {
             return Ok(());
         }
         // the handlers must be kept alive for the duration of the function call
@@ -1299,7 +1299,7 @@ impl<const SSL: bool> NewSocket<SSL> {
         };
 
         if vm.script_execution_status() != jsc::ScriptExecutionStatus::Running
-            || self.this_value.get().is_finalized()
+            || self.this_value.is_finalized()
         {
             drop(cleanup);
             return Ok(());
@@ -1338,7 +1338,7 @@ impl<const SSL: bool> NewSocket<SSL> {
             // Connection failed before open; allow the wrapper to be GC'd
             // regardless of whether this path is promise-backed (e.g. the
             // duplex TLS upgrade flow has no connect promise).
-            self.this_value.with_mut(|r| r.downgrade());
+            self.this_value.downgrade();
             if let Some(promise) = handlers.take_promise() {
                 // reject the promise on connect() error
                 let js_promise = promise.as_promise().unwrap();
@@ -1353,7 +1353,7 @@ impl<const SSL: bool> NewSocket<SSL> {
         this_value.ensure_still_alive();
         // Connection failed before open; allow the wrapper to be GC'd once this
         // callback returns. The on-stack `this_value` keeps it alive for the call.
-        self.this_value.with_mut(|r| r.downgrade());
+        self.this_value.downgrade();
 
         let err_for_promise = err.clone();
         let err_value = err.to_error_instance(&global);
@@ -1396,9 +1396,8 @@ impl<const SSL: bool> NewSocket<SSL> {
             // `getThisValue` may not have been called yet (e.g. server-side
             // sockets without default data), in which case the ref is still
             // empty and there's nothing to upgrade.
-            if self.this_value.get().is_not_empty() {
-                self.this_value
-                    .with_mut(|r| r.upgrade(&handlers.global_object));
+            if self.this_value.is_not_empty() {
+                self.this_value.upgrade(&handlers.global_object);
             }
         }
     }
@@ -1568,7 +1567,7 @@ impl<const SSL: bool> NewSocket<SSL> {
             // Do this before touching `handlers`: for the last server-side
             // connection on a stopped listener, `mark_inactive` releases the
             // listener's own strong ref.
-            self.this_value.with_mut(|r| r.downgrade());
+            self.this_value.downgrade();
             if let Some(handlers) = self.handlers_opt() {
                 if handlers.mark_inactive() {
                     // Nothing else is using these handlers. Drop this socket's
@@ -1729,10 +1728,10 @@ impl<const SSL: bool> NewSocket<SSL> {
     }
 
     pub(crate) fn get_this_value(self: &RefPtr<Self>, global: &JSGlobalObject) -> JSValue {
-        if let Some(value) = self.this_value.get().try_get() {
+        if let Some(value) = self.this_value.try_get() {
             return value;
         }
-        if self.this_value.get().is_finalized() {
+        if self.this_value.is_finalized() {
             // The JS wrapper was already garbage-collected. Creating a new one
             // here would result in a second `finalize` later.
             return JSValue::UNDEFINED;
@@ -1751,8 +1750,8 @@ impl<const SSL: bool> NewSocket<SSL> {
     /// `get_this_value`, pinned: a Weak `node:net` handle GC'd mid-connect never fires `on_open`.
     pub(crate) fn this_value_for_connect(self: &RefPtr<Self>, global: &JSGlobalObject) -> JSValue {
         let value = self.get_this_value(global);
-        if self.this_value.get().is_not_empty() {
-            self.this_value.with_mut(|r| r.upgrade(global));
+        if self.this_value.is_not_empty() {
+            self.this_value.upgrade(global);
         }
         value
     }
@@ -1763,9 +1762,7 @@ impl<const SSL: bool> NewSocket<SSL> {
     /// [`get_this_value`](Self::get_this_value).
     pub(crate) fn set_handlers(&self, global: &JSGlobalObject, handlers: Option<Rc<Handlers>>) {
         self.handlers.set(handlers);
-        if let (Some(handlers), Some(wrapper)) =
-            (self.handlers.get(), self.this_value.get().try_get())
-        {
+        if let (Some(handlers), Some(wrapper)) = (self.handlers.get(), self.this_value.try_get()) {
             Self::handlers_set_cached(wrapper, global, handlers.cell());
         }
     }
@@ -1820,7 +1817,7 @@ impl<const SSL: bool> NewSocket<SSL> {
 
     /// The GC finalizer's own close reports the never-finished handshake, and a finalizer may not inspect other cells mid-sweep.
     fn hears_handshake(&self) -> bool {
-        self.has_handlers() && !self.this_value.get().is_finalized()
+        self.has_handlers() && !self.this_value.is_finalized()
     }
 
     pub(crate) fn on_handshake(
@@ -2313,7 +2310,7 @@ impl<const SSL: bool> NewSocket<SSL> {
         );
 
         let callback = handlers.on_data();
-        if callback.is_empty() || self.this_value.get().is_finalized() {
+        if callback.is_empty() || self.this_value.is_finalized() {
             return Ok(());
         }
 
@@ -2352,7 +2349,7 @@ impl<const SSL: bool> NewSocket<SSL> {
         let Some(listener) = handlers.listener() else {
             return JsLocal::UNDEFINED;
         };
-        match listener.this_value.get().try_get() {
+        match listener.this_value.try_get() {
             Some(listener) => JsLocal::new(heap, listener),
             None => JsLocal::UNDEFINED,
         }
@@ -3331,7 +3328,7 @@ impl TCPSocket {
             self.update_flags(|f| f.remove(Flags::IS_ACTIVE));
             // Do NOT mark_inactive raw_handlers — ownership of the
             // active_connections=1 it holds is transferring to `raw`.
-            self.this_value.with_mut(|r| r.downgrade());
+            self.this_value.downgrade();
         }
         self.detach_h2();
 
@@ -3528,9 +3525,9 @@ struct UpgradeOptions {
 impl UpgradeOptions {
     /// An explicit `isServer` wins over how the wrapped socket was created, as in Node.
     fn from_js(global: &JSGlobalObject, opts: JSValue, default_role: TlsRole) -> JsResult<Self> {
-        if !opts.is_object() {
+        let Some(object) = opts.get_object() else {
             return Err(global.throw(format_args!("Expected options object")));
-        }
+        };
         let role = match opts.get_truthy(global, "isServer")? {
             Some(value) if value.to_boolean() => TlsRole::Server,
             Some(_) => TlsRole::Client,
@@ -3584,7 +3581,7 @@ impl UpgradeOptions {
             return Err(global.throw(format_args!("Expected \"tls\" option")));
         };
 
-        let data = opts
+        let data = object
             .fast_get(global, jsc::BuiltinName::Data)?
             .unwrap_or_default();
         Ok(Self {

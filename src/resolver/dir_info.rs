@@ -268,7 +268,7 @@ mod tests {
         let map = unsafe { &mut *overflowing_map() };
         let indices: Vec<IndexType> = (0..OVERFLOWING)
             .map(|i| {
-                let mut result = map.get_or_put(i.to_string().as_bytes()).unwrap();
+                let mut result = map.get_or_put(i.to_string().as_bytes());
                 map.put(&mut result, i).unwrap();
                 map.put(&mut result, i + 1).unwrap();
                 result.index

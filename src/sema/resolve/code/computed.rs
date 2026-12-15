@@ -465,7 +465,7 @@ impl<'a, 'h> CandidateSearch<'a, 'h> {
         };
         let (target_directory, name_prefix) = split_after_last_slash(&target[..star]);
         let root = join_unrooted(package_directory, target_directory);
-        for entry in self.list_entries(&root, name_prefix)? {
+        for entry in self.list_entries(&root, name_prefix) {
             let relative = match entry {
                 WalkedEntry::File(relative) => relative,
                 WalkedEntry::Directory(_) => continue,
@@ -508,7 +508,7 @@ impl<'a, 'h> CandidateSearch<'a, 'h> {
         form: SpecifierForm,
         names_nothing: bool,
     ) -> Result<(), ComputedUnknown> {
-        let entries = self.list_entries(root, name_prefix)?;
+        let entries = self.list_entries(root, name_prefix);
         self.start_names_nothing = names_nothing;
         let outcome = entries.into_iter().try_for_each(|entry| match entry {
             WalkedEntry::File(relative) => {
@@ -524,15 +524,11 @@ impl<'a, 'h> CandidateSearch<'a, 'h> {
         outcome
     }
 
-    fn list_entries(
-        &mut self,
-        root: &[u8],
-        name_prefix: &[u8],
-    ) -> Result<Vec<WalkedEntry>, ComputedUnknown> {
+    fn list_entries(&mut self, root: &[u8], name_prefix: &[u8]) -> Vec<WalkedEntry> {
         let (resolver, extensions) = (self.resolver, &self.extensions);
         let mut entries = Vec::new();
         if !resolver.is_dir(root) {
-            return Ok(entries);
+            return entries;
         }
         let has_matching_spelling = |name: &[u8]| {
             let spellings = specifier_spellings(name, extensions);
@@ -600,7 +596,7 @@ impl<'a, 'h> CandidateSearch<'a, 'h> {
             }
             entries.push(WalkedEntry::Directory(relative));
         }
-        Ok(entries)
+        entries
     }
 
     fn try_file(&mut self, written: &[u8], form: SpecifierForm) -> Result<(), ComputedUnknown> {

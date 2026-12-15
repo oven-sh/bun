@@ -1424,6 +1424,94 @@ describe("bundler", () => {
     },
   });
 
+  itBundled("react-compiler/BreakOutOfALoopFromASwitch", {
+    files: {
+      "/entry.jsx": /* jsx */ `
+        function ForOf(props) {
+          const seen = [];
+          outer: for (const item of props.items) {
+            switch (item) {
+              case 2:
+                break outer;
+              default:
+                seen.push(item);
+            }
+            seen.push("after");
+          }
+          return <div>{seen}</div>;
+        }
+        function NothingFollowsTheSwitch(props) {
+          const seen = [];
+          let i = 0;
+          outer: while (i < props.items.length) {
+            seen.push(props.items[i++]);
+            switch (i) {
+              case 1:
+                continue;
+              default:
+                break outer;
+            }
+          }
+          return <div>{seen}</div>;
+        }
+        function TwoSwitches(props) {
+          const seen = [];
+          let i = 0;
+          outer: do {
+            switch (props.items[i]) {
+              case 2:
+                switch (i) {
+                  case 0:
+                    seen.push("first");
+                }
+                if (props.items.length > 2) break outer;
+            }
+            seen.push(props.items[i++]);
+          } while (i < props.items.length);
+          return <div>{seen}</div>;
+        }
+        function LoopInASwitch(props) {
+          const seen = [];
+          switch (props.items.length) {
+            case 3:
+              for (let i = 0; i < 3; i++) {
+                if (props.items[i] === 2) break;
+                seen.push(props.items[i]);
+              }
+              seen.push("after");
+          }
+          return <div>{seen}</div>;
+        }
+        function AfterTheSwitch(props) {
+          const seen = [];
+          for (const key in props.items) {
+            switch (key) {
+              case "0":
+                seen.push("first");
+            }
+            if (key === "1") break;
+            seen.push(key);
+          }
+          return <div>{seen}</div>;
+        }
+        for (const component of [ForOf, NothingFollowsTheSwitch, TwoSwitches, LoopInASwitch, AfterTheSwitch]) {
+          console.log(component({ items: [1, 2, 3] }).p.children.join());
+        }
+      `,
+      "/node_modules/react/jsx-runtime.js": `exports.jsx = (t, p) => ({ t, p }); exports.jsxs = exports.jsx;`,
+      "/node_modules/react/jsx-dev-runtime.js": `exports.jsxDEV = (t, p) => ({ t, p });`,
+      "/node_modules/react/compiler-runtime.js": `exports.c = n => new Array(n).fill(Symbol.for("react.memo_cache_sentinel"));`,
+      "/node_modules/react/package.json": `{"name":"react","main":"./index.js"}`,
+    },
+    reactCompiler: true,
+    target: "browser",
+    backend: "cli",
+    run: { stdout: ["1,after", "1,2", "1", "1,after", "first,0"].join("\n") },
+    onAfterBundle(api) {
+      expect(api.readFile("/out.js").match(/\$\[0\] !== props\.items\b/g)).toHaveLength(5);
+    },
+  });
+
   // The scope around each loop has the variable as an output and as a dependency. Upstream gives the variable to a scope
   // in the loop alone, and prunes the one around it.
   itBundled("react-compiler/LoopThatAssignsWhatItReads", {
@@ -5025,6 +5113,76 @@ test.concurrent("react-compiler leaves a string that grows long to the engine", 
   expect(out).not.toContain("useNever");
   expect(await run("main.js")).toEqual({
     stdout: "131072 131072 abab-abab 30000\nkeykeykeykeykeykey [ 1 ] 5000\n",
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
+test.concurrent("react-compiler folds numbers as JavaScript computes them", async () => {
+  using dir = tempDir("react-compiler-numbers", {
+    "app.jsx": `
+      export function Bits({ n }) {
+        const big = 1e300, two63 = 2 ** 63, odd = -(2 ** 64 + 4096);
+        return <div v={[big | 0, big >>> 0, big ^ 1, 7 & big, 1 << big, two63 | 0, odd | 0, odd >>> 0, -1 >>> 0, 1 << 33]} n={n} />;
+      }
+      export function Power({ n }) {
+        const inf = 1 / 0;
+        return <div v={[1 ** inf, (-1) ** inf, 1 ** -inf, 1 ** (0 / 0), (0 / 0) ** 0, 2 ** 10, 1.05 ** 4]} n={n} />;
+      }
+      export function Text({ n }) {
+        const inf = 1 / 0;
+        return <div v={[inf == "infinity", inf == "inf", inf == "Infinity", 18446744073709552000 == "0x10000000000000000", 8 == " 0o10 ", 1 == "\\u00a01\\ufeff", 0 == "\\u2028", 1 == "\\uff11"]} n={n} />;
+      }
+      export function Join({ n }) {
+        let x, y;
+        if (n) {
+          x = -0;
+          y = 3;
+        } else {
+          x = 0;
+          y = 3;
+        }
+        return <div v={[1 / x, y]} n={n} />;
+      }
+    `,
+    "main.js": `
+      import { Bits, Power, Text, Join } from "./out.js";
+      console.log(Bits({ n: 1 }).v.join(" "));
+      console.log(Power({ n: 1 }).v.join(" "));
+      console.log(Text({ n: 1 }).v.join(" "));
+      console.log(Join({ n: 1 }).v.join(" "), Join({ n: 0 }).v.join(" "));
+    `,
+    "node_modules/react/package.json": `{"name":"react","main":"./index.js"}`,
+    "node_modules/react/compiler-runtime.js": `exports.c = n => new Array(n).fill(Symbol.for("react.memo_cache_sentinel"));`,
+    "node_modules/react/jsx-runtime.js": `exports.jsx = (type, props) => props;`,
+    "node_modules/react/jsx-dev-runtime.js": `exports.jsxDEV = (type, props) => props;`,
+  });
+  const run = async (...args: string[]) => {
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), ...args],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr, exitCode };
+  };
+
+  const build = await run(
+    "build",
+    "--react-compiler",
+    "--target=browser",
+    "--external=*",
+    "--outfile=out.js",
+    "app.jsx",
+  );
+  expect(build).toMatchObject({ stderr: "", exitCode: 0 });
+  const out = await Bun.file(join(String(dir), "out.js")).text();
+  expect(out.match(/ _c\(/g)).toHaveLength(4);
+  expect(await run("main.js")).toEqual({
+    stdout:
+      "0 0 1 0 1 0 -4096 4294963200 4294967295 2\nNaN NaN NaN NaN 1 1024 1.21550625\nfalse false true true true true true false\n-Infinity 3 Infinity 3\n",
     stderr: "",
     exitCode: 0,
   });

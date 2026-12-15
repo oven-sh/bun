@@ -569,7 +569,7 @@ impl Conversion {
                 })
             }
             Tag::Private if value.js_type() == jsc::JSType::DOMWrapper => {
-                let hooks = runtime_hooks().expect("RuntimeHooks not installed");
+                let hooks = runtime_hooks();
                 if let Some(body_blob) = (hooks.body_mixin_get_blob)(value, global)? {
                     return Ok(Some(body_blob));
                 } else if let Some(blob) = value.as_class_ref::<WebCore::Blob>() {

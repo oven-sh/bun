@@ -100,6 +100,16 @@ pub enum ForceNodeEnv {
     Production,
 }
 
+impl ForceNodeEnv {
+    pub fn value(self) -> Option<&'static [u8]> {
+        match self {
+            Self::Unspecified => None,
+            Self::Development => Some(b"development"),
+            Self::Production => Some(b"production"),
+        }
+    }
+}
+
 /// package.json `"type"` field.
 #[repr(u8)]
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]

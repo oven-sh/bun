@@ -97,7 +97,6 @@ impl Framework {
             out.options.env.behavior = bundler_options.env;
             out.options.env.prefix = bundler_options.env_prefix.clone().unwrap_or_default();
         }
-        out.options.env.disable_default_env_files = mode == Mode::Development;
         // The resolver crate carries a FORWARD_DECL subset of
         // `BundleOptions`, so re-project via the dedicated helper rather than
         // `Clone`.

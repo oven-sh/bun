@@ -122,7 +122,6 @@ new!(pub BUN_DEV_SERVER_TEST_RUNNER: string, "BUN_DEV_SERVER_TEST_RUNNER", {});
 // renaming (`src/js_printer/renamer.rs`). Presence-checked, value ignored.
 new!(pub BUN_DUMP_SYMBOLS: string, "BUN_DUMP_SYMBOLS", {});
 new!(pub BUN_ENABLE_CRASH_REPORTING: boolean, "BUN_ENABLE_CRASH_REPORTING", {});
-new!(pub BUN_ENV: string, "BUN_ENV", {});
 // Opt-in: when truthy, Bun watches its original parent pid and exits as soon
 // as that process dies (even if the parent was SIGKILLed and couldn't forward
 // a signal), and on its own clean exit recursively SIGKILLs every descendant
@@ -214,7 +213,6 @@ new!(pub NODE_COMPILE_CACHE: string, "NODE_COMPILE_CACHE", {});
 new!(pub NODE_COMPILE_CACHE_PORTABLE: string, "NODE_COMPILE_CACHE_PORTABLE", {});
 new!(pub NODE_DEBUG_NATIVE: string, "NODE_DEBUG_NATIVE", {});
 new!(pub NODE_DISABLE_COMPILE_CACHE: string, "NODE_DISABLE_COMPILE_CACHE", {});
-new!(pub NODE_ENV: string, "NODE_ENV", {});
 // Set by `bunx` for the `bun add` it spawns, to the directory that `bun add` installs into.
 // A command that inherits it but runs in any other directory ignores it.
 new!(pub BUN_INTERNAL_BUNX_INSTALL: string, "BUN_INTERNAL_BUNX_INSTALL", {});

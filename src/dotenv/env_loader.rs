@@ -1,6 +1,6 @@
 use core::cell::{Cell, OnceCell};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
-use std::sync::{Arc, OnceLock};
 
 use bun_alloc::AllocError;
 use bun_collections::{ArrayHashMapExt, GetOrPutResult, StringSet};
@@ -19,26 +19,6 @@ pub enum DotEnvFileSuffix {
     Development,
     Production,
     Test,
-}
-
-impl DotEnvFileSuffix {
-    fn node_env(self) -> &'static [u8] {
-        match self {
-            Self::Development => b"development",
-            Self::Production => b"production",
-            Self::Test => b"test",
-        }
-    }
-
-    /// The first file that has a variable wins.
-    fn files(self) -> &'static [DefaultEnvFile] {
-        use DefaultEnvFile::*;
-        match self {
-            Self::Development => &[DevelopmentLocal, Local, Development, Env],
-            Self::Production => &[ProductionLocal, Local, Production, Env],
-            Self::Test => &[TestLocal, Test, Env],
-        }
-    }
 }
 
 /// Declaration order is the order `print_loaded` lists the files in.
@@ -156,43 +136,10 @@ pub struct S3Credentials {
     pub scheme: HttpScheme,
 }
 
-/// What [`Loader::choose_default_files_again`] undoes and repeats.
-#[derive(Default)]
-struct DefaultFiles {
-    /// What nothing but the files set.
-    values: Map,
-    /// A `Worker` looks again, which after `process.chdir()` is somewhere else.
-    looks: Vec<Look>,
-}
-
-#[derive(Clone)]
-struct Look {
-    directory: &'static [u8],
-    suffix: DotEnvFileSuffix,
-    found: Vec<(DefaultEnvFile, Arc<Vec<u8>>)>,
-}
-
-impl DefaultFiles {
-    fn try_clone(&self) -> Result<Self, AllocError> {
-        Ok(Self {
-            values: self.values.clone_with_allocator()?,
-            looks: self.looks.clone(),
-        })
-    }
-}
-
 pub struct Loader {
     pub map: Map,
     // allocator dropped — global mimalloc (see PORTING.md §Allocators)
     pub(crate) default_files_loaded: EnumSet<DefaultEnvFile>,
-
-    default_files: DefaultFiles,
-
-    /// See [`Loader::set_node_env`].
-    node_env: Option<DotEnvFileSuffix>,
-
-    /// See [`Loader::keep_for_macros`].
-    kept_for_macros: Option<Box<Loader>>,
 
     /// only populated with files specified explicitly (e.g. --env-file arg)
     pub(crate) custom_files_loaded: StringSet,
@@ -265,76 +212,6 @@ impl Loader {
     /// production/test detection.
     pub fn get_node_env(&self) -> Option<&[u8]> {
         self.get(b"BUN_ENV").or_else(|| self.get(b"NODE_ENV"))
-    }
-
-    /// As if the process had this `NODE_ENV` and no `BUN_ENV`. What files have set so far stays.
-    pub fn set_node_env(&mut self, suffix: DotEnvFileSuffix) {
-        self.node_env = Some(suffix);
-        self.put_node_env();
-    }
-
-    fn put_node_env(&mut self) {
-        if let Some(suffix) = self.node_env {
-            self.map.put(b"NODE_ENV", suffix.node_env());
-            self.map.remove(b"BUN_ENV");
-        }
-    }
-
-    /// By [`Loader::set_node_env`], as opposed to by the process.
-    pub fn is_set_to_production(&self) -> bool {
-        self.node_env == Some(DotEnvFileSuffix::Production)
-    }
-
-    /// For the mode of [`Loader::set_node_env`]. The error has the directory that could not be read.
-    pub fn choose_default_files_again(&mut self) -> Result<(), (&'static [u8], crate::Error)> {
-        use bun_sys::E;
-        let Some(suffix) = self.node_env else {
-            return Ok(());
-        };
-        let files = core::mem::take(&mut self.default_files);
-        let mut deleted = Vec::new();
-        for key in files.values.map.keys() {
-            // The script can have assigned or deleted a proxy variable since.
-            match self.map.get(key) {
-                None => deleted.push(key),
-                value if value == files.values.get(key) => self.map.remove(key),
-                Some(_) => {}
-            }
-        }
-        self.put_node_env();
-
-        let value_buffer = &mut Vec::new();
-        for look in files.looks {
-            let directory = look.directory;
-            let dir = match (look.suffix != suffix).then(|| bun_sys::Dir::open(directory)) {
-                None => None,
-                Some(Ok(dir)) => Some(dir),
-                // Like a file: the script can have moved it, or dropped its privileges.
-                Some(Err(err)) => match err.get_errno() {
-                    E::ENOENT | E::ENOTDIR | E::EACCES | E::EPERM => None,
-                    _ => return Err((directory, err.into())),
-                },
-            };
-            self.default_files_loaded = EnumSet::empty();
-            for &env_file in suffix.files() {
-                if let Some((_, text)) = look.found.iter().find(|it| it.0 == env_file) {
-                    Parser::parse_bytes::<false, false, true>(text, &mut self.map, value_buffer);
-                    self.default_files_loaded.insert(env_file);
-                } else if let Some(dir) = &dir
-                    // To open a FIFO wakes its writer.
-                    && bun_sys::fstatat(dir.fd, &Path::from(env_file.name()))
-                        .is_ok_and(|stat| bun_sys::is_regular_file(stat.st_mode as _))
-                {
-                    (self.load_env_file::<false>(dir.fd, env_file, value_buffer))
-                        .map_err(|err| (directory, err))?;
-                }
-            }
-        }
-        for key in deleted {
-            self.map.remove(key);
-        }
-        self.put_node_env();
-        Ok(())
     }
 
     pub fn is_production(&self) -> bool {
@@ -644,16 +521,13 @@ impl Loader {
     // only reads `self.map.map.{keys,values}()` from this crate.
 
     pub fn init() -> Loader {
-        Self::init_with_map(Map::default())
+        Self::init_with_map(Map::init())
     }
 
     pub fn init_with_map(map: Map) -> Loader {
         Loader {
             map,
             default_files_loaded: EnumSet::empty(),
-            default_files: DefaultFiles::default(),
-            node_env: None,
-            kept_for_macros: None,
             custom_files_loaded: StringSet::new(),
             quiet: false,
             quiet_loaded_files: false,
@@ -668,9 +542,6 @@ impl Loader {
         Ok(Loader {
             map: self.map.clone_with_allocator()?,
             default_files_loaded: EnumSet::empty(),
-            default_files: self.default_files.try_clone()?,
-            node_env: self.node_env,
-            kept_for_macros: None,
             custom_files_loaded: self.custom_files_loaded.clone()?,
             quiet: false,
             quiet_loaded_files: false,
@@ -680,24 +551,12 @@ impl Loader {
         })
     }
 
-    /// One VM runs the macros of every `Bun.build`, so it must not start in the mode of the first.
-    pub fn keep_for_macros(&mut self) -> Result<(), AllocError> {
-        self.kept_for_macros = Some(Box::new(self.clone_loaded()?));
-        Ok(())
-    }
-
-    pub fn clone_for_macros(&self) -> Result<Loader, AllocError> {
-        (self.kept_for_macros.as_deref().unwrap_or(self)).clone_loaded()
-    }
-
-    /// The clone remembers which files `self` loaded, so it only reads the ones `self` skipped.
+    /// Clones the loader for a macro VM. The clone remembers which files `self` loaded, so it only
+    /// reads the ones `self` skipped.
     pub fn clone_loaded(&self) -> Result<Loader, AllocError> {
         Ok(Loader {
             map: self.map.clone_with_allocator()?,
             default_files_loaded: self.default_files_loaded,
-            default_files: self.default_files.try_clone()?,
-            node_env: self.node_env,
-            kept_for_macros: None,
             custom_files_loaded: self.custom_files_loaded.clone()?,
             quiet: self.quiet,
             quiet_loaded_files: self.quiet_loaded_files,
@@ -734,7 +593,6 @@ impl Loader {
                 }
             }
         }
-        self.put_node_env();
         self.did_load_process = true;
     }
 
@@ -772,7 +630,6 @@ impl Loader {
                 self.load_default_files(suffix, dir, &mut value_buffer)?;
             }
         }
-        self.put_node_env();
 
         if !self.quiet && !self.quiet_loaded_files && self.loaded_count() > loaded_before {
             self.print_loaded(start);
@@ -850,32 +707,67 @@ impl Loader {
         Ok(())
     }
 
+    // .env.local goes first
+    // Load .env.development if development
+    // Load .env.production if !development
+    // .env goes last
     fn load_default_files<D: DirEntryProbe + ?Sized>(
         &mut self,
         suffix: DotEnvFileSuffix,
         dir: &D,
         value_buffer: &mut Vec<u8>,
     ) -> crate::Result<()> {
-        let (directory, mut found) = (bun_core::top_level_dir(), Vec::new());
-        let known = self.map.map.count();
-        for &env_file in suffix.files() {
-            if dir.has_comptime_query(env_file.name()) {
-                if !self.default_files_loaded.contains(env_file) {
-                    let text =
-                        self.load_env_file::<false>(bun_sys::Fd::cwd(), env_file, value_buffer)?;
-                    found.push((env_file, Arc::new(text)));
-                }
-                analytics::Features::dotenv_inc();
+        let dir_handle = bun_sys::Fd::cwd();
+
+        match suffix {
+            DotEnvFileSuffix::Development => self.try_load_default(
+                dir,
+                dir_handle,
+                DefaultEnvFile::DevelopmentLocal,
+                value_buffer,
+            )?,
+            DotEnvFileSuffix::Production => self.try_load_default(
+                dir,
+                dir_handle,
+                DefaultEnvFile::ProductionLocal,
+                value_buffer,
+            )?,
+            DotEnvFileSuffix::Test => {
+                self.try_load_default(dir, dir_handle, DefaultEnvFile::TestLocal, value_buffer)?
             }
         }
-        for (key, entry) in self.map.map.iter().skip(known) {
-            self.default_files.values.put(key, &entry.value);
+
+        if suffix != DotEnvFileSuffix::Test {
+            self.try_load_default(dir, dir_handle, DefaultEnvFile::Local, value_buffer)?;
         }
-        self.default_files.looks.push(Look {
-            directory,
-            suffix,
-            found,
-        });
+
+        match suffix {
+            DotEnvFileSuffix::Development => {
+                self.try_load_default(dir, dir_handle, DefaultEnvFile::Development, value_buffer)?
+            }
+            DotEnvFileSuffix::Production => {
+                self.try_load_default(dir, dir_handle, DefaultEnvFile::Production, value_buffer)?
+            }
+            DotEnvFileSuffix::Test => {
+                self.try_load_default(dir, dir_handle, DefaultEnvFile::Test, value_buffer)?
+            }
+        }
+
+        self.try_load_default(dir, dir_handle, DefaultEnvFile::Env, value_buffer)
+    }
+
+    #[inline]
+    fn try_load_default<D: DirEntryProbe + ?Sized>(
+        &mut self,
+        dir: &D,
+        dir_handle: bun_sys::Fd,
+        env_file: DefaultEnvFile,
+        value_buffer: &mut Vec<u8>,
+    ) -> crate::Result<()> {
+        if dir.has_comptime_query(env_file.name()) {
+            self.load_env_file::<false>(dir_handle, env_file, value_buffer)?;
+            analytics::Features::dotenv_inc();
+        }
         Ok(())
     }
 
@@ -913,13 +805,15 @@ impl Loader {
         Output::flush();
     }
 
-    /// Returns what it parsed.
     pub(crate) fn load_env_file<const OVERRIDE: bool>(
         &mut self,
         dir: bun_sys::Fd,
         env_file: DefaultEnvFile,
         value_buffer: &mut Vec<u8>,
-    ) -> crate::Result<Vec<u8>> {
+    ) -> crate::Result<()> {
+        if self.default_files_loaded.contains(env_file) {
+            return Ok(());
+        }
         let base = env_file.name();
 
         // `bun_sys` is errno-based; the match arms below group the recoverable
@@ -933,7 +827,7 @@ impl Loader {
                     E::EISDIR | E::ENOENT | E::ENXIO | E::EOPNOTSUPP => {
                         // prevent retrying
                         self.default_files_loaded.insert(env_file);
-                        return Ok(Vec::new());
+                        return Ok(());
                     }
                     E::EBUSY | E::EACCES => {
                         if !self.quiet {
@@ -945,15 +839,15 @@ impl Loader {
                         }
                         // prevent retrying
                         self.default_files_loaded.insert(env_file);
-                        return Ok(Vec::new());
+                        return Ok(());
                     }
                     _ => return Err(err.into()),
                 }
             }
         };
 
-        let text = match read_env_file_contents(&file, EnvFileSource::Default)? {
-            ReadEnvFile::Empty => Vec::new(),
+        match read_env_file_contents(&file, EnvFileSource::Default)? {
+            ReadEnvFile::Empty => {}
             ReadEnvFile::ReadErr(err) => {
                 if !self.quiet {
                     bun_core::pretty_errorln!(
@@ -962,16 +856,14 @@ impl Loader {
                         bun_core::coreutils_error_map::Described(err.name()),
                     );
                 }
-                Vec::new()
             }
             ReadEnvFile::Bytes(buf) => {
                 Parser::parse_bytes::<OVERRIDE, false, true>(&buf, &mut self.map, value_buffer);
-                buf
             }
-        };
+        }
 
         self.default_files_loaded.insert(env_file);
-        Ok(text)
+        Ok(())
     }
 
     pub(crate) fn load_env_file_dynamic<const OVERRIDE: bool>(
@@ -1443,7 +1335,6 @@ pub type HashTable = bun_collections::StringArrayHashMap<HashTableValue>;
 #[cfg(windows)]
 pub type HashTable = bun_collections::CaseInsensitiveAsciiStringArrayHashMap<HashTableValue>;
 
-#[derive(Default)]
 pub struct Map {
     pub map: HashTable,
 }
@@ -1493,6 +1384,13 @@ impl Map {
         // Terminator: four trailing NUL u16s (already zero-initialized above).
         result.truncate(i + 4);
         result
+    }
+
+    #[inline]
+    pub(crate) fn init() -> Map {
+        Map {
+            map: HashTable::default(),
+        }
     }
 
     #[inline]

@@ -1,5 +1,4 @@
 // The host prints an answer that is no Response, and runs every getter of native code above it. The port stands in what is printed: a run that ends with a code of its own is held by the first line of that.
-// Flags: --development
 // Exit code: 3
 const server = Bun.serve({
   hostname: "127.0.0.1",

@@ -120,6 +120,9 @@ function itBundledDevAndProd(
     ...rest,
     todo: rest.todo || devTodo,
     development: true,
+    env: {
+      NODE_ENV: "development",
+    },
     run: devStdout
       ? {
           ...(rest.run === true ? {} : rest.run),
@@ -290,6 +293,9 @@ describe("bundler", () => {
     external: ["react", "react/*"],
     minifyIdentifiers: true,
     development: true,
+    env: {
+      NODE_ENV: "development",
+    },
     onAfterBundle(api) {
       expectMinifiedRuntimeImportsNotShadowed(api.readFile("out.js"), ["jsxDEV", "Fragment"]);
     },

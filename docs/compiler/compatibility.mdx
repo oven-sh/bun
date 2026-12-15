@@ -224,7 +224,7 @@ The executable doesn't read `.env` or `bunfig.toml` from the folder it runs in. 
 bun compile ./server.ts --compile-autoload-dotenv --compile-autoload-bunfig
 ```
 
-A production build reads `.env.production` unless you set `NODE_ENV` when you run it.
+To read `.env.production`, also set `NODE_ENV=production` when you run it.
 
 ## Built-in objects are read-only
 
@@ -412,6 +412,7 @@ These differences are rare, and most of them come without a warning.
 | `--inspect` in `BUN_OPTIONS`, `BUN_INSPECT`                     | Build with `--compile-inspector`                                                           |
 | `--preload` or `--import` in `BUN_OPTIONS`                      | Import the file from your entry point, or build with `--compile-inspector`                 |
 | `preload` in `bunfig.toml`                                      | Import that file, or build with both `--compile-autoload-bunfig` and `--compile-inspector` |
+| The same, with `--no-compile-function-source` or `--obfuscate`  | The executable won't start. Leave out `--compile-autoload-bunfig`                          |
 | `--unhandled-rejections` or `--sql-preconnect` in `BUN_OPTIONS` | Pass the flag at build time with `--compile-exec-argv`                                     |
 | `ShadowRealm`                                                   | Use a `node:vm` context                                                                    |
 | `cc()` from `bun:ffi`, on Linux 6.7 and later                   | Compile the C file first, then `dlopen()` it                                               |

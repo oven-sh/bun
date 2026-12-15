@@ -814,9 +814,6 @@ pub(crate) fn defines_from_transform_options(
             &framework.prefix,
             bump,
         );
-        for key in input_keys {
-            environment_defines.swap_remove(key);
-        }
     }
 
     if behavior != api::DotEnvBehavior::LoadAllWithoutInlining {
@@ -852,6 +849,10 @@ pub(crate) fn defines_from_transform_options(
 
         user_defines.get_or_put_value(b"process.env.NODE_ENV", quoted_node_env.clone());
         user_defines.get_or_put_value(b"process.env.BUN_ENV", quoted_node_env);
+        if framework_env.is_some_and(|env| env.node_env != ForceNodeEnv::Unspecified) {
+            environment_defines.swap_remove(b"process.env.NODE_ENV");
+            environment_defines.swap_remove(b"process.env.BUN_ENV");
+        }
 
         // Automatically set `process.browser` to `true` for browsers and false for node+js
         // This enables some extra dead code elimination
@@ -1401,7 +1402,7 @@ impl<'a> BundleOptions<'a> {
         self.rewrite_jest_for_tests
     }
 
-    pub fn set_production(&mut self, value: bool) {
+    pub(crate) fn set_production(&mut self, value: bool) {
         if self.force_node_env == ForceNodeEnv::Unspecified {
             self.production = value;
             self.jsx.development = !value;
@@ -1592,6 +1593,10 @@ impl<'a> BundleOptions<'a> {
         // into the loader). `Cow` keeps the literals zero-alloc — matters because
         // every VM with no `NODE_ENV` in its env hits the `"development"` arm.
         let node_env: Option<Cow<[u8]>> = 'node_env: {
+            if let Some(value) = self.env.node_env.value() {
+                break 'node_env Some(Cow::Borrowed(value));
+            }
+
             if let Some(e) = loader_.as_deref() {
                 if let Some(env_) = e.get_node_env() {
                     break 'node_env Some(Cow::Owned(env_.to_vec()));

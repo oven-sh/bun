@@ -516,9 +516,6 @@ impl JSBundleCompletionTask {
         if !compile_options.autoload_package_json {
             flags |= StandaloneFlags::DISABLE_AUTOLOAD_PACKAGE_JSON;
         }
-        if env.is_set_to_production() {
-            flags |= StandaloneFlags::BUILT_FOR_PRODUCTION;
-        }
 
         let trim_plan = match compile_ahead_of_time::plan_bundle_trimming(
             compile_options,
@@ -867,6 +864,7 @@ impl JSBundleCompletionTask {
     ) -> bun_bundler::Result<&'a JSBundlerConfig> {
         transpiler.options.env.behavior = config.env_behavior;
         transpiler.options.env.prefix = Box::from(config.env_prefix.list.as_slice());
+        transpiler.options.env.node_env = config.node_env;
         // `BundleOptions.bundler_feature_flags: Option<Box<StringSet>>` owns
         // its set, so clone rather than alias `config.features`.
         transpiler.options.bundler_feature_flags = Some(Box::new(config.features.clone()?));
@@ -1073,8 +1071,6 @@ impl JSBundleCompletionTask {
         }
 
         transpiler.configure_from_tsconfig();
-        transpiler.options.env.node_env = config.node_env;
-        transpiler.env_mut().keep_for_macros()?;
         transpiler.configure_defines()?;
 
         // After configure_defines(): downloading the target reads proxy/TLS settings from the loaded env.

@@ -14,6 +14,7 @@ use super::content_mapper_process::{KillSwitch, Programs};
 use bun_bundler::options::{TypeChecked, loaders_from_transform_options};
 use bun_clap as clap;
 use bun_core::{Global, Output, ZStr, env_var};
+use bun_options_types::bundle_enums::ForceNodeEnv;
 use bun_options_types::context::ContextData;
 use bun_options_types::schema::api::TransformOptions;
 use bun_paths::Path;
@@ -67,14 +68,7 @@ struct Options {
     code_generation_flag: Option<&'static [u8]>,
     defines: Vec<&'static [u8]>,
     trim: bool,
-    mode: Mode,
-}
-
-#[derive(Default, PartialEq)]
-enum Mode {
-    #[default]
-    Production,
-    Development,
+    node_env: ForceNodeEnv,
 }
 
 fn usage_error(args: core::fmt::Arguments<'_>) -> ! {
@@ -205,9 +199,9 @@ fn parse(args: &[&ZStr]) -> Options {
         code_generation_flag: parsed.option(b"--disallow-code-generation-from-strings"),
         defines: parsed.options(b"--define").to_vec(),
         trim: parsed.flag(b"--trim"),
-        mode: match parsed.flag(b"--development") {
-            true => Mode::Development,
-            false => Mode::Production,
+        node_env: match parsed.flag(b"--development") {
+            true => ForceNodeEnv::Development,
+            false => ForceNodeEnv::Production,
         },
         ..Default::default()
     };

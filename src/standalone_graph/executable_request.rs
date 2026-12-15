@@ -97,15 +97,9 @@ impl<'a> ExecutableAdditions<'a, '_> {
 impl InjectionAdditions<'_> {
     /// `payload` is what the executable gets, with the image as the compiler made it.
     pub(crate) fn name_executable(&mut self, payload: &PayloadParts<'_>) {
-        self.build_id = self.has_code.then(|| {
-            let removed = (self.trim).map_or(bun_trim::FeatureSet::EMPTY, |plan| plan.removed());
-            let removed: Vec<u8> = (removed.iter())
-                .flat_map(|feature| feature.index().to_le_bytes())
-                .collect();
-            let mut parts = payload.slices();
-            parts.push(&removed);
-            bun_exe_format::build_id::compute_of_parts(&parts)
-        });
+        self.build_id = self
+            .has_code
+            .then(|| bun_exe_format::build_id::compute_of_parts(&payload.slices()));
     }
 
     /// A line of the stage log, which a build without compiled code does not have.

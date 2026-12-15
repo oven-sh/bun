@@ -3583,8 +3583,8 @@ declare module "bun" {
 
     /**
      * Build for development (`true`) or for production (`false`), whatever `NODE_ENV` is. This chooses
-     * the value of `process.env.NODE_ENV`, the JSX runtime, the `.env` files and the `"development"`
-     * export condition. It doesn't change `minify`.
+     * the value of `process.env.NODE_ENV` and the JSX runtime. It doesn't change `minify`, or the other
+     * variables that `env` inlines.
      *
      * Equivalent CLI flag: `--development`
      *

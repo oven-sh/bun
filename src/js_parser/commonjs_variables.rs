@@ -7,15 +7,15 @@ use bun_core::strings;
 use crate::p::P;
 
 impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
-    pub(crate) fn declare_exports_and_module(&mut self) -> Result<(), crate::Error> {
+    pub(crate) fn declare_exports_and_module(&mut self) {
         // You can still use "require" in ESM, just not "module" or "exports". Unlike
         // esbuild, only syntax counts: Bun runs CommonJS in a "type": "module" package.
         let kind = match self.why_es_module() {
             Some(_) => Kind::Unbound,
             None => Kind::Hoisted,
         };
-        self.exports_ref = self.declare_common_js_symbol(kind, b"exports")?;
-        self.module_ref = self.declare_common_js_symbol(kind, b"module")?;
+        self.exports_ref = self.declare_common_js_symbol(kind, b"exports");
+        self.module_ref = self.declare_common_js_symbol(kind, b"module");
         self.may_be_commonjs_with_imports = self.options.bundle
             && self.has_es_module_syntax
             && kind == Kind::Hoisted
@@ -28,7 +28,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         {
             self.deoptimize_common_js_named_exports();
         }
-        Ok(())
     }
 
     /// Whether the file has a top-level "var" for this parameter of its CommonJS wrapper.

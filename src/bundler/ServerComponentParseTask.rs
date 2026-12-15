@@ -171,14 +171,14 @@ impl Default for ServerComponentParseTask<'_> {
 
 fn generate_client_entry_wrapper(data: &ClientEntryWrapper, b: &mut AstBuilder) -> Result<(), OOM> {
     let path = bun_ast::StoreStr::new(b.bump.alloc_slice_copy(&data.path));
-    let record = b.add_import_record(path.slice(), ImportKind::Stmt)?;
+    let record = b.add_import_record(path.slice(), ImportKind::Stmt);
     let namespace_ref = b.new_symbol(symbol::Kind::Other, b"main")?;
     b.append_stmt(S::Import {
         namespace_ref,
         import_record_index: record,
         is_single_line: true,
         ..Default::default()
-    })?;
+    });
     b.import_records[record as usize]
         .flags
         .insert(ImportRecordFlags::WAS_ORIGINALLY_BARE_IMPORT);
@@ -315,7 +315,7 @@ fn generate_client_reference_proxy(
                     loc: Loc::EMPTY,
                     ref_,
                 },
-            })?;
+            });
         } else {
             // export const Component = registerClientReference(...);
             let export_ref = b.new_symbol(symbol::Kind::Other, key)?;
@@ -331,7 +331,7 @@ fn generate_client_reference_proxy(
                 is_export: true,
                 kind: S::Kind::KConst,
                 ..Default::default()
-            })?;
+            });
         }
     }
 

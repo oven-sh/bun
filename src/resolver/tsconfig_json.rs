@@ -49,12 +49,12 @@ impl JsonCache {
             &bun_ast::Log,
             &bun_alloc::Arena,
         ) -> Result<bun_ast::Expr, bun_parsers::Error>,
-    ) -> Result<Option<bun_ast::Expr>, crate::Error> {
+    ) -> Option<bun_ast::Expr> {
         let temp_log = bun_ast::Log::init();
         let bump = self.bump.get_or_insert_with(bun_alloc::Arena::new);
         let result = func(source, &temp_log, bump).ok();
         temp_log.append_to(log);
-        Ok(result)
+        result
     }
 
     #[inline]
@@ -66,11 +66,11 @@ impl JsonCache {
             &bun_ast::Source,
             &bun_ast::Log,
         ) -> Result<json_parser::ParsedJson, bun_parsers::Error>,
-    ) -> Result<Option<json_parser::ParsedJson>, crate::Error> {
+    ) -> Option<json_parser::ParsedJson> {
         let temp_log = bun_ast::Log::init();
         let result = func(source, &temp_log).ok();
         temp_log.append_to(log);
-        Ok(result)
+        result
     }
 
     /// Parses tsconfig.json/jsconfig.json source as JSONC into the immutable row AST.
@@ -79,7 +79,7 @@ impl JsonCache {
         &mut self,
         log: &bun_ast::Log,
         source: &bun_ast::Source,
-    ) -> Result<Option<json_parser::ParsedJson>, crate::Error> {
+    ) -> Option<json_parser::ParsedJson> {
         self.parse_rows(log, source, json_parser::ParsedJson::parse_jsonc)
     }
 
@@ -89,7 +89,7 @@ impl JsonCache {
         &mut self,
         log: &bun_ast::Log,
         source: &bun_ast::Source,
-    ) -> Result<Option<json_parser::ParsedJson>, crate::Error> {
+    ) -> Option<json_parser::ParsedJson> {
         self.parse_rows(log, source, json_parser::ParsedJson::parse_package_json)
     }
 
@@ -101,7 +101,7 @@ impl JsonCache {
         log: &bun_ast::Log,
         source: &bun_ast::Source,
         mode: JsonMode,
-    ) -> Result<Option<bun_ast::Expr>, crate::Error> {
+    ) -> Option<bun_ast::Expr> {
         // tsconfig.* and jsconfig.* files are JSON files, but they are not valid JSON files.
         // They are JSON files with comments and trailing commas.
         // Sometimes tooling expects this to work.
@@ -271,10 +271,7 @@ impl TSConfigJSON {
         // emulation of what the TypeScript compiler does (e.g. string escape
         // behavior may also be different).
 
-        let parsed = loader
-            .json_cache
-            .parse_tsconfig(&loader.log, source)
-            .ok()??;
+        let parsed = loader.json_cache.parse_tsconfig(&loader.log, source)?;
 
         bun_analytics::features::tsconfig.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
 
@@ -483,7 +480,7 @@ impl TSConfigJSON {
                 values.push(value);
             }
             if !values.is_empty() {
-                bun_core::handle_oom(self.paths.put(Box::from(key), values));
+                self.paths.put(Box::from(key), values);
             }
         }
     }

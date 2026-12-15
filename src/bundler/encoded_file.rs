@@ -109,7 +109,7 @@ pub(crate) fn get_ast(
         value,
         source,
         helper_call,
-    )?;
+    );
     let mut ast = BundledAst::init(ast.ok_or(crate::Error::ParserError)?);
     ast.url_for_css = url_for_css;
     if loader == Loader::Copy && options.compile_mode.is_standalone_html() {

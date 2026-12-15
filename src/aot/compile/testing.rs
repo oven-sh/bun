@@ -202,7 +202,7 @@ pub fn lower_and_link_program<R>(
 ) -> R {
     with_build(BUNDLED_LIBS, files, settings, &WithoutServices, |build| {
         let output = build.with_loaded_projects(|build, loaded| {
-            let bound = build.bind_modules(&loaded)?;
+            let bound = build.bind_modules(&loaded);
             build.stop_if_errors(Stage::BindModules)?;
             let units = build.check_and_lower(&loaded, &bound);
             build.link(loaded, bound, units)
@@ -469,7 +469,7 @@ pub(super) fn with_bound_build<R>(
     then: impl for<'b, 's> FnOnce(&mut Build<'_>, &LoadedBuild<'b, 's>, &BoundBuild) -> R,
 ) -> Result<R, Stage> {
     build.with_loaded_projects(|build, loaded| {
-        let bound = build.bind_modules(&loaded)?;
+        let bound = build.bind_modules(&loaded);
         build.stop_if_errors(Stage::BindModules)?;
         Ok(then(build, &loaded, &bound))
     })

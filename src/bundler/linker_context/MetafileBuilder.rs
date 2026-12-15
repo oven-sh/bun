@@ -259,7 +259,7 @@ fn accurate_final_byte_count<'c>(
     let mut j = StringJoiner::default();
     j.push_cloned(code);
     let mut output = ChunkOutput {
-        intermediate_output: c.break_output_into_pieces(j, chunks.len() as u32)?,
+        intermediate_output: c.break_output_into_pieces(j, chunks.len() as u32),
         ..Default::default()
     };
     if let IntermediateOutput::Pieces(pieces) = &output.intermediate_output {
@@ -294,13 +294,13 @@ fn output_for_chunk<'c>(
     let mut assets = Vec::new();
     let mut bytes_in_output = ArrayHashMap::<u32, usize>::new();
     for &source_index in chunk.files_with_parts_in_chunk.keys() {
-        bytes_in_output.put(source_index, 0)?;
+        bytes_in_output.put(source_index, 0);
     }
     for result in compile_results {
         let bytes = accurate_final_byte_count(c, chunk, chunks, result.code(), &mut assets)?;
         if !matches!(chunk.content, ChunkContent::Html) {
             let before = bytes_in_output.get(&result.source_index()).copied();
-            bytes_in_output.put(result.source_index(), before.unwrap_or(0) + bytes)?;
+            bytes_in_output.put(result.source_index(), before.unwrap_or(0) + bytes);
         }
     }
 
@@ -405,20 +405,20 @@ pub(crate) fn generate(c: &LinkerContext, chunks: &[Chunk]) -> crate::Result<Box
     let mut entry_of_chunk: StringHashMap<u32> = StringHashMap::default();
     for chunk in chunks.iter() {
         if chunk.entry_point.is_entry_point() && !chunk.unique_key.is_empty() {
-            entry_of_chunk.put(chunk.unique_key, chunk.entry_point.source_index())?;
+            entry_of_chunk.put(chunk.unique_key, chunk.entry_point.source_index());
         }
     }
 
     let mut output_of_unique_key: StringHashMap<&[u8]> = StringHashMap::default();
     for chunk in chunks {
-        output_of_unique_key.put(chunk.unique_key, &chunk.final_rel_path)?;
+        output_of_unique_key.put(chunk.unique_key, &chunk.final_rel_path);
     }
     let asset_keys = parse_graph
         .input_files
         .items_unique_key_for_additional_file();
     for (source_index, unique_key) in asset_keys.iter().enumerate() {
         if let Some(asset) = asset_of(c, source_index as u32) {
-            output_of_unique_key.put(unique_key, &asset.dest_path)?;
+            output_of_unique_key.put(unique_key, &asset.dest_path);
         }
     }
 
@@ -429,7 +429,7 @@ pub(crate) fn generate(c: &LinkerContext, chunks: &[Chunk]) -> crate::Result<Box
             && c.css_source_index(i).is_none()
             && let Some(path) = input_path(c, i)
         {
-            sources_of_path.get_or_put(path)?.value_ptr.push(i);
+            sources_of_path.get_or_put(path).value_ptr.push(i);
         }
     }
 
@@ -602,7 +602,7 @@ pub(crate) fn generate(c: &LinkerContext, chunks: &[Chunk]) -> crate::Result<Box
 
     j.push_static(b"\n  }\n}\n");
 
-    Ok(j.done()?)
+    Ok(j.done())
 }
 
 /// The attributes of an import. Without any, the type of an imported data file.

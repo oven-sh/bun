@@ -54,7 +54,7 @@ pub(crate) fn convert_stmts_for_chunk(
     bump: &Bump,
     wrap: WrapKind,
     ast: &JSAst<'_>,
-) -> Result<(), crate::Error> {
+) {
     let should_extract_esm_stmts_for_wrap = wrap != WrapKind::None;
     let should_strip_exports = c.options.mode != LinkerOptionsMode::Passthrough
         || c.graph.files.items_entry_point_kind()[source_index as usize] != EntryPoint::Kind::None;
@@ -103,7 +103,7 @@ pub(crate) fn convert_stmts_for_chunk(
                         s.import_record_index,
                         bump,
                         ast,
-                    )? {
+                    ) {
                         continue 'stmt_loop;
                     }
 
@@ -123,7 +123,7 @@ pub(crate) fn convert_stmts_for_chunk(
                             s.import_record_index,
                             bump,
                             ast,
-                        )? {
+                        ) {
                             continue 'stmt_loop;
                         }
 
@@ -216,7 +216,7 @@ pub(crate) fn convert_stmts_for_chunk(
                             if should_extract_esm_stmts_for_wrap {
                                 stmts.append(StmtListWhich::OutsideWrapperPrefix, stmt);
                             } else {
-                                stmts.inside_wrapper_prefix.append_non_dependency(stmt)?;
+                                stmts.inside_wrapper_prefix.append_non_dependency(stmt);
                             }
                             if !has_namespace_object {
                                 continue 'stmt_loop;
@@ -271,7 +271,7 @@ pub(crate) fn convert_stmts_for_chunk(
                                         ..Default::default()
                                     },
                                     stmt.loc,
-                                ))?;
+                                ));
                             continue 'stmt_loop;
                         }
 
@@ -297,7 +297,7 @@ pub(crate) fn convert_stmts_for_chunk(
                                     init_call,
                                     flag.is_async_or_has_async_dependency,
                                     c.promise_all_runtime_ref,
-                                )?;
+                                );
                             }
                         }
 
@@ -391,7 +391,7 @@ pub(crate) fn convert_stmts_for_chunk(
                                         ..Default::default()
                                     },
                                     stmt.loc,
-                                ))?;
+                                ));
                         }
 
                         // Remove the export star statement
@@ -408,7 +408,7 @@ pub(crate) fn convert_stmts_for_chunk(
                         s.import_record_index,
                         bump,
                         ast,
-                    )? {
+                    ) {
                         continue 'stmt_loop;
                     }
 
@@ -626,8 +626,6 @@ pub(crate) fn convert_stmts_for_chunk(
 
         stmts.append(StmtListWhich::InsideWrapperSuffix, stmt);
     }
-
-    Ok(())
 }
 
 /// `module.exports = value;`

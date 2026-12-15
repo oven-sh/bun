@@ -7,7 +7,7 @@ use crate::resolve_keeping_sep;
 use crate::tsconfig_json::{JsonCache, TSConfigJSON};
 use bstr::BStr;
 use bun_ast::{E, ExprData, Loc, Log, Source};
-use bun_core::{StackCheck, handle_oom, strings};
+use bun_core::{StackCheck, strings};
 use bun_errno::SystemErrno;
 use bun_options_types::tsconfig::TSJSX;
 use bun_parsers::json_parser::ParsedJson;
@@ -291,7 +291,7 @@ fn is_file(path: &Path) -> bool {
 fn with_esm(resolve: &dyn Fn(&mut ESModule<'_>) -> Resolution) -> Resolution {
     let mut conditions = ConditionsMap::default();
     for condition in [&b"default"[..], b"node", b"require", b"types"] {
-        handle_oom(conditions.put(condition, ()));
+        conditions.put(condition, ());
     }
     resolve(&mut ESModule {
         debug_logs: None,

@@ -895,7 +895,7 @@ pub(crate) fn scan_imports_and_exports(
                     export_symbol_ref,
                     1,
                     Index::RUNTIME,
-                )?;
+                );
             }
 
             {
@@ -1038,7 +1038,7 @@ pub(crate) fn scan_imports_and_exports(
                         can_be_removed_if_unused: false,
                         ..Default::default()
                     },
-                )?;
+                );
 
                 // Pull in the "__toCommonJS" symbol if we need it due to being an entry point
                 if force_include_exports && output_format != Format::InternalBakeDev {
@@ -1047,7 +1047,7 @@ pub(crate) fn scan_imports_and_exports(
                         Index::part(entry_point_part_index),
                         b"__toCommonJS",
                         1,
-                    )?;
+                    );
                 }
 
                 this.entry_point_part_indices[id] = entry_point_part_index;
@@ -1235,7 +1235,7 @@ pub(crate) fn scan_imports_and_exports(
                                 wrapper_ref,
                                 1,
                                 Index::source(other_source_index),
-                            )?;
+                            );
                         }
 
                         // This is an ES6 import of a CommonJS module, so it needs the
@@ -1273,7 +1273,7 @@ pub(crate) fn scan_imports_and_exports(
                                 exports_refs[other_id],
                                 1,
                                 Index::source(other_source_index),
-                            )?;
+                            );
 
                             // If this is a "require()" call, then we should add the
                             // "__esModule" marker to behave as if the module was converted
@@ -1318,7 +1318,7 @@ pub(crate) fn scan_imports_and_exports(
                             exports_refs[other_id],
                             1,
                             Index::source(other_source_index),
-                        )?;
+                        );
                     }
                 }
 
@@ -1346,7 +1346,7 @@ pub(crate) fn scan_imports_and_exports(
                                     exports_refs[other_id],
                                     1,
                                     Index::source(rec_source_index.get()),
-                                )?;
+                                );
                             }
                         } else if output_format.keep_es6_import_export_syntax() {
                             ast.import_records[id].as_mut_slice()[import_record_index as usize]
@@ -1359,7 +1359,7 @@ pub(crate) fn scan_imports_and_exports(
                             module_refs[id],
                             1,
                             Index::source(source_index),
-                        )?;
+                        );
                         continue;
                     }
 
@@ -1396,7 +1396,7 @@ pub(crate) fn scan_imports_and_exports(
                                 exports_refs[other_id],
                                 1,
                                 Index::source(other_source_index),
-                            )?;
+                            );
                         }
                     }
 
@@ -1408,7 +1408,7 @@ pub(crate) fn scan_imports_and_exports(
                             exports_refs[id],
                             1,
                             Index::source(source_index),
-                        )?;
+                        );
                         uses.ast_flags[id].insert(AstFlags::USES_EXPORTS_REF);
                         let record_flags = &mut ast.import_records[id].as_mut_slice()
                             [import_record_index as usize]
@@ -1432,7 +1432,7 @@ pub(crate) fn scan_imports_and_exports(
                         Index::part(part_index as u32),
                         b"__toESM",
                         to_esm_uses,
-                    )?;
+                    );
 
                     // If there's a CommonJS require of an ES6 module, then we're going to need the
                     // "__toCommonJS" symbol from the runtime to wrap the exports object
@@ -1441,7 +1441,7 @@ pub(crate) fn scan_imports_and_exports(
                         Index::part(part_index as u32),
                         b"__toCommonJS",
                         to_common_js_uses,
-                    )?;
+                    );
 
                     // If there are unbundled calls to "require()" and we're not generating
                     // code for node, then substitute a "__require" wrapper for "require".
@@ -1450,28 +1450,28 @@ pub(crate) fn scan_imports_and_exports(
                         Index::part(part_index as u32),
                         b"__require",
                         runtime_require_uses,
-                    )?;
+                    );
 
                     uses.generate_runtime_symbol_import_and_use(
                         source_index,
                         Index::part(part_index as u32),
                         b"__reExport",
                         re_export_uses,
-                    )?;
+                    );
 
                     uses.generate_runtime_symbol_import_and_use(
                         source_index,
                         Index::part(part_index as u32),
                         b"__preload",
                         preload_uses,
-                    )?;
+                    );
 
                     uses.generate_runtime_symbol_import_and_use(
                         source_index,
                         Index::part(part_index as u32),
                         b"__promiseAll",
                         promise_all_uses,
-                    )?;
+                    );
                 }
             }
         }
@@ -1770,7 +1770,7 @@ impl ExportStarContext {
                     }
                 }
 
-                let gop = resolved_exports.get_or_put(alias_slice).expect("oom");
+                let gop = resolved_exports.get_or_put(alias_slice);
                 if !gop.found_existing {
                     // Initialize the re-export
                     *gop.value_ptr = ExportData {
@@ -1785,19 +1785,17 @@ impl ExportStarContext {
 
                     // Make sure the symbol is marked as imported so that code splitting
                     // imports it correctly if it ends up being shared with another chunk
-                    meta.imports_to_bind[source_index as usize]
-                        .put(
-                            name.ref_,
-                            ImportData {
-                                data: ImportTracker {
-                                    import_ref: name.ref_,
-                                    source_index: Index::source(other_source_index),
-                                    ..Default::default()
-                                },
+                    meta.imports_to_bind[source_index as usize].put(
+                        name.ref_,
+                        ImportData {
+                            data: ImportTracker {
+                                import_ref: name.ref_,
+                                source_index: Index::source(other_source_index),
                                 ..Default::default()
                             },
-                        )
-                        .expect("oom");
+                            ..Default::default()
+                        },
+                    );
                 } else if gop.value_ptr.data.source_index.get() != other_source_index {
                     // Two different re-exports colliding makes it potentially ambiguous
                     gop.value_ptr
@@ -2073,7 +2071,7 @@ mod __css_validation {
                     if self.visited.contains(&r#ref) {
                         continue;
                     }
-                    self.visited.put(r#ref, ()).expect("unreachable");
+                    self.visited.put(r#ref, ());
 
                     let ast = self.css_ast(idx);
                     let mark = self.stack.len();

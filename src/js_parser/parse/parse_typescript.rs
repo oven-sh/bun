@@ -228,7 +228,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             loc: name_loc,
             ref_: Ref::NONE,
         };
-        p.push_scope_for_parse_pass(ScopeKind::Entry, loc)?;
+        p.push_scope_for_parse_pass(ScopeKind::Entry, loc);
         // Named after the body is parsed, when the names to avoid are known.
         let arg_ref = p.new_symbol(SymbolKind::Hoisted, b"");
         p.current_scope.ts_namespace = Some(p.arena.alloc(TSNamespaceScope {
@@ -303,7 +303,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 loc: locref.loc,
                                 data: TSNamespaceMemberData::Property,
                             },
-                        )?;
+                        );
                         p.ref_to_ts_namespace_member
                             .insert(ref_, TSNamespaceMemberData::Property);
                     }
@@ -319,7 +319,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 loc: locref.loc,
                                 data: TSNamespaceMemberData::Property,
                             },
-                        )?;
+                        );
                         p.ref_to_ts_namespace_member
                             .insert(ref_, TSNamespaceMemberData::Property);
                     }
@@ -336,7 +336,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                     data: clone_ts_member_data(&member_data),
                                     loc: ns.name.loc,
                                 },
-                            )?;
+                            );
                             p.ref_to_ts_namespace_member.insert(ref_, member_data);
                         }
                     }
@@ -353,7 +353,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                     data: clone_ts_member_data(&member_data),
                                     loc: ns.name.loc,
                                 },
-                            )?;
+                            );
                             p.ref_to_ts_namespace_member.insert(ref_, member_data);
                         }
                     }
@@ -364,7 +364,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             p.define_exported_namespace_binding(
                                 &mut exported_members,
                                 decl.binding,
-                            )?;
+                            );
                         }
                     }
                 }
@@ -398,7 +398,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         {
             p.pop_and_discard_scope();
             if opts.scope.is_module() {
-                p.local_type_names.put(name_text, true)?;
+                p.local_type_names.put(name_text, true);
             }
             return Ok(p.s(S::TypeScript {}, loc));
         }
@@ -456,7 +456,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         p.pop_scope();
 
         if !opts.is_typescript_declare {
-            name.ref_ = p.declare_symbol(SymbolKind::TsNamespace, name_loc, name_text)?;
+            name.ref_ = p.declare_symbol(SymbolKind::TsNamespace, name_loc, name_text);
             p.ref_to_ts_namespace_member
                 .insert(name.ref_, ns_member_data);
         }
@@ -550,9 +550,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             return Ok(p.s(S::TypeScript {}, loc));
         }
 
-        let ref_ = p
-            .declare_symbol(SymbolKind::Constant, default_name_loc, default_name)
-            .expect("unreachable");
+        let ref_ = p.declare_symbol(SymbolKind::Constant, default_name_loc, default_name);
         let binding = p.b(B::Identifier { r#ref: ref_ }, default_name_loc);
         let decls = G::DeclList::init_one(G::Decl {
             binding,
@@ -591,8 +589,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         // Declare the enum and create the scope
         if !opts.is_typescript_declare {
-            name.ref_ = p.declare_symbol(SymbolKind::TsEnum, name_loc, name_text)?;
-            p.push_scope_for_parse_pass(ScopeKind::Entry, loc)?;
+            name.ref_ = p.declare_symbol(SymbolKind::TsEnum, name_loc, name_text);
+            p.push_scope_for_parse_pass(ScopeKind::Entry, loc);
             // Overwrite allowed: on a forbidden redeclaration `declare_symbol` returns
             // the existing ref for every colliding enum, so the key repeats; the value
             // is the same map `get_or_create_exported_namespace_members` already reused.
@@ -637,7 +635,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
             // Identifiers can be referenced by other values
             if !opts.is_typescript_declare && needs_symbol {
-                value.ref_ = p.declare_symbol(SymbolKind::Other, value.loc, name)?;
+                value.ref_ = p.declare_symbol(SymbolKind::Other, value.loc, name);
             }
 
             // Parse the initializer
@@ -655,7 +653,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     loc: value_loc,
                     data: TSNamespaceMemberData::EnumProperty,
                 },
-            )?;
+            );
 
             if p.lexer.token != T::TComma && p.lexer.token != T::TSemicolon {
                 break;
@@ -700,14 +698,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 // run the renamer. For external-facing things the renamer will avoid
                 // collisions automatically so this isn't important for correctness.
                 // PERF: strings::cat heap-allocates — could allocate into p.arena.
-                let prefixed = strings::cat(b"_", name_text).expect("unreachable");
+                let prefixed = strings::append(b"_", name_text);
                 let prefixed: &'a [u8] = p.arena.alloc_slice_copy(&prefixed);
                 arg_ref = p.new_symbol(SymbolKind::Hoisted, prefixed);
                 VecExt::append(&mut p.current_scope.generated, arg_ref);
             } else {
-                arg_ref = p
-                    .declare_symbol(SymbolKind::Hoisted, name_loc, name_text)
-                    .expect("unreachable");
+                arg_ref = p.declare_symbol(SymbolKind::Hoisted, name_loc, name_text);
             }
             p.ref_to_ts_namespace_member
                 .insert(arg_ref, TSNamespaceMemberData::Namespace(exported_members));

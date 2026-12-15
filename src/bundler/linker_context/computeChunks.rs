@@ -139,7 +139,7 @@ pub(crate) fn compute_chunks<'a>(
 
         // Put this early on in this loop so that CSS-only entry points work.
         if has_html_chunk {
-            let html_chunk_entry = html_chunks.get_or_put(js_chunk_key)?;
+            let html_chunk_entry = html_chunks.get_or_put(js_chunk_key);
             if !html_chunk_entry.found_existing {
                 *html_chunk_entry.value_ptr = Chunk {
                     entry_point: chunk::EntryPoint::entry_point(source_index, entry_bit),
@@ -171,7 +171,7 @@ pub(crate) fn compute_chunks<'a>(
                 hasher.final_()
             };
             let css_chunk_entry =
-                css_chunks.get_or_put(css_chunk_key(&css_chunks, hash_to_use, order.slice()))?;
+                css_chunks.get_or_put(css_chunk_key(&css_chunks, hash_to_use, order.slice()));
             if !css_chunk_entry.found_existing {
                 // const css_chunk_entry = try js_chunks.getOrPut();
                 *css_chunk_entry.value_ptr = Chunk {
@@ -194,7 +194,7 @@ pub(crate) fn compute_chunks<'a>(
 
         // Create a chunk for the entry point here to ensure that the chunk is
         // always generated even if the resulting file is empty
-        let js_chunk_entry = js_chunks.get_or_put(js_chunk_key)?;
+        let js_chunk_entry = js_chunks.get_or_put(js_chunk_key);
         debug_assert!(!js_chunk_entry.found_existing);
         entry_point_to_js_chunk_idx[entry_id_] =
             u32::try_from(js_chunk_entry.index).expect("int cast");
@@ -240,11 +240,8 @@ pub(crate) fn compute_chunks<'a>(
                     hasher.final_()
                 };
 
-                let css_chunk_entry = css_chunks.get_or_put(css_chunk_key(
-                    &css_chunks,
-                    hash_to_use,
-                    order.slice(),
-                ))?;
+                let css_chunk_entry =
+                    css_chunks.get_or_put(css_chunk_key(&css_chunks, hash_to_use, order.slice()));
 
                 if let chunk::Content::Javascript(js) = &mut js_chunk_entry.value_ptr.content {
                     js.css_chunks = Box::<[u32]>::from(
@@ -258,9 +255,7 @@ pub(crate) fn compute_chunks<'a>(
                         ArrayHashMap::new();
                     for entry in order.slice() {
                         if let chunk::CssImportOrderKind::SourceIndex(si) = &entry.kind {
-                            css_files_with_parts_in_chunk
-                                .put(si.get(), ())
-                                .expect("oom");
+                            css_files_with_parts_in_chunk.put(si.get(), ());
                         }
                     }
                     *css_chunk_entry.value_ptr = Chunk {
@@ -327,7 +322,7 @@ pub(crate) fn compute_chunks<'a>(
                         }
                         let js_chunk_key =
                             temp.alloc_slice_copy(entry_bits.bytes(this.graph.entry_points.len()));
-                        let js_chunk_entry = js_chunks.get_or_put(js_chunk_key)?;
+                        let js_chunk_entry = js_chunks.get_or_put(js_chunk_key);
 
                         if !js_chunk_entry.found_existing {
                             let is_browser_chunk_from_server_build =
@@ -366,8 +361,7 @@ pub(crate) fn compute_chunks<'a>(
                         js_chunk_entry
                             .value_ptr
                             .files_with_parts_in_chunk
-                            .put(source_index.get() as u32, ())
-                            .expect("unreachable");
+                            .put(source_index.get() as u32, ());
                     } else {
                         // Pass a context struct + fn pointer to entry_bits' forEach.
                         struct Handler<'a, 'c> {
@@ -385,8 +379,7 @@ pub(crate) fn compute_chunks<'a>(
 
                             c.chunks[chunk_idx as usize]
                                 .files_with_parts_in_chunk
-                                .put(c.source_id as u32, ())
-                                .expect("unreachable");
+                                .put(c.source_id as u32, ());
                         }
                         let mut handler = Handler {
                             chunks: js_chunks.values_mut(),
@@ -536,7 +529,7 @@ pub(crate) fn compute_chunks<'a>(
     }
 
     // Determine the order of JS files (and parts) within the chunk ahead of time
-    find_all_imported_parts_in_js_order(this, chunks)?;
+    find_all_imported_parts_in_js_order(this, chunks);
 
     // Handle empty chunks case
     if chunks.is_empty() {

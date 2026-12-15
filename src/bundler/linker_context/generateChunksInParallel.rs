@@ -50,14 +50,14 @@ pub(crate) fn generate_compile_results<'a>(
     log: &bun_ast::Log,
     chunks: &mut [Chunk<'a>],
     outputs: &mut [ChunkOutput<'_, 'a>],
-) -> crate::Result<Vec<CompileResult>> {
+) -> Vec<CompileResult> {
     c.mangle_local_css();
 
     {
         // TODO: instead of running a renamer per chunk, run it per file
         debug!(" START {} renamers", chunks.len());
         if c.graph.code_splitting && !c.options.minify_identifiers {
-            crate::linker_context::cross_chunk_names::assign_unminified(c, chunks)?;
+            crate::linker_context::cross_chunk_names::assign_unminified(c, chunks);
         }
         if !c.options.minify_identifiers {
             c.renamer_rows =
@@ -94,7 +94,7 @@ pub(crate) fn generate_compile_results<'a>(
             if c.options.minify_identifiers {
                 // Counts are in; name the cross-chunk bindings, pin them, then
                 // let every chunk name the rest.
-                crate::linker_context::cross_chunk_names::assign_minified(c, chunks, outputs)?;
+                crate::linker_context::cross_chunk_names::assign_minified(c, chunks, outputs);
                 c.worker_pool().each_ptr(
                     (),
                     |(), output, _| LinkerContext::finish_js_renamer(&mut output.renamer),
@@ -159,7 +159,7 @@ pub(crate) fn generate_compile_results<'a>(
         debug!("  DONE {} source maps (quoted contents)", chunks.len());
     }
 
-    Ok(compile_results)
+    compile_results
 }
 
 /// For the dev server: `outputs[0]` belongs to its JavaScript chunk, and the others to CSS chunks.
@@ -202,7 +202,7 @@ pub(crate) fn generate_chunks_in_parallel<'a>(
     let _trace = bun_core::perf::trace("Bundler.generateChunksInParallel");
 
     let mut outputs: Vec<_> = chunks.iter().map(|_| ChunkOutput::default()).collect();
-    let mut compile_results = generate_compile_results(c, log, chunks, &mut outputs)?;
+    let mut compile_results = generate_compile_results(c, log, chunks, &mut outputs);
 
     // A part that failed to print (e.g. a deeply nested AST) fails the build instead of truncating the output.
     let mut had_print_error = false;
@@ -306,10 +306,10 @@ pub(crate) fn generate_chunks_in_parallel<'a>(
                 continue;
             }
 
-            let claimed = path_names_map.get_or_put(&rel_path)?;
+            let claimed = path_names_map.get_or_put(&rel_path);
             if claimed.found_existing {
                 let first = *claimed.value_ptr as usize;
-                let dup = duplicates_map.get_or_put(&rel_path)?;
+                let dup = duplicates_map.get_or_put(&rel_path);
                 if !dup.found_existing {
                     dup.value_ptr.push(first);
                 }
@@ -442,7 +442,7 @@ pub(crate) fn generate_chunks_in_parallel<'a>(
                 let mut resolved: Vec<u8> = Vec::new();
                 resolved.extend_from_slice(normalizer[0]);
                 resolved.extend_from_slice(normalizer[1]);
-                let _ = unique_key_to_path.put(ch.unique_key, resolved.into_boxed_slice()); // OOM-only Result
+                unique_key_to_path.put(ch.unique_key, resolved.into_boxed_slice());
             }
         }
 
@@ -476,10 +476,7 @@ pub(crate) fn generate_chunks_in_parallel<'a>(
                 paths.get(s).map(|path| &path[..])
             });
 
-            if mi.finalize().is_err() {
-                output.module_info = None;
-                continue;
-            }
+            mi.finalize();
             table_ids.push(module_info_strings.intern_all(mi, |s| external_string_table.slot(s)));
         }
 
@@ -552,7 +549,7 @@ pub(crate) fn generate_chunks_in_parallel<'a>(
             )
         }));
 
-    let mut output_files = OutputFileListBuilder::init(c, chunks)?;
+    let mut output_files = OutputFileListBuilder::init(c, chunks);
 
     let root_path: &[u8] = &c.resolver.opts.output_dir;
     let is_standalone = c.options.compile_mode.is_standalone_html();

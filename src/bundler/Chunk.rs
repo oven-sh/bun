@@ -778,7 +778,7 @@ impl ChunkOutput<'_, '_> {
                 }
 
                 Ok(CodeResult {
-                    buffer: joiner.done()?,
+                    buffer: joiner.done(),
                     shifts: Vec::new(),
                 })
             }

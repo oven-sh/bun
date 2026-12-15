@@ -579,7 +579,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         TsIdentKind::Normal => {
                             if GET_METADATA {
                                 let ident = self.lexer.identifier;
-                                let find_result = self.find_symbol(bun_ast::Loc::EMPTY, ident)?;
+                                let find_result = self.find_symbol(bun_ast::Loc::EMPTY, ident);
                                 self.note_metadata_use(find_result.r#ref);
                                 **result
                                     .as_mut()
@@ -1247,7 +1247,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         self.lexer.expect(T::TIdentifier)?;
 
         if opts.scope.is_module() {
-            self.local_type_names.put(name, true)?;
+            self.local_type_names.put(name, true);
         }
 
         let _ = self.skip_type_script_type_parameters(
@@ -1269,7 +1269,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         self.lexer.expect(T::TIdentifier)?;
 
         if opts.scope.is_module() {
-            self.local_type_names.put(name, true)?;
+            self.local_type_names.put(name, true);
         }
 
         let _ = self.skip_type_script_type_parameters(

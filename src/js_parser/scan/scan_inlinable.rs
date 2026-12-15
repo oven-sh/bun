@@ -60,7 +60,7 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
                 && self.symbols[export.ref_.inner_index() as usize].kind == symbol::Kind::Constant
                 && is_short_constant(&value.unwrap_inlined())
             {
-                exported.put(export.ref_, value.unwrap_inlined())?;
+                exported.put(export.ref_, value.unwrap_inlined());
             }
         }
         Ok(exported)

@@ -720,10 +720,10 @@ pub(crate) mod js_bundler {
                     let slice = arg.to_utf8(global_this)?;
                     if is_first {
                         is_first = false;
-                        this.exec_argv.append_slice(slice.slice())?;
+                        this.exec_argv.append_slice(slice.slice());
                     } else {
-                        this.exec_argv.append_char(b' ')?;
-                        this.exec_argv.append_slice(slice.slice())?;
+                        this.exec_argv.append_char(b' ');
+                        this.exec_argv.append_slice(slice.slice());
                     }
                 }
             }
@@ -742,7 +742,7 @@ pub(crate) mod js_bundler {
                     )));
                 }
 
-                this.executable_path.append_slice_exact(slice.slice())?;
+                this.executable_path.append_slice_exact(slice.slice());
             }
 
             if let Some(windows) = object.get_own_truthy(global_this, "windows")? {
@@ -771,48 +771,48 @@ pub(crate) mod js_bundler {
                         )));
                     }
 
-                    this.windows_icon_path.append_slice_exact(slice.slice())?;
+                    this.windows_icon_path.append_slice_exact(slice.slice());
                 }
 
                 if let Some(windows_title) =
                     windows.get_own(global_this, &BunString::static_("title"))?
                 {
                     let slice = windows_title.to_utf8(global_this)?;
-                    this.windows_title.append_slice_exact(slice.slice())?;
+                    this.windows_title.append_slice_exact(slice.slice());
                 }
 
                 if let Some(windows_publisher) =
                     windows.get_own(global_this, &BunString::static_("publisher"))?
                 {
                     let slice = windows_publisher.to_utf8(global_this)?;
-                    this.windows_publisher.append_slice_exact(slice.slice())?;
+                    this.windows_publisher.append_slice_exact(slice.slice());
                 }
 
                 if let Some(windows_version) =
                     windows.get_own(global_this, &BunString::static_("version"))?
                 {
                     let slice = windows_version.to_utf8(global_this)?;
-                    this.windows_version.append_slice_exact(slice.slice())?;
+                    this.windows_version.append_slice_exact(slice.slice());
                 }
 
                 if let Some(windows_description) =
                     windows.get_own(global_this, &BunString::static_("description"))?
                 {
                     let slice = windows_description.to_utf8(global_this)?;
-                    this.windows_description.append_slice_exact(slice.slice())?;
+                    this.windows_description.append_slice_exact(slice.slice());
                 }
 
                 if let Some(windows_copyright) =
                     windows.get_own(global_this, &BunString::static_("copyright"))?
                 {
                     let slice = windows_copyright.to_utf8(global_this)?;
-                    this.windows_copyright.append_slice_exact(slice.slice())?;
+                    this.windows_copyright.append_slice_exact(slice.slice());
                 }
             }
 
             if let Some(outfile) = object.get_own(global_this, &BunString::static_("outfile"))? {
                 let slice = outfile.to_utf8(global_this)?;
-                this.outfile.append_slice_exact(slice.slice())?;
+                this.outfile.append_slice_exact(slice.slice());
             }
 
             if let Some(assets) = object.get_own_array(global_this, "assets")? {
@@ -1136,7 +1136,7 @@ pub(crate) mod js_bundler {
 
             let mut has_out_dir = false;
             if let Some(slice) = config.get_optional_slice(global_this, b"outdir")? {
-                this.outdir.append_slice_exact(slice.slice())?;
+                this.outdir.append_slice_exact(slice.slice());
                 has_out_dir = true;
                 drop(slice);
             }
@@ -1144,7 +1144,7 @@ pub(crate) mod js_bundler {
             if let Some(slice) = config.get_optional_slice(global_this, b"tsconfig")? {
                 let cwd = bun_core::top_level_dir();
                 let path = bun_sys::typed_spelling(cwd, slice.slice(), bun_paths::from_portable);
-                this.tsconfig_override.append_slice_exact(&path)?;
+                this.tsconfig_override.append_slice_exact(&path);
                 drop(slice);
             }
 
@@ -1167,12 +1167,12 @@ pub(crate) mod js_bundler {
             }
 
             if let Some(slice) = config.get_optional_slice(global_this, b"banner")? {
-                this.banner.append_slice_exact(slice.slice())?;
+                this.banner.append_slice_exact(slice.slice());
                 drop(slice);
             }
 
             if let Some(slice) = config.get_optional_slice(global_this, b"footer")? {
-                this.footer.append_slice_exact(slice.slice())?;
+                this.footer.append_slice_exact(slice.slice());
                 drop(slice);
             }
 
@@ -1245,7 +1245,7 @@ pub(crate) mod js_bundler {
                             Ok((behavior, prefix)) => {
                                 this.env_behavior = behavior;
                                 if let Some(prefix) = prefix {
-                                    this.env_prefix.append_slice_exact(prefix)?;
+                                    this.env_prefix.append_slice_exact(prefix);
                                 }
                             }
                             Err(()) => {
@@ -1423,7 +1423,7 @@ pub(crate) mod js_bundler {
                 let mut iter = entry_points.array_iterator(global_this)?;
                 while let Some(entry_point) = iter.next()? {
                     let slice = entry_point.to_utf8(global_this)?;
-                    this.entry_points.insert(slice.slice())?;
+                    this.entry_points.insert(slice.slice());
                     drop(slice);
                 }
             } else {
@@ -1442,8 +1442,8 @@ pub(crate) mod js_bundler {
                 use bun_bundler::entry_point_globs::{expand, is_for_plugins};
                 let stays = plugins.is_some_and(|it| is_for_plugins(written, it));
                 for file in &expand(core::slice::from_ref(written), Some(&this.files)) {
-                    entry_files.insert(file)?;
-                    (this.entry_points).insert(if stays { written } else { file })?;
+                    entry_files.insert(file);
+                    (this.entry_points).insert(if stays { written } else { file });
                 }
             }
 
@@ -1474,13 +1474,13 @@ pub(crate) mod js_bundler {
             if let Some(conditions_value) = config.get_truthy(global_this, "conditions")? {
                 if conditions_value.is_string() {
                     let slice = conditions_value.to_utf8(global_this)?;
-                    this.conditions.insert(slice.slice())?;
+                    this.conditions.insert(slice.slice());
                     drop(slice);
                 } else if conditions_value.js_type().is_array() {
                     let mut iter = conditions_value.array_iterator(global_this)?;
                     while let Some(entry_point) = iter.next()? {
                         let slice = entry_point.to_utf8(global_this)?;
-                        this.conditions.insert(slice.slice())?;
+                        this.conditions.insert(slice.slice());
                         drop(slice);
                     }
                 } else {
@@ -1551,7 +1551,7 @@ pub(crate) mod js_bundler {
                         )));
                     }
                 };
-                this.rootdir.append_slice_exact(rootdir)?;
+                this.rootdir.append_slice_exact(rootdir);
                 drop(path);
             }
 
@@ -1559,7 +1559,7 @@ pub(crate) mod js_bundler {
                 let mut iter = externals.array_iterator(global_this)?;
                 while let Some(entry_point) = iter.next()? {
                     let slice = entry_point.to_utf8(global_this)?;
-                    this.external.insert(slice.slice())?;
+                    this.external.insert(slice.slice());
                     drop(slice);
                 }
             }
@@ -1583,7 +1583,7 @@ pub(crate) mod js_bundler {
                             this.allow_unresolved
                                 .as_mut()
                                 .unwrap()
-                                .insert(slice.slice())?;
+                                .insert(slice.slice());
                             drop(slice);
                         }
                     }
@@ -1593,8 +1593,7 @@ pub(crate) mod js_bundler {
             if let Some(labels) = config.get_own_array(global_this, "dropLabels")? {
                 let mut iter = labels.array_iterator(global_this)?;
                 while let Some(entry) = iter.next()? {
-                    this.drop_labels
-                        .insert(entry.to_utf8(global_this)?.slice())?;
+                    this.drop_labels.insert(entry.to_utf8(global_this)?.slice());
                 }
             }
 
@@ -1602,7 +1601,7 @@ pub(crate) mod js_bundler {
                 let mut iter = drops.array_iterator(global_this)?;
                 while let Some(entry) = iter.next()? {
                     let slice = entry.to_utf8(global_this)?;
-                    this.drop.insert(slice.slice())?;
+                    this.drop.insert(slice.slice());
                     drop(slice);
                 }
             }
@@ -1611,7 +1610,7 @@ pub(crate) mod js_bundler {
                 let mut iter = features.array_iterator(global_this)?;
                 while let Some(entry) = iter.next()? {
                     let slice = entry.to_utf8(global_this)?;
-                    this.features.insert(slice.slice())?;
+                    this.features.insert(slice.slice());
                     drop(slice);
                 }
             }
@@ -1620,13 +1619,13 @@ pub(crate) mod js_bundler {
                 let mut iter = optimize_imports.array_iterator(global_this)?;
                 while let Some(entry) = iter.next()? {
                     let slice = entry.to_utf8(global_this)?;
-                    this.optimize_imports.insert(slice.slice())?;
+                    this.optimize_imports.insert(slice.slice());
                     drop(slice);
                 }
             }
 
             if let Some(slice) = config.get_optional_slice(global_this, b"publicPath")? {
-                this.public_path.append_slice_exact(slice.slice())?;
+                this.public_path.append_slice_exact(slice.slice());
                 drop(slice);
             }
 
@@ -1716,7 +1715,7 @@ pub(crate) mod js_bundler {
                         } else {
                             value.slice()
                         },
-                    )?;
+                    );
                 }
             }
 
@@ -1781,20 +1780,20 @@ pub(crate) mod js_bundler {
                     // metafile: "path/to/meta.json" - shorthand for { json: "..." }
                     this.metafile = true;
                     let slice = metafile_value.to_utf8(global_this)?;
-                    this.metafile_json_path.append_slice_exact(slice.slice())?;
+                    this.metafile_json_path.append_slice_exact(slice.slice());
                     drop(slice);
                 } else if metafile_value.is_object() {
                     // metafile: { json?: string, markdown?: string }
                     this.metafile = true;
                     if let Some(slice) = metafile_value.get_optional_slice(global_this, b"json")? {
-                        this.metafile_json_path.append_slice_exact(slice.slice())?;
+                        this.metafile_json_path.append_slice_exact(slice.slice());
                         drop(slice);
                     }
                     if let Some(slice) =
                         metafile_value.get_optional_slice(global_this, b"markdown")?
                     {
                         this.metafile_markdown_path
-                            .append_slice_exact(slice.slice())?;
+                            .append_slice_exact(slice.slice());
                         drop(slice);
                     }
                 } else if !metafile_value.is_undefined_or_null() {
@@ -1865,14 +1864,14 @@ pub(crate) mod js_bundler {
                             .collect();
                     }
                     for (key, value) in define_keys.iter().zip(define_values) {
-                        this.define.insert(key, value)?;
+                        this.define.insert(key, value);
                     }
 
                     let base_public_path = StandaloneModuleGraph::target_base_public_path(
                         compile.compile_target.os,
                         b"root/",
                     );
-                    this.public_path.append(base_public_path)?;
+                    this.public_path.append(base_public_path);
 
                     // When using --compile, only `external` sourcemaps work, as we do not
                     // look at the source map comment. Override any other sourcemap type.
@@ -1913,7 +1912,7 @@ pub(crate) mod js_bundler {
                             return Err(global_this.throw_invalid_arguments(format_args!("cannot use compile with an output file named 'bun' because bun won't realize it's a standalone executable. Please choose a different name for compile.outfile")));
                         }
 
-                        compile.outfile.append_slice_exact(outfile)?;
+                        compile.outfile.append_slice_exact(outfile);
                     }
                 } else {
                     compile.aot = None;

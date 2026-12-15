@@ -59,7 +59,7 @@ pub(crate) fn rename_symbols_in_chunk<'a>(
     };
 
     let mut reserved_names =
-        renamer::compute_initial_reserved_names(c.options.output_format, c.options.keep_names)?;
+        renamer::compute_initial_reserved_names(c.options.output_format, c.options.keep_names);
     // Under the dev server each module reserves its own names (`run_nested_rename_task`).
     if c.dev_server.is_none() {
         for &source_index in files_in_order {
@@ -110,7 +110,7 @@ pub(crate) fn rename_symbols_in_chunk<'a>(
             slots
         };
 
-        let mut minify_renamer = MinifyRenamer::init(&first_top_level_slots, reserved_names)?;
+        let mut minify_renamer = MinifyRenamer::init(&first_top_level_slots, reserved_names);
 
         let mut top_level_symbols: Vec<StableSymbolCount> = Vec::new();
         let mut top_level_symbols_all: Vec<StableSymbolCount> = Vec::new();
@@ -141,7 +141,7 @@ pub(crate) fn rename_symbols_in_chunk<'a>(
                     exports_ref,
                     1,
                     stable_source_indices,
-                )?;
+                );
             }
             if uses_module_ref {
                 minify_renamer.accumulate_symbol_use_count(
@@ -150,7 +150,7 @@ pub(crate) fn rename_symbols_in_chunk<'a>(
                     module_ref,
                     1,
                     stable_source_indices,
-                )?;
+                );
             }
 
             let parts_live = &c.graph.parts_live[source_index as usize];
@@ -164,7 +164,7 @@ pub(crate) fn rename_symbols_in_chunk<'a>(
                     &mut top_level_symbols,
                     &part.symbol_uses,
                     stable_source_indices,
-                )?;
+                );
 
                 for declared_ref in part.declared_symbols.refs() {
                     minify_renamer.accumulate_symbol_use_count(
@@ -173,7 +173,7 @@ pub(crate) fn rename_symbols_in_chunk<'a>(
                         *declared_ref,
                         1,
                         stable_source_indices,
-                    )?;
+                    );
                 }
             }
 
@@ -191,7 +191,7 @@ pub(crate) fn rename_symbols_in_chunk<'a>(
                 ref_,
                 1,
                 stable_source_indices,
-            )?;
+            );
         }
         for &copy in entry_point_cjs_export_copies {
             minify_renamer.accumulate_symbol_use_count(
@@ -200,7 +200,7 @@ pub(crate) fn rename_symbols_in_chunk<'a>(
                 copy,
                 1,
                 stable_source_indices,
-            )?;
+            );
         }
         top_level_symbols_all.extend_from_slice(&top_level_symbols);
         minify_renamer.allocate_top_level_symbol_slots(symbols, &top_level_symbols_all)?;
@@ -210,12 +210,12 @@ pub(crate) fn rename_symbols_in_chunk<'a>(
         // after `assign_cross_chunk_names` has seen every chunk's counts and
         // pinned the bindings that cross chunks.
         if !c.graph.code_splitting {
-            minify_renamer.finish()?;
+            minify_renamer.finish();
         }
         return Ok(ChunkRenamer::Minify(minify_renamer));
     }
 
-    let mut r = NumberRenamer::init(symbols, &reserved_names, files_in_order, c.renamer_rows)?;
+    let mut r = NumberRenamer::init(symbols, &reserved_names, files_in_order, c.renamer_rows);
     // Bindings that cross chunks carry one bundle-wide name
     // (`assign_cross_chunk_names`); everything else is numbered around them.
     for &ref_ in js.exports_to_other_chunks.keys() {

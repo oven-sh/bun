@@ -135,7 +135,7 @@ fn shown_effect(diagnostics: Diagnostics) -> Effect {
 
 fn check(files: &[(&str, &str)]) -> Vec<(Kind, u32)> {
     with_loaded_build(files, &default_settings(), |build, loaded| {
-        let bound = build.bind_modules(loaded).expect("modules are bound");
+        let bound = build.bind_modules(loaded);
         let _ = build.check_and_lower(loaded, &bound);
         kinds_and_codes(&written(take_diagnostics(build)))
     })
@@ -282,7 +282,7 @@ fn type_errors_of_the_program_are_looked_for_on_request() {
             ..AotOptions::default()
         };
         with_loaded_build_and_options(files, &default_settings(), options, |build, loaded| {
-            let bound = build.bind_modules(loaded).expect("modules are bound");
+            let bound = build.bind_modules(loaded);
             let _ = build.check_and_lower(loaded, &bound);
             kinds_and_codes(&written(take_diagnostics(build)))
         })

@@ -92,7 +92,7 @@ impl<'r> CompileResultsForSourceMap<'r> {
         let mut source_index_to_sources_index: ArrayHashMap<u32, i32> = ArrayHashMap::new();
         let mut items: Vec<Vec<u8>> = Vec::new();
         for result in self.0.iter().filter(|r| r.source_map_chunk.is_some()) {
-            let entry = source_index_to_sources_index.get_or_put(result.source_index)?;
+            let entry = source_index_to_sources_index.get_or_put(result.source_index);
             if entry.found_existing {
                 continue;
             }
@@ -163,7 +163,7 @@ impl<'r> CompileResultsForSourceMap<'r> {
             let before_name =
                 (chunk.names.as_ref()).map_or(mappings.len(), |n| n.first_name_offset);
             let (head, tail) = mappings.split_at(before_name);
-            bun_sourcemap::append_source_map_chunk(&mut j, prev_end_state, start_state, head)?;
+            bun_sourcemap::append_source_map_chunk(&mut j, prev_end_state, start_state, head);
 
             // The first name of a chunk has index 0, which is one byte.
             if let (Some(names), [_, rest @ ..]) = (&chunk.names, tail) {
@@ -199,7 +199,7 @@ impl<'r> CompileResultsForSourceMap<'r> {
         }
         j.push_static(b"]\n}");
 
-        pieces.prefix = j.done()?.into_vec();
+        pieces.prefix = j.done().into_vec();
         if options.can_have_shifts {
             pieces.suffix = pieces.prefix.split_off(mappings_end);
             pieces.mappings = pieces.prefix.split_off(mappings_start);
@@ -409,7 +409,7 @@ impl crate::chunk::ChunkOutput<'_, '_> {
             SourceMapOption::None => None,
             option => link_source_map(
                 &mut comments,
-                self.source_map.finalize(&code.shifts)?,
+                self.source_map.finalize(&code.shifts),
                 option,
                 link,
                 self.debug_id(chunk),

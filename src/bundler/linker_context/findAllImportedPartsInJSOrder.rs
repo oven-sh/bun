@@ -15,10 +15,10 @@ use bun_core::perf;
 pub(crate) fn find_all_imported_parts_in_js_order<'a>(
     this: &LinkerContext<'_, 'a>,
     chunks: &mut [Chunk<'a>],
-) -> Result<(), crate::Error> {
+) {
     let _trace = perf::trace("Bundler.findAllImportedPartsInJSOrder");
     if chunks.is_empty() {
-        return Ok(());
+        return;
     }
 
     // With code splitting a live JS file is in exactly one chunk. The walk
@@ -81,7 +81,6 @@ pub(crate) fn find_all_imported_parts_in_js_order<'a>(
         },
         chunks,
     );
-    Ok(())
 }
 
 fn run_walks<'a>(
@@ -265,10 +264,10 @@ impl WalkPlan {
             let mut chunk_of_key: StringHashMap<u32> = StringHashMap::default();
             for (chunk_index, chunk) in chunks.iter().enumerate() {
                 if matches!(chunk.content, chunk::Content::Javascript(_)) {
-                    bun_core::handle_oom(chunk_of_key.put(
+                    chunk_of_key.put(
                         chunk.entry_bits().bytes(entry_points.len()),
                         chunk_index as u32,
-                    ));
+                    );
                 }
             }
             plan.chunk_of_file = vec![u32::MAX; files_len];
@@ -488,7 +487,7 @@ impl ReadOrder {
                 continue;
             }
             let node = node_of_file.len() as u32;
-            bun_core::handle_oom(node_of_file.put(file, (node, first)));
+            node_of_file.put(file, (node, first));
             pending.extend(not_hoisted.map(|index| (node, first_id + index)));
         }
         let files_len = node_of_file.len();

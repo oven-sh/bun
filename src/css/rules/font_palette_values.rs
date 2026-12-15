@@ -43,7 +43,7 @@ impl<'bump> FontPaletteValuesRule<'bump> {
         name: DashedIdent<'bump>,
         input: &mut css::Parser<'_, 'bump>,
         loc: Location,
-    ) -> css::Result<'bump, FontPaletteValuesRule<'bump>> {
+    ) -> FontPaletteValuesRule<'bump> {
         let mut decl_parser = FontPaletteValuesDeclarationParser {};
         let mut parser = css::css_parser::RuleBodyParser::new(input, &mut decl_parser);
         let mut properties: ArrayList<FontPaletteValuesProperty> = ArrayList::new();
@@ -53,11 +53,11 @@ impl<'bump> FontPaletteValuesRule<'bump> {
             }
         }
 
-        Ok(FontPaletteValuesRule {
+        FontPaletteValuesRule {
             name,
             properties,
             loc,
-        })
+        }
     }
 }
 

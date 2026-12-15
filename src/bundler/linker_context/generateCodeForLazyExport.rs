@@ -142,7 +142,7 @@ pub(crate) fn generate_code_for_lazy_export(
             };
 
             let key = symbols[ref_.inner_index() as usize].original_name;
-            exports.put(arena, key, value)?;
+            exports.put(arena, key, value);
         }
 
         if let StmtData::SLazyExport(mut slot) = stmts[0].data {
@@ -204,7 +204,7 @@ pub(crate) fn generate_code_for_lazy_export(
                 module_ref,
                 1,
                 Index::init(source_index),
-            )?;
+            );
 
             if let Some(helper) = runtime_helper {
                 this.graph.generate_runtime_symbol_import_and_use(
@@ -212,7 +212,7 @@ pub(crate) fn generate_code_for_lazy_export(
                     Index::part(1u32),
                     helper,
                     1,
-                )?;
+                );
             }
         }
         // Unlike in esbuild it has no default export, which code tests for.
@@ -239,7 +239,7 @@ pub(crate) fn generate_code_for_lazy_export(
                     }
 
                     let alloc = this.arena();
-                    let alias: &[u8] = bun_core::handle_oom(key_str.flattened(alloc).string(alloc));
+                    let alias: &[u8] = key_str.flattened(alloc).string(alloc);
 
                     // Unlike esbuild, not always: a split `import("./en.json")` would have every key twice.
                     let local_name = if js_lexer::is_identifier(alias) {
@@ -329,7 +329,7 @@ pub(crate) fn generate_code_for_lazy_export(
                         Index::part(generated.1),
                         helper,
                         1,
-                    )?;
+                    );
                 }
             }
         }

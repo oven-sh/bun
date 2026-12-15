@@ -164,8 +164,7 @@ pub(crate) fn send_helper_primary<'a>(
         if let Some(callback) = callback
             && !ipc_data.close_event_sent.get()
         {
-            let _ = q
-                .callbacks
+            q.callbacks
                 .put(seq, StrongOptional::create(callback.to_js(), global));
         }
         q.seq = seq.wrapping_add(1);

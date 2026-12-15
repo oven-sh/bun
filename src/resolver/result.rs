@@ -209,20 +209,20 @@ pub enum FlushMode {
 }
 
 impl DebugLogs {
-    pub fn init() -> core::result::Result<DebugLogs, bun_alloc::AllocError> {
-        let mutable = MutableString::init(0)?;
-        Ok(DebugLogs {
+    pub fn init() -> DebugLogs {
+        let mutable = MutableString::init(0);
+        DebugLogs {
             what: Vec::new(),
             indent: mutable,
             notes: Vec::new(),
-        })
+        }
     }
 
     // deinit → Drop (only frees `notes`)
 
     #[cold]
     fn increase_indent(&mut self) {
-        self.indent.append(b" ").expect("unreachable");
+        self.indent.append(b" ");
     }
 
     #[cold]

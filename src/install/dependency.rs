@@ -1200,13 +1200,7 @@ pub(crate) fn parse_with_tag(
                 input = &input[1..];
             }
 
-            let version = match Semver::query::parse(input, sliced.sub(input)) {
-                Ok(v) => v,
-                Err(_e) => {
-                    // error.OutOfMemory => bun.outOfMemory()
-                    bun_core::out_of_memory();
-                }
-            };
+            let version = Semver::query::parse(input, sliced.sub(input));
 
             let result = Version {
                 literal: sliced.value(),

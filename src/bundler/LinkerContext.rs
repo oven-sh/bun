@@ -573,15 +573,13 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                 self.graph.symbol(original_ref).link.set(actual_ref);
 
                 // When --splitting is enabled, we have to make sure we import the __jsonParse function.
-                self.graph
-                    .generate_symbol_import_and_use(
-                        html_import,
-                        Index::part(1u32).get(),
-                        actual_ref,
-                        1,
-                        Index::RUNTIME,
-                    )
-                    .expect("OOM");
+                self.graph.generate_symbol_import_and_use(
+                    html_import,
+                    Index::part(1u32).get(),
+                    actual_ref,
+                    1,
+                    Index::RUNTIME,
+                );
             }
         }
         match is_page_missing {
@@ -916,7 +914,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
     pub(crate) fn finish_js_renamer(chunk_renamer: &mut ChunkRenamer) {
         if let ChunkRenamer::Minify(r) = chunk_renamer {
             // Only allocation can fail here.
-            bun_core::handle_oom(r.finish());
+            r.finish();
         }
     }
 
@@ -1672,6 +1670,7 @@ impl<'a> LinkerContext<'_, 'a> {
         }
     }
 
+    #[must_use]
     pub(crate) fn should_remove_import_export_stmt(
         &self,
         stmts: &mut StmtList,
@@ -1680,17 +1679,17 @@ impl<'a> LinkerContext<'_, 'a> {
         import_record_index: u32,
         alloc: &Bump,
         ast: &JSAst<'_>,
-    ) -> Result<bool, BunError> {
+    ) -> bool {
         let record = &ast.import_records[import_record_index as usize];
         // Barrel optimization: deferred import records should be dropped
         if record.flags.contains(bun_ast::ImportRecordFlags::IS_UNUSED) {
-            return Ok(true);
+            return true;
         }
         // Is this an external import?
         if !record.source_index.is_valid() {
             // Keep the "import" statement if import statements are supported
             if self.options.output_format.keep_es6_import_export_syntax() {
-                return Ok(false);
+                return false;
             }
 
             // Otherwise, replace this statement with a call to "require()"
@@ -1717,9 +1716,8 @@ impl<'a> LinkerContext<'_, 'a> {
                         ..Default::default()
                     },
                     record.range.loc,
-                ))
-                .expect("unreachable");
-            return Ok(true);
+                ));
+            return true;
         }
 
         // We don't need a call to "require()" if this is a self-import inside a
@@ -1731,7 +1729,7 @@ impl<'a> LinkerContext<'_, 'a> {
                 .follow(namespace_ref)
                 .eql(ast.exports_ref)
         {
-            return Ok(true);
+            return true;
         }
 
         let other_flags = self.graph.meta.items_flags()[record.source_index.get() as usize];
@@ -1762,7 +1760,7 @@ impl<'a> LinkerContext<'_, 'a> {
                             ..Default::default()
                         },
                         loc,
-                    ))?;
+                    ));
             }
             WrapKind::Esm => {
                 // Ignore this file if it's not included in the bundle. This can happen for
@@ -1773,13 +1771,13 @@ impl<'a> LinkerContext<'_, 'a> {
                     .files_live
                     .is_set(record.source_index.get() as usize)
                 {
-                    return Ok(true);
+                    return true;
                 }
 
                 let wrapper_ref =
                     self.graph.ast.items_wrapper_ref()[record.source_index.get() as usize];
                 if wrapper_ref.is_empty() {
-                    return Ok(true);
+                    return true;
                 }
 
                 // Replace the statement with a call to "init()"
@@ -1794,16 +1792,16 @@ impl<'a> LinkerContext<'_, 'a> {
                 if other_flags.is_async_or_has_async_dependency {
                     stmts
                         .inside_wrapper_prefix
-                        .append_async_dependency(init_call, self.promise_all_runtime_ref)?;
+                        .append_async_dependency(init_call, self.promise_all_runtime_ref);
                 } else {
                     stmts
                         .inside_wrapper_prefix
-                        .append_sync_dependency(init_call)?;
+                        .append_sync_dependency(init_call);
                 }
             }
         }
 
-        Ok(true)
+        true
     }
 
     pub(crate) fn line_limit(&self) -> js_printer::LineLimit<'_> {
@@ -2009,9 +2007,7 @@ impl<'a> LinkerContext<'_, 'a> {
                             original_name,
                         );
                         // The map owns its boxed values (freed with `mangled_props`).
-                        self.mangled_props
-                            .put(r#ref, final_generated_name)
-                            .expect("OOM");
+                        self.mangled_props.put(r#ref, final_generated_name);
                     }
                 }
             }
@@ -2396,7 +2392,7 @@ impl LinkerContext<'_, '_> {
                 self.chunks_runtime_ref,
                 1,
                 Index::RUNTIME,
-            )?;
+            );
             if self.graph.parts_live[id].is_set(part_index as usize) {
                 for dependency in self.graph.ast.items_parts()[id].as_slice()[part_index as usize]
                     .dependencies
@@ -2874,53 +2870,46 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                         DependencyList::new_in(bun_alloc::AstAlloc)
                     };
                 let mut symbol_uses = PartSymbolUseMap::default();
-                symbol_uses
-                    .put(wrapper_ref, SymbolUse::unscoped(1))
-                    .expect("OOM");
+                symbol_uses.put(wrapper_ref, SymbolUse::unscoped(1));
                 let exports_ref = self.graph.ast.items_exports_ref()[source_index as usize];
                 let module_ref = self.graph.ast.items_module_ref()[source_index as usize];
                 let wrap_ref = self.graph.ast.items_wrapper_ref()[source_index as usize];
-                let part_index = self
-                    .graph
-                    .add_part_to_file(
-                        source_index,
-                        Part {
-                            symbol_uses,
-                            declared_symbols: DeclaredSymbolList::from_slice(&[
-                                DeclaredSymbol {
-                                    ref_: exports_ref,
-                                    is_top_level: true,
-                                },
-                                DeclaredSymbol {
-                                    ref_: module_ref,
-                                    is_top_level: true,
-                                },
-                                DeclaredSymbol {
-                                    ref_: wrap_ref,
-                                    is_top_level: true,
-                                },
-                            ])
-                            .expect("unreachable"),
-                            dependencies,
-                            ..Default::default()
-                        },
-                    )
-                    .expect("unreachable");
+                let part_index = self.graph.add_part_to_file(
+                    source_index,
+                    Part {
+                        symbol_uses,
+                        declared_symbols: DeclaredSymbolList::from_slice(&[
+                            DeclaredSymbol {
+                                ref_: exports_ref,
+                                is_top_level: true,
+                            },
+                            DeclaredSymbol {
+                                ref_: module_ref,
+                                is_top_level: true,
+                            },
+                            DeclaredSymbol {
+                                ref_: wrap_ref,
+                                is_top_level: true,
+                            },
+                        ])
+                        .expect("unreachable"),
+                        dependencies,
+                        ..Default::default()
+                    },
+                );
                 debug_assert!(part_index != bun_ast::NAMESPACE_EXPORT_PART_INDEX);
                 self.graph.meta.items_wrapper_part_index_mut()[source_index as usize] =
                     crate::Index::part(part_index);
 
                 // Bake uses a wrapping approach that does not use __commonJS
                 if self.options.output_format != Format::InternalBakeDev {
-                    self.graph
-                        .generate_symbol_import_and_use(
-                            source_index,
-                            part_index,
-                            cjs_runtime_ref,
-                            1,
-                            crate::Index::RUNTIME,
-                        )
-                        .expect("unreachable");
+                    self.graph.generate_symbol_import_and_use(
+                        source_index,
+                        part_index,
+                        cjs_runtime_ref,
+                        1,
+                        crate::Index::RUNTIME,
+                    );
                 }
             }
 
@@ -3008,50 +2997,41 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                 }
 
                 let mut symbol_uses = PartSymbolUseMap::default();
-                symbol_uses
-                    .put(wrapper_ref, SymbolUse::unscoped(1))
-                    .expect("OOM");
-                let part_index = self
-                    .graph
-                    .add_part_to_file(
-                        source_index,
-                        Part {
-                            symbol_uses,
-                            declared_symbols: DeclaredSymbolList::from_slice(&[DeclaredSymbol {
-                                ref_: wrapper_ref,
-                                is_top_level: true,
-                            }])
-                            .expect("unreachable"),
-                            dependencies,
-                            ..Default::default()
-                        },
-                    )
-                    .expect("unreachable");
+                symbol_uses.put(wrapper_ref, SymbolUse::unscoped(1));
+                let part_index = self.graph.add_part_to_file(
+                    source_index,
+                    Part {
+                        symbol_uses,
+                        declared_symbols: DeclaredSymbolList::from_slice(&[DeclaredSymbol {
+                            ref_: wrapper_ref,
+                            is_top_level: true,
+                        }])
+                        .expect("unreachable"),
+                        dependencies,
+                        ..Default::default()
+                    },
+                );
                 debug_assert!(part_index != bun_ast::NAMESPACE_EXPORT_PART_INDEX);
                 self.graph.meta.items_wrapper_part_index_mut()[source_index as usize] =
                     crate::Index::part(part_index);
                 if wrapper_ref.is_valid() && self.options.output_format != Format::InternalBakeDev {
-                    self.graph
-                        .generate_symbol_import_and_use(
-                            source_index,
-                            part_index,
-                            self.esm_runtime_ref,
-                            1,
-                            crate::Index::RUNTIME,
-                        )
-                        .expect("OOM");
+                    self.graph.generate_symbol_import_and_use(
+                        source_index,
+                        part_index,
+                        self.esm_runtime_ref,
+                        1,
+                        crate::Index::RUNTIME,
+                    );
 
                     // Only mark __promiseAll as used if we have multiple async dependencies
                     if needs_promise_all {
-                        self.graph
-                            .generate_symbol_import_and_use(
-                                source_index,
-                                part_index,
-                                self.promise_all_runtime_ref,
-                                1,
-                                crate::Index::RUNTIME,
-                            )
-                            .expect("OOM");
+                        self.graph.generate_symbol_import_and_use(
+                            source_index,
+                            part_index,
+                            self.promise_all_runtime_ref,
+                            1,
+                            crate::Index::RUNTIME,
+                        );
                     }
                 }
             }
@@ -3874,19 +3854,17 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
         result: &MatchImport,
         re_exports: bun_alloc::AstVec<Dependency>,
     ) {
-        imports_to_bind
-            .put(
-                import_ref,
-                crate::ImportData {
-                    re_exports,
-                    data: ImportTracker {
-                        source_index: crate::Index::init(result.source_index),
-                        import_ref: result.r#ref,
-                        ..Default::default()
-                    },
+        imports_to_bind.put(
+            import_ref,
+            crate::ImportData {
+                re_exports,
+                data: ImportTracker {
+                    source_index: crate::Index::init(result.source_index),
+                    import_ref: result.r#ref,
+                    ..Default::default()
                 },
-            )
-            .expect("unreachable");
+            },
+        );
         if result.kind == MatchImportKind::NormalAndNamespace {
             self.symbol_mut(import_ref).namespace_alias =
                 Some(bun_alloc::ast_box(G::NamespaceAlias {
@@ -4264,9 +4242,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                     if symbol.import_item_status == ImportItemStatus::MaybeType {
                         symbol.import_item_status = ImportItemStatus::Missing;
                     }
-                    meta.probably_typescript_type[source_index as usize]
-                        .put(import_ref, ())
-                        .expect("unreachable");
+                    meta.probably_typescript_type[source_index as usize].put(import_ref, ());
                 }
                 MatchImportKind::Ambiguous => {
                     let source = matcher.get_source(source_index);
@@ -4410,8 +4386,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                     .import_member_bindings
                     .entry(base)
                     .or_default()
-                    .put_static_key(name.slice(), resolved.r#ref)
-                    .expect("OOM");
+                    .put_static_key(name.slice(), resolved.r#ref);
 
                 // From here on this is an ordinary use of the target's symbol by this
                 // part: move the use count over, record it as an import of this file
@@ -4430,19 +4405,17 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                 if resolved.source_index != source_index
                     && !imports_to_bind.contains(&resolved.r#ref)
                 {
-                    imports_to_bind
-                        .put(
-                            resolved.r#ref,
-                            crate::ImportData {
-                                data: ImportTracker {
-                                    source_index: crate::Index::init(resolved.source_index),
-                                    import_ref: resolved.r#ref,
-                                    ..Default::default()
-                                },
+                    imports_to_bind.put(
+                        resolved.r#ref,
+                        crate::ImportData {
+                            data: ImportTracker {
+                                source_index: crate::Index::init(resolved.source_index),
+                                import_ref: resolved.r#ref,
                                 ..Default::default()
                             },
-                        )
-                        .expect("OOM");
+                            ..Default::default()
+                        },
+                    );
                 }
                 for &part in parts_declaring(resolved.source_index, resolved.r#ref) {
                     dependencies.push(Dependency {
@@ -4500,7 +4473,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                 can_be_removed_if_unused: true,
                 ..Default::default()
             },
-        )?;
+        );
 
         self.graph.generate_symbol_import_and_use(
             source_index,
@@ -4508,7 +4481,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             module_ref,
             1,
             crate::Index::init(source_index),
-        )?;
+        );
 
         let resolved_exports =
             &mut self.graph.meta.items_resolved_exports_mut()[source_index as usize];
@@ -4522,7 +4495,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                 },
                 ..Default::default()
             },
-        )?;
+        );
         Ok((r#ref, part_index))
     }
 
@@ -4530,7 +4503,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         &self,
         mut j: StringJoiner<'r>,
         count: u32,
-    ) -> Result<crate::chunk::IntermediateOutput<'r>, BunError> {
+    ) -> crate::chunk::IntermediateOutput<'r> {
         let _trace = bun::perf::trace("Bundler.breakOutputIntoPieces");
 
         type OutputPiece = crate::chunk::OutputPiece;
@@ -4541,11 +4514,11 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             // 2. require()
             // 3. require.resolve()
             // 4. externals
-            return Ok(crate::chunk::IntermediateOutput::Joiner(j));
+            return crate::chunk::IntermediateOutput::Joiner(j);
         }
 
         let mut pieces: Vec<OutputPiece> = Vec::new();
-        let complete_output: Box<[u8]> = j.done()?;
+        let complete_output: Box<[u8]> = j.done();
         let mut output: &[u8] = &complete_output;
 
         let prefix = self.unique_key_prefix;
@@ -4628,8 +4601,9 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             query: crate::chunk::Query::NONE,
         });
 
-        Ok(crate::chunk::IntermediateOutput::Pieces(
-            crate::chunk::OutputPieces::new(pieces, complete_output),
+        crate::chunk::IntermediateOutput::Pieces(crate::chunk::OutputPieces::new(
+            pieces,
+            complete_output,
         ))
     }
 }
@@ -4696,20 +4670,19 @@ impl InsideWrapperPrefix {
         self.sync_dependencies_end += 1;
     }
 
-    pub(crate) fn append_non_dependency(&mut self, stmt: Stmt) -> Result<(), AllocError> {
+    pub(crate) fn append_non_dependency(&mut self, stmt: Stmt) {
         self.append_non_dependency_slice(&[stmt])
     }
 
-    pub(crate) fn append_non_dependency_slice(&mut self, stmts: &[Stmt]) -> Result<(), AllocError> {
+    pub(crate) fn append_non_dependency_slice(&mut self, stmts: &[Stmt]) {
         self.stmts.extend_from_slice(stmts);
         // Up to the first async dependency, everything runs in the order of the imports
         if !self.has_async_dependency {
             self.sync_dependencies_end = self.stmts.len();
         }
-        Ok(())
     }
 
-    fn append_sync_dependency(&mut self, call_expr: Expr) -> Result<(), AllocError> {
+    fn append_sync_dependency(&mut self, call_expr: Expr) {
         self.stmts.insert(
             self.sync_dependencies_end,
             Stmt::alloc(
@@ -4721,7 +4694,6 @@ impl InsideWrapperPrefix {
             ),
         );
         self.sync_dependencies_end += 1;
-        Ok(())
     }
 
     /// Behind the statements that are there already. What only starts beside an async dependency stands in its list.
@@ -4730,7 +4702,7 @@ impl InsideWrapperPrefix {
         call_expr: Expr,
         is_async: bool,
         promise_all_ref: Ref,
-    ) -> Result<(), AllocError> {
+    ) {
         let dependencies = self.sync_dependencies_end + usize::from(self.has_async_dependency);
         if self.stmts.len() == dependencies {
             return if is_async || self.has_async_dependency {
@@ -4754,11 +4726,7 @@ impl InsideWrapperPrefix {
         ))
     }
 
-    fn append_async_dependency(
-        &mut self,
-        call_expr: Expr,
-        promise_all_ref: Ref,
-    ) -> Result<(), AllocError> {
+    fn append_async_dependency(&mut self, call_expr: Expr, promise_all_ref: Ref) {
         if !self.has_async_dependency {
             self.has_async_dependency = true;
             self.stmts.insert(
@@ -4771,7 +4739,7 @@ impl InsideWrapperPrefix {
                     Loc::EMPTY,
                 ),
             );
-            return Ok(());
+            return;
         }
 
         // Note: deep AST mutation chain — `s_expr_mut`/`e_await_mut`/
@@ -4853,7 +4821,6 @@ impl InsideWrapperPrefix {
                 Loc::EMPTY,
             );
         }
-        Ok(())
     }
 }
 

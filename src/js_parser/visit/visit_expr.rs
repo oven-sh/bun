@@ -199,7 +199,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         name: &'a [u8],
         used_as: UsedAs,
     ) -> E::Identifier {
-        let result = p.find_symbol(loc, name).expect("unreachable");
+        let result = p.find_symbol(loc, name);
         let mut e_ = E::Identifier::init(result.r#ref);
 
         if p.options.features.defers_requires
@@ -686,7 +686,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
 
         // Substitute user-specified defines
-        let name = (e_.index.data.e_string()).and_then(|name| name.string(p.arena).ok());
+        let name = (e_.index.data.e_string()).map(|name| name.string(p.arena));
         let mut is_dropped = false;
         if let Some(define) = name.and_then(|name| p.find_dot_define(expr, name, used_as)) {
             let DefineData { expr: value, flags } = &define.data;
@@ -714,7 +714,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         match e_.index.data {
             Data::EPrivateIdentifier(mut private) => {
                 let name = p.load_name_from_ref(private.ref_);
-                let result = p.find_symbol(e_.index.loc, name).expect("unreachable");
+                let result = p.find_symbol(e_.index.loc, name);
                 private.ref_ = result.r#ref;
 
                 // Unlike regular identifiers, there are no unbound private identifiers
@@ -1235,8 +1235,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         loc: e_.name_loc,
                         ref_: js_ast::Ref::NONE,
                     },
-                )
-                .expect("oom");
+                );
                 p.note_tracked_namespace_use(id.ref_);
             }
         }
@@ -1938,8 +1937,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
 
             if e_.args.len_u32() >= 1 {
-                p.check_dynamic_specifier(e_.args.slice()[0], e_.target.loc, "require()")
-                    .expect("unreachable");
+                p.check_dynamic_specifier(e_.args.slice()[0], e_.target.loc, "require()");
             }
 
             if p.options.features.allow_runtime {
@@ -1982,8 +1980,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
 
             if e_.args.len_u32() >= 1 {
-                p.check_dynamic_specifier(e_.args.slice()[0], e_.target.loc, "require.resolve()")
-                    .expect("unreachable");
+                p.check_dynamic_specifier(e_.args.slice()[0], e_.target.loc, "require.resolve()");
             }
 
             return;
@@ -2276,8 +2273,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         };
         let entered = p.while_loading.enter_function(expr.loc);
 
-        p.push_scope_for_visit_pass(js_ast::scope::Kind::FunctionArgs, expr.loc)
-            .expect("unreachable");
+        p.push_scope_for_visit_pass(js_ast::scope::Kind::FunctionArgs, expr.loc);
         let dupe: &'a mut [Stmt] = p.arena.alloc_slice_copy(e_.body.stmts.slice());
         let rc_candidate = p.enter_react_compiler_candidate(
             false,
@@ -2297,8 +2293,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 is_unique_formal_parameters: true,
             },
         );
-        p.push_scope_for_visit_pass(js_ast::scope::Kind::FunctionBody, e_.body.loc)
-            .expect("unreachable");
+        p.push_scope_for_visit_pass(js_ast::scope::Kind::FunctionBody, e_.body.loc);
 
         let prev_hook_calls = p.react_refresh.replace_hook_calls(HookCalls::NoneSeen);
 
@@ -2331,8 +2326,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 is_top_level: taken.is_top_level,
             });
         }
-        p.visit_stmts_and_prepend_temp_refs(&mut stmts_list, &mut temp_opts)
-            .expect("unreachable");
+        p.visit_stmts_and_prepend_temp_refs(&mut stmts_list, &mut temp_opts);
         p.react_compiler_pending = None;
         if let Some(result) = p.react_compiler_result.take() {
             e_.args = result.args;

@@ -697,13 +697,12 @@ impl Snapshots {
         &mut self,
         test_file: TestFile,
         value: InlineSnapshotToWrite,
-    ) -> Result<(), Error> {
+    ) {
         self.inline_snapshots_to_write
             .entry(test_file.id)
             .or_insert_with(|| InlineSnapshotsOfFile { path: test_file.path, snapshots: Vec::new() })
             .snapshots
             .push(value);
-        Ok(())
     }
 
     #[optimize(size)]

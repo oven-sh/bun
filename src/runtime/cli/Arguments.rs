@@ -1239,7 +1239,7 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
         Ok(a) => a,
         Err(err) => {
             // Report useful error and exit
-            let _ = diag.report(Output::error_writer(), err);
+            diag.report(Output::error_writer(), err);
             if !is_removed(Feature::Tools) {
                 command::tag_print_help(cmd, false);
             }
@@ -1384,7 +1384,7 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
     }
 
     if command::LOADS_CONFIG[cmd] {
-        load_config_with_cmd_args(cmd, &args, ctx)?;
+        load_config_with_cmd_args(cmd, &args, ctx);
         if may_refuse_options {
             let named_file = args.option(b"--config").filter(|file| !file.is_empty());
             startup_options::reject_unusable_bunfig_settings(ctx, named_file);

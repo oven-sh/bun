@@ -927,8 +927,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         }
 
         let loc = key.loc;
-        let reflect = (p.find_symbol(loc, b"Reflect"))
-            .map_or(Expr::EMPTY, |it| Expr::init_identifier(it.r#ref, loc));
+        let reflect = Expr::init_identifier(p.find_symbol(loc, b"Reflect").r#ref, loc);
         if p.unbound_name(&reflect).is_none() {
             return key;
         }
@@ -1783,8 +1782,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
     }
 
     fn new_weak_map(p: &mut P<'a, '_, TYPESCRIPT>, loc: Loc) -> Expr {
-        let target = (p.find_symbol(loc, b"WeakMap"))
-            .map_or(Expr::EMPTY, |it| Expr::init_identifier(it.r#ref, loc));
+        let target = Expr::init_identifier(p.find_symbol(loc, b"WeakMap").r#ref, loc);
         let new = E::New {
             target,
             close_parens_loc: loc,

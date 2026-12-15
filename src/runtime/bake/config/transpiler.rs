@@ -61,18 +61,18 @@ impl Framework {
             out.options.target.default_conditions(),
             out.options.target.is_server_side(),
             &[],
-        )?;
+        );
         if renderer == Graph::Server && self.server_components.is_some() {
-            out.options.conditions.append_slice(&[b"react-server"])?;
+            out.options.conditions.append_slice(&[b"react-server"]);
         }
         if mode == Mode::Development {
             // Support `esm-env` package using this condition.
-            out.options.conditions.append_slice(&[b"development"])?;
+            out.options.conditions.append_slice(&[b"development"]);
         }
         // Ensure "node" condition is included for server-side rendering
         // This helps with package.json imports field resolution
         if renderer == Graph::Server || renderer == Graph::Ssr {
-            out.options.conditions.append_slice(&[b"node"])?;
+            out.options.conditions.append_slice(&[b"node"]);
         }
 
         out.options.production = mode != Mode::Development;

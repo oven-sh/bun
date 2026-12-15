@@ -680,7 +680,7 @@ pub fn expand_entry_points<T: AsRef<[u8]>>(
         for file in files {
             let path = absolute_path(working_directory, &file);
             if !absolute_paths.contains(&path) {
-                bun_core::handle_oom(absolute_paths.insert(&path));
+                absolute_paths.insert(&path);
                 expanded.push(file);
             }
         }

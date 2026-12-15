@@ -201,7 +201,7 @@ pub(crate) fn init_external_modules(
                 suffix: Box::from(&external[i + 1..]),
             });
         } else if bun_paths::is_package_path(external) {
-            result.node_modules.insert(external).expect("unreachable");
+            result.node_modules.insert(external);
         } else {
             // On POSIX `import` reads `\` as `/`, and `require()` does not.
             let mut imported = path.to_vec();
@@ -210,7 +210,7 @@ pub(crate) fn init_external_modules(
             strings::replace_char_in_place(&mut imported[start..], b'\\', bun_paths::SEP);
             for spelling in [path, &imported] {
                 let normalized = bun_resolver::resolve_keeping_sep(&[cwd, spelling]);
-                result.abs_paths.insert(&normalized).expect("unreachable");
+                result.abs_paths.insert(&normalized);
             }
         }
     }
@@ -337,19 +337,17 @@ impl TargetExt for Target {
         ];
 
         if self == Target::Node {
-            exts.ensure_total_capacity(OUT_EXTENSIONS_LIST.len() * 2)
-                .expect("OOM");
+            exts.ensure_total_capacity(OUT_EXTENSIONS_LIST.len() * 2);
             for &ext in OUT_EXTENSIONS_LIST {
-                exts.put_static_key(ext, b".mjs").expect("OOM");
+                exts.put_static_key(ext, b".mjs");
             }
         } else {
-            exts.ensure_total_capacity(OUT_EXTENSIONS_LIST.len() + 1)
-                .expect("OOM");
-            exts.put_static_key(b".mjs", b".js").expect("OOM");
+            exts.ensure_total_capacity(OUT_EXTENSIONS_LIST.len() + 1);
+            exts.put_static_key(b".mjs", b".js");
         }
 
         for &ext in OUT_EXTENSIONS_LIST {
-            exts.put_static_key(ext, b".js").expect("OOM");
+            exts.put_static_key(ext, b".js");
         }
 
         exts
@@ -683,11 +681,7 @@ pub struct ESMConditions {
 }
 
 impl ESMConditions {
-    pub fn init(
-        defaults: &[&[u8]],
-        allow_addons: bool,
-        conditions: &[&[u8]],
-    ) -> Result<ESMConditions, bun_alloc::AllocError> {
+    pub fn init(defaults: &[&[u8]], allow_addons: bool, conditions: &[&[u8]]) -> ESMConditions {
         let mut default_condition_amp = ConditionsMap::default();
 
         let mut import_condition_map = ConditionsMap::default();
@@ -738,15 +732,15 @@ impl ESMConditions {
         require_condition_map.insert(b"default".as_slice(), ());
         style_condition_map.insert(b"default".as_slice(), ());
 
-        Ok(ESMConditions {
+        ESMConditions {
             default: default_condition_amp,
             import: import_condition_map,
             require: require_condition_map,
             style: style_condition_map,
-        })
+        }
     }
 
-    pub fn append_slice(&mut self, conditions: &[&[u8]]) -> Result<(), bun_alloc::AllocError> {
+    pub fn append_slice(&mut self, conditions: &[&[u8]]) {
         self.default.reserve(conditions.len());
         self.import.reserve(conditions.len());
         self.require.reserve(conditions.len());
@@ -758,7 +752,6 @@ impl ESMConditions {
             self.require.insert(*condition, ());
             self.style.insert(*condition, ());
         }
-        Ok(())
     }
 }
 
@@ -954,7 +947,7 @@ impl Default for ResolveFileExtensionsGroup {
 pub fn loaders_from_transform_options(
     loaders: Option<&api::LoaderMap>,
     target: Target,
-) -> Result<StringArrayHashMap<Loader>, bun_alloc::AllocError> {
+) -> StringArrayHashMap<Loader> {
     // Borrow the caller's `LoaderMap` (a `Vec<u8>` + `Vec<Box<[u8]>>`); this fn
     // only reads from it, so there's no need to clone it on every call.
     let empty = api::LoaderMap::default();
@@ -1009,7 +1002,7 @@ pub fn loaders_from_transform_options(
         }
     }
 
-    Ok(loaders)
+    loaders
 }
 
 pub use bun_options_types::output_options::{AbsPaths, LegalComments, OutputOptions};
@@ -1398,7 +1391,7 @@ pub use bun_options_types::bundle_enums::TreeShaking;
 fn clone_macro_remap(src: &MacroRemap) -> MacroRemap {
     let mut out = MacroRemap::default();
     for (k, v) in src.iter() {
-        bun_core::handle_oom(out.put(k, bun_core::handle_oom(v.clone())));
+        out.put(k, bun_core::handle_oom(v.clone()));
     }
     out
 }
@@ -1713,7 +1706,7 @@ impl<'a> BundleOptions<'a> {
     pub(crate) fn from_api(
         log: &bun_ast::Log,
         transform: api::TransformOptions,
-    ) -> Result<BundleOptions<'a>, crate::Error> {
+    ) -> BundleOptions<'a> {
         use core::sync::atomic::Ordering;
 
         // Keep `transform` behind an `Arc` so stashing it in `transform_options`
@@ -1723,7 +1716,7 @@ impl<'a> BundleOptions<'a> {
         let transform = std::sync::Arc::new(transform);
 
         let target = <Target as bun_options_types::TargetExt>::from_api(transform.target);
-        let loaders = loaders_from_transform_options(transform.loaders.as_ref(), target)?;
+        let loaders = loaders_from_transform_options(transform.loaders.as_ref(), target);
         let bundler_feature_flags = Runtime::Features::init_bundler_feature_flags(
             &transform
                 .feature_flags
@@ -1913,7 +1906,7 @@ impl<'a> BundleOptions<'a> {
                     .iter()
                     .map(|s| &**s)
                     .collect::<Vec<&[u8]>>(),
-            )?;
+            );
         }
 
         match opts.target {
@@ -1997,7 +1990,7 @@ impl<'a> BundleOptions<'a> {
                 Ordering::Relaxed,
             );
         }
-        Ok(opts)
+        opts
     }
 }
 
@@ -2048,19 +2041,19 @@ impl TransformResult {
         outbase: Box<[u8]>,
         output_files: Box<[OutputFile]>,
         log: &bun_ast::Log,
-    ) -> Result<TransformResult, crate::Error> {
+    ) -> TransformResult {
         let mut errors: Vec<bun_ast::Msg> = Vec::with_capacity(log.errors.get() as usize);
         log.msgs.with_taken(|msgs| {
             let msgs = msgs.iter().filter(|msg| msg.kind == bun_ast::Kind::Err);
             errors.extend(msgs.cloned());
         });
 
-        Ok(TransformResult {
+        TransformResult {
             metafile: None,
             outbase,
             output_files,
             errors: errors.into_boxed_slice(),
-        })
+        }
     }
 }
 

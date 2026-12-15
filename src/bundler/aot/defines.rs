@@ -406,7 +406,7 @@ mod tests {
             |options, _| {
                 let mut flags = StringSet::new();
                 for name in [&b"SECOND"[..], b"FIRST"] {
-                    flags.insert(name).expect("the set grows");
+                    flags.insert(name);
                 }
                 options.bundler_feature_flags = Some(Box::new(flags));
             },

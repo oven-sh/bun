@@ -204,8 +204,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                         loc: name_loc,
                                         ref_: bun_ast::Ref::NONE,
                                     },
-                                )
-                                .expect("oom");
+                                );
                             p.note_tracked_namespace_use(im.namespace_ref);
                         }
                     }
@@ -214,17 +213,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     // `require("str").foo` — record the alias; the expression is left as-is.
                     if can_track_dynamic_import_member {
                         if let Some(ns) = p.require_namespace_ref(req) {
-                            p.import_items_for_namespace
-                                .get_mut(&ns)
-                                .unwrap()
-                                .put(
-                                    name,
-                                    LocRef {
-                                        loc: name_loc,
-                                        ref_: bun_ast::Ref::NONE,
-                                    },
-                                )
-                                .expect("oom");
+                            p.import_items_for_namespace.get_mut(&ns).unwrap().put(
+                                name,
+                                LocRef {
+                                    loc: name_loc,
+                                    ref_: bun_ast::Ref::NONE,
+                                },
+                            );
                         }
                     }
                 }
@@ -250,8 +245,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                             loc: name_loc,
                                             ref_: bun_ast::Ref::NONE,
                                         },
-                                    )
-                                    .expect("oom");
+                                    );
                                     p.note_tracked_namespace_use(id.ref_);
                                 }
                             }
@@ -285,8 +279,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                     p.import_items_for_namespace
                                         .get_mut(&id.ref_)
                                         .unwrap()
-                                        .put(name, new_item)
-                                        .expect("unreachable");
+                                        .put(name, new_item);
                                     p.is_import_item.insert(new_ref);
 
                                     let symbol = &mut p.symbols[new_ref.inner_index() as usize];
@@ -500,20 +493,18 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                     let new_ref =
                                         p.new_symbol(js_ast::symbol::Kind::Other, sym_name);
                                     VecExt::append(&mut p.module_scope_mut().generated, new_ref);
-                                    p.commonjs_named_exports
-                                        .put(
-                                            name,
-                                            CommonJSNamedExport {
-                                                loc_ref: LocRef {
-                                                    loc: name_loc,
-                                                    ref_: new_ref,
-                                                },
-                                                needs_decl: true,
-                                                assign_count: 0,
-                                                decl_value: Default::default(),
+                                    p.commonjs_named_exports.put(
+                                        name,
+                                        CommonJSNamedExport {
+                                            loc_ref: LocRef {
+                                                loc: name_loc,
+                                                ref_: new_ref,
                                             },
-                                        )
-                                        .expect("unreachable");
+                                            needs_decl: true,
+                                            assign_count: 0,
+                                            decl_value: Default::default(),
+                                        },
+                                    );
                                     if p.commonjs_named_exports_needs_conversion == u32::MAX {
                                         p.commonjs_named_exports_needs_conversion =
                                             (p.commonjs_named_exports.count() - 1) as u32;
@@ -693,20 +684,18 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                             &mut p.module_scope_mut().generated,
                                             new_ref,
                                         );
-                                        p.commonjs_named_exports
-                                            .put(
-                                                name,
-                                                CommonJSNamedExport {
-                                                    loc_ref: LocRef {
-                                                        loc: name_loc,
-                                                        ref_: new_ref,
-                                                    },
-                                                    needs_decl: true,
-                                                    assign_count: 0,
-                                                    decl_value: Default::default(),
+                                        p.commonjs_named_exports.put(
+                                            name,
+                                            CommonJSNamedExport {
+                                                loc_ref: LocRef {
+                                                    loc: name_loc,
+                                                    ref_: new_ref,
                                                 },
-                                            )
-                                            .expect("unreachable");
+                                                needs_decl: true,
+                                                assign_count: 0,
+                                                decl_value: Default::default(),
+                                            },
+                                        );
                                         if p.commonjs_named_exports_needs_conversion == u32::MAX {
                                             p.commonjs_named_exports_needs_conversion =
                                                 (p.commonjs_named_exports.count() - 1) as u32;
@@ -916,10 +905,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     pub(crate) fn maybe_defined_helper(&mut self, identifier_expr: Expr) -> Expr {
         let p = self;
         let test = Self::check_if_defined_helper(p, identifier_expr);
-        let object_ref = p
-            .find_symbol(bun_ast::Loc::EMPTY, b"Object")
-            .expect("unreachable")
-            .r#ref;
+        let object_ref = p.find_symbol(bun_ast::Loc::EMPTY, b"Object").r#ref;
         let yes = p.new_expr(E::Identifier::init(object_ref), bun_ast::Loc::EMPTY);
         p.new_expr(
             E::If {

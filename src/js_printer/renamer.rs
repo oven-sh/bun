@@ -172,7 +172,7 @@ impl MinifyRenamer {
     pub fn init(
         first_top_level_slots: &js_ast::SlotCounts,
         mut reserved_names: StringHashMap<u32>,
-    ) -> Result<Box<MinifyRenamer>, bun_alloc::AllocError> {
+    ) -> Box<MinifyRenamer> {
         let mut slots = SymbolSlotList::default();
 
         for (ns, &count) in first_top_level_slots.slots.iter() {
@@ -183,14 +183,14 @@ impl MinifyRenamer {
         }
 
         // #14586: here, not in `compute_initial_reserved_names`, so `NumberRenamer` keeps user `$` verbatim.
-        reserved_names.put(b"$", 1).expect("unreachable");
+        reserved_names.put(b"$", 1);
 
-        Ok(Box::new(MinifyRenamer {
+        Box::new(MinifyRenamer {
             reserved_names,
             slots,
             top_level_symbol_to_slot: TopLevelSymbolSlotMap::default(),
             name_minifier: None,
-        }))
+        })
     }
 
     pub fn as_renamer<'a>(&'a self, symbols: &'a symbol::Map<'a>) -> Renamer<'a> {
@@ -225,7 +225,7 @@ impl MinifyRenamer {
         top_level_symbols: &mut Vec<StableSymbolCount>,
         symbol_uses: &js_ast::part::SymbolUseMap,
         stable_source_indices: &[u32],
-    ) -> Result<(), bun_alloc::AllocError> {
+    ) {
         // ArrayHashMap exposes parallel keys()/values() slices, no .iter().
         for (key, value) in symbol_uses.keys().iter().zip(symbol_uses.values().iter()) {
             self.accumulate_symbol_use_count(
@@ -234,9 +234,8 @@ impl MinifyRenamer {
                 *key,
                 value.count_estimate(),
                 stable_source_indices,
-            )?;
+            );
         }
-        Ok(())
     }
 
     pub fn accumulate_symbol_use_count(
@@ -246,13 +245,13 @@ impl MinifyRenamer {
         ref_: Ref,
         count: u32,
         stable_source_indices: &[u32],
-    ) -> Result<(), bun_alloc::AllocError> {
+    ) {
         let ref_ = symbols.follow_printed(ref_);
         let symbol: &Symbol = symbols.get_const(ref_).unwrap();
 
         let ns = symbol.slot_namespace();
         if ns == SlotNamespace::MustNotBeRenamed {
-            return Ok(());
+            return;
         }
 
         if let Some(i) = symbol.nested_scope_slot() {
@@ -261,7 +260,7 @@ impl MinifyRenamer {
             if symbol.must_start_with_capital_letter_for_jsx() {
                 slot.needs_capital_for_jsx = true;
             }
-            return Ok(());
+            return;
         }
 
         top_level_symbols.push(StableSymbolCount {
@@ -269,7 +268,6 @@ impl MinifyRenamer {
             ref_,
             count,
         });
-        Ok(())
     }
 
     pub fn allocate_top_level_symbol_slots(
@@ -280,7 +278,7 @@ impl MinifyRenamer {
         // Upper bound (a ref can repeat across files); sizes the map and the
         // default namespace, where nearly all top-level symbols live, once.
         self.top_level_symbol_to_slot
-            .ensure_total_capacity(top_level_symbols.len())?;
+            .ensure_total_capacity(top_level_symbols.len());
         self.slots[SlotNamespace::Default].reserve(top_level_symbols.len());
         for stable in top_level_symbols {
             let symbol: &Symbol = symbols.get_const(stable.ref_).unwrap();
@@ -324,40 +322,30 @@ impl MinifyRenamer {
     /// Gives top-level symbol `ref_` the name `name` ahead of
     /// `assign_names_by_frequency`, which then hands `name` to nothing else.
     /// Used for bindings that cross chunks, so every chunk calls them the same.
-    pub fn pin(
-        &mut self,
-        symbols: &symbol::Map,
-        ref_: Ref,
-        name: &[u8],
-    ) -> Result<(), bun_alloc::AllocError> {
+    pub fn pin(&mut self, symbols: &symbol::Map, ref_: Ref, name: &[u8]) {
         let ref_ = symbols.follow(ref_);
         let Some(&slot) = self.top_level_symbol_to_slot.get(&ref_) else {
-            return Ok(());
+            return;
         };
         let ns = symbols.get_const(ref_).unwrap().slot_namespace();
         let slot = &mut self.slots[ns][slot];
         slot.name = InlineString::init(name);
         slot.pinned = true;
-        self.reserved_names.put(name, 1)?;
-        Ok(())
+        self.reserved_names.put(name, 1);
     }
 
     /// Names every slot not already pinned, using the `name_minifier` stored
     /// by the accumulate step.
-    pub fn finish(&mut self) -> Result<(), crate::Error> {
+    pub fn finish(&mut self) {
         let name_minifier = self
             .name_minifier
             .take()
             .expect("name_minifier set before finish");
-        let result = self.assign_names_by_frequency(&name_minifier);
+        self.assign_names_by_frequency(&name_minifier);
         self.name_minifier = Some(name_minifier);
-        result
     }
 
-    pub fn assign_names_by_frequency(
-        &mut self,
-        name_minifier: &js_ast::NameMinifier,
-    ) -> Result<(), crate::Error> {
+    pub fn assign_names_by_frequency(&mut self, name_minifier: &js_ast::NameMinifier) {
         let mut name_buf: Vec<u8> = Vec::with_capacity(64);
 
         let mut sorted: Vec<SlotAndCount> = Vec::new();
@@ -380,7 +368,7 @@ impl MinifyRenamer {
             let mut next_name: isize = 0;
 
             for data in sorted.iter() {
-                name_minifier.number_to_minified_name(&mut name_buf, next_name)?;
+                name_minifier.number_to_minified_name(&mut name_buf, next_name);
                 next_name += 1;
 
                 // Make sure we never generate a reserved name. We only have to worry
@@ -391,20 +379,20 @@ impl MinifyRenamer {
                 match ns {
                     symbol::SlotNamespace::Default => {
                         while self.reserved_names.contains_key(name_buf.as_slice()) {
-                            name_minifier.number_to_minified_name(&mut name_buf, next_name)?;
+                            name_minifier.number_to_minified_name(&mut name_buf, next_name);
                             next_name += 1;
                         }
 
                         if slots[data.slot as usize].needs_capital_for_jsx {
                             while name_buf[0] >= b'a' && name_buf[0] <= b'z' {
-                                name_minifier.number_to_minified_name(&mut name_buf, next_name)?;
+                                name_minifier.number_to_minified_name(&mut name_buf, next_name);
                                 next_name += 1;
                             }
                         }
                     }
                     symbol::SlotNamespace::Label => {
                         while js_lexer::keyword(name_buf.as_slice()).is_some() {
-                            name_minifier.number_to_minified_name(&mut name_buf, next_name)?;
+                            name_minifier.number_to_minified_name(&mut name_buf, next_name);
                             next_name += 1;
                         }
                     }
@@ -417,7 +405,6 @@ impl MinifyRenamer {
                 slots[data.slot as usize].name = InlineString::init(&name_buf);
             }
         }
-        Ok(())
     }
 }
 
@@ -672,7 +659,7 @@ fn valid_identifier_for(name: &[u8]) -> Option<Box<[u8]>> {
         debug_assert!(js_lexer::is_identifier(name));
         return None;
     }
-    let valid = MutableString::ensure_valid_identifier(name).expect("unreachable");
+    let valid = MutableString::ensure_valid_identifier(name);
     debug_assert!(js_lexer::is_identifier(&valid));
     Some(valid)
 }
@@ -682,14 +669,14 @@ fn numbered_name_buffer(name: &[u8]) -> MutableString {
     candidate
         .grow_if_needed(name.len() + 4)
         .expect("unreachable");
-    candidate.append_slice(name).expect("unreachable");
+    candidate.append_slice(name);
     candidate
 }
 
 /// `candidate[..prefix_len]` followed by `n`.
 fn write_numbered_name(candidate: &mut MutableString, prefix_len: usize, n: u32) {
     candidate.list.truncate(prefix_len);
-    candidate.append_int(u64::from(n)).expect("unreachable");
+    candidate.append_int(u64::from(n));
 }
 
 fn intern_into(ids: &mut NameIds, next_id: u32, name: NameStr) -> (u32, bool) {
@@ -750,7 +737,7 @@ impl<'a> NumberRenamer<'a> {
         root_names: &StringHashMap<u32>,
         files_in_chunk: &[u32],
         shared_rows: Option<&'a [u32]>,
-    ) -> Result<Box<Self>, bun_alloc::AllocError> {
+    ) -> Box<Self> {
         let (row_of_source, first_row) = match (shared_rows, files_in_chunk.first()) {
             (Some(rows), Some(&first)) => (RowOfSource::Shared(rows), rows[first as usize]),
             _ => {
@@ -797,7 +784,7 @@ impl<'a> NumberRenamer<'a> {
             symbols.dump();
         }
 
-        Ok(r)
+        r
     }
 
     /// `cross_chunk_names`: this renamer reserves the names of other chunks' symbols and stores no copy.
@@ -1342,7 +1329,7 @@ impl ScopeUseIndex {
 pub fn compute_initial_reserved_names(
     output_format: Format,
     keep_names: bool,
-) -> Result<StringHashMap<u32>, bun_alloc::AllocError> {
+) -> StringHashMap<u32> {
     #[cfg(target_arch = "wasm32")]
     {
         unreachable!();
@@ -1367,7 +1354,7 @@ pub fn compute_initial_reserved_names(
     names.ensure_total_capacity(
         cjs_names_len as usize
             + (Keywords.len() + StrictModeReservedWords.len() + 1 + EXTRAS.len()),
-    )?;
+    );
 
     for keyword in Keywords.keys() {
         names.put_assume_capacity(keyword, 1);
@@ -1396,11 +1383,11 @@ pub fn compute_initial_reserved_names(
 
     if keep_names {
         for name in crate::keep_names::NAMING_GLOBALS {
-            names.put(name, 1)?;
+            names.put(name, 1);
         }
     }
 
-    Ok(names)
+    names
 }
 
 pub fn compute_reserved_names_for_scope(
@@ -1409,7 +1396,7 @@ pub fn compute_reserved_names_for_scope(
     names: &mut StringHashMap<u32>,
 ) {
     for_each_reserved_name_in_scope(scope, symbols, &mut |name| {
-        names.put(name, 1).expect("unreachable");
+        names.put(name, 1);
     });
 }
 

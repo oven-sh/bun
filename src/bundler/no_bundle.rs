@@ -222,7 +222,7 @@ pub(crate) fn post_process(
                 omit_contents: false,
             },
         )?;
-        let source_map = pieces.finalize(&[])?;
+        let source_map = pieces.finalize(&[]);
         let syntax = match is_css {
             true => CommentSyntax::Css,
             false => CommentSyntax::Js,

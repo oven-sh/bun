@@ -185,7 +185,7 @@ fn run<'h>(
 
     let reachable_files = bundle.find_reachable_files()?;
     linker_graph.additional_output_files = bundle.process_files_to_copy(&reachable_files)?;
-    bundle.add_server_component_boundaries_as_extra_entry_points()?;
+    bundle.add_server_component_boundaries_as_extra_entry_points();
 
     let mut linker = LinkerContext::load(bundle, linker_graph, &reachable_files)?;
     let mut chunks = linker.link(bundle.transpiler.log())?;

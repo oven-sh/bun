@@ -69,14 +69,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 // The first name must be unbound, and not inside a "with" statement
                 (Data::EIdentifier(id), [only]) => {
                     let name = self.load_name_from_ref(id.ref_);
-                    return *name == **only
-                        && (self.find_symbol_with_record_usage::<false>(expr.loc, name))
-                            .is_ok_and(|result| {
-                                !result.is_inside_with_scope
-                                    && (result.r#ref.is_empty()
-                                        || self.symbols[result.r#ref.inner_index() as usize].kind
-                                            == symbol::Kind::Unbound)
-                            });
+                    if *name != **only {
+                        return false;
+                    }
+                    let result = self.find_symbol_with_record_usage::<false>(expr.loc, name);
+                    return !result.is_inside_with_scope
+                        && (result.r#ref.is_empty()
+                            || self.symbols[result.r#ref.inner_index() as usize].kind
+                                == symbol::Kind::Unbound);
                 }
                 _ => return false,
             };
@@ -193,8 +193,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     fn can_name_module_of_output(&mut self, loc: Loc) -> bool {
         self.options.bundle
             && self.options.output_format == Format::Cjs
-            && (self.find_symbol_with_record_usage::<false>(loc, b"module"))
-                .is_ok_and(|result| result.r#ref.eql(self.module_ref))
+            && self
+                .find_symbol_with_record_usage::<false>(loc, b"module")
+                .r#ref
+                .eql(self.module_ref)
     }
 
     /// "a.b.c" as if it were written at `loc`, except that no define applies to it.

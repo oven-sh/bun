@@ -567,7 +567,7 @@ impl<'a> Transpiler<'a> {
                 // that inherited environment variables are always available
                 // even when a parent directory is not readable.
                 let was_production = self.options.production;
-                env.load_process()?;
+                env.load_process();
                 let has_production_env = env.is_production();
                 if !was_production && has_production_env {
                     self.options.set_production(true);
@@ -624,7 +624,7 @@ impl<'a> Transpiler<'a> {
                 env.load(&dir, &env_files, suffix, skip_default_env)?;
             }
             DotEnvBehavior::disable => {
-                env.load_process()?;
+                env.load_process();
                 if env.is_production() {
                     self.options.set_production(true);
                     // See note in the `.prefix` arm.
@@ -872,7 +872,7 @@ pub(crate) fn resolver_bundle_options_subset(
                     B::Import(p) => R::Import(p.as_ref().into()),
                     B::Code(c) => R::Code(c.as_ref().into()),
                 };
-                m.put(k, rv).expect("oom");
+                m.put(k, rv);
             }
             ropts::Framework {
                 built_in_modules: m,
@@ -974,7 +974,7 @@ impl<'a> Transpiler<'a> {
         //     .arena = arena,
         // });
 
-        let bundle_options = options::BundleOptions::from_api(log, opts)?;
+        let bundle_options = options::BundleOptions::from_api(log, opts);
 
         // `Resolver.opts` is the resolver-crate subset
         // (`bun_resolver::options::BundleOptions`), nominally distinct from this
@@ -1304,7 +1304,7 @@ impl<'a> Transpiler<'a> {
                 // the real `parse` lives on `crate::cache::JavaScript`. Both
                 // are stateless unit structs, so calling the bundler-crate one
                 // directly is equivalent.
-                let parsed = match crate::cache::JavaScript::init().parse(
+                let parsed = crate::cache::JavaScript::init().parse(
                     arena,
                     opts,
                     define,
@@ -1312,10 +1312,7 @@ impl<'a> Transpiler<'a> {
                     source,
                     &mut host,
                     this_parse.runtime_transpiler_cache,
-                ) {
-                    Ok(Some(r)) => r,
-                    Ok(None) | Err(_) => return None,
-                };
+                )?;
                 Some(match parsed {
                     js_ast::Result::Ast(value) => ParseResult {
                         ast: *value,
@@ -1573,10 +1570,7 @@ fn parse_other_loader<'a>(
                         continue;
                     }
 
-                    let visited = match duplicate_key_checker.get_or_put(name) {
-                        Ok(v) => v,
-                        Err(_) => continue,
-                    };
+                    let visited = duplicate_key_checker.get_or_put(name);
                     if visited.found_existing {
                         decls[*visited.value_ptr as usize].value =
                             Some(prop.value.expect("infallible: prop has value"));
@@ -1589,10 +1583,9 @@ fn parse_other_loader<'a>(
                     *visited.value_ptr = count as u32;
 
                     symbols[count] = bun_ast::Symbol {
-                        original_name: match bun_core::MutableString::ensure_valid_identifier(name)
-                        {
-                            Ok(boxed) => arena.alloc_slice_copy(&boxed),
-                            Err(_) => return None,
+                        original_name: {
+                            let boxed = bun_core::MutableString::ensure_valid_identifier(name);
+                            arena.alloc_slice_copy(&boxed)
                         },
                         ..Default::default()
                     };
@@ -2207,9 +2200,7 @@ impl<'a> Transpiler<'a> {
                 &mut self.resolve_results,
                 &mut self.resolve_queue,
                 result,
-            )
-            .expect("unreachable")
-            {
+            ) {
                 entry_point_i += 1;
             }
         }
@@ -2224,7 +2215,7 @@ impl<'a> Transpiler<'a> {
         let _ = self.enqueue_entry_points();
 
         if self.log().level.get().at_least(bun_ast::Level::Debug) {
-            self.resolver.debug_logs = Some(resolver::DebugLogs::init()?);
+            self.resolver.debug_logs = Some(resolver::DebugLogs::init());
         }
         self.options.transform_only = true;
         self.options.warn_about_weird_code = true;
@@ -2234,14 +2225,15 @@ impl<'a> Transpiler<'a> {
         let mut others = no_bundle::OtherOutputs::default();
         if self.options.validate_legal_comments(self.log()).is_ok() {
             let kept_function_text = self.options.keep_function_text;
-            self.process_resolve_queue(self.options.import_path_format, &mut others)?;
+            self.process_resolve_queue(self.options.import_path_format, &mut others);
             if self.options.keep_function_text != kept_function_text && !self.log().has_errors() {
                 self.output_files.clear();
                 self.resolve_results.clear();
                 others = Default::default();
                 crate::function_text::repeat(self.log(), &mut || {
                     let _ = self.enqueue_entry_points();
-                    self.process_resolve_queue(self.options.import_path_format, &mut others)
+                    self.process_resolve_queue(self.options.import_path_format, &mut others);
+                    Ok(())
                 })?;
             }
         }
@@ -2290,7 +2282,7 @@ impl<'a> Transpiler<'a> {
         let outbase: Box<[u8]> = self.result.outbase.clone();
         let output_files: Box<[options::OutputFile]> =
             std::mem::take(&mut self.output_files).into_boxed_slice();
-        let mut final_result = options::TransformResult::init(outbase, output_files, self.log())?;
+        let mut final_result = options::TransformResult::init(outbase, output_files, self.log());
         final_result.metafile = self.options.metafile.then(|| others.metafile.done());
         Ok(final_result)
     }
@@ -2301,7 +2293,7 @@ impl<'a> Transpiler<'a> {
         &mut self,
         import_path_format: options::ImportPathFormat,
         others: &mut no_bundle::OtherOutputs,
-    ) -> crate::Result<()> {
+    ) {
         while let Some(item) = self.resolve_queue.pop_front() {
             bun_ast::Expr::data_store_reset();
             bun_ast::Stmt::data_store_reset();
@@ -2334,7 +2326,6 @@ impl<'a> Transpiler<'a> {
                 };
             self.output_files.push(output_file);
         }
-        Ok(())
     }
 
     /// Mirrors the duplicate-path error in `generateChunksInParallel`.
@@ -2347,7 +2338,7 @@ impl<'a> Transpiler<'a> {
             if file.dest_path.is_empty() {
                 continue;
             }
-            let entry = by_dest_path.get_or_put(&file.dest_path)?;
+            let entry = by_dest_path.get_or_put(&file.dest_path);
             has_duplicates |= entry.found_existing;
             entry.value_ptr.push(index);
         }

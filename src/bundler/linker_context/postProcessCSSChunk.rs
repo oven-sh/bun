@@ -125,8 +125,7 @@ pub(crate) fn post_process_css_chunk<'r, 'a: 'r>(
     j.push_owned(legal_comments.end_of_file);
     output.external_legal_comments = legal_comments.external;
 
-    output.intermediate_output =
-        bun_core::handle_oom(c.break_output_into_pieces(j, chunks.len() as u32));
+    output.intermediate_output = c.break_output_into_pieces(j, chunks.len() as u32);
     // TODO: meta contents
 
     output.isolated_hash = c.generate_isolated_hash(chunk, output);

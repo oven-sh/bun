@@ -359,3 +359,42 @@ describe.concurrent("the way into a loop does not read what the main thread keep
     expect({ readByBoth, readByMain }).toEqual({ readByBoth: 2, readByMain: 0 });
   }, 120_000);
 });
+
+describe.concurrent("a sum over a list that one thread uses is still vectorized", () => {
+  const sumOf = (list: string) => `for (let i = 0; i < ${list}.length; i++) sum += ${list}[i];`;
+  test.each([
+    ["from an iterator", `const held = new Map([["a", make()]]);`, `for (const row of held.values()) ${sumOf("row")}`],
+    ["from a pattern", `const held = JSON.parse(JSON.stringify([make()]));`, `const [row] = held; ${sumOf("row")}`],
+    ["in a subclass of Map", `class Rows extends Map { row = make(); } const held = new Rows();`, sumOf("held.row")],
+    ["in a WeakMap", `const held = {}, rows = new WeakMap(); rows.set(held, make());`, sumOf("rows.get(held)")],
+    [
+      "under a computed key",
+      `const held = JSON.parse(JSON.stringify({ row: make() })), key = ["row"][JSON.parse("0")];`,
+      sumOf("held[key]"),
+    ],
+    [
+      "behind a bound method",
+      `class Rows { row = make(); at(i) { return this.row[i]; } } const rows = new Rows(), held = rows.at.bind(rows);`,
+      "for (let i = 0; i < 4000; i++) sum += held(i);",
+    ],
+    [
+      "that a method has just stored",
+      `class Rows { row = [1]; reset(n) { this.row = new Array(n).fill(1); } } const held = new Rows();`,
+      `held.reset(process.argv.length); ${sumOf("held.row")}`,
+    ],
+  ])(
+    "%s",
+    async (_, declarations, loop) => {
+      const program = `
+      new Thread(() => 1).join();
+      const make = () => Array.from({ length: 4000 }, (_, i) => i & 15);
+      ${declarations}
+      function total(held) { let sum = 0; ${loop} return sum; }
+      let all = 0;
+      for (let i = 0; i < 3000; i++) all += total(held);
+      console.log(all);`;
+      expect(await count("LoopsInVectors", program)).toBeGreaterThan(0);
+    },
+    120_000,
+  );
+});

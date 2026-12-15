@@ -1497,6 +1497,14 @@ describe("bundler", () => {
       });
     });
 
+    test("external with an undefined path leaves the import to the bundler", async () => {
+      const urls: Record<string, string> = { pkg: "https://example.com/pkg.js" };
+      const result = await build({ "entry.js": `import "pkg"; import "./a.js"`, "a.js": `a()` }, build => {
+        build.onResolve({ filter: /./ }, ({ path }) => ({ path: urls[path], external: true }));
+      });
+      expect(result).toEqual({ success: true, logs: [], code: `import"https://example.com/pkg.js";a();` });
+    });
+
     test("external without a path does not apply to an entry point", async () => {
       const result = await build({ "entry.js": `import "pkg"` }, build => {
         build.onResolve({ filter: /^[^.]/ }, () => ({ external: true }));

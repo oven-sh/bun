@@ -400,7 +400,7 @@ export function runSetupFunction(
       }
 
       // A filter for package names, like /^[^.]/, also matches the entry point "index.js".
-      if (!path && external === true && args.kind !== "entry-point-build") {
+      if (external === true && !("path" in result) && args.kind !== "entry-point-build") {
         path = args.path;
       }
 

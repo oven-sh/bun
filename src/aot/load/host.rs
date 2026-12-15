@@ -1885,7 +1885,13 @@ impl CodeHost for LoadHost<'_> {
                 let source = parsed_source_mut(&mut parsed.payload);
                 let is_read_by_nobody_later =
                     !load.runs_tests() && !self.input.options.aot.runs_in_place && !is_from_plugin;
-                if let Some(failure) = source.parse_failure.take() {
+                let is_page_named_otherwise = loader == Loader::Html
+                    && load.runs_tests()
+                    && self.default_loader(path) != Loader::Html;
+                let failure = source.parse_failure.take();
+                let failure =
+                    failure.or_else(|| is_page_named_otherwise.then(|| PAGE_NOT_NAMED_AS_ONE.to_vec()));
+                if let Some(failure) = failure {
                     let options = CompileParseOptions {
                         path,
                         script_kind: Some(ScriptKind::Js),
@@ -1908,13 +1914,6 @@ impl CodeHost for LoadHost<'_> {
                             ..ParsedSource::new(SourceKind::Program, Loader::Js)
                         })),
                     };
-                }
-                if loader == Loader::Html
-                    && load.runs_tests()
-                    && self.default_loader(path) != Loader::Html
-                {
-                    let failure = Some(PAGE_NOT_NAMED_AS_ONE.to_vec());
-                    parsed_source_mut(&mut parsed.payload).parse_failure = failure;
                 }
                 return parsed;
             }

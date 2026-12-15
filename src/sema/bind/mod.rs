@@ -1658,6 +1658,7 @@ pub struct BoundIn<S: Storage> {
     pub ran_out_of_stack: bool,
     pub extent: BindExtent,
     /// A name in front of a function's body resolves to a declaration in it: `function f(): typeof a { const a = 1; }`.
+    /// Or a local of a constructor keeps a name in a property from resolving (`property_with_invalid_initializer`).
     pub has_signature_that_names_a_local: bool,
     pub symbols: S::Symbols,
     pub scopes: S::List<Scope>,

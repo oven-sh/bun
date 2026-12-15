@@ -451,7 +451,7 @@ fn installed_version(pm: &mut PackageManager, name: &[u8]) -> Option<(Vec<u8>, V
     let own = lockfile.packages.items_dependencies().get(member as usize);
     let mut folders = tree::Iterator::<{ tree::IteratorPathStyle::NodeModules }>::init(lockfile);
     let hoisted = folders
-        .next(None)
+        .next()
         .map(|root| root.dependencies)
         .unwrap_or_default();
     let by_installed_name = own

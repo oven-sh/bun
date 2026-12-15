@@ -1033,11 +1033,44 @@ fn operand_needs_parentheses(node: Expr, mut operand: Expr) -> bool {
     };
     let precedence = match operand.is_angle_bracket_assertion() {
         true => UNARY_PRECEDENCE,
-        false => get_precedence(operand),
+        false => get_operand_precedence(operand),
     };
     // The left side of `**` is an update expression.
     let is_lower = precedence < get_precedence(parent) || op == BinOp::Pow && precedence <= UNARY_PRECEDENCE;
     left == node && is_lower
+}
+
+/// [`get_precedence`], with one for `a!` and `f<T>` too.
+fn get_operand_precedence(operand: Expr) -> i32 {
+    match operand.kind() {
+        ExprKind::NonNull(_) | ExprKind::Instantiation { .. } => get_precedence(operand).max(UNARY_PRECEDENCE + 1),
+        _ => get_precedence(operand),
+    }
+}
+
+fn is_as_or_satisfies(e: Expr) -> bool {
+    matches!(e.kind(), ExprKind::As { .. } | ExprKind::AsConst(_) | ExprKind::Satisfies { .. })
+        && !e.is_angle_bracket_assertion()
+}
+
+/// True for `a as T ** b`, whose `as` would take `c % a` in `c % a as T ** b`.
+fn starts_with_operand_of_as(mut operand: Expr) -> bool {
+    while let ExprKind::Binary { left, .. } = operand.kind()
+        && !left.is_parenthesized()
+    {
+        operand = left;
+    }
+    is_as_or_satisfies(operand)
+}
+
+/// True for `a ^ b as T`, whose type would be `T | c` in `a ^ b as T | c`.
+fn ends_with_type(mut operand: Expr) -> bool {
+    while let ExprKind::Binary { right, .. } = operand.kind()
+        && !right.is_parenthesized()
+    {
+        operand = right;
+    }
+    is_as_or_satisfies(operand)
 }
 
 /// True if `operand`, which is in parentheses, has to stay in them in the place of `node`.
@@ -1058,7 +1091,9 @@ fn parentheses_are_needed(node: Expr, operand: Expr) -> bool {
         },
         _ => get_binary_operator_precedence(BinOp::Comma),
     };
-    get_precedence(operand) <= highest
+    get_operand_precedence(operand) <= highest
+        || starts_with_operand_of_as(operand) && get_binary_operator_precedence(BinOp::Lt) <= highest
+        || ends_with_type(operand) && matches!(node.parent(), Node::Expr(it) if it.tag() == ExprTag::Binary)
 }
 
 /// True if `first`, at the start of `node`, would continue the token before it: `-` and `-a`, `typeof` and `a`.
@@ -1213,8 +1248,10 @@ impl NoUnnecessaryTypeAssertion {
                     node.parent(),
                     Node::Func(func) if matches!(func.body(), FnBody::Expr(body) if body == node)
                 );
-                // In `-<T>(a + b as U)` the parentheses are around the inner assertion.
-                let is_grouped = original_expr.is_parenthesized() || node.is_angle_bracket_assertion();
+                // In `-<T>(a + b as U)` and `(a + b as T) as U as T` the parentheses are around the inner assertion.
+                let is_grouped = node.is_angle_bracket_assertion()
+                    || std::iter::successors(Some(assertion.expression), |it| as_assertion(*it).map(|it| it.expression))
+                        .any(|it| it.is_parenthesized());
                 let needs_parens = original_expr.tag() == ExprTag::Object && is_body_of_arrow_function
                     || is_grouped && parentheses_are_needed(node, original_expr)
                     || operand_needs_parentheses(node, original_expr)

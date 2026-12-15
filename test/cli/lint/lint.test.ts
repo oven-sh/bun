@@ -4753,10 +4753,17 @@ maybe(() => { return f; });
             ["a+<number>(++o.p as unknown)", "a+(++o.p)"],
             ["-<number>+a", "-+a"],
             ["typeof<number>a", "typeof(a)"],
+            ["c % <number>(any as number ** b as unknown)", "c % (any as number ** b)"],
+            ["c + <number>(any as number ** b as unknown) * a", "c + (any as number ** b) * a"],
+            ["c || <number>(any as number ** b as unknown)", "c || any as number ** b"],
+            ["(a + b as number) as unknown as number /* d */ as number * c", "(a + b) /* d */ * c"],
+            ["<number><unknown>(a ^ any as number) | c", "(a ^ any as number) | c"],
+            ["n! as number * c", "n! * c"],
           ];
           const file = (expressions: string[]) =>
             [
               "let a = 1, b = 2, c = 3, any: any = 4;",
+              "declare const n: number | undefined;",
               "const f = (x: number) => x, o = { p: 1 };",
               ...expressions.map((it, at) => `export const x${at} = ${it};`),
               "",

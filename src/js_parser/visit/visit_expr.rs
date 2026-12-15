@@ -1376,41 +1376,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
     }
 
-    #[inline(never)]
-    fn warn_about_duplicate_properties(&self, properties: &[G::Property]) {
-        use G::PropertyKind::{Get, Normal, Set};
-        let mut keys = bun_collections::HashMap::<&[u8], _>::with_capacity(properties.len());
-        for property in properties {
-            if let Some(key) = &property.key
-                && let Data::EString(name) = &key.data
-                && name.is_utf8()
-                && name.slice8() != b"__proto__"
-                && let Some((kind, original)) = keys.insert(name.slice8(), (property.kind, key.loc))
-                && self.warns_about_weird_code()
-            {
-                if matches!((kind, property.kind), (Get, Set) | (Set, Get)) {
-                    keys.insert(name.slice8(), (Normal, key.loc));
-                    continue;
-                }
-                let name = BStr::new(name.slice8());
-                self.log().add_range_warning_fmt_with_note(
-                    Some(self.source),
-                    js_lexer::range_of_identifier(self.source, key.loc),
-                    format_args!("Duplicate key \"{name}\" in object literal"),
-                    format_args!("The original key \"{name}\" is here:"),
-                    js_lexer::range_of_identifier(self.source, original),
-                );
-            }
-        }
-    }
-
     #[inline(never)] // PERF(port:frame): see e_jsx_element.
     fn e_object(p: &mut Self, e: &mut Expr, used_as: UsedAs) {
         let mut e_ = e.data.e_object().expect("infallible: variant checked");
         if used_as.is_assigned() {
             p.maybe_comma_spread_error(e_.comma_after_spread);
-        } else if p.warns_about_weird_code() && e_.properties.len() > 1 {
-            p.warn_about_duplicate_properties(e_.properties.slice());
         }
 
         let mut has_spread = false;

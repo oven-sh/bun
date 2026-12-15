@@ -5537,21 +5537,10 @@ describe.concurrent("bundler", () => {
       expect(code).toContain(`.mustBeUnquoted2`);
     },
   });
-  itBundled("default/DuplicatePropertyWarningAccessors", {
-    files: {
-      "/entry.js": /* js */ `
-        x = { get ok() {}, set ok(_) {}, ...y, ...y, [z]: 1, [z]: 2, __proto__: null, __proto__() {} };
-        ({ target: y, target: z } = x);
-        x = { get a() {}, get a() {}, get b() {}, set b(_) {}, get b() {}, c: 1, "c"() {} };
-      `,
-    },
-    bundleWarnings: {
-      "/entry.js": ["a", "b", "c"].map(key => `Duplicate key "${key}" in object literal`),
-    },
-  });
   itBundled("default/DuplicatePropertyWarningsAreLimited", {
-    files: { "/entry.js": `x = {${Buffer.alloc(6 * 150, "a: 1,\n")}}` },
-    bundleWarnings: { "/entry.js": Array(100).fill('Duplicate key "a" in object literal') },
+    files: { "/entry.jsx": Buffer.alloc(11 * 150, "<b a a />;\n").toString() },
+    external: ["react"],
+    bundleWarnings: { "/entry.jsx": Array(100).fill('Duplicate "a" attribute in JSX element') },
   });
   itBundled("default/DuplicatePropertyWarning", {
     files: {
@@ -5566,10 +5555,7 @@ describe.concurrent("bundler", () => {
     },
     external: ["react"],
     bundleWarnings: {
-      "/outside-node-modules/index.jsx": [
-        'Duplicate key "a" in object literal',
-        'Duplicate "a2" attribute in JSX element',
-      ],
+      "/outside-node-modules/index.jsx": ['Duplicate "a2" attribute in JSX element'],
       "/outside-node-modules/package.json": ['Duplicate key "b" in object literal'],
     },
   });

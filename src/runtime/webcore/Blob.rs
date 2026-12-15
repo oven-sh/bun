@@ -1370,8 +1370,9 @@ impl BlobExt for Blob {
         if let Some(filename) = self.get_file_name() {
             let current_path = bun_resolver::fs::Path::init(&filename);
             return Some(
-                current_path
-                    .loader(&jsc_vm.transpiler.get().options.loaders)
+                jsc_vm
+                    .transpiler
+                    .with_loaders(|loaders| current_path.loader(loaders))
                     .unwrap_or(bun_ast::Loader::Tsx),
             );
         } else if let Some(mime_type) = self.get_mime_type_or_content_type() {

@@ -504,7 +504,7 @@ static JSC::JSValue getNonObservable(JSC::VM& vm, JSC::JSGlobalObject* global, J
     return {};
 }
 
-static size_t nextFrameWithPosition(const Vector<JSC::StackFrame>& frames, size_t index)
+static size_t nextFrameWithPosition(std::span<const JSC::StackFrame> frames, size_t index)
 {
     while (index < frames.size() && !Zig::hasSourcePosition(frames[index]))
         ++index;
@@ -520,14 +520,14 @@ static bool isSameFunction(JSC::VM& vm, const JSC::StackFrame& a, const JSC::Sta
     return a.functionName(vm) == b.functionName(vm);
 }
 
-static bool isThrownWhereItWasMade(JSC::VM& vm, const Vector<JSC::StackFrame>& thrown, const Vector<JSC::StackFrame>& made)
+static bool isThrownWhereItWasMade(JSC::VM& vm, std::span<const JSC::StackFrame> thrown, std::span<const JSC::StackFrame> made, bool comparesPositionOfTop = false)
 {
     size_t i = nextFrameWithPosition(thrown, 0);
     size_t j = nextFrameWithPosition(made, 0);
     for (bool isTop = true; j < made.size(); isTop = false) {
         if (i >= thrown.size() || !isSameFunction(vm, thrown[i], made[j]))
             return false;
-        if (!isTop) {
+        if (!isTop || comparesPositionOfTop) {
             auto a = thrown[i].computeLineAndColumn();
             auto b = made[j].computeLineAndColumn();
             if (a.line != b.line || a.column != b.column)
@@ -559,8 +559,8 @@ static const Vector<JSC::StackFrame>* framesOfException(JSC::VM& vm, JSC::JSGlob
     const auto& thrown = exception->stackForReporting(vm);
     JSC::DeferGC deferGC(vm);
     if (auto* made = error->stackTrace(); made && !made->isEmpty())
-        return isThrownWhereItWasMade(vm, thrown, *made) ? &thrown : made;
-    size_t top = nextFrameWithPosition(thrown, 0);
+        return isThrownWhereItWasMade(vm, thrown.span(), made->span()) ? &thrown : made;
+    size_t top = nextFrameWithPosition(thrown.span(), 0);
     if (top >= thrown.size())
         return &thrown;
     JSC::JSValue stack = getNonObservable(vm, global, error, vm.propertyNames->stack);
@@ -578,16 +578,56 @@ static const Vector<JSC::StackFrame>* framesOfException(JSC::VM& vm, JSC::JSGlob
     return topFrameIsInString(vm, thrown[top], text) ? &thrown : nullptr;
 }
 
+// Whether a stack is all that is left of the other where the functions on top of that are taken away: the one of a throw of
+// what a function that it called has made, or the one of an error whose constructor was told to leave frames out.
+static bool isSameStackFurtherUp(JSC::VM& vm, std::span<const JSC::StackFrame> thrown, std::span<const JSC::StackFrame> made)
+{
+    size_t top = nextFrameWithPosition(made, 0);
+    for (size_t i = nextFrameWithPosition(made, top + 1); i < made.size(); i = nextFrameWithPosition(made, i + 1)) {
+        if (isThrownWhereItWasMade(vm, thrown, made.subspan(i)))
+            return true;
+    }
+    if (top >= made.size())
+        return false;
+    for (size_t i = nextFrameWithPosition(thrown, 0); i < thrown.size(); i = nextFrameWithPosition(thrown, i + 1)) {
+        if (isThrownWhereItWasMade(vm, thrown.subspan(i), made, true))
+            return true;
+    }
+    return false;
+}
+
+// An error that a program keeps, and throws somewhere else, is printed with the frames of that throw as well.
+static void appendFramesOfThrow(JSC::VM& vm, const Vector<JSC::StackFrame>& thrown, ZigStackTrace& trace)
+{
+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+    for (const auto& stackFrame : thrown) {
+        if (trace.frames_len >= trace.frames_cap)
+            return;
+        if (!Zig::hasSourcePosition(stackFrame))
+            continue;
+        String path = Zig::displayPath(vm, stackFrame);
+        if (path.isEmpty() || path.startsWith("node:"_s) || path.startsWith("internal:"_s) || path.startsWith("bun:"_s))
+            continue;
+        ZigStackFrame& frame = trace.frames_ptr[trace.frames_len];
+        populateStackFrame(vm, trace, stackFrame, frame, false, trace.referenced_source_provider, PopulateStackTraceFlags::OnlyPosition);
+        RETURN_IF_EXCEPTION(scope, );
+        frame.is_of_throw = true;
+        ++trace.frames_len;
+    }
+}
+
 __attribute__((minsize)) static void fromErrorInstance(ZigException& except, JSC::JSGlobalObject* global,
     JSC::ErrorInstance* err, const Vector<JSC::StackFrame>* stackTrace,
-    JSC::JSValue val, PopulateStackTraceFlags flags, const Vector<JSC::StackFrame>* framesWithoutText = nullptr)
+    JSC::JSValue val, PopulateStackTraceFlags flags, const Vector<JSC::StackFrame>* framesWithoutText = nullptr, bool hasFrames = false)
 {
     JSC::JSObject* obj = dynamicDowncast<JSC::JSObject>(val);
     auto& vm = JSC::getVM(global);
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
 
     bool getFromSourceURL = false;
-    if (stackTrace != nullptr && stackTrace->size() > 0) {
+    if (hasFrames) {
+        // The caller has populated the stack.
+    } else if (stackTrace != nullptr && stackTrace->size() > 0) {
         populateStackTrace(vm, *stackTrace, except.stack, flags);
         RETURN_IF_EXCEPTION(scope, );
 
@@ -963,8 +1003,28 @@ static void toZigException(JSC::JSValue value, JSC::JSGlobalObject* global, ZigE
         JSValue unwrapped = jscException->value();
 
         if (JSC::ErrorInstance* error = dynamicDowncast<JSC::ErrorInstance>(unwrapped)) {
-            auto* frames = framesOfException(global->vm(), global, jscException, error);
-            fromErrorInstance(*exception, global, error, frames, unwrapped, PopulateStackTraceFlags::OnlyPosition, frames ? nullptr : &jscException->stack());
+            auto& vm = global->vm();
+            auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+            const auto& thrown = jscException->stackForReporting(vm);
+            bool hasFrames = false;
+            bool isThrownElsewhere = false;
+            {
+                // The frames of an error go away when one of its properties is read, or in a collection.
+                JSC::DeferGC deferGC(vm);
+                const auto* frames = framesOfException(vm, global, jscException, error);
+                isThrownElsewhere = frames != &thrown && !(frames && isSameStackFurtherUp(vm, thrown.span(), frames->span()));
+                if (frames && !frames->isEmpty()) {
+                    hasFrames = true;
+                    populateStackTrace(vm, *frames, exception->stack, PopulateStackTraceFlags::OnlyPosition);
+                    RETURN_IF_EXCEPTION(scope, );
+                }
+            }
+            fromErrorInstance(*exception, global, error, nullptr, unwrapped, PopulateStackTraceFlags::OnlyPosition, hasFrames ? nullptr : &thrown, hasFrames);
+            RETURN_IF_EXCEPTION(scope, );
+            // Without text, and so without frames of their own, the frames of the throw are there already.
+            bool hasFramesOfThrow = !exception->stack.frames_len || (!hasFrames && exception->stack.frames_ptr[0].jsc_stack_frame_index >= 0);
+            if (isThrownElsewhere && !hasFramesOfThrow)
+                appendFramesOfThrow(vm, thrown, exception->stack);
             return;
         }
 
@@ -1004,9 +1064,11 @@ extern "C" void ZigException__collectSourceLines(JSC::EncodedJSValue jsException
         JSValue unwrapped = jscException->value();
 
         auto* error = dynamicDowncast<JSC::ErrorInstance>(unwrapped);
-        const auto* frames = error ? framesOfException(global->vm(), global, jscException, error) : &jscException->stackForReporting(global->vm());
-        if (frames && frames->size() > 0) {
-            populateStackTrace(global->vm(), *frames, exception->stack, PopulateStackTraceFlags::OnlySourceLines);
+        {
+            JSC::DeferGC deferGC(global->vm());
+            const auto* frames = error ? framesOfException(global->vm(), global, jscException, error) : &jscException->stackForReporting(global->vm());
+            if (frames && frames->size() > 0)
+                populateStackTrace(global->vm(), *frames, exception->stack, PopulateStackTraceFlags::OnlySourceLines);
         }
 
         exceptionFromString(*exception, unwrapped, global);

@@ -5602,6 +5602,7 @@ impl VirtualMachine {
             return Ok(());
         }
         let dir = VirtualMachine::get().top_level_dir();
+        let mut has_frame_of_throw = false;
 
         for frame in stack {
             let file_slice = frame.source_url.to_utf8();
@@ -5630,6 +5631,10 @@ impl VirtualMachine {
                         write!(writer, bun_core::pretty_fmt!($fmt, false) $(, $arg)*)
                     }
                 };
+            }
+            if frame.is_of_throw && !has_frame_of_throw {
+                has_frame_of_throw = true;
+                pretty_write!("<r>    <d>thrown from:<r>\n")?;
             }
             if has_name && !frame.position.is_invalid() {
                 pretty_write!(

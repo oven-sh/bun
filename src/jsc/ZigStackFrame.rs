@@ -21,6 +21,9 @@ pub struct ZigStackFrame<'a> {
 
     pub remapped: bool,
 
+    /// A frame of the stack that the error was thrown with, below those of the stack that it was made with.
+    pub is_of_throw: bool,
+
     /// -1 means not set.
     pub jsc_stack_frame_index: i32,
 }
@@ -59,6 +62,7 @@ impl ZigStackFrame<'_> {
         position: ZigStackFramePosition::INVALID,
         is_async: false,
         remapped: false,
+        is_of_throw: false,
         jsc_stack_frame_index: -1,
     };
 

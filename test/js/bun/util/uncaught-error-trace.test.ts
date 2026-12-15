@@ -46,6 +46,40 @@ for (const [name, rest] of kept) {
   });
 }
 
+test.concurrent("an error that is thrown where it was not made is printed with the frames of that throw too", async () => {
+  const main = `const kept = (function maker() { return new Error("made here"); })();
+function thrower() {
+  throw kept;
+}
+setTimeout(function later() {
+  thrower();
+}, 1);`;
+  using dir = tempDir("uncaught-trace-of-throw", { "main.mjs": main });
+  await using proc = Bun.spawn({ cmd: [bunExe(), "main.mjs"], cwd: String(dir), env: bunEnv, stderr: "pipe" });
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  const printed = stderr.replaceAll("\\", "/").replace(/\(?\S*\/main\.mjs:(\d+):\d+\)?/g, "main.mjs:$1");
+  expect(printed).toMatch(/at maker main\.mjs:1\n(?: +at main\.mjs:1\n)? +thrown from:\n +at thrower main\.mjs:3\n +at later main\.mjs:6\n/);
+  expect(exitCode).toBe(1);
+});
+
+test.concurrent("a test that throws an error made elsewhere shows where it threw", async () => {
+  using dir = tempDir("uncaught-trace-in-test", {
+    "kept.test.ts": `import { test } from "bun:test";
+const kept = { error: new RangeError("kept"), make() { return new RangeError("made"); } };
+test("kept", () => {
+  throw kept.error;
+});
+test("made by a helper", () => {
+  throw kept.make();
+});`,
+  });
+  await using proc = Bun.spawn({ cmd: [bunExe(), "test"], cwd: String(dir), env: bunEnv, stderr: "pipe" });
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  const lines = [...stderr.matchAll(/(thrown from:)|kept\.test\.ts:(\d+):\d+/g)].map(it => it[1] ?? Number(it[2]));
+  expect(lines).toEqual([2, "thrown from:", 4, 2, 7]);
+  expect(exitCode).toBe(1);
+});
+
 test.concurrent("an error made in a helper names the helper", async () => {
   const { frames } = await traceOf(
     `function make() { return new TypeError("x"); }\nfunction thrower() {\n  throw make();\n}\nsetTimeout(thrower, 1);`,
@@ -85,6 +119,7 @@ for (const [name, rest] of listeners) {
   test.concurrent(`an error of a listener of standard input: ${name}`, async () => {
     const { frames, exitCode } = await traceOf(thrower + rest, "abc\n");
     expect(frames.slice(0, 1)).toEqual(["at listener main.mjs:1"]);
+    expect(frames.join()).not.toContain("rethrowUncaught");
     expect(exitCode).toBe(1);
   });
 }

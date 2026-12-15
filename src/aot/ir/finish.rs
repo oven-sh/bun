@@ -17,6 +17,7 @@ use super::generated::{
     WRITTEN_POSITION_IS_FOR_CALLERS, visit_terminator_fields, visit_value_fields,
 };
 use super::ids::{BlockId, Id, TypeId, ValueId, optional_id_from_word};
+use super::ssa::SsaState;
 
 const MARKS: u32 =
     WRITTEN_POSITION_FOLLOWS | STANDS_IN_TAIL_POSITION | WRITTEN_POSITION_IS_FOR_CALLERS;
@@ -47,6 +48,12 @@ enum PassedBy {
     BySomeEdges,
 }
 
+struct UnchangedParameter {
+    header: BlockId,
+    parameter: ValueId,
+    value: ValueId,
+}
+
 #[derive(Copy, Clone)]
 struct PendingLists<'a> {
     values: &'a [ValueId],
@@ -62,7 +69,7 @@ impl FunctionBuilder {
             values,
             mut blocks,
             mut targets,
-            listed_values,
+            mut listed_values,
             ssa,
             targets_by_block,
             finish_scratch: mut scratch,
@@ -87,6 +94,8 @@ impl FunctionBuilder {
             pending.value_count -= 1;
             pending.value_word_count -= removed.word_count;
         }
+        let unchanged =
+            remove_unchanged_loop_parameters(&ssa, &mut blocks, &mut targets, &mut listed_values);
         let lists = PendingLists {
             values: &listed_values,
             words: &pending_words,
@@ -103,6 +112,7 @@ impl FunctionBuilder {
             targets: &targets,
             block_numbers: &scratch.block_numbers,
             goes_on_in_target: &scratch.goes_on_in_target,
+            unchanged: &unchanged,
             numbers: &mut scratch.numbers,
             next_number: 0,
             value_count,
@@ -132,6 +142,71 @@ impl FunctionBuilder {
         };
         (function, scratch)
     }
+}
+
+fn remove_unchanged_loop_parameters(
+    ssa: &SsaState,
+    blocks: &mut [PendingBlock],
+    targets: &mut [PendingTarget],
+    listed_values: &mut [ValueId],
+) -> Vec<UnchangedParameter> {
+    let mut unchanged = Vec::new();
+    let mut edges: Vec<(BlockId, usize)> = Vec::new();
+    for terminator in blocks.iter().filter_map(|block| block.terminator.as_ref()) {
+        for place in terminator.targets.start as usize..terminator.targets.end as usize {
+            let header = targets[place].block;
+            let block = &blocks[header.index()];
+            let has_parameters = !block.variable_parameters.is_empty();
+            if ssa.is_loop_header(header) && has_parameters && block.value_count != 0 {
+                edges.push((header, place));
+            }
+        }
+    }
+    edges.sort_by_number(|(header, _)| header.index());
+    let mut known_count = None;
+    while known_count != Some(unchanged.len()) {
+        known_count = Some(unchanged.len());
+        for edges in edges.chunk_by(|(first, _), (second, _)| first == second) {
+            let header = edges[0].0;
+            let parameters = &mut blocks[header.index()].variable_parameters;
+            for index in (0..parameters.len()).rev() {
+                let parameter = parameters.items(listed_values)[index];
+                let arguments = edges.iter().map(|&(_, place)| {
+                    let arguments = targets[place].variable_arguments.items(listed_values);
+                    find_unchanged_value(&unchanged, arguments[index])
+                });
+                let Some(value) = find_only_value(arguments, parameter) else {
+                    continue;
+                };
+                parameters.remove(listed_values, index);
+                for &(_, place) in edges {
+                    (targets[place].variable_arguments).remove(listed_values, index);
+                }
+                unchanged.push(UnchangedParameter {
+                    header,
+                    parameter,
+                    value,
+                });
+            }
+        }
+    }
+    unchanged
+}
+
+fn find_unchanged_value(unchanged: &[UnchangedParameter], mut value: ValueId) -> ValueId {
+    while let Some(it) = unchanged.iter().find(|it| it.parameter == value) {
+        value = it.value;
+    }
+    value
+}
+
+fn find_only_value(
+    arguments: impl Iterator<Item = ValueId>,
+    parameter: ValueId,
+) -> Option<ValueId> {
+    let mut others = arguments.filter(|&argument| argument != parameter);
+    let value = others.next()?;
+    others.all(|other| other == value).then_some(value)
 }
 
 #[inline]
@@ -580,6 +655,7 @@ struct Encoder<'a> {
     targets: &'a [PendingTarget],
     block_numbers: &'a [Option<BlockId>],
     goes_on_in_target: &'a [bool],
+    unchanged: &'a [UnchangedParameter],
     numbers: &'a mut [u32],
     next_number: u32,
     value_count: u32,
@@ -625,6 +701,7 @@ impl Encoder<'_> {
             frequency,
         };
         head.append_to(&mut PushedWords(&mut self.words));
+        self.number_unchanged_parameters(id);
         for list in parameter_lists(block, self.lists.values) {
             for &parameter in list {
                 self.number_value(parameter);
@@ -651,9 +728,19 @@ impl Encoder<'_> {
                     self.numbers[parameter.index()] = number;
                 }
             }
+            self.number_unchanged_parameters(following);
             joined = self.find_joined_block(following);
         }
         self.encode_terminator(part);
+    }
+
+    #[inline]
+    fn number_unchanged_parameters(&mut self, header: BlockId) {
+        let unchanged = self.unchanged;
+        for it in unchanged.iter().filter(|it| it.header == header) {
+            let number = number_of(self.numbers, self.value_count, it.value);
+            self.numbers[it.parameter.index()] = number;
+        }
     }
 
     #[inline]

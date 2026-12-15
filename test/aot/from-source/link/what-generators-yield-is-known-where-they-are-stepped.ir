@@ -1,0 +1,38 @@
+# -- source: what-a-generator-yields-is-known-where-it-is-stepped.js
+# class Tk { constructor(k) { this.k = k; } }
+# function* plain() { yield new Tk(1); }
+# function* looped() { for (const q of [new Tk(2)]) yield q; }
+# function* cleaned() { try { yield new Tk(3); } finally { globalThis.x = 1; } }
+# function* delegates() { yield* plain(); }
+# function* yieldsInFinally() { try { yield 1; } finally { yield 2; } }
+# function* returnsWhatItIsSent() { const sent = yield 1; return sent; }
+# async function* later() { yield new Tk(4); }
+# async function* loopedLater() { for await (const q of later()) yield q; }
+# async function* delegatesLater() { yield* later(); }
+# async function* yieldsInFinallyLater() { try { yield 1; } finally { yield 2; } }
+# let g0, g1, g2, g3, g4, g5, g6, g7, g8, g9;
+# for (const x of plain()) g0 = x;
+# for (const x of looped()) g1 = x;
+# for (const x of cleaned()) g2 = x;
+# for (const x of delegates()) g3 = x;
+# for (const x of yieldsInFinally()) g4 = x;
+# g5 = returnsWhatItIsSent().next("a").value;
+# for await (const x of later()) g6 = x;
+# for await (const x of loopedLater()) g7 = x;
+# for await (const x of delegatesLater()) g8 = x;
+# for await (const x of yieldsInFinallyLater()) g9 = x;
+# export const read = () => [g0.k, g1.k, g2.k, g3.k, g4, g5, g6.k, g7.k, g8.k, g9].length;
+# -- end of source
+# What generators yield is known where they are stepped: what return() sends from outside is no step, an async generator keeps its steps in sight, yield* hands them on.
+# Where a finally yields behind a return() from outside, the value that was sent comes out of a later next(): those stay unknown (g8, g9, g13).
+# RUN: link variables mechanisms=all
+# CHECK: variable g4 proven=undefined|absent|L0
+# CHECK: variable g5 proven=undefined|absent|L0
+# CHECK: variable g6 proven=undefined|absent|L0
+# CHECK: variable g7 proven=undefined|absent|L0
+# CHECK: variable g8 writers-known
+# CHECK: variable g9 writers-known
+# CHECK: variable g10 proven=undefined|absent|L0
+# CHECK: variable g11 proven=undefined|absent|L0
+# CHECK: variable g12 proven=undefined|absent|L0
+# CHECK: variable g13 writers-known

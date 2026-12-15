@@ -288,6 +288,7 @@ fn lower_member_reference(
         MemberKey::Computed(_) => conversion,
     };
     if matches!(hir[object].kind, ExprKind::Super) {
+        lowering.get_this();
         let (home_kind, home) = lowering.get_home_object();
         let base = lowering.builder.get_super_base(home_kind, home);
         let name = lowering.lower_member_key(member);

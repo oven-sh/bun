@@ -30,8 +30,9 @@ use crate::resolution_real::{
 use crate::versioned_url::VersionedURLType;
 use crate::{
     self as install, Aligner, Bin, Dependency, DependencyID, ExternalStringList, ExternalStringMap,
-    Features, Npm, OptionalPackageID, PackageID, PackageManager, PackageNameHash,
-    TruncatedPackageNameHash, bin, default_trusted_dependencies, dependency, initialize_store,
+    Features, Npm, OptionalDependencyID, OptionalPackageID, PackageID, PackageManager,
+    PackageNameHash, TruncatedPackageNameHash, bin, default_trusted_dependencies, dependency,
+    initialize_store,
 };
 
 #[path = "Package/Meta.rs"]
@@ -901,7 +902,7 @@ impl Diff {
         from: &Package,
         to: &Package,
         to_update: bool,
-        id_mapping: Option<&mut [u32]>,
+        id_mapping: Option<&mut [OptionalDependencyID]>,
     ) -> crate::Result<DiffSummary> {
         let mut removed_names: Vec<PackageNameHash> = Vec::new();
         Self::generate_inner(
@@ -924,7 +925,7 @@ impl Diff {
         from: &Package,
         to: &Package,
         to_update: bool,
-        mut id_mapping: Option<&mut [u32]>,
+        mut id_mapping: Option<&mut [OptionalDependencyID]>,
         removed_names: &mut Vec<PackageNameHash>,
     ) -> crate::Result<DiffSummary> {
         let mut summary = DiffSummary::default();
@@ -1362,7 +1363,7 @@ impl Diff {
 
                 if update_mapping {
                     if let Some(mapping) = id_mapping.as_deref_mut() {
-                        mapping[cur_to_i] = i as u32;
+                        mapping[cur_to_i] = from.resolutions.at(i).into();
                     }
                     continue;
                 }
@@ -1380,7 +1381,7 @@ impl Diff {
                     .eql(from_dep.version.literal, to_buf!(), from_buf!())
             {
                 if let Some(mapping) = id_mapping.as_deref_mut() {
-                    mapping[cur_to_i] = i as u32;
+                    mapping[cur_to_i] = from.resolutions.at(i).into();
                 }
                 continue;
             }
@@ -1400,7 +1401,7 @@ impl Diff {
                 && let Some(mapping) = id_mapping.as_deref_mut()
                 && (retyped || still_satisfied())
             {
-                mapping[cur_to_i] = i as u32;
+                mapping[cur_to_i] = from.resolutions.at(i).into();
             }
             summary.update += 1;
             // Up to Bun 1.1, `bun add` left its request (`""`, a tag) in the lockfile.

@@ -5459,17 +5459,20 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         let array = self.c.array_of(TypeId::ANY);
         let mut types: SmallVec<[TypeId; 11]> =
             SmallVec::from_slice(&[array, TypeId::STRING, TypeId::NUMBER]);
-        for name in [
-            known::Object,
-            known::Function,
-            known::Map,
-            known::Set,
-            known::WeakMap,
-            known::Promise,
-            known::RegExp,
-            known::Error,
+        for (name, number_of_arguments) in [
+            (known::Object, 0),
+            (known::Function, 0),
+            (known::Map, 2),
+            (known::Set, 1),
+            (known::WeakMap, 2),
+            (known::Promise, 1),
+            (known::RegExp, 0),
+            (known::Error, 0),
         ] {
-            types.push(self.c.global_ref(name, &[]));
+            types.push(
+                self.c
+                    .global_ref(name, &[TypeId::ANY; 2][..number_of_arguments]),
+            );
         }
         let mut types = types.into_iter();
         let is_builtin = types.any(|it| self.c.get_property_of_type(it, name).is_some());

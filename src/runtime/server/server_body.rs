@@ -2066,7 +2066,7 @@ impl<const SSL: bool> NewServer<SSL> {
         self.development.is_development()
             && !self.config.get().has_idle_timeout
             && !IDLE_TIMEOUT_WARNED.load(core::sync::atomic::Ordering::Relaxed)
-            && !self.vm().transpiler.borrow().options.cli_args().silent
+            && !self.vm().transpiler.cli_args().silent
     }
 
     /// Makes the `RequestContext` and the `Request` of a request that JavaScript answers. `None`: it was answered here.

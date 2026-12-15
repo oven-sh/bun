@@ -1028,7 +1028,7 @@ fn print_exception(
         // `defer formatter.deinit()` → Drop.
     }
 
-    let _ = writer.flush();
+    writer.flush();
 }
 
 /// `util.inspect(error)`, which is how Node prints an uncaught error.
@@ -2540,7 +2540,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     // stacks remap to original positions even on a cache hit.
                     let own_source_map =
                         bind_own_source_map(jsc_vm, source, entry.metadata.source_mapping_url);
-                    let _ = jsc_vm.source_mappings.put_mappings(
+                    jsc_vm.source_mappings.put_mappings(
                         source,
                         bun_core::MutableString {
                             list: core::mem::take(&mut entry.sourcemap).into_vec(),
@@ -4456,7 +4456,6 @@ pub(crate) extern "C" fn Bun__compiledProgramErrorOfRefusedData(
         ..Default::default()
     };
     bun_jsc::BuildMessage::create(global, message)
-        .unwrap_or_else(|error| global.take_exception(error))
 }
 
 /// BunCompiledModules.cpp. The executable of a compiled program holds the file as it is, so the loader of its kind can read it.

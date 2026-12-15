@@ -640,7 +640,7 @@ pub(crate) fn exit_unless_lockfile_matches_package_json(
         .self_contained_workspaces
         .clear_retaining_capacity();
     for key in to_lockfile.self_contained_workspaces.keys() {
-        manager.lockfile.self_contained_workspaces.put(*key, ())?;
+        manager.lockfile.self_contained_workspaces.put(*key, ());
     }
     manager.lockfile.linked_members = core::mem::take(&mut to_lockfile.linked_members);
 
@@ -3118,14 +3118,14 @@ impl OldModules {
     /// prune`.
     pub(crate) fn remove(&self) -> OldModulesRemoval {
         let done = Arc::new(WaitGroup::init());
-        handle_oom(WorkPool::go(
+        WorkPool::go(
             (self.0.clone(), Pending::new(Arc::clone(&done))),
             |(name, _pending): (Box<[u8]>, Pending<Arc<WaitGroup>>)| {
                 if let Ok(node_modules) = Dir::open(ROOT_DIR) {
                     let _ = node_modules.delete_tree(&name);
                 }
             },
-        ));
+        );
         OldModulesRemoval(done)
     }
 }

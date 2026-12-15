@@ -14,7 +14,7 @@ use bun_collections::{
     linear_fifo::DynamicBuffer,
 };
 use bun_core::fmt::PathSep;
-use bun_core::{Global, Output, UnwrapOrOom as _};
+use bun_core::{Global, Output};
 use bun_paths::{Path, SEP};
 // `bun_install` sits above `bun_resolver` in the crate graph (no cycle), so use
 // the real resolver `FileSystem` directly — same as `PackageManager.rs`.
@@ -267,7 +267,7 @@ impl LinkedMembers {
             if is_link {
                 return self.add(path);
             }
-            self.real_folders.put(folder, ()).unwrap_or_oom();
+            self.real_folders.put(folder, ());
         }
     }
 
@@ -285,7 +285,7 @@ impl LinkedMembers {
             is_outside: !Self::is_in(&self.real_root, &real_path),
             real_path,
         };
-        self.members.put(path, member).unwrap_or_oom();
+        self.members.put(path, member);
     }
 
     /// `path` is absolute or relative to the project root. Returns an empty path if `realpath`
@@ -593,8 +593,8 @@ impl Lockfile {
 
     pub(crate) fn finish_load(&mut self, dir: Fd, result: LoadResult) -> LoadResult {
         if matches!(result, LoadResult::Ok(_)) {
-            self.convert_windows_paths(dir).unwrap_or_oom();
-            self.rebase_folder_dependencies().unwrap_or_oom();
+            self.convert_windows_paths(dir);
+            self.rebase_folder_dependencies();
         }
         result
     }
@@ -693,7 +693,7 @@ impl Lockfile {
     }
 
     /// Older versions wrote `\`. `dir` is the project.
-    fn convert_windows_paths(&mut self, dir: Fd) -> Result<(), AllocError> {
+    fn convert_windows_paths(&mut self, dir: Fd) {
         let packages_len = self.packages.len();
         let mut as_stored = None;
         // An install resolves the members again, so the hash has `/` for them.
@@ -709,12 +709,12 @@ impl Lockfile {
                 if !strings::contains_char(self.str(&stored), b'\\') {
                     continue;
                 }
-                let mut path = self.convert_windows_path(Some(dir), stored)?;
+                let mut path = self.convert_windows_path(Some(dir), stored);
                 if path.is_none()
                     && resolution.tag == ResolutionTag::Folder
                     && !self.is_trusted_folder_package(id as PackageID)
                 {
-                    path = self.convert_windows_path(None, stored)?;
+                    path = self.convert_windows_path(None, stored);
                 }
                 let Some(path) = path else { continue };
                 if !is_member && as_stored.is_none() {
@@ -728,19 +728,18 @@ impl Lockfile {
             as_stored.map(|(rows, order)| Box::new([self.hashed_rows(&order), rows]));
         for i in 0..self.workspace_paths.count() {
             let stored = self.workspace_paths.values()[i];
-            if let Some(path) = self.convert_windows_path(Some(dir), stored)? {
+            if let Some(path) = self.convert_windows_path(Some(dir), stored) {
                 self.workspace_paths.values_mut()[i] = path;
             }
         }
         for id in 0..self.buffers.dependencies.len() {
             if let dependency::Value::Workspace(stored) =
                 self.buffers.dependencies[id].version.value
-                && let Some(path) = self.convert_windows_path(Some(dir), stored)?
+                && let Some(path) = self.convert_windows_path(Some(dir), stored)
             {
                 self.buffers.dependencies[id].version.value = dependency::Value::Workspace(path);
             }
         }
-        Ok(())
     }
 
     /// `None` if `stored` stays, as it does when `dir` has something of that name.
@@ -748,7 +747,7 @@ impl Lockfile {
         &mut self,
         dir: Option<Fd>,
         stored: SemverString,
-    ) -> Result<Option<SemverString>, AllocError> {
+    ) -> Option<SemverString> {
         let path = self.str(&stored);
         let spelling = match dir {
             _ if cfg!(windows) => bun_paths::to_portable(path),
@@ -756,14 +755,14 @@ impl Lockfile {
             None => bun_paths::from_portable(path),
         };
         match spelling {
-            Cow::Borrowed(_) => Ok(None),
-            Cow::Owned(converted) => self.string_buf().append(&converted).map(Some),
+            Cow::Borrowed(_) => None,
+            Cow::Owned(converted) => Some(self.string_buf().append(&converted)),
         }
     }
 
     /// The stored literal is relative to the package. `Package::parse` also rebases the
     /// dependencies of local packages.
-    pub(crate) fn rebase_folder_dependencies(&mut self) -> Result<(), AllocError> {
+    pub(crate) fn rebase_folder_dependencies(&mut self) {
         let pkgs = &self.packages;
         for (pkg_resolution, pkg_dependencies) in
             (pkgs.items_resolution().iter()).zip(pkgs.items_dependencies())
@@ -812,13 +811,12 @@ impl Lockfile {
                 };
                 dep.version.value = if is_link {
                     let path = dependency::link_path_for_lockfile(relative);
-                    dependency::Value::Symlink(string_buf.append(&path)?)
+                    dependency::Value::Symlink(string_buf.append(&path))
                 } else {
-                    dependency::Value::Folder(string_buf.append(relative)?)
+                    dependency::Value::Folder(string_buf.append(relative))
                 };
             }
         }
-        Ok(())
     }
 
     pub(crate) fn is_resolved_dependency_disabled(
@@ -1303,7 +1301,7 @@ impl Lockfile {
     ) -> Result<Box<Lockfile>, BunError> {
         let old: &mut Lockfile = self;
         let timer: Option<Timer> = if log_level.is_verbose() {
-            Some(clean_verbose_timer_start()?)
+            Some(clean_verbose_timer_start())
         } else {
             None
         };
@@ -1320,13 +1318,13 @@ impl Lockfile {
 
         let mut new: Box<Lockfile> = Box::default();
         new.string_pool
-            .ensure_total_capacity(old.string_pool.capacity())?;
+            .ensure_total_capacity(old.string_pool.capacity());
         new.package_index
-            .ensure_total_capacity(old.package_index.capacity())?;
+            .ensure_total_capacity(old.package_index.capacity());
         new.packages.ensure_total_capacity(old.packages.len())?;
-        new.buffers.preallocate(&old.buffers)?;
+        new.buffers.preallocate(&old.buffers);
         new.patched_dependencies
-            .ensure_total_capacity(old.patched_dependencies.count())?;
+            .ensure_total_capacity(old.patched_dependencies.count());
 
         old.scratch.dependency_list_queue.clear();
 
@@ -1361,9 +1359,9 @@ impl Lockfile {
             // Clone workspace_paths and workspace_versions at the end.
             if old.workspace_paths.count() > 0 || old.workspace_versions.count() > 0 {
                 new.workspace_paths
-                    .ensure_total_capacity(old.workspace_paths.count())?;
+                    .ensure_total_capacity(old.workspace_paths.count());
                 new.workspace_versions
-                    .ensure_total_capacity(old.workspace_versions.count())?;
+                    .ensure_total_capacity(old.workspace_versions.count());
 
                 let mut workspace_paths_builder = string_builder!(new);
 
@@ -1392,7 +1390,7 @@ impl Lockfile {
                 );
             }
             for key in old.self_contained_workspaces.keys() {
-                new.self_contained_workspaces.put(*key, ())?;
+                new.self_contained_workspaces.put(*key, ());
             }
             new.linked_members = old.linked_members.clone();
         }
@@ -1411,7 +1409,7 @@ impl Lockfile {
         new.text_lockfile_version = old.text_lockfile_version;
 
         if old.patched_dependencies.count() > 0 {
-            clean_migrate_patched_dependencies_cold(old, &mut new)?;
+            clean_migrate_patched_dependencies_cold(old, &mut new);
         }
         if !old.package_extensions.applied.is_empty() {
             new.keep_package_extensions_of(old);
@@ -1447,8 +1445,8 @@ impl Lockfile {
 
 #[cold]
 #[inline(never)]
-fn clean_verbose_timer_start() -> Result<Timer, BunError> {
-    Ok(Timer::start()?)
+fn clean_verbose_timer_start() -> Timer {
+    Timer::start()
 }
 
 #[cold]
@@ -1464,10 +1462,7 @@ fn clean_verbose_report_cold(old: &Lockfile, new: &Lockfile, timer: &Timer) {
 
 #[cold]
 #[inline(never)]
-fn clean_migrate_patched_dependencies_cold(
-    old: &Lockfile,
-    new: &mut Lockfile,
-) -> Result<(), BunError> {
+fn clean_migrate_patched_dependencies_cold(old: &Lockfile, new: &mut Lockfile) {
     let mut builder = string_builder!(new);
     for (k, v) in old
         .patched_dependencies
@@ -1479,10 +1474,9 @@ fn clean_migrate_patched_dependencies_cold(
         let mut patchdep = *v;
         patchdep.path = builder
             .append::<SemverString>(patchdep.path.slice(old.buffers.string_bytes.as_slice()));
-        new.patched_dependencies.put(*k, patchdep)?;
+        new.patched_dependencies.put(*k, patchdep);
     }
     builder.pad_repeats();
-    Ok(())
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -1695,7 +1689,7 @@ impl Lockfile {
             &mut *builder.resolutions,
         );
         builder.keep_linked_rows();
-        let cleaned = builder.clean()?;
+        let cleaned = builder.clean();
         let hoisted = tree::Hoisted {
             late_bound_peer: builder.late_bound_peer,
             places: core::mem::take(&mut builder.places),
@@ -1765,7 +1759,7 @@ impl PackageManager {
         update_os_cpu: bool,
         fill_integrity: bool,
         only: Option<&[PackageID]>,
-    ) -> Result<(), AllocError> {
+    ) {
         let packages = only.map_or(
             populate_manifest_cache::Packages::All,
             populate_manifest_cache::Packages::Exact,
@@ -1773,7 +1767,7 @@ impl PackageManager {
         if manifest_source == migration::ManifestSource::Registry
             && populate_manifest_cache::populate_manifest_cache(self, packages).is_err()
         {
-            return Ok(());
+            return;
         }
         // Otherwise the command loading this lockfile would dedupe its own fetch of a manifest this pass failed to get.
         self.network_dedupe_map.clear();
@@ -1971,7 +1965,7 @@ impl<'a> Printer<'a> {
                 );
                 Global::crash();
             }
-            crate::lockfile::LoadResult::Ok(_) => lockfile.convert_windows_paths(Fd::cwd())?,
+            crate::lockfile::LoadResult::Ok(_) => lockfile.convert_windows_paths(Fd::cwd()),
         }
 
         match printer::Yarn::print(&lockfile, &mut Output::writer_buffered()) {
@@ -2625,11 +2619,7 @@ impl Lockfile {
         Ok(new_id)
     }
 
-    pub(crate) fn get_or_put_id(
-        &mut self,
-        id: PackageID,
-        name_hash: PackageNameHash,
-    ) -> Result<(), AllocError> {
+    pub(crate) fn get_or_put_id(&mut self, id: PackageID, name_hash: PackageNameHash) {
         match self.package_index.entry(name_hash) {
             MapEntry::Occupied(entry) => entry.into_mut().insert(
                 id,
@@ -2640,7 +2630,6 @@ impl Lockfile {
                 entry.insert(PackageIndexEntry::Id(id));
             }
         }
-        Ok(())
     }
 
     pub(crate) fn append_package(&mut self, package_: &Package) -> Result<Package, AllocError> {
@@ -2660,7 +2649,7 @@ impl Lockfile {
         let mut package = *package_;
         package.meta.id = id;
         self.packages.append(package)?;
-        self.get_or_put_id(id, name_hash)?;
+        self.get_or_put_id(id, name_hash);
 
         debug_assert!(self.get_package_id(name_hash, None, &resolution).is_some());
 
@@ -2822,7 +2811,7 @@ impl DependencyQueue {
         dependency: Dependency,
         install_peer: bool,
     ) -> Result<(), AllocError> {
-        self.asked_as.put(id, dependency)?;
+        self.asked_as.put(id, dependency);
         self.push(QueuedRows {
             rows: DependencySlice::new(id, 1),
             install_peer,
@@ -2989,7 +2978,7 @@ impl<'a> StringBuilder<'a> {
             bytes: self.string_bytes,
             pool: self.string_pool,
         };
-        let string = buf.append_with_hash(slice, hash).unwrap_or_oom();
+        let string = buf.append_with_hash(slice, hash);
         if !string.is_inline() && appended.contains(&(string.ptr().off as usize)) {
             self.repeated += slice.len();
         }
@@ -3126,11 +3115,8 @@ impl<'a> EqlSorter<'a> {
 
 impl Lockfile {
     /// A placement of `r` bound past `r_loaded_package_count` was rebound after loading: a change.
-    pub(crate) fn eql(
-        &self,
-        r: &Lockfile,
-        r_loaded_package_count: usize,
-    ) -> Result<bool, AllocError> {
+    #[must_use]
+    pub(crate) fn eql(&self, r: &Lockfile, r_loaded_package_count: usize) -> bool {
         let l: &Lockfile = self;
         let l_string_buf = l.buffers.string_bytes.as_slice();
         let r_string_buf = r.buffers.string_bytes.as_slice();
@@ -3139,7 +3125,7 @@ impl Lockfile {
         let r_len = r.buffers.hoisted_dependencies.len();
 
         if l_len != r_len {
-            return Ok(false);
+            return false;
         }
 
         let mut sort_buf: Vec<PathToId> = Vec::with_capacity(l_len + r_len);
@@ -3180,7 +3166,7 @@ impl Lockfile {
                         continue;
                     }
                     if pkg_id as usize >= loaded_package_count {
-                        return Ok(false);
+                        return false;
                     }
                     sort_buf.push(PathToId { pkg_id, tree_path });
                 }
@@ -3189,7 +3175,7 @@ impl Lockfile {
         let (l_buf, r_buf) = sort_buf.split_at_mut(side_starts[1]);
 
         if l_buf.len() != r_buf.len() {
-            return Ok(false);
+            return false;
         }
 
         let l_pkgs = &l.packages;
@@ -3231,7 +3217,7 @@ impl Lockfile {
             let l_pkg_id = l_ids.pkg_id as usize;
             let r_pkg_id = r_ids.pkg_id as usize;
             if l_pkg_name_hashes[l_pkg_id] != r_pkg_name_hashes[r_pkg_id] {
-                return Ok(false);
+                return false;
             }
             let l_res = l_pkg_resolutions[l_pkg_id];
             let r_res = r_pkg_resolutions[r_pkg_id];
@@ -3240,10 +3226,10 @@ impl Lockfile {
                 || r_res.tag == ResolutionTag::Uninitialized
             {
                 if l_res.tag != r_res.tag {
-                    return Ok(false);
+                    return false;
                 }
             } else if !l_res.eql(&r_res, l_string_buf, r_string_buf) {
-                return Ok(false);
+                return false;
             }
 
             if !crate::bin::Bin::eql(
@@ -3254,7 +3240,7 @@ impl Lockfile {
                 r_string_buf,
                 r_extern_strings,
             ) {
-                return Ok(false);
+                return false;
             }
 
             if !package::Scripts::eql(
@@ -3263,21 +3249,22 @@ impl Lockfile {
                 l_string_buf,
                 r_string_buf,
             ) {
-                return Ok(false);
+                return false;
             }
         }
 
-        Ok(true)
+        true
     }
 
+    #[must_use]
     pub fn has_meta_hash_changed(
         &mut self,
         print_name_version_string: bool,
         packages_len: usize,
-    ) -> Result<bool, BunError> {
+    ) -> bool {
         let previous_meta_hash = self.meta_hash;
-        self.meta_hash = self.generate_meta_hash(print_name_version_string, packages_len)?;
-        Ok(!strings::eql_long(&previous_meta_hash, &self.meta_hash))
+        self.meta_hash = self.generate_meta_hash(print_name_version_string, packages_len);
+        !strings::eql_long(&previous_meta_hash, &self.meta_hash)
     }
 
     fn hash_order(&self, packages_len: usize) -> Vec<PackageID> {
@@ -3331,9 +3318,9 @@ impl Lockfile {
         &self,
         print_name_version_string: bool,
         packages_len: usize,
-    ) -> Result<MetaHash, BunError> {
+    ) -> MetaHash {
         if packages_len <= 1 {
-            return Ok(ZERO_HASH);
+            return ZERO_HASH;
         }
 
         let mut string_builder = bun_core::StringBuilder::default();
@@ -3367,7 +3354,7 @@ impl Lockfile {
             string_builder.count(SCRIPTS_END);
         }
 
-        string_builder.allocate().expect("unreachable");
+        string_builder.allocate();
         let _ = string_builder.append(HASH_PREFIX);
         let _ = string_builder.append(&rows);
 
@@ -3396,23 +3383,19 @@ impl Lockfile {
             let _unbuffered = Output::disable_buffering_scope();
             // `bun pm hash-string` is asked for the hashed bytes; `--verbose` ends up in CI logs.
             if PackageManager::verbose_install() {
-                Output::writer()
-                    .print(format_args!(
-                        "{}",
-                        bun_core::fmt::redacted(bstr::BStr::new(alphabetized_name_version_string))
-                    ))
-                    .expect("unreachable");
+                Output::writer().print(format_args!(
+                    "{}",
+                    bun_core::fmt::redacted(bstr::BStr::new(alphabetized_name_version_string))
+                ));
             } else {
-                Output::writer()
-                    .write_all(alphabetized_name_version_string)
-                    .expect("unreachable");
+                Output::writer().write_all(alphabetized_name_version_string);
             }
         }
 
         let mut digest = ZERO_HASH;
         Crypto::SHA512_256::hash(alphabetized_name_version_string, &mut digest);
 
-        Ok(digest)
+        digest
     }
 
     /// `dependency_buf` is the buffer that `version` was parsed against. Auto-install passes a
@@ -3547,7 +3530,7 @@ impl Lockfile {
     /// missing one may have declared what was recorded.
     pub(crate) fn recorded_default_trust(
         recorded: &TrustedDependenciesSet,
-    ) -> Result<TrustedDependenciesSet, AllocError> {
+    ) -> TrustedDependenciesSet {
         let mut trusted = TrustedDependenciesSet::default();
         for (hash, key) in default_trusted_dependencies::entries() {
             // bun.lockb records the hash alone.
@@ -3555,10 +3538,10 @@ impl Lockfile {
                 .get(&hash)
                 .is_some_and(|name| name.is_empty() || **name == *key)
             {
-                trusted.put(hash, Box::from(key))?;
+                trusted.put(hash, Box::from(key));
             }
         }
-        Ok(trusted)
+        trusted
     }
 
     /// Replaces the set with what the package.json files declare, and returns the previous set.
@@ -3603,7 +3586,7 @@ impl Lockfile {
             && trusted.is_none()
             && let Some(recorded) = &self.trusted_dependencies
         {
-            trusted = Some(Self::recorded_default_trust(recorded)?);
+            trusted = Some(Self::recorded_default_trust(recorded));
         }
         Ok(core::mem::replace(&mut self.trusted_dependencies, trusted))
     }

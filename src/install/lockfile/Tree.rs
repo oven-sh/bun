@@ -3,7 +3,6 @@ use core::fmt::Write as _;
 use core::marker::ConstParamTy;
 use core::mem::MaybeUninit;
 
-use bun_alloc::AllocError;
 use bun_collections::{ArrayHashMap, DynamicBitSet, MultiArrayList, index_sort};
 use bun_core::ZStr;
 use bun_core::bytes_at;
@@ -1206,7 +1205,7 @@ impl LinkedRows<'_> {
 
 impl<'a, const METHOD: BuilderMethod> Builder<'a, METHOD> {
     /// Flatten the multi-dimensional ArrayList of package IDs into a single easily serializable array
-    pub(crate) fn clean(&mut self) -> Result<CleanResult, AllocError> {
+    pub(crate) fn clean(&mut self) -> CleanResult {
         let mut total: u32 = 0;
 
         let mut list = core::mem::take(&mut self.list);
@@ -1254,7 +1253,7 @@ impl<'a, const METHOD: BuilderMethod> Builder<'a, METHOD> {
             tree.dependencies.len = len;
         }
 
-        Ok(CleanResult { trees, dep_ids })
+        CleanResult { trees, dep_ids }
     }
 }
 
@@ -1642,7 +1641,7 @@ impl Tree {
                         .pending_peers
                         .entry(dependency.name_hash)
                         .or_default()
-                        .put(dep_id, ())?;
+                        .put(dep_id, ());
                 }
                 HoistDependencyResult::Placement { id, bundled } => {
                     // The package also lists this name as a regular dependency, and loads that copy

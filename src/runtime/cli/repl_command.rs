@@ -181,9 +181,7 @@ impl<'a, 'r> ReplRunner<'a, 'r> {
             // Interactive REPL: keep async throws at print-and-continue like Node's domain-wrapped
             // REPL (https://github.com/nodejs/node/blob/main/lib/repl.js); `-e`/`-p` stay fatal.
             vm.suppress_fatal_uncaught.set(true);
-            if let Err(err) = this.repl.run_with_vm(Some(VirtualMachine::get())) {
-                bun_core::pretty_errorln!("<r><red>REPL error: {}<r>", err.name());
-            }
+            this.repl.run_with_vm(Some(VirtualMachine::get()));
         }
 
         // Clean up

@@ -94,7 +94,7 @@ where
     }
 
     fn normal(&mut self) -> Result<Option<Arg<'p, 'a, Id>>, ArgError> {
-        let Some(arg_info) = self.parse_next_arg()? else {
+        let Some(arg_info) = self.parse_next_arg() else {
             return Ok(None);
         };
         let arg = arg_info.arg;
@@ -357,10 +357,8 @@ where
         None
     }
 
-    fn parse_next_arg(&mut self) -> Result<Option<ArgInfo<'a>>, ArgError> {
-        let Some(mut full_arg) = self.iter.next() else {
-            return Ok(None);
-        };
+    fn parse_next_arg(&mut self) -> Option<ArgInfo<'a>> {
+        let mut full_arg = self.iter.next()?;
         // Only flag-shaped tokens reach here (option values and `--` targets are pulled straight
         // off `iter`); restrict rewrites so a mapping never touches `-`/`--` or a positional,
         // per the contract on `ParseOptions::short_aliases`.
@@ -383,10 +381,10 @@ where
             }
         }
         if full_arg == b"--" || full_arg == b"-" {
-            return Ok(Some(ArgInfo {
+            return Some(ArgInfo {
                 arg: full_arg,
                 kind: ArgKind::Positional,
-            }));
+            });
         }
         if full_arg.starts_with(b"--") {
             if self.unknown_long_flags_are_positional {
@@ -397,28 +395,28 @@ where
                     .iter()
                     .any(|param| param.names.matches_long(name))
                 {
-                    return Ok(Some(ArgInfo {
+                    return Some(ArgInfo {
                         arg: full_arg,
                         kind: ArgKind::Positional,
-                    }));
+                    });
                 }
             }
-            return Ok(Some(ArgInfo {
+            return Some(ArgInfo {
                 arg: &full_arg[2..],
                 kind: ArgKind::Long,
-            }));
+            });
         }
         if let Some(rest) = full_arg.strip_prefix(b"-") {
-            return Ok(Some(ArgInfo {
+            return Some(ArgInfo {
                 arg: rest,
                 kind: ArgKind::Short,
-            }));
+            });
         }
 
-        Ok(Some(ArgInfo {
+        Some(ArgInfo {
             arg: full_arg,
             kind: ArgKind::Positional,
-        }))
+        })
     }
 
     fn err(&mut self, arg: &[u8], short: Option<u8>, long: Option<&[u8]>, e: ArgError) -> ArgError {

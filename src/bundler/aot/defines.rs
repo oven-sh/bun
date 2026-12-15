@@ -425,9 +425,7 @@ mod tests {
                     value: call.data,
                     ..Default::default()
                 };
-                table
-                    .insert(b"config.BAD", unusable)
-                    .expect("the table grows");
+                table.insert(b"config.BAD", unusable);
                 options.define = table;
             },
             session.arena(),
@@ -452,7 +450,7 @@ mod tests {
             |options, _| {
                 let mut flags = StringSet::new();
                 for name in [&b"SECOND"[..], b"FIRST"] {
-                    flags.insert(name).expect("the set grows");
+                    flags.insert(name);
                 }
                 options.bundler_feature_flags = Some(Box::new(flags));
             },

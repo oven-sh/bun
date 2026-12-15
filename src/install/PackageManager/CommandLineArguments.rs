@@ -1643,7 +1643,7 @@ Full documentation is available at <magenta>https://bun.com/docs/pm/cli/prune<r>
                     Global::exit(1);
                 }
                 Self::print_help(subcommand);
-                let _ = diag.report(Output::error_writer(), err);
+                diag.report(Output::error_writer(), err);
                 Global::exit(1);
             }
         };

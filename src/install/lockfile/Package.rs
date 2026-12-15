@@ -53,7 +53,7 @@ impl ExprStr for Expr {
     #[inline]
     fn as_utf8<'b>(&self, bump: &'b bun_alloc::Arena) -> Option<&'b [u8]> {
         if let ExprData::EString(s) = &self.data {
-            return Some(s.string(bump).expect("OOM"));
+            return Some(s.string(bump));
         }
         None
     }
@@ -191,7 +191,7 @@ pub(crate) fn parse_append_trusted_dependencies(
         _ => return Err(invalid_trusted_dependencies(log, source, q.loc)),
     };
     let trusted = trusted_dependencies.get_or_insert_with(Default::default);
-    trusted.ensure_unused_capacity(count)?;
+    trusted.ensure_unused_capacity(count);
     if let Some(mut items) = q.expr.as_array() {
         while let Some(item) = items.next() {
             let Some(name) = item.as_string(bump) else {
@@ -212,9 +212,9 @@ pub(crate) fn append_patched_dependencies(
     lockfile: &mut Lockfile,
     json: Expr,
     bump: &bun_alloc::Arena,
-) -> Result<(), bun_alloc::AllocError> {
+) {
     let Some(q) = json.as_property(b"patchedDependencies") else {
-        return Ok(());
+        return;
     };
     for (key, value, _) in JsonObjectStringRows::new(&q.expr, bump)
         .into_iter()
@@ -222,13 +222,12 @@ pub(crate) fn append_patched_dependencies(
     {
         let hash = semver::string::Builder::string_hash(key);
         if let Some(value) = value.filter(|_| !lockfile.patched_dependencies.contains(&hash)) {
-            let path = lockfile.string_buf().append(value)?;
+            let path = lockfile.string_buf().append(value);
             lockfile
                 .patched_dependencies
-                .put(hash, PatchedDep::with_path(path))?;
+                .put(hash, PatchedDep::with_path(path));
         }
     }
-    Ok(())
 }
 
 // `SemverIntType` defaults to `u64`, the only instantiation the lockfile/PM
@@ -1482,8 +1481,7 @@ impl Diff {
                 && to_lockfile.trusted_dependencies.is_none()
                 && let Some(recorded) = &pm.lockfile.trusted_dependencies
             {
-                to_lockfile.trusted_dependencies =
-                    Some(Lockfile::recorded_default_trust(recorded)?);
+                to_lockfile.trusted_dependencies = Some(Lockfile::recorded_default_trust(recorded));
             }
             // A frozen install can't record that the scripts ran, so every frozen install would run
             // them again.
@@ -1492,7 +1490,7 @@ impl Diff {
                     &mut summary,
                     pm.lockfile.trusted_dependencies.as_ref(),
                     to_lockfile.trusted_dependencies.as_ref(),
-                )?;
+                );
             }
         }
 
@@ -1869,7 +1867,7 @@ impl Diff {
         summary: &mut DiffSummary,
         from: Option<&TrustedDependenciesSet>,
         to: Option<&TrustedDependenciesSet>,
-    ) -> crate::Result<()> {
+    ) {
         // An empty name is the legacy bun.lockb hash-only sentinel.
         let same = |a: &[u8], b: &[u8]| a.is_empty() || b.is_empty() || a == b;
         let added = &mut summary.added_trusted_dependencies;
@@ -1878,7 +1876,7 @@ impl Diff {
             (Some(from), Some(to)) => {
                 for (hash, to_name) in to.iter() {
                     if !from.get(hash).is_some_and(|name| same(name, to_name)) {
-                        added.put(*hash, to_name.clone())?;
+                        added.put(*hash, to_name.clone());
                     }
                 }
                 summary.removed_trusted_dependencies = from
@@ -1888,7 +1886,7 @@ impl Diff {
             (Some(from), None) => {
                 for (hash, key) in default_trusted_dependencies::entries() {
                     if !from.contains(&hash) {
-                        added.put(hash, Box::from(key))?;
+                        added.put(hash, Box::from(key));
                     }
                 }
                 summary.removed_trusted_dependencies = from
@@ -1900,13 +1898,12 @@ impl Diff {
             // it.
             (None, Some(to)) => {
                 for (hash, to_name) in to.iter() {
-                    added.put(*hash, to_name.clone())?;
+                    added.put(*hash, to_name.clone());
                 }
                 // `[]` adds no name and takes the default list away, which the lockfile records.
                 summary.removed_trusted_dependencies = to.count() == 0;
             }
         }
-        Ok(())
     }
 }
 
@@ -2146,20 +2143,13 @@ impl Package<u64> {
                             let at = strings::last_index_of_char(input, b'@').unwrap_or(0);
                             if at > 0 {
                                 let range = &input[at as usize + 1..];
-                                workspace_range = Some((
-                                    semver::query::parse(range, sliced)
-                                        .unwrap_or_else(|_| bun_core::out_of_memory()),
-                                    range,
-                                ));
+                                workspace_range =
+                                    Some((semver::query::parse(range, sliced), range));
                                 break 'brk semver::string::Builder::string_hash(
                                     &input[0..at as usize],
                                 );
                             }
-                            workspace_range = Some((
-                                semver::query::parse(input, sliced)
-                                    .unwrap_or_else(|_| bun_core::out_of_memory()),
-                                input,
-                            ));
+                            workspace_range = Some((semver::query::parse(input, sliced), input));
                         }
                         external_alias.hash
                     }
@@ -2362,7 +2352,7 @@ impl Package<u64> {
                     let found_matching_workspace = matches!(workspace_entry, MapEntry::Occupied(_));
 
                     if let Some(ver) = workspace_version {
-                        workspace_versions.put(name_hash, ver)?;
+                        workspace_versions.put(name_hash, ver);
                         for package_dep in package_dependencies.iter_mut() {
                             if match &package_dep.version.value {
                                 // `dependencies` & `workspaces` defined within the same `package.json`
@@ -2571,7 +2561,7 @@ impl Package<u64> {
         if FEATURES.peer_dependencies {
             if let Some(peer_dependencies_meta) = json.as_property(b"peerDependenciesMeta") {
                 optional_peer_dependencies
-                    .ensure_unused_capacity(peer_dependencies_meta.expr.property_count())?;
+                    .ensure_unused_capacity(peer_dependencies_meta.expr.property_count());
                 peer_dependencies_meta
                     .expr
                     .for_each_property(|key, _key_loc, meta| {
@@ -2774,7 +2764,7 @@ impl Package<u64> {
             install::postinstall_optimizer::PostinstallOptimizer::from_package_json(
                 root_ctx.postinstall_optimizer,
                 &json,
-            )?;
+            );
         }
 
         lockfile
@@ -2813,8 +2803,7 @@ impl Package<u64> {
                 if let Some(rows) = JsonObjectStringRows::new(&patched_deps.expr, &bump) {
                     lockfile
                         .patched_dependencies
-                        .ensure_total_capacity(rows.len())
-                        .expect("unreachable");
+                        .ensure_total_capacity(rows.len());
                     for (key, value, _) in rows {
                         let Some(value) = value else {
                             continue;
@@ -2823,8 +2812,7 @@ impl Package<u64> {
                         let patch_path = string_builder.append::<String>(value);
                         lockfile
                             .patched_dependencies
-                            .put(keyhash, PatchedDep::with_path(patch_path))
-                            .expect("unreachable");
+                            .put(keyhash, PatchedDep::with_path(patch_path));
                     }
                 }
             }
@@ -2958,7 +2946,7 @@ impl Package<u64> {
                                 let Some(s) = item.as_string(&bump) else {
                                     continue;
                                 };
-                                bundled_deps.insert(s)?;
+                                bundled_deps.insert(s);
                             }
                         }
                     }
@@ -3064,7 +3052,7 @@ impl Package<u64> {
                     if entry.hoisting_limits {
                         lockfile
                             .self_contained_workspaces
-                            .put(external_name.hash, ())?;
+                            .put(external_name.hash, ());
                     }
                     lockfile.linked_members.see(path_, entry.is_behind_link);
                     if let Some(v) = &entry.unsupported_hoisting_limits {
@@ -3117,11 +3105,9 @@ impl Package<u64> {
                         };
                         package_dependencies.push(dep);
 
-                        lockfile.workspace_paths.put(external_name.hash, ws_path)?;
+                        lockfile.workspace_paths.put(external_name.hash, ws_path);
                         if let Some(version) = workspace_version {
-                            lockfile
-                                .workspace_versions
-                                .put(external_name.hash, version)?;
+                            lockfile.workspace_versions.put(external_name.hash, version);
                         }
                     }
                 }
@@ -3299,17 +3285,17 @@ pub mod serializer {
         // `align_of::<*mut u8>()` on every supported target.
         stream.write_int_le::<u64>(mem::align_of::<*mut u8>() as u64)?;
         stream.write_int_le::<u64>(FIELD_COUNT as u64)?;
-        let begin_at = stream.get_pos()?;
+        let begin_at = stream.get_pos();
         stream.write_int_le::<u64>(0)?;
-        let end_at = stream.get_pos()?;
+        let end_at = stream.get_pos();
         stream.write_int_le::<u64>(0)?;
 
         // `*mut u8` carries the pointer alignment, matching the
         // `@alignOf(@TypeOf(list.bytes))` value serialized above.
-        let pos = stream.get_pos()? as u64;
+        let pos = stream.get_pos() as u64;
         let _ = Aligner::write::<*mut u8, _>(&mut *stream, pos)?;
 
-        let really_begin_at = stream.get_pos()?;
+        let really_begin_at = stream.get_pos();
 
         for field in PackageField::ALL {
             if matches!(field, PackageField::Resolution) {
@@ -3329,7 +3315,7 @@ pub mod serializer {
                             (&raw const copy).cast::<u8>(),
                             mem::size_of_val(&copy),
                         )
-                    })?;
+                    });
                 }
             } else {
                 // SAFETY: these fields have explicit padding.
@@ -3340,11 +3326,11 @@ pub mod serializer {
                     bstr::BStr::new(field.name()),
                     bytes.len(),
                 );
-                stream.write_all(bytes)?;
+                stream.write_all(bytes);
             }
         }
 
-        let really_end_at = stream.get_pos()?;
+        let really_end_at = stream.get_pos();
 
         let _ = stream.pwrite(&really_begin_at.to_ne_bytes(), begin_at);
         let _ = stream.pwrite(&really_end_at.to_ne_bytes(), end_at);

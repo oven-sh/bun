@@ -799,7 +799,7 @@ fn env_files_of_node(exec_argv: &[&[u8]]) -> &'static [(Box<[u8]>, Box<[u8]>)] {
             let flags = bun_sys::O::RDONLY | bun_sys::O::CLOEXEC;
             match bun_sys::File::openat(bun_sys::Fd::cwd(), path, flags, 0) {
                 Ok(file) if file.read_to_end_into(&mut contents).is_ok() => {
-                    bun_core::handle_oom(loader.load_from_string::<true, false>(&contents));
+                    loader.load_from_string::<true, false>(&contents);
                 }
                 Ok(_) => {
                     has_error = true;
@@ -829,7 +829,7 @@ static ENV_FILES_OF_NODE: OnceLock<Vec<(Box<[u8]>, Box<[u8]>)>> = OnceLock::new(
 #[optimize(size)]
 pub(crate) fn apply_env_files_of_node(loader: &mut bun_dotenv::env_loader::Loader) {
     for (name, value) in ENV_FILES_OF_NODE.get().into_iter().flatten() {
-        bun_core::handle_oom(loader.map.put_default(name, value));
+        loader.map.put_default(name, value);
     }
 }
 
@@ -851,7 +851,7 @@ fn node_options_of_env_files(exec_argv: &[&[u8]]) -> Option<Vec<u8>> {
             && let Ok(contents) = bun_sys::File::read_from(bun_sys::Fd::cwd(), path)
         {
             let mut loader = bun_dotenv::env_loader::Loader::init();
-            bun_core::handle_oom(loader.load_from_string::<true, false>(&contents));
+            loader.load_from_string::<true, false>(&contents);
             if let Some(value) = loader.map.get(b"NODE_OPTIONS") {
                 found = Some(value.to_vec());
             }

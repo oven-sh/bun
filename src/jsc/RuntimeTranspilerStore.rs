@@ -694,7 +694,7 @@ impl TranspilerJob {
                 .unwrap_or(false);
 
         if let Some(mut entry) = cache.entry.take() {
-            let _ = source_mappings.put_mappings(
+            source_mappings.put_mappings(
                 &parse_result.source,
                 MutableString {
                     list: core::mem::take(&mut entry.sourcemap).into_vec(),

@@ -409,7 +409,7 @@ pub(crate) fn normalize_encoding<'a>(heap: &JsHeap<'a>, encoding: &BunString) ->
 
 pub(crate) fn parse_env<'a>(heap: &JsHeap<'a>, content: &[u8]) -> bindgen::Result<'a, JsLocal<'a>> {
     let mut p = envloader::Loader::init();
-    p.load_from_string::<true, false>(content)?;
+    p.load_from_string::<true, false>(content);
 
     // SAFETY: the object is new and plain, and its properties are defined and not set.
     let global = unsafe { heap.global() };

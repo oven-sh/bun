@@ -539,7 +539,7 @@ impl InFlightRequest {
     pub(crate) fn start(http: Box<AsyncHTTP<'static>>) {
         let mut this = Self::new(http.into());
         let in_flight = &mut crate::http_thread().in_flight;
-        bun_core::handle_oom(in_flight.put(this.async_http_id, this.http.as_non_null()));
+        in_flight.put(this.async_http_id, this.http.as_non_null());
         this.http.on_start();
         this.connect();
     }
@@ -580,7 +580,7 @@ impl InFlightRequest {
     /// Until the next resume.
     pub(crate) fn hold(self) {
         debug_assert!(matches!(self.carrier, crate::Carrier::None));
-        bun_core::handle_oom(crate::http_thread().held.put(self.async_http_id, self));
+        crate::http_thread().held.put(self.async_http_id, self);
     }
 
     pub(crate) fn take_held(async_http_id: u64) -> Self {

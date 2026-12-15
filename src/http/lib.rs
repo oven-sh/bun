@@ -4234,7 +4234,7 @@ impl<'a> HTTPClient<'a> {
             } else {
                 self.state
                     .get_body_buffer()
-                    .append_slice_exact(incoming_data)?;
+                    .append_slice_exact(incoming_data);
             }
         }
 
@@ -4266,7 +4266,7 @@ impl<'a> HTTPClient<'a> {
             let _ = buffer.list.try_reserve_exact(incoming_data.len());
         }
         buffer.grow_if_needed(remainder.len())?;
-        let _ = buffer.write(remainder)?;
+        let _ = buffer.write(remainder);
 
         self.state.total_body_received += remainder.len();
         bun_core::scoped_log!(

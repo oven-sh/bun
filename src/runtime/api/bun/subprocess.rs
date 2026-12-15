@@ -212,13 +212,10 @@ impl Subprocess {
     }
 
     pub(crate) fn resource_usage(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
-        self.create_resource_usage_object(cx.global())
+        Ok(self.create_resource_usage_object(cx.global()))
     }
 
-    pub(crate) fn create_resource_usage_object(
-        &self,
-        global_object: &JSGlobalObject,
-    ) -> JsResult<JSValue> {
+    pub(crate) fn create_resource_usage_object(&self, global_object: &JSGlobalObject) -> JSValue {
         let rusage = 'brk: {
             if let Some(r) = self.pid_rusage.get() {
                 break 'brk r;
@@ -232,9 +229,9 @@ impl Subprocess {
                 }
             }
 
-            return Ok(JSValue::UNDEFINED);
+            return JSValue::UNDEFINED;
         };
-        Ok(ResourceUsage { rusage }.to_js(global_object))
+        ResourceUsage { rusage }.to_js(global_object)
     }
 
     pub(crate) fn has_exited(&self) -> bool {

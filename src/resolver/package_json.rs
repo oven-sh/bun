@@ -3,7 +3,6 @@ use std::borrow::Cow;
 
 use bun_ast as js_ast;
 use bun_collections::{ArrayHashMap, StringArrayHashMap};
-use bun_core::Output;
 use bun_core::StackCheck;
 use bun_core::strings;
 use bun_js_parser::lexer as js_lexer;
@@ -436,20 +435,7 @@ impl PackageJSON {
         let contents_static: &'static [u8] = unsafe { bun_ptr::detach_lifetime(&entry_contents) };
         let json_source = bun_ast::Source::init_path_string(package_json_path, contents_static);
 
-        let parsed_json = match r.caches.json.parse_package_json(r_log, &json_source) {
-            Ok(Some(v)) => v,
-            Ok(None) => return None,
-            Err(err) => {
-                if cfg!(debug_assertions) {
-                    Output::print_error(format_args!(
-                        "{}: JSON parse error: {}",
-                        bstr::BStr::new(package_json_path),
-                        bstr::BStr::new(err.name())
-                    ));
-                }
-                return None;
-            }
-        };
+        let parsed_json = r.caches.json.parse_package_json(r_log, &json_source)?;
         let json: js_ast::Expr = parsed_json.root;
 
         if !json.is_object() {
@@ -548,8 +534,7 @@ impl PackageJSON {
                     if !str.is_empty() {
                         package_json
                             .main_fields
-                            .put(main, converted_spelling(str, from_portable_rooted).into())
-                            .expect("unreachable");
+                            .put(main, converted_spelling(str, from_portable_rooted).into());
                     }
                 }
             }
@@ -595,21 +580,14 @@ impl PackageJSON {
                         match &prop.value {
                             js_ast::E::JsonValue::String(str) => {
                                 // If this is a string, it's a replacement package
-                                package_json
-                                    .browser_map
-                                    .put(
-                                        key,
-                                        converted_spelling(str.slice(), from_portable_specifier)
-                                            .into(),
-                                    )
-                                    .expect("unreachable");
+                                package_json.browser_map.put(
+                                    key,
+                                    converted_spelling(str.slice(), from_portable_specifier).into(),
+                                );
                             }
                             js_ast::E::JsonValue::Boolean(boolean) => {
                                 if !*boolean {
-                                    package_json
-                                        .browser_map
-                                        .put(key, Box::default())
-                                        .expect("unreachable");
+                                    package_json.browser_map.put(key, Box::default());
                                 }
                             }
                             _ => {
@@ -860,8 +838,7 @@ impl PackageJSON {
                     package_json
                         .dependencies
                         .map
-                        .ensure_total_capacity(total_dependency_count)
-                        .expect("unreachable");
+                        .ensure_total_capacity(total_dependency_count);
 
                     for group in dependency_groups {
                         if let Some(group_json) = json.get(group.prop()) {
@@ -933,7 +910,7 @@ impl PackageJSON {
                     };
                     let obj = obj.get();
                     let mut map = StringArrayHashMap::<&'static [u8]>::default();
-                    map.ensure_total_capacity(obj.properties().len()).ok()?;
+                    map.ensure_total_capacity(obj.properties().len());
                     for p in obj.properties() {
                         let key = p.key.slice();
                         let Some(value) = p.value.as_str() else {
@@ -2326,7 +2303,7 @@ pub fn resolve_in_package_json(
 ) -> Option<Result<Box<[u8]>, NodeError>> {
     let is_imports = request.starts_with(b"#");
     let log = bun_ast::Log::default();
-    let parsed = r.caches.json.parse_package_json(&log, source).ok()??;
+    let parsed = r.caches.json.parse_package_json(&log, source)?;
     let field = (parsed.root).as_property(if is_imports { b"imports" } else { b"exports" })?;
     let map = ExportsMap::parse(source, &log, field.expr)?;
     let mut resolver = ESModule {

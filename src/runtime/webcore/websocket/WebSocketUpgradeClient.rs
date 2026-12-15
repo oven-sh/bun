@@ -278,7 +278,7 @@ where
             let mut subprotocols = StringSet::new();
             let mut it = HeaderValueIterator::init(protocols);
             while let Some(protocol) = it.next() {
-                let _ = subprotocols.insert(protocol); // OOM-only Result
+                subprotocols.insert(protocol);
             }
             subprotocols
         };

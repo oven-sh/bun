@@ -237,7 +237,7 @@ impl BlockList {
 
     fn put_address(&self, address: sockaddr) {
         self.change(|rules| {
-            bun_core::handle_oom(rules.addresses.put(address_bits(&address), address));
+            rules.addresses.put(address_bits(&address), address);
         });
     }
 

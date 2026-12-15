@@ -50,6 +50,22 @@ describe("bun compile", () => {
   });
 });
 
+// On Windows process.env is a Proxy, which Atomics refuse.
+test.concurrent.skipIf(isWindows)("one compareExchange() wins where process.env warns of the value", async () => {
+  const script = `
+    const { env } = process, arrivals = new Int32Array(1);
+    env.EXCHANGED = "first";
+    function exchange() {
+      Atomics.add(arrivals, 0, 1);
+      while (Atomics.load(arrivals, 0) < 2);
+      return Atomics.compareExchange(env, "EXCHANGED", "first", null);
+    }
+    const other = new Thread(exchange);
+    console.log([exchange(), other.join()].sort().join());`;
+  const result = await run(bunExe(), "--useJSThreads", "--pending-deprecation", "--no-warnings", "-e", script);
+  expect(result).toEqual({ ...done, stdout: "first,null\n" });
+});
+
 // In a program of their own: eval and node:vm change how the rest of a program is compiled.
 describe.each(Object.entries({ interpreted, compiled }))("global objects, %s", (_, prepare) => {
   const command = prepare("reflect-globals-fixture.cjs");
@@ -67,11 +83,13 @@ describe.each(Object.entries({ interpreted, compiled }))("global objects, %s", (
     "Atomics call no trap or setter that a contextified object inherits",
     "Atomics look for traps before they read",
     "Atomics convert no object in the middle of an exchange",
+    "one compareExchange() of process.env.TZ wins",
     "Atomics leave a context as an assignment does",
     "no prototype cycle goes through a globalThis",
     "a context and its object agree after a deletion",
     "a context does not delete from an object of another thread",
     "dates are in the zone that process.env.TZ ends up with",
+    "a definition without a value keeps a variable of a shared environment",
   ])(
     "%s",
     async name => {

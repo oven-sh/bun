@@ -250,6 +250,25 @@ const cases = {
     }
   },
 
+  "one compareExchange() of process.env.TZ wins"() {
+    rounds = 100;
+    function raceOn(env) {
+      const seen = [];
+      const exchange = zone => () => seen.push(Atomics.compareExchange(env, "TZ", "UTC", zone));
+      env.TZ = "UTC";
+      race(exchange("Asia/Tokyo"), exchange("Pacific/Marquesas"), () => {
+        assert.deepStrictEqual(seen.splice(0).sort(), [env.TZ, "UTC"]);
+        assert.strictEqual(new Date(0).getTimezoneOffset(), env.TZ === "Asia/Tokyo" ? -540 : 570);
+        env.TZ = "UTC";
+      });
+    }
+    // On Windows it is a Proxy until it is shared.
+    if (process.platform !== "win32") raceOn(process.env);
+    const { Worker, SHARE_ENV } = require("node:worker_threads");
+    new Worker("", { eval: true, env: SHARE_ENV });
+    raceOn(process.env);
+  },
+
   "Atomics leave a context as an assignment does"() {
     for (const start of ["", "this.n = 0", "var n = 0"]) {
       const [atomic, assigned] = ["Atomics.add(this, 'n', 5)", "this.n += 5"].map(change => {
@@ -311,6 +330,27 @@ const cases = {
     const { Worker, SHARE_ENV } = require("node:worker_threads");
     new Worker("", { eval: true, env: SHARE_ENV });
     raceOn(process.env);
+  },
+
+  "a definition without a value keeps a variable of a shared environment"() {
+    const { Worker, SHARE_ENV } = require("node:worker_threads");
+    new Worker("", { eval: true, env: SHARE_ENV });
+    const { env } = process;
+    const uses = [
+      () => assert.strictEqual(env.DEFINED, "old"),
+      () => assert(Object.getOwnPropertyNames(env).includes("DEFINED")),
+      () => {},
+    ];
+    env.DEFINED = "old";
+    race(
+      () => Object.defineProperty(env, "DEFINED", { enumerable: true }),
+      round => (uses[round % uses.length](), (env.DEFINED = "new")),
+      () => {
+        assert.strictEqual(env.DEFINED, "new");
+        delete env.DEFINED;
+        env.DEFINED = "old";
+      },
+    );
   },
 };
 

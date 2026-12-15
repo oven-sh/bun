@@ -203,7 +203,7 @@ Most npm packages assume one thread. Hold a `Lock` while you use one that keeps 
 
 In a compiled executable, `Atomics.load(module, "exports")` and the like throw a `TypeError`. They work on the properties of `module.exports`.
 
-They throw a `TypeError` for a `Proxy`, which `process.env` is on Windows. `exchange` and `compareExchange` also throw one instead of storing an object in an array's `length` or in `process.env`. Convert it first. They aren't atomic on `process.env.TZ`.
+They throw a `TypeError` for a `Proxy`, which `process.env` is on Windows. `exchange` and `compareExchange` also throw one instead of storing an object in an array's `length` or in `process.env`. Convert it first. Under `bun test`, `store` is the only one that can change `import.meta.env` or the namespace of a mocked module.
 
 On the `globalThis` of a `node:vm` context they act on the object that you passed to `vm.createContext()`, so code inside and outside the context can share a counter or wait for each other. If that object is a `Proxy`, they act on its target. They throw a `TypeError` if it has a `getOwnPropertyDescriptor` trap, and the ones that write also throw if it has a `get`, `set` or `defineProperty` trap. In a context, read a shared counter with `Atomics.load()`.
 

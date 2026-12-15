@@ -31,6 +31,24 @@ test("a thread that deletes process.env.TZ restores the zone of the run", () => 
   expect(new Date(0).getTimezoneOffset()).toBe(offset);
 });
 
+test("Atomics exchange nothing through import.meta.env, which does not lock process.env", () => {
+  process.env.VIEWED = "a";
+  expect(() => Atomics.exchange(import.meta.env, "VIEWED", "b")).toThrow(TypeError);
+  expect(() => Atomics.compareExchange(import.meta.env, "VIEWED", "a", "b")).toThrow(TypeError);
+  expect(Atomics.load(import.meta.env, "VIEWED")).toBe("a");
+  Atomics.store(import.meta.env, "VIEWED", "c");
+  expect(process.env.VIEWED).toBe("c");
+});
+
+test("nor through the namespace of a mocked module", async () => {
+  const exports = { count: 0 };
+  vi.doMock("counter", () => exports);
+  const namespace = await import("counter");
+  expect(() => Atomics.add(namespace, "count", 1)).toThrow(TypeError);
+  Atomics.store(namespace, "count", 2);
+  expect([Atomics.load(namespace, "count"), exports.count]).toEqual([2, 2]);
+});
+
 const events = [];
 
 describe("hooks and fixtures", () => {

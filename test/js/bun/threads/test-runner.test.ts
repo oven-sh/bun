@@ -11,7 +11,7 @@ test.concurrent("the test runner waits for promises that other threads settle", 
     stderr: "pipe",
   });
   const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
-  expect(stderr).toContain(" 17 pass\n 0 fail\n");
+  expect(stderr).toContain(" 19 pass\n 0 fail\n");
   expect(exitCode).toBe(0);
 });
 

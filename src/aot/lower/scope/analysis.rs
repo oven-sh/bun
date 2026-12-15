@@ -204,7 +204,6 @@ pub(crate) struct ScopeAnalysis {
     pub(super) created_at_each_read: Vec<SymbolId>,
     pub(super) functions_created_before_loops: Vec<(StmtId, SymbolId)>,
     pub(super) functions_calling_themselves: Vec<FnId>,
-    pub(super) names_called: Vec<SymbolId>,
     pub(super) symbol_placements: Vec<Placement>,
     pub(super) slot_placements: Vec<(SlotKey, Placement)>,
     pub(super) symbols_declared_at_module_level: Vec<SymbolId>,
@@ -268,11 +267,6 @@ impl ScopeAnalysis {
     pub(in crate::lower) fn form(&self, symbol: SymbolId) -> BindingForm {
         let form = self.forms.get(symbol.idx());
         form.copied().unwrap_or(BindingForm::NotAValue)
-    }
-
-    pub(in crate::lower) fn is_named_once(&self, symbol: SymbolId) -> bool {
-        self.use_counts.get(symbol.idx()) == Some(&1)
-            && self.names_called.binary_search(&symbol).is_err()
     }
 
     pub(in crate::lower) fn is_never_named(&self, symbol: SymbolId) -> bool {

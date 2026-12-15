@@ -507,7 +507,6 @@ impl Walker<'_, '_> {
                         self.note_names_handed_to_declaration(expression, &call, called.function);
                         let site = (called.function, context.function, self.tick());
                         self.walk.sites_that_start.push(site);
-                        self.walk.names_called.extend(called.initialized);
                     }
                     None => {
                         if matches!(self.hir[expression].kind, ExprKind::Call(_)) {

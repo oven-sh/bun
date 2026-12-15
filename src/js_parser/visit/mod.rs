@@ -1999,6 +1999,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     let last: &mut Decl = &mut local.decls.slice_mut()[last_idx];
                     let Some(replacement) = last.value else { break };
 
+                    // Only a bundle may take away the name that a function or a class gets from its variable.
+                    if (!p.options.bundle || p.options.features.minify_keep_names)
+                        && replacement.is_anonymous_named()
+                    {
+                        break;
+                    }
+
                     // The binding must be an identifier that is only used once.
                     // Ignore destructuring bindings since that's not the simple case.
                     // Destructuring bindings could potentially execute side-effecting

@@ -91,7 +91,8 @@ bun_core::declare_scope!(cache, visible);
 /// Version 53: The name of a Node.js builtin in `import()` is printed as it is written.
 /// Version 54: `return new Error()` keeps its `new`, and `const x = f(); return x` its variable.
 /// Version 55: After `emitDecoratorMetadata` names an export of a merged namespace, later uses are printed as its property.
-const EXPECTED_VERSION: u32 = 56;
+/// Version 57: A variable that gives a function or a class its name stays.
+const EXPECTED_VERSION: u32 = 57;
 
 /// Source files smaller than this are not written to / read from the on-disk
 /// transpiler cache. Originally 50 KiB, which excluded almost every file in a

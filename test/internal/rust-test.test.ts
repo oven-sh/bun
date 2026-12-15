@@ -174,7 +174,8 @@ describe.skipIf(isWindows)("rust:test on Buildkite", () => {
         return { args: args!.trimEnd().split("\n"), ...(stdin !== undefined && { stdin }) };
       });
     const plain = (output: string) => output.replace(/\x1b\[[0-9;]*m/g, "").split("\n");
-    const [, passed, all] = /^\[test\] (\d+) of (\d+) test programs pass$/m.exec(plain(stdout).join("\n")) ?? [];
+    // Not from the start of a line: a program that a signal ended leaves the last line of the log without an end.
+    const [, passed, all] = /\[test\] (\d+) of (\d+) test programs pass$/m.exec(plain(stdout).join("\n")) ?? [];
     return {
       stdout: plain(stdout),
       stderr: plain(stderr),

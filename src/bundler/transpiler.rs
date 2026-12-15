@@ -2643,7 +2643,7 @@ impl<'a> Transpiler<'a> {
 
         let mut template = self.entry_naming_template();
         if is_asset && pathname.ext.is_empty() {
-            template.data = strings::replace_owned(&template.data, b".[ext]", b"").into();
+            template.remove_extension();
         }
         template.placeholder.dir = pathname.dir.into();
         if bun_paths::is_absolute(&rel_to_root) {

@@ -2360,6 +2360,11 @@ impl PathTemplate {
         path_template_needs(&self.data, field)
     }
 
+    /// For a file without an extension, whose name would end in a dot.
+    pub(crate) fn remove_extension(&mut self) {
+        self.data = strings::replace_owned(&self.data, b".[ext]", b"").into();
+    }
+
     /// Makes `[dir]` lead to a real path, as `root_dir` is. On Windows the working directory keeps junctions and `subst` drives.
     pub(crate) fn resolve_dir(&mut self, root_dir: &[u8]) {
         if cfg!(windows) {

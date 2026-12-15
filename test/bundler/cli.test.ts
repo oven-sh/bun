@@ -675,6 +675,15 @@ describe.concurrent("output files", () => {
     });
   });
 
+  test("a copied entry point without an extension keeps its name", async () => {
+    using dir = tempDir("output-files", { LICENSE: "MIT" });
+    expect(await build(String(dir), "./LICENSE --loader=:copy --outdir=out")).toEqual({
+      stderr: "",
+      exitCode: 0,
+      changed: ["out/LICENSE"],
+    });
+  });
+
   test("a second build does not bundle and replace a script that the first one wrote", async () => {
     using dir = tempDir("output-files", { "src/x.ts": `import "./y.js";`, "src/y.ts": `f();` });
     const args = "src/x.ts src/y.ts --outdir=src";

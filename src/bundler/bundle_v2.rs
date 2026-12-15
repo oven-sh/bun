@@ -4115,6 +4115,9 @@ pub mod bv2_impl {
                             {
                                 template.follow_links_in_dir(&self.transpiler.options.root_dir);
                             }
+                            if pathname.ext.is_empty() && copied_entry_points.is_set(index) {
+                                template.remove_extension();
+                            }
                             let mut ext: &[u8] = pathname.ext;
                             if let [b'.', rest @ ..] = ext {
                                 ext = rest;

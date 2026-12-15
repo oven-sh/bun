@@ -156,7 +156,7 @@ public:
         return nullptr;
     }
 
-    void updateDate() {
+    NEVER_INLINE void updateDate() {
         time_t now = time(0);
         /* Every connection that finds the server idle gets here. */
         if (std::exchange(dateSecond, now) == now) {
@@ -186,8 +186,8 @@ public:
     }
 
     /* The first response asks for it, and then a timer keeps it up to date. */
-    std::string_view dateHeader() {
-        if (dateSecond == -1) {
+    ALWAYS_INLINE std::string_view dateHeader() {
+        if (dateSecond == -1) [[unlikely]] {
             updateDate();
         }
         return std::string_view(date, 29);

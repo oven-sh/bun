@@ -12,22 +12,21 @@ use bun_semver::semver_string::{
 };
 use bun_semver::{self as Semver, ExternalString, String};
 
-use crate::bin_real::ToJsonStyle;
 use crate::config_version::ConfigVersion;
 use crate::extract_tarball as ExtractTarball;
 use crate::integrity::Integrity;
 use crate::npm::Negatable;
+use crate::package_manager_real::Options as PackageManagerOptions;
 use crate::repository::RepositoryExt as _;
 use crate::{
-    DependencyID, Npm, Origin, PackageID, PackageManager, PackageNameHash, Repository, Resolution,
-    TruncatedPackageNameHash,
+    DependencyID, Npm, Origin, PackageID, PackageNameHash, Resolution, TruncatedPackageNameHash,
     bin::{Bin, Tag as BinTag},
     dependency,
     dependency::{
         Behavior, Dependency, Value as DependencyVersionValue, Version as DependencyVersion,
     },
     invalid_package_id,
-    resolution::Tag as ResolutionTag,
+    resolution::{Kind as ResolutionKind, Tag as ResolutionTag},
 };
 use bun_install_types::DependencyVersionTag;
 // this file is `crate::lockfile_real::bun_lock`; `super` is the
@@ -217,7 +216,7 @@ impl Stringifier {
             buf,
         );
 
-        while let Some(node) = iter.next(None) {
+        while let Some(node) = iter.next() {
             for &dep_id in node.dependencies {
                 let pkg_id = resolution_buf[dep_id as usize];
                 if pkg_id == invalid_package_id {
@@ -225,8 +224,8 @@ impl Stringifier {
                 }
                 let i = pkg_id as usize;
                 let res = &pkg_resolutions[i];
-                match res.tag {
-                    ResolutionTag::Npm => {
+                match res.kind() {
+                    ResolutionKind::Npm(npm) => {
                         if pkg_metas[i].integrity.tag.is_supported() {
                             continue;
                         }
@@ -243,19 +242,17 @@ impl Stringifier {
                         // registry could stamp v2 on a lockfile a teammate
                         // without that scope then fails to parse. Stay at v1 for
                         // those so the file keeps loading everywhere.
-                        let url = res.npm().url.slice(buf);
+                        let url = npm.url.slice(buf);
                         if !url_is_under_registry(url, Npm::Registry::DEFAULT_URL.as_bytes()) {
                             return Version::V1;
                         }
                     }
-                    ResolutionTag::Git => {
+                    ResolutionKind::Git(git) => {
                         // An unsafe git `.bun-tag` is only rejected at v2, so
                         // staying at v1 keeps it loading. (A `github` tag is
                         // rejected at every version, so no lockfile version can
                         // round-trip an unsafe one — nothing to gate here.)
-                        if !crate::repository::is_safe_resolved_tag(
-                            res.repository().resolved.slice(buf),
-                        ) {
+                        if !crate::repository::is_safe_resolved_tag(git.resolved.slice(buf)) {
                             return Version::V1;
                         }
                     }
@@ -338,7 +335,7 @@ impl Stringifier {
         // peer dependencies have resolutions, and mark them optional if they don't. This leaves the
         // "workspaces" section alone, because the next install compares it with package.json.
         if load_result.loaded_from_binary_lockfile() || load_result.migrated_from_pnpm() {
-            while let Some(node) = pkgs_iter.next(None) {
+            while let Some(node) = pkgs_iter.next() {
                 for &dep_id in node.dependencies {
                     let dep = &deps_buf[dep_id as usize];
 
@@ -433,7 +430,7 @@ impl Stringifier {
             let mut tree_sort_buf: Vec<(Box<[DependencyID]>, Box<[u8]>, usize)> = Vec::new();
 
             // find trusted and patched dependencies. also overrides
-            while let Some(node) = pkgs_iter.next(None) {
+            while let Some(node) = pkgs_iter.next() {
                 tree_sort_buf.push((
                     Box::<[DependencyID]>::from(node.dependencies),
                     Box::<[u8]>::from(node.relative_path.as_bytes()),
@@ -747,8 +744,8 @@ impl Stringifier {
                         };
                     }
 
-                    match res.tag {
-                        ResolutionTag::Root => {
+                    match res.kind() {
+                        ResolutionKind::Root => {
                             write!(
                                 writer,
                                 "[\"{}@root:\", ",
@@ -765,7 +762,7 @@ impl Stringifier {
                                 })?;
 
                                 // TODO(dylan-conway) move this to "workspaces" object
-                                pkg_bin.to_json::<_, { ToJsonStyle::SingleLine }>(
+                                pkg_bin.to_json(
                                     None,
                                     buf,
                                     extern_strings,
@@ -778,11 +775,11 @@ impl Stringifier {
                                 writer.write_all(b"}]")?;
                             }
                         }
-                        tag @ (ResolutionTag::Folder | ResolutionTag::Symlink) => {
-                            let (prefix, path) = if tag == ResolutionTag::Folder {
-                                ("file:", res.folder())
+                        ResolutionKind::Folder(path) | ResolutionKind::Symlink(path) => {
+                            let prefix = if res.tag == ResolutionTag::Folder {
+                                "file:"
                             } else {
-                                ("link:", res.symlink())
+                                "link:"
                             };
                             write!(
                                 writer,
@@ -796,12 +793,8 @@ impl Stringifier {
 
                             writer.write_byte(b']')?;
                         }
-                        tag @ (ResolutionTag::LocalTarball | ResolutionTag::RemoteTarball) => {
-                            let tarball = if tag == ResolutionTag::LocalTarball {
-                                res.local_tarball()
-                            } else {
-                                res.remote_tarball()
-                            };
+                        ResolutionKind::LocalTarball(tarball)
+                        | ResolutionKind::RemoteTarball(tarball) => {
                             write!(
                                 writer,
                                 "[\"{}@{}\", ",
@@ -817,16 +810,16 @@ impl Stringifier {
                                 writer.write_byte(b']')?;
                             }
                         }
-                        ResolutionTag::Npm => {
+                        ResolutionKind::Npm(npm) => {
                             write!(
                                 writer,
                                 "[\"{}@{}\", ",
                                 pkg_name.fmt_json(buf, JsonOpts { quote: false }),
-                                res.npm().version.fmt(buf),
+                                npm.version.fmt(buf),
                             )?;
 
                             // only write the registry if it's not the default. empty string means default registry
-                            let url = res.npm().url;
+                            let url = npm.url;
                             let url_slice = url.slice(buf);
                             write!(
                                 writer,
@@ -848,18 +841,16 @@ impl Stringifier {
 
                             write!(writer, ", \"{}\"]", pkg_meta.integrity)?;
                         }
-                        ResolutionTag::Workspace => {
+                        ResolutionKind::Workspace(workspace) => {
                             write!(
                                 writer,
                                 "[\"{}@workspace:{}\"]",
                                 pkg_name.fmt_json(buf, JsonOpts { quote: false }),
-                                res.workspace().fmt_json(buf, JsonOpts { quote: false }),
+                                workspace.fmt_json(buf, JsonOpts { quote: false }),
                             )?;
                         }
-                        tag @ (ResolutionTag::Git | ResolutionTag::Github) => {
-                            // inline .git, .github
-                            let repo: &Repository = res.repository();
-                            let prefix: &str = if tag == ResolutionTag::Git {
+                        ResolutionKind::Git(repo) | ResolutionKind::Github(repo) => {
+                            let prefix: &str = if res.tag == ResolutionTag::Git {
                                 "git+"
                             } else {
                                 "github:"
@@ -1072,7 +1063,7 @@ impl Stringifier {
                     b" \"bin\": "
                 },
             )?;
-            bin.to_json::<_, { ToJsonStyle::SingleLine }>(
+            bin.to_json(
                 None,
                 buf,
                 extern_strings,
@@ -1163,7 +1154,7 @@ impl Stringifier {
                 } else {
                     writer.write_all(b"\"bin\": ")?;
                 }
-                bin.to_json::<_, { ToJsonStyle::MultiLine }>(
+                bin.to_json(
                     Some(indent),
                     buf,
                     extern_strings,
@@ -1799,7 +1790,7 @@ pub(crate) fn parse_into_binary_lockfile(
     root: JSON::Expr,
     source: &bun_ast::Source,
     log: &bun_ast::Log,
-    manager: Option<&PackageManager>,
+    options: Option<&PackageManagerOptions>,
 ) -> Result<(), ParseError> {
     let at_value = |key_loc| value_loc_of(source, key_loc);
     let at_item = |key_loc, index| item_loc(source, key_loc, index);
@@ -2160,19 +2151,15 @@ pub(crate) fn parse_into_binary_lockfile(
 
         // versions are optional
         if let Some(version_expr) = value.get(b"version") {
-            if !version_expr.is_string() {
+            let Some(version) = version_expr.as_utf8_string_literal() else {
                 fail!(
                     InvalidWorkspaceObject,
                     at_value(version_expr.loc),
                     b"Expected a string version property"
                 );
-            }
+            };
 
-            let version_str = sbuf!(lockfile).append(
-                version_expr
-                    .as_utf8_string_literal()
-                    .expect("infallible: is_string checked"),
-            )?;
+            let version_str = sbuf!(lockfile).append(version)?;
 
             let parsed = Semver::Version::parse(
                 version_str.sliced(lockfile.buffers.string_bytes.as_slice()),
@@ -2429,7 +2416,7 @@ pub(crate) fn parse_into_binary_lockfile(
             };
 
             let mut npm_url_needs_integrity = false;
-            if res.tag == ResolutionTag::Npm {
+            if let Some(npm) = res.try_npm_mut() {
                 if i >= pkg_info.len() {
                     fail!(
                         InvalidPackageInfo,
@@ -2450,19 +2437,19 @@ pub(crate) fn parse_into_binary_lockfile(
                 };
 
                 // Use scope-specific registry if available, otherwise fall back to default
-                let configured_registry = manager
-                    .map_or(Npm::Registry::DEFAULT_URL.as_bytes(), |mgr| {
-                        mgr.scope_for_package_name(name_str).url.href()
+                let configured_registry = options
+                    .map_or(Npm::Registry::DEFAULT_URL.as_bytes(), |options| {
+                        options.scope_for_package_name(name_str).url.href()
                     });
                 if registry_str.is_empty() {
                     let url = ExtractTarball::build_url(
                         configured_registry,
                         name.slice(lockfile.buffers.string_bytes.as_slice()),
-                        res.npm().version,
+                        npm.version,
                         lockfile.buffers.string_bytes.as_slice(),
                     )?;
 
-                    res.npm_mut().url = sbuf!(lockfile).append(url)?;
+                    npm.url = sbuf!(lockfile).append(url)?;
                 } else {
                     npm_url_needs_integrity =
                         !url_is_under_registry(registry_str, configured_registry)
@@ -2470,12 +2457,12 @@ pub(crate) fn parse_into_binary_lockfile(
                                 registry_str,
                                 Npm::Registry::DEFAULT_URL.as_bytes(),
                             );
-                    res.npm_mut().url = sbuf!(lockfile).append(registry_str)?;
+                    npm.url = sbuf!(lockfile).append(registry_str)?;
                 }
             }
 
             if lockfile_version != Version::V0 {
-                if res.tag == ResolutionTag::Workspace {
+                if let ResolutionKind::Workspace(workspace) = res.kind() {
                     let entry = pkg_map.get_or_put(pkg_path)?;
                     if entry.found_existing {
                         // this workspace package is already in the package map, because
@@ -2528,7 +2515,7 @@ pub(crate) fn parse_into_binary_lockfile(
                         at_item(key_loc, res_info_idx),
                         format_args!(
                             "Unknown workspace: '{}'",
-                            bun_core::fmt::escape_control_chars(res.workspace().slice(string_buf))
+                            bun_core::fmt::escape_control_chars(workspace.slice(string_buf))
                         ),
                     );
                     return Err(ParseError::InvalidPackageInfo);
@@ -2784,8 +2771,7 @@ pub(crate) fn parse_into_binary_lockfile(
         let string_buf: &[u8] = buffers.string_bytes.as_slice();
         let dependencies: &[Dependency] = buffers.dependencies.as_slice();
         let resolutions: &mut [PackageID] = buffers.resolutions.as_mut_slice();
-        let link_workspace_packages =
-            manager.is_none_or(|manager| manager.options.link_workspace_packages);
+        let link_workspace_packages = options.is_none_or(|options| options.link_workspace_packages);
         let workspace_paths = &lockfile.workspace_paths;
         let workspace_versions = &lockfile.workspace_versions;
         // Returns the workspace that a peer's range matches. `Package::parse` turns such a peer of

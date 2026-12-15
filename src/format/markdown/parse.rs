@@ -4,10 +4,10 @@
 //! ends in mdast: micromark and mdast-util-from-markdown have their own rules for line breaks and whitespace at the
 //! ends of containers.
 
-use super::ast::{Align, Kind, NONE, Node, NodeId, ReferenceType, Str, Tree};
+use super::ast::{Align, Checkbox, Kind, NONE, Node, NodeId, ReferenceType, Str, Tree};
 use super::spans::{self, push_without_nul};
 use super::strings::{normalize_identifier, push_lowercase, unescape};
-use bun_md::root::{Options, render_with_extensions};
+use bun_md::root::{Options, Strikethrough, render_with_extensions};
 use bun_md::types::{
     AutolinkKind, BLOCK_CLOSED, BLOCK_DIRECTIVE, BLOCK_EXTENSION, BLOCK_FENCED_CODE,
     BLOCK_FOOTNOTE, BLOCK_HTML_UNTIL_TEXT, BLOCK_SETEXT_HEADER, BlockType, Definition,
@@ -2119,11 +2119,10 @@ impl RendererImpl for Builder<'_> {
             tag::CHECK => {
                 let item = self.parent();
                 if let Some(item) = self.tree.get_mut(item) {
-                    item.checked = if matches!(content.get(1), Some(b'x' | b'X')) {
-                        2
-                    } else {
-                        1
-                    };
+                    item.checkbox = Some(match content.get(1) {
+                        Some(b'x' | b'X') => Checkbox::Checked,
+                        _ => Checkbox::Unchecked,
+                    });
                 }
                 self.starts_with_check = true;
                 return Ok(());
@@ -2198,7 +2197,7 @@ pub(crate) fn parse_lines(
     let is_mdx = syntax == Syntax::Mdx;
     let mut options = Options::default();
     (options.tables, options.math_blocks) = (!is_plain, !is_plain);
-    (options.footnotes, options.no_single_tilde) = (true, true);
+    (options.footnotes, options.strikethrough) = (true, Strikethrough::TwoTildes);
     let uses_oxfmt_syntax = matches!(syntax, Syntax::WithDirectives | Syntax::TwoLines);
     options.directives = uses_oxfmt_syntax;
     // See `tag::CHECK`.
@@ -2206,8 +2205,11 @@ pub(crate) fn parse_lines(
     (options.micromark, options.mdx) = (true, is_mdx);
     options.micromark_to_the_letter = !uses_oxfmt_syntax;
     if let Syntax::CommonMark { gfm, math } = syntax {
-        (options.tables, options.strikethrough, options.footnotes) = (gfm, gfm, gfm);
-        (options.math_blocks, options.no_single_tilde) = (math, false);
+        (options.tables, options.footnotes, options.math_blocks) = (gfm, gfm, math);
+        options.strikethrough = match gfm {
+            true => Strikethrough::OneOrTwoTildes,
+            false => Strikethrough::Off,
+        };
         (options.micromark, options.micromark_to_the_letter) = (false, false);
     }
     let leaf_memo = Cell::new(LeafMemo::default());

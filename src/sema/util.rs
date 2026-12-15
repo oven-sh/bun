@@ -853,13 +853,16 @@ impl<K: Eq, V, A: Allocator + Clone> WindowedMap<K, V, A> {
         K: Clone,
     {
         let list = self.list(spread);
-        let mut value = Some(value);
+        let mut is_added = false;
         self.slot_table.find_or_add(
             spread,
             |i| list.get(i).0 == *key,
-            || list.push((key.clone(), value.take().unwrap())),
+            || {
+                is_added = true;
+                list.push((key.clone(), value))
+            },
         );
-        value.is_none()
+        is_added
     }
 
     /// The first half of `add_if_absent`, which takes no lock. Puts the pair where `add_pushed_if_absent` finds it, and

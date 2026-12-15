@@ -18,7 +18,7 @@ use core::ops::{Deref, DerefMut};
 
 use bstr::BStr;
 
-use bun_bundler::transpiler::Transpiler;
+use bun_bundler::transpiler::ParserHost;
 use bun_collections::VecExt;
 use bun_core::strings;
 #[cfg(unix)]
@@ -1415,7 +1415,7 @@ impl<'a> Repl<'a> {
         if self.line_editor.cursor != line.len() {
             return;
         }
-        if line.is_empty() || line[0] == b'.' {
+        if matches!(line.first(), None | Some(b'.')) {
             return; // skip REPL dot-commands
         }
 
@@ -1967,28 +1967,25 @@ impl<'a> Repl<'a> {
         // Check if code looks like an object literal that would be misinterpreted as a block
         // If code starts with { (after whitespace) and doesn't end with ;
         let is_object_literal = is_likely_object_literal(code);
-        let processed_buf: Option<Vec<u8>>;
+        let processed_buf: Vec<u8>;
         let processed_code: &[u8] = if is_object_literal {
-            let mut v = Vec::with_capacity(code.len() + 2);
-            v.push(b'(');
-            v.extend_from_slice(code);
-            v.push(b')');
-            processed_buf = Some(v);
-            processed_buf.as_deref().unwrap()
+            processed_buf = [b"(".as_slice(), code, b")"].concat();
+            &processed_buf
         } else {
-            processed_buf = None;
-            let _ = &processed_buf;
             code
         };
 
         // Create arena for parsing
         let arena = bun_alloc::Arena::new();
 
+        // SAFETY: JS thread; no other borrow is live, and parsing and printing run no script on it.
+        let transpiler = unsafe { vm.transpiler.get_mut() };
+        let mut host = ParserHost::new(transpiler, None, vm.log, None);
+        let options = host.options;
+
         // Set up parser options with repl_mode enabled
-        let mut opts = bun_js_parser::ParserOptions::init(
-            vm.transpiler.get().options.jsx.clone(),
-            bun_ast::Loader::Tsx,
-        );
+        let mut opts =
+            bun_js_parser::ParserOptions::init(options.jsx.clone(), bun_ast::Loader::Tsx);
         opts.repl_mode = true;
         opts.features.dead_code_elimination = false; // REPL needs all code
         opts.features.top_level_await = true; // Enable top-level await in REPL
@@ -2000,11 +1997,8 @@ impl<'a> Repl<'a> {
         // until that pass. Lowering wraps the declaration in `try/finally` first,
         // which the REPL transform passes through intact.
 
-        let define = &vm.transpiler.get().options.define;
-        opts.macro_remap = Some(&vm.transpiler.get().options.macro_remap);
-        // SAFETY: JS thread; the VM outlives the parse.
-        opts.macro_context =
-            Some(unsafe { Transpiler::macro_context(vm.transpiler.as_ptr(), vm.log, None) });
+        let define = &options.define;
+        opts.macro_remap = Some(&options.macro_remap);
 
         // Create log for errors
         let log = bun_ast::Log::init();
@@ -2018,7 +2012,7 @@ impl<'a> Repl<'a> {
             Err(_) => return None,
         };
 
-        let parse_result = match parser.parse() {
+        let parse_result = match parser.parse_with(Some(&mut host), None) {
             Ok(r) => r,
             Err(_) => return None,
         };
@@ -2514,8 +2508,8 @@ impl<'a> Repl<'a> {
                 }
             }
 
-            if matches.len() == 1 {
-                let _ = self.line_editor.set(matches[0]);
+            if let [only] = matches[..] {
+                let _ = self.line_editor.set(only);
                 let _ = self.line_editor.insert(b' ');
                 self.refresh_line();
             } else if matches.len() > 1 {

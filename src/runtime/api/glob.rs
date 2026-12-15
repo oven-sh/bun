@@ -169,8 +169,7 @@ pub(crate) mod standalone_accessor {
             self.name = name;
             Ok(Some(AccessorDirEntry {
                 name: &self.name,
-                kind: kind.into(),
-                symlink_target: None,
+                kind: bun_sys::FileKind::from(kind).into(),
             }))
         }
 
@@ -258,7 +257,6 @@ pub(crate) struct WalkTask {
     err: Option<WalkTaskErr>,
 }
 
-#[derive(bun_jsc::JsAffine)]
 pub(crate) struct WalkJs {
     promise: JSPromiseStrong,
 }

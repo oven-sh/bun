@@ -1,6 +1,6 @@
 // Several `bool` parameters filled with bare `true`/`false` at a call site:
 // the flag names live only in the signature, so a swapped call compiles.
-
+#![allow(reimplemented_helper)]
 // Flagged: two of the three calls pass both flags as bare literals.
 fn render(text: &str, wrap: bool, color: bool) -> usize {
     text.len() + usize::from(wrap) + usize::from(color)
@@ -57,6 +57,7 @@ fn connect(host: &str, tls: bool, keepalive: bool) -> usize {
 }
 
 fn main() {
+    each(/* sum */ |a, b| a + b, true, false);
     let wrap = true;
     let color = false;
     let _ = render("a", true, false);
@@ -98,4 +99,9 @@ fn main() {
 // Fine: of the two bare literals, one is not for a `bool` parameter.
 fn tagged<T>(_tag: T, loud: bool, slow: bool) -> bool {
     loud && slow
+}
+
+// Flagged: a comment in front of a closure does not split its head.
+fn each(with: fn(u8, u8) -> u8, loud: bool, slow: bool) -> u8 {
+    with(loud.into(), slow.into())
 }

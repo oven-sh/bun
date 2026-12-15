@@ -76,6 +76,7 @@ function serveFixture(dir: string, { http1 = true } = {}) {
         await Bun.sleep(0);
         return new Response(before + "|" + req.params.id);
       },
+      "/status-route": new Response(null, { status: 204 }),
       "/static": new Response("from-static-route", {
         headers: { "content-type": "text/plain", etag: '"v1"' },
       }),
@@ -333,9 +334,15 @@ describe.concurrent("Bun.serve HTTP/3", () => {
 
   test("204 with no body", async () => {
     await withServer(async port => {
-      const res = await fetchH3(port, "/status");
-      expect(res.status).toBe(204);
-      expect(await res.text()).toBe("");
+      for (const method of ["GET", "HEAD"]) {
+        for (const path of ["/status", "/status-route"]) {
+          const res = await fetchH3(port, path, { method });
+          expect(res.status).toBe(204);
+          // RFC 9110 8.6
+          expect(res.headers.get("content-length")).toBeNull();
+          expect(await res.text()).toBe("");
+        }
+      }
     });
   });
 
@@ -3071,7 +3078,8 @@ describe("Bun.serve HTTP/3 stop()", () => {
 
   // Nothing is awaited at the top level, so only the server keeps the process
   // alive. stop() in the microtask runs inside lsquic's process_conns.
-  test.concurrent.each([
+  // Not concurrent: the system can give the free UDP port to a socket of another test.
+  test.serial.each([
     ["in a microtask of the handler", ""],
     ["in a later task", "await new Promise(resolve => setImmediate(resolve));"],
   ])("frees the port for a Bun.serve() after the await, called %s", async (_where, beforeStop) => {
@@ -3276,6 +3284,29 @@ describe("Bun.serve HTTP/3 stop()", () => {
   });
 });
 
+test.each([
+  [0, 0n],
+  [30, 30n],
+  [undefined, 10n],
+])("Bun.serve HTTP/3 idleTimeout: %p advertises an idle timeout of %p seconds", async (idleTimeout, expected) => {
+  await using server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    tls,
+    http3: true,
+    http1: false,
+    idleTimeout,
+    fetch: () => new Response(),
+  });
+  await using client = await connect(`127.0.0.1:${server.port}`, {
+    endpoint: new QuicEndpoint(),
+    servername: "localhost",
+    verifyPeer: "manual",
+  } as SessionOptions);
+  await client.opened;
+  expect(client.remoteTransportParams).toMatchObject({ maxIdleTimeout: expected });
+});
+
 // Bun.serve pauses a request body nobody reads by holding the stream's
 // flow-control window (1 MiB). It keeps reading the stream, because data left in
 // lsquic uses up the connection's window (1.5 MiB) and is dropped with the
@@ -3415,6 +3446,43 @@ describe("Bun.serve HTTP/3 request that ends early", () => {
     client.destroy();
     await server.stop(true);
     expect(received).toBe(expected);
+  });
+
+  test("content-length 0 gives the handler a null body", async () => {
+    await using server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      tls,
+      http3: true,
+      http1: false,
+      fetch: req => Response.json(req.body === null),
+    });
+    const response = await fetchH3(server.port!, "/", { method: "POST", headers: { "content-length": "0" }, body: "" });
+    expect(await response.json()).toBe(true);
+  });
+
+  test("content-length 0 with a body is H3_MESSAGE_ERROR", async () => {
+    const called = Promise.withResolvers<void>();
+    await using server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      tls,
+      http3: true,
+      http1: false,
+      fetch() {
+        called.resolve();
+        return new Promise<Response>(() => {});
+      },
+    });
+    const client = await dial(server.port!);
+    const stream = await client.createBidirectionalStream();
+    const closed = stream.closed.catch((e: any) => e.errorCode);
+    stream.sendHeaders(requestHeaders("/", { ":method": "POST", "content-length": "0" }));
+    await called.promise;
+    stream.writer.writeSync("body");
+    expect(await closed).toBe(0x10en);
+    client.destroy();
+    await server.stop(true);
   });
 
   test.each([

@@ -86,7 +86,7 @@ enum Finding<'a> {
     /// The properties of the value of `propTypes`, `contextTypes` or `childContextTypes`.
     PropObject(List<'a, Prop<'a>>, Packages<'a>),
     /// `node_key_name` differs from `method` only in case, or lacks the `static` it needs.
-    LifecycleMethod { node: Node<'a>, node_key_name: Cow<'a, [u8]>, method: &'static str, is_static: bool },
+    LifecycleMethod { property: Property<'a>, node_key_name: Cow<'a, [u8]>, method: &'static str },
 }
 
 impl Rule for NoTypos {
@@ -283,9 +283,8 @@ impl<'a> Finding<'a> {
         let node = property.node();
         let node_key_name = get_property_name(node).map(Cow::Borrowed).or_else(|| get_key_value(node))?;
         let method = *INSTANCE.iter().chain(&STATIC).find(|it| node_key_name.eq_ignore_ascii_case(it.as_bytes()))?;
-        let is_static = property.is_static();
-        (*node_key_name != *method.as_bytes() || (!is_static && STATIC.contains(&method)))
-            .then_some(Finding::LifecycleMethod { node, node_key_name, method, is_static })
+        (*node_key_name != *method.as_bytes() || lacks_static(property, method))
+            .then_some(Finding::LifecycleMethod { property, node_key_name, method })
     }
 
     /// `typo`: the message for a wrongly cased `STATIC_CLASS_PROPERTIES` name.
@@ -295,8 +294,9 @@ impl<'a> Finding<'a> {
                 cx.report(property_key, typo);
             }
             Finding::PropObject(properties, packages) => packages.check_valid_prop_object(properties, cx),
-            Finding::LifecycleMethod { node, node_key_name, method, is_static } => {
-                if !is_static && STATIC.contains(&method) {
+            Finding::LifecycleMethod { property, node_key_name, method } => {
+                let node = property.node();
+                if lacks_static(property, method) {
                     cx.report(node, STATIC_LIFECYCLE_METHOD).data("method", node_key_name.clone());
                 }
                 if *node_key_name != *method.as_bytes() {
@@ -305,6 +305,10 @@ impl<'a> Finding<'a> {
             }
         }
     }
+}
+
+fn lacks_static(property: Property<'_>, lifecycle_method: &str) -> bool {
+    !property.is_static() && STATIC.contains(&lifecycle_method)
 }
 
 /// `node.type === "MemberExpression"`. Seen from its parent, the root of an optional chain is a `ChainExpression`.

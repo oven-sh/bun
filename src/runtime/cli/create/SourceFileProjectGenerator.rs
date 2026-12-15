@@ -428,8 +428,8 @@ fn get_shadcn_components(
             continue;
         }
         for import_record in all[file.get() as usize].as_slice() {
-            if import_record.path.text.starts_with(b"@/components/ui/") {
-                icons.insert(&import_record.path.text[b"@/components/ui/".len()..])?;
+            if let Some(rest) = import_record.path.text.strip_prefix(b"@/components/ui/") {
+                icons.insert(rest)?;
             }
         }
     }

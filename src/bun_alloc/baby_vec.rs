@@ -376,7 +376,7 @@ impl<T, A: Allocator + Copy> BabyVec<T, A> {
         if Self::T_IS_ZST || self.cap == self.len {
             return;
         }
-        let old_layout = Layout::array::<T>(self.cap as usize).unwrap();
+        let old_layout = layout_of::<T>(self.cap);
         if self.len == 0 {
             // SAFETY: `cap != 0`, so `self.ptr` is a block that `self.alloc` allocated with
             // `old_layout`. It is not used again: `ptr` dangles and `cap` is 0 from here on.
@@ -385,7 +385,7 @@ impl<T, A: Allocator + Copy> BabyVec<T, A> {
             self.cap = 0;
             return;
         }
-        let new_layout = Layout::array::<T>(self.len as usize).unwrap();
+        let new_layout = layout_of::<T>(self.len);
         // SAFETY: `self.ptr` is a block that `self.alloc` allocated with `old_layout`, and
         // `new_layout.size() <= old_layout.size()`.
         let new_ptr = unsafe {
@@ -441,7 +441,7 @@ impl<T, A: Allocator + Copy> BabyVec<T, A> {
         let new_ptr = if self.cap == 0 {
             self.alloc.allocate(new_layout)
         } else {
-            let old_layout = Layout::array::<T>(self.cap as usize).unwrap();
+            let old_layout = layout_of::<T>(self.cap);
             // SAFETY: `self.ptr` was returned by `self.alloc.allocate` (or
             // `grow`) with `old_layout`; `new_layout.size() >= old_layout.size()`.
             unsafe {
@@ -455,6 +455,11 @@ impl<T, A: Allocator + Copy> BabyVec<T, A> {
     }
 }
 
+#[inline]
+fn layout_of<T>(capacity: u32) -> Layout {
+    Layout::array::<T>(capacity as usize).unwrap()
+}
+
 impl<T, A: Allocator + Copy> Drop for BabyVec<T, A> {
     #[inline]
     fn drop(&mut self) {
@@ -466,7 +471,7 @@ impl<T, A: Allocator + Copy> Drop for BabyVec<T, A> {
             ));
         }
         if !Self::T_IS_ZST && self.cap != 0 {
-            let layout = Layout::array::<T>(self.cap as usize).unwrap();
+            let layout = layout_of::<T>(self.cap);
             // SAFETY: `ptr` was allocated by `self.alloc` with `layout`.
             unsafe { self.alloc.deallocate(self.ptr.cast::<u8>(), layout) };
         }
@@ -571,7 +576,7 @@ impl<T, A: Allocator + Copy> Drop for IntoIter<T, A> {
             ));
         }
         if size_of::<T>() != 0 && self.cap != 0 {
-            let layout = Layout::array::<T>(self.cap as usize).unwrap();
+            let layout = layout_of::<T>(self.cap);
             // SAFETY: buffer was allocated by `self.alloc` with `layout`.
             unsafe { self.alloc.deallocate(self.ptr.cast::<u8>(), layout) };
         }

@@ -1,4 +1,4 @@
-use bun_sema::atom::{Interner, known};
+use bun_sema::atom::{Atom, Interner, known};
 use bun_sema::bind::{Binding, Bound, Decl, Parent, SymbolId};
 use bun_sema::hir::{
     BinOp, Call, CallId, Chain, ExportSpecId, ExprId, ExprKind, File, FileBuilder, Flags, FnBody,
@@ -15,6 +15,7 @@ use crate::load::react_compiler::module_items::finish_file;
 struct Prototype {
     statement: StmtId,
     declaration: VarDeclId,
+    name: Atom,
     value: ExprId,
     above: Option<SymbolId>,
     mentions: Vec<ExprId>,
@@ -97,12 +98,12 @@ impl Finder<'_, '_> {
                 let VarDecl {
                     pat, init, kind, ..
                 } = hir[declaration];
-                if kind != VarKind::Const
-                    || init == ExprId::NONE
-                    || !matches!(hir[pat].kind, PatKind::Ident(_))
-                {
+                if kind != VarKind::Const || init == ExprId::NONE {
                     continue;
                 }
+                let PatKind::Ident(name) = hir[pat].kind else {
+                    continue;
+                };
                 let above = match hir[init].kind {
                     ExprKind::Call(call) => self.find_parent(call).map(|it| it.0),
                     _ => None,
@@ -119,6 +120,7 @@ impl Finder<'_, '_> {
                         Prototype {
                             statement,
                             declaration,
+                            name,
                             value: init,
                             above,
                             mentions: Vec::new(),
@@ -275,7 +277,7 @@ pub(crate) fn construct_objects_created_below<'s>(
     hir: &mut File<'s>,
     bound: &Bound<'s>,
 ) -> TreeChange {
-    if !hir.is_js
+    if !hir.is_js()
         || hir.has_errors
         || hir.ran_out_of_stack
         || !hir.with_bodies.is_empty()
@@ -310,15 +312,12 @@ pub(crate) fn construct_objects_created_below<'s>(
             let Some(prototype) = prototypes.iter().find(|it| it.declaration == declaration) else {
                 continue;
             };
-            let PatKind::Ident(name) = file[held.pat].kind else {
-                unreachable!("a prototype is found under a name");
-            };
             let (at, value) = (file[held.pat].end, file[prototype.value]);
             let no_statements = file.list::<StmtId>(&[]);
             let function = file.add_fn(Func {
                 kind: FnKind::Expr,
                 flags: Flags::empty(),
-                name: bun_sema::atom::Atom::NONE,
+                name: Atom::NONE,
                 name_pos: at,
                 type_params: Span::EMPTY,
                 params: Span::EMPTY,
@@ -343,7 +342,7 @@ pub(crate) fn construct_objects_created_below<'s>(
                 statements.push(file.stmt(declared, at));
             }
             is_first = false;
-            let object = file.expr(ExprKind::Ident(name), value.pos, value.pos);
+            let object = file.expr(ExprKind::Ident(prototype.name), value.pos, value.pos);
             let target = file.dot(
                 (object, Chain::No),
                 (known::prototype, value.pos),
@@ -358,8 +357,8 @@ pub(crate) fn construct_objects_created_below<'s>(
             let assignment = file.expr(assignment, value.pos, value.end);
             statements.push(file.stmt(StmtKind::Expr(assignment), value.pos));
         }
-        if !written.is_empty() {
-            let at = file[written[0].pat].pos;
+        if let Some(first) = written.first() {
+            let at = file[first.pat].pos;
             let declared = StmtKind::Var(file.add_var_decls(&written));
             statements.push(file.stmt(declared, at));
         }

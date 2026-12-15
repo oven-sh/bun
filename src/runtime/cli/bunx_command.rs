@@ -16,7 +16,7 @@ use bun_install::CommandLineArguments;
 use bun_install::bin::bin_target_in_package;
 use bun_install::dependency::{self, VersionTag};
 use bun_install::postinstall_optimizer;
-use bun_install::update_request::{self, UpdateRequest};
+use bun_install::update_request::UpdateRequest;
 use bun_parsers::json;
 use bun_paths::{self, DELIMITER, Path, from_portable, without_trailing_sep};
 use bun_resolver::fs::RealFS;
@@ -106,7 +106,7 @@ pub(crate) fn count_cached_packages(base: &[u8]) -> usize {
     let mut count = 0;
     while let Ok(Some(entry)) = entries.next() {
         // The files are the locks beside the trees.
-        count += usize::from(entry.kind != bun_sys::EntryKind::File);
+        count += usize::from(entry.kind() != bun_sys::EntryKind::File);
     }
     count
 }
@@ -195,7 +195,7 @@ impl Options {
                 continue;
             }
 
-            if !positional.is_empty() && positional[0] == b'-' {
+            if positional.first() == Some(&b'-') {
                 if positional == b"--version" || positional == b"-v" {
                     has_version = true;
                 } else if positional == b"--revision" {
@@ -361,6 +361,7 @@ impl BunxCommand {
             && name != b".."
             && strings::index_of_char(name, b'/').is_none()
             && strings::index_of_char(name, b'\\').is_none()
+            && !strings::contains_char(name, 0)
     }
 
     /// Returns the package's bin named `preferred` if it has one, and otherwise its first bin.
@@ -414,6 +415,7 @@ impl BunxCommand {
                         && let Some(name) = name_expr.as_utf8_string_literal()
                         && !name.is_empty()
                         && let Some(target) = bin_expr.as_utf8_string_literal()
+                        && !strings::contains_char(target, 0)
                     {
                         let bin_name = bun_install::dependency::unscoped_package_name(name);
                         if Self::is_safe_bin_name(bin_name) {
@@ -440,7 +442,7 @@ impl BunxCommand {
                 |name: &[u8]| package_bin(name, &[&dir_name, &b"/"[..], name].concat());
             let mut first: Option<PackageBin> = None;
             while let Ok(Some(current)) = iterator.next() {
-                if current.kind == bun_sys::EntryKind::File && !current.name.slice().is_empty() {
+                if current.kind() == bun_sys::EntryKind::File && !current.name.slice().is_empty() {
                     if current.name.slice_u8() == preferred {
                         return Ok(bin_in_dir(preferred));
                     }
@@ -861,21 +863,12 @@ impl BunxCommand {
 
         let opts = Options::parse(ctx, argv)?;
 
-        let mut requests_buf = update_request::Array::with_capacity(64);
-        let update_requests = UpdateRequest::parse(
+        let (mut update_request, input) = UpdateRequest::parse_positional(
             None,
             ctx.log,
-            &[opts.package_name],
-            &mut requests_buf,
+            opts.package_name,
             bun_install::Subcommand::Add,
         );
-
-        if update_requests.is_empty() {
-            Self::exit_with_usage();
-        }
-
-        debug_assert!(update_requests.len() == 1); // One positional cannot parse to multiple requests
-        let update_request = &mut update_requests[0];
 
         // `bunx tsc` installs TypeScript, then runs tsc.
         if opts.specified_package.is_none() {
@@ -897,7 +890,7 @@ impl BunxCommand {
         } else if update_request.name == b"@anthropic-ai/claude-code" {
             b"claude"
         } else if let dependency::Value::Github(github) = &update_request.version.value {
-            github.repo.slice(update_request.version_buf())
+            github.repo.slice(input)
         } else if let Some(index) = strings::last_index_of_char(update_request.name, b'/') {
             initial_bin_name_is_a_guess = true;
             &update_request.name[index + 1..]
@@ -959,10 +952,7 @@ impl BunxCommand {
         let display_version: &[u8] = if update_request.version.literal.is_empty() {
             b"latest"
         } else {
-            update_request
-                .version
-                .literal
-                .slice(update_request.version_buf())
+            update_request.version.literal.slice(input)
         };
 
         // Includes the delimiters because we use this as a part of $PATH

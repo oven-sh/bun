@@ -1,5 +1,5 @@
 use bun_core::strings;
-use bun_sema::atom::number_to_string;
+use bun_sema::atom::{known, number_to_string};
 use bun_sema::bind::Parent;
 use bun_sema::check::spans::skip_trivia_back;
 use bun_sema::erasure::{
@@ -221,6 +221,7 @@ impl FileLowering<'_, '_, '_, '_> {
                 atoms,
                 values_first_in_text,
                 self.counts_executions(),
+                self.may_hide_constant(known::undefined),
             ));
         }
         remove_parts_inside(&mut replaced, left_out);
@@ -250,7 +251,7 @@ impl FileLowering<'_, '_, '_, '_> {
         let mut changes = None;
         let ranges = find_type_ranges_beside_what_is_laid(hir, replaced, |types, replaced| {
             if lays_heads {
-                if !hir.is_js {
+                if !hir.is_js() {
                     let mut parentheses = find_parentheses_left_by_types(hir, replaced);
                     replaced.append(&mut parentheses);
                 }

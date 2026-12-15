@@ -69,7 +69,7 @@ impl Checker<'_, '_> {
     /// The sort key of `file` in the order in which the files are checked. Library files come first.
     pub(super) fn position_in_check_order(&self, file: FileId) -> (bool, u32) {
         let files = self.files();
-        (!files.module(file).is_lib, files.rank_of_file(file))
+        (!files.module(file).is_lib(), files.rank_of_file(file))
     }
 
     /// `getResolvedBaseConstraint`: reports 2313 for the key of the mapped type at `mapped`, whose base constraint
@@ -313,7 +313,7 @@ impl Checker<'_, '_> {
     /// it only if the descriptor reads the property.
     fn check_circular_assignment_declarations(&mut self, file: FileId) {
         let (hir, bound) = (self.hir(file), self.bound(file));
-        if !hir.is_js {
+        if !hir.is_js() {
             return;
         }
         let this_or_exports_declarations = (bound.symbols.iter().flat_map(|symbol| symbol.decls))

@@ -218,7 +218,7 @@ impl<'s> Files<'s> {
                         }
                     }
                     None => {
-                        match module.is_lib {
+                        match module.is_lib() {
                             true => libs.push(file),
                             false => others.push(file),
                         }

@@ -778,6 +778,18 @@ impl core::fmt::Write for VecWriter<'_> {
     }
 }
 
+pub trait PushFmt {
+    /// Appends `args`. Like `format!`, panics if a `Display` impl fails.
+    fn push_fmt(&mut self, args: core::fmt::Arguments<'_>);
+}
+
+impl PushFmt for Vec<u8> {
+    #[inline]
+    fn push_fmt(&mut self, args: core::fmt::Arguments<'_>) {
+        core::fmt::write(&mut VecWriter(self), args).expect("a Display impl returned an error");
+    }
+}
+
 // ════════════════════════════════════════════════════════════════════════════
 // parse_int / parse_unsigned — canonical &[u8] integer parsers.
 //
@@ -812,7 +824,7 @@ impl ParseIntError {
 #[inline]
 fn parse_with_sign(digits: &[u8], radix: u8) -> Result<u128, ParseIntError> {
     debug_assert!((2..=36).contains(&radix));
-    if digits.is_empty() || digits[0] == b'_' || *digits.last().unwrap() == b'_' {
+    if matches!(digits, [] | [b'_', ..] | [.., b'_']) {
         return Err(ParseIntError::InvalidCharacter);
     }
     let radix_u = radix as u128;
@@ -1130,7 +1142,7 @@ pub fn js_decimal_literal_len(text: &[u8]) -> usize {
 pub fn js_array_index(name: &[u8]) -> Option<u32> {
     if name.is_empty()
         || name.len() > 10
-        || (name.len() > 1 && name[0] == b'0')
+        || matches!(name, [b'0', _, ..])
         || !name.iter().all(u8::is_ascii_digit)
     {
         return None;
@@ -1272,12 +1284,12 @@ fn write_socket_path(f: &mut Formatter<'_>, bytes: &[u8], part: UrlPart) -> fmt:
 // HostFormatter
 // ───────────────────────────────────────────────────────────────────────────
 
-/// Writes `host`, then `:port` unless `host` already carries one or `port` is the scheme default.
+/// Writes `host`, then `:port` unless `host` already carries one or `port` is `default_port`.
 pub struct HostFormatter<'a> {
     /// `example.com`, `example.com:8080`, `[::1]` or `[::1]:8080`.
     pub host: &'a [u8],
     pub port: Option<u16>,
-    pub is_https: bool,
+    pub default_port: u16,
 }
 
 impl HostFormatter<'_> {
@@ -1299,13 +1311,10 @@ impl Display for HostFormatter<'_> {
             return Ok(());
         }
 
-        let is_port_optional = self.port.is_none()
-            || (self.is_https && self.port == Some(443))
-            || (!self.is_https && self.port == Some(80));
-        if !is_port_optional {
-            write!(f, ":{}", self.port.unwrap())?;
+        match self.port {
+            Some(port) if port != self.default_port => write!(f, ":{port}"),
+            Some(_) | None => Ok(()),
         }
-        Ok(())
     }
 }
 
@@ -2396,7 +2405,7 @@ impl Display for QuickAndDirtyJavaScriptSyntaxHighlighter<'_> {
 
                         // JSX
                         'jsx: {
-                            if text.len() > 1 && text[0] == b'/' {
+                            if matches!(text, [b'/', _, ..]) {
                                 i = 2;
                             }
                             prev_keyword = None;
@@ -2872,13 +2881,10 @@ pub const fn hex_pair_value(hi: u8, lo: u8) -> Option<u8> {
 /// the `strings` module note on caller-specific surrogate policy.
 #[inline]
 pub const fn parse_hex4(input: &[u8]) -> Option<u16> {
-    if input.len() < 4 {
+    let &[first, second, third, fourth, ..] = input else {
         return None;
-    }
-    match (
-        hex_pair_value(input[0], input[1]),
-        hex_pair_value(input[2], input[3]),
-    ) {
+    };
+    match (hex_pair_value(first, second), hex_pair_value(third, fourth)) {
         (Some(hi), Some(lo)) => Some(((hi as u16) << 8) | lo as u16),
         _ => None,
     }

@@ -1743,15 +1743,15 @@ impl<'a> Serializer<'_, 'a> {
             return Ok(array.skip_holes(left.start, end));
         }
         let (epoch, names) = (self.world.epoch, &mut self.lists.names[TEMPORARY]);
-        if self.lists.sparse.last().is_none_or(|it| it.array != number) {
-            self.lists.sparse.push(Sparse {
+        let sparse = match self.lists.sparse.last_mut() {
+            Some(sparse) if sparse.array == number => sparse,
+            _ => self.lists.sparse.push_mut(Sparse {
                 array: number,
                 start: names.indices.len() as u32,
                 listed_in: None,
                 steps: 0,
-            });
-        }
-        let sparse = self.lists.sparse.last_mut().unwrap();
+            }),
+        };
         if sparse.listed_in != Some(epoch) {
             let next = array.skip_holes(left.start, left.end);
             let count = array.upcast::<OrdinaryElements>().sparse_element_count();
@@ -2150,8 +2150,8 @@ impl<'a> Serializer<'_, 'a> {
                     self.out.untagged_string(self.world.heap(), &string);
                 }
             }
-            _ if value.to_js().is_number() => {
-                let bits = value.to_js().as_number().to_bits();
+            _ if let Some(number) = value.to_js().get_number() => {
+                let bits = number.to_bits();
                 self.out.writer.tagged_u64(tag::NUMBER_OBJECT, bits);
             }
             _ if value.to_js().as_boolean() => self.out.writer.u8(tag::TRUE_OBJECT),

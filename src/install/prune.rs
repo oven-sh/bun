@@ -608,7 +608,7 @@ pub(crate) fn exit_unless_lockfile_matches_package_json(
         Features::main(),
     );
     let summary = parsed.and_then(|()| {
-        let mut mapping = vec![u32::MAX; to_root.dependencies.len as usize];
+        let mut mapping = vec![None; to_root.dependencies.len as usize];
         Diff::generate(
             manager,
             log,

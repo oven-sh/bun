@@ -543,13 +543,11 @@ impl PackageInstaller<'_> {
         if self.defer_event(|| DeferredEvent::Count(tree_id)) {
             return;
         }
-        let tree = &mut self.trees[tree_id];
-        let current_count = tree.install_count;
         let max = manager.lockfile.buffers.trees.as_slice()[tree_id]
             .dependencies
             .len as usize;
 
-        if current_count == usize::MAX {
+        if self.completed_trees.is_set(tree_id) {
             if cfg!(debug_assertions) {
                 Output::panic(format_args!(
                     "Installed more packages than expected for tree id: {}. Expected: {}",
@@ -560,15 +558,9 @@ impl PackageInstaller<'_> {
             return;
         }
 
-        let is_not_done = current_count + 1 < max;
-
-        self.trees[tree_id].install_count = if is_not_done {
-            current_count + 1
-        } else {
-            usize::MAX
-        };
-
-        if is_not_done {
+        let tree = &mut self.trees[tree_id];
+        tree.install_count += 1;
+        if tree.install_count < max {
             return;
         }
 

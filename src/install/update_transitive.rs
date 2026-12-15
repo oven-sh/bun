@@ -1122,8 +1122,7 @@ fn plan_edges(
         let lockfile = &*manager.lockfile;
         let res = lockfile.packages.items_resolution();
         let has_patches = lockfile.patched_dependencies.count() > 0;
-        const SKIP: u32 = u32::MAX - 1;
-        let mut instance_of: IdVec<PackageID, u32> = IdVec::from_elem(u32::MAX, res.len());
+        let mut instance_of: IdVec<PackageID, Option<usize>> = IdVec::from_elem(None, res.len());
 
         let no_overrides = lockfile.overrides.is_empty();
         let buf = lockfile.buffers.string_bytes.as_slice();
@@ -1135,12 +1134,14 @@ fn plan_edges(
             let Some(&target) = resolutions.get(dep_id) else {
                 break;
             };
-            let Some(target) = target.within(&instance_of) else {
+            let Some(target) = target.within(res) else {
                 continue;
             };
-            let slot = instance_of[target];
+            let ResolutionKind::Npm(npm) = res[target].kind() else {
+                continue;
+            };
             let dep = &deps[dep_id];
-            if slot == SKIP || dep.behavior.is_bundled() {
+            if dep.behavior.is_bundled() {
                 continue;
             }
             if dep.behavior.is_peer()
@@ -1150,13 +1151,7 @@ fn plan_edges(
             {
                 continue;
             }
-            let instance = if slot != u32::MAX {
-                slot
-            } else {
-                let ResolutionKind::Npm(npm) = res[target].kind() else {
-                    instance_of[target] = SKIP;
-                    continue;
-                };
+            let instance = *instance_of[target].get_or_insert_with(|| {
                 let held = has_patches
                     && lockfile.patched_dependencies.contains(
                         &Semver::string::Builder::string_hash(&dedupe::label(lockfile, target)),
@@ -1164,16 +1159,15 @@ fn plan_edges(
                 if held {
                     kept.push(target);
                 }
-                instance_of[target] = instances.len() as u32;
                 instances.push(Instance {
                     pkg_id: target,
                     current: npm.version,
                     wants: Vec::new(),
                     held,
                 });
-                instance_of[target]
-            };
-            let inst = &mut instances[instance as usize];
+                instances.len() - 1
+            });
+            let inst = &mut instances[instance];
             let literal = (no_overrides
                 && match &dep.version.value {
                     dependency::Value::Npm(npm) => !npm.is_alias,

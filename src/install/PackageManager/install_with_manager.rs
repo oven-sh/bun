@@ -191,7 +191,7 @@ pub fn install_with_manager(
                 if PackageJSONEditor::steers_catalogs_to_latest(manager) {
                     PackageJSONEditor::steer_used_catalogs_to_latest(manager, Some(&mut lockfile))?;
                 }
-                let mut mapping = vec![u32::MAX; maybe_root.dependencies.len as usize];
+                let mut mapping = vec![None; maybe_root.dependencies.len as usize];
 
                 manager.summary = Diff::generate(
                     manager,
@@ -356,8 +356,8 @@ pub fn install_with_manager(
                             builder,
                         )?;
                         lf.dependencies[rows.at(i)] = cloned;
-                        if mapping[i] != u32::MAX {
-                            lf.resolutions[rows.at(i)] = old_resolutions[mapping[i] as usize];
+                        if let Some(old) = mapping[i] {
+                            lf.resolutions[rows.at(i)] = old_resolutions[old as usize];
                         }
                     }
                     for (k, (dep, res)) in kept_pruned.into_iter().enumerate() {
@@ -455,7 +455,7 @@ pub fn install_with_manager(
                     let unmapped =
                         |manager: &PackageManager, workspaces: bool| -> Vec<DependencyID> {
                             (mapping.iter().enumerate())
-                                .filter(|&(_, &mapped)| mapped == u32::MAX)
+                                .filter(|(_, mapped)| mapped.is_none())
                                 .map(|(i, _)| rows.at(i))
                                 .filter(|&row| {
                                     let row = &manager.lockfile.buffers.dependencies[row];

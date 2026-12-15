@@ -18,7 +18,7 @@ use crate::{
 struct Pass<'a> {
     lockfile: &'a Lockfile,
     groups: &'a [Vec<PackageID>],
-    group_of: &'a IdSlice<PackageID, u32>,
+    group_of: &'a IdSlice<PackageID, Option<u32>>,
     pinned: &'a IdSet<PackageID>,
     /// Versions that no dependency may move onto. See `dedupe_lockfile`.
     closed: &'a IdSet<PackageID>,
@@ -46,7 +46,7 @@ impl<'a> Pass<'a> {
     fn new(
         lockfile: &'a Lockfile,
         groups: &'a [Vec<PackageID>],
-        group_of: &'a IdSlice<PackageID, u32>,
+        group_of: &'a IdSlice<PackageID, Option<u32>>,
         pinned: &'a IdSet<PackageID>,
         closed: &'a IdSet<PackageID>,
         frozen_below: Option<PackageID>,
@@ -193,12 +193,9 @@ impl<'a> Pass<'a> {
                 if target.is_none() || !self.counts(&deps[dep_id]) {
                     continue;
                 }
-                let Some(&g) = group_of.get(target) else {
+                let Some(&Some(g)) = group_of.get(target) else {
                     continue;
                 };
-                if g == u32::MAX {
-                    continue;
-                }
                 self.edges[g as usize].push((dep_id, pkg_id));
                 self.voted.set(pkg_id);
             }
@@ -445,7 +442,7 @@ fn dedupe_lockfile(lockfile: &mut Lockfile, frozen_below: Option<PackageID>) -> 
     let has_patches = lockfile.patched_dependencies.count() > 0;
 
     let mut groups: Vec<Vec<PackageID>> = Vec::new();
-    let mut group_of: IdVec<PackageID, u32> = IdVec::from_elem(u32::MAX, pkg_res.len());
+    let mut group_of: IdVec<PackageID, Option<u32>> = IdVec::from_elem(None, pkg_res.len());
     let mut pinned = IdSet::<PackageID>::init_empty(pkg_res.len()).unwrap_or_oom();
 
     if has_patches {
@@ -482,7 +479,7 @@ fn dedupe_lockfile(lockfile: &mut Lockfile, frozen_below: Option<PackageID>) -> 
                 .then(a.cmp(&b))
         });
         for &id in &candidates {
-            group_of[id] = groups.len() as u32;
+            group_of[id] = Some(groups.len() as u32);
         }
         groups.push(candidates);
     }
@@ -497,9 +494,7 @@ fn dedupe_lockfile(lockfile: &mut Lockfile, frozen_below: Option<PackageID>) -> 
     // Re-pointing keeps an edge inside its group, so the initial per-group edge counts bound every pass.
     let mut edge_counts: Vec<u32> = vec![0; groups.len()];
     for &target in lockfile.buffers.resolutions.iter() {
-        if let Some(&g) = group_of.get(target)
-            && g != u32::MAX
-        {
+        if let Some(&Some(g)) = group_of.get(target) {
             edge_counts[g as usize] += 1;
         }
     }
@@ -638,9 +633,9 @@ fn dedupe_lockfile(lockfile: &mut Lockfile, frozen_below: Option<PackageID>) -> 
     }
 
     sort_by_name_then_version(lockfile, &mut removed);
-    let mut slot: IdVec<PackageID, u32> = IdVec::from_elem(u32::MAX, pkg_res.len());
+    let mut slot: IdVec<PackageID, Option<usize>> = IdVec::from_elem(None, pkg_res.len());
     for (i, &id) in removed.iter().enumerate() {
-        slot[id] = i as u32;
+        slot[id] = Some(i);
     }
     let mut targets: Vec<Vec<PackageID>> = vec![Vec::new(); removed.len()];
     let original = lockfile.buffers.resolutions.as_slice();
@@ -649,17 +644,14 @@ fn dedupe_lockfile(lockfile: &mut Lockfile, frozen_below: Option<PackageID>) -> 
             continue;
         }
         for dep_id in slice.ids() {
-            let Some(&s) = slot.get(original[dep_id]) else {
+            let Some(&Some(s)) = slot.get(original[dep_id]) else {
                 continue;
             };
-            if s == u32::MAX {
-                continue;
-            }
             let Some(to) = cur[dep_id].get() else {
                 continue;
             };
-            if !to.is_in(&targets[s as usize]) {
-                targets[s as usize].push(to);
+            if !to.is_in(&targets[s]) {
+                targets[s].push(to);
             }
         }
     }

@@ -15,7 +15,7 @@ use bun_collections::StringHashMap;
 use bun_core::strings;
 use bun_install::bin::Bin;
 use bun_install::dependency::{self, Dependency, DependencyExt as _, Tag as DepTag, TagExt as _};
-use bun_install::install::{self, PackageID, PackageManager};
+use bun_install::install::{self, OptionalPackageID, PackageID, PackageManager};
 use bun_install::integrity::Integrity;
 use bun_install::npm;
 use bun_paths::{Path, from_portable};
@@ -482,24 +482,24 @@ fn append_package_json(
 }
 
 /// Only the exact `name@range` key binds. An entry that merely satisfies the range is a different
-/// resolution.
+/// resolution. `Some(NONE)` keeps the dependency, unresolved.
 fn bind_importer_dependency(
     this: &Lockfile,
     dep: &Dependency,
     spec_to_package_id: &StringHashMap<PackageID>,
     workspace_id_by_path: &StringHashMap<PackageID>,
     spec: &mut Vec<u8>,
-) -> Option<PackageID> {
+) -> Option<OptionalPackageID> {
     let string_bytes = this.buffers.string_bytes.as_slice();
     if let dependency::Value::Workspace(workspace) = &dep.version.value {
         let path = workspace.slice(string_bytes);
-        return workspace_id_by_path.get(path).copied();
+        return workspace_id_by_path.get(path).map(|&id| id.into());
     }
     // Yarn never locked these peers, so bind them the way loading a bun.lock does.
     if dep.behavior.is_peer() {
         if dep.behavior.is_optional_peer() {
             // Bound by the hoister, as after a fresh resolve.
-            return Some(install::INVALID_PACKAGE_ID);
+            return Some(OptionalPackageID::NONE);
         }
         // Overrides aren't consulted, because Yarn already applied them to the entries that the
         // candidates come from.
@@ -518,7 +518,8 @@ fn bind_importer_dependency(
             string_bytes,
             |_| true,
         )
-        .or_else(newest);
+        .or_else(newest)
+        .map(OptionalPackageID::some);
     }
     // yarn.lock spells a `file:` or `link:` path relative to yarn.lock. The parsed path matches
     // that; the literal in a workspace's package.json is relative to the workspace.
@@ -532,7 +533,7 @@ fn bind_importer_dependency(
     spec.push(b'@');
     spec.extend_from_slice(protocol);
     spec.extend_from_slice(range.slice(string_bytes));
-    spec_to_package_id.get(spec.as_slice()).copied()
+    spec_to_package_id.get(spec.as_slice()).map(|&id| id.into())
 }
 
 /// Packages `0..importer_count` (root, then workspaces) own every row in the buffers so far. Returns those without an entry.
@@ -547,13 +548,13 @@ fn bind_importer_dependencies(
         this.buffers.dependencies.len(),
         this.buffers.resolutions.len()
     );
-    let mut declared = core::mem::take(&mut this.buffers.dependencies).into_iter();
+    let mut declared = (core::mem::take(&mut this.buffers.dependencies).into_vec()).into_iter();
     this.buffers.resolutions.clear();
 
     let mut spec: Vec<u8> = Vec::new();
     let mut unlocked = Vec::new();
     let mut consumed: u32 = 0;
-    for package_id in 0..importer_count {
+    for package_id in PackageID::range(0..importer_count) {
         let declared_slice = this.packages.items_dependencies()[package_id];
         debug_assert_eq!(declared_slice.off, consumed);
         consumed += declared_slice.len;
@@ -569,7 +570,7 @@ fn bind_importer_dependencies(
             );
             // yarn.lock never lists the project's own peer dependencies, so a frozen install leaves
             // this one unresolved.
-            let unbound = (frozen && dep.behavior.is_peer()).then_some(install::INVALID_PACKAGE_ID);
+            let unbound = (frozen && dep.behavior.is_peer()).then_some(OptionalPackageID::NONE);
             let Some(resolution) = bound.or(unbound) else {
                 // `bun install` resolves it, like a dependency added after yarn.lock was written.
                 unlocked.push(dep);
@@ -581,7 +582,8 @@ fn bind_importer_dependencies(
         let len = u32::try_from(this.buffers.dependencies.len()).expect("int cast") - off;
         this.packages.items_dependencies_mut()[package_id] =
             lockfile::DependencySlice::new(off, len);
-        this.packages.items_resolutions_mut()[package_id] = lockfile::PackageIDSlice::new(off, len);
+        this.packages.items_resolutions_mut()[package_id] =
+            lockfile::ResolutionSlice::new(off, len);
     }
     debug_assert!(declared.next().is_none());
     unlocked
@@ -616,11 +618,11 @@ pub(crate) fn migrate_yarn_lockfile(
     bun_core::analytics::Features::yarn_migration_inc(1);
 
     let root = append_package_json(manager, log, None)?;
-    debug_assert_eq!(root.meta.id, 0);
+    debug_assert_eq!(root.meta.id, PackageID::ROOT);
 
     let mut workspace_id_by_path: StringHashMap<PackageID> = StringHashMap::new();
-    for dep_id in root.dependencies.begin()..root.dependencies.end() {
-        let dep = &manager.lockfile.buffers.dependencies[dep_id as usize];
+    for dep_id in root.dependencies.ids() {
+        let dep = &manager.lockfile.buffers.dependencies[dep_id];
         if !dep.behavior.is_workspace() {
             continue;
         }
@@ -633,9 +635,9 @@ pub(crate) fn migrate_yarn_lockfile(
     let this = &mut *manager.lockfile;
     let importer_count = this.packages.len();
 
-    // An entry whose resolution cannot be built keeps `INVALID_PACKAGE_ID`. Its specs are then
-    // treated as if yarn.lock had no entry for them.
-    let mut yarn_entry_to_package_id = vec![install::INVALID_PACKAGE_ID; yarn_lock.entries.len()];
+    // An entry whose resolution cannot be built gets no package. Its specs are then treated as if
+    // yarn.lock had no entry for them.
+    let mut yarn_entry_to_package_id = vec![OptionalPackageID::NONE; yarn_lock.entries.len()];
     let verbose = manager.options.log_level.is_verbose();
 
     for (entry, package_id) in yarn_lock.entries.iter().zip(&mut yarn_entry_to_package_id) {
@@ -779,8 +781,8 @@ pub(crate) fn migrate_yarn_lockfile(
             continue;
         }
 
-        let appended_id = PackageID::try_from(this.packages.len()).expect("int cast");
-        *package_id = appended_id;
+        let appended_id = PackageID::new(u32::try_from(this.packages.len()).expect("int cast"));
+        *package_id = appended_id.into();
 
         let mut package = LockfilePackage {
             name: pkg_name,
@@ -822,9 +824,9 @@ pub(crate) fn migrate_yarn_lockfile(
 
     let mut spec_to_package_id: StringHashMap<PackageID> = StringHashMap::new();
     for (entry, &package_id) in yarn_lock.entries.iter().zip(&yarn_entry_to_package_id) {
-        if package_id == install::INVALID_PACKAGE_ID {
+        let Some(package_id) = package_id.get() else {
             continue;
-        }
+        };
         for spec in entry.specs.iter() {
             spec_to_package_id.put(spec, package_id);
         }
@@ -847,10 +849,9 @@ pub(crate) fn migrate_yarn_lockfile(
 
     let mut key: Vec<u8> = Vec::new();
     for (yarn_idx, entry) in yarn_lock.entries.iter().enumerate() {
-        let package_id = yarn_entry_to_package_id[yarn_idx];
-        if package_id == install::INVALID_PACKAGE_ID {
+        let Some(package_id) = yarn_entry_to_package_id[yarn_idx].get() else {
             continue;
-        }
+        };
 
         let deps_off = u32::try_from(this.buffers.dependencies.len()).expect("int cast");
         for (deps, (_, behavior)) in entry.dependencies.iter().zip(DEPENDENCY_SECTIONS) {
@@ -903,18 +904,16 @@ pub(crate) fn migrate_yarn_lockfile(
                     version: parsed_version,
                     behavior,
                 });
-                this.buffers
-                    .resolutions
-                    .push(resolution.unwrap_or(install::INVALID_PACKAGE_ID));
+                this.buffers.resolutions.push(resolution.into());
             }
         }
         let dep_count =
             u32::try_from(this.buffers.dependencies.len()).expect("int cast") - deps_off;
 
-        this.packages.items_dependencies_mut()[package_id as usize] =
+        this.packages.items_dependencies_mut()[package_id] =
             lockfile::DependencySlice::new(deps_off, dep_count);
-        this.packages.items_resolutions_mut()[package_id as usize] =
-            lockfile::DependencyIDSlice::new(deps_off, dep_count);
+        this.packages.items_resolutions_mut()[package_id] =
+            lockfile::ResolutionSlice::new(deps_off, dep_count);
     }
 
     crate::migration::warn_unlocked_dependencies(manager, "yarn.lock", &unlocked);

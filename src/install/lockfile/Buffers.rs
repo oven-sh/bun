@@ -2,11 +2,14 @@ use core::mem::size_of;
 
 use super::bun_lockb::StreamType;
 use super::{
-    DependencyIDList, DependencyList, ExternalStringBuffer, Lockfile, PackageIDList, Stream,
+    DependencyIDList, DependencyList, ExternalStringBuffer, Lockfile, ResolutionList, Stream,
     StringBuffer, Tree, tree,
 };
 use crate::package_manager_real::package_manager_options::Options as PackageManagerOptions;
-use crate::{Aligner, DependencyID, PackageID, dependency, invalid_package_id};
+use crate::{
+    Aligner, DependencyID, OptionalPackageID, PackageID, dependency, invalid_dependency_id,
+};
+use bun_collections::{IdSlice, IdVec};
 use bun_io::Write as _;
 
 #[derive(Default)]
@@ -15,7 +18,7 @@ pub struct Buffers {
     pub hoisted_dependencies: DependencyIDList,
     /// This is the underlying buffer used for the `resolutions` external slices inside of `Package`
     /// Should be the same length as `dependencies`
-    pub resolutions: PackageIDList,
+    pub resolutions: ResolutionList,
     /// This is the underlying buffer used for the `dependencies` external slices inside of `Package`
     pub dependencies: DependencyList,
     /// This is the underlying buffer used for any `Semver.ExternalString` instance in the lockfile
@@ -191,7 +194,7 @@ pub(crate) fn save(
     save_generic_field!(
         resolutions,
         "resolutions",
-        PackageID,
+        OptionalPackageID,
         "\n<u32> 4 sizeof, 4 alignof\n"
     );
 
@@ -263,11 +266,9 @@ impl Buffers {
         package_id: PackageID,
     ) -> crate::Result<DependencyID> {
         match package_id {
-            0 => Ok(tree::ROOT_DEP_ID),
-            id if id == invalid_package_id => Ok(invalid_package_id),
-            _ => (self.resolutions.iter())
-                .position(|&pkg_id| pkg_id == package_id)
-                .map(|dep_id| dep_id as DependencyID)
+            PackageID::ROOT => Ok(tree::ROOT_DEP_ID),
+            _ => (self.resolutions)
+                .find_id(|&pkg_id| pkg_id == package_id)
                 .ok_or(crate::Error::LockfileIsMissingResolutionData),
         }
     }
@@ -284,7 +285,7 @@ pub(crate) fn load(
 
     macro_rules! load_generic_field {
         ($field:ident, $name:literal, $elem:ty) => {{
-            this.$field = read_array::<$elem>(stream)?;
+            this.$field = read_array::<$elem>(stream)?.into();
             if let Some(options) = options {
                 if options.log_level.is_verbose() {
                     bun_core::pretty_errorln!("Loaded {} {}", this.$field.len(), $name);
@@ -307,7 +308,7 @@ pub(crate) fn load(
     load_generic_field!(hoisted_dependencies, "hoisted_dependencies", DependencyID);
 
     // -- resolutions --
-    load_generic_field!(resolutions, "resolutions", PackageID);
+    load_generic_field!(resolutions, "resolutions", OptionalPackageID);
 
     // -- dependencies --
     {
@@ -345,25 +346,33 @@ pub(crate) fn load(
     debug_assert!(external_dependency_list.len() == this.dependencies.len());
 
     // Legacy tree structure stores package IDs instead of dependency IDs
-    if !this.trees.is_empty() && this.trees[0].dependency_id != tree::ROOT_DEP_ID {
+    if !this.trees.is_empty() && this.trees[tree::Id::ROOT].dependency_id != tree::ROOT_DEP_ID {
         // Each mention of a package is the next dependency that resolves to it.
-        let mut first: Vec<DependencyID> = vec![invalid_package_id; packages_len];
-        let mut next: Vec<DependencyID> = vec![invalid_package_id; this.resolutions.len()];
-        for (dependency_id, &package_id) in this.resolutions.iter().enumerate().rev() {
-            if let Some(head) = first.get_mut(package_id as usize) {
+        let mut first: IdVec<PackageID, DependencyID> =
+            IdVec::from_elem(invalid_dependency_id, packages_len);
+        let mut next: IdVec<DependencyID, DependencyID> =
+            IdVec::from_elem(invalid_dependency_id, this.resolutions.len());
+        for (dependency_id, &package_id) in this.resolutions.iter_enumerated().rev() {
+            if let Some(head) = first.get_mut(package_id) {
                 next[dependency_id] = *head;
-                *head = dependency_id as DependencyID;
+                *head = dependency_id;
             }
         }
-        let take = |heads: &mut [DependencyID], id: &mut u32| -> crate::Result<()> {
-            if *id == 0 {
+        let take = |heads: &mut IdSlice<PackageID, DependencyID>,
+                    id: &mut DependencyID|
+         -> crate::Result<()> {
+            if *id == invalid_dependency_id {
+                return Ok(());
+            }
+            let package_id = PackageID::new(id.get());
+            if package_id == PackageID::ROOT {
                 *id = tree::ROOT_DEP_ID;
-            } else if *id != invalid_package_id {
-                let head = (heads.get_mut(*id as usize))
-                    .filter(|head| **head != invalid_package_id)
+            } else {
+                let head = (heads.get_mut(package_id))
+                    .filter(|head| **head != invalid_dependency_id)
                     .ok_or(crate::Error::LockfileIsMissingResolutionData)?;
                 *id = *head;
-                *head = next[*id as usize];
+                *head = next[*id];
             }
             Ok(())
         };
@@ -376,19 +385,19 @@ pub(crate) fn load(
         }
 
         // Those writers (before v0.5.7) also left unused slots in the list and gave the root no id.
-        let mut kept: tree::Id = 0;
-        let new_ids: Vec<tree::Id> = (this.trees.iter())
+        let mut kept: u32 = 0;
+        let new_ids: IdVec<tree::Id, tree::Id> = (this.trees.iter())
             .map(|tree| {
-                let id = kept;
-                kept += tree::Id::from(tree.id != tree::INVALID_ID);
+                let id = tree::Id::new(kept);
+                kept += u32::from(tree.id != tree::INVALID_ID);
                 id
             })
             .collect();
-        this.trees.retain(|tree| tree.id != tree::INVALID_ID);
+        (this.trees.as_mut_vec()).retain(|tree| tree.id != tree::INVALID_ID);
         for tree in &mut this.trees {
             for id in [&mut tree.id, &mut tree.parent] {
                 if *id != tree::INVALID_ID {
-                    *id = *(new_ids.get(*id as usize)).ok_or(crate::Error::InvalidLockfile)?;
+                    *id = *(new_ids.get(*id)).ok_or(crate::Error::InvalidLockfile)?;
                 }
             }
         }

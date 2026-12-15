@@ -86,6 +86,13 @@ pub(crate) struct FileWithQuery {
 
 pub(crate) const JSON_PARSE_ERROR_FOR_BLANK_TEXT: &[u8] = b"JSON Parse error: Unexpected EOF";
 
+/// The parser of a loader of data refused the text.
+pub(crate) struct DataRefusal {
+    pub loader: Loader,
+    /// Where the parser stopped, for a file that the executable itself throws for.
+    pub thrown_by_executable_at: Option<Location>,
+}
+
 pub(crate) struct ParsedSource {
     pub kind: SourceKind,
     pub loader: Loader,
@@ -95,7 +102,7 @@ pub(crate) struct ParsedSource {
     pub has_compiled_components: bool,
     pub depends_on_more_than_source: bool,
     pub parse_failure: Option<Vec<u8>>,
-    pub refused_at: Option<(Loader, Location)>,
+    pub refused: Option<DataRefusal>,
     pub said_where_type_is_written: Option<LoadMessages>,
     pub is_language_assumed: bool,
     pub builtins: ResolvedBuiltins,
@@ -118,7 +125,7 @@ impl ParsedSource {
             has_compiled_components: false,
             depends_on_more_than_source: false,
             parse_failure: None,
-            refused_at: None,
+            refused: None,
             said_where_type_is_written: None,
             is_language_assumed: false,
             builtins: ResolvedBuiltins::default(),
@@ -133,6 +140,12 @@ impl ParsedSource {
 
     pub(crate) fn named_modules(&self) -> &[NamedModule] {
         self.contents.names.all_modules()
+    }
+
+    /// The loader whose parser refused the text and where, for a file that the executable itself throws for.
+    pub(crate) fn refusal_thrown_by_executable(&self) -> Option<(Loader, &Location)> {
+        let refusal = self.refused.as_ref()?;
+        Some((refusal.loader, refusal.thrown_by_executable_at.as_ref()?))
     }
 }
 

@@ -1,7 +1,7 @@
 use std::sync::atomic::AtomicUsize;
 
 use bstr::ByteSlice;
-use bun_ast::{Loc, Log};
+use bun_ast::{Loc, Log, Source};
 use bun_builtin_sources::Archive;
 use bun_options_types::aot_options::AotOptions;
 use bun_sema::fold::FoldOptions;
@@ -40,6 +40,9 @@ const PROGRAM_WITHOUT_PLUGIN: &[u8] = b"/project/program-without-plugin";
 const CLAIMED: &[u8] = b"/project/claimed.ts";
 const VIRTUAL_CONFIG: &[u8] = b"config";
 const VIRTUAL_DATA: &[u8] = b"data";
+const REFUSED_DATA: &[u8] = b"/project/refused.data";
+const VIRTUAL_REFUSED: &[u8] = b"refused";
+const REFUSED_YAML: &[u8] = b"- [";
 const TYPESCRIPT_TEXT: &[u8] = b"export const n: number = 1;";
 const ERASED: &[u8] = b"/project/erased.tsx";
 const ERASED_TEXT: &[u8] = b"export const n = 1;";
@@ -87,6 +90,7 @@ impl SourceProvider for ScriptedProvider {
             b"fs" | b"./lib" | b"claimed-package" => module(b"file", CLAIMED),
             b"virtual:config" => module(b"v", VIRTUAL_CONFIG),
             b"virtual:data" => module(b"v", VIRTUAL_DATA),
+            b"virtual:refused" => module(b"v", VIRTUAL_REFUSED),
             b"./outside" | b"outside.ts" => Resolution::External {
                 specifier: b"renamed-outside".to_vec(),
             },
@@ -104,6 +108,7 @@ impl SourceProvider for ScriptedProvider {
         let (text, loader): (&'static [u8], Loader) = match request.module.path {
             TEMPLATE | VIRTUAL_CONFIG => (TYPESCRIPT_TEXT, Loader::Ts),
             DATA | VIRTUAL_DATA => (b"{\"a\":1}", Loader::Json),
+            REFUSED_DATA | VIRTUAL_REFUSED => (REFUSED_YAML, Loader::Yaml),
             ERASED | b"/project/erased.js" => (ERASED_TEXT, Loader::Js),
             ASSET => (ASSET_FROM_PLUGIN, Loader::File),
             NEVER_LOADED | DEFERRED_TEMPLATE | DEFERRED_ASSET | DEFERRED_BUNDLE
@@ -170,6 +175,15 @@ impl SourceProvider for ScriptedProvider {
         self.record_call("parse_data", file.path);
         match file.loader {
             Loader::Html => Ok(DataModule::Page),
+            // This parser says where it stopped. That of JSON says no place.
+            Loader::Yaml => {
+                let source = Source::init_path_string(file.path, file.contents);
+                let end = Loc {
+                    start: file.contents.len() as i32,
+                };
+                log.add_error_fmt(&source, end, format_args!("Unexpected EOF"));
+                Err(DataFailure::InvalidText)
+            }
             _ => WithoutServices.parse_data(file, arena, atoms, log),
         }
     }
@@ -721,6 +735,7 @@ fn text_that_is_no_program_fails_where_a_load_that_the_bundler_does_not_link_loa
         let said = source.parse_failure.as_deref();
         assert_eq!(said, Some(&b"';' expected. (2:6)"[..]));
         assert_eq!(source.kind, SourceKind::Program);
+        assert!(source.refused.is_none());
     });
 }
 
@@ -1460,6 +1475,84 @@ fn json_that_json_parse_refuses_fails_where_a_test_run_loads_it() {
             let said = fixture.parse_failure_of(&path_of(name));
             assert_ne!(said.as_deref(), refused, "{name}");
         }
+    });
+}
+
+/// The loader whose parser refused the text, and whether the executable throws for the file.
+fn refusal_of(fixture: &Fixture<'_, '_>, path: &[u8]) -> Option<(Loader, bool)> {
+    let parsed = fixture.parse(path, BY_NAME);
+    let source = payload_of(&parsed);
+    let refusal = source.refused.as_ref()?;
+    assert!(source.parse_failure.is_some());
+    let is_thrown_by_executable = source.refusal_thrown_by_executable().is_some();
+    Some((refusal.loader, is_thrown_by_executable))
+}
+
+#[test]
+fn refused_data_names_its_loader_wherever_the_text_comes_from() {
+    let files = [
+        ("refused.yaml", "- ["),
+        ("cut-off.json", "{"),
+        ("blank.json", " \n"),
+    ];
+    let refusals = |fixture: &Fixture<'_, '_>| {
+        let in_namespace = fixture.resolve_to_path(b"virtual:refused");
+        let paths: [&[u8]; 5] = [
+            b"/project/refused.yaml",
+            REFUSED_DATA,
+            &in_namespace,
+            b"/project/cut-off.json",
+            b"/project/blank.json",
+        ];
+        paths.map(|path| refusal_of(fixture, path))
+    };
+    let thrown = |loader| Some((loader, true));
+    let left = |loader| Some((loader, false));
+    let (yaml, json) = (Loader::Yaml, Loader::Json);
+    let in_place = AotOptions {
+        runs_in_place: true,
+        ..AotOptions::default()
+    };
+    let test_run = AotOptions {
+        runs_tests: true,
+        ..in_place.clone()
+    };
+    let kinds_of_build = [
+        // The executable throws for a file that no plugin supplied and whose parser said where it stopped.
+        (
+            AotOptions::default(),
+            [
+                thrown(yaml),
+                left(yaml),
+                left(yaml),
+                left(json),
+                thrown(json),
+            ],
+        ),
+        // In place, blank JSON goes to the parser of data, which makes an empty object of it.
+        (
+            in_place,
+            [left(yaml), left(yaml), left(yaml), left(json), None],
+        ),
+        (
+            test_run,
+            [left(yaml), left(yaml), left(yaml), left(json), left(json)],
+        ),
+    ];
+    for (aot, expected) in kinds_of_build {
+        with_host_under(aot, b"/project", in_memory_files_of(&files), |fixture| {
+            assert_eq!(refusals(fixture), expected);
+        });
+    }
+}
+
+#[test]
+fn empty_markdown_of_an_executable_is_not_refused() {
+    with_host(&[("empty.md", "")], |fixture| {
+        let parsed = fixture.parse(b"/project/empty.md", BY_NAME);
+        let source = payload_of(&parsed);
+        assert_eq!(source.kind, SourceKind::Program);
+        assert!(source.parse_failure.is_none() && source.refused.is_none());
     });
 }
 

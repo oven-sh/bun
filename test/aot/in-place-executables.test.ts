@@ -1392,6 +1392,33 @@ test("--compile-in-place requires --aot", async () => {
   expect(rejected.exitCode).not.toBe(0);
 });
 
+test("a file of data that does not parse stops the build, in the words of a build that carries its files", async () => {
+  using dir = tempDir("aot-in-place-refused-data", {
+    "app/main.mjs": `import data from "./data.json";\nconsole.log(data);\n`,
+    "app/data.json": `{"a": }`,
+  });
+  const app = join(String(dir), "app");
+  const said = ({ stderr, exitCode }: { stderr: string; exitCode: number }) => ({
+    errors: stderr.split("\n").filter(line => line.startsWith("error: ")),
+    exitCode,
+  });
+  const inPlace = said(await build(app, "./main.mjs"));
+  expect(inPlace).toEqual({
+    errors: [`error: TS100164: "data.json" could not be parsed as json: Unexpected }`],
+    exitCode: 1,
+  });
+  const carried = await run(app, [
+    bunExe(),
+    "build",
+    "--compile",
+    "--aot",
+    "./main.mjs",
+    "--outfile",
+    "../carried.exe",
+  ]);
+  expect(said(carried)).toEqual(inPlace);
+});
+
 test("process.execArgv excludes the program's own flags", async () => {
   using dir = tempDir("aot-in-place-exec-argv", {
     "app/main.cjs": `console.log(JSON.stringify(process.execArgv), JSON.stringify(process.argv.slice(2)));\n`,

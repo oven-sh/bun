@@ -683,7 +683,10 @@ pub mod fs {
             unsafe { &mut *entries_option_map() }
         }
         pub fn get(&mut self, key: &[u8]) -> Option<&mut EntriesOption> {
-            self.inner().get(key)
+            match self.inner().get(key)? {
+                EntriesOption::Entries(entries) if entries.is_busted => None,
+                cached => Some(cached),
+            }
         }
         pub(crate) fn get_or_put(&mut self, key: &[u8]) -> crate::CrateResult<bun_alloc::Result> {
             self.inner()
@@ -712,8 +715,14 @@ pub mod fs {
         pub(crate) fn mark_not_found(&mut self, result: bun_alloc::Result) {
             self.inner().mark_not_found(result)
         }
-        pub(crate) fn remove(&mut self, key: &[u8]) -> bool {
-            self.inner().remove(key)
+        /// Returns whether anything was cached for `key`.
+        pub(crate) fn bust(&mut self, key: &[u8]) -> bool {
+            match self.inner().get(key) {
+                Some(EntriesOption::Entries(entries)) => {
+                    !core::mem::replace(&mut entries.is_busted, true)
+                }
+                _ => self.inner().remove(key),
+            }
         }
     }
 
@@ -801,9 +810,9 @@ pub mod fs {
         }
 
         /// Iterate `handle` and populate a
-        /// fresh `DirEntry` (re-using `prev_map` Entry slots where the name matches).
+        /// fresh `DirEntry` (re-using the entries of `previous` where the name matches).
         fn readdir<I: DirEntryIterator>(
-            mut prev_map: Option<&mut dir_entry::EntryMap>,
+            previous: Option<&DirEntry>,
             dir_: &'static [u8],
             generation: Generation,
             handle: &bun_sys::Dir,
@@ -815,7 +824,7 @@ pub mod fs {
             while let Some(entry_) = iter.next()? {
                 // debug("readdir entry {}", BStr::new(entry_.name.slice()));
                 if let Some(entry) =
-                    dir.add_entry_with_store(prev_map.as_deref_mut(), &entry_, &mut filename_store)?
+                    dir.add_entry_with_store(previous, &entry_, &mut filename_store)?
                 {
                     iterator.next(entry);
                 }
@@ -835,6 +844,12 @@ pub mod fs {
             dir: &[u8],
             err: crate::Error,
         ) -> crate::CrateResult<&'static EntriesOption> {
+            // Callers of `read_directory` match on the slot without the lock, so it keeps its variant.
+            if let Some(EntriesOption::Entries(entries)) = self.inner().get(dir)
+                && entries.is_busted
+            {
+                self.inner().remove(dir);
+            }
             let mut get_or_put_result = self.get_or_put(dir)?;
             if err == crate::Error::Sys(bun_errno::SystemErrno::ENOENT) {
                 self.mark_not_found(get_or_put_result);
@@ -903,7 +918,7 @@ pub mod fs {
                     // scrutinee directly so no second `&mut *cached_ptr` is materialized
                     // while the first is on the borrow stack (Stacked Borrows hygiene).
                     match unsafe { &mut *cached_ptr } {
-                        EntriesOption::Entries(e) if e.is_stale_for(generation) => {
+                        EntriesOption::Entries(e) if e.needs_reread_for(generation) => {
                             in_place = Some(std::ptr::from_mut::<DirEntry>(*e));
                         }
                         cached => return Ok(cached),
@@ -948,7 +963,7 @@ pub mod fs {
             // Cache miss: read the directory entries
             let prev = in_place.map(|p| {
                 // SAFETY: BSSMap-owned, no aliasing here (`entries` locked).
-                unsafe { &mut (*p).data }
+                unsafe { &*p }
             });
             let mut entries = match Self::readdir(prev, dir, generation, handle, iterator) {
                 Ok(e) => e,
@@ -990,10 +1005,10 @@ pub mod fs {
             Ok(unsafe { &*out })
         }
 
-        /// Evicts `file_path` from the directory-entry cache; returns whether
-        /// an entry was removed.
+        /// Makes the next lookup of `file_path` read the directory again; returns whether
+        /// anything was cached for it.
         pub(crate) fn bust_entries_cache(&self, file_path: &[u8]) -> bool {
-            self.entries.lock().remove(file_path)
+            self.entries.lock().bust(file_path)
         }
 
         /// lstat + (if symlink) open + fstat +
@@ -1237,8 +1252,8 @@ pub mod fs {
                             return self.put_error(dir, err.into()).ok();
                         }
                     };
-                    // SAFETY: see above — exclusive `&mut` on the prev map for the duration of `readdir`.
-                    let prev = Some(unsafe { &mut (*e_ptr).data });
+                    // SAFETY: see above.
+                    let prev = Some(unsafe { &*e_ptr });
                     match RealFS::readdir(prev, dir, generation, &handle, &mut ()) {
                         Ok(new_entry) => {
                             // SAFETY: see above.

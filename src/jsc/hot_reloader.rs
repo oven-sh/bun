@@ -518,8 +518,6 @@ impl bun_watcher::WatcherContext for HotReloader {
                             }
                         }
 
-                        let _ = Resolver::bust_dir_cache_in(rfs, file_path);
-
                         // The watched entrypoint has a per-file inotify watch on its inode.
                         // An atomic rename (`rename(tmp, entrypoint)`) or a rm+recreate over
                         // the entrypoint replaces that inode, so the kernel drops the
@@ -653,6 +651,9 @@ impl bun_watcher::WatcherContext for HotReloader {
                                 }
                             }
                         }
+
+                        // After the lookups above: the next read of a busted directory rewrites `dir_ent`.
+                        let _ = Resolver::bust_dir_cache_in(rfs, file_path);
 
                         if self.verbose {
                             Self::debug(format_args!(

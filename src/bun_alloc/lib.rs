@@ -1397,8 +1397,8 @@ pub struct BSSStringList<
 
 struct BSSStringListUnused {
     backing_buf: &'static mut [MaybeUninit<u8>],
-    /// One slot per string: limits the string count, and LSan finds heap strings through it.
-    slice_buf: BSSSlots<&'static [u8], BSS_OVERFLOW_BLOCK_SIZE, OVERFLOW_MAX_BLOCKS>,
+    /// One slot per string: LSan finds heap strings through it.
+    slice_buf: BSSSlots<&'static [u8], BSS_OVERFLOW_BLOCK_SIZE, { usize::MAX }>,
 }
 
 mod sealed {

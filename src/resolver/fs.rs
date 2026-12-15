@@ -317,6 +317,8 @@ pub struct DirEntry {
     pub dir: &'static [u8],
     pub fd: Fd,
     pub(crate) generation: Generation,
+    /// Out of date. It stays in its slot so that the next read can reuse its entries.
+    pub(crate) is_busted: bool,
     pub data: dir_entry::EntryMap,
 }
 
@@ -327,11 +329,17 @@ impl DirEntry {
         generation != 0 && self.generation != generation
     }
 
+    #[inline]
+    pub(crate) fn needs_reread_for(&self, generation: Generation) -> bool {
+        self.is_busted || self.is_stale_for(generation)
+    }
+
     pub(crate) fn init(dir: &'static [u8], generation: Generation) -> DirEntry {
         DirEntry {
             dir,
             data: dir_entry::EntryMap::default(),
             generation,
+            is_busted: false,
             fd: Fd::INVALID,
         }
     }
@@ -344,7 +352,7 @@ impl DirEntry {
     /// Returns the stored entry, or `None` for a kind that is not kept (a device, a socket, ...).
     pub(crate) fn add_entry_with_store(
         &mut self,
-        prev_map: Option<&mut dir_entry::EntryMap>,
+        previous: Option<&DirEntry>,
         entry: &bun_sys::dir_iterator::IteratorResult<'_>,
         filename_store: &mut FilenameStoreAppender,
     ) -> crate::CrateResult<Option<&Entry>> {
@@ -396,13 +404,21 @@ impl DirEntry {
         let name_hash = self.data.hash_key(name_lc);
 
         let stored: &'static Entry = 'brk: {
-            if let Some(map) = prev_map {
-                // `data` keys are the lowercased basenames, so an exact match on
-                // `name_lc` is the case-insensitive match — and reuses
-                // `name_hash` instead of re-hashing.
-                if let Some(&existing) = map.get_hashed(name_hash, name_lc) {
-                    let _guard = existing.lock();
-                    // `dir` stays: `self` has the `dir` of the `DirEntry` that owns `map`.
+            // `data` keys are the lowercased basenames, so an exact match on
+            // `name_lc` is the case-insensitive match — and reuses
+            // `name_hash` instead of re-hashing.
+            if let Some(previous) = previous
+                && let Some(&existing) = previous.data.get_hashed(name_hash, name_lc)
+            {
+                let symlink = existing.lock();
+                // A bust forgets what was cached about the files, so only entries without any are kept.
+                if !previous.is_busted
+                    || (existing.base() == name_slice
+                        && symlink.as_bytes().is_empty()
+                        && !existing.fd().is_valid()
+                        && existing.abs_path.get().is_none())
+                {
+                    // `dir` stays: `self` has the `dir` of `previous`.
 
                     // Relaxed load: every write happens under the lock, which we hold.
                     existing.need_stat.store(

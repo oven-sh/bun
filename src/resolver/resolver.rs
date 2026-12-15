@@ -3359,7 +3359,7 @@ impl<'a> Resolver<'a> {
 
         if let Some(cached_entry) = entries_map.at_index(cached_dir_entry_result.index) {
             if let Fs::file_system::real_fs::EntriesOption::Entries(entries) = cached_entry {
-                if !entries.is_stale_for(self.generation) {
+                if !entries.needs_reread_for(self.generation) {
                     dir_entries_option = cached_entry;
                     needs_iter = false;
                 } else {
@@ -3398,7 +3398,7 @@ impl<'a> Resolver<'a> {
                 new_entry
                     .add_entry_with_store(
                         // SAFETY: see block-wide note above.
-                        in_place.map(|existing| unsafe { &mut (*existing).data }),
+                        in_place.map(|existing| unsafe { &*existing }),
                         &_value,
                         &mut filename_store,
                     )
@@ -4378,7 +4378,7 @@ impl<'a> Resolver<'a> {
 
             if let Some(cached_entry) = entries_map.at_index(cached_dir_entry_result.index) {
                 if let Fs::file_system::real_fs::EntriesOption::Entries(entries) = cached_entry {
-                    if !entries.is_stale_for(self.generation) {
+                    if !entries.needs_reread_for(self.generation) {
                         dir_entries_option = cached_entry;
                         needs_iter = false;
                     } else {
@@ -4427,7 +4427,7 @@ impl<'a> Resolver<'a> {
                         new_entry
                             .add_entry_with_store(
                                 // SAFETY: see block-wide note above.
-                                in_place.map(|existing| unsafe { &mut (*existing).data }),
+                                in_place.map(|existing| unsafe { &*existing }),
                                 &_value,
                                 &mut filename_store,
                             )

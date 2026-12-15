@@ -215,6 +215,13 @@ mod tests {
     }
 
     #[test]
+    fn string_list_has_no_last_block() {
+        const COUNT: usize = 4 + 4096 * 2048 + 1;
+        let list = BSSStringList::<4, { COUNT / 2 }>::init();
+        assert!((0..COUNT).all(|_| list.append(&&b""[..]).is_ok()));
+    }
+
+    #[test]
     fn once_map_values_outlive_their_keys() {
         let map = BSSOnceMap::<usize, 4>::init();
         let values: Vec<&usize> = (0..OVERFLOWING)

@@ -17,6 +17,7 @@ import {
   bunExe,
   bunRun,
   type DirectoryTree,
+  expectRssDeltaBelow,
   isASAN,
   isDebug,
   isLinux,
@@ -3179,4 +3180,110 @@ test("workers concurrently resolve the same files through a symlinked directory"
     symlinkSync(join(String(dir), "real"), join(String(dir), `symlink${symlink}`), "junction");
   }
   expect(await bunRun(join(String(dir), "entry.cjs"))).toSpawn(String((symlinkCount * fileCount) / 2));
+});
+
+test("failed resolves do not leak the listing of the directory", async () => {
+  const longName = Buffer.alloc(100, "a").toString();
+  using dir = tempDir("resolve-failed-leak", {
+    ...Object.fromEntries(Array.from({ length: 1000 }, (_, file) => [`lib/${longName}${file}.js`, ""])),
+    "entry.cjs": `
+      function failToResolve(count) {
+        for (let i = 0; i < count; i++) {
+          try {
+            require.resolve("./lib/missing");
+          } catch {}
+        }
+        Bun.gc(true);
+        return process.memoryUsage.rss();
+      }
+      const before = failToResolve(10);
+      const after = failToResolve(100);
+      console.log(JSON.stringify({ deltaMiB: (after - before) / 1024 / 1024 }));
+    `,
+  });
+  await expectRssDeltaBelow([join(String(dir), "entry.cjs")], { release: 10, debug: 20 });
+});
+
+// Creating a symlink to a file needs a privilege on Windows.
+test.concurrent.skipIf(isWindows)("a failed resolve picks up what changed in the directory", async () => {
+  using dir = tempDir("resolve-failed-refresh", {
+    "lib/removed.js": "",
+    "lib/renamed.js": "",
+    "lib/becomes-directory": "",
+    "lib/becomes-file/index.js": "",
+    "lib/becomes-symlink.js": "",
+    "lib/misspelled.js": "",
+    "targets/old.js": "",
+    "targets/new.js": "",
+    "targets/old/sub/file.js": "",
+    "targets/new/sub/file.js": "",
+    "entry.cjs": `
+      const fs = require("fs");
+      const path = require("path");
+      function resolve(name) {
+        try {
+          return path.relative(__dirname, Bun.resolveSync("./lib/" + name, __dirname));
+        } catch {
+          return null;
+        }
+      }
+      fs.symlinkSync("../targets/old.js", "lib/retargeted.js");
+      fs.symlinkSync("../targets/late.js", "lib/dangling.js");
+      fs.symlinkSync("../targets/old", "lib/directory");
+      resolve("MISSPELLED");
+      for (const name of ["retargeted", "becomes-symlink", "dangling", "directory/sub/file"])
+        console.log(name, resolve(name));
+
+      fs.writeFileSync("lib/added.js", "");
+      fs.rmSync("lib/removed.js");
+      fs.renameSync("lib/renamed.js", "lib/RENAMED.js");
+      fs.rmSync("lib/becomes-directory");
+      fs.mkdirSync("lib/becomes-directory");
+      fs.writeFileSync("lib/becomes-directory/index.js", "");
+      fs.rmSync("lib/becomes-file", { recursive: true });
+      fs.writeFileSync("lib/becomes-file", "");
+      fs.rmSync("lib/becomes-symlink.js");
+      fs.symlinkSync("../targets/new.js", "lib/becomes-symlink.js");
+      fs.rmSync("lib/retargeted.js");
+      fs.symlinkSync("../targets/new.js", "lib/retargeted.js");
+      fs.writeFileSync("targets/late.js", "");
+      fs.rmSync("lib/directory");
+      fs.symlinkSync("../targets/new", "lib/directory");
+
+      for (const name of ["missing", "directory/missing", "directory/sub/missing"]) resolve(name);
+      for (const name of [
+        "added",
+        "removed",
+        "RENAMED.js",
+        "becomes-directory",
+        "becomes-file",
+        "becomes-symlink",
+        "retargeted",
+        "dangling",
+        "directory/sub/file",
+        "misspelled",
+      ])
+        console.log(name, resolve(name));
+    `,
+  });
+  await using proc = Bun.spawn({ cmd: [bunExe(), "entry.cjs"], env: bunEnv, cwd: String(dir), stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stdout).toMatchInlineSnapshot(`
+    "retargeted targets/old.js
+    becomes-symlink lib/becomes-symlink.js
+    dangling null
+    directory/sub/file targets/old/sub/file.js
+    added lib/added.js
+    removed null
+    RENAMED.js lib/RENAMED.js
+    becomes-directory lib/becomes-directory/index.js
+    becomes-file lib/becomes-file
+    becomes-symlink targets/new.js
+    retargeted targets/new.js
+    dangling targets/late.js
+    directory/sub/file targets/new/sub/file.js
+    misspelled lib/misspelled.js
+    "
+  `);
+  expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
 });

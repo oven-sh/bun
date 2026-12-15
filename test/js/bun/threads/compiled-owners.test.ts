@@ -85,6 +85,7 @@ describe.each([
     "lateFieldsStayInPlaceForReaders",
     "lateFieldsOfOthersAreKept",
     "fieldIsDeletedBetweenReads",
+    "baseClassKeepsFieldsOfOthers",
   ])("%s", async name => {
     expect(await run([parser, name])).toEqual({ stdout: name + "\n", stderr: "", exitCode: 0 });
   });

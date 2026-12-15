@@ -183,5 +183,39 @@ cases.fieldIsDeletedBetweenReads = () => {
   );
 };
 
+let latestMessage;
+const marked = new Set();
+function markLatest() {
+  const message = latestMessage;
+  message.mark = true;
+  if (marked.size < 20_000) marked.add(message);
+}
+// Some have the field before the stores of their constructor, and are still their maker's.
+const sometimesMark = hide(id => id % 100_000 === 7 && markLatest());
+function markWhileTheyAreMade(make, keys) {
+  make(0);
+  race(make, markLatest);
+  for (const message of marked) {
+    same(message.mark, true);
+    same(Reflect.ownKeys(message).map(String).sort().join(), keys);
+  }
+}
+
+class Message {
+  constructor(id) {
+    latestMessage = this;
+    sometimesMark(id);
+    this.id = id;
+    this.writable = true;
+    this.finished = false;
+  }
+}
+class Answer extends Message {}
+class Question extends Message {}
+
+cases.baseClassKeepsFieldsOfOthers = () => {
+  markWhileTheyAreMade(i => (i & 1 ? new Answer(i) : new Question(i)), "finished,id,mark,writable");
+};
+
 cases[process.argv[2]]();
 console.log(process.argv[2]);

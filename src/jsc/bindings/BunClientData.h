@@ -298,6 +298,7 @@ public:
     // only owner once the previous global is GC'd, so a weak map would empty
     // after every swap.
     WTF::HashMap<WTF::String, RefPtr<JSC::SourceProvider>> isolationSourceProviderCache;
+    WTF::HashMap<WTF::String, WTF::String> isolationMappedTexts;
     Vector<Bun::IsolatedInternalModule> isolationInternalModules;
 
     void reconcileWeakReferencesAtGCEnd(JSC::VM&, JSC::CollectionScope) final;

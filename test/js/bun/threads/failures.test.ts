@@ -127,6 +127,11 @@ describe.concurrent.each([
       });
     }, 30_000);
 
+    test.each(["a join", "an early asyncJoin"])("does not repeat beforeExit after %s", async join => {
+      const name = `a slow beforeExit listener after ${join}`;
+      expect(await spawn(...cmd, name)).toEqual(prints("join the error", "beforeExit"));
+    });
+
     test.each([
       "an earlier thread computes",
       "an earlier thread is in a timed wait",

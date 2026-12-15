@@ -213,7 +213,11 @@ const scenarios = {
     const hasInput = new Latch();
     const hasBeenReported = Promise.withResolvers();
     process.on("uncaughtException", hasBeenReported.resolve);
-    // Neither of these is warned of.
+    // None of these is warned of.
+    const handled = Promise.withResolvers();
+    failedThread(() => (hasInput.asyncWait(), handled.promise));
+    handled.promise.catch(() => {});
+    handled.reject(error);
     new Thread(() => (hasInput.asyncWait(), fail()));
     await hasBeenReported.promise;
     join(failedThread());
@@ -222,6 +226,17 @@ const scenarios = {
     await Bun.stdin.text();
     hasInput.open();
     console.log(await joined.catch(String));
+  },
+  "a slow beforeExit listener after a join"() {
+    join(failedThread());
+    process.on("beforeExit", () => (console.log("beforeExit"), Bun.sleepSync(400)));
+  },
+  async "a slow beforeExit listener after an early asyncJoin"() {
+    const isJoined = new Latch();
+    const joined = new Thread(() => (isJoined.wait(), fail())).asyncJoin();
+    isJoined.open();
+    console.log("join", await joined.catch(nameOf));
+    process.on("beforeExit", () => (console.log("beforeExit"), Bun.sleepSync(400)));
   },
   "an earlier thread computes": () =>
     joinInOrder(() => {

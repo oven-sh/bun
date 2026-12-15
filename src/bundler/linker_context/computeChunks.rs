@@ -92,6 +92,7 @@ pub(crate) fn compute_chunks<'a>(
     let css_asts = &parse_graph.css_asts;
     let mut html_chunks: ArrayHashMap<&[u8], Chunk> = ArrayHashMap::new();
     let loaders = parse_graph.input_files.items_loader();
+    let has_css = loaders.iter().any(|loader| loader.is_css());
     let sources = parse_graph.input_files.items_source();
     let ast_targets = this.graph.ast.items_target();
 
@@ -214,7 +215,7 @@ pub(crate) fn compute_chunks<'a>(
             banner_has_hashbang || !hashbangs[source_index as usize].is_empty(),
         );
 
-        {
+        if has_css {
             // If this JS entry point has an associated CSS entry point, generate it
             // now. This is essentially done by generating a virtual CSS file that
             // only contains "@import" statements in the order that the files were

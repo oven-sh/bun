@@ -2125,6 +2125,16 @@ describe("css tests", () => {
       `,
       { chrome: Some(90 << 16) },
     );
+
+    // The `@supports` copy of a replaced value would print after the rule and win.
+    prefix_test(
+      ".foo { filter: var(--x) drop-shadow(0 0 2px lab(40% 56.6 39)); filter: blur(1px) }",
+      `.foo {
+          filter: blur(1px);
+        }
+      `,
+      { chrome: Some(90 << 16) },
+    );
   });
 
   describe("margin", () => {

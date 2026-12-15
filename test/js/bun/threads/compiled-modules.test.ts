@@ -1669,6 +1669,31 @@ test.serial(
   120_000,
 );
 
+test.concurrent(
+  "import() on a thread finds the constants of an unfinished module uninitialized",
+  () =>
+    expectCompiledRaceToPrint(
+      {
+        "main.mjs": `import { count } from "./constants.mjs"; console.log(count);`,
+        "helpers.cjs": helpers,
+        "constants.mjs": `
+          import { until } from "./helpers.cjs";
+          new Thread(() => import("./reader.mjs"));
+          until("read");
+          export const count = 5, label = "text";
+          const hidden = 7;
+          export function readHidden() { return hidden; }`,
+        "reader.mjs": `
+          import { count, label, readHidden } from "./constants.mjs";
+          import { outcome, signal } from "./helpers.cjs";
+          console.log(outcome(() => count), outcome(() => label.length), outcome(readHidden));
+          signal("read");`,
+      },
+      "ReferenceError ReferenceError ReferenceError\n5\n",
+    ),
+  120_000,
+);
+
 const behindAwait = {
   "helpers.cjs": helpers,
   "gate.mjs": `export const gate = Promise.withResolvers();
@@ -1708,6 +1733,68 @@ test.concurrent.each([
     if (!isAlsoCompiled) return;
     expect(await run(bunExe(), "compile", main, "--outfile", outfile)).toMatchObject({ exitCode: 0 });
     expect(await run(outfile)).toEqual(expected);
+  },
+  120_000,
+);
+
+test.concurrent(
+  "members that are not compiled in throw if another thread has loaded their module by an unknown name",
+  async () => {
+    using own = tempDir("threads-unknown-name", {
+      "main.mjs": `const found = new Thread(() => require(String.fromCharCode(98, 117, 110))).join();
+        let thrown = 0;
+        for (const key of Object.getOwnPropertyNames(found)) try { found[key]; } catch { thrown++; }
+        console.log(thrown > 0);`,
+    });
+    const [main, outfile] = ["main.mjs", isWindows ? "program.exe" : "program"].map(name => join(String(own), name));
+    expect(await run(bunExe(), "compile", main, "--outfile", outfile)).toMatchObject({ exitCode: 0 });
+    expect(await run(outfile)).toEqual({ stdout: "true", stderr: "", exitCode: 0 });
+  },
+  120_000,
+);
+
+test.concurrent(
+  "import() on a thread finds the CommonJS file that started the thread unfinished",
+  () =>
+    expectCompiledRaceToPrint(
+      {
+        "main.mjs": `
+          globalThis.load = () => import("./user.cjs");
+          const { default: lib } = await import("./lib.cjs");
+          console.log(lib.seen, lib.late());`,
+        "lib.cjs": `
+          const result = {};
+          new Thread(async () => { result.seen = (await load()).default.seen; }).join();
+          exports.seen = result.seen;
+          exports.late = () => 1;
+          exports.point = { x: 1 };`,
+        "user.cjs": `const lib = require("./lib.cjs"); exports.seen = typeof lib.late + " " + lib.point?.x;`,
+      },
+      "undefined undefined 1\n",
+    ),
+  120_000,
+);
+
+test.concurrent(
+  "threads wait for a bundled module that runs no code of others",
+  () => {
+    const stores = Array.from({ length: 12 }, (_, i) => `exports.point${i} = { x: 1 };`).join(" ");
+    return expectCompiledRaceToPrint(
+      {
+        "main.mjs": `
+          var __commonJS = (cb, mod) => () => (mod || cb((mod = { exports: {} }).exports, mod), mod.exports);
+          ${attempts.map(i => `var load${i} = __commonJS(exports => { ${stores} });`).join("\n")}
+          const gate = { arrived: 0 };
+          function meet(round) {
+            Atomics.add(gate, "arrived", 1);
+            for (let spins = 0; spins < 100_000 && Atomics.load(gate, "arrived") < 3 * (round + 1); spins++);
+          }
+          const sum = () => ${attempts.map(i => `(meet(${i}), load${i}().point11.x)`).join(" + ")};
+          const threads = [new Thread(sum), new Thread(sum)];
+          console.log([sum(), ...threads.map(thread => thread.join())].join());`,
+      },
+      Array(3).fill(attempts.length).join() + "\n",
+    );
   },
   120_000,
 );

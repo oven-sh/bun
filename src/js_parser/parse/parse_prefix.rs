@@ -161,6 +161,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         b"The keyword \"await\" cannot be used here",
                     );
                 }
+                AwaitOrYield::AllowExpr if !p.is_await_before_operand(p.lexer.token) => {}
                 AwaitOrYield::AllowExpr => {
                     if AsyncPrefixExpression::find(raw) != AsyncPrefixExpression::IsAwait {
                         p.log().add_range_error(
@@ -548,9 +549,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         if p.lexer.token == T::TIdentifier {
             let name_text = p.lexer.identifier;
             if !Self::IS_TYPESCRIPT_ENABLED || name_text != b"implements" {
-                if p.fn_or_arrow_data_parse.allow_await != AwaitOrYield::AllowIdent
-                    && name_text == b"await"
-                {
+                if p.is_await_reserved() && name_text == b"await" {
                     p.log().add_range_error(
                         Some(p.source),
                         p.lexer.range(),
@@ -609,9 +608,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         if p.lexer.token == T::TIdentifier {
             let name_text = p.lexer.identifier;
             if !Self::IS_TYPESCRIPT_ENABLED || name_text != b"implements" {
-                if p.fn_or_arrow_data_parse.allow_await != AwaitOrYield::AllowIdent
-                    && name_text == b"await"
-                {
+                if p.is_await_reserved() && name_text == b"await" {
                     p.log().add_range_error(
                         Some(p.source),
                         p.lexer.range(),
@@ -1026,4 +1023,24 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
         }
     }
+}
+
+pub(crate) fn can_start_operand(token: T) -> bool {
+    !matches!(
+        token,
+        T::TEndOfFile
+            | T::TSemicolon
+            | T::TCloseParen
+            | T::TCloseBracket
+            | T::TCloseBrace
+            | T::TComma
+            | T::TColon
+            | T::TEquals
+            | T::TDot
+            | T::TQuestion
+            | T::TQuestionDot
+            | T::TEqualsGreaterThan
+            | T::TInstanceof
+            | T::TIn
+    )
 }

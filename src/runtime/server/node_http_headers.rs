@@ -59,10 +59,24 @@ impl CapturedHeaders {
         &self,
         heap: &JsHeap<'a>,
     ) -> Result<'a, Option<JsLocal<'a, JSObject>>> {
+        let remembered = remembered_values();
+        let names = self.joined_names();
+        if let Some(shape) = heap.shape_for_request_headers(&names) {
+            let object = shape.create_blank_object(heap);
+            let slots = InlineSlots::of_fresh(object);
+            for (Field { name, value }, slot) in self.fields().zip(0..) {
+                let value = match HTTPHeaderName::from_bytes(name) {
+                    Some(name) => value_of_known(heap, remembered, name, value),
+                    None => heap.create_latin1_string(value),
+                };
+                slots.set(heap, slot, value.as_value());
+            }
+            return Ok(Some(object.as_seen().upcast()));
+        }
         let Some(known_names) = self.find_names_unless_repeated() else {
             return Ok(None);
         };
-        let (prototype, remembered) = (heap.object_prototype(), remembered_values());
+        let prototype = heap.object_prototype();
         // Requests with different numbers of headers share the structures for their first ones.
         let room = known_names.len().next_multiple_of(8);
         let room = room.min(JSObject::max_inline_capacity() as usize);
@@ -86,7 +100,18 @@ impl CapturedHeaders {
             }
             (object.upcast()).put_by_identifier(heap, &name, value.as_value())?;
         }
+        heap.remember_shape_for_request_headers(&names, object);
         Ok(Some(object.as_seen().upcast()))
+    }
+
+    fn joined_names(&self) -> SmallVec<[u8; 256]> {
+        let mut names = SmallVec::new();
+        for Field { name, .. } in self.fields() {
+            names.extend_from_slice(name);
+            // No name contains it.
+            names.push(b':');
+        }
+        names
     }
 
     /// Who repeats a header does so in every request, so it is found out before anything is allocated.

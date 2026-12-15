@@ -1,3 +1,4 @@
+// The Function constructor comes out of code of the library under the name `constructor`, which the compiler doesn't follow: the call throws an EvalError: a property of the error that assert.throws() makes.
 import assert from "node:assert";
 let found;
 Error.prepareStackTrace = error => {
@@ -17,3 +18,7 @@ try {
 } catch (error) {
   console.log(error.name);
 }
+
+/* Output:
+EvalError
+*/

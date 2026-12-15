@@ -117,14 +117,26 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 ModuleKind::CommonJs => self.get_slot(scope, ScopeSlot::This),
                 _ => self.builder.undefined(),
             },
-            LexicalOwner::Function(scope, function) => {
-                if self.file.is_derived_constructor(function) {
-                    self.get_derived_constructor_this(scope)
-                } else {
-                    self.get_slot(scope, ScopeSlot::This)
-                }
+            LexicalOwner::Function(scope, _) | LexicalOwner::FieldInitializer(scope) => {
+                self.get_this_of(scope)
             }
-            LexicalOwner::FieldInitializer(scope) => self.get_slot(scope, ScopeSlot::This),
+        }
+    }
+
+    fn get_this_of(&mut self, owner: ScopeId) -> ValueId {
+        match self.file.bound.scopes[owner.idx()].kind {
+            ScopeKind::Fn(function) if self.file.is_derived_constructor(function) => {
+                self.get_derived_constructor_this(owner)
+            }
+            _ => self.get_slot(owner, ScopeSlot::This),
+        }
+    }
+
+    /// The `this` of `owner`, which may be a function around this one.
+    pub(in crate::lower) fn get_captured_this(&mut self, owner: ScopeId) -> ValueId {
+        match self.innermost_scope().is_none() {
+            true => self.get_this(),
+            false => self.get_this_of(owner),
         }
     }
 

@@ -8,7 +8,7 @@ use crate::p::P;
 use bun_ast as js_ast;
 
 use js_ast::op::Level;
-use js_ast::{Expr, G, LocRef, S, Stmt};
+use js_ast::{E, Expr, G, LocRef, S, Stmt};
 use js_lexer::T;
 
 use crate::parser::fs;
@@ -17,7 +17,7 @@ use crate::parser::{
     Ref, StatementScope, StmtList,
 };
 use crate::typescript;
-use bun_ast::{ImportKind, ImportRecordFlags, ImportRecordTag};
+use bun_ast::{ImportKind, ImportPhase, ImportRecordFlags, ImportRecordTag};
 use js_ast::expr::EFlags;
 
 type Result<T> = crate::CrateResult<T>;
@@ -554,6 +554,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
             let init_loc = p.lexer.loc();
             let mut is_var = false;
+            let is_async_name = is_for_await
+                && p.lexer.is_contextual_keyword(b"async")
+                && p.next_token_matches(|p| p.lexer.is_contextual_keyword(b"of"));
             match p.lexer.token {
                 // for (var )
                 T::TVar => {
@@ -588,6 +591,24 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 }
                 // for (;)
                 T::TSemicolon => {}
+                _ if is_async_name => {
+                    let async_ref = p.store_name_in_ref(b"async");
+                    p.lexer.next()?;
+                    let value = p.new_expr(
+                        E::Identifier {
+                            ref_: async_ref,
+                            ..Default::default()
+                        },
+                        init_loc,
+                    );
+                    init_ = Some(p.s(
+                        S::SExpr {
+                            value,
+                            ..Default::default()
+                        },
+                        init_loc,
+                    ));
+                }
                 _ => {
                     let mut stmt_opts = ParseStatementOptions {
                         lexical_decl: LexicalDecl::AllowAll,
@@ -1541,7 +1562,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         namespace_ref: p.store_name_in_ref(p.lexer.identifier),
                         star_name_loc: p.lexer.loc(),
                         import_record_index: u32::MAX,
-                        phase_defer: true,
                         ..Default::default()
                     };
                     p.lexer.expect(T::TIdentifier)?;
@@ -1549,7 +1569,52 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                     let path = p.parse_path()?;
                     p.lexer.expect_or_insert_semicolon()?;
-                    return Ok(p.process_import_statement(stmt, path, loc, false));
+                    return Ok(p.process_import_statement(
+                        stmt,
+                        path,
+                        ImportPhase::Defer,
+                        loc,
+                        false,
+                    ));
+                }
+
+                // "import source foo from 'path'", but not "import source from 'path'"
+                if default_name_raw == b"source"
+                    && p.lexer.token == T::TIdentifier
+                    && !opts.is_export()
+                    && opts.allows_esm_import_export()
+                    && (!p.lexer.is_contextual_keyword(b"from")
+                        || p.next_token_matches(|p| p.lexer.is_contextual_keyword(b"from")))
+                {
+                    // JavaScriptCore rejects a binding that module code cannot declare.
+                    if p.lexer.identifier == b"await"
+                        || crate::parser::is_eval_or_arguments(p.lexer.identifier)
+                        || js_lexer::is_strict_mode_reserved_word(p.lexer.identifier)
+                    {
+                        p.log().add_range_error_fmt(
+                            Some(p.source),
+                            p.lexer.range(),
+                            format_args!(
+                                "Cannot use \"{}\" as an identifier here",
+                                bstr::BStr::new(p.lexer.identifier)
+                            ),
+                        );
+                    }
+                    stmt.default_name = Some(LocRef {
+                        loc: p.lexer.loc(),
+                        ref_: p.store_name_in_ref(p.lexer.identifier),
+                    });
+                    p.lexer.next()?;
+                    p.lexer.expect_contextual_keyword(b"from")?;
+                    let path = p.parse_path()?;
+                    p.lexer.expect_or_insert_semicolon()?;
+                    return Ok(p.process_import_statement(
+                        stmt,
+                        path,
+                        ImportPhase::Source,
+                        loc,
+                        false,
+                    ));
                 }
 
                 if Self::IS_TYPESCRIPT_ENABLED {
@@ -1672,7 +1737,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let path = p.parse_path()?;
         p.lexer.expect_or_insert_semicolon()?;
 
-        Ok(p.process_import_statement(stmt, path, loc, was_originally_bare_import))
+        Ok(p.process_import_statement(
+            stmt,
+            path,
+            ImportPhase::Evaluation,
+            loc,
+            was_originally_bare_import,
+        ))
     }
 
     /// Out-of-line tail for the (uncommon) `label: stmt` form reached from
@@ -1687,12 +1758,21 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         label_loc: bun_ast::Loc,
         label_ref: Ref,
     ) -> Result<Stmt> {
+        p.lexer.next()?;
+
+        if opts.lexical_decl == LexicalDecl::AllowAll
+            && p.lexer.token == T::TFunction
+            && !p.is_strict_mode()
+            && p.esm_import_keyword.len == 0
+            && p.esm_export_keyword.len == 0
+            && !p.next_token_matches(|p| p.lexer.token == T::TAsterisk)
+        {
+            return p.parse_stmt(opts);
+        }
+
         p.push_scope_for_parse_pass(js_ast::scope::Kind::Label, loc);
         // Pop after parsing the labeled body; done explicitly so we can keep
         // `p` exclusively borrowed.
-
-        // Parse a labeled statement
-        p.lexer.next()?;
 
         let _name = LocRef {
             loc: label_loc,

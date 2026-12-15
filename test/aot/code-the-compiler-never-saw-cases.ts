@@ -339,6 +339,7 @@ const findsNoEvent = new Set([
   "eval argument",
   "function arguments",
   "function caller",
+  "function constructor of unknown value",
   "function constructor under a computed member",
   "immediate with a string",
   "inspect argument",

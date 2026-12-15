@@ -428,10 +428,11 @@ describe.concurrent("a loop does not read another thread's list that each turn g
   );
 });
 
-async function count(statistic: string, text: string) {
+async function count(statistic: string, text: string, ...flags: string[]) {
   const source = join(String(dir), `${Bun.hash(text)}.js`);
   await Bun.write(source, text);
-  const built = await run({}, bunExe(), "compile", source, "--explain=statistics", "--outfile", source + ".exe");
+  const options = [...flags, "--explain=statistics", "--outfile", source + ".exe"];
+  const built = await run({}, bunExe(), "compile", source, ...options);
   await discard(source + ".exe");
   expect(built).toMatchObject({ exitCode: 0 });
   return Number((built.stdout + built.stderr).match(new RegExp(`^${statistic} (\\d+)`, "m"))![1]);
@@ -473,6 +474,33 @@ describe.concurrent("the way into a loop does not read what the main thread keep
       ['"k"', "null"].map(key => count("SiteCachedReadsHoisted", program(key))),
     );
     expect({ readByBoth, readByMain }).toEqual({ readByBoth: 2, readByMain: 0 });
+  }, 120_000);
+
+  test("a list that a full set hides", async () => {
+    // same() delays the lists until the set is full. A store or a method call would publish the queue.
+    const program = (by: string) => `
+      ${readsAndSkips("rows(i)")}
+      const few = turns & 255, preset = globalThis.preset, same = rows => rows, wrap = rows => i => rows[0][i];
+      function total(by, get, n) {
+        let sum = 0;
+        for (let i = 0; i < n; i++) sum += by[i].cost(get, i);
+        return sum;
+      }
+      const withOwn = wrap(preset ?? same(own)), queue = [[0, 1, 2, turns]], withQueue = wrap(preset ?? same(queue));
+      const thread = new Thread(() => {
+        globalThis.missing?.();
+        let sum = 0;
+        for (let i = 0; i < 1000; i++) sum = total(${by}, withQueue, few);
+        return sum;
+      });
+      delete queue[1];
+      console.log(thread.join(), total(reads, withOwn, few), total(reads, withOwn, few));`;
+    // Storage that is loaded in front of a loop is kept across its polls. The main thread's loops are too short to poll.
+    const [readByBoth, readByMain] = await Promise.all(
+      ["reads", "skips"].map(by => count("InnerPointersAcrossSafepoints", program(by), "--aot-testing=FollowCoarsely")),
+    );
+    expect(readByBoth).toBeGreaterThan(0);
+    expect(readByMain).toBe(0);
   }, 120_000);
 });
 

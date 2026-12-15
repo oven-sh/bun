@@ -365,6 +365,9 @@ struct us_socket_t *us_socket_adopt_tls(us_socket_r s, us_socket_group_r group,
     unsigned char kind, struct ssl_ctx_st *ssl_ctx, const char *sni,
     int is_client, int request_cert, int reject_unauthorized,
     int old_ext_size, int ext_size) __attribute__((nonnull(1, 2, 4)));
+/* The reverse, for an accepted socket that has not read yet. It keeps its group.
+ * Returns 0, with nothing changed, if it is closed or shut down. */
+int us_socket_remove_tls(us_socket_r s, unsigned char kind) nonnull_fn_decl;
 /* Feed bytes that were already read off the wire (e.g. a ClientHello consumed
  * by the plain-TCP layer before the socket was adopted into TLS) through the
  * same decrypt path as bytes arriving from the kernel. */

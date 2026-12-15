@@ -2498,6 +2498,7 @@ declare namespace $Node {
     setRawReads(enabled: boolean): void;
     isRequestTimedOut(headersTimeout: number, requestTimeout: number): boolean;
     stopParsing(): void;
+    refuseRequests(): void;
     detachParser(restOfReadTaken: boolean): void;
     detachParserAfterRead(): void;
     /** Whether the connection ended in the middle of a message. */

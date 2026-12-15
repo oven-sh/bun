@@ -3436,6 +3436,13 @@ struct us_socket_t *us_socket_adopt_tls(struct us_socket_t *s,
   return new_s;
 }
 
+int us_socket_remove_tls(struct us_socket_t *s, unsigned char kind) {
+  if (ssl_gone(s) || us_socket_is_shut_down(s) || s->ssl_in_use || s->ssl_handshake_state != HANDSHAKE_PENDING) return 0;
+  us_internal_ssl_detach(s);
+  s->kind = kind;
+  return 1;
+}
+
 void us_socket_start_tls_handshake(struct us_socket_t *s) {
   if (!s->ssl || us_socket_is_closed(s)) return;
   ssl_set_loop_data(s);

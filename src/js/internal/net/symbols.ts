@@ -31,6 +31,10 @@ export default {
   kSNIContexts: Symbol("kSNIContexts"),
   // http.Server.prototype method: the tls.Server that holds its TLS options, if any.
   kInnerTLSServer: Symbol("kInnerTLSServer"),
+  // The server's own 'connection' listener.
+  kOwnListener: Symbol("kOwnListener"),
+  // A function on a 'connection' socket that did not reach that listener at once. The listener calls it.
+  kResumeHandshake: Symbol("kResumeHandshake"),
   kVerifyError: Symbol("kVerifyError"),
   // net.Socket.prototype method behind the client-side `new tls.TLSSocket(socket)`.
   kUpgradeClientTLS: Symbol("kUpgradeClientTLS"),

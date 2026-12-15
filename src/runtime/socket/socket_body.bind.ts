@@ -147,6 +147,12 @@ export const upgradeTLSDeferred = b.fn({
     options: upgradeOptions,
   },
 });
+/** Moves an accepted connection that has not read yet to a `TCPSocket` with the same handlers. Undefined if it is closed, shut down or a Windows named pipe. */
+export const removeTLS = b.fn({
+  args: { socket: BunSocket },
+  returns: b.any.returning(table.union(table.instance("TCPSocket"), table.undefined).spec),
+  capability: "js",
+});
 /**
  * Returns the `TLSSocket` and the listeners for the duplex's `data`, `end` and `close`.
  * The options are those of `upgradeTLSDeferred`. UpgradedDuplex.rs keeps the duplex, calls its `pause`, `resume`, `write` and `end`

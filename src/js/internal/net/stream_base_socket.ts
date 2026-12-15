@@ -219,9 +219,7 @@ const methods = {
 
   // Over a handle of Bun's.
   connect(this: any, ...args: unknown[]) {
-    for (const name of [...Reflect.ownKeys(methods), "bytesRead", "_bytesDispatched"]) {
-      if (this[name] === methods[name] || !(name in methods)) delete this[name];
-    }
+    leaveStreamBase(this);
     const handle = this._handle;
     if (handle) {
       detach(this, handle);
@@ -267,4 +265,10 @@ function adoptStreamBase(socket: any, handle: any, options: any) {
   }
 }
 
-export default { adoptStreamBase };
+function leaveStreamBase(socket: any) {
+  for (const name of [...Reflect.ownKeys(methods), "bytesRead", "_bytesDispatched"]) {
+    if (socket[name] === methods[name] || !(name in methods)) delete socket[name];
+  }
+}
+
+export default { adoptStreamBase, leaveStreamBase };

@@ -238,6 +238,23 @@ impl<'a> UnownedSocket<'a> {
         Some((Self(s.socket.socket.get()?), s.owner.take()?))
     }
 
+    /// See `us_socket_remove_tls`. Returns the ref that the TLS socket held on `owner`.
+    pub fn remove_tls_for<O: SocketOwner<true>, T: SocketOwner<false>>(
+        owner: &'a O,
+        new_owner: RefPtr<T>,
+    ) -> Option<RefPtr<O>> {
+        const { assert!(can_be_adopted(O::KIND)) };
+        let secure = SocketWithOwner::of(owner)?;
+        let s = secure.socket.socket.get()?;
+        // SAFETY: the socket stays in place and nothing is dispatched; `set_owner` follows.
+        if unsafe { c::us_socket_remove_tls(s, T::KIND as u8) } == 0 {
+            return None;
+        }
+        let previous = secure.owner.take()?;
+        Self(s).set_owner(new_owner);
+        Some(previous)
+    }
+
     pub fn socket(&self) -> &'a us_socket_t {
         self.0
     }

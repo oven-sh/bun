@@ -915,6 +915,195 @@ it("writing to the socket from inside SNICallback or ALPNCallback delivers the d
   }
 });
 
+describe("a write to the socket of 'connection' that the kernel does not take whole", () => {
+  const page = crypto.randomBytes(32 << 20);
+  const ignore = () => {};
+  async function accept(server: Server, onConnection: (socket: net.Socket) => unknown = ignore) {
+    server.on("connection", socket => onConnection(socket.on("error", ignore)));
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const client = net.connect((server.address() as AddressInfo).port, "127.0.0.1").on("error", ignore);
+    const [socket] = await once(server, "connection");
+    return {
+      client,
+      socket: socket as net.Socket,
+      [Symbol.dispose]: () => void (client.destroy(), socket.destroy(), server.close()),
+    };
+  }
+  /** Reads `length` bytes of plaintext, and leaves what follows them. */
+  function skip(client: net.Socket, length: number) {
+    const { promise, resolve, reject } = Promise.withResolvers<void>();
+    const onClose = () => reject(new Error(`closed with ${length} bytes to go`));
+    client.once("close", onClose).on("data", function onData(chunk) {
+      if ((length -= chunk.length) > 0) return;
+      client.off("data", onData).off("close", onClose).pause();
+      resolve();
+    });
+    return promise;
+  }
+
+  it.each<[string, () => Server]>([
+    ["tls", () => createServer(COMMON_CERT)],
+    ["https", () => https.createServer(COMMON_CERT)],
+    ["http2", () => http2.createSecureServer(COMMON_CERT)],
+    ["tls without its own listener", () => createServer(COMMON_CERT).removeAllListeners("connection")],
+    ["https without its own listener", () => https.createServer(COMMON_CERT).removeAllListeners("connection")],
+  ])("arrives in full and in order: %s", async (_, create) => {
+    using peer = await accept(create(), socket => (socket.write(page), socket.end("tail")));
+    const received = Buffer.concat(await peer.client.toArray());
+    expect([received.length, received.indexOf(page), String(received.subarray(-4))]).toEqual([
+      page.length + 4,
+      0,
+      "tail",
+    ]);
+  });
+
+  it.each<[string, () => Server]>([
+    ["tls", () => createServer(COMMON_CERT)],
+    ["https", () => https.createServer(COMMON_CERT)],
+    ["http2", () => http2.createSecureServer(COMMON_CERT)],
+  ])("leaves a plain socket to a program that keeps it from the %s server", async (_, create) => {
+    using peer = await accept(create().removeAllListeners("connection"), socket => socket.write(page));
+    // One part is there while the write waits, and the other comes after it.
+    peer.client.write("ping");
+    await skip(peer.client, page.length);
+    peer.client.end("pong");
+    expect(Buffer.concat(await peer.socket.toArray()).toString()).toBe("pingpong");
+  });
+
+  // Winsock takes the page in one send.
+  it.skipIf(isWindows).each<[string, (peer: { client: net.Socket; socket: net.Socket }) => unknown, RegExp]>([
+    ["the server destroys the socket", peer => peer.socket.destroy(), /^ECANCELED$/],
+    ["the client resets the connection", peer => peer.client.resetAndDestroy(), /^(ECANCELED|EPIPE|ECONNRESET)$/],
+  ])("fails when %s", async (_, close, code) => {
+    const written = Promise.withResolvers<NodeJS.ErrnoException>();
+    using peer = await accept(createServer(COMMON_CERT), socket => socket.write(page, written.resolve as any));
+    if (peer.client.connecting) await once(peer.client, "connect");
+    close(peer);
+    expect((await written.promise)?.code).toMatch(code);
+  });
+
+  it.skipIf(isWindows)("fails once the handshake is over", async () => {
+    const server = createServer(COMMON_CERT, socket => socket.on("error", ignore));
+    using peer = await accept(server);
+    const secure = connect({ socket: peer.client, rejectUnauthorized: false }).on("error", ignore);
+    await Promise.all([once(server, "secureConnection"), once(secure, "secureConnect")]);
+    const error: any = await new Promise(resolve => peer.socket.write(page, resolve));
+    secure.destroy();
+    expect(error?.code).toBe("ENOBUFS");
+  });
+});
+
+describe.each<[string, (options: tls.TlsOptions) => Server]>([
+  ["tls", options => tls.createServer(options)],
+  ["https", options => https.createServer(options)],
+  ["http2", options => http2.createSecureServer(options)],
+])("%s: a client that is kept from the server's own 'connection' listener", (_, create) => {
+  const ignore = () => {};
+  function replaceListener(server: Server, listener: (socket: net.Socket, forward: () => void) => unknown) {
+    const [own] = server.listeners("connection");
+    server
+      .removeAllListeners("connection")
+      .on("connection", socket => listener(socket, () => own.call(server, socket)));
+  }
+  async function start(prepare: (server: Server) => unknown) {
+    const server = create(COMMON_CERT);
+    const { promise: outcome, resolve } = Promise.withResolvers();
+    server.on("secureConnection", socket => resolve((socket.on("error", ignore), "secureConnection")));
+    server.on("tlsClientError", (error: NodeJS.ErrnoException) => resolve(error.code));
+    prepare(server);
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const { port } = server.address() as AddressInfo;
+    const client = connect({ port, host: "127.0.0.1", rejectUnauthorized: false }).on("error", ignore);
+    client.on("close", () => resolve("closed"));
+    return { outcome, [Symbol.dispose]: () => void (client.destroy(), server.close()) };
+  }
+
+  it("gets its handshake once it is forwarded", async () => {
+    using t = await start(server => replaceListener(server, (_, forward) => setImmediate(forward)));
+    expect(await t.outcome).toBe("secureConnection");
+  });
+
+  describe.each(["readable", "data"])("by a listener that waits for '%s'", event => {
+    function sniff(decide: (socket: net.Socket, bytes: Buffer, forward: () => void) => unknown) {
+      return (server: Server) =>
+        replaceListener(server, (socket, forward) =>
+          socket.on("error", ignore).once(event, bytes => decide(socket.pause(), bytes ?? socket.read(), forward)),
+        );
+    }
+
+    it("shows its ClientHello, and gets its handshake once that is put back", async () => {
+      let recordType: number | undefined;
+      using t = await start(
+        sniff((socket, bytes, forward) => ((recordType = bytes[0]), socket.unshift(bytes), forward())),
+      );
+      expect([await t.outcome, recordType]).toEqual(["secureConnection", 22]);
+    });
+  });
+
+  it("shows bytes that come in pieces once each", async () => {
+    const server = create(COMMON_CERT);
+    replaceListener(server, ignore);
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const client = net.connect((server.address() as AddressInfo).port, "127.0.0.1").on("error", ignore);
+    const [socket] = await once(server, "connection");
+    try {
+      for (const piece of ["first", "second"]) {
+        client.write(piece);
+        expect(String(await once(socket, "data"))).toBe(piece);
+      }
+    } finally {
+      socket.destroy();
+      client.destroy();
+      server.close();
+    }
+  });
+
+  it("gets its handshake if the listener waits for the first bytes", async () => {
+    using t = await start(server => replaceListener(server, (socket, forward) => socket.once("readable", forward)));
+    expect(await t.outcome).toBe("secureConnection");
+  });
+
+  describe.each<[string, (fn: () => void) => unknown]>([
+    ["at once", fn => fn()],
+    ["later", setImmediate],
+  ])("and handed over %s", (_, when) => {
+    it.each(["https", "http"] as const)("uploads to another %s server, without a handshakeTimeout", async protocol => {
+      const { createServer, request } = { http, https }[protocol] as typeof https;
+      const other = createServer(protocol === "https" ? COMMON_CERT : {}, async (req, res) =>
+        res.end(String(Buffer.concat(await req.toArray()).length)),
+      );
+      const server = create({ ...COMMON_CERT, handshakeTimeout: 1 });
+      replaceListener(server, socket => when(() => other.emit("connection", socket)));
+      await once(server.listen(0, "127.0.0.1"), "listening");
+      const { port } = server.address() as AddressInfo;
+      const req = request({ port, host: "127.0.0.1", method: "POST", agent: false, rejectUnauthorized: false });
+      try {
+        const [res] = await once(req.end(Buffer.alloc(200_000)), "response");
+        expect(String(await res.toArray())).toBe("200000");
+      } finally {
+        req.destroy();
+        server.close();
+      }
+    });
+  });
+});
+
+it("https.Server accepts a client that has sent nothing ahead of a later one", async () => {
+  await using server = https.createServer(COMMON_CERT);
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  const { port } = server.address() as AddressInfo;
+  const first = once(server, "connection");
+  const silent = net.connect(port, "127.0.0.1").on("error", () => {});
+  await once(silent, "connect");
+  const later = connect({ port, host: "127.0.0.1", rejectUnauthorized: false }).on("error", () => {});
+  try {
+    expect((await first)[0].remotePort).toBe(silent.localPort);
+  } finally {
+    silent.destroy();
+    later.destroy();
+  }
+});
+
 it("leaves socket.authorized false unless a client certificate was requested and verified", async () => {
   // A server that never requested a client certificate must not report the
   // connection as authorized (matches Node.js fail-closed semantics).
@@ -8263,4 +8452,41 @@ describe("pskCallback", () => {
       server.close();
     }
   });
+});
+
+it.concurrent.each([
+  ["tls", "a replaced listener", tls],
+  ["https", "a replaced listener", https],
+  ["tls", "an own emit()", tls],
+  ["https", "an own emit()", https],
+])("%s: %s gets the net.Socket of 'connection'", async (_, how, module) => {
+  const server = module.createServer(cert1);
+  const seen = Promise.withResolvers<net.Socket>();
+  if (how === "an own emit()") {
+    const { emit } = server;
+    server.emit = function (event, ...args) {
+      if (event === "connection") seen.resolve(args[0]);
+      return emit.call(this, event, ...args);
+    };
+  } else {
+    const [own] = server.listeners("connection");
+    server.removeAllListeners("connection").on("connection", function (this: Server, socket) {
+      seen.resolve(socket);
+      own.call(this, socket);
+    });
+  }
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  const client = connect({
+    port: (server.address() as AddressInfo).port,
+    host: "127.0.0.1",
+    rejectUnauthorized: false,
+  });
+  try {
+    const [socket] = await Promise.all([seen.promise, once(client, "secureConnect"), once(server, "secureConnection")]);
+    expect(socket).toBeInstanceOf(net.Socket);
+    expect(socket).not.toBeInstanceOf(TLSSocket);
+  } finally {
+    client.destroy();
+    server.close();
+  }
 });

@@ -36,6 +36,8 @@ const {
 const { Server: NetServer, Socket: NetSocket } = net;
 const {
   kAcceptedTLS,
+  kOwnListener,
+  kResumeHandshake,
   kArmHandshakeTimeout,
   kPreHandshakeWrite,
   kEnableTrace,
@@ -1215,11 +1217,12 @@ function Server(options, secureConnectionListener): void {
   validateNumber(handshakeTimeout, "options.handshakeTimeout");
   this._handshakeTimeout = handshakeTimeout;
 
-  this.on("connection", socket => {
+  this[kOwnListener] = socket => {
     if (!socket) return;
     // Skip only the accept path's own emit. A TLSSocket emitted again gets a TLS session inside it, like in Node.
     if (socket[kAcceptedTLS] === this) {
       socket[kAcceptedTLS] = null;
+      socket[kResumeHandshake]?.();
       return;
     }
     const wrapped = new TLSSocket(socket, {
@@ -1238,7 +1241,8 @@ function Server(options, secureConnectionListener): void {
     wrapped._requestCert = this._requestCert;
     wrapped._rejectUnauthorized = this._rejectUnauthorized;
     this[kArmHandshakeTimeout](wrapped);
-  });
+  };
+  this.on("connection", this[kOwnListener]);
 
   // Node registers the createServer callback as a plain "secureConnection"
   // listener, so a manual emit("secureConnection", socket) reaches it.

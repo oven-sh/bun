@@ -90,6 +90,8 @@ public:
     void detachParserAfterRead();
     void detachParserIfDue();
 
+    /* socket.end() or destroy() waits behind unsent bytes: the request in flight gets its body, and no other is dispatched. */
+    void refuseRequests();
     /* socket.end(): true when uWS will shut down later, after the buffered response. */
     bool shutdownAfterResponseDrains();
     /* socket.end() with nothing left to send: the FIN goes out now and the reads stay armed, so that the peer's FIN closes the socket. */

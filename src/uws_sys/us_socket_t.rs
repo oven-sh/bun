@@ -672,6 +672,7 @@ pub(crate) mod c {
             old_ext_size: i32,
             ext_size: i32,
         ) -> *mut us_socket_t;
+        pub(crate) fn us_socket_remove_tls(s: &us_socket_t, kind: u8) -> c_int;
         /// Feed already-read bytes through the TLS decrypt path.
         pub(super) fn us_socket_tls_feed(
             s: &us_socket_t,

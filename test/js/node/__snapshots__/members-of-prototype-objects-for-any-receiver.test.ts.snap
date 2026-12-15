@@ -2552,6 +2552,11 @@ node:http.Server.prototype [kInnerTLSServer]("a", 1)
   undefined <- every object, a number, a string
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
+node:http.Server.prototype [kOwnListener]()
+  throws TypeError: undefined is not an object <- every receiver
+node:http.Server.prototype [kOwnListener]("a", 1)
+  throws TypeError: Attempted to assign to readonly property. <- every object, a number, a string, undefined
+  throws TypeError: null is not an object <- null
 node:http.Server.prototype [nodejs.rejection]()
   throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
   throws Error ERR_UNHANDLED_ERROR: Unhandled error. (undefined) <- an heir of the prototype object, a proxy of such an heir, the prototype object
@@ -3724,6 +3729,11 @@ node:https.Server.prototype [kInnerTLSServer]()
 node:https.Server.prototype [kInnerTLSServer]("a", 1)
   undefined <- every object, a number, a string
   throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:https.Server.prototype [kOwnListener]()
+  throws TypeError: undefined is not an object <- every receiver
+node:https.Server.prototype [kOwnListener]("a", 1)
+  throws TypeError: Attempted to assign to readonly property. <- every object, a number, a string, undefined
   throws TypeError: null is not an object <- null
 node:https.Server.prototype [nodejs.rejection]()
   throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string

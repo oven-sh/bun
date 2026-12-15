@@ -756,7 +756,7 @@ describe("https.createServer forwards every TLS server option", () => {
   });
 });
 
-// Node needs the listener, so it answers only where it gets called. Here the server has always answered.
+// Node needs the listener, so it answers only where it gets called. Here it also answers in the cases below.
 describe.concurrent.each([
   ["http", "connection"],
   ["https", "connection"],
@@ -810,6 +810,7 @@ describe.concurrent.each([
 });
 
 test.concurrent.each(["http", "https"])("an %s server answers after a prepended listener threw", async protocol => {
+  const event = protocol === "https" ? "secureConnection" : "connection";
   await using proc = Bun.spawn({
     cmd: [
       bunExe(),
@@ -817,7 +818,7 @@ test.concurrent.each(["http", "https"])("an %s server answers after a prepended 
       `const module = require("node:${protocol}");
       process.on("uncaughtException", err => console.log(err.message));
       const server = module.createServer(${protocol === "https" ? JSON.stringify(validCert) : "{}"}, (req, res) => res.end("ok"));
-      for (const event of ["connection", "secureConnection"]) server.prependListener(event, () => { throw new Error(event); });
+      server.prependListener("${event}", () => { throw new Error("${event}"); });
       server.listen(0, "127.0.0.1", () => {
         module.get({ port: server.address().port, host: "127.0.0.1", rejectUnauthorized: false, agent: false }, res => {
           res.on("data", chunk => console.log(String(chunk))).on("end", () => server.close());
@@ -830,7 +831,38 @@ test.concurrent.each(["http", "https"])("an %s server answers after a prepended 
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect({ stdout, stderr, exitCode }).toEqual({
-    stdout: protocol === "https" ? "connection\nsecureConnection\nok\n" : "connection\nok\n",
+    stdout: `${event}\nok\n`,
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
+test.concurrent("an https server starts no handshake after a prepended 'connection' listener threw", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `const https = require("node:https");
+      process.on("uncaughtException", err => console.log(err.message));
+      const server = https.createServer(${JSON.stringify(validCert)}, (req, res) => res.end("ok"));
+      server.prependListener("connection", socket => {
+        socket.once("data", bytes => (console.log("record type", bytes[0]), socket.destroy()));
+        throw new Error("connection");
+      });
+      server.on("tlsClientError", err => console.log(err.code));
+      server.listen(0, "127.0.0.1", () => {
+        https.get({ port: server.address().port, host: "127.0.0.1", rejectUnauthorized: false, agent: false }, res => {
+          res.on("data", chunk => console.log(String(chunk)));
+        }).on("error", () => {}).on("close", () => server.close());
+      });`,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({
+    stdout: "connection\nrecord type 22\n",
     stderr: "",
     exitCode: 0,
   });

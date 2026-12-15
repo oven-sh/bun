@@ -26,6 +26,7 @@ use bun_parsers::json_parser;
 // all install-tier value types are the canonical `bun_install_types` shapes.
 
 use ::bun_install_types::resolver_hooks::Behavior as DependencyBehavior;
+use ::bun_install_types::resolver_hooks::OptionalPackageID;
 pub use ::bun_install_types::resolver_hooks::PackageID;
 pub use ::bun_install_types::resolver_hooks::{
     Dependency, DependencyGroup, DependencyVersion, DependencyVersionTag,
@@ -98,7 +99,7 @@ pub struct PackageJSON {
     // Values borrow the source buffer (lifetime-erased; owned by `source_contents`).
     pub config: Option<Box<StringArrayHashMap<&'static [u8]>>>,
 
-    pub(crate) package_manager_package_id: Option<PackageID>,
+    pub(crate) package_manager_package_id: OptionalPackageID,
     pub dependencies: DependencyMap,
     /// Used instead of `dependencies` for a package in node_modules, so that auto-install only
     /// parses the row it looks up. Each range is where a group's rows are in `json_tape`.
@@ -439,7 +440,7 @@ impl PackageJSON {
             main_fields: MainFieldMap::default(),
             scripts: None,
             config: None,
-            package_manager_package_id: None,
+            package_manager_package_id: OptionalPackageID::NONE,
             dependencies: DependencyMap::default(),
             installed_dependency_rows: Default::default(),
             side_effects: SideEffects::Unspecified,
@@ -702,7 +703,7 @@ impl PackageJSON {
         {
             'update_dependencies: {
                 if let Some(pkg) = package_id {
-                    package_json.package_manager_package_id = Some(pkg);
+                    package_json.package_manager_package_id = pkg.into();
                     break 'update_dependencies;
                 }
 
@@ -730,7 +731,7 @@ impl PackageJSON {
                                         &dependency_version,
                                         &package_json.version,
                                     ) {
-                                        package_json.package_manager_package_id = Some(resolved);
+                                        package_json.package_manager_package_id = resolved.into();
                                         if resolved > PackageID::ROOT {
                                             break 'update_dependencies;
                                         }

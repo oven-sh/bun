@@ -1,7 +1,7 @@
 import { file, spawn } from "bun";
 import { afterAll, beforeAll, describe, expect, it, setDefaultTimeout } from "bun:test";
-import { mkdir, realpath, rm, stat, writeFile } from "fs/promises";
-import { bunExe, bunEnv as env, readdirSorted, tempDir } from "harness";
+import { mkdir, realpath, rm, writeFile } from "fs/promises";
+import { bunExe, bunEnv as env, githubTarball, readdirSorted, tempDir } from "harness";
 import { createHash, randomBytes } from "node:crypto";
 import { gzipSync } from "node:zlib";
 import { dirname, join } from "path";
@@ -540,11 +540,12 @@ describe.concurrent.each(
     (["hoisted", "isolated"] as const).map(linker => [kind, linker] as const),
   ),
 )("%s tarball cache entries (%s)", (kind, linker) => {
-  async function tarball(exported: string, manifest: object = {}, name = "pkg") {
+  async function tarball(exported: string, manifest: object = {}, name = "pkg", files: Record<string, string> = {}) {
     const tgz = await new Bun.Archive(
       {
         "package/package.json": JSON.stringify({ name, version: "1.0.0", ...manifest }),
         "package/index.js": `module.exports = ${JSON.stringify(exported)};\n`,
+        ...Object.fromEntries(Object.entries(files).map(([path, text]) => [`package/${path}`, text])),
       },
       { compress: "gzip" },
     ).bytes();
@@ -643,12 +644,25 @@ describe.concurrent.each(
     tag: tgz.integrity,
     locked: tgz.integrity,
   });
+  /** A bun.lock from before bun recorded the integrity of a tarball. */
+  const unpinnedLockfile = (box: { spec: string; resolution: string }) =>
+    JSON.stringify({
+      lockfileVersion: 1,
+      configVersion: 1,
+      workspaces: { "": { name: "app", dependencies: { pkg: box.spec } } },
+      packages: { pkg: [`pkg@${box.resolution}`, {}] },
+    });
+  /** What an install leaves that cannot record the integrity: an empty tag. */
+  const unpinnedStateOf = (exported: string) => ({
+    installed: `module.exports = ${JSON.stringify(exported)};\n`,
+    tag: "",
+    locked: {},
+  });
   /** Puts a directory in the place of the installed `.bun-tag`: it opens like a file, and a read of it fails. */
   async function makeTagUnreadable(root: string, project: string) {
     const tag = join(root, project, "node_modules", "pkg", ".bun-tag");
     await rm(tag);
     await mkdir(tag);
-    return tag;
   }
 
   it("keeps the tarballs of two projects that depend on the same path or URL separate", async () => {
@@ -805,28 +819,109 @@ describe.concurrent.each(
     },
   );
 
-  it("replaces a copy whose .bun-tag cannot be read when the lockfile does not record its integrity", async () => {
-    const v1 = await tarball("v1");
-    using box = sandbox("tarball-unpinned-unreadable-tag", { app: {} });
-    await writeFile(
-      join(box.root, "app", "bun.lock"),
-      JSON.stringify({
-        lockfileVersion: 1,
-        configVersion: 1,
-        workspaces: { "": { name: "app", dependencies: { pkg: box.spec } } },
-        packages: { pkg: [`pkg@${box.resolution}`, {}] },
-      }),
-    );
-    // An install that cannot record the integrity writes an empty tag. A tag that cannot be read is not an empty one.
-    const unpinned = { installed: 'module.exports = "v1";\n', tag: "", locked: {} };
-    await box.put("app", v1);
-    await box.ok("app", "install", "--frozen-lockfile");
-    expect(await box.state("app")).toEqual(unpinned);
-    const tag = await makeTagUnreadable(box.root, "app");
+  // An empty tag is what an install writes that cannot record the integrity. A tag that cannot be read is not empty.
+  describe("when the lockfile does not record the integrity and .bun-tag cannot be read", () => {
+    async function unreadable(box: ReturnType<typeof sandbox>) {
+      const v1 = await tarball("v1");
+      await writeFile(join(box.root, "app", "bun.lock"), unpinnedLockfile(box));
+      await box.put("app", v1);
+      await box.ok("app", "install", "--frozen-lockfile");
+      expect(await box.state("app")).toEqual(unpinnedStateOf("v1"));
+      await makeTagUnreadable(box.root, "app");
+      return { v1, requests: box.requests.length };
+    }
 
-    await box.ok("app", "install", "--frozen-lockfile");
-    expect((await stat(tag)).isFile()).toBe(true);
-    expect(await box.state("app")).toEqual(unpinned);
+    it("bun install --frozen-lockfile replaces the copy from the cache", async () => {
+      using box = sandbox("tarball-unpinned-unreadable-tag", { app: {} });
+      const { requests } = await unreadable(box);
+
+      const { stdout } = await box.ok("app", "install", "--frozen-lockfile");
+      expect(stdout).toContain(`+ pkg@${box.resolution}`);
+      expect(stdout).toContain("1 package installed");
+      expect(await box.state("app")).toEqual(unpinnedStateOf("v1"));
+      expect(box.requests.length).toBe(requests);
+      expect((await box.ok("app", "install", "--frozen-lockfile")).stdout).toContain("(no changes)");
+    });
+
+    it("bun install reads the tarball again and records its integrity", async () => {
+      using box = sandbox("tarball-unpinned-unreadable-tag-saved", { app: {} });
+      const { v1, requests } = await unreadable(box);
+
+      const { stdout } = await box.ok("app", "install");
+      expect(stdout).toContain(`+ pkg@${box.resolution}`);
+      expect(stdout).toContain("1 package installed");
+      expect(await box.state("app")).toEqual(stateOf("v1", v1));
+      expect(box.requests.length).toBe(requests + (kind === "URL" ? 1 : 0));
+    });
+  });
+
+  // An empty tag also marks a copy that `--no-verify` installed.
+  it.skipIf(kind === "file:")("bun install --no-verify replaces a copy whose .bun-tag cannot be read", async () => {
+    const real = await tarball("real");
+    using box = sandbox("no-verify-unreadable-tag", { app: {} });
+    await box.put("app", real);
+    await box.ok("app", "install");
+    expect(await box.state("app")).toEqual(stateOf("real", real));
+    await makeTagUnreadable(box.root, "app");
+    const requests = box.requests.length;
+
+    const { stdout } = await box.ok("app", "install", "--no-verify");
+    expect(stdout).toContain(`+ pkg@${box.resolution}`);
+    expect(stdout).toContain("1 package installed");
+    expect(await box.state("app")).toEqual(stateOf("real", real));
+    expect(box.requests.length).toBe(requests);
+    expect((await box.ok("app", "install", "--no-verify")).stdout).toContain("(no changes)");
+  });
+
+  // Like a git checkout: what the package has at `.bun-tag` is not installed, and the tag is written in its place.
+  describe.each([
+    ["directory", { ".bun-tag/nested.txt": "shipped\n" }],
+    // Longer than a tag, so what is left of it would show.
+    ["file", { ".bun-tag": Buffer.alloc(200, "x").toString() }],
+  ] as const)("when the package has a .bun-tag %s", (_, shipped) => {
+    it.each([
+      ["records", [] as string[]],
+      ["does not record", ["--frozen-lockfile"]],
+    ])("a tarball gets its tag when bun.lock %s its integrity", async (_, flags) => {
+      const v1 = await tarball("v1", {}, "pkg", shipped);
+      using box = sandbox("tarball-ships-tag", { app: {} });
+      if (flags.length) await writeFile(join(box.root, "app", "bun.lock"), unpinnedLockfile(box));
+      await box.put("app", v1);
+
+      await box.ok("app", "install", ...flags);
+      expect(await readdirSorted(join(box.root, "app", "node_modules", "pkg"))).toEqual([
+        ".bun-tag",
+        "index.js",
+        "package.json",
+      ]);
+      expect(await box.state("app")).toEqual(flags.length ? unpinnedStateOf("v1") : stateOf("v1", v1));
+      expect((await box.ok("app", "install", ...flags)).stdout).toContain("(no changes)");
+    });
+
+    // Both extractors take a GitHub tarball to the one place that writes its tag. `--verbose` names the one that
+    // ran. The streaming one only runs for a body of several socket reads, which are 512 KiB at most.
+    it.skipIf(kind === "file:").each([
+      ["buffered", { BUN_FEATURE_FLAG_DISABLE_STREAMING_INSTALL: "1" }, "[pkg] Extract "],
+      ["streamed", { BUN_INSTALL_STREAMING_MIN_SIZE: "1" }, "[pkg] Streamed "],
+    ] as const)("a GitHub tarball gets its tag (%s)", async (_, extractorEnv, extracted) => {
+      using box = sandbox("github-ships-tag", {
+        app: { "package.json": JSON.stringify({ name: "app", dependencies: { pkg: "github:owner/repo#aaaaaaa" } }) },
+      });
+      Object.assign(box.env, extractorEnv, { GITHUB_API_URL: box.server.url.origin });
+      const tgz = await githubTarball("owner-repo-aaaaaaa", {
+        "package.json": JSON.stringify({ name: "pkg", version: "1.0.0" }),
+        "filler.bin": randomBytes(600 * 1024),
+        ...shipped,
+      });
+      box.served.set("/repos/owner/repo/tarball/aaaaaaa", Buffer.from(tgz));
+
+      const { stderr } = await box.ok("app", "install", "--verbose");
+      expect(stderr).toContain(extracted);
+      const pkg = join(box.root, "app", "node_modules", "pkg");
+      expect(await readdirSorted(pkg)).toEqual([".bun-tag", "filler.bin", "package.json"]);
+      expect(await file(join(pkg, ".bun-tag")).text()).toBe("owner-repo-aaaaaaa");
+      expect((await box.ok("app", "install")).stdout).toContain("(no changes)");
+    });
   });
 
   // https://github.com/oven-sh/bun/issues/8260
@@ -1097,21 +1192,6 @@ describe.concurrent.each(
       expect(await box.state("app")).toEqual(stateOf("real", real));
       expect(await box.cacheEntries()).toEqual([real.cacheEntry]);
       expect(box.requests).toEqual(["/pkg.tgz"]);
-    });
-
-    // An empty `.bun-tag` marks an unverified copy. A tag that cannot be read is not an empty one.
-    it("replaces a copy whose .bun-tag cannot be read", async () => {
-      const real = await tarball("real");
-      using box = noVerifySandbox("no-verify-unreadable-tag", { app: {} });
-
-      await box.put("app", real);
-      await box.ok("app", "install");
-      expect(await box.state("app")).toEqual(stateOf("real", real));
-      const tag = await makeTagUnreadable(box.root, "app");
-
-      await box.ok("app", "install", "--no-verify");
-      expect((await stat(tag)).isFile()).toBe(true);
-      expect(await box.state("app")).toEqual(stateOf("real", real));
     });
 
     // The patched entry is made from the unpatched one, so both have to be looked up under the same base name.

@@ -57,9 +57,6 @@ describe("has threads", () => {
     `import "pool"; new (class extends Lock {})();`,
     `import "pool"; new globalThis.ThreadLocal();`,
     `const { Thread: T } = globalThis; T.current;`,
-    `const root = typeof window !== "undefined" ? window : globalThis; if (root.Thread) new root.Thread(() => {}).join();`,
-    `(root => new root.Thread(() => {}).join())(globalThis || self);`,
-    `(function (root) { new root.Thread(() => {}).join(); })(typeof self !== "undefined" ? self : this);`,
     `if (typeof Thread === "function") new Thread(() => {}).join();`,
     `Thread.current; Object.getOwnPropertyDescriptor(globalThis, "Thread"); Reflect.set(globalThis, "Thread", Map, {});`,
     `globalThis.Thread.current; Object.assign({}, { Thread: Map }); (root => { root.Thread = Map; })({});`,
@@ -86,6 +83,11 @@ describe("has threads", () => {
     { flags: ["--aot-testing=Threads"] },
     { envOfBuild: { BUN_DEBUG_TEST_AOT_THREADS: "1" } },
   ])("without a use, if built with %j", async options => expect(await hasThreads("", options)).toBe(true));
+
+  test.concurrent("with the flag, where the global object is a parameter", async () => {
+    const main = `(root => new root.Thread(() => {}).join())(globalThis);`;
+    expect(await hasThreads(main, { flags: ["--compile-exec-argv=--useJSThreads"] })).toBe(true);
+  });
 });
 
 describe("has no threads", () => {
@@ -98,12 +100,8 @@ describe("has no threads", () => {
     `const previous = globalThis.Thread; globalThis.noConflict = () => { globalThis.Thread = previous; };`,
     `if (typeof Thread !== "undefined") globalThis.Thread = Thread;`,
     `if (typeof Thread !== "undefined") { const T = Thread; globalThis.Thread = T; }`,
-    `(root => new (root.Thread || Map)())(globalThis);`,
-    `const library = process.argv[9] ? globalThis : { Thread: Object }; new library.Thread(() => {});`,
-    `const library = typeof self === "undefined" ? self : { Thread: Object }; new library.Thread(() => {});`,
-    `(root => { root = { Thread: Object }; new root.Thread(() => {}); })(globalThis);`,
-    `((root = globalThis) => new root.Thread(() => {}))({ Thread: Object });`,
-    `(root => root.Thread && [new root.Thread(), new root.Thread("title")])(globalThis);`,
+    `const root = typeof window !== "undefined" ? window : globalThis; if (root.Thread) new root.Thread(() => {}).start();`,
+    `(root => root.Thread && new root.Thread(process.argv[0]))(globalThis);`,
     `if (typeof Thread !== "undefined") Thread.sleep(1); globalThis.Thread?.find();`,
     `if (false) new Thread(() => {});`,
     `export {}; function unused() { new Thread(() => {}); }`,
@@ -176,9 +174,12 @@ describe("a program with a global of its own", () => {
     expect(await outputOf(files)).toBe("own");
   });
 
-  test.concurrent("keeps it if neither the store nor the use names the global object", async () => {
+  test.concurrent.each([
+    `module.exports = {}; (function () { this.NAME ??= Own; })();`,
+    `for (const [key, value] of Object.entries({ NAME: Own })) globalThis[key] ??= value;`,
+  ])("keeps it if the use does not name the global object: %s", async definition => {
     const files = {
-      ...filesOf(`module.exports = {}; (function () { this.NAME ??= Own; })();`),
+      ...filesOf(definition),
       "main.js": `import "./own.js"; (root => console.log(new root.Thread(() => {}).isOwn))(globalThis);`,
     };
     expect(await outputOf(files)).toBe("true");

@@ -22,24 +22,18 @@ const GLOBALS: [BuiltinId; 6] = [
     BuiltinId::Atomics,
 ];
 
-const MOST_STEPS_TO_GLOBAL_OBJECT: u32 = 6;
-
 /// What is done with the global `Thread`. The others turn nothing on: programs without threads have those names too.
 #[derive(Copy, Clone, Default, PartialEq, Eq, Debug)]
 pub struct ThreadGlobals {
     used: bool,
     /// A bit for each of `GLOBALS`. The lowest is for `Thread`.
     stored: u8,
-    /// `new root.Thread(f)`
-    used_indirectly: bool,
-    /// `x.Thread = ..`, where `x` can be the global object by a way that is not followed.
-    stored_in_some_object: bool,
 }
 
 impl ThreadGlobals {
     /// A program that stores a global of that name means its own.
     pub fn need_threads(self) -> bool {
-        (self.used || (self.used_indirectly && !self.stored_in_some_object)) && !self.is_stored()
+        self.used && !self.is_stored()
     }
 
     pub fn is_stored(self) -> bool {
@@ -61,8 +55,6 @@ impl ThreadGlobals {
     pub fn add(&mut self, other: ThreadGlobals) {
         self.used |= other.used;
         self.stored |= other.stored;
-        self.used_indirectly |= other.used_indirectly;
-        self.stored_in_some_object |= other.stored_in_some_object;
     }
 }
 
@@ -92,13 +84,7 @@ impl Resolver<'_, '_> {
                 Some(object) => (self.value_of(object).or_else(|| self.held_value_of(object)))
                     .is_some_and(|value| value.path.id == BuiltinId::GlobalThis),
             };
-            if !self.is_evaluated(expr) {
-                continue;
-            }
-            if !is_global {
-                if let (Some(object), BuiltinId::Thread) = (object, GLOBALS[position]) {
-                    self.look_at_member_named_thread(expr, object);
-                }
+            if !is_global || !self.is_evaluated(expr) {
                 continue;
             }
             self.output.mentions_that_observe_threads.push(Some(expr));
@@ -122,21 +108,6 @@ impl Resolver<'_, '_> {
         if let [Some(thread), ..] = atoms {
             self.output.thread_globals.stored |=
                 u8::from(self.may_define_global_indirectly(thread));
-        }
-    }
-
-    #[inline(never)]
-    #[optimize(size)]
-    fn look_at_member_named_thread(&mut self, member: ExprId, object: ExprId) {
-        self.output.thread_globals.stored_in_some_object |= self.may_be_created_by_store(member);
-        if self.may_be_constructed_with_function(member)
-            && self.is_always_global_object(object, MOST_STEPS_TO_GLOBAL_OBJECT)
-        {
-            self.output.thread_globals.used_indirectly = true;
-            self.output
-                .uses_of_thread_classes
-                .push((NodeData::Expr(member), BuiltinId::Thread));
-            self.output.mentions_that_observe_threads.push(Some(member));
         }
     }
 
@@ -192,20 +163,6 @@ impl Resolver<'_, '_> {
             ExprKind::New(call) if hir[call].callee == class => Some(call),
             _ => None,
         }
-    }
-
-    fn may_be_constructed_with_function(&self, class: ExprId) -> bool {
-        let hir = self.input.hir;
-        let first = (self.find_construction_of(class)).and_then(|it| hir.ids(hir[it].args).next());
-        first.is_some_and(|it| {
-            !matches!(
-                hir[it].kind,
-                ExprKind::String(_)
-                    | ExprKind::Number(_)
-                    | ExprKind::Array(_)
-                    | ExprKind::Object(_)
-            )
-        })
     }
 
     fn may_be_created_by_store(&self, target: ExprId) -> bool {

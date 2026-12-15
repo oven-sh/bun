@@ -602,7 +602,7 @@ describe("bytecode cache portability", () => {
         },
         "vm.SourceTextModule module.js": {
           "bytes": 8360,
-          "sha256": "7359428100857ecddd698c4f2244ccd569cf0f7bf89316b3e499a1a464c4106b",
+          "sha256": "6466d19447c11993b4409b9ef9061dda251ef1ac9325dd9d1a6d4065370749b5",
         },
       }
     `);

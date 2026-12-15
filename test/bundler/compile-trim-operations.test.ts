@@ -103,7 +103,7 @@ describe.skipIf(!canTrim || !!unsupported).each([[[] as string[]], [["--trim"]]]
       using dir = tempDirForAotBuilds("compile-trim-operations", files);
       const executable = await build(String(dir), "uses-many");
       const removed = namesOfRemovedFamilies(executable);
-      expect(removed).toContain("SelfCheckOperations");
+      expect(removed).toContain("DirectEvalOperations");
       expect(removed).not.toContain("MapAndSetOperations");
       expect(await spawned([executable], String(dir), bunEnv)).toMatchObject({ stdout: outputOfUsesMany, exitCode: 0 });
     }, 600_000);

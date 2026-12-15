@@ -119,9 +119,6 @@ feature ShadowRealm "ShadowRealm"
 
 feature ElementsToLocaleString "toLocaleString on arrays and typed arrays"
 
-feature SelfCheckOperations "what compiled code calls for the checks that compiled code makes of itself under the flags that ask for them"
-  entered-from compiled-code
-
 feature ProxyOperations "what compiled code calls for proxies"
   entered-from compiled-code
 

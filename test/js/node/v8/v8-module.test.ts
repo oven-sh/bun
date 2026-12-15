@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, bunRun, tempDir } from "harness";
 import { readdirSync } from "node:fs";
 import { GCProfiler, isStringOneByteRepresentation, promiseHooks } from "node:v8";
+import { createContext, runInContext } from "node:vm";
 
 describe("v8.isStringOneByteRepresentation", () => {
   test("rejects non-string arguments", () => {
@@ -230,6 +231,35 @@ test("v8.promiseHooks sees the promises of code that was optimized before", asyn
   const promises = [resolved(1), awaits(1), constructs(1)];
   stop();
   expect(promises.map(promise => seen.has(promise))).toEqual([true, true, true]);
+});
+
+describe.each(["the host", "a vm context"])("a v8.promiseHooks listener made in %s", place => {
+  test.each([0, 1])("sees the promises of the host and of vm contexts beside %d other listeners", others => {
+    const context = createContext({});
+    const source = "seen => (promise, parent) => void seen.set(promise, parent)";
+    const seen = new Map();
+    const listener = (place === "the host" ? (0, eval)(source) : runInContext(source, context))(seen);
+    const stops = [listener, ...Array(others).fill(() => {})].map(hook => promiseHooks.onInit(hook));
+    try {
+      const pair = "(parent => [parent, parent.then()])(Promise.resolve())";
+      const pairs = [(0, eval)(pair), runInContext(pair, context), runInContext(pair, createContext({}))];
+      expect(pairs.map(([parent, child]) => seen.get(child) === parent)).toEqual([true, true, true]);
+    } finally {
+      for (const stop of stops) stop();
+    }
+  });
+});
+
+test("v8.promiseHooks does not see the promises of a ShadowRealm", () => {
+  const realm = new ShadowRealm();
+  const seen: unknown[] = [];
+  const stop = promiseHooks.onInit(promise => void seen.push(promise));
+  try {
+    realm.evaluate("void Promise.resolve().then()");
+  } finally {
+    stop();
+  }
+  expect(seen).toEqual([]);
 });
 
 test.each(["exact", "extra parameter", "bound", "two"])(

@@ -7,6 +7,7 @@ const {
   checkShouldUseProxy,
   kWaitForProxyTunnel,
   kPerRequestCheckServerIdentity,
+  redactInvalidProxyUrl,
 } = require("internal/http");
 const { getLazy, kEmptyObject, once, builtinChannel } = require("internal/shared");
 const { validateNumber, validateOneOf, validateString } = require("internal/validators");
@@ -649,10 +650,10 @@ function shouldUseEnvProxy() {
   const httpProxy = process.env.http_proxy || process.env.HTTP_PROXY;
   const httpsProxy = process.env.https_proxy || process.env.HTTPS_PROXY;
   if (httpProxy && URL.canParse(httpProxy) === false) {
-    throw $ERR_INVALID_URL(httpProxy);
+    throw $ERR_INVALID_URL(redactInvalidProxyUrl(httpProxy));
   }
   if (httpsProxy && URL.canParse(httpsProxy) === false) {
-    throw $ERR_INVALID_URL(httpsProxy);
+    throw $ERR_INVALID_URL(redactInvalidProxyUrl(httpsProxy));
   }
   return true;
 }

@@ -143,6 +143,7 @@ impl<const SSL: bool> NewSocket<SSL> {
         let socket = self.socket.get();
         self.own_connected_socket().filter(|_| {
             accepted_by_server
+                && !self.flags.get().contains(SocketFlags::BYPASS_TLS)
                 && !socket.is_closed()
                 && !socket.is_shutdown()
                 && self.buffered_data_for_node_net.get().len() == 0

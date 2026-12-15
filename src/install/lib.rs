@@ -364,7 +364,7 @@ pub mod ShellCompletions {
 // ──────────────────────────────────────────────────────────────────────────
 pub struct RunCommand;
 
-pub use bun_options_types::node_module_flags::PRETEND_TO_BE_NODE;
+pub use bun_core::node_module_flags::PRETEND_TO_BE_NODE;
 
 #[cfg(not(windows))]
 use bun_core::ZStr;

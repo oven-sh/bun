@@ -16,7 +16,7 @@ pub(crate) use bun_core::strings::{
 #[inline]
 pub(crate) fn should_skip_line(line: &[u8]) -> bool {
     let line = trim_js_whitespace(line);
-    line.is_empty() || line[0] == b';' || line[0] == b'#'
+    matches!(line.first(), None | Some(b';' | b'#'))
 }
 
 #[inline]
@@ -207,10 +207,9 @@ mod draft {
             let mut skip_until_next_section = false;
 
             while let Some(line_) = iter.next() {
-                let line = if !line_.is_empty() && line_[line_.len() - 1] == b'\r' {
-                    &line_[..line_.len() - 1]
-                } else {
-                    line_
+                let line = match line_ {
+                    [rest @ .., b'\r'] => rest,
+                    _ => line_,
                 };
                 if should_skip_line(line) {
                     continue;
@@ -765,8 +764,7 @@ mod draft {
                     }
                     if depth == 0 {
                         let env_var_raw = &val[i + 2..j];
-                        let optional =
-                            !env_var_raw.is_empty() && env_var_raw[env_var_raw.len() - 1] == b'?';
+                        let optional = env_var_raw.last() == Some(&b'?');
                         let env_var = if optional {
                             &env_var_raw[..env_var_raw.len() - 1]
                         } else {
@@ -856,8 +854,7 @@ mod draft {
                 }
 
                 let env_var_raw = &val[i + 2..j];
-                let optional =
-                    !env_var_raw.is_empty() && env_var_raw[env_var_raw.len() - 1] == b'?';
+                let optional = env_var_raw.last() == Some(&b'?');
                 let env_var = if optional {
                     &env_var_raw[..env_var_raw.len() - 1]
                 } else {

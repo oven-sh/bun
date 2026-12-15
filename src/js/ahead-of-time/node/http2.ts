@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/http2.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 a1437353b8af9bbb9661c0387af16e3fc0322a2c82c604715f7ffa8e0bcf1b72.
+// Written against that file with the SHA-256 00673d89ba2811b474689e91eaa20696557a779aba25e10f47071358ddfa9b6c.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:http2"
@@ -4531,9 +4531,14 @@ class ServerHttp2Session extends Http2Session {
       flags: number,
     ) {
       if (!self || typeof stream !== "object" || stream.closed) return;
-      if (self.closed && (stream[bunHTTP2StreamStatus] & StreamState.Delivered) === 0) {
-        // Refuse a request that crossed our GOAWAY, or its stream would keep the session open.
+      if (
+        (stream[bunHTTP2StreamStatus] & StreamState.Delivered) === 0 &&
+        (self.closed || self[bunHTTP2Socket]?.writable === false)
+      ) {
+        // Refuse a request that crossed our GOAWAY or socket.end(), or its stream would keep the session open.
         self.#parser?.rstStream(stream.id, constants.NGHTTP2_REFUSED_STREAM);
+        // Behind a GOAWAY, the parser refuses requests itself and limits how many. close() would turn the timeout off.
+        if (!self.closed && !self.destroyed) sendGoaway(self, NGHTTP2_NO_ERROR, 0);
         return;
       }
       if (self[kTimeout]) self[kTimeout].refresh();

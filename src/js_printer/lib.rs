@@ -6,6 +6,7 @@
 //! `print` / `print_with_writer` / `print_json` /
 //! `get_source_map_builder` driver fns live at crate root.
 
+#![forbid(unsafe_code)]
 #![warn(unused_must_use)]
 #![feature(adt_const_params)]
 
@@ -7707,9 +7708,7 @@ pub fn print_ast<'a>(
         },
         generate_source_map,
         was_lazy_export: tree.has_lazy_export,
-        source_of_node: if is_bun_platform
-            && bun_options_types::node_module_flags::pretends_to_be_node()
-        {
+        source_of_node: if is_bun_platform && bun_core::node_module_flags::pretends_to_be_node() {
             source.contents()
         } else {
             b""

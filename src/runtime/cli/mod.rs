@@ -581,7 +581,7 @@ pub(crate) mod reserved_command {
             if i == 0 {
                 continue;
             }
-            if arg.len() > 1 && arg[0] == b'-' {
+            if matches!(arg, [b'-', _, ..]) {
                 continue;
             }
             command_name = arg;
@@ -739,7 +739,7 @@ pub(crate) mod command {
         };
         while !first_arg_name.is_empty()
             && first_arg_name[0] == b'-'
-            && !(first_arg_name.len() > 1 && first_arg_name[1] == b'e')
+            && first_arg_name.get(1) != Some(&b'e')
         {
             if first_arg_name == b"--test"
                 || first_arg_name == b"--bench"
@@ -1485,7 +1485,7 @@ pub(crate) mod command {
         }
 
         if tag == Tag::AutoCommand {
-            use bun_options_types::node_module_flags::{HAS_PRELOAD, INPUT_TYPE};
+            use bun_core::node_module_flags::{HAS_PRELOAD, INPUT_TYPE};
             if (INPUT_TYPE.get().is_some()
                 || HAS_PRELOAD.load(core::sync::atomic::Ordering::Relaxed))
                 && !Output::is_stdin_tty()

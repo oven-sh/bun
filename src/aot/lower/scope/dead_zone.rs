@@ -67,6 +67,7 @@ pub(super) fn has_dead_zone(file: &FileLowering<'_, '_, '_, '_>, binding: Bindin
             | ScopeSlot::EvalVariables
             | ScopeSlot::ParameterEvalVariables
             | ScopeSlot::ModuleInstance
+            | ScopeSlot::TemplateObject(_)
             | ScopeSlot::Class(
                 ClassSlot::ClassObject
                 | ClassSlot::ClassToken

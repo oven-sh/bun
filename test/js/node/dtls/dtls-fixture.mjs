@@ -38,6 +38,11 @@ function withObjectPrototype(properties, callback) {
   }
 }
 
+const redacted = (name, reason) => ({
+  code: "ERR_INVALID_ARG_VALUE",
+  message: `The property 'options.${name}' ${reason}. Received '(redacted)'`,
+});
+
 const serve = (onsession, options) => listen(onsession, { ...agent1, host, port: 0, ...options });
 
 async function bound() {
@@ -752,6 +757,84 @@ export const cases = {
     }
     for (const psk of [{ identity: "a" }, { key }, { identity: "a", key: key.buffer }]) {
       assert.throws(() => connect(host, port, { psk }), { code: "ERR_INVALID_ARG_TYPE" });
+    }
+  },
+
+  async "a type error does not print a key or a passphrase"() {
+    for (const [secret, received] of [
+      ["correct horse", "type string ('...')"],
+      [918273, "type number (0)"],
+      [918273n, "type bigint (0n)"],
+    ]) {
+      const refusals = [
+        ["psk", () => connect(host, 1, { psk: secret })],
+        ["psk.key", () => connect(host, 1, { psk: { identity: "a", key: secret } })],
+        ["psk['a']", () => serve(assert.fail, { psk: { a: secret } })],
+        ["ticketKeys", () => serve(assert.fail, { ticketKeys: secret })],
+        ["sni", () => serve(assert.fail, { sni: secret })],
+        ["sni['passphrase']", () => serve(assert.fail, { sni: { passphrase: secret } })],
+        ["psk['a']", () => serve(assert.fail, { sni: { b: { psk: { a: secret } } } })],
+        ["session", () => connect(host, 1, { session: secret })],
+      ];
+      if (typeof secret !== "string") {
+        refusals.push(
+          ["key", () => createSecureContext({ key: secret })],
+          ["passphrase", () => createSecureContext({ passphrase: secret })],
+        );
+      }
+      for (const [name, refused] of refusals) {
+        assert.throws(refused, error => {
+          assert.deepStrictEqual(
+            [error.code, ...error.message.match(/^The "(.+)" property must be [\w ,]+\. Received (.+)$/).slice(1)],
+            ["ERR_INVALID_ARG_TYPE", `options.${name}`, received],
+          );
+          return true;
+        });
+      }
+    }
+  },
+
+  async "an empty key or a table without entries is not printed"() {
+    const noEntry = "must have at least one entry";
+    assert.throws(() => serve(assert.fail, { psk: new Map([["a", key]]) }), redacted("psk", noEntry));
+    assert.throws(() => serve(assert.fail, { sni: new Map([["a", agent1]]) }), redacted("sni", noEntry));
+    const empty = new DataView(key.buffer, key.byteOffset, 0);
+    assert.throws(() => serve(assert.fail, { psk: { a: empty } }), redacted("psk['a']", "must not be empty"));
+  },
+
+  async "an option that is out of place is printed only if it cannot hold a key"() {
+    const both = agent1.key + agent1.cert;
+    const serverOnly = { sni: { a: agent1 }, ticketKeys: randomBytes(80) };
+    const secrets = { ca: both, cert: both, key: agent1.key, passphrase: "password", psk: { a: key }, ...serverOnly };
+    const [client, server] = [false, true].map(isServer => createSecureContext({ isServer }));
+    const combined = "cannot be combined with options.secureContext; set it on the context instead";
+    for (const [name, value] of Object.entries(secrets)) {
+      const expected = redacted(name, combined);
+      assert.throws(() => connect(host, 1, { secureContext: client, [name]: value }), expected);
+      assert.throws(() => listen(assert.fail, { secureContext: server, host, port: 0, [name]: value }), expected);
+    }
+    for (const [name, value] of Object.entries(serverOnly)) {
+      const expected = redacted(name, "is only meaningful for a server context");
+      assert.throws(() => createSecureContext({ [name]: value }), expected);
+      assert.throws(() => connect(host, 1, { [name]: value }), expected);
+    }
+    assert.throws(() => connect(host, 1, { secureContext: client, ciphers: "ALL" }), /Received 'ALL'$/);
+    assert.throws(() => createSecureContext({ requestCert: true }), /Received true$/);
+  },
+
+  async "a session that is refused is not printed"() {
+    await using server = serve(() => {});
+    const saved = await sessionFrom(server, trusting);
+    const hostStart = saved.indexOf("agent1");
+    const withLongerHost = Buffer.from(saved);
+    withLongerHost.writeUInt16BE(saved.length - hostStart, hostStart - 2);
+    for (const [session, reason] of [
+      [saved, "was authenticated for 'agent1' and cannot be reused for 'other'"],
+      [withLongerHost, "was authenticated for '(redacted)' and cannot be reused for 'other'"],
+      [withLongerHost.subarray(0, -1), "is truncated"],
+      [saved.subarray(hostStart + "agent1".length), "is not a session produced by session.session"],
+    ]) {
+      assert.throws(() => connect(host, 1, { servername: "other", session }), redacted("session", reason));
     }
   },
 

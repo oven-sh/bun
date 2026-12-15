@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/readable.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 7f226e2f72b63ea02350e5046c91592006d33aaef08d0a0781df08c4c03da2df.
+// Written against that file with the SHA-256 8dadfa0d5d5e47097610a35b57c0a4995fbe3581c552ab126d6f987b7ecd324f.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 "use strict";
@@ -1717,8 +1717,8 @@ Readable.prototype.iterator = function (this: $Node.Readable, options?: $Node.Re
     [mark: symbol]: unknown;
   }
   let createBatchedAsyncIterator:
-    typeof import("internal/streams/iter/classic").default.createBatchedAsyncIterator | undefined;
-  let normalizeBatch: typeof import("internal/streams/iter/classic").default.normalizeBatch | undefined;
+    typeof import("internal/streams/iter/batched").default.createBatchedAsyncIterator | undefined;
+  let normalizeBatch: typeof import("internal/streams/iter/batched").default.normalizeBatch | undefined;
   let kValidatedSource: typeof import("internal/streams/iter/types").default.kValidatedSource | undefined;
 
   Readable.prototype[toAsyncStreamable] = function (this: $Node.Readable) {
@@ -1728,7 +1728,7 @@ Readable.prototype.iterator = function (this: $Node.Readable, options?: $Node.Re
       if (!$cpp("NodeModuleModule.cpp", "createStreamIterEnabledFlag")) {
         throw $ERR_STREAM_ITER_MISSING_FLAG();
       }
-      ({ createBatchedAsyncIterator, normalizeBatch } = require("internal/streams/iter/classic"));
+      ({ createBatchedAsyncIterator, normalizeBatch } = require("internal/streams/iter/batched"));
       ({ kValidatedSource } = require("internal/streams/iter/types"));
     }
     const state: ReadableState = this._readableState;

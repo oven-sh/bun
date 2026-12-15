@@ -24,6 +24,7 @@ const Duplex = require("internal/streams/duplex");
 const { isUint8Array } = require("node:util/types");
 const { getDefaultHighWaterMark } = require("internal/streams/state");
 const EventEmitter = require("node:events");
+const { emit } = EventEmitter.prototype;
 // Fake timers replace the global, and 'close' must still fire.
 const setImmediate = $newCppFunction("node/NodeTimers.cpp", "functionSetImmediate", 1);
 const setNativeImmediate = $newCppFunction("node/NodeTimers.cpp", "functionSetNativeImmediate", 1);
@@ -61,6 +62,8 @@ const {
   kEnableTrace,
   kPsk,
   kInnerTLSServer,
+  kOwnListener,
+  kResumeHandshake,
   kReadStop,
   kSecureConnectDone,
   kSNIError,
@@ -317,6 +320,8 @@ const releaseHeldFlight = $bindgen("socket_body.bind.ts", "releaseHeldFlight");
 const usePsk = $bindgen("socket_body.bind.ts", "usePsk");
 const isNamedPipeSocket = $bindgen("socket_body.bind.ts", "isNamedPipeSocket");
 const isOwnedByHTTP = $bindgen("socket_body.bind.ts", "isOwnedByHTTP");
+const removeTLS = $bindgen("socket_body.bind.ts", "removeTLS") as (socket: unknown) => any;
+const httpConnectionOf = $bindgen("node_http_binding.bind.ts", "httpConnectionOf");
 const getBytesRead = $bindgen("socket_body.bind.ts", "getBytesRead");
 
 const bunTlsSymbol = Symbol.for("::buntls::");
@@ -411,6 +416,7 @@ const kLastBytesSent = Symbol("kLastBytesSent");
 const kSocketClass = Symbol("kSocketClass");
 const kOnAccepted = Symbol("kOnAccepted");
 const kOnSecure = Symbol("kOnSecure");
+const kOnWithheld = Symbol("kOnWithheld");
 const kServerSocket = Symbol("kServerSocket");
 
 // https://github.com/nodejs/node/blob/v26.5.0/lib/internal/stream_base_commons.js#L81-L107
@@ -582,6 +588,8 @@ function adoptServerTLS(self, connection, options) {
     } else {
       // What was read off the fd before the wrap sits in the connection's readable buffer.
       options.initialData = connection.read(connection.readableLength) || undefined;
+      // The FIN of end() is a tick away, and the answer to a ClientHello would leave ahead of it.
+      if (connection.writableEnded) options.initialData = undefined;
       adoptTLSPair(self, connection, handle.upgradeTLS(options));
     }
   } catch (error) {
@@ -1453,6 +1461,9 @@ function onHandshakeDeadline(socket) {
   if (socket.destroyed) return;
   socket._emitTLSError($ERR_TLS_HANDSHAKE_TIMEOUT());
   socket.emit("timeout");
+  // One that withholdHandshake() paused would not see its peer leave.
+  const transport = socket._parent;
+  if (transport?.[kResumeHandshake] && transport[kAcceptedTLS]) socket.destroy();
 }
 
 // 'close' listener: `this` is the socket.
@@ -1572,21 +1583,69 @@ function onconnection(err, clientHandle) {
   } else if (pauseOnConnect) pauseOnCreate(_socket, clientHandle);
   else _socket.read(0);
 
-  // The first listener is the server's own.
+  // The server's own listener needs no socket.
   const connection =
-    isTLS && (self.listenerCount("connection") > 1 || serverSocketChannel.hasSubscribers)
+    isTLS &&
+    (self.listenerCount("connection") > 1 ||
+      self.listenerCount("connection", self[kOwnListener]) === 0 ||
+      self.emit !== emit ||
+      serverSocketChannel.hasSubscribers)
       ? transportOf(self, _socket)
       : _socket;
 
   // Node reports a throwing 'connection' listener as uncaughtException and keeps the socket.
+  const isSeen = connection !== _socket && (self.listenerCount("connection") > 0 || self.emit !== emit);
   try {
     options[kOnAccepted]?.(self, _socket);
     self.emit("connection", connection);
   } catch (e) {
     reportUncaughtException(e);
   }
+  // If no code of the program's has seen the socket, none has turned it away.
+  if (isSeen && connection[kAcceptedTLS] === self) withholdHandshake(self, connection, _socket);
   if (serverSocketChannel.hasSubscribers) serverSocketChannel.publish({ socket: connection });
   startPsk(_socket, clientHandle);
+}
+
+// In Node it is the server's own 'connection' listener that starts TLS.
+function withholdHandshake(server, transport, tlsSocket) {
+  const tlsHandle = tlsSocket._handle;
+  if (!tlsHandle) return;
+  const accepted = transport._handle;
+  if (accepted?.hasWaitingWrite) {
+    // That write goes out through the TLS handle, which takes a byte from the peer for a handshake and closes.
+    tlsHandle.pause();
+    transport[kResumeHandshake] = noop;
+    accepted.withholdLater = () => {
+      tlsSocket._handle?.resume();
+      withholdHandshake(server, transport, tlsSocket);
+    };
+    return;
+  }
+  server[bunSocketServerOptions][kOnWithheld]?.(tlsSocket);
+  const handle = removeTLS(tlsHandle);
+  if (!handle) {
+    // A Windows named pipe, listen({ tls }), or behind end(), where the handshake can only fail and so closes the socket.
+    tlsHandle.pause();
+    const resume = () => void (transport._handle?.hasWaitingWrite || tlsSocket._handle?.resume());
+    transport.once("finish", (transport[kResumeHandshake] = resume));
+    return;
+  }
+
+  // The program has not seen this TLSSocket.
+  tlsSocket._handle = tlsSocket[kupgraded] = null;
+  tlsSocket._server = undefined;
+  tlsSocket[kOwesRawClose] = false;
+  tlsSocket[kerrorEmitted] = true;
+  tlsSocket.destroy();
+
+  require("internal/net/stream_base_socket").leaveStreamBase(transport);
+  handle[kServerSocket] = tlsHandle[kServerSocket];
+  transport[kAttach](handle);
+  transport[kAcceptedTLS] = null;
+  transport._server = server;
+  if (tlsSocket[kUserUnrefed]) transport.unref();
+  if (server.pauseOnConnect && !transport.readableFlowing) pauseOnCreate(transport, handle);
 }
 
 // The net.Socket under a TLSSocket that native code accepted as one.
@@ -2435,7 +2494,10 @@ Socket.prototype[kReinitializeHandle] = function reinitializeHandle(
 
 Socket.prototype.end = function end(data, encoding, callback) {
   $debug("Socket.prototype.end");
-  return Duplex.prototype.end.$call(this, data, encoding, callback);
+  const result = Duplex.prototype.end.$call(this, data, encoding, callback);
+  // _final waits for that write, and node:http's responses bypass this stream.
+  if (this[kWriteReq]) httpConnectionOf(this._handle)?.refuseRequests();
+  return result;
 };
 
 // `scheduleClose` is node:http's, for a connection of its server.
@@ -2483,6 +2545,7 @@ Socket.prototype._destroy = function _destroy(err, callback, scheduleClose = set
       // Shared-fd TLS pair: defer the close two check-phase turns
       // (test-tls-socket-close); see closeAdoptedTLSRawNT.
       currentHandle.pause?.();
+      currentHandle[kAdoptedTLSRaw]._handle?.pause();
       setImmediate(closeAdoptedTLSRawNT, this, currentHandle, isException);
     } else {
       closeSocketHandle(this, currentHandle, isException, false, scheduleClose);
@@ -3699,13 +3762,14 @@ Object.defineProperty(Server.prototype, "listening", {
 });
 
 // node:http's listener is uWS's. Returns the handler table for the handles it accepts and their first `data`, where open() looks for the listener.
-// The two functions get (server, socket) ahead of 'connection' and of 'secureConnection'.
-Server.prototype[kForeignListener] = function (SocketClass, onAccepted, onSecure, psk) {
+// The first two functions get (server, socket) ahead of 'connection' and of 'secureConnection'. The last takes a socket away from uWS.
+Server.prototype[kForeignListener] = function (SocketClass, onAccepted, onSecure, psk, onWithheld) {
   this[bunSocketServerOptions] = {
     [kSocketClass]: SocketClass,
     [kOnAccepted]: onAccepted,
     [kOnSecure]: onSecure,
     [kPsk]: psk,
+    [kOnWithheld]: onWithheld,
   };
   const handlers = asyncWrap.hooks?.trackSocketHandlers(serverHandlersFor(this)) ?? serverHandlersFor(this);
   return [handlers, { _handle: { [owner_symbol]: this, onconnection } }];

@@ -110,9 +110,11 @@ const heldByNoExecutable = new Set<string>([
   "node:stream/iter",
   "node:zlib/iter",
   "internal:streams/iter/broadcast",
+  "internal:streams/iter/classic",
   "internal:streams/iter/consumers",
   "internal:streams/iter/duplex",
   "internal:streams/iter/push",
+  "internal:streams/iter/ringbuffer",
   "internal:streams/iter/share",
   "internal:streams/iter/transform",
 ]);

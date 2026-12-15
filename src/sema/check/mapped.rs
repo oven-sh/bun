@@ -1190,8 +1190,10 @@ impl<'p, 's> Checker<'p, 's> {
         matches!(
             access_node,
             AccessNode::None | AccessNode::IndexedAccessType(..)
-        ) && self.has_type_variables(obj)
-            && (self.is_generic_object_type(obj) || self.is_generic_reducible(obj))
+        ) && (self.types().object_flags(obj)).intersects(
+            // `isReducibleIntersection` instantiates the type whatever it mentions.
+            ObjectFlags::COULD_CONTAIN_TYPE_VARIABLES | ObjectFlags::HAS_OTHER_INSTANTIATION,
+        ) && (self.is_generic_object_type(obj) || self.is_generic_reducible(obj))
     }
 
     /// `getTotalFixedElementCount`. Counts the elements before the first and after the last variable-length element.
@@ -2704,7 +2706,7 @@ impl<'p, 's> Checker<'p, 's> {
                     },
                 );
             }
-            let created = c.intern(created);
+            let created = c.intern_type_of_node(file, node, Origin::Mapped(file, node), mapper);
             // `instantiateAnonymousType`
             match alias {
                 NewAlias::Given(alias, type_arguments) => {
@@ -3542,9 +3544,10 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    /// `resolveMappedTypeMembers`
+    /// `resolveMappedTypeMembers` of `of`, the mapped type at `node` under `mapper`.
     pub(super) fn build_mapped_shape(
         &mut self,
+        of: TypeId,
         file: FileId,
         node: TypeNodeId,
         mapper: MapperId,
@@ -3564,10 +3567,6 @@ impl<'p, 's> Checker<'p, 's> {
             TypeId::ERROR
         };
         let (keys, modifiers) = self.mapped_key_types(file, node, mapper, constraint);
-        let of = self.intern(TypeData::Anon {
-            origin: Origin::Mapped(file, node),
-            mapper,
-        });
         if keys.len() > 4 {
             shape.props.reserve_exact(keys.len());
         }

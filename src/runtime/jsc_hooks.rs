@@ -12,8 +12,8 @@
 //!   4. `__bun_get_vm_ctx` / `__bun_http_sync_download_*` — low-tier extern impls.
 
 use bun_core::WTFStringImplExt as _;
+use bun_core::node_module_flags::{INPUT_TYPE, InputLanguage, InputSystem};
 use bun_options_types::LoaderExt as _;
-use bun_options_types::node_module_flags::{INPUT_TYPE, InputLanguage, InputSystem};
 use core::cell::Cell;
 use core::ffi::c_void;
 use core::ptr;
@@ -1175,13 +1175,13 @@ mod without_on_load_plugins {
 
         let host = jsc_vm.origin.host;
         let opath = jsc_vm.origin.path;
-        if slice.starts_with(host) {
-            slice = &slice[host.len()..];
+        if let Some(rest) = slice.strip_prefix(host) {
+            slice = rest;
         }
 
         if opath.len() > 1 {
-            if slice.starts_with(opath) {
-                slice = &slice[opath.len()..];
+            if let Some(rest) = slice.strip_prefix(opath) {
+                slice = rest;
             }
         }
 
@@ -3442,8 +3442,8 @@ fn normalize_specifier_for_loader<'a>(
     }
     let host = origin.host;
     let opath = origin.path;
-    if slice.starts_with(host) {
-        slice = &slice[host.len()..];
+    if let Some(rest) = slice.strip_prefix(host) {
+        slice = rest;
     }
     if opath.len() > 1 && slice.starts_with(opath) {
         slice = &slice[opath.len()..];
@@ -4797,8 +4797,7 @@ pub(crate) extern "C" fn Bun__resolveAndFetchBuiltinModule(
 ) -> bool {
     bun_jsc::mark_binding();
     let spec_utf8 = specifier.to_utf8();
-    if bun_options_types::node_module_flags::EXPOSE_INTERNALS
-        .load(core::sync::atomic::Ordering::Relaxed)
+    if bun_core::node_module_flags::EXPOSE_INTERNALS.load(core::sync::atomic::Ordering::Relaxed)
         && let Some((_, tag)) = bun_jsc::module_loader::exposed_internal_tag(spec_utf8.slice())
     {
         // The `InternalModuleRegistryFlag` consumer reads only `tag`.

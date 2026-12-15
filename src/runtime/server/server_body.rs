@@ -870,7 +870,7 @@ fn copy_url_and_headers_of_mux_request(request_object: &Request, req: &uws::H3::
         .filter(|host| Request::is_valid_host_header(host))
         .map(|host| [request_object.get_protocol(), host].concat());
     let path = req.url();
-    if !path.is_empty() && path[0] == b'/' {
+    if path.first() == Some(&b'/') {
         if let Some(mut s) = prefix {
             s.extend_from_slice(path);
             // Same WHATWG pass as `Request::ensure_url` for HTTP/1.

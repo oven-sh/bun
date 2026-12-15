@@ -5592,6 +5592,96 @@ export { n, area, u };
   });
 
   describe("cases not covered by TypeScript's test suite", () => {
+    test.each([
+      ["{ [K in keyof S]: Entry<S[K]> }", "{ n: ENTRY }"],
+      ["{ queries?: { [K in keyof S]: Entry<S[K]> } }", "{ queries: { n: ENTRY } }"],
+      ["{ [K in keyof S]: { [L in keyof S[K]]: Entry<S[K][L]> } }", "{ m: { n: ENTRY } }"],
+      ["{ [K in keyof S]: { [L in keyof S[K]]: Entry<S[K][L]> } }", "[{ n: ENTRY }]"],
+      [
+        "{ all: { [K in keyof S]: Entry<S[K]> }; use(s: S): void }",
+        "{ all: { n: ENTRY, m: { query: q, args: (..._) => q.a } }, use(s) {} }",
+      ],
+    ])("a later overload infers through %s from a function that returns a literal", async (parameter, argument) => {
+      using dir = project({
+        "a.ts": `type Args<R> = R extends { a: infer A } ? A : never;
+declare const q: { a: { id: number } };
+declare function f<T>(o: { other: T }): T;
+declare function f<S>(o: ${parameter.replace(/Entry<(.*)>/, "{ query: $1; args: () => Args<$1> }")}): S;
+f(${argument.replace("ENTRY", "{ query: q, args: () => ({ id: 1 }) }")});
+f(${argument.replace("ENTRY", `{ query: q, args: () => ({ id: "" }) }`)});`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout.match(/^a\.ts\(\d+/gm)).toEqual(["a.ts(6"]);
+      expect(stdout).toContain("Type 'string' is not assignable to type 'number'.");
+      expect(exitCode).toBe(1);
+    });
+
+    test.each(withAndWithoutSecondFile)(
+      "infers through an alias of a recursive intersection, %s",
+      async (_, second) => {
+        using dir = project({
+          ...second,
+          "a.ts": `type Schema = Record<string, { type: string }>;
+type One<C extends { type: string }> = { type?: C["type"] };
+type All<B extends Schema> = { [K in keyof B]: One<B[K]> };
+type Inner<B extends Schema> = All<B>[keyof All<B>] & Partial<{ children: Inner<B>[] }>;
+type Outer<B extends Schema> = Inner<B>;
+declare function u<B extends Schema>(b: Outer<B>): [B];
+declare const r: Inner<any>;
+u(r) satisfies never;`,
+        });
+        const { stdout, exitCode } = await check(dir);
+        expect(stdout.trim()).toBe("a.ts(8,6): error TS1360: Type '[any]' does not satisfy the expected type 'never'.");
+        expect(exitCode).toBe(1);
+      },
+    );
+
+    test.each(["inc() { this.n; }", "inc: (by = 1) => {}"])(
+      "infers through a mapped type from a returned literal with %s",
+      async member => {
+        using dir = project({
+          "a.ts": `type Valid<T> = { [K in keyof T]: T[K] extends number | ((...args: any[]) => any) ? T[K] : "invalid" };
+declare function create<T>(factory: () => Valid<T>): T;
+create(() => ({ n: 0, ${member} })).inc();`,
+        });
+        expect(await check(dir)).toMatchObject({ stdout: "", exitCode: 0 });
+      },
+    );
+
+    test.each([
+      ["static A = 1", []],
+      ["static A() {}", []],
+      ["private static A = 1", ["TS4081"]],
+    ])("a type of a namespace that's merged with `%s` is as visible as that", async (member, codes) => {
+      using dir = project({
+        "a.ts": `export declare namespace S { type A = 1; type T = A; }\nexport class S { ${member} }`,
+      });
+      const { stdout, exitCode } = await check(dir, ["--declaration"]);
+      expect(stdout.match(/TS\d+/g) ?? []).toEqual(codes);
+      expect(exitCode).toBe(codes.length);
+    });
+
+    test.each([
+      ["f(list[0])", "{ n: number; m: unknown; }"],
+      ["f({ x: list[0] })", "{ x: unknown; }"],
+      ["const widened = list[0]; f(widened)", "unknown"],
+      ["const widened = a.n ? list[0] : { z: 1 }; if (widened.m) f(widened)", "unknown"],
+    ])("a literal in an evolving array is partially inferable until it's widened: %s", async (call, inferred) => {
+      using dir = project({
+        "a.ts": `declare function f<T>(o: { [K in keyof T]: T[K] }): [T];
+export function g(a: { n: number }) {
+  const list = [];
+  list.push({ n: a.n, m: (x = 1) => x });
+  ${call} satisfies never;
+}`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout.match(/TS\d+.*/g)).toEqual([
+        `TS1360: Type '[${inferred}]' does not satisfy the expected type 'never'.`,
+      ]);
+      expect(exitCode).toBe(1);
+    });
+
     test("which of two mutual subtypes stays in a union doesn't depend on unrelated files", async () => {
       const source = `export function f<T extends Record<string, string>, K extends keyof T>(obj: T, k: K, b: boolean, fallback: T[K]) {
   const x = b ? obj[k] : fallback;
@@ -24399,6 +24489,374 @@ module.exports = { cache };
 `,
           },
           errors: ["use.js(3,39): error TS2304: Cannot find name 'MissingC'."],
+        },
+        "a callback's parameter doesn't fix a type parameter that's in scope and that it doesn't reference": {
+          files: {
+            "use.ts": `declare function literal<R>(handler: (ctx: import("./box").Alias<{ a: number }>) => R): R;
+export const a = literal(_ctx => ({ field: "" })).field;
+declare function signature<R>(handler: (ctx: import("./box").Box<() => void>) => R): R;
+export const b = signature(_ctx => ({ field: "" })).field;
+declare function mapped<R>(handler: (ctx: import("./box").Box<{ [K in "a"]: number }>) => R): R;
+export const c = mapped(_ctx => ({ field: "" })).field;
+declare function other<R, S>(handler: (ctx: import("./box").Box<{ a: S }>) => R, s: S): R;
+export const d = other(_ctx => ({ field: "" }), 1).field;
+declare function later<R>(handler: (ctx: import("./box").Box<{ a: number }>) => void, make: () => R): R;
+export const e = later(_ctx => {}, () => ({ field: "" })).field;
+declare function read<R>(handler: (ctx: import("./box").Box<{ a: number }>) => R): R;
+export const f = read(ctx => ctx.value.a).toFixed();
+declare function query<R>(handler: (make: typeof import("./box").f<{ a: number }>) => R): R;
+export const g = query(_make => ({ field: "" })).field;
+declare class Generic<T> { method<R>(handler: (ctx: import("./box").Box<{ a: number }>) => R, t?: T): R }
+export const h = new Generic<string>().method(_ctx => ({ field: "" })).field;
+interface Members<T> { method<R>(handler: (ctx: import("./box").Alias<T | { a: number }>) => R): R }
+declare const members: Members<string>;
+export const i = members.method(_ctx => ({ field: "" })).field;
+declare function returned<T>(t: T): <R>(handler: (ctx: import("./box").Box<{ a: number }>) => R, t?: T) => R;
+export const j = returned(1)(_ctx => ({ field: "" })).field;
+`,
+          },
+          errors: [],
+        },
+        "a callback's parameter fixes a type parameter that it references": {
+          files: {
+            "use.ts": `declare function literal<R>(handler: (ctx: import("./box").Box<{ a: R }>) => R): R;
+export const a = literal(_ctx => ({ field: "" })).field;
+declare function signature<R>(handler: (ctx: import("./box").Box<(x: R) => void>) => R): R;
+export const b = signature(_ctx => ({ field: "" })).field;
+declare function mapped<R>(handler: (ctx: import("./box").Box<{ [K in "a"]: R }>) => R): R;
+export const c = mapped(_ctx => ({ field: "" })).field;
+`,
+          },
+          errors: [
+            "use.ts(2,18): error TS2571: Object is of type 'unknown'.",
+            "use.ts(4,18): error TS2571: Object is of type 'unknown'.",
+            "use.ts(6,18): error TS2571: Object is of type 'unknown'.",
+          ],
+        },
+        "a call that infers a type parameter resolves the names up to the first reference to it": {
+          options: { noUnusedLocals: true },
+          files: {
+            "use.ts": `type Early = string;
+type Late = string;
+declare function literal<R>(handler: (ctx: import("./box").Box<{ a: MissingA; b: Early }>) => R): R;
+export const a = literal(_ctx => ({ field: "" })).field;
+declare function referenced<R>(handler: (ctx: import("./box").Box<{ a: MissingB; b: R; c: MissingC; d: Late }>) => R): R;
+export const b = referenced(_ctx => 1);
+declare function uncalled<R>(handler: (ctx: import("./box").Box<{ a: MissingD }>) => R): R;
+declare function plain(handler: (ctx: import("./box").Box<{ a: MissingE }>) => void): void;
+plain(_ctx => {});
+export { uncalled };
+`,
+          },
+          errors: [
+            "use.ts(3,69): error TS2304: Cannot find name 'MissingA'.",
+            "use.ts(5,72): error TS2304: Cannot find name 'MissingB'.",
+            "use.ts(5,91): error TS2304: Cannot find name 'MissingC'.",
+          ],
+        },
+        "a type that is only an alias type argument of a union, or in the check type of a conditional type, is instantiated too":
+          {
+            options: { noUnusedLocals: true },
+            files: {
+              "lib.ts": `export type Union<T> = "a" | "b";
+export type Conditional<T> = T extends { q: number } ? 1 : 2;
+export type Key<T> = keyof { a: T };
+export type Ignored<T> = number;
+`,
+              "use.ts": `type InUnion = string;
+type InConditional = string;
+type InIgnored = string;
+declare function union<T>(t: T): import("./lib").Union<{ a: MissingA; b: InUnion }>;
+union(1);
+declare function pair<T>(t: T): [import("./lib").Union<() => MissingB>, import("./box").Box<{ [K in "a"]: MissingC }>];
+pair(1);
+declare function conditional<T>(t: T): import("./lib").Conditional<import("./box").Box<{ a: MissingD; b: InConditional }>>;
+declare function key<T>(t: T): import("./lib").Key<{ a: MissingE }>;
+key(1);
+declare function ignored<T>(t: T): import("./lib").Ignored<{ a: MissingF; b: InIgnored }>;
+ignored(1);
+declare function callback<R>(handler: (ctx: import("./lib").Union<{ a: MissingG }>) => R): R;
+export const a = callback(_ctx => ({ field: "" })).field;
+export { conditional };
+`,
+            },
+            errors: [
+              "use.ts(3,6): error TS6196: 'InIgnored' is declared but never used.",
+              "use.ts(4,61): error TS2304: Cannot find name 'MissingA'.",
+              "use.ts(6,62): error TS2304: Cannot find name 'MissingB'.",
+              "use.ts(6,107): error TS2304: Cannot find name 'MissingC'.",
+              "use.ts(8,93): error TS2304: Cannot find name 'MissingD'.",
+              "use.ts(13,72): error TS2304: Cannot find name 'MissingG'.",
+            ],
+          },
+        "the constraint and the default of a type parameter that's in scope": {
+          files: {
+            "use.ts": `declare function constrained<R, S extends import("./box").Box<{ a: MissingA }>>(handler: (ctx: S) => R): R;
+export const a = constrained(_ctx => ({ field: "" })).field;
+declare function defaulted<R, S = import("./box").Box<{ a: MissingB }>>(handler: (ctx: S) => R): R;
+export const b = defaulted(_ctx => ({ field: "" })).field;
+declare function optional<S = import("./box").Alias<{ a: number }>>(s?: S): S;
+export const c = optional().value.a.toFixed();
+class Defaulted<T = import("./box").Box<() => MissingC>> { t!: T }
+export const d = new Defaulted().t.value();
+type Mapped<T = import("./box").Box<{ [K in "a"]: MissingD }>> = { t: T };
+declare const mapped: Mapped;
+export const e = mapped.t.value.a;
+interface Constrained<T extends import("./box").Box<{ a: MissingE }>> { t: T }
+export type Argument = Constrained<{ value: { a: 1 } }>;
+declare function earlier<R, S = import("./box").Box<{ a: R; m: MissingF }>>(handler: (ctx: S) => R): R;
+export const f = earlier(ctx => ctx.value.a);
+`,
+          },
+          errors: [
+            "use.ts(1,68): error TS2304: Cannot find name 'MissingA'.",
+            "use.ts(3,60): error TS2304: Cannot find name 'MissingB'.",
+            "use.ts(7,47): error TS2304: Cannot find name 'MissingC'.",
+            "use.ts(9,51): error TS2304: Cannot find name 'MissingD'.",
+            "use.ts(12,58): error TS2304: Cannot find name 'MissingE'.",
+            "use.ts(14,64): error TS2304: Cannot find name 'MissingF'.",
+          ],
+        },
+        "the default of a type parameter of a method in a declaration file": {
+          files: {
+            "lib.d.ts": `export type Nav<Name, Params, Options> = { name: Name; params: Params; options: Options };
+export declare function build<State, Opts>(o: Opts): {
+  state: State;
+  nav: { getParent<T = import("./lib").Nav<string, Readonly<{ key: string }>, {}> | undefined>(id?: string): T };
+};
+`,
+            "use.ts": `import { build } from "./lib";
+export const parent = build({}).nav.getParent();
+export const key: string | undefined = parent?.params.key;
+`,
+          },
+          errors: [],
+        },
+        "a function type in a conditional type is the identity instantiation of itself": {
+          files: {
+            "use.ts": `export function constraint<R>(x: R extends string ? import("./box").Box<(a: R) => void> : never) {
+  const y: import("./box").Box<(a: R) => void> = x;
+  return y;
+}
+declare class Generic<V> { m<T>(t: T): T extends string ? import("./box").Alias<(x: T) => T> : V }
+declare const generic: Generic<number>;
+export const a: <T>(t: T) => T extends string ? import("./box").Alias<(x: T) => T> : number = generic.m;
+declare let b: <R>(x: import("./box").Box<R extends string ? (a: R) => void : never>) => void;
+declare let c: <R>(x: import("./box").Box<R extends string ? (a: R) => void : never>) => string;
+b = c;
+export function unreferenced<R>(x: R extends string ? import("./box").Box<() => void> : never) {
+  const y: import("./box").Box<() => void> = x;
+  return y;
+}
+`,
+          },
+          errors: [],
+        },
+        "a mapped type that references no type parameter in scope is one type": {
+          files: {
+            "use.ts": `interface Referenced {
+  m: <R>(handler: (ctx: import("./box").Alias<{ [K in "a" | "b"]: [Parameters<Parameters<Referenced["m"]>[0]>[0]["value"][K], R][0] }>) => R) => R;
+}
+declare const referenced: Referenced;
+referenced.m(ctx => { const bad: number = ctx.value; return 1; });
+interface Unreferenced {
+  m: <R>(handler: (ctx: import("./box").Alias<{ [K in "a" | "b"]: Parameters<Parameters<Unreferenced["m"]>[0]>[0]["value"][K] }>) => R) => R;
+}
+declare const unreferenced: Unreferenced;
+unreferenced.m(ctx => { const bad: number = ctx.value; return 1; });
+`,
+          },
+          errors: [
+            "use.ts(5,1): error TS2615: Type of property 'a' circularly references itself in mapped type '{ [K in \"a\" | \"b\"]: ...[K]; }'.",
+            "use.ts(5,1): error TS2615: Type of property 'b' circularly references itself in mapped type '{ [K in \"a\" | \"b\"]: ...[K]; }'.",
+            "use.ts(5,29): error TS2322: Type '{ [K in \"a\" | \"b\"]: ...[K]; }' is not assignable to type 'number'.",
+            "use.ts(10,1): error TS2615: Type of property 'a' circularly references itself in mapped type '{ [K in \"a\" | \"b\"]: ...[K]; }'.",
+            "use.ts(10,1): error TS2615: Type of property 'b' circularly references itself in mapped type '{ [K in \"a\" | \"b\"]: ...[K]; }'.",
+            "use.ts(10,31): error TS2322: Type '{ [K in \"a\" | \"b\"]: ...[K]; }' is not assignable to type 'number'.",
+          ],
+        },
+        "a mapped type that asks for its own type while its keys are resolved": {
+          options: { noUnusedLocals: true },
+          files: {
+            "use.ts": `type Used = string;
+type Circular<T> = import("./box").Box<{ [K in keyof Circular<any>["value"]]: Missing | Used }>;
+export declare const a: Circular<string>;
+export const b = a.value;
+`,
+          },
+          errors: [
+            "use.ts(2,48): error TS2313: Type parameter 'K' has a circular constraint.",
+            "use.ts(2,79): error TS2304: Cannot find name 'Missing'.",
+          ],
+        },
+        "a declaration file doesn't reuse a type query of a parameter whose type is instantiated": {
+          options: { declaration: true },
+          files: {
+            "box.ts": `interface Hidden { h: number }
+export interface Box<T> { value: T }
+export declare function f<T>(x: T): [T, Hidden];
+export declare function g<T>(x: T): () => [T, Hidden];
+`,
+            "use.ts": `export declare function literal<R>(r: R): (c: typeof import("./box").f<{ a: number }>, d: typeof c) => R;
+export const a = literal(1);
+export declare function signature<R>(r: R): (c: typeof import("./box").g<() => void>, d: typeof c) => R;
+export const b = signature(1);
+export declare class Generic<T> { m(c: typeof import("./box").f<{ [K in "a"]: number }>, d: typeof c): T }
+export const c = new Generic<string>().m;
+export declare function referenced<R>(r: R): (c: typeof import("./box").f<{ a: R }>, d: typeof c) => R;
+export const d = referenced(1);
+`,
+          },
+          errors: [
+            "use.ts(2,14): error TS4023: Exported variable 'a' has or is using name 'Hidden' from external module \"<dir>/box\" but cannot be named.",
+            "use.ts(4,14): error TS4023: Exported variable 'b' has or is using name 'Hidden' from external module \"<dir>/box\" but cannot be named.",
+            "use.ts(6,14): error TS4023: Exported variable 'c' has or is using name 'Hidden' from external module \"<dir>/box\" but cannot be named.",
+            "use.ts(8,14): error TS4023: Exported variable 'd' has or is using name 'Hidden' from external module \"<dir>/box\" but cannot be named.",
+          ],
+        },
+        "a type that is only an alias type argument of another type is instantiated too": {
+          options: { noUnusedLocals: true },
+          files: {
+            "lib.ts": `type Other<U> = { u: U };
+type Fn<U> = (u: U) => void;
+type Tuple<U> = [U];
+export type InObject<T> = Other<number>;
+export type InFunction<T> = Fn<number>;
+export type InTuple<T> = Tuple<number>;
+export type InMapped<T> = Record<"a", number>;
+`,
+            "use.ts": `type UsedA = string;
+type UsedB = string;
+type UsedC = string;
+type UsedD = string;
+declare function object<T>(t: T): import("./lib").InObject<{ a: MissingA; b: UsedA }>;
+object(1);
+declare function signature<T>(t: T): import("./lib").InFunction<() => MissingB | UsedB>;
+signature(1);
+declare function tuple<T>(t: T): import("./lib").InTuple<{ a: MissingC; b: UsedC }>;
+tuple(1);
+declare function mapped<T>(t: T): import("./lib").InMapped<{ [K in "a"]: MissingD | UsedD }>;
+mapped(1);
+export {};
+`,
+          },
+          errors: [
+            "use.ts(5,65): error TS2304: Cannot find name 'MissingA'.",
+            "use.ts(7,71): error TS2304: Cannot find name 'MissingB'.",
+            "use.ts(9,63): error TS2304: Cannot find name 'MissingC'.",
+            "use.ts(11,74): error TS2304: Cannot find name 'MissingD'.",
+          ],
+        },
+        "a comparison instantiates a type beside a type parameter that has no constraint": {
+          options: { noUnusedLocals: true },
+          files: {
+            "lib.ts": `export type Simplified<T, E> = T extends E ? T : never;
+`,
+            "use.ts": `type UsedA = string;
+type UsedB = string;
+type UsedC = string;
+export function tuple<T extends string, U>(q: import("./lib").Simplified<U, [U, { a: MissingA; b: UsedA }]>, t: T, u: U): void { u = q; }
+export function union<T extends string, U>(q: import("./lib").Simplified<U, U | (() => MissingB | UsedB)>, t: T, u: U): void { u = q; }
+export function mapped<T extends string, U>(q: import("./lib").Simplified<U, [U, { [K in "a"]: MissingC | UsedC }]>, t: T, u: U): void { u = q; }
+`,
+          },
+          errors: [
+            "use.ts(4,86): error TS2304: Cannot find name 'MissingA'.",
+            "use.ts(5,88): error TS2304: Cannot find name 'MissingB'.",
+            "use.ts(6,96): error TS2304: Cannot find name 'MissingC'.",
+          ],
+        },
+        "an indexed access of an intersection instantiates the intersection": {
+          options: { noUnusedLocals: true },
+          files: {
+            "use.ts": `type Used = number;
+type Unused = number;
+export declare function indexed<U>(x: ({ z: 1 } & import("./box").Alias<{ a: Missing; b: Used }>)["z"]): void;
+export declare function whole<U>(x: { z: 1 } & import("./box").Alias<{ a: Unused }>): void;
+`,
+          },
+          errors: [
+            "use.ts(2,6): error TS6196: 'Unused' is declared but never used.",
+            "use.ts(3,78): error TS2304: Cannot find name 'Missing'.",
+          ],
+        },
+        "a type that references a type parameter is the same type when it's instantiated with that type parameter": {
+          files: {
+            "use.ts": `export class K<T> {
+  p!: import("./box").Alias<{ a: T }>;
+  f!: import("./box").Alias<(x: T) => void>;
+  g!: import("./box").Alias<{ [P in "k"]: T }>;
+  n!: import("./box").Alias<{ a: number }>;
+  m() {
+    const idp = <U,>(k: K<U>) => k.p.value;
+    const idf = <U,>(k: K<U>) => k.f.value;
+    const idg = <U,>(k: K<U>) => k.g.value;
+    const idn = <U,>(k: K<U>) => k.n.value;
+    const self = null! as K<T>;
+    const p1 = self.p.value, p2 = idp(self);
+    const f1 = self.f.value, f2 = idf(self);
+    const g1 = self.g.value, g2 = idg(self);
+    const n1 = self.n.value, n2 = idn(self);
+    let up!: typeof p1 | typeof p2;
+    let uf!: typeof f1 | typeof f2;
+    let ug!: typeof g1 | typeof g2;
+    let un!: typeof n1 | typeof n2;
+    const e1: number = up;
+    const e2: number = uf;
+    const e3: number = ug;
+    const e4: number = un;
+    return [e1, e2, e3, e4];
+  }
+}
+`,
+          },
+          errors: [
+            "use.ts(20,11): error TS2322: Type '{ a: T; }' is not assignable to type 'number'.",
+            "use.ts(21,11): error TS2322: Type '(x: T) => void' is not assignable to type 'number'.",
+            "use.ts(22,11): error TS2322: Type '{ k: T; }' is not assignable to type 'number'.",
+            "use.ts(23,11): error TS2322: Type '{ a: number; }' is not assignable to type 'number'.",
+          ],
+        },
+        "a type argument of a signature is instantiated when the signature is": {
+          options: { noUnusedLocals: true },
+          files: {
+            "lib.ts": `export declare function two<A, B>(a: A, b: B): [A, B];
+`,
+            "use.ts": `const local = 1;
+type UsedA = string;
+type UsedB = string;
+type UsedC = string;
+declare function literal<R>(r: R): typeof import("./lib").two<{ a: MissingA; b: UsedA; c: typeof local }, R>;
+export const a = literal(1);
+declare class Generic<T> { m: typeof import("./lib").two<() => MissingB | UsedB, T> }
+export const b = new Generic<number>().m;
+declare function mapped<R>(r: R): typeof import("./lib").two<{ [K in "a"]: UsedC }, R>;
+export const c = mapped(1);
+`,
+          },
+          errors: [
+            "use.ts(5,68): error TS2304: Cannot find name 'MissingA'.",
+            "use.ts(7,64): error TS2304: Cannot find name 'MissingB'.",
+          ],
+        },
+        "a call that takes the default of a type parameter instantiates the default": {
+          options: { noUnusedLocals: true },
+          files: {
+            "use.ts": `const a = 1;
+const b = 1;
+const c = 1;
+const unused = 1;
+declare function callback<R, S = import("./box").Box<(s: typeof a) => void>>(handler: (ctx: S) => R): R;
+export const x = callback(_ctx => 1);
+declare function optional<S = import("./box").Box<{ a: typeof b }>>(s?: S): S;
+export const y = optional();
+declare class Defaulted<T = import("./box").Box<{ [K in "a"]: typeof c }>> { t: T }
+export const z = new Defaulted();
+declare function explicit<S = import("./box").Box<{ a: typeof unused }>>(s?: S): S;
+export const w = explicit<number>();
+`,
+          },
+          errors: ["use.ts(4,7): error TS6133: 'unused' is declared but its value is never read."],
         },
       };
       for (const [title, { options: more, order, files, errors }] of Object.entries(programs)) {

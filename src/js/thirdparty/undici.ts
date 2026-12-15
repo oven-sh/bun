@@ -355,8 +355,12 @@ class ProxyAgent extends DispatcherBase {
     if (!options?.uri) throw new InvalidArgumentError("Proxy uri is mandatory");
     const { uri, auth, token } = options;
     if (auth && token) throw new InvalidArgumentError("opts.auth cannot be used in combination with opts.token");
-    if ((options.proxyTls || options.requestTls) && new URL(uri).protocol === "https:") {
-      throw new NotSupportedError("opts.proxyTls and opts.requestTls are not supported with an https: proxy");
+    if (options.proxyTls || options.requestTls) {
+      const url = URL.parse(uri);
+      if (url === null) throw $ERR_INVALID_URL(require("internal/http").redactInvalidProxyUrl(uri));
+      if (url.protocol === "https:") {
+        throw new NotSupportedError("opts.proxyTls and opts.requestTls are not supported with an https: proxy");
+      }
     }
     const headers = { ...options.headers };
     if (auth || token) headers["proxy-authorization"] = auth ? `Basic ${auth}` : token;

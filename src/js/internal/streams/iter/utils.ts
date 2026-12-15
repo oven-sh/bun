@@ -406,22 +406,6 @@ function toWriterUint8Array(chunk) {
   return toUint8Array(require("internal/streams/iter/webidl").converters.WriterChunk(chunk));
 }
 
-/**
- * Check if a value implements a Symbol-keyed protocol (has a function
- * at the given symbol key).
- * @param {unknown} value
- * @param {symbol} symbol
- * @returns {boolean}
- */
-function getProtocolMethod(value, symbol) {
-  // Functions are objects too, and may implement the protocols.
-  if (value === null || (typeof value !== "object" && typeof value !== "function") || !(symbol in value)) {
-    return undefined;
-  }
-  const method = value[symbol];
-  return typeof method === "function" ? method : undefined;
-}
-
 const transformRecords = new WeakSet();
 
 /**
@@ -508,7 +492,6 @@ export default {
   createBatchEntry,
   recordChunk,
   splitBatchEntry,
-  getProtocolMethod,
   getWriterSignal,
   getMinCursor,
   isTransformObject,

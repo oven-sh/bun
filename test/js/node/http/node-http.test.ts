@@ -701,6 +701,17 @@ describe("node:http", () => {
       });
     });
 
+    it.each([
+      [`must have the property "port" or "path". Received { host: 'localhost' }`, { host: "localhost" }],
+      ["is invalid. Received { path: undefined }", { path: undefined, tls: { ...tlsCert, passphrase: "hunter2" } }],
+      ["is invalid. Received { port: false }", { port: false }],
+      ["is invalid. Received { port: '(redacted)' }", { port: { passphrase: "hunter2" } }],
+    ])("listen() prints only the address options when it refuses them: %s", (reason, options) => {
+      expect(() => createServer().listen({ ...options, ...tlsCert, passphrase: "hunter2" } as any)).toThrow(
+        expect.objectContaining({ code: "ERR_INVALID_ARG_VALUE", message: `The argument 'options' ${reason}` }),
+      );
+    });
+
     it("option method should be uppercase (#7250)", async () => {
       try {
         var server = createServer((req, res) => {

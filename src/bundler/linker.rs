@@ -172,7 +172,7 @@ impl Linker {
                         if strings::starts_with(import_record.path.text, b"node:") {
                             if has_module_hooks
                                 || (import_record.path.text.starts_with(b"node:internal/")
-                                    && bun_options_types::node_module_flags::EXPOSE_INTERNALS
+                                    && bun_core::node_module_flags::EXPOSE_INTERNALS
                                         .load(core::sync::atomic::Ordering::Relaxed))
                             {
                                 continue;
@@ -281,8 +281,8 @@ impl Linker {
         let mut hash_key = path.text;
 
         // Shorter hash key is faster to hash
-        if strings::starts_with(path.text, top_level_dir) {
-            hash_key = &path.text[top_level_dir.len()..];
+        if let Some(rest) = path.text.strip_prefix(top_level_dir) {
+            hash_key = rest;
         }
 
         bun_wyhash::hash(hash_key)

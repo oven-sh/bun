@@ -11,6 +11,7 @@
 
 #include "ZigGlobalObject.h"
 #include "NodeAsyncHooks.h"
+#include "NodeVM.h"
 
 namespace Bun {
 
@@ -143,13 +144,19 @@ JSC_DEFINE_HOST_FUNCTION(jsSetAsyncHooksSink, (JSC::JSGlobalObject * lexicalGlob
     return JSValue::encode(jsBoolean(Bun__VM__startEmittingAsyncHooksEvents(globalObject->bunVM())));
 }
 
+// Not a ShadowRealm, whose objects must not leave it.
+static bool sharesPromiseHooks(JSGlobalObject* realm)
+{
+    return !isRetiredTestIsolationRealm(realm) && (realm == defaultGlobalObject(realm->vm()) || realm->inherits<NodeVMGlobalObject>());
+}
+
 JSC_DEFINE_HOST_FUNCTION(jsSetPromiseHooks, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
     auto hook = [&](unsigned index) -> JSObject* {
         JSValue value = callFrame->argument(index);
         return value.isCallable() ? asObject(value) : nullptr;
     };
-    globalObject->vm().setPromiseHooks(hook(0), hook(1), hook(2), hook(3));
+    globalObject->vm().setPromiseHooks(hook(0), hook(1), hook(2), hook(3), sharesPromiseHooks);
     return JSValue::encode(jsUndefined());
 }
 

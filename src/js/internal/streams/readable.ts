@@ -1318,7 +1318,7 @@ Readable.prototype.iterator = function (options) {
       if (!$cpp("NodeModuleModule.cpp", "createStreamIterEnabledFlag")) {
         throw $ERR_STREAM_ITER_MISSING_FLAG();
       }
-      ({ createBatchedAsyncIterator, normalizeBatch } = require("internal/streams/iter/classic"));
+      ({ createBatchedAsyncIterator, normalizeBatch } = require("internal/streams/iter/batched"));
       ({ kValidatedSource } = require("internal/streams/iter/types"));
     }
     const state = this._readableState;

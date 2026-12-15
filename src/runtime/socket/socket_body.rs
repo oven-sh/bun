@@ -3891,6 +3891,26 @@ pub(crate) fn upgrade_tls_deferred<'a>(
     }
 }
 
+pub(crate) fn remove_tls<'a>(cx: &mut JsScope<'a>, socket: BunSocket<'a>) -> JSValue {
+    let BunSocket::Tls(tls) = socket else {
+        return JSValue::UNDEFINED;
+    };
+    if tls.own_connected_socket().is_none() {
+        return JSValue::UNDEFINED;
+    }
+    let tcp = TCPSocket::new(tls.handlers_opt());
+    let Some(_retired) = uws::UnownedSocket::remove_tls_for::<TLSSocket, _>(tls, tcp.clone())
+    else {
+        return JSValue::UNDEFINED;
+    };
+    let tcp_js_value = tcp.get_this_value(cx.global());
+    // In this order, or a listener that has stopped would see its last connection go.
+    tcp.mark_active();
+    tcp.poll_ref.ref_(bun_io::js_vm_ctx());
+    tls.mark_inactive();
+    tcp_js_value
+}
+
 /// node:net's `destroy()`: drops the handshake flight held for the handshake callback.
 pub(crate) fn release_held_flight(socket: SocketHandle<'_>) {
     match socket {

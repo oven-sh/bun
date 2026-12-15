@@ -9,13 +9,11 @@ mod reports;
 mod stored_strings;
 mod trimming;
 
-use core::ptr::NonNull;
 use core::time::Duration;
 
 use bun_aot::report::ReportMessage;
 use bun_bundler::aot::PluginSetup;
 use bun_bundler::bundle_v2::FileMap;
-use bun_bundler::linker_context_mod::EventLoop;
 use bun_bundler::options::OutputFile;
 use bun_bundler::transpiler::Transpiler;
 use bun_exe_format::identity::IdentityError;
@@ -77,8 +75,8 @@ pub(crate) enum CompileProduct<'r> {
 pub(crate) struct BundlerInputs<'a> {
     pub(crate) transpiler: &'a mut Transpiler<'a>,
     pub(crate) arena: &'a bun_alloc::Arena,
-    pub(crate) event_loop: EventLoop,
-    pub(crate) worker_pool: Option<NonNull<bun_threading::ThreadPool>>,
+    pub(crate) event_loop: &'a bun_event_loop::AnyEventLoop,
+    pub(crate) worker_pool: Option<&'a bun_threading::ThreadPool>,
     pub(crate) plugins: Option<PluginSetup<'a>>,
     pub(crate) file_map: Option<&'a FileMap>,
 }

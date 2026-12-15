@@ -4413,9 +4413,14 @@ class ServerHttp2Session extends Http2Session {
       flags: number,
     ) {
       if (!self || typeof stream !== "object" || stream.closed) return;
-      if (self.closed && (stream[bunHTTP2StreamStatus] & StreamState.Delivered) === 0) {
-        // Refuse a request that crossed our GOAWAY, or its stream would keep the session open.
+      if (
+        (stream[bunHTTP2StreamStatus] & StreamState.Delivered) === 0 &&
+        (self.closed || self[bunHTTP2Socket]?.writable === false)
+      ) {
+        // Refuse a request that crossed our GOAWAY or socket.end(), or its stream would keep the session open.
         self.#parser?.rstStream(stream.id, constants.NGHTTP2_REFUSED_STREAM);
+        // Behind a GOAWAY, the parser refuses requests itself and limits how many. close() would turn the timeout off.
+        if (!self.closed && !self.destroyed) sendGoaway(self, NGHTTP2_NO_ERROR, 0);
         return;
       }
       if (self[kTimeout]) self[kTimeout].refresh();

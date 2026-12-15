@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/tls.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 965212ea0a724c4241246f600e0d1ad87b09ebc169a4d382d8f3946ffe6ffcec.
+// Written against that file with the SHA-256 89dd943e9ba2a685515baad24fdea77533a75f4c93cba11e6219e969ca66a79f.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:tls"
@@ -63,6 +63,8 @@ netSymbols.partsOfTLS = {
   acceptedTransport: () => require("internal/net/accepted_transport"),
 };
 const kAcceptedTLS: typeof netSymbols.kAcceptedTLS = netSymbols.kAcceptedTLS;
+const kOwnListener: typeof netSymbols.kOwnListener = netSymbols.kOwnListener;
+const kResumeHandshake: typeof netSymbols.kResumeHandshake = netSymbols.kResumeHandshake;
 const kArmHandshakeTimeout: typeof netSymbols.kArmHandshakeTimeout = netSymbols.kArmHandshakeTimeout;
 const kPreHandshakeWrite: typeof netSymbols.kPreHandshakeWrite = netSymbols.kPreHandshakeWrite;
 const kEnableTrace: typeof netSymbols.kEnableTrace = netSymbols.kEnableTrace;
@@ -1384,11 +1386,12 @@ function Server(this: $Node.TLSServer, options?, secureConnectionListener?): voi
   validateNumber(handshakeTimeout, "options.handshakeTimeout");
   this._handshakeTimeout = handshakeTimeout;
 
-  this.on("connection", socket => {
+  this[kOwnListener] = socket => {
     if (!socket) return;
     // Skip only the accept path's own emit. A TLSSocket emitted again gets a TLS session inside it, like in Node.
     if (socket[kAcceptedTLS] === this) {
       socket[kAcceptedTLS] = null;
+      socket[kResumeHandshake]?.();
       return;
     }
     const wrapped = new TLSSocket(socket, {
@@ -1407,7 +1410,8 @@ function Server(this: $Node.TLSServer, options?, secureConnectionListener?): voi
     wrapped._requestCert = this._requestCert;
     wrapped._rejectUnauthorized = this._rejectUnauthorized;
     this[kArmHandshakeTimeout](wrapped);
-  });
+  };
+  this.on("connection", this[kOwnListener]);
 
   // Node registers the createServer callback as a plain "secureConnection"
   // listener, so a manual emit("secureConnection", socket) reaches it.

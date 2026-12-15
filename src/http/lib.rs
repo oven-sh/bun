@@ -705,15 +705,12 @@ impl<'a> ProxySettings<'a> {
         };
         Self::new(Some(proxy_href), Some(proxy_href), no_proxy)
     }
+}
 
-    /// Whether either proxy is an `https:` one.
-    pub fn has_https_proxy(&self) -> bool {
-        let (http_proxy, https_proxy) = match &self.buf {
-            Cow::Borrowed(href) => (*href, *href),
-            Cow::Owned(buf) => buf[..self.no_proxy_start].split_at(self.https_proxy_start),
-        };
-        URL::parse(http_proxy).is_https() || URL::parse(https_proxy).is_https()
-    }
+/// What the handshake with an `https:` proxy uses in place of the request's TLS options.
+pub struct ProxyTls {
+    pub props: Option<ssl_config::SharedPtr>,
+    pub reject_unauthorized: bool,
 }
 
 pub(crate) struct Proxy<'a> {
@@ -814,6 +811,7 @@ pub struct HTTPClient<'a> {
 
     pub(crate) state: InternalState<'a>,
     pub(crate) tls_props: Option<ssl_config::SharedPtr>,
+    pub(crate) proxy_tls: Option<ProxyTls>,
     /// The custom SSL context used for this request (None = default context).
     /// Set by HTTPThread.connect() when using custom TLS configs.
     pub(crate) custom_ssl_ctx: Option<RefPtr<HttpsContext>>,
@@ -1603,11 +1601,26 @@ impl<'a> HTTPClient<'a> {
         }
     }
 
+    fn current_proxy_tls(&self) -> Option<&ProxyTls> {
+        self.http_proxy().and(self.proxy_tls.as_ref())
+    }
+
+    /// The TLS options of the outer socket.
+    pub(crate) fn socket_tls_props(&self) -> Option<&ssl_config::SharedPtr> {
+        (self.current_proxy_tls()).map_or(self.tls_props.as_ref(), |tls| tls.props.as_ref())
+    }
+
+    pub(crate) fn socket_rejects_unauthorized(&self) -> bool {
+        (self.current_proxy_tls()).map_or(self.flags.reject_unauthorized, |tls| {
+            tls.reject_unauthorized
+        })
+    }
+
     /// How this request authenticates the peer of its outer socket on a fresh
     /// handshake (an HTTPS proxy's own certificate always takes the native path).
     pub(crate) fn socket_verification(&self) -> PeerVerification {
         if self.http_proxy().is_some() {
-            if self.flags.reject_unauthorized {
+            if self.socket_rejects_unauthorized() {
                 PeerVerification::Native
             } else {
                 PeerVerification::None
@@ -1659,8 +1672,12 @@ impl<'a> HTTPClient<'a> {
         ssl: &mut boringssl::c::SSL,
         allow_proxy_url: bool,
     ) -> ControlFlow<NextStep> {
-        if self.wants_server_identity_check() {
-            let enforce = self.flags.reject_unauthorized;
+        let enforce = if allow_proxy_url {
+            self.socket_rejects_unauthorized()
+        } else {
+            self.flags.reject_unauthorized
+        };
+        if enforce || self.wants_server_identity_check() {
             if let Some(cert_chain) = boringssl::c::SSL_get_peer_cert_chain(ssl) {
                 if let Some(x509) = boringssl::c::sk_X509_value(cert_chain, 0) {
                     let hostname = get_tls_hostname(self, allow_proxy_url);
@@ -1815,7 +1832,7 @@ impl<'a> HTTPClient<'a> {
 
                 configure_http_client_with_alpn(ssl, host_z, self.alpn_offer());
 
-                if self.flags.reject_unauthorized {
+                if self.socket_rejects_unauthorized() {
                     socket.set_inline_reject();
                 }
 

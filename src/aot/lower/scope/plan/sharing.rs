@@ -335,7 +335,8 @@ pub(super) fn is_immutable(context: &Context<'_, '_>, binding: BindingRef) -> bo
             | ClassSlot::ComputedKey(_)
             | ClassSlot::PrivateMethod(_)),
         ) => !class::is_filled_by_decorators(context.input.hir, slot),
-        ScopeSlot::Class(ClassSlot::StaticField(_) | ClassSlot::DecoratorState) => false,
+        ScopeSlot::Class(ClassSlot::StaticField(_) | ClassSlot::DecoratorState)
+        | ScopeSlot::TemplateObject(_) => false,
         _ => true,
     }
 }
@@ -402,7 +403,8 @@ fn create_variable_key(context: &Context<'_, '_>, binding: BindingRef) -> Option
             | ScopeSlot::WithObject
             | ScopeSlot::EvalVariables
             | ScopeSlot::ParameterEvalVariables
-            | ScopeSlot::ModuleInstance,
+            | ScopeSlot::ModuleInstance
+            | ScopeSlot::TemplateObject(_),
         ) => None,
     }
 }

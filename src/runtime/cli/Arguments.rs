@@ -1757,7 +1757,7 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
         if has_node_flag("--process-timeout") {
             ctx.runtime_options.process_timeout =
                 node_options::text_of_process("--process-timeout");
-            bun_options_types::node_module_flags::Bun__Node__ProcessTimeout
+            bun_core::node_module_flags::Bun__Node__ProcessTimeout
                 .store(true, core::sync::atomic::Ordering::Relaxed);
         }
         if cmd != CommandTag::TestCommand
@@ -1765,7 +1765,7 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
                 || (has_node_flag("--snapshot-blob")
                     && node_options::is_snapshot_blob_for_this_process()))
         {
-            (bun_options_types::node_module_flags::USES_STARTUP_SNAPSHOT)
+            (bun_core::node_module_flags::USES_STARTUP_SNAPSHOT)
                 .store(true, core::sync::atomic::Ordering::Relaxed);
         }
         if is_watched {
@@ -1789,7 +1789,7 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
             }
         }
         {
-            use bun_options_types::node_module_flags::{HAS_LOCAL_STORAGE_FILE, WEB_STORAGE};
+            use bun_core::node_module_flags::{HAS_LOCAL_STORAGE_FILE, WEB_STORAGE};
             use core::sync::atomic::Ordering::Relaxed;
             let has_file =
                 has_node_flags && node_options::text_of_process("--localstorage-file").is_some();
@@ -2356,8 +2356,7 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
             Bun__Node__ProcessPendingDeprecation.store(true, core::sync::atomic::Ordering::Relaxed);
         }
         parse_node_module_flags(&args, ctx.args.absolute_working_dir.as_deref().unwrap());
-        opts.no_module_sync =
-            bun_options_types::node_module_flags::RequireModule::Disabled.is_set();
+        opts.no_module_sync = bun_core::node_module_flags::RequireModule::Disabled.is_set();
         if let Some(path) = args.option(b"--redirect-warnings") {
             let _ = cli::Bun__Node__RedirectWarnings.set(path.into());
         }
@@ -3734,7 +3733,7 @@ fn refuse_value(message: &str) -> ! {
 }
 
 fn parse_node_module_flags(args: &clap::Args<clap::Help>, cwd: &[u8]) {
-    use bun_options_types::node_module_flags::*;
+    use bun_core::node_module_flags::*;
     use core::sync::atomic::Ordering::Relaxed;
     EXPOSE_INTERNALS.store(args.flag(b"--expose-internals"), Relaxed);
     HAS_PRELOAD.store(
@@ -3757,7 +3756,7 @@ fn parse_node_module_flags(args: &clap::Args<clap::Help>, cwd: &[u8]) {
 
 #[inline(never)]
 fn parse_flags_for_uncompiled_code(args: &clap::Args<clap::Help>, cwd: &[u8]) {
-    use bun_options_types::node_module_flags::*;
+    use bun_core::node_module_flags::*;
     use core::sync::atomic::Ordering::Relaxed;
 
     if let Some(path) = args.option(b"--experimental-package-map") {
@@ -3794,7 +3793,7 @@ fn parse_flags_for_uncompiled_code(args: &clap::Args<clap::Help>, cwd: &[u8]) {
     FROZEN_INTRINSICS.store(args.flag(b"--frozen-intrinsics"), Relaxed);
     ENTRY_URL.store(args.flag(b"--entry-url"), Relaxed);
     if let Some(input_type) = args.option(b"--input-type") {
-        use bun_options_types::node_module_flags::{InputLanguage, InputSystem};
+        use bun_core::node_module_flags::{InputLanguage, InputSystem};
         let (system, language) = match input_type {
             b"commonjs" => (InputSystem::CommonJs, InputLanguage::JavaScript),
             b"module" => (InputSystem::Esm, InputLanguage::JavaScript),

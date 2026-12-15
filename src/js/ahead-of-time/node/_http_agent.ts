@@ -1,12 +1,12 @@
 // What the compiler reads in place of src/js/node/_http_agent.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 67cc5f97f081690f6df7850bdf8a6bbf1cf2c03185674659ff014b48b6dcdca9.
+// Written against that file with the SHA-256 03a78524fcb74b9c06359ada6b62f09b2bc1de38ae663138b5ceb3a0508fd98f.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // This is a port of Node.js's lib/_http_agent.js
 // https://github.com/nodejs/node/blob/v26.3.0/lib/_http_agent.js
 const EventEmitter = require("node:events");
 const http = require("internal/http");
-const { parseProxyConfigFromEnv, checkShouldUseProxy } = http;
+const { parseProxyConfigFromEnv, checkShouldUseProxy, redactInvalidProxyUrl } = http;
 // A symbol taken out of a pattern is a plain `symbol` for the type checker, and what it keys is untyped.
 const kProxyConfig: typeof http.kProxyConfig = http.kProxyConfig;
 const kWaitForProxyTunnel: typeof http.kWaitForProxyTunnel = http.kWaitForProxyTunnel;
@@ -769,10 +769,10 @@ function shouldUseEnvProxy() {
   const httpProxy = process.env.http_proxy || process.env.HTTP_PROXY;
   const httpsProxy = process.env.https_proxy || process.env.HTTPS_PROXY;
   if (httpProxy && URL.canParse(httpProxy) === false) {
-    throw $ERR_INVALID_URL(httpProxy);
+    throw $ERR_INVALID_URL(redactInvalidProxyUrl(httpProxy));
   }
   if (httpsProxy && URL.canParse(httpsProxy) === false) {
-    throw $ERR_INVALID_URL(httpsProxy);
+    throw $ERR_INVALID_URL(redactInvalidProxyUrl(httpsProxy));
   }
   return true;
 }

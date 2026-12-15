@@ -182,7 +182,7 @@ pub enum IncludeDependencies {
 
 /// If a name is in several groups, the last group wins, as it does in `bun install`.
 const INSTALLED_DEPENDENCY_GROUPS: [DependencyGroup; 2] =
-    [DependencyGroup::DEPENDENCIES, DependencyGroup::OPTIONAL];
+    [DependencyGroup::Dependencies, DependencyGroup::Optional];
 
 impl PackageJSON {
     pub fn main(&self) -> &[u8] {
@@ -214,7 +214,7 @@ impl PackageJSON {
             rows.iter()
                 .rev()
                 .filter(move |row| row.key.slice() == name)
-                .filter_map(move |row| Some((row.value.as_str()?, group.behavior)))
+                .filter_map(move |row| Some((row.value.as_str()?, group.behavior())))
         })
     }
 }
@@ -786,18 +786,18 @@ impl PackageJSON {
                 let dependency_groups: &[DependencyGroup] =
                     if INCLUDE_DEPENDENCIES == IncludeDependencies::Main {
                         &[
-                            DependencyGroup::DEPENDENCIES,
-                            DependencyGroup::DEV,
-                            DependencyGroup::OPTIONAL,
+                            DependencyGroup::Dependencies,
+                            DependencyGroup::Dev,
+                            DependencyGroup::Optional,
                         ]
                     } else if !strings::contains(package_json_path, NODE_MODULES_NEEDLE) {
                         // One of the project's own package.json files. A package.json in the cache
                         // has a `package_id`, which is handled above.
                         &[
-                            DependencyGroup::PEER,
-                            DependencyGroup::DEPENDENCIES,
-                            DependencyGroup::DEV,
-                            DependencyGroup::OPTIONAL,
+                            DependencyGroup::Peer,
+                            DependencyGroup::Dependencies,
+                            DependencyGroup::Dev,
+                            DependencyGroup::Optional,
                         ]
                     } else {
                         // This runs for every package loaded from node_modules, so it only records
@@ -806,7 +806,7 @@ impl PackageJSON {
                             .iter()
                             .zip(&mut package_json.installed_dependency_rows)
                         {
-                            if let Some(group_json) = json.get(group.prop)
+                            if let Some(group_json) = json.get(group.prop())
                                 && let js_ast::ExprData::EObjectJSON(group_obj) = &group_json.data
                             {
                                 *rows = group_obj.get().rows();
@@ -817,7 +817,7 @@ impl PackageJSON {
 
                 let mut total_dependency_count: usize = 0;
                 for group in dependency_groups {
-                    if let Some(group_json) = json.get(group.prop) {
+                    if let Some(group_json) = json.get(group.prop()) {
                         total_dependency_count += group_json.property_count();
                     }
                 }
@@ -830,7 +830,7 @@ impl PackageJSON {
                     // A JSON escape is decoded outside the file's text, where offsets can't point.
                     let for_each_string = |visit: &mut dyn FnMut(&[u8])| {
                         for group in dependency_groups {
-                            let Some(group_json) = json.get(group.prop) else {
+                            let Some(group_json) = json.get(group.prop()) else {
                                 continue;
                             };
                             if let js_ast::ExprData::EObjectJSON(group_obj) = &group_json.data {
@@ -864,7 +864,7 @@ impl PackageJSON {
                         .expect("unreachable");
 
                     for group in dependency_groups {
-                        if let Some(group_json) = json.get(group.prop) {
+                        if let Some(group_json) = json.get(group.prop()) {
                             if let js_ast::ExprData::EObjectJSON(group_obj) = &group_json.data {
                                 for prop in group_obj.get().properties() {
                                     let name_str = slice_in_source_buf(
@@ -900,7 +900,7 @@ impl PackageJSON {
                                             name,
                                             version: dependency_version,
                                             name_hash,
-                                            behavior: group.behavior,
+                                            behavior: group.behavior(),
                                         };
                                         let ctx = Semver::semver_string::ArrayHashContext {
                                             arg_buf: source_buf,
@@ -1478,8 +1478,8 @@ impl<'a> Package<'a> {
             //    this is the version
 
             let remainder = &specifier_after_name[0..slash as usize];
-            if !remainder.is_empty() && remainder[0] == b'@' {
-                return Some(&remainder[1..]);
+            if let [b'@', rest @ ..] = remainder {
+                return Some(rest);
             }
 
             return Some(remainder);
@@ -1508,7 +1508,7 @@ impl<'a> Package<'a> {
         // the specifier. Searching the entire specifier misparses wildcard subpaths
         // whose matched substring contains `@` (e.g. `test-pkg/@scope/sub/index.js`
         // or `ember-source/@ember/renderer/...`) as if the package had a version.
-        let offset: usize = if package.name.is_empty() || package.name[0] != b'@' {
+        let offset: usize = if package.name.first() != Some(&b'@') {
             0
         } else {
             1
@@ -1519,8 +1519,8 @@ impl<'a> Package<'a> {
                 package.version = Self::parse_version(&specifier[offset..][at..]).unwrap_or(b"");
                 if package.version.is_empty() {
                     package.version = &specifier[offset..][at..];
-                    if !package.version.is_empty() && package.version[0] == b'@' {
-                        package.version = &package.version[1..];
+                    if let [b'@', rest @ ..] = package.version {
+                        package.version = rest;
                     }
                 }
                 package.name = &specifier[0..at + offset];

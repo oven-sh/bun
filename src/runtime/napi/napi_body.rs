@@ -2501,11 +2501,7 @@ unsafe extern "C" fn Bun__napi_register_cleanup_zig(env: &NapiEnv) {
     let rare_data = env.to_js().bun_vm().rare_data();
     // SAFETY: fn contract.
     unsafe {
-        rare_data.push_cleanup_hook(
-            env.to_js(),
-            env.as_mut_ptr().cast::<c_void>(),
-            Bun__napi_cleanup_env_cpp,
-        )
+        rare_data.push_cleanup_hook(env.as_mut_ptr().cast::<c_void>(), Bun__napi_cleanup_env_cpp)
     };
 }
 
@@ -2520,7 +2516,6 @@ unsafe extern "C" fn Bun__napi_run_finalizers_after_teardown_wait(env: &NapiEnv)
     // SAFETY: fn contract.
     unsafe {
         rare_data.push_cleanup_hook_after_teardown_wait(
-            env.to_js(),
             env.as_mut_ptr().cast::<c_void>(),
             NapiEnv__runFinalizers,
         )
@@ -4772,11 +4767,8 @@ impl NapiFinalizerTask {
             let this = bun_core::heap::into_raw(self);
             // SAFETY: the hook owns the box from here.
             unsafe {
-                vm.rare_data().push_cleanup_hook(
-                    vm.global(),
-                    this.cast::<c_void>(),
-                    Self::run_as_cleanup_hook,
-                )
+                vm.rare_data()
+                    .push_cleanup_hook(this.cast::<c_void>(), Self::run_as_cleanup_hook)
             };
         } else {
             vm.event_loop().enqueue_task(Task::from_boxed(self));

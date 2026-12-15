@@ -470,10 +470,16 @@ private:
                 if (httpResponseData->isDrainingBeforeClose()) [[unlikely]] {
                     return stopBehindClosingResponse((us_socket_t *) s, httpResponseData);
                 }
-                /* TLS holds the FIN of socket.end() back behind unsent ciphertext. As behind the FIN, no request follows: no onWritable would end its pause. */
-                if ((httpResponseData->state & HttpResponseData<SSL>::HTTP_NODE_HALF_CLOSED) && !us_socket_is_shut_down((us_socket_t *) s)) [[unlikely]] {
+                auto *nodeHttpResponseData = (HttpResponseData<SSL, true> *) httpResponseData;
+                nodeHttpResponseData->hasRefusedRequest = nodeHttpResponseData->refusesRequests;
+                /* TLS holds the FIN of socket.end() back behind unsent ciphertext. As behind the FIN, no request follows: no onWritable would end its pause. Nor does one follow a refused CONNECT or Upgrade. */
+                if (((httpResponseData->state & HttpResponseData<SSL>::HTTP_NODE_HALF_CLOSED) && !us_socket_is_shut_down((us_socket_t *) s))
+                    || (nodeHttpResponseData->refusesRequests && (httpResponseData->isConnectRequest || !httpRequest->getHeader("upgrade").empty()))) [[unlikely]] {
                     httpResponseData->state |= HttpResponseData<SSL>::HTTP_NODE_PARSING_STOPPED;
-                    ((HttpResponseData<SSL, true> *) httpResponseData)->lastMessageStartMs = 0;
+                    /* Node destroys the socket of a CONNECT that no listener takes. Here headersTimeout does. */
+                    if (!(httpResponseData->isConnectRequest && nodeHttpResponseData->wasTurnedAway())) {
+                        nodeHttpResponseData->lastMessageStartMs = 0;
+                    }
                     httpResponseData->isIdle = !(httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) && httpResponseData->nodeHttpQueuedPipelinedCount == 0;
                     return stopBehindClosingResponse((us_socket_t *) s, httpResponseData);
                 }
@@ -502,6 +508,17 @@ private:
                     nodeHttpResponseData->lastMessageStartMs = nodeCompatMonotonicMs();
                 }
                 nodeHttpResponseData->headersCompleted = true;
+
+                /* It is parsed and timed like any other, and gets no handler. */
+                if (nodeHttpResponseData->refusesRequests) [[unlikely]] {
+                    if (nodeHttpResponseData->refusedRequestCount < HttpResponseData<SSL, true>::REFUSED_REQUESTS_BEFORE_PAUSE) {
+                        nodeHttpResponseData->refusedRequestCount++;
+                    } else if (((us_socket_t *) s)->flags.last_write_failed) {
+                        /* A writable event is due, which ends the pause. */
+                        ((HttpResponse<SSL> *) s)->pauseReads(HttpResponseData<SSL>::READ_PAUSE_FLOOD);
+                    }
+                    return s;
+                }
             }
 
             bool isResponseOwed = httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING;
@@ -1322,8 +1339,9 @@ public:
 
     /* HTTP clients always send first (the request, or ClientHello for TLS), so defer
      * accept() until data arrives and dispatch the read immediately after accept. */
-    static int tcpListenOptions(int options) {
-        return options | LIBUS_LISTEN_DEFER_ACCEPT;
+    int tcpListenOptions(int options) const {
+        /* As in Node, node:https gives 'connection' a turn of the event loop ahead of the handshake. */
+        return SSL && isNodeHttp() ? options : options | LIBUS_LISTEN_DEFER_ACCEPT;
     }
 
     /* Listen to port using this HttpContext. ssl_ctx may be nullptr for plain HTTP. */

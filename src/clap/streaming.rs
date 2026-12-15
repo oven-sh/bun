@@ -177,7 +177,7 @@ where
                 }
 
                 if self.unknown_long_flags_are_errors && !self.iter.last_is_from_bun_options() {
-                    let next = self.iter.remain().first().copied().unwrap_or_default();
+                    let next = self.iter.remain().next().unwrap_or_default();
                     let is_own_flag =
                         |name: &[u8]| params.iter().any(|param| param.names.matches_long(name));
                     let Some(value_is_next_arg) =
@@ -201,7 +201,7 @@ where
                 if let Some(node) = self.node_flags
                     && maybe_value.is_none()
                     && (node.takes_value)(name)
-                    && (self.iter.remain().first()).is_some_and(|next| !next.starts_with(b"-"))
+                    && (self.iter.remain().next()).is_some_and(|next| !next.starts_with(b"-"))
                 {
                     let _ = self.iter.next();
                 }
@@ -369,7 +369,7 @@ where
                 let value_is_next_arg = from
                     .strip_prefix(full_arg)
                     .and_then(|rest| rest.strip_prefix(b"="))
-                    .is_some_and(|value| self.iter.remain().first() == Some(&value));
+                    .is_some_and(|value| self.iter.remain().next() == Some(value));
                 if value_is_next_arg {
                     let _ = self.iter.next();
                 }
@@ -408,9 +408,9 @@ where
                 kind: ArgKind::Long,
             }));
         }
-        if full_arg.starts_with(b"-") {
+        if let Some(rest) = full_arg.strip_prefix(b"-") {
             return Ok(Some(ArgInfo {
-                arg: &full_arg[1..],
+                arg: rest,
                 kind: ArgKind::Short,
             }));
         }
@@ -1261,8 +1261,8 @@ mod tests {
             self.args.next()
         }
 
-        fn remain(&self) -> &[&'a [u8]] {
-            self.args.remain
+        fn remain(&self) -> impl ExactSizeIterator<Item = &'a [u8]> {
+            self.args.remain()
         }
 
         fn last_is_from_bun_options(&self) -> bool {

@@ -1,6 +1,8 @@
 // The handle of the net.Socket that a TLS server emits as 'connection'. The TLSSocket's own handle has the descriptor, and all its reads.
 const AsyncContextFrame = require("internal/async_context_frame");
 const writeBypassingTLS = $bindgen("socket_body.bind.ts", "writeBypassingTLS");
+const { owner_symbol } = require("internal/async_hooks_tick").symbols;
+const { kAcceptedTLS, kResumeHandshake } = require("internal/net/symbols");
 const { UV_EBADF, UV_ECANCELED, UV_ENOBUFS, UV_EPIPE } = process.binding("uv");
 
 const US_PLAINTEXT_CLOSED = -1;
@@ -9,6 +11,8 @@ class TCP {
   #tlsSocket: any;
   #unsent: { req: any; data: Uint8Array; frame: unknown; onClose: () => void } | undefined;
   #isUnrefed = false;
+  // withholdHandshake() sets it, to go on once the write that waits is out.
+  withholdLater: (() => void) | undefined = undefined;
   reading = false;
   readStop = this.readStart;
   writeAsciiString = this.writeLatin1String;
@@ -29,6 +33,10 @@ class TCP {
 
   readStart() {
     return 0;
+  }
+
+  get hasWaitingWrite() {
+    return this.#unsent !== undefined;
   }
 
   writeBuffer(req: any, data: Uint8Array) {
@@ -66,7 +74,20 @@ class TCP {
     handle.#unsent = undefined;
     tlsSocket.removeListener("close", onClose);
     if (handle.#isUnrefed) tlsSocket.unref();
+    // withholdLater() frees the SSL, and native code is still inside a callback of that.
+    if (status === 0 && handle.withholdLater) setImmediate(TCP.#finishWrite, handle, req, frame, status);
+    else TCP.#finishWrite(handle, req, frame, status!);
+  }
+  static #finishWrite(handle: TCP, req: any, frame: unknown, status: number) {
+    const { withholdLater } = handle;
+    handle.withholdLater = undefined;
+    const socket = (handle as any)[owner_symbol];
+    // Ahead of the callback, so that the next write already goes to the plain handle.
+    if (status === 0 && !socket.destroyed && socket[kAcceptedTLS]) withholdLater?.();
     AsyncContextFrame.run(frame, req.oncomplete, req, status);
+    // withholdHandshake() paused it, and the server's own listener got the socket while this write waited.
+    const isPassedOn = socket[kResumeHandshake] && !socket[kAcceptedTLS];
+    if (status === 0 && isPassedOn && !handle.hasWaitingWrite && !socket.destroyed) handle.#tlsSocket._handle?.resume();
   }
   writeUtf8String(req: unknown, data: string) {
     return this.writeBuffer(req, Buffer.from(data, "utf8"));

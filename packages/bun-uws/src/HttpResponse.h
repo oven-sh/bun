@@ -350,11 +350,11 @@ public:
             auto *nodeHttpData = (HttpResponseData<SSL, true> *) data;
             const bool messageOpen = nodeHttpData->lastMessageStartMs != 0;
             /* The parser still counts the body of a head that onData refused. */
-            const bool refusedHead = !messageOpen && (data->state & HttpResponseData<SSL>::HTTP_NODE_PARSING_STOPPED) && nodeHttpData->parseError == HTTP_PARSER_ERROR_NONE;
+            const bool refusedHead = (!messageOpen || nodeHttpData->hasRefusedRequest) && (data->state & HttpResponseData<SSL>::HTTP_NODE_PARSING_STOPPED) && nodeHttpData->parseError == HTTP_PARSER_ERROR_NONE;
             /* Nor is it for a program that reads the socket itself. */
             const bool hasReader = data->inStream != nullptr || (data->state & HttpResponseData<SSL>::HTTP_NODE_RAW_READS);
             idle = refusedHead || (!(messageOpen && hasReader) && !data->hasIncompleteRequestBody() && !data->hasBufferedPartialRequestHeaders());
-            if (idle && messageOpen && !Super::hasFullyDrained()) {
+            if (idle && messageOpen && !nodeHttpData->wasTurnedAway() && !Super::hasFullyDrained()) {
                 /* The handler of this request still runs and its response has unsent bytes: close when they are out. */
                 data->state |= HttpResponseData<SSL>::HTTP_CLOSE_WHEN_IDLE;
                 idle = false;

@@ -6,7 +6,7 @@
 // multiple consumers. Each consumer has an independent cursor into a
 // shared buffer.
 
-const { broadcastProtocol, drainableProtocol } = require("internal/streams/iter/types");
+const { getProtocolMethod, broadcastProtocol, drainableProtocol } = require("internal/streams/iter/types");
 
 const { from, isAsyncIterable, isSyncIterable } = require("internal/streams/iter/from");
 
@@ -18,7 +18,6 @@ const {
   kResolvedPromise,
   convertChunks,
   createBatchEntry,
-  getProtocolMethod,
   getWriterSignal,
   getMinCursor,
   onSignalAbort,

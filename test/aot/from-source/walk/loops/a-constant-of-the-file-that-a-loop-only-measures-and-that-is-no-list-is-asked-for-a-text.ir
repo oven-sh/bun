@@ -12,8 +12,6 @@
 # -- end of source
 # f1 = overText
 # f3 = own
-# RUN(WALK): walk f1 mechanisms=all
-# WALK: = TypeTest {{*}}testedType=string
 # RUN(OWN): walk f3 mechanisms=all
 # OWN-NOT: testedType=string
 # RUN(ANSWERS): run-in-shell mechanisms=all

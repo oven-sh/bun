@@ -800,3 +800,158 @@ describe.each(["http", "https"] as const)("%s: an 8 MiB response that closes the
     }).toEqual({ outcome: "close", statusLine: "HTTP/1.1 200 OK", bodyLength: BIG.length, bodyIntact: true });
   });
 });
+
+describe("a raw write that is pending when a request arrives", () => {
+  const MESSAGE = Buffer.from("hello\r\n");
+  // More than the kernel takes in one send.
+  const PAGE = Buffer.alloc(8 << 20, "x");
+  const REQUEST = "GET / HTTP/1.1\r\nHost: x\r\n\r\n";
+  const LAST_REQUEST = "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+  const UPGRADE = "GET / HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: x\r\n\r\n";
+  const CONNECT = "CONNECT x:1 HTTP/1.1\r\nHost: x\r\n\r\n";
+  const ignore = () => {};
+
+  async function roundTrip() {
+    await using other = net.createServer(socket => socket.end());
+    await once(other.listen(0, "127.0.0.1"), "listening");
+    await once(net.connect((other.address() as net.AddressInfo).port, "127.0.0.1").resume(), "close");
+  }
+
+  // "handed over" is TLS 1.3 to a server that gets its connections through emit("connection").
+  type Transport = "TCP" | "TLSv1.2" | "TLSv1.3" | "handed over";
+  async function start(transport: Transport, event: string, listener: (socket: net.Socket) => unknown) {
+    const served: string[] = [];
+    const server = transport === "TCP" ? http.createServer() : https.createServer(tlsCert);
+    server.on("request", (_req, res) => (served.push("request"), res.end("answer")));
+    for (const name of ["upgrade", "connect"]) server.on(name, (_req, socket) => (served.push(name), socket.destroy()));
+    server.on(event, socket => listener(socket.on("error", ignore)));
+    const front = transport === "handed over" ? net.createServer(socket => server.emit("connection", socket)) : server;
+    await once(front.listen(0, "127.0.0.1"), "listening");
+    const options = { port: (front.address() as net.AddressInfo).port, host: "127.0.0.1" };
+    const client =
+      transport === "TCP"
+        ? net.connect(options)
+        : tls.connect({
+            ...options,
+            rejectUnauthorized: false,
+            maxVersion: transport === "TLSv1.2" ? transport : "TLSv1.3",
+          });
+    const closed = new Promise(resolve => client.on("error", ignore).once("close", resolve));
+    return {
+      server,
+      client,
+      served,
+      waitFor(name: string) {
+        const failed = closed.then(() => Promise.reject(new Error(`the client closed before '${name}'`)));
+        return Promise.race([once(server, name), failed]);
+      },
+      async readAll() {
+        const chunks: Buffer[] = [];
+        client.on("data", (chunk: Buffer) => chunks.push(chunk));
+        await closed;
+        return Buffer.concat(chunks);
+      },
+      [Symbol.dispose]() {
+        client.destroy();
+        server.closeAllConnections();
+        front.close();
+      },
+    };
+  }
+
+  test.each([
+    ["an Upgrade", UPGRADE + "\x01 is no HTTP"],
+    ["a CONNECT", CONNECT + "\x01 is no HTTP"],
+    ["a pipeline", REQUEST + REQUEST],
+  ])("end(page) refuses %s, and sends all of the page behind the peer's FIN", async (_name, request) => {
+    using peer = await start("TCP", "connection", socket => socket.end(PAGE));
+    peer.client.end(request);
+    expect({ pageIntact: (await peer.readAll()).equals(PAGE), served: peer.served }).toEqual({
+      pageIntact: true,
+      served: [],
+    });
+  });
+
+  test.each<[Transport, string, Buffer]>([
+    ["TCP", "a large", PAGE],
+    ["TLSv1.3", "a short", MESSAGE],
+    ["TLSv1.3", "a large", PAGE],
+    ["TLSv1.2", "a large", PAGE],
+  ])("%s: the response follows %s greeting", async (transport, _name, greeting) => {
+    const event = transport === "TCP" ? "connection" : "secureConnection";
+    using peer = await start(transport, event, socket => socket.write(greeting));
+    let bytesRead = 0;
+    peer.server.on("request", req => (bytesRead = req.socket.bytesRead));
+    peer.client.write(LAST_REQUEST);
+    const received = await peer.readAll();
+    expect(received.subarray(0, greeting.length).equals(greeting)).toBe(true);
+    expect(received.toString("latin1", greeting.length)).toMatch(/^HTTP\/1\.1 200 OK\r\n.*\r\n\r\nanswer$/s);
+    expect({ bytesRead, served: peer.served }).toEqual({ bytesRead: LAST_REQUEST.length, served: ["request"] });
+  });
+
+  // Winsock takes the page in one send.
+  describe.skipIf(isWindows)("while the peer does not read", () => {
+    // The server shares this event loop, so it has read the bytes by the end of a later round trip.
+    async function send(client: net.Socket, data: string) {
+      await new Promise(resolve => client.write(data, () => resolve(undefined)));
+      await roundTrip();
+    }
+
+    describe.each<[Transport, string]>([
+      ["TCP", "connection"],
+      ["TLSv1.3", "secureConnection"],
+      ["TLSv1.2", "secureConnection"],
+      ["handed over", "secureConnection"],
+    ])("%s: a write from '%s' is pending", (transport, event) => {
+      test("a request that waited keeps its body when the response ends first", async () => {
+        const body = Promise.withResolvers<string>();
+        using peer = await start(transport, event, socket => socket.write(PAGE, ignore));
+        peer.server.removeAllListeners("request").on("request", (req, res) => {
+          let text = "";
+          req.on("data", chunk => (text += chunk)).on("end", () => body.resolve(text));
+          req.pause();
+          res.end(() => setImmediate(() => req.resume()));
+        });
+        await send(peer.client, "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\nbody");
+        peer.client.resume().once("close", () => body.reject(new Error("the client closed")));
+        expect(await body.promise).toBe("body");
+      });
+
+      test("a request that waited and is only paused does not hold up the next one", async () => {
+        const body = PAGE.subarray(0, 1 << 20);
+        using peer = await start(transport, event, socket => socket.write(PAGE, ignore));
+        peer.server.prependListener("request", req => req.pause());
+        await send(peer.client, `POST / HTTP/1.1\r\nHost: x\r\nContent-Length: ${body.length}\r\n\r\n`);
+        expect(peer.served).toEqual([]);
+        peer.client.write(body);
+        peer.client.write(LAST_REQUEST);
+        await peer.readAll();
+        expect(peer.served).toEqual(["request", "request"]);
+      });
+
+      test("a peer is served at once when nothing waits for the write", async () => {
+        using peer = await start(transport, event, socket => socket.write(PAGE));
+        peer.client.write(LAST_REQUEST);
+        const [req] = await peer.waitFor("request");
+        expect(req.socket.writableLength).toBeGreaterThanOrEqual(PAGE.length);
+        expect((await peer.readAll()).indexOf("HTTP/1.1 200 OK")).toBe(PAGE.length);
+      });
+
+      test("the requests wait for a greeting, and are served in their order with their bodies", async () => {
+        const events: string[] = [];
+        using peer = await start(transport, event, socket => {
+          events.push(`write() returned ${socket.write(PAGE, () => events.push("written"))}`);
+        });
+        peer.server.removeAllListeners("request").on("request", (req, res) => {
+          events.push(req.method!);
+          req.pipe(res);
+        });
+        await send(peer.client, "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\nbody" + LAST_REQUEST);
+        expect(events).toEqual(["write() returned false"]);
+        const responses = (await peer.readAll()).toString("latin1", PAGE.length);
+        expect(responses).toMatch(/^HTTP\/1\.1 200 OK\r\n.*\r\nbody\r\n.*HTTP\/1\.1 200 OK\r\n/s);
+        expect(events).toEqual(["write() returned false", "written", "POST", "GET"]);
+      });
+    });
+  });
+});

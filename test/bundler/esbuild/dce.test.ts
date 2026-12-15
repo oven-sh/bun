@@ -4009,6 +4009,7 @@ describe("bundler", () => {
       },
       bundling,
       minifySyntax: true,
+      minifyRestructure: !bundling,
       run: { stdout: "1\n2" },
     });
   }

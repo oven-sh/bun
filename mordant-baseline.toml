@@ -88,7 +88,7 @@
 "const_param_copies_code:src/js_parser/p.rs" = 1
 "const_param_copies_code:src/js_parser/visit/mod.rs" = 1
 "duplicate_body:src/js_parser/parse/parse_prefix.rs" = 1
-"duplicate_body:src/js_parser/parse/parse_suffix.rs" = 3
+"duplicate_body:src/js_parser/parse/parse_suffix.rs" = 2
 "enum_collapsed_to_bool:src/js_parser/scan/scan_imports.rs" = 1
 "field_valid_only_when:src/js_parser/p.rs" = 1
 "field_valid_only_when:src/js_parser/parser.rs" = 1

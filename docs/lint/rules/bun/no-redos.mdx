@@ -151,7 +151,8 @@ Once you've fixed the exponential patterns, switch to `"quadratic"` to find the 
 - It skips `RegExp()` with an argument that isn't a constant, and a fragment like `/\d+px/.source`. It checks a regular expression in a variable even if you only use its `source`.
 - It reports a copy like `new RegExp(pattern.source, "i")` only if the new flags make it slower than `pattern`.
 - It checks one search from the start of the input. It doesn't add up the searches of `replaceAll()` and `split()`, or of `replace()`, `match()` and `matchAll()` with the `g` flag. `"[".repeat(n).replace(/\[[^\]]+\]|[^]/g, "")` takes O(n^2) time, and the rule doesn't report it.
-- A pattern can be slower than the report says. With a backreference or a count, the input may be slow for only some values of `n`.
+- It assumes that `lastIndex` is 0. `/(?<=\()(\w+\s?)*\)/y` only takes exponential time from a later position, and the rule doesn't report it.
+- A pattern can be slower than the report says. With a backreference or a count, the input may be slow for only some values of `n`, and each repeated part may need its own.
 - It assumes an engine that backtracks as the specification describes. An engine may optimize a reported pattern.
 - A count below 5,000, as in `.{0,1000}`, counts as a constant. The rule reports counts that explode on a short input, like `/^(\w+\s?){1,50}$/`, but not a pattern that is linear with a large constant, like `/(.{1,3}){1,10}$/`. That constant can be seconds: the rule doesn't report `/^.{0,1000}.{0,1000}.{0,1000}.{0,1000}x/`.
 - It finds a count that explodes by trying a fixed list of inputs, so it can miss one, even with `reportUnknown`. It assumes that a count of 8 or less doesn't explode, and misses `/^(\w?\w?\w?\w?\w?){8}$/`.

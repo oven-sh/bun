@@ -19,7 +19,7 @@ const DOUBLINGS: usize = 32;
 /// recheck's `maxDegree`. What is steeper takes too many steps on a short input.
 pub(super) const MAX_DEGREE: u32 = 4;
 
-/// The runs of a pattern, by their input without its last letter. The work is spent again each time, so this has no
+/// The runs of a program, by their input without its last letter. The work is spent again each time, so this has no
 /// effect on a verdict.
 pub(super) type Runs = FxHashMap<Word, Vec<Run>>;
 
@@ -28,24 +28,46 @@ pub(super) struct Matcher<'a> {
     width: usize,
     runs: &'a RefCell<Runs>,
     budget: &'a Budget,
+    /// For [`Matcher::keeps_growing`], whose inputs are longer.
+    reserve: Budget,
+}
+
+fn input_of(witness: &Witness, count: usize, budget: &Budget) -> Option<Word> {
+    let mut input = Word::new();
+    for (prefix, pump) in &witness.pumps {
+        let length = prefix.len() + pump.len().saturating_mul(count);
+        budget.spend(length)?;
+        input.reserve(length + witness.suffix.len());
+        input.extend_from_slice(prefix);
+        input.extend_from_slice(&pump.repeat(count));
+    }
+    input.extend_from_slice(&witness.suffix);
+    Some(input)
 }
 
 impl<'a> Matcher<'a> {
     pub(super) fn new(
         pattern: &'a Pattern,
+        model: Model,
         runs: &'a RefCell<Runs>,
         budget: &'a Budget,
     ) -> Option<Matcher<'a>> {
         Some(Matcher {
-            machine: Machine::new(pattern, &Program::new(pattern, Model::Real, budget)?),
+            machine: Machine::new(pattern, &Program::new(pattern, model, budget)?),
             width: pattern.width() as usize,
             runs,
             budget,
+            reserve: Budget::times(4),
         })
     }
 
-    /// How the steps grow with the repetitions of the pumps, if that is at most `bound`. `None`: out of budget.
-    pub(super) fn growth(&mut self, witness: &Witness, bound: Complexity) -> Option<Complexity> {
+    /// How the steps grow with the repetitions of the pumps, if that is above `to_beat` and at most `bound`. `None`: out of budget.
+    pub(super) fn growth(
+        &mut self,
+        witness: &Witness,
+        to_beat: Complexity,
+        bound: Complexity,
+    ) -> Option<Complexity> {
         if let Some(complexity) = self.explosion(witness)? {
             return Some(complexity);
         }
@@ -64,14 +86,16 @@ impl<'a> Matcher<'a> {
         let stride = first.div_ceil(2).next_multiple_of(STRIDE);
         let mut samples = Vec::new();
         let mut complexity = LINEAR;
-        for degree in (2..=MAX_DEGREE).take_while(|it| Complexity::Polynomial(*it) <= bound) {
+        'degrees: for degree in
+            (2..=MAX_DEGREE).take_while(|it| Complexity::Polynomial(*it) <= bound)
+        {
             while samples.len() < degree as usize + 3 {
                 let Some(steps) = self.steps(witness, first + stride * samples.len()) else {
-                    return Some(complexity);
+                    break 'degrees;
                 };
-                samples.push(i128::from(steps));
+                samples.push(steps);
             }
-            let mut differences = samples.clone();
+            let mut differences: Vec<i128> = samples.iter().copied().map(i128::from).collect();
             for _ in 0..degree {
                 differences = differences
                     .iter()
@@ -89,7 +113,35 @@ impl<'a> Matcher<'a> {
                 break;
             }
         }
-        Some(complexity)
+        if complexity > to_beat
+            && self.keeps_growing(witness, first, stride, &samples) == Some(true)
+        {
+            return Some(complexity);
+        }
+        Some(LINEAR)
+    }
+
+    /// Whether a longer input takes 1.5 times the steps per pump. `^(.{1,64})\1+$` is linear, but its steps wobble.
+    fn keeps_growing(
+        &mut self,
+        witness: &Witness,
+        first: usize,
+        stride: usize,
+        samples: &[u64],
+    ) -> Option<bool> {
+        const MAX_ROUNDS: usize = 6;
+        let mut limit = samples.iter().max()? / 2 * 3;
+        let mut count = first + stride * (samples.len() - 1);
+        for _ in 0..MAX_ROUNDS {
+            // At most twice as many, and in the same phase.
+            count += count - count % stride;
+            limit = limit.saturating_mul(2).min(MAX_STEPS);
+            let input = input_of(witness, count, &self.reserve)?;
+            if self.machine.run(&input, limit, &self.reserve)?.steps >= limit {
+                return Some(true);
+            }
+        }
+        Some(false)
     }
 
     /// How steep the growth is if a short input takes too many steps, even if a count ends the growth later.
@@ -140,17 +192,17 @@ impl<'a> Matcher<'a> {
         Some(None)
     }
 
+    /// Whether the input explodes at `count` and not well below. A steep polynomial takes as many steps on so long an input.
+    pub(super) fn explodes_only_at(&mut self, witness: &Witness, count: usize) -> Option<bool> {
+        Some(
+            self.steps(witness, count / 16)? < TOO_MANY_STEPS
+                && self.steps(witness, count)? >= MAX_STEPS,
+        )
+    }
+
     /// At least 1. It stops counting at [`MAX_STEPS`].
     fn steps(&mut self, witness: &Witness, count: usize) -> Option<u64> {
-        let mut input = Word::new();
-        for (prefix, pump) in &witness.pumps {
-            let length = prefix.len() + pump.len().saturating_mul(count);
-            self.budget.spend(length)?;
-            input.reserve(length + witness.suffix.len());
-            input.extend_from_slice(prefix);
-            input.extend_from_slice(&pump.repeat(count));
-        }
-        input.extend_from_slice(&witness.suffix);
+        let mut input = input_of(witness, count, self.budget)?;
         let (&last, rest) = input.split_last()?;
         let mut runs = self.runs.borrow_mut();
         if let Some(run) = runs

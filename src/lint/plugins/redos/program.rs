@@ -59,6 +59,8 @@ pub(super) enum Instruction {
 pub(super) enum Model {
     /// What the pattern means. No automaton can do that for a backreference.
     Real,
+    /// Like `Real`, but a loop also stops at its [`Repeat::lost_limit`].
+    Limited,
     /// A backreference matches whatever its group can match.
     Unrolled,
     /// Also, a large count is a loop. That is smaller, and shows the ambiguity of `(a|a){40}`, which is finite.
@@ -69,6 +71,12 @@ pub(super) enum Model {
     Spelled,
     /// Like `Looped`, but a lookbehind is read like other text, and other assertions are left out. Only good for guessing inputs.
     Flat,
+}
+
+impl Model {
+    fn is_real(self) -> bool {
+        matches!(self, Model::Real | Model::Limited)
+    }
 }
 
 /// Where an automaton of the program differs from the pattern.
@@ -222,7 +230,7 @@ impl Compiler<'_> {
         }
         let (pattern, direction) = (self.pattern, cx.direction);
         let is_backward = direction == Direction::Backward;
-        let is_real = self.model == Model::Real;
+        let is_real = self.model.is_real();
         let outcomes = |negate| if negate { (FAIL, next) } else { (next, FAIL) };
         Some(match *term {
             Term::Read(set) => self.push(Instruction::Read {
@@ -362,8 +370,10 @@ impl Compiler<'_> {
     fn repeat(&mut self, repeat: &Repeat, next: Pc, mut cx: Context) -> Option<Pc> {
         let (mut min, mut max) = (repeat.min, repeat.max);
         let mut can_skip = false;
-        self.differences.in_counts |= repeat.has_lost_limit;
-        if !matches!(self.model, Model::Real | Model::Unrolled) {
+        self.differences.in_counts |= repeat.lost_limit.is_some();
+        if self.model == Model::Limited {
+            max = repeat.lost_limit.unwrap_or(max);
+        } else if !matches!(self.model, Model::Real | Model::Unrolled) {
             let is_large = |count: u32| count > 1 && count.saturating_mul(cx.copies) > SMALL_COUNT;
             if matches!(repeat.body, Term::Read(_)) {
                 if is_large(max - min) {
@@ -379,7 +389,17 @@ impl Compiler<'_> {
             (min..repeat.min).try_fold(next, |next, _| self.iteration(repeat, next, cx))?
         } else if min < repeat.min || can_skip {
             self.differences.in_least_counts |= min < repeat.min;
-            self.push(Instruction::Unsure(next))
+            let exit = self.push(Instruction::Unsure(next));
+            // In `(a|(?<=aa)){4,9}`, only the iterations that are left out are ambiguous. An outer loop multiplies that.
+            if min < repeat.min
+                && cx.place != NOWHERE
+                && self.pattern.can_be_empty(&repeat.body)
+                && self.pattern.has_assertion(&repeat.body)
+            {
+                self.push(Instruction::Split(exit, exit))
+            } else {
+                exit
+            }
         } else {
             next
         };
@@ -401,8 +421,8 @@ impl Compiler<'_> {
             let leave = self.push(Instruction::Leave(start));
             let body = self.iteration(repeat, leave, cx)?;
             let mut enter = self.push(Instruction::Enter(body));
-            if self.model != Model::Real
-                && (repeat.max != INFINITY || repeat.has_lost_limit || can_skip)
+            if !self.model.is_real()
+                && (repeat.max != INFINITY || repeat.lost_limit.is_some() || can_skip)
             {
                 enter = self.push(Instruction::Unsure(enter));
             }
@@ -428,7 +448,7 @@ impl Compiler<'_> {
 
     fn iteration(&mut self, repeat: &Repeat, next: Pc, cx: Context) -> Option<Pc> {
         let mut next = self.term(&repeat.body, next, cx)?;
-        if self.model == Model::Real {
+        if self.model.is_real() {
             self.budget.spend(repeat.groups.len())?;
             for group in repeat.groups.clone() {
                 next = self.push(Instruction::Clear { group, next });

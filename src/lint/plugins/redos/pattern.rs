@@ -49,8 +49,8 @@ pub(super) struct Repeat {
     pub(super) body: Term,
     pub(super) min: u32,
     pub(super) max: u32,
-    /// `max` is infinite only because of [`UNBOUNDED_FROM`].
-    pub(super) has_lost_limit: bool,
+    /// The limit in the source, if `max` is infinite only because of [`UNBOUNDED_FROM`].
+    pub(super) lost_limit: Option<u32>,
     pub(super) is_greedy: bool,
     /// The groups in it, which each iteration resets.
     pub(super) groups: Range<u32>,
@@ -91,6 +91,8 @@ pub(super) struct Pattern {
     pub(super) places: Vec<Range<u32>>,
     /// The different counts between [`SMALL_COUNT`] and [`UNBOUNDED_FROM`], in ascending order.
     pub(super) counts: Vec<u32>,
+    /// The sum of each [`Repeat::lost_limit`].
+    pub(super) lost_limits: u32,
     pub(super) alphabet: Alphabet,
     pub(super) is_sticky: bool,
 }
@@ -122,6 +124,7 @@ impl Pattern {
             groups: Vec::new(),
             places: Vec::new(),
             counts: Vec::new(),
+            lost_limits: 0,
             sets: Interner::new(),
             ascii_sets: [ANY; 256],
             end,
@@ -154,6 +157,7 @@ impl Pattern {
             groups: lowering.groups,
             places: lowering.places,
             counts: lowering.counts,
+            lost_limits: lowering.lost_limits,
             is_sticky: flags.sticky,
         })
     }
@@ -171,15 +175,25 @@ impl Pattern {
 
     /// Whether there is a `^`, `$`, `\b` or the like outside of a lookaround.
     pub(super) fn has_anchor(&self, term: &Term) -> bool {
+        self.any_assertion(term, |it| match it {
+            Term::Look { negate, body, .. } => *negate && matches!(**body, Term::Read(_)),
+            _ => true,
+        })
+    }
+
+    pub(super) fn has_assertion(&self, term: &Term) -> bool {
+        self.any_assertion(term, |_| true)
+    }
+
+    fn any_assertion(&self, term: &Term, test: fn(&Term) -> bool) -> bool {
         match term {
             Term::Read(_) | Term::Reference { .. } => false,
             Term::Sequence(terms) | Term::Choice(terms) => {
-                terms.iter().any(|it| self.has_anchor(it))
+                terms.iter().any(|it| self.any_assertion(it, test))
             }
-            Term::Repeat(repeat) => self.has_anchor(&repeat.body),
-            Term::Capture(group) => self.has_anchor(&self.groups[*group as usize]),
-            Term::Look { negate, body, .. } => *negate && matches!(**body, Term::Read(_)),
-            Term::Boundary { .. } => true,
+            Term::Repeat(repeat) => repeat.max > 0 && self.any_assertion(&repeat.body, test),
+            Term::Capture(group) => self.any_assertion(&self.groups[*group as usize], test),
+            Term::Look { .. } | Term::Boundary { .. } => test(term),
         }
     }
 
@@ -338,6 +352,7 @@ struct Lowering<'a> {
     groups: Vec<Term>,
     places: Vec<Range<u32>>,
     counts: Vec<u32>,
+    lost_limits: u32,
     sets: Interner<Ranges>,
     /// The set of each ASCII character without and with the `i` flag, or [`ANY`] if there is none yet.
     ascii_sets: [Set; 256],
@@ -440,17 +455,21 @@ impl<'a> Lowering<'a> {
                 let first_group = self.groups.len() as u32;
                 let body = self.term(element, flags, depth + 1)?;
                 self.places.push(node.start()..node.end());
-                let count = if max == INFINITY { min } else { max };
-                if SMALL_COUNT < count && count < UNBOUNDED_FROM {
-                    self.counts.push(count);
+                for count in [min, max] {
+                    if SMALL_COUNT < count && count < UNBOUNDED_FROM {
+                        self.counts.push(count);
+                    }
                 }
                 let has_lost_limit =
                     (UNBOUNDED_FROM..INFINITY).contains(&max) && max - min > SMALL_COUNT;
+                if has_lost_limit {
+                    self.lost_limits = self.lost_limits.saturating_add(max);
+                }
                 Term::Repeat(Box::new(Repeat {
                     body,
                     min,
                     max: if has_lost_limit { INFINITY } else { max },
-                    has_lost_limit,
+                    lost_limit: has_lost_limit.then_some(max),
                     is_greedy: greedy,
                     groups: first_group..self.groups.len() as u32,
                     place: self.places.len() as u32 - 1,

@@ -35,7 +35,7 @@ use bun_lint::regex::{Mode, Options, parse_flags, parse_pattern};
 use failing::Source;
 use interner::Interner;
 use measure::{Matcher, Runs};
-use pattern::Pattern;
+use pattern::{Pattern, UNBOUNDED_FROM};
 use program::{Model, NOWHERE, Program};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -98,6 +98,10 @@ impl Budget {
 
     fn small() -> Budget {
         Budget(Cell::new(Budget::FULL / 8))
+    }
+
+    fn times(factor: usize) -> Budget {
+        Budget(Cell::new(Budget::FULL * factor))
     }
 
     fn left(&self) -> usize {
@@ -345,6 +349,9 @@ impl Analysis<'_> {
         {
             self.guess::<N>(padded, highest, bound, looks_behind);
         }
+        if bound == Complexity::Exponential && bound > self.to_beat() {
+            self.exceed_lost_limits::<N>();
+        }
         // These come last, since a report leaves less budget for a higher degree.
         if self.is_worth_measuring(bound) {
             if looks_behind {
@@ -373,6 +380,31 @@ impl Analysis<'_> {
             })
     }
 
+    /// `^(.|\s){1,5000}$` cannot fail without its limit, and explodes on an input that exceeds it.
+    fn exceed_lost_limits<const N: usize>(&mut self) -> Option<()> {
+        /// The program and the input grow with the limits, so the budget does too.
+        const MAX_LIMITS: usize = 1 << 16;
+        let limits = self.pattern.lost_limits as usize;
+        if !(1..=MAX_LIMITS).contains(&limits) {
+            return None;
+        }
+        let paths = self.all_paths::<N>(Model::Unrolled, &Budget::new())?;
+        let budget = &Budget::times(limits.div_ceil(UNBOUNDED_FROM as usize));
+        let runs = &RefCell::default();
+        let mut matcher = Matcher::new(self.pattern, Model::Limited, runs, budget)?;
+        for witness in Ambiguity::new(&paths, Wanted::All, Counted::Any, &Budget::new())
+            .witnesses(&Budget::new())
+            .take_while(|it| it.complexity == Complexity::Exponential)
+        {
+            if matcher.explodes_only_at(&witness, limits + 1)? {
+                let count = Some(limits + 1);
+                self.record(Witness { count, ..witness });
+                break;
+            }
+        }
+        Some(())
+    }
+
     /// A lookbehind reads from its end, so the loop in `(?<=<a[^>]* b=)\w` is slow if only what follows it repeats.
     fn repeat_tails<const N: usize>(&mut self, bound: Complexity) -> Option<()> {
         // A tail ignores anchors, and engines skip the lookbehind where the rest cannot match.
@@ -381,7 +413,7 @@ impl Analysis<'_> {
         }
         let budget = &self.budget(bound);
         let paths = self.all_paths::<N>(Model::Flat, budget)?;
-        let mut matcher = Matcher::new(self.pattern, self.runs, budget)?;
+        let mut matcher = Matcher::new(self.pattern, Model::Real, self.runs, budget)?;
         for component in paths.components.iter() {
             let Some(cycle) = paths.graph.cycle_edge(component[0], &paths.components) else {
                 continue;
@@ -397,7 +429,7 @@ impl Analysis<'_> {
                     count: None,
                     places: [NOWHERE, cycle.place],
                 };
-                witness.complexity = matcher.growth(&witness, bound)?;
+                witness.complexity = matcher.growth(&witness, self.to_beat(), bound)?;
                 self.record(witness);
             }
         }
@@ -634,7 +666,12 @@ impl Analysis<'_> {
             .chain(with_suffix)
             .chain(with_prefix)
             .chain(with_pump);
-        let measured = self.try_growth(witnesses, goal, bound, looks_behind);
+        let measured = self.try_growth(witnesses.clone(), goal, bound, looks_behind);
+        // Measuring a degree can use up the budget before an input that explodes has its turn.
+        if measured.is_none() && goal == Complexity::Exponential {
+            let steep = witnesses.filter(|it| it.complexity == goal);
+            self.try_growth(steep, goal, LINEAR, looks_behind);
+        }
         seeds.retain(|it| it.complexity.min(goal) == Complexity::Exponential);
         if !seeds.is_empty() && !self.pattern.counts.is_empty() && self.is_worth_measuring(goal) {
             self.try_counts(&seeds, &ends);
@@ -650,7 +687,7 @@ impl Analysis<'_> {
         looks_behind: bool,
     ) -> Option<()> {
         let budget = &self.budget(goal);
-        let mut matcher = Matcher::new(self.pattern, self.runs, budget)?;
+        let mut matcher = Matcher::new(self.pattern, Model::Real, self.runs, budget)?;
         for mut witness in witnesses {
             if !self.is_worth_measuring(goal) {
                 break;
@@ -661,7 +698,7 @@ impl Analysis<'_> {
                     if self.to_beat() >= bound.min(Complexity::Polynomial(measure::MAX_DEGREE)) {
                         matcher.explosion(&witness)?.unwrap_or(LINEAR)
                     } else {
-                        matcher.growth(&witness, bound)?
+                        matcher.growth(&witness, self.to_beat(), bound)?
                     };
                 witness.complexity = growth.min(goal);
                 self.record(witness);
@@ -673,7 +710,7 @@ impl Analysis<'_> {
     /// `^(.|\s){1,500}$` only explodes on more than 500 characters, and `^(?=.{1,32}$)(a+)+$` only on nearly 32.
     fn try_counts(&mut self, seeds: &[Witness], ends: &[Word]) -> Option<()> {
         let budget = &Budget::new();
-        let mut matcher = Matcher::new(self.pattern, self.runs, budget)?;
+        let mut matcher = Matcher::new(self.pattern, Model::Real, self.runs, budget)?;
         let pairs = ends
             .iter()
             .flat_map(|end| seeds.iter().map(move |it| (it, &it.pumps[0].1, end)));

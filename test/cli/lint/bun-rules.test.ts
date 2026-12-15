@@ -2525,6 +2525,22 @@ describe.concurrent("bun/no-redos", () => {
       linear: [/^(?:.|\n){1,100}$/, /^(?:.|\s){1,100}/, /^(?:.|\s){1,20}$/],
       exponential: [/^(?:.|\s){0,100}$/, /^(a+?){32}/],
     },
+    "the match only fails below the least count": {
+      linear: [/^(a+?){16,64}/],
+      exponential: [/^(a+?){32,64}/],
+    },
+    "the match only fails when a count of 5,000 or more runs out": {
+      linear: [/^(?:.|\n){1,5000}$/, /^(?:.|\s){1,5000}/],
+      exponential: [/^(?:.|\s){1,5000}$/],
+    },
+    "counts that add up to 65,536 and to one more": {
+      exponential: [/^(?:a{1,60536}){0}(?:.|\s){1,5000}$/],
+      unknown: [/^(?:a{1,60537}){0}(?:.|\s){1,5000}$/],
+    },
+    "only later required iterations can be empty": {
+      linear: [/^(?:(?:a|(?<=aa)){2,9}b)*$/, /^(?:a|(?<=aa)){4,9}b$/, /^(?:(?:a|(?=b)){4,9}b)*$/],
+      exponential: [/^(?:(?:a|(?<=aa)){3,9}b)*$/, /^(?:(?:(?<!aa)a|(?<=aa)|(?<=aa)){9}b)*$/],
+    },
     "only a separator makes a count run out": {
       exponential: [/^(?:\S+\s*){1,100}$/],
     },
@@ -2549,6 +2565,9 @@ describe.concurrent("bun/no-redos", () => {
     },
     "a long input does not make a polynomial exponential": {
       "O(n^4)": [/^(?:a|a){1,9}a*a*a*a*b{200}/],
+    },
+    "an input that exceeds a large count does not make a polynomial exponential": {
+      "O(n^6)": [/^a*a*a*a*a*a*x|^(?:(?!aa)a|a(?=a))*c{0,5000}$/],
     },
     "set operations": {
       linear: [/^([^\w--\d]|a)*$/v, /^([\w&&\d]|a)*$/v, /^([\w--k]|K)*$/iv, /^([^\P{Lu}]|a)*$/iu, /^([_^-é]|!)*$/i],
@@ -2603,6 +2622,11 @@ describe.concurrent("bun/no-redos", () => {
       "O(n^2)": [/(.*,) \1$/, /(\w)\1.*?!\w{0,100}/],
       "O(n^3)": [/(\w+)\1$/],
       "exponential": [/^\d*(?<=--(?:\w+)+)!/, /^(\d).*(?<=^(?:a+)+xyz)=\1/, /^(\w)\1(a+)+.{0,50}$/s],
+    },
+    "steps that wobble with the length of the input do not grow": {
+      "O(n^2)": [/^(.+)\1{2,}$/],
+      // It is linear.
+      "unknown": [/^(.{1,9})\1{2,}$/],
     },
     "a backreference to a long text": {
       "O(n^2)": [/<(abcdefgh[^>]+)>.*<\/\1>/, /(abcdefghijkl\w*=).*\1/],
@@ -2723,6 +2747,16 @@ describe.concurrent("bun/no-redos", () => {
     expect(JSON.parse(stdout)[0].messages).toMatchObject([
       { message: `This regular expression can take O(n^5) time on input like \`${input}\`.` },
     ]);
+    expect(exitCode).toBe(1);
+  });
+
+  test.each(["linear", "quadratic", "polynomial"])("an explosion is found with %s", async maxComplexity => {
+    const files = {
+      ".eslintrc.json": JSON.stringify({ rules: { "bun/no-redos": [2, { maxComplexity }] } }),
+      "a.js": `${/^(.{1,32})(?:-?\1)+$/};`,
+    };
+    const { stdout, exitCode } = await lint(files, ["-f", "json", "a.js"]);
+    expect(JSON.parse(stdout)[0].messages).toMatchObject([{ messageId: "exponential" }]);
     expect(exitCode).toBe(1);
   });
 

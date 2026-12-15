@@ -178,6 +178,10 @@ impl HasAutoFlusher for file_sink::FileSink {
     /// # Safety
     /// See [`HasAutoFlusher::on_auto_flush`].
     unsafe fn on_auto_flush(this: *mut Self) -> bool {
+        if bun_jsc::js_threads::enabled() {
+            // SAFETY: fn contract.
+            return unsafe { (*this).ref_guard() }.on_auto_flush_with_threads();
+        }
         // SAFETY: fn contract.
         unsafe { !(*this).end_unneeded_auto_flush() && (*this).ref_guard().on_auto_flush() }
     }

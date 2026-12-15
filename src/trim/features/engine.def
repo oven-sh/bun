@@ -284,5 +284,6 @@ feature Threads "Thread, Lock, Condition and ThreadLocal"
   cxx-function report_errors_to_test_runner ^bun_jsc::js_threads::runner::report_errors_to_test_runner$
   cxx-function switch_to ^<bun_jsc::js_threads::seats::Seats>::switch_to$
   cxx-function swap_seat ^bun_runtime::jsc_hooks::swap_seat$
+  cxx-function FileSink ^<bun_runtime::webcore::file_sink::FileSink>::(keep_alive_until_flushed|on_auto_flush_with_threads)$
   c-function Bun__JSThreads__excuseError Bun__JSThreads__isExcusedError
   c-function us_internal_async_wakeup_closable

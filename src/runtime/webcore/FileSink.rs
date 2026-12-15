@@ -41,6 +41,8 @@ pub(crate) struct FileSink {
     pub(crate) done: Cell<bool>,
     /// From a write that is pending, or a native source that is piped in, until the writer closes.
     keep_alive_ref: Cell<Option<RefPtr<FileSink>>>,
+    /// `keep_alive_ref` is only held for what is buffered.
+    is_kept_until_flushed: Cell<bool>,
     /// `to_result` returned `Backpressure` to a ByteStream; drain callbacks resume it.
     pub(crate) source_pending_pull: Cell<bool>,
 
@@ -244,6 +246,10 @@ impl WriteHandler for FileSink {
             if let Some(vm) = self.js_vm() {
                 if !vm.is_inside_deferred_task_queue.get() {
                     AutoFlusher::register_deferred_microtask_with_type::<Self>(self, vm);
+                    // On Windows `inflight_write_ref` keeps the sink alive.
+                    if cfg!(not(windows)) && bun_jsc::js_threads::enabled() {
+                        self.keep_alive_until_flushed();
+                    }
                 }
             }
         }
@@ -481,7 +487,26 @@ impl FileSink {
         unsafe { RefPtr::init_ref(self.writer.owner().ptr().cast()) }
     }
 
+    /// Another thread's collection can take the wrapper between a write and the end of its turn.
+    #[inline(never)]
+    fn keep_alive_until_flushed(&self) {
+        if self.keep_alive_ref.is_none() {
+            self.keep_alive_until_eof();
+            self.is_kept_until_flushed.set(true);
+        }
+    }
+
+    #[inline(never)]
+    pub(crate) fn on_auto_flush_with_threads(self: RefPtr<Self>) -> bool {
+        let is_registered = !self.end_unneeded_auto_flush() && self.on_auto_flush();
+        if !self.writer.has_pending_data() && self.is_kept_until_flushed.take() {
+            self.keep_alive_ref.set(None);
+        }
+        is_registered
+    }
+
     fn keep_alive_until_eof(&self) {
+        self.is_kept_until_flushed.set(false);
         if self.keep_alive_ref.is_none() {
             self.keep_alive_ref.set(Some(self.ref_guard()));
         }
@@ -1250,6 +1275,7 @@ impl FileSink {
             source: Cell::default(),
             done: Cell::new(false),
             keep_alive_ref: Cell::new(None),
+            is_kept_until_flushed: Cell::new(false),
             source_pending_pull: Cell::new(false),
             force_sync: Cell::new(false),
             fd: Cell::new(fd),

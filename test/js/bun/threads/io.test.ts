@@ -116,6 +116,9 @@ describe.concurrent.each(["interpreted", "compiled"])("I/O on threads, %s", mode
     });
   }
 
+  test("a writer that another thread collects is flushed, then closed", () =>
+    expectResult("dropped writers", { lost: [], open: [] }));
+
   test("an error in the handler of a thread's server does not end the process", async () => {
     expect(await run("error in the handler of a thread's server")).toEqual({
       ...success([500, "still serving"]),

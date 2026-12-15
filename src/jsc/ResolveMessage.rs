@@ -266,17 +266,13 @@ impl ResolveMessage {
         Ok(object)
     }
 
-    pub fn create(
-        global: &JSGlobalObject,
-        msg: &bun_ast::Msg,
-        referrer: &[u8],
-    ) -> JsResult<JSValue> {
+    pub fn create(global: &JSGlobalObject, msg: &bun_ast::Msg, referrer: &[u8]) -> JSValue {
         let resolve_error = ResolveMessage {
             msg: msg.clone(),
             referrer: Box::<[u8]>::from(referrer),
             logged: Cell::new(false),
         };
-        Ok(resolve_error.to_js(global))
+        resolve_error.to_js(global)
     }
 
     /// What a failed resolution of `specifier` from `referrer` throws.
@@ -285,7 +281,7 @@ impl ResolveMessage {
         specifier: &[u8],
         referrer: &[u8],
         import_kind: ImportKind,
-    ) -> JsResult<JSValue> {
+    ) -> JSValue {
         let text = Self::fmt(
             specifier,
             referrer,
@@ -450,5 +446,4 @@ pub(crate) extern "C" fn ResolveMessage__createModuleNotFound(
         referrer.slice(),
         import_kind,
     )
-    .unwrap_or_else(|error| global.take_exception(error))
 }

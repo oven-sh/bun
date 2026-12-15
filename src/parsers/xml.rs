@@ -3978,7 +3978,7 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
         let empty = self.parse_attributes(name, attlists)?;
         if empty {
             self.sink.end_element();
-        } else if !self.leaf_fast(name, frame)? {
+        } else if !self.leaf_fast(name, frame) {
             self.open.push((name, frame));
         }
         Ok(())
@@ -3989,10 +3989,11 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
     /// that is what followed (and it is consumed), `false` (cursor unmoved)
     /// for the loop to take over.
     #[inline]
-    fn leaf_fast(&mut self, name: &'a [U], frame: u32) -> PResult<bool> {
+    #[must_use]
+    fn leaf_fast(&mut self, name: &'a [U], frame: u32) -> bool {
         let sc = &mut self.scanner;
         if !sc.in_document() || sc.idx.is_none() || sc.frame_id != frame {
-            return Ok(false);
+            return false;
         }
         let src = sc.src;
         let start = sc.pos;
@@ -4009,9 +4010,9 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
             sc.tag_degraded = false;
             let loc = sc.loc(start);
             self.sink.end_leaf(&src[start..stop], loc);
-            return Ok(true);
+            return true;
         }
-        Ok(false)
+        false
     }
 
     /// The checks on an end tag `</end_name` at `pos` for the open element

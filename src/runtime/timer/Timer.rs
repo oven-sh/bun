@@ -182,20 +182,20 @@ impl All {
         callback: JSValue,
         arguments: JSValue,
         clock: Clock,
-    ) -> JsResult<JSValue> {
+    ) -> JSValue {
         bun_jsc::mark_binding!();
         debug_assert!(!callback.is_empty() && !arguments.is_empty());
         let all = timer_all();
         let id = all.next_id();
 
         let wrapped_callback = callback.with_async_context_if_needed(cx.global());
-        Ok(ImmediateObject::init(
+        ImmediateObject::init(
             cx,
             id,
             wrapped_callback,
             arguments,
             all.fake_timers.clock_while_active(clock),
-        ))
+        )
     }
 
     pub(crate) fn set_timeout(
@@ -352,7 +352,12 @@ pub(crate) fn set_immediate_export(
     arguments: JSValue,
 ) -> JsResult<JSValue> {
     let context = global.bun_vm().context_of_caller();
-    All::set_immediate(&global.js_thread(context), callback, arguments, Clock::Real)
+    Ok(All::set_immediate(
+        &global.js_thread(context),
+        callback,
+        arguments,
+        Clock::Real,
+    ))
 }
 
 // HOST_EXPORT(Bun__FakeTimers__setImmediate, c)
@@ -362,7 +367,12 @@ pub(crate) fn fake_set_immediate_export(
     arguments: JSValue,
 ) -> JsResult<JSValue> {
     let context = global.bun_vm().context_of_caller();
-    All::set_immediate(&global.js_thread(context), callback, arguments, Clock::Fake)
+    Ok(All::set_immediate(
+        &global.js_thread(context),
+        callback,
+        arguments,
+        Clock::Fake,
+    ))
 }
 
 // HOST_EXPORT(Bun__Timer__sleep, c)

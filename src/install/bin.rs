@@ -176,7 +176,7 @@ impl Bin {
         }
         if let Some(str_) = bin_expr.as_utf8_string_literal() {
             if !str_.is_empty() {
-                return Ok(Bin::new(Tag::File, Value::init_file(buf.append(str_)?)));
+                return Ok(Bin::new(Tag::File, Value::init_file(buf.append(str_))));
             }
         }
         Ok(Bin::default())
@@ -195,7 +195,7 @@ impl Bin {
                 if let Some((bin_name, value)) = entries.next() {
                     return Ok(Bin::new(
                         Tag::NamedFile,
-                        Value::init_named_file([buf.append(bin_name)?, buf.append(value)?]),
+                        Value::init_named_file([buf.append(bin_name), buf.append(value)]),
                     ));
                 }
             }
@@ -206,8 +206,8 @@ impl Bin {
                     .try_reserve_exact(num_props)
                     .map_err(|_| AllocError)?;
                 for (key_str, value_str) in entries {
-                    extern_strings.push(buf.append_external(key_str)?);
-                    extern_strings.push(buf.append_external(value_str)?);
+                    extern_strings.push(buf.append_external(key_str));
+                    extern_strings.push(buf.append_external(value_str));
                 }
                 debug_assert!(extern_strings.len() == current_len + num_props);
                 let new = &extern_strings[current_len..current_len + num_props];
@@ -223,11 +223,11 @@ impl Bin {
     pub(crate) fn parse_append_from_directories(
         bin_expr: &Expr,
         buf: &mut bun_semver::string::Buf,
-    ) -> Result<Bin, AllocError> {
+    ) -> Bin {
         if let Some(bin_str) = bin_expr.as_utf8_string_literal() {
-            return Ok(Bin::new(Tag::Dir, Value::init_dir(buf.append(bin_str)?)));
+            return Bin::new(Tag::Dir, Value::init_dir(buf.append(bin_str)));
         }
-        Ok(Bin::default())
+        Bin::default()
     }
 
     /// On a single line if there is no `indent`.
@@ -596,17 +596,14 @@ impl<'a> LinkOrder<'a> {
     }
 }
 
-// BACKREF — the `PackageInstaller` that owns these queues also borrows the `Lockfile` mutably.
-pub struct PriorityQueueContext {
-    pub(crate) lockfile: bun_ptr::BackRef<Lockfile>,
-    pub(crate) direct_packages: bun_ptr::BackRef<DynamicBitSet>,
+pub(crate) struct PriorityQueueContext<'a> {
+    pub(crate) lockfile: &'a Lockfile,
+    pub(crate) direct_packages: &'a DynamicBitSet,
 }
 
-impl PriorityQueueContext {
+impl PriorityQueueContext<'_> {
     fn link_order(&self, dependency_id: DependencyID) -> LinkOrder<'_> {
-        // Read these again on every comparison, because the buffers and the package list can grow
-        // during the install.
-        let lockfile = self.lockfile.get();
+        let lockfile = self.lockfile;
         let package_id = lockfile.buffers.resolutions.as_slice()[dependency_id as usize] as usize;
         LinkOrder::new(
             self.direct_packages
@@ -619,16 +616,15 @@ impl PriorityQueueContext {
     }
 }
 
-impl bun_collections::PriorityCompare<DependencyID> for PriorityQueueContext {
+impl bun_collections::PriorityCompare<DependencyID> for PriorityQueueContext<'_> {
     #[inline]
     fn compare(&self, a: &DependencyID, b: &DependencyID) -> core::cmp::Ordering {
         self.link_order(*a).cmp(&self.link_order(*b))
     }
 }
 
-// Port of `std.PriorityQueue(DependencyID, PriorityQueueContext, lessThan)`.
 // Min-heap keyed by `LinkOrder`.
-pub(crate) type PriorityQueue = bun_collections::PriorityQueue<DependencyID, PriorityQueueContext>;
+pub(crate) type PriorityQueue = bun_collections::PriorityQueue<DependencyID>;
 
 // https://github.com/npm/npm-normalize-package-bin/blob/574e6d7cd21b2f3dee28a216ec2053c2551f7af9/lib/index.js#L38
 fn normalized_bin_name(name: &[u8]) -> &[u8] {
@@ -875,8 +871,7 @@ impl<'a> Linker<'a> {
         }
 
         if let Some(seen) = self.seen.as_deref_mut() {
-            // StringHashMap::get_or_put boxes the key on insert.
-            let _ = seen.get_or_put(abs_dest.as_bytes());
+            seen.fetch_put(abs_dest.as_bytes(), ());
         }
 
         bun_core::analytics::Features::binlinks_inc();
@@ -1104,8 +1099,7 @@ impl<'a> Linker<'a> {
 
         // Loop-fill via `read_all` so a short read can't truncate the shebang sniff.
         let shebang = match target.read_all(&mut read_in_buf) {
-            Ok(read) if read > 0 => WinShimShebang::parse(&read_in_buf[0..read], bin_path_w)
-                .map_err(|_| crate::Error::InvalidBinCount)?,
+            Ok(read) if read > 0 => WinShimShebang::parse(&read_in_buf[0..read], bin_path_w),
             _ => WinShimShebang::parse_from_bin_path(bin_path_w),
         };
 
@@ -1528,7 +1522,7 @@ fn see_names_in(bin_path: &[u8], seen: &mut StringHashMap<()>) -> sys::Maybe<()>
         let name = (name.strip_suffix(b".bunx"))
             .or_else(|| name.strip_suffix(b".exe"))
             .unwrap_or(name);
-        let _ = seen.put(&bin_path.push_scoped(name), ());
+        seen.put(&bin_path.push_scoped(name), ());
     }
     Ok(())
 }
@@ -1642,7 +1636,7 @@ pub fn find_bin_conflicts(
                 for bins in dependency_bins(lockfile, parent_id, &ancestors[i..]) {
                     if !is_own(bins.package_id) {
                         for name in &bins.names {
-                            bun_core::handle_oom(owners.put(name, bins.package_id));
+                            owners.put(name, bins.package_id);
                         }
                     }
                 }
@@ -1761,10 +1755,7 @@ fn bin_owners(
     packages.shared_sort_by_key(|&(order, ..)| order);
     for (_, package_id, alias) in packages {
         for_each_bin_name(lockfile, package_id, *alias, &node_modules, |name| {
-            let entry = bun_core::handle_oom(owners.get_or_put(name));
-            if !entry.found_existing {
-                *entry.value_ptr = package_id;
-            }
+            owners.entry_ref(name).or_insert(package_id);
         });
     }
     owners
@@ -1834,7 +1825,7 @@ pub(crate) fn link_conflicting_bins(
                 let is_conflict = (conflict.names.iter()).any(|conflict| **conflict == *name)
                     && bun_which::which(env_path, cwd, name).is_none();
                 if !is_conflict {
-                    let _ = seen.put(&bin_dir.push_scoped(name), ());
+                    seen.put(&bin_dir.push_scoped(name), ());
                 }
             },
         );

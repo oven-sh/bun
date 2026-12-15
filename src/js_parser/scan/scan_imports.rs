@@ -5,7 +5,6 @@ use crate::parser::{ImportItemForNamespaceMap, Ref};
 use bun_ast::{self as js_ast, Expr, G, LocRef, S, Stmt, Symbol, import_record};
 use bun_collections::VecExt;
 use bun_core::strings;
-use bun_crash_handler::handle_oom::handle_oom;
 
 // `stmts` is a sub-slice of the input `stmts` argument (in-place compacted),
 // so it borrows from the caller.
@@ -176,9 +175,12 @@ impl<'a> ImportScanner<'a> {
                                 if let Some(entry) =
                                     p.import_items_for_namespace.get(&st.namespace_ref)
                                 {
-                                    if entry.count() > 0 {
-                                        has_any = true;
-                                    }
+                                    // The items that only deleted exports read go with them.
+                                    has_any = entry.values().iter().any(|item| {
+                                        let index = item.ref_.inner_index();
+                                        p.symbols[index as usize].use_count_estimate > 0
+                                            || !p.used_by_deleted_exports.contains(&index)
+                                    });
                                 }
 
                                 if !has_any {
@@ -365,7 +367,7 @@ impl<'a> ImportScanner<'a> {
                                 sorted.push(arena.alloc_slice_copy(alias));
                             }
                             strings::sort_desc(&mut sorted);
-                            handle_oom(p.named_imports.ensure_unused_capacity(sorted.len()));
+                            p.named_imports.ensure_unused_capacity(sorted.len());
 
                             // Create named imports for these property accesses. This will
                             // cause missing imports to generate useful warnings.
@@ -375,7 +377,7 @@ impl<'a> ImportScanner<'a> {
                             // bare identifiers even if the namespace is still needed.
                             for alias in &sorted {
                                 let item: LocRef = *existing.get(alias).unwrap();
-                                handle_oom(p.named_imports.put(
+                                p.named_imports.put(
                                     item.ref_,
                                     js_ast::NamedImport {
                                         alias: Some(js_ast::StoreStr::new(*alias)),
@@ -386,7 +388,7 @@ impl<'a> ImportScanner<'a> {
                                         alias_is_star: false,
                                         is_exported: false,
                                     },
-                                ));
+                                );
 
                                 let name: LocRef = item;
                                 let name_ref = name.ref_;
@@ -417,11 +419,11 @@ impl<'a> ImportScanner<'a> {
                             }
                         }
 
-                        handle_oom(p.named_imports.ensure_unused_capacity(
+                        p.named_imports.ensure_unused_capacity(
                             st_items.len()
                                 + usize::from(st.default_name.is_some())
                                 + usize::from(!st.star_name_loc.is_empty()),
-                        ));
+                        );
 
                         if let Some(loc) = st.star_name_loc.to_nullable() {
                             record
@@ -505,7 +507,7 @@ impl<'a> ImportScanner<'a> {
                                     alias_is_star: false,
                                     is_exported: false,
                                 },
-                            )?;
+                            );
 
                             // Make sure the printer prints this as a property access
                             let symbol: &mut Symbol =
@@ -580,7 +582,7 @@ impl<'a> ImportScanner<'a> {
                         if let Some(name) = st.func.name {
                             let original_name =
                                 p.symbols[name.ref_.inner_index() as usize].original_name;
-                            p.record_export(name.loc, original_name, name.ref_)?;
+                            p.record_export(name.loc, original_name, name.ref_);
                         } else {
                             p.log().add_range_error(
                                 Some(p.source),
@@ -598,7 +600,7 @@ impl<'a> ImportScanner<'a> {
                         if let Some(name) = st.class.class_name {
                             let original_name =
                                 p.symbols[name.ref_.inner_index() as usize].original_name;
-                            p.record_export(name.loc, original_name, name.ref_)?;
+                            p.record_export(name.loc, original_name, name.ref_);
                         } else {
                             p.log().add_range_error(
                                 Some(p.source),
@@ -696,7 +698,7 @@ impl<'a> ImportScanner<'a> {
 
                     // This is defer'd so that we still record export default for identifiers
                     if let Some(ref_) = deferred_default_name.ref_.to_nullable() {
-                        let _ = p.record_export(deferred_default_name.loc, b"default", ref_);
+                        p.record_export(deferred_default_name.loc, b"default", ref_);
                         if alias_of_import.is_valid() {
                             p.export_default_alias_of_import = alias_of_import;
                         }
@@ -707,7 +709,7 @@ impl<'a> ImportScanner<'a> {
                     for item in st.items.slice().iter() {
                         // SAFETY: arena-owned alias slice valid for 'p.
                         let alias: &'p [u8] = item.alias.slice();
-                        p.record_export(item.alias_loc, alias, item.name.ref_)?;
+                        p.record_export(item.alias_loc, alias, item.name.ref_);
                     }
                 }
                 js_ast::StmtData::SExportStar(st) => {
@@ -727,9 +729,9 @@ impl<'a> ImportScanner<'a> {
                                 is_exported: true,
                                 local_parts_with_uses: bun_alloc::AstAlloc::vec(),
                             },
-                        )?;
+                        );
                         let original: &'p [u8] = alias.original_name.slice();
-                        p.record_export(alias.loc, original, st.namespace_ref)?;
+                        p.record_export(alias.loc, original, st.namespace_ref);
                         p.import_records.items_mut()[st.import_record_index as usize]
                             .flags
                             .insert(import_record::Flags::CONTAINS_IMPORT_STAR);
@@ -744,9 +746,7 @@ impl<'a> ImportScanner<'a> {
                         .push(st.import_record_index);
                     // SAFETY: arena-owned slice valid for 'p.
                     let items = st.items.slice();
-                    p.named_imports
-                        .ensure_unused_capacity(items.len())
-                        .expect("unreachable");
+                    p.named_imports.ensure_unused_capacity(items.len());
                     for item in items.iter() {
                         let ref_ = item.name.ref_;
                         // Note that the imported alias is not item.Alias, which is the
@@ -763,10 +763,10 @@ impl<'a> ImportScanner<'a> {
                                 is_exported: true,
                                 local_parts_with_uses: bun_alloc::AstAlloc::vec(),
                             },
-                        )?;
+                        );
                         // SAFETY: arena-owned alias slice valid for 'p.
                         let alias: &'p [u8] = item.alias.slice();
-                        p.record_export(item.name.loc, alias, ref_)?;
+                        p.record_export(item.name.loc, alias, ref_);
 
                         let record =
                             &mut p.import_records.items_mut()[st.import_record_index as usize];

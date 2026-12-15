@@ -44,7 +44,7 @@ pub fn decode<C: Copy>(
             Ok(false) => break,
             // The rest of the row is skipped first, so the caller can fail this row alone.
             Err(err) => {
-                reader.skip(usize::lossless_from(remaining_bytes))?;
+                reader.skip(usize::lossless_from(remaining_bytes));
                 return Err(err);
             }
         }

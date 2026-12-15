@@ -35,9 +35,7 @@ fn files_of<'l, 's>(loaded: &'l LoadedBuild<'_, 's>) -> &'l Files<'s> {
 
 fn with_graph_of<R>(project: &TestProject, then: impl FnOnce(&Files<'_>, &ModuleGraph) -> R) -> R {
     load(project, |build, loaded| {
-        let Ok(bound) = build.bind_modules(loaded) else {
-            panic!("the modules are not bound");
-        };
+        let bound = build.bind_modules(loaded);
         then(files_of(loaded), &bound.projects.application.graph)
     })
 }
@@ -911,9 +909,7 @@ fn files_of_the_library_are_not_taken_for_files_of_the_run() {
     let mut files = vec![("a.test.js", test_file), TAKES_STATE_OUT];
     files.extend(FILES_AROUND_STATE);
     load(&test_run(&files, 1), |build, loaded| {
-        let Ok(bound) = build.bind_modules(loaded) else {
-            panic!("the modules are not bound");
-        };
+        let bound = build.bind_modules(loaded);
         let graph = &bound.projects.runtime.graph;
         let library = loaded.project(ProjectId::Runtime).loaded.files();
         for &file in library.compiled_files() {

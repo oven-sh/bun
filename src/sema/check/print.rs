@@ -2596,6 +2596,13 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         {
             return found;
         }
+        let locals = self.fake_locals();
+        self.c
+            .lookup_symbol_chain_at(symbol, meaning, yield_module_symbol, at, locals)
+    }
+
+    /// The locals of the synthetic blocks that `enterNewScope` has created.
+    fn fake_locals(&self) -> Vec<(Atom, SymFlags, Option<Sym>)> {
         let mut locals: Vec<(Atom, SymFlags, Option<Sym>)> = Vec::new();
         // The type parameters' block is nested in the parameters' block. In each, a later entry shadows an earlier one.
         for (name, parameter) in self.fake_scope_type_parameters.iter().rev() {
@@ -2621,8 +2628,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                 locals.push((name, SymFlags::FUNCTION_SCOPED_VARIABLE, parameter.symbol()));
             }
         }
-        self.c
-            .lookup_symbol_chain_at(symbol, meaning, yield_module_symbol, at, locals)
+        locals
     }
 
     fn is_name_of_fake_local(&self, symbol: Sym) -> bool {
@@ -5792,7 +5798,13 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                 let inner = *inner;
                 return self.signature_parameters(inner);
             }
-            SigData::Synth(SynthSig { params, .. }) => {
+            SigData::Synth(SynthSig { params, of, .. }) => {
+                // `cloneSignature` shares the parameter symbols.
+                if let [original] = of[..]
+                    && self.c.sig_params(original)[..] == params[..]
+                {
+                    return self.signature_parameters(original);
+                }
                 let mut list = Vec::with_capacity(params.len());
                 for (i, parameter) in params.iter().enumerate() {
                     let name = if parameter.name.is_some() {

@@ -3000,10 +3000,7 @@ impl RunCommand {
             if !u.starts_with(b"http://") && !u.starts_with(b"https://") {
                 continue;
             }
-            let Ok(gop) = seen.get_or_put(u) else {
-                continue;
-            };
-            if gop.found_existing {
+            if seen.fetch_put(u, ()).is_some() {
                 continue;
             }
             if remote_urls.try_reserve(1).is_err() {
@@ -3245,7 +3242,7 @@ impl RunCommand {
             if let Some(defaults) = default_completions {
                 results.ensure_unused_capacity(defaults.len())?;
                 for item in defaults {
-                    let _ = results.get_or_put(Box::from(*item));
+                    results.insert(Box::from(*item), ());
                 }
             }
         }
@@ -3275,7 +3272,7 @@ impl RunCommand {
                                 else {
                                     continue;
                                 };
-                                let _ = results.get_or_put(Box::from(appended))?;
+                                results.insert(Box::from(appended), ());
                             }
                         }
                     }
@@ -3311,7 +3308,7 @@ impl RunCommand {
                             else {
                                 continue;
                             };
-                            let _ = results.get_or_put(Box::from(appended))?;
+                            results.insert(Box::from(appended), ());
                         }
                     }
                 }
@@ -3363,10 +3360,9 @@ impl RunCommand {
                             }
                         }
 
-                        // Capacity reserved by `ensure_unused_capacity`
-                        // above; `assume_capacity` skips the grow check and
-                        // avoids a redundant alloc when the key is a duplicate.
-                        let entry_item = results.get_or_put_assume_capacity(Box::from(key));
+                        let entry_item = results.entry(Box::from(key));
+                        let index = entry_item.index();
+                        entry_item.insert(());
 
                         if FILTER == Filter::ScriptAndDescriptions && max_description_len > 0 {
                             let mut description: &[u8] = command;
@@ -3422,7 +3418,7 @@ impl RunCommand {
                                 }
                             }
 
-                            descriptions.insert(entry_item.index, description);
+                            descriptions.insert(index, description);
                         }
                     }
                 }

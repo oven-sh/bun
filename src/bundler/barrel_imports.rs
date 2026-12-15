@@ -33,7 +33,7 @@ impl Default for RequestedExports {
 }
 
 impl RequestedExports {
-    /// `get_or_put`-shaped entry on the dense `Vec<Option<Self>>` storage.
+    /// Entry on the dense `Vec<Option<Self>>` storage.
     /// Returns `(found_existing, &mut value)`; inserts `Default` when absent.
     #[inline]
     fn entry(map: &mut Vec<Option<Self>>, idx: u32) -> (bool, &mut Self) {
@@ -702,8 +702,8 @@ pub(crate) fn schedule_barrel_deferred_imports(
                         }
                     }
                     RequestedExports::Partial(p) => {
-                        let alias_gop = p.get_or_put(alias)?;
-                        if found && alias_gop.found_existing {
+                        let had_alias = p.insert(alias, ()).is_some();
+                        if found && had_alias {
                             qi += 1;
                             continue;
                         }

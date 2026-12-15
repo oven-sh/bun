@@ -25,8 +25,6 @@ pub(crate) struct GitEnv {
     pub(crate) envp: bun_core::CStringList,
     /// `git` resolved on the env's `PATH`. `None` when git is not installed.
     pub(crate) git: Option<ZBox>,
-    /// False for the provisional environment that only `CONFIG_QUERY` itself runs in.
-    pub(crate) is_settled: bool,
 }
 
 impl GitEnv {
@@ -77,7 +75,6 @@ impl GitEnv {
         GitEnv {
             envp: map.to_envp(),
             git,
-            is_settled: configured.is_some(),
         }
     }
 }

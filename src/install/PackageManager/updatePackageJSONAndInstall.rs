@@ -238,19 +238,14 @@ fn update_package_json_and_install_with_manager_with_updates(
     }
 
     if subcommand == Subcommand::Remove {
-        if !current_package_json_root.data.is_e_object() {
+        let Some(object) = current_package_json_root.data.e_object() else {
             Output::err_generic(
                 "package.json is not an Object {{}}, so there's nothing to {s}!",
                 (<&'static str>::from(subcommand),),
             );
             Global::crash();
-        } else if current_package_json_root
-            .data
-            .as_e_object()
-            .properties
-            .len_u32()
-            == 0
-        {
+        };
+        if object.properties.len_u32() == 0 {
             Output::err_generic(
                 "package.json is empty {{}}, so there's nothing to {s}!",
                 (<&'static str>::from(subcommand),),

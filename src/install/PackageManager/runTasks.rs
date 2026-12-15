@@ -2,6 +2,7 @@ use crate::lockfile::package::PackageColumns as _;
 use core::cell::Cell;
 use core::sync::atomic::Ordering;
 
+use bun_collections::zig_hash_map::MapEntry;
 use bun_core::strings;
 use bun_core::{Environment, Output};
 use bun_http::{self as http, AsyncHTTP};
@@ -10,6 +11,7 @@ use bun_ptr::{IntrusivePtr as _, Unique};
 use crate::bun_fs::FileSystem;
 use crate::extract_tarball;
 use crate::network_task::Callback as NetworkTaskCallback;
+use crate::network_task::DedupeMapEntry;
 use crate::network_task::Streaming;
 use crate::npm;
 use crate::npm::ManifestFormat;
@@ -249,19 +251,16 @@ pub(crate) fn run_tasks(
                             let mut installer = installer.leave_tree();
                             installer.node_modules.path = core::mem::take(&mut ctx.path);
                             installer.node_modules.tree_id = ctx.tree_id;
-                            let pkg_id = apply.pkg_id;
-                            let resolution =
-                                &manager.lockfile.packages.items_resolution()[pkg_id as usize];
 
                             // Downloaded, so already known to need an install.
                             let needs_verify = false;
                             let is_pending_package_install = false;
-                            installer.install_package_with_name_and_resolution(
+                            installer.install_package_with_name(
+                                manager,
                                 ctx.dependency_id,
-                                pkg_id,
+                                apply.pkg_id,
                                 log_level,
                                 apply.pkgname,
-                                resolution,
                                 needs_verify,
                                 is_pending_package_install,
                             );
@@ -890,7 +889,7 @@ pub(crate) fn run_tasks(
 
                     // Resolve phase: drain the
                     // `task_queue` entry too so a later install-phase
-                    // `enqueue_download` doesn't wedge on `found_existing`.
+                    // `enqueue_download` doesn't wedge on finding it.
                     let _ = manager.task_queue.remove(&task.id);
 
                     continue;
@@ -900,9 +899,8 @@ pub(crate) fn run_tasks(
                 bun_core::analytics::Features::extracted_packages_inc();
 
                 if let Caller::HoistedLinker(installer) = &mut caller {
-                    installer.fix_cached_lockfile_package_slices();
                     installer.install_enqueued_packages_after_extraction(
-                        task.id, subject, data, log_level,
+                        manager, task.id, subject, data, log_level,
                     );
                 } else if let Caller::IsolatedLinker(installer) = &mut caller {
                     installer.on_package_extracted(task.id, data);
@@ -1141,10 +1139,8 @@ pub(crate) fn run_tasks(
 
                 // A linker has the package in memory already, so it enqueues no dependencies.
                 if let Caller::HoistedLinker(installer) = &mut caller {
-                    // TODO(dylan-conway) most likely not needed now that the package isn't appended
-                    installer.fix_cached_lockfile_package_slices();
-
                     installer.install_enqueued_packages_after_extraction(
+                        manager,
                         task.id,
                         git_checkout.subject,
                         data,
@@ -1649,17 +1645,22 @@ impl PackageManager {
         task_id: Task::Id,
         requirement: Requirement,
     ) -> bool {
-        let gpe = self
-            .network_dedupe_map
-            .get_or_put(task_id)
-            .expect("unreachable");
-
-        // if there's an existing network task that is optional, we want to make it non-optional if this one would be required
-        if !gpe.found_existing || requirement == Requirement::Required {
-            gpe.value_ptr.requirement = requirement;
+        match self.network_dedupe_map.entry(task_id) {
+            MapEntry::Occupied(entry) => {
+                // if there's an existing network task that is optional, we want to make it non-optional if this one would be required
+                if requirement == Requirement::Required {
+                    entry.into_mut().requirement = requirement;
+                }
+                true
+            }
+            MapEntry::Vacant(entry) => {
+                entry.insert(DedupeMapEntry {
+                    requirement,
+                    ..Default::default()
+                });
+                false
+            }
         }
-
-        gpe.found_existing
     }
 
     fn network_task_requirement(&self, task_id: Task::Id) -> Requirement {

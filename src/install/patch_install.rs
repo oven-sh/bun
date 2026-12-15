@@ -269,14 +269,12 @@ impl PatchTask {
         // need to switch on version.tag and handle each case appropriately
         match calc_hash.result {
             Some(hash) => {
-                let gop = bun_core::handle_oom(
-                    manager
-                        .lockfile
-                        .patched_dependencies
-                        .get_or_put(calc_hash.name_and_version_hash),
-                );
-                if gop.found_existing {
-                    gop.value_ptr.set_patchfile_hash(Some(hash));
+                if let Some(patched) = manager
+                    .lockfile
+                    .patched_dependencies
+                    .get_mut(&calc_hash.name_and_version_hash)
+                {
+                    patched.set_patchfile_hash(Some(hash));
                 } else {
                     panic!("No entry for patched dependency, this is a bug in Bun.");
                 }

@@ -16,31 +16,31 @@ pub trait Id: Copy {
 /// Declares a `u32` that is an [`Id`]. It has the layout, order and hash of the number.
 #[macro_export]
 macro_rules! define_id {
-    ($(#[$meta:meta])* $vis:vis struct $name:ident;) => {
+    ($(#[$meta:meta])* pub struct $name:ident;) => {
         $(#[$meta])*
         #[repr(transparent)]
         #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-        $vis struct $name(u32);
+        pub struct $name(u32);
 
         impl $name {
             #[inline(always)]
-            $vis const fn new(number: u32) -> Self {
+            pub const fn new(number: u32) -> Self {
                 Self(number)
             }
             #[inline(always)]
-            $vis const fn get(self) -> u32 {
+            pub const fn get(self) -> u32 {
                 self.0
             }
             #[inline(always)]
-            $vis const fn from_index(index: usize) -> Self {
+            pub const fn from_index(index: usize) -> Self {
                 Self(index as u32)
             }
             #[inline(always)]
-            $vis const fn index(self) -> usize {
+            pub const fn index(self) -> usize {
                 self.0 as usize
             }
             #[inline(always)]
-            $vis fn range(
+            pub fn range(
                 indices: ::core::ops::Range<usize>,
             ) -> impl DoubleEndedIterator<Item = Self> + ExactSizeIterator + Clone {
                 // An end that is known to fit lets the compiler index with the counter itself.
@@ -48,12 +48,12 @@ macro_rules! define_id {
             }
             /// For `==` and `starts_with`, which the standard library only makes a `memcmp` for integers.
             #[inline(always)]
-            $vis fn numbers(ids: &[Self]) -> &[u32] {
+            pub fn numbers(ids: &[Self]) -> &[u32] {
                 ::bun_core::cast_slice(ids)
             }
             /// `ids.contains(&self)`, which the standard library only vectorises for integers.
             #[inline(always)]
-            $vis fn is_in(self, ids: &[Self]) -> bool {
+            pub fn is_in(self, ids: &[Self]) -> bool {
                 Self::numbers(ids).contains(&self.0)
             }
         }

@@ -2257,9 +2257,9 @@ impl<'p, 's> Checker<'p, 's> {
             return None;
         }
         // FOR SPEED: every alias gets here each time it is resolved, and nearly none has such a module. So the ones
-        // of a file are found once.
+        // of a file are found once, for all tasks.
         let file = alias.file;
-        if let Some(of_file) = self.aliases_with_exports_to_resolve.get(&file) {
+        if let Some(of_file) = self.p.aliases_with_exports_to_resolve.get_ref(&file) {
             let at = of_file.binary_search_by_key(&alias.id, |it| it.0).ok()?;
             return Some(of_file[at].1);
         }
@@ -2275,7 +2275,7 @@ impl<'p, 's> Checker<'p, 's> {
             }
         }
         let found = of_file.iter().find(|it| it.0 == alias.id).map(|it| it.1);
-        (self.aliases_with_exports_to_resolve).insert(file, of_file.into_boxed_slice());
+        (self.p.aliases_with_exports_to_resolve).insert_ref(file, of_file.into_boxed_slice());
         found
     }
 

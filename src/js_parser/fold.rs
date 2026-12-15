@@ -608,7 +608,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 js_ast::ExprData::EString(str_) => {
                     if p.options.features.minify_syntax {
                         // minify "long-string".length to 11
-                        if name == b"length" {
+                        if name == b"length" && !used_as.is_assigned_or_deleted() {
                             if let Some(len) = e_string_javascript_length(&str_) {
                                 return Some(p.new_expr(E::Number::new(len as f64), loc));
                             }
@@ -632,7 +632,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             //   2) Not a method, not a computed property
                             if obj.properties.len_u32() == 1
                                 && !used_as.is_assigned_or_deleted()
-                                && used_as != UsedAs::CallTarget
+                                && !used_as.is_callee()
                             {
                                 let prop: &G::Property = &obj.properties.slice()[0];
                                 if let (Some(value), Some(key)) = (prop.value, prop.key) {
@@ -646,6 +646,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                         )
                                         && name != b"__proto__"
                                         && value.can_be_inlined_from_property_access()
+                                        && !value.is_anonymous_named()
                                     {
                                         return Some(value);
                                     }

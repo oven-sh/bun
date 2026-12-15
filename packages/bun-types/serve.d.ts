@@ -813,8 +813,8 @@ declare module "bun" {
        * Pass `data` in {@link Server.upgrade} to attach data to the {@link ServerWebSocket.data} property
        *
        * @example
-       * ```js
-       * const server: Bun.Server = Bun.serve({
+       * ```ts
+       * const server: Bun.Server<undefined> = Bun.serve({
        *  websocket: {
        *    open: (ws) => {
        *      console.log("Client connected");
@@ -1143,7 +1143,7 @@ declare module "bun" {
      * @returns `true` if the upgrade was successful and `false` if it failed
      *
      * @example
-     * ```js
+     * ```ts
      * import { serve } from "bun";
      * const server: Bun.Server<{ user: string }> = serve({
      *   websocket: {
@@ -1448,6 +1448,8 @@ declare module "bun" {
    * **Path Parameters**
    *
    * ```ts
+   * import type { BunRequest } from "bun";
+   *
    * Bun.serve({
    *   routes: {
    *     // Single parameter
@@ -1540,6 +1542,8 @@ declare module "bun" {
    * **Type-Safe Request Handling**
    *
    * ```ts
+   * import type { BunRequest } from "bun";
+   *
    * type Post = {
    *   id: string;
    *   title: string;

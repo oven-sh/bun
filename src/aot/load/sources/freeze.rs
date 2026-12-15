@@ -310,14 +310,15 @@ fn find_entry_points_found_by_computed_names(input: &FreezeInput<'_, '_>) -> Vec
         .saturating_sub(input.found_entry_points.len());
     let found = entry_points[written_count..].iter();
     let found = found.zip(input.found_entry_points).filter(|(_, found)| {
-        matches!(
-            found.because,
-            FoundBecause::NamedByData
-                | FoundBecause::StartsProcess
-                | FoundBecause::MayStartWorker
-                | FoundBecause::PassedForParameter
-                | FoundBecause::WrittenInArm
-        )
+        found.only_matches_pattern
+            || matches!(
+                found.because,
+                FoundBecause::NamedByData
+                    | FoundBecause::StartsProcess
+                    | FoundBecause::MayStartWorker
+                    | FoundBecause::PassedForParameter
+                    | FoundBecause::WrittenInArm
+            )
     });
     found.map(|(&file, _)| file).collect()
 }

@@ -21,6 +21,7 @@ use super::update_package_json_and_install::{
     package_json_entry_or_crash, remove_dependencies_from_package_json,
     remove_leftover_node_modules, save_entry,
 };
+use super::update_request::VersionSource;
 use super::workspace_package_json_cache::{
     GetJSONOptions, GetResult, MapEntry, WorkspacePackageJSONCache,
 };
@@ -51,14 +52,14 @@ impl WorkspaceTarget {
         lockfile: &Lockfile,
         pkg_id: PackageID,
     ) -> Option<WorkspaceTarget> {
-        let res = lockfile.packages.items_resolution()[pkg_id as usize];
+        let res = lockfile.packages.items_resolution()[pkg_id];
         match res.kind() {
             ResolutionKind::Root => Some(WorkspaceTarget::root()),
             ResolutionKind::Workspace(workspace) => {
                 let buf = lockfile.buffers.string_bytes.as_slice();
                 Some(WorkspaceTarget {
-                    name: Box::from(lockfile.packages.items_name()[pkg_id as usize].slice(buf)),
-                    name_hash: Some(lockfile.packages.items_name_hash()[pkg_id as usize]),
+                    name: Box::from(lockfile.packages.items_name()[pkg_id].slice(buf)),
+                    name_hash: Some(lockfile.packages.items_name_hash()[pkg_id]),
                     package_json_path: crate::lockfile::join_top_level_dir(&[
                         workspace.slice(buf),
                         b"package.json",
@@ -479,7 +480,7 @@ fn assign_requests(
                     Slot::Shared(name_hash) => *name_hash,
                     Slot::PerTarget(spellings) => requests
                         .iter()
-                        .find(|request| request.input == Some(spellings[i].as_slice()))
+                        .find(|request| request.source == VersionSource::Cli(&spellings[i]))
                         .unwrap_or_else(|| {
                             Output::err_generic(
                                 "\"{}\" is spelled differently relative to each selected workspace; add it to one workspace at a time",
@@ -553,7 +554,7 @@ impl PendingWrite {
             .filter(|pending| pending.received.contains(&request))
             .filter_map(|pending| {
                 let id = lockfile.get_workspace_package_id(pending.target.name_hash);
-                (pending.target.name_hash.is_none() || id != 0).then_some(id)
+                (pending.target.name_hash.is_none() || id != PackageID::ROOT).then_some(id)
             })
             .collect()
     }

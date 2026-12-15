@@ -437,6 +437,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         match &mut data.value {
             js_ast::StmtOrExpr::Expr(expr) => {
                 let was_anonymous_named_expr = expr.is_anonymous_named();
+                let was_function_or_class = expr.is_function_or_class();
                 // Propagate `"default"` as the class name for anonymous decorated
                 // class expressions so standard-decorator lowering sees it.
                 let prev_decorator_class_name = p.decorator_class_name;
@@ -480,7 +481,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 *expr = p.maybe_keep_expr_symbol_name(
                     *expr,
                     js_ast::ClauseItem::DEFAULT_ALIAS,
-                    was_anonymous_named_expr,
+                    was_function_or_class,
                 );
 
                 // Discard type-only export default statements
@@ -618,7 +619,16 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         let name: &'a [u8] = if let Some(func_loc) = func.func.name {
                             p.load_name_from_ref(func_loc.ref_)
                         } else {
-                            func.func.name = Some(data.default_name);
+                            if p.will_use_renamer()
+                                || p.options.repl_mode
+                                || p.options.features.hot_module_reloading
+                                || p.options.features.react_fast_refresh
+                                || p.options.features.server_components.wraps_exports()
+                                || p.react_compiler.is_some()
+                                || p.will_wrap_module_in_try_catch_for_using
+                            {
+                                func.func.name = Some(data.default_name);
+                            }
                             js_ast::ClauseItem::DEFAULT_ALIAS
                         };
 
@@ -1364,7 +1374,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
 
         let this_expr_count_before = p.this_expr_count;
+        let is_super_call = stmt.is_super_call();
         p.visit_expr(&mut data.value);
+        if is_super_call && p.current_scope.kind == js_ast::scope::Kind::FunctionBody {
+            p.fn_only_data_visit.is_this_possibly_uninitialized = false;
+        }
 
         // `import(x);` / `await import(x);` / `[await] import(x).catch(..);` /
         // `require(x);` / `await require(x);` as a statement: the namespace is
@@ -1562,9 +1576,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             });
             p.visit_expr(val);
 
-            // "return undefined;" can safely just always be "return;"
+            // "return undefined;" can safely just be "return;", but an async generator awaits it
             if let Some(v) = data.value {
-                if matches!(v.data, js_ast::ExprData::EUndefined(_)) {
+                if matches!(v.data, js_ast::ExprData::EUndefined(_))
+                    && !p.fn_only_data_visit.is_async_generator
+                {
                     // Returning undefined is implicit
                     data.value = None;
                 }

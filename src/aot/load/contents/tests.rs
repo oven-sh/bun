@@ -1569,6 +1569,105 @@ fn file_whose_path_is_written_elsewhere_counts_where_a_start_is_out_of_sight() {
 }
 
 #[test]
+fn path_without_extension_counts_where_a_start_is_out_of_sight() {
+    let table = r#"const entry = (path: string) => new URL(`../${path}.ts`, import.meta.url);
+export const entries: Record<string, URL> = {
+  joined: entry("state/w.worker"),
+  own: entry("jobs/own"),
+  ofPackage: entry("tools/packed"),
+  above: entry("lib/above"),
+  missing: entry("state/missing"),
+  test: entry("state/w.test"),
+  outside: entry("../../outside/w"),
+  installed: entry("node_modules/dep/w"),
+  installedAlone: entry("node_modules/alone/w"),
+  inner: entry("inner/in/w"),
+  type: entry("text/html"),
+};
+"#;
+    let main = r#"import { start } from "./pool.ts";
+import { entries } from "./app/src/infra/table.ts";
+start(entries[process.argv[2]]);
+"#;
+    let starts: [(&str, &[&str]); 2] = [
+        (
+            "new Worker(entry)",
+            &[
+                "app/src/infra/jobs/own.ts MayStartWorker",
+                "app/src/state/w.worker.ts MayStartWorker",
+                "app/tools/packed.ts MayStartWorker",
+            ],
+        ),
+        (
+            r#"new Worker(new URL("./other.ts", import.meta.url))"#,
+            &["other.ts StartsWorker"],
+        ),
+    ];
+    for (start, expected) in starts {
+        let pool = format!("export const start = (entry: URL) => {start};\n");
+        let files = [
+            ("main.ts", main),
+            ("pool.ts", &pool),
+            ("other.ts", WORKER),
+            ("outside/w.ts", WORKER),
+            ("app/package.json", r#"{ "name": "app" }"#),
+            ("app/inner/package.json", r#"{ "name": "inner" }"#),
+            ("app/inner/in/w.ts", WORKER),
+            ("lib/above.ts", WORKER),
+            ("app/node_modules/alone/w.js", WORKER),
+            ("app/node_modules/dep/package.json", r#"{ "name": "dep" }"#),
+            ("app/node_modules/dep/w.js", WORKER),
+            ("app/src/infra/table.ts", table),
+            ("app/src/infra/jobs/own.ts", WORKER),
+            ("app/src/state/w.test.ts", WORKER),
+            ("app/src/state/w.worker.ts", WORKER),
+            ("app/tools/packed.ts", WORKER),
+        ];
+        load(&executable(&files), |loaded| {
+            let mut found = describe_found(&loaded.contents.found_entry_points);
+            found.sort();
+            assert_eq!(found, expected, "{start}");
+        });
+    }
+}
+
+#[test]
+fn test_run_guesses_no_file_that_the_package_publishes() {
+    let package = r#"{ "name": "project", "type": "module", "main": "dist/index.js", "exports": { ".": { "import": "./dist/index.js" }, "./sdk": ["./dist/sdk.js"] } }"#;
+    let pool = "export const start = (entry: string | URL) => new Worker(entry);\n";
+    let test_file = r#"import { start } from "./pool.ts";
+export const manifest = { main: "./dist/index.js", exports: "./dist/sdk.js" };
+export const other = "./dist/other.js";
+start(new URL("./w.ts", import.meta.url));
+"#;
+    let files = [
+        ("a.test.ts", test_file),
+        ("pool.ts", pool),
+        ("w.ts", WORKER),
+        ("dist/index.js", WORKER),
+        ("dist/sdk.js", WORKER),
+        ("dist/other.js", WORKER),
+        ("package.json", package),
+    ];
+    let found_in = |project: TestProject| {
+        load(&project, |loaded| {
+            let mut found = describe_found(&loaded.contents.found_entry_points);
+            found.sort();
+            found
+        })
+    };
+    let not_published = ["dist/other.js MayStartWorker", "w.ts MayStartWorker"];
+    assert_eq!(found_in(test_run(&files)), not_published);
+    let all = [
+        "dist/index.js MayStartWorker",
+        "dist/other.js MayStartWorker",
+        "dist/sdk.js MayStartWorker",
+        "w.ts MayStartWorker",
+    ];
+    assert_eq!(found_in(executable(&files)), all);
+}
+
+#[test]
 fn embedded_file_of_code_counts_where_a_start_is_out_of_sight() {
     let starts = [
         ("new Worker(table[process.argv[2]])", "/project/w.ts", true),
@@ -2629,6 +2728,27 @@ fn a_name_that_a_test_adds_to_a_builtin_counts_as_a_replacement_for_the_library(
                 loaded.contents.can_replace_builtins(),
                 can_replace,
                 "{write}"
+            );
+        });
+    }
+}
+
+#[test]
+fn prototype_functions_are_replaced_where_a_test_gets_at_them_or_at_process() {
+    let head = "import { test } from \"bun:test\";\ntest(\"t\", () => {});\n";
+    for (text, can_replace) in [
+        ("[1].map(String);\n", false),
+        ("Array.from = () => [];\n", false),
+        ("Object.getPrototypeOf = () => null;\n", true),
+        ("globalThis.process = {};\n", true),
+        ("[1].map(it => it(globalThis));\n", true),
+    ] {
+        let source = format!("{head}{text}");
+        load(&test_run(&[("a.test.ts", &source)]), |loaded| {
+            assert_eq!(
+                loaded.contents.can_replace_prototype_functions(),
+                can_replace,
+                "{text}"
             );
         });
     }

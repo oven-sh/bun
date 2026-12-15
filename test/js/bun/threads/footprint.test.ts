@@ -68,12 +68,12 @@ describe.skipIf(!isLinux || process.arch !== "x64" || isASAN || isDebug)("reside
           new Thread(() => (Atomics.wait(box, "resolve", null), box.resolve()));
           return { then: resolve => (Atomics.store(box, "resolve", resolve), Atomics.notify(box, "resolve")) };
         }
-        for (let round = 0; round < 10; round++) {
+        for (let round = 0; round < 30; round++) {
           for (let i = 0; i < count; i++) await ${awaited};
           Bun.gc(true);
           sizes.push(process.memoryUsage.rss());
         }
-        const median = sizes.slice(1).map((size, i) => (size - sizes[i]) / count).sort((a, b) => a - b)[4];
+        const median = sizes.slice(1).map((size, i) => (size - sizes[i]) / count).sort((a, b) => a - b)[14];
         console.log(median < 150 ? "ok" : median + " bytes each");
       `;
       expect(await run(bunExe(), "--useJSThreads", "-e", script)).toEqual(ok);

@@ -6,6 +6,7 @@ use bun_jsc::bindgen::{self, JsHeap, JsLocal};
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{JSValue, bun_string_jsc};
 use bun_paths::Path;
+use bun_resolver::StandaloneModuleGraph as _;
 use bun_sys::UV_E;
 
 use crate::generated_bindgen::node_util_binding::UVError;
@@ -63,6 +64,15 @@ pub(crate) fn ecanceled_error_code() -> i32 {
     -UV_E::CANCELED
 }
 
+fn as_relative_specifier(path: &[u8]) -> Cow<'_, [u8]> {
+    let is_specifier =
+        bun_paths::is_absolute(path) || path.starts_with(b"./") || path.starts_with(b"../");
+    match is_specifier {
+        true => Cow::Borrowed(path),
+        false => Cow::Owned([b"./", path].concat()),
+    }
+}
+
 pub(crate) fn module_to_fork_in_executable(path: &[u8], cwd: Option<&[u8]>) -> Option<BunString> {
     // A script that an executable runs as `bun`: what it starts is `bun` too, whatever environment it passes on.
     if bun_core::env_var::feature_flag::BUN_BE_BUN::get().unwrap_or(false) {
@@ -73,38 +83,54 @@ pub(crate) fn module_to_fork_in_executable(path: &[u8], cwd: Option<&[u8]>) -> O
     if crate::cli::run_compiled::runs_compiled_code() {
         return None;
     }
-    let from_own_directory = cwd
+    let from_directory_of_child = cwd
         .filter(|_| !bun_paths::is_absolute(path))
         .and_then(|cwd| {
             let directory = bun_sys::getcwd_alloc().ok()?;
             let absolute = Path::resolve(&[directory.as_bytes(), cwd, path]);
-            Some(Path::relative(directory.as_bytes(), &absolute).into_portable())
+            let from_own_directory = Path::relative(directory.as_bytes(), &absolute);
+            Some((absolute.to_vec(), from_own_directory.into_portable()))
         });
-    let path: &[u8] = match &from_own_directory {
-        Some(path) => path,
+    let path: &[u8] = match &from_directory_of_child {
+        Some((_, path)) => path,
         None => path,
-    };
-    let is_absolute = bun_paths::is_absolute(path);
-    let specifier = match is_absolute || path.starts_with(b"./") || path.starts_with(b"../") {
-        true => Cow::Borrowed(path),
-        false => Cow::Owned([b"./", path].concat()),
     };
     let find_by_source_path = |path: &[u8]| {
         let entry = bun_jsc::compiled_program::find_entry_point_by_source_path(path)?;
         Some(bun_jsc::compiled_program::module_key(entry))
     };
-    let module = bun_jsc::web_worker::find_module_in_executable(vm, &specifier)
+    let module = bun_jsc::web_worker::find_module_in_executable(vm, &as_relative_specifier(path))
         .or_else(|| find_by_source_path(path))
         .or_else(|| {
             let directory = bun_sys::getcwd_alloc().ok()?;
             find_by_source_path(&Path::resolve(&[directory.as_bytes(), path]).to_vec())
+        })
+        .or_else(|| {
+            // `{ cwd: __dirname }` is the folder of the sources at the build.
+            let (absolute, _) = from_directory_of_child.as_ref()?;
+            if bun_sys::exists(absolute) {
+                return None;
+            }
+            let program = graph.compiled_program.as_ref();
+            if program.is_some_and(|program| program.root_on_build_machine().is_some()) {
+                return bun_jsc::web_worker::find_module_in_executable(vm, absolute);
+            }
+            let absolute = bun_paths::to_portable(absolute);
+            let end = strings::last_index_of_char(&absolute, b'/')?;
+            let public_root = graph.base_public_path_with_default_suffix();
+            let start = (0..end)
+                .filter(|&at| absolute[at] == b'/')
+                .map(|at| at + 1)
+                .find(|&start| graph.find_dir(&[public_root, &absolute[start..end]].concat()))?;
+            let specifier = [b"./", &absolute[start..]].concat();
+            bun_jsc::web_worker::find_module_in_executable(vm, &specifier)
         });
     if let Some(module) = module {
         return Some(BunString::clone_utf8(module));
     }
     // `__filename` of a bundle is the path that the file had at the build, and the file may still lie there:
     // `fork(__filename)` starts the program again.
-    if graph.compiled_program.is_none() && is_absolute {
+    if graph.compiled_program.is_none() && bun_paths::is_absolute(path) {
         return None;
     }
     Some(BunString::EMPTY)

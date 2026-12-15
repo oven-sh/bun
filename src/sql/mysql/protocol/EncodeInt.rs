@@ -31,22 +31,20 @@ pub fn decode_length_int(bytes: &[u8]) -> Option<DecodedLengthInt> {
 
     match first_byte {
         0xfc => {
-            if bytes.len() < 3 {
+            let &[_, second, third, ..] = bytes else {
                 return None;
-            }
+            };
             Some(DecodedLengthInt {
-                value: u64::from(bytes[1]) | (u64::from(bytes[2]) << 8),
+                value: u64::from(second) | (u64::from(third) << 8),
                 bytes_read: 3,
             })
         }
         0xfd => {
-            if bytes.len() < 4 {
+            let &[_, second, third, fourth, ..] = bytes else {
                 return None;
-            }
+            };
             Some(DecodedLengthInt {
-                value: u64::from(bytes[1])
-                    | (u64::from(bytes[2]) << 8)
-                    | (u64::from(bytes[3]) << 16),
+                value: u64::from(second) | (u64::from(third) << 8) | (u64::from(fourth) << 16),
                 bytes_read: 4,
             })
         }

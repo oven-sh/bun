@@ -6,7 +6,10 @@ use core::ptr::NonNull;
 use bun_core::scoped_log;
 use bun_io::JsKeepAlive;
 use bun_jsc::virtual_machine::VirtualMachine;
-use bun_jsc::{GlobalRef, JSGlobalObject, JSPromise, JSPromiseStrong, JSValue, JsCell, JsResult};
+use bun_jsc::{
+    GlobalRef, JSGlobalObject, JSPromise, JSPromiseStrong, JSPromiseStrongCell, JSValue, JsCell,
+    JsResult,
+};
 use bun_ptr::RefPtr;
 use bun_s3_signing::error::S3Error;
 use bun_s3_signing::upload::{Request, Step, Upload};
@@ -44,8 +47,8 @@ pub(crate) struct NetworkSink {
     pub(crate) source: Cell<SourceHandle>,
     /// What `write()` returns to a JS controller under backpressure.
     pending: WritablePending,
-    flush_promise: JsCell<JSPromiseStrong>,
-    end_promise: JsCell<JSPromiseStrong>,
+    flush_promise: JSPromiseStrongCell,
+    end_promise: JSPromiseStrongCell,
     owed: JsCell<Owed>,
 }
 
@@ -121,8 +124,8 @@ impl NetworkSink {
             global: GlobalRef::from(cx.global()),
             source: Cell::default(),
             pending: WritablePending::default(),
-            flush_promise: JsCell::default(),
-            end_promise: JsCell::default(),
+            flush_promise: JSPromiseStrongCell::default(),
+            end_promise: JSPromiseStrongCell::default(),
             owed: JsCell::new(owed),
         });
         this.self_ref.set(Some(this.clone()));
@@ -242,7 +245,7 @@ impl NetworkSink {
         if self.is_ended() && matches!(self.owed.get(), Owed::Result { .. }) {
             return;
         }
-        if self.flush_promise.get().has_value() {
+        if self.flush_promise.has_value() {
             let flushed = JSValue::js_number(flushed as f64);
             crate::dispatch::fold(self.flush_promise.take().resolve(&self.global, flushed));
         }
@@ -447,21 +450,15 @@ impl JsSinkType for NetworkSink {
             self.owed.set(Owed::Nothing);
             return Ok(JSValue::js_number(0.0));
         }
-        if !self.end_promise.get().has_value() {
-            self.end_promise.set(JSPromiseStrong::init(&self.global));
-        }
-        Ok(self.end_promise.get().value())
+        Ok(self.end_promise.value_or_init(&self.global))
     }
 
     fn flush_from_js(&self, cx: &bun_jsc::JsThread<'_>, _wait: bool) -> sys::Result<JSValue> {
-        if !self.flush_promise.get().has_value() {
-            if self.upload.get().is_idle() {
-                let zero = JSValue::js_number(0.0);
-                return Ok(JSPromise::resolved_promise_value(cx.global(), zero));
-            }
-            self.flush_promise.set(JSPromiseStrong::init(cx.global()));
+        if !self.flush_promise.has_value() && self.upload.get().is_idle() {
+            let zero = JSValue::js_number(0.0);
+            return Ok(JSPromise::resolved_promise_value(cx.global(), zero));
         }
-        Ok(self.flush_promise.get().value())
+        Ok(self.flush_promise.value_or_init(cx.global()))
     }
 }
 

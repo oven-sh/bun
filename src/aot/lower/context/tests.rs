@@ -700,6 +700,36 @@ keep(Declared, Implicit, Stored, Assigned, Defaulted, Asserted, Plain, Undecorat
 }
 
 #[test]
+fn decorator_is_told_the_written_private_name_unless_the_build_is_obfuscated() {
+    let source = "declare function keep(...values: unknown[]): void;
+function on(value: unknown, context: ClassMemberDecoratorContext): void {}
+class Shop {
+  @on #price = 1;
+  @on #sum() { return this.#price + this.#plain; }
+  #plain = 2;
+  total() { return this.#sum(); }
+}
+keep(new Shop().total());
+";
+    for obfuscates in [false, true] {
+        let options = LoweringOptions {
+            minifies_identifiers: true,
+            minifies_whitespace: false,
+            obfuscates,
+            ..lowering_options(false)
+        };
+        let fragment = take_only_file(lower_program(&[("main.ts", source)], options)).fragment;
+        let is_told = |name: &str| {
+            let mut functions = fragment.functions.iter();
+            functions.any(|(_, function)| refers_to_string(&fragment, function, name))
+        };
+        assert_eq!(is_told("#price"), !obfuscates);
+        assert_eq!(is_told("#sum"), !obfuscates);
+        assert!(!is_told("#plain"));
+    }
+}
+
+#[test]
 fn file_keeps_the_text_of_its_functions_once() {
     let text_kept = |text: &str| {
         let mut options = lowering_options(true);

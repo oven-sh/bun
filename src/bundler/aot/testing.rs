@@ -93,9 +93,14 @@ pub fn with_front_end_inputs<R>(
         .opts
         .root_dir
         .clone_from(&transpiler.options.root_dir);
-    let event_loop = Some(NonNull::from(&event_loop));
-    let mut bundle =
-        BundleV2::init_without_starting_threads(transpiler, None, &arena, event_loop, None, &arena);
+    let mut bundle = BundleV2::init_without_starting_threads(
+        transpiler,
+        None,
+        &arena,
+        &event_loop,
+        None,
+        &arena,
+    );
     let services = BundlerServices::new(
         NonNull::from(&mut *bundle).cast(),
         MODULE_PREFIX,

@@ -506,7 +506,7 @@ fn find_config_of_program(
     let below = code
         .working_directory
         .strip_prefix(&host.directory_of(&found)[..]);
-    let is_of_project = below.is_some_and(|below| below.is_empty() || below[0] == b'/');
+    let is_of_project = below.is_some_and(|below| matches!(below.first(), None | Some(b'/')));
     let is_of_dependency = !is_of_project && bun_core::strings::contains(&found, b"/node_modules/");
     (!is_of_dependency).then_some(found)
 }

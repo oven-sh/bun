@@ -180,6 +180,14 @@
     "default": 5000,
     "asan": 14000
   },
+  "aot/module-parent-and-children-read-after-the-files-ran.test.ts": {
+    "default": 2000,
+    "asan": 8000
+  },
+  "aot/a-forked-file-that-does-not-parse-fails-where-it-is-forked.test.ts": {
+    "default": 3000,
+    "asan": 12000
+  },
   "aot/mocked-file-that-imports-a-missing-file.test.ts": {
     "default": 5000,
     "asan": 14000

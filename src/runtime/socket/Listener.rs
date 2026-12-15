@@ -71,7 +71,7 @@ pub(crate) struct Listener {
     pub(crate) strong_data: Strong,
     /// Reference to this listener's JS wrapper. Strong while it is listening or
     /// has connections, downgraded to weak once idle so GC can reclaim it.
-    pub this_value: JsCell<JsRef>,
+    pub this_value: JsRef,
     /// Armed while listening: the listener stops with the context that opened it.
     pub(crate) abort_handle: bun_jsc::AbortHandleOf<Self>,
     /// That context: where an accepted socket that leaves the listener's group (a TLS upgrade) goes.
@@ -202,7 +202,7 @@ impl Listener {
             allow_half_open: config.allow_half_open,
             socket_flags: config.socket_flags(),
             strong_data: Strong::empty(),
-            this_value: JsCell::new(JsRef::empty()),
+            this_value: JsRef::empty(),
             abort_handle: bun_jsc::AbortHandle::for_owner::<Listener>(),
             context,
             hot_key: Cell::new(None),
@@ -288,7 +288,7 @@ impl Listener {
                 && previous.socket_flags == socket_flags
                 && previous.allow_half_open == allow_half_open
                 && previous.context == cx.context().id();
-            if let Some(this_value) = previous.this_value.get().try_get().filter(|_| unchanged) {
+            if let Some(this_value) = previous.this_value.try_get().filter(|_| unchanged) {
                 previous
                     .handlers
                     .copy_callbacks_from(cx.global(), &socket_config.handlers);
@@ -627,7 +627,7 @@ impl Listener {
         // exit like Node does.
         self.poll_ref.unref(bun_io::js_vm_ctx());
         if connections == 0 {
-            self.this_value.with_mut(|r| r.downgrade());
+            self.this_value.downgrade();
             self.strong_data.clear_without_deallocation();
         }
         drop(listener);
@@ -644,7 +644,7 @@ impl Listener {
             return;
         };
         // Abstract sockets (Linux) start with a NUL byte and have no filesystem entry.
-        if path.is_empty() || path[0] == 0 {
+        if matches!(path.first(), None | Some(0)) {
             return;
         }
         let _ = bun_sys::unlink(&bun_paths::Path::from(path));
@@ -888,7 +888,7 @@ fn connect_finish<const IS_SSL: bool>(
     // Either the caller's JS-owned socket (reconnect) or a fresh one.
     let socket_ref = if let Some(prev) = maybe_previous {
         let prev = prev.clone();
-        debug_assert!(prev.this_value.get().is_not_empty());
+        debug_assert!(prev.this_value.is_not_empty());
         // `node:net` allows `socket.connect()` on an already-connected /
         // still-connecting socket. Close the previous native socket before
         // reusing this wrapper so `do_connect` does not alias two native

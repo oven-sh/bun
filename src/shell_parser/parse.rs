@@ -3756,10 +3756,10 @@ pub(crate) fn is_valid_var_name(var_name: &[u8]) -> bool {
 }
 
 fn is_valid_var_name_ascii(var_name: &[u8]) -> bool {
-    if var_name.is_empty() {
+    let Some(&first) = var_name.first() else {
         return false;
-    }
-    match var_name[0] {
+    };
+    match first {
         b'=' | b'0'..=b'9' => return false,
         b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
             if var_name.len() == 1 {

@@ -10,6 +10,7 @@ import { without } from "../harness/capabilities";
 import { built, spawned } from "../harness/commands";
 import { buildFlags } from "../harness/flags";
 import "../harness/real-executables";
+import { withoutDebugInformation } from "../harness/without-debug-information";
 import { describe, test, unsupported } from "../supported";
 import { findImage, imageHeader } from "./compiled-image";
 import { entryPoints, outputOn, project, projectToObfuscate } from "./cross-compile-project";
@@ -259,6 +260,34 @@ describe.skipIf(!without("hardened build")).concurrent("--target", () => {
       String.raw`B:\~BUN\root\inside.txt`,
       outside.replaceAll("/", "\\"),
     ]);
+  });
+
+  test("a machine that can't run a module of WebAssembly compiles it", async () => {
+    const moduleOf = (name: string) =>
+      readFileSync(join(import.meta.dir, "../parallel/webassembly", name, "module.wasm"));
+    using dir = tempDir("cross-compile-webassembly", {
+      "main.ts": `import shared from "./shared.wasm";
+import vectors from "./vectors.wasm";
+for (const path of [shared, vectors]) console.log(WebAssembly.validate(await Bun.file(path).arrayBuffer()));
+`,
+      "wasm.d.ts": `declare module "*.wasm" {\n  const path: string;\n  export default path;\n}\n`,
+      "shared.wasm": moduleOf("shared-memory-atomics"),
+      "vectors.wasm": moduleOf("vectors"),
+    });
+    const [folder, name] = [String(dir), isWindows ? "out.exe" : "out"];
+    // The engine turns these off by itself: on macOS without a JIT, and where the processor lacks AVX.
+    const unable = { ...env, BUN_JSC_useWasmFaultSignalHandler: "0", BUN_JSC_useWasmSIMD: "0" };
+    const build = (outdir: string, env: Record<string, string | undefined>) =>
+      spawned([bunExe(), "compile", ...withoutDebugInformation, "main.ts", `--outfile=${outdir}/${name}`], folder, env);
+    const builds = await Promise.all([build("able", env), build("unable", unable)]);
+    for (const { stderr } of builds) expect(stderr).not.toContain("TS100058");
+    builds.forEach(built);
+    const hashOf = (outdir: string) => Bun.hash(readImage(join(folder, outdir, name)).image);
+    expect(hashOf("unable")).toBe(hashOf("able"));
+
+    const { stdout, stderr, exitCode } = await spawned([join(folder, "unable", name)], folder, unable);
+    expect({ stdout, stderr }).toEqual({ stdout: "false\nfalse\n", stderr: "" });
+    expect(exitCode).toBe(0);
   });
 
   if (whyNoTestaot) return void skipOrFail(whyNoTestaot);

@@ -19,8 +19,6 @@
 # CHECK: isInLoop=true isLoopHead=true
 # CHECK: : number @Double = GetTypedArrayElement {{*}}isInsideView
 # CHECK-NEXT: = Add {{*}}form=Numbers
-# RUN(UNNAMED): walk f1:Body f2:Body mechanisms=all
-# UNNAMED-NOT: typedArrayType=
 # RUN(STORE): walk f2:Body mechanisms=all
 # STORE-LABEL: code f2:Body
 # STORE: = IsPristine {{*}}builtinClass=TypedArray

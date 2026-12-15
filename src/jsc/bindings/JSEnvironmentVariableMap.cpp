@@ -731,6 +731,8 @@ bool JSSharedEnvMap::getOwnPropertySlot(JSObject* object, JSGlobalObject* global
         return Base::getOwnPropertySlot(object, globalObject, propertyName, slot);
     }
 
+    // defineOwnProperty() can move the variable from the store to the object.
+    JSC::SharedCellLocker locker { object };
     auto* store = sharedEnvStoreFor(object);
     String value = store ? store->get(String(uid)) : String();
     if (value.isNull()) {
@@ -891,6 +893,7 @@ bool JSSharedEnvMap::deleteProperty(JSCell* cell, JSGlobalObject* globalObject, 
 void JSSharedEnvMap::getOwnPropertyNames(JSObject* object, JSGlobalObject* globalObject, PropertyNameArrayBuilder& propertyNames, DontEnumPropertiesMode mode)
 {
     VM& vm = JSC::getVM(globalObject);
+    JSC::SharedCellLocker locker { object };
     if (auto* store = sharedEnvStoreFor(object)) {
         for (const auto& key : store->keys())
             propertyNames.add(JSC::Identifier::fromString(vm, key));
@@ -913,6 +916,7 @@ bool JSSharedEnvMap::defineOwnProperty(JSObject* object, JSGlobalObject* globalO
     }
 
     if (propertyName.isSymbol() || !uid || !descriptor.isDataDescriptor() || !descriptor.value()) {
+        JSC::CellLocker locker { object };
         // getOwnPropertySlot reads the store first; move the entry onto Base so a partial
         // descriptor keeps enumerability. Node's EnvDefiner also rejects partials (the regular
         // map does); tightening SHARE_ENV is a separate behavior change with its own tests.
@@ -973,6 +977,7 @@ bool JSSharedEnvMap::deletePropertyByIndex(JSCell* cell, JSGlobalObject* globalO
         return Base::deletePropertyByIndex(cell, globalObject, index);
     }
 
+    JSC::CellLocker locker { cell };
     String keyStr = String::number(index);
     syncWindowsEnv(store, keyStr, nullptr);
     store->remove(keyStr);

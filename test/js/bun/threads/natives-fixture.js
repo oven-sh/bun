@@ -109,6 +109,20 @@ const cases = {
     same(shared.bodyUsed, false);
   },
 
+  async "a server and WebAssembly say that a Request or Response is of another thread"() {
+    const request = new Request("http://a/", { method: "POST", body: streamOf("a") });
+    const response = new Response(streamOf("a"));
+    await onThread(async () => {
+      using server = Bun.serve({ port: 0, fetch: () => new Response(), websocket: { message() {} } });
+      assert.throws(() => server.upgrade(request), refusal("Request"));
+      assert.throws(() => server.timeout(request, 1), refusal("Request"));
+      await assert.rejects(server.fetch(request), refusal("Request"));
+      await assert.rejects(WebAssembly.compileStreaming(response), refusal("Response"));
+      assert.throws(() => server.upgrade(response), { message: "upgrade requires a Request object" });
+      await assert.rejects(WebAssembly.compileStreaming(request), { code: "ERR_INVALID_ARG_TYPE" });
+    });
+  },
+
   async "threads serve one table of routes"() {
     await Bun.write("denied.html", "file");
     const denied = body => new Response(body, { status: 403, headers: { a: "b" } });

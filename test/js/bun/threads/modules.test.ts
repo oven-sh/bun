@@ -834,6 +834,27 @@ prints(
   { host: 1 },
 );
 
+prints(
+  "a Bun.ModuleGraph that is disposed between the notification and the lock passes it on",
+  {
+    "main.mjs": `
+      const lock = new Lock(), condition = new Condition(), graph = new Bun.ModuleGraph();
+      const wait = who => lock.hold(() => condition.asyncWait(lock)).then(release => (ran(who), release()));
+      graph.run(() => void wait("graph"));
+      const host = wait("host");
+      await lock.asyncHold(async () => {
+        condition.notify();
+        await new Promise(setImmediate);
+        graph.dispose();
+      });
+      await lock.asyncHold(() => {});
+      const stillWaiting = condition.notifyAll();
+      await host;
+      print({ ...runs, stillWaiting });`,
+  },
+  { host: 1, stillWaiting: 0 },
+);
+
 test.concurrent.each([[[]], [["--isolate"]]])("module mocks in bun test %j", async flags => {
   using dir = tempDir("threads-modules-mocks", {
     "helpers.mjs": helpers,

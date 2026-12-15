@@ -55,7 +55,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             return;
         }
 
-        if used_as.is_assigned() && !self.is_valid_assignment_target(e) {
+        // The first visit checked the target, and may have made an export of `module.exports.name`.
+        if used_as.is_assigned()
+            && !self.is_revisit_for_substitution
+            && !self.is_valid_assignment_target(e)
+        {
             self.log()
                 .add_error(Some(self.source), e.loc, b"Invalid assignment target");
         }

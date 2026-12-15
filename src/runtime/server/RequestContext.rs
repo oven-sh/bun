@@ -1,11 +1,13 @@
 use core::cell::Cell;
 use core::ffi::{c_uint, c_void};
 use core::ptr::NonNull;
+use core::sync::atomic::Ordering;
 
 use bun_collections::HiveSlot;
 use bun_core::String as BunString;
 use bun_http_types::Method::Method;
 use bun_jsc::bindgen::{JsLocal, JsScope};
+use bun_jsc::virtual_machine::isBunTest;
 use bun_jsc::{JsCell, JsClass as _, WrapperGuard};
 use bun_ptr::{
     AliasableBox, AnyRefCounted, CellExt as _, OptionCellExt as _, RefPtr, VecCellExt as _,
@@ -286,9 +288,10 @@ impl<const SSL: bool, const MUX: bool> AnyRefCounted for RequestContext<SSL, MUX
 }
 
 /// Reports an error that no `error()` handled. The server keeps running, so a
-/// Worker or a `Thread` prints it like the main thread does. Its own handler would end it.
+/// Worker or a `Thread` prints it like the main thread does. Its own handler would end it,
+/// except that a `Thread`'s fails the test under `bun test`.
 fn report_unhandled_error(vm: &jsc::VirtualMachine, global: &JSGlobalObject, value: JSValue) {
-    if vm.worker_ref().is_some() || vm.is_js_thread() {
+    if vm.worker_ref().is_some() || (vm.is_js_thread() && !isBunTest.load(Ordering::Relaxed)) {
         jsc::VirtualMachine::default_on_unhandled_rejection(vm, global, value);
     } else {
         (vm.on_unhandled_rejection.get())(vm, global, value);

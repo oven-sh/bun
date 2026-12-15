@@ -62,6 +62,26 @@ setTimeout(function later() {
   expect(exitCode).toBe(1);
 });
 
+for (const reads of [false, true]) {
+  test.concurrent(`an error made by the code of a module${reads ? " whose stack was read" : ""}`, async () => {
+    const read = reads ? "kept.stack;" : "";
+    using dir = tempDir("uncaught-trace-of-module", {
+      "kept.mjs": `export const kept = new Error("made here"); ${read}\n`,
+      "main.mjs": `import { kept } from "./kept.mjs";\nsetTimeout(function later() {\n  Bun.gc(true);\n  throw kept;\n}, 1);`,
+      "here.mjs": `const here = new Error("here"); ${read}\nthrow here;`,
+    });
+    const run = async (file: string) => {
+      await using proc = Bun.spawn({ cmd: [bunExe(), file], cwd: String(dir), env: bunEnv, stderr: "pipe" });
+      const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+      expect(exitCode).toBe(1);
+      return [...stderr.matchAll(/(thrown from:)|(?:^|[\\/])(\w+\.mjs:\d+):\d+\)?$/gm)].map(it => it[1] ?? it[2]);
+    };
+    const [kept, here] = await Promise.all([run("main.mjs"), run("here.mjs")]);
+    expect(kept).toEqual(["kept.mjs:1", "thrown from:", "main.mjs:4"]);
+    expect(here).toHaveLength(1);
+  });
+}
+
 test.concurrent("a test that throws an error made elsewhere shows where it threw", async () => {
   using dir = tempDir("uncaught-trace-in-test", {
     "kept.test.ts": `import { test } from "bun:test";

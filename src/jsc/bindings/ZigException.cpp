@@ -285,6 +285,20 @@ public:
     {
     }
 
+    static bool endsWithLineAndColumn(StringView line)
+    {
+        size_t end = line.length();
+        for (int i = 0; i < 2; ++i) {
+            size_t start = end;
+            while (start && isASCIIDigit(line[start - 1]))
+                --start;
+            if (start == end || start < 2 || line[start - 1] != ':')
+                return false;
+            end = start - 1;
+        }
+        return true;
+    }
+
     bool parseFrame(StackFrame& frame)
     {
 
@@ -329,12 +343,20 @@ public:
                 return true;
             }
 
-            // For any other frame without parentheses, terminate parsing as before
-            offset = stack.length();
-            return false;
+            // The code of a module or a script has no name, and so no parentheses around its location.
+            if (!endsWithLineAndColumn(line)) {
+                offset = stack.length();
+                return false;
+            }
+            openingParentheses = WTF::notFound;
+            if (line.startsWith("async "_s)) {
+                frame.isAsync = true;
+                line = line.substring(6);
+            }
         }
 
-        auto lineInner = StringView_slice(line, openingParentheses + 1, closingParentheses);
+        bool hasParentheses = openingParentheses != WTF::notFound;
+        auto lineInner = hasParentheses ? StringView_slice(line, openingParentheses + 1, closingParentheses) : line;
 
         {
             auto marker1 = 0;
@@ -407,9 +429,11 @@ public:
         }
     done_block:
 
-        StringView functionName = line.substring(0, openingParentheses - 1);
+        StringView functionName = hasParentheses ? line.substring(0, openingParentheses - 1) : StringView();
 
-        if (functionName == "global code"_s) {
+        if (!hasParentheses) {
+            frame.isGlobalCode = true;
+        } else if (functionName == "global code"_s) {
             functionName = StringView();
             frame.isGlobalCode = true;
         } else {
@@ -542,9 +566,15 @@ static bool isThrownWhereItWasMade(JSC::VM& vm, std::span<const JSC::StackFrame>
 static bool topFrameIsInString(JSC::VM& vm, const JSC::StackFrame& top, const WTF::String& stack)
 {
     bool isInString = false;
+    bool isFunction = true;
+    if (auto* codeBlock = top.codeBlock())
+        isFunction = codeBlock->codeType() == JSC::FunctionCode;
+    else if (top.isCompiledFrame() && top.hasLineAndColumnInfo())
+        isFunction = top.codeType() == JSC::FunctionCode;
     V8StackTraceIterator iterator(stack);
     iterator.forEachFrame([&](const V8StackTraceIterator::StackFrame& frame, bool& stop) -> void {
-        isInString = frame.functionName == top.functionName(vm) && frame.sourceURL == top.sourceURL(vm);
+        bool isSameName = isFunction ? frame.functionName == top.functionName(vm) : frame.isGlobalCode;
+        isInString = isSameName && frame.sourceURL == top.sourceURL(vm);
         stop = true;
     });
     return isInString;

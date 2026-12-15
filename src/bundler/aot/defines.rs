@@ -1,5 +1,6 @@
 use bun_alloc::Arena;
 use bun_ast::{Expr, Loc, Log};
+use bun_core::strings::contains_char;
 use bun_js_parser::defines::{Define as DefineTable, DefineExpr, DefineFlags, parse_global_name};
 use bun_sema::atom::{Atom, Interner};
 use bun_sema::fold::{
@@ -23,7 +24,9 @@ pub(crate) fn fold_options<'s>(
     let table = &*options.define;
     let (defines, of_parser) =
         with_ast_scope(|scratch| convert_defines(table, scratch, arena, atoms, log));
-    let user_defined = paths_of_names(user_defined_names, arena, atoms);
+    let mut user_defined = paths_of_names(user_defined_names, arena, atoms);
+    let paths = defines.iter().map(|define| define.path);
+    user_defined.extend(paths.filter(|path| is_whole_path(path, atoms)));
     let dropped_calls = paths_of_names(&options.drop, arena, atoms);
     let features = feature_atoms(options, atoms);
     FoldOptions {
@@ -39,6 +42,10 @@ pub(crate) fn fold_options<'s>(
     }
 }
 
+fn is_whole_path(path: &DefinePath<'_>, atoms: &Interner<'_>) -> bool {
+    matches!(path.root, DefineRoot::Global(name) if contains_char(atoms.bytes(name), b'.'))
+}
+
 fn convert_defines<'s>(
     table: &DefineTable,
     scratch: &Arena,
@@ -49,7 +56,17 @@ fn convert_defines<'s>(
     let mut entries: Vec<_> = (table.iter())
         .filter_map(|(key, data)| Some((key, data.expr.as_ref()?, data.flags)))
         .collect();
+    // The parser writes a path in place of a name as one name, and so does the React Compiler.
+    for (_, data) in table.iter() {
+        if let Some(expr @ DefineExpr::Parts(parts)) = &data.expr
+            && parts.len() > 1
+        {
+            let name: &[u8] = scratch.alloc_slice_copy(&parts.join(&b'.'));
+            entries.push((vec![name], expr, data.flags));
+        }
+    }
     entries.shared_sort_by(|a, b| a.0.cmp(&b.0));
+    entries.dedup_by(|later, first| later.0 == first.0);
 
     let (mut defines, mut of_parser) = (Vec::new(), Vec::new());
     for (key, expr, flags) in entries {
@@ -57,10 +74,12 @@ fn convert_defines<'s>(
             Ok(value) => {
                 let path = define_path(&key, arena, atoms);
                 defines.push(Define { path, value });
-                of_parser.push(DefineOfParser {
-                    path,
-                    matches_every_form: !flags.contains(DefineFlags::ONLY_MATCHES_PLAIN_DOT),
-                });
+                if !is_whole_path(&path, atoms) {
+                    of_parser.push(DefineOfParser {
+                        path,
+                        matches_every_form: !flags.contains(DefineFlags::ONLY_MATCHES_PLAIN_DOT),
+                    });
+                }
             }
             Err(error) => report_not_data(log, &key.join(&b'.'), "the --define value", error),
         }
@@ -300,6 +319,10 @@ mod tests {
         let target = [atoms.intern(b"b"), atoms.intern(b"c")];
         assert_eq!(
             global_value(&options, &atoms, b"a"),
+            Some(DefineValue::GlobalPath(&target))
+        );
+        assert_eq!(
+            global_value(&options, &atoms, b"b.c"),
             Some(DefineValue::GlobalPath(&target))
         );
         assert_eq!(

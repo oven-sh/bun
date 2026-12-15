@@ -176,10 +176,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             DefineExpr::Parts(parts) => {
                 let parts = copy_parts(self.arena, parts.iter().map(|part| &**part));
                 match parts {
-                    [name, members @ ..]
-                        if !members.is_empty() && crate::lexer::keyword(name).is_none() =>
-                    {
-                        self.unbound_path(loc, name, members)
+                    [name, _, ..] if crate::lexer::keyword(name).is_none() => {
+                        self.opaque_path(loc, name, parts)
                     }
                     _ => self.instantiate_define_parts(loc, parts, used_as),
                 }
@@ -197,32 +195,21 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
     }
 
-    /// Unlike in esbuild, "process.env" is printed as it is, whatever becomes of a variable named "process".
+    /// Unlike in esbuild, "process.env" is one unbound name, so no later pass binds, folds or redefines a part of it.
     #[inline(never)]
     #[optimize(size)]
-    fn unbound_path(&mut self, loc: Loc, name: &'a [u8], members: &[&'a [u8]]) -> Expr {
-        let global = self.new_symbol(symbol::Kind::Unbound, name);
+    fn opaque_path(&mut self, loc: Loc, name: &'a [u8], parts: &[&[u8]]) -> Expr {
         // No minified name may capture it. Otherwise, reserving the name would rename the variable that it reaches.
         if self.options.features.minify_identifiers {
+            let global = self.new_symbol(symbol::Kind::Unbound, name);
             self.module_scope_mut().generated.push(global);
             if let Some(&member) = self.module_scope().members.get(name) {
                 self.symbols[member.ref_.inner_index() as usize].set_hides_defined_path(true);
             }
         }
-        self.record_usage(global);
-        let id = E::Identifier::init(global).with_can_be_removed_if_unused(true);
-        let mut path = self.new_expr(id, loc);
-        for &member in members {
-            let dot = E::Dot {
-                target: path,
-                name: member.into(),
-                name_loc: loc,
-                can_be_removed_if_unused: self.options.features.dead_code_elimination,
-                ..Default::default()
-            };
-            path = self.new_expr(dot, loc);
-        }
-        path
+        let path = self.arena.alloc_slice_copy(&parts.join(&b'.'));
+        let id = E::Identifier::init(self.find_symbol(loc, path).r#ref);
+        self.new_expr(id.with_can_be_removed_if_unused(true), loc)
     }
 
     /// "a.b.c" as if it were written at `loc`, except that no define applies to it.

@@ -4905,6 +4905,46 @@ describe.concurrent("bundler", () => {
     target: "bun",
     run: { stdout: "global global global 1 2" },
   });
+  itBundled("default/DefinePathIsNotDefinedAgainAfterInlining", {
+    backend: "cli",
+    files: {
+      "/entry.js": /* js */ `
+        function mode() { const env = import.meta.env; return env.NODE_ENV || "unset" }
+        function secret() { const env = import.meta.env; return env.API_SECRET || "unset" }
+        console.log(mode(), secret());
+      `,
+    },
+    define: { "import.meta.env": "process.env" },
+    dotenv: "inline",
+    env: { NODE_ENV: "build", API_SECRET: "build" },
+    minifySyntax: true,
+    run: { env: { NODE_ENV: "run", API_SECRET: "run" }, stdout: "run run" },
+  });
+  itBundled("default/DefinePathKeepsThisAfterFolding", {
+    files: {
+      "/entry.js": /* js */ `
+        function inlined() { const gen = UUID; return gen() }
+        console.log(inlined().length, (true ? UUID : f)().length);
+      `,
+    },
+    define: { UUID: "crypto.randomUUID" },
+    minifySyntax: true,
+    run: { stdout: "36 36" },
+  });
+  itBundled("default/DefinePathReachesParameterOfCompiledHook", {
+    files: {
+      "/entry.jsx": /* jsx */ `
+        function useLevel(config) { useOther(); return [config.name, LEVEL] }
+        function useOther() {}
+        console.log(...useLevel({ name: "a", level: 1 }));
+      `,
+      "/node_modules/react/compiler-runtime.js": `exports.c = size => (console.log("compiled"), Array(size))`,
+    },
+    define: { LEVEL: "config.level" },
+    reactCompiler: true,
+    target: "browser",
+    run: { stdout: "compiled\na 1" },
+  });
   itBundled("default/DefineValueNamesModuleOfOutput", {
     files: {
       "/entry.js": /* js */ `

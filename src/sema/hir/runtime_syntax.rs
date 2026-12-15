@@ -314,19 +314,6 @@ pub fn parameter_properties(hir: &File, constructor: FnId) -> impl Iterator<Item
     })
 }
 
-/// The transpiler turns a static field into an assignment only where that may call a setter.
-pub fn may_have_static_setters(hir: &File, class: ClassId) -> bool {
-    hir[class].extends.is_some()
-        || hir[class].members.iter().any(|member| {
-            let node = hir[member];
-            let has_setter =
-                node.kind == MemberKind::Setter || node.flags.contains(Flags::ACCESSOR);
-            has_runtime_member(hir, member)
-                && (node.kind == MemberKind::StaticBlock
-                    || (has_setter && node.flags.contains(Flags::STATIC)))
-        })
-}
-
 pub fn find_super_call_statement(hir: &File, constructor: FnId) -> Option<(StmtId, ExprId)> {
     let FnBody::Block(statements) = hir[constructor].body else {
         return None;

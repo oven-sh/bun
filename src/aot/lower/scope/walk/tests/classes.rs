@@ -172,19 +172,18 @@ fn independent_field_values_belong_to_constructor() {
 #[test]
 fn values_of_fields_with_legacy_decorators_belong_to_who_evaluates_them() {
     let source = "declare const d: any; \
-        export class C { @d a = 1; @d static b = 2; c = 3; static e = 4; @d f = 5; }";
+        export class C { @d a = 1; @d static b = 2; c = 3; static e = 4; }";
     let configuration = r#"{"compilerOptions":{"experimentalDecorators":true}}"#;
     let files = [("main.ts", source), ("tsconfig.json", configuration)];
     with_walk(&files, |hir, _, walk| {
-        let [a, b, c, e, f] = members(hir)[..] else {
-            panic!("the class has five members");
+        let [a, b, c, e] = members(hir)[..] else {
+            panic!("the class has four members");
         };
         let expected = [
             (a, implicit_constructor(walk)),
-            (b, static_initializer(walk)),
+            (b, MODULE_BODY),
             (c, instance_initializer(walk)),
             (e, static_initializer(walk)),
-            (f, implicit_constructor(walk)),
         ];
         assert_eq!(walk.function_of_field, expected);
     });

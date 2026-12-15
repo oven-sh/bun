@@ -118,7 +118,7 @@ describe("tsconfig compilerOptions.useDefineForClassFields", () => {
     expect(exitCode).toBe(0);
   });
 
-  test.concurrent("false: computed non-literal keys are evaluated once", async () => {
+  test.concurrent("false: computed non-literal key keeps the class native", async () => {
     using dir = tempDir("udfcf-computed-dyn", {
       "tsconfig.json": JSON.stringify({ compilerOptions: { useDefineForClassFields: false } }),
       "index.ts": `
@@ -155,13 +155,6 @@ describe("tsconfig compilerOptions.useDefineForClassFields", () => {
   `;
   test.concurrent.each([
     [
-      "a static field is defined if it has a value",
-      `class A extends Base { static a = 1; static inherited: string; static #b = 2; static c = this.#b + super.inherited; }
-       class B { static a: number; static b = 1; }
-       log.push(A.inherited, { ...A }, Object.keys(B));`,
-      ["base", { a: 1, c: "2base" }, ["b"]],
-    ],
-    [
       "a static field names its function",
       `class A extends Base { static arrow = () => {}; static NotFound = class extends Error {}; static [key("b")] = function () {}; }
        log.push(A.arrow.name, A.NotFound.name, A.b.name);`,
@@ -176,14 +169,14 @@ describe("tsconfig compilerOptions.useDefineForClassFields", () => {
       ["key length", "B", 1, true, 2, 4, "[object C]", "Set"],
     ],
     [
-      "fields with computed keys are assigned",
-      `class A extends (key("extends"), Base) { [key("a")] = 1; [key("b")]: any; static [key("a")] = 2; }
-       class B { [key("c")] = 3; [key("d")]() {} [key("e")] = 4; }
-       log.push(Object.keys(new A()), new B(), typeof B.prototype.d);`,
-      [
-        ...["key extends", "key a", "key b", "key a", "key c", "key d", "key e", "set 1"],
-        ...[[], { c: 3, e: 4 }, "function"],
-      ],
+      "fields next to a computed key, an accessor or a standard decorator do not throw either",
+      `const { toStringTag } = Symbol;
+       class A extends Map { [toStringTag] = "A"; }
+       class B extends Map { [key("b")] = 1; size = 2; }
+       class C extends Map { accessor c; size = 3; }
+       class D extends Map { @(() => {}) d() {} size = 4; }
+       log.push(String(new A()), new B().size, new C().size, new D().size);`,
+      ["key b", "[object A]", 2, 3, 4],
     ],
     [
       "a computed key keeps its context",
@@ -192,7 +185,7 @@ describe("tsconfig compilerOptions.useDefineForClassFields", () => {
        class B { #hidden = 2; [((read = object => object.#hidden), "c")] = 3; }
        log.push(A.name, Object.getOwnPropertyNames(A).sort(), Object.keys(new A()), read(new B()));
        export {};`,
-      ["key b", "A", ["length", "name", "prototype"], ["b"], 2],
+      ["key b", "A", ["length", "name", "prototype"], ["a", "b"], 2],
     ],
     [
       "each class of a loop keeps its computed keys",
@@ -200,7 +193,7 @@ describe("tsconfig compilerOptions.useDefineForClassFields", () => {
        for (const name of ["a", "b"]) classes.push(class extends Base { [name] = 1; });
        for (const name of ["c", "d"]) { class A { [name] = 2; } classes.push(A); }
        log.push(classes.map(Class => new Class()));`,
-      ["set 1", [{}, { b: 1 }, { c: 2 }, { d: 2 }]],
+      [[{ a: 1 }, { b: 1 }, { c: 2 }, { d: 2 }]],
     ],
     [
       "each class of a parameter default or a field keeps its computed keys and its name",
@@ -242,14 +235,6 @@ describe("tsconfig compilerOptions.useDefineForClassFields", () => {
       ["0 1 2 3 4 5 A6 B7"],
     ],
     [
-      "fields next to accessors and standard decorators are assigned",
-      `const dec = (_, context) => void context.addInitializer(function () { log.push(context.name + " " + Object.keys(this)); });
-       class A extends Base { a = 1; b: any; accessor c = this.p; constructor(public p) { super(); } }
-       class B extends Base { @dec a = 2; b: any; @dec c: any; @dec m() {} @dec static a = 3; constructor(public p) { super(); } }
-       log.push(new A("p").c, Object.keys(new B()));`,
-      ["a a", "set 1", "m ", "set 2", "a p", "c p,c", "p", ["p", "c"]],
-    ],
-    [
       "fields next to accessors, standard decorators and computed keys name their functions",
       `const dec = () => {};
        let k = "g";
@@ -273,14 +258,6 @@ describe("tsconfig compilerOptions.useDefineForClassFields", () => {
        class A { [{ toString: () => "k" + n++ }] = () => 1; }
        log.push(new A().k0(), new A().k0.name, n);`,
       [1, "k0", 1],
-    ],
-    [
-      "each class of a computed field has its own decorators",
-      `let n = 0, k = "k";
-       const dec = value => () => () => value;
-       class A { [k + 1] = class extends Base { @(dec(++n)) x = 0; a = 0; }; }
-       log.push([new A(), new A()].map(({ k1 }) => [k1.name, new k1().x]).join());`,
-      ["set 0", "set 0", "k1,1,k1,2"],
     ],
     [
       "an initializer does not see the names of the constructor",

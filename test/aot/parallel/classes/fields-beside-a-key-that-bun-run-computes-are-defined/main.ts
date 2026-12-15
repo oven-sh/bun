@@ -1,4 +1,5 @@
 // @ts-nocheck
+// The other side: a key that `bun run` computes at run time makes the class define all its fields, with "useDefineForClassFields": false too.
 const SUM = "a" + "b";
 enum Numbers {
   one = 21,

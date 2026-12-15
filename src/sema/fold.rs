@@ -190,6 +190,8 @@ pub struct Decisions<'s> {
     is_decided: NodeBits<'s>,
     constants: &'s [FoldedConstant],
     is_constant: NodeBits<'s>,
+    strings_and_numbers_of_bun_run_alone: NodeBits<'s>,
+    strings_and_numbers_under_minify_syntax: NodeBits<'s>,
     folded_with: FoldInputs<'s>,
     specifiers: &'s [(ExprId, ImportSpecifier)],
     paths_from_own_directory: &'s [ExprId],
@@ -322,6 +324,26 @@ impl<'s> Decisions<'s> {
         }
         let found = self.find_folded_constant(expr);
         found.is_some_and(|entry| entry.is_known_to_bun_run)
+    }
+
+    pub fn is_string_or_number_in_bun_run(&self, hir: &File<'_>, expr: ExprId) -> bool {
+        match self.constant(hir, expr) {
+            FoldedValue::Constant(constant) | FoldedValue::ConstantOutsideDeadZone(constant) => {
+                matches!(constant, Constant::String(_) | Constant::Number(_))
+                    && self.is_constant_in_bun_run(hir, expr)
+            }
+            FoldedValue::Unknown => self.strings_and_numbers_of_bun_run_alone.has(expr.idx()),
+        }
+    }
+
+    pub fn is_string_or_number_under_minify_syntax(&self, hir: &File<'_>, expr: ExprId) -> bool {
+        match self.constant(hir, expr) {
+            FoldedValue::Constant(constant) | FoldedValue::ConstantOutsideDeadZone(constant) => {
+                matches!(constant, Constant::String(_) | Constant::Number(_))
+                    && self.is_constant_under_minify_syntax(hir, expr)
+            }
+            FoldedValue::Unknown => self.strings_and_numbers_under_minify_syntax.has(expr.idx()),
+        }
     }
 
     pub fn specifier(&self, argument: ExprId) -> ImportSpecifier {

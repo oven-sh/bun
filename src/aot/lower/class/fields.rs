@@ -5,10 +5,7 @@ use bun_sema::program::FileId;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
-use super::{
-    ClassElement, FieldSemantics, FieldValue, is_auto_accessor, is_derived_class,
-    is_printed_as_getter_and_setter,
-};
+use super::{ClassElement, FieldSemantics, FieldValue, is_auto_accessor, is_derived_class};
 use crate::ir::generated::{Field, FieldFlags, FunctionFlags, FunctionKind, OperandKind};
 use crate::ir::{ClassSlot, DeclaredType, FunctionId, FunctionKey, LayoutId, TypeTable, ValueId};
 use crate::known_helpers::StateOwner;
@@ -228,23 +225,21 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             ClassElement::Field { member, value } => {
                 self.lower_field(class, member, value, FieldSemantics::Define, this);
             }
-            ClassElement::AssignedField { member, value }
-                if !is_printed_as_getter_and_setter(self.file.hir, member) =>
-            {
-                self.lower_field(class, member, value, FieldSemantics::Assign, this);
+            ClassElement::AssignedField { member } => {
+                self.lower_field(
+                    class,
+                    member,
+                    FieldValue::Initializer,
+                    FieldSemantics::Assign,
+                    this,
+                );
             }
-            ClassElement::AssignedField { member, value }
-            | ClassElement::AccessorStorage { member, value } => {
+            ClassElement::AccessorStorage { member, value } => {
                 let function_name = self.find_name_under_field(class, member);
                 let value = self.lower_field_value(class, member, value, function_name, this);
                 self.set_position(self.file.hir[member].name_pos);
                 let stored = self.file.resolve_accessor_storage(member);
-                if let ClassElement::AssignedField { .. } = element {
-                    let source = self.file.hir[member].init.some();
-                    self.emit_stored_write(stored, this, value, source);
-                } else {
-                    self.emit_stored_definition(stored, this, value);
-                }
+                self.emit_stored_definition(stored, this, value);
             }
             ClassElement::RunInitializers { initializers } => {
                 self.emit_listed_initializer_run(class, initializers, this);
@@ -305,14 +300,14 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         this: ValueId,
     ) {
         let target = self.find_field_target(class, member);
-        let names_function = semantics == FieldSemantics::Define
-            || self.file.class_plan(class).names_assigned_functions
-            || self.file.hir[member].flags.contains(Flags::STATIC)
-            || matches!(value, FieldValue::Decorated { .. });
-        let function_name = match (names_function, target) {
-            (true, FieldTarget::Property(name)) => Some(self.name_under_member(member, name)),
-            (true, FieldTarget::Private(name)) => Some(self.name_under_private_name(class, name)),
-            (false, _) => self.find_name_of_decorated_value(member),
+        let function_name = match (semantics, target) {
+            (FieldSemantics::Define, FieldTarget::Property(name)) => {
+                Some(self.name_under_member(member, name))
+            }
+            (FieldSemantics::Define, FieldTarget::Private(name)) => {
+                Some(self.name_under_private_name(class, name))
+            }
+            (FieldSemantics::Assign, _) => self.find_name_of_decorated_value(member),
         };
         let value = self.lower_field_value(class, member, value, function_name, this);
         self.set_position(self.file.hir[member].name_pos);

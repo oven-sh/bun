@@ -4,7 +4,7 @@ use bun_sema::module_format::evaluates_own_this;
 
 use crate::ir::generated::{HomeObjectKind, ModuleKind, RuntimeErrorKind};
 use crate::ir::{TypeTable, ValueId};
-use crate::lower::class::{ClassElement, FieldValue};
+use crate::lower::class::ClassElement;
 use crate::lower::scope::{BindingRef, ScopeSlot};
 use crate::lower::{FileLowering, FunctionLowering};
 
@@ -24,8 +24,7 @@ impl FileLowering<'_, '_, '_, '_> {
         let Some(class) = self.bound.member_class(member) else {
             return false;
         };
-        let value = FieldValue::Initializer;
-        let field = ClassElement::AssignedField { member, value };
+        let field = ClassElement::AssignedField { member };
         self.class_plan(class).injected_elements.contains(&field)
     }
 

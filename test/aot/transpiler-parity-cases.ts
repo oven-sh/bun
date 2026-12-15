@@ -70,7 +70,7 @@ const expectedFailures: Record<string, Record<string, string>> = {
   },
   "test/bundler/transpiler/ts-use-define-for-class-fields.test.ts": {
     [`${classFields} > false: computed literal keys use [[Set]] semantics`]: fieldOverridesAccessor,
-    [`${classFields} > false: computed non-literal keys are evaluated once`]:
+    [`${classFields} > false: computed non-literal key keeps the class native`]:
       "TS1166: the computed name of a field is no literal",
     [`${classFields} > false: matches tsc/esbuild ordering and [[Set]] semantics`]: fieldOverridesAccessor,
     [`${classFields} > false: static method named 'constructor' is not treated as the constructor`]:

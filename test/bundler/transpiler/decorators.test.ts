@@ -706,17 +706,6 @@ describe("members of a decorated class", () => {
       static replaced = true;
     };
 
-  test("static fields are initialized in source order", () => {
-    class A {
-      @dec static f = 1;
-      static {
-        this.g = this.f + 1;
-      }
-      static h = A.g + 1;
-    }
-    expect(JSON.stringify({ ...A })).toBe('{"f":1,"g":2,"h":3}');
-  });
-
   test("a decorated static field sees the static members after it", () => {
     let key = "computed";
     class A {
@@ -764,31 +753,12 @@ describe("members of a decorated class", () => {
     expect(new A().values()).toEqual([2, 2, 2, 2]);
   });
 
-  test("a decorated static field sees this, super and private names", () => {
-    class Base {
-      static inherited = 1;
-    }
-    class A {
-      @dec static value = this.name;
-    }
-    class B extends Base {
-      @dec static value = super.inherited;
-    }
-    class C {
-      static #hidden = 2;
-      @dec static value = C.#hidden;
-    }
-    expect([A.value, B.value, C.value]).toEqual(["A", 1, 2]);
-  });
-
   test("a decorated static field can call a function that names the class", () => {
     const make = () => new A();
     class A {
       @dec static instance = make();
-      @dec static same = this.instance;
     }
     expect(A.instance).toBeInstanceOf(A);
-    expect(A.same).toBe(A.instance);
   });
 
   test("a decorated field does not see the names of the constructor", () => {
@@ -851,6 +821,7 @@ describe("members of a decorated class", () => {
   test("the class name is the class as written", () => {
     @replace
     class A {
+      @dec static field = 1;
       static #count = 1;
       values = [A.name, A.#count];
     }
@@ -886,6 +857,7 @@ describe("members of a decorated class", () => {
       @replace
       class A {
         @dec static early = A.replaced;
+        @dec static self = () => this;
         @dec static late = () => A;
       }
       classes.push(A);

@@ -1592,6 +1592,170 @@ fn bun_build_computes_behind_import() {
     }
 }
 
+const WRITTEN_WITHOUT_WHAT_NOBODY_TAKES: &[(&str, &str, bool, bool)] = &[
+    ("a.mjs", r#"v([] ? "a" : "b");"#, true, true),
+    (
+        "a.mjs",
+        r#"let x = f(); v([x, 1, [], {}, , typeof free] ? "a" : "b");"#,
+        true,
+        true,
+    ),
+    (
+        "a.mjs",
+        r#"let x = f(); v({ a: 1, x, m() {}, get g() { return 1; }, __proto__: null } ? "a" : "b");"#,
+        true,
+        true,
+    ),
+    ("a.mjs", r#"v((() => 1) ? "a" : "b");"#, true, true),
+    ("a.mjs", r#"v(function* () {} ? "a" : "b");"#, true, true),
+    ("a.mjs", r#"v(/x/ ? 1 : 2);"#, true, true),
+    ("a.mjs", r#"v(typeof free ? "a" : "b");"#, true, true),
+    (
+        "a.mjs",
+        r#"let x = f(); v(typeof x ? "a" : "b");"#,
+        true,
+        true,
+    ),
+    ("a.mjs", r#"v(typeof [] ? "a" : "b");"#, true, true),
+    ("a.mjs", r#"v(typeof this ? "a" : "b");"#, true, true),
+    (
+        "a.mjs",
+        r#"let x = f(); v(void x ? "a" : "b");"#,
+        true,
+        true,
+    ),
+    ("a.mjs", r#"v(![] ? "a" : "b");"#, true, true),
+    ("a.mjs", r#"v(!typeof free ? "a" : "b");"#, true, true),
+    ("a.mjs", r#"v(!![] ? "a" : "b");"#, true, true),
+    ("a.mjs", r#"v((() => 1) && "k");"#, true, true),
+    ("a.mjs", r#"v(/x/ && "k");"#, true, true),
+    ("a.mjs", r#"v(![] || "k");"#, true, true),
+    ("a.mjs", r#"v(!([], 0) && "k");"#, true, true),
+    ("a.mjs", r#"let x = f(); v(void x || "k");"#, true, true),
+    ("a.mjs", r#"let x = f(); v(void x ?? "k");"#, true, true),
+    ("a.mjs", r#"v(([] ? 1 : 0) ? "x" : "y");"#, true, true),
+    ("a.mjs", r#"v(([] ? 1 : 0) && "k");"#, true, true),
+    ("a.mjs", r#"v(([], 1) ? "a" : "b");"#, true, true),
+    ("a.mjs", r#"v(([] || 0) ? "a" : "b");"#, true, true),
+    ("a.mjs", r#"v(([] && 0) ? "a" : "b");"#, true, true),
+    ("a.mjs", r#"v(([] && "k") ? "a" : "b");"#, true, true),
+    (
+        "a.mjs",
+        r#"let x = f(); v((x || []) ? "a" : "b");"#,
+        true,
+        true,
+    ),
+    (
+        "a.mjs",
+        r#"let x = f(); v((x && void 0) ? "a" : "b");"#,
+        true,
+        true,
+    ),
+    ("a.ts", r#"v(([] as unknown) ? "a" : "b");"#, true, true),
+    ("a.mjs", r#"v(([], "m"));"#, false, true),
+    ("a.mjs", r#"v([...[1]] ? "a" : "b");"#, false, true),
+    ("a.mjs", r#"v([] ? 1 + 1 : 0);"#, false, true),
+    (
+        "a.mjs",
+        r#"v(typeof "abc".length ? "a" : "b");"#,
+        false,
+        true,
+    ),
+    (
+        "a.ts",
+        r#"enum Kind { User = "kind" } const KEY = ([], Kind.User); v(KEY);"#,
+        false,
+        false,
+    ),
+    (
+        "a.ts",
+        r#"enum Kind { User = "kind" } const KEY = [...[1]] ? Kind.User : "z"; v(KEY);"#,
+        false,
+        false,
+    ),
+    (
+        "a.ts",
+        r#"enum Kind { User = "kind" } const KEY = 1 + 1 === 2 ? Kind.User : "z"; v(KEY);"#,
+        false,
+        false,
+    ),
+    (
+        "a.ts",
+        r#"enum Kind { User = "kind" } const KEY = "abc".length && Kind.User; v(KEY);"#,
+        false,
+        false,
+    ),
+    ("a.mjs", r#"v([f()] ? "a" : "b");"#, false, false),
+    ("a.mjs", r#"v([free] ? "a" : "b");"#, false, false),
+    ("a.mjs", r#"v([...[]] ? "a" : "b");"#, false, false),
+    ("a.mjs", r#"v({ a: f() } ? "a" : "b");"#, false, false),
+    ("a.mjs", r#"v({ ["k"]: 1 } ? "a" : "b");"#, false, false),
+    (
+        "a.mjs",
+        r#"let x = f(); v({ ...x } ? "a" : "b");"#,
+        false,
+        false,
+    ),
+    ("a.mjs", r#"v(class {} ? "a" : "b");"#, false, false),
+    ("a.mjs", r#"v(typeof f() ? "a" : "b");"#, false, false),
+    (
+        "a.mjs",
+        r#"let x = f(); v(typeof x.y ? "a" : "b");"#,
+        false,
+        false,
+    ),
+    ("a.mjs", r#"v(void f() ? "a" : "b");"#, false, false),
+    ("a.mjs", r#"v(![f()] ? "a" : "b");"#, false, false),
+    ("a.mjs", r#"v([] && "k");"#, false, false),
+    ("a.mjs", r#"v({} && "k");"#, false, false),
+    ("a.mjs", r#"v(typeof free && "k");"#, false, false),
+    ("a.mjs", r#"v(void f() || "k");"#, false, false),
+    ("a.mjs", r#"v(void f() ?? "k");"#, false, false),
+    ("a.mjs", r#"v([] || "k");"#, false, false),
+    ("a.mjs", r#"v(([] && 0) || "k");"#, false, false),
+    ("a.mjs", r#"v((f(), 1) ? "a" : "b");"#, false, false),
+    ("a.mjs", r#"v((f() || []) ? "a" : "b");"#, false, false),
+    (
+        "a.mjs",
+        r#"v(((f(), 1) ? "x" : "y") ? "a" : "b");"#,
+        false,
+        false,
+    ),
+    (
+        "a.mjs",
+        r#"import { x } from "./b.mjs"; v(typeof x ? "a" : "b");"#,
+        false,
+        false,
+    ),
+    (
+        "a.mjs",
+        r#"import { x } from "./b.mjs"; v([x] ? "a" : "b");"#,
+        false,
+        false,
+    ),
+];
+
+#[test]
+fn bun_build_writes_nothing_for_what_nobody_takes() {
+    for &(path, text, is_written, is_written_under_minify_syntax) in
+        WRITTEN_WITHOUT_WHAT_NOBODY_TAKES
+    {
+        let rows = [
+            (Fold::NONE, is_written),
+            (Fold::MINIFIED, is_written_under_minify_syntax),
+        ];
+        for (fold, is_expected) in rows {
+            folded(path, text, fold, |s| {
+                let decisions = &s.analysis.decisions;
+                let is_found = decisions.is_string_or_number_in_bun_run(&s.hir, probe(s));
+                assert_eq!(is_found, is_expected, "{text}");
+                let is_found = decisions.is_string_or_number_under_minify_syntax(&s.hir, probe(s));
+                assert_eq!(is_found, is_written_under_minify_syntax, "{text}");
+            });
+        }
+    }
+}
+
 const MADE_OF_WHAT_MINIFY_SYNTAX_COMPUTES: &[LiteralRow] = &[
     ("a.mjs", r#"v(`na${"me"}`);"#),
     ("a.mjs", "v(`n${null}`);"),

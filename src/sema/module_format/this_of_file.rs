@@ -1,5 +1,8 @@
+use crate::bind::decorator_metadata::is_field_moved_by_legacy_decorators;
 use crate::fold::{Decisions, TreeNode, push_children, push_parameter_decorators};
-use crate::hir::{Expr, ExprId, ExprKind, File, FnBody, FnId, FnKind, StmtId, StmtKind};
+use crate::hir::{
+    Expr, ExprId, ExprKind, File, Flags, FnBody, FnId, FnKind, MemberId, StmtId, StmtKind,
+};
 use crate::util::PositionSet;
 use bun_sort::SortByNumber;
 use std::ops::ControlFlow;
@@ -10,7 +13,8 @@ fn visit_this_of_file(
     visit: impl FnMut(ExprId) -> ControlFlow<()>,
 ) {
     let stack = hir.ids(hir.body).map(TreeNode::Stmt).collect();
-    visit_this_below(hir, decisions, stack, false, visit);
+    let values = ValuesBehindClasses::PassedBy;
+    visit_this_below(hir, decisions, stack, values, false, visit);
 }
 
 fn takes_this(expr: &Expr, jsx_takes_this: bool) -> bool {
@@ -21,10 +25,17 @@ fn takes_this(expr: &Expr, jsx_takes_this: bool) -> bool {
     }
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum ValuesBehindClasses {
+    PassedBy,
+    Visited,
+}
+
 fn visit_this_below(
     hir: &File<'_>,
     decisions: &Decisions<'_>,
     mut stack: Vec<TreeNode>,
+    values_behind_classes: ValuesBehindClasses,
     jsx_takes_this: bool,
     mut visit: impl FnMut(ExprId) -> ControlFlow<()>,
 ) {
@@ -50,7 +61,14 @@ fn visit_this_below(
                 skipped_exprs.insert(expr.idx());
             }
             TreeNode::Class(class) => {
-                let members = hir[class].members.iter();
+                let runs_around = |member: &MemberId| {
+                    values_behind_classes == ValuesBehindClasses::Visited
+                        && is_value_assigned_behind_class(hir, *member)
+                };
+                let members = hir[class]
+                    .members
+                    .iter()
+                    .filter(|member| !runs_around(member));
                 let initializers = members.map(|member| hir[member].init);
                 for initializer in initializers.filter(|initializer| initializer.is_some()) {
                     skipped_exprs.insert(initializer.idx());
@@ -60,6 +78,13 @@ fn visit_this_below(
         }
         push_children(hir, node, &mut stack);
     }
+}
+
+fn is_value_assigned_behind_class(hir: &File<'_>, member: MemberId) -> bool {
+    hir.has_typescript_semantics()
+        && hir.legacy_decorators
+        && hir[member].flags.contains(Flags::STATIC)
+        && is_field_moved_by_legacy_decorators(hir, member)
 }
 
 pub(crate) fn has_live_this_of_file(hir: &File<'_>, decisions: &Decisions<'_>) -> bool {
@@ -75,8 +100,8 @@ pub fn evaluates_own_this(hir: &File<'_>, function: FnId, jsx_takes_this: bool) 
     let mut stack = Vec::new();
     push_children(hir, TreeNode::Function(function), &mut stack);
     let mut is_found = false;
-    let decisions = Decisions::default();
-    visit_this_below(hir, &decisions, stack, jsx_takes_this, |_| {
+    let (decisions, values) = (Decisions::default(), ValuesBehindClasses::Visited);
+    visit_this_below(hir, &decisions, stack, values, jsx_takes_this, |_| {
         is_found = true;
         ControlFlow::Break(())
     });

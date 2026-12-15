@@ -20,7 +20,7 @@ use bun_sema::check::aot::{
 };
 use bun_sema::erasure::{ReplacedText, TypeRanges};
 use bun_sema::fold::{Constant, Decisions};
-use bun_sema::hir::{self, ExprId, ExprKind, NodeData};
+use bun_sema::hir::{self, ExprId, ExprKind, MemberId, NodeData};
 use bun_sema::hir_from_data::DataValue;
 use bun_sema::import_sites::ResolvedForm;
 use bun_sema::program::{CompiledModule, FileId, FileRole, Files};
@@ -29,7 +29,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use self::function_table::FunctionTable;
 pub(crate) use self::shown_names::MARK_OF_MINIFIED_NAME;
 use self::shown_names::ShownNames;
-use super::class::ClassState;
+use super::class::{ClassState, find_fields_under_signed_members};
 use super::counted_places::CountedPlaces;
 use super::fragment::{FragmentBuilder, ModuleFragment};
 use super::function::{ConstsOfPrefixes, StatementsThatNest, ValuesThatConstsWereFollowedTo};
@@ -58,7 +58,7 @@ use crate::load::contents::FixedBuiltins;
 use crate::load::hoisted_mocks::shown_name_of_namespace;
 use crate::load::test_runner_names::written_name_of_local;
 use crate::load::{self, Sources};
-use crate::modules::{CommonJsExports, ModuleGraph, ModuleRef};
+use crate::modules::{CommonJsExports, KnownMemberValues, KnownObjects, ModuleGraph, ModuleRef};
 use crate::options::RemovableOptions;
 use crate::statistics::{LimitId, LimitValues};
 
@@ -267,6 +267,7 @@ pub(crate) struct FileLowering<'a, 'c, 'p, 's> {
 #[derive(Clone)]
 pub(super) struct ScopesOfFile {
     pub(super) analysis: Arc<ScopeAnalysis>,
+    pub(super) fields_under_signed_members: Vec<MemberId>,
 }
 
 type AsksAtOnce<'x, 'c, 'p, 's> = dyn Fn(&mut Queries<'c, 'p, 's>, &[SymbolId]) -> Vec<bool> + 'x;
@@ -288,6 +289,9 @@ impl ScopesOfFile {
         find_registries: &AsksAtOnce<'_, 'c, 'p, 's>,
     ) -> ScopesOfFile {
         let file = queries.file();
+        let known_member_values = KnownMemberValues::default();
+        let members = KnownObjects::new(queries.files(), inputs.modules, &known_member_values);
+        let fields_under_signed_members = find_fields_under_signed_members(members, file);
         let file_inputs = inputs.files[file.idx()].expect("every lowered file has its inputs");
         let may_hold_registries = inputs.makes_registries || file_inputs.makes_registries();
         let files = queries.files();
@@ -298,9 +302,16 @@ impl ScopesOfFile {
             true => Some(&find_registries),
             false => None,
         };
-        let analysis = analyze_scopes_of_file(inputs, files, file, find_registries);
+        let analysis = analyze_scopes_of_file(
+            inputs,
+            files,
+            file,
+            &fields_under_signed_members,
+            find_registries,
+        );
         ScopesOfFile {
             analysis: Arc::new(analysis),
+            fields_under_signed_members,
         }
     }
 }
@@ -309,6 +320,7 @@ fn analyze_scopes_of_file(
     inputs: &LoweringInputs<'_>,
     files: &Files<'_>,
     file: FileId,
+    fields_under_signed_members: &[MemberId],
     find_registries: Option<&dyn Fn(&[SymbolId]) -> Vec<bool>>,
 ) -> ScopeAnalysis {
     let module = files.module(file);
@@ -320,6 +332,7 @@ fn analyze_scopes_of_file(
         compiled: module.compiled.expect("only compiled files are lowered"),
         modules: inputs.modules,
         builtins: file_inputs.builtins,
+        fields_under_signed_members,
         find_registries,
         max_captures: inputs.limits.get(LimitId::MaxCaptures) as usize,
         names_lie_on_object_prototype: inputs.names_lie_on_object_prototype(),
@@ -353,8 +366,12 @@ impl<'a, 'c, 'p, 's> FileLowering<'a, 'c, 'p, 's> {
         let path = inputs.sources.diagnostic_path(file);
         let is_counted =
             inputs.options.counts_executions && inputs.sources.is_in_coverage_report(file);
-        let ScopesOfFile { analysis: scopes } = scopes;
-        let counted_places = is_counted.then(|| CountedPlaces::find(hir, bound, compiled, path));
+        let ScopesOfFile {
+            analysis: scopes,
+            fields_under_signed_members,
+        } = scopes;
+        let counted_places = is_counted
+            .then(|| CountedPlaces::find(hir, bound, compiled, &fields_under_signed_members, path));
         let simplified_expressions = match shared {
             Some(shared) => Arc::clone(&shared.simplified_expressions),
             None if is_counted => Arc::default(),
@@ -399,7 +416,7 @@ impl<'a, 'c, 'p, 's> FileLowering<'a, 'c, 'p, 's> {
             part: None,
             types: TypeState::default(),
             layouts,
-            classes: ClassState::default(),
+            classes: ClassState::new(fields_under_signed_members),
             modules: ModuleState::default(),
             functions,
             levels_of_literals_inside_built_ones: FxHashMap::default(),

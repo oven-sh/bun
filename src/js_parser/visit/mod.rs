@@ -1109,7 +1109,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 self.current_scope.forbid_arguments = true;
 
                 // The value of "this" is shadowed inside property values
-                let old_fn_only_data = core::mem::take(&mut self.fn_only_data_visit);
+                let old_is_this_captured = self.fn_only_data_visit.is_this_nested;
                 self.fn_only_data_visit.is_this_nested = true;
 
                 let is_constructor = lowering.is_some() && lower_class::is_constructor(property);
@@ -1136,7 +1136,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                 // manual restore for the two `defer`s above
                 self.current_scope.forbid_arguments = false;
-                self.fn_only_data_visit = old_fn_only_data;
+                self.fn_only_data_visit.is_this_nested = old_is_this_captured;
             }
 
             if self.should_mangle() {

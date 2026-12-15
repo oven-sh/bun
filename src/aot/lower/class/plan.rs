@@ -1,11 +1,10 @@
-use bun_sema::atom::known;
 use bun_sema::bind::{Bound, ClassOwner, PrivateMembers, PrivateName};
 use bun_sema::fold::{TreeNode, push_children};
 use bun_sema::hir::{
     self, ClassId, ClassSide, ExprId, ExprKind, Flags, FnBody, FnId, FnKind, MemberId, MemberKind,
     ModifierId, PropKey, Span,
 };
-use bun_sema::program::CompiledModule;
+use bun_sema::program::{CompiledModule, FileId};
 use smallvec::{SmallVec, smallvec};
 
 use super::constructor::find_initial_fields;
@@ -16,6 +15,7 @@ use super::{
 };
 use crate::ir::ClassSlot;
 use crate::lower::decorators::{self, InitializerLists};
+use crate::modules::KnownObjects;
 
 pub(in crate::lower) fn runtime_members(
     hir: &hir::File<'_>,
@@ -166,29 +166,37 @@ fn has_computed_field_key(hir: &hir::File<'_>, member: MemberId) -> bool {
         && matches!(hir.runtime_member_key(member), PropKey::Computed(_))
 }
 
-/// Follows `has_only_plain_fields` of the transpiler.
-fn has_only_plain_fields(hir: &hir::File<'_>, class: ClassId, transform: ClassTransform) -> bool {
-    transform != ClassTransform::Standard
-        && !runtime_members(hir, class).any(|member| {
-            (is_auto_accessor(hir, member) && !is_declaration_only(hir, member))
-                || (has_computed_field_key(hir, member)
-                    && !hir[member].flags.contains(Flags::STATIC))
+pub(in crate::lower) fn find_fields_under_signed_members(
+    members: KnownObjects<'_, '_>,
+    file: FileId,
+) -> Vec<MemberId> {
+    let hir = members.files.hir(file);
+    if hir.enums.is_empty() {
+        return Vec::new();
+    }
+    let classes = (0..hir.classes.len() as u32).map(ClassId);
+    let fields = classes.flat_map(|class| runtime_members(hir, class));
+    fields
+        .filter(|&member| match hir.runtime_member_key(member) {
+            PropKey::Computed(key) => members.find_signed_member_in_place(file, key).is_some(),
+            _ => false,
         })
+        .collect()
 }
 
-/// Follows `may_override_well_known_symbol` of the transpiler.
-fn may_override_well_known_symbol(hir: &hir::File<'_>, class: ClassId) -> bool {
-    is_derived_class(hir, class)
-        && runtime_members(hir, class).any(|member| {
-            let PropKey::Computed(key) = hir.runtime_member_key(member) else {
-                return false;
-            };
-            let target =
-                (hir.member_key(hir.skip_type_assertions(key))).map(|(target, _)| hir[target].kind);
-            matches!(target, Some(ExprKind::Ident(known::Symbol)))
-                && hir[member].init.is_some()
-                && !hir[member].flags.contains(Flags::STATIC)
-        })
+fn has_key_folded_by_bun_run(
+    hir: &hir::File<'_>,
+    compiled: &CompiledModule<'_>,
+    member: MemberId,
+) -> bool {
+    let PropKey::Computed(key) = hir.runtime_member_key(member) else {
+        return false;
+    };
+    let (decisions, key) = (&compiled.analysis.decisions, hir.skip_type_assertions(key));
+    match compiled.settings.bun_run_assigns_class_fields {
+        true => decisions.is_string_or_number_under_minify_syntax(hir, key),
+        false => decisions.is_string_or_number_in_bun_run(hir, key),
+    }
 }
 
 fn find_injection_point(hir: &hir::File<'_>, class: ClassId, constructor: FnId) -> InjectionPoint {
@@ -230,61 +238,21 @@ fn create_field_element(hir: &hir::File<'_>, member: MemberId, value: FieldValue
     }
 }
 
-/// Follows `analyze_property` of the transpiler.
-fn plan_field(
+fn push_defined_field(
     hir: &hir::File<'_>,
     lists: &InitializerLists,
+    elements: &mut Vec<ClassElement>,
     member: MemberId,
-    may_have_static_setters: bool,
-    plan: &mut ClassPlan,
 ) {
-    let (node, key) = (hir[member], hir.runtime_member_key(member));
     let initializers = lists.get(&member).copied();
     let value = match initializers {
         Some(initializers) => FieldValue::Decorated {
             initializers: initializers.value,
         },
-        None if node.init.is_some() => FieldValue::Initializer,
+        None if hir[member].init.is_some() => FieldValue::Initializer,
         None => FieldValue::Undefined,
     };
-
-    let is_static = node.flags.contains(Flags::STATIC);
-    let is_accessor = is_auto_accessor(hir, member);
-    let has_private_storage = is_accessor || matches!(key, PropKey::Private(_));
-    let semantics = match is_static {
-        true if value == FieldValue::Undefined => plan.static_field_semantics,
-        true => FieldSemantics::Define,
-        false => plan.field_semantics,
-    };
-    let is_asked_to_assign = semantics == FieldSemantics::Assign
-        || (plan.transform == ClassTransform::Legacy
-            && !has_private_storage
-            && has_decorators(hir, node.modifiers));
-    let is_read_only = key == PropKey::Name(known::name) || key == PropKey::Name(known::length);
-    let is_assigned = is_asked_to_assign
-        && match is_static {
-            true if has_private_storage => false,
-            true => value == FieldValue::Undefined || (may_have_static_setters && !is_read_only),
-            false => !is_accessor || initializers.is_none(),
-        };
-
-    plan.initializes_outer_name_early |= plan.transform == ClassTransform::Legacy
-        && is_static
-        && node.init.is_some()
-        && has_decorators(hir, node.modifiers);
-    if is_assigned && has_private_storage {
-        let storage = create_field_element(hir, member, FieldValue::Undefined);
-        plan.this_binding_elements.push(storage);
-    }
-    let elements = match is_static {
-        true => &mut plan.static_elements,
-        false => &mut plan.instance_elements,
-    };
-    if !is_assigned {
-        elements.push(create_field_element(hir, member, value));
-    } else if value != FieldValue::Undefined {
-        elements.push(ClassElement::AssignedField { member, value });
-    }
+    elements.push(create_field_element(hir, member, value));
     if let Some(initializers) = initializers {
         elements.push(ClassElement::RunInitializers {
             initializers: initializers.extra,
@@ -292,25 +260,26 @@ fn plan_field(
     }
 }
 
-/// Follows `static_field_may_use_class` of the transpiler.
-fn static_field_may_use_class(hir: &hir::File<'_>, class: ClassId) -> bool {
-    let may_use = |value: ExprId| {
-        is_derived_class(hir, class)
-            || !matches!(
-                hir[hir.skip_type_assertions(value)].kind,
-                ExprKind::Null
-                    | ExprKind::True
-                    | ExprKind::False
-                    | ExprKind::Number(_)
-                    | ExprKind::String(_)
-                    | ExprKind::BigInt(_)
-            )
-    };
-    runtime_members(hir, class).any(|member| {
-        hir[member].flags.contains(Flags::STATIC)
-            && has_decorators(hir, hir[member].modifiers)
-            && hir[member].init.some().is_some_and(may_use)
-    })
+fn plan_instance_field(
+    hir: &hir::File<'_>,
+    lists: &InitializerLists,
+    member: MemberId,
+    plan: &mut ClassPlan,
+) {
+    let is_private = matches!(hir.runtime_member_key(member), PropKey::Private(_));
+    if plan.field_semantics == FieldSemantics::Define {
+        push_defined_field(hir, lists, &mut plan.instance_elements, member);
+        return;
+    }
+    if is_private {
+        let value = FieldValue::Undefined;
+        plan.this_binding_elements
+            .push(create_field_element(hir, member, value));
+    }
+    if hir[member].init.is_some() {
+        plan.instance_elements
+            .push(ClassElement::AssignedField { member });
+    }
 }
 
 fn plan_elements(
@@ -318,40 +287,30 @@ fn plan_elements(
     bound: &Bound<'_>,
     class: ClassId,
     lists: &InitializerLists,
+    declares_parameter_properties: bool,
     plan: &mut ClassPlan,
 ) {
     if has_instance_brand(hir, bound, class) {
         plan.instance_elements.push(ClassElement::Brand);
     }
-    let defines_fields = plan.field_semantics == FieldSemantics::Define;
-    let method_initializers = (plan.instance_method_initializers)
-        .map(|initializers| ClassElement::RunInitializers { initializers });
-    if defines_fields {
-        plan.instance_elements.extend(method_initializers);
+    if let Some(initializers) = plan.instance_method_initializers {
+        plan.instance_elements
+            .push(ClassElement::RunInitializers { initializers });
+    }
+    if declares_parameter_properties {
         let parameters = plan.parameter_properties.iter().copied();
         plan.instance_elements
             .extend(parameters.map(ClassElement::ParameterPropertyField));
     }
-    let has_setters = hir::may_have_static_setters(hir, class);
-    let defers_static_fields =
-        plan.transform == ClassTransform::Legacy && static_field_may_use_class(hir, class);
-    let mut deferred = Vec::new();
     for member in runtime_members(hir, class) {
-        match hir[member].kind {
+        let node = hir[member];
+        match node.kind {
             MemberKind::StaticBlock => plan.static_elements.push(ClassElement::StaticBlock(member)),
             MemberKind::Property if is_declaration_only(hir, member) => {}
-            MemberKind::Property
-                if defers_static_fields
-                    && hir[member].flags.contains(Flags::STATIC)
-                    && has_decorators(hir, hir[member].modifiers) =>
-            {
-                let start = plan.static_elements.len();
-                plan_field(hir, lists, member, true, plan);
-                if let Some(ClassElement::AssignedField { .. }) = plan.static_elements.get(start) {
-                    deferred.extend(plan.static_elements.pop());
-                }
+            MemberKind::Property if node.flags.contains(Flags::STATIC) => {
+                push_defined_field(hir, lists, &mut plan.static_elements, member);
             }
-            MemberKind::Property => plan_field(hir, lists, member, has_setters, plan),
+            MemberKind::Property => plan_instance_field(hir, lists, member, plan),
             MemberKind::Method
             | MemberKind::Getter
             | MemberKind::Setter
@@ -360,17 +319,6 @@ fn plan_elements(
             | MemberKind::ConstructSignature
             | MemberKind::IndexSignature => {}
         }
-    }
-    plan.static_elements.append(&mut deferred);
-    if !defines_fields {
-        plan.this_binding_elements.extend(method_initializers);
-    }
-    if plan.transform == ClassTransform::Legacy {
-        let elements = &mut plan.instance_elements;
-        let assigned: Vec<_> = elements
-            .extract_if(.., |it| matches!(it, ClassElement::AssignedField { .. }))
-            .collect();
-        elements.extend(assigned);
     }
 }
 
@@ -424,28 +372,30 @@ pub(super) fn plan_class(
     hir: &hir::File<'_>,
     bound: &Bound<'_>,
     compiled: &CompiledModule<'_>,
+    fields_under_signed_members: &[MemberId],
     class: ClassId,
 ) -> ClassPlan {
     let transform = compute_class_transform(hir, bound, class);
-    let configured = match compiled.settings.use_define_for_class_fields {
-        Some(false) if hir.has_typescript_semantics() => FieldSemantics::Assign,
-        _ => FieldSemantics::Define,
-    };
-    let (field_semantics, static_field_semantics) = match compiled.is_in_node_modules {
-        false if may_override_well_known_symbol(hir, class) => (FieldSemantics::Define, configured),
-        false => (configured, configured),
-        true if has_only_plain_fields(hir, class, transform) => {
-            (configured, FieldSemantics::Define)
-        }
-        true => (FieldSemantics::Define, FieldSemantics::Define),
+    let is_asked_to_assign = hir.has_typescript_semantics()
+        && compiled.settings.use_define_for_class_fields == Some(false)
+        && transform != ClassTransform::Standard
+        && !runtime_members(hir, class)
+            .any(|member| is_auto_accessor(hir, member) && !is_declaration_only(hir, member));
+    let keeps_fields = runtime_members(hir, class).any(|member| {
+        has_computed_field_key(hir, member)
+            && !hir[member].flags.contains(Flags::STATIC)
+            && !has_key_folded_by_bun_run(hir, compiled, member)
+            && !fields_under_signed_members.contains(&member)
+    });
+    let field_semantics = if is_asked_to_assign && !keeps_fields {
+        FieldSemantics::Assign
+    } else {
+        FieldSemantics::Define
     };
     let constructor = hir::find_runtime_constructor(hir, class);
     let mut plan = ClassPlan {
         transform,
         field_semantics,
-        static_field_semantics,
-        names_assigned_functions: configured == FieldSemantics::Assign
-            && !has_only_plain_fields(hir, class, transform),
         constructor: constructor.map(|member| hir[member].func),
         injection_point: InjectionPoint::Start,
         initializer_call: InitializerCall::AtThisBinding,
@@ -454,7 +404,7 @@ pub(super) fn plan_class(
         instance_elements: Vec::new(),
         injected_elements: Vec::new(),
         static_elements: Vec::new(),
-        initializes_outer_name_early: false,
+        elements_behind_class: Vec::new(),
         decorations: Vec::new(),
         instance_method_initializers: None,
         initializer_list_count: 0,
@@ -463,11 +413,20 @@ pub(super) fn plan_class(
         plan.injection_point = find_injection_point(hir, class, constructor);
         plan.parameter_properties = hir::parameter_properties(hir, constructor).collect();
     }
-    let lists = match transform {
-        ClassTransform::None | ClassTransform::Legacy => InitializerLists::default(),
-        ClassTransform::Standard => decorators::plan_decorations(hir, class, &mut plan),
-    };
-    plan_elements(hir, bound, class, &lists, &mut plan);
+    let no_lists = InitializerLists::default();
+    let declares = !is_asked_to_assign;
+    match transform {
+        ClassTransform::None => plan_elements(hir, bound, class, &no_lists, declares, &mut plan),
+        ClassTransform::Legacy => {
+            plan_elements(hir, bound, class, &no_lists, declares, &mut plan);
+            decorators::move_decorated_fields(hir, &mut plan);
+        }
+        ClassTransform::Standard => {
+            debug_assert_eq!(field_semantics, FieldSemantics::Define);
+            let lists = decorators::plan_decorations(hir, class, &mut plan);
+            plan_elements(hir, bound, class, &lists, declares, &mut plan);
+        }
+    }
     plan_initializer_call(&mut plan);
     plan
 }
@@ -501,13 +460,14 @@ pub(in crate::lower) fn find_fields_evaluated_in_constructor<'t, 's>(
     hir: &hir::File<'_>,
     bound: &Bound<'_>,
     compiled: &CompiledModule<'_>,
+    fields_under_signed_members: &[MemberId],
     class: ClassId,
     get_text: &dyn Fn() -> ClassText<'t, 's>,
 ) -> FieldsInConstructor {
-    let plan = plan_class(hir, bound, compiled, class);
+    let plan = plan_class(hir, bound, compiled, fields_under_signed_members, class);
     let assigned = plan.injected_elements.iter();
     let assigned = assigned.filter_map(|element| match *element {
-        ClassElement::AssignedField { member, .. } => Some(member),
+        ClassElement::AssignedField { member } => Some(member),
         _ => None,
     });
     let with_value = plan.instance_elements.iter();
@@ -556,10 +516,7 @@ pub(in crate::lower) fn find_keys_that_hold_decorators(
         let is_decorated = has_decorators(hir, node.modifiers);
         let is_private = matches!(hir.runtime_member_key(member), PropKey::Private(_));
         let is_accessor = is_auto_accessor(hir, member) && (is_decorated || !is_private);
-        let is_moved = printed.field_semantics == FieldSemantics::Assign
-            && kind == MemberKind::Property
-            && !is_accessor;
-        if is_private || is_moved {
+        if is_private {
             waiting.extend(is_decorated.then_some(member));
         } else if !matches!(kind, MemberKind::Constructor | MemberKind::StaticBlock) {
             keys.push(KeyThatHoldsDecorators {
@@ -574,9 +531,6 @@ pub(in crate::lower) fn find_keys_that_hold_decorators(
                 stands_behind_text_of_class
             }
             MemberKind::Property if is_accessor || (is_static && is_decorated) => true,
-            MemberKind::Property if is_moved && !is_static => {
-                !is_private && stands_behind_text_of_class
-            }
             MemberKind::Property => {
                 node.init.is_none()
                     && (is_decorated || printed.fields_given_a_value.contains(&member))
@@ -596,9 +550,10 @@ pub(in crate::lower) fn find_what_is_printed_for_each_object(
     hir: &hir::File<'_>,
     bound: &Bound<'_>,
     compiled: &CompiledModule<'_>,
+    fields_under_signed_members: &[MemberId],
     class: ClassId,
 ) -> PrintedForEachObject {
-    let plan = plan_class(hir, bound, compiled, class);
+    let plan = plan_class(hir, bound, compiled, fields_under_signed_members, class);
     let mut fields_given_a_value = SmallVec::new();
     let mut waits_for_field = plan.decorations.iter().any(|decoration| {
         decoration.side == ClassSide::Instance
@@ -639,7 +594,6 @@ pub(in crate::lower) fn find_what_is_printed_for_each_object(
         constructor,
         stands_at_statement,
         fields_given_a_value,
-        field_semantics: plan.field_semantics,
     }
 }
 
@@ -647,9 +601,10 @@ pub(in crate::lower) fn class_slots(
     hir: &hir::File<'_>,
     bound: &Bound<'_>,
     compiled: &CompiledModule<'_>,
+    fields_under_signed_members: &[MemberId],
     class: ClassId,
 ) -> SmallVec<[ClassSlot; 4]> {
-    let plan = plan_class(hir, bound, compiled, class);
+    let plan = plan_class(hir, bound, compiled, fields_under_signed_members, class);
     let mut slots: SmallVec<[ClassSlot; 4]> = smallvec![ClassSlot::ClassObject];
     if has_instance_brand(hir, bound, class) {
         slots.push(ClassSlot::ClassToken);

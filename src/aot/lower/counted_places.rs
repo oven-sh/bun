@@ -72,6 +72,7 @@ impl CountedPlaces {
         hir: &hir::File<'_>,
         bound: &Bound<'_>,
         compiled: &CompiledModule<'_>,
+        fields_under_signed_members: &[MemberId],
         path: &[u8],
     ) -> CountedPlaces {
         let mut description = path.to_vec();
@@ -105,7 +106,7 @@ impl CountedPlaces {
         finder.find_rests_of_chains();
         finder.find_printed_functions();
         finder.find_text_printed_behind_classes();
-        finder.find_what_classes_print(bound, compiled);
+        finder.find_what_classes_print(bound, compiled, fields_under_signed_members);
         finder.find_reads_of_constants(bound, compiled);
         finder.places
     }
@@ -524,11 +525,17 @@ impl Finder<'_, '_> {
         }
     }
 
-    fn find_what_classes_print(&mut self, bound: &Bound<'_>, compiled: &CompiledModule<'_>) {
+    fn find_what_classes_print(
+        &mut self,
+        bound: &Bound<'_>,
+        compiled: &CompiledModule<'_>,
+        fields_under_signed_members: &[MemberId],
+    ) {
         let hir = self.hir;
         let has_legacy_decorators = hir.has_typescript_semantics() && hir.legacy_decorators;
         for class in (0..hir.classes.len() as u32).map(ClassId) {
             let node = hir[class];
+            let signed = fields_under_signed_members;
             if node.flags.contains(Flags::AMBIENT) {
                 continue;
             }
@@ -538,7 +545,7 @@ impl Finder<'_, '_> {
             });
             let start = keywords.next().unwrap_or(node.text_start);
             let words = (start, node.name_pos.max(start + 1));
-            let printed = find_what_is_printed_for_each_object(hir, bound, compiled, class);
+            let printed = find_what_is_printed_for_each_object(hir, bound, compiled, signed, class);
             self.find_made_accessors(class, words, has_legacy_decorators);
             if !has_legacy_decorators {
                 self.find_keys_that_hold_decorators(class, words, &printed);

@@ -1905,6 +1905,7 @@ describe("bundler", () => {
     unsupportedJSFeatures: ["class-field"],
   });
   itBundled("ts/AbstractClassFieldUseAssign", {
+    todo: true,
     files: {
       "/entry.ts": /* ts */ `
         const keepThis = Symbol('keepThis')

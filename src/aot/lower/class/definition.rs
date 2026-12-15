@@ -121,10 +121,11 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         self.set_position(node.start);
         let class_object = self.builder.finish_class(head.value, head.layout);
         let own = inner.and_then(|inner| bound.own_binding_of_decorated_class(inner));
+        debug_assert!(inner.is_none() || own.is_some() == has_class_decorators);
         if let Some(own) = own.or(inner) {
             scope::initialize_binding(self, Binding::Symbol(own), node.name, class_object);
         }
-        let inner = own.and(inner).map(Binding::Symbol);
+        let inner = inner.map(Binding::Symbol);
 
         let static_name = self.file.find_static_name(name);
         let evaluation = ClassEvaluation {
@@ -143,12 +144,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             ClassTransform::None | ClassTransform::Legacy => StandardDecorationResult::default(),
         };
         self.set_position(node.start);
-        if let Some(inner) = inner {
+        if let (Some(inner), true) = (inner, has_class_decorators) {
             let decorated = decoration.decorated_class.unwrap_or(class_object);
             scope::initialize_binding(self, inner, node.name, decorated);
-        }
-        if let (Some((binding, name)), true) = (outer, plan.initializes_outer_name_early) {
-            scope::initialize_binding(self, binding, name, class_object);
         }
         if !plan.static_elements.is_empty() {
             let initializer = fields::declare_initializer(self.file, class, ClassSide::Static);
@@ -157,9 +155,6 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             self.set_position(node.start);
         }
         let value = self.emit_class_result(&plan, &evaluation, decoration, outer);
-        if let (Some(inner), ClassTransform::Legacy) = (inner, plan.transform) {
-            scope::initialize_binding(self, inner, node.name, value);
-        }
 
         self.leave_class_scopes(scopes);
         value
@@ -217,7 +212,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let value = decoration
             .decorated_class
             .unwrap_or(evaluation.class_object);
-        if let (Some((binding, name)), false) = (outer, plan.initializes_outer_name_early) {
+        if let Some((binding, name)) = outer {
             scope::initialize_binding(self, binding, name, value);
         }
         match plan.transform {
@@ -232,6 +227,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 value
             }
             ClassTransform::Legacy => {
+                for &element in &plan.elements_behind_class {
+                    self.emit_class_element(evaluation.class, element, evaluation.class_object);
+                }
                 let decorated = self.apply_legacy_decorators(plan, evaluation);
                 if let (Some(decorated), Some((binding, name))) = (decorated, outer) {
                     scope::set_binding(self, binding, name, decorated);

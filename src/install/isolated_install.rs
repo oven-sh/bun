@@ -22,6 +22,7 @@ pub use store::Store;
 /// `TaskCallbackContext` in lib.rs) resolves to the real `entry::Id` newtype.
 pub use store::entry::Id as EntryId;
 
+use crate::Position;
 use crate::lockfile::package::PackageColumns as _;
 use std::cell::LazyCell;
 use std::io::Write as _;
@@ -64,10 +65,10 @@ use store::{Entry as StoreEntry, EntryColumns as _, Node as StoreNode, NodeColum
 // struct decls that borrow outer locals via closures the same way).
 // ───────────────────────────────────────────────────────────────────────────
 
+/// Any node but the root.
 #[derive(Clone, Copy)]
 struct QueuedNode {
-    /// `None` for the root.
-    edge: Option<Edge>,
+    edge: Edge,
     pkg_id: PackageID,
 }
 
@@ -93,7 +94,7 @@ struct DedupeInfo {
 #[derive(Clone, Copy)]
 struct QueuedEntry {
     node_id: store::node::Id,
-    entry_parent_id: Option<store::entry::Id>,
+    entry_parent_id: store::entry::OptionalId,
 }
 
 /// Returns the hash of the DefinitelyTyped name: `react` becomes `@types/react`, and `@scope/pkg`
@@ -519,11 +520,6 @@ fn build_store(
     // is finalized before any later sibling encounters it.
     let mut node_queue: Vec<QueuedNode> = Vec::new();
 
-    node_queue.push(QueuedNode {
-        edge: None,
-        pkg_id: PackageID::ROOT,
-    });
-
     let mut dep_ids_sort_buf: Vec<DependencyID> = Vec::new();
 
     // For each package, the peer dependency names declared anywhere in its
@@ -690,7 +686,10 @@ fn build_store(
     let mut visited_parent_node_ids: Vec<store::node::Id> = Vec::new();
 
     // First pass: create full dependency tree with resolved peers
-    'next_node: while let Some(entry) = node_queue.pop() {
+    let mut root = Some((None, PackageID::ROOT));
+    'next_node: while let Some((edge, node_pkg_id)) =
+        (root.take()).or_else(|| node_queue.pop().map(|node| (Some(node.edge), node.pkg_id)))
+    {
         let node_id = store::node::Id::new(u32::try_from(nodes.len()).expect("int cast"));
 
         // for skipping dependnecies of workspace packages and the root package. the dependencies
@@ -698,7 +697,7 @@ fn build_store(
         // one entry if there's multiple dependencies on the workspace or root package.
         let mut skip_dependencies = false;
 
-        if let Some(edge) = entry.edge {
+        if let Some(edge) = edge {
             let store::node::NodeColumnsMut {
                 pkg_id: node_pkg_ids,
                 nodes: node_nodes,
@@ -712,7 +711,7 @@ fn build_store(
 
             // check for cycles
             for curr_id in store::node::ancestors(node_parent_ids, edge.parent_id) {
-                if node_pkg_ids[curr_id] == entry.pkg_id {
+                if node_pkg_ids[curr_id] == node_pkg_id {
                     bun_core::hint::cold();
                     // skip the new node, and add the previously added node to parent so it appears in
                     // 'node_modules/.bun/parent@version/node_modules'.
@@ -740,10 +739,10 @@ fn build_store(
             // dependencies when root also declares that workspace; the
             // root-declared entry does. (If root does not declare it, the
             // protocol reference is the only one and must keep them.)
-            skip_dependencies = entry.pkg_id == PackageID::ROOT
+            skip_dependencies = node_pkg_id == PackageID::ROOT
                 || (entry_dep.version.tag() == VersionTag::Workspace
                     && !entry_dep.behavior.is_workspace()
-                    && root_declares_workspace.is_set(entry.pkg_id));
+                    && root_declares_workspace.is_set(node_pkg_id));
 
             'dont_dedupe: {
                 let ctx_hash: u64 = if entry_dep.version.tag() == VersionTag::Workspace
@@ -752,7 +751,7 @@ fn build_store(
                     0
                 } else {
                     'ctx: {
-                        let leaks = leaking_peers.at(entry.pkg_id.get());
+                        let leaks = leaking_peers.at(node_pkg_id.get());
                         if leaks.count() == 0 {
                             break 'ctx 0;
                         }
@@ -801,7 +800,7 @@ fn build_store(
                 };
 
                 let dedupe_entry = early_dedupe.entry(EarlyDedupeKey {
-                    pkg_id: entry.pkg_id,
+                    pkg_id: node_pkg_id,
                     ctx_hash,
                 });
                 if let MapEntry::Occupied(existing) = &dedupe_entry {
@@ -871,11 +870,11 @@ fn build_store(
             node_nodes[edge.parent_id].push(node_id);
         }
 
-        let pkg_deps = pkg_dependency_slices[entry.pkg_id];
+        let pkg_deps = pkg_dependency_slices[node_pkg_id];
         nodes.append(StoreNode {
-            pkg_id: entry.pkg_id,
-            dep_id: entry.edge.map(|edge| edge.dep_id).into(),
-            parent_id: entry.edge.map(|edge| edge.parent_id).into(),
+            pkg_id: node_pkg_id,
+            dep_id: edge.map(|edge| edge.dep_id).into(),
+            parent_id: edge.map(|edge| edge.parent_id).into(),
             nodes: if skip_dependencies {
                 Vec::new()
             } else {
@@ -916,7 +915,7 @@ fn build_store(
         peer_dep_ids.clear();
 
         // Under `--omit=peer` the copy an ancestor provides is installed anyway, and is linked.
-        let dep_features = (manager.options).dependency_features(pkg_resolutions[entry.pkg_id].tag);
+        let dep_features = (manager.options).dependency_features(pkg_resolutions[node_pkg_id].tag);
         let is_omitted_peer = |dep: &install::Dependency| {
             dep.behavior.is_peer() && !dep.behavior.is_placed(dep_features)
         };
@@ -935,10 +934,10 @@ fn build_store(
                                 node_dependencies[node_id]
                                     .push(store::node::DependencyIds { dep_id, pkg_id });
                                 node_queue.push(QueuedNode {
-                                    edge: Some(Edge {
+                                    edge: Edge {
                                         parent_id: node_id,
                                         dep_id,
-                                    }),
+                                    },
                                     pkg_id,
                                 });
                                 break;
@@ -954,7 +953,7 @@ fn build_store(
                 if !is_omitted_peer(dep)
                     && is_filtered_dependency_or_workspace(
                         dep_id,
-                        entry.pkg_id,
+                        node_pkg_id,
                         workspace_filters,
                         install_root_dependencies,
                         manager,
@@ -981,10 +980,10 @@ fn build_store(
                             .push(store::node::DependencyIds { dep_id, pkg_id });
                     }
                     node_queue.push(QueuedNode {
-                        edge: Some(Edge {
+                        edge: Edge {
                             parent_id: node_id,
                             dep_id,
-                        }),
+                        },
                         pkg_id,
                     });
                     continue;
@@ -1003,7 +1002,7 @@ fn build_store(
                 // ids are equal.
                 let peer_dep = &dependencies[peer_dep_id];
                 let best_version = LazyCell::new(|| {
-                    let best_version = (peer_ranges.shared_version(entry.pkg_id, peer_dep))
+                    let best_version = (peer_ranges.shared_version(node_pkg_id, peer_dep))
                         .map_or(resolutions[peer_dep_id], OptionalPackageID::some);
                     if is_omitted_peer(peer_dep)
                         || nested_folders.is_set_allow_out_of_bound(best_version, false)
@@ -1109,7 +1108,7 @@ fn build_store(
             if lockfile::pruned_workspaces::skips_link_to_pruned_workspace(
                 manager,
                 lockfile,
-                entry.pkg_id,
+                node_pkg_id,
                 &dependencies[peer_dep_id],
                 resolved_pkg_id,
             ) {
@@ -1137,10 +1136,10 @@ fn build_store(
                     pkg_id: resolved_pkg_id,
                 });
                 node_queue.push(QueuedNode {
-                    edge: Some(Edge {
+                    edge: Edge {
                         parent_id: node_id,
                         dep_id: peer_dep_id,
-                    }),
+                    },
                     pkg_id: resolved_pkg_id,
                 });
             }
@@ -1187,7 +1186,7 @@ fn build_store(
 
     entry_queue.write_item(QueuedEntry {
         node_id: store::node::Id::ROOT,
-        entry_parent_id: None,
+        entry_parent_id: store::entry::OptionalId::NONE,
     })?;
 
     let mut public_hoisted: StringArrayHashMap<()> = StringArrayHashMap::default();
@@ -1200,10 +1199,11 @@ fn build_store(
         let pkg_id = node_pkg_ids[entry.node_id];
 
         let dep_id = node_dep_ids[entry.node_id].get();
+        let entry_parent_id = entry.entry_parent_id.get();
 
         let dedupe_entry = dedupe.entry(pkg_id);
         if let MapEntry::Occupied(existing) = &dedupe_entry
-            && let (Some(curr_dep_id), Some(entry_parent_id)) = (dep_id, entry.entry_parent_id)
+            && let (Some(curr_dep_id), Some(entry_parent_id)) = (dep_id, entry_parent_id)
         {
             let curr_peers = &node_peers[entry.node_id];
             let curr_dep = &dependencies[curr_dep_id];
@@ -1318,7 +1318,7 @@ fn build_store(
         store_entries.append(StoreEntry {
             node_id: entry.node_id,
             dependencies: new_entry_dependencies,
-            parents: (entry.entry_parent_id).map_or_else(Vec::new, |parent| vec![parent]),
+            parents: entry_parent_id.map_or_else(Vec::new, |parent| vec![parent]),
             peer_hash: new_entry_peer_hash,
             hoisted,
             nested_folder: new_entry_nested_folder,
@@ -1327,7 +1327,7 @@ fn build_store(
         })?;
 
         // skip implicit workspace dependencies on the root.
-        if let (Some(dep_id), Some(entry_parent_id)) = (dep_id, entry.entry_parent_id)
+        if let (Some(dep_id), Some(entry_parent_id)) = (dep_id, entry_parent_id)
             && !dependencies[dep_id].behavior.is_workspace()
         {
             let item = store::entry::DependenciesItem {
@@ -1363,7 +1363,7 @@ fn build_store(
         for &child_node_id in &node_nodes[entry.node_id] {
             entry_queue.write_item(QueuedEntry {
                 node_id: child_node_id,
-                entry_parent_id: Some(new_entry_id),
+                entry_parent_id: new_entry_id.into(),
             })?;
         }
     }
@@ -1800,14 +1800,14 @@ pub(crate) fn install_isolated_packages(
             // listed first.
             {
                 let n = entry_hashes.len();
-                let mut tarjan_index: IdVec<_, Option<u32>> = IdVec::from_elem(None, n);
-                let mut lowlink = IdVec::from_elem(0u32, n);
+                let mut tarjan_index: IdVec<_, Option<Position>> = IdVec::from_elem(None, n);
+                let mut lowlink = IdVec::from_elem(Position::new(0), n);
                 let mut on_stack = IdVec::from_elem(false, n);
 
                 let mut scc_stack: Vec<store::entry::Id> = Vec::new();
                 let mut work: Vec<WorkFrame> = Vec::new();
 
-                let mut index_counter: u32 = 0;
+                let mut index_counter = 0;
                 for root in entry_hashes.ids() {
                     if tarjan_index[root].is_some() {
                         continue;
@@ -1817,8 +1817,8 @@ pub(crate) fn install_isolated_packages(
                         let frame_idx = work.len() - 1;
                         let v = work[frame_idx].v;
                         if work[frame_idx].child == 0 {
-                            tarjan_index[v] = Some(index_counter);
-                            lowlink[v] = index_counter;
+                            lowlink[v] = Position::new(index_counter);
+                            tarjan_index[v] = Some(lowlink[v]);
                             index_counter += 1;
                             scc_stack.push(v);
                             on_stack[v] = true;
@@ -2072,8 +2072,8 @@ pub(crate) fn install_isolated_packages(
             store: &store,
             tasks,
             tasks_in_flight: &tasks_in_flight,
-            waiters_head: IdVec::from_elem(None, store.entries.len()),
-            next_waiter: IdVec::from_elem(None, store.entries.len()),
+            waiters_head: IdVec::from_elem(Default::default(), store.entries.len()),
+            next_waiter: IdVec::from_elem(Default::default(), store.entries.len()),
             trusted_dependencies_from_update_requests,
             supported_backend: std::sync::atomic::AtomicU8::new(
                 PackageInstall::supported_method() as u8

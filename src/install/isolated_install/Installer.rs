@@ -85,8 +85,8 @@ pub struct Installer<'a> {
     pub(crate) global_store_tmp_suffix: u64,
 
     /// Main-thread only: `waiters_head[dep]` starts the intrusive list of blocked entries waiting on `dep`, linked through `next_waiter`.
-    pub(crate) waiters_head: IdVec<StoreEntryId, Option<StoreEntryId>>,
-    pub(crate) next_waiter: IdVec<StoreEntryId, Option<StoreEntryId>>,
+    pub(crate) waiters_head: IdVec<StoreEntryId, store::entry::OptionalId>,
+    pub(crate) next_waiter: IdVec<StoreEntryId, store::entry::OptionalId>,
 
     /// Main-thread only: see `release_members`.
     pub(crate) held_members: Option<Vec<StoreEntryId>>,
@@ -595,7 +595,7 @@ impl<'a> Installer<'a> {
 
     /// Main thread only.
     fn push_waiter(&mut self, dep: StoreEntryId, waiter: StoreEntryId) {
-        self.next_waiter[waiter] = self.waiters_head[dep].replace(waiter);
+        self.next_waiter[waiter] = core::mem::replace(&mut self.waiters_head[dep], waiter.into());
     }
 
     /// Returns the first unfinished non-cyclic dependency; runs on main and task threads, so `parent_dedupe` must not be shared.
@@ -846,9 +846,9 @@ impl<'a> Installer<'a> {
 
         let mut parent_dedupe: ArrayHashMap<StoreEntryId, ()> = ArrayHashMap::default();
 
-        let mut waiter = self.waiters_head[completed].take();
-        while let Some(entry_id) = waiter {
-            waiter = self.next_waiter[entry_id].take();
+        let mut waiter = core::mem::take(&mut self.waiters_head[completed]);
+        while let Some(entry_id) = waiter.get() {
+            waiter = core::mem::take(&mut self.next_waiter[entry_id]);
             if Environment::CI_ASSERT {
                 assert!(entry_steps[entry_id].load(Ordering::Relaxed) == Step::Blocked as u32);
             }

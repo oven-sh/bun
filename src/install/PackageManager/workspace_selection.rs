@@ -7,6 +7,7 @@ use bun_core::{Global, Output, UnwrapOrOom as _, strings};
 use bun_glob::Prepared;
 use bun_paths::{MAX_PATH_BYTES, Path, from_portable, to_portable};
 
+use crate::Position;
 use crate::bun_fs::FileSystem;
 use crate::dependency::Behavior;
 use crate::lockfile::Lockfile;
@@ -414,7 +415,7 @@ impl WorkspaceGraph {
         let resolutions = lockfile.buffers.resolutions.as_slice();
         let dependencies = lockfile.buffers.dependencies.as_slice();
 
-        let candidate_of: IdVec<PackageID, Option<u32>> = pkg_resolutions
+        let candidate_of: IdVec<PackageID, Option<Position>> = pkg_resolutions
             .iter()
             .zip(name_hashes)
             .map(|(res, name_hash)| match res.tag {
@@ -422,6 +423,7 @@ impl WorkspaceGraph {
                 ResolutionTag::Workspace => by_hash.get(name_hash).copied(),
                 _ => None,
             })
+            .map(|candidate| Some(Position::new(candidate? as usize)))
             .collect();
 
         let mut graph = WorkspaceGraph {
@@ -444,8 +446,8 @@ impl WorkspaceGraph {
                 if to == from {
                     continue;
                 }
-                graph.dependencies[from as usize].push(to);
-                graph.dependents[to as usize].push(from);
+                graph.dependencies[from.index()].push(to.index() as u32);
+                graph.dependents[to.index()].push(from.index() as u32);
             }
         }
         graph

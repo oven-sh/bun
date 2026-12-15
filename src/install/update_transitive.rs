@@ -7,6 +7,7 @@ use bun_collections::{DynamicBitSet, IdSet, IdVec, MapEntry, index_sort};
 use bun_core::{Output, UnwrapOrOom as _, pretty, prettyln, strings};
 use bun_semver as Semver;
 
+use crate::Position;
 use crate::audit_fix;
 use crate::dedupe;
 use crate::dependency::{self, Behavior};
@@ -1122,7 +1123,7 @@ fn plan_edges(
         let lockfile = &*manager.lockfile;
         let res = lockfile.packages.items_resolution();
         let has_patches = lockfile.patched_dependencies.count() > 0;
-        let mut instance_of: IdVec<PackageID, Option<usize>> = IdVec::from_elem(None, res.len());
+        let mut instance_of: IdVec<PackageID, Option<Position>> = IdVec::from_elem(None, res.len());
 
         let no_overrides = lockfile.overrides.is_empty();
         let buf = lockfile.buffers.string_bytes.as_slice();
@@ -1165,9 +1166,9 @@ fn plan_edges(
                     wants: Vec::new(),
                     held,
                 });
-                instances.len() - 1
+                Position::new(instances.len() - 1)
             });
-            let inst = &mut instances[instance];
+            let inst = &mut instances[instance.index()];
             let literal = (no_overrides
                 && match &dep.version.value {
                     dependency::Value::Npm(npm) => !npm.is_alias,

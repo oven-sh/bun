@@ -13,7 +13,7 @@ import {
   utimesSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { downloadRetry, downloadWithRetry, extractTarGz, sha256OfFile } from "./download.ts";
 import { BuildError } from "./error.ts";
 
@@ -102,7 +102,8 @@ if (command === "manifest") {
   for (const path of [...filesIn(staging), manifestName]) {
     // A header that is the same keeps its mtime, so Bun's C++ is not compiled again.
     if (existsSync(path) && sha256(path) === manifest.files[path]) continue;
-    mkdirSync(dirname(path), { recursive: true });
+    // Absolute: on Windows, bun throws EEXIST for ".".
+    mkdirSync(dirname(resolve(path)), { recursive: true });
     renameSync(join(staging, path), path);
   }
   rmSync(staging, { recursive: true });

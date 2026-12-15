@@ -586,6 +586,7 @@ pub(crate) fn report_as_missing(err: &mut sys::Error, path: &[u8]) {
     if cfg!(not(windows))
         && err.get_errno() == E::ENOTDIR
         && embedded_file_of_compiled_program(path).is_none()
+        && !(err.syscall == sys::Tag::scandir && is_file_of_compiled_program(path))
         && is_below_replaced_folder(path)
     {
         err.errno = E::ENOENT as _;
@@ -737,6 +738,11 @@ fn read_file_in_graph(
 
 fn embedded_file_of_compiled_program(path: &[u8]) -> Option<&'static bun_standalone_graph::File> {
     compiled_program_graph()?.find_data(path)
+}
+
+fn is_file_of_compiled_program(path: &[u8]) -> bool {
+    compiled_program_graph()
+        .is_some_and(|graph| graph.find_data(path).is_some() || graph.is_source_file(path))
 }
 
 fn is_embedded_in_compiled_program(path: &[u8]) -> bool {
@@ -5829,9 +5835,7 @@ impl NodeFS {
             Err(err) => Err(sys::Error {
                 syscall: sys::Tag::scandir,
                 errno: match err.get_errno() {
-                    E::ENOENT if embedded_file_of_compiled_program(args.path.slice()).is_some() => {
-                        E::ENOTDIR as _
-                    }
+                    E::ENOENT if is_file_of_compiled_program(args.path.slice()) => E::ENOTDIR as _,
                     _ => err.errno,
                 },
                 path: args.path.slice().into(),

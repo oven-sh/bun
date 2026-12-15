@@ -119,7 +119,10 @@ function map(this: $Node.Readable, fn: Operator, options?: Options) {
                 if (!isFull()) resume();
               });
             }
-            if (require("internal/threads").cannotIterate(stream))
+            if (
+              require("internal/threads").cannotIterate(stream) &&
+              require("internal/threads").isOfAnotherThread(signalOpt)
+            )
               await require("internal/threads").returnToThreadOf(signalOpt);
             else if (require("internal/threads").refusesThisThread(stream) && stream.readableEnded && !stream.errored)
               break;

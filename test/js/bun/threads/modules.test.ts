@@ -1220,28 +1220,60 @@ prints(
 );
 
 prints(
-  "a thread imports a module that was still evaluating its imports when one of them started the thread",
+  "a thread waits for a module that has imported its starter only since",
   {
     "main.mjs": `
-      globalThis.gate = new Promise(resolve => new Thread(() => (until("sibling"), resolve())));
-      import("./parent.mjs");`,
-    "parent.mjs": `
-      import { thread } from "./starter.mjs";
-      import "./sibling.mjs";
-      signal("parent");
-      print(await thread.asyncJoin());`,
+      globalThis.importParent = resume => {
+        new Thread(() => (until("sibling"), resume()));
+        import("./parent.mjs");
+      };
+      import("./starter.mjs");`,
     "starter.mjs": `
-      await gate;
-      export const thread = new Thread(() => (until("parent"), import("./parent.mjs").then(() => "imported")));
+      await 0;
+      new Thread(async () => (until("parent"), print((await import("./parent.mjs")).value)));
+      await new Promise(resolve => setImmediate(importParent, resolve));
+      new Thread(() => {});
       signal("started");
       until("parent waits");
       require("./other.cjs");
       new Thread(() => {});`,
+    "parent.mjs": `
+      import "./starter.mjs";
+      import "./sibling.mjs";
+      signal("parent");
+      for (let turns = 0; turns < 100; turns++) await Bun.sleep(1);
+      export const value = "done";`,
     "sibling.mjs": `signal("sibling"); until("started"); setImmediate(signal, "parent waits");`,
     "other.cjs": `exports.a = Math.random();`,
   },
-  "imported",
+  "done",
 );
+
+// With a claim for each turn, the end of the Worker would overflow its stack.
+test("two modules keep resuming each other on new threads", async () => {
+  const loop = `for (let i = 0; i < ${isASAN || isDebug ? 2000 : 200_000}; i++) { start(); await pass(); }`;
+  using dir = tempDir("threads-modules", {
+    "main.mjs": `new Worker("./worker.mjs").addEventListener("close", event => console.log(event.code));`,
+    "worker.mjs": `await Promise.all([import("./a.mjs"), import("./b.mjs")]);`,
+    "a.mjs": `import { end, pass, start } from "./turns.mjs"; await 0; ${loop} end();`,
+    "b.mjs": `import { other, pass, start } from "./turns.mjs"; do await Bun.sleep(1); while (!other); ${loop}`,
+    "turns.mjs": `
+      export let other, box;
+      export function start() {
+        const own = (box = { resume: null });
+        if (other) new Thread(() => (Atomics.wait(own, "resume", null), own.resume()));
+      }
+      export const pass = () => ({
+        then(resume) {
+          const [earlier, own] = [other, box];
+          other = resume;
+          if (earlier) Atomics.store(own, "resume", earlier), Atomics.notify(own, "resume");
+        },
+      });
+      export const end = () => other();`,
+  });
+  expect(await spawn(String(dir), bunExe(), "main.mjs")).toEqual({ stdout: "0", stderr: "", exitCode: 0 });
+}, 120_000);
 
 prints(
   "starting a thread after a top-level await takes no longer for every earlier load",

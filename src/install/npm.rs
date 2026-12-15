@@ -1427,33 +1427,61 @@ pub mod package_manifest {
             temp_dir: &'static TemporaryDirectory,
             changed: Changed,
         ) {
+            use bun_threading::Guarded;
             use bun_threading::thread_pool::{Batch as PoolBatch, Task as PoolTask};
             use bun_threading::wait_group::{Pending, WaitGroup};
             use bun_threading::work_pool::OwnedTask;
+            use std::collections::VecDeque;
 
-            struct SaveTask {
+            struct Save {
                 manifest: PackageManifest,
                 registry: registry::ManifestCacheKey,
                 temp_dir: &'static TemporaryDirectory,
                 changed: Changed,
-
-                task: PoolTask,
                 _pending: Pending<&'static WaitGroup>,
             }
 
-            bun_threading::intrusive_work_task!(SaveTask, task);
+            struct Queue {
+                waiting: VecDeque<Save>,
+                writers: usize,
+            }
+            static QUEUE: Guarded<Queue> = Guarded::new(Queue {
+                waiting: VecDeque::new(),
+                writers: 0,
+            });
+            // Linux lets one thread at a time change a directory, and the others spin.
+            const MAX_WRITERS: usize = if cfg!(target_os = "linux") {
+                3
+            } else {
+                usize::MAX
+            };
 
-            impl OwnedTask for SaveTask {
+            struct Writer {
+                task: PoolTask,
+            }
+            bun_threading::intrusive_work_task!(Writer, task);
+
+            impl OwnedTask for Writer {
                 fn run(self: Box<Self>) {
-                    let _tracer = bun_core::perf::trace("PackageManifest.Serializer.save");
+                    loop {
+                        let mut queue = QUEUE.lock();
+                        let Some(save) = queue.waiting.pop_front() else {
+                            queue.writers -= 1;
+                            return;
+                        };
+                        drop(queue);
+                        let _tracer = bun_core::perf::trace("PackageManifest.Serializer.save");
 
-                    if let Err(err) =
-                        Serializer::save(&self.manifest, self.registry, self.temp_dir, self.changed)
-                    {
-                        if PackageManager::verbose_install() {
+                        if let Err(err) = Serializer::save(
+                            &save.manifest,
+                            save.registry,
+                            save.temp_dir,
+                            save.changed,
+                        ) && PackageManager::verbose_install()
+                        {
                             bun_core::warn!(
                                 "Error caching manifest for {}: {}",
-                                bstr::BStr::new(self.manifest.name()),
+                                bstr::BStr::new(save.manifest.name()),
                                 err.name(),
                             );
                             Output::flush();
@@ -1462,15 +1490,21 @@ pub mod package_manifest {
                 }
             }
 
-            let batch = PoolBatch::from_owned(Box::new(SaveTask {
+            let mut queue = QUEUE.lock();
+            queue.waiting.push_back(Save {
                 manifest: this.clone(),
                 registry,
                 temp_dir,
                 changed,
-                task: PoolTask::default(),
                 _pending: Pending::new(&SAVES),
-            }));
-            THREAD_POOL.schedule(batch);
+            });
+            if queue.writers < MAX_WRITERS {
+                queue.writers += 1;
+                drop(queue);
+                THREAD_POOL.schedule(PoolBatch::from_owned(Box::new(Writer {
+                    task: PoolTask::default(),
+                })));
+            }
         }
 
         fn manifest_file_name(file_id: u64, url_hash: u64) -> Path {

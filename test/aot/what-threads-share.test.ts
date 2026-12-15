@@ -640,6 +640,48 @@ inBothModes("an error that nothing handles is printed", flags => {
   });
 });
 
+// The analysis follows `visit` as code of the main thread, and a ThreadLocal publishes nothing.
+describe.concurrent.each([
+  ["a callback of the library", `import { stat } from "node:fs";`, `stat(".", visit);`],
+  ["a reaction", `const gate = Promise.withResolvers(); gate.promise.then(visit);`, `gate.resolve();`],
+  ["a generator", `const steps = (function* () { visit(); })();`, `steps.next();`],
+])("a join does not hand over what a thread has left in %s", (_, head, enter) => {
+  const joined = (visit: string) => `
+      ${head}
+      const local = new ThreadLocal(), ticks = new Int32Array(1);
+      function visit() {
+        const result = local.value, { list } = result;
+        const change = () => (list.push(1), Atomics.add(ticks, 0, 1));
+        ${visit}
+      }
+      const result = new Thread(() => {
+        local.value = { list: [] };
+        ${enter}
+        return local.value;
+      }).join();`;
+
+  test("a promise that is rejected later", async () => {
+    const program = `${joined("result.reject = Promise.withResolvers().reject;")}
+      const reason = {};
+      result.reject({ reason });
+      reason.added = 1; // shared
+      for (;;) await Bun.sleep(1);`;
+    expect(await analyze(program)).toMatchObject({ missed: [], run: { exitCode: 1 } });
+  });
+
+  test.each([
+    ["a timer", "result.timer = setTimeout(change);", "result.timer.refresh();", 2],
+    ["a listener of AbortSignal.timeout()", "AbortSignal.timeout(20).onabort = change;", "", 1],
+  ])("%s", async (_, visit, wake, calls) => {
+    const program = `${joined(visit)}
+      ${wake}
+      result.list.push(2); // shared
+      while (Atomics.load(ticks, 0) < ${calls}) await Bun.sleep(1);
+      console.log(result.list.length === ${calls + 1});`;
+    expect(await analyze(program)).toMatchObject({ missed: [], run: passed });
+  });
+});
+
 describe.concurrent.each([
   ["with many objects", 600, []],
   ["with FollowCoarsely", 8, ["--aot-testing=FollowCoarsely"]],
@@ -698,9 +740,41 @@ describe.concurrent.each([
       const thrown = handed[${count}];
       thrown.set(1, 1); // shared
       console.log(!thread.join());`,
+    "of an object that a thread only throws in a generator of the main thread": `
+      let handed;
+      function visit() {
+        const thrown = new Map();
+        handed = [${others} ${last("thrown")}];
+        try { "a".replace("a", () => { throw thrown; }); } catch {}
+      }
+      const steps = (function* () { visit(); })();
+      const thread = new Thread(() => void steps.next());
+      while (!handed);
+      const thrown = handed[${count}];
+      thrown.set(1, 1); // shared
+      console.log(!thread.join());`,
   };
   test.each(Object.keys(programs))("%s", async name => {
     expect(await analyze(programs[name], ...flags)).toMatchObject({ missed: [], run: passed });
+  });
+
+  test("of a function that a thread makes in a generator of the main thread", async () => {
+    const program = `
+      const given = new ThreadLocal(), made = new ThreadLocal(), reason = new Map();
+      function visit() {
+        const reject = given.value;
+        made.value = () => void reject(reason);
+      }
+      const steps = (function* () { visit(); })();
+      const fail = new Thread(() => {
+        given.value = Promise.withResolvers().reject;
+        steps.next();
+        return [${others} ${last("made.value")}];
+      }).join()[${count}];
+      fail();
+      reason.set(1, 1); // shared
+      for (;;) await Bun.sleep(1);`;
+    expect(await analyze(program, ...flags)).toMatchObject({ missed: [], run: { exitCode: 1 } });
   });
 });
 

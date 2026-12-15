@@ -786,7 +786,10 @@ fn is_canonical_ipv4_address(name: &[u8]) -> bool {
         count += 1;
         matches!(part, [b'0'..=b'9'] | [b'1'..=b'9', b'0'..=b'9'])
             || matches!(part, [b'1', b'0'..=b'9', b'0'..=b'9'])
-            || matches!(part, [b'2', b'0'..=b'4', b'0'..=b'9'] | [b'2', b'5', b'0'..=b'5'])
+            || matches!(
+                part,
+                [b'2', b'0'..=b'4', b'0'..=b'9'] | [b'2', b'5', b'0'..=b'5']
+            )
     };
     name.split(|&byte| byte == b'.').all(is_canonical_part) && count == 4
 }
@@ -797,8 +800,25 @@ fn is_canonical_target(target: &[u8]) -> bool {
     let mut is_query = false;
     target.iter().all(|&byte| {
         let is_kept = match byte {
-            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'~' | b'!' | b'$'
-            | b'&' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'=' | b':' | b'@' => true,
+            b'a'..=b'z'
+            | b'A'..=b'Z'
+            | b'0'..=b'9'
+            | b'/'
+            | b'-'
+            | b'_'
+            | b'~'
+            | b'!'
+            | b'$'
+            | b'&'
+            | b'('
+            | b')'
+            | b'*'
+            | b'+'
+            | b','
+            | b';'
+            | b'='
+            | b':'
+            | b'@' => true,
             b'.' => is_query || previous != b'/',
             b'%' => is_query,
             b'?' => {

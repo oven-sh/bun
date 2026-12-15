@@ -44,7 +44,7 @@ fn env_string_store_put(
     bump: &bun_alloc::Arena,
     key: &[u8],
     value: &[u8],
-) -> Result<(), crate::Error> {
+) {
     // The `E.String` slab must NOT live in the thread-local
     // `Expr.Data.Store` — `configureDefines` resets that store on return, so
     // the env-define payloads must outlive it. Allocate from `bump` (the
@@ -61,8 +61,7 @@ fn env_string_store_put(
         call_can_be_unwrapped_if_unused: bun_ast::E::CallUnwrap::IfUnused,
         ..Default::default()
     });
-    store.get_or_put_value(key, data)?;
-    Ok(())
+    store.get_or_put_value(key, data);
 }
 
 /// Copies `process.env.*` entries from the dotenv loader into `to_string`
@@ -73,12 +72,12 @@ pub(crate) fn copy_env_for_define(
     behavior: bun_dotenv::DotEnvBehavior,
     prefix: &[u8],
     bump: &bun_alloc::Arena,
-) -> Result<(), crate::Error> {
+) {
     use bun_dotenv::DotEnvBehavior;
     const PROCESS_ENV: &[u8] = b"process.env.";
 
     if behavior == DotEnvBehavior::Disable || behavior == DotEnvBehavior::LoadAllWithoutInlining {
-        return Ok(());
+        return;
     }
     if behavior == DotEnvBehavior::Prefix {
         debug_assert!(!prefix.is_empty());
@@ -99,10 +98,8 @@ pub(crate) fn copy_env_for_define(
         key_buf.clear();
         key_buf.extend_from_slice(PROCESS_ENV);
         key_buf.extend_from_slice(k);
-        env_string_store_put(to_string, bump, &key_buf, &v.value)?;
+        env_string_store_put(to_string, bump, &key_buf, &v.value);
     }
-
-    Ok(())
 }
 
 // ══════════════════════════════════════════════════════════════════════════
@@ -132,7 +129,7 @@ impl DefineExt for Define {
         // Step 3. Load user data into hash tables
         // At this stage, user data has already been validated.
         if let Some(user_defines) = &_user_defines {
-            define.insert_from_iterator(user_defines.iter().map(|(k, v)| (k.as_ref(), v)))?;
+            define.insert_from_iterator(user_defines.iter().map(|(k, v)| (k.as_ref(), v)));
         }
 
         // Step 4. Load environment data into hash tables.
@@ -144,7 +141,7 @@ impl DefineExt for Define {
                     .iter()
                     .zip(string_defines_.values().iter())
                     .map(|(k, v)| (k.as_ref(), v)),
-            )?;
+            );
         }
 
         Ok(define)

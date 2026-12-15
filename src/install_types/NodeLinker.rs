@@ -171,7 +171,7 @@ impl PnpmMatcher {
             }
             ast::ExprData::EArray(patterns) => {
                 for pattern_expr in patterns.slice() {
-                    if let Some(pattern) = pattern_expr.as_string_cloned(&arena)? {
+                    if let Some(pattern) = pattern_expr.as_string_cloned(&arena) {
                         let matcher = create_matcher(pattern);
                         has_include = has_include || matcher.polarity == Polarity::Include;
                         has_exclude = has_exclude || matcher.polarity == Polarity::Exclude;

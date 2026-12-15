@@ -1240,14 +1240,8 @@ impl PackageFiles<'_> {
             Ok(d) => d,
             Err(err) => return Ok(InstallResult::fail(err, Step::OpeningCacheDir)),
         };
-        let mut walker_ = match walker_skippable::walk_owned(
-            cached_package_dir,
-            &[] as &[&OSPathSlice],
-            skip_dirs,
-        ) {
-            Ok(w) => w,
-            Err(err) => return Ok(InstallResult::fail(err.into(), Step::OpeningCacheDir)),
-        };
+        let mut walker_ =
+            walker_skippable::walk_owned(cached_package_dir, &[] as &[&OSPathSlice], skip_dirs);
         walker_.resolve_unknown_entry_types = true;
 
         fn copy(destination_dir_: &Dir, walker: &mut Walker) -> crate::Result<()> {
@@ -1388,11 +1382,8 @@ impl PackageFiles<'_> {
             Err(err) => return Err(Failure::boxed(err, Step::OpeningCacheDir)),
         };
 
-        let mut walker = bun_core::handle_oom(walker_skippable::walk_owned(
-            cached_package_dir,
-            &[] as &[&OSPathSlice],
-            skip_dirs,
-        ));
+        let mut walker =
+            walker_skippable::walk_owned(cached_package_dir, &[] as &[&OSPathSlice], skip_dirs);
         walker.resolve_unknown_entry_types = true;
 
         #[cfg(not(windows))]
@@ -1625,14 +1616,15 @@ impl PackageFiles<'_> {
         }
     }
 
+    #[must_use]
     fn install_with_symlink(
         &mut self,
         dest_dir: &Dir,
         skip_dirs: &[&OSPathSlice],
-    ) -> crate::Result<InstallResult> {
+    ) -> InstallResult {
         let mut state = match self.init_install_dir(dest_dir, Method::Symlink, skip_dirs) {
             Ok(state) => state,
-            Err(failure) => return Ok(InstallResult::Failure(failure)),
+            Err(failure) => return InstallResult::Failure(failure),
         };
 
         #[cfg(not(windows))]
@@ -1682,10 +1674,10 @@ impl PackageFiles<'_> {
         #[cfg(not(windows))]
         let result = copy(&state.subdir, &mut state.walker, &mut self.source_path());
 
-        Ok(match result {
+        match result {
             Ok(()) => InstallResult::Success,
             Err(err) => InstallResult::fail(err, Step::CopyingFiles),
-        })
+        }
     }
 }
 
@@ -2135,7 +2127,7 @@ impl PackageFiles<'_> {
             #[cfg(not(target_os = "macos"))]
             Method::Clonefile | Method::ClonefileEachDir => Ok(InstallResult::Success),
             Method::Hardlink => self.install_with_hardlink(destination_dir, skip_dirs),
-            Method::Symlink => self.install_with_symlink(destination_dir, skip_dirs),
+            Method::Symlink => Ok(self.install_with_symlink(destination_dir, skip_dirs)),
             // TODO: linux io_uring
             Method::Copyfile => Ok(self.install_with_copyfile(destination_dir, skip_dirs)),
         };

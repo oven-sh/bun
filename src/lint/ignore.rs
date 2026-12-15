@@ -458,8 +458,7 @@ impl IgnoreRules {
                 let at = self.rules.len() as u32;
                 match first_name_for_package(body, self.flavor.ignores_case()) {
                     Some(first) => {
-                        let rules = self.by_first_name.get_or_put_value(&first, Vec::new());
-                        bun_core::handle_oom(rules).push(at);
+                        self.by_first_name.entry_ref(&first).or_default().push(at);
                     }
                     None => self.others.push(at),
                 }
@@ -516,7 +515,7 @@ impl IgnoreRules {
         });
         match index_entry {
             Some((rule_index, key)) => {
-                bun_core::handle_oom(rule_index.get_or_put_value(key, Vec::new())).push(at);
+                rule_index.entry_ref(key).or_default().push(at);
             }
             // `**` can still reach into directories.
             None if is_anchored && first_len.is_none() && !strings::contains(own_text, b"**") => {

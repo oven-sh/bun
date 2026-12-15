@@ -729,7 +729,7 @@ impl BinaryExpressionVisitor {
             ExprData::EPrivateIdentifier(mut private) => {
                 if e_.op == Op::Code::BinIn {
                     let name = p.load_name_from_ref(private.ref_);
-                    let result = p.find_symbol(e_.left.loc, name).expect("unreachable");
+                    let result = p.find_symbol(e_.left.loc, name);
                     private.ref_ = result.r#ref;
 
                     // Unlike regular identifiers, there are no unbound private identifiers

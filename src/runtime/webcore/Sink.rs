@@ -789,16 +789,16 @@ impl ReadableSinkController {
                 removable_body_behind_value!(HtmlRewriter, { sink.end_from_js(cx) })
             }
             AttachedSink::HTTPResponseSink(sink) => {
-                removable_body_behind_value!(Serve, { sink.end_from_js(cx) })
+                removable_body_behind_value!(Serve, { Ok(sink.end_from_js(cx)) })
             }
             AttachedSink::HTTPSResponseSink(sink) => {
-                removable_body_behind_value!(Serve, { sink.end_from_js(cx) })
+                removable_body_behind_value!(Serve, { Ok(sink.end_from_js(cx)) })
             }
             AttachedSink::NetworkSink(sink) => {
                 removable_body_behind_value!(S3Client, { sink.end_from_js(cx) })
             }
             AttachedSink::FetchRequestBodySink(sink) => {
-                removable_body_behind_value!(Fetch, { sink.end_from_js(cx) })
+                removable_body_behind_value!(Fetch, { Ok(sink.end_from_js(cx)) })
             }
         };
         self.detach_and_return(cx.global(), None, pending_exception_or(cx.global(), result))

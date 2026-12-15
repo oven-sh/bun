@@ -84,12 +84,12 @@ pub fn write_metafile_files(json: &[u8], files: &MetafileFiles<'_>) -> Option<Bo
     let directory = files.output_directory;
     if !files.json_path.is_empty() {
         let kind = OutputKind::MetafileJson;
-        let _ = write_metafile_output(&mut artifacts, directory, files.json_path, json, kind);
+        write_metafile_output(&mut artifacts, directory, files.json_path, json, kind);
     }
     if let Some(markdown) = &markdown {
         let kind = OutputKind::MetafileMarkdown;
         let path = files.markdown_path;
-        let _ = write_metafile_output(&mut artifacts, directory, path, markdown, kind);
+        write_metafile_output(&mut artifacts, directory, path, markdown, kind);
     }
     markdown
 }

@@ -1777,8 +1777,6 @@ async function getPipeline(options: PipelineOptions = {}): Promise<Pipeline | un
       console.warn("No last successful build found, must force builds...");
     }
   }
-  // PROBE, not for merging: this commit runs the cargo-test steps alone, on the programs of build 148784 of this branch.
-  buildId ??= "01a279fe-a0a3-44c0-acef-542bdb16ba55";
 
   const includeEveryProfile = !isMainBranch() && !isReleaseBranch();
 
@@ -2003,13 +2001,7 @@ async function getPipeline(options: PipelineOptions = {}): Promise<Pipeline | un
     }
   }
 
-  // PROBE, not for merging: see above.
-  const probeSteps = mergedSteps.flatMap((step): Step[] => {
-    if (!("group" in step)) return [];
-    const cargoTests = step.steps.filter(({ key }) => key.endsWith("-cargo-test"));
-    return cargoTests.length ? [{ key: step.key, group: step.group, steps: cargoTests }] : [];
-  });
-  return { priority, steps: probeSteps };
+  return { priority, steps: mergedSteps };
 }
 
 function isMordantFile(filename: string) {

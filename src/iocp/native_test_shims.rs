@@ -33,16 +33,3 @@ not_called_by_tests! {
     simdutf__utf8_length_from_utf16le_with_replacement
     simdutf__validate_ascii
 }
-
-unsafe extern "C" {
-    fn probe_of_the_cargo_test_annotations_on_windows() -> usize;
-}
-
-#[test]
-fn probe_of_the_cargo_test_annotations_does_not_link() {
-    // SAFETY: the symbol has no definition. The probe is of the error of the linker.
-    assert_eq!(
-        unsafe { probe_of_the_cargo_test_annotations_on_windows() },
-        0
-    );
-}

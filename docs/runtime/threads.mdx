@@ -347,7 +347,7 @@ After `Thread.restrict(object)`, any other thread that uses the object gets a `C
 
 Restrict an object before you share it. A read that another thread has already started can still finish without an error, and can return a value that you stored after `Thread.restrict()` returned.
 
-In a compiled executable, spell out `Thread.restrict`. If your code only reaches it through a computed key or `eval`, some reads by other threads don't throw, such as that of a restricted array's `length`.
+In a compiled executable, spell out `Thread.restrict`. If your code only reaches it through a computed key or `eval`, some reads by other threads don't throw, such as that of a restricted array's `length`. Nor does `super` check the thread there: if you hand one of the object's methods to another thread, it can use the object's prototype through `super` without an error.
 
 You can restrict plain objects, class instances, arrays, errors, promises, proxies, `Map`, `Set`, `WeakMap`, `WeakSet`, `Date`, `RegExp`, `ArrayBuffer` and `DataView`. Anything else throws a `TypeError`, including functions, typed arrays and native objects such as a `URL`. Keep those in a restricted object, or wrap a function in a proxy.
 

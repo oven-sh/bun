@@ -287,3 +287,20 @@ testProgram(
     }`,
   ...Array(2).fill("1 refused, 1 refused, key refused, 1 1\n3 refused, 2 2, TypeError TypeError"),
 );
+
+testProgram(
+  "the methods of a restricted object use super",
+  `
+    const object = Thread.restrict({
+      __proto__: { key: 1, method() { return 2; } },
+      method() { return super.method(); },
+      read(key) { return super[key]; },
+      get accessor() { return super.key; },
+      set accessor(value) { super.stored = value; },
+    });
+    hereAndElsewhere(() => object.method(), () => object.read("key"), () => ((object.accessor = 3), object.stored));
+    Object.setPrototypeOf(object, { key: 4 });
+    hereAndElsewhere(() => object.accessor);`,
+  "2 refused, 1 refused, 3 refused",
+  "4 refused",
+);

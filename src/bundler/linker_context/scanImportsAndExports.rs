@@ -142,9 +142,8 @@ pub(crate) fn scan_imports_and_exports(
                 }
                 if ast.flags[other].contains(AstFlags::COMMONJS_LIFTED_TO_ESM) {
                     if ni.alias_is_star {
-                        // `ns.a` is a use of the item `a`, not of `ns`. A `require()` that the parser turned into
-                        // `import * as ns` is `module.exports`.
-                        let holds = ni.is_exported
+                        // `ns.a` is a use of the item `a`, not of `ns`.
+                        let keeps_value = ni.is_exported
                             // The parser counts each use that it records in a part: no count, no part to find.
                             || (this
                                 .graph
@@ -155,15 +154,17 @@ pub(crate) fn scan_imports_and_exports(
                                     part.symbol_uses
                                         .get(import_ref)
                                         .is_some_and(|symbol_use| symbol_use.count_estimate() > 0)
-                                })
-                                && !ast.top_level_symbols_to_parts[id]
+                                }));
+                        // A `require()` that the parser turned into `import * as ns` is `module.exports`.
+                        let holds = keeps_value
+                            && !ast.top_level_symbols_to_parts[id]
                                 .get(import_ref)
                                 .is_some_and(|declaring| {
                                     declaring.iter().any(|&part| {
                                         ast.parts[id].as_slice()[part as usize].tag
                                             == bun_ast::PartTag::ImportToConvertFromRequire
                                     })
-                                }));
+                                });
                         if holds {
                             held_lifted_stars.push((other as u32, *import_ref));
                         }

@@ -2626,6 +2626,39 @@ describe("bundler", () => {
       stdout: "default,version version",
     },
   });
+  // So does a `require()` result that an ES module exports again.
+  itBundled("cjs2esm/ReExportedUnwrappedRequireOfLiftedCommonJSHasNoDefault", {
+    files: {
+      "/entry.mjs": /* js */ `
+        import { React as viaEsm } from "react-dom/shim.mjs";
+        import { React as viaCjs } from "react-dom";
+        console.log(Object.keys(viaEsm).join(","), viaEsm === viaCjs);
+      `,
+      "/node_modules/react/package.json": /* json */ `
+        { "name": "react", "version": "19.0.0", "main": "index.js" }
+      `,
+      "/node_modules/react/index.js": /* js */ `
+        exports.version = "19.0.0";
+      `,
+      "/node_modules/react-dom/package.json": /* json */ `
+        { "name": "react-dom", "version": "19.0.0", "main": "index.js" }
+      `,
+      "/node_modules/react-dom/index.js": /* js */ `
+        exports.React = require("react");
+      `,
+      "/node_modules/react-dom/shim.mjs": /* js */ `
+        const React = require("react");
+        export { React };
+      `,
+    },
+    cjs2esm: true,
+    onAfterBundle(api) {
+      expect(api.readFile("/out.js")).not.toContain("__toESM");
+    },
+    run: {
+      stdout: "version true",
+    },
+  });
   // A module that assigns `exports.default` keeps its exports object as the
   // namespace. This differs from Node.js, where `default` is `module.exports`.
   itBundled("cjs2esm/HeldImportStarOfLiftedCommonJSWithOwnDefault", {

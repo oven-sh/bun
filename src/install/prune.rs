@@ -918,7 +918,7 @@ impl<'a> HoistedTree<'a> {
 
         let mut scratch: Vec<(&'a [u8], PackageID)> = Vec::new();
         let mut it = tree::Iterator::<{ tree::IteratorPathStyle::NodeModules }>::init(lockfile);
-        while let Some(folder) = it.next(None) {
+        while let Some(folder) = it.next() {
             let path_start = paths.len();
             paths.extend_from_slice(folder.relative_path.as_bytes());
 

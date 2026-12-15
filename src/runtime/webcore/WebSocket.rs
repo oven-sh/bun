@@ -9,11 +9,10 @@ use bun_core::String as BunString;
 use bun_jsc::bindgen::{
     Callable, JsHeap, JsLocal, JsNewTarget, JsScope, JsStructure, JsWrapper, Result,
 };
-use bun_jsc::js_ref::JsCellRefExt as _;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::webcore::event_target::Overrides;
 use bun_jsc::webcore::{ActiveObject, EventName, EventTarget, OwnerContext};
-use bun_jsc::{DOMExceptionCode, JSObject, JSString, JsCell, JsRef, JsResult, WeakDomContext};
+use bun_jsc::{DOMExceptionCode, JSObject, JSString, JsRef, JsResult, WeakDomContext};
 use bun_ptr::{CellExt as _, RefPtr};
 use bun_url::HttpScheme;
 use bun_websocket::frame::{MAX_CONTROL_PAYLOAD, Opcode, is_valid_close_code};
@@ -161,7 +160,7 @@ pub(crate) struct WebSocket {
     this: Weak<WebSocket>,
     context: OwnerContext,
     /// Strong while it can still have something to say.
-    pub(crate) this_value: JsCell<JsRef>,
+    pub(crate) this_value: JsRef,
     state: Cell<State>,
     flags: Cell<Flags>,
     binary_type: Cell<BinaryType>,
@@ -218,7 +217,7 @@ impl WebSocket {
         context.create_active_object(|this, context| Self {
             this,
             context,
-            this_value: JsCell::new(JsRef::empty()),
+            this_value: JsRef::empty(),
             state: Cell::new(state),
             flags: Cell::new(flags),
             binary_type: Cell::new(BinaryType::NodeBuffer),
@@ -531,7 +530,7 @@ impl ActiveObject for WebSocket {
         self.state.set(State::Closed);
         self.set(Flags::IS_TRACED, false);
         self.drop_connection();
-        self.this_value.release_object();
+        self.this_value.downgrade();
         self.native.release_socket();
     }
 }

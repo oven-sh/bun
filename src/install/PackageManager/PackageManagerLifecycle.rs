@@ -25,34 +25,37 @@ use crate::resolution_real::{Kind as ResolutionKind, Tag as ResolutionTag};
 use bun_install::lockfile::{Lockfile, Package};
 use bun_install::{Behavior, PackageID, PackageManager, PreinstallState, invalid_package_id};
 
-impl PackageManager {
-    pub(crate) fn ensure_preinstall_state_list_capacity(&mut self, count: usize) {
-        if self.preinstall_state.len() >= count {
+/// Indexed by package id.
+#[derive(Default)]
+pub(crate) struct PreinstallStates(pub(crate) Vec<PreinstallState>);
+
+impl PreinstallStates {
+    pub(crate) fn ensure_len(&mut self, count: usize) {
+        if self.0.len() >= count {
             return;
         }
 
-        self.preinstall_state
-            .reserve(count - self.preinstall_state.len());
-        self.preinstall_state
-            .resize(self.preinstall_state.capacity(), PreinstallState::Unknown);
+        self.0.reserve(count - self.0.len());
+        self.0.resize(self.0.capacity(), PreinstallState::Unknown);
     }
 
-    /// A separate `lockfile` parameter would only feed `lockfile.packages.len` into
-    /// `ensurePreinstallStateListCapacity`. Every caller passes
-    /// `self.lockfile` (or an alias of it), which would alias `&mut self`;
-    /// `self.lockfile` is read directly instead to keep
-    /// borrowck happy.
+    pub(crate) fn set(&mut self, lockfile: &Lockfile, id: PackageID, value: PreinstallState) {
+        self.ensure_len(lockfile.packages.len());
+        self.0[id as usize] = value;
+    }
+
+    pub(crate) fn get(&self, id: PackageID) -> PreinstallState {
+        (self.0.get(id as usize).copied()).unwrap_or(PreinstallState::Unknown)
+    }
+}
+
+impl PackageManager {
     pub(crate) fn set_preinstall_state(&mut self, package_id: PackageID, value: PreinstallState) {
-        let count = self.lockfile.packages.len();
-        self.ensure_preinstall_state_list_capacity(count);
-        self.preinstall_state[package_id as usize] = value;
+        self.preinstall_state.set(&self.lockfile, package_id, value);
     }
 
     pub(crate) fn get_preinstall_state(&self, package_id: PackageID) -> PreinstallState {
-        if (package_id as usize) >= self.preinstall_state.len() {
-            return PreinstallState::Unknown;
-        }
-        self.preinstall_state[package_id as usize]
+        self.preinstall_state.get(package_id)
     }
 
     /// A separate `lockfile` parameter would always be `manager.lockfile` at every call

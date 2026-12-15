@@ -448,7 +448,7 @@ impl Encoding for Utf8 {
     }
     #[inline]
     fn bom_len(input: &[u8]) -> usize {
-        if input.len() >= 3 && input[0] == 0xEF && input[1] == 0xBB && input[2] == 0xBF {
+        if matches!(input, [0xEF, 0xBB, 0xBF, ..]) {
             3
         } else {
             0

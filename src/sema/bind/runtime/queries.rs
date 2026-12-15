@@ -5,7 +5,8 @@ use super::{
     AnnexBFunction, Binding, BindingInitializer, BindingKind, BindingStability, CodeUnit,
     CommonJsVariable, EarlyRedeclaration, EvalScope, FunctionFlags, ImplicitReference,
     ImplicitReferenceKind, InitialState, ParameterVarCopy, PrivateName, PrivateNameId,
-    RuntimeBindings, RuntimeBindingsIn, StoreKind, SymbolStore, has_mapped_arguments, stability,
+    RuntimeBindings, RuntimeBindingsIn, RuntimeTablesIn, StoreKind, SymbolStore,
+    has_mapped_arguments, stability,
 };
 use crate::atom::Atom;
 use crate::bind::{
@@ -287,9 +288,9 @@ impl<S: Storage> BoundIn<S> {
     /// The symbol under which the value of a local is exported. A type of the same name that conflicts with the value may have replaced the local's `export_symbol`.
     #[inline(never)]
     pub fn exported_value(&self, local: SymbolId) -> SymbolId {
-        let replaced = match self.runtime.is_computed() {
-            true => find_symbol(&self.runtime.declarations.exported_values, local),
-            false => None,
+        let replaced = match self.runtime.computed() {
+            Some(runtime) => find_symbol(&runtime.declarations.exported_values, local),
+            None => None,
         };
         replaced.unwrap_or_else(|| self.export_symbol_of_value_symbol_if_exported(local))
     }
@@ -343,6 +344,12 @@ impl<S: Storage> RuntimeBindingsIn<S> {
     #[inline]
     pub fn is_computed(&self) -> bool {
         self.tables.is_some()
+    }
+
+    /// The tables of a file that was bound with `BindOptions::runtime`.
+    #[inline]
+    fn computed(&self) -> Option<&RuntimeTablesIn<S>> {
+        self.tables.as_deref()
     }
 }
 
@@ -819,23 +826,22 @@ impl Bound<'_> {
     }
 
     pub fn is_appended_symbol(&self, symbol: SymbolId) -> bool {
-        self.runtime.is_computed() && {
-            let runtime = &self.runtime;
+        self.runtime.computed().is_some_and(|runtime| {
             (runtime.first_appended_symbol..runtime.appended_symbol_end).contains(&symbol.0)
-        }
+        })
     }
 
     pub fn is_early_error_redeclaration(&self, redeclaration: usize) -> bool {
-        self.runtime.is_computed() && {
-            let indexes = &self.runtime.early_error_redeclarations;
+        self.runtime.computed().is_some_and(|runtime| {
+            let indexes = &runtime.early_error_redeclarations;
             indexes.binary_search(&(redeclaration as u32)).is_ok()
-        }
+        })
     }
 
     pub fn names_taken_from_imports(&self) -> &[(SymbolId, SymbolId)] {
-        match self.runtime.is_computed() {
-            true => &self.runtime.declarations.names_taken_from_imports,
-            false => &[],
+        match self.runtime.computed() {
+            Some(runtime) => &runtime.declarations.names_taken_from_imports,
+            None => &[],
         }
     }
 

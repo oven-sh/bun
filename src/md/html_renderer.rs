@@ -439,12 +439,12 @@ impl<'src> HtmlRenderer<'src> {
     fn ensure_newline(&mut self) {
         if self.heading_tracker.in_heading() {
             let items = self.heading_buf.as_slice();
-            if !items.is_empty() && items[items.len() - 1] != b'\n' {
+            if items.last().is_some_and(|&it| it != b'\n') {
                 try_push(&mut self.out.oom, &mut self.heading_buf, b'\n');
             }
         } else {
             let items = self.out.list.as_slice();
-            if !items.is_empty() && items[items.len() - 1] != b'\n' {
+            if items.last().is_some_and(|&it| it != b'\n') {
                 self.out.write_byte(b'\n');
             }
         }

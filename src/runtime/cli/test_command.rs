@@ -1706,7 +1706,7 @@ pub(crate) fn react_compiler_filter(
         let matches = |entry: &ReactCompilerEntry| {
             // A folder matches everything inside it.
             path.strip_prefix(&*entry.absolute)
-                .is_some_and(|rest| rest.is_empty() || rest[0] == b'/')
+                .is_some_and(|rest| matches!(rest.first(), None | Some(b'/')))
                 || bun_glob::r#match(&entry.written, &relative).matches()
                 || bun_glob::r#match(&entry.absolute, &path).matches()
         };
